@@ -3549,7 +3549,8 @@
         "live_diff_pg::what_was_not_compared_is_listed_and_is_no_difference",
         "live_diff_pg::names_are_all_it_pairs_by_so_a_rename_is_a_drop_and_a_create",
         "live_diff_pg::a_respelled_text_is_reported_apart_from_the_changes",
-        "live_diff_pg::a_ledger_does_not_change_the_answer"
+        "live_diff_pg::a_ledger_does_not_change_the_answer",
+        "undeclared_omitted_tables_sequences_and_text_search_obey_unmanaged_policy"
       ]
     },
     {
