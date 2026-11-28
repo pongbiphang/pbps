@@ -13,7 +13,7 @@ use std::process::Output;
 
 const TARGET: &str = "PBPS_RES3075_TARGET";
 
-fn engines(mut check: impl FnMut(&str, &str)) {
+pub(super) fn engines(mut check: impl FnMut(&str, &str)) {
     for (server, image) in [
         ("PBPS_TEST_PG_OLD_DB", "PBPS_TEST_PG_OLD_SCRATCH_IMAGE"),
         ("PBPS_TEST_PG_DB", "PBPS_TEST_PG_SCRATCH_IMAGE"),
@@ -25,7 +25,7 @@ fn engines(mut check: impl FnMut(&str, &str)) {
 
 /// A partitioned `app.ev` with a column index and an expression index, which
 /// makes a change under it one only the resolver can settle.
-const PARENT: &str = "CREATE SCHEMA app; \
+pub(super) const PARENT: &str = "CREATE SCHEMA app; \
     CREATE TABLE app.ev (id integer NOT NULL, k integer NOT NULL, m integer, \
       n integer DEFAULT 1, CONSTRAINT ev_ck CHECK (m > 0)) PARTITION BY RANGE (k); \
     CREATE INDEX ev_m ON app.ev (m); \
@@ -51,17 +51,24 @@ const REST: &str = "CREATE TABLE app.ref (id integer PRIMARY KEY); \
     CREATE TABLE app.child (id integer, k integer, \
       CONSTRAINT child_fk FOREIGN KEY (id, k) REFERENCES app.ev (id, k))";
 
-const SECOND: &str = "CREATE TABLE app.p1 PARTITION OF app.ev FOR VALUES FROM (10) TO (20)";
+pub(super) const SECOND: &str =
+    "CREATE TABLE app.p1 PARTITION OF app.ev FOR VALUES FROM (10) TO (20)";
 
 /// A database holding `before`, adopted, and a project that declares what
 /// `before` becomes once `change` has run.
-struct Project {
+pub(super) struct Project {
     own: OwnDatabase,
-    d: Demo,
+    pub(super) d: Demo,
 }
 
 impl Project {
-    fn new(server: &str, image: &str, slug: &str, before: &[&str], change: &str) -> Self {
+    pub(super) fn new(
+        server: &str,
+        image: &str,
+        slug: &str,
+        before: &[&str],
+        change: &str,
+    ) -> Self {
         let own = OwnDatabase::new(server, slug);
         let after = OwnDatabase::new(server, &format!("{slug}-after"));
         for statement in before {
@@ -96,7 +103,7 @@ impl Project {
         Self { own, d }
     }
 
-    fn connection(&self) -> &str {
+    pub(super) fn connection(&self) -> &str {
         self.own.connection()
     }
 
@@ -105,7 +112,7 @@ impl Project {
     }
 
     /// The connected plan, which the resolver settled.
-    fn plan(&self) -> std::path::PathBuf {
+    pub(super) fn plan(&self) -> std::path::PathBuf {
         // A meeting or a drop says what it must offline first.
         self.d.run(&["plan"]);
         self.d.commit();
@@ -117,7 +124,7 @@ impl Project {
         path
     }
 
-    fn apply(&self, plan: &std::path::Path) -> Output {
+    pub(super) fn apply(&self, plan: &std::path::Path) -> Output {
         let checksum = plan_checksum(plan);
         self.run(&[
             "apply",
@@ -134,7 +141,7 @@ impl Project {
 
     /// Applied, and the database is what the declarations say, with nothing
     /// left to plan.
-    fn applies(&self, plan: &std::path::Path) {
+    pub(super) fn applies(&self, plan: &std::path::Path) {
         succeeds(self.apply(plan));
         succeeds(self.run(&["verify", "--env", "prod"]));
         let next = succeeds(self.run(&["plan", "--env", "prod"]));
@@ -148,7 +155,7 @@ impl Project {
 
     /// The index's parent in the partition tree, or nothing where it is the
     /// table's own.
-    fn parent_of(&self, index: &str) -> String {
+    pub(super) fn parent_of(&self, index: &str) -> String {
         text_of(
             self.connection(),
             &format!(

@@ -1228,6 +1228,18 @@ pub trait ApplyRecheck: Send + Sync {
         replay: Replay<'a>,
         closing: ClosingInputs<'a>,
     ) -> Step<'a, Result<InputManifest, String>>;
+    /// The records of `fresh`, a closing manifest, that the engine proves are
+    /// its own copies of what `changes` add, wherever it put them and whatever
+    /// it named them (DEC-3079.1). None unless the engine makes such copies.
+    /// `schema` is the declarations after the plan.
+    fn engine_copies(
+        &self,
+        _fresh: &InputManifest,
+        _changes: &ChangeSet,
+        _schema: &Schema,
+    ) -> BTreeSet<ObjectIdentity> {
+        BTreeSet::new()
+    }
     /// The target's reported facts and its deployer's authorization, read
     /// together as the engine's own promise of coherence allows. The
     /// authorization is answered as its canonical bytes, which the guard

@@ -211,7 +211,8 @@ impl Guard<'_> {
             )
             .await
             .map_err(|error| self.unreadable("the closing capture", error))?;
-        changed.extend(after.closing_differences(&fresh, self.evidence.transitions()));
+        let copies = self.resolver.engine_copies(&fresh, self.changes, schema);
+        changed.extend(after.closing_differences(&fresh, self.evidence.transitions(), &copies));
         self.refuse(changed, "after its last statement")
     }
 
