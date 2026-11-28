@@ -210,8 +210,13 @@ pub(crate) trait ApplySession: Features {
     ) -> anyhow::Result<()> {
         features::module_replacement::check_module_rebuilds(self, conn, &plan.changes, true)
             .await?;
-        self.refuse_unsafe_definers(conn, &written_routines(&plan.changes), Absent::Refused)
-            .await?;
+        features::definer_safety::refuse_unsafe_definers(
+            self,
+            conn,
+            &written_routines(&plan.changes),
+            Absent::Refused,
+        )
+        .await?;
         self.external_roles(conn, original_ids, &plan.ids).await?;
         Ok(())
     }
@@ -424,8 +429,13 @@ pub(crate) trait ApplySession: Features {
             Execution::StagedGuardedDdl { previous } => {
                 self.verify_retained(state, conn, previous).await?;
                 after_statement(self, conn, admission, stmt, plan, changes, executed).await?;
-                self.refuse_unsafe_definers(conn, &written_routines(changes), Absent::NotYetCreated)
-                    .await
+                features::definer_safety::refuse_unsafe_definers(
+                    self,
+                    conn,
+                    &written_routines(changes),
+                    Absent::NotYetCreated,
+                )
+                .await
             }
             Execution::Transactional => {
                 after_statement(self, conn, admission, stmt, plan, changes, executed).await
@@ -644,17 +654,6 @@ pub(crate) trait ApplySession: Features {
     /// Required: an engine that was never asked must not read as one whose
     /// roles are all the database's own.
     fn refuse_missing_cluster_roles(&self, missing: &[pbps_model::RoleName]) -> anyhow::Result<()>;
-    /// Refuses a `SECURITY DEFINER` routine the plan wrote that is not in the
-    /// engine's safe form (#322), read back inside the transaction that wrote
-    /// it. Apart from the module-rebuild and external-role questions
-    /// [`Self::after_statements`] asks beside it, because bootstrap asks only
-    /// this one. Required, for the reason of [`Self::permission_support`].
-    async fn refuse_unsafe_definers(
-        &self,
-        conn: &mut Conn,
-        routines: &[(pbps_model::ModuleId, pbps_model::ModuleKind)],
-        absent: Absent,
-    ) -> anyhow::Result<()>;
     /// Cluster-owned identities move before pbps plans their database grants;
     /// the rename evidence this reads is the engine's. Required: an engine that
     /// was never asked must not read as one with no role to move.

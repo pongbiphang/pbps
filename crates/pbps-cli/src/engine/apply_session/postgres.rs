@@ -231,40 +231,6 @@ impl ApplySession for pbps_pg::Postgres {
     ) -> anyhow::Result<()> {
         plan_session::postgres::unrevocable_grants(changes, ids, unrevocable).map(|_| ())
     }
-    async fn refuse_unsafe_definers(
-        &self,
-        conn: &mut Conn,
-        routines: &[(pbps_model::ModuleId, pbps_model::ModuleKind)],
-        absent: Absent,
-    ) -> anyhow::Result<()> {
-        use pbps_pg::modules::DefinerPath;
-        if routines.is_empty() {
-            return Ok(());
-        }
-        let mut unsafe_ = Vec::new();
-        for (id, kind) in routines {
-            match pbps_pg::modules::definer_path(conn, id, *kind).await? {
-                DefinerPath::Safe => {}
-                DefinerPath::Absent if absent == Absent::NotYetCreated => {}
-                DefinerPath::Absent => anyhow::bail!(
-                    "{id}: this plan writes the routine, and the catalog holds no routine by \
-                     that identity after its statements ran",
-                    id = id.shown()
-                ),
-                DefinerPath::Unsafe(why) => unsafe_.push(format!("{id}: {why}", id = id.shown())),
-            }
-        }
-        if !unsafe_.is_empty() {
-            anyhow::bail!(
-                "a SECURITY DEFINER routine this plan writes is not in PostgreSQL's safe form:\n  {}\n\
-                 Give each one `SET search_path = <its schemas>, pg_temp` in its declaration, with \
-                 pg_temp last, and plan again (DEC-322.1). Nothing has been applied; the \
-                 transaction was rolled back.",
-                unsafe_.join("\n  ")
-            );
-        }
-        Ok(())
-    }
     fn rebuild_mode(&self, changes: &ChangeSet, staged: bool) -> anyhow::Result<()> {
         plan_session::postgres::require_transactional_rebuilds(changes, staged)
     }

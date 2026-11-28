@@ -1935,3 +1935,23 @@ In all three, `PRESENT` is true for PostgreSQL only. An implementation that
 only says why its engine has nothing to check, or refuses the input, is that
 engine's answer and not the check, so it declares `PRESENT = false` as `Absent`
 does.
+
+<a id="dec-2798-22"></a>
+
+**DEC-2798.22. Definer safety answers through `engine::features::Features`
+(#2798).** `ApplySession::refuse_unsafe_definers` leaves the session trait and
+the three engines' implementations. The transactional close, the staged
+statement close and bootstrap call `definer_safety::refuse_unsafe_definers`
+where they called the method.
+
+- `Postgres` reads each routine the plan wrote back inside the transaction
+  that wrote it, with its text unchanged.
+- SQL Server names `Absent`, which answers `Ok(())` for any list: the engine
+  has stored routines and no `SECURITY DEFINER` form to check, which is what
+  its method answered.
+- `Sqlite` is its own implementation because its answer differs: it accepts an
+  empty list and refuses a written routine with its existing message. It
+  declares `PRESENT = false`, by the rule of DEC-2798.21.
+
+It is apart from DEC-2798.21 only because the two together passed the size
+limit of one change.
