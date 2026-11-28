@@ -35,21 +35,6 @@ pub(crate) struct SealedPrerequisites {
     pub input_roots: BTreeSet<i64>,
 }
 
-/// A history-table name a plan creates that the database already holds under
-/// something else, which the engine would take as the history rather than
-/// refuse (#1176).
-pub(crate) struct TakenHistoryName {
-    /// The system-versioned table that names it.
-    pub table: TableName,
-    /// The name as the plan spells it.
-    pub history: TableName,
-    /// What holds it, as the engine's catalog names the kind.
-    pub kind: String,
-    /// The name as the catalog spells it, which the database's collation may
-    /// match to `history` without being equal to it.
-    pub name: TableName,
-}
-
 /// Evidence lives for this attempt, while closing verification is always fresh.
 pub(crate) struct Transaction<E: Features> {
     pub data_guard: features::data_triggers::Guard<E>,
@@ -105,15 +90,8 @@ pub(crate) trait ApplySession: Features {
     ) -> anyhow::Result<()> {
         crate::deploy::refuse_taken_history_names(self, conn, changes, label).await?;
         // Nothing binds a saved plan to a server: asked again here (#1502).
-        self.refuse_unsupported_temporal(conn, changes).await
+        features::system_versioning::refuse_unsupported(self, conn, changes).await
     }
-    /// The connected database's default collation, where the engine's model has
-    /// column collations (#1175); `None` where it has none.
-    ///
-    /// Required: `None` is the engine's statement that its columns have no
-    /// collation to compare, and an answer from an engine that was never asked
-    /// would let a declaration be compared as if the database had none.
-    async fn baseline_collation(&self, conn: &mut Conn) -> Result<Option<String>, DbError>;
     fn baseline_grants(
         &self,
         plan: &pbps_model::SavedPlan,
@@ -340,7 +318,7 @@ pub(crate) trait ApplySession: Features {
     /// engine's statement that it pins no routine, which a caller reads as
     /// "nothing to check".
     ///
-    /// Required, for the reason of [`Self::baseline_collation`].
+    /// Required, for the reason of [`Self::selected_rows`].
     async fn replaceable_rows(
         &self,
         conn: &mut Conn,
@@ -629,14 +607,6 @@ pub(crate) trait ApplySession: Features {
         changes: &ChangeSet,
         ids: &IdsFile,
     ) -> anyhow::Result<()>;
-    /// Refuses what this server cannot take of a system-versioned table, before
-    /// the first statement (#1502). A plan with nothing of the kind asks
-    /// nothing. Required, for the reason of [`Self::permission_support`].
-    async fn refuse_unsupported_temporal(
-        &self,
-        conn: &mut Conn,
-        changes: &ChangeSet,
-    ) -> anyhow::Result<()>;
     /// Refuses a grant on what the connected role will own (#261), which the
     /// engine writes only as the owner's default entry. Apart from
     /// [`Self::unrevocable_grants`] because bootstrap asks only this one: it
@@ -685,17 +655,6 @@ pub(crate) trait ApplySession: Features {
         routines: &[(pbps_model::ModuleId, pbps_model::ModuleKind)],
         absent: Absent,
     ) -> anyhow::Result<()>;
-    /// The history-table names `names`, which `changes` create (#1176), that the
-    /// database still holds when the plan creates them: empty when the engine
-    /// has no system-versioned table, so no name can be taken. Neutral code
-    /// keeps the refusal. Required, so an engine never asked is not read as one
-    /// with no occupant.
-    async fn taken_history_names(
-        &self,
-        conn: &mut Conn,
-        changes: &ChangeSet,
-        names: &[TableName],
-    ) -> anyhow::Result<Vec<TakenHistoryName>>;
     /// What a plan over generated columns needs of this server and of the
     /// columns already there, asked before anything is written (DEC-1168.1).
     ///

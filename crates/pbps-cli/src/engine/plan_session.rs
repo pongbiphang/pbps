@@ -266,18 +266,6 @@ pub(crate) trait PlanSession: Features {
         *state.as_mut() = admission;
     }
 
-    /// Compares the declared cross-database dependencies with the target.
-    ///
-    /// Neutral when none are declared; refuses when some are and the engine
-    /// has no step for them.
-    async fn compare_dependencies(
-        &self,
-        _conn: &mut Conn,
-        declarations: &pbps_model::dependency::Dependencies,
-    ) -> anyhow::Result<pbps_model::dependency::PlannedDependencies> {
-        defaults::dependencies(self.name(), declarations)
-    }
-
     /// Seals the type prerequisites of the declarations before anything reads
     /// the target further, and decides whether the routines a type's input
     /// path calls still need review. The decision is the engine's: it is kept
@@ -344,42 +332,6 @@ pub(crate) trait PlanSession: Features {
         conn: &mut Conn,
         names: &BTreeSet<String>,
     ) -> Result<BTreeMap<String, Option<String>>, DbError>;
-
-    /// Refuses a declared column collation the target does not have (#1175).
-    ///
-    /// Neutral when no column declares a collation; refuses when one does and
-    /// the engine has no step to ask the server.
-    async fn refuse_unknown_collations(
-        &self,
-        _conn: &mut Conn,
-        declared: &Schema,
-    ) -> anyhow::Result<()> {
-        defaults::unknown_collations(self.name(), declared)
-    }
-
-    /// Refuses a foreign key to a declared history under another spelling of
-    /// its name, which only the database's collation can join (#1625).
-    ///
-    /// Neutral when no table is system-versioned; refuses when one is and the
-    /// engine has no step to ask the server.
-    async fn refuse_history_references_alike(
-        &self,
-        _conn: &mut Conn,
-        declared: &Schema,
-    ) -> anyhow::Result<()> {
-        defaults::history_references(self.name(), declared)
-    }
-
-    /// Refuses a declared SQL Server filegroup the target cannot place the
-    /// object on (#2813, DEC-2813.1). PostgreSQL's `validate` refuses the
-    /// field outright, so the default asks nothing.
-    async fn refuse_unknown_filegroups(
-        &self,
-        _conn: &mut Conn,
-        _declared: &Schema,
-    ) -> anyhow::Result<()> {
-        Ok(())
-    }
 
     /// Reconciles incoming and renamed cluster roles against the read the
     /// baseline checksum was computed from, inserting what it found into
@@ -1111,17 +1063,6 @@ pub(in crate::engine) fn computed_edge_objects(
 pub(crate) mod defaults {
     use super::*;
 
-    pub(crate) fn dependencies(
-        engine: &str,
-        declarations: &pbps_model::dependency::Dependencies,
-    ) -> anyhow::Result<pbps_model::dependency::PlannedDependencies> {
-        anyhow::ensure!(
-            declarations.is_empty(),
-            "{engine} does not support cross-database dependencies"
-        );
-        Ok(Default::default())
-    }
-
     /// Both `trusted_roles` and `pin_type_routines` are PostgreSQL features; an
     /// engine that has no step for them must not read "unused" from "ignored".
     /// The answer is that no routine needs review.
@@ -1167,30 +1108,6 @@ pub(crate) mod defaults {
                 "no external cluster-role rename is declared",
             ),
         })
-    }
-
-    pub(crate) fn unknown_collations(engine: &str, declared: &Schema) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            !declared
-                .tables
-                .values()
-                .flat_map(|t| t.columns.values())
-                .any(|c| c.collation.is_some()),
-            "{engine} has no step that checks a declared column collation against the server"
-        );
-        Ok(())
-    }
-
-    pub(crate) fn history_references(engine: &str, declared: &Schema) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            !declared.tables.values().any(|t| t
-                .system_time
-                .as_ref()
-                .and_then(|s| s.versioning.as_ref())
-                .is_some()),
-            "{engine} has no step that checks a foreign key to a system-versioned history under the database's collation"
-        );
-        Ok(())
     }
 
     /// The roles `reconcile_cluster_roles` checks: incoming or renamed ones.
@@ -1852,27 +1769,6 @@ mod tests {
     }
 
     #[test]
-    fn a_plan_without_dependencies_gets_the_neutral_answer_from_the_default() {
-        let planned = defaults::dependencies(THIRD, &Default::default()).unwrap();
-        assert_eq!(planned, Default::default());
-    }
-
-    #[test]
-    fn declared_dependencies_are_refused_naming_the_engine_and_the_feature() {
-        let mut declared = pbps_model::dependency::Dependencies::default();
-        declared.insert(
-            "other.dbo.t".parse().expect("a three-part dependency name"),
-            pbps_model::dependency::Dependency {
-                kind: pbps_model::dependency::DependencyKind::Table,
-                columns: BTreeMap::new(),
-            },
-        );
-        let message = refusal(defaults::dependencies(THIRD, &declared));
-        assert!(message.contains(THIRD), "{message}");
-        assert!(message.contains("cross-database dependencies"), "{message}");
-    }
-
-    #[test]
     fn the_later_relation_questions_are_refused_naming_the_engine_not_answered_empty() {
         // An engine that was never asked must not read as one where nothing
         // holds a key name and every literal resolves: both answers would let
@@ -1967,8 +1863,6 @@ mod tests {
     #[test]
     fn a_schema_with_nothing_the_catalog_steps_ask_about_passes_their_defaults() {
         let schema = Schema::default();
-        defaults::unknown_collations(THIRD, &schema).unwrap();
-        defaults::history_references(THIRD, &schema).unwrap();
         defaults::rebuild_hints(THIRD, &schema, &schema).unwrap();
     }
 
@@ -3060,8 +2954,24 @@ mod tests {
     fn the_two_engines_inherit_no_default_text_for_their_own_features() {
         // The existing engines keep their exact wording: none of the generic
         // refusals above can be reached through them.
+        let (_tmp, mut conn) = sqlite::test_support::TempDb::create();
+        let mut declared = pbps_model::dependency::Dependencies::default();
+        declared.insert(
+            "other.dbo.t".parse().expect("a three-part dependency name"),
+            pbps_model::dependency::Dependency {
+                kind: pbps_model::dependency::DependencyKind::Table,
+                columns: BTreeMap::new(),
+            },
+        );
+        let pg_dependencies = sqlite::test_support::now(features::cross_database::compare(
+            &pbps_pg::Postgres::new(),
+            &mut conn,
+            &declared,
+        ))
+        .unwrap_err()
+        .to_string();
         assert_eq!(
-            postgres::DEPENDENCIES_REFUSAL,
+            pg_dependencies,
             "PostgreSQL does not support cross-database dependencies"
         );
         assert_eq!(

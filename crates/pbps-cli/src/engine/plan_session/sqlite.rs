@@ -124,25 +124,6 @@ pub(in crate::engine) fn require_transactional_rebuilds(
     })
 }
 
-/// Does not exist on this engine: SQLite has no system-versioned tables, so
-/// a plan that creates one was not built for SQLite. Asked of the table
-/// itself and not through SQL Server's `temporal::needs_the_question`, which
-/// is also true of every cascading foreign key (a SQL Server 2016 limit) and
-/// would refuse an ordinary SQLite table. Shared with
-/// [`ApplySession::refuse_unsupported_temporal`] so plan and apply cannot
-/// drift.
-pub(in crate::engine) fn refuse_system_versioned(changes: &ChangeSet) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        !changes.changes.iter().any(|p| matches!(
-            &p.change,
-            pbps_model::Change::Table(pbps_model::TableChange::CreateTable { table, .. })
-                if table.system_time.is_some()
-        )),
-        "SQLite does not support system-versioned tables"
-    );
-    Ok(())
-}
-
 /// Collects every dropped or rebuilt view in `changes` (refusing non-view
 /// modules on SQLite) and resolves its catalog readers from `inventory` through
 /// [`inventory::view_dependents`]. Shared by [`PlanSession::schedule`] and
@@ -758,7 +739,7 @@ impl PlanSession for Sqlite {
         changes: &ChangeSet,
     ) -> anyhow::Result<ServerLimits> {
         let edition = preflight_verdict(self, conn, changes, pbps_sqlite::preflight::Stage::Plan)?;
-        refuse_system_versioned(changes)?;
+        features::system_versioning::refuse_unsupported(self, conn, changes).await?;
         Ok(ServerLimits {
             edition,
             temporal: Vec::new(),
@@ -1388,8 +1369,10 @@ mod tests {
         let limits = now(dialect.server_limits(&mut conn, &plain)).expect("plain plan passes");
         // The apply asks the same question and must not refuse what the plan
         // accepted: a cascading key is not a system-versioned table.
-        now(dialect.refuse_unsupported_temporal(&mut conn, &plain))
-            .expect("the apply accepts a cascading key too");
+        now(features::system_versioning::refuse_unsupported(
+            &dialect, &mut conn, &plain,
+        ))
+        .expect("the apply accepts a cascading key too");
         assert!(limits.edition.refused_online.is_empty());
         assert!(
             limits.edition.runs.starts_with("SQLite 3."),
@@ -1473,7 +1456,10 @@ mod tests {
                 && temporal_err.to_string().contains("system-versioned"),
             "{temporal_err}"
         );
-        let at_apply = now(dialect.refuse_unsupported_temporal(&mut conn, &temporal)).unwrap_err();
+        let at_apply = now(features::system_versioning::refuse_unsupported(
+            &dialect, &mut conn, &temporal,
+        ))
+        .unwrap_err();
         assert_eq!(at_apply.to_string(), temporal_err.to_string());
     }
 

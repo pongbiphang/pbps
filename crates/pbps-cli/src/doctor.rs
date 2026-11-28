@@ -25,7 +25,6 @@
 //! out, and a DEFAULT partition holding rows of a partition not created yet,
 //! are warnings. A plan reads no data (SPEC 7.2), so they are `doctor`'s.
 
-use crate::engine::ApplySession as _;
 use pbps_config::Project;
 use pbps_db::Conn;
 #[cfg(all(test, unix))]
@@ -1065,7 +1064,8 @@ async fn examine(
         Ok(Some(entry)) => match {
             let selected = crate::engine::apply_session::selected(conn.driver());
             pbps_cli::with_plan_dialect!(&selected, |session| {
-                session.baseline_collation(&mut conn).await
+                crate::engine::features::column_collations::database_default(session, &mut conn)
+                    .await
             })
         } {
             Ok(collation) => surviving_keys(declared, &entry, collation.as_deref()),

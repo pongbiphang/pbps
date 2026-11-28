@@ -3,6 +3,7 @@
 //! already took.
 
 use super::*;
+use crate::engine::features::system_versioning;
 use pbps_model::operation::{Operations, OwnerError, Owners, Snapshot};
 
 /// The relation names this plan creates: its tables, the views it creates
@@ -1613,7 +1614,7 @@ pub(crate) fn blocking_history_occupants<'a>(
 /// to the engine: given an existing table whose columns match, SQL Server
 /// takes it as the history, rows, layout and all, where any other `CREATE`
 /// would be refused (measured on 17.0).
-pub(crate) async fn refuse_taken_history_names<D: crate::engine::ApplySession>(
+pub(crate) async fn refuse_taken_history_names<D: crate::engine::Features>(
     session: &D,
     conn: &mut Conn,
     cs: &pbps_model::ChangeSet,
@@ -1644,8 +1645,7 @@ pub(crate) async fn refuse_taken_history_names<D: crate::engine::ApplySession>(
     if names.is_empty() {
         return Ok(());
     }
-    let taken: Vec<String> = session
-        .taken_history_names(conn, cs, &names)
+    let taken: Vec<String> = system_versioning::taken_history_names(session, conn, cs, &names)
         .await?
         .into_iter()
         .map(|o| {

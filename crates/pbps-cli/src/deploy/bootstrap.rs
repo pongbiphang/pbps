@@ -2,7 +2,9 @@
 //! refusals.
 
 use super::*;
-use crate::engine::{ApplySession as _, PlanSession as _};
+use crate::engine::ApplySession as _;
+use crate::engine::PlanSession as _;
+use crate::engine::features::{column_collations, filegroups, system_versioning};
 use pbps_diff::order::finish;
 
 /// `pbps bootstrap` — build the whole schema from the declarations.
@@ -594,19 +596,14 @@ pub(super) async fn bootstrap_async(
             // A collation the server lacks is refused here, by name, rather than
             // by the `CREATE TABLE` that names it after the ones before it ran
             // (#1175).
-            dialect
-                .refuse_unknown_collations(&mut conn, &loaded.schema)
-                .await?;
+            column_collations::refuse_unknown(&dialect, &mut conn, &loaded.schema).await?;
             // A filegroup the server lacks, likewise (#2813).
-            dialect
-                .refuse_unknown_filegroups(&mut conn, &loaded.schema)
-                .await?;
+            filegroups::refuse_unknown(&dialect, &mut conn, &loaded.schema).await?;
             // A key to a declared history under another spelling (#1625).
-            dialect
-                .refuse_history_references_alike(&mut conn, &loaded.schema)
+            system_versioning::refuse_history_references_alike(&dialect, &mut conn, &loaded.schema)
                 .await?;
             // A history retention or a cascading key the server lacks (#1502).
-            dialect.refuse_unsupported_temporal(&mut conn, cs).await?;
+            system_versioning::refuse_unsupported(&dialect, &mut conn, cs).await?;
             dialect.permission_support(&mut conn, cs, &ids).await?;
             crate::engine::lock(&mut conn, operator).await?;
             let mut transaction_attempted = false;

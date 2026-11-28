@@ -146,16 +146,6 @@ impl ApplySession for pbps_mssql::Mssql {
     ) -> anyhow::Result<()> {
         Ok(())
     }
-    async fn refuse_unsupported_temporal(
-        &self,
-        conn: &mut Conn,
-        changes: &ChangeSet,
-    ) -> anyhow::Result<()> {
-        match temporal_refusal(&plan_session::mssql::unsupported_temporal(conn, changes).await?) {
-            Some(refusal) => Err(anyhow::anyhow!(refusal)),
-            None => Ok(()),
-        }
-    }
     /// The owner's default entry is a PostgreSQL notion.
     fn owned_targets(
         &self,
@@ -183,28 +173,6 @@ impl ApplySession for pbps_mssql::Mssql {
         _absent: Absent,
     ) -> anyhow::Result<()> {
         Ok(())
-    }
-    /// SQL Server takes an existing table whose columns match as the history,
-    /// rows and all, where any other `CREATE` would be refused (measured on
-    /// 17.0), so it is asked. The occupants are read from `sys.objects` and
-    /// walked in the order the plan runs, so an object the plan drops or renames
-    /// away first frees its name.
-    async fn taken_history_names(
-        &self,
-        conn: &mut Conn,
-        changes: &ChangeSet,
-        names: &[TableName],
-    ) -> anyhow::Result<Vec<TakenHistoryName>> {
-        let held = pbps_mssql::catalog::object_name_occupants(conn, names, &[]).await?;
-        Ok(crate::deploy::blocking_history_occupants(changes, &held)
-            .into_iter()
-            .map(|(table, history, occupant)| TakenHistoryName {
-                table,
-                history,
-                kind: occupant.kind.clone(),
-                name: occupant.name.clone(),
-            })
-            .collect())
     }
     fn rebuild_mode(&self, changes: &ChangeSet, staged: bool) -> anyhow::Result<()> {
         plan_session::mssql::require_transactional_rebuilds(changes, staged)
@@ -253,11 +221,6 @@ impl ApplySession for pbps_mssql::Mssql {
         // statement rejected halfway through an apply is precisely what the check
         // at plan time exists to prevent (ADR-0003).
         Ok(plan_session::mssql::edition_verdict(conn, &plan.changes).await?)
-    }
-    async fn baseline_collation(&self, conn: &mut Conn) -> Result<Option<String>, DbError> {
-        pbps_mssql::catalog::database_collation(conn)
-            .await
-            .map(Some)
     }
     /// SQL Server binds no table expression this way, so none is left unjudged.
     async fn table_sites(
