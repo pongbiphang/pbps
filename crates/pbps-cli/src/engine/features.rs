@@ -8,6 +8,7 @@
 pub(crate) mod column_collations;
 pub(crate) mod cross_database;
 pub(crate) mod data_triggers;
+pub(crate) mod definer_safety;
 pub(crate) mod filegroups;
 pub(crate) mod generated_columns;
 pub(crate) mod module_replacement;
@@ -31,6 +32,7 @@ pub(crate) trait Features:
     type GeneratedColumns: generated_columns::Feature<Self>;
     type RowSecurity: row_security::Feature<Self>;
     type ModuleReplacement: module_replacement::Feature<Self>;
+    type DefinerSafety: definer_safety::Feature<Self>;
 }
 
 impl Features for pbps_pg::Postgres {
@@ -42,6 +44,7 @@ impl Features for pbps_pg::Postgres {
     type GeneratedColumns = generated_columns::Postgres;
     type RowSecurity = row_security::Postgres;
     type ModuleReplacement = module_replacement::Postgres;
+    type DefinerSafety = definer_safety::Postgres;
 }
 
 impl Features for pbps_mssql::Mssql {
@@ -53,6 +56,7 @@ impl Features for pbps_mssql::Mssql {
     type GeneratedColumns = generated_columns::Mssql;
     type RowSecurity = row_security::Absent;
     type ModuleReplacement = module_replacement::Mssql;
+    type DefinerSafety = definer_safety::Absent;
 }
 
 impl Features for pbps_sqlite::dialect::Sqlite {
@@ -64,4 +68,5 @@ impl Features for pbps_sqlite::dialect::Sqlite {
     type GeneratedColumns = generated_columns::Sqlite;
     type RowSecurity = row_security::Absent;
     type ModuleReplacement = module_replacement::Sqlite;
+    type DefinerSafety = definer_safety::Sqlite;
 }

@@ -379,19 +379,6 @@ impl ApplySession for Sqlite {
     fn refuse_missing_cluster_roles(&self, missing: &[pbps_model::RoleName]) -> anyhow::Result<()> {
         refuse_if(!missing.is_empty(), "SQLite has no cluster roles")
     }
-    /// Does not exist on this engine: SQLite has no stored routines or
-    /// `SECURITY DEFINER`; refuses if any routines are handed in.
-    async fn refuse_unsafe_definers(
-        &self,
-        _conn: &mut Conn,
-        routines: &[(pbps_model::ModuleId, pbps_model::ModuleKind)],
-        _absent: Absent,
-    ) -> anyhow::Result<()> {
-        refuse_if(
-            !routines.is_empty(),
-            "SQLite has no stored routines, so SECURITY DEFINER checks do not apply",
-        )
-    }
     /// Does not exist on this engine: SQLite has no cluster roles; answers
     /// `not_applicable` when no role rename is declared and refuses naming
     /// SQLite when one is.

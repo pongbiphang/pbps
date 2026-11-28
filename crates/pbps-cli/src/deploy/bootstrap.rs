@@ -4,7 +4,7 @@
 use super::*;
 use crate::engine::ApplySession as _;
 use crate::engine::PlanSession as _;
-use crate::engine::features::{column_collations, filegroups, system_versioning};
+use crate::engine::features::{column_collations, definer_safety, filegroups, system_versioning};
 use pbps_diff::order::finish;
 
 /// `pbps bootstrap` — build the whole schema from the declarations.
@@ -702,13 +702,13 @@ pub(super) async fn bootstrap_async(
                 .await?;
                 // Bootstrap creates routines as `apply` does, so the same form is
                 // required of a definer among them (#322).
-                dialect
-                    .refuse_unsafe_definers(
-                        &mut conn,
-                        &crate::engine::written_routines(cs),
-                        crate::engine::Absent::Refused,
-                    )
-                    .await?;
+                definer_safety::refuse_unsafe_definers(
+                    &dialect,
+                    &mut conn,
+                    &crate::engine::written_routines(cs),
+                    crate::engine::Absent::Refused,
+                )
+                .await?;
 
                 // Read-back and the success ledger row are part of the same
                 // transaction as the DDL. If either fails, the database is still

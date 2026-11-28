@@ -165,15 +165,6 @@ impl ApplySession for pbps_mssql::Mssql {
     ) -> anyhow::Result<()> {
         Ok(())
     }
-    /// `SECURITY DEFINER` and its `search_path` are PostgreSQL's.
-    async fn refuse_unsafe_definers(
-        &self,
-        _conn: &mut Conn,
-        _routines: &[(pbps_model::ModuleId, pbps_model::ModuleKind)],
-        _absent: Absent,
-    ) -> anyhow::Result<()> {
-        Ok(())
-    }
     fn rebuild_mode(&self, changes: &ChangeSet, staged: bool) -> anyhow::Result<()> {
         plan_session::mssql::require_transactional_rebuilds(changes, staged)
     }

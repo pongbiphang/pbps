@@ -2008,7 +2008,7 @@ fn rebuilt_modules(
 }
 
 /// The routines a set of changes creates or replaces, with the kind each
-/// will have: what [`refuse_unsafe_definers`] reads back.
+/// will have: what [`features::definer_safety::refuse_unsafe_definers`] reads back.
 pub fn written_routines(
     changes: &ChangeSet,
 ) -> Vec<(pbps_model::ModuleId, pbps_model::ModuleKind)> {
@@ -2029,7 +2029,7 @@ pub fn written_routines(
         .collect()
 }
 
-/// What an absent routine means to [`refuse_unsafe_definers`].
+/// What an absent routine means to [`features::definer_safety::refuse_unsafe_definers`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Absent {
     /// Every statement has run, so the routine must be there.
