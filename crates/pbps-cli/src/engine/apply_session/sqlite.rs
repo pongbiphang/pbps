@@ -562,19 +562,6 @@ impl ApplySession for Sqlite {
             "this SQLite plan carries PostgreSQL type prerequisites",
         )
     }
-    /// Does not exist on this engine: SQLite has no extensions/packages; empty
-    /// requires nothing, non-empty refuses by name.
-    async fn extension_prerequisites(
-        &self,
-        _conn: &mut Conn,
-        required: &BTreeMap<pbps_model::ObjectLocalName, pbps_model::Extension>,
-    ) -> anyhow::Result<Vec<String>> {
-        refuse_if(
-            !required.is_empty(),
-            "PostgreSQL extension prerequisites are unsupported on SQLite",
-        )?;
-        Ok(Vec::new())
-    }
     /// Does not exist on this engine: SQLite has no type input routines to
     /// review; refuses if a plan asks to pin or carries type pins.
     async fn reviewed_input_roots(
@@ -1072,9 +1059,13 @@ mod tests {
         );
         assert!(!now(features::data_triggers::settle(&dialect, &mut conn)).expect("ok"));
         assert!(
-            now(dialect.extension_prerequisites(&mut conn, &BTreeMap::new()))
-                .expect("ok")
-                .is_empty()
+            now(features::extensions::extension_prerequisites(
+                &dialect,
+                &mut conn,
+                &BTreeMap::new(),
+            ))
+            .expect("ok")
+            .is_empty()
         );
         assert_eq!(
             now(features::generated_columns::generation_support(
@@ -1137,7 +1128,10 @@ mod tests {
                 version: "1.6".into(),
             },
         );
-        let ext_err = now(dialect.extension_prerequisites(&mut conn, &exts)).unwrap_err();
+        let ext_err = now(features::extensions::extension_prerequisites(
+            &dialect, &mut conn, &exts,
+        ))
+        .unwrap_err();
         assert!(ext_err.to_string().contains("SQLite"), "{ext_err}");
 
         // Negative: staged view rebuild is refused naming SQLite.

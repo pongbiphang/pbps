@@ -1982,3 +1982,26 @@ at their existing positions.
 traits because every engine vets guarded requirements. The generic planning
 position checks the drop guard before the optional conversion and table
 expression checks.
+
+<a id="dec-2798-24"></a>
+
+**DEC-2798.24. Extensions answer through `engine::features::Features`
+(#2798).** `ApplySession::extension_prerequisites` and
+`PlanSession::extension_seals` leave the session traits and their engine
+implementations. Rehearsal and connected planning call the feature functions
+at the same positions.
+
+- `extensions` (`Extensions`) has a `Postgres` implementation because
+  PostgreSQL reads, vets and seals packages. The package hint reads run in the
+  same order, with create, update and move before the text search read, and
+  drop after it. The opening checks and statement gates ask this
+  implementation for the same provider reads.
+- SQL Server and SQLite use `Absent`, which returns no prerequisite problems
+  for an empty requirement and empty seals for a plan without package
+  changes. It keeps both refusals naming the engine when the respective input
+  names packages. Only PostgreSQL declares `PRESENT = true`.
+
+`type_rebuild_hints` stays on `PlanSession` for declared types, including
+SQLite's combined refusal for type and package changes. `prove_plan_pins`
+stays with declared types and provider pins because it proves those pins
+against package evidence after sealing.

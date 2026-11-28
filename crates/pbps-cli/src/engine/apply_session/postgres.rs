@@ -367,13 +367,6 @@ impl ApplySession for pbps_pg::Postgres {
         }
         Ok(())
     }
-    async fn extension_prerequisites(
-        &self,
-        conn: &mut Conn,
-        required: &BTreeMap<pbps_model::ObjectLocalName, pbps_model::Extension>,
-    ) -> anyhow::Result<Vec<String>> {
-        Ok(pbps_pg::resolver::scratch::extension_prerequisites(conn, required).await?)
-    }
     async fn role_drop_facts(
         &self,
         _conn: &mut Conn,
