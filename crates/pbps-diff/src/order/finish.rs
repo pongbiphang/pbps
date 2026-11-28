@@ -385,6 +385,9 @@ fn check<S>(
         dialect,
         catalog.slots,
         stage,
+        // The stage reads the verdict alone; a comparison no fact answers
+        // fails nothing (DEC-1964.2).
+        slots::Unknowns::Dropped,
         name,
     )
     .map_err(|cause| FinishError::SlotOwner {

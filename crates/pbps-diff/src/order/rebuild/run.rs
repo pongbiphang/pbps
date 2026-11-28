@@ -171,6 +171,7 @@ impl Rule<'_> {
             Some(&self.prepared.names),
             &owners,
             before,
+            slots::Unknowns::Listed,
         )
         .map_err(|e| e.to_string())?;
         if !violations.is_empty() || !names.is_empty() || !skipped.is_empty() {

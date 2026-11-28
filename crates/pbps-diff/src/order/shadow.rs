@@ -849,9 +849,17 @@ pub(super) fn judge_slots(
     stage: Stage,
 ) -> Findings {
     let slots = super::slots::analyse(ops, owners, before, dialect);
-    judge_slot_rows(ops, &slots, owners, before, dialect, facts, stage, |id| {
-        debug_name(ops, id)
-    })
+    judge_slot_rows(
+        ops,
+        &slots,
+        owners,
+        before,
+        dialect,
+        facts,
+        stage,
+        super::slots::Unknowns::Listed,
+        |id| debug_name(ops, id),
+    )
     .unwrap_or_else(|why| Findings(vec![Finding::fail(format!("slot replay: {why}"))]))
 }
 
@@ -864,10 +872,12 @@ pub(super) fn judge_slot_rows(
     dialect: &(impl Dialect + ?Sized),
     facts: Option<&pbps_dialect::slots::CatalogFacts>,
     stage: Stage,
+    unknowns: super::slots::Unknowns,
     name: impl Fn(OperationId) -> String,
 ) -> Result<Findings, OwnerError> {
     use super::slots::SlotViolation;
-    let (violations, skipped) = super::slots::verify(ops, slots, dialect, facts, owners, before)?;
+    let (violations, skipped) =
+        super::slots::verify(ops, slots, dialect, facts, owners, before, unknowns)?;
     // The class order has not visited after_the_rebuilds yet. Type and
     // constraint-trigger handovers join that existing slot settlement;
     // every subsequent replay must satisfy them (DEC-1635.3, DEC-2100.1).

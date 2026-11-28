@@ -863,6 +863,7 @@ fn owned_clone_releases_feed_the_same_slot_edges_and_replay() {
             Some(&facts),
             &owners,
             before,
+            pbps_diff::order::slots::Unknowns::Listed,
         )
         .unwrap();
         assert_eq!(violations.is_empty(), release < claim);

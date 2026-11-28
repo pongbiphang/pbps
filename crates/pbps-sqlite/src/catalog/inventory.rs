@@ -584,6 +584,7 @@ pub fn verify_names(
         Some(facts),
         &owners,
         before,
+        pbps_diff::order::slots::Unknowns::Dropped,
     )
     .map_err(|e| e.to_string())?;
     let existing = |slot: &SlotKey, fallback: &str| match &slot.namespace {

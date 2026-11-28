@@ -726,6 +726,7 @@ fn refuse_type_slots(
         None,
         &owners,
         before,
+        crate::order::slots::Unknowns::Dropped,
     )
     .map_err(|error| Refusal(error.to_string()))?
     .0

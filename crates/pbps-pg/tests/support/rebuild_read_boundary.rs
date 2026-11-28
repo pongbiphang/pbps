@@ -219,8 +219,16 @@ fn one_split_origin_orders_source_temp_and_backup_reads_through_shared_slots() {
     assert_eq!(settled.sequence, [0, 1, 2, 3, 4, 5, 6, 7]);
     let violations = order::verify::verify(ops.as_slice(), &fx, &baseline, &Default::default());
     assert!(violations.is_empty(), "{violations:?}");
-    let (violations, skipped) =
-        order::slots::verify(ops.as_slice(), &slots, &dialect, None, &owners, before).unwrap();
+    let (violations, skipped) = order::slots::verify(
+        ops.as_slice(),
+        &slots,
+        &dialect,
+        None,
+        &owners,
+        before,
+        pbps_diff::order::slots::Unknowns::Listed,
+    )
+    .unwrap();
     assert!(
         violations.is_empty() && skipped.is_empty(),
         "{violations:?} / {skipped:?}"
@@ -272,6 +280,7 @@ fn one_split_origin_orders_source_temp_and_backup_reads_through_shared_slots() {
             None,
             &owners,
             before,
+            pbps_diff::order::slots::Unknowns::Listed,
         )
         .unwrap();
         assert!(

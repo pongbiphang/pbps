@@ -911,6 +911,19 @@ pub struct Skipped {
     pub held: SlotKey,
 }
 
+/// Whether the replay lists the comparisons it could not make.
+///
+/// Only the debug observer prints them and the rebuild verifier refuses on
+/// them. A caller that reads the verdict alone drops them: with no catalog
+/// facts and an engine that compares names by a collation, every two names in
+/// one namespace are such a comparison, and the list grows with the square of
+/// the plan (#3122).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unknowns {
+    Listed,
+    Dropped,
+}
+
 /// Who holds a slot during the replay.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Occupier {
@@ -946,6 +959,7 @@ pub fn verify(
     facts: Option<&CatalogFacts>,
     owners: &dyn Owners,
     before: Snapshot<'_>,
+    unknowns: Unknowns,
 ) -> Result<(Vec<SlotViolation>, Vec<Skipped>), OwnerError> {
     // Replay checks the names present in each row. Separate catalog actions
     // still apply to steps with unread names.
@@ -1073,11 +1087,12 @@ pub fn verify(
                     };
                     return Some((who.describe(), gives_up));
                 }
-                Same::Unknown => skipped.push(Skipped {
+                Same::Unknown if unknowns == Unknowns::Listed => skipped.push(Skipped {
                     operation,
                     claimed: s.clone(),
                     held: h.clone(),
                 }),
+                Same::Unknown => {}
                 Same::No => {}
             }
         }
