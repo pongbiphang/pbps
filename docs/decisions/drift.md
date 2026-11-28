@@ -257,7 +257,10 @@ nor refused under `unmanaged: error`.
   other unreadable objects, judged the same way. `plan --db` judges by the
   recorded identities plus the declared ones the record does not hold yet,
   which are the project's too. A recorded one being renamed keeps its recorded
-  name, the one the database still holds until the plan runs.
+  name, the one the database still holds until the plan runs. `apply`'s
+  baseline read judges the same way with the plan's identities
+  (`CatalogPolicy::applying`), or it would refuse the plan `plan --db`
+  accepted; its cut and checksum stay the record's.
 - **A sequence is judged by the caller's list.** A standalone sequence has no
   identity (DEC-2721.1), so which ones are the project's is only known to the
   command: the record for `verify` and `status`, the declarations for `diff`,

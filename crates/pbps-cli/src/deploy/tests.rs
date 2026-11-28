@@ -13814,3 +13814,51 @@ fn a_search_object_being_renamed_is_still_the_projects() {
     let listed = unmanaged_objects(&scoped, &[], &recorded, &modules, None);
     assert_eq!(listed, [added.shown().to_string()], "{listed:?}");
 }
+
+#[test]
+fn an_apply_owns_the_search_objects_its_plan_brings_under_management() {
+    use pbps_model::{SearchKind, SearchObject, SearchRef};
+    let adopted = SearchRef::new(SearchKind::Config, "app.adopted_cfg".parse().unwrap());
+    let mut plan = IdsFile::default();
+    plan.search.insert(
+        pbps_model::Uid::generate(pbps_model::UidKind::Search),
+        adopted.clone(),
+    );
+    let mut pulled = pbps_db::catalog::Pulled::default();
+    pulled.schema.search.insert(
+        adopted.clone(),
+        SearchObject::Config {
+            parser: "pg_catalog.default".parse().unwrap(),
+            mappings: Default::default(),
+        },
+    );
+    let recorded = IdsFile::default();
+    let modules = BTreeSet::new();
+    let policy = db::CatalogPolicy::from(pbps_config::Unmanaged::Error);
+    cut_report(
+        &pulled,
+        &recorded,
+        &modules,
+        &BTreeSet::new(),
+        &[],
+        policy.applying(&plan),
+        CatalogWarnings::Human,
+    )
+    .expect("the plan's own search object is not somebody else's");
+    // Negative: without the plan, the record alone calls it unmanaged.
+    let refusal = cut_report(
+        &pulled,
+        &recorded,
+        &modules,
+        &BTreeSet::new(),
+        &[],
+        policy,
+        CatalogWarnings::Human,
+    )
+    .unwrap_err();
+    assert!(refusal.is::<UnmanagedPolicy>(), "{refusal:#}");
+    assert!(
+        refusal.to_string().contains("app.adopted_cfg"),
+        "{refusal:#}"
+    );
+}

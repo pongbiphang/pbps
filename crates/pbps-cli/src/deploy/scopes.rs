@@ -20,7 +20,22 @@ pub(super) fn cut_report(
     // No sequence is judged here: no caller passes this read its list of
     // sequences yet (#3124), and with none, calling every one of them
     // unmanaged would refuse a valid apply (see `unmanaged_objects`).
-    report_unmanaged(&scoped, unreadable, ids, modules, None, unmanaged.unmanaged)?;
+    let planned;
+    let owned = match unmanaged.planned {
+        Some(plan) => {
+            planned = with_declared_search(ids, plan);
+            &planned
+        }
+        None => ids,
+    };
+    report_unmanaged(
+        &scoped,
+        unreadable,
+        owned,
+        modules,
+        None,
+        unmanaged.unmanaged,
+    )?;
     Ok(scoped)
 }
 

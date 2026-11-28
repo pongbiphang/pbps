@@ -18744,6 +18744,29 @@ fn undeclared_omitted_tables_sequences_and_text_search_obey_unmanaged_policy() {
         "{}",
         stderr(&planned)
     );
+    // And `apply` agrees with the plan it is handed: its baseline owns what
+    // the plan brings under management. The cluster's own roles refuse any
+    // plan under `error`, so this leg runs under `warn`, which names every
+    // object it calls unmanaged and lets the plan run.
+    std::fs::write(
+        d.dir.join("pbps.yml"),
+        "dialect: postgres\nunmanaged: warn\n",
+    )
+    .unwrap();
+    d.commit();
+    let path = d.dir.join("adopt-cfg.json");
+    let planned = succeeds(d.run(&["plan", "--db", connection, "--out", path.to_str().unwrap()]));
+    assert!(
+        !stderr(&planned).contains("decl_cfg"),
+        "{}",
+        stderr(&planned)
+    );
+    let applied = succeeds(approved_apply(&d, connection, &path, &[]));
+    assert!(
+        !stderr(&applied).contains("decl_cfg"),
+        "{}",
+        stderr(&applied)
+    );
 }
 
 /// #1723: each relation-namespace occupant follows its table through the

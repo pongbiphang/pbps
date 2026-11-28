@@ -312,7 +312,9 @@ pub(super) async fn apply_under_lock<D: crate::engine::ApplySession>(
         &recorded_ids,
         &recorded_modules,
         &externals_under(&externals, &recorded_ids),
-        target.catalog_policy(project.config.unmanaged),
+        target
+            .catalog_policy(project.config.unmanaged)
+            .applying(&plan.ids),
         &pinned_baseline_scopes(
             &entry.snapshot.schema.data_scopes(),
             &planned_scopes,
