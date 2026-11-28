@@ -1357,6 +1357,10 @@ binding.
 partition for an ancestor's declared objects belong to that partition, and are
 sealed without bindings.*
 
+*Amended by [DEC-3079.1](#dec-3079-1): the closing check also admits a record
+the adapter proves is of the engine's copy of an index, exclusion, unique
+constraint or primary key the plan adds, where a table is proved to own it.*
+
 <a id="dec-1498-1"></a>
 
 **DEC-1498.1. The resolver's ordering graph tells tables apart by recorded UID, and an observation keeps each side under its own spelling.**
@@ -7147,6 +7151,10 @@ Pinned by `partition_copy_tests.rs` (pbps-pg),
 `an_attached_tables_copies_are_the_attachs_and_an_unrelated_index_is_not`, and
 on 16 and 18 by `support/resolved_attach3075.rs`.
 
+*Amended by [DEC-3079.1](#dec-3079-1): a copy of an index, exclusion, unique
+constraint or primary key the plan adds is the plan's on whatever partition it
+is and under whatever name, which covers the case under "Open".*
+
 <a id="dec-2950-20"></a>
 
 **DEC-2950.20. A connected SQLite plan is rehearsed in process by default, and the plan records it as its own kind of rehearsal (#2950).** The wiring that DEC-2950.16 left: the course, the hook around the plan's statements, and the record.
@@ -7264,3 +7272,88 @@ ADR-0013 rebuilds an unchanged module whenever its text mentions a name the plan
 Rejected:
 - **Dropping the text scan where facts exist.** The scan also covers the forms that bind and leave no dependency row; the proof already keeps a module whose text mentions an arriving relation or type.
 - **Proving against the ordinary plan.** There the candidates are already rebuilt, so the assessment has no question to answer about them.
+
+<a id="dec-3079-1"></a>
+
+**DEC-3079.1. What the engine keeps for an index or constraint the plan adds is
+the plan's at the closing check, under whatever name the engine gave it (#3079;
+amends DEC-1274.1, DEC-3075.1 and DEC-1671.3).**
+
+**Context.** PostgreSQL names a partition's copy from what holds names there when
+it makes it. The scratch makes a partition's copies in another order than the
+target did, and does not hold what only the target does, so the copy of a
+parent's new index, exclusion, unique constraint or primary key can get on
+scratch the name that a standing copy, or an undeclared relation, has on the
+target. A standing partition's records ride on the parent's change as references
+(DEC-1274.1), which covers every name either capture used. The new copy's rows
+arrive under names neither used, on a partition no change of the plan names, and
+apply refused the plan as it refuses another session's object.
+
+Measured on 16.15 and 18.6, alike on both but for the exclusion, which 16 does
+not take on a partitioned table:
+
+- a copy of an index has a `P` dependency on the parent's index, an `S`
+  dependency on its partition and a `pg_inherits` row to the parent's index;
+  its `pg_index.indrelid` is the partition;
+- a copy of an exclusion, a unique constraint or a primary key is a constraint
+  and its index, each with its own `P` on the parent's constraint or index; the
+  copied index also depends internally on the copied constraint, as a deferrable
+  constraint's trigger does;
+- an index made on a partition by itself depends on its table and columns only:
+  no `P`, `S` or `pg_inherits`;
+- a standing copy that is renamed keeps its `P` on the standing parent object.
+
+| Resolved plan on a standing partitioned parent, a new copy's name taken | Before | After |
+|---|---|---|
+| add an index | refused at apply | applies |
+| add an exclusion (18) | refused at apply | applies |
+| add a unique constraint | refused at apply | applies |
+| add a primary key, named or left to the engine | refused at apply | applies |
+| add an index, with an index made during apply on a partition | refused | refused |
+| add an index or a key, with a standing copy renamed during apply | refused | refused |
+
+**Decision.** At the closing check a record the seal does not hold is also the
+plan's where the adapter proves it is of an engine copy of what the plan adds,
+and a declared table is proved to own it, which DEC-3075.1 does for a copy by its
+`P` and `S`. PostgreSQL proves it from the catalog the plan left
+(`resolver::additions`). What the plan adds to a table is one of four things:
+
+- an index or an exclusion: the records the declarations give its surface;
+- a unique constraint or a primary key, whose records are the table's: the
+  constraint of its name among them;
+- a primary key the declarations leave unnamed: the table's constraint with an
+  index of its own that no declared unique constraint names. The engine chose its
+  name, so none is guessed.
+
+The `P` rows on those name the copies, and an internal dependency on a copy names
+its parts, as a copied key's index. The records admitted are those and the ones
+named by them, as attributes, `pg_index`, dependency and inheritance rows are.
+One level of `P` suffices, since a partitioned table pbps holds has no
+partitioned partition (DEC-1170.1). No name the engine chose is read and no
+choice of its is predicted. SQL Server has no such copies. Nothing sealed
+changes, and no format number moves (DEC-2412.3).
+
+This replaces DEC-1671.3's counting of an adopting partition's tree as the
+addition's. An own the addition adopts is a copy of it, so this admits what
+arrives for it, and its records ride on the parent's change as any standing
+partition's do. A resolved plan an earlier build sealed with that counting is
+refused at admission: plan it again.
+
+**Rejected.**
+- **Counting every standing partition's tree as the addition's.** Sealing and
+  admission see the plan's changes, which name no standing partition, so each
+  would have to be recorded on the change. It also admits any new record such a
+  partition owns, a standing copy renamed during apply among them.
+- **Listing the copies in the sealed transitions.** Their names are the engine's.
+- **Taking an unnamed key to be `<table>_pkey`.** It is not where something else
+  holds that name.
+
+**Follow-ups,** outside this decision: a deferrable exclusion added to a standing
+partitioned parent is refused at apply for its own constraint trigger (#3126),
+and planning fails when a flat table gains an exclusion, a unique constraint and
+a column (#3127).
+
+Pinned by `resolver/additions/tests.rs` (pbps-pg),
+`an_engine_copy_the_adapter_proves_is_the_plans_only_where_a_table_owns_it`, and
+on 16 and 18 by `support/resolved_parent_add3079.rs` and
+`support/resolved_adds1671.rs`.

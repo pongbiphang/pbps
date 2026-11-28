@@ -91,11 +91,16 @@ impl InputManifest {
     ///   transition's surface is in, since one statement on a table reaches
     ///   its whole tree and the table is the unit of the closing inventory
     ///   (DEC-614.1, DEC-614.2, DEC-1274.1). Such a record's declared
-    ///   properties are the managed revalidation's, like a placeholder's.
+    ///   properties are the managed revalidation's, like a placeholder's;
+    /// - so is a record in `copies`, which the adapter proves the engine keeps
+    ///   for an object the plan adds, where a table is proved to own it: such a
+    ///   copy can be on a table no transition names, under a name the seal could
+    ///   not know (DEC-3079.1).
     pub fn closing_differences(
         &self,
         fresh: &Self,
         transitions: &[ObjectTransition],
+        copies: &BTreeSet<ObjectIdentity>,
     ) -> Vec<String> {
         let vanishable = self.vanishable();
         let mut differences = self.header_differences(fresh);
@@ -125,7 +130,7 @@ impl InputManifest {
                 transitions.iter().any(|transition| {
                     owns(transition, &record.ownership)
                         || carried(transition, object, &record.ownership)
-                })
+                }) || copies.contains(object) && owned_by_a_table(&record.ownership)
             })
             .map(|(object, _)| *object)
             .collect();
@@ -204,7 +209,12 @@ fn carried(
 ) -> bool {
     transition.references.contains(object)
         && table(&transition.surface).is_some()
-        && matches!(ownership, ObjectOwnership::Surface(owner) if table(owner).is_some())
+        && owned_by_a_table(ownership)
+}
+
+/// Whether the record's proved owner is a table or a part of one.
+fn owned_by_a_table(ownership: &ObjectOwnership) -> bool {
+    matches!(ownership, ObjectOwnership::Surface(owner) if table(owner).is_some())
 }
 
 /// The table a table-family surface is part of.

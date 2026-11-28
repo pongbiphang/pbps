@@ -10867,3 +10867,7 @@ tests of `pbps-pg/src/adoption.rs`, `schema_diff/partitions/adoption/tests.rs`,
 and on 16 and 18 by `support/adds1671.rs` (apply's hold on a record, and the
 reasons) and `support/resolved_adds1671.rs` (the rehearsal, and the apply of what
 it keeps).
+
+*Amended by [DEC-3079.1](resolver.md#dec-3079-1): the resolver's transitions no
+longer count an adopting partition's tree as the statement's; what the engine
+keeps for the addition is admitted at the closing check, on any partition.*

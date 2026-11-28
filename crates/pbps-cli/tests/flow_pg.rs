@@ -282,6 +282,8 @@ mod rehearsal1671;
 mod resolved_adds1671;
 #[path = "support/resolved_attach3075.rs"]
 mod resolved_attach3075;
+#[path = "support/resolved_parent_add3079.rs"]
+mod resolved_parent_add3079;
 
 #[path = "support/grant_advisories2446.rs"]
 mod grant_advisories2446;

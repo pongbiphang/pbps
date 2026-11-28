@@ -247,13 +247,13 @@ fn installed_records_close_with_their_own_properties_and_an_engine_chosen_name()
         BTreeSet::from([object("pg_class", "n_pkey")])
     );
     assert_eq!(
-        sealed.closing_differences(&closed("n_pkey", None), &transitions),
+        sealed.closing_differences(&closed("n_pkey", None), &transitions, &BTreeSet::new()),
         Vec::<String>::new()
     );
     // The key the target's engine named otherwise, as another relation
     // already held `n_pkey` there.
     assert_eq!(
-        sealed.closing_differences(&closed("n_pkey1", None), &transitions),
+        sealed.closing_differences(&closed("n_pkey1", None), &transitions, &BTreeSet::new()),
         Vec::<String>::new()
     );
 }
@@ -265,7 +265,11 @@ fn a_closing_record_the_plan_does_not_install_is_refused() {
     // proves no surface.
     let arrived = record(&object("pg_class", "intruder"), "08", &[]);
     assert_eq!(
-        sealed.closing_differences(&closed("n_pkey", Some((arrived, true))), &transitions),
+        sealed.closing_differences(
+            &closed("n_pkey", Some((arrived, true))),
+            &transitions,
+            &BTreeSet::new()
+        ),
         [
             "pg_class app.intruder arrived, and no change of the plan owns it",
             "the candidates pg_class app.*"
@@ -275,7 +279,11 @@ fn a_closing_record_the_plan_does_not_install_is_refused() {
     let mut other = record(&object("pg_class", "other_pkey"), "08", &[]);
     other.ownership = ObjectOwnership::Surface(Surface::Table(TableName::new("app", "other")));
     assert_eq!(
-        sealed.closing_differences(&closed("n_pkey", Some((other, true))), &transitions),
+        sealed.closing_differences(
+            &closed("n_pkey", Some((other, true))),
+            &transitions,
+            &BTreeSet::new()
+        ),
         [
             "pg_class app.other_pkey arrived, and no change of the plan owns it",
             "the candidates pg_class app.*"
@@ -305,11 +313,19 @@ fn a_record_of_the_table_a_rebuilt_part_belongs_to_is_owned_by_that_change() {
         p
     };
     assert_eq!(
-        sealed.closing_differences(&closed("n_pkey", Some((held_by("n"), false))), &rebuilt),
+        sealed.closing_differences(
+            &closed("n_pkey", Some((held_by("n"), false))),
+            &rebuilt,
+            &BTreeSet::new()
+        ),
         Vec::<String>::new()
     );
     assert_eq!(
-        sealed.closing_differences(&closed("n_pkey", Some((held_by("other"), false))), &rebuilt),
+        sealed.closing_differences(
+            &closed("n_pkey", Some((held_by("other"), false))),
+            &rebuilt,
+            &BTreeSet::new()
+        ),
         ["pg_depend app.other_ix arrived, and no change of the plan owns it"]
     );
 }
@@ -339,7 +355,8 @@ fn a_record_another_tables_change_carries_as_a_reference_is_the_plans() {
     assert_eq!(
         sealed.closing_differences(
             &closed("n_pkey", Some((child(child_table.clone()), false))),
-            &renamed(BTreeSet::from([key.clone()]))
+            &renamed(BTreeSet::from([key.clone()])),
+            &BTreeSet::new()
         ),
         Vec::<String>::new()
     );
@@ -347,14 +364,16 @@ fn a_record_another_tables_change_carries_as_a_reference_is_the_plans() {
     assert_eq!(
         sealed.closing_differences(
             &closed("n_pkey", Some((child(child_table), false))),
-            &renamed(BTreeSet::new())
+            &renamed(BTreeSet::new()),
+            &BTreeSet::new()
         ),
         refused
     );
     assert_eq!(
         sealed.closing_differences(
             &closed("n_pkey", Some((child(ObjectOwnership::Unqualified), false))),
-            &renamed(BTreeSet::from([key.clone()]))
+            &renamed(BTreeSet::from([key.clone()])),
+            &BTreeSet::new()
         ),
         refused
     );
@@ -368,7 +387,7 @@ fn a_moved_untouched_record_or_installed_binding_or_lookup_is_refused() {
     fresh["prerequisites"][2]["properties"] = serde_json::json!("14".repeat(32));
     let fresh: InputManifest = serde_json::from_value(fresh).unwrap();
     assert_eq!(
-        sealed.closing_differences(&fresh, &transitions),
+        sealed.closing_differences(&fresh, &transitions, &BTreeSet::new()),
         ["pg_class app.t changed"]
     );
     // The installed view bound to the old table instead.
@@ -376,14 +395,14 @@ fn a_moved_untouched_record_or_installed_binding_or_lookup_is_refused() {
     rebound["prerequisites"][3]["bindings"][0]["target"] = serde_json::to_value(table()).unwrap();
     let rebound: InputManifest = serde_json::from_value(rebound).unwrap();
     assert_eq!(
-        sealed.closing_differences(&rebound, &transitions),
+        sealed.closing_differences(&rebound, &transitions, &BTreeSet::new()),
         ["pg_class app.v's bindings changed"]
     );
     let mut lookup = serde_json::to_value(closed("n_pkey", None)).unwrap();
     lookup["identifications"][0]["resolved"] = serde_json::Value::Null;
     let lookup: InputManifest = serde_json::from_value(lookup).unwrap();
     assert_eq!(
-        sealed.closing_differences(&lookup, &transitions),
+        sealed.closing_differences(&lookup, &transitions, &BTreeSet::new()),
         ["`f(integer)` under `app` resolves to another routine"]
     );
 }
@@ -413,7 +432,7 @@ fn an_installed_record_something_binds_to_cannot_vanish() {
         .retain(|m| m["name"][1] != "n_pkey");
     let keyless: InputManifest = serde_json::from_value(keyless).unwrap();
     assert_eq!(
-        sealed.closing_differences(&keyless, &transitions),
+        sealed.closing_differences(&keyless, &transitions, &BTreeSet::new()),
         Vec::<String>::new()
     );
 }
@@ -440,14 +459,17 @@ fn a_kept_engine_built_in_record_that_changed_is_refused_at_closing() {
         None,
         "03",
     );
-    assert_eq!(sealed.closing_differences(&same, &[]), Vec::<String>::new());
+    assert_eq!(
+        sealed.closing_differences(&same, &[], &BTreeSet::new()),
+        Vec::<String>::new()
+    );
     let changed = manifest(
         vec![record(&int, "0b", &[]), record(&column, "0a", &[&int])],
         &[],
         None,
         "03",
     );
-    let found = sealed.closing_differences(&changed, &[]);
+    let found = sealed.closing_differences(&changed, &[], &BTreeSet::new());
     assert!(
         found
             .iter()
@@ -477,18 +499,57 @@ fn an_attached_tables_copies_are_the_attachs_and_an_unrelated_index_is_not() {
     // Built under the engine's name, and taken under the table's own.
     for copy in ["late_m_idx", "late_z"] {
         assert_eq!(
-            sealed
-                .closing_differences(&closed("n_pkey", Some((on_late(copy), true))), &transitions),
+            sealed.closing_differences(
+                &closed("n_pkey", Some((on_late(copy), true))),
+                &transitions,
+                &BTreeSet::new()
+            ),
             Vec::<String>::new(),
             "{copy}"
         );
     }
     let unrelated = record(&object("pg_class", "late_other"), "09", &[]);
     assert_eq!(
-        sealed.closing_differences(&closed("n_pkey", Some((unrelated, true))), &transitions),
+        sealed.closing_differences(
+            &closed("n_pkey", Some((unrelated, true))),
+            &transitions,
+            &BTreeSet::new()
+        ),
         [
             "pg_class app.late_other arrived, and no change of the plan owns it",
             "the candidates pg_class app.*"
         ]
     );
+}
+
+/// A copy the engine keeps on a table no change names, under a name the seal
+/// could not know, is the plan's where the adapter proves it one and a table is
+/// proved to own it (DEC-3079.1).
+#[test]
+fn an_engine_copy_the_adapter_proves_is_the_plans_only_where_a_table_owns_it() {
+    let (sealed, transitions) = closing();
+    let copy = object("pg_class", "p1_expr_idx1");
+    let named = BTreeSet::from([copy.clone()]);
+    let read = |ownership: ObjectOwnership, copies: &BTreeSet<ObjectIdentity>| {
+        let mut found = record(&copy, "09", &[]);
+        found.ownership = ownership;
+        sealed.closing_differences(&closed("n_pkey", Some((found, true))), &transitions, copies)
+    };
+    let on_partition = ObjectOwnership::Surface(Surface::Table(TableName::new("app", "p1")));
+    assert_eq!(read(on_partition.clone(), &named), Vec::<String>::new());
+    let refused = [
+        "pg_class app.p1_expr_idx1 arrived, and no change of the plan owns it",
+        "the candidates pg_class app.*",
+    ];
+    // Not one the adapter names, though it names another.
+    assert_eq!(read(on_partition.clone(), &BTreeSet::new()), refused);
+    let other = BTreeSet::from([object("pg_class", "p1_expr_idx")]);
+    assert_eq!(read(on_partition, &other), refused);
+    // Named, but no declared table is proved to own it.
+    for ownership in [
+        ObjectOwnership::Unqualified,
+        ObjectOwnership::Surface(Surface::Namespace("app".into())),
+    ] {
+        assert_eq!(read(ownership, &named), refused);
+    }
 }

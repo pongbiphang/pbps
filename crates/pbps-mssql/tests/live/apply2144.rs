@@ -87,7 +87,7 @@ async fn closing(conn: &mut Conn, sealed: &pbps_model::resolver::InputManifest) 
     )
     .await
     .expect("the closing capture reads");
-    sealed.closing_differences(&fresh, &[])
+    sealed.closing_differences(&fresh, &[], &Default::default())
 }
 
 /// The opening recheck needs nothing but the sealed manifest and the plan's

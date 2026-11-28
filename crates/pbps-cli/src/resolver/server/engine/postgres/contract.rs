@@ -812,6 +812,22 @@ impl ApplyRecheck for PgResolver {
         })
     }
 
+    fn engine_copies(
+        &self,
+        fresh: &InputManifest,
+        changes: &ChangeSet,
+        schema: &Schema,
+    ) -> BTreeSet<ObjectIdentity> {
+        pbps_pg::resolver::additions::copies_of_additions(
+            fresh
+                .prerequisites()
+                .iter()
+                .map(|record| (&record.object, &record.ownership)),
+            changes,
+            schema,
+        )
+    }
+
     fn scope_facts<'a>(
         &'a self,
         conn: &'a mut Conn,
