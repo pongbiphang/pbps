@@ -689,17 +689,14 @@ impl PlanSession for Sqlite {
         reads: SupportReads<'_>,
     ) -> anyhow::Result<SupportRows> {
         let _ = sqlite_conn(conn)?;
-        self.permission_support(conn, changes, ids).await?;
+        let permission_support =
+            features::permission_support::check(self, conn, changes, ids).await?;
         let generation_support =
             features::generated_columns::generation_support(self, conn, changes, ids).await?;
         self.owned_targets(changes, ids, reads.owners, reads.session_role)?;
         self.unrevocable_grants(changes, ids, reads.unrevocable)?;
         Ok(SupportRows {
-            permission_support: defaults::not_applicable(
-                "SQLite",
-                "permission_support",
-                "SQLite has no permissions, grants or row-security policies",
-            ),
+            permission_support,
             generation_support,
             owned_targets: defaults::not_applicable(
                 "SQLite",

@@ -617,19 +617,6 @@ pub(in crate::engine) async fn operational_cost(
     }
 }
 
-/// SQL Server permissions are validated by its dialect; the PostgreSQL
-/// permission-version check does not apply.
-pub(in crate::engine) fn permission_support() -> ConnectedCheck {
-    ConnectedCheck {
-        name: "permission_support",
-        engine: "SQL Server",
-        status: "not_applicable",
-        message: "SQL Server permissions are validated by its dialect; the PostgreSQL \
-                  permission-version check does not apply"
-            .to_owned(),
-    }
-}
-
 /// SQL Server grants to an object's owner like any other principal, and its
 /// reader carries no object owner. The owner map is empty on a reader that
 /// carries none, so the loop would find nothing anyway — named so that "this
@@ -976,8 +963,10 @@ impl PlanSession for pbps_mssql::Mssql {
         ids: &IdsFile,
         _reads: SupportReads<'_>,
     ) -> anyhow::Result<SupportRows> {
+        let permission_support =
+            features::permission_support::check(self, conn, changes, ids).await?;
         Ok(SupportRows {
-            permission_support: permission_support(),
+            permission_support,
             generation_support: features::generated_columns::generation_support(
                 self, conn, changes, ids,
             )

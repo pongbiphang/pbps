@@ -817,77 +817,6 @@ pub(crate) async fn check_module_dependents_fixture(
         .await
 }
 
-/// The PostgreSQL body of `permission_support`, which apply and bootstrap also call.
-pub(in crate::engine) async fn permission_support(
-    conn: &mut Conn,
-    changes: &ChangeSet,
-    ids: &IdsFile,
-) -> anyhow::Result<ConnectedCheck> {
-    let tables = crate::row_security::standing_owners(changes, ids)?;
-    let ownership = pbps_pg::doctor::table_ownership(conn, &tables)
-        .await
-        .map_err(|error| {
-            anyhow::Error::new(error).context(format!(
-                "cannot read effective ownership for row-security tables: {}",
-                tables
-                    .iter()
-                    .map(|table| table.shown().to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ))
-        })?;
-    for (table, present, owned) in ownership {
-        if !present {
-            anyhow::bail!(
-                "{}: standing row-security table is absent; plan again",
-                table.shown()
-            );
-        }
-        if !owned {
-            anyhow::bail!(
-                "{}: the deployer must own the table to change row-security policies or flags",
-                table.shown()
-            );
-        }
-    }
-    refuse_missing_policy_roles(conn, changes).await?;
-    let version = pbps_pg::roles::server_version_num(conn).await?;
-    let mut roles: BTreeMap<pbps_model::RoleName, pbps_model::Role> = BTreeMap::new();
-    for planned in &changes.changes {
-        if let pbps_model::Change::Permission(pbps_model::GrantChange::Grant {
-            role,
-            target,
-            permissions,
-        }) = &planned.change
-        {
-            roles
-                .entry(role.clone())
-                .or_default()
-                .grants
-                .entry(target.clone())
-                .or_default()
-                .extend(permissions.iter().copied());
-        }
-    }
-    let errors: Vec<String> = roles
-        .iter()
-        .flat_map(|(name, role)| pbps_pg::roles::unsupported_permissions(version, name, role))
-        .map(|error| error.to_string())
-        .collect();
-    if !errors.is_empty() {
-        anyhow::bail!("permission_support (PostgreSQL): {}", errors.join("\n"));
-    }
-    Ok(ConnectedCheck {
-        name: "permission_support",
-        engine: "PostgreSQL",
-        status: "passed",
-        message: format!(
-            "PostgreSQL server_version_num {version} supports the permissions \
-                          this plan grants"
-        ),
-    })
-}
-
 /// Check the permissions this deployment will grant, not every permission in
 /// its recorded snapshot. A removal must not be refused for a grant it no
 /// longer issues. The server version is checked again on apply because a
@@ -1657,7 +1586,8 @@ impl PlanSession for pbps_pg::Postgres {
         ids: &IdsFile,
         reads: SupportReads<'_>,
     ) -> anyhow::Result<SupportRows> {
-        let permission_support = permission_support(conn, changes, ids).await?;
+        let permission_support =
+            features::permission_support::check(self, conn, changes, ids).await?;
         let generation_support =
             features::generated_columns::generation_support(self, conn, changes, ids).await?;
         // Asked of the read this plan was built from, not of the connection

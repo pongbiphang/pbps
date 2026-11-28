@@ -2044,3 +2044,23 @@ apply ask the feature at their existing positions.
 step. The feature asks the engine only when the plan drops a role, so the
 schedule still receives no membership facts for a plan that drops none.
 `read_before_schedule` and `schedule` keep assembling their existing inputs.
+
+<a id="dec-2798-27"></a>
+
+**DEC-2798.27. Permission support answers through
+`engine::features::Features` (#2798).** `ApplySession::permission_support`
+leaves the session trait. Planning, apply and bootstrap call the same
+feature at their existing positions.
+
+- `permission_support` (`PermissionSupport`) has a `Postgres` implementation
+  that checks standing row-security table owners, policy recipients, and
+  permissions the server version supports, in that order.
+- `Mssql` keeps its `not_applicable` row because its dialect validates
+  permissions. `Sqlite` keeps its `not_applicable` row and refuses permission
+  and policy inputs. Only PostgreSQL declares `PRESENT = true`. `Absent`
+  holds the generic planning answer for engines that select it.
+
+`connection_support` and `support_rows` stay on the session traits. Permission
+support still runs before generated-column support, followed by the owner and
+revoke checks where the engine has them. SQLite validates its connection
+before asking for the rows.

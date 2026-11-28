@@ -74,8 +74,7 @@ pub(crate) trait ApplySession: Features {
         conn: &mut Conn,
         plan: &pbps_model::SavedPlan,
     ) -> anyhow::Result<()> {
-        self.permission_support(conn, &plan.changes, &plan.ids)
-            .await?;
+        features::permission_support::check(self, conn, &plan.changes, &plan.ids).await?;
         features::generated_columns::generation_support(self, conn, &plan.changes, &plan.ids)
             .await?;
         Ok(())
@@ -574,23 +573,11 @@ pub(crate) trait ApplySession: Features {
         trusted: &BTreeSet<pbps_model::RoleName>,
         within: pbps_db::TransactionOwner,
     ) -> anyhow::Result<()>;
-    /// Refuses a plan the server's version or the deployer's ownership cannot
-    /// carry (a permission the server lacks, a row-security table the deployer
-    /// does not own), before the first statement. Asked alone by bootstrap and
-    /// beside the generation support by a saved plan's connection.
-    ///
-    /// Required: an engine that was never asked must not read as one that has
-    /// nothing to refuse.
-    async fn permission_support(
-        &self,
-        conn: &mut Conn,
-        changes: &ChangeSet,
-        ids: &IdsFile,
-    ) -> anyhow::Result<()>;
     /// Refuses a grant on what the connected role will own (#261), which the
     /// engine writes only as the owner's default entry. Apart from
     /// [`Self::unrevocable_grants`] because bootstrap asks only this one: it
-    /// revokes nothing. Required, for the reason of [`Self::permission_support`].
+    /// revokes nothing. Required, for the reason of
+    /// [`permission_support`](features::permission_support::check).
     fn owned_targets(
         &self,
         changes: &ChangeSet,
@@ -600,7 +587,7 @@ pub(crate) trait ApplySession: Features {
     ) -> anyhow::Result<()>;
     /// Refuses a plan that revokes a grant no `REVOKE` from this connection
     /// could take away (#251). Required, for the reason of
-    /// [`Self::permission_support`].
+    /// [`permission_support`](features::permission_support::check).
     fn unrevocable_grants(
         &self,
         changes: &ChangeSet,
@@ -610,7 +597,7 @@ pub(crate) trait ApplySession: Features {
     /// Predicts existing table, column and key `DROP` dependencies in the
     /// caller's transaction. The other engine's rename reader does not answer
     /// this question (issue 254). Required, for the reason of
-    /// [`Self::permission_support`].
+    /// [`permission_support`](features::permission_support::check).
     async fn drop_blockers(
         &self,
         conn: &mut Conn,
@@ -622,7 +609,7 @@ pub(crate) trait ApplySession: Features {
     /// plan runs: a catalog read refused in the caller's transaction (a failed
     /// read is an error, never "no referencers" or "unpublished"), then the
     /// edition verdict (ADR-0003). Required, for the reason of
-    /// [`Self::permission_support`].
+    /// [`permission_support`](features::permission_support::check).
     async fn preflight_limits(
         &self,
         conn: &mut Conn,

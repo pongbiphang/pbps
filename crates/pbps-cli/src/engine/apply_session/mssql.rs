@@ -127,15 +127,6 @@ impl ApplySession for pbps_mssql::Mssql {
         );
         Ok(())
     }
-    /// SQL Server permissions are validated by its dialect.
-    async fn permission_support(
-        &self,
-        _conn: &mut Conn,
-        _changes: &ChangeSet,
-        _ids: &IdsFile,
-    ) -> anyhow::Result<()> {
-        Ok(())
-    }
     /// The owner's default entry is a PostgreSQL notion.
     fn owned_targets(
         &self,

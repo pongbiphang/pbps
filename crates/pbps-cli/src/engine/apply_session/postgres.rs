@@ -186,16 +186,6 @@ impl ApplySession for pbps_pg::Postgres {
         .await?;
         Ok(())
     }
-    async fn permission_support(
-        &self,
-        conn: &mut Conn,
-        changes: &ChangeSet,
-        ids: &IdsFile,
-    ) -> anyhow::Result<()> {
-        plan_session::postgres::permission_support(conn, changes, ids)
-            .await
-            .map(|_| ())
-    }
     fn owned_targets(
         &self,
         changes: &ChangeSet,

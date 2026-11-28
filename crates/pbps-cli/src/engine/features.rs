@@ -16,6 +16,7 @@ pub(crate) mod extensions;
 pub(crate) mod filegroups;
 pub(crate) mod generated_columns;
 pub(crate) mod module_replacement;
+pub(crate) mod permission_support;
 pub(crate) mod row_security;
 pub(crate) mod system_versioning;
 pub(crate) mod table_expressions;
@@ -43,6 +44,7 @@ pub(crate) trait Features:
     type Extensions: extensions::Feature<Self>;
     type ClusterRoles: cluster_roles::Feature<Self>;
     type DatabasePrincipals: database_principals::Feature<Self>;
+    type PermissionSupport: permission_support::Feature<Self>;
 }
 
 impl Features for pbps_pg::Postgres {
@@ -60,6 +62,7 @@ impl Features for pbps_pg::Postgres {
     type Extensions = extensions::Postgres;
     type ClusterRoles = cluster_roles::Postgres;
     type DatabasePrincipals = database_principals::Postgres;
+    type PermissionSupport = permission_support::Postgres;
 }
 
 impl Features for pbps_mssql::Mssql {
@@ -77,6 +80,7 @@ impl Features for pbps_mssql::Mssql {
     type Extensions = extensions::Absent;
     type ClusterRoles = cluster_roles::Mssql;
     type DatabasePrincipals = database_principals::Mssql;
+    type PermissionSupport = permission_support::Mssql;
 }
 
 impl Features for pbps_sqlite::dialect::Sqlite {
@@ -94,4 +98,5 @@ impl Features for pbps_sqlite::dialect::Sqlite {
     type Extensions = extensions::Absent;
     type ClusterRoles = cluster_roles::Sqlite;
     type DatabasePrincipals = database_principals::Sqlite;
+    type PermissionSupport = permission_support::Sqlite;
 }

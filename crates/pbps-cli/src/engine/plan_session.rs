@@ -715,7 +715,8 @@ pub(crate) trait PlanSession: Features {
         _reads: SupportReads<'_>,
     ) -> anyhow::Result<SupportRows> {
         let engine = self.name();
-        let permission_support = defaults::permission_support(engine, changes, ids)?;
+        let permission_support =
+            features::permission_support::check(self, conn, changes, ids).await?;
         let generation_support =
             features::generated_columns::generation_support(self, conn, changes, ids).await?;
         defaults::support_rows(engine, changes, permission_support, generation_support)
@@ -1467,27 +1468,6 @@ pub(crate) mod defaults {
                 "{engine} has no step that counts the rows an enum retype or a narrower domain base strands"
             ))
         })
-    }
-
-    /// The permission check selects grants, policies and standing policy owners.
-    pub(super) fn permission_support(
-        engine: &'static str,
-        changes: &ChangeSet,
-        ids: &IdsFile,
-    ) -> anyhow::Result<ConnectedCheck> {
-        anyhow::ensure!(
-            !changes.changes.iter().any(|p| matches!(
-                p.change,
-                pbps_model::Change::Permission(pbps_model::GrantChange::Grant { .. })
-                    | pbps_model::Change::Policy(_)
-            )) && crate::row_security::standing_owners(changes, ids)?.is_empty(),
-            "{engine} has no step that checks the permissions a plan grants or the policies it writes"
-        );
-        Ok(not_applicable(
-            engine,
-            "permission_support",
-            "the plan grants nothing and writes no policy",
-        ))
     }
 
     pub(crate) fn support_rows(
@@ -2465,7 +2445,7 @@ mod tests {
         changes: &ChangeSet,
         ids: &IdsFile,
     ) -> anyhow::Result<SupportRows> {
-        let permission_support = defaults::permission_support(THIRD, changes, ids)?;
+        let permission_support = features::permission_support::check_absent(THIRD, changes, ids)?;
         let generation_support = features::generated_columns::Absent::check(THIRD, changes)?;
         defaults::support_rows(THIRD, changes, permission_support, generation_support)
     }
