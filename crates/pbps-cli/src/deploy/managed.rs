@@ -73,7 +73,8 @@ pub struct Managed {
     /// dialect. They are **not** removed from the scoped schema: each is an
     /// ordinary grant, and a declaration that keeps one is satisfied by the
     /// database as it stands. Only a plan that revokes one is impossible, and
-    /// that is what [`crate::engine::unrevocable_grants`] refuses.
+    /// that is what
+    /// [`crate::engine::features::grant_safety::unrevocable_grants`] refuses.
     pub unrevocable: Vec<pbps_db::catalog::Unrevocable>,
     /// Every module or type in the database that introspection cannot express, by identity,
     /// with the reason already rendered.

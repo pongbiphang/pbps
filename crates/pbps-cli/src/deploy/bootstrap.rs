@@ -5,7 +5,7 @@ use super::*;
 use crate::engine::ApplySession as _;
 use crate::engine::PlanSession as _;
 use crate::engine::features::{
-    cluster_roles, column_collations, definer_safety, filegroups, permission_support,
+    cluster_roles, column_collations, definer_safety, filegroups, grant_safety, permission_support,
     system_versioning,
 };
 use pbps_diff::order::finish;
@@ -650,7 +650,8 @@ pub(super) async fn bootstrap_async(
                 // declared grant against what it built. Unrefused it reports
                 // success and records a snapshot that does not hold the grant
                 // (#261).
-                dialect.owned_targets(
+                grant_safety::owned_targets(
+                    &dialect,
                     cs,
                     &ids,
                     &existing.scoped.owners,

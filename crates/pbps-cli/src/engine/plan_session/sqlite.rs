@@ -693,21 +693,22 @@ impl PlanSession for Sqlite {
             features::permission_support::check(self, conn, changes, ids).await?;
         let generation_support =
             features::generated_columns::generation_support(self, conn, changes, ids).await?;
-        self.owned_targets(changes, ids, reads.owners, reads.session_role)?;
-        self.unrevocable_grants(changes, ids, reads.unrevocable)?;
         Ok(SupportRows {
             permission_support,
             generation_support,
-            owned_targets: defaults::not_applicable(
-                "SQLite",
-                "owned_targets",
-                "SQLite has no roles, object owners or grants",
-            ),
-            unrevocable_grants: defaults::not_applicable(
-                "SQLite",
-                "unrevocable_grants",
-                "SQLite has no grants or revokes",
-            ),
+            owned_targets: features::grant_safety::owned_targets(
+                self,
+                changes,
+                ids,
+                reads.owners,
+                reads.session_role,
+            )?,
+            unrevocable_grants: features::grant_safety::unrevocable_grants(
+                self,
+                changes,
+                ids,
+                reads.unrevocable,
+            )?,
         })
     }
 

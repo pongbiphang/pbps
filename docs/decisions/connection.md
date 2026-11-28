@@ -2064,3 +2064,24 @@ feature at their existing positions.
 support still runs before generated-column support, followed by the owner and
 revoke checks where the engine has them. SQLite validates its connection
 before asking for the rows.
+
+<a id="dec-2798-28"></a>
+
+**DEC-2798.28. Grant safety answers through
+`engine::features::Features` (#2798).** `ApplySession::baseline_grants`,
+`owned_targets` and `unrevocable_grants` leave the session trait. The
+transactional and staged baseline checks use the same scoped evidence as
+before, and bootstrap asks the owner check by itself.
+
+- `grant_safety` (`GrantSafety`) has a `Postgres` implementation that checks
+  grants against the owners and grantors the read supplied. The stored
+  table or sequence identity still determines which evidence applies across
+  renames. A new target's owner still comes from the deployment role.
+- `Mssql` retains its `not_applicable` rows for grants to owners and
+  grantor-specific revokes. `Sqlite` keeps its refusals and neutral rows.
+  Only PostgreSQL declares `PRESENT = true`. `Absent` carries the former
+  generic owner row and revoke guard.
+
+`support_rows` stays on `PlanSession`. It checks permissions, generation,
+owners and revokes in the same order. SQLite still validates its connection
+before any of the four checks.

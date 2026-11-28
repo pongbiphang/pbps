@@ -127,25 +127,6 @@ impl ApplySession for pbps_mssql::Mssql {
         );
         Ok(())
     }
-    /// The owner's default entry is a PostgreSQL notion.
-    fn owned_targets(
-        &self,
-        _changes: &ChangeSet,
-        _ids: &IdsFile,
-        _owners: &BTreeMap<pbps_model::GrantTarget, pbps_model::RoleName>,
-        _session_role: &pbps_model::RoleName,
-    ) -> anyhow::Result<()> {
-        Ok(())
-    }
-    /// SQL Server selects no grantor a `REVOKE` could miss.
-    fn unrevocable_grants(
-        &self,
-        _changes: &ChangeSet,
-        _ids: &IdsFile,
-        _unrevocable: &[pbps_db::catalog::Unrevocable],
-    ) -> anyhow::Result<()> {
-        Ok(())
-    }
     fn rebuild_mode(&self, changes: &ChangeSet, staged: bool) -> anyhow::Result<()> {
         plan_session::mssql::require_transactional_rebuilds(changes, staged)
     }

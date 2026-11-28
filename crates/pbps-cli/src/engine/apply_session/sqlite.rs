@@ -295,39 +295,6 @@ impl ApplySession for Sqlite {
             "SQLite does not support type, provider or trusted-role prerequisites",
         )
     }
-    /// Does not exist on this engine: SQLite has no roles, object owners or
-    /// grants; refuses if a plan grants anything.
-    fn owned_targets(
-        &self,
-        changes: &ChangeSet,
-        _ids: &IdsFile,
-        _owners: &BTreeMap<pbps_model::GrantTarget, pbps_model::RoleName>,
-        _session_role: &pbps_model::RoleName,
-    ) -> anyhow::Result<()> {
-        let grants = has_change(changes, |c| {
-            matches!(c, Change::Permission(pbps_model::GrantChange::Grant { .. }))
-        });
-        refuse_if(grants, "SQLite has no roles or grants")
-    }
-    /// Does not exist on this engine: SQLite has no grants or revokes; refuses
-    /// if any are present.
-    fn unrevocable_grants(
-        &self,
-        changes: &ChangeSet,
-        _ids: &IdsFile,
-        unrevocable: &[pbps_db::catalog::Unrevocable],
-    ) -> anyhow::Result<()> {
-        let revokes = has_change(changes, |c| {
-            matches!(
-                c,
-                Change::Permission(pbps_model::GrantChange::Revoke { .. })
-            )
-        });
-        refuse_if(
-            !unrevocable.is_empty() || revokes,
-            "SQLite has no grants or revokes",
-        )
-    }
     /// Exists in `pbps-sqlite` already: checks existing SQLite catalog drop
     /// blockers inside the caller's transaction through the same function as
     /// [`PlanSession::check_final_order`].

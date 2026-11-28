@@ -712,14 +712,29 @@ pub(crate) trait PlanSession: Features {
         conn: &mut Conn,
         changes: &ChangeSet,
         ids: &IdsFile,
-        _reads: SupportReads<'_>,
+        reads: SupportReads<'_>,
     ) -> anyhow::Result<SupportRows> {
-        let engine = self.name();
         let permission_support =
             features::permission_support::check(self, conn, changes, ids).await?;
         let generation_support =
             features::generated_columns::generation_support(self, conn, changes, ids).await?;
-        defaults::support_rows(engine, changes, permission_support, generation_support)
+        Ok(SupportRows {
+            permission_support,
+            generation_support,
+            owned_targets: features::grant_safety::owned_targets(
+                self,
+                changes,
+                ids,
+                reads.owners,
+                reads.session_role,
+            )?,
+            unrevocable_grants: features::grant_safety::unrevocable_grants(
+                self,
+                changes,
+                ids,
+                reads.unrevocable,
+            )?,
+        })
     }
 
     /// What the connected server says of the plan: the edition-dependent
@@ -1467,32 +1482,6 @@ pub(crate) mod defaults {
             Err(anyhow::anyhow!(
                 "{engine} has no step that counts the rows an enum retype or a narrower domain base strands"
             ))
-        })
-    }
-
-    pub(crate) fn support_rows(
-        engine: &'static str,
-        changes: &ChangeSet,
-        permission_support: ConnectedCheck,
-        generation_support: ConnectedCheck,
-    ) -> anyhow::Result<SupportRows> {
-        // `owned_targets` selects the grants of a plan, which the permission
-        // check above has already refused.
-        let owned_targets = not_applicable(engine, "owned_targets", "the plan grants nothing");
-        anyhow::ensure!(
-            !changes.changes.iter().any(|p| matches!(
-                p.change,
-                pbps_model::Change::Permission(pbps_model::GrantChange::Revoke { .. })
-            )),
-            "{engine} has no step that checks a revoke against the grants it could take away"
-        );
-        let unrevocable_grants =
-            not_applicable(engine, "unrevocable_grants", "the plan revokes nothing");
-        Ok(SupportRows {
-            permission_support,
-            generation_support,
-            owned_targets,
-            unrevocable_grants,
         })
     }
 
@@ -2447,7 +2436,14 @@ mod tests {
     ) -> anyhow::Result<SupportRows> {
         let permission_support = features::permission_support::check_absent(THIRD, changes, ids)?;
         let generation_support = features::generated_columns::Absent::check(THIRD, changes)?;
-        defaults::support_rows(THIRD, changes, permission_support, generation_support)
+        let owned_targets = features::grant_safety::absent_owned_targets(THIRD);
+        let unrevocable_grants = features::grant_safety::absent_unrevocable_grants(THIRD, changes)?;
+        Ok(SupportRows {
+            permission_support,
+            generation_support,
+            owned_targets,
+            unrevocable_grants,
+        })
     }
 
     #[test]
