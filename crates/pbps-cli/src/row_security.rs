@@ -18,17 +18,6 @@ pub(crate) fn policy_releases(
     )?)
 }
 
-pub(crate) fn check_policy_releases<D: ?Sized>(
-    plan: &(dyn pbps_diff::order::PlanView<D> + 'static),
-    ids: &IdsFile,
-    found: &PolicyDependents,
-) -> anyhow::Result<()> {
-    let changes = pbps_dialect::PlanPayload::changes(plan);
-    Ok(pbps_diff::order::row_security::check_releases(
-        changes, ids, found,
-    )?)
-}
-
 /// Test observations use the same origin contract as admission.
 #[cfg(test)]
 pub(crate) fn validate(

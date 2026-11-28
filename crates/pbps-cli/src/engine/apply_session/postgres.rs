@@ -274,14 +274,6 @@ impl ApplySession for pbps_pg::Postgres {
     fn rename_targets(&self, names: &pbps_model::plan_names::PlanNames<'_>) -> Vec<RenameTarget> {
         pbps_pg::impact::rename_targets(names)
     }
-    async fn generation_support(
-        &self,
-        conn: &mut Conn,
-        changes: &ChangeSet,
-        ids: &IdsFile,
-    ) -> anyhow::Result<ConnectedCheck> {
-        plan_session::postgres::generation_support(conn, changes, ids).await
-    }
     async fn external_roles(
         &self,
         conn: &mut Conn,
@@ -521,14 +513,6 @@ impl ApplySession for pbps_pg::Postgres {
         pbps_pg::rebuild::window(conn, admission, before, changes).await?;
         Ok(())
     }
-    async fn check_module_rebuilds(
-        &self,
-        conn: &mut Conn,
-        changes: &ChangeSet,
-        after: bool,
-    ) -> anyhow::Result<ConnectedCheck> {
-        plan_session::postgres::check_module_rebuilds(conn, changes, after).await
-    }
     async fn check_enum_rebuild_census(
         &self,
         conn: &mut Conn,
@@ -556,18 +540,6 @@ impl ApplySession for pbps_pg::Postgres {
         stored: &IdsFile,
     ) -> anyhow::Result<Option<ConnectedCheck>> {
         plan_session::postgres::check_domain_alterations(conn, changes, stored).await
-    }
-    async fn refuse_policy_dependents<D: ?Sized>(
-        &self,
-        conn: &mut Conn,
-        plan: &(dyn pbps_diff::order::PlanView<D> + 'static),
-        ids: &IdsFile,
-        managed: &Schema,
-    ) -> anyhow::Result<()> {
-        let changes = pbps_dialect::PlanPayload::changes(plan);
-        let found = policy_dependents(conn, changes, ids, managed).await?;
-        crate::row_security::check_policy_releases(plan, ids, &found)?;
-        Ok(())
     }
     async fn check_module_dependency_facts(
         &self,

@@ -183,14 +183,6 @@ impl ApplySession for pbps_mssql::Mssql {
     fn rename_targets(&self, names: &pbps_model::plan_names::PlanNames<'_>) -> Vec<RenameTarget> {
         pbps_mssql::impact::rename_targets(names)
     }
-    async fn generation_support(
-        &self,
-        _conn: &mut Conn,
-        _changes: &ChangeSet,
-        _ids: &IdsFile,
-    ) -> anyhow::Result<ConnectedCheck> {
-        Ok(plan_session::mssql::generation_support())
-    }
     async fn external_roles(
         &self,
         _conn: &mut Conn,
@@ -379,15 +371,6 @@ impl ApplySession for pbps_mssql::Mssql {
     ) -> anyhow::Result<()> {
         Ok(())
     }
-    /// SQL Server's `CREATE OR ALTER` preserves this state without a rebuild.
-    async fn check_module_rebuilds(
-        &self,
-        _conn: &mut Conn,
-        _changes: &ChangeSet,
-        _after: bool,
-    ) -> anyhow::Result<ConnectedCheck> {
-        Ok(plan_session::mssql::check_module_rebuilds())
-    }
     /// SQL Server has no enum to rebuild.
     async fn check_enum_rebuild_census(
         &self,
@@ -406,17 +389,6 @@ impl ApplySession for pbps_mssql::Mssql {
         _stored: &IdsFile,
     ) -> anyhow::Result<Option<ConnectedCheck>> {
         Ok(None)
-    }
-    /// Policy dependents are read from PostgreSQL's catalog bindings; this
-    /// engine has no read of them to ask.
-    async fn refuse_policy_dependents<D: ?Sized>(
-        &self,
-        _conn: &mut Conn,
-        _plan: &(dyn pbps_diff::order::PlanView<D> + 'static),
-        _ids: &IdsFile,
-        _managed: &Schema,
-    ) -> anyhow::Result<()> {
-        Ok(())
     }
     async fn check_module_dependency_facts(
         &self,

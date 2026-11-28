@@ -570,17 +570,6 @@ pub(in crate::engine) fn require_transactional_rebuilds(
     defaults::staged_rebuilds(changes, staged, || Ok(()))
 }
 
-/// SQL Server's `CREATE OR ALTER` retains module state, so the PostgreSQL
-/// drop and recreate check has nothing to ask.
-pub(in crate::engine) fn check_module_rebuilds() -> ConnectedCheck {
-    ConnectedCheck {
-        name: "before_a_rebuild",
-        engine: "SQL Server",
-        status: "not_applicable",
-        message: "SQL Server uses CREATE OR ALTER to retain module state; the PostgreSQL drop/recreate check does not apply".into(),
-    }
-}
-
 pub(in crate::engine) async fn role_members(
     conn: &mut Conn,
 ) -> anyhow::Result<BTreeMap<pbps_model::RoleName, Vec<pbps_model::RoleName>>> {
@@ -665,16 +654,6 @@ pub(in crate::engine) fn permission_support() -> ConnectedCheck {
         message: "SQL Server permissions are validated by its dialect; the PostgreSQL \
                   permission-version check does not apply"
             .to_owned(),
-    }
-}
-
-/// This model holds generated columns for PostgreSQL only.
-pub(in crate::engine) fn generation_support() -> ConnectedCheck {
-    ConnectedCheck {
-        name: "generation_support",
-        engine: "SQL Server",
-        status: "not_applicable",
-        message: "this model holds generated columns for PostgreSQL only".to_owned(),
     }
 }
 
@@ -1015,7 +994,8 @@ impl PlanSession for pbps_mssql::Mssql {
         changes: &ChangeSet,
         frame: Frame<'_>,
     ) -> anyhow::Result<FinalOrderChecks> {
-        let rebuilds = check_module_rebuilds();
+        let rebuilds =
+            features::module_replacement::check_module_rebuilds(self, conn, changes, false).await?;
         let drop_blockers = check_drop_blockers(
             conn,
             changes,
@@ -1058,14 +1038,17 @@ impl PlanSession for pbps_mssql::Mssql {
 
     async fn support_rows(
         &self,
-        _conn: &mut Conn,
-        _changes: &ChangeSet,
-        _ids: &IdsFile,
+        conn: &mut Conn,
+        changes: &ChangeSet,
+        ids: &IdsFile,
         _reads: SupportReads<'_>,
     ) -> anyhow::Result<SupportRows> {
         Ok(SupportRows {
             permission_support: permission_support(),
-            generation_support: generation_support(),
+            generation_support: features::generated_columns::generation_support(
+                self, conn, changes, ids,
+            )
+            .await?,
             owned_targets: owned_targets(),
             unrevocable_grants: unrevocable_grants(),
         })

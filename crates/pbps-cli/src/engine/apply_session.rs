@@ -15,7 +15,7 @@ use pbps_dialect::routines::RoutineAdmission;
 pub(crate) mod extensions;
 mod mssql;
 mod postgres;
-mod sqlite;
+pub(super) mod sqlite;
 
 /// SQL execution has different owners; statement count cannot identify them.
 #[derive(Clone, Copy)]
@@ -78,7 +78,7 @@ pub(crate) trait ApplySession: Features {
     ) -> anyhow::Result<()> {
         self.permission_support(conn, &plan.changes, &plan.ids)
             .await?;
-        self.generation_support(conn, &plan.changes, &plan.ids)
+        features::generated_columns::generation_support(self, conn, &plan.changes, &plan.ids)
             .await?;
         Ok(())
     }
@@ -182,7 +182,7 @@ pub(crate) trait ApplySession: Features {
             .await?;
         self.check_module_dependents(conn, plan, opening.scoped, &plan.ids, opening.recorded_ids)
             .await?;
-        self.check_module_rebuilds(conn, &plan.changes, false)
+        features::module_replacement::check_module_rebuilds(self, conn, &plan.changes, false)
             .await?;
         self.check_enum_rebuild_census(conn, &plan.changes, opening.recorded_ids, false)
             .await?;
@@ -208,7 +208,7 @@ pub(crate) trait ApplySession: Features {
         plan: &pbps_model::SavedPlan,
         original_ids: &IdsFile,
     ) -> anyhow::Result<()> {
-        self.check_module_rebuilds(conn, &plan.changes, true)
+        features::module_replacement::check_module_rebuilds(self, conn, &plan.changes, true)
             .await?;
         self.refuse_unsafe_definers(conn, &written_routines(&plan.changes), Absent::Refused)
             .await?;
@@ -655,26 +655,6 @@ pub(crate) trait ApplySession: Features {
         routines: &[(pbps_model::ModuleId, pbps_model::ModuleKind)],
         absent: Absent,
     ) -> anyhow::Result<()>;
-    /// What a plan over generated columns needs of this server and of the
-    /// columns already there, asked before anything is written (DEC-1168.1).
-    ///
-    /// `SET EXPRESSION` is PostgreSQL 17's; on 16 a plan that changes an
-    /// expression is refused by name, never turned into a drop and re-add that
-    /// would take the column's dependents and its place with it. And a column a
-    /// live generated column is computed from cannot be retyped, nor dropped
-    /// without `CASCADE` — measured on 16, 17 and 18 — so a plan that retypes or
-    /// drops one is refused here rather than by the engine halfway through. Two
-    /// things release it: the same plan dropping the generated column, or an
-    /// earlier change in the plan to the generated column's expression whose text
-    /// does not name the input (DEC-1316.1).
-    ///
-    /// Required, for the reason of [`Self::permission_support`].
-    async fn generation_support(
-        &self,
-        conn: &mut Conn,
-        changes: &ChangeSet,
-        ids: &IdsFile,
-    ) -> anyhow::Result<ConnectedCheck>;
     /// Cluster-owned identities move before pbps plans their database grants;
     /// the rename evidence this reads is the engine's. Required: an engine that
     /// was never asked must not read as one with no role to move.
@@ -766,15 +746,6 @@ pub(crate) trait ApplySession: Features {
         before: pbps_diff::Side<'_>,
         changes: &ChangeSet,
     ) -> anyhow::Result<()>;
-    /// Called inside the transaction before the `DROP` and after the `CREATE` of
-    /// a rebuilt module. Required: an engine that was never asked must not read
-    /// as one whose replacement keeps its catalog state.
-    async fn check_module_rebuilds(
-        &self,
-        conn: &mut Conn,
-        changes: &ChangeSet,
-        after: bool,
-    ) -> anyhow::Result<ConnectedCheck>;
     /// Recounts, where the plan runs, the dependents of the enums it rebuilds: a
     /// dependent that appeared on an enum after the plan was made is refused by
     /// name before the first statement (DEC-1635.7). Inside the apply's own
@@ -816,25 +787,14 @@ pub(crate) trait ApplySession: Features {
     ) -> anyhow::Result<()> {
         let changes = pbps_dialect::PlanPayload::changes(plan);
         let names = pbps_model::plan_names::PlanNames::of(&changes.changes, ids)?;
-        self.refuse_policy_dependents(conn, plan, ids, stored)
-            .await?;
+        features::row_security::refuse_policy_dependents(self, conn, plan, ids, stored).await?;
         self.check_module_dependency_facts(conn, changes, names, stored, stored_ids)
             .await
     }
-    /// Apply validates the approved order against fresh catalog bindings. It
-    /// never schedules a newly discovered dependent into the saved plan.
-    /// Required, for the reason of [`Self::check_module_rebuilds`].
-    async fn refuse_policy_dependents<D: ?Sized>(
-        &self,
-        conn: &mut Conn,
-        plan: &(dyn pbps_diff::order::PlanView<D> + 'static),
-        ids: &IdsFile,
-        managed: &Schema,
-    ) -> anyhow::Result<()>;
     /// Reads every dependent of every module the plan drops, inside the caller's
     /// transaction, and refuses the ones the plan does not remove first. Apart
-    /// from [`Self::refuse_policy_dependents`] because the check reads only
-    /// these facts. Required, for the reason of [`Self::check_module_rebuilds`].
+    /// from the policy check because the check reads only these facts.
+    /// Required: every engine must account for the dependencies it can read.
     async fn check_module_dependency_facts(
         &self,
         conn: &mut Conn,

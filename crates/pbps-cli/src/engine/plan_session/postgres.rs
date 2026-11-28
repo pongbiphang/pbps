@@ -484,8 +484,8 @@ pub(in crate::engine) async fn expand_table_rebuild<
 /// the approver sees (`dependents::weave`, which the schedule runs over the
 /// dependents just read, ahead of the passes that read no catalog,
 /// DEC-1955.1). Called inside the planning transaction, before
-/// `check_module_rebuilds`, so that a view the plan now drops and recreates is
-/// held to the same bar as one the declarations edit.
+/// the module replacement check, so that a view the plan now drops and
+/// recreates is held to the same bar as one the declarations edit.
 ///
 /// It is where a connected plan is scheduled, on either engine: SQL Server
 /// supplies DEFAULT holders for explicit routine drops, along with the members
@@ -649,40 +649,6 @@ pub(in crate::engine) async fn release_generated_inputs<S: Clone>(
     }
     order_after_releases(changes, before, after, &dependences, dialect, declared)
         .map_err(|why| anyhow::anyhow!("generation_support (PostgreSQL): {why}"))
-}
-
-/// Called inside the transaction before the DROP and after the CREATE of a
-/// rebuilt module; apply asks it again (`ApplySession::check_module_rebuilds`).
-pub(in crate::engine) async fn check_module_rebuilds(
-    conn: &mut Conn,
-    changes: &ChangeSet,
-    after: bool,
-) -> anyhow::Result<ConnectedCheck> {
-    let rebuilt = rebuilt_modules(changes);
-    for (id, (before_kind, after_kind)) in &rebuilt {
-        let found = pbps_pg::modules::before_a_rebuild(
-            conn,
-            id,
-            if after { *after_kind } else { *before_kind },
-            changes,
-        )
-        .await?;
-        if let Some(reason) = found.refusal() {
-            anyhow::bail!("before_a_rebuild (PostgreSQL): {reason}");
-        }
-        if !after && let pbps_pg::modules::Serialized::Not(reason) = found.serialized {
-            eprintln!("warning: {id}: {reason}", id = id.shown());
-        }
-    }
-    Ok(ConnectedCheck {
-        name: "before_a_rebuild",
-        engine: "PostgreSQL",
-        status: "passed",
-        message: format!(
-            "{} module rebuild(s) checked for catalog state a replacement cannot preserve",
-            rebuilt.len()
-        ),
-    })
 }
 
 /// Every dependent of every module this plan drops, read inside the caller's
@@ -1006,127 +972,6 @@ pub(in crate::engine) async fn permission_support(
         message: format!(
             "PostgreSQL server_version_num {version} supports the permissions \
                           this plan grants"
-        ),
-    })
-}
-
-/// What a plan over generated columns needs of this server and of the columns
-/// already there, asked before anything is written (DEC-1168.1); apply asks it
-/// again (`ApplySession::generation_support`).
-// The two scans for a plan's exclusions and partitioned tables name the one change each wants.
-#[allow(clippy::wildcard_enum_match_arm)]
-pub(in crate::engine) async fn generation_support(
-    conn: &mut Conn,
-    changes: &ChangeSet,
-    ids: &pbps_model::IdsFile,
-) -> anyhow::Result<ConnectedCheck> {
-    let mut problems = Vec::new();
-    let expressions: Vec<&pbps_model::ColumnRef> = changes
-        .changes
-        .iter()
-        .filter_map(|p| {
-            if let pbps_model::Change::Column(pbps_model::ColumnChange::AlterColumnExpression {
-                column,
-                ..
-            }) = &p.change
-            {
-                Some(column)
-            } else {
-                None
-            }
-        })
-        .collect();
-    let version = pbps_pg::roles::server_version_num(conn).await?;
-    if !expressions.is_empty() && version < pbps_pg::generated::SET_EXPRESSION_ARRIVED_IN {
-        for column in &expressions {
-            problems.push(format!(
-                "{column}: changing a generated column's expression needs PostgreSQL 17 or \
-                 later (`SET EXPRESSION`), and this server is {version}",
-                column = column.shown()
-            ));
-        }
-    }
-    // An exclusion added to a partitioned table needs PostgreSQL 18 (DEC-2448.6).
-    let adding: std::collections::BTreeSet<pbps_model::TableName> = changes
-        .changes
-        .iter()
-        .filter_map(|p| match &p.change {
-            pbps_model::Change::Constraint(pbps_model::ConstraintChange::SetExclusion {
-                table,
-                to: Some(_),
-                ..
-            }) => Some(table.clone()),
-            _ => None,
-        })
-        .collect();
-    if !adding.is_empty() && version < pbps_pg::partitioned_exclusion::ARRIVED_IN {
-        // The catalog holds a renamed table under its old name, and a replaced one
-        // as the table the plan drops, so the names are resolved first.
-        let renames: Vec<(pbps_model::TableName, pbps_model::TableName)> = changes
-            .changes
-            .iter()
-            .filter_map(|p| match &p.change {
-                pbps_model::Change::Table(pbps_model::TableChange::RenameTable {
-                    from,
-                    to,
-                    ..
-                }) => Some((from.clone(), to.clone())),
-                _ => None,
-            })
-            .collect();
-        let created: BTreeMap<pbps_model::TableName, bool> = changes
-            .changes
-            .iter()
-            .filter_map(|p| match &p.change {
-                pbps_model::Change::Table(pbps_model::TableChange::CreateTable {
-                    name,
-                    table,
-                    ..
-                }) => Some((name.clone(), table.partition_by.is_some())),
-                _ => None,
-            })
-            .collect();
-        let asked = pbps_pg::partitioned_exclusion::asked(&adding, &renames, &created);
-        let standing = pbps_pg::partitioned_exclusion::standing_partitioned(conn, &asked).await?;
-        let partitioned =
-            pbps_pg::partitioned_exclusion::partitioned(&standing, &renames, &created);
-        problems.extend(pbps_pg::partitioned_exclusion::unsupported(
-            version,
-            &adding,
-            &partitioned,
-        ));
-    }
-    // A rebuild builds a parent's exclusion as a part of its own kind, and the parent is
-    // partitioned by construction, so the version rule applies to it without a catalog read.
-    let rebuilt = pbps_pg::partitioned_exclusion::rebuilt_parents(&changes.changes, |uid| {
-        ids.tables.get(uid).cloned()
-    });
-    problems.extend(pbps_pg::partitioned_exclusion::unsupported(
-        version, &rebuilt, &rebuilt,
-    ));
-    let names = pbps_model::plan_names::PlanNames::of(&changes.changes, ids)?;
-    let mut dependences = BTreeMap::new();
-    for p in &changes.changes {
-        if let Some((table, ..)) = changed_column(&names, &p.change)
-            && let std::collections::btree_map::Entry::Vacant(e) = dependences.entry(table)
-        {
-            let found = pbps_pg::generated::dependences(conn, e.key()).await?;
-            e.insert(found);
-        }
-    }
-    problems.extend(unreleased(changes, &names, &dependences));
-    if !problems.is_empty() {
-        anyhow::bail!("generation_support (PostgreSQL): {}", problems.join("\n"));
-    }
-    Ok(ConnectedCheck {
-        name: "generation_support",
-        engine: "PostgreSQL",
-        status: "passed",
-        message: format!(
-            "PostgreSQL server_version_num {version}: every generated-column change this plan \
-             makes has an in-place form here, no column it retypes or drops is one a live \
-             generated column still reads at that point, and every exclusion it adds to a \
-             partitioned table is one this server has"
         ),
     })
 }
@@ -1874,7 +1719,8 @@ impl PlanSession for pbps_pg::Postgres {
         changes: &ChangeSet,
         frame: Frame<'_>,
     ) -> anyhow::Result<FinalOrderChecks> {
-        let rebuilds = check_module_rebuilds(conn, changes, false).await?;
+        let rebuilds =
+            features::module_replacement::check_module_rebuilds(self, conn, changes, false).await?;
         let drop_blockers = check_drop_blockers(
             conn,
             changes,
@@ -1955,7 +1801,8 @@ impl PlanSession for pbps_pg::Postgres {
         reads: SupportReads<'_>,
     ) -> anyhow::Result<SupportRows> {
         let permission_support = permission_support(conn, changes, ids).await?;
-        let generation_support = generation_support(conn, changes, ids).await?;
+        let generation_support =
+            features::generated_columns::generation_support(self, conn, changes, ids).await?;
         // Asked of the read this plan was built from, not of the connection
         // again: the owners came out of the same statement snapshot as the
         // schema, so the two cannot disagree (DECISIONS 174).

@@ -623,7 +623,8 @@ impl PlanSession for Sqlite {
                 );
             }
         }
-        let rebuilds = self.check_module_rebuilds(conn, changes, false).await?;
+        let rebuilds =
+            features::module_replacement::check_module_rebuilds(self, conn, changes, false).await?;
         let drop_blockers = check_drop_blockers(
             conn,
             changes,
@@ -687,10 +688,9 @@ impl PlanSession for Sqlite {
 
     /// Does not exist on this engine (roles, grants, revokes, row-security
     /// policies, exclusion constraints) or not built yet (generated columns):
-    /// delegates each feature guard to [`ApplySession`] so plan and apply
-    /// refuse the same foreign plans, and answers all four rows with
-    /// `not_applicable` naming SQLite. Unlike `defaults::support_rows`, a
-    /// plain column drop or retype is not refused here.
+    /// shares the permission guards and generated-column check with apply
+    /// and answers all four rows with `not_applicable` naming SQLite. The
+    /// SQLite check accepts ordinary column drops and retypes.
     async fn support_rows(
         &self,
         conn: &mut Conn,
@@ -700,7 +700,8 @@ impl PlanSession for Sqlite {
     ) -> anyhow::Result<SupportRows> {
         let _ = sqlite_conn(conn)?;
         self.permission_support(conn, changes, ids).await?;
-        let generation_support = self.generation_support(conn, changes, ids).await?;
+        let generation_support =
+            features::generated_columns::generation_support(self, conn, changes, ids).await?;
         self.owned_targets(changes, ids, reads.owners, reads.session_role)?;
         self.unrevocable_grants(changes, ids, reads.unrevocable)?;
         Ok(SupportRows {
@@ -1143,8 +1144,7 @@ mod tests {
             unrevocable: &[],
         };
 
-        // Plain SQLite plan including column drop and column retype (both
-        // refused by `defaults::support_rows` via `row_security::column_edit`).
+        // Plain SQLite plans permit both column drops and column retypes.
         let plain = change_set(vec![
             Change::Column(ColumnChange::DropColumn {
                 uid: drop_uid,

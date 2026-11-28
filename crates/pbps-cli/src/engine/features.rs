@@ -9,6 +9,9 @@ pub(crate) mod column_collations;
 pub(crate) mod cross_database;
 pub(crate) mod data_triggers;
 pub(crate) mod filegroups;
+pub(crate) mod generated_columns;
+pub(crate) mod module_replacement;
+pub(crate) mod row_security;
 pub(crate) mod system_versioning;
 
 /// The optional features an engine implements or declares absent.
@@ -25,6 +28,9 @@ pub(crate) trait Features:
     type Filegroups: filegroups::Feature<Self>;
     type CrossDatabase: cross_database::Feature<Self>;
     type SystemVersioning: system_versioning::Feature<Self>;
+    type GeneratedColumns: generated_columns::Feature<Self>;
+    type RowSecurity: row_security::Feature<Self>;
+    type ModuleReplacement: module_replacement::Feature<Self>;
 }
 
 impl Features for pbps_pg::Postgres {
@@ -33,6 +39,9 @@ impl Features for pbps_pg::Postgres {
     type Filegroups = filegroups::Absent;
     type CrossDatabase = cross_database::Absent;
     type SystemVersioning = system_versioning::Absent;
+    type GeneratedColumns = generated_columns::Postgres;
+    type RowSecurity = row_security::Postgres;
+    type ModuleReplacement = module_replacement::Postgres;
 }
 
 impl Features for pbps_mssql::Mssql {
@@ -41,6 +50,9 @@ impl Features for pbps_mssql::Mssql {
     type Filegroups = filegroups::Mssql;
     type CrossDatabase = cross_database::Mssql;
     type SystemVersioning = system_versioning::Mssql;
+    type GeneratedColumns = generated_columns::Mssql;
+    type RowSecurity = row_security::Absent;
+    type ModuleReplacement = module_replacement::Mssql;
 }
 
 impl Features for pbps_sqlite::dialect::Sqlite {
@@ -49,4 +61,7 @@ impl Features for pbps_sqlite::dialect::Sqlite {
     type Filegroups = filegroups::Absent;
     type CrossDatabase = cross_database::Absent;
     type SystemVersioning = system_versioning::Absent;
+    type GeneratedColumns = generated_columns::Sqlite;
+    type RowSecurity = row_security::Absent;
+    type ModuleReplacement = module_replacement::Sqlite;
 }

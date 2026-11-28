@@ -1899,3 +1899,39 @@ leaves `PlanSession` and `ApplySession` for its own module under
   avoid unnecessary caller churn; `plan_session::mssql::unsupported_temporal`
   stays shared in `plan_session::mssql` because `PlanSession::server_limits`
   also calls it.
+
+<a id="dec-2798-21"></a>
+
+**DEC-2798.21. Move generated-column, row-security and module replacement
+checks onto `engine::features::Features` (#2798).** Planning and apply call
+the feature functions at their existing positions. `generation_support`,
+`refuse_policy_dependents` and `check_module_rebuilds` leave the session traits.
+The planning support and final-order positions still assemble multiple checks
+in their existing order. `refuse_unsafe_definers` stays on `ApplySession` in
+this change.
+
+- **`generated_columns` (`type GeneratedColumns`)** has a `Postgres`
+  implementation that reads the server and catalog for generated columns and
+  partitioned exclusions. `Mssql` returns its existing `not_applicable` row
+  about the model holding generated columns for PostgreSQL only. `Sqlite`
+  returns its own `not_applicable` row and refuses generated-column and
+  exclusion inputs. `Absent` supplies the shared default: a `not_applicable`
+  row naming the engine when there is no generated expression edit or column
+  drop or retype, and a refusal naming the engine otherwise.
+- **`row_security` (`type RowSecurity`)** checks policy dependency releases
+  at apply time. PostgreSQL reads the catalog. `Absent` accepts plans without
+  policy changes and refuses policy changes naming the engine. SQL Server and
+  SQLite both refuse policy changes during lowering, before this check, so
+  the old difference on those inputs is unreachable. `check_module_dependents`
+  calls the feature followed by `check_module_dependency_facts`. PostgreSQL
+  planning shares the policy reader.
+- **`module_replacement` (`type ModuleReplacement`)** checks catalog state
+  before and after replacement on PostgreSQL. `Mssql` and `Sqlite` return
+  distinct `not_applicable` rows about SQL Server's `CREATE OR ALTER` and
+  SQLite's plain views. `Absent` returns the shared `not_applicable` row when
+  the plan rebuilds no module and refuses otherwise, naming the engine.
+
+In all three, `PRESENT` is true for PostgreSQL only. An implementation that
+only says why its engine has nothing to check, or refuses the input, is that
+engine's answer and not the check, so it declares `PRESENT = false` as `Absent`
+does.

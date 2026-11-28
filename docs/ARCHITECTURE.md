@@ -83,16 +83,17 @@ pbps-cli       clap, diagnostic output, the deployment commands, exec hooks.
   (`type Resolver = NoResolver<Self>` when it has none); resolver code reads
   those facts from that type and adds no `Driver` comparison for them
   (DEC-2798.5).
-- Optional connected capabilities that only some engines have (`data_triggers`,
-  `column_collations`, `filegroups`, `cross_database`, `system_versioning`) live
-  as modules under `pbps-cli`'s `engine::features`, declared as one associated
-  type per feature on `engine::features::Features` (DEC-2798.19, DEC-2798.20).
-  Each feature module owns its trait, its per-transaction guard or state type,
-  its real implementation(s), a zero-sized `Absent` marker, and
-  thin free functions callers invoke. An engine without a feature declares
-  `type <Feature> = <mod>::Absent;` in `impl Features` — one line and no method
-  bodies — while the compiler still refuses to build any engine that omits the
-  declaration. The next optional capability goes in a new module under
+- Optional connected capabilities (`data_triggers`, `column_collations`,
+  `filegroups`, `cross_database`, `system_versioning`, `generated_columns`,
+  `row_security` and `module_replacement`) live as modules under `pbps-cli`'s
+  `engine::features`, declared as one associated type per feature on
+  `engine::features::Features` (DEC-2798.19, DEC-2798.20, DEC-2798.21).
+  Each feature module owns its trait, any per-transaction guard or state, the
+  per-engine implementations, a zero-sized `Absent` marker, and the free
+  functions planning and apply call. Every engine selects its own implementation
+  when its checks or reported answers are distinct, and selects `Absent` when
+  the shared answer fits. The compiler requires an explicit selection for
+  every feature. The next optional capability goes in a new module under
   `engine::features/` with a new associated type on `Features`.
 - `pbps-sqlite` depends on `pbps-db`, `pbps-dialect` and `pbps-diff` (the
   sealed plan its emitter reads, as `pbps-pg` does). `DialectName`, `Driver`,

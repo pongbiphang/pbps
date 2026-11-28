@@ -679,11 +679,13 @@ pub(crate) trait PlanSession: Features {
     async fn check_final_order(
         &self,
         _state: &Self::State,
-        _conn: &mut Conn,
+        conn: &mut Conn,
         changes: &ChangeSet,
         _frame: Frame<'_>,
     ) -> anyhow::Result<FinalOrderChecks> {
-        defaults::final_order(self.name(), changes)
+        let rebuilds =
+            features::module_replacement::check_module_rebuilds(self, conn, changes, false).await?;
+        defaults::final_order(self.name(), changes, rebuilds)
     }
 
     /// Vets, once the planning transaction has ended, the expressions the plan
@@ -734,12 +736,16 @@ pub(crate) trait PlanSession: Features {
     /// them; refuses when it does and the engine has no step.
     async fn support_rows(
         &self,
-        _conn: &mut Conn,
+        conn: &mut Conn,
         changes: &ChangeSet,
         ids: &IdsFile,
         _reads: SupportReads<'_>,
     ) -> anyhow::Result<SupportRows> {
-        defaults::support_rows(self.name(), changes, ids)
+        let engine = self.name();
+        let permission_support = defaults::permission_support(engine, changes, ids)?;
+        let generation_support =
+            features::generated_columns::generation_support(self, conn, changes, ids).await?;
+        defaults::support_rows(engine, changes, permission_support, generation_support)
     }
 
     /// What the connected server says of the plan: the edition-dependent
@@ -1448,21 +1454,6 @@ pub(crate) mod defaults {
         Ok(())
     }
 
-    pub(crate) fn module_rebuilds(
-        engine: &'static str,
-        changes: &ChangeSet,
-    ) -> anyhow::Result<ConnectedCheck> {
-        anyhow::ensure!(
-            rebuilt_modules(changes).is_empty(),
-            "{engine} has no step that checks the catalog state a module rebuild cannot preserve"
-        );
-        Ok(not_applicable(
-            engine,
-            "before_a_rebuild",
-            "the plan rebuilds no module",
-        ))
-    }
-
     /// The drops both engines' readers select: a table, a column, a primary
     /// key replaced, a unique constraint, an index, a numbering source (the
     /// PostgreSQL reader keeps the ones it gives up; the default takes every
@@ -1545,9 +1536,8 @@ pub(crate) mod defaults {
     pub(crate) fn final_order(
         engine: &'static str,
         changes: &ChangeSet,
+        rebuilds: ConnectedCheck,
     ) -> anyhow::Result<FinalOrderChecks> {
-        // The order the checks were asked in.
-        let rebuilds = module_rebuilds(engine, changes)?;
         let drop_blockers = drop_blockers(engine, changes)?;
         let logical_slots = logical_slots(engine, changes)?;
         let numbered_column_fills = numbered_column_fills(engine, changes)?;
@@ -1600,50 +1590,39 @@ pub(crate) mod defaults {
         })
     }
 
-    /// What the four support steps select: the permissions a plan grants or the
-    /// policies it writes (`permission_support` reads the row-security owners,
-    /// the policy recipients and every grant), a changed expression or a column
-    /// edit (`generation_support`), a grant (`owned_targets`) and a revoke
-    /// (`unrevocable_grants`).
-    #[allow(clippy::wildcard_enum_match_arm)] // The complement asks none of them.
-    pub(crate) fn support_rows(
+    /// The permission check selects grants, policies and standing policy owners.
+    pub(super) fn permission_support(
         engine: &'static str,
         changes: &ChangeSet,
         ids: &IdsFile,
-    ) -> anyhow::Result<SupportRows> {
-        let any =
-            |f: &dyn Fn(&pbps_model::Change) -> bool| changes.changes.iter().any(|p| f(&p.change));
+    ) -> anyhow::Result<ConnectedCheck> {
         anyhow::ensure!(
-            !any(&|c| matches!(
-                c,
+            !changes.changes.iter().any(|p| matches!(
+                p.change,
                 pbps_model::Change::Permission(pbps_model::GrantChange::Grant { .. })
                     | pbps_model::Change::Policy(_)
             )) && crate::row_security::standing_owners(changes, ids)?.is_empty(),
             "{engine} has no step that checks the permissions a plan grants or the policies it writes"
         );
-        let permission_support = not_applicable(
+        Ok(not_applicable(
             engine,
             "permission_support",
             "the plan grants nothing and writes no policy",
-        );
-        anyhow::ensure!(
-            !any(&|c| matches!(
-                c,
-                pbps_model::Change::Column(pbps_model::ColumnChange::AlterColumnExpression { .. })
-            ) || crate::row_security::column_edit(c).is_some()),
-            "{engine} has no step that checks the generated-column changes a plan makes"
-        );
-        let generation_support = not_applicable(
-            engine,
-            "generation_support",
-            "the plan changes no column a generated column could read",
-        );
+        ))
+    }
+
+    pub(crate) fn support_rows(
+        engine: &'static str,
+        changes: &ChangeSet,
+        permission_support: ConnectedCheck,
+        generation_support: ConnectedCheck,
+    ) -> anyhow::Result<SupportRows> {
         // `owned_targets` selects the grants of a plan, which the permission
         // check above has already refused.
         let owned_targets = not_applicable(engine, "owned_targets", "the plan grants nothing");
         anyhow::ensure!(
-            !any(&|c| matches!(
-                c,
+            !changes.changes.iter().any(|p| matches!(
+                p.change,
                 pbps_model::Change::Permission(pbps_model::GrantChange::Revoke { .. })
             )),
             "{engine} has no step that checks a revoke against the grants it could take away"
@@ -2083,9 +2062,14 @@ mod tests {
         );
     }
 
+    fn third_engine_final_order(changes: &ChangeSet) -> anyhow::Result<FinalOrderChecks> {
+        let rebuilds = features::module_replacement::Absent::check(THIRD, changes)?;
+        defaults::final_order(THIRD, changes, rebuilds)
+    }
+
     #[test]
     fn an_empty_plan_gets_not_applicable_rows_naming_the_engine_from_the_final_order_default() {
-        let checks = defaults::final_order("thirdsql", &ChangeSet::default()).unwrap();
+        let checks = third_engine_final_order(&ChangeSet::default()).unwrap();
         for (row, name) in [
             (&checks.rebuilds, "before_a_rebuild"),
             (&checks.drop_blockers, "drop_blockers"),
@@ -2145,7 +2129,7 @@ mod tests {
             },
         )]);
         both.changes.extend(numbered.changes);
-        let message = refusal(defaults::final_order(THIRD, &both));
+        let message = refusal(third_engine_final_order(&both));
         assert!(message.contains("depends"), "{message}");
     }
 
@@ -2584,11 +2568,20 @@ mod tests {
         })
     }
 
+    fn third_engine_support_rows(
+        changes: &ChangeSet,
+        ids: &IdsFile,
+    ) -> anyhow::Result<SupportRows> {
+        let permission_support = defaults::permission_support(THIRD, changes, ids)?;
+        let generation_support = features::generated_columns::Absent::check(THIRD, changes)?;
+        defaults::support_rows(THIRD, changes, permission_support, generation_support)
+    }
+
     #[test]
     fn each_support_row_default_refuses_the_change_its_step_selects() {
         let ids = IdsFile::default();
         let ids_of = |changes: &ChangeSet| crate::plan_fixture::ids(changes);
-        let rows = defaults::support_rows(THIRD, &ChangeSet::default(), &ids).unwrap();
+        let rows = third_engine_support_rows(&ChangeSet::default(), &ids).unwrap();
         for (row, name) in [
             (&rows.permission_support, "permission_support"),
             (&rows.generation_support, "generation_support"),
@@ -2600,7 +2593,7 @@ mod tests {
         }
         // A grant is read by the permission and owner checks.
         let granted = plan(vec![grant()]);
-        let message = refusal(defaults::support_rows(THIRD, &granted, &ids_of(&granted)));
+        let message = refusal(third_engine_support_rows(&granted, &ids_of(&granted)));
         assert!(message.contains("permissions"), "{message}");
         // A revoke by the unrevocable-grant check alone.
         let revoke = plan(vec![pbps_model::Change::Permission(
@@ -2610,27 +2603,8 @@ mod tests {
                 permissions: Default::default(),
             },
         )]);
-        let message = refusal(defaults::support_rows(THIRD, &revoke, &ids_of(&revoke)));
+        let message = refusal(third_engine_support_rows(&revoke, &ids_of(&revoke)));
         assert!(message.contains("revoke"), "{message}");
-        // A changed generated expression and a column edit by the generation
-        // check.
-        let retype = retype_plan();
-        let message = refusal(defaults::support_rows(THIRD, &retype, &ids_of(&retype)));
-        assert!(message.contains("generated-column"), "{message}");
-        let expression = plan(vec![pbps_model::Change::Column(
-            pbps_model::ColumnChange::AlterColumnExpression {
-                uid: uid(pbps_model::UidKind::Column, "app.t.g"),
-                column: column_ref("g"),
-                from: "a".into(),
-                to: "b".into(),
-            },
-        )]);
-        let message = refusal(defaults::support_rows(
-            THIRD,
-            &expression,
-            &ids_of(&expression),
-        ));
-        assert!(message.contains("generated-column"), "{message}");
         // A policy is read by the permission check (its owner and recipients).
         let policy = plan(vec![pbps_model::Change::Policy(
             pbps_model::PolicyChange::DropPolicy {
@@ -2639,7 +2613,7 @@ mod tests {
                 policy: Default::default(),
             },
         )]);
-        let message = refusal(defaults::support_rows(THIRD, &policy, &ids));
+        let message = refusal(third_engine_support_rows(&policy, &ids));
         assert!(message.contains("policies"), "{message}");
         // Negative: a change of persistence asks none of the four.
         let persistence = plan(vec![pbps_model::Change::TableProperty(
@@ -2649,7 +2623,7 @@ mod tests {
                 unlogged: false,
             },
         )]);
-        defaults::support_rows(THIRD, &persistence, &ids_of(&persistence)).unwrap();
+        third_engine_support_rows(&persistence, &ids_of(&persistence)).unwrap();
     }
 
     #[test]
