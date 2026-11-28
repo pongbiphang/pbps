@@ -14,11 +14,11 @@ use crate::engine::plan_session::sqlite::{sqlite_conn, sqlite_has_no_roles};
 use pbps_model::Change;
 use pbps_sqlite::dialect::Sqlite;
 
-fn has_change(changes: &ChangeSet, pred: impl Fn(&Change) -> bool) -> bool {
+pub(in crate::engine) fn has_change(changes: &ChangeSet, pred: impl Fn(&Change) -> bool) -> bool {
     changes.changes.iter().any(|p| pred(&p.change))
 }
 
-fn refuse_if(cond: bool, why: &str) -> anyhow::Result<()> {
+pub(in crate::engine) fn refuse_if(cond: bool, why: &str) -> anyhow::Result<()> {
     anyhow::ensure!(!cond, "{why}");
     Ok(())
 }
@@ -392,47 +392,6 @@ impl ApplySession for Sqlite {
             "SQLite has no stored routines, so SECURITY DEFINER checks do not apply",
         )
     }
-    /// Does not exist on this engine in v0: generated columns are refused by
-    /// `pbps_sqlite::validate` as not built yet and SQLite has no exclusion
-    /// constraints; refuses a plan that carries either, and answers
-    /// `not_applicable` otherwise (including plain column drops and retypes).
-    async fn generation_support(
-        &self,
-        _conn: &mut Conn,
-        changes: &ChangeSet,
-        _ids: &IdsFile,
-    ) -> anyhow::Result<ConnectedCheck> {
-        let generated = has_change(changes, |c| {
-            matches!(
-                c,
-                Change::Column(pbps_model::ColumnChange::AlterColumnExpression { .. })
-            ) || matches!(
-                c,
-                Change::Column(pbps_model::ColumnChange::AddColumn { column, .. })
-                    if matches!(column.value_source, pbps_model::ValueSource::Generated(_))
-            ) || matches!(
-                c,
-                Change::Table(pbps_model::TableChange::CreateTable { table, .. })
-                    if table
-                        .columns
-                        .values()
-                        .any(|col| matches!(col.value_source, pbps_model::ValueSource::Generated(_)))
-            )
-        });
-        refuse_if(generated, "SQLite does not support generated columns yet")?;
-        let exclusion = has_change(changes, |c| {
-            matches!(
-                c,
-                Change::Constraint(pbps_model::ConstraintChange::SetExclusion { .. })
-            )
-        });
-        refuse_if(exclusion, "SQLite does not support exclusion constraints")?;
-        Ok(plan_session::defaults::not_applicable(
-            "SQLite",
-            "generation_support",
-            "generated columns are not supported on SQLite yet",
-        ))
-    }
     /// Does not exist on this engine: SQLite has no cluster roles; answers
     /// `not_applicable` when no role rename is declared and refuses naming
     /// SQLite when one is.
@@ -578,20 +537,6 @@ impl ApplySession for Sqlite {
             "SQLite does not support partitioned-table rebuilds",
         )
     }
-    /// Does not exist on this engine: SQLite has no grants, comments, or
-    /// module options for a view drop-and-recreate to lose.
-    async fn check_module_rebuilds(
-        &self,
-        _conn: &mut Conn,
-        _changes: &ChangeSet,
-        _after: bool,
-    ) -> anyhow::Result<ConnectedCheck> {
-        Ok(plan_session::defaults::not_applicable(
-            "SQLite",
-            "before_a_rebuild",
-            "SQLite has no grants or module options for a view replacement to lose",
-        ))
-    }
     /// Does not exist on this engine: SQLite has no enum types; refuses if a
     /// plan carries an enum rebuild.
     async fn check_enum_rebuild_census(
@@ -619,20 +564,6 @@ impl ApplySession for Sqlite {
     ) -> anyhow::Result<Option<ConnectedCheck>> {
         refuse_if(tightens_a_domain(changes), "SQLite has no domains to alter")?;
         Ok(None)
-    }
-    /// Does not exist on this engine: SQLite has no row-security policies;
-    /// refuses if a plan carries any policy change.
-    async fn refuse_policy_dependents<D: ?Sized>(
-        &self,
-        _conn: &mut Conn,
-        plan: &(dyn pbps_diff::order::PlanView<D> + 'static),
-        _ids: &IdsFile,
-        _managed: &Schema,
-    ) -> anyhow::Result<()> {
-        let policies = has_change(pbps_dialect::PlanPayload::changes(plan), |c| {
-            matches!(c, Change::Policy(_))
-        });
-        refuse_if(policies, "SQLite has no row-security policies")
     }
     /// Reads `main.sqlite_schema` inside the apply's open transaction and
     /// checks every view and trigger that may read a view dropped or replaced
@@ -1194,15 +1125,19 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(
-            now(dialect.generation_support(&mut conn, &empty_cs, &empty_ids))
-                .expect("ok")
-                .status,
+            now(features::generated_columns::generation_support(
+                &dialect, &mut conn, &empty_cs, &empty_ids,
+            ))
+            .expect("ok")
+            .status,
             "not_applicable"
         );
         assert_eq!(
-            now(dialect.check_module_rebuilds(&mut conn, &empty_cs, false))
-                .expect("ok")
-                .status,
+            now(features::module_replacement::check_module_rebuilds(
+                &dialect, &mut conn, &empty_cs, false,
+            ))
+            .expect("ok")
+            .status,
             "not_applicable"
         );
         assert!(
