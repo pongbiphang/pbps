@@ -275,6 +275,20 @@ pub(crate) trait ApplySession: Features {
              against the database"
         )
     }
+    /// And just after that statement, in the same transaction: what the engine
+    /// did is what `pinned` records, or the statement is refused and rolled back
+    /// (DEC-3083.1).
+    async fn confirm_rehearsed(
+        &self,
+        _conn: &mut Conn,
+        _changes: &ChangeSet,
+        _pinned: &pbps_model::Change,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!(
+            "this statement runs under a rehearsal, which this engine cannot check; plan again \
+             against the database"
+        )
+    }
     /// Checks the declared types a plan relies on against the pins it holds.
     ///
     /// Required: an engine that was never asked must not read as one whose
@@ -893,6 +907,9 @@ pub(crate) async fn after_statement<S: ApplySession>(
     changes: &ChangeSet,
     executed: &[pbps_dialect::Statement],
 ) -> anyhow::Result<()> {
+    if let Some(pinned) = &stmt.rehearsal_pin {
+        session.confirm_rehearsed(conn, changes, pinned).await?;
+    }
     if let Some(type_statement) = &stmt.declared_type {
         session
             .vet_declared_type(

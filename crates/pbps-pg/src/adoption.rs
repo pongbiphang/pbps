@@ -2,7 +2,8 @@
 //! (#1671): an attached table's at the attach, read from a database and
 //! rehearsed on a scratch (DEC-1671.2). The plan's records of that, and of a
 //! standing partition's own under its parent's new ones (DEC-1671.3), are held
-//! to the database when the plan is applied.
+//! to the database when the plan is applied, and what the engine then did is
+//! read back and held to the record (DEC-3083.1).
 //!
 //! The engine takes, for each index of the parent's in the order they were
 //! made, the first of the table's in that order which it holds equal and which
@@ -16,7 +17,7 @@ use pbps_dialect::Statement;
 use pbps_diff::attach::{AdditionQuestion, Question};
 use pbps_model::adoption::{
     AdditionAnswer, AttachRehearsal, HeldIndex, IndexKind, Relation, RelationIndex, Relations,
-    Skipped, difference_after, record, standing, standing_own,
+    Skipped, addition, difference_after, record, standing, standing_own,
 };
 use pbps_model::{Change, ChangeSet, ObjectLocalName, PartitionChange, Strategy, TableName};
 use std::collections::{BTreeMap, BTreeSet};
@@ -26,14 +27,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// numbers, which is the order the engine looks through them in. Spelled by the
 /// session's path, so it is only ever run under the catalog's canonical one.
 pub(crate) fn query<'a>(wanted: impl IntoIterator<Item = &'a TableName>) -> String {
-    let named = wanted
-        .into_iter()
-        .map(|table| {
-            let (schema, name) = (emit::literal(&table.schema), emit::literal(&table.name));
-            format!("({schema}, {name})")
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
+    let named = named(wanted);
     format!(
         "SELECT n.nspname::pg_catalog.text AS schema_name,
                 c.relname::pg_catalog.text AS table_name,
@@ -68,6 +62,18 @@ pub(crate) fn query<'a>(wanted: impl IntoIterator<Item = &'a TableName>) -> Stri
           WHERE c.relkind IN ('r', 'p')
             AND (n.nspname::pg_catalog.text, c.relname::pg_catalog.text) IN (VALUES {named})"
     )
+}
+
+/// `wanted` as the rows of a `VALUES`.
+fn named<'a>(wanted: impl IntoIterator<Item = &'a TableName>) -> String {
+    wanted
+        .into_iter()
+        .map(|table| {
+            let (schema, name) = (emit::literal(&table.schema), emit::literal(&table.name));
+            format!("({schema}, {name})")
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 #[derive(serde::Deserialize)]
@@ -123,25 +129,29 @@ pub(crate) fn decode<'a>(
     Ok(found)
 }
 
-/// The relations as they stand, spelled as planning read them: under the
-/// canonical path, inside a savepoint of the caller's transaction, which leaves
-/// the session's settings as they were.
-async fn read(conn: &mut Conn, wanted: &[&TableName]) -> Result<Relations, DbError> {
+/// The rows of `sql` under the canonical path, inside a savepoint of the
+/// caller's transaction, which leaves the session's settings as they were.
+async fn canonical(conn: &mut Conn, sql: &str) -> Result<Vec<pbps_db::Row>, DbError> {
     let path = catalog::canonical_path_of(conn)?;
+    conn.execute("SAVEPOINT pbps_adoption").await?;
+    let rows = async {
+        conn.query(&path).await?;
+        conn.query(sql).await
+    }
+    .await;
+    conn.execute("ROLLBACK TO SAVEPOINT pbps_adoption; RELEASE SAVEPOINT pbps_adoption")
+        .await?;
+    rows
+}
+
+/// The relations as they stand, spelled as planning read them.
+async fn read(conn: &mut Conn, wanted: &[&TableName]) -> Result<Relations, DbError> {
     let sql = format!(
         "SELECT COALESCE(pg_catalog.jsonb_agg(pg_catalog.to_jsonb(r)), '[]'::pg_catalog.jsonb)\
          ::pg_catalog.text AS payload FROM ({}) r",
         query(wanted.iter().copied())
     );
-    conn.execute("SAVEPOINT pbps_adoption").await?;
-    let rows = async {
-        conn.query(&path).await?;
-        conn.query(&sql).await
-    }
-    .await;
-    conn.execute("ROLLBACK TO SAVEPOINT pbps_adoption; RELEASE SAVEPOINT pbps_adoption")
-        .await?;
-    let rows = rows?;
+    let rows = canonical(conn, &sql).await?;
     let payload = rows
         .first()
         .and_then(|row| row.try_get::<&str>("payload").ok().flatten())
@@ -156,6 +166,66 @@ struct Taken {
     by: ObjectLocalName,
     /// A constraint on the table's index stayed the table's own.
     mixed: bool,
+}
+
+/// Every index of one relation, with what took it, or `None` where it is the
+/// relation's own.
+type Under = BTreeMap<ObjectLocalName, Option<Taken>>;
+
+/// What the engine has done with each index of the `wanted` relations, as
+/// `pg_inherits` holds it. One the catalog does not hold has no entry, which is
+/// not one with no index.
+async fn taken(
+    conn: &mut Conn,
+    wanted: &[&TableName],
+) -> Result<BTreeMap<TableName, Under>, DbError> {
+    let named = named(wanted.iter().copied());
+    let rows = canonical(
+        conn,
+        &format!(
+            "SELECT n.nspname::pg_catalog.text AS schema_name,
+                    t.relname::pg_catalog.text AS table_name,
+                    own.relname::pg_catalog.text AS own,
+                    theirs.relname::pg_catalog.text AS taken_by,
+                    k.oid IS NOT NULL AND k.conparentid = 0 AS mixed
+               FROM pg_catalog.pg_class t
+               JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
+               LEFT JOIN pg_catalog.pg_index i ON i.indrelid = t.oid
+               LEFT JOIN pg_catalog.pg_class own ON own.oid = i.indexrelid
+               LEFT JOIN pg_catalog.pg_inherits h ON h.inhrelid = i.indexrelid
+               LEFT JOIN pg_catalog.pg_class theirs ON theirs.oid = h.inhparent
+               LEFT JOIN pg_catalog.pg_constraint k
+                 ON k.conindid = i.indexrelid AND k.conrelid = i.indrelid
+                AND k.contype IN ('p', 'u', 'x')
+              WHERE t.relkind IN ('r', 'p')
+                AND (n.nspname::pg_catalog.text, t.relname::pg_catalog.text) IN (VALUES {named})"
+        ),
+    )
+    .await?;
+    let mut found: BTreeMap<TableName, Under> = BTreeMap::new();
+    for row in &rows {
+        let text = |column| {
+            row.try_get::<&str>(column)?
+                .ok_or_else(|| DbError::BadRow("an index's relation has no name".into()))
+        };
+        let relation = TableName::new(text("schema_name")?, text("table_name")?);
+        let under = found.entry(relation).or_default();
+        // No name is the one row of a relation that has no index.
+        let Some(own) = row.try_get::<&str>("own")? else {
+            continue;
+        };
+        let by = match row.try_get::<&str>("taken_by")? {
+            Some(by) => Some(Taken {
+                by: by.into(),
+                mixed: row
+                    .try_get::<bool>("mixed")?
+                    .ok_or_else(|| DbError::BadRow("an adopted index has no state".into()))?,
+            }),
+            None => None,
+        };
+        under.insert(own.into(), by);
+    }
+    Ok(found)
 }
 
 /// The statement that makes `index` on the relation spelled `on`.
@@ -217,42 +287,14 @@ async fn replay(
             .await
             .map_err(|failure| failure.error)?;
     }
-    let (schema, name) = (
-        emit::literal(&on_table.schema),
-        emit::literal(&on_table.name),
-    );
-    let rows = conn
-        .query(&format!(
-            "SELECT own.relname::pg_catalog.text AS own, theirs.relname::pg_catalog.text AS taken_by,
-                    k.oid IS NOT NULL AND k.conparentid = 0 AS mixed
-               FROM pg_catalog.pg_index i
-               JOIN pg_catalog.pg_class t ON t.oid = i.indrelid
-               JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
-               JOIN pg_catalog.pg_class own ON own.oid = i.indexrelid
-               JOIN pg_catalog.pg_inherits h ON h.inhrelid = i.indexrelid
-               JOIN pg_catalog.pg_class theirs ON theirs.oid = h.inhparent
-               LEFT JOIN pg_catalog.pg_constraint k
-                 ON k.conindid = i.indexrelid AND k.conrelid = i.indrelid
-                AND k.contype IN ('p', 'u', 'x')
-              WHERE n.nspname = {schema} AND t.relname = {name}"
-        ))
-        .await?;
-    rows.iter()
-        .map(|row| {
-            let name = |column| {
-                row.try_get::<&str>(column)
-                    .ok()
-                    .flatten()
-                    .map(ObjectLocalName::from)
-                    .ok_or_else(|| DbError::BadRow("an adopted index has no name".into()))
-            };
-            let mixed = row
-                .try_get::<bool>("mixed")?
-                .ok_or_else(|| DbError::BadRow("an adopted index has no state".into()))?;
-            let by = name("taken_by")?;
-            Ok((name("own")?, Taken { by, mixed }))
-        })
-        .collect()
+    let under = taken(conn, &[on_table])
+        .await?
+        .remove(on_table)
+        .ok_or_else(|| DbError::BadRow("the rehearsal's table could not be read".into()))?;
+    Ok(under
+        .into_iter()
+        .filter_map(|(own, taken)| Some((own, taken?)))
+        .collect())
 }
 
 /// Asks the engine of `scratch`, a session that holds what the definitions call
@@ -525,20 +567,24 @@ fn parents_lock(changes: &ChangeSet, parent: &TableName) -> &'static str {
     }
 }
 
+fn not_recorded() -> DbError {
+    DbError::Refused("the statement's change is not one of the plan's recorded rehearsals".into())
+}
+
+/// Where the plan holds `pinned`.
+fn place(changes: &ChangeSet, pinned: &Change) -> Result<usize, DbError> {
+    changes
+        .changes
+        .iter()
+        .position(|p| p.change == *pinned)
+        .ok_or_else(not_recorded)
+}
+
 /// Just before one recorded statement, in its transaction and under locks held
 /// to the commit: the record as the plan's earlier changes leave it.
 pub async fn hold(conn: &mut Conn, changes: &ChangeSet, pinned: &Change) -> Result<(), DbError> {
     let refused = |e: pbps_dialect::DialectError| DbError::Refused(e.to_string());
-    let not_recorded = || {
-        DbError::Refused(
-            "the statement's change is not one of the plan's recorded rehearsals".into(),
-        )
-    };
-    let at = changes
-        .changes
-        .iter()
-        .position(|p| p.change == *pinned)
-        .ok_or_else(not_recorded)?;
+    let at = place(changes, pinned)?;
     if let Change::Partition(PartitionChange::AttachPartition {
         table,
         parent,
@@ -585,6 +631,105 @@ pub async fn hold(conn: &mut Conn, changes: &ChangeSet, pinned: &Change) -> Resu
         })
         .collect();
     compare(conn, &each, "parent's addition").await
+}
+
+/// What a record says some of one relation's indexes are once its statement has
+/// run: the parent's index each is the copy of, or `None` for one that stays the
+/// relation's own.
+type Says = BTreeMap<ObjectLocalName, Option<ObjectLocalName>>;
+
+/// What the record on `pinned`, the change at `at`, says of each relation.
+///
+/// An attach's speaks only for what it keeps. The engine may take another of the
+/// table's with no record of it: one the plan leaves to the attach without
+/// asking, a lone equal index or a key the parent holds only as a key
+/// (DEC-1671.1). A parent's addition has no such case, so its record speaks for
+/// every own that stands at it: those it adopts are its copies, and no other is
+/// a copy of anything.
+fn says<'a>(
+    changes: &ChangeSet,
+    at: usize,
+    pinned: &'a Change,
+) -> Option<Vec<(&'a TableName, Says)>> {
+    if let Change::Partition(PartitionChange::AttachPartition {
+        table,
+        rehearsal: Some(rehearsal),
+        ..
+    }) = pinned
+    {
+        let kept = rehearsal.kept.iter();
+        let kept = kept.map(|(own, by)| (own.clone(), Some(by.clone())));
+        return Some(vec![(table, kept.collect())]);
+    }
+    let ((_, rehearsal), (_, added)) = (record(pinned)?, addition(pinned)?);
+    let each = rehearsal.partitions.iter().map(|of| {
+        let (standing, earlier) = standing_own(changes, at, &of.table, &of.own);
+        let mut says: Says = standing
+            .into_iter()
+            .map(|index| index.name)
+            .chain(earlier)
+            .map(|own| (own, None))
+            .collect();
+        says.extend(
+            of.adopted
+                .iter()
+                .map(|own| (own.clone(), Some(added.clone()))),
+        );
+        (&of.table, says)
+    });
+    Some(each.collect())
+}
+
+/// How what the engine did with a relation's indexes is not what a record says,
+/// or `None`. One the catalog does not hold is not one with no index.
+fn unconfirmed(says: &Says, found: Option<&Under>) -> Option<String> {
+    let Some(under) = found else {
+        return Some("it is not there".to_owned());
+    };
+    says.iter().find_map(|(own, said)| {
+        let own_shown = own.shown();
+        let Some(taken) = under.get(own) else {
+            return Some(format!("it no longer has the index `{own_shown}`"));
+        };
+        match (said, taken.as_ref().map(|taken| &taken.by)) {
+            (said, by) if said.as_ref() == by => None,
+            (Some(said), Some(by)) => Some(format!(
+                "the engine made its index `{own_shown}` the copy of `{by}`, not of `{said}`",
+                by = by.shown(),
+                said = said.shown()
+            )),
+            (Some(said), None) => Some(format!(
+                "the engine left its index `{own_shown}` its own, not the copy of `{said}`",
+                said = said.shown()
+            )),
+            (None, by) => by.map(|by| {
+                format!(
+                    "the record leaves its index `{own_shown}` standing, and the engine made it \
+                     the copy of `{by}`",
+                    by = by.shown()
+                )
+            }),
+        }
+    })
+}
+
+/// Just after one recorded statement, in its transaction: reads what the engine
+/// did, predicting nothing, and refuses where it is not what the record says, so
+/// that the statement is rolled back (DEC-3083.1).
+pub async fn confirm(conn: &mut Conn, changes: &ChangeSet, pinned: &Change) -> Result<(), DbError> {
+    let says = says(changes, place(changes, pinned)?, pinned).ok_or_else(not_recorded)?;
+    let wanted: Vec<_> = says.iter().map(|(table, _)| *table).collect();
+    let found = taken(conn, &wanted).await?;
+    for (table, says) in &says {
+        if let Some(how) = unconfirmed(says, found.get(*table)) {
+            return Err(DbError::Refused(format!(
+                "`{name}` is not as the plan's record says after the statement: {how}. The \
+                 statement is rolled back with its transaction. Plan again with `pbps plan --db`.",
+                name = table.shown()
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -678,6 +823,158 @@ mod tests {
             unlike(&expected(&[], &[], true), None).as_deref(),
             Some("it is not there")
         );
+    }
+
+    fn names<'a>(entries: &[(&'a str, Option<&'a str>)]) -> Says {
+        entries
+            .iter()
+            .map(|&(own, by)| (own.into(), by.map(Into::into)))
+            .collect()
+    }
+
+    fn under(entries: &[(&str, Option<&str>)]) -> Under {
+        names(entries)
+            .into_iter()
+            .map(|(own, by)| (own, by.map(|by| Taken { by, mixed: false })))
+            .collect()
+    }
+
+    #[test]
+    fn what_the_engine_did_is_what_a_record_says_or_a_difference_that_names_the_index() {
+        let says = names(&[("kept", Some("p_a")), ("left", None)]);
+        // An index the record says nothing of may be anything.
+        let done = [
+            ("kept", Some("p_a")),
+            ("left", None),
+            ("other", Some("p_b")),
+        ];
+        assert_eq!(unconfirmed(&says, Some(&under(&done))), None);
+        let how = |done: &[(&str, Option<&str>)]| unconfirmed(&says, Some(&under(done))).unwrap();
+        assert_eq!(
+            how(&[("kept", Some("p_b")), ("left", None)]),
+            "the engine made its index `kept` the copy of `p_b`, not of `p_a`"
+        );
+        assert_eq!(
+            how(&[("kept", None), ("left", None)]),
+            "the engine left its index `kept` its own, not the copy of `p_a`"
+        );
+        assert_eq!(
+            how(&[("kept", Some("p_a")), ("left", Some("p_b"))]),
+            "the record leaves its index `left` standing, and the engine made it the copy of `p_b`"
+        );
+        for missing in ["kept", "left"] {
+            let rest: Vec<_> = done
+                .into_iter()
+                .filter(|(own, _)| *own != missing)
+                .collect();
+            assert_eq!(
+                how(&rest),
+                format!("it no longer has the index `{missing}`")
+            );
+        }
+    }
+
+    #[test]
+    fn a_confirmed_relation_the_catalog_lacks_is_not_one_with_no_index() {
+        let nothing = names(&[]);
+        assert_eq!(unconfirmed(&nothing, Some(&under(&[]))), None);
+        assert_eq!(
+            unconfirmed(&nothing, None).as_deref(),
+            Some("it is not there")
+        );
+        assert_eq!(
+            unconfirmed(&names(&[("own", None)]), Some(&under(&[]))).as_deref(),
+            Some("it no longer has the index `own`")
+        );
+    }
+
+    /// An attach's record speaks for what it keeps alone. A parent's addition
+    /// speaks for each own standing at it, those an earlier change added among
+    /// them and neither one dropped nor one an earlier addition took.
+    #[test]
+    fn a_record_says_what_its_statement_leaves_of_each_relation() {
+        use pbps_model::adoption::{AdditionRehearsal, PartitionOwns};
+        let (parent, child) = (TableName::new("app", "p"), TableName::new("app", "c"));
+        let attach = Change::Partition(PartitionChange::AttachPartition {
+            uid: "t_aaaaaa".parse().unwrap(),
+            table: child.clone(),
+            parent: parent.clone(),
+            bound: pbps_model::PartitionBound::Default,
+            key: Vec::new(),
+            shape: Box::default(),
+            rehearsal: Some(Box::new(AttachRehearsal {
+                parent: vec![held("p_a", false).index],
+                table: vec![held("kept", false).index, held("other", false).index],
+                kept: [("kept".into(), "p_a".into())].into(),
+            })),
+        });
+        let index = || {
+            Box::new(pbps_model::Index {
+                columns: vec![pbps_model::IndexColumn::column("n")],
+                include: Vec::new(),
+                unique: false,
+                filter: None,
+                method: Default::default(),
+                storage_parameters: Default::default(),
+                filegroup: None,
+            })
+        };
+        let add = |table: &TableName, name: &str, adopted: Option<&[&str]>| {
+            Change::Index(pbps_model::IndexChange::AddIndex {
+                table: table.clone(),
+                name: name.into(),
+                index: index(),
+                clustered: false,
+                rehearsal: adopted.map(|adopted| {
+                    Box::new(AdditionRehearsal {
+                        partitions: vec![PartitionOwns {
+                            table: child.clone(),
+                            own: ["gone", "first", "second", "left"]
+                                .map(|name| held(name, false).index)
+                                .into(),
+                            adopted: adopted.iter().map(|name| (*name).into()).collect(),
+                            beside: ["left".into()].into(),
+                        }],
+                    })
+                }),
+            })
+        };
+        let drop = Change::Index(pbps_model::IndexChange::DropIndex {
+            table: child.clone(),
+            name: "gone".into(),
+        });
+        let (earlier, pinned) = (
+            add(&parent, "p_a", Some(&["first"])),
+            add(&parent, "p_b", Some(&["second"])),
+        );
+        let changes = ChangeSet {
+            changes: [
+                drop,
+                earlier,
+                add(&child, "new", None),
+                pinned.clone(),
+                attach.clone(),
+            ]
+            .into_iter()
+            .map(pbps_model::PlannedChange::new)
+            .collect(),
+        };
+        assert_eq!(
+            says(&changes, 3, &pinned),
+            Some(vec![(
+                &child,
+                names(&[("left", None), ("new", None), ("second", Some("p_b"))])
+            )])
+        );
+        assert_eq!(
+            says(&changes, 4, &attach),
+            Some(vec![(&child, names(&[("kept", Some("p_a"))]))])
+        );
+        // A change that records nothing says nothing.
+        for at in [0, 2] {
+            assert_eq!(says(&changes, at, &changes.changes[at].change), None);
+        }
+        assert!(place(&changes, &add(&parent, "p_z", Some(&[]))).is_err());
     }
 
     #[test]

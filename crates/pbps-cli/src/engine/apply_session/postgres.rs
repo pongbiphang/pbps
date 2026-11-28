@@ -96,6 +96,14 @@ impl ApplySession for pbps_pg::Postgres {
     ) -> anyhow::Result<()> {
         Ok(pbps_pg::adoption::hold(conn, changes, pinned).await?)
     }
+    async fn confirm_rehearsed(
+        &self,
+        conn: &mut Conn,
+        changes: &ChangeSet,
+        pinned: &pbps_model::Change,
+    ) -> anyhow::Result<()> {
+        Ok(pbps_pg::adoption::confirm(conn, changes, pinned).await?)
+    }
     /// Retention is a connected engine guard, never a second plan emitter.
     async fn hold_retained(
         &self,

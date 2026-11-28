@@ -2609,6 +2609,13 @@ validity) with the record before its first statement, and again just before the
 plan has dropped by then. Any difference refuses the attach before it runs. A
 resumed staged apply makes the second comparison only.
 
+Just after each recorded statement, an attach's or a parent's new index or
+exclusion's, `apply` reads back in the same transaction what the engine took,
+and rolls the statement back where the record does not say so: each index an
+attach keeps is under the parent's index named for it; each own a new index or
+exclusion adopts is under it, and no other standing own of a recorded partition
+is under any (DEC-3083.1).
+
 **Declared-domain code (§9.3.2, DEC-2309.1):** target-aware planning with a
 selected resolver vets code-bearing created or altered domains on scratch.
 This early check reads bound CHECK and DEFAULT trees, including operators and
