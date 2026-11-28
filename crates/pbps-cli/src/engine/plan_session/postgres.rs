@@ -8,10 +8,6 @@
 use super::*;
 use anyhow::Context as _;
 
-/// PostgreSQL's own wording, kept as it was, not the default's.
-pub(super) const DEPENDENCIES_REFUSAL: &str =
-    "PostgreSQL does not support cross-database dependencies";
-
 /// What PostgreSQL carries from one position of a plan to a later one.
 #[derive(Default)]
 pub(crate) struct PlanState {
@@ -1451,18 +1447,6 @@ pub(in crate::engine) async fn table_expression_notes(
 impl PlanSession for pbps_pg::Postgres {
     type State = PlanState;
 
-    async fn compare_dependencies(
-        &self,
-        _conn: &mut Conn,
-        declarations: &pbps_model::dependency::Dependencies,
-    ) -> anyhow::Result<pbps_model::dependency::PlannedDependencies> {
-        if declarations.is_empty() {
-            Ok(Default::default())
-        } else {
-            anyhow::bail!("{DEPENDENCIES_REFUSAL}")
-        }
-    }
-
     async fn seal_declared_type_pins(
         &self,
         state: &mut PlanState,
@@ -1519,25 +1503,6 @@ impl PlanSession for pbps_pg::Postgres {
     ) -> anyhow::Result<BTreeMap<pbps_model::RoleName, Vec<String>>> {
         // A PostgreSQL role is the cluster's, so a plan for it drops none.
         Err(roles_are_the_clusters("reading what the roles own"))
-    }
-
-    /// PostgreSQL declares no column collation: `validate` refuses the field
-    /// there, so there is nothing to ask the server.
-    async fn refuse_unknown_collations(
-        &self,
-        _conn: &mut Conn,
-        _declared: &Schema,
-    ) -> anyhow::Result<()> {
-        Ok(())
-    }
-
-    /// PostgreSQL has no system-versioned table.
-    async fn refuse_history_references_alike(
-        &self,
-        _conn: &mut Conn,
-        _declared: &Schema,
-    ) -> anyhow::Result<()> {
-        Ok(())
     }
 
     /// Reconcile only incoming and renamed cluster roles against the same read

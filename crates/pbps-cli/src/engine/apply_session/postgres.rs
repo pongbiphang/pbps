@@ -214,14 +214,6 @@ impl ApplySession for pbps_pg::Postgres {
             .await
             .map(|_| ())
     }
-    /// PostgreSQL has no system-versioned table.
-    async fn refuse_unsupported_temporal(
-        &self,
-        _conn: &mut Conn,
-        _changes: &ChangeSet,
-    ) -> anyhow::Result<()> {
-        Ok(())
-    }
     fn owned_targets(
         &self,
         changes: &ChangeSet,
@@ -272,15 +264,6 @@ impl ApplySession for pbps_pg::Postgres {
             );
         }
         Ok(())
-    }
-    /// PostgreSQL has no system-versioned table, so no history name can be taken.
-    async fn taken_history_names(
-        &self,
-        _conn: &mut Conn,
-        _changes: &ChangeSet,
-        _names: &[TableName],
-    ) -> anyhow::Result<Vec<TakenHistoryName>> {
-        Ok(Vec::new())
     }
     fn rebuild_mode(&self, changes: &ChangeSet, staged: bool) -> anyhow::Result<()> {
         plan_session::postgres::require_transactional_rebuilds(changes, staged)
@@ -339,11 +322,6 @@ impl ApplySession for pbps_pg::Postgres {
         // A publication can list the table between the plan and this apply (#1489).
         plan_session::postgres::refuse_published_unlogged(conn, &plan.changes, &plan.ids).await?;
         Ok(plan_session::postgres::edition_verdict())
-    }
-    /// PostgreSQL declares no column collation (`validate` refuses the field),
-    /// so there is no default to compare.
-    async fn baseline_collation(&self, _conn: &mut Conn) -> Result<Option<String>, DbError> {
-        Ok(None)
     }
     async fn table_sites(
         &self,

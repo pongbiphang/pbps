@@ -1849,3 +1849,53 @@ Rejected:
 - **A macro that generates features**: one feature does not justify code
   generation, and hiding trait definitions behind a macro obscures signatures
   and compiler diagnostics.
+
+<a id="dec-2798-20"></a>
+
+**DEC-2798.20. Four SQL Server capabilities move onto `engine::features::Features`:
+`column_collations`, `filegroups`, `cross_database` and `system_versioning`
+(#2798).** Following DEC-2798.19, each of these SQL Server-only capabilities
+leaves `PlanSession` and `ApplySession` for its own module under
+`crates/pbps-cli/src/engine/features/`, with an associated type on `Features`.
+`pbps_mssql::Mssql` names its real implementation; `pbps_pg::Postgres` and
+`pbps_sqlite::dialect::Sqlite` both declare `Absent`.
+
+- **`column_collations` (`type ColumnCollations`)**: moves
+  `PlanSession::refuse_unknown_collations` (`refuse_unknown`) and
+  `ApplySession::baseline_collation` (`database_default`). `Absent::refuse_unknown`
+  returns `Ok(())` when no column declares a collation and refuses otherwise
+  naming `E::NAME`; `Absent::database_default` returns `Ok(None)` (matching both
+  PostgreSQL and SQLite, neither of which has a database-level default column
+  collation).
+- **`filegroups` (`type Filegroups`)**: moves
+  `PlanSession::refuse_unknown_filegroups` (`refuse_unknown`).
+  `Absent::refuse_unknown` returns `Ok(())`, because PostgreSQL's and SQLite's
+  `validate` refuse the `filegroup` field outright. `declared_filegroups` and
+  `filegroup_problems` stay in `plan_session::mssql` beside
+  `engine::unchecked_filegroups`.
+- **`cross_database` (`type CrossDatabase`)**: moves
+  `PlanSession::compare_dependencies` (`compare`). `Absent::compare` returns an
+  empty `PlannedDependencies` when no dependencies are declared and refuses
+  otherwise with `"{} does not support cross-database dependencies"` using
+  `E::NAME` (preserving PostgreSQL's exact wording).
+- **`system_versioning` (`type SystemVersioning`)**: moves
+  `PlanSession::refuse_history_references_alike`
+  (`refuse_history_references_alike`),
+  `ApplySession::refuse_unsupported_temporal` (`refuse_unsupported`), and
+  `ApplySession::taken_history_names` (`taken_history_names`, with
+  `TakenHistoryName`). `Absent` returns `Ok(())` when no table or plan uses
+  system versioning (allowing ordinary cascading foreign keys) and
+  `Ok(Vec::new())` when no history names are checked, and refuses
+  system-versioned schemas, `CreateTable` changes carrying `system_time`, and
+  non-empty history-name lists naming `E::NAME` identically for PostgreSQL and
+  SQLite. Neither absent engine can reach those refusals through valid
+  declarations because both dialects' `validate` refuse `system_time` outright.
+- **Provided wrapper kept on `ApplySession`.** Every moved operation had
+  neutral or identical `E::NAME`-parameterised behaviour across PostgreSQL and
+  SQLite on all reachable plans, so all four capabilities moved completely onto
+  `Features`. The provided helper `ApplySession::history_before_intent` stays on
+  `ApplySession` (still calling `crate::deploy::refuse_taken_history_names` and
+  then `features::system_versioning::refuse_unsupported`, in that order) to
+  avoid unnecessary caller churn; `plan_session::mssql::unsupported_temporal`
+  stays shared in `plan_session::mssql` because `PlanSession::server_limits`
+  also calls it.

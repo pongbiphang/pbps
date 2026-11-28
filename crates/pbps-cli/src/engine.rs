@@ -663,7 +663,8 @@ pub fn unchecked_filegroups(schema: &Schema) -> Vec<String> {
 }
 
 /// The refusal the problems of the capability question make, if there are any
-/// (`ApplySession::refuse_unsupported_temporal` and `plan --db` both end on it).
+/// (`features::system_versioning::refuse_unsupported` and `plan --db` both end
+/// on it).
 pub fn temporal_refusal(problems: &[String]) -> Option<String> {
     (!problems.is_empty()).then(|| {
         format!(

@@ -2,7 +2,9 @@
 
 use super::*;
 use crate::engine::PlanSession as _;
-use crate::engine::features::data_triggers;
+use crate::engine::features::{
+    column_collations, cross_database, data_triggers, filegroups, system_versioning,
+};
 use pbps_diff::order::finish;
 
 /// Advisory only: a reused name supplies no identity intent (SPEC 14.3).
@@ -369,7 +371,7 @@ pub(super) async fn plan_db_selected(
         let mut scratch = resolver_selection
             .as_ref()
             .map(|selection| crate::resolution::Entry::new(selection, project, target));
-        dependencies = dialect.compare_dependencies(&mut conn, &loaded.dependencies).await?;
+        dependencies = cross_database::compare(&dialect, &mut conn, &loaded.dependencies).await?;
         // What the engine keeps for itself from the type prerequisites sealed
         // here to the misspelling probe below.
         let mut plan_state = Default::default();
@@ -552,12 +554,12 @@ pub(super) async fn plan_db_selected(
         // it failed the apply's own postcondition.
         let declared =
             declarations_as_compared(&loaded.schema, managed.database_collation.as_deref());
-        dialect.refuse_unknown_collations(&mut conn, &declared).await?;
+        column_collations::refuse_unknown(&dialect, &mut conn, &declared).await?;
         // A filegroup the target lacks is refused here, by name (#2813).
-        dialect.refuse_unknown_filegroups(&mut conn, &declared).await?;
+        filegroups::refuse_unknown(&dialect, &mut conn, &declared).await?;
         // A key to a declared history under another spelling of its name,
         // which only the database's collation can join (#1625).
-        dialect.refuse_history_references_alike(&mut conn, &declared).await?;
+        system_versioning::refuse_history_references_alike(&dialect, &mut conn, &declared).await?;
         // And now that the default is known, an absent collation facing a
         // named one on a foreign key is decidable (#1247 review).
         let mismatched =

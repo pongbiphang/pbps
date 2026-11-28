@@ -553,8 +553,7 @@ pub(super) async fn refuse_moved_database_collation_with_session<D: crate::engin
     let Some(planned) = &plan.baseline.database_collation else {
         return Ok(());
     };
-    let now = session
-        .baseline_collation(conn)
+    let now = crate::engine::features::column_collations::database_default(session, conn)
         .await
         .context("cannot read the database's default collation")?;
     if now.as_deref() != Some(planned.as_str()) {

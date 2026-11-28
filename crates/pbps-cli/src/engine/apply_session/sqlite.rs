@@ -62,13 +62,6 @@ impl ApplySession for Sqlite {
     fn rename_targets(&self, names: &pbps_model::plan_names::PlanNames<'_>) -> Vec<RenameTarget> {
         pbps_db::impact::rename_targets(names, false)
     }
-    /// Does not exist on this engine in v0: `pbps_sqlite::validate` refuses
-    /// column collations as not built yet, and SQLite has no database-level
-    /// default column collation to compare against.
-    async fn baseline_collation(&self, conn: &mut Conn) -> Result<Option<String>, DbError> {
-        let _ = sqlite_conn(conn)?;
-        Ok(None)
-    }
     /// Exists in `pbps-sqlite` already: vets `predicate` against `table`
     /// through SQLite's authorizer without reading a row, returning the
     /// table's ordinary columns that `predicate` reads.
@@ -338,15 +331,6 @@ impl ApplySession for Sqlite {
             "SQLite has no permissions, grants or row-security policies",
         )
     }
-    /// Does not exist on this engine: SQLite has no system-versioned tables;
-    /// refuses if a plan asks about any.
-    async fn refuse_unsupported_temporal(
-        &self,
-        _conn: &mut Conn,
-        changes: &ChangeSet,
-    ) -> anyhow::Result<()> {
-        plan_session::sqlite::refuse_system_versioned(changes)
-    }
     /// Does not exist on this engine: SQLite has no roles, object owners or
     /// grants; refuses if a plan grants anything.
     fn owned_targets(
@@ -407,20 +391,6 @@ impl ApplySession for Sqlite {
             !routines.is_empty(),
             "SQLite has no stored routines, so SECURITY DEFINER checks do not apply",
         )
-    }
-    /// Does not exist on this engine: SQLite has no system-versioned tables or
-    /// history tables; refuses if any history names are asked about.
-    async fn taken_history_names(
-        &self,
-        _conn: &mut Conn,
-        _changes: &ChangeSet,
-        names: &[TableName],
-    ) -> anyhow::Result<Vec<TakenHistoryName>> {
-        refuse_if(
-            !names.is_empty(),
-            "SQLite has no system-versioned tables or history tables",
-        )?;
-        Ok(Vec::new())
     }
     /// Does not exist on this engine in v0: generated columns are refused by
     /// `pbps_sqlite::validate` as not built yet and SQLite has no exclusion
@@ -1195,9 +1165,11 @@ mod tests {
         let empty_ids = IdsFile::default();
 
         assert!(
-            now(dialect.baseline_collation(&mut conn))
-                .expect("ok")
-                .is_none()
+            now(features::column_collations::database_default(
+                &dialect, &mut conn
+            ))
+            .expect("ok")
+            .is_none()
         );
         assert!(!now(dialect.table_sites(&mut conn, &admission, &[])));
         assert!(

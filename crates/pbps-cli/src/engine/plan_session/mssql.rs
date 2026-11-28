@@ -59,67 +59,6 @@ pub(in crate::engine) fn external_role_renames() -> ExternalRoleRenames {
     }
 }
 
-pub(in crate::engine) async fn refuse_unknown_collations(
-    conn: &mut Conn,
-    schema: &Schema,
-) -> anyhow::Result<()> {
-    let names: Vec<String> = schema
-        .tables
-        .values()
-        .flat_map(|t| t.columns.values())
-        .filter_map(|c| c.collation.as_ref().map(|c| c.as_str().to_owned()))
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    let unknown = pbps_mssql::catalog::unknown_collations(conn, &names).await?;
-    if !unknown.is_empty() {
-        anyhow::bail!(
-            "this server has no collation named {}; a `COLLATE` naming it would be refused \
-             mid-apply",
-            unknown
-                .iter()
-                .map(|n| format!("`{n}`"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-    }
-    Ok(())
-}
-
-/// Refuses a declared filegroup the target cannot place the object on, by
-/// name and before any statement runs (#2813, DEC-2813.1): one it does not
-/// hold, one that is read-only, and one that is the database's default where
-/// the declaration would read back as none, which no plan could converge on.
-/// pbps never creates a filegroup, so none of these is something a later step
-/// of the plan supplies.
-pub(in crate::engine) async fn refuse_unknown_filegroups(
-    conn: &mut Conn,
-    schema: &Schema,
-) -> anyhow::Result<()> {
-    let declared = declared_filegroups(schema);
-    if declared.is_empty() {
-        return Ok(());
-    }
-    // Each distinct declared name is resolved by the engine, under the
-    // database's collation, so that what is accepted here is what `ON [fg]`
-    // will accept.
-    let mut names: Vec<&str> = declared.iter().map(|(_, fg, _)| fg.as_str()).collect();
-    names.sort_unstable();
-    names.dedup();
-    let found = pbps_mssql::catalog::filegroups_named(conn, &names).await?;
-    let held: std::collections::BTreeMap<&str, pbps_mssql::catalog::FilegroupRow> = names
-        .iter()
-        .copied()
-        .zip(found)
-        .filter_map(|(n, row)| Some((n, row?)))
-        .collect();
-    let problems = filegroup_problems(&declared, &held);
-    if !problems.is_empty() {
-        anyhow::bail!("{}", problems.join("\n"));
-    }
-    Ok(())
-}
-
 /// Every declared filegroup with where it is declared, and whether that
 /// object sits where its table does when it names none (`follows`): an object
 /// on the default filegroup reads back as none unless its table is elsewhere.
@@ -162,7 +101,7 @@ pub(in crate::engine) fn declared_filegroups(
     out
 }
 
-fn filegroup_problems(
+pub(in crate::engine) fn filegroup_problems(
     declared: &[(String, &pbps_model::Filegroup, bool)],
     held: &std::collections::BTreeMap<&str, pbps_mssql::catalog::FilegroupRow>,
 ) -> Vec<String> {
@@ -206,50 +145,6 @@ fn filegroup_problems(
         }
     }
     problems
-}
-
-pub(in crate::engine) async fn refuse_history_references_alike(
-    conn: &mut Conn,
-    schema: &Schema,
-    dialect: &dyn pbps_dialect::Dialect,
-) -> anyhow::Result<()> {
-    let histories: Vec<&TableName> = schema
-        .tables
-        .values()
-        .filter_map(|t| t.system_time.as_ref()?.versioning.as_ref())
-        .map(|v| &v.history)
-        .collect();
-    // A key to a history as written is the offline check's, already refused.
-    let referenced: BTreeSet<&TableName> = schema
-        .tables
-        .values()
-        .flat_map(|t| t.foreign_keys.values())
-        .map(|fk| &fk.references_table)
-        .filter(|r| !histories.contains(r))
-        .collect();
-    if histories.is_empty() || referenced.is_empty() {
-        return Ok(());
-    }
-    let names: Vec<TableName> = histories
-        .iter()
-        .copied()
-        .chain(referenced)
-        .cloned()
-        .collect();
-    let alike = pbps_mssql::catalog::object_names_alike(conn, &names).await?;
-    let problems = pbps_dialect::history_references_under(schema, dialect, |a, b| {
-        a == b
-            || alike
-                .iter()
-                .any(|(x, y)| (x == a && y == b) || (x == b && y == a))
-    });
-    if !problems.is_empty() {
-        anyhow::bail!(
-            "the declarations have a foreign key the engine refuses (13565):\n  {}",
-            problems.join("\n  ")
-        );
-    }
-    Ok(())
 }
 
 pub(in crate::engine) fn reconcile_cluster_roles() -> ConnectedCheck {
@@ -874,14 +769,6 @@ impl AsMut<RoutineAdmission> for PlanState {
 impl PlanSession for pbps_mssql::Mssql {
     type State = PlanState;
 
-    async fn compare_dependencies(
-        &self,
-        conn: &mut Conn,
-        declarations: &pbps_model::dependency::Dependencies,
-    ) -> anyhow::Result<pbps_model::dependency::PlannedDependencies> {
-        Ok(pbps_mssql::dependencies::compare(conn, declarations).await?)
-    }
-
     async fn seal_declared_type_pins(
         &self,
         _state: &mut PlanState,
@@ -931,30 +818,6 @@ impl PlanSession for pbps_mssql::Mssql {
         conn: &mut Conn,
     ) -> anyhow::Result<BTreeMap<pbps_model::RoleName, Vec<String>>> {
         Ok(pbps_mssql::catalog::role_owned_securables(conn).await?)
-    }
-
-    async fn refuse_unknown_collations(
-        &self,
-        conn: &mut Conn,
-        declared: &Schema,
-    ) -> anyhow::Result<()> {
-        refuse_unknown_collations(conn, declared).await
-    }
-
-    async fn refuse_history_references_alike(
-        &self,
-        conn: &mut Conn,
-        declared: &Schema,
-    ) -> anyhow::Result<()> {
-        refuse_history_references_alike(conn, declared, self).await
-    }
-
-    async fn refuse_unknown_filegroups(
-        &self,
-        conn: &mut Conn,
-        declared: &Schema,
-    ) -> anyhow::Result<()> {
-        refuse_unknown_filegroups(conn, declared).await
     }
 
     fn reconcile_cluster_roles(
