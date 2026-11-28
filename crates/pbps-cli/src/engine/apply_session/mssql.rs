@@ -241,36 +241,6 @@ impl ApplySession for pbps_mssql::Mssql {
             .await
             .map_err(DbError::Refused)
     }
-    async fn role_drop_facts(
-        &self,
-        conn: &mut Conn,
-    ) -> anyhow::Result<(
-        BTreeMap<pbps_model::RoleName, Vec<pbps_model::RoleName>>,
-        BTreeMap<pbps_model::RoleName, Vec<String>>,
-    )> {
-        let members = plan_session::mssql::role_members(conn)
-            .await
-            .context("cannot read the role memberships")?;
-        let owned = pbps_mssql::catalog::role_owned_securables(conn)
-            .await
-            .context("cannot read what the roles own")?;
-        Ok((members, owned))
-    }
-    async fn alike_role_names(
-        &self,
-        conn: &mut Conn,
-        names: &[&str],
-    ) -> anyhow::Result<Vec<(String, String)>> {
-        Ok(pbps_mssql::catalog::names_alike(conn, names).await?)
-    }
-    async fn principal_name_holders(
-        &self,
-        conn: &mut Conn,
-        names: &[&str],
-        vacated: &[&str],
-    ) -> anyhow::Result<Vec<(String, String, String)>> {
-        Ok(pbps_mssql::catalog::principals_holding(conn, names, vacated).await?)
-    }
     async fn rename_report(
         &self,
         conn: &mut Conn,

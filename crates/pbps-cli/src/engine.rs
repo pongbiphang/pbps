@@ -699,23 +699,6 @@ pub async fn read_rows(
         .await
 }
 
-/// Why the four role questions below refuse on PostgreSQL rather than answer.
-///
-/// A PostgreSQL role is the cluster's, so that dialect answers `false` to
-/// `manages_roles` and the differ builds no `CreateRole`, `RenameRole` or
-/// `DropRole` for it (DECISIONS 211). Each of these questions exists to clear
-/// one of those three statements before it runs, so on that engine there is
-/// never a plan to ask them for — and an arm that answered "none" would be an
-/// empty answer to a question that was never asked, which is the shape this
-/// tool refuses everywhere else.
-fn roles_are_the_clusters(question: &str) -> anyhow::Error {
-    anyhow::anyhow!(
-        "{question} is a question about a role this tool creates, renames or drops, and a \
-         PostgreSQL role is the cluster's: this dialect plans none of those statements \
-         (DECISIONS 211), so a plan that asks this was not built for this engine"
-    )
-}
-
 /// What [`refuse_created_name_occupants`] read of a PostgreSQL target: the
 /// name occupants the plan's names and moves meet, and the tables and views
 /// at the carried names.
@@ -3686,11 +3669,20 @@ mod tests {
     fn the_role_questions_refuse_on_postgres_rather_than_answer_none() {
         block_on(async {
             let mut conn = pg().await;
-            let session = pbps_pg::Postgres::new();
-            let alike = session.alike_role_names(&mut conn, &["a", "A"]).await;
-            let holding = session.principal_name_holders(&mut conn, &["a"], &[]).await;
-            let members = session.role_drop_facts(&mut conn).await;
-            let owned = session.role_owned_securables(&mut conn).await;
+            let dialect = pbps_pg::Postgres::new();
+            let alike =
+                features::database_principals::alike_role_names(&dialect, &mut conn, &["a", "A"])
+                    .await;
+            let holding = features::database_principals::principal_name_holders(
+                &dialect,
+                &mut conn,
+                &["a"],
+                &[],
+            )
+            .await;
+            let members = features::database_principals::role_drop_facts(&dialect, &mut conn).await;
+            let owned =
+                features::database_principals::role_owned_securables(&dialect, &mut conn).await;
             for (what, message) in [
                 ("names_alike", alike.err().map(|e| e.to_string())),
                 ("principals_holding", holding.err().map(|e| e.to_string())),

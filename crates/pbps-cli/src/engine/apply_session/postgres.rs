@@ -338,34 +338,6 @@ impl ApplySession for pbps_pg::Postgres {
             .await
             .map_err(DbError::Refused)
     }
-    async fn role_drop_facts(
-        &self,
-        _conn: &mut Conn,
-    ) -> anyhow::Result<(
-        BTreeMap<pbps_model::RoleName, Vec<pbps_model::RoleName>>,
-        BTreeMap<pbps_model::RoleName, Vec<String>>,
-    )> {
-        // A PostgreSQL role is the cluster's, so a plan for it drops none.
-        Err(roles_are_the_clusters("reading the role memberships"))
-            .context("cannot read the role memberships")
-    }
-    async fn alike_role_names(
-        &self,
-        _conn: &mut Conn,
-        _names: &[&str],
-    ) -> anyhow::Result<Vec<(String, String)>> {
-        Err(roles_are_the_clusters("comparing the declared role names"))
-    }
-    async fn principal_name_holders(
-        &self,
-        _conn: &mut Conn,
-        _names: &[&str],
-        _vacated: &[&str],
-    ) -> anyhow::Result<Vec<(String, String, String)>> {
-        Err(roles_are_the_clusters(
-            "reading which principals hold a name",
-        ))
-    }
     async fn rename_report(
         &self,
         conn: &mut Conn,

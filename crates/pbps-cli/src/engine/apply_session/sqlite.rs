@@ -10,7 +10,7 @@
 //!   calling thread through `Conn::sqlite()` (DEC-2950.17).
 
 use super::*;
-use crate::engine::plan_session::sqlite::{sqlite_conn, sqlite_has_no_roles};
+use crate::engine::plan_session::sqlite::sqlite_conn;
 use pbps_model::Change;
 use pbps_sqlite::dialect::Sqlite;
 
@@ -378,40 +378,6 @@ impl ApplySession for Sqlite {
             &plan.changes,
             pbps_sqlite::preflight::Stage::Apply,
         )
-    }
-    /// Does not exist on this engine: SQLite has no roles; refused rather than
-    /// answered empty because callers ask this only for a plan that drops a role.
-    async fn role_drop_facts(
-        &self,
-        _conn: &mut Conn,
-    ) -> anyhow::Result<(
-        BTreeMap<pbps_model::RoleName, Vec<pbps_model::RoleName>>,
-        BTreeMap<pbps_model::RoleName, Vec<String>>,
-    )> {
-        Err(sqlite_has_no_roles(
-            "reading role memberships and owned securables",
-        ))
-    }
-    /// Does not exist on this engine: SQLite has no roles; refused rather than
-    /// answered empty because callers ask this only for a plan creating or
-    /// renaming roles.
-    async fn alike_role_names(
-        &self,
-        _conn: &mut Conn,
-        _names: &[&str],
-    ) -> anyhow::Result<Vec<(String, String)>> {
-        Err(sqlite_has_no_roles("comparing declared role names"))
-    }
-    /// Does not exist on this engine: SQLite has no roles; refused rather than
-    /// answered empty because callers ask this only for a plan creating or
-    /// renaming roles.
-    async fn principal_name_holders(
-        &self,
-        _conn: &mut Conn,
-        _names: &[&str],
-        _vacated: &[&str],
-    ) -> anyhow::Result<Vec<(String, String, String)>> {
-        Err(sqlite_has_no_roles("reading which principals hold a name"))
     }
     /// Exists in `pbps-sqlite` already: reads the SQLite catalog inventory and
     /// classifies every referrer of a renamed table or column as carried or
@@ -1080,15 +1046,29 @@ mod tests {
         for (what, err) in [
             (
                 "role_drop_facts",
-                now(dialect.role_drop_facts(&mut conn)).unwrap_err(),
+                now(features::database_principals::role_drop_facts(
+                    &dialect, &mut conn,
+                ))
+                .unwrap_err(),
             ),
             (
                 "alike_role_names",
-                now(dialect.alike_role_names(&mut conn, &["a"])).unwrap_err(),
+                now(features::database_principals::alike_role_names(
+                    &dialect,
+                    &mut conn,
+                    &["a"],
+                ))
+                .unwrap_err(),
             ),
             (
                 "principal_name_holders",
-                now(dialect.principal_name_holders(&mut conn, &["a"], &[])).unwrap_err(),
+                now(features::database_principals::principal_name_holders(
+                    &dialect,
+                    &mut conn,
+                    &["a"],
+                    &[],
+                ))
+                .unwrap_err(),
             ),
         ] {
             assert!(

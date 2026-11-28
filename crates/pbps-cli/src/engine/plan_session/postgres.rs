@@ -1215,14 +1215,6 @@ impl PlanSession for pbps_pg::Postgres {
         ))
     }
 
-    async fn role_owned_securables(
-        &self,
-        _conn: &mut Conn,
-    ) -> anyhow::Result<BTreeMap<pbps_model::RoleName, Vec<String>>> {
-        // A PostgreSQL role is the cluster's, so a plan for it drops none.
-        Err(roles_are_the_clusters("reading what the roles own"))
-    }
-
     /// A staged plan's table-local name facts, read beside its schema facts.
     /// Identities map a renamed attaching table back to its current catalog
     /// name. Preserve the project's dialect and ordinary planning's unknown
@@ -1473,16 +1465,13 @@ impl PlanSession for pbps_pg::Postgres {
         declared: &Schema,
         recorded_ids: &IdsFile,
     ) -> anyhow::Result<ScheduleReads> {
-        // PostgreSQL plans no role drop (a role is the cluster's): the
-        // question refuses, as it always did, rather than answer "no members".
-        if defaults::drops_a_role(changes) {
-            return Err(roles_are_the_clusters("reading the role memberships")
-                .context("cannot read the role memberships"));
-        }
+        let role_members =
+            features::database_principals::role_members_before_schedule(self, conn, changes)
+                .await?;
         let enum_rebuild =
             enum_rebuild_dependents(conn, changes, Some(declared), recorded_ids).await?;
         Ok(ScheduleReads {
-            role_members: None,
+            role_members,
             enum_rebuild,
         })
     }

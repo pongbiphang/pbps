@@ -2025,3 +2025,22 @@ existing read position.
 The module has no `Absent`: no two engines give the same answer. The planning
 defaults `external_role_renames` and `cluster_roles` had SQLite as their only
 caller, so their text is SQLite's implementation now.
+
+<a id="dec-2798-26"></a>
+
+**DEC-2798.26. Database principals answer through
+`engine::features::Features` (#2798).** The role membership, ownership and
+principal-name questions leave `ApplySession` and `PlanSession`. Planning and
+apply ask the feature at their existing positions.
+
+- `database_principals` (`DatabasePrincipals`) has a `Mssql` implementation
+  that reads the catalog for roles the plan can create, rename or drop. Apply
+  reads membership before ownership. The name gate compares declared names
+  before asking which principals hold them.
+- `Postgres` and `Sqlite` keep their distinct refusals when asked about
+  database-managed roles. Only SQL Server declares `PRESENT = true`.
+
+`read_before_schedule` asks the feature for role memberships before the enum
+step. The feature asks the engine only when the plan drops a role, so the
+schedule still receives no membership facts for a plan that drops none.
+`read_before_schedule` and `schedule` keep assembling their existing inputs.

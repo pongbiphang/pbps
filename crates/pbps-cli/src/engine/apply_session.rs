@@ -9,7 +9,6 @@
 //! Staged apply, snapshot, baseline and bootstrap use the positions.
 use super::*;
 use crate::pins::{Approved, Check};
-use anyhow::Context as _;
 use pbps_dialect::routines::RoutineAdmission;
 
 mod mssql;
@@ -629,34 +628,6 @@ pub(crate) trait ApplySession: Features {
         conn: &mut Conn,
         plan: &pbps_model::SavedPlan,
     ) -> Result<EditionVerdict, anyhow::Error>;
-    /// The members and the owned securables of every user-defined role, for the
-    /// `DROP ROLE` that has to remove them first and that the engine will not
-    /// run over an owner (ADR-0005). Required: an engine whose roles are not
-    /// this tool's to drop refuses by name, and an empty answer from one never
-    /// asked would read as "no member, owns nothing".
-    async fn role_drop_facts(
-        &self,
-        conn: &mut Conn,
-    ) -> anyhow::Result<(
-        BTreeMap<pbps_model::RoleName, Vec<pbps_model::RoleName>>,
-        BTreeMap<pbps_model::RoleName, Vec<String>>,
-    )>;
-    /// Among `names`, the pairs the database reads as one name (DECISIONS 123).
-    /// Required, for the reason of [`Self::role_drop_facts`].
-    async fn alike_role_names(
-        &self,
-        conn: &mut Conn,
-        names: &[&str],
-    ) -> anyhow::Result<Vec<(String, String)>>;
-    /// The database principals holding any of `names`, except the ones this plan
-    /// vacates (DECISIONS 118, 119). Required, for the reason of
-    /// [`Self::role_drop_facts`].
-    async fn principal_name_holders(
-        &self,
-        conn: &mut Conn,
-        names: &[&str],
-        vacated: &[&str],
-    ) -> anyhow::Result<Vec<(String, String, String)>>;
     /// What a rename touches, read from the engine's own catalog.
     async fn rename_report(
         &self,
