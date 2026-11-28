@@ -54,24 +54,6 @@ impl ApplySession for pbps_pg::Postgres {
         .await?;
         Ok(())
     }
-    async fn vet_introduced(
-        &self,
-        conn: &mut Conn,
-        admission: &RoutineAdmission,
-        change: &pbps_model::Change,
-    ) -> anyhow::Result<()> {
-        pbps_pg::table_expressions::vet_change(
-            conn,
-            admission,
-            pbps_db::TransactionOwner::CallersTransaction,
-            pbps_pg::table_expressions::Moment::Statement,
-            change,
-        )
-        .await
-        .and_then(pbps_pg::table_expressions::Vetted::admitted)
-        .map_err(anyhow::Error::msg)?;
-        Ok(())
-    }
     async fn vet_declared_type(
         &self,
         conn: &mut Conn,
@@ -281,32 +263,6 @@ impl ApplySession for pbps_pg::Postgres {
         plan_session::postgres::refuse_published_unlogged(conn, &plan.changes, &plan.ids).await?;
         Ok(plan_session::postgres::edition_verdict())
     }
-    async fn table_sites(
-        &self,
-        conn: &mut Conn,
-        admission: &RoutineAdmission,
-        changes: &[pbps_model::PlannedChange],
-    ) -> bool {
-        let mut table_unjudged = false;
-        for planned in changes {
-            match vet_table_expressions(
-                conn,
-                admission,
-                pbps_db::TransactionOwner::OwnTransaction,
-                pbps_pg::table_expressions::Moment::Early,
-                &planned.change,
-            )
-            .await
-            {
-                Ok(pbps_pg::table_expressions::Vetted::Admitted) => {}
-                // Not judged, however it came about: refused, or unbound here.
-                Ok(pbps_pg::table_expressions::Vetted::Unjudged(_)) | Err(_) => {
-                    table_unjudged |= pbps_pg::table_expressions::probed(&planned.change);
-                }
-            }
-        }
-        table_unjudged
-    }
     /// PostgreSQL requires a pin for every declared type and compares each with
     /// the database.
     async fn declared_type_replay(
@@ -452,14 +408,6 @@ impl ApplySession for pbps_pg::Postgres {
         target: &RenameTarget,
     ) -> Result<ImpactReport, ImpactError> {
         pbps_pg::impact::rename_impact(conn, target).await
-    }
-    async fn conversions(
-        &self,
-        conn: &mut Conn,
-        admission: &RoutineAdmission,
-        changes: &[pbps_model::PlannedChange],
-    ) -> anyhow::Result<BTreeSet<pbps_model::ColumnRef>> {
-        plan_session::postgres::vet_conversions(conn, admission, changes).await
     }
     async fn removed_name_matches(
         &self,

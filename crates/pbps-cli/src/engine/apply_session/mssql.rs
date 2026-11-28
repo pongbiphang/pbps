@@ -33,16 +33,6 @@ impl ApplySession for pbps_mssql::Mssql {
     ) -> anyhow::Result<()> {
         Ok(())
     }
-    /// SQL Server binds no table expression this way (see
-    /// [`ApplySession::table_sites`]), so none of its statements introduces one.
-    async fn vet_introduced(
-        &self,
-        _conn: &mut Conn,
-        _admission: &RoutineAdmission,
-        _change: &pbps_model::Change,
-    ) -> anyhow::Result<()> {
-        Ok(())
-    }
     /// SQL Server declares no type, so no statement leaves one to compare.
     async fn vet_declared_type(
         &self,
@@ -205,15 +195,6 @@ impl ApplySession for pbps_mssql::Mssql {
         // at plan time exists to prevent (ADR-0003).
         Ok(plan_session::mssql::edition_verdict(conn, &plan.changes).await?)
     }
-    /// SQL Server binds no table expression this way, so none is left unjudged.
-    async fn table_sites(
-        &self,
-        _conn: &mut Conn,
-        _admission: &RoutineAdmission,
-        _changes: &[pbps_model::PlannedChange],
-    ) -> bool {
-        false
-    }
     /// SQL Server has no declared-type pin, so there is nothing to check.
     async fn declared_type_replay(
         &self,
@@ -333,15 +314,6 @@ impl ApplySession for pbps_mssql::Mssql {
         target: &RenameTarget,
     ) -> Result<ImpactReport, ImpactError> {
         pbps_mssql::impact::rename_impact(conn, target).await
-    }
-    /// SQL Server records no conversion expression to vet.
-    async fn conversions(
-        &self,
-        _conn: &mut Conn,
-        _admission: &RoutineAdmission,
-        _changes: &[pbps_model::PlannedChange],
-    ) -> anyhow::Result<BTreeSet<pbps_model::ColumnRef>> {
-        Ok(BTreeSet::new())
     }
     async fn removed_name_matches(
         &self,

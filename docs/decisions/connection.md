@@ -1955,3 +1955,30 @@ where they called the method.
 
 It is apart from DEC-2798.21 only because the two together passed the size
 limit of one change.
+
+<a id="dec-2798-23"></a>
+
+**DEC-2798.23. Table expressions and conversions answer through
+`engine::features::Features` (#2798).** `ApplySession::table_sites`,
+`ApplySession::vet_introduced` and `ApplySession::conversions` leave the session
+trait and the engine implementations. Plan and apply call the feature functions
+at their existing positions.
+
+- `table_expressions` (`TableExpressions`) owns PostgreSQL's advisory notes,
+  pre-flight vetting and statement-time checks. SQL Server and SQLite name
+  `Absent`, which answers `false` for pre-flight and `Ok(())` before a statement.
+  Its generic planning guard refuses new table expressions with the existing
+  default wording. The SQL Server and SQLite planning overrides continue to
+  omit table-expression vetting.
+- `conversions` (`Conversions`) owns PostgreSQL's conversion binder. Its
+  planning review defers binding errors to apply. SQL Server names `Absent`,
+  which returns an empty set during apply and supplies the existing generic
+  planning refusal. SQL Server's planning override continues to vet guarded
+  drops alone. `Sqlite` keeps its own `USING` refusal at both positions and
+  declares `PRESENT = false`. Only PostgreSQL declares `PRESENT = true` for
+  either feature.
+
+`vet_plan_sites`, `requirement` and `check_drop_requirement` stay on the session
+traits because every engine vets guarded requirements. The generic planning
+position checks the drop guard before the optional conversion and table
+expression checks.

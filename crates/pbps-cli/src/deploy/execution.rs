@@ -4,6 +4,7 @@
 use super::*;
 use crate::engine::ApplySession as _;
 use crate::engine::apply_session::Execution;
+use crate::engine::features::{conversions, table_expressions};
 
 /// What this plan implies about the data, asked of the engine (SPEC §7.5).
 ///
@@ -54,9 +55,7 @@ pub(crate) async fn run_probes_observed(
     let mark = admission.mark();
     let selected = crate::engine::apply_session::selected(conn.driver());
     let immutable = pbps_cli::with_plan_dialect!(&selected, |session| {
-        session
-            .conversions(conn, admission, names.changes())
-            .await?
+        conversions::vet(session, conn, admission, names.changes()).await?
     });
     for (index, step) in names.changes().iter().enumerate() {
         let Some(guard) = &step.drop_guard else {
@@ -84,7 +83,7 @@ pub(crate) async fn run_probes_observed(
     // before the plan creates what it uses, is left to the check just before its
     // statement; the probes that would run it are skipped, not run unjudged.
     let table_unjudged = pbps_cli::with_plan_dialect!(&selected, |session| {
-        session.table_sites(conn, admission, names.changes()).await
+        table_expressions::table_sites(session, conn, admission, names.changes()).await
     });
     if table_unjudged || admission.relied_since(mark) {
         // Plan time, and a conversion or requirement is admitted only by the

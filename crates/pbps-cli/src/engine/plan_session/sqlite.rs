@@ -668,7 +668,7 @@ impl PlanSession for Sqlite {
     /// plus neutral drop-requirement vetting: SQLite has no stored routines a
     /// table expression can call, so a `DEFAULT`, a `CHECK` or a partial-index
     /// `WHERE` predicate has nothing to vet. A recorded `USING` conversion is
-    /// refused by name via [`ApplySession::conversions`]. Any `drop_guard`
+    /// refused by name via [`features::conversions::vet`]. Any `drop_guard`
     /// runs through [`vet_drop_requirements`] and [`ApplySession::requirement`],
     /// binding each predicate through SQLite's authorizer and refusing plans
     /// that drop, rename or retype a column a requirement reads.
@@ -681,9 +681,8 @@ impl PlanSession for Sqlite {
     ) -> anyhow::Result<()> {
         let _ = sqlite_conn(conn)?;
         vet_drop_requirements(self, conn, &state.admission, names).await?;
-        self.conversions(conn, &state.admission, names.changes())
-            .await?;
-        Ok(())
+        features::conversions::review_plan_sites(self, conn, &state.admission, names.changes())
+            .await
     }
 
     /// Does not exist on this engine (roles, grants, revokes, row-security
