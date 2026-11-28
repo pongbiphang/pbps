@@ -240,6 +240,7 @@ fn a_constraint_trigger_releases_its_own_and_its_clones_constraint_slots() {
             None,
             &owners,
             before,
+            pbps_diff::order::slots::Unknowns::Listed,
         )
         .unwrap();
         assert_eq!(
@@ -262,7 +263,8 @@ fn a_constraint_trigger_releases_its_own_and_its_clones_constraint_slots() {
                     &Postgres::new(),
                     None,
                     &owners,
-                    before
+                    before,
+                    pbps_diff::order::slots::Unknowns::Listed
                 )
                 .unwrap()
                 .0
@@ -399,6 +401,7 @@ fn an_arriving_partition_claims_a_constraint_clone_only_until_its_parent_release
                 None,
                 &owners,
                 base,
+                pbps_diff::order::slots::Unknowns::Listed,
             )
             .unwrap();
             if was && will && check == "audit" {

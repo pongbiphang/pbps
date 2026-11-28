@@ -232,6 +232,7 @@ fn independent_replay_rejects_premature_analysis_and_final_name_claims() {
         Some(prepared.names()),
         &owners,
         before,
+        pbps_diff::order::slots::Unknowns::Listed,
     )
     .unwrap();
     assert!(skipped.is_empty());

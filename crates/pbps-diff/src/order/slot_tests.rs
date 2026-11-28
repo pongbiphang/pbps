@@ -21,7 +21,7 @@ use pbps_model::{
 
 use super::edges::Baseline;
 use super::slots::{
-    Skipped, SlotEdge, SlotEffects, SlotViolation, Slots, analyse, carried, edges, verify,
+    Skipped, SlotEdge, SlotEffects, SlotViolation, Slots, Unknowns, analyse, carried, edges, verify,
 };
 
 /// An engine that renames across schemas in two statements, through the
@@ -224,6 +224,17 @@ impl Plan {
         dialect: &(impl Dialect + ?Sized),
         facts: Option<&CatalogFacts>,
     ) -> (Vec<SlotViolation>, Vec<Skipped>, usize) {
+        self.run_keeping(order, dialect, facts, Unknowns::Listed)
+    }
+
+    /// [`Plan::run`], keeping the unanswered comparisons as `unknowns` says.
+    fn run_keeping(
+        &self,
+        order: &[usize],
+        dialect: &(impl Dialect + ?Sized),
+        facts: Option<&CatalogFacts>,
+        unknowns: Unknowns,
+    ) -> (Vec<SlotViolation>, Vec<Skipped>, usize) {
         let logical = Operations::of_plan(&self.logical, ModuleEdits::InPlace);
         let names = PlanNames::of(&self.logical, &self.after_ids).unwrap();
         let owners = PlanOwners::new(names, &self.before_ids, &self.after_ids);
@@ -237,8 +248,16 @@ impl Plan {
         };
         let ops = crate::order::reordered_operations(&logical, order);
         let slots = analyse(ops.as_slice(), &owners, before, dialect);
-        let (violations, skipped) =
-            verify(ops.as_slice(), &slots, dialect, facts, &owners, before).unwrap();
+        let (violations, skipped) = verify(
+            ops.as_slice(),
+            &slots,
+            dialect,
+            facts,
+            &owners,
+            before,
+            unknowns,
+        )
+        .unwrap();
         // The effects' replay on the same order: what the slots add to it.
         let fx: Vec<_> = ops
             .iter()
@@ -641,7 +660,16 @@ fn a_claim_on_an_intermediate_name_held_at_that_statement_is_refused() {
         fx.intermediate.clear();
     }
     let slots = slots.with_effects(rows);
-    let (unguarded, _) = verify(ops.as_slice(), &slots, &exact, None, &owners, before).unwrap();
+    let (unguarded, _) = verify(
+        ops.as_slice(),
+        &slots,
+        &exact,
+        None,
+        &owners,
+        before,
+        Unknowns::Listed,
+    )
+    .unwrap();
     assert!(unguarded.is_empty(), "{unguarded:?}");
 }
 
@@ -705,6 +733,48 @@ fn spellings_the_catalog_reports_alike_are_one_slot() {
         exact.is_empty() && skipped.is_empty(),
         "{exact:?} {skipped:?}"
     );
+}
+
+/// A caller that reads the verdict alone drops the comparisons no fact
+/// answers (#3122). The verdict is the same in every order and with or
+/// without the catalog's facts: a claim on a name the catalog reports alike
+/// is still refused.
+#[test]
+fn a_verdict_only_replay_drops_unanswered_comparisons_and_keeps_its_verdict() {
+    let plan = Plan::new(
+        &[("ab", "app.Ab"), ("cd", "app.cd")],
+        &[("cd", "app.ab")],
+        vec![
+            drop_table("ab", "app.Ab"),
+            rename_table("cd", "app.cd", "app.ab"),
+        ],
+    );
+    let collated = Slotted { exact: false };
+    let key = |n: &str| SlotKey {
+        namespace: Namespace::Relations("app".into()),
+        name: n.into(),
+    };
+    let alike = CatalogFacts {
+        compared: ["Ab", "ab", "cd"].into_iter().map(key).collect(),
+        alike: [(key("Ab"), key("ab"))].into_iter().collect(),
+        ..CatalogFacts::default()
+    };
+    for order in [[0, 1], [1, 0]] {
+        for facts in [None, Some(&alike)] {
+            let (listed, _, _) = plan.run(&order, &collated, facts);
+            let (dropped, skipped, _) =
+                plan.run_keeping(&order, &collated, facts, Unknowns::Dropped);
+            assert_eq!(dropped, listed, "{order:?} {facts:?}");
+            assert!(skipped.is_empty(), "{order:?}: {skipped:?}");
+        }
+    }
+    let (wrong, _, _) = plan.run_keeping(&[1, 0], &collated, Some(&alike), Unknowns::Dropped);
+    assert_eq!(held(&wrong), ["held app.ab", "edge app.Ab"], "{wrong:?}");
+
+    // Negative: the listed replay of the same order without facts still
+    // names the comparison it could not make.
+    let (_, skipped, _) = plan.run(&[1, 0], &collated, None);
+    assert_eq!(skipped.len(), 1, "{skipped:?}");
 }
 
 /// The evidence orders a name's first holder before every other claim, and
@@ -1516,7 +1586,18 @@ fn an_unreadable_baseline_name_reaches_the_catalog_and_replay_refusals_with_its_
     let slots = analyse(ops.as_slice(), &plan_owners, before, &dialect);
     // The control: the same plan over readable names gives both answers.
     assert!(carried(ops.as_slice(), &facts, &plan_owners, before, &dialect).is_ok());
-    assert!(verify(ops.as_slice(), &slots, &dialect, None, &plan_owners, before).is_ok());
+    assert!(
+        verify(
+            ops.as_slice(),
+            &slots,
+            &dialect,
+            None,
+            &plan_owners,
+            before,
+            Unknowns::Listed
+        )
+        .is_ok()
+    );
 
     let unreadable = |error: OwnerError| Unreadable {
         inner: &plan_owners,
@@ -1536,7 +1617,16 @@ fn an_unreadable_baseline_name_reaches_the_catalog_and_replay_refusals_with_its_
         Some(broken.clone())
     );
     assert_eq!(
-        verify(ops.as_slice(), &slots, &dialect, None, &owners, before).err(),
+        verify(
+            ops.as_slice(),
+            &slots,
+            &dialect,
+            None,
+            &owners,
+            before,
+            Unknowns::Listed
+        )
+        .err(),
         Some(broken.clone())
     );
     let findings = judge_slots(
@@ -1562,7 +1652,18 @@ fn an_unreadable_baseline_name_reaches_the_catalog_and_replay_refusals_with_its_
         spelling: Spelling::Base,
     });
     assert!(carried(ops.as_slice(), &facts, &undeclared, before, &dialect).is_ok());
-    assert!(verify(ops.as_slice(), &slots, &dialect, None, &undeclared, before).is_ok());
+    assert!(
+        verify(
+            ops.as_slice(),
+            &slots,
+            &dialect,
+            None,
+            &undeclared,
+            before,
+            Unknowns::Listed
+        )
+        .is_ok()
+    );
 }
 
 #[test]
@@ -1637,6 +1738,7 @@ fn a_non_carrier_with_an_unreadable_key_leaves_catalog_movement_and_collisions_u
             Some(&facts),
             &owners,
             before,
+            Unknowns::Listed,
         )
         .unwrap()
         .0

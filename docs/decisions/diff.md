@@ -10871,3 +10871,33 @@ it keeps).
 *Amended by [DEC-3079.1](resolver.md#dec-3079-1): the resolver's transitions no
 longer count an adopting partition's tree as the statement's; what the engine
 keeps for the addition is admitted at the closing check, on any partition.*
+
+<a id="dec-3122-1"></a>
+
+**DEC-3122.1. A name-slot replay read for its verdict alone does not list the
+comparisons it could not make (#3122; refines DEC-1964.2).**
+
+DEC-1964.2 records a comparison no fact answers as skipped, and it fails
+nothing. On an engine that compares names by a collation and with no catalog
+facts, every two names in one namespace are such a comparison. The list then
+grows with the square of the plan: one entry for each pair of names, of the
+order of twelve million for 5,000 new tables. Four of its six callers threw
+the list away.
+
+`slots::verify` takes `Unknowns`. `Listed` keeps the list, as before, for the
+two readers that use it: the debug observer, which prints each entry as a note,
+and the rebuild verifier, which refuses on any. `Dropped` is for a caller that
+reads the violations alone: the final stage (DEC-2993.11), the scheduler's
+type-slot check, the connected type-slot check of `pbps-cli`, and the SQLite
+inventory's name check. The violations are the same in both modes.
+
+The obvious alternative was an index of the held names, so that a claim looks
+up its equals instead of scanning every holder. Dropping the list was enough on
+its own. On the release fixture of PR #3117, the 5,000-step sparse plan's slot
+replay fell from 6.0 to 0.45 seconds and its peak memory from 7.0 GiB to 90 MiB.
+The chain plan's replay fell from 5.9 to 0.14 seconds. The scan that remains is
+cheap, so the index would add a structure for little gain.
+
+Pinned by
+`a_verdict_only_replay_drops_unanswered_comparisons_and_keeps_its_verdict` and,
+for the listed mode, `spellings_the_catalog_reports_alike_are_one_slot`.

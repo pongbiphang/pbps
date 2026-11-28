@@ -553,6 +553,7 @@ fn catalog_facts_decides_every_ascii_case_pair_with_zero_skipped_and_keeps_non_a
         Some(&facts),
         &owners,
         before,
+        pbps_diff::order::slots::Unknowns::Listed,
     )
     .expect("verify");
     assert!(violations.is_empty(), "{violations:?}");
@@ -578,6 +579,7 @@ fn catalog_facts_decides_every_ascii_case_pair_with_zero_skipped_and_keeps_non_a
         Some(&facts),
         &rev_owners,
         before,
+        pbps_diff::order::slots::Unknowns::Listed,
     )
     .expect("verify");
     assert!(

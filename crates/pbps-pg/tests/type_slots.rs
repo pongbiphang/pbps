@@ -147,6 +147,7 @@ fn check(
         Some(facts),
         &owners,
         before,
+        pbps_diff::order::slots::Unknowns::Listed,
     )
     .unwrap()
     .0

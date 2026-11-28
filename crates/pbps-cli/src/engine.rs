@@ -778,6 +778,7 @@ impl NameFacts {
             Some(&slots),
             &owners,
             before,
+            pbps_diff::order::slots::Unknowns::Dropped,
         )?
         .0
         {
