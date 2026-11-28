@@ -344,32 +344,6 @@ impl ApplySession for Sqlite {
             "SQLite has no grants or revokes",
         )
     }
-    /// Does not exist on this engine: SQLite has no cluster roles; refuses if
-    /// any are named.
-    async fn absent_cluster_roles(
-        &self,
-        _conn: &mut Conn,
-        named: &BTreeSet<pbps_model::RoleName>,
-    ) -> anyhow::Result<Vec<pbps_model::RoleName>> {
-        refuse_if(!named.is_empty(), "SQLite has no cluster roles")?;
-        Ok(Vec::new())
-    }
-    /// Does not exist on this engine: SQLite has no cluster roles; refuses if
-    /// any are missing.
-    fn refuse_missing_cluster_roles(&self, missing: &[pbps_model::RoleName]) -> anyhow::Result<()> {
-        refuse_if(!missing.is_empty(), "SQLite has no cluster roles")
-    }
-    /// Does not exist on this engine: SQLite has no cluster roles; answers
-    /// `not_applicable` when no role rename is declared and refuses naming
-    /// SQLite when one is.
-    async fn external_roles(
-        &self,
-        _conn: &mut Conn,
-        recorded: &IdsFile,
-        declared: &IdsFile,
-    ) -> anyhow::Result<ExternalRoleRenames> {
-        plan_session::defaults::external_role_renames("SQLite", recorded, declared)
-    }
     /// Exists in `pbps-sqlite` already: checks existing SQLite catalog drop
     /// blockers inside the caller's transaction through the same function as
     /// [`PlanSession::check_final_order`].
@@ -1089,10 +1063,12 @@ mod tests {
                 .is_none()
         );
         assert!(
-            now(dialect.external_roles(&mut conn, &empty_ids, &empty_ids))
-                .expect("ok")
-                .renames
-                .is_empty()
+            now(features::cluster_roles::external_role_renames(
+                &dialect, &mut conn, &empty_ids, &empty_ids,
+            ))
+            .expect("ok")
+            .renames
+            .is_empty()
         );
 
         // Negative: foreign engine features refuse naming SQLite.

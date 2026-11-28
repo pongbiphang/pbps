@@ -2,7 +2,7 @@
 //! share around the statements they run.
 
 use super::*;
-use crate::engine::features::data_triggers;
+use crate::engine::features::{cluster_roles, data_triggers};
 
 /// What the operator asked `apply` to do, as typed.
 pub struct ApplyRequest<'a> {
@@ -257,10 +257,10 @@ pub(super) async fn apply_under_lock<D: crate::engine::ApplySession>(
         .map_err(anyhow::Error::msg)?;
     pbps_diff::identity::search_renames_bound(&plan.changes, &original_ids)
         .map_err(anyhow::Error::msg)?;
-    let role_renames = dialect
-        .external_roles(conn, &original_ids, &plan.ids)
-        .await?
-        .renames;
+    let role_renames =
+        cluster_roles::external_role_renames(dialect, conn, &original_ids, &plan.ids)
+            .await?
+            .renames;
     let pinned_managed = pinned_managed(&entry.snapshot, &plan.changes, &plan.ids);
     if plan.changes.is_empty()
         && original_ids.roles == plan.ids.roles

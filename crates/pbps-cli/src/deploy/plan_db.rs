@@ -3,7 +3,8 @@
 use super::*;
 use crate::engine::PlanSession as _;
 use crate::engine::features::{
-    column_collations, cross_database, data_triggers, extensions, filegroups, system_versioning,
+    cluster_roles, column_collations, cross_database, data_triggers, extensions, filegroups,
+    system_versioning,
 };
 use pbps_diff::order::finish;
 
@@ -386,11 +387,11 @@ pub(super) async fn plan_db_selected(
             .await?;
         let mut findings = checkout_findings;
 
-        let role_renames =
-            dialect
-                .external_role_renames(&mut conn, &entry.snapshot.ids, &resolved.ids)
-                .await?
-                .renames;
+        let role_renames = cluster_roles::external_role_renames(
+            &dialect, &mut conn, &entry.snapshot.ids, &resolved.ids,
+        )
+        .await?
+        .renames;
         let recorded_snapshot = entry.snapshot.clone();
         rename_snapshot_roles(&mut entry.snapshot, &role_renames);
         let recorded_ids = role_scope(&entry.snapshot.ids, &resolved.ids, dialect.as_ref());
@@ -622,7 +623,8 @@ pub(super) async fn plan_db_selected(
         // principal must be planned onto the new one, not rejected as drift.
         // Newly managed roles also start from their actual grants. Both sets
         // remain in the pinned baseline and the differ's input (421).
-        let missing_roles = dialect.reconcile_cluster_roles(
+        let missing_roles = cluster_roles::reconcile_cluster_roles(
+            &dialect,
             &recorded_snapshot.ids,
             &recorded_ids,
             &role_renames,
@@ -1067,10 +1069,11 @@ pub(super) async fn plan_db_selected(
             dialect
                 .check_names_against_catalog(&mut plan_state, &mut conn, &mut cs, frame, staged)
                 .await?;
-            let rename_evidence = dialect
-                .external_role_renames(&mut conn, &recorded_snapshot.ids, &resolved.ids)
-                .await?
-                .check;
+            let rename_evidence = cluster_roles::external_role_renames(
+                &dialect, &mut conn, &recorded_snapshot.ids, &resolved.ids,
+            )
+            .await?
+            .check;
             // First, so that what it adds is held to every check after it: a
             // view this plan now drops and recreates takes `before_a_rebuild`
             // like one the declarations edit (#314, ADR-0009 §4).

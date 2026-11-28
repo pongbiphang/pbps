@@ -5,6 +5,7 @@
 //! no defaults in stable Rust, so adding a feature stops compilation at every
 //! engine until it answers.
 
+pub(crate) mod cluster_roles;
 pub(crate) mod column_collations;
 pub(crate) mod conversions;
 pub(crate) mod cross_database;
@@ -39,6 +40,7 @@ pub(crate) trait Features:
     type Conversions: conversions::Feature<Self>;
     type TableExpressions: table_expressions::Feature<Self>;
     type Extensions: extensions::Feature<Self>;
+    type ClusterRoles: cluster_roles::Feature<Self>;
 }
 
 impl Features for pbps_pg::Postgres {
@@ -54,6 +56,7 @@ impl Features for pbps_pg::Postgres {
     type Conversions = conversions::Postgres;
     type TableExpressions = table_expressions::Postgres;
     type Extensions = extensions::Postgres;
+    type ClusterRoles = cluster_roles::Postgres;
 }
 
 impl Features for pbps_mssql::Mssql {
@@ -69,6 +72,7 @@ impl Features for pbps_mssql::Mssql {
     type Conversions = conversions::Absent;
     type TableExpressions = table_expressions::Absent;
     type Extensions = extensions::Absent;
+    type ClusterRoles = cluster_roles::Mssql;
 }
 
 impl Features for pbps_sqlite::dialect::Sqlite {
@@ -84,4 +88,5 @@ impl Features for pbps_sqlite::dialect::Sqlite {
     type Conversions = conversions::Sqlite;
     type TableExpressions = table_expressions::Absent;
     type Extensions = extensions::Absent;
+    type ClusterRoles = cluster_roles::Sqlite;
 }

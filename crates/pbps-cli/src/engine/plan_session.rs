@@ -329,21 +329,6 @@ pub(crate) trait PlanSession: Features {
         defaults::type_review(self.name(), trusted, pin_routines).map(|_| ())
     }
 
-    /// Confirms, per external cluster-role rename the declarations make, that
-    /// the rename is complete. The pipeline uses the renames; the row is kept
-    /// for the position inside the planning transaction that repeats the step.
-    ///
-    /// Neutral (and `not_applicable`) when no role is renamed; refuses when
-    /// one is and the engine has no step for it.
-    async fn external_role_renames(
-        &self,
-        _conn: &mut Conn,
-        recorded: &IdsFile,
-        declared: &IdsFile,
-    ) -> anyhow::Result<ExternalRoleRenames> {
-        defaults::external_role_renames(self.name(), recorded, declared)
-    }
-
     /// Asks the engine how it reads every declared value (DECISIONS 101, 106).
     /// Required: every engine reads back what it stores, and there is no
     /// neutral answer to what that is.
@@ -377,25 +362,6 @@ pub(crate) trait PlanSession: Features {
         conn: &mut Conn,
         names: &BTreeSet<String>,
     ) -> Result<BTreeMap<String, Option<String>>, DbError>;
-
-    /// Reconciles incoming and renamed cluster roles against the read the
-    /// baseline checksum was computed from, inserting what it found into
-    /// `expected`. Not an `async fn`: it asks no further question of the
-    /// database, by design (a second query could approve a role that arrived
-    /// after the read).
-    ///
-    /// `not_applicable` when no role is incoming or renamed; refuses when one
-    /// is and the engine has no step to check it exists.
-    fn reconcile_cluster_roles(
-        &self,
-        recorded: &IdsFile,
-        queried: &IdsFile,
-        renames: &BTreeMap<pbps_model::RoleName, pbps_model::RoleName>,
-        _live: &Schema,
-        _expected: &mut Schema,
-    ) -> anyhow::Result<ConnectedCheck> {
-        defaults::cluster_roles(self.name(), recorded, queried, renames)
-    }
 
     /// The dialect a staged plan is made with: the attaching identities
     /// observed under their current names, before the differ chooses their
@@ -1135,46 +1101,6 @@ pub(crate) mod defaults {
         )
     }
 
-    pub(crate) fn external_role_renames(
-        engine: &'static str,
-        recorded: &IdsFile,
-        declared: &IdsFile,
-    ) -> anyhow::Result<ExternalRoleRenames> {
-        anyhow::ensure!(
-            recorded.role_renames(declared).next().is_none(),
-            "rename_evidence: {engine} has no step that confirms an external cluster-role rename"
-        );
-        Ok(ExternalRoleRenames {
-            renames: BTreeMap::new(),
-            check: not_applicable(
-                engine,
-                "rename_evidence",
-                "no external cluster-role rename is declared",
-            ),
-        })
-    }
-
-    /// The roles `reconcile_cluster_roles` checks: incoming or renamed ones.
-    pub(crate) fn cluster_roles(
-        engine: &'static str,
-        recorded: &IdsFile,
-        queried: &IdsFile,
-        renames: &BTreeMap<pbps_model::RoleName, pbps_model::RoleName>,
-    ) -> anyhow::Result<ConnectedCheck> {
-        anyhow::ensure!(
-            !queried.roles.values().any(|name| {
-                renames.values().any(|to| to == name)
-                    || !recorded.roles.values().any(|old| old == name)
-            }),
-            "missing_roles: {engine} has no step that checks that a declared cluster role exists"
-        );
-        Ok(not_applicable(
-            engine,
-            "missing_roles",
-            "no cluster role is incoming or renamed",
-        ))
-    }
-
     pub(crate) fn rebuild_hints(
         engine: &str,
         base: &Schema,
@@ -1733,7 +1659,10 @@ pub(crate) mod defaults {
 
 #[cfg(test)]
 mod tests {
+    use super::sqlite::test_support::{TempDb, now};
     use super::*;
+    use crate::engine::features::cluster_roles;
+    use pbps_sqlite::dialect::Sqlite;
 
     const THIRD: &str = "thirdsql";
 
@@ -1792,17 +1721,25 @@ mod tests {
 
     #[test]
     fn no_role_rename_gets_a_not_applicable_row_naming_the_engine() {
+        let (_tmp, mut conn) = TempDb::create();
         let ids = IdsFile::default();
-        let answer = defaults::external_role_renames(THIRD, &ids, &ids).unwrap();
+        let answer = now(cluster_roles::external_role_renames(
+            &Sqlite::default(),
+            &mut conn,
+            &ids,
+            &ids,
+        ))
+        .unwrap();
         assert!(answer.renames.is_empty());
         assert_eq!(answer.check.name, "rename_evidence");
         assert_eq!(answer.check.status, "not_applicable");
-        assert_eq!(answer.check.engine, THIRD);
-        assert!(answer.check.message.contains(THIRD));
+        assert_eq!(answer.check.engine, "SQLite");
+        assert!(answer.check.message.contains("SQLite"));
     }
 
     #[test]
     fn a_declared_role_rename_is_refused_by_an_engine_with_no_evidence_step() {
+        let (_tmp, mut conn) = TempDb::create();
         let uid = role_uid();
         let mut recorded = IdsFile::default();
         recorded
@@ -1810,33 +1747,46 @@ mod tests {
             .insert(uid.clone(), pbps_model::RoleName::new("old"));
         let mut declared = IdsFile::default();
         declared.roles.insert(uid, pbps_model::RoleName::new("new"));
-        let message = refusal(defaults::external_role_renames(THIRD, &recorded, &declared));
+        let message = refusal(now(cluster_roles::external_role_renames(
+            &Sqlite::default(),
+            &mut conn,
+            &recorded,
+            &declared,
+        )));
         assert!(
-            message.contains(THIRD) && message.contains("rename"),
+            message.contains("SQLite") && message.contains("rename"),
             "{message}"
         );
     }
 
     #[test]
     fn an_incoming_cluster_role_is_refused_and_none_is_not_applicable() {
+        let dialect = Sqlite::default();
         let recorded = IdsFile::default();
         let mut queried = IdsFile::default();
-        let none = defaults::cluster_roles(THIRD, &recorded, &queried, &BTreeMap::new()).unwrap();
+        let live = Schema::default();
+        let mut expected = Schema::default();
+        let reconcile = |recorded: &IdsFile, queried: &IdsFile, expected: &mut Schema| {
+            cluster_roles::reconcile_cluster_roles(
+                &dialect,
+                recorded,
+                queried,
+                &BTreeMap::new(),
+                &live,
+                expected,
+            )
+        };
+        let none = reconcile(&recorded, &queried, &mut expected).unwrap();
         assert_eq!(
             (none.name, none.status, none.engine),
-            ("missing_roles", "not_applicable", THIRD)
+            ("missing_roles", "not_applicable", "SQLite")
         );
         queried
             .roles
             .insert(role_uid(), pbps_model::RoleName::new("app"));
-        let message = refusal(defaults::cluster_roles(
-            THIRD,
-            &recorded,
-            &queried,
-            &BTreeMap::new(),
-        ));
+        let message = refusal(reconcile(&recorded, &queried, &mut expected));
         assert!(
-            message.contains(THIRD) && message.contains("cluster role"),
+            message.contains("SQLite") && message.contains("cluster role"),
             "{message}"
         );
         // A role the recorded state already holds is neither incoming nor renamed.
@@ -1844,7 +1794,7 @@ mod tests {
         recorded
             .roles
             .insert(role_uid(), pbps_model::RoleName::new("app"));
-        defaults::cluster_roles(THIRD, &recorded, &queried, &BTreeMap::new()).unwrap();
+        reconcile(&recorded, &queried, &mut expected).unwrap();
     }
 
     #[test]

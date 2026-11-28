@@ -222,14 +222,6 @@ impl ApplySession for pbps_pg::Postgres {
     fn rename_targets(&self, names: &pbps_model::plan_names::PlanNames<'_>) -> Vec<RenameTarget> {
         pbps_pg::impact::rename_targets(names)
     }
-    async fn external_roles(
-        &self,
-        conn: &mut Conn,
-        recorded: &IdsFile,
-        declared: &IdsFile,
-    ) -> anyhow::Result<ExternalRoleRenames> {
-        plan_session::postgres::external_role_renames(conn, recorded, declared).await
-    }
     async fn drop_blockers(
         &self,
         conn: &mut Conn,
@@ -345,27 +337,6 @@ impl ApplySession for pbps_pg::Postgres {
         pbps_pg::drop_requirements::check(conn, admission, guard)
             .await
             .map_err(DbError::Refused)
-    }
-    /// PostgreSQL's roles belong to the cluster, so they are asked.
-    async fn absent_cluster_roles(
-        &self,
-        conn: &mut Conn,
-        named: &BTreeSet<pbps_model::RoleName>,
-    ) -> anyhow::Result<Vec<pbps_model::RoleName>> {
-        Ok(pbps_pg::roles::missing_roles(conn, &named.iter().collect()).await?)
-    }
-    fn refuse_missing_cluster_roles(&self, missing: &[pbps_model::RoleName]) -> anyhow::Result<()> {
-        if !missing.is_empty() {
-            anyhow::bail!(
-                "{}",
-                missing
-                    .iter()
-                    .map(|name| pbps_pg::roles::refuse_missing(name).to_string())
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            );
-        }
-        Ok(())
     }
     async fn role_drop_facts(
         &self,

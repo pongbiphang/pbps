@@ -4,7 +4,9 @@
 use super::*;
 use crate::engine::ApplySession as _;
 use crate::engine::PlanSession as _;
-use crate::engine::features::{column_collations, definer_safety, filegroups, system_versioning};
+use crate::engine::features::{
+    cluster_roles, column_collations, definer_safety, filegroups, system_versioning,
+};
 use pbps_diff::order::finish;
 
 /// `pbps bootstrap` — build the whole schema from the declarations.
@@ -634,7 +636,10 @@ pub(super) async fn bootstrap_async(
                 // Unsupported grants are outside role.grants, so an apparently
                 // empty role is not proof that the database is empty (110).
                 refuse_unexpressible(&existing.scoped, &target.label, "bootstrap again")?;
-                dialect.refuse_missing_cluster_roles(&existing.scoped.missing_roles)?;
+                cluster_roles::refuse_missing_cluster_roles(
+                    &dialect,
+                    &existing.scoped.missing_roles,
+                )?;
                 // This command builds what it grants on, so the role running it
                 // owns every object the declarations name. A grant to that role
                 // is the impossible line a connected plan is refused for, and
@@ -742,7 +747,7 @@ pub(super) async fn bootstrap_async(
                     dialect.as_ref(),
                     "bootstrap",
                 )?;
-                dialect.refuse_missing_cluster_roles(&built.missing_roles)?;
+                cluster_roles::refuse_missing_cluster_roles(&dialect, &built.missing_roles)?;
                 // And it can take one back. `ddl_command_end` fires on `GRANT`
                 // and on `REVOKE` (measured), so a trigger already in the
                 // database can reverse what this build just settled about

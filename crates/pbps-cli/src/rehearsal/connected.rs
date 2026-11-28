@@ -14,6 +14,7 @@
 use super::{
     Base, Execution, Rejected, all_statements, local_statements, lower_from_empty, rehearse_in,
 };
+use crate::engine::features::cluster_roles;
 use crate::resolution::{Entry, Refused};
 use pbps_cli::resolver::server::scratch::rehearse::{Roles, with_session};
 use pbps_cli::resolver::server::{Error, ProduceError};
@@ -112,13 +113,12 @@ async fn refuse_absent_roles(
     conn: &mut Conn,
     named: &std::collections::BTreeSet<pbps_model::RoleName>,
 ) -> anyhow::Result<()> {
-    use crate::engine::ApplySession as _;
     let selected = crate::engine::apply_session::selected(conn.driver());
-    pbps_cli::with_plan_dialect!(&selected, |session| {
-        // SQL Server's roles and users are the database's own, so its session
-        // finds none absent and has no cluster to ask (DEC-2379.3).
-        let absent = session.absent_cluster_roles(conn, named).await?;
-        session.refuse_missing_cluster_roles(&absent)
+    pbps_cli::with_plan_dialect!(&selected, |dialect| {
+        // SQL Server's roles and users are the database's own, so it finds
+        // none absent and has no cluster to ask (DEC-2379.3).
+        let absent = cluster_roles::absent_cluster_roles(dialect, conn, named).await?;
+        cluster_roles::refuse_missing_cluster_roles(dialect, &absent)
     })
 }
 

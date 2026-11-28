@@ -2005,3 +2005,23 @@ at the same positions.
 SQLite's combined refusal for type and package changes. `prove_plan_pins`
 stays with declared types and provider pins because it proves those pins
 against package evidence after sealing.
+
+<a id="dec-2798-25"></a>
+
+**DEC-2798.25. Cluster roles answer through `engine::features::Features`
+(#2798).** The presence and external rename questions leave `ApplySession`
+and `PlanSession`. Both sessions use one rename evidence question at each
+existing read position.
+
+- `cluster_roles` (`ClusterRoles`) has a `Postgres` implementation that reads
+  cluster roles and confirms external renames. Reconciliation uses the same
+  catalog read that the baseline checksum used. A second read could accept a
+  role absent from the pinned baseline.
+- `Mssql` keeps the `not_applicable` rows explaining that the typed plan creates
+  and renames database roles. `Sqlite` keeps its empty answers, its
+  `not_applicable` rows and its refusals when an input needs cluster roles.
+  Only PostgreSQL declares `PRESENT = true`.
+
+The module has no `Absent`: no two engines give the same answer. The planning
+defaults `external_role_renames` and `cluster_roles` had SQLite as their only
+caller, so their text is SQLite's implementation now.

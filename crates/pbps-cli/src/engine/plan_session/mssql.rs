@@ -47,18 +47,6 @@ pub(in crate::engine) fn type_input_routines(
     }
 }
 
-pub(in crate::engine) fn external_role_renames() -> ExternalRoleRenames {
-    ExternalRoleRenames {
-        renames: BTreeMap::new(),
-        check: ConnectedCheck {
-            name: "rename_evidence",
-            engine: "SQL Server",
-            status: "not_applicable",
-            message: "SQL Server renames database roles through the typed plan; external cluster-role rename evidence does not apply".into(),
-        },
-    }
-}
-
 /// Every declared filegroup with where it is declared, and whether that
 /// object sits where its table does when it names none (`follows`): an object
 /// on the default filegroup reads back as none unless its table is elsewhere.
@@ -145,15 +133,6 @@ pub(in crate::engine) fn filegroup_problems(
         }
     }
     problems
-}
-
-pub(in crate::engine) fn reconcile_cluster_roles() -> ConnectedCheck {
-    ConnectedCheck {
-        name: "missing_roles",
-        engine: "SQL Server",
-        status: "not_applicable",
-        message: "SQL Server creates and renames database roles through the typed plan; the external cluster-role presence check does not apply".into(),
-    }
 }
 
 /// The planner's half of #314 on SQL Server, where a connected plan is
@@ -760,15 +739,6 @@ impl PlanSession for pbps_mssql::Mssql {
         Ok(())
     }
 
-    async fn external_role_renames(
-        &self,
-        _conn: &mut Conn,
-        _recorded: &IdsFile,
-        _declared: &IdsFile,
-    ) -> anyhow::Result<ExternalRoleRenames> {
-        Ok(external_role_renames())
-    }
-
     async fn misspelt(
         &self,
         _state: &PlanState,
@@ -797,17 +767,6 @@ impl PlanSession for pbps_mssql::Mssql {
         conn: &mut Conn,
     ) -> anyhow::Result<BTreeMap<pbps_model::RoleName, Vec<String>>> {
         Ok(pbps_mssql::catalog::role_owned_securables(conn).await?)
-    }
-
-    fn reconcile_cluster_roles(
-        &self,
-        _recorded: &IdsFile,
-        _queried: &IdsFile,
-        _renames: &BTreeMap<pbps_model::RoleName, pbps_model::RoleName>,
-        _live: &Schema,
-        _expected: &mut Schema,
-    ) -> anyhow::Result<ConnectedCheck> {
-        Ok(reconcile_cluster_roles())
     }
 
     /// Adds to `hints` the facts about the target that planning a type or an

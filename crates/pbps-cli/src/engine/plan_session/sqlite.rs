@@ -761,26 +761,6 @@ impl PlanSession for Sqlite {
         Ok(Vec::new())
     }
 
-    async fn external_role_renames(
-        &self,
-        _conn: &mut Conn,
-        recorded: &IdsFile,
-        declared: &IdsFile,
-    ) -> anyhow::Result<ExternalRoleRenames> {
-        defaults::external_role_renames("SQLite", recorded, declared)
-    }
-
-    fn reconcile_cluster_roles(
-        &self,
-        recorded: &IdsFile,
-        queried: &IdsFile,
-        renames: &BTreeMap<pbps_model::RoleName, pbps_model::RoleName>,
-        _live: &Schema,
-        _expected: &mut Schema,
-    ) -> anyhow::Result<ConnectedCheck> {
-        defaults::cluster_roles("SQLite", recorded, queried, renames)
-    }
-
     fn rehearsal_course(
         &self,
         _scratch_available: bool,
