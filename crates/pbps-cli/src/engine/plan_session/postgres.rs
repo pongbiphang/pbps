@@ -136,64 +136,6 @@ pub(in crate::engine) async fn type_input_routines(
     Ok(pbps_pg::type_refs::input_routines(conn, within, &references, &admission).await?)
 }
 
-pub(in crate::engine) async fn external_role_renames(
-    conn: &mut Conn,
-    recorded: &IdsFile,
-    declared: &IdsFile,
-) -> anyhow::Result<ExternalRoleRenames> {
-    let mut renames = BTreeMap::new();
-    for (from, to) in recorded.role_renames(declared) {
-        let evidence = pbps_pg::roles::rename_evidence(conn, from, to).await?;
-        if let Some(error) = pbps_pg::roles::refuse_rename(from, to, evidence) {
-            anyhow::bail!("rename_evidence (PostgreSQL): {error}");
-        }
-        renames.insert(from.clone(), to.clone());
-    }
-    let check = ConnectedCheck {
-        name: "rename_evidence",
-        engine: "PostgreSQL",
-        status: "passed",
-        message: format!(
-            "{} external cluster-role rename(s) confirmed complete",
-            renames.len()
-        ),
-    };
-    Ok(ExternalRoleRenames { renames, check })
-}
-
-/// Reconcile only incoming and renamed cluster roles against the same read
-/// used for the baseline checksum. A second presence query could approve a
-/// role that arrived after that read, while the saved baseline still lacks it.
-pub(in crate::engine) fn reconcile_cluster_roles(
-    recorded: &IdsFile,
-    queried: &IdsFile,
-    renames: &BTreeMap<pbps_model::RoleName, pbps_model::RoleName>,
-    live: &Schema,
-    expected: &mut Schema,
-) -> anyhow::Result<ConnectedCheck> {
-    let mut checked = 0;
-    for to in queried.roles.values().filter(|name| {
-        renames.values().any(|to| to == *name) || !recorded.roles.values().any(|old| old == *name)
-    }) {
-        let Some(role) = live.roles.get(to) else {
-            anyhow::bail!(
-                "missing_roles (PostgreSQL): declared cluster role `{to}` is missing; create or rename it first, then plan again",
-                to = to.shown(),
-            );
-        };
-        expected.roles.insert(to.clone(), role.clone());
-        checked += 1;
-    }
-    Ok(ConnectedCheck {
-        name: "missing_roles",
-        engine: "PostgreSQL",
-        status: "passed",
-        message: format!(
-            "{checked} incoming or renamed cluster role(s) present in the queried baseline"
-        ),
-    })
-}
-
 /// Refuses a name this plan creates that a PostgreSQL relation-namespace
 /// entry outside the catalog inventory already holds (#951). SQL Server's
 /// `sys.objects` walk also orders the plan, so it runs after every pass that
@@ -1247,15 +1189,6 @@ impl PlanSession for pbps_pg::Postgres {
         Ok(())
     }
 
-    async fn external_role_renames(
-        &self,
-        conn: &mut Conn,
-        recorded: &IdsFile,
-        declared: &IdsFile,
-    ) -> anyhow::Result<ExternalRoleRenames> {
-        external_role_renames(conn, recorded, declared).await
-    }
-
     async fn misspelt(
         &self,
         state: &PlanState,
@@ -1288,21 +1221,6 @@ impl PlanSession for pbps_pg::Postgres {
     ) -> anyhow::Result<BTreeMap<pbps_model::RoleName, Vec<String>>> {
         // A PostgreSQL role is the cluster's, so a plan for it drops none.
         Err(roles_are_the_clusters("reading what the roles own"))
-    }
-
-    /// Reconcile only incoming and renamed cluster roles against the same read
-    /// used for the baseline checksum. A second presence query could approve a
-    /// role that arrived after that read, while the saved baseline still lacks
-    /// it.
-    fn reconcile_cluster_roles(
-        &self,
-        recorded: &IdsFile,
-        queried: &IdsFile,
-        renames: &BTreeMap<pbps_model::RoleName, pbps_model::RoleName>,
-        live: &Schema,
-        expected: &mut Schema,
-    ) -> anyhow::Result<ConnectedCheck> {
-        reconcile_cluster_roles(recorded, queried, renames, live, expected)
     }
 
     /// A staged plan's table-local name facts, read beside its schema facts.

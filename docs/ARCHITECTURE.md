@@ -86,14 +86,14 @@ pbps-cli       clap, diagnostic output, the deployment commands, exec hooks.
 - Optional connected capabilities (`data_triggers`, `column_collations`,
   `filegroups`, `cross_database`, `system_versioning`, `generated_columns`,
   `row_security`, `module_replacement`, `definer_safety`, `table_expressions`,
-  `conversions` and `extensions`) live as modules under `pbps-cli`'s
+  `conversions`, `extensions` and `cluster_roles`) live as modules under `pbps-cli`'s
   `engine::features`, declared as one associated type per feature on
-  `engine::features::Features` (DEC-2798.19 to DEC-2798.24).
+  `engine::features::Features` (DEC-2798.19 to DEC-2798.25).
   Each feature module owns its trait, any per-transaction guard or state, the
-  per-engine implementations, a zero-sized `Absent` marker, and the free
-  functions planning and apply call. Every engine selects its own implementation
-  when its checks or reported answers are distinct, and selects `Absent` when
-  the shared answer fits. The compiler requires an explicit selection for
+  per-engine implementations, and the free functions planning and apply call.
+  Every engine selects its own implementation when its checks or reported
+  answers are distinct, and selects a zero-sized `Absent` marker when the
+  shared answer fits. The compiler requires an explicit selection for
   every feature. The next optional capability goes in a new module under
   `engine::features/` with a new associated type on `Features`.
 - `pbps-sqlite` depends on `pbps-db`, `pbps-dialect` and `pbps-diff` (the

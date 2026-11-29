@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::engine::apply_session::Execution;
+use crate::engine::features::cluster_roles;
 
 /// A staged apply: one logical change, run statement by statement outside a
 /// transaction, with each completion recorded (ADR-0003 decision 2).
@@ -54,10 +55,10 @@ pub(super) async fn apply_staged_under_lock<D: crate::engine::ApplySession>(
         .map_err(anyhow::Error::msg)?;
     pbps_diff::identity::search_renames_bound(&plan.changes, &original_ids)
         .map_err(anyhow::Error::msg)?;
-    let role_renames = dialect
-        .external_roles(conn, &original_ids, &plan.ids)
-        .await?
-        .renames;
+    let role_renames =
+        cluster_roles::external_role_renames(dialect, conn, &original_ids, &plan.ids)
+            .await?
+            .renames;
     rename_snapshot_roles(&mut entry.snapshot, &role_renames);
     let externals = external_uids(&entry.snapshot, &plan.changes);
 

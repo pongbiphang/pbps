@@ -161,7 +161,7 @@ pub(crate) trait ApplySession: Features {
             Some(&opening.baseline.declared.overlay(opening.before)),
         )
         .await?;
-        self.external_roles(conn, opening.original_ids, &plan.ids)
+        features::cluster_roles::external_role_renames(self, conn, opening.original_ids, &plan.ids)
             .await?;
         self.check_module_dependents(conn, plan, opening.scoped, &plan.ids, opening.recorded_ids)
             .await?;
@@ -200,7 +200,7 @@ pub(crate) trait ApplySession: Features {
             Absent::Refused,
         )
         .await?;
-        self.external_roles(conn, original_ids, &plan.ids).await?;
+        features::cluster_roles::external_role_renames(self, conn, original_ids, &plan.ids).await?;
         Ok(())
     }
     /// The census again, where the plan runs: a dependent that appeared on an
@@ -622,32 +622,6 @@ pub(crate) trait ApplySession: Features {
         ids: &IdsFile,
         unrevocable: &[pbps_db::catalog::Unrevocable],
     ) -> anyhow::Result<()>;
-    /// Which of `named` the engine's cluster no longer has, in the order the
-    /// names come. The refusal that prints them is
-    /// [`Self::refuse_missing_cluster_roles`].
-    ///
-    /// Required: an engine whose roles belong to a cluster must ask it, and an
-    /// empty answer from one never asked would read as "every role exists".
-    async fn absent_cluster_roles(
-        &self,
-        conn: &mut Conn,
-        named: &BTreeSet<pbps_model::RoleName>,
-    ) -> anyhow::Result<Vec<pbps_model::RoleName>>;
-    /// Refuses the cluster roles a bootstrap's plan names that the cluster no
-    /// longer has. Bootstrap can build database roles, but a cluster role must
-    /// already exist and still exist when its successful snapshot is recorded.
-    /// Required: an engine that was never asked must not read as one whose
-    /// roles are all the database's own.
-    fn refuse_missing_cluster_roles(&self, missing: &[pbps_model::RoleName]) -> anyhow::Result<()>;
-    /// Cluster-owned identities move before pbps plans their database grants;
-    /// the rename evidence this reads is the engine's. Required: an engine that
-    /// was never asked must not read as one with no role to move.
-    async fn external_roles(
-        &self,
-        conn: &mut Conn,
-        recorded: &IdsFile,
-        declared: &IdsFile,
-    ) -> anyhow::Result<ExternalRoleRenames>;
     /// Predicts existing table, column and key `DROP` dependencies in the
     /// caller's transaction. The other engine's rename reader does not answer
     /// this question (issue 254). Required, for the reason of

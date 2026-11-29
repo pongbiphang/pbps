@@ -164,14 +164,6 @@ impl ApplySession for pbps_mssql::Mssql {
     fn rename_targets(&self, names: &pbps_model::plan_names::PlanNames<'_>) -> Vec<RenameTarget> {
         pbps_mssql::impact::rename_targets(names)
     }
-    async fn external_roles(
-        &self,
-        _conn: &mut Conn,
-        _recorded: &IdsFile,
-        _declared: &IdsFile,
-    ) -> anyhow::Result<ExternalRoleRenames> {
-        Ok(plan_session::mssql::external_role_renames())
-    }
     async fn drop_blockers(
         &self,
         conn: &mut Conn,
@@ -248,23 +240,6 @@ impl ApplySession for pbps_mssql::Mssql {
         Box::pin(pbps_mssql::drop_requirements::check(conn, guard))
             .await
             .map_err(DbError::Refused)
-    }
-    /// Missing database roles are created by the SQL Server typed plan, and no
-    /// role of this engine belongs to a cluster.
-    fn refuse_missing_cluster_roles(
-        &self,
-        _missing: &[pbps_model::RoleName],
-    ) -> anyhow::Result<()> {
-        Ok(())
-    }
-    /// SQL Server's roles and users are the database's own, so there is no
-    /// cluster to ask (DEC-2379.3).
-    async fn absent_cluster_roles(
-        &self,
-        _conn: &mut Conn,
-        _named: &BTreeSet<pbps_model::RoleName>,
-    ) -> anyhow::Result<Vec<pbps_model::RoleName>> {
-        Ok(Vec::new())
     }
     async fn role_drop_facts(
         &self,
