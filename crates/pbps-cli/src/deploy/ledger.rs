@@ -317,6 +317,17 @@ pub fn cmd_verify(project: &Project, target: &Target, json: bool) -> anyhow::Res
     Ok(())
 }
 
+/// What `snapshot` says, without `--force`, to a database it has no recorded
+/// state for, whether the ledger is empty or absent.
+fn never_recorded(label: &str) -> String {
+    format!(
+        "pbps has never recorded a state for `{}`.\n\
+         Adopt it deliberately with `pbps baseline --reason ...`, or `--force` to record it as \
+         it stands.",
+        pbps_model::escape::Escaped(label)
+    )
+}
+
 /// `pbps snapshot` — record the current state, refusing to bless a difference.
 pub fn cmd_snapshot(project: &Project, target: &Target, force: bool) -> anyhow::Result<()> {
     let operator = crate::operator(project.root())?;
@@ -326,6 +337,12 @@ pub fn cmd_snapshot(project: &Project, target: &Target, force: bool) -> anyhow::
 
     db::runtime()?.block_on(async {
         let mut conn = db::connect(target).await?;
+        // Before the lock, which creates the ledger's tables: refused under it,
+        // a database with no ledger was left holding them, empty (DEC-3096.2).
+        // `--force` records the first state, so it takes the lock as before.
+        if !force && !crate::engine::is_initialized(&mut conn).await? {
+            bail!(never_recorded(&target.label));
+        }
         crate::engine::lock(&mut conn, &operator).await?;
         let result = async {
             let ids = crate::engine::installation_ids(&mut conn, &ids).await?;
@@ -373,15 +390,9 @@ pub fn cmd_snapshot(project: &Project, target: &Target, force: bool) -> anyhow::
                     );
                 }
                 Ok(Some(_)) => {}
-                // Taking the lock initializes the tables, so a first snapshot
-                // is now represented by an empty ledger rather than
-                // `NotInitialized`. It remains an adoption decision.
-                Ok(None) if !force => bail!(
-                    "pbps has never recorded a state for `{}`.\n\
-                     Adopt it deliberately with `pbps baseline --reason ...`, or `--force` to \
-                     record it as it stands.",
-                    pbps_model::escape::Escaped(&target.label)
-                ),
+                // A ledger with no entries: a first snapshot is an adoption
+                // decision, as for a database with no ledger at all.
+                Ok(None) if !force => bail!(never_recorded(&target.label)),
                 Ok(None) => {}
                 Err(e) => return Err(e.into()),
             }

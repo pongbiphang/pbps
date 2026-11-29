@@ -870,6 +870,41 @@ fn the_non_transactional_refusal_shows_the_sql_escaped() {
     );
 }
 
+/// DEC-3096.2: the refusal of an apply on a database with no ledger names the
+/// state the plan was made against, both causes, and that nothing changed.
+#[test]
+fn the_missing_ledger_refusal_names_both_causes_and_escapes_what_it_quotes() {
+    let text =
+        super::missing_ledger_refusal("prod", &pbps_model::Text::new("prod as queried (entry #3)"));
+    for phrase in [
+        "`prod` has no pbps ledger",
+        "prod as queried (entry #3)",
+        "removed after the plan was made",
+        "not the database the plan was made against",
+        "Nothing was changed",
+        "pbps diff",
+        "pbps baseline --reason",
+    ] {
+        assert!(text.contains(phrase), "missing {phrase:?} in {text}");
+    }
+    // Negative: a label or a baseline holding control characters is shown
+    // escaped, never raw.
+    let hostile = "prod\u{1b}[31m\u{202e}";
+    let text = super::missing_ledger_refusal(
+        hostile,
+        &pbps_model::Text::new(format!("{hostile} as queried")),
+    );
+    assert!(!text.contains(hostile), "{text:?}");
+    assert!(
+        !text.chars().any(|c| c.is_control() && c != '\n'),
+        "{text:?}"
+    );
+    assert!(
+        text.contains(&pbps_model::escape::Escaped(hostile).to_string()),
+        "{text:?}"
+    );
+}
+
 #[test]
 fn verify_keeps_the_recorded_entry_and_distinguishes_its_absence_from_emptiness() {
     let entry = pbps_db::LedgerEntry {

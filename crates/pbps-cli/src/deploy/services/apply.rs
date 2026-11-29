@@ -3,7 +3,7 @@ use super::Attempt;
 use crate::db::{self, Target};
 use crate::deploy::{
     ApplyRequest, Deployment, apply_staged_under_lock, apply_under_lock, record_failed_apply,
-    reject_non_transactional,
+    refuse_missing_ledger, reject_non_transactional,
 };
 use crate::engine::ApplySession as _;
 use anyhow::{Context as _, bail};
@@ -148,6 +148,11 @@ pub(in crate::deploy) async fn apply_async(
 
         let (result, released) = Box::pin(async {
             let mut conn = db::connect(target).await?;
+
+            // First, before anything can write: the lock below creates the
+            // ledger's tables, so a database whose ledger is gone is refused
+            // here or not at all (DEC-3096.2).
+            refuse_missing_ledger(&mut conn, &plan.baseline, &target.label).await?;
 
             // This capability is constant for the connection and needs no ledger
             // lock. Check before any writes, including staged resumes.

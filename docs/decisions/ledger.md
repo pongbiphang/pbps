@@ -1391,3 +1391,18 @@ Rejected:
 - **Requiring the field from now on.** A snapshot without it is every snapshot written so far, and the hand-written ones in tests and documents. Refusing them buys nothing the build fingerprint does not already refuse.
 - **Setting the field where each snapshot is recorded.** One forgotten site writes a snapshot that every reader accepts on any engine; an argument cannot be forgotten.
 - **A new kind of unreadable entry for the ledger row.** It would be one more arm in every place that reports an unreadable entry, for a case that is corruption and is already reported as such.
+
+<a id="dec-3096-2"></a>
+
+**DEC-3096.2. `apply` asks whether the database has a ledger before it takes the lock, and refuses there when it has none (#3096).** Taking the lock creates the ledger's tables. An apply used to ask for the latest entry only after that. On a database whose ledger had been dropped, as an ORM's push or migrate drops the tables it does not know, the apply found the tables the lock had just made, empty, refused as "a ledger but no entries", and left them behind. Measured on SQLite, PostgreSQL 18 and SQL Server 17: afterwards `status` said "the ledger exists but has no entries", a state the refused apply had made.
+
+- **The question is the one every ledger read already asks:** whether the state table answers (`is_initialized`). It is asked right after connecting, before any other check of the connection, because the lock is the first statement that can write.
+- **The refusal says what the evidence shows, and no more.** Every plan `apply` accepts was made against a state a ledger recorded (its origin is a database). So a target with no ledger has lost it since, or is not the database the plan was made against. The message names both, quotes the plan's baseline, says that nothing was changed, and gives the two ways on: restore the database, or check it with `pbps diff` and start the history again with `pbps baseline`.
+- **Only the state table decides.** A database that lost only its lock table still applies, and the lock creates it as on first use. Nothing recorded is lost there.
+- **The same for every engine.** The check sits in the apply service, not in an engine: all three create the ledger's tables in the lock.
+- **`snapshot` without `--force` asks the same question first.** Its refusal of a database with no recorded state had the same effect. With `--force` it records the first state, so it takes the lock and makes the ledger as before. The other commands that take the lock create the ledger on purpose (`bootstrap`, `baseline`) or already ask first (`state record-data-work`). `state prune` and `unlock` create nothing.
+
+Rejected:
+- **Asking under the lock, as before, and dropping the tables the lock made.** The refusal would then delete tables, and a concurrent bootstrap's tables look the same.
+- **A lock that does not create the tables.** `bootstrap` and `baseline` take the lock on a database with no ledger and need it to create them.
+- **Telling the two causes apart.** Nothing in the target says which happened, and nothing outside it is kept (#3096 decided against new storage).
