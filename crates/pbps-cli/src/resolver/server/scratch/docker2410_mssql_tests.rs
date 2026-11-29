@@ -368,6 +368,16 @@ async fn a_sql_server_container_another_sweep_removes_before_its_inspect_passes_
         let other = format!("{:032x}", rand::random::<u128>());
         let report = swept_alone(&other, token, Duration::from_secs(300)).await;
         assert!(!exists(name), "the other run's sweep left it: {report:?}");
+        // Absence alone does not say who removed it: the paused sweep times its
+        // probe out and could do so itself. Only the other sweep's own report of
+        // the removal makes this the race the test is about.
+        assert!(
+            report
+                .groups
+                .iter()
+                .any(|g| g.removed.iter().any(|r| r.names == [name.to_owned()])),
+            "the other run's sweep did not remove it: {report:?}"
+        );
     })
     .await;
     assert!(!inspected, "the container was gone before its inspect");
