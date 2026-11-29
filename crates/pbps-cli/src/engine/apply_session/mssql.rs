@@ -8,12 +8,6 @@ impl ApplySession for pbps_mssql::Mssql {
     fn evidence<'s>(&self, state: &'s Self::State) -> &'s Transaction<Self> {
         state
     }
-    fn retained_comparison<'s>(
-        &self,
-        _state: &'s Self::State,
-    ) -> Option<&'s dyn pbps_dialect::RetainedComparison> {
-        None
-    }
     /// SQL Server does not emit a staged attach's temporary CHECK.
     async fn recover_failed_validation(
         &self,
@@ -42,27 +36,6 @@ impl ApplySession for pbps_mssql::Mssql {
         _pins: &[pbps_model::DeclaredTypePin],
         _changes: &ChangeSet,
         _executed: &[pbps_dialect::Statement],
-    ) -> anyhow::Result<()> {
-        Ok(())
-    }
-    async fn hold_retained(
-        &self,
-        _state: &mut Self::State,
-        _conn: &mut Conn,
-        changes: &ChangeSet,
-        _authored: Option<&Schema>,
-    ) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            pbps_model::retained::expressions(changes).next().is_none(),
-            "retained expressions require PostgreSQL"
-        );
-        Ok(())
-    }
-    async fn verify_retained(
-        &self,
-        _state: &mut Self::State,
-        _conn: &mut Conn,
-        _after: &Schema,
     ) -> anyhow::Result<()> {
         Ok(())
     }

@@ -399,24 +399,6 @@ pub(crate) trait PlanSession: Features {
     /// (#1460). Required: it applies to every plan, so no value is neutral.
     fn computed_column_screen(&self) -> pbps_diff::Screen;
 
-    /// Asks the resolver's scratch to compare the expressions a plan retains
-    /// by parse tree, and records the answers in `hints`.
-    ///
-    /// Neutral for an engine that compares them as text.
-    #[allow(clippy::too_many_arguments)]
-    async fn retained_expression_hints(
-        &self,
-        _scratch: Option<&mut crate::resolution::Entry<'_>>,
-        _conn: &mut Conn,
-        _target: &crate::db::Target,
-        _before: pbps_diff::Side<'_>,
-        _after: pbps_diff::Side<'_>,
-        _read_back: &Schema,
-        _hints: &mut pbps_model::Hints,
-    ) -> anyhow::Result<()> {
-        Ok(())
-    }
-
     /// Asks the resolver's scratch which of a table's indexes each attach
     /// takes, from the two relations as the planning read found them, and
     /// records the answers in `hints` (DEC-1671.2).

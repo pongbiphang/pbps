@@ -18,6 +18,7 @@ pub(crate) mod generated_columns;
 pub(crate) mod grant_safety;
 pub(crate) mod module_replacement;
 pub(crate) mod permission_support;
+pub(crate) mod retained_expressions;
 pub(crate) mod row_security;
 pub(crate) mod system_versioning;
 pub(crate) mod table_expressions;
@@ -47,6 +48,7 @@ pub(crate) trait Features:
     type DatabasePrincipals: database_principals::Feature<Self>;
     type PermissionSupport: permission_support::Feature<Self>;
     type GrantSafety: grant_safety::Feature<Self>;
+    type RetainedExpressions: retained_expressions::Feature<Self>;
 }
 
 impl Features for pbps_pg::Postgres {
@@ -66,6 +68,7 @@ impl Features for pbps_pg::Postgres {
     type DatabasePrincipals = database_principals::Postgres;
     type PermissionSupport = permission_support::Postgres;
     type GrantSafety = grant_safety::Postgres;
+    type RetainedExpressions = retained_expressions::Postgres;
 }
 
 impl Features for pbps_mssql::Mssql {
@@ -85,6 +88,7 @@ impl Features for pbps_mssql::Mssql {
     type DatabasePrincipals = database_principals::Mssql;
     type PermissionSupport = permission_support::Mssql;
     type GrantSafety = grant_safety::Mssql;
+    type RetainedExpressions = retained_expressions::Mssql;
 }
 
 impl Features for pbps_sqlite::dialect::Sqlite {
@@ -104,4 +108,5 @@ impl Features for pbps_sqlite::dialect::Sqlite {
     type DatabasePrincipals = database_principals::Sqlite;
     type PermissionSupport = permission_support::Sqlite;
     type GrantSafety = grant_safety::Sqlite;
+    type RetainedExpressions = retained_expressions::Sqlite;
 }

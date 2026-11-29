@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::engine::apply_session::Execution;
-use crate::engine::features::{cluster_roles, grant_safety};
+use crate::engine::features::{cluster_roles, grant_safety, retained_expressions};
 
 /// A staged apply: one logical change, run statement by statement outside a
 /// transaction, with each completion recorded (ADR-0003 decision 2).
@@ -725,7 +725,7 @@ pub(super) async fn apply_staged_under_lock<D: crate::engine::ApplySession>(
                 completed: i + 1,
                 total,
             },
-            dialect.retained_comparison(session),
+            retained_expressions::retained_comparison(dialect, &dialect.evidence(session).retained),
             &dialect.evidence(session).defaults,
         )?;
         previous = recorded;
@@ -778,9 +778,13 @@ pub(super) async fn apply_staged_under_lock<D: crate::engine::ApplySession>(
              or accept the database with `pbps baseline --reason ...` and plan from there."
             )
         })?;
-        dialect
-            .verify_retained(session, conn, &after.schema)
-            .await?;
+        retained_expressions::verify_retained(
+            dialect,
+            &mut dialect.state(session).retained,
+            conn,
+            &after.schema,
+        )
+        .await?;
         // And the last window of all: between the final checkpoint and this read.
         // Refused *before* the ordinary entry is written, because that entry is
         // what says the deployment finished — leaving the environment on its last
@@ -794,7 +798,7 @@ pub(super) async fn apply_staged_under_lock<D: crate::engine::ApplySession>(
             &target.label,
             target.environment(),
             StagedRead::Closing { total },
-            dialect.retained_comparison(session),
+            retained_expressions::retained_comparison(dialect, &dialect.evidence(session).retained),
             &dialect.evidence(session).defaults,
         )?;
         // The same read, and the half of it no `Schema` holds. Refused here for

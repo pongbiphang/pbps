@@ -2,7 +2,9 @@
 //! share around the statements they run.
 
 use super::*;
-use crate::engine::features::{cluster_roles, data_triggers, database_principals, grant_safety};
+use crate::engine::features::{
+    cluster_roles, data_triggers, database_principals, grant_safety, retained_expressions,
+};
 
 /// What the operator asked `apply` to do, as typed.
 pub struct ApplyRequest<'a> {
@@ -571,9 +573,13 @@ pub(super) async fn apply_under_lock<D: crate::engine::ApplySession>(
         // the recording commands follow: a permission the declarations cannot
         // express stops a state being written down, whether it was there at
         // the start or arrived during the run (110).
-        dialect
-            .verify_retained(session, conn, &after.schema)
-            .await?;
+        retained_expressions::verify_retained(
+            dialect,
+            &mut dialect.state(session).retained,
+            conn,
+            &after.schema,
+        )
+        .await?;
         let evidence = dialect.evidence(session);
         refuse_pinned_movement(
             dialect,
@@ -584,7 +590,10 @@ pub(super) async fn apply_under_lock<D: crate::engine::ApplySession>(
                 },
                 &evidence.defaults,
             )
-            .with_retained(dialect.retained_comparison(session)),
+            .with_retained(retained_expressions::retained_comparison(
+                dialect,
+                &evidence.retained,
+            )),
             &before,
             &after.schema,
             &target.label,

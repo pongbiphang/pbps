@@ -87,9 +87,10 @@ pbps-cli       clap, diagnostic output, the deployment commands, exec hooks.
   `filegroups`, `cross_database`, `system_versioning`, `generated_columns`,
   `row_security`, `module_replacement`, `definer_safety`, `table_expressions`,
   `conversions`, `extensions`, `cluster_roles`, `database_principals`,
-  `permission_support` and `grant_safety`) live as modules under `pbps-cli`'s
-  `engine::features`, declared as one associated type per feature on
-  `engine::features::Features` (DEC-2798.19 to DEC-2798.28).
+  `permission_support`, `grant_safety` and `retained_expressions`) live as
+  modules under `pbps-cli`'s `engine::features`, declared as one associated
+  type per feature on `engine::features::Features` (DEC-2798.19 to
+  DEC-2798.29).
   Each feature module owns its trait, any per-transaction guard or state, the
   per-engine implementations, and the free functions planning and apply call.
   Every engine selects its own implementation when its checks or reported

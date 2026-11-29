@@ -1006,37 +1006,6 @@ impl PlanSession for pbps_pg::Postgres {
         pbps_diff::Screen::Text
     }
 
-    /// Asks the resolver's scratch to compare the expressions a plan retains,
-    /// which the engine accepts by parse tree, and records the answers in
-    /// `hints`.
-    ///
-    /// Only PostgreSQL retains expressions this way. Without a scratch entry
-    /// there is nobody to ask, and a database that cannot be asked either is
-    /// left unanswered.
-    async fn retained_expression_hints(
-        &self,
-        scratch: Option<&mut crate::resolution::Entry<'_>>,
-        conn: &mut Conn,
-        target: &crate::db::Target,
-        before: pbps_diff::Side<'_>,
-        after: pbps_diff::Side<'_>,
-        read_back: &Schema,
-        hints: &mut pbps_model::Hints,
-    ) -> anyhow::Result<()> {
-        if let Some(entry) = scratch {
-            let requests = pbps_diff::retained::candidates(before, after, hints);
-            if !requests.is_empty() && pbps_pg::retained::available(conn, &requests).await {
-                // Paired binding carries the resolver lifecycle. Keep its future
-                // separate from the connected planner's other binding phases.
-                hints.retained_expressions = Box::pin(crate::resolution::retained::compare(
-                    entry, conn, target, before, after, read_back, hints, &requests,
-                ))
-                .await?;
-            }
-        }
-        Ok(())
-    }
-
     async fn attach_rehearsal_hints(
         &self,
         scratch: Option<&mut crate::resolution::Entry<'_>>,
