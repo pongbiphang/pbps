@@ -48,10 +48,18 @@ pub(super) fn final_order_refusal() -> pbps_diff::order::finish::FinishError {
         panic!("the fixture has two independent modules");
     };
     let module = |change: &Change| change.module_id().unwrap().clone();
-    let modules = pbps_model::ModuleDeps::from([(
-        module(&first.change),
-        [module(&second.change)].into_iter().collect(),
-    )]);
+    // Each view names the other, so no order satisfies both: the final stage
+    // repairs a backward leg (DEC-2993.12) but refuses a stated cycle.
+    let modules = pbps_model::ModuleDeps::from([
+        (
+            module(&first.change),
+            [module(&second.change)].into_iter().collect(),
+        ),
+        (
+            module(&second.change),
+            [module(&first.change)].into_iter().collect(),
+        ),
+    ]);
     finish::offline(
         plan,
         finish::Inputs {
@@ -62,5 +70,5 @@ pub(super) fn final_order_refusal() -> pbps_diff::order::finish::FinishError {
         &dialect,
     )
     .err()
-    .expect("the added stated leg runs backward")
+    .expect("the two views wait on one another")
 }

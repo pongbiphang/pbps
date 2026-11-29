@@ -296,6 +296,14 @@ fn finish_fixture<D: Dialect>(
     plan: &Plan,
     dialect: &D,
 ) -> Result<super::finish::FinishedPlan<D>, super::finish::FinishError> {
+    finish_with_modules(plan, dialect, &ModuleDeps::new())
+}
+
+fn finish_with_modules<D: Dialect>(
+    plan: &Plan,
+    dialect: &D,
+    modules: &ModuleDeps,
+) -> Result<super::finish::FinishedPlan<D>, super::finish::FinishError> {
     use super::finish::{self, Inputs};
     use crate::Side;
     let changes = super::propose(pbps_model::ChangeSet {
@@ -312,7 +320,7 @@ fn finish_fixture<D: Dialect>(
                 schema: &plan.after,
                 ids: &plan.after_ids,
             },
-            modules: &ModuleDeps::new(),
+            modules,
         },
         dialect,
     )
@@ -396,6 +404,198 @@ fn the_final_stage_replays_the_intermediate_name_even_without_a_handover() {
     assert_eq!(unavailable.effects_with_unread().1.unlowered.len(), 1);
     let finished = finish_fixture(&plan, &MinimalDialect).unwrap();
     assert_eq!(finished.changes().changes, plan.logical);
+}
+
+#[test]
+fn the_final_stage_refuses_a_repaired_order_with_a_held_intermediate_slot() {
+    use pbps_model::{Module, ModuleKind};
+    let view = |name: &str| {
+        Change::Module(ModuleChange::CreateModule {
+            id: name.parse().unwrap(),
+            module: Box::new(Module {
+                kind: ModuleKind::View,
+                description: None,
+                definition: "SELECT 1".into(),
+                options: Default::default(),
+            }),
+        })
+    };
+    let fixture = |before: &[(&str, &str)], after: &[(&str, &str)]| {
+        Plan::new(
+            before,
+            after,
+            vec![
+                view("app.consumer"),
+                rename_table("t", "s1.t", "s2.u"),
+                view("app.provider"),
+            ],
+        )
+    };
+    let modules = ModuleDeps::from([(
+        "app.consumer".parse().unwrap(),
+        ["app.provider".parse().unwrap()].into_iter().collect(),
+    )]);
+    let dialect = Slotted { exact: true };
+    let clear = fixture(&[("t", "s1.t")], &[("t", "s2.u")]);
+    let finished = finish_with_modules(&clear, &dialect, &modules).unwrap();
+    assert_eq!(
+        finished.changes().changes,
+        [
+            clear.logical[1].clone(),
+            clear.logical[2].clone(),
+            clear.logical[0].clone(),
+        ]
+    );
+
+    let held = fixture(
+        &[("t", "s1.t"), ("held", "s2.t")],
+        &[("t", "s2.u"), ("held", "s2.t")],
+    );
+    let error = finish_with_modules(&held, &dialect, &modules)
+        .err()
+        .unwrap();
+    assert!(matches!(error, super::finish::FinishError::Replay(_)));
+    assert!(error.to_string().contains("passes through s2.t"), "{error}");
+}
+
+/// Round 2 of #3135: a repair keeps the catalog's carried handovers. The
+/// rename takes the name the dropped view frees, so it moves behind the drop;
+/// it also takes its sequence away from `s1.a_id_seq`, so the view that takes
+/// that name has to follow it, though no stated leg says so.
+#[test]
+fn a_repair_keeps_the_catalogs_carried_handovers() {
+    use pbps_model::{Module, ModuleKind};
+    let view = || Module {
+        kind: ModuleKind::View,
+        description: None,
+        definition: "SELECT 1".into(),
+        options: Default::default(),
+    };
+    let mut plan = Plan::new(
+        &[("a", "s1.a")],
+        &[("a", "s2.a")],
+        vec![
+            Change::Module(ModuleChange::CreateModule {
+                id: "s1.a_id_seq".parse().unwrap(),
+                module: Box::new(view()),
+            }),
+            rename_table("a", "s1.a", "s2.a"),
+            Change::Module(ModuleChange::DropModule {
+                id: "s2.a".parse().unwrap(),
+                kind: ModuleKind::View,
+            }),
+        ],
+    );
+    plan.before.modules.insert("s2.a".parse().unwrap(), view());
+    let facts = CatalogFacts {
+        occupants: vec![occupant("s1.a_id_seq", "s1.a", None)],
+        ..Default::default()
+    };
+    let dialect = Slotted { exact: true };
+    let none = ModuleDeps::new();
+    let done = finish_connected(&plan, &dialect, &none, &facts).unwrap();
+    assert_eq!(
+        done.changes().changes,
+        [
+            plan.logical[2].clone(),
+            plan.logical[1].clone(),
+            plan.logical[0].clone(),
+        ]
+    );
+
+    // Negative: without the occupant the new view is free, and it keeps its
+    // place ahead of the moving steps.
+    let free = finish_connected(&plan, &dialect, &none, &CatalogFacts::default()).unwrap();
+    assert_eq!(
+        free.changes().changes,
+        [
+            plan.logical[0].clone(),
+            plan.logical[2].clone(),
+            plan.logical[1].clone(),
+        ]
+    );
+}
+
+fn finish_connected<D: Dialect>(
+    plan: &Plan,
+    dialect: &D,
+    modules: &ModuleDeps,
+    facts: &CatalogFacts,
+) -> Result<super::finish::FinishedPlan<D>, super::finish::FinishError> {
+    use super::finish::{self, Catalog, Inputs};
+    use crate::Side;
+    let changes = super::propose(pbps_model::ChangeSet {
+        changes: plan.logical.clone(),
+    });
+    finish::connected(
+        super::plan::state(changes),
+        Inputs {
+            before: Side {
+                schema: &plan.before,
+                ids: &plan.before_ids,
+            },
+            after: Side {
+                schema: &plan.after,
+                ids: &plan.after_ids,
+            },
+            modules,
+        },
+        dialect,
+        Catalog {
+            slots: Some(facts),
+            membership: None,
+        },
+        &[],
+    )
+}
+
+#[test]
+fn a_backward_direct_handover_can_seed_repair() {
+    // The trigger and the check use the same catalog namespace without
+    // reusing a table spelling in the logical name history.
+    use pbps_model::{CheckConstraint, Module, ModuleId, ModuleKind};
+    let trigger = ModuleId::Trigger {
+        on: name("app.t"),
+        name: "audit".into(),
+    };
+    let mut plan = Plan::new(
+        &[("t", "app.t")],
+        &[("t", "app.t")],
+        vec![
+            Change::Constraint(ConstraintChange::AddCheck {
+                table: name("app.t"),
+                name: "audit".into(),
+                constraint: CheckConstraint {
+                    expression: "id > 0".into(),
+                },
+            }),
+            Change::Module(ModuleChange::DropModule {
+                id: trigger.clone(),
+                kind: ModuleKind::Trigger,
+            }),
+        ],
+    );
+    plan.before.modules.insert(
+        trigger,
+        Module {
+            kind: ModuleKind::Trigger,
+            definition: "CONSTRAINT".into(),
+            description: None,
+            options: Default::default(),
+        },
+    );
+    let dialect = Slotted { exact: true };
+    let (_, slots) = slot_analysis(&plan, &dialect);
+    assert!(
+        super::slots::stated_handovers(&slots, None)
+            .iter()
+            .any(|edge| (edge.before, edge.after) == (1, 0))
+    );
+    let done = finish_fixture(&plan, &dialect).unwrap();
+    assert_eq!(
+        done.changes().changes,
+        [plan.logical[1].clone(), plan.logical[0].clone()]
+    );
 }
 
 fn slot_analysis(plan: &Plan, dialect: &impl Dialect) -> (Operations, Slots) {

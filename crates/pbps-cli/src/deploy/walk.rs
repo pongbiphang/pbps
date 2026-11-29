@@ -192,10 +192,12 @@ impl<'f> Walk<'f> {
     }
 
     /// Every change, in the order given.
-    pub(crate) fn run(&mut self, changes: &[pbps_model::PlannedChange]) {
-        for (step, p) in changes.iter().enumerate() {
-            self.step(step, &p.change);
-        }
+    pub(crate) fn run(&mut self, changes: &[pbps_model::PlannedChange]) -> Vec<usize> {
+        changes
+            .iter()
+            .enumerate()
+            .filter_map(|(at, p)| self.step(at, &p.change).then_some(at))
+            .collect()
     }
 
     /// Whether no change so far claimed a name another entry held.
@@ -458,7 +460,7 @@ impl<'f> Walk<'f> {
     /// One change, at position `step` of the order being walked.
     // The complement is every change that touches no object name.
     #[allow(clippy::wildcard_enum_match_arm)]
-    pub(crate) fn step(&mut self, step: usize, change: &pbps_model::Change) {
+    pub(crate) fn step(&mut self, step: usize, change: &pbps_model::Change) -> bool {
         use pbps_model::Change;
         use pbps_model::ColumnChange;
         use pbps_model::ConstraintChange;
@@ -643,8 +645,9 @@ impl<'f> Walk<'f> {
             Change::Module(ModuleChange::CreateModule { id, module }) => {
                 self.claim(step, object(&module_object(id), &module.kind.to_string()));
             }
-            _ => {}
+            _ => return false,
         }
+        true
     }
 
     /// The refusal for the names this walk met held, over the `changes` it
@@ -730,7 +733,7 @@ pub(crate) fn refuse_occupied_objects_under(
 ) -> anyhow::Result<()> {
     let facts = NameFacts::new(occupants, alike);
     let mut walk = Walk::new(&facts);
-    walk.run(&cs.changes);
+    let _ = walk.run(&cs.changes);
     if walk.is_clear() {
         return Ok(());
     }

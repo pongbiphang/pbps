@@ -2487,3 +2487,84 @@ Rejected:
 - Passing rebuild facts to the generic stage duplicates the exact verifier's prepared-name and expansion obligations.
 - A detachable sequence proof leaves the prepared context outside the finish call. The same sequence can appear in plans intended for different contexts.
 - Exempting rebuild would leave the exact check outside the stage boundary.
+
+<a id="dec-2993-12"></a>
+
+**DEC-2993.12. The final stage repairs a backward stated leg behind the route's
+fences (#2993; amends DEC-2993.11).**
+
+DEC-2993.11 refused an order whose stated legs run backward. The final stage now
+repairs such an order where one permutation can, and refuses only what no order
+can satisfy.
+
+**The rule.** Both ends of each backward stated leg may move. The moving set
+closes over the outgoing stated legs, and every incoming stated prerequisite
+stays in the schedule. A chain keeps every other step in its incoming relative
+order. Text guesses, inferred legs and lexical legs never seed a move. A direct
+managed name handover is a stated leg and can seed one. The existing solver and
+plan writer apply one permutation, so origins, ids, capture and boundaries move
+with their steps. A stated cycle, including one made of declared dependencies
+alone, is a named refusal. The legacy fallback that drops a declared-only cycle
+does not apply here, because the declarations are still checked after the
+repair.
+
+**The check after.** The repaired order goes through the whole check of
+DEC-2993.11 again: owners, annotations, symbolic obligations, the effect replay
+and the name-slot replay. A membership plan renews its sequence-bound receipt.
+A failure is a named refusal. An order that needs no repair comes back as it
+came in: the same order, ids, proof, payload and checksum.
+
+**Fences.** A connected route holds positional facts that the library cannot
+check again. The route hands each one to the stage as a fence. A region fence
+keeps its positions in order, and no step crosses one of them. A leg fence is a
+stated leg the repair keeps forward. A repair a fence blocks is a refusal that
+names the fence and both steps.
+
+- SQL Server: the occupied-name region its name walk accepted, and the exact
+  computed-column catalog legs, followed through the name search's permutation.
+- SQL Server and SQLite: one leg for each pair of column renames whose names
+  the collation reads as one but the plan spells apart. The rename that
+  vacates the name runs first. A pair spelled the same is the plan's own
+  effect, which the replay checks, and unrelated renames stay free to move.
+- A connected resolver continuation: the legs of its original proof, projected
+  onto the incoming order. The later publication check stays.
+- PostgreSQL connected: one region over the whole plan. Its earlier catalog
+  passes (policy and module dependents, generated-input releases, the carried
+  names) keep their legs local and hand none to the stage. Inferring them from
+  the final spelling could move a step across a fact the stage cannot see. So
+  this route repairs nothing until those passes hand over their exact legs; a
+  backward stated leg on it is refused by name, as before.
+
+**What does not change.** No route re-runs its catalog pass. Standalone routes
+keep the computed-column release exclusion (DEC-1431.1). The PostgreSQL rebuild
+keeps its exact verifier and is not repaired. Saved-plan admission keeps the
+reviewed order. No format number, plan byte or refusal text of DEC-2993.11
+changes. The C2a tests that refused a backward leg now check that refusal on the
+check-only path, and new tests require the repair at the public entries.
+
+Rejected:
+
+- A fence for everything. It would refuse repairs inside the library's own
+  checks, which the check after already covers.
+- Re-running every route's catalog pass on the repaired order. Each pass would
+  have to accept a new order and may read the database again; that is several
+  pull requests of work for an upstream fault no full gate has shown.
+
+Still open: the PostgreSQL passes' exact legs, and the typed annotation
+contract on rebuilt operations (#3112).
+
+Pinned by `connected_finish_repairs_the_backward_declared_module_leg`,
+`offline_finish_repairs_the_backward_row_effect_leg`,
+`a_backward_stated_leg_moves_its_dependents_and_preserves_other_steps`,
+`a_stated_cycle_refuses_even_when_every_leg_is_declared`,
+`final_stage_preserves_the_complete_change_sequence`,
+`a_text_guess_does_not_replace_the_incoming_order`,
+`the_postgresql_catalog_passes_fence_refuses_a_crossing_by_name`,
+`a_fenced_leg_stays_forward_during_repair`,
+`a_backward_direct_handover_can_seed_repair`,
+`the_final_stage_refuses_a_repaired_order_with_a_held_intermediate_slot`,
+`a_repaired_membership_plan_requires_a_new_boundary_receipt`,
+`resolver_fences_use_binding_halves_before_checking_direction`,
+`occupied_name_fences_follow_the_accepted_walk_in_both_branches`,
+`column_collation_fences_use_the_last_accepted_positions` and
+`what_a_released_function_is_bound_to_follows_it`.

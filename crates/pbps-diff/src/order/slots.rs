@@ -662,6 +662,16 @@ pub fn edges(slots: &Slots, facts: Option<&CatalogFacts>, carried: &[Carried]) -
     handovers_of(rows, &slots.catalog_owned, facts, carried, true)
 }
 
+pub(super) fn stated_handovers(slots: &Slots, facts: Option<&CatalogFacts>) -> Vec<SlotEdge> {
+    handovers_of(
+        slots.effects_with_unread().0,
+        &slots.catalog_owned,
+        facts,
+        &[],
+        false,
+    )
+}
+
 /// [`edges`], with the names steps pass through as holders where `passing`.
 fn handovers_of(
     rows: &[SlotEffects],
@@ -1174,7 +1184,7 @@ pub fn verify(
     // The occupants and the names steps pass through are the replay's above,
     // not edges here: it refuses a claim on one still held, and an edge would
     // name the same fault twice.
-    for e in handovers_of(rows, &slots.catalog_owned, facts, &[], false) {
+    for e in stated_handovers(slots, facts) {
         if e.before >= e.after {
             violations.push(SlotViolation::Edge {
                 before: operations[e.before].id(),

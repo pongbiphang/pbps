@@ -249,6 +249,7 @@ pub struct Schedule {
     /// The `depends_on:` lines an annotation edge came from, by the pair it
     /// orders: what a refused cycle names of what the user wrote.
     lines: BTreeMap<(usize, usize), BTreeSet<String>>,
+    strict_declared: bool,
 }
 
 impl Schedule {
@@ -354,6 +355,13 @@ impl Schedule {
         self.settled().map(|(sequence, _)| sequence)
     }
 
+    pub(super) fn final_order(&mut self, lines: BTreeMap<(usize, usize), BTreeSet<String>>) {
+        self.lines = lines;
+        // A declared cycle already fails the final check. Repair must not
+        // set aside a leg that the repaired order still has to satisfy.
+        self.strict_declared = true;
+    }
+
     /// `changes`, which the schedule was built over, in its order.
     pub fn settle<S>(&self, plan: super::PlanningPlan<S>) -> Result<Settled<S>, Refusal> {
         let mut schedule = self.clone();
@@ -386,7 +394,14 @@ impl Schedule {
                 })
                 .collect();
         }
-        let settled = schedule.settle_raw(plan.payload)?;
+        schedule.settle_projected(plan)
+    }
+
+    pub(super) fn settle_projected<S>(
+        &self,
+        plan: super::PlanningPlan<S>,
+    ) -> Result<Settled<S>, Refusal> {
+        let settled = self.settle_raw(plan.payload)?;
         let origins = settled
             .sequence
             .iter()
@@ -407,7 +422,7 @@ impl Schedule {
         changes.annotations = plan.annotations;
         changes.captured = plan.captured;
         #[cfg(any(test, debug_assertions))]
-        if changes.annotations.is_some() {
+        if !self.strict_declared && changes.annotations.is_some() {
             debug_assert!(
                 super::verify::annotations(&changes)
                     .expect("checked annotation identities")
@@ -509,7 +524,7 @@ impl Schedule {
                 emitted = kahn(n, &kept, self.tie);
             }
         }
-        if emitted.len() < n {
+        if emitted.len() < n && !self.strict_declared {
             // A component made only of annotations is planned today, in the
             // order the module sort gave it; the policy is #2083's. Its
             // annotations are set aside, its members are chained in the order

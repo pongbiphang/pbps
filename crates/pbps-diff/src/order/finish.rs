@@ -6,11 +6,14 @@ use pbps_model::operation::{
     MembershipCatalog, ModuleEdits, OperationId, Operations, OwnerError, PlanOwners, Snapshot,
 };
 use pbps_model::plan_names::{PlanNames, PlanNamesError};
-use pbps_model::resolver::OrderingProof;
+use pbps_model::resolver::{OrderReason, OrderingProof};
 use pbps_model::{Change, ChangeSet, Finding, ModuleDeps, PlanMode, Text};
 
 pub use super::plan::{Standalone, StandaloneScheduled};
+#[path = "finish/repair.rs"]
+mod repair;
 use super::rebuild;
+use super::schedule::{Constraint, Schedule};
 use super::shadow::{self, Stage};
 use super::slots;
 use super::{
@@ -23,6 +26,7 @@ pub fn standalone(plan: DiffPlan) -> PlanningPlan<Standalone> {
 }
 
 /// The declaration facts for the final sequence. Capture travels with the plan.
+#[derive(Clone, Copy)]
 pub struct Inputs<'a> {
     pub before: Side<'a>,
     pub after: Side<'a>,
@@ -30,9 +34,27 @@ pub struct Inputs<'a> {
 }
 
 /// Optional observations from the connected catalog pass.
+#[derive(Clone, Copy)]
 pub struct Catalog<'a> {
     pub slots: Option<&'a CatalogFacts>,
     pub membership: Option<&'a MembershipCatalog>,
+}
+
+/// Positional facts established by the route before it hands off a fresh plan.
+#[derive(Debug)]
+pub enum Fence {
+    /// These positions stay in order and no step crosses them.
+    Region {
+        name: &'static str,
+        positions: Vec<usize>,
+    },
+    /// The accepted dependency still has to run forward.
+    Leg {
+        name: &'static str,
+        before: usize,
+        after: usize,
+        reason: OrderReason,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -51,6 +73,20 @@ pub enum FinishError {
         after: String,
         reason: String,
     },
+    #[error("final order cannot be repaired because these steps wait on one another: {0}")]
+    Cycle(String),
+    #[error(
+        "final order cannot be repaired because {fence} prevents putting {earlier} before {later}"
+    )]
+    FenceBlocked {
+        fence: &'static str,
+        earlier: String,
+        later: String,
+    },
+    #[error("final order cannot read the {fence} fence: {detail}")]
+    FenceEvidence { fence: &'static str, detail: String },
+    #[error("final order cannot verify a repaired membership boundary: {0}")]
+    Boundary(String),
     #[error("final order cannot satisfy {step}: {reason}")]
     Symbolic { step: String, reason: String },
     #[error("final order cannot replay: {0}")]
@@ -92,7 +128,7 @@ pub enum FinishError {
 /// use pbps_dialect::MinimalDialect;
 /// fn for_target(plan: CanonicalPlan<MinimalDialect>, inputs: finish::Inputs<'_>,
 ///               catalog: finish::Catalog<'_>) -> OrderedPlan<MinimalDialect> {
-///     finish::connected(plan, inputs, &MinimalDialect, catalog).unwrap()
+///     finish::connected(plan, inputs, &MinimalDialect, catalog, &[]).unwrap()
 ///         .ordered(pbps_model::PlanMode::Transactional, &MinimalDialect)
 /// }
 /// ```
@@ -152,8 +188,8 @@ pub fn offline<D: Dialect + ?Sized>(
     inputs: Inputs<'_>,
     dialect: &D,
 ) -> Result<FinishedPlan<D>, FinishError> {
-    check(
-        &plan,
+    let plan = settle(
+        plan,
         inputs,
         dialect,
         Stage::Offline,
@@ -161,6 +197,7 @@ pub fn offline<D: Dialect + ?Sized>(
             slots: None,
             membership: None,
         },
+        &[],
     )?;
     Ok(FinishedPlan::new(super::plan::state(plan)))
 }
@@ -171,9 +208,32 @@ pub fn connected<D: Dialect + ?Sized>(
     inputs: Inputs<'_>,
     dialect: &D,
     catalog: Catalog<'_>,
+    fences: &[Fence],
 ) -> Result<FinishedPlan<D>, FinishError> {
-    check(&plan, inputs, dialect, Stage::Final, catalog)?;
-    Ok(FinishedPlan::new(plan))
+    settle(plan, inputs, dialect, Stage::Final, catalog, fences).map(FinishedPlan::new)
+}
+
+/// Project the resolver's accepted legs before the connected sequence is settled.
+pub fn resolver_fences<D: ?Sized>(
+    original: &CanonicalPlan<D>,
+    incoming: &CanonicalPlan<D>,
+) -> Result<Vec<Fence>, FinishError> {
+    const NAME: &str = "the resolver's retained order";
+    Ok(
+        super::resolver_remap::projected(original, incoming, subject)
+            .map_err(|detail| FinishError::FenceEvidence {
+                fence: NAME,
+                detail,
+            })?
+            .into_iter()
+            .map(|edge| Fence::Leg {
+                name: NAME,
+                before: edge.before,
+                after: edge.after,
+                reason: edge.reason,
+            })
+            .collect(),
+    )
 }
 
 /// Verify the rebuild against its preparation and finish that sequence.
@@ -224,13 +284,51 @@ fn stated(source: Source) -> bool {
     }
 }
 
-fn check<S>(
+fn label<S>(plan: &PlanningPlan<S>, at: usize) -> String {
+    let id = plan.identities.as_ref().map_or_else(
+        || format!("{at}.0"),
+        |ids| ids.as_slice()[at].id().to_string(),
+    );
+    format!("step {id} ({})", subject(&plan.changes[at].change))
+}
+
+fn settle<S: Clone>(
+    plan: PlanningPlan<S>,
+    inputs: Inputs<'_>,
+    dialect: &(impl Dialect + ?Sized),
+    stage: Stage,
+    catalog: Catalog<'_>,
+    fences: &[Fence],
+) -> Result<PlanningPlan<S>, FinishError> {
+    for fence in fences {
+        fence.validate(plan.changes.len())?;
+    }
+    let Some(schedule) = check(&plan, inputs, dialect, stage, catalog, fences, true)? else {
+        return Ok(plan);
+    };
+    let mut plan = repair::apply(schedule, plan, fences)?;
+    check(&plan, inputs, dialect, stage, catalog, &[], false)?;
+    super::boundaries::replay(
+        &mut plan,
+        inputs.before,
+        inputs.after,
+        dialect,
+        catalog.membership,
+    )
+    .and_then(|()| plan.boundaries.ensure(&plan))
+    .map_err(FinishError::Boundary)?;
+    Ok(plan)
+}
+
+pub(super) fn check<S>(
     plan: &PlanningPlan<S>,
     inputs: Inputs<'_>,
     dialect: &(impl Dialect + ?Sized),
     stage: Stage,
     catalog: Catalog<'_>,
-) -> Result<(), FinishError> {
+    fences: &[Fence],
+    allow_repair: bool,
+) -> Result<Option<Schedule>, FinishError> {
     super::plan::reject_pending_rebuild(plan.changes(), false)
         .map_err(FinishError::PendingExpansion)?;
     let owners = PlanOwners::new(
@@ -255,13 +353,7 @@ fn check<S>(
             .with_steps(&plan.changes)
     };
     let ops = operations.as_slice();
-    let label = |at: usize| {
-        let id = plan
-            .identities
-            .as_ref()
-            .map_or(ops[at].id(), |ids| ids.as_slice()[at].id());
-        format!("step {id} ({})", subject(ops[at].change()))
-    };
+    let label = |at| label(plan, at);
     let at = |id: OperationId| {
         ops.iter()
             .position(|op| op.id() == id)
@@ -317,11 +409,72 @@ fn check<S>(
             reason: obligation.refusal,
         });
     }
-    for edge in &graph.edges {
-        if edge.before >= edge.after
-            && stated(edge.source)
-            && !shadow::catalog_release_waits(ops, edge, stage)
-        {
+    let stated_edges = graph
+        .edges
+        .iter()
+        .filter(|edge| stated(edge.source) && !shadow::catalog_release_waits(ops, edge, stage));
+    let slots = slots::analyse(ops, &owners, before, dialect);
+    let handovers = allow_repair.then(|| slots::stated_handovers(&slots, catalog.slots));
+    let slot_owner = || {
+        if let Some((id, cause)) = slots.effects_with_unread().1.unowned.first() {
+            return Err(FinishError::SlotOwner {
+                step: label(at(*id)),
+                cause: cause.clone(),
+            });
+        }
+        Ok(())
+    };
+    let catalog_owner = |cause| FinishError::SlotOwner {
+        step: "the name replay's opening snapshot or catalog".into(),
+        cause,
+    };
+    if let Some(handovers) = handovers
+        && (stated_edges.clone().any(|edge| edge.before >= edge.after)
+            || annotations
+                .iter()
+                .any(|edge| stated(edge.source) && edge.before >= edge.after)
+            || handovers.iter().any(|edge| edge.before >= edge.after)
+            || fences.iter().any(Fence::backward))
+    {
+        slot_owner()?;
+        // The catalog's occupants that a step carries away are handovers the
+        // replay checks; the repair has to keep them, or it can choose an
+        // order the replay then refuses while a valid one exists.
+        let carried = match catalog.slots {
+            Some(facts) => {
+                slots::carried(ops, facts, &owners, before, dialect).map_err(catalog_owner)?
+            }
+            None => Vec::new(),
+        };
+        let mut schedule = Schedule::new(ops.len());
+        schedule.final_order(lines);
+        for edge in stated_edges {
+            // The effect graph groups module declarations with annotations.
+            // The strict final schedule can name them separately in a cycle.
+            let source = if matches!(edge.because, Because::Declared) {
+                Source::Declared
+            } else {
+                edge.source
+            };
+            schedule.edge(
+                edge.before,
+                edge.after,
+                source,
+                super::schedule::reason(edge, ops),
+            );
+        }
+        for edge in annotations.iter().filter(|edge| stated(edge.source)) {
+            schedule.edge(edge.before, edge.after, edge.source, edge.reason);
+        }
+        slots::schedule(&mut schedule, &handovers);
+        slots::schedule(
+            &mut schedule,
+            &slots::edges(&slots, catalog.slots, &carried),
+        );
+        return Ok(Some(schedule));
+    }
+    for edge in stated_edges {
+        if edge.before >= edge.after {
             let reason = match &edge.because {
                 Because::Declared => {
                     format!("depends_on names {}", subject(ops[edge.before].change()))
@@ -370,13 +523,7 @@ fn check<S>(
     if let Some(reason) = shadow::judge_effects(ops, &graph, &replay, stage, name).first_failure() {
         return Err(FinishError::Replay(reason));
     }
-    let slots = slots::analyse(ops, &owners, before, dialect);
-    if let Some((id, cause)) = slots.effects_with_unread().1.unowned.first() {
-        return Err(FinishError::SlotOwner {
-            step: name(*id),
-            cause: cause.clone(),
-        });
-    }
+    slot_owner()?;
     let names = shadow::judge_slot_rows(
         ops,
         &slots,
@@ -390,14 +537,11 @@ fn check<S>(
         slots::Unknowns::Dropped,
         name,
     )
-    .map_err(|cause| FinishError::SlotOwner {
-        step: "the name replay's opening snapshot or catalog".into(),
-        cause,
-    })?;
+    .map_err(catalog_owner)?;
     if let Some(reason) = names.first_failure() {
         return Err(FinishError::Replay(reason));
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Append findings to the reviewed payload while keeping every step at its position.
@@ -454,8 +598,14 @@ mod tests {
             ..Default::default()
         };
         let operations = Operations::of_plan(&changes().changes, ModuleEdits::InPlace);
-        let mut intermediate =
-            super::super::plan::state(propose(changes()).with_captured(&captured));
+        let mut schedule = Schedule::new(2);
+        schedule.edge(0, 1, Source::Execution, OrderReason::Structural);
+        let mut intermediate = super::super::plan::state(
+            schedule
+                .settle(propose(changes()).with_captured(&captured))
+                .unwrap()
+                .changes,
+        );
         intermediate.identities = Some(operations.clone());
         let before = intermediate.changes().clone();
         let proof = intermediate.proof().clone();
@@ -522,21 +672,20 @@ mod tests {
         assert!(error.to_string().contains("role"));
     }
 
-    #[test]
-    fn every_catalog_evidence_combination_refuses_a_backward_stated_edge() {
-        use pbps_dialect::slots::{Namespace, SlotKey};
-        use pbps_model::{Module, ModuleChange, ModuleId, ModuleKind};
+    fn backward_views() -> (ChangeSet, ModuleDeps) {
+        use pbps_model::ModuleId;
         let provider: ModuleId = "app.provider".parse().unwrap();
         let consumer: ModuleId = "app.consumer".parse().unwrap();
-        let modules =
-            ModuleDeps::from([(consumer.clone(), [provider.clone()].into_iter().collect())]);
-        let side = Side {
-            schema: &Default::default(),
-            ids: &Default::default(),
-        };
-        let plan = ChangeSet {
-            changes: [consumer, provider]
-                .into_iter()
+        let modules = ModuleDeps::from([(consumer, [provider].into_iter().collect())]);
+        (views(&["consumer", "provider"]), modules)
+    }
+
+    fn views(names: &[&str]) -> ChangeSet {
+        use pbps_model::{Module, ModuleChange, ModuleId, ModuleKind};
+        ChangeSet {
+            changes: names
+                .iter()
+                .map(|name| format!("app.{name}").parse::<ModuleId>().unwrap())
                 .map(|id| {
                     PlannedChange::new(Change::Module(ModuleChange::CreateModule {
                         id,
@@ -549,8 +698,18 @@ mod tests {
                     }))
                 })
                 .collect(),
+        }
+    }
+
+    #[test]
+    fn every_catalog_evidence_combination_checks_a_backward_stated_edge() {
+        use pbps_dialect::slots::{Namespace, SlotKey};
+        let (changes, modules) = backward_views();
+        let side = Side {
+            schema: &Default::default(),
+            ids: &Default::default(),
         };
-        let plan = super::super::plan::canonical(propose(plan), &MinimalDialect).unwrap();
+        let plan = super::super::plan::canonical(propose(changes), &MinimalDialect).unwrap();
         let empty_slots = CatalogFacts::default();
         let filled_slots = CatalogFacts {
             compared: [SlotKey {
@@ -575,18 +734,20 @@ mod tests {
         };
         for slots in [None, Some(&empty_slots), Some(&filled_slots)] {
             for membership in [None, Some(&empty_membership), Some(&filled_membership)] {
-                let error = connected(
-                    plan.clone(),
+                let error = check(
+                    &plan,
                     Inputs {
                         before: side,
                         after: side,
                         modules: &modules,
                     },
                     &MinimalDialect,
+                    Stage::Final,
                     Catalog { slots, membership },
+                    &[],
+                    false,
                 )
-                .err()
-                .expect("the catalog evidence cannot bypass the final check");
+                .expect_err("the catalog evidence cannot bypass the final check");
                 assert!(matches!(error, FinishError::Backward { .. }));
                 let message = error.to_string();
                 for detail in [
@@ -599,6 +760,205 @@ mod tests {
                 assert!(!message.contains("body sentinel"), "{message}");
             }
         }
+    }
+
+    fn connected_views(
+        changes: ChangeSet,
+        modules: &ModuleDeps,
+        fences: &[Fence],
+    ) -> Result<FinishedPlan<MinimalDialect>, FinishError> {
+        let side = Side {
+            schema: &Default::default(),
+            ids: &Default::default(),
+        };
+        let plan = super::super::plan::canonical(propose(changes), &MinimalDialect).unwrap();
+        connected(
+            plan,
+            Inputs {
+                before: side,
+                after: side,
+                modules,
+            },
+            &MinimalDialect,
+            Catalog {
+                slots: None,
+                membership: None,
+            },
+            fences,
+        )
+    }
+
+    #[test]
+    fn connected_finish_repairs_the_backward_declared_module_leg() {
+        let (changes, modules) = backward_views();
+        let done = connected_views(changes, &modules, &[]).unwrap();
+        assert_eq!(done.changes(), &views(&["provider", "consumer"]));
+        assert_eq!(
+            done.plan.origins(),
+            &[
+                pbps_model::operation::Origin::Whole(1),
+                pbps_model::operation::Origin::Whole(0)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_backward_stated_leg_moves_its_dependents_and_preserves_other_steps() {
+        let modules = ModuleDeps::from([
+            (
+                "app.consumer".parse().unwrap(),
+                ["app.provider".parse().unwrap()].into_iter().collect(),
+            ),
+            (
+                "app.downstream".parse().unwrap(),
+                ["app.consumer".parse().unwrap()].into_iter().collect(),
+            ),
+            (
+                "app.provider".parse().unwrap(),
+                ["app.prerequisite".parse().unwrap()].into_iter().collect(),
+            ),
+        ]);
+        let names = [
+            "prerequisite",
+            "consumer",
+            "retained_a",
+            "downstream",
+            "retained_b",
+            "provider",
+        ];
+        let mut changes = views(&names);
+        let note = Finding::new("test.note", Severity::Warning, "a retained report", None);
+        changes.changes[1].findings.push(note.clone());
+        let done = connected_views(changes, &modules, &[]).unwrap();
+        let mut expected = views(&[
+            "prerequisite",
+            "retained_a",
+            "retained_b",
+            "provider",
+            "consumer",
+            "downstream",
+        ]);
+        expected.changes[4].findings.push(note);
+        assert_eq!(done.changes(), &expected);
+        assert!(
+            done.proof()
+                .edges()
+                .iter()
+                .any(|edge| (edge.before, edge.after) == (0, 3))
+        );
+        assert!(
+            done.proof()
+                .edges()
+                .iter()
+                .any(|edge| (edge.before, edge.after) == (1, 2))
+        );
+        let ids = done.plan.identities.as_ref().unwrap();
+        assert_eq!(
+            ids.iter().map(|op| op.id().source()).collect::<Vec<_>>(),
+            [0, 2, 4, 5, 1, 3]
+        );
+        let side = Side {
+            schema: &Default::default(),
+            ids: &Default::default(),
+        };
+        assert!(
+            check(
+                &done.plan,
+                Inputs {
+                    before: side,
+                    after: side,
+                    modules: &modules
+                },
+                &MinimalDialect,
+                Stage::Final,
+                Catalog {
+                    slots: None,
+                    membership: None
+                },
+                &[],
+                false
+            )
+            .unwrap()
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn a_stated_cycle_refuses_even_when_every_leg_is_declared() {
+        let (changes, mut modules) = backward_views();
+        modules.insert(
+            "app.provider".parse().unwrap(),
+            ["app.consumer".parse().unwrap()].into_iter().collect(),
+        );
+        let error = connected_views(changes, &modules, &[]).err().unwrap();
+        assert!(matches!(error, FinishError::Cycle(_)));
+        let message = error.to_string();
+        for text in [
+            "wait on one another",
+            "step 0.0 (app.consumer)",
+            "step 1.0 (app.provider)",
+            "declares a dependency",
+        ] {
+            assert!(message.contains(text), "{message}");
+        }
+    }
+
+    #[test]
+    fn the_postgresql_catalog_passes_fence_refuses_a_crossing_by_name() {
+        let (_, modules) = backward_views();
+        let changes = views(&["consumer", "other", "provider"]);
+        let fences = [Fence::Region {
+            name: "the PostgreSQL catalog passes",
+            positions: vec![0, 1, 2],
+        }];
+        let error = connected_views(changes.clone(), &modules, &fences)
+            .err()
+            .unwrap();
+        assert!(matches!(error, FinishError::FenceBlocked { .. }));
+        let message = error.to_string();
+        for text in [
+            "the PostgreSQL catalog passes",
+            "step 2.0 (app.provider)",
+            "step 0.0 (app.consumer)",
+        ] {
+            assert!(message.contains(text), "{message}");
+        }
+        assert_eq!(
+            connected_views(changes, &modules, &[]).unwrap().changes(),
+            &views(&["other", "provider", "consumer"])
+        );
+
+        let gap = [Fence::Region {
+            name: "a checked region",
+            positions: vec![0, 3],
+        }];
+        assert_eq!(
+            connected_views(
+                views(&["first", "consumer", "provider", "last"]),
+                &modules,
+                &gap
+            )
+            .unwrap()
+            .changes(),
+            &views(&["first", "provider", "consumer", "last"])
+        );
+    }
+
+    #[test]
+    fn a_fenced_leg_stays_forward_during_repair() {
+        let (changes, modules) = backward_views();
+        let fences = [Fence::Leg {
+            name: "the resolver's retained order",
+            before: 0,
+            after: 1,
+            reason: OrderReason::Binding,
+        }];
+        let error = connected_views(changes.clone(), &modules, &fences)
+            .err()
+            .unwrap();
+        assert!(matches!(error, FinishError::FenceBlocked { .. }));
+        assert!(error.to_string().contains("the resolver's retained order"));
+        assert!(connected_views(changes, &modules, &[]).is_ok());
     }
 
     struct UnreadMembership;
@@ -731,6 +1091,25 @@ mod tests {
             assert!(!stated(source));
         }
         assert!(stated(Source::Effect));
+    }
+
+    #[test]
+    fn a_text_guess_does_not_replace_the_incoming_order() {
+        let (changes, modules) = backward_views();
+        let mut guess = Schedule::new(2);
+        guess.prefer(1, 0, OrderReason::Structural);
+        assert_eq!(guess.sequence().unwrap(), [1, 0]);
+        assert!(guess.constraints().iter().all(|edge| !stated(edge.source)));
+        assert_eq!(
+            connected_views(changes.clone(), &ModuleDeps::new(), &[])
+                .unwrap()
+                .changes(),
+            &changes
+        );
+        assert_eq!(
+            connected_views(changes, &modules, &[]).unwrap().changes(),
+            &views(&["provider", "consumer"])
+        );
     }
 
     #[test]

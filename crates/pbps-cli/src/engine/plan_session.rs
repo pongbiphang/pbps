@@ -75,7 +75,7 @@ use super::*;
 use pbps_dialect::{routines::RoutineAdmission, slots::CatalogFacts};
 use pbps_diff::order::{
     CanonicalPlan,
-    finish::{self, Catalog, FinishError, FinishedPlan, Inputs},
+    finish::{self, Catalog, Fence, FinishError, FinishedPlan, Inputs},
 };
 
 pub(super) mod mssql;
@@ -139,6 +139,7 @@ pub(crate) struct Ordered {
     facts: Option<CatalogFacts>,
     membership: Option<MembershipRead>,
     rebuild: Option<RebuildVerification>,
+    fences: Vec<Fence>,
 }
 
 #[derive(Debug)]
@@ -148,22 +149,28 @@ pub(crate) struct MembershipRead {
 }
 
 impl Ordered {
-    fn ordinary(facts: Option<CatalogFacts>) -> Self {
+    fn ordinary(facts: Option<CatalogFacts>, fences: Vec<Fence>) -> Self {
         Self {
             facts,
             membership: None,
             rebuild: None,
+            fences,
         }
     }
 
     pub(crate) fn finish<D: crate::emission::Engine>(
-        self,
+        mut self,
         plan: CanonicalPlan<D>,
         frame: Frame<'_>,
         dialect: &D,
+        resolver: Option<&CanonicalPlan<D>>,
     ) -> Result<FinishedPlan<D>, FinishError> {
         if let Some(verification) = self.rebuild {
             return verification.finish(frame.base, frame.declared, frame.hints, plan, dialect);
+        }
+        if let Some(original) = resolver {
+            self.fences
+                .extend(finish::resolver_fences(original, &plan)?);
         }
         let membership = self.membership.as_ref();
         let configured = membership.map(|read| dialect.with_planning_version(read.version));
@@ -180,6 +187,7 @@ impl Ordered {
             },
             configured.as_ref().unwrap_or(dialect),
             catalog,
+            &self.fences,
         )
     }
 }
@@ -628,7 +636,7 @@ pub(crate) trait PlanSession: Features {
             frame.declared.schema,
             changes,
         )?;
-        Ok(Ordered::ordinary(None))
+        Ok(Ordered::ordinary(None, Vec::new()))
     }
 
     /// The checks that read the final order, in the planning transaction: a

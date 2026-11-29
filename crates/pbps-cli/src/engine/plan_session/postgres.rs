@@ -1492,6 +1492,10 @@ impl PlanSession for pbps_pg::Postgres {
             facts: state.name_facts.as_ref().map(NameFacts::slots),
             membership: state.membership.take(),
             rebuild: state.rebuild_verification.take(),
+            fences: vec![super::Fence::Region {
+                name: "the PostgreSQL catalog passes",
+                positions: (0..changes.changes.len()).collect(),
+            }],
         })
     }
 

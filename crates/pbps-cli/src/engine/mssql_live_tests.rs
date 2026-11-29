@@ -89,9 +89,10 @@ async fn module_only_callers_use_catalog_collation_and_reversed_order_is_refused
         };
         // This is the shipping connected pass. Neither computed-column read
         // runs; its existing object-name comparison must still cover calls.
-        let facts = order_created_object_names(&mut conn, &mut plan, "test", &[], &declarations)
-            .await
-            .unwrap();
+        let (facts, _) =
+            order_created_object_names(&mut conn, &mut plan, "test", &[], &declarations)
+                .await
+                .unwrap();
         let key = |name: &str| SlotKey {
             namespace: Namespace::Relations("app".into()),
             name: name.into(),
