@@ -554,6 +554,49 @@ pub fn names_quoted_or_qualified(
     })
 }
 
+/// Whether `text` may name the column `name`, as [`names`] reads it but for two
+/// bare words of code that are never a column: one a `(` follows, which calls a
+/// function or names a table or a type (`length('x')`, `INSERT INTO log(a)`),
+/// and one right after `AS`, which is an alias or a type (`SELECT 1 AS b`). A
+/// comment between them leaves the word counted.
+#[must_use]
+pub fn may_name_a_column(text: &str, name: &str, same: impl Fn(&str, &str) -> bool) -> bool {
+    let word_char = crate::ident::identifier_continues;
+    let mut after_as = false;
+    pieces(text).iter().any(|piece| match piece {
+        Piece::Comment(_) => {
+            after_as = false;
+            false
+        }
+        Piece::Quoted(run) => {
+            after_as = false;
+            named(run, name, &same, false)
+        }
+        Piece::Code(code) => {
+            let mut rest = *code;
+            while let Some(start) = rest.find(word_char) {
+                // Only white space may part `AS` from its word.
+                if !rest[..start].chars().all(is_space) {
+                    after_as = false;
+                }
+                rest = &rest[start..];
+                let end = rest.find(|c| !word_char(c)).unwrap_or(rest.len());
+                let (word, after) = rest.split_at(end);
+                let called = after.trim_start_matches(is_space).starts_with('(');
+                if same(word, name) && !called && !after_as {
+                    return true;
+                }
+                after_as = word.eq_ignore_ascii_case("as");
+                rest = after;
+            }
+            if !rest.chars().all(is_space) {
+                after_as = false;
+            }
+            false
+        }
+    })
+}
+
 /// Whether the code of `text` holds a `*`: a result or an argument that takes
 /// every column there is (`SELECT *`, `t.*`), or a multiplication, which the
 /// scan cannot tell from it without the grammar.
@@ -588,6 +631,38 @@ fn named(text: &str, name: &str, same: impl Fn(&str, &str) -> bool, strings: boo
 mod tests {
     use super::*;
     use crate::tests::{Fresh, accepts};
+
+    #[test]
+    fn a_called_word_and_an_alias_are_not_a_column() {
+        let finds = |text: &str| may_name_a_column(text, "b", |a, b| a.eq_ignore_ascii_case(b));
+        for text in [
+            "SELECT b FROM t",
+            "SELECT t.b",
+            "SELECT \"b\" (1)",
+            "SELECT B + 1",
+            "SELECT x AS /* c */ b",
+            "SELECT b /* c */ (1)",
+            "SELECT bas b",
+            "SELECT as1 b",
+            "SELECT 'x' AS c, b",
+        ] {
+            assert!(finds(text), "{text}");
+        }
+        // Negative: a call, a table's column list, an alias, a type, and a
+        // string or a comment.
+        for text in [
+            "SELECT b('x')",
+            "SELECT b ('x')",
+            "INSERT INTO b(y) VALUES (1)",
+            "SELECT 'x' AS b",
+            "SELECT 'x' as\n b FROM t",
+            "SELECT CAST(1 AS b)",
+            "SELECT 'b'",
+            "SELECT 1 /* b */",
+        ] {
+            assert!(!finds(text), "{text}");
+        }
+    }
 
     #[test]
     fn a_name_is_found_quoted_or_after_a_dot_and_nowhere_else() {

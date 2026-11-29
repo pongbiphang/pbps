@@ -874,6 +874,52 @@ fn a_removed_name_that_trigger_syntax_writes_counts_only_quoted_or_qualified() {
     }
 }
 
+/// The removed-name rule judges only a kept trigger, the same name on the same
+/// table: one moved to another table is created, and the engine and the
+/// rehearsal judge it as any new one. A word that is called or follows `AS` is
+/// never the removed column (DEC-3093.6).
+#[test]
+fn a_moved_trigger_a_call_and_an_alias_are_not_held_to_a_removed_column() {
+    let at = |columns: &[&str], on: &str, body: &str| {
+        let columns: Vec<(&str, Column)> = columns.iter().map(|c| (*c, col("integer"))).collect();
+        let definition = format!("AFTER INSERT ON {on} BEGIN {body}; END");
+        with(
+            schema(
+                &[
+                    ("t", table(&columns)),
+                    ("u", ab()),
+                    ("log", table(&[("y", col("integer"))])),
+                ],
+                &[],
+            ),
+            &[(on, "g", definition.as_str())],
+        )
+    };
+    let judged = |name: &str, base_on: &str, declared_on: &str, body: &str| {
+        let (base, declared) = (
+            at(&["a", name], base_on, body),
+            at(&["a"], declared_on, body),
+        );
+        let (bi, di) = (ids(&base, &[]), ids(&declared, &[]));
+        diffed((&base, &bi), (&declared, &di))
+    };
+    let stale = "INSERT INTO log SELECT b FROM t";
+    let said = judged("b", "log", "log", stale).expect_err("kept");
+    assert!(
+        said.contains("trigger `main.log.g`") && said.contains("column `main.t.b`"),
+        "{said}"
+    );
+    // Negative: the same text, on a trigger moved from `u` to `log`.
+    judged("b", "u", "log", stale).expect("moved");
+    for (name, body) in [
+        ("length", "INSERT INTO log SELECT length('x') FROM t"),
+        ("b", "INSERT INTO log SELECT 1 AS b FROM t"),
+        ("b", "INSERT INTO log(y) SELECT CAST(a AS b) FROM t"),
+    ] {
+        judged(name, "log", "log", body).unwrap_or_else(|e| panic!("{body}: {e}"));
+    }
+}
+
 /// Only a drop nobody restates is gated: an edit made as a drop and a create,
 /// and a trigger made again around a rename or a view's edit, are not. A move
 /// to another table, and a table's name passing to another table, are drops.

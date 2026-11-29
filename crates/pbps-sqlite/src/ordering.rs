@@ -468,17 +468,22 @@ const TRIGGER_WORDS: [&str; 11] = [
     "begin", "end", "for", "each", "row", "of", "before", "after", "instead", "old", "new",
 ];
 
-/// Whether a trigger's text names `name`, as the rules about a removed name
-/// read it (DEC-3093.6): never in a string, and a word the trigger syntax writes
-/// itself only quoted or after a `.`, since every trigger writes `END`.
-fn names_removed(text: &str, name: &str) -> bool {
+/// Whether a trigger's text names what `removal` removes, as the rules about a
+/// removed name read it (DEC-3093.6): never in a string, a word the trigger
+/// syntax writes itself only quoted or after a `.`, since every trigger writes
+/// `END`, and, for a column, never a word called or right after `AS`, which is
+/// a function's, a table's, an alias or a type.
+fn names_removed(text: &str, removal: &Removal) -> bool {
+    let name = removal.name.as_str();
     if TRIGGER_WORDS
         .iter()
         .any(|word| word.eq_ignore_ascii_case(name))
     {
         lexis::names_quoted_or_qualified(text, name, ident::same)
-    } else {
+    } else if removal.column_of.is_empty() {
         may_name(text, name)
+    } else {
+        lexis::may_name_a_column(text, name, ident::same)
     }
 }
 
@@ -566,10 +571,21 @@ pub(crate) fn stale_names(base: &Schema, declared: &Schema, changes: &[Change]) 
     let was = old_names(changes);
     let removals = removals(changes, &was);
     let mut found: Vec<StaleName> = Vec::new();
-    // Kept by its name, which is the whole database's: a trigger on a renamed
-    // table is declared under the table's new name.
+    // Kept: the same name, which is the whole database's, on the same table,
+    // which a renamed table's triggers are declared on under its new name. A
+    // trigger moved to another table is created, and the engine and the
+    // rehearsal judge it as any new one.
     let kept = of_kind(declared, ModuleKind::Trigger).filter(|(id, _)| {
-        of_kind(base, ModuleKind::Trigger).any(|(was, _)| ident::same(was.name(), id.name()))
+        let Some(on) = id.attached_to() else {
+            return false;
+        };
+        let on_was = was(&TableName::new(on.schema.clone(), on.name.clone()));
+        of_kind(base, ModuleKind::Trigger).any(|(old, _)| {
+            ident::same(old.name(), id.name())
+                && old
+                    .attached_to()
+                    .is_some_and(|before| ident::same(&before.name, &on_was))
+        })
     });
     for (id, trigger) in kept {
         let text = &trigger.definition;
@@ -577,7 +593,7 @@ pub(crate) fn stale_names(base: &Schema, declared: &Schema, changes: &[Change]) 
             let name = removal.name.as_str();
             let reaches = removal.column_of.is_empty()
                 || trigger_reads(id, text, removal.column_of.iter().map(String::as_str));
-            if !reaches || !names_removed(text, name) {
+            if !reaches || !names_removed(text, removal) {
                 continue;
             }
             let table_holds = declared.tables.iter().any(|(table, held)| {
