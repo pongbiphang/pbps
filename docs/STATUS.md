@@ -736,7 +736,8 @@ table or view that is not read is left out with it.
   generated/computed columns, column or index collations, expression indexes.
 - **Trigger changes (refused by name when planning):** a plan that would create,
   change or drop a trigger, a rename of a table or column a declared trigger
-  names among them, since SQLite rewrites the trigger's text (#3093).
+  names among them, and any column rename while a declared trigger holds a
+  double-quoted run, since SQLite rewrites the trigger's text (#3093).
 - **Deferred to table rebuild:** in-place changes SQLite's `ALTER TABLE` cannot
   express (altering a column type, adding or changing a primary key, unique
   constraint or foreign key on an existing table, changing an existing column's

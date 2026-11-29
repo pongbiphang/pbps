@@ -133,6 +133,7 @@ fn trigger_change(id: &pbps_model::ModuleId) -> anyhow::Error {
     anyhow::anyhow!(
         "this plan creates, replaces or drops the trigger `{}`, and changing a trigger is not \
          built yet on SQLite. A rename of a table or column the trigger names replaces it too, \
+         and so does any column rename while the trigger holds a double-quoted name or string, \
          as SQLite rewrites its text.",
         id.shown()
     )

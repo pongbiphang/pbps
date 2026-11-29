@@ -20,9 +20,12 @@
 //!
 //! A **rename** rewrites the stored text of every trigger that names the
 //! renamed table or column (measured), so a trigger kept through it is no longer
-//! what its declaration says, and the apply refuses its read-back. Such a
-//! trigger is torn down too ([`rewritten_by`]). Making it again is not built
-//! yet, so the plan is refused by name, before any statement (#3093).
+//! what its declaration says, and the apply refuses its read-back. A column
+//! rename also rewrites, in every trigger and view of the database, a
+//! double-quoted string to a single-quoted one (measured: `SELECT "hello"`
+//! becomes `SELECT 'hello'`; a table rename does not). Such a trigger is torn
+//! down too ([`rewritten_by`]). Making it again is not built yet, so the plan
+//! is refused by name, before any statement (#3093).
 //!
 
 use std::collections::BTreeSet;
@@ -144,31 +147,44 @@ fn close(base: &Schema, torn: &mut BTreeSet<ModuleId>) {
 
 /// The triggers of `base` whose stored text `change` rewrites: those that name
 /// the renamed table, or for a column both its table (an `ON` clause names it)
-/// and the column. Lexical, so a trigger that only has a name of its own spelt
-/// the same is counted; the engine's own rewrite is what would be refused
-/// otherwise, at the apply.
+/// and the column. A column rename also counts every trigger that holds a
+/// double-quoted run, since the engine rewrites such a run anywhere when it
+/// reads as a string. Lexical, so a trigger that only has a name of its own
+/// spelt the same, or a double-quoted name the engine leaves alone, is counted;
+/// the engine's own rewrite is what would be refused otherwise, at the apply.
 fn rewritten_by(
     base: &Schema,
     change: &Change,
     was: &dyn Fn(&TableName) -> String,
 ) -> BTreeSet<ModuleId> {
-    let renamed = if let Change::Table(pbps_model::TableChange::RenameTable { from, .. }) = change {
-        vec![from.name.clone()]
-    } else if let Change::Column(ColumnChange::RenameColumn { table, from, .. }) = change {
-        vec![was(table), from.raw().to_owned()]
-    } else {
-        return BTreeSet::new();
-    };
+    let (renamed, column) =
+        if let Change::Table(pbps_model::TableChange::RenameTable { from, .. }) = change {
+            (vec![from.name.clone()], false)
+        } else if let Change::Column(ColumnChange::RenameColumn { table, from, .. }) = change {
+            (vec![was(table), from.raw().to_owned()], true)
+        } else {
+            return BTreeSet::new();
+        };
     base.modules
         .iter()
         .filter(|(_, module)| {
             module.kind == ModuleKind::Trigger
-                && renamed
+                && (renamed
                     .iter()
                     .all(|name| may_read(&module.definition, name))
+                    || column && holds_double_quotes(&module.definition))
         })
         .map(|(id, _)| id.clone())
         .collect()
+}
+
+/// Whether `text` holds a double-quoted run. Whether the engine reads one as a
+/// name or as a string depends on what the names resolve to, which a scan
+/// cannot know, so every such run counts.
+fn holds_double_quotes(text: &str) -> bool {
+    lexis::pieces(text)
+        .iter()
+        .any(|piece| matches!(piece, lexis::Piece::Quoted(run) if run.starts_with('"')))
 }
 
 /// The views `change` leaves invalid, with the views that read them, and the
@@ -448,7 +464,7 @@ mod tests {
     const TABLES: &str = "CREATE TABLE t(a, b); CREATE TABLE u(a, b); CREATE TABLE log(x);";
 
     /// Triggers of `TABLES` by name: the table each is on, and its definition.
-    const TRIGGERS: [(&str, &str, &str); 6] = [
+    const TRIGGERS: [(&str, &str, &str); 7] = [
         (
             "t",
             "on_t",
@@ -475,6 +491,12 @@ mod tests {
             "AFTER INSERT ON log BEGIN SELECT b FROM [T]; END",
         ),
         ("log", "plain", "AFTER INSERT ON log BEGIN SELECT 1; END"),
+        // A double-quoted string, which a column rename anywhere rewrites.
+        (
+            "u",
+            "says_hello",
+            "AFTER INSERT ON u BEGIN SELECT \"hello\"; END",
+        ),
     ];
 
     fn triggered() -> Schema {
@@ -555,11 +577,12 @@ mod tests {
     }
 
     /// Every trigger SQLite rewrites for a rename is torn down, and only those
-    /// that name what is renamed: `own_b` reads `u`'s `b`, and `on_t_a` names
-    /// `t` and no `b`.
+    /// that name what is renamed, or for a column rename hold a double-quoted
+    /// run: `own_b` reads `u`'s `b`, and `on_t_a` names `t` and no `b`.
     #[test]
-    fn a_trigger_is_torn_down_by_a_rename_of_what_it_names_and_by_nothing_else() {
+    fn a_trigger_is_torn_down_by_a_rename_that_rewrites_it_and_by_nothing_else() {
         let base = triggered();
+        let hello = trigger_id("u", "says_hello");
         for (sql, change, expected) in [
             (
                 "ALTER TABLE t RENAME COLUMN b TO c",
@@ -568,6 +591,7 @@ mod tests {
                     trigger_id("t", "on_t"),
                     trigger_id("u", "writes_t"),
                     trigger_id("log", "reads_t"),
+                    hello.clone(),
                 ],
             ),
             (
@@ -583,7 +607,7 @@ mod tests {
             (
                 "ALTER TABLE log RENAME COLUMN x TO y",
                 rename_column("log", "x", "y", None),
-                Vec::new(),
+                vec![hello.clone()],
             ),
         ] {
             let torn = torn_down_by(&base, &change, &same_name);
@@ -591,13 +615,21 @@ mod tests {
             // No false no: whatever the engine rewrites is torn down.
             let rewritten = engine_rewrites(sql);
             assert!(rewritten.is_subset(&torn), "{sql}: {rewritten:?}");
+            // The measurement: a column rename rewrites the double-quoted
+            // string of a trigger that names nothing renamed, and a table
+            // rename does not.
+            assert_eq!(
+                rewritten.contains(&hello),
+                sql.contains("RENAME COLUMN"),
+                "{sql}: {rewritten:?}"
+            );
         }
         // A step spells a renamed table by its new name; the triggers of the
         // baseline name the old one.
         let was_t = |_: &TableName| "t".to_owned();
         assert_eq!(
             torn_down_by(&base, &rename_column("t2", "b", "c", Some("t")), &was_t).len(),
-            3
+            4
         );
         // Negative: a drop is the drop blockers' to refuse, and an added column
         // rewrites nothing.
@@ -625,6 +657,7 @@ mod tests {
                 trigger_id("t", "on_t_a"),
                 trigger_id("u", "writes_t"),
                 trigger_id("log", "reads_t"),
+                trigger_id("u", "says_hello"),
             ]
             .into_iter()
             .collect()
