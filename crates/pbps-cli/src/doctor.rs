@@ -196,6 +196,14 @@ pub struct EnvDiagnosis {
     #[serde(skip)]
     #[schemars(skip)]
     partitions: PartitionCheck,
+
+    /// For a database with no ledger, what it holds of the declarations, as
+    /// the `state.uninitialized` note says it (#3096, DEC-3096.3). `None` for
+    /// one that holds none, or that has a ledger. Not serialized, like the
+    /// partitions: the finding carries it.
+    #[serde(skip)]
+    #[schemars(skip)]
+    no_ledger: Option<String>,
 }
 
 /// What asking the partitioned parents established. Absent, empty and
@@ -273,6 +281,7 @@ impl EnvDiagnosis {
             ledger: LedgerCheck::NotChecked,
             lock_gap: None,
             partitions: PartitionCheck::NotChecked,
+            no_ledger: None,
         }
     }
 
@@ -1172,7 +1181,10 @@ async fn examine(
             "locked"
         }
         Ok(None) => match crate::engine::is_initialized(&mut conn).await {
-            Ok(false) => "uninitialized",
+            Ok(false) => {
+                d.no_ledger = held_without_ledger(&mut conn, connection, driver, declared).await;
+                "uninitialized"
+            }
             Ok(true) => match crate::engine::latest(&mut conn).await {
                 Ok(Some(entry)) if entry.snapshot.staged.is_some() => {
                     let p = entry.snapshot.staged.as_ref().expect("just matched");
@@ -1196,6 +1208,48 @@ async fn examine(
         },
     };
     d
+}
+
+/// What a database with no ledger holds of the declarations, said as
+/// `NoLedger` says it (DEC-3096.3), or `None` when it holds none.
+///
+/// Declarations that do not load are an answer of their own, not an empty
+/// database: they are already a finding above, and this note says the
+/// question went unasked.
+async fn held_without_ledger(
+    conn: &mut Conn,
+    connection: &str,
+    driver: pbps_db::Driver,
+    declared: &Declared,
+) -> Option<String> {
+    let read = match &declared.loaded {
+        Some(loaded) => {
+            let dialect = crate::dialect_for(declared.dialect);
+            // `load_quiet` keeps a routine's argument types as declared, and
+            // the catalog spells them as the engine does: unnormalized, a
+            // PostgreSQL `app.f(int)` matches no `app.f(integer)` and a
+            // database holding it reads as empty. The other commands read through `load`, which
+            // normalizes the same way and refuses a collision with this text.
+            let mut loaded = loaded.clone();
+            let collisions = crate::routine_ids_as_the_dialect_spells_them(
+                &mut loaded.schema,
+                &mut loaded.hints,
+                dialect.as_ref(),
+            );
+            if collisions.is_empty() {
+                let target = crate::db::target_from_connection(connection, driver);
+                crate::deploy::held_objects(conn, &loaded, &declared.ids, dialect.as_ref(), &target)
+                    .await
+            } else {
+                Err(anyhow::anyhow!(
+                    "the declarations have {} problem(s)",
+                    collisions.len()
+                ))
+            }
+        }
+        None => Err(anyhow::anyhow!("the declarations do not load")),
+    };
+    crate::deploy::NoLedger::from_read(read).described(None)
 }
 
 /// How a remedy names this environment on the command line.
@@ -1249,10 +1303,16 @@ fn env_findings(
         // Not an error: a database pbps has never touched is the ordinary state
         // of the environment someone is about to adopt, and telling them it is
         // broken would be wrong on their first run.
+        // A note still when it holds declared objects: whether its ledger was
+        // removed is not something this can establish, and the text says both
+        // (DEC-3096.3).
         "uninitialized" => out.push(
             output::Finding::note(
                 "state.uninitialized",
-                format!("{}: pbps has recorded no state here yet", d.environment),
+                match &d.no_ledger {
+                    Some(held) => format!("{}: {held}", d.environment),
+                    None => format!("{}: pbps has recorded no state here yet", d.environment),
+                },
             )
             // Every per-environment remedy names the target the way the caller
             // named it (`target_arg`); this one is aimed at a first-time user,

@@ -69,8 +69,21 @@ pub fn cmd_verify(project: &Project, target: &Target, json: bool) -> anyhow::Res
         let mut conn = db::connect(target)
             .await
             .map_err(|error| VerifyFailure::at("environment.unreachable", error))?;
-        let baseline =
-            recorded_verify_state(crate::engine::latest(&mut conn).await, &target.label)?;
+        let found = match crate::engine::latest(&mut conn).await {
+            // Not "never recorded" when it holds declared objects (DEC-3096.3).
+            Err(pbps_db::LedgerError::NotInitialized) => {
+                let asked = NoLedger::ask(project, target, &mut conn).await;
+                if let Some(text) = asked.described(Some(&target.label)) {
+                    return Err(VerifyFailure::at(
+                        "state.uninitialized",
+                        anyhow::anyhow!(text),
+                    ));
+                }
+                Err(pbps_db::LedgerError::NotInitialized)
+            }
+            other => other,
+        };
+        let baseline = recorded_verify_state(found, &target.label)?;
 
         let recorded_ids = baseline.snapshot.ids.clone();
         let recorded_modules = managed_modules(Some(&baseline.snapshot), None);

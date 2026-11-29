@@ -1011,6 +1011,166 @@ fn a_snapshot_refused_on_a_file_without_a_ledger_creates_nothing() {
     );
 }
 
+/// A file that holds declared objects but no ledger is not a new one: its
+/// ledger may have been removed, and `baseline` would start the history again
+/// without a word. `status`, `doctor`, `plan` and `verify` each say both
+/// possibilities (#3096, DEC-3096.3).
+#[test]
+fn a_file_holding_declared_objects_without_a_ledger_is_named_both_ways() {
+    let p = SqliteProject::new("no-ledger-holds");
+    p.bootstrap_starter();
+    for table in ledger_tables(&p.db) {
+        exec_sqlite(&p.db, &format!("DROP TABLE main.{table};"));
+    }
+    assert!(ledger_tables(&p.db).is_empty(), "the premise");
+    // An undeclared table is not counted, and `unmanaged: error` does not turn
+    // the question into "could not be read": the read ignores the policy.
+    exec_sqlite(
+        &p.db,
+        "CREATE TABLE main.other (id INTEGER NOT NULL PRIMARY KEY);",
+    );
+    let config = p.root.join("pbps.yml");
+    let mut text = std::fs::read_to_string(&config).unwrap();
+    assert!(
+        text.ends_with('\n') && !text.contains("unmanaged:"),
+        "{text}"
+    );
+    text.push_str("unmanaged: error\n");
+    std::fs::write(&config, text).unwrap();
+    let env = [("LOCAL_CONN", p.db_str())];
+    let said = |o: &Output| format!("{}{}", stdout(o), stderr(o));
+    let both = |text: &str| {
+        for phrase in [
+            "has no pbps ledger, but holds 1 of the declared object(s): main.items",
+            "Either pbps never managed it, or its ledger was removed",
+            "pbps baseline --reason ...",
+        ] {
+            assert!(text.contains(phrase), "missing {phrase:?} in {text}");
+        }
+        assert!(!text.contains("never recorded a state here"), "{text}");
+        assert!(!text.contains("recorded no state here yet"), "{text}");
+    };
+
+    both(&said(&p.pbps_with_env(&["status"], &env)));
+    let json = p.pbps_with_env(&["status", "--format", "json"], &env);
+    let json: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(json["data"][0]["state"], "uninitialized", "{json}");
+    both(&said(&p.pbps_with_env(&["doctor", "--env", "local"], &env)));
+    let plan = p.pbps(&["plan", "--db", p.db_str()]);
+    assert_eq!(code(&plan), 1, "{}", said(&plan));
+    both(&said(&plan));
+    // `bootstrap` would refuse a file that holds a declared table.
+    assert!(!said(&plan).contains("pbps bootstrap"), "{}", said(&plan));
+    let verify = p.pbps(&["verify", "--db", p.db_str()]);
+    assert_ne!(code(&verify), 0, "{}", said(&verify));
+    both(&said(&verify));
+    assert!(
+        ledger_tables(&p.db).is_empty(),
+        "a reader created ledger tables: {:?}",
+        ledger_tables(&p.db)
+    );
+
+    // Negative: with the declared table gone too, the file is new, and each
+    // keeps the wording of a new database.
+    exec_sqlite(&p.db, "DROP TABLE main.items;");
+    let new = |o: &Output, phrase: &str| {
+        assert!(
+            said(o).contains(phrase),
+            "missing {phrase:?} in {}",
+            said(o)
+        );
+        assert!(
+            !said(o).contains("has no pbps ledger, but holds"),
+            "{}",
+            said(o)
+        );
+    };
+    new(
+        &p.pbps_with_env(&["status"], &env),
+        "pbps has never recorded a state here",
+    );
+    new(
+        &p.pbps_with_env(&["doctor", "--env", "local"], &env),
+        "pbps has recorded no state here yet",
+    );
+    new(
+        &p.pbps(&["plan", "--db", p.db_str()]),
+        "pbps has never recorded a state here",
+    );
+    new(
+        &p.pbps(&["verify", "--db", p.db_str()]),
+        "pbps has never recorded a state here",
+    );
+
+    // A declaration the identity file does not name yet still counts, by its
+    // declared name: the file holding only it is not new either.
+    p.write_schema(
+        "main.extra.yml",
+        "table: main.extra\ncolumns:\n  id:\n    type: integer\n    nullable: false\nprimary_key: [id]\n",
+    );
+    // The premise: the identity files name `items` and not `extra`.
+    let mut ids = String::new();
+    let mut dirs = vec![p.root.join(".pbps/ids")];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                ids.push_str(&std::fs::read_to_string(path).unwrap());
+            }
+        }
+    }
+    assert!(ids.contains("items") && !ids.contains("extra"), "{ids}");
+    exec_sqlite(
+        &p.db,
+        "CREATE TABLE main.extra (id INTEGER NOT NULL PRIMARY KEY);",
+    );
+    for o in [
+        p.pbps_with_env(&["status"], &env),
+        p.pbps_with_env(&["doctor", "--env", "local"], &env),
+        p.pbps(&["verify", "--db", p.db_str()]),
+    ] {
+        assert!(
+            said(&o)
+                .contains("has no pbps ledger, but holds 1 of the declared object(s): main.extra"),
+            "{}",
+            said(&o)
+        );
+    }
+    // And so does one the catalog cannot read: SQLite takes a bare identifier
+    // as a default, and pbps's reader leaves that table out with a limitation.
+    p.write_schema(
+        "main.odd.yml",
+        "table: main.odd\ncolumns:\n  id:\n    type: integer\n    nullable: false\nprimary_key: [id]\n",
+    );
+    exec_sqlite(
+        &p.db,
+        "CREATE TABLE main.odd (id INTEGER NOT NULL PRIMARY KEY, a int DEFAULT foo);",
+    );
+    for o in [
+        p.pbps_with_env(&["status"], &env),
+        p.pbps_with_env(&["doctor", "--env", "local"], &env),
+        p.pbps(&["verify", "--db", p.db_str()]),
+    ] {
+        assert!(
+            said(&o).contains(
+                "has no pbps ledger, but holds 2 of the declared object(s): main.extra, main.odd"
+            ),
+            "{}",
+            said(&o)
+        );
+    }
+    // `plan` never reaches the question: it refuses an identity file that
+    // does not name a declaration first, as it always has.
+    let plan = p.pbps(&["plan", "--db", p.db_str()]);
+    assert!(
+        said(&plan).contains("the identity file is out of date"),
+        "{}",
+        said(&plan)
+    );
+}
+
 #[test]
 fn rename_and_guarded_drop_work_end_to_end_and_refuse_violating_rows() {
     let p = SqliteProject::new("rename-drop");

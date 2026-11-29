@@ -36486,6 +36486,12 @@ fn an_apply_on_a_database_whose_ledger_was_dropped_refuses_before_recreating_it(
 
 #[test]
 #[ignore = "needs a live PostgreSQL; run through the lane wrapper"]
+fn a_database_holding_declared_objects_without_a_ledger_is_named_both_ways() {
+    dropped_ledger3096::readers_name_both_possibilities(&server(), pbps_db::Driver::Postgres);
+}
+
+#[test]
+#[ignore = "needs a live PostgreSQL; run through the lane wrapper"]
 fn step5_connected_role_refusals_and_by_hand_sql_preserve_identity() {
     struct Roles(String, Vec<String>);
     impl Drop for Roles {

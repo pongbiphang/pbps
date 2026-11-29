@@ -156,7 +156,7 @@ pub fn cmd_status(project: &Project, json: bool) -> anyhow::Result<()> {
             db::driver_for(project.config.dialect),
             name,
             &checked_at,
-            project.config.unmanaged,
+            project,
         ));
         row.description = environment.description.as_deref().map(Into::into);
         rows.push(row);
@@ -218,8 +218,9 @@ async fn one(
     driver: pbps_db::Driver,
     name: &str,
     checked_at: &str,
-    unmanaged: pbps_config::Unmanaged,
+    project: &Project,
 ) -> EnvStatus {
+    let unmanaged = project.config.unmanaged;
     let mut conn = match Conn::connect(driver, connection).await {
         Ok(c) => c,
         Err(e) => return EnvStatus::failed(name, "unreachable", operator_detail(e), checked_at),
@@ -255,13 +256,18 @@ async fn one(
         // Safe on a database pbps has never touched, because `lock_holder` now
         // asks whether the lock table exists first: absent answers `None`,
         // which is a different thing from unreadable, which stays an error.
+        //
+        // Not "never recorded" when it already holds declared objects: its
+        // ledger may have been removed, and `baseline` would start the history
+        // again without a word (DEC-3096.3). The declarations are read only
+        // here, so a row whose ledger answers costs what it always has.
         Err(pbps_db::LedgerError::NotInitialized) => {
-            let mut row = EnvStatus::failed(
-                name,
-                "uninitialized",
-                "pbps has never recorded a state here".to_owned(),
-                checked_at,
-            );
+            let target = db::target_from_connection(connection, driver);
+            let detail = crate::deploy::NoLedger::ask(project, &target, &mut conn)
+                .await
+                .described(None)
+                .unwrap_or_else(|| "pbps has never recorded a state here".to_owned());
+            let mut row = EnvStatus::failed(name, "uninitialized", detail, checked_at);
             (row.locked_by, row.lock_unknown) = read_lock(&mut conn).await;
             return row;
         }

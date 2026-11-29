@@ -182,7 +182,21 @@ pub(super) async fn plan_db_selected(
         // obscure the deletions it would plan (DEC-2397.1).
         let checked_target = async {
             let mut conn = db::connect(target).await?;
-            let Some(entry) = crate::engine::latest(&mut conn).await? else {
+            let latest = match crate::engine::latest(&mut conn).await {
+                // A database that already holds declared objects is not new,
+                // and the error's way on, `bootstrap`, would refuse it
+                // (DEC-3096.3).
+                Err(pbps_db::LedgerError::NotInitialized) => {
+                    let held =
+                        held_objects(&mut conn, &loaded, &ids, dialect.as_ref(), target).await;
+                    if let Some(text) = NoLedger::from_read(held).described(Some(&target.label)) {
+                        bail!(text);
+                    }
+                    Err(pbps_db::LedgerError::NotInitialized)
+                }
+                other => other,
+            };
+            let Some(entry) = latest? else {
                 bail!(
                     "`{}` has a ledger but no entries; there is nothing to plan against.\n\
                      Record one with `pbps baseline --reason ...`.",

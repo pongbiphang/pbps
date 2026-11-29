@@ -181,6 +181,28 @@ pub(super) fn refuse_nonempty_bootstrap(
     label: &str,
 ) -> anyhow::Result<()> {
     // Derive emptiness from the diagnostic inventory so the two cannot differ.
+    let names = occupied_names(schema, limitations, dialect);
+    if !names.is_empty() {
+        bail!(
+            "`{label}` already has {} of the declared object(s): {}.\n\
+             Bootstrap builds into an empty database; use `pbps plan --db` and `pbps \
+             apply` to migrate it instead.",
+            names.len(),
+            names.join(", "),
+            label = pbps_model::escape::Escaped(label),
+        );
+    }
+    Ok(())
+}
+
+/// What a managed read holds that bootstrap would have to create, as the names
+/// its refusal lists. A database with no ledger is described from the same list
+/// (DEC-3096.3), so one that bootstrap would refuse is never called new.
+pub(super) fn occupied_names(
+    schema: &Schema,
+    limitations: &[String],
+    dialect: &dyn Dialect,
+) -> Vec<String> {
     let Schema {
         tables,
         types,
@@ -190,7 +212,7 @@ pub(super) fn refuse_nonempty_bootstrap(
         roles,
         extensions,
     } = schema;
-    let names: Vec<String> = tables
+    tables
         .keys()
         .map(|name| name.shown().to_string())
         .chain(search.keys().map(|name| name.shown().to_string()))
@@ -219,18 +241,7 @@ pub(super) fn refuse_nonempty_bootstrap(
         )
         // Omitted definitions still occupy names in the managed set.
         .chain(limitations.iter().cloned())
-        .collect();
-    if !names.is_empty() {
-        bail!(
-            "`{label}` already has {} of the declared object(s): {}.\n\
-             Bootstrap builds into an empty database; use `pbps plan --db` and `pbps \
-             apply` to migrate it instead.",
-            names.len(),
-            names.join(", "),
-            label = pbps_model::escape::Escaped(label),
-        );
-    }
-    Ok(())
+        .collect()
 }
 
 /// Bootstrap may adopt packages it verifies, but cannot install or change them.

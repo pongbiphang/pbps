@@ -235,12 +235,19 @@ with the versions above.
 
 ## If the ledger is dropped anyway
 
-pbps cannot recover the ledger's history from the database. Once the three
-tables are gone, `status` and `doctor` report the database as uninitialized,
-`plan --env` and `verify --env` refuse it as never recorded, and a plan saved
-before the drop no longer applies.
+pbps cannot recover the ledger's history from the database. Nor can it tell
+from the database alone whether pbps ever managed it, since nothing outside the
+file remembers. So once the three tables are gone:
 
-Check that the schema still matches the declarations, then record it again:
+- `status`, `doctor`, `plan --env` and `verify --env` say that the database has
+  no pbps ledger but holds declared objects, and name them. They say that
+  either pbps never managed it or its ledger was removed.
+- An `apply` of a plan saved before the drop refuses before it changes
+  anything. It says the ledger's tables were removed after the plan was made,
+  or this is not the database the plan was made against.
+
+To keep the history, restore the database from a backup. Otherwise check that
+the schema still matches the declarations, then record it again:
 
 ```sh
 pbps --project db diff --env local
