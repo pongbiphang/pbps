@@ -1680,56 +1680,6 @@ fn fills_listed(
     }
 }
 
-/// Policy recipients need not be declared roles: an existing cluster role may
-/// receive a policy without any managed grants. Ask the connected role reader,
-/// shared by plan, bootstrap and saved-plan apply, rather than the managed scope.
-async fn refuse_missing_policy_roles(conn: &mut Conn, changes: &ChangeSet) -> anyhow::Result<()> {
-    let policies: Vec<_> = changes
-        .changes
-        .iter()
-        .filter_map(|step| {
-            if let pbps_model::Change::Policy(pbps_model::PolicyChange::CreatePolicy {
-                table,
-                name,
-                policy,
-                ..
-            }) = &step.change
-                && let pbps_model::PolicyRoles::Roles(roles) = &policy.to
-            {
-                Some((table, name, roles))
-            } else {
-                // PUBLIC is a target in its own right, never a role to look up.
-                None
-            }
-        })
-        .collect();
-    let recipients = policies
-        .iter()
-        .flat_map(|(_, _, roles)| roles.iter())
-        .collect();
-    let missing: BTreeSet<_> = pbps_pg::roles::missing_roles(conn, &recipients)
-        .await?
-        .into_iter()
-        .collect();
-    let problems: Vec<_> = policies
-        .iter()
-        .flat_map(|(table, policy, roles)| {
-            roles.iter().filter(|role| missing.contains(*role)).map(|role| {
-                format!(
-                    "policy `{}` on {} names missing cluster role `{}`; create it first, then plan again",
-                    pbps_model::escape::Escaped(policy),
-                    table.shown(),
-                    role.shown()
-                )
-            })
-        })
-        .collect();
-    if !problems.is_empty() {
-        anyhow::bail!("missing_roles (PostgreSQL): {}", problems.join("\n"));
-    }
-    Ok(())
-}
-
 // ---------------------------------------------------------------------------
 // `doctor`: what the connected account may do
 // ---------------------------------------------------------------------------
@@ -1920,8 +1870,10 @@ pub const fn online_depends_on_the_edition(driver: Driver) -> bool {
 /// operations were undetermined, neither of which the version decides there
 /// (#817). On PostgreSQL that read is the only one that can fail here
 /// ([`capabilities`] reads nothing on that engine), and what the version
-/// decides is checked again by [`permission_support`] and the generated-column
-/// check whenever a plan is made against the server, so the message says that
+/// decides is checked again by
+/// [`permission_support`](features::permission_support::check) and the
+/// generated-column check whenever a plan is made against the server, so the
+/// message says that
 /// rather than promising a later query will answer.
 pub fn capabilities_unknown_message(driver: Driver, cause: &str) -> String {
     (profile::profile(driver).capabilities_unknown_message)(cause)

@@ -295,22 +295,6 @@ impl ApplySession for Sqlite {
             "SQLite does not support type, provider or trusted-role prerequisites",
         )
     }
-    /// Does not exist on this engine: SQLite has no permissions, grants or
-    /// row-security policies; refuses if a plan carries any.
-    async fn permission_support(
-        &self,
-        _conn: &mut Conn,
-        changes: &ChangeSet,
-        ids: &IdsFile,
-    ) -> anyhow::Result<()> {
-        let has_perm = has_change(changes, |c| {
-            matches!(c, Change::Permission(_) | Change::Policy(_))
-        });
-        refuse_if(
-            has_perm || !crate::row_security::standing_owners(changes, ids)?.is_empty(),
-            "SQLite has no permissions, grants or row-security policies",
-        )
-    }
     /// Does not exist on this engine: SQLite has no roles, object owners or
     /// grants; refuses if a plan grants anything.
     fn owned_targets(

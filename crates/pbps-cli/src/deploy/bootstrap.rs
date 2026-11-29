@@ -5,7 +5,8 @@ use super::*;
 use crate::engine::ApplySession as _;
 use crate::engine::PlanSession as _;
 use crate::engine::features::{
-    cluster_roles, column_collations, definer_safety, filegroups, system_versioning,
+    cluster_roles, column_collations, definer_safety, filegroups, permission_support,
+    system_versioning,
 };
 use pbps_diff::order::finish;
 
@@ -606,7 +607,7 @@ pub(super) async fn bootstrap_async(
                 .await?;
             // A history retention or a cascading key the server lacks (#1502).
             system_versioning::refuse_unsupported(&dialect, &mut conn, cs).await?;
-            dialect.permission_support(&mut conn, cs, &ids).await?;
+            permission_support::check(&dialect, &mut conn, cs, &ids).await?;
             crate::engine::lock(&mut conn, operator).await?;
             let mut transaction_attempted = false;
             let result = async {
