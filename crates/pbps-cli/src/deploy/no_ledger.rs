@@ -82,8 +82,9 @@ impl NoLedger {
 }
 
 /// The names bootstrap's refusal lists for this database, read the way it
-/// reads them (`refuse_occupied_bootstrap`), so the two cannot disagree about
-/// what "empty" is.
+/// reads them (`refuse_occupied_bootstrap`), so a database it would refuse is
+/// never called new; then the declared objects the identity file does not name
+/// yet, which that read cannot see.
 pub(crate) async fn held_objects(
     conn: &mut Conn,
     loaded: &pbps_load::Loaded,
@@ -110,14 +111,50 @@ pub(crate) async fn held_objects(
         &Default::default(),
     )
     .await?;
-    Ok(occupied_names(
+    // Read before the managed schema is moved out of the read below.
+    let unmapped = unmapped_held(&loaded.schema, &existing.scoped, dialect);
+    let mut names = occupied_names(
         &existing
             .scoped
             .schema
             .with_name_only_restricted_to(&loaded.schema),
         &existing.limitations,
         dialect,
-    ))
+    );
+    names.extend(unmapped);
+    Ok(names)
+}
+
+/// Declared objects the identity file does not name yet (a new declaration,
+/// or a project with no identity file) that the database holds under the
+/// declared name.
+///
+/// The managed read scopes by identity, so it cannot see them, and without
+/// this a database holding only such objects read as empty: absent from the
+/// identity file is not absent from the database.
+fn unmapped_held(
+    declared: &pbps_model::Schema,
+    scoped: &pbps_diff::Scoped,
+    dialect: &dyn Dialect,
+) -> Vec<String> {
+    let tables = scoped
+        .unmanaged
+        .iter()
+        .filter(|name| declared.tables.contains_key(*name))
+        .map(|name| name.shown().to_string());
+    let types = scoped
+        .unmanaged_types
+        .iter()
+        .filter(|name| declared.types.contains_key(*name))
+        .map(|name| format!("type {}", name.shown()));
+    // A PostgreSQL role belongs to the cluster, so finding one says nothing
+    // about this database; a SQL Server role is the database's own.
+    let roles = scoped
+        .unmanaged_roles
+        .iter()
+        .filter(|name| dialect.manages_roles() && declared.roles.contains_key(*name))
+        .map(|name| format!("role {}", name.shown()));
+    tables.chain(types).chain(roles).collect()
 }
 
 #[cfg(test)]

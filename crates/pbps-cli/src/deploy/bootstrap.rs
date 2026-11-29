@@ -196,7 +196,7 @@ pub(super) fn refuse_nonempty_bootstrap(
 
 /// What a managed read holds that bootstrap would have to create, as the names
 /// its refusal lists. A database with no ledger is described from the same list
-/// (DEC-3096.3), so "empty" means one thing to both.
+/// (DEC-3096.3), so one that bootstrap would refuse is never called new.
 pub(super) fn occupied_names(
     schema: &Schema,
     limitations: &[String],

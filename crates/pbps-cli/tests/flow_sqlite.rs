@@ -1101,6 +1101,51 @@ fn a_file_holding_declared_objects_without_a_ledger_is_named_both_ways() {
         &p.pbps(&["verify", "--db", p.db_str()]),
         "pbps has never recorded a state here",
     );
+
+    // A declaration the identity file does not name yet still counts, by its
+    // declared name: the file holding only it is not new either.
+    p.write_schema(
+        "main.extra.yml",
+        "table: main.extra\ncolumns:\n  id:\n    type: integer\n    nullable: false\nprimary_key: [id]\n",
+    );
+    // The premise: the identity files name `items` and not `extra`.
+    let mut ids = String::new();
+    let mut dirs = vec![p.root.join(".pbps/ids")];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                ids.push_str(&std::fs::read_to_string(path).unwrap());
+            }
+        }
+    }
+    assert!(ids.contains("items") && !ids.contains("extra"), "{ids}");
+    exec_sqlite(
+        &p.db,
+        "CREATE TABLE main.extra (id INTEGER NOT NULL PRIMARY KEY);",
+    );
+    for o in [
+        p.pbps_with_env(&["status"], &env),
+        p.pbps_with_env(&["doctor", "--env", "local"], &env),
+        p.pbps(&["verify", "--db", p.db_str()]),
+    ] {
+        assert!(
+            said(&o)
+                .contains("has no pbps ledger, but holds 1 of the declared object(s): main.extra"),
+            "{}",
+            said(&o)
+        );
+    }
+    // `plan` never reaches the question: it refuses an identity file that
+    // does not name a declaration first, as it always has.
+    let plan = p.pbps(&["plan", "--db", p.db_str()]);
+    assert!(
+        said(&plan).contains("the identity file is out of date"),
+        "{}",
+        said(&plan)
+    );
 }
 
 #[test]
