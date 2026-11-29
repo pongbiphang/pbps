@@ -411,6 +411,27 @@ class IndependentFailures(Harness):
                 "issue": 2650, "master_pass": passes["master"], "head_pass": passes["head"]}]}))
         return path
 
+    def test_a_pr_that_changes_a_runner_cannot_compare_two_images(self):
+        # `proof` reads its image pins from each proved tree's runners, so a PR
+        # that edits one would compare a master pass and a head pass on two
+        # different images (#3107). The evidence's reviewed scope omits the
+        # runner; the driver adds it.
+        for script in ("live-tests.sh", "live-tests-pg.sh"):
+            with self.subTest(script=script):
+                head = git(self.repo, "rev-parse", "HEAD")
+                try:
+                    runner = self.repo / "scripts" / script
+                    runner.write_text(runner.read_text() + "# pin changed by the PR\n")
+                    git(self.repo, "commit", "-q", "-am", f"touch {script}")
+                    _, before = self.drive(fail=["a05"], shards=1, check=1)
+                    result, after = self.drive("--resume", str(before), "--rerun-unregistered",
+                                               str(self.evidence(before)), shards=1, check=1)
+                    self.assertIn("PR diff touches", result.stderr)
+                    self.assertIn(f"scripts/{script}", result.stderr)
+                    self.assertFalse(after.exists())
+                finally:
+                    git(self.repo, "reset", "-q", "--hard", head)
+
     def test_an_independent_failure_reruns_only_that_name_and_carries_the_exact_union(self):
         _, before = self.drive(fail=["a05"], shards=1, check=1)
         evidence = self.evidence(before)
