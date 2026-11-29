@@ -26,6 +26,10 @@ ROOT = Path(__file__).resolve().parents[1]
 _spec = importlib.util.spec_from_file_location("live_shards", ROOT / "scripts/live-shards.py")
 SHARDS = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(SHARDS)
+# The stop grace for the survivor-drain tests. `wait_groups` returns as soon as
+# the group exits, so a passing run never waits for it; it only bounds a real
+# failure. One second raced the child's SIGTERM handler under gate load (#3086).
+SURVIVOR_GRACE_SECONDS = 10
 # Source shared by every `docker` stand-in below (they run as separate
 # processes, so it is text, not an import) and executed here for the tests'
 # own assertions, so both sides read a `docker exec` the same way (#2847).
@@ -365,7 +369,12 @@ class ShardedExecution(unittest.TestCase):
     def test_delayed_pid_publication_still_drains_the_exited_leaders_survivor(self):
         self.assert_survivor_is_drained(0.25)
 
-    def assert_survivor_is_drained(self, write_delay):
+    def test_a_survivor_slower_than_a_second_to_clean_up_is_still_drained(self):
+        # A loaded machine can leave the child unscheduled for over a second
+        # after SIGTERM (#3086). The grace must outlast that, not race it.
+        self.assert_survivor_is_drained(0, cleanup_delay=1.5)
+
+    def assert_survivor_is_drained(self, write_delay, cleanup_delay=0):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             child = root / "child"
@@ -376,6 +385,7 @@ from pathlib import Path
 root = Path(sys.argv[1])
 if os.fork() == 0:
     def cleanup(*_):
+        time.sleep(float(sys.argv[3]))
         (root / "cleaned").touch()
         os._exit(0)
     signal.signal(signal.SIGTERM, cleanup)
@@ -393,11 +403,11 @@ while not (root / "child").exists():
         sys.exit("child did not publish its PID")
     time.sleep(0.001)
 os._exit(0)
-""", str(root), str(write_delay)]
+""", str(root), str(write_delay), str(cleanup_delay)]
             fixture = SHARDS.FixtureRun([])
             try:
                 with mock.patch.object(SHARDS, "container_names", return_value=set()), \
-                     mock.patch.object(SHARDS, "RUNNER_STOP_GRACE_SECONDS", 1):
+                     mock.patch.object(SHARDS, "RUNNER_STOP_GRACE_SECONDS", SURVIVOR_GRACE_SECONDS):
                     with fixture:
                         self.assertEqual(fixture.run(command), 0)
                         self.assertTrue(cleaned.exists(), "the first-pass writer must finish before reuse")
