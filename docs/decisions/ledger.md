@@ -1406,3 +1406,18 @@ Rejected:
 - **Asking under the lock, as before, and dropping the tables the lock made.** The refusal would then delete tables, and a concurrent bootstrap's tables look the same.
 - **A lock that does not create the tables.** `bootstrap` and `baseline` take the lock on a database with no ledger and need it to create them.
 - **Telling the two causes apart.** Nothing in the target says which happened, and nothing outside it is kept (#3096 decided against new storage).
+
+<a id="dec-3096-3"></a>
+
+**DEC-3096.3. A database with no ledger that holds declared objects is named both ways by `status`, `doctor`, `plan` and `verify` (#3096).** Each said "pbps has never recorded a state here" of any database without `__pbps_state`. That is true of a new one, and wrong for one whose ledger an ORM's push or migrate dropped. The first way on each gave, `baseline`, then started the history again at entry #1 without a word about what was lost.
+
+- **The evidence is the one `bootstrap` already reads:** `managed_state_full` over the declared scope, then the names its refusal lists (`occupied_names`, split out of `refuse_nonempty_bootstrap`). So "empty" means the same to both: a database bootstrap would build into keeps the wording of a new one.
+- **Otherwise the text names both possibilities and both ways on.** It says the database holds N of the declared objects, and lists up to five of them. It says either pbps never managed it or its ledger was removed. It says to restore the database from a backup to keep its history, or that `baseline` adopts it and starts the history again at entry #1. `plan` no longer suggests `bootstrap` there, which would refuse.
+- **Only a database with no ledger pays for the read.** `status` and `verify` load the declarations only then, and `doctor` reuses the ones it already loaded.
+- **An unanswered question is not an empty database.** When the declarations do not load or the catalog cannot be read, the text says that whether the database holds declared objects could not be read, and why.
+- **The read ignores the project's `unmanaged:` policy.** The question is about declared objects, and `unmanaged: error` would turn it into an unreadable answer. `verify` reads the same way and applies the policy afterwards.
+- **The JSON identifiers stay** (`uninitialized`, `state.uninitialized`). The state is the same, no ledger; the text says what the database holds, and `apply` refuses either way (DEC-3096.2).
+
+Rejected:
+- **A separate identifier for "no ledger, objects present".** It would let automation tell the two apart, but it is a new value every consumer has to learn, for a state no command proceeds on.
+- **Keeping today's wording when the declarations cannot be loaded.** That would call a database whose ledger was removed new whenever a declaration is broken.

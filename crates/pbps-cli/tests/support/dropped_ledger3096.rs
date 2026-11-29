@@ -5,6 +5,9 @@
 //! the ledger's tables. Measured on PostgreSQL 18 and SQL Server 17: afterwards
 //! the database held both again, empty, and the refusal described them as "a
 //! ledger but no entries".
+//!
+//! The readers told such a database apart from a new one by nothing at all:
+//! each said pbps had never recorded a state there (DEC-3096.3).
 
 use pbps_db::{Conn, Driver};
 
@@ -152,4 +155,61 @@ pub(super) fn apply_refuses_before_recreating_the_ledger(server: &str, driver: D
         "the refused apply created the ledger's tables again"
     );
     assert_eq!(columns_of_app_t(connection, driver), 2);
+}
+
+/// A server database that holds a declared table but no ledger is not a new
+/// one: a connected plan and a drift check say both possibilities, never
+/// managed or its ledger removed, and create nothing (DEC-3096.3).
+pub(super) fn readers_name_both_possibilities(server: &str, driver: Driver) {
+    let own = OwnDatabase::new(server, "no_ledger3096");
+    let connection = own.connection();
+    let ledger = ledger_schema(driver);
+    on_server(connection, "CREATE SCHEMA app");
+    let d = Demo::new("no-ledger3096");
+    std::fs::write(
+        d.dir.join("schema/app.t.yml"),
+        "table: app.t\ncolumns:\n  id: {type: bigint, nullable: false}\nprimary_key: [id]\n",
+    )
+    .unwrap();
+    ok(d.run(&["plan"]));
+    d.commit();
+    ok(d.run(&["bootstrap", "--db", connection]));
+    on_server(connection, &format!("DROP TABLE {ledger}.__pbps_state"));
+    on_server(connection, &format!("DROP TABLE {ledger}.__pbps_lock"));
+    assert_eq!(ledger_tables(connection, driver), 0, "the premise");
+
+    for command in ["plan", "verify"] {
+        let o = d.run(&[command, "--db", connection]);
+        let text = format!("{}{}", stdout(&o), stderr(&o));
+        assert_ne!(code(&o), 0, "{command}: {text}");
+        for phrase in [
+            "has no pbps ledger, but holds 1 of the declared object(s): app.t",
+            "Either pbps never managed it, or its ledger was removed",
+            "pbps baseline --reason ...",
+        ] {
+            assert!(
+                text.contains(phrase),
+                "{command}: missing {phrase:?} in {text}"
+            );
+        }
+        assert!(
+            !text.contains("never recorded a state here"),
+            "{command}: {text}"
+        );
+    }
+    assert_eq!(
+        ledger_tables(connection, driver),
+        0,
+        "a reader created the ledger's tables"
+    );
+
+    // Negative: with the declared table gone too, the database is new.
+    on_server(connection, "DROP TABLE app.t");
+    let o = d.run(&["plan", "--db", connection]);
+    let text = format!("{}{}", stdout(&o), stderr(&o));
+    assert!(
+        text.contains("pbps has never recorded a state here"),
+        "{text}"
+    );
+    assert!(!text.contains("has no pbps ledger, but holds"), "{text}");
 }
