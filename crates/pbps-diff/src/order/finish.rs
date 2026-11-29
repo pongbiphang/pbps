@@ -437,9 +437,15 @@ pub(super) fn check<S>(
             || fences.iter().any(Fence::backward))
     {
         slot_owner()?;
-        if let Some(facts) = catalog.slots {
-            slots::carried(ops, facts, &owners, before, dialect).map_err(catalog_owner)?;
-        }
+        // The catalog's occupants that a step carries away are handovers the
+        // replay checks; the repair has to keep them, or it can choose an
+        // order the replay then refuses while a valid one exists.
+        let carried = match catalog.slots {
+            Some(facts) => {
+                slots::carried(ops, facts, &owners, before, dialect).map_err(catalog_owner)?
+            }
+            None => Vec::new(),
+        };
         let mut schedule = Schedule::new(ops.len());
         schedule.final_order(lines);
         for edge in stated_edges {
@@ -461,6 +467,10 @@ pub(super) fn check<S>(
             schedule.edge(edge.before, edge.after, edge.source, edge.reason);
         }
         slots::schedule(&mut schedule, &handovers);
+        slots::schedule(
+            &mut schedule,
+            &slots::edges(&slots, catalog.slots, &carried),
+        );
         return Ok(Some(schedule));
     }
     for edge in stated_edges {

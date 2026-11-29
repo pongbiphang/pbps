@@ -458,6 +458,97 @@ fn the_final_stage_refuses_a_repaired_order_with_a_held_intermediate_slot() {
     assert!(error.to_string().contains("passes through s2.t"), "{error}");
 }
 
+/// Round 2 of #3135: a repair keeps the catalog's carried handovers. The
+/// rename takes the name the dropped view frees, so it moves behind the drop;
+/// it also takes its sequence away from `s1.a_id_seq`, so the view that takes
+/// that name has to follow it, though no stated leg says so.
+#[test]
+fn a_repair_keeps_the_catalogs_carried_handovers() {
+    use pbps_model::{Module, ModuleKind};
+    let view = || Module {
+        kind: ModuleKind::View,
+        description: None,
+        definition: "SELECT 1".into(),
+        options: Default::default(),
+    };
+    let mut plan = Plan::new(
+        &[("a", "s1.a")],
+        &[("a", "s2.a")],
+        vec![
+            Change::Module(ModuleChange::CreateModule {
+                id: "s1.a_id_seq".parse().unwrap(),
+                module: Box::new(view()),
+            }),
+            rename_table("a", "s1.a", "s2.a"),
+            Change::Module(ModuleChange::DropModule {
+                id: "s2.a".parse().unwrap(),
+                kind: ModuleKind::View,
+            }),
+        ],
+    );
+    plan.before.modules.insert("s2.a".parse().unwrap(), view());
+    let facts = CatalogFacts {
+        occupants: vec![occupant("s1.a_id_seq", "s1.a", None)],
+        ..Default::default()
+    };
+    let dialect = Slotted { exact: true };
+    let none = ModuleDeps::new();
+    let done = finish_connected(&plan, &dialect, &none, &facts).unwrap();
+    assert_eq!(
+        done.changes().changes,
+        [
+            plan.logical[2].clone(),
+            plan.logical[1].clone(),
+            plan.logical[0].clone(),
+        ]
+    );
+
+    // Negative: without the occupant the new view is free, and it keeps its
+    // place ahead of the moving steps.
+    let free = finish_connected(&plan, &dialect, &none, &CatalogFacts::default()).unwrap();
+    assert_eq!(
+        free.changes().changes,
+        [
+            plan.logical[0].clone(),
+            plan.logical[2].clone(),
+            plan.logical[1].clone(),
+        ]
+    );
+}
+
+fn finish_connected<D: Dialect>(
+    plan: &Plan,
+    dialect: &D,
+    modules: &ModuleDeps,
+    facts: &CatalogFacts,
+) -> Result<super::finish::FinishedPlan<D>, super::finish::FinishError> {
+    use super::finish::{self, Catalog, Inputs};
+    use crate::Side;
+    let changes = super::propose(pbps_model::ChangeSet {
+        changes: plan.logical.clone(),
+    });
+    finish::connected(
+        super::plan::state(changes),
+        Inputs {
+            before: Side {
+                schema: &plan.before,
+                ids: &plan.before_ids,
+            },
+            after: Side {
+                schema: &plan.after,
+                ids: &plan.after_ids,
+            },
+            modules,
+        },
+        dialect,
+        Catalog {
+            slots: Some(facts),
+            membership: None,
+        },
+        &[],
+    )
+}
+
 #[test]
 fn a_backward_direct_handover_can_seed_repair() {
     // The trigger and the check use the same catalog namespace without
