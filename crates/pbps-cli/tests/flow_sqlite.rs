@@ -874,6 +874,143 @@ primary_key: [id]
     );
 }
 
+/// The names one query answers, as text.
+fn names(db: &Path, sql: &str) -> Vec<String> {
+    let file =
+        pbps_db::sqlite::Connection::open(db, pbps_db::sqlite::OpenMode::ExistingOnly).unwrap();
+    file.query(sql, &[])
+        .unwrap()
+        .iter()
+        .map(|r| r.text(0).unwrap().to_string())
+        .collect()
+}
+
+fn ledger_tables(db: &Path) -> Vec<String> {
+    names(
+        db,
+        "SELECT name FROM sqlite_schema WHERE type = 'table' \
+         AND substr(name, 1, 7) = '__pbps_' ORDER BY name",
+    )
+}
+
+/// An ORM's push drops the tables it does not know, pbps's ledger among them
+/// (#3096, DEC-3096.2). The apply of a plan saved before that is refused before
+/// anything writes. It used to take the lock first, which made the ledger's
+/// tables again, and then refused as "a ledger but no entries".
+#[test]
+fn an_apply_on_a_file_whose_ledger_was_dropped_refuses_and_creates_nothing() {
+    let p = SqliteProject::new("ledger-dropped");
+    p.bootstrap_starter();
+    let ledger = ["__pbps_environment", "__pbps_lock", "__pbps_state"];
+    assert_eq!(ledger_tables(&p.db), ledger, "the premise");
+    let save = |extra: &str, out: &str| {
+        p.write_schema(
+            "main.items.yml",
+            &ITEMS_TABLE.replace(
+                "primary_key: [id]\n",
+                &format!("{extra}primary_key: [id]\n"),
+            ),
+        );
+        assert_eq!(code(&p.pbps(&["plan"])), 0);
+        let plan = p.dir.join(out);
+        let made = p.pbps(&["plan", "--db", p.db_str(), "--out", plan.to_str().unwrap()]);
+        assert_eq!(code(&made), 0, "{}", stderr(&made));
+        let checksum = plan_checksum(&plan);
+        (plan, checksum)
+    };
+    let apply = |plan: &Path, checksum: &str| {
+        p.pbps(&[
+            "apply",
+            "--db",
+            p.db_str(),
+            "--plan",
+            plan.to_str().unwrap(),
+            "--checksum",
+            checksum,
+        ])
+    };
+    let note = "  note:\n    type: text\n    nullable: true\n";
+    let tag = "  tag:\n    type: text\n    nullable: true\n";
+    let columns = "SELECT name FROM pragma_table_info('items') ORDER BY name";
+
+    // Negative: the check is whether the recorded state is there, not whether
+    // every ledger table is. A file that lost only its lock table still
+    // applies, and the lock table is made again as on first use.
+    let (plan, checksum) = save(note, "note.plan.json");
+    exec_sqlite(&p.db, "DROP TABLE main.__pbps_lock;");
+    let applied = apply(&plan, &checksum);
+    assert_eq!(code(&applied), 0, "{}", stderr(&applied));
+    assert_eq!(ledger_tables(&p.db), ledger);
+    assert_eq!(names(&p.db, columns), ["id", "name", "note"]);
+
+    // The whole ledger gone, as an ORM's push leaves it.
+    let (plan, checksum) = save(&format!("{note}{tag}"), "tag.plan.json");
+    for table in ledger {
+        exec_sqlite(&p.db, &format!("DROP TABLE main.{table};"));
+    }
+    assert!(ledger_tables(&p.db).is_empty(), "the premise");
+    let refused = apply(&plan, &checksum);
+    assert_eq!(code(&refused), 1, "{}", stderr(&refused));
+    let text = stderr(&refused);
+    for phrase in [
+        "has no pbps ledger",
+        "as queried (entry #2)",
+        "were removed after the plan was made",
+        "not the database the plan was made against",
+        "Nothing was changed",
+        "pbps baseline",
+    ] {
+        assert!(text.contains(phrase), "missing {phrase:?} in {text}");
+    }
+    assert!(!text.contains("has a ledger but no entries"), "{text}");
+    assert!(
+        ledger_tables(&p.db).is_empty(),
+        "the refused apply created ledger tables: {:?}",
+        ledger_tables(&p.db)
+    );
+    assert_eq!(names(&p.db, columns), ["id", "name", "note"]);
+}
+
+/// The same for `snapshot` without `--force`: refused on a file with no ledger
+/// before the lock, which made the ledger's tables (DEC-3096.2).
+#[test]
+fn a_snapshot_refused_on_a_file_without_a_ledger_creates_nothing() {
+    let p = SqliteProject::new("snapshot-no-ledger");
+    p.bootstrap_starter();
+    for table in ledger_tables(&p.db) {
+        exec_sqlite(&p.db, &format!("DROP TABLE main.{table};"));
+    }
+    assert!(ledger_tables(&p.db).is_empty(), "the premise");
+    let refused = p.pbps(&["snapshot", "--db", p.db_str()]);
+    assert_eq!(code(&refused), 1, "{}", stderr(&refused));
+    assert!(
+        stderr(&refused).contains("pbps has never recorded a state for"),
+        "{}",
+        stderr(&refused)
+    );
+    assert!(
+        ledger_tables(&p.db).is_empty(),
+        "the refused snapshot created ledger tables: {:?}",
+        ledger_tables(&p.db)
+    );
+
+    // Negative: `--force` records the first state, and so makes the ledger.
+    let forced = p.pbps(&["snapshot", "--db", p.db_str(), "--force"]);
+    assert_eq!(code(&forced), 0, "{}", stderr(&forced));
+    assert_eq!(
+        ledger_tables(&p.db),
+        ["__pbps_environment", "__pbps_lock", "__pbps_state"]
+    );
+    let list = p.pbps(&["state", "list", "--db", p.db_str(), "--format", "json"]);
+    assert_eq!(code(&list), 0, "{}", stderr(&list));
+    let list: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert_eq!(
+        list["data"]["entries"].as_array().unwrap().len(),
+        1,
+        "{list}"
+    );
+}
+
 #[test]
 fn rename_and_guarded_drop_work_end_to_end_and_refuse_violating_rows() {
     let p = SqliteProject::new("rename-drop");

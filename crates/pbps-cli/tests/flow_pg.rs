@@ -36472,6 +36472,18 @@ fn step5_connected_drift_and_ledger_refusals_show_each_name_once() {
     message_boundaries::drift_and_ledger(&server(), true);
 }
 
+#[path = "support/dropped_ledger3096.rs"]
+mod dropped_ledger3096;
+
+#[test]
+#[ignore = "needs a live PostgreSQL; run through the lane wrapper"]
+fn an_apply_on_a_database_whose_ledger_was_dropped_refuses_before_recreating_it() {
+    dropped_ledger3096::apply_refuses_before_recreating_the_ledger(
+        &server(),
+        pbps_db::Driver::Postgres,
+    );
+}
+
 #[test]
 #[ignore = "needs a live PostgreSQL; run through the lane wrapper"]
 fn step5_connected_role_refusals_and_by_hand_sql_preserve_identity() {

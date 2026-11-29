@@ -24843,6 +24843,18 @@ fn step5_connected_drift_and_ledger_refusals_show_each_name_once() {
     message_boundaries::drift_and_ledger(&std::env::var("PBPS_TEST_DB").unwrap(), false);
 }
 
+#[path = "support/dropped_ledger3096.rs"]
+mod dropped_ledger3096;
+
+#[test]
+#[ignore = "needs a live SQL Server; run through the lane wrapper"]
+fn an_apply_on_a_database_whose_ledger_was_dropped_refuses_before_recreating_it() {
+    dropped_ledger3096::apply_refuses_before_recreating_the_ledger(
+        &std::env::var("PBPS_TEST_DB").unwrap(),
+        pbps_db::Driver::Mssql,
+    );
+}
+
 #[path = "support/stale_checkout.rs"]
 mod stale_checkout;
 

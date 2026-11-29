@@ -214,6 +214,43 @@ pub(super) struct Deployment<'a, D: crate::emission::Engine> {
     pub(super) progress: Option<&'a services::Progress>,
 }
 
+/// Refuses an apply on a database with no ledger, before anything can write to
+/// it (#3096, DEC-3096.2).
+///
+/// It cannot wait for the read under the lock: taking the lock creates the
+/// ledger's tables, so on a database whose ledger was removed that read found
+/// the tables the lock had just made, empty. The refusal then left them behind
+/// and described a state the apply itself had made (measured on SQLite,
+/// PostgreSQL and SQL Server). Every plan `apply` accepts was made against a
+/// state a ledger recorded, so a target with none has lost it since, or is not
+/// the database the plan was made against.
+pub(super) async fn refuse_missing_ledger(
+    conn: &mut Conn,
+    baseline: &pbps_model::PlanBaseline,
+    label: &str,
+) -> anyhow::Result<()> {
+    if crate::engine::is_initialized(conn).await? {
+        return Ok(());
+    }
+    bail!(missing_ledger_refusal(label, &baseline.description))
+}
+
+/// What [`refuse_missing_ledger`] says: both causes the evidence allows, that
+/// nothing was changed, and the two ways on.
+pub(super) fn missing_ledger_refusal(label: &str, baseline: &pbps_model::Text) -> String {
+    format!(
+        "`{label}` has no pbps ledger, but this plan was made against a state a pbps ledger \
+         recorded: {baseline}.\n\
+         Either the ledger's tables were removed after the plan was made (an ORM's push or \
+         migrate drops the tables it does not know), or this is not the database the plan was \
+         made against. Nothing was changed.\n\
+         Restore the database from a backup to keep its history. Otherwise check it with \
+         `pbps diff`, start the history again with `pbps baseline --reason ...`, and plan again.",
+        label = pbps_model::escape::Escaped(label),
+        baseline = baseline.shown(),
+    )
+}
+
 /// Everything between taking the lock and releasing it. Returns the ledger id.
 /// `resolved` holds a resolved plan's checks, its key and cluster already
 /// passed (#616).
