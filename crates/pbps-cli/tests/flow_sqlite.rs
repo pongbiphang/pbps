@@ -1695,16 +1695,20 @@ fn labelled_blocks<'a>(page: &'a str, lang: &str) -> Vec<(Option<&'a str>, Strin
 }
 
 /// `docs/ORM.md` tells drizzle-kit and Prisma users to leave pbps's ledger out
-/// of their models by its table names: a filter on the prefix `__pbps_`, and
-/// `@@ignore` on each ledger model the page names. A ledger table renamed or
-/// added would leave the page silently wrong: the filter would let a table
-/// through, or Prisma would keep a model the page never says to ignore, and the
-/// next `db push` would drop it. So the page's own example is bootstrapped and
-/// its tables are compared with what the page says, including the negative
-/// case: an application table whose name contains `pbps` stays the
-/// application's.
+/// of their models by its table names: drizzle-kit's `tablesFilter` names each
+/// ledger table, and Prisma's `@@ignore` goes on each ledger model. A ledger
+/// table renamed or added would leave the page silently wrong: the filter would
+/// let a table through, or Prisma would keep a model the page never says to
+/// ignore, and the next `db push` would drop it. A pattern in place of the
+/// names would be wrong the other way: pbps accepts an application table
+/// called `__pbps_custom`, and `__pbps_*` hides it. So the page's own example
+/// is bootstrapped beside such a table, the ledger is what pbps created that
+/// nothing declared, and both of the page's lists must be exactly the ledger.
+/// The negative cases: the page's `pbps_settings` and the added
+/// `__pbps_custom` stay the application's.
 #[test]
-fn the_orm_guide_leaves_out_exactly_the_ledger_tables_and_keeps_an_application_table_named_pbps() {
+fn the_orm_guide_leaves_out_exactly_the_ledger_tables_and_keeps_application_tables_named_like_them()
+{
     let page =
         std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/ORM.md"))
             .unwrap();
@@ -1725,19 +1729,15 @@ fn the_orm_guide_leaves_out_exactly_the_ledger_tables_and_keeps_an_application_t
     }
     declared.sort();
     assert_eq!(declared, ["pbps_settings", "posts", "users"]);
+    p.write_schema(
+        "main.__pbps_custom.yml",
+        "table: main.__pbps_custom\ncolumns:\n  id:\n    type: integer\n    nullable: false\nprimary_key: [id]\n",
+    );
+    declared.push("__pbps_custom".to_string());
     let plan = p.pbps(&["plan"]);
     assert_eq!(code(&plan), 0, "{}", stderr(&plan));
     let boot = p.pbps(&["bootstrap", "--db", p.db_str(), "--create"]);
     assert_eq!(code(&boot), 0, "{}", stderr(&boot));
-
-    let filter = labelled_blocks(&page, "ts")
-        .into_iter()
-        .find_map(|(_, body)| {
-            let at = body.find("tablesFilter: [\"!")? + "tablesFilter: [\"!".len();
-            body[at..].split("*\"]").next().map(str::to_string)
-        })
-        .expect("the page's drizzle-kit configuration has a tablesFilter");
-    assert_eq!(filter, "__pbps_");
 
     let file =
         pbps_db::sqlite::Connection::open(&p.db, pbps_db::sqlite::OpenMode::ExistingOnly).unwrap();
@@ -1750,14 +1750,43 @@ fn the_orm_guide_leaves_out_exactly_the_ledger_tables_and_keeps_an_application_t
         .iter()
         .map(|r| r.text(0).unwrap().to_string())
         .collect();
-    let (ledger, application): (Vec<&String>, Vec<&String>) =
-        tables.iter().partition(|t| t.starts_with(&filter));
-    assert_eq!(
-        application,
-        declared.iter().collect::<Vec<_>>(),
-        "{tables:?}"
-    );
+    for table in &declared {
+        assert!(
+            tables.contains(table),
+            "{table} was not created: {tables:?}"
+        );
+    }
+    let ledger: Vec<&str> = tables
+        .iter()
+        .map(String::as_str)
+        .filter(|t| !declared.iter().any(|d| d == t))
+        .collect();
     assert!(!ledger.is_empty(), "{tables:?}");
+
+    let filter = labelled_blocks(&page, "ts")
+        .into_iter()
+        .find_map(|(_, body)| {
+            let at = body.find("tablesFilter: [")? + "tablesFilter: [".len();
+            let list = body[at..].split(']').next()?;
+            let mut names: Vec<String> = list
+                .split(',')
+                .map(|entry| {
+                    entry
+                        .trim()
+                        .trim_matches('"')
+                        .trim_start_matches('!')
+                        .to_string()
+                })
+                .collect();
+            names.sort();
+            Some(names)
+        })
+        .expect("the page's drizzle-kit configuration has a tablesFilter");
+    assert_eq!(
+        filter, ledger,
+        "the page's drizzle-kit filter must name every ledger table, and nothing else"
+    );
+
     // Naming a table in the prose is not enough: what keeps it out of the
     // Prisma client is the `@@ignore` under its `@@map`, in the block the user
     // copies.
@@ -1765,7 +1794,7 @@ fn the_orm_guide_leaves_out_exactly_the_ledger_tables_and_keeps_an_application_t
         .into_iter()
         .map(|(_, body)| body)
         .collect();
-    let ignored: Vec<&str> = prisma
+    let mut ignored: Vec<&str> = prisma
         .split("@@map(\"")
         .skip(1)
         .filter_map(|rest| {
@@ -1773,9 +1802,9 @@ fn the_orm_guide_leaves_out_exactly_the_ledger_tables_and_keeps_an_application_t
             after.trim_start().starts_with("@@ignore").then_some(table)
         })
         .collect();
+    ignored.sort();
     assert_eq!(
-        ignored,
-        ledger.iter().map(|t| t.as_str()).collect::<Vec<_>>(),
+        ignored, ledger,
         "the page's Prisma blocks must put @@ignore under the @@map of every ledger table, and of nothing else: {prisma}"
     );
 }

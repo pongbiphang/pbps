@@ -19,6 +19,8 @@ are not checked here.
 1. Change a declaration under `db/schema/`.
 2. `pbps --project db plan --env local --out plan.json`, and review the plan.
 3. `pbps --project db apply --env local --plan plan.json --checksum <the checksum plan printed>`.
+   When the plan says it needs approval (`needs approval to apply: --allow constraint`),
+   add that `--allow` to the command.
 4. Re-read the database with the ORM (`drizzle-kit pull` or `prisma db pull`),
    then regenerate its types.
 
@@ -37,7 +39,7 @@ in the way each tool allows:
 
 | Tool | Setting | What it does |
 |---|---|---|
-| drizzle-kit | `tablesFilter: ["!__pbps_*"]` | `drizzle-kit pull` does not write the three tables. |
+| drizzle-kit | `tablesFilter: ["!__pbps_state", "!__pbps_lock", "!__pbps_environment"]` | `drizzle-kit pull` does not write the three tables. |
 | Prisma 7 | `@@ignore` on the three models `prisma db pull` writes | The generated client has no model for them, a later `prisma db pull` keeps the `@@ignore`, and Prisma's diff from the database to the schema is empty. |
 
 Do not delete the three models from `schema.prisma` instead. Prisma then reads
@@ -46,8 +48,10 @@ them as tables to remove: `prisma migrate diff --from-config-datasource
 ledger table, and `prisma db push` stops only to warn that it is about to drop
 the ledger tables that hold rows, asking for `--accept-data-loss`.
 
-Both settings leave out only names that start with `__pbps_`. A table of the
-application called `pbps_settings` stays in the ORM's models.
+Both settings name the three tables exactly. A pattern such as `__pbps_*` would
+also hide an application table whose name starts that way: pbps accepts a table
+called `__pbps_custom`, and it is the application's. With the exact names it
+stays in the ORM's models, and so does `pbps_settings` in the example below.
 
 ## Example
 
@@ -134,8 +138,8 @@ import { defineConfig } from "drizzle-kit";
 export default defineConfig({
   dialect: "sqlite",
   dbCredentials: { url: "./app.db" },
-  // pbps keeps its ledger in tables named __pbps_*; they are not the application's.
-  tablesFilter: ["!__pbps_*"],
+  // pbps's ledger: three tables that are not the application's.
+  tablesFilter: ["!__pbps_state", "!__pbps_lock", "!__pbps_environment"],
   out: "./drizzle",
 });
 ```
