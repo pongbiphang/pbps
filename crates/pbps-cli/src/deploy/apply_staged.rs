@@ -113,7 +113,9 @@ pub(super) async fn apply_staged_under_lock<D: crate::engine::ApplySession>(
             &after_modules,
             &after_modules,
             &externals_under(&externals, at_checkpoint),
-            target.catalog_policy(project.config.unmanaged),
+            target
+                .catalog_policy(project.config.unmanaged)
+                .applying(&plan.ids),
             &entry.snapshot.schema.data_scopes(),
             &entry.snapshot.schema,
             &held_before_the_plan(
@@ -219,7 +221,9 @@ pub(super) async fn apply_staged_under_lock<D: crate::engine::ApplySession>(
             &recorded_modules,
             &modules_after(&entry.snapshot, &plan.changes, Settled::SoFar),
             &externals_under(&externals, &recorded_ids),
-            target.catalog_policy(project.config.unmanaged),
+            target
+                .catalog_policy(project.config.unmanaged)
+                .applying(&plan.ids),
             &pinned_baseline_scopes(
                 &entry.snapshot.schema.data_scopes(),
                 &scopes_under(&plan.data, &plan.ids, &entry.snapshot.ids),

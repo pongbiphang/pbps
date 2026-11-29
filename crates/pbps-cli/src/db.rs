@@ -40,12 +40,29 @@ pub struct Target {
 pub(crate) struct CatalogPolicy<'a> {
     pub unmanaged: pbps_config::Unmanaged,
     pub infrastructure_roles: &'a [pbps_model::RoleName],
+    /// The identities of the plan being applied, when there is one. A text
+    /// search object the plan brings under management stands in the database
+    /// before the record names it, and it is the project's, not somebody
+    /// else's: `plan --db` judged it so, and the apply's baseline has to
+    /// agree or it refuses the plan it was handed (DEC-3038.1). Only the
+    /// policy reads it; the cut and the checksum stay the record's.
+    pub planned: Option<&'a pbps_model::IdsFile>,
 }
 impl From<pbps_config::Unmanaged> for CatalogPolicy<'_> {
     fn from(unmanaged: pbps_config::Unmanaged) -> Self {
         Self {
             unmanaged,
             infrastructure_roles: &[],
+            planned: None,
+        }
+    }
+}
+impl<'a> CatalogPolicy<'a> {
+    /// The policy of an apply's baseline read, which owns what `plan` owns.
+    pub(crate) fn applying(self, plan: &'a pbps_model::IdsFile) -> Self {
+        Self {
+            planned: Some(plan),
+            ..self
         }
     }
 }
@@ -78,6 +95,7 @@ impl Target {
         CatalogPolicy {
             unmanaged,
             infrastructure_roles: &self.infrastructure_roles,
+            planned: None,
         }
     }
 

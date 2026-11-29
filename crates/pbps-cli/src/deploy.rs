@@ -67,6 +67,7 @@ pub(crate) use names::*;
 pub(crate) use no_ledger::{NoLedger, held_objects};
 use pinned_movement::*;
 pub(crate) use plan_db::*;
+pub(crate) use scopes::count_omitted_relations;
 use scopes::*;
 pub(crate) use spelling::*;
 pub(crate) use walk::*;
