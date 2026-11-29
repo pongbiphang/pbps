@@ -286,6 +286,43 @@ fn a_resolved_plan_keeps_a_respelled_expression_index_and_applies_it() {
     });
 }
 
+/// A lone equal index, which the plan leaves to the attach without asking, a key
+/// the parent holds only as a key, and a respelled expression to ask about.
+const UNASKED: &str = "CREATE SCHEMA app; \
+    CREATE TABLE app.ev (id integer NOT NULL, k integer NOT NULL, m integer, n integer, \
+      PRIMARY KEY (id, k)) PARTITION BY RANGE (k); \
+    CREATE INDEX ev_m ON app.ev (m); \
+    CREATE INDEX ev_n ON app.ev ((n + 1)); \
+    CREATE TABLE app.late (id integer NOT NULL, k integer NOT NULL, m integer, n integer, \
+      PRIMARY KEY (id, k)); \
+    CREATE INDEX late_m ON app.late (m); \
+    CREATE INDEX late_n ON app.late ((n+1)); \
+    INSERT INTO app.late VALUES (1, 1, 1, 1)";
+
+/// The record speaks only for what the rehearsal was asked about. The engine
+/// takes more than that at the attach, which what apply reads back afterwards
+/// must allow (DEC-3083.1).
+#[test]
+#[ignore = "needs PostgreSQL 18 and 16 and a Docker daemon; set PBPS_TEST_PG_DB, PBPS_TEST_PG_OLD_DB and their scratch images"]
+fn a_resolved_attach_applies_though_the_engine_takes_what_its_record_does_not_name() {
+    engines(|server, image| {
+        let p = Project::new(server, "adopt-unasked-3083", UNASKED);
+        let held = ["late_m", "late_pkey", "late_n"].map(|name| (name, p.oid(name)));
+        p.attach("late", "");
+        p.select(Resolver::Docker(image));
+        let (plan, said) = p.plan("kept", &[]);
+        let saved = saved(&plan);
+        assert_eq!(kept(&saved), map(&[("late_n", "ev_n")]), "{said}");
+        assert!(drops(&saved).is_empty(), "{said}");
+        succeeds(p.apply(&plan, &[]));
+        for ((name, oid), theirs) in held.iter().zip(["ev_m", "ev_pkey", "ev_n"]) {
+            assert_eq!(&p.oid(name), oid, "{name} was rebuilt");
+            assert_eq!(p.parent_of(name), format!("app.{theirs}"), "{name}");
+        }
+        p.in_sync();
+    });
+}
+
 /// A parent with two like indexes and a table with one: no certain case, and no
 /// text an engine would have to parse, so the project needs no resolver for
 /// anything but the rehearsal.

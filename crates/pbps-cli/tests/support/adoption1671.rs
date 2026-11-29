@@ -1,8 +1,8 @@
 //! Apply holds an attach that records a rehearsal to that record (#1671,
-//! DEC-1671.2). No plan carries a record yet, so each test writes one by hand
-//! into a plan, over an index the plan already leaves to the attach. The
-//! definitions are written out here as the catalog prints them. Each case runs
-//! on both pinned engines.
+//! DEC-1671.2), and to what the engine then took (DEC-3083.1). Each test writes
+//! a record by hand into a plan made without a resolver, over an index the plan
+//! already leaves to the attach. The definitions are written out here as the
+//! catalog prints them. Each case runs on both pinned engines.
 use super::{
     Demo, OwnDatabase, approved_apply, code, on_server, scalar, stderr, stdout, succeeds, text_of,
 };
@@ -68,6 +68,11 @@ struct Project {
 impl Project {
     /// `own` is the rest of the partition's entry.
     fn new(server: &str, slug: &str, setup: &str, own: &str) -> Self {
+        Self::bounded(server, slug, setup, "    from: [0]\n    to: [10]\n", own)
+    }
+
+    /// [`Project::new`] where `bound` is the partition's.
+    fn bounded(server: &str, slug: &str, setup: &str, bound: &str, own: &str) -> Self {
         let database = OwnDatabase::new(server, slug);
         on_server(database.connection(), setup);
         let d = Demo::new(slug);
@@ -83,11 +88,7 @@ impl Project {
         let parent = d.dir.join("schema/app.ev.yml");
         let tree = std::fs::read_to_string(&parent).unwrap();
         std::fs::remove_file(d.dir.join("schema/app.late.yml")).unwrap();
-        std::fs::write(
-            &parent,
-            format!("{tree}partitions:\n  late:\n    from: [0]\n    to: [10]\n{own}"),
-        )
-        .unwrap();
+        std::fs::write(&parent, format!("{tree}partitions:\n  late:\n{bound}{own}")).unwrap();
         succeeds(d.run(&["plan"]));
         d.commit();
         Self { own: database, d }
@@ -169,6 +170,22 @@ impl Project {
         scalar(
             self.connection(),
             "SELECT count(*) FROM public.__pbps_state",
+        )
+    }
+
+    /// The ledger's states, a failed attempt's audit row aside.
+    fn applied_states(&self) -> i64 {
+        scalar(
+            self.connection(),
+            "SELECT count(*) FROM public.__pbps_state WHERE kind <> 'failed'",
+        )
+    }
+
+    /// The statements the newest staged checkpoint counts as done.
+    fn checkpointed(&self) -> i64 {
+        scalar(
+            self.connection(),
+            "SELECT coalesce(max(staged_completed), 0)::bigint FROM public.__pbps_state",
         )
     }
 }
@@ -368,6 +385,120 @@ fn a_staged_attach_is_held_to_its_record_and_a_resume_only_before_the_attach() {
         assert_eq!(p.oid("late_m"), held, "late_m was rebuilt");
         assert_eq!(p.parent_of("late_m"), "app.ev_m");
         p.in_sync();
+    });
+}
+
+/// A saved plan can pair any two indexes of one kind, and both lists still read
+/// as recorded. What the engine took is read back after the `ATTACH`, so a
+/// pairing it did not make is refused and the whole transaction rolled back
+/// (DEC-3083.1).
+#[test]
+#[ignore = "needs PostgreSQL 18 and 16; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
+fn an_attach_record_pairing_what_the_engine_does_not_is_refused_and_rolled_back() {
+    servers(|server| {
+        let p = Project::new(server, "adopt-pair-3083", PAIRS, "");
+        let plan = p.plan(&[]);
+        let states = p.applied_states();
+        let held = p.oid("late_n");
+        // `late_n` is over `n`, and `ev_m` over `m`.
+        let mut crossed = pairs_record();
+        crossed.kept = [("late_n".into(), "ev_m".into())].into();
+        record(&plan, crossed);
+        p.refused(
+            &plan,
+            &[],
+            &[
+                "`app.late` is not as the plan's record says after the statement",
+                "the engine made its index `late_n` the copy of `ev_n`, not of `ev_m`",
+            ],
+        );
+        assert!(!p.attached());
+        assert_eq!(p.applied_states(), states);
+        // The plan's drops ran ahead of the attach and are rolled back with it.
+        p.oid("late_z");
+        p.oid("late_a");
+        assert_eq!(p.oid("late_n"), held);
+        assert_eq!(p.parent_of("late_n"), "");
+        record(&plan, pairs_record());
+        succeeds(p.apply(&plan, &[]));
+        assert_eq!(p.oid("late_n"), held, "late_n was rebuilt");
+        assert_eq!(p.parent_of("late_n"), "app.ev_n");
+        p.in_sync();
+    });
+}
+
+/// Each of [`ALONE`]'s lone equals recorded under the other's taker.
+fn swapped() -> AttachRehearsal {
+    alone_record(&[("late_m", "ev_k"), ("late_k", "ev_m")])
+}
+
+fn alone_record(kept: &[(&str, &str)]) -> AttachRehearsal {
+    rehearsal(
+        &[index("ev_m", "ev", "m"), index("ev_k", "ev", "k")],
+        &[
+            index("late_two", "late", "k, m"),
+            index("late_m", "late", "m"),
+            index("late_k", "late", "k"),
+        ],
+        kept,
+    )
+}
+
+/// A staged attach confirms in the `ATTACH` step's own transaction, ahead of its
+/// checkpoint. A `DEFAULT` partition attaches by that one statement, so nothing
+/// is checkpointed and the corrected plan is applied afresh.
+#[test]
+#[ignore = "needs PostgreSQL 18 and 16; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
+fn a_refused_staged_attach_step_leaves_no_checkpoint_and_the_corrected_plan_applies() {
+    servers(|server| {
+        let own = "    indexes:\n      late_two:\n        columns: [k, m]\n";
+        let bound = "    default: true\n";
+        let p = Project::bounded(server, "adopt-confirm-3083", ALONE, bound, own);
+        let held = ["late_m", "late_k"].map(|name| p.oid(name));
+        let plan = p.plan(&["--staged"]);
+        let states = p.applied_states();
+        record(&plan, swapped());
+        let said = "the engine made its index `late_k` the copy of `ev_k`, not of `ev_m`";
+        p.refused(&plan, &["--staged"], &[said]);
+        assert!(!p.attached());
+        assert_eq!(p.applied_states(), states);
+        assert_eq!(p.checkpointed(), 0);
+        p.refused(
+            &plan,
+            &["--staged", "--resume"],
+            &["has no staged apply in progress"],
+        );
+        record(
+            &plan,
+            alone_record(&[("late_m", "ev_m"), ("late_k", "ev_k")]),
+        );
+        succeeds(p.apply(&plan, &["--staged"]));
+        assert_eq!(["late_m", "late_k"].map(|name| p.oid(name)), held);
+        assert_eq!(p.parent_of("late_m"), "app.ev_m");
+        assert_eq!(p.parent_of("late_k"), "app.ev_k");
+        p.in_sync();
+    });
+}
+
+/// Under a range bound the temporary CHECK's steps are checkpointed ahead of the
+/// `ATTACH`. The refused step adds none of its own, and a resume of the same
+/// plan runs the step again and refuses again.
+#[test]
+#[ignore = "needs PostgreSQL 18 and 16; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
+fn a_refused_staged_attach_stays_at_the_checkpoint_ahead_of_it() {
+    servers(|server| {
+        let own = "    indexes:\n      late_two:\n        columns: [k, m]\n";
+        let p = Project::new(server, "adopt-checkpoint-3083", ALONE, own);
+        let plan = p.plan(&["--staged"]);
+        record(&plan, swapped());
+        let said = "the engine made its index `late_k` the copy of `ev_k`, not of `ev_m`";
+        for extra in [&["--staged"][..], &["--staged", "--resume"]] {
+            p.refused(&plan, extra, &["statement 3 of 4", said]);
+            assert!(!p.attached());
+            assert_eq!(p.parent_of("late_k"), "");
+            // The `VALIDATE`'s checkpoint, which covers the `ADD` before it.
+            assert_eq!(p.checkpointed(), 2);
+        }
     });
 }
 

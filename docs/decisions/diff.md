@@ -10669,6 +10669,11 @@ answer, a record that may keep nothing or the reason there is none, which the
 report says and by which the plan offers no resolver. The statement pin, the
 scratch run and apply's two hooks serve a parent's addition as well.*
 
+*Amended by [DEC-3083.1](#dec-3083-1): apply also reads back, just after a
+recorded `ATTACH`, that each kept index is the copy of the parent's the record
+names. The hook, `confirm_rehearsed`, sits beside `hold_rehearsed` and moves
+with it into `engine/features.rs` as DEC-2798.19 places optional features.*
+
 <a id="dec-1671-3"></a>
 
 **DEC-1671.3. With a resolver selected, a parent's new index or exclusion leaves
@@ -10872,6 +10877,12 @@ it keeps).
 longer count an adopting partition's tree as the statement's; what the engine
 keeps for the addition is admitted at the closing check, on any partition.*
 
+*Amended by [DEC-3083.1](#dec-3083-1): apply also reads back, just after a
+recorded addition, that the addition took each adopted own and no other that
+stood at it. The hook, `confirm_rehearsed`, sits beside `hold_rehearsed` and
+moves with it into `engine/features.rs` as DEC-2798.19 places optional
+features.*
+
 <a id="dec-3122-1"></a>
 
 **DEC-3122.1. A name-slot replay read for its verdict alone does not list the
@@ -10901,3 +10912,77 @@ cheap, so the index would add a structure for little gain.
 Pinned by
 `a_verdict_only_replay_drops_unanswered_comparisons_and_keeps_its_verdict` and,
 for the listed mode, `spellings_the_catalog_reports_alike_are_one_slot`.
+
+<a id="dec-3083-1"></a>
+
+**DEC-3083.1. Apply reads back what the engine took just after a recorded
+statement, and refuses what the record does not bear out (#3083; amends
+DEC-1671.2 and DEC-1671.3).**
+
+**Context.** Apply holds a record's index lists to the database, not its
+pairing: an attach's `kept`, a parent's addition's `adopted` and `beside`. A
+saved plan edited by hand can pair two indexes the engine never pairs, or leave
+standing one it takes, and its report then states a taking that did not happen.
+Checking a pairing in the model would be the prediction DEC-1671.2 refuses.
+
+An attach had nothing to catch such a record. A parent's addition is partly held
+by the read-back that ends an apply, which knows what each partition should be
+left with: a transaction whose partition ends otherwise is rolled back. A staged
+statement has committed by then, and the read-back cannot tell which of two
+additions took an own.
+
+**The check.** Just after each recorded statement, in its transaction, apply
+reads `pg_inherits` for every index of each relation the record speaks of, with
+the read a rehearsal answers from, under the canonical path. It refuses by the
+relation and the first index, in name order, that is otherwise than the record
+says, and the transaction is rolled back. A relation or an index the catalog
+does not hold is refused as one not there. Nothing is predicted: only what the
+engine did is read.
+
+- **An attach:** each kept index is the copy of the parent's index the record
+  names.
+- **A parent's addition:** on each recorded partition, each adopted own is the
+  copy of the added index, and no other own that stood at the statement is a copy
+  of anything: the record less what earlier changes drop and earlier additions
+  adopt, and the names earlier changes add.
+
+**An attach is not checked for the converse.** In a plan that is right, the
+engine takes indexes of the table's that the attach's record does not name:
+
+- a lone index equal to the parent's, which the plan leaves to the attach
+  without asking (DEC-1671.1's certain case);
+- a key of the table's that the parent holds only as a key, which no index of
+  the parent's asks the plan to drop.
+
+Measured on 16.15 and 18.6, both are under the parent's after the `ATTACH`. A
+record holds what the rehearsal was asked about, so one of these and a pair
+removed by hand read alike, and refusing either would refuse valid plans. A
+record with one of two pairs removed therefore applies, and its report names
+less than the engine takes. It states no taking that did not happen. A parent's
+addition has no such case: a plan drops every own the addition might take but
+those the record claims and the referenced unique index, whose adoption is
+refused (DEC-1671.1).
+
+**Staged mode.** The check runs in the step's own transaction, so a refused step
+takes no checkpoint: the ledger gains only the failed attempt's audit row, as
+for any failed statement. A parent's addition, and an attach under a `DEFAULT` or
+`HASH` bound, is one statement: the corrected plan is applied afresh. An attach
+with a temporary CHECK is already checkpointed at its `VALIDATE`. A resume of
+the refused plan is refused again and another plan is no resume of it, so the way
+on is `baseline`, which removes the CHECK (DEC-1638.1), and a new plan.
+
+An engine other than PostgreSQL refuses a record at admission. The hook's default
+refuses too, as `hold_rehearsed`'s does.
+
+**Measured** on 16.15 and 18.6 (`~/t3083/facts.sql`): inside the statement's
+transaction, an attached table's equal index and its key are under the parent's
+and an index nothing takes is under none; a parent's new index is the direct
+parent of the own it takes, on a partition that is itself partitioned too, and
+the copy it builds is under it under a new name.
+
+Pinned by the units
+`what_the_engine_did_is_what_a_record_says_or_a_difference_that_names_the_index`,
+`a_confirmed_relation_the_catalog_lacks_is_not_one_with_no_index` and
+`a_record_says_what_its_statement_leaves_of_each_relation`, and on 16 and 18 by
+`support/adoption1671.rs`, `support/adds1671.rs` and
+`a_resolved_attach_applies_though_the_engine_takes_what_its_record_does_not_name`.
