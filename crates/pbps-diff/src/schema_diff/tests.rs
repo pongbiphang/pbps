@@ -7959,6 +7959,207 @@ fn an_attach_drops_each_own_index_and_key_a_parents_index_might_take() {
     *added.borrow_mut() = None;
 }
 
+/// Where the parent holds a primary key and a unique constraint over the same
+/// columns, each of the table's keys over them is dropped before the attach, and
+/// the step says that either of the parent's might take it (#3100, DEC-3100.1):
+/// PostgreSQL 16 gives a key to one of the other kind, by an order the model
+/// does not hold. Negatives: keys of one kind alone, a unique constraint over
+/// the same columns in another order or over other columns, and a table's key
+/// over columns the parent holds one kind over, all stay for the engine to take.
+#[test]
+fn an_attach_releases_the_tables_keys_where_the_parent_holds_both_kinds_over_them() {
+    use pbps_model::adoption::Remark;
+    use pbps_model::{BoundDatum, PartitionBound, PartitionBy, PartitionOf};
+    // A key under each name over its columns: the first of `keys` is the
+    // primary key where its name is given, and every `uniques` entry a unique
+    // constraint.
+    type Named<'a> = (&'a str, &'a [&'a str]);
+    let keyed = |primary: Option<Named<'_>>, uniques: &[Named<'_>]| {
+        let mut t = table(&[
+            ("id", Column::new(ty("int")).not_null()),
+            ("m", Column::new(ty("int")).not_null()),
+            ("n", Column::new(ty("int")).not_null()),
+        ]);
+        t.primary_key = primary.map(|(name, columns)| PrimaryKey {
+            name: (!name.is_empty()).then(|| name.into()),
+            columns: columns.iter().map(|c| (*c).into()).collect(),
+            storage_parameters: Default::default(),
+            filegroup: None,
+        });
+        for (name, columns) in uniques {
+            t.unique.insert(
+                (*name).into(),
+                pbps_model::UniqueConstraint {
+                    columns: columns.iter().map(|c| (*c).into()).collect(),
+                    storage_parameters: Default::default(),
+                    filegroup: None,
+                },
+            );
+        }
+        t
+    };
+    // The keys dropped ahead of the attach, each with the parent's the step says
+    // might take it.
+    let dropped = |mut parent: Table, own: Table| -> Vec<(String, Vec<String>)> {
+        parent.partition_by = Some(PartitionBy {
+            external: false,
+            columns: vec!["id".into()],
+            strategy: Default::default(),
+        });
+        let mut base = schema_of("app.ev", parent.clone());
+        base.tables.insert("app.t".parse().unwrap(), own);
+        let mut declared = schema_of("app.ev", parent);
+        declared.tables.insert(
+            "app.t".parse().unwrap(),
+            Table {
+                partition_of: Some(PartitionOf {
+                    parent: "app.ev".parse().unwrap(),
+                    bound: PartitionBound::Range {
+                        from: vec![BoundDatum::Value("0".into())],
+                        to: vec![BoundDatum::Value("10".into())],
+                    },
+                    columns: Default::default(),
+                }),
+                ..Default::default()
+            },
+        );
+        let base_ids = crate::resolve(&base, &IdsFile::default(), &[], &ctx())
+            .unwrap()
+            .ids;
+        let declared_ids = crate::resolve(&declared, &base_ids, &[], &ctx())
+            .unwrap()
+            .ids;
+        let cs = diff(
+            Side {
+                schema: &base,
+                ids: &base_ids,
+            },
+            Side {
+                schema: &declared,
+                ids: &declared_ids,
+            },
+            &MinimalDialect,
+            &Hints::default(),
+        )
+        .expect("an attach is planned");
+        let attach = cs
+            .changes
+            .iter()
+            .position(|p| {
+                matches!(
+                    p.change,
+                    Change::Partition(PartitionChange::AttachPartition { .. })
+                )
+            })
+            .expect("an attach");
+        cs.changes
+            .iter()
+            .enumerate()
+            .filter_map(|(at, p)| {
+                let name = if let Change::Constraint(ConstraintChange::DropUnique {
+                    name, ..
+                }) = &p.change
+                {
+                    name.shown().to_string()
+                } else if let Change::Constraint(ConstraintChange::SetPrimaryKey {
+                    from: Some(key),
+                    to: None,
+                    ..
+                }) = &p.change
+                {
+                    key.name.as_ref()?.shown().to_string()
+                } else {
+                    return None;
+                };
+                assert!(at < attach, "{name} is dropped after the attach");
+                let by = p
+                    .remarks
+                    .iter()
+                    .find_map(|remark| match remark {
+                        Remark::Loose { by, .. } => {
+                            Some(by.iter().map(|n| n.shown().to_string()).collect())
+                        }
+                        Remark::NotRehearsed { .. } => None,
+                    })
+                    .expect("a drop says why");
+                Some((name, by))
+            })
+            .collect()
+    };
+    let drops = |expected: &[(&str, &[&str])]| -> Vec<(String, Vec<String>)> {
+        expected
+            .iter()
+            .map(|(name, by)| {
+                (
+                    (*name).to_owned(),
+                    by.iter().map(|n| (*n).to_owned()).collect(),
+                )
+            })
+            .collect()
+    };
+    let k: &[&str] = &["id", "m"];
+    let both = || keyed(Some(("p_pk", k)), &[("p_u", k)]);
+    let either: &[&str] = &["p_pk", "p_u"];
+    // The measured failure: the table holds the primary key alone.
+    assert_eq!(
+        dropped(both(), keyed(Some(("t_pk", k)), &[])),
+        drops(&[("t_pk", either)])
+    );
+    // Its unique constraint alone, which the parent's primary key might take.
+    assert_eq!(
+        dropped(both(), keyed(None, &[("t_u", k)])),
+        drops(&[("t_u", either)])
+    );
+    // Both: left, either could go to the parent's other kind.
+    let mut own = dropped(both(), keyed(Some(("t_pk", k)), &[("t_u", k)]));
+    own.sort();
+    assert_eq!(own, drops(&[("t_pk", either), ("t_u", either)]));
+    // Each of several unique constraints of the parent's is named.
+    assert_eq!(
+        dropped(
+            keyed(Some(("p_pk", k)), &[("p_u", k), ("p_v", k)]),
+            keyed(Some(("t_pk", k)), &[])
+        ),
+        drops(&[("t_pk", &["p_pk", "p_u", "p_v"])])
+    );
+    // A primary key of the parent's the base holds no name for still contests.
+    assert_eq!(
+        dropped(
+            keyed(Some(("", k)), &[("p_u", k)]),
+            keyed(None, &[("t_u", k)])
+        ),
+        drops(&[("t_u", &["p_u"])])
+    );
+    // Negatives. Keys of one kind alone take the table's of that kind.
+    for (parent, own) in [
+        (keyed(Some(("p_pk", k)), &[]), keyed(Some(("t_pk", k)), &[])),
+        (
+            keyed(None, &[("p_u", k), ("p_v", k)]),
+            keyed(None, &[("t_u", k)]),
+        ),
+        // The same columns in another order are another key to the engine.
+        (
+            keyed(Some(("p_pk", k)), &[("p_u", &["m", "id"])]),
+            keyed(Some(("t_pk", k)), &[]),
+        ),
+        (
+            keyed(Some(("p_pk", k)), &[("p_u", &["id", "n"])]),
+            keyed(Some(("t_pk", k)), &[("t_u", &["id", "n"])]),
+        ),
+    ] {
+        assert_eq!(dropped(parent.clone(), own), [], "{parent:?}");
+    }
+    // Only the keys over the columns held both ways: the table's over other
+    // columns stays.
+    assert_eq!(
+        dropped(
+            keyed(Some(("p_pk", k)), &[("p_u", k), ("p_n", &["id", "n"])]),
+            keyed(Some(("t_pk", k)), &[("t_n", &["id", "n"])])
+        ),
+        drops(&[("t_pk", either)])
+    );
+}
+
 /// An ordinary table declared as a partition of a standing parent is
 /// attached and keeps its rows (#1545, DEC-1545.1). Its matching key,
 /// foreign key and index become the parent's clones and the parent's
