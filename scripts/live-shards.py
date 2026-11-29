@@ -1381,6 +1381,10 @@ def record_proof(argv):
     else:
         require(args.name and args.cargo, "proof needs a cargo invocation and exact --name")
         cargo, flags, _ = libtest_args(args.cargo)
+        # `cargo metadata` above reports the workspace's own directories. These
+        # options would build elsewhere, or another workspace, unrecorded (#3106).
+        moved = [a for a in cargo if a.split("=", 1)[0] in ("--target-dir", "--config", "--manifest-path")]
+        require(not moved, f"a pass proof records where Cargo builds; set it in the environment, not with {moved}")
         name = args.name
         command = ["cargo", *cargo, *flags, "--exact", "--test-threads=1", "--format=pretty",
                    "--color=never", args.name]

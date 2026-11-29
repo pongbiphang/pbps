@@ -1018,6 +1018,24 @@ class IndependentFailures(Harness):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(json.loads(path.read_text())["cargo_directories"], [str(unbuilt.resolve())])
 
+    def test_a_proof_refuses_cargo_options_that_build_elsewhere(self):
+        elsewhere = str(self.own_directory("elsewhere"))
+        for option in (["--target-dir", elsewhere], [f"--target-dir={elsewhere}"],
+                       ["--config", f"build.target-dir='{elsewhere}'"],
+                       [f"--config=build.build-dir='{elsewhere}'"],
+                       ["--manifest-path", str(self.repo / "Cargo.toml")]):
+            with self.subTest(option=option):
+                selector = [CARGO[0], *option, *CARGO[1:], "--ignored"]
+                result, path = self.image_proof(check_args=["--name", "a05", *selector])
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("set it in the environment", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertFalse(path.exists())
+        # Negative: an ordinary selector still records its proof.
+        result, path = self.image_proof()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(path.exists())
+
     def test_unreadable_cargo_metadata_records_no_proof(self):
         usable = str(self.own_directory("usable"))
         cases = [("", 101, "cargo metadata failed"),
