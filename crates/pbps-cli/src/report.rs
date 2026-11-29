@@ -1318,29 +1318,34 @@ pub fn offline_plan(
 /// `explain --plan` cannot list them; the JSON form of the same command keeps
 /// every row, and the folded line says so.
 pub fn connected_checks(rows: &[crate::engine::ConnectedCheck]) -> String {
+    let folds = |row: &crate::engine::ConnectedCheck| row.status == "not_applicable";
     let mut out = String::new();
-    // Engines in the order their first folded row came, which is the
-    // contract order the rows are sorted into.
-    let mut folded: Vec<(&str, usize)> = Vec::new();
+    // The rows arrive in contract order (`CONNECTED_CHECK_ORDER`), which is
+    // also the order they are printed in: an engine's count stands where its
+    // first folded row stood, so a row changing status moves no other line.
+    let mut counted: Vec<&str> = Vec::new();
     for row in rows {
-        if row.status == "not_applicable" {
-            match folded.iter_mut().find(|(engine, _)| *engine == row.engine) {
-                Some((_, count)) => *count += 1,
-                None => folded.push((row.engine, 1)),
-            }
-        } else {
+        if !folds(row) {
             out.push_str(&format!("{}: {}\n", row.name, row.message));
+            continue;
         }
-    }
-    for (engine, count) in folded {
+        if counted.contains(&row.engine) {
+            continue;
+        }
+        counted.push(row.engine);
+        let count = rows
+            .iter()
+            .filter(|other| folds(other) && other.engine == row.engine)
+            .count();
         let checks = if count == 1 {
             "check does"
         } else {
             "checks do"
         };
         out.push_str(&format!(
-            "{count} connected {checks} not apply to this plan on {engine} \
-             (`--format json` lists each)\n"
+            "{count} connected {checks} not apply to this plan on {} \
+             (`--format json` lists each)\n",
+            row.engine
         ));
     }
     out
@@ -4168,9 +4173,9 @@ mod connected_check_tests {
         ];
         assert_eq!(
             connected_checks(&rows),
-            "module_dependents: module_dependents said passed\n\
-             3 connected checks do not apply to this plan on SQLite \
-             (`--format json` lists each)\n"
+            "3 connected checks do not apply to this plan on SQLite \
+             (`--format json` lists each)\n\
+             module_dependents: module_dependents said passed\n"
         );
     }
 
@@ -4200,10 +4205,29 @@ mod connected_check_tests {
         let after = connected_checks(&rows);
         assert_eq!(
             after,
-            "generation_support: generation_support said unavailable\n\
-             1 connected check does not apply to this plan on SQLite \
-             (`--format json` lists each)\n"
+            "1 connected check does not apply to this plan on SQLite \
+             (`--format json` lists each)\n\
+             generation_support: generation_support said unavailable\n"
         );
+    }
+
+    #[test]
+    fn the_count_stands_where_the_first_folded_row_stood() {
+        let rows = [
+            row("permission_support", "SQLite", "passed"),
+            row("drop_blockers", "SQLite", "not_applicable"),
+            row("module_dependents", "SQLite", "passed"),
+            row("logical_slots", "SQLite", "not_applicable"),
+        ];
+        let shown = connected_checks(&rows);
+        let lines: Vec<&str> = shown.lines().collect();
+        assert_eq!(lines.len(), 3, "{shown}");
+        assert!(lines[0].starts_with("permission_support: "), "{shown}");
+        assert!(
+            lines[1].starts_with("2 connected checks do not apply"),
+            "{shown}"
+        );
+        assert!(lines[2].starts_with("module_dependents: "), "{shown}");
     }
 
     #[test]

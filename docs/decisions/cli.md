@@ -1714,7 +1714,9 @@ such step; on PostgreSQL two plan-dependent ones (no partition beside a
 DEFAULT, no numbered column added to an existing table). Printing each one,
 every run, buried the plan under facts nobody can act on. The human output now
 says "N connected checks do not apply to this plan on SQLite (`--format json`
-lists each)", one such line per engine. A row of any other status (`passed`, `listed`, `checked`,
+lists each)", one such line per engine, standing where that engine's first
+such row stood in the contract order the rows are printed in
+(`CONNECTED_CHECK_ORDER`), so a row changing status moves no other line. A row of any other status (`passed`, `listed`, `checked`,
 `deferred`, `unavailable`, `not_attempted`) prints as before, so a check that
 could not run is never folded with one that does not apply, and none reads as
 passed.
