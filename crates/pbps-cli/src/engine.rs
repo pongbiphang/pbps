@@ -197,17 +197,6 @@ pub async fn execute_staged_statement(
         .await
 }
 
-/// Judges the table expressions a change introduces (DEC-2563.4).
-pub async fn vet_table_expressions(
-    conn: &mut Conn,
-    admission: &pbps_dialect::routines::RoutineAdmission,
-    within: pbps_db::TransactionOwner,
-    moment: pbps_pg::table_expressions::Moment,
-    change: &pbps_model::Change,
-) -> Result<pbps_pg::table_expressions::Vetted, String> {
-    pbps_pg::table_expressions::vet_change(conn, admission, within, moment, change).await
-}
-
 pub async fn vet_drop_requirements<S: ApplySession>(
     session: &S,
     conn: &mut Conn,

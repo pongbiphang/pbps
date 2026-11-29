@@ -89,16 +89,6 @@ impl ApplySession for Sqlite {
         };
         pbps_sqlite::drop_requirements::check(c, guard).map_err(DbError::Refused)
     }
-    /// Does not exist on this engine: SQLite has no stored routines that a
-    /// table expression can call, so no table expression is left unjudged.
-    async fn table_sites(
-        &self,
-        _conn: &mut Conn,
-        _admission: &RoutineAdmission,
-        _changes: &[pbps_model::PlannedChange],
-    ) -> bool {
-        false
-    }
     /// Does not exist on this engine: SQLite declares no user-defined types,
     /// so no declared-type pins exist to replay (refused if a plan carries any).
     async fn declared_type_replay(
@@ -158,16 +148,6 @@ impl ApplySession for Sqlite {
             !plan.declared_type_pins.is_empty(),
             "SQLite declares no types, so a plan carrying declared-type pins was not built for it",
         )
-    }
-    /// Does not exist on this engine: SQLite has no stored routines that a
-    /// table expression can call, so no statement introduces one to vet.
-    async fn vet_introduced(
-        &self,
-        _conn: &mut Conn,
-        _admission: &RoutineAdmission,
-        _change: &Change,
-    ) -> anyhow::Result<()> {
-        Ok(())
     }
     /// Does not exist on this engine: SQLite declares no types, so no
     /// statement of its own carries a `DeclaredTypeStatement` (only called
@@ -469,26 +449,6 @@ impl ApplySession for Sqlite {
     ) -> Result<ImpactReport, ImpactError> {
         let c = sqlite_conn(conn)?;
         pbps_sqlite::catalog::inventory::rename_report(c, target)
-    }
-    /// Does not exist on this engine: SQLite records no `USING` conversion
-    /// expressions; refuses if a change carries one.
-    async fn conversions(
-        &self,
-        _conn: &mut Conn,
-        _admission: &RoutineAdmission,
-        changes: &[pbps_model::PlannedChange],
-    ) -> anyhow::Result<BTreeSet<pbps_model::ColumnRef>> {
-        let uses = changes.iter().any(|p| {
-            matches!(
-                p.change,
-                Change::Column(pbps_model::ColumnChange::AlterColumnType { using: Some(_), .. })
-            )
-        });
-        refuse_if(
-            uses,
-            "SQLite does not support recorded `USING` conversion expressions",
-        )?;
-        Ok(BTreeSet::new())
     }
     /// Exists in `pbps-sqlite` already: compares schema and table names with
     /// `pbps_sqlite::ident::same` (SQLite's measured ASCII-only case folding).
@@ -1089,7 +1049,12 @@ mod tests {
             .expect("ok")
             .is_none()
         );
-        assert!(!now(dialect.table_sites(&mut conn, &admission, &[])));
+        assert!(!now(features::table_expressions::table_sites(
+            &dialect,
+            &mut conn,
+            &admission,
+            &[],
+        )));
         assert!(
             now(dialect.replaceable_rows(&mut conn, Check::BeforeProbes))
                 .expect("ok")

@@ -318,36 +318,6 @@ pub(in crate::engine) async fn refuse_created_name_occupants<S: Clone>(
     Ok(facts)
 }
 
-/// Binds and vets every recorded conversion's expression, before the
-/// pre-flight evaluates it over the rows or the `ALTER` runs it (#2331,
-/// DEC-2331.1), which apply also asks.
-pub(in crate::engine) async fn vet_conversions(
-    conn: &mut Conn,
-    admission: &pbps_dialect::routines::RoutineAdmission,
-    changes: &[pbps_model::PlannedChange],
-) -> anyhow::Result<std::collections::BTreeSet<pbps_model::ColumnRef>> {
-    let mut immutable = std::collections::BTreeSet::new();
-    for planned in changes {
-        let pbps_model::Change::Column(pbps_model::ColumnChange::AlterColumnType {
-            column,
-            from,
-            to,
-            using: Some(using),
-            ..
-        }) = &planned.change
-        else {
-            continue;
-        };
-        if pbps_pg::input_path::vet_conversion_for_probe(conn, admission, column, from, to, using)
-            .await
-            .map_err(|why| anyhow::anyhow!("{why}"))?
-        {
-            immutable.insert(column.clone());
-        }
-    }
-    Ok(immutable)
-}
-
 /// Refuses an `UNLOGGED` partition this plan creates under a parent that a
 /// permanent table outside the declarations references (#1595,
 /// DEC-1595.1), asked of the catalog in the caller's transaction. A failed
@@ -1259,36 +1229,6 @@ pub(in crate::engine) async fn check_domain_alterations(
     }))
 }
 
-/// Binds the expressions a plan gives a table, to learn which routines the
-/// review admits (DEC-2563.4), and hands `on_note` each note about one that
-/// cannot be bound yet because it uses an object the plan creates.
-///
-/// PostgreSQL binds them in the planning transaction; SQL Server does not
-/// bind table expressions this way.
-pub(in crate::engine) async fn table_expression_notes(
-    conn: &mut Conn,
-    admission: &pbps_dialect::routines::RoutineAdmission,
-    changes: &[pbps_model::PlannedChange],
-    mut on_note: impl FnMut(String),
-) {
-    for planned in changes {
-        let Ok(pbps_pg::table_expressions::Vetted::Unjudged(notes)) = vet_table_expressions(
-            conn,
-            admission,
-            pbps_db::TransactionOwner::OwnTransaction,
-            pbps_pg::table_expressions::Moment::Early,
-            &planned.change,
-        )
-        .await
-        else {
-            continue;
-        };
-        for note in notes {
-            on_note(note);
-        }
-    }
-}
-
 impl PlanSession for pbps_pg::Postgres {
     type State = PlanState;
 
@@ -1747,16 +1687,19 @@ impl PlanSession for pbps_pg::Postgres {
         on_note: &mut dyn FnMut(String),
     ) -> anyhow::Result<()> {
         vet_drop_requirements(self, conn, &state.admission, names).await?;
-        // A conversion is judged at apply, before its first evaluation
-        // (DEC-2331.1). Here it only tells which routines the review admits, so
-        // the plan can show and pin them; a refusal waits for apply, which
-        // judges it again, and a routine missed here fails closed there.
-        let _ = vet_conversions(conn, &state.admission, names.changes()).await;
+        features::conversions::review_plan_sites(self, conn, &state.admission, names.changes())
+            .await?;
         // The expressions a table gains are bound the same way, to learn which
         // routines the review admits; one that uses an object this plan creates
         // cannot be bound yet and is said so, then judged at apply (DEC-2563.4).
-        table_expression_notes(conn, &state.admission, names.changes(), on_note).await;
-        Ok(())
+        features::table_expressions::review_plan_sites(
+            self,
+            conn,
+            &state.admission,
+            names.changes(),
+            on_note,
+        )
+        .await
     }
 
     async fn probe_stranded_rows(

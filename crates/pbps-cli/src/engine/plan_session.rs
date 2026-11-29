@@ -699,12 +699,22 @@ pub(crate) trait PlanSession: Features {
     /// the engine has no step to bind them.
     async fn vet_plan_sites(
         &self,
-        _state: &Self::State,
-        _conn: &mut Conn,
+        state: &Self::State,
+        conn: &mut Conn,
         names: &pbps_model::plan_names::PlanNames<'_>,
-        _on_note: &mut dyn FnMut(String),
+        on_note: &mut dyn FnMut(String),
     ) -> anyhow::Result<()> {
-        defaults::plan_sites(self.name(), names.changes())
+        defaults::plan_sites(self.name(), names.changes())?;
+        features::conversions::review_plan_sites(self, conn, state.as_ref(), names.changes())
+            .await?;
+        features::table_expressions::review_plan_sites(
+            self,
+            conn,
+            state.as_ref(),
+            names.changes(),
+            on_note,
+        )
+        .await
     }
 
     /// Counts, by the same probes apply runs, the rows an enum retype or a
@@ -1549,9 +1559,7 @@ pub(crate) mod defaults {
         })
     }
 
-    /// What the vetting of a plan's sites reads, by the selectors of its steps:
-    /// a drop's guard, a recorded conversion's expression
-    /// (`AlterColumnType` with a `USING`), and `table_expressions::carries`.
+    /// Refuses a guarded drop when the engine cannot vet its requirement.
     pub(crate) fn plan_sites(
         engine: &str,
         changes: &[pbps_model::PlannedChange],
@@ -1559,22 +1567,6 @@ pub(crate) mod defaults {
         anyhow::ensure!(
             !changes.iter().any(|p| p.drop_guard.is_some()),
             "{engine} has no step that vets the requirement a drop is guarded by"
-        );
-        anyhow::ensure!(
-            !changes.iter().any(|p| matches!(
-                p.change,
-                pbps_model::Change::Column(pbps_model::ColumnChange::AlterColumnType {
-                    using: Some(_),
-                    ..
-                })
-            )),
-            "{engine} has no step that vets a recorded conversion's expression"
-        );
-        anyhow::ensure!(
-            !changes
-                .iter()
-                .any(|p| pbps_pg::table_expressions::carries(&p.change)),
-            "{engine} has no step that binds the expressions a table gains"
         );
         Ok(())
     }
@@ -2495,35 +2487,6 @@ mod tests {
         let mut plain = guarded_drop();
         plain.changes[0].drop_guard = None;
         defaults::plan_sites(THIRD, &plain.changes).unwrap();
-    }
-
-    #[test]
-    fn a_recorded_conversion_or_a_table_expression_is_refused_by_the_site_vetting_default() {
-        let mut conversion = retype_plan();
-        if let pbps_model::Change::Column(pbps_model::ColumnChange::AlterColumnType {
-            using, ..
-        }) = &mut conversion.changes[0].change
-        {
-            *using = Some("a::bigint".into());
-        }
-        let message = refusal(defaults::plan_sites(THIRD, &conversion.changes));
-        assert!(message.contains("conversion"), "{message}");
-        // Negative: a retype with no recorded expression is no conversion.
-        defaults::plan_sites(THIRD, &retype_plan().changes).unwrap();
-        let default = |to: Option<&str>| {
-            plan(vec![pbps_model::Change::Column(
-                pbps_model::ColumnChange::AlterColumnDefault {
-                    uid: uid(pbps_model::UidKind::Column, "app.t.a"),
-                    column: column_ref("a"),
-                    from: None,
-                    to: to.map(str::to_owned),
-                },
-            )])
-        };
-        let message = refusal(defaults::plan_sites(THIRD, &default(Some("1")).changes));
-        assert!(message.contains("expressions a table gains"), "{message}");
-        // Negative: dropping a default introduces no expression.
-        defaults::plan_sites(THIRD, &default(None).changes).unwrap();
     }
 
     fn enum_retype(removed: Vec<String>) -> ChangeSet {

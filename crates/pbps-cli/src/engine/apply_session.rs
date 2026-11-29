@@ -134,22 +134,6 @@ pub(crate) trait ApplySession: Features {
         admission: &RoutineAdmission,
         statement: &pbps_dialect::Statement,
     ) -> Result<(), DbError>;
-    /// Judges the expressions the plan gives a table before any probe evaluates
-    /// them, and answers whether one was left unjudged.
-    ///
-    /// An expression that is not admitted yet, or cannot be bound before the
-    /// plan creates what it uses, is left to the check just before its
-    /// statement; the probes that would run it are skipped, not run unjudged.
-    ///
-    /// Required: `false` is the engine's statement that it leaves none unjudged,
-    /// and an answer from an engine that was never asked would run the probes
-    /// over an expression nothing judged.
-    async fn table_sites(
-        &self,
-        conn: &mut Conn,
-        admission: &RoutineAdmission,
-        changes: &[pbps_model::PlannedChange],
-    ) -> bool;
     async fn transaction_opened(
         &self,
         state: &mut Self::State,
@@ -410,7 +394,7 @@ pub(crate) trait ApplySession: Features {
                 // Judged by the plan's own admission before the statement
                 // runs, with what the earlier steps created in place.
                 let admission = approved.admission();
-                self.vet_introduced(conn, &admission, change).await?;
+                features::table_expressions::vet_introduced(self, conn, &admission, change).await?;
             }
             if let Some(pinned) = &stmt.rehearsal_pin {
                 self.hold_rehearsed(conn, &plan.changes, pinned).await?;
@@ -489,23 +473,11 @@ pub(crate) trait ApplySession: Features {
         plan: &pbps_model::SavedPlan,
         owner: pbps_db::TransactionOwner,
     ) -> anyhow::Result<()>;
-    /// Judges the code a table expression calls, just before the statement that
-    /// introduces it, with what the plan created earlier in place, inside the
-    /// caller's transaction (DEC-2563.4). A refusal carries the fix.
-    ///
-    /// Required: an engine that was never asked must not read as one whose
-    /// statements introduce no expression to judge.
-    async fn vet_introduced(
-        &self,
-        conn: &mut Conn,
-        admission: &RoutineAdmission,
-        change: &pbps_model::Change,
-    ) -> anyhow::Result<()>;
     /// Compares the declared type a statement left with what the catalog holds,
     /// inside the transaction that ran it: `pins` are what the plan pinned and
     /// `executed` the statements that ran before it.
     ///
-    /// Required, for the reason of [`Self::vet_introduced`].
+    /// Required: a declared type the engine did not compare must not read as verified.
     async fn vet_declared_type(
         &self,
         conn: &mut Conn,
@@ -732,15 +704,6 @@ pub(crate) trait ApplySession: Features {
         conn: &mut Conn,
         target: &RenameTarget,
     ) -> Result<ImpactReport, ImpactError>;
-    /// Binds and vets every recorded conversion's expression, before the
-    /// pre-flight evaluates it over the rows or the `ALTER` runs it (#2331,
-    /// DEC-2331.1). Nothing to vet on an engine that records none.
-    async fn conversions(
-        &self,
-        conn: &mut Conn,
-        admission: &RoutineAdmission,
-        changes: &[pbps_model::PlannedChange],
-    ) -> anyhow::Result<BTreeSet<pbps_model::ColumnRef>>;
     /// Which requested names occur in an already captured table inventory.
     async fn removed_name_matches(
         &self,
@@ -886,7 +849,7 @@ pub(crate) async fn before_statement<S: ApplySession>(
     // The routines a table expression calls are judged just before the statement
     // that introduces it, with what the plan created earlier in place (DEC-2563.4).
     if let Some(change) = &stmt.introduces {
-        session.vet_introduced(conn, admission, change).await?;
+        features::table_expressions::vet_introduced(session, conn, admission, change).await?;
     }
     // A drop is vetted before it runs: what it would delete is judged while
     // it can still be refused, not after (DEC-2447.8).
