@@ -166,3 +166,60 @@ fn a_different_kind_under_the_declared_name_is_refused_not_adopted() {
     let wrong_constraint = fixture("i", "u");
     assert!(ownership(&wrong_constraint).is_err());
 }
+
+/// A deferrable exclusion makes an internal trigger on the table, which goes
+/// with the constraint's index surface (#3127). Only that tie conveys it: a
+/// trigger with an automatic edge, one another constraint identifies, and one
+/// of a constraint nobody declares stay unowned.
+#[test]
+fn an_exclusions_constraint_trigger_belongs_to_its_index_surface() {
+    let mut f = fixture("i", "x");
+    let table = identity("pg_class", &["app", "t"], vec![]);
+    let recheck = identity("pg_proc", &["pg_catalog", "unique_key_recheck"], vec![]);
+    let trigger = |constraint: &ObjectIdentity| {
+        identity(
+            "pg_trigger",
+            &[],
+            vec![table.clone(), constraint.clone(), recheck.clone()],
+        )
+    };
+    let depends = |kind: &str, made: &ObjectIdentity, maker: &ObjectIdentity| {
+        identity("pg_depend", &[kind], vec![made.clone(), maker.clone()])
+    };
+    let named = |name: &str| {
+        identity(
+            "pg_constraint",
+            &[name],
+            vec![identity("pg_namespace", &["app"], vec![]), table.clone()],
+        )
+    };
+    let (undeclared, other) = (named("undeclared"), named("other"));
+    let rechecks = trigger(&f.constraint);
+    let stray = identity("pg_trigger", &["stray"], vec![table.clone()]);
+    let of_undeclared = trigger(&undeclared);
+    let of_another = trigger(&other);
+    let ties = [
+        depends("i", &rechecks, &f.constraint),
+        depends("a", &stray, &f.constraint),
+        depends("i", &of_undeclared, &undeclared),
+        depends("i", &of_another, &f.constraint),
+    ];
+    for object in [&rechecks, &stray, &of_undeclared, &of_another, &undeclared]
+        .into_iter()
+        .chain(&ties)
+    {
+        f.captured
+            .inputs
+            .insert(object.clone(), input(BTreeMap::new()));
+    }
+    let owned = ownership(&f).unwrap();
+    let surface = ObjectOwnership::Surface(Surface::Index {
+        table: TableName::new("app", "t"),
+        name: "no_overlap".into(),
+    });
+    assert_eq!(owned[&rechecks], surface);
+    assert_eq!(owned[&ties[0]], surface);
+    for object in [&stray, &of_undeclared, &of_another] {
+        assert_eq!(owned[object], ObjectOwnership::Unqualified, "{object:?}");
+    }
+}

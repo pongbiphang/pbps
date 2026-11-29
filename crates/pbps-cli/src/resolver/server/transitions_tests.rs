@@ -2477,3 +2477,178 @@ fn a_declared_types_transition_inventories_the_records_it_owns() {
     assert_eq!(transition.before, BTreeSet::from([old_row]));
     assert_eq!(transition.after, BTreeSet::from([mood_row]));
 }
+
+/// An exclusion constraint a plan adds is an index surface the declarations
+/// give (#3127). Its records are that surface's own inventory beside a change
+/// of the table's surface, which takes every record that only rides on the
+/// table, and the evidence projects. A surface the declarations give neither
+/// an index nor an exclusion keeps no inventory, and the projection refuses.
+#[test]
+fn an_added_exclusion_beside_a_table_change_keeps_its_own_inventory() {
+    use pbps_model::resolver::{
+        InputManifest, ManifestError, ObjectIdentity, Prerequisite, ReadScope,
+    };
+    use pbps_model::{Column, ExclusionConstraint, PlannedChange, Table};
+    use pbps_pg::resolver::capture::BindingRecord;
+
+    let name: pbps_model::TableName = "app.t".parse().unwrap();
+    let mut table = Table::default();
+    table
+        .columns
+        .insert("k".into(), Column::new("integer".parse().unwrap()));
+    let mut base = Schema::default();
+    base.tables.insert(name.clone(), table.clone());
+    let exclusion = ExclusionConstraint {
+        method: pbps_model::IndexMethod::Btree,
+        keys: vec![],
+        include: vec![],
+        filter: None,
+        storage_parameters: Default::default(),
+        timing: pbps_model::ExclusionTiming::Immediate,
+    };
+    let added = Column::new("integer".parse().unwrap());
+    table.columns.insert("z".into(), added.clone());
+    table.exclude.insert("t_a".into(), exclusion.clone());
+    let mut desired = Schema::default();
+    desired.tables.insert(name.clone(), table);
+    let base_ids = ids(&base, &IdsFile::default());
+    let desired_ids = ids(&desired, &base_ids);
+
+    let identity = |class: &str, parts: &[&str], signature: Vec<ObjectIdentity>| ObjectIdentity {
+        class: class.into(),
+        name: parts.iter().map(|part| (*part).into()).collect(),
+        signature,
+    };
+    let owned = |object, surface| BindingRecord {
+        object,
+        ownership: ObjectOwnership::Surface(surface),
+        bindings: vec![],
+    };
+    let relation = identity("pg_class", &["app", "t"], vec![]);
+    let column = |column: &str| identity("column", &[column], vec![relation.clone()]);
+    let opening = vec![
+        owned(relation.clone(), Surface::Table(name.clone())),
+        owned(column("k"), Surface::Column(name.column("k"))),
+    ];
+    let index = identity("pg_class", &["app", "t_a"], vec![]);
+    let constraint = identity(
+        "pg_constraint",
+        &["t_a"],
+        vec![identity("pg_namespace", &["app"], vec![]), relation.clone()],
+    );
+    let excluding = [
+        identity("column", &["k"], vec![index.clone()]),
+        identity("pg_index", &[], vec![index.clone()]),
+        identity("pg_depend", &["i"], vec![index.clone(), constraint.clone()]),
+        index,
+        constraint,
+    ];
+    let surface = Surface::Index {
+        table: name.clone(),
+        name: "t_a".into(),
+    };
+    let mut compiled = opening.clone();
+    compiled.push(owned(column("z"), Surface::Column(name.column("z"))));
+    compiled.extend(
+        excluding
+            .iter()
+            .map(|object| owned(object.clone(), surface.clone())),
+    );
+    let add_column = Change::Column(ColumnChange::AddColumn {
+        uid: desired_ids.column_uid(&name.column("z")).unwrap().clone(),
+        table: name.clone(),
+        name: "z".into(),
+        column: Box::new(added),
+    });
+    let add_exclusion = Change::Constraint(ConstraintChange::SetExclusion {
+        table: name.clone(),
+        name: "t_a".into(),
+        from: None,
+        to: Some(Box::new(exclusion)),
+        rehearsal: None,
+    });
+    let changes = ChangeSet {
+        changes: vec![
+            PlannedChange::new(add_column),
+            PlannedChange::new(add_exclusion),
+        ],
+    };
+    let manifest = |records: &[BindingRecord]| {
+        let mut prerequisites: Vec<_> = records
+            .iter()
+            .map(|record| Prerequisite {
+                object: record.object.clone(),
+                ownership: record.ownership.clone(),
+                canonicalization: "rule".into(),
+                properties: "0".repeat(64),
+                bindings: vec![],
+            })
+            .collect();
+        prerequisites.sort_by(|a, b| a.object.cmp(&b.object));
+        InputManifest::new(
+            "rule".into(),
+            18,
+            "0".repeat(16),
+            ReadScope {
+                retained: BTreeSet::new(),
+                candidates: BTreeSet::new(),
+            },
+            "0".repeat(64),
+            "0".repeat(64),
+            prerequisites,
+            vec![],
+            BTreeSet::new(),
+            vec![],
+        )
+        .unwrap()
+    };
+    let derive = |desired: &Schema| {
+        super::transitions::derive(
+            &changes,
+            pbps_diff::Side {
+                schema: &base,
+                ids: &base_ids,
+            },
+            pbps_diff::Side {
+                schema: desired,
+                ids: &desired_ids,
+            },
+            &opening,
+            &compiled,
+        )
+        .unwrap()
+    };
+
+    let transitions = derive(&desired);
+    let own = transitions
+        .iter()
+        .find(|transition| transition.surface == surface)
+        .unwrap();
+    assert!(
+        own.before.is_empty() && own.references.is_empty(),
+        "{own:?}"
+    );
+    assert_eq!(own.after, excluding.iter().cloned().collect());
+    assert!(
+        transitions
+            .iter()
+            .filter(|transition| transition.surface != surface)
+            .all(|transition| excluding.iter().all(|o| !transition.after.contains(o)))
+    );
+    manifest(&opening)
+        .project(&changes, &manifest(&compiled), &transitions)
+        .unwrap();
+
+    let mut without = desired.clone();
+    without.tables.get_mut(&name).unwrap().exclude.clear();
+    let transitions = derive(&without);
+    let own = transitions
+        .iter()
+        .find(|transition| transition.surface == surface)
+        .unwrap();
+    assert!(own.after.is_empty(), "{own:?}");
+    assert_eq!(
+        manifest(&opening).project(&changes, &manifest(&compiled), &transitions),
+        Err(ManifestError::Invalid)
+    );
+}
