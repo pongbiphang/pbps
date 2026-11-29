@@ -31,7 +31,7 @@
 //! - **Static dispatch on the concrete dialect.** The pipeline is instantiated
 //!   once per engine by `with_plan_dialect!`, so `dialect` is a `Postgres` or an
 //!   `Mssql`, not a trait object. That is what lets a position hand back a
-//!   replaced dialect of its own type ([`PlanSession::staged_attach_dialect`])
+//!   replaced dialect of its own type ([`PlanSession::planning_dialect`])
 //!   and keeps the lowering brand of `emission::Engine` out of any erasure.
 //! - **State that crosses positions is the engine's.** [`PlanSession::State`]
 //!   is created once per plan by the pipeline (`Default`) and handed back to the
@@ -362,21 +362,6 @@ pub(crate) trait PlanSession: Features {
         names: &BTreeSet<String>,
     ) -> Result<BTreeMap<String, Option<String>>, DbError>;
 
-    /// The dialect a staged plan is made with: the attaching identities
-    /// observed under their current names, before the differ chooses their
-    /// optional scan CHECK (DEC-2126.1). Returns `Self`, which is why the
-    /// positions are statically dispatched.
-    ///
-    /// Neutral (the dialect unchanged) for an engine that has no attach names.
-    async fn staged_attach_dialect(
-        &self,
-        _conn: &mut Conn,
-        _before: pbps_diff::Side<'_>,
-        _after: pbps_diff::Side<'_>,
-    ) -> anyhow::Result<Self> {
-        Ok(self.clone())
-    }
-
     /// Adds to `hints` the facts about the target that planning a type or an
     /// extension change needs and the differ cannot see (DEC-1635.7,
     /// DEC-1635.9, #2447).
@@ -398,27 +383,6 @@ pub(crate) trait PlanSession: Features {
     /// How the differ judges a computed column that stands throughout the plan
     /// (#1460). Required: it applies to every plan, so no value is neutral.
     fn computed_column_screen(&self) -> pbps_diff::Screen;
-
-    /// Asks the resolver's scratch which of a table's indexes each attach
-    /// takes, from the two relations as the planning read found them, and
-    /// records the answers in `hints` (DEC-1671.2).
-    ///
-    /// Neutral for an engine that rehearses no attach: unanswered, each index
-    /// an attach might take is dropped ahead of it.
-    #[allow(clippy::too_many_arguments)]
-    async fn attach_rehearsal_hints(
-        &self,
-        _scratch: Option<&mut crate::resolution::Entry<'_>>,
-        _conn: &mut Conn,
-        _target: &crate::db::Target,
-        _before: pbps_diff::Side<'_>,
-        _after: pbps_diff::Side<'_>,
-        _read_back: &Schema,
-        _relations: &pbps_model::adoption::Relations,
-        _hints: &mut pbps_model::Hints,
-    ) -> anyhow::Result<()> {
-        Ok(())
-    }
 
     /// The `NOT VALID` checks of the domains standing in the database. The
     /// pipeline asks only when the base holds a domain.

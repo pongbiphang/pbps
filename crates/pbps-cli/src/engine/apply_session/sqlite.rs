@@ -118,15 +118,6 @@ impl ApplySession for Sqlite {
         let _ = sqlite_conn(conn)?;
         Ok(None)
     }
-    /// Does not exist on this engine: SQLite has no partitions and never emits
-    /// a staged attach's temporary `CHECK` validation step.
-    async fn recover_failed_validation(
-        &self,
-        _conn: &mut Conn,
-        _statement: &pbps_dialect::Statement,
-    ) -> Option<String> {
-        None
-    }
     /// Does not exist on this engine: SQLite declares no user-defined types,
     /// so there are no physical type defaults to capture.
     async fn capture_physical_defaults(
@@ -197,28 +188,6 @@ impl ApplySession for Sqlite {
             "SQLite has no roles, so missing roles cannot be recorded",
         )?;
         Ok(Vec::new())
-    }
-    /// Does not exist on this engine: SQLite has no partitions and writes no
-    /// staged-attach temporary `CHECK`.
-    async fn standing_scan_checks(
-        &self,
-        conn: &mut Conn,
-        _ids: &IdsFile,
-    ) -> anyhow::Result<Vec<pbps_dialect::ScanCheck>> {
-        let _ = sqlite_conn(conn)?;
-        Ok(Vec::new())
-    }
-    /// Does not exist on this engine: SQLite writes no staged-attach temporary
-    /// `CHECK`, so a non-empty list is refused by name.
-    async fn drop_scan_checks(
-        &self,
-        _conn: &mut Conn,
-        checks: &[pbps_dialect::ScanCheck],
-    ) -> anyhow::Result<()> {
-        refuse_if(
-            !checks.is_empty(),
-            "SQLite writes no temporary CHECK for a staged attach, so there is none to drop",
-        )
     }
     /// Does not exist on this engine: SQLite has no partitions and records no
     /// baseline handover catalog evidence.
@@ -908,9 +877,11 @@ mod tests {
                 .is_none()
         );
         assert!(
-            now(dialect.standing_scan_checks(&mut conn, &empty_ids))
-                .expect("ok")
-                .is_empty()
+            now(features::staged_attach::standing_scan_checks(
+                &dialect, &mut conn, &empty_ids
+            ))
+            .expect("ok")
+            .is_empty()
         );
         assert!(
             now(dialect.handover_catalog(&mut conn))

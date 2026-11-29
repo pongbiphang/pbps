@@ -738,7 +738,8 @@ pub(super) async fn plan_db_selected(
         // the differ chooses their optional scan CHECK (DEC-2126.1). Its key
         // carries that choice through re-derivation, sealing, apply and resume.
         if staged {
-            dialect = dialect.staged_attach_dialect(
+            dialect = crate::engine::features::staged_attach::staged_attach_dialect(
+                &dialect,
                 &mut conn,
                 pbps_diff::Side { schema: &read_back, ids: &recorded_ids },
                 pbps_diff::Side { schema: &declared, ids: &resolved.ids },
@@ -842,18 +843,18 @@ pub(super) async fn plan_db_selected(
         .await?;
         // Asked before the first diff, which then plans from the answers, as
         // the resolver's own plan does (DEC-1671.2).
-        dialect
-            .attach_rehearsal_hints(
-                scratch.as_mut(),
-                &mut conn,
-                target,
-                pbps_diff::Side { schema: &base, ids: &recorded_ids },
-                pbps_diff::Side { schema: &declared, ids: &resolved.ids },
-                &read_back,
-                &managed.relations,
-                &mut hints,
-            )
-            .await?;
+        crate::engine::features::staged_attach::attach_rehearsal_hints(
+            &dialect,
+            scratch.as_mut(),
+            &mut conn,
+            target,
+            pbps_diff::Side { schema: &base, ids: &recorded_ids },
+            pbps_diff::Side { schema: &declared, ids: &resolved.ids },
+            &read_back,
+            &managed.relations,
+            &mut hints,
+        )
+        .await?;
         // The modules a rebuilt enum's columns carry, found in the planning
         // transaction and kept for every plan that follows it.
         let enum_dependents = std::cell::RefCell::new(std::collections::BTreeSet::new());
