@@ -3,9 +3,9 @@
 //! persistent mark that the session once connected. The container is made by
 //! hand with the names and labels a run gives it.
 
-use super::super::container::{Keeper, seen, swept};
+use super::super::container::{Keeper, seen, swept, swept_alone};
 use super::super::recovery::{self, Report};
-use super::super::removal_race2807_tests::accept_kept;
+use super::super::removal_race2807_tests::{accept_kept, confirmed_absent};
 use super::*;
 use crate::resolver::server::engine::{self, container::owned};
 use pbps_db::resolver::Kept;
@@ -28,6 +28,14 @@ fn exists(name: &str) -> bool {
         .expect("docker runs")
         .status
         .success()
+}
+
+fn volumes_of(name: &str) -> Vec<String> {
+    let format = "{{range .Mounts}}{{.Name}} {{end}}";
+    docker(&["container", "inspect", "--format", format, name])
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect()
 }
 
 struct Made(String);
@@ -135,9 +143,58 @@ async fn retry_unreadable_cleanup<F: std::future::Future<Output = Report>>(
     report
 }
 
-#[tokio::test]
-#[ignore = "needs the owned SQL Server resolver fixtures and a container runtime"]
-async fn a_sql_server_container_is_alive_while_its_keeper_is_and_removed_at_once_when_it_is_gone() {
+/// Waits for the run's marker to go with its dropped session, then reads what
+/// the server still shows of the keeper: `(marker gone, (alive, ever))`.
+async fn after_the_keeper(
+    connection: &str,
+    own: &str,
+    token: &str,
+) -> Result<(bool, Option<(bool, bool)>), String> {
+    // The marker goes with the session; the persistent mark stays.
+    let mut gone = false;
+    for _ in 0..100 {
+        let mut conn = retry_tls_eof(|| Conn::connect(Driver::Mssql, connection))
+            .await
+            .map_err(|e| e.to_string())?;
+        let rows = conn
+            .query(&format!(
+                "SELECT OBJECT_ID(N'tempdb..##pbps_{token}') AS marker;"
+            ))
+            .await
+            .map_err(|e| e.to_string())?;
+        if rows[0].try_get::<i32>("marker").unwrap().is_none() {
+            gone = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // Gone, and the mark that it was there stays: that, not the age, is what
+    // makes the container the dead run's however young it is.
+    let seen = retry_tls_eof(|| seen(owned(Driver::Mssql), connection, own, token)).await?;
+    Ok((gone, seen))
+}
+
+// A container without its keeper is a dead run's, so any other process's sweep
+// on this Docker host may remove it between two reads of its server, which then
+// refuses the connection for good: no retry helps (#3087, #2807). Only the
+// runtime's own answer that it is absent excuses a failed read.
+async fn unless_removed<T>(
+    read: Result<T, String>,
+    absent: impl std::future::Future<Output = Result<(), String>>,
+) -> Result<Option<T>, String> {
+    match read {
+        Ok(read) => Ok(Some(read)),
+        Err(why) => match absent.await {
+            Ok(()) => Ok(None),
+            Err(left) => Err(format!("{why}; {left}")),
+        },
+    }
+}
+
+/// A run's whole keeper lifetime in a container of its own, with `between`
+/// run once the keeper is dropped. Returns whether the server was then read;
+/// `false` says another remover had taken the container first.
+async fn drop_the_keeper(between: impl AsyncFnOnce(&str, &str)) -> bool {
     let (made, name, token, connection) = start().await;
     let token_of_run = format!("{:032x}", rand::random::<u128>());
     let keeper = retry_tls_eof(|| Keeper::open(owned(Driver::Mssql), &connection, &token))
@@ -149,30 +206,14 @@ async fn a_sql_server_container_is_alive_while_its_keeper_is_and_removed_at_once
         .unwrap();
     let live = swept(&token_of_run).await;
     let kept = exists(&name);
+    // Read while the keeper protects them: a remover erases these names.
+    let volumes = volumes_of(&name);
     drop(keeper);
-    // The marker goes with the session; the persistent mark stays.
-    let mut gone = false;
-    for _ in 0..100 {
-        let mut conn = retry_tls_eof(|| Conn::connect(Driver::Mssql, &connection))
-            .await
-            .unwrap();
-        let rows = conn
-            .query(&format!(
-                "SELECT OBJECT_ID(N'tempdb..##pbps_{token}') AS marker;"
-            ))
-            .await
-            .unwrap();
-        if rows[0].try_get::<i32>("marker").unwrap().is_none() {
-            gone = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    // Gone, and the mark that it was there stays: that, not the age, is what
-    // makes the container the dead run's however young it is.
-    let after = retry_tls_eof(|| seen(owned(Driver::Mssql), &connection, &token_of_run, &token))
+    between(&name, &token).await;
+    let read = after_the_keeper(&connection, &token_of_run, &token).await;
+    let server = unless_removed(read, confirmed_absent(&name, &volumes))
         .await
-        .unwrap();
+        .unwrap_or_else(|why| panic!("{why}"));
     let dead = retry_unreadable_cleanup(&name, || swept(&token_of_run)).await;
     let removed = !exists(&name);
     drop(made);
@@ -188,9 +229,11 @@ async fn a_sql_server_container_is_alive_while_its_keeper_is_and_removed_at_once
         kept && live.live.contains(&token) && !named(&live),
         "{live:?}"
     );
-    assert!(gone, "the server forgot the session");
     assert_eq!(held, Some((true, true)));
-    assert_eq!(after, Some((false, true)));
+    if let Some((gone, after)) = server {
+        assert!(gone, "the server forgot the session");
+        assert_eq!(after, Some((false, true)));
+    }
     // Another run's sweep may have removed it first (#2807): it is gone, and
     // this sweep kept it for no reason but losing the read to that remover.
     assert!(removed, "{dead:?}");
@@ -202,6 +245,32 @@ async fn a_sql_server_container_is_alive_while_its_keeper_is_and_removed_at_once
         .map(|k| k.why.clone())
         .collect();
     accept_kept(&kept, &name).unwrap_or_else(|why| panic!("{why}: {dead:?}"));
+    server.is_some()
+}
+
+#[tokio::test]
+#[ignore = "needs the owned SQL Server resolver fixtures and a container runtime"]
+async fn a_sql_server_container_is_alive_while_its_keeper_is_and_removed_at_once_when_it_is_gone() {
+    drop_the_keeper(async |_, _| ()).await;
+}
+
+#[tokio::test]
+#[ignore = "needs the owned SQL Server resolver fixtures and a container runtime"]
+async fn a_sql_server_container_another_sweep_removes_before_the_next_read_passes_as_absent() {
+    let read = drop_the_keeper(async |name, token| {
+        let other = format!("{:032x}", rand::random::<u128>());
+        // The session ends a moment after its drop; until then it is alive.
+        for _ in 0..100 {
+            swept_alone(&other, token, Duration::from_secs(300)).await;
+            if !exists(name) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("the other run's sweep never removed {name}");
+    })
+    .await;
+    assert!(!read, "the server was gone before the first read");
 }
 
 #[tokio::test]
@@ -378,6 +447,31 @@ mod cleanup_retry_tests {
             report.unread.as_deref(),
             Some("the daemon could not be read")
         );
+    }
+}
+
+mod removed_read_tests {
+    use super::*;
+
+    const REFUSED: &str = "connection refused";
+
+    #[tokio::test]
+    async fn a_failed_read_of_an_absent_container_observes_nothing() {
+        let read = unless_removed::<()>(Err(REFUSED.into()), std::future::ready(Ok(()))).await;
+        assert_eq!(read, Ok(None));
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_of_a_container_that_stays_is_still_an_error() {
+        let left = std::future::ready(Err("still there".to_owned()));
+        let read = unless_removed::<()>(Err(REFUSED.into()), left).await;
+        assert_eq!(read, Err(format!("{REFUSED}; still there")));
+    }
+
+    #[tokio::test]
+    async fn an_answered_read_is_kept_without_asking_for_absence() {
+        let unasked = async { panic!("an answered read asks nothing of the runtime") };
+        assert_eq!(unless_removed(Ok(false), unasked).await, Ok(Some(false)));
     }
 }
 
