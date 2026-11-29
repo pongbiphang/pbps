@@ -154,10 +154,13 @@ fn every_declaration_the_loader_accepts_is_held_by_an_engine() {
         support::declared_tier(Engine::Sqlite, "view"),
         Some(Tier::Managed)
     );
+    assert_eq!(
+        support::declared_tier(Engine::Sqlite, "trigger"),
+        Some(Tier::Partly)
+    );
     for refused in [
         "procedure",
         "function",
-        "trigger",
         "extension",
         "role",
         "enum",

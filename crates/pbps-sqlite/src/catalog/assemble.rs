@@ -26,6 +26,10 @@
 //!    the order written: nothing is dropped, so a later rebuild keeps what the
 //!    file had.
 //! 4. **Text is returned as stored.** A rename's added quotes are not undone.
+//! 5. **A trigger is read after what it is on.** One whose table or view is not
+//!    read is left out with it: a declaration may not name a table that the
+//!    declarations do not hold. The table is the catalog's, spelt as the read
+//!    table or view spells it (SQLite stores the spelling of the statement).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -40,7 +44,7 @@ use pbps_model::{
 
 use super::facts::{Col, Facts, agree, agree_index};
 use super::text::{self, Constraint, Kind, Marker, Place, Reaction, TableText, Target};
-use super::{RawCatalog, RawTable};
+use super::{RawCatalog, RawTable, RawTrigger};
 use crate::emit::closed;
 use crate::{ident, lexis, names, types, validate};
 
@@ -838,20 +842,81 @@ pub(crate) fn assemble(raw: &RawCatalog) -> Pulled {
         }
     }
     for t in &raw.triggers {
-        let id = ModuleId::Trigger {
-            on: ObjectName::new("main", &t.table),
-            name: t.name.clone(),
-        };
-        unmanaged(
-            &mut pulled,
-            "trigger",
-            LimitationTarget::module(id),
-            format!(
-                "trigger `{}` on `{}` is not read: triggers are not built yet",
-                Escaped(&t.name),
-                Escaped(&t.table)
-            ),
-        );
+        trigger(&mut pulled, t);
     }
     pulled
+}
+
+/// The table or view read under the name `name` (ASCII case folded), spelt as
+/// it was read.
+fn read_target(pulled: &Pulled, name: &str) -> Option<ObjectName> {
+    let table = pulled.schema.tables.keys();
+    let view = pulled
+        .schema
+        .modules
+        .iter()
+        .filter(|(_, module)| module.kind == ModuleKind::View)
+        .filter_map(|(id, _)| match id {
+            ModuleId::Named(name) => Some(name),
+            ModuleId::Routine(_) | ModuleId::Trigger { .. } => None,
+        });
+    table
+        .chain(view)
+        .find(|read| ident::same(&read.name, name))
+        .cloned()
+}
+
+/// Reads one trigger as a declaration, or names why it is left out.
+fn trigger(pulled: &mut Pulled, raw: &RawTrigger) {
+    let target = read_target(pulled, &raw.table);
+    let id = ModuleId::Trigger {
+        on: target
+            .clone()
+            .unwrap_or_else(|| ObjectName::new("main", &raw.table)),
+        name: raw.name.clone(),
+    };
+    let on = Escaped(&raw.table);
+    let name = Escaped(&raw.name);
+    let read: Result<String, String> =
+        match (undeclarable(&raw.name), text::trigger(&raw.name, &raw.sql)) {
+            (Some(why), _) => Err(why.into()),
+            (None, Err(unread)) => Err(unread.to_string()),
+            (None, Ok(text)) if text.name != raw.name => {
+                Err(format!("its text creates `{}`", Escaped(&text.name)))
+            }
+            (None, Ok(text))
+                if !ident::same(&text.on.table, &raw.table)
+                    || text
+                        .on
+                        .schema
+                        .as_deref()
+                        .is_some_and(|schema| !ident::same(schema, validate::SCHEMA)) =>
+            {
+                Err(format!(
+                    "its text puts it on `{}`, and the catalog on `{on}`",
+                    text.on
+                ))
+            }
+            (None, Ok(_)) if target.is_none() => Err(format!("`{on}` is not read")),
+            (None, Ok(text)) => Ok(text.definition),
+        };
+    match read {
+        Ok(definition) => {
+            pulled.schema.modules.insert(
+                id,
+                Module {
+                    kind: ModuleKind::Trigger,
+                    description: None,
+                    options: Default::default(),
+                    definition,
+                },
+            );
+        }
+        Err(why) => unmanaged(
+            pulled,
+            "trigger",
+            LimitationTarget::module(id),
+            format!("trigger `{name}` on `{on}` is not read: {why}"),
+        ),
+    }
 }

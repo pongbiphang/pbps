@@ -1,4 +1,6 @@
-//! The module family: views, the only module SQLite has (#2950).
+//! The module family: views, which SQLite changes by drop and create (#2950).
+//! A trigger is read and compared (#3093); creating, changing or dropping one
+//! is not built yet and refused by name.
 
 use pbps_dialect::Released;
 use pbps_model::{Module, ModuleChange, ModuleId, ModuleKind, TableName};
@@ -8,6 +10,12 @@ use crate::validate::{self, not_built, unsupported};
 
 pub(super) fn emit(change: &ModuleChange) -> Sql {
     match change {
+        ModuleChange::CreateModule { id, module } if module.kind == ModuleKind::Trigger => {
+            Err(trigger_change("creating", id))
+        }
+        ModuleChange::AlterModule { id, module } if module.kind == ModuleKind::Trigger => {
+            Err(trigger_change("changing", id))
+        }
         ModuleChange::CreateModule { id, module } => Ok(vec![create(id, module)?]),
         // Two statements: `CREATE OR REPLACE VIEW` is a syntax error. Between
         // them the name is free, which the first statement says it releases.
@@ -21,9 +29,16 @@ pub(super) fn emit(change: &ModuleChange) -> Sql {
             ModuleKind::Function => Err(unsupported(
                 "functions; application-defined functions live in the host process",
             )),
-            ModuleKind::Trigger => Err(not_built("triggers")),
+            ModuleKind::Trigger => Err(trigger_change("dropping", id)),
         },
     }
+}
+
+/// The refusal of a change to a trigger. A plan never reaches a statement with
+/// one: nothing here would be right to run, and nothing is left to fail at
+/// apply.
+fn trigger_change(doing: &str, id: &ModuleId) -> pbps_dialect::DialectError {
+    not_built(format!("{doing} the trigger `{}`", id.shown()))
 }
 
 fn name_of(id: &ModuleId) -> TableName {

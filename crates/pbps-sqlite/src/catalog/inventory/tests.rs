@@ -1237,8 +1237,11 @@ fn a_reader_is_found_whatever_its_ascii_case_and_an_attached_trigger_says_it_is_
         .iter()
         .find(|d| d.described == "trigger main.on_insert on main.BASE_V")
         .expect("the trigger on the view is a dependent");
+    // A declared trigger is read too, so what is said is that changing one is
+    // not built, never that triggers are not managed.
     assert!(
-        matches!(&attached.holds, Holds::Unrepresentable(why) if why.contains("dropped with it")),
+        matches!(&attached.holds, Holds::Unrepresentable(why)
+            if why.contains("dropped with it") && why.contains("not built yet")),
         "{:?}",
         attached.holds
     );

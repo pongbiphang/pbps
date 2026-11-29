@@ -1,7 +1,8 @@
 //! The catalog reader (item 4 of #2950): `sqlite_schema` and the catalog
 //! pragmas for structure, then a tokenizer for what exists only in the stored
 //! `CREATE` text (CHECK, partial index predicates, constraint names, view
-//! bodies). Text it does not fully recognise is refused, never compared.
+//! bodies, triggers). Text it does not fully recognise is refused, never
+//! compared.
 //!
 //! The same shape as the other engines' readers: [`read_raw`] runs the queries
 //! and decides nothing, [`assemble`] is pure and decides everything, and
@@ -65,7 +66,10 @@ pub(crate) struct RawView {
 
 pub(crate) struct RawTrigger {
     pub name: String,
+    /// The `tbl_name` of the catalog: the table or view, as the statement
+    /// spelt it.
     pub table: String,
+    pub sql: String,
 }
 
 /// Everything one read found, with no decision made.
@@ -180,6 +184,7 @@ pub(crate) fn read_raw(c: &Connection) -> Result<RawCatalog, DbError> {
             "trigger" => raw.triggers.push(RawTrigger {
                 name: name.clone(),
                 table: table.clone(),
+                sql: sql.clone().ok_or_else(|| unreadable("trigger", name))?,
             }),
             _ => {}
         }

@@ -791,11 +791,11 @@ pub fn view_dependents(
                         ),
                         holds: Holds::Unrepresentable(if attached {
                             "an INSTEAD OF trigger on this view would be dropped with it by \
-                             SQLite, and triggers are not managed on SQLite"
+                             SQLite, and changing a trigger is not built yet on SQLite"
                                 .to_owned()
                         } else {
-                            "triggers are not managed on SQLite, so this plan cannot remove or \
-                             restore it"
+                            "changing a trigger is not built yet on SQLite, so this plan cannot \
+                             remove or restore it"
                                 .to_owned()
                         }),
                     });

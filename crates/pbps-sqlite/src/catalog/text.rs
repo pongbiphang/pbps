@@ -2,9 +2,9 @@
 //!
 //! `sqlite_schema.sql` is the one place SQLite keeps constraint names, CHECK
 //! expressions, the predicate of a partial index, a default as it was written,
-//! a view's body, and the markers of everything the model cannot hold. This
-//! module reads exactly that, from the text of a table, an index or a view,
-//! and nothing else: structure that a pragma reports (a column's type and
+//! a view's body, a trigger's statement, and the markers of everything the
+//! model cannot hold. This module reads exactly that, from the text of a table,
+//! an index, a view or a trigger, and nothing else: structure that a pragma reports (a column's type and
 //! position, a key's columns, an index's keys, a foreign key's rows) is the
 //! pragmas', and the reader that uses this module checks the two against each
 //! other and refuses a table on which they disagree.
@@ -50,13 +50,17 @@
 //! option     := WITHOUT ROWID | STRICT
 //! index      := CREATE [UNIQUE] INDEX name ON name "(" entry ("," entry)* ")" [WHERE expr]
 //! view       := CREATE VIEW name ["(" name ("," name)* ")"] AS body
+//! trigger    := CREATE TRIGGER name rest        (rest holds ON [name "."] name)
 //! ```
 //!
 //! An index's predicate and a view's body are not found by counting
 //! parentheses: each is everything the engine stored after the `WHERE` or the
 //! `AS`, to the end of the stored text, comments before the first token and after
 //! the last included (measured: the engine keeps them), with only the white
-//! space at the two ends removed.
+//! space at the two ends removed. A trigger's definition is the same: everything
+//! stored after its name. Its body holds `;`, so nothing here looks for the
+//! end of the statement in it: the only thing read inside is the table of its
+//! `ON` clause ([`trigger_on`]).
 //!
 //! A name is a bare word or one of the four quoted forms (`"a"`, `` `a` ``,
 //! `[a]`, `'a'`), and is returned unquoted. A column's type is **skipped, not
@@ -265,6 +269,33 @@ pub(crate) struct ViewText {
     pub body: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TriggerText {
+    /// The trigger's name, unquoted.
+    pub name: String,
+    /// The table or view of the `ON` clause.
+    pub on: TriggerOn,
+    /// Everything stored after the name, to the end of the stored text (comments
+    /// included), white space trimmed at the two ends only.
+    pub definition: String,
+}
+
+/// The `ON [schema.]table` of a trigger's statement, names unquoted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TriggerOn {
+    pub schema: Option<String>,
+    pub table: String,
+}
+
+impl std::fmt::Display for TriggerOn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(schema) = &self.schema {
+            write!(f, "{}.", Escaped(schema))?;
+        }
+        write!(f, "{}", Escaped(&self.table))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Class {
     Word,
@@ -285,9 +316,10 @@ struct Tok<'a> {
 }
 
 /// The tokens of `sql`, comments and white space left out. An unclosed quote or
-/// block comment, which would swallow what follows, and a `;`, which would
-/// start another statement, are not text this module reads.
-fn lex(sql: &str) -> Result<Vec<Tok<'_>>, &'static str> {
+/// block comment, which would swallow what follows, is not text this module
+/// reads, and neither is a `;`, which would start another statement, unless
+/// the caller says that `semicolons` belong to the statement (a trigger's body).
+fn lex(sql: &str, semicolons: bool) -> Result<Vec<Tok<'_>>, &'static str> {
     let mut out = Vec::new();
     let mut at = 0;
     for piece in lexis::pieces(sql) {
@@ -316,14 +348,19 @@ fn lex(sql: &str) -> Result<Vec<Tok<'_>>, &'static str> {
                     text: run,
                 });
             }
-            Piece::Code(_) => lex_code(run, at, &mut out)?,
+            Piece::Code(_) => lex_code(run, at, semicolons, &mut out)?,
         }
         at += run.len();
     }
     Ok(out)
 }
 
-fn lex_code<'a>(code: &'a str, base: usize, out: &mut Vec<Tok<'a>>) -> Result<(), &'static str> {
+fn lex_code<'a>(
+    code: &'a str,
+    base: usize,
+    semicolons: bool,
+    out: &mut Vec<Tok<'a>>,
+) -> Result<(), &'static str> {
     let chars: Vec<(usize, char)> = code.char_indices().collect();
     let mut i = 0;
     while i < chars.len() {
@@ -361,7 +398,7 @@ fn lex_code<'a>(code: &'a str, base: usize, out: &mut Vec<Tok<'a>>) -> Result<()
             }
             (Class::Word, j)
         } else {
-            if c == ';' {
+            if c == ';' && !semicolons {
                 return Err("a `;`, which would start another statement");
             }
             (Class::Punct, i + 1)
@@ -390,7 +427,12 @@ struct Parser<'a> {
 
 impl<'a> Parser<'a> {
     fn new(object: &'a str, sql: &'a str) -> Result<Self, Unread> {
-        let toks = lex(sql).map_err(|why| Unread {
+        Self::lexed(object, sql, false)
+    }
+
+    /// [`Parser::new`] for a statement that may hold `;` ([`lex`]).
+    fn lexed(object: &'a str, sql: &'a str, semicolons: bool) -> Result<Self, Unread> {
+        let toks = lex(sql, semicolons).map_err(|why| Unread {
             what: format!("`{}`: {why}", Escaped(object)),
         })?;
         Ok(Self {
@@ -1197,6 +1239,72 @@ pub(crate) fn view(object: &str, sql: &str) -> Result<ViewText, Unread> {
         name,
         column_list,
         body,
+    })
+}
+
+/// The table the `ON` clause of a trigger's definition names, which is where
+/// SQLite creates it: the rule PostgreSQL's emitter has, read with SQLite's
+/// lexis. It is the first bare `ON` outside every parenthesis: the head is
+/// `[BEFORE | AFTER | INSTEAD OF] event [OF column, ..] ON table`, `ON` is a
+/// reserved word, so a column of that name is quoted, and a string, a comment or
+/// a quoted name is never the keyword. `None` where there is no such clause or
+/// the text cannot be read, which the caller refuses rather than guesses.
+pub(crate) fn trigger_on(definition: &str) -> Option<TriggerOn> {
+    let mut p = Parser::lexed("", definition, true).ok()?;
+    on_clause(&mut p)
+}
+
+/// [`trigger_on`] from the parser's cursor.
+fn on_clause(p: &mut Parser<'_>) -> Option<TriggerOn> {
+    let mut depth = 0usize;
+    while let Some(tok) = p.peek() {
+        if p.at_punct('(') {
+            depth += 1;
+        } else if p.at_punct(')') {
+            depth = depth.saturating_sub(1);
+        } else if depth == 0 && Parser::word_is(Some(tok), "on") {
+            p.at += 1;
+            let first = p.name("a table's name").ok()?;
+            return Some(if p.eat_punct('.') {
+                TriggerOn {
+                    schema: Some(first),
+                    table: p.name("a table's name").ok()?,
+                }
+            } else {
+                TriggerOn {
+                    schema: None,
+                    table: first,
+                }
+            });
+        }
+        p.at += 1;
+    }
+    None
+}
+
+/// The tokenizer's result for the text of a trigger.
+pub(crate) fn trigger(object: &str, sql: &str) -> Result<TriggerText, Unread> {
+    let mut p = Parser::lexed(object, sql, true)?;
+    p.expect_word("create")?;
+    if p.at_word("temp") || p.at_word("temporary") {
+        return Err(p.fail("a temporary trigger, which is not in the file"));
+    }
+    p.expect_word("trigger")?;
+    let name = p.name("the trigger's name")?;
+    if p.at_punct('.') {
+        return Err(p.fail("a schema-qualified name"));
+    }
+    // Everything the engine stored after the name, comments included
+    // (measured), with only the white space at the two ends removed.
+    let from = p.toks.get(p.at - 1).map_or(0, |t| t.end);
+    let definition = p.trimmed(from, sql.len()).to_owned();
+    let Some(on) = on_clause(&mut p) else {
+        return Err(p.fail("a trigger with no `ON` clause"));
+    };
+    Ok(TriggerText {
+        name,
+        on,
+        definition,
     })
 }
 

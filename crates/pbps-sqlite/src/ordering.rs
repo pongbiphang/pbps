@@ -18,6 +18,12 @@
 //! down that needed no tearing; a false no leaves the engine to refuse the
 //! apply, inside the plan's transaction.
 //!
+//! A **rename** rewrites the stored text of every trigger that names the
+//! renamed table or column (measured), so a trigger kept through it is no longer
+//! what its declaration says, and the apply refuses its read-back. Such a
+//! trigger is torn down too ([`rewritten_by`]). Making it again is not built
+//! yet, so the plan is refused by name, before any statement (#3093).
+//!
 
 use std::collections::BTreeSet;
 
@@ -136,7 +142,37 @@ fn close(base: &Schema, torn: &mut BTreeSet<ModuleId>) {
     }
 }
 
-/// The views `change` leaves invalid, with the views that read them.
+/// The triggers of `base` whose stored text `change` rewrites: those that name
+/// the renamed table, or for a column both its table (an `ON` clause names it)
+/// and the column. Lexical, so a trigger that only has a name of its own spelt
+/// the same is counted; the engine's own rewrite is what would be refused
+/// otherwise, at the apply.
+fn rewritten_by(
+    base: &Schema,
+    change: &Change,
+    was: &dyn Fn(&TableName) -> String,
+) -> BTreeSet<ModuleId> {
+    let renamed = if let Change::Table(pbps_model::TableChange::RenameTable { from, .. }) = change {
+        vec![from.name.clone()]
+    } else if let Change::Column(ColumnChange::RenameColumn { table, from, .. }) = change {
+        vec![was(table), from.raw().to_owned()]
+    } else {
+        return BTreeSet::new();
+    };
+    base.modules
+        .iter()
+        .filter(|(_, module)| {
+            module.kind == ModuleKind::Trigger
+                && renamed
+                    .iter()
+                    .all(|name| may_read(&module.definition, name))
+        })
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
+/// The views `change` leaves invalid, with the views that read them, and the
+/// triggers it rewrites.
 fn torn_down_by(
     base: &Schema,
     change: &Change,
@@ -144,11 +180,13 @@ fn torn_down_by(
 ) -> BTreeSet<ModuleId> {
     let mut torn = blocked_by(base, change, was);
     close(base, &mut torn);
+    torn.extend(rewritten_by(base, change, was));
     torn
 }
 
-/// What the differ rebuilds: every view the changes leave invalid that the
-/// declaration keeps. A view the plan drops or creates needs nothing more.
+/// What the differ rebuilds: every view the changes leave invalid and every
+/// trigger they rewrite that the declaration keeps. A module the plan drops or
+/// creates needs nothing more.
 pub(crate) fn teardown(base: &Schema, declared: &Schema, changes: &[Change]) -> BTreeSet<ModuleId> {
     // The plan's own renames say what a table was called.
     let was = |table: &TableName| {
@@ -164,12 +202,9 @@ pub(crate) fn teardown(base: &Schema, declared: &Schema, changes: &[Change]) -> 
             })
             .unwrap_or_else(|| table.name.clone())
     };
-    let mut torn: BTreeSet<ModuleId> = changes
+    changes
         .iter()
-        .flat_map(|change| blocked_by(base, change, &was))
-        .collect();
-    close(base, &mut torn);
-    torn.into_iter()
+        .flat_map(|change| torn_down_by(base, change, &was))
         .filter(|id| base.modules.contains_key(id) && declared.modules.contains_key(id))
         .collect()
 }
@@ -192,13 +227,19 @@ pub(crate) fn effects(
                 dialect, op, owners, before, after,
             )?);
     // The owners say which table of the baseline the step means.
-    let base_name = if let Change::Column(ColumnChange::DropColumn { column, .. }) = op.change() {
-        base_table(op, owners, before, &column.table)?.map(|found| found.name.name.clone())
+    let of_column = if let Change::Column(ColumnChange::DropColumn { column, .. }) = op.change() {
+        Some(&column.table)
+    } else if let Change::Column(ColumnChange::RenameColumn { table, .. }) = op.change() {
+        Some(table)
     } else {
         None
     };
+    let base_name = match of_column {
+        Some(table) => base_table(op, owners, before, table)?.map(|found| found.name.name.clone()),
+        None => None,
+    };
     let was = |table: &TableName| base_name.clone().unwrap_or_else(|| table.name.clone());
-    // A view's own drop waits for nothing: SQLite drops a view whatever reads
+    // A module's own drop waits for nothing: SQLite drops a view whatever reads
     // it, and what it refuses beside an invalid view is a column drop or a
     // rename, which come after every module drop. The scan is lexical, so a
     // requirement here could also be a cycle no engine has: two views that
@@ -401,6 +442,192 @@ mod tests {
         assert_eq!(
             torn_down_by(&base, &dropped, &same_name),
             [id("v2")].into_iter().collect()
+        );
+    }
+
+    const TABLES: &str = "CREATE TABLE t(a, b); CREATE TABLE u(a, b); CREATE TABLE log(x);";
+
+    /// Triggers of `TABLES` by name: the table each is on, and its definition.
+    const TRIGGERS: [(&str, &str, &str); 6] = [
+        (
+            "t",
+            "on_t",
+            "AFTER INSERT ON t BEGIN INSERT INTO log VALUES (new.b); END",
+        ),
+        (
+            "t",
+            "on_t_a",
+            "AFTER INSERT ON t BEGIN INSERT INTO log VALUES (new.a); END",
+        ),
+        (
+            "u",
+            "writes_t",
+            "AFTER INSERT ON u BEGIN UPDATE t SET b = 1; END",
+        ),
+        (
+            "u",
+            "own_b",
+            "AFTER INSERT ON u BEGIN INSERT INTO log VALUES (new.b); END",
+        ),
+        (
+            "log",
+            "reads_t",
+            "AFTER INSERT ON log BEGIN SELECT b FROM [T]; END",
+        ),
+        ("log", "plain", "AFTER INSERT ON log BEGIN SELECT 1; END"),
+    ];
+
+    fn triggered() -> Schema {
+        let mut schema = Schema::default();
+        for (on, name, definition) in TRIGGERS {
+            schema.modules.insert(
+                trigger_id(on, name),
+                Module {
+                    kind: ModuleKind::Trigger,
+                    description: None,
+                    options: Default::default(),
+                    definition: definition.to_owned(),
+                },
+            );
+        }
+        schema
+    }
+
+    fn trigger_id(on: &str, name: &str) -> ModuleId {
+        ModuleId::Trigger {
+            on: pbps_model::ObjectName::new("main", on),
+            name: name.into(),
+        }
+    }
+
+    /// The triggers whose stored text `sql` changes on a database holding
+    /// `TABLES` and all of `TRIGGERS`.
+    fn engine_rewrites(sql: &str) -> BTreeSet<ModuleId> {
+        let mut db = Fresh::memory();
+        let c = db.connection();
+        c.execute_batch(TABLES).expect("tables");
+        for (_, name, definition) in TRIGGERS {
+            c.execute_batch(&format!("CREATE TRIGGER {name} {definition}"))
+                .expect(definition);
+        }
+        let texts = || {
+            c.query(
+                "SELECT tbl_name, name, sql FROM sqlite_schema WHERE type = 'trigger' ORDER BY name",
+                &[],
+            )
+            .expect("triggers")
+            .iter()
+            .map(|r| {
+                (
+                    r.text(1).expect("name").to_owned(),
+                    r.text(2).expect("sql").to_owned(),
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let before = texts();
+        c.execute_batch(sql).expect(sql);
+        let after = texts();
+        TRIGGERS
+            .iter()
+            .filter(|(_, name, _)| before[*name] != after[*name])
+            .map(|(on, name, _)| trigger_id(on, name))
+            .collect()
+    }
+
+    fn rename_column(table: &str, from: &str, to: &str, table_was: Option<&str>) -> Change {
+        Change::Column(ColumnChange::RenameColumn {
+            uid: pbps_model::Uid::derived(pbps_model::UidKind::Column, from, 0),
+            table: TableName::new("main", table),
+            from: from.into(),
+            to: to.into(),
+            table_was: table_was.map(|name| TableName::new("main", name)),
+        })
+    }
+
+    fn rename_table(from: &str, to: &str) -> Change {
+        Change::Table(pbps_model::TableChange::RenameTable {
+            uid: pbps_model::Uid::derived(pbps_model::UidKind::Table, from, 0),
+            from: TableName::new("main", from),
+            to: TableName::new("main", to),
+            defaults: Vec::new(),
+        })
+    }
+
+    /// Every trigger SQLite rewrites for a rename is torn down, and only those
+    /// that name what is renamed: `own_b` reads `u`'s `b`, and `on_t_a` names
+    /// `t` and no `b`.
+    #[test]
+    fn a_trigger_is_torn_down_by_a_rename_of_what_it_names_and_by_nothing_else() {
+        let base = triggered();
+        for (sql, change, expected) in [
+            (
+                "ALTER TABLE t RENAME COLUMN b TO c",
+                rename_column("t", "b", "c", None),
+                vec![
+                    trigger_id("t", "on_t"),
+                    trigger_id("u", "writes_t"),
+                    trigger_id("log", "reads_t"),
+                ],
+            ),
+            (
+                "ALTER TABLE t RENAME TO t2",
+                rename_table("t", "t2"),
+                vec![
+                    trigger_id("t", "on_t"),
+                    trigger_id("t", "on_t_a"),
+                    trigger_id("u", "writes_t"),
+                    trigger_id("log", "reads_t"),
+                ],
+            ),
+            (
+                "ALTER TABLE log RENAME COLUMN x TO y",
+                rename_column("log", "x", "y", None),
+                Vec::new(),
+            ),
+        ] {
+            let torn = torn_down_by(&base, &change, &same_name);
+            assert_eq!(torn, expected.into_iter().collect(), "{sql}");
+            // No false no: whatever the engine rewrites is torn down.
+            let rewritten = engine_rewrites(sql);
+            assert!(rewritten.is_subset(&torn), "{sql}: {rewritten:?}");
+        }
+        // A step spells a renamed table by its new name; the triggers of the
+        // baseline name the old one.
+        let was_t = |_: &TableName| "t".to_owned();
+        assert_eq!(
+            torn_down_by(&base, &rename_column("t2", "b", "c", Some("t")), &was_t).len(),
+            3
+        );
+        // Negative: a drop is the drop blockers' to refuse, and an added column
+        // rewrites nothing.
+        assert!(torn_down_by(&base, &drop_column("t", "b"), &same_name).is_empty());
+    }
+
+    /// The differ finds the old name of a renamed table from the plan's own
+    /// rename, and keeps only what both sides declare.
+    #[test]
+    fn only_a_trigger_both_sides_keep_is_made_again_after_a_rename() {
+        let base = triggered();
+        let mut declared = base.clone();
+        declared.modules.remove(&trigger_id("t", "on_t"));
+        let torn = teardown(
+            &base,
+            &declared,
+            &[
+                rename_table("t", "t2"),
+                rename_column("t2", "b", "c", Some("t")),
+            ],
+        );
+        assert_eq!(
+            torn,
+            [
+                trigger_id("t", "on_t_a"),
+                trigger_id("u", "writes_t"),
+                trigger_id("log", "reads_t"),
+            ]
+            .into_iter()
+            .collect()
         );
     }
 

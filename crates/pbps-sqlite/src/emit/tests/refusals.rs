@@ -5,8 +5,8 @@
 //! success.
 
 use pbps_model::{
-    ColumnChange, ConstraintChange, ForeignKey, ObjectLocalName, PrimaryKey, ReferentialAction,
-    RoleChange, UniqueConstraint,
+    ColumnChange, ConstraintChange, ForeignKey, Module, ModuleChange, ModuleId, ModuleKind,
+    ObjectLocalName, PrimaryKey, ReferentialAction, RoleChange, UniqueConstraint,
 };
 
 use super::golden::{index, uid};
@@ -125,6 +125,56 @@ fn what_sqlite_cannot_change_in_place_is_the_rebuilds() {
     ];
     for (what, change) in cases {
         assert_eq!(answer(change), Answer::Rebuild, "{what}");
+    }
+}
+
+/// A trigger is read and compared (#3093). A change to one writes no
+/// statement and says so, naming it: never a view's statement, and nothing left
+/// to fail at apply.
+#[test]
+fn creating_changing_or_dropping_a_trigger_is_refused_as_not_built_naming_it() {
+    let id = ModuleId::Trigger {
+        on: pbps_model::ObjectName::new("main", "t"),
+        name: "g".into(),
+    };
+    let module = || {
+        Box::new(Module {
+            kind: ModuleKind::Trigger,
+            description: None,
+            options: Default::default(),
+            definition: "AFTER INSERT ON t BEGIN SELECT 1; END".into(),
+        })
+    };
+    for (doing, change) in [
+        (
+            "creating",
+            ModuleChange::CreateModule {
+                id: id.clone(),
+                module: module(),
+            },
+        ),
+        (
+            "changing",
+            ModuleChange::AlterModule {
+                id: id.clone(),
+                module: module(),
+            },
+        ),
+        (
+            "dropping",
+            ModuleChange::DropModule {
+                id: id.clone(),
+                kind: ModuleKind::Trigger,
+            },
+        ),
+    ] {
+        match statements(&Sqlite::default(), Change::Module(change)) {
+            Err(DialectError::NotBuilt {
+                dialect: "sqlite",
+                part,
+            }) => assert!(part.contains(doing) && part.contains("main.t.g"), "{part}"),
+            other => panic!("{doing}: {other:?}"),
+        }
     }
 }
 

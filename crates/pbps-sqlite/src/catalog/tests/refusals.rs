@@ -359,23 +359,6 @@ fn a_view_with_a_column_list_or_text_that_is_not_understood_is_inventoried_and_n
 }
 
 #[test]
-fn a_trigger_is_inventoried_by_its_parent_and_not_read() {
-    let (_, pulled) =
-        read_sql("CREATE TABLE t(a int); CREATE TRIGGER g AFTER INSERT ON t BEGIN SELECT 1; END");
-    assert_eq!(pulled.unmanaged_modules.len(), 1);
-    let id = ModuleId::Trigger {
-        on: ObjectName::new("main", "t"),
-        name: "g".into(),
-    };
-    assert_eq!(
-        pulled.unmanaged_modules[0].target,
-        LimitationTarget::module(id)
-    );
-    assert!(warned(&pulled, "trigger `g` on `t`"));
-    assert!(table(&pulled, "t").columns.contains_key("a"));
-}
-
-#[test]
 fn the_name_a_case_only_rename_passes_through_is_a_notice_and_is_not_read() {
     let (_, pulled) = read_sql("CREATE TABLE __pbps_rename_abc(a int); CREATE TABLE t(a int)");
     assert_eq!(pulled.catalog_notices.len(), 1);

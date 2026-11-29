@@ -247,29 +247,42 @@ pub fn is_one_expression(text: &str) -> bool {
     groups.is_empty()
 }
 
-/// The part of a view's body SQLite keeps in its schema table: the text up to
+/// The part of a definition SQLite keeps in its schema table: the text up to
 /// the statement's `;`, without the white space and `;` it ends with. Measured
 /// on the library: `SELECT 1;`, `SELECT 1 ;` and `SELECT 1; -- note` are all
 /// kept as `SELECT 1`, a comment before the terminator is kept, and a `;`
 /// inside a string is not a terminator.
+///
+/// The statement's `;` is the one that nothing but `;`, white space and
+/// comments follows. A `;` that code follows ends no statement here: it is
+/// inside a trigger's body, and a cut there would compare two triggers equal
+/// whatever follows their first statement. A view's body has no such `;` and
+/// is refused with one (`has_second_statement`).
 #[must_use]
 pub fn kept(text: &str) -> &str {
-    let mut end = text.len();
+    let mut end = None;
     let mut at = 0;
     for piece in pieces(text) {
         let run = match piece {
             Piece::Code(run) => {
-                if let Some(semicolon) = run.find(';') {
-                    end = at + semicolon;
-                    break;
+                for (offset, c) in run.char_indices() {
+                    if c == ';' {
+                        end.get_or_insert(at + offset);
+                    } else if !is_space(c) {
+                        end = None;
+                    }
                 }
                 run
             }
-            Piece::Quoted(run) | Piece::Comment(run) => run,
+            Piece::Quoted(run) => {
+                end = None;
+                run
+            }
+            Piece::Comment(run) => run,
         };
         at += run.len();
     }
-    text[..end].trim_end_matches(|c: char| is_space(c) || c == ';')
+    text[..end.unwrap_or(text.len())].trim_end_matches(|c: char| is_space(c) || c == ';')
 }
 
 /// Whether anything but `;` and layout follows the first `;` in code, which
@@ -810,9 +823,21 @@ mod tests {
         ] {
             assert_eq!(kept(body), stored, "{body:?}");
         }
-        // Negative: a `;` in a string or a quoted name is not a terminator.
+        // Negative: a `;` in a string or a quoted name is not a terminator, nor
+        // is one that code follows, as in a trigger's body.
         assert_eq!(kept("SELECT ';'"), "SELECT ';'");
         assert_eq!(kept("SELECT \"a;b\" FROM t"), "SELECT \"a;b\" FROM t");
+        for body in [
+            "AFTER INSERT ON t BEGIN SELECT 1; SELECT 2; END",
+            "AFTER INSERT ON t BEGIN SELECT 1; -- note\nEND",
+            "AFTER INSERT ON t BEGIN SELECT 1; 'x'; END",
+        ] {
+            assert_eq!(kept(body), body, "{body:?}");
+        }
+        assert_eq!(
+            kept("AFTER INSERT ON t BEGIN SELECT 1; END; -- note\n"),
+            "AFTER INSERT ON t BEGIN SELECT 1; END"
+        );
     }
 
     #[test]
