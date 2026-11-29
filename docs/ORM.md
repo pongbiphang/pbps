@@ -4,7 +4,8 @@ An application that uses pbps for its schema usually still uses an ORM or a
 query builder for its queries. The two do different jobs:
 
 - **pbps owns the schema.** The declarations under `schema/` are the source of
-  truth. `pbps plan` and `pbps apply --plan` are the only way the schema
+  truth. `pbps bootstrap` creates the schema in an empty database once. After
+  that, `pbps plan` and `pbps apply --plan` are the only way the schema
   changes, and every change is reviewed in git.
 - **The ORM owns the queries and the types.** It reads the database that pbps
   applied, and generates its models or types from what it reads.
