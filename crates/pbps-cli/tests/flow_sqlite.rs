@@ -1614,3 +1614,50 @@ fn a_view_declared_with_a_terminator_and_a_closing_line_ending_applies_and_verif
         stdout(&changed)
     );
 }
+
+/// `plan --db` counts the connected checks that do not apply on one line
+/// instead of printing each (#3097), and the count is the number of such rows
+/// the JSON form of the same command keeps. Negative: no such row is printed
+/// on its own, and every other row still is.
+#[test]
+fn plan_db_counts_the_checks_that_do_not_apply_and_json_keeps_each_row() {
+    let p = SqliteProject::new("folded-checks");
+    p.bootstrap_starter();
+    let human = p.pbps(&["plan", "--db", p.db_str()]);
+    assert_eq!(code(&human), 0, "{}", stderr(&human));
+    let shown = stdout(&human);
+    assert!(shown.contains("No changes"), "{shown}");
+    let json = p.pbps(&["plan", "--db", p.db_str(), "--format", "json"]);
+    assert_eq!(code(&json), 0, "{}", stderr(&json));
+    let report: serde_json::Value = serde_json::from_str(&stdout(&json)).unwrap();
+    let rows = report["data"]["connected_checks"].as_array().unwrap();
+    let folded: Vec<&serde_json::Value> = rows
+        .iter()
+        .filter(|row| row["status"] == "not_applicable")
+        .collect();
+    assert!(folded.len() > 1, "{report}");
+    let line = format!(
+        "{} connected checks do not apply to this plan on SQLite (`--format json` lists each)",
+        folded.len()
+    );
+    assert_eq!(
+        shown
+            .lines()
+            .filter(|l| l.contains("connected check"))
+            .collect::<Vec<_>>(),
+        [line.as_str()],
+        "{shown}"
+    );
+    for row in rows {
+        let own = format!(
+            "{}: {}",
+            row["name"].as_str().unwrap(),
+            row["message"].as_str().unwrap()
+        );
+        assert_eq!(
+            shown.lines().any(|l| l == own),
+            row["status"] != "not_applicable",
+            "{own}: {shown}"
+        );
+    }
+}

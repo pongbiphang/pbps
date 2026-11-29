@@ -1757,9 +1757,10 @@ pub(super) async fn plan_db_selected(
             if let Some(note) = findings.iter().find(|f| f.id == "plan.undeclared-comments") {
                 println!("{}", note.message);
             }
-            for check in &data.connected_checks {
-                println!("{}: {}", check.name, check.message);
-            }
+            print!(
+                "{}",
+                crate::report::connected_checks(&data.connected_checks)
+            );
             if let Some(cost) = &data.cost {
                 print!("{}", crate::cost::render(cost));
             }

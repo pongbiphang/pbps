@@ -12103,13 +12103,32 @@ fn a_numbered_column_added_to_rows_names_the_publications_that_miss_it() {
         file("fresh", "  n: {type: serial}\n");
         succeeds(d.run(&["plan"]));
         d.commit();
+        // A check that does not apply is counted on one line, not printed on
+        // its own (#3097); the JSON form keeps its row and its message.
         let shown = stdout(&succeeds(d.run(&["plan", "--db", connection])));
         assert!(
-            shown.contains(
-                "numbered_column_fills: this plan adds no identity or serial column to a table \
-                 already there"
-            ),
+            !shown.contains("numbered_column_fills: "),
             "{server}: {shown}"
+        );
+        assert!(
+            shown.lines().any(|l| l
+                .ends_with("not apply to this plan on PostgreSQL (`--format json` lists each)")),
+            "{server}: {shown}"
+        );
+        let report = json_output(succeeds(
+            d.run(&["plan", "--db", connection, "--format", "json"]),
+        ));
+        let check = report["data"]["connected_checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|check| check["name"] == "numbered_column_fills")
+            .unwrap();
+        assert_eq!(check["status"], "not_applicable", "{server}: {report}");
+        assert_eq!(
+            check["message"],
+            "this plan adds no identity or serial column to a table already there",
+            "{server}: {report}"
         );
 
         file("t", &identity);
