@@ -67,7 +67,7 @@ FREED_BUT_NAMED = {
 # Rust tests may read these docs at run time because each reader is an ordinary
 # `#[test]` that the non-live gate runs; a new doc read needs the same check. A
 # doc compiled in with `include_str!` is never on this list (docs/measurements/).
-KNOWN_DOC_READS = {"docs/STATUS.md", "docs/ORDERING.md"}
+KNOWN_DOC_READS = {"docs/STATUS.md", "docs/ORDERING.md", "docs/ORM.md"}
 
 
 def scope(*paths):
