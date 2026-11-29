@@ -2522,7 +2522,10 @@ names the fence and both steps.
 
 - SQL Server: the occupied-name region its name walk accepted, and the exact
   computed-column catalog legs, followed through the name search's permutation.
-- SQL Server and SQLite: the column-collation rename region.
+- SQL Server and SQLite: one leg for each pair of column renames whose names
+  the collation reads as one but the plan spells apart. The rename that
+  vacates the name runs first. A pair spelled the same is the plan's own
+  effect, which the replay checks, and unrelated renames stay free to move.
 - A connected resolver continuation: the legs of its original proof, projected
   onto the incoming order. The later publication check stays.
 - PostgreSQL connected: one region over the whole plan. Its earlier catalog

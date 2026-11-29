@@ -482,6 +482,7 @@ pub(in crate::engine) async fn order_created_object_names<S: Clone>(
     // Column renames first: each one may move a generated default, which the
     // `sys.objects` walk below follows in the order they run (DEC-1366.3).
     let columns = crate::object_order::renamed_column_names(cs);
+    let mut columns_alike = Vec::new();
     if !columns.is_empty() {
         let tables: Vec<&TableName> = columns.iter().map(|(t, _)| t).collect();
         let grouped: Vec<(usize, String)> = columns
@@ -491,12 +492,12 @@ pub(in crate::engine) async fn order_created_object_names<S: Clone>(
                 (group, name.raw().to_owned())
             })
             .collect();
-        let alike: Vec<_> = pbps_mssql::catalog::column_names_alike(conn, &grouped)
+        columns_alike = pbps_mssql::catalog::column_names_alike(conn, &grouped)
             .await?
             .into_iter()
             .map(|(a, b)| (columns[a].clone(), columns[b].clone()))
             .collect();
-        crate::object_order::order_column_renames(cs, &alike, label)?;
+        crate::object_order::order_column_renames(cs, &columns_alike, label)?;
     }
     let index = pbps_model::plan_names::PlanNames::of(&cs.changes, declared.sources.after)?;
     let (mut names, parents) = crate::deploy::object_reads(cs, &index);
@@ -595,7 +596,7 @@ pub(in crate::engine) async fn order_created_object_names<S: Clone>(
         &value_pairs,
     )?;
     let mut fences = vec![region];
-    fences.extend(crate::object_order::column_fence(cs, &columns));
+    fences.extend(crate::object_order::column_fence(cs, &columns_alike));
     fences.extend(legs.into_iter().map(|(before, after)| super::Fence::Leg {
         name: "SQL Server computed-column catalog precedence",
         before: position[before],
