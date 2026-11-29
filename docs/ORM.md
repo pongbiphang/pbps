@@ -181,9 +181,21 @@ npx prisma db pull
 
 The pull writes six models. Three of them are the ledger, mapped to their
 tables: `pbps_environment`, `pbps_lock` and `pbps_state`. Add `@@ignore` under
-each one's `@@map`:
+each one's `@@map`, and keep the columns the pull wrote:
 
 ```prisma
+model pbps_environment {
+  // the columns prisma db pull wrote
+  @@map("__pbps_environment")
+  @@ignore
+}
+
+model pbps_lock {
+  // the columns prisma db pull wrote
+  @@map("__pbps_lock")
+  @@ignore
+}
+
 model pbps_state {
   // the columns prisma db pull wrote
   @@map("__pbps_state")

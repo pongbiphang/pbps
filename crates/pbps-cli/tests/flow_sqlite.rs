@@ -1758,10 +1758,24 @@ fn the_orm_guide_leaves_out_exactly_the_ledger_tables_and_keeps_an_application_t
         "{tables:?}"
     );
     assert!(!ledger.is_empty(), "{tables:?}");
-    for table in &ledger {
-        assert!(
-            page.contains(&format!("`{table}`")),
-            "the page does not name the ledger table `{table}`, so a Prisma user would not ignore it"
-        );
-    }
+    // Naming a table in the prose is not enough: what keeps it out of the
+    // Prisma client is the `@@ignore` under its `@@map`, in the block the user
+    // copies.
+    let prisma: String = labelled_blocks(&page, "prisma")
+        .into_iter()
+        .map(|(_, body)| body)
+        .collect();
+    let ignored: Vec<&str> = prisma
+        .split("@@map(\"")
+        .skip(1)
+        .filter_map(|rest| {
+            let (table, after) = rest.split_once("\")")?;
+            after.trim_start().starts_with("@@ignore").then_some(table)
+        })
+        .collect();
+    assert_eq!(
+        ignored,
+        ledger.iter().map(|t| t.as_str()).collect::<Vec<_>>(),
+        "the page's Prisma blocks must put @@ignore under the @@map of every ledger table, and of nothing else: {prisma}"
+    );
 }
