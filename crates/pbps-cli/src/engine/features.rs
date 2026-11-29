@@ -10,6 +10,7 @@ pub(crate) mod column_collations;
 pub(crate) mod conversions;
 pub(crate) mod cross_database;
 pub(crate) mod data_triggers;
+pub(crate) mod database_principals;
 pub(crate) mod definer_safety;
 pub(crate) mod extensions;
 pub(crate) mod filegroups;
@@ -41,6 +42,7 @@ pub(crate) trait Features:
     type TableExpressions: table_expressions::Feature<Self>;
     type Extensions: extensions::Feature<Self>;
     type ClusterRoles: cluster_roles::Feature<Self>;
+    type DatabasePrincipals: database_principals::Feature<Self>;
 }
 
 impl Features for pbps_pg::Postgres {
@@ -57,6 +59,7 @@ impl Features for pbps_pg::Postgres {
     type TableExpressions = table_expressions::Postgres;
     type Extensions = extensions::Postgres;
     type ClusterRoles = cluster_roles::Postgres;
+    type DatabasePrincipals = database_principals::Postgres;
 }
 
 impl Features for pbps_mssql::Mssql {
@@ -73,6 +76,7 @@ impl Features for pbps_mssql::Mssql {
     type TableExpressions = table_expressions::Absent;
     type Extensions = extensions::Absent;
     type ClusterRoles = cluster_roles::Mssql;
+    type DatabasePrincipals = database_principals::Mssql;
 }
 
 impl Features for pbps_sqlite::dialect::Sqlite {
@@ -89,4 +93,5 @@ impl Features for pbps_sqlite::dialect::Sqlite {
     type TableExpressions = table_expressions::Absent;
     type Extensions = extensions::Absent;
     type ClusterRoles = cluster_roles::Sqlite;
+    type DatabasePrincipals = database_principals::Sqlite;
 }

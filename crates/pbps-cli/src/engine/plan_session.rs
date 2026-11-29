@@ -346,15 +346,6 @@ pub(crate) trait PlanSession: Features {
     /// never asked would plan for a server it never looked at.
     async fn planning_dialect(&self, conn: &mut Conn) -> anyhow::Result<Self>;
 
-    /// Every securable each user-defined role owns, which the engine will not
-    /// drop the role over. Required: an engine whose roles are not this tool's
-    /// to drop refuses by name, and an empty answer from one never asked would
-    /// read as "owns nothing".
-    async fn role_owned_securables(
-        &self,
-        conn: &mut Conn,
-    ) -> anyhow::Result<BTreeMap<pbps_model::RoleName, Vec<String>>>;
-
     /// How the database spells each declared schema name (DECISIONS 142).
     /// Required, for the same reason as [`Self::misspelt`].
     async fn schema_spellings(
@@ -554,13 +545,19 @@ pub(crate) trait PlanSession: Features {
     /// when it does and the engine has no step for it.
     async fn read_before_schedule(
         &self,
-        _conn: &mut Conn,
+        conn: &mut Conn,
         changes: &ChangeSet,
         _declared: &Schema,
         _recorded_ids: &IdsFile,
     ) -> anyhow::Result<ScheduleReads> {
+        let role_members =
+            features::database_principals::role_members_before_schedule(self, conn, changes)
+                .await?;
         defaults::schedule_reads(self.name(), changes)?;
-        Ok(ScheduleReads::default())
+        Ok(ScheduleReads {
+            role_members,
+            ..ScheduleReads::default()
+        })
     }
 
     /// Schedules the plan: reads what depends on every module it drops and
@@ -1155,16 +1152,6 @@ pub(crate) mod defaults {
         Ok(())
     }
 
-    /// Whether the plan drops a role, whose members the schedule writes in.
-    pub(in crate::engine) fn drops_a_role(changes: &ChangeSet) -> bool {
-        changes.changes.iter().any(|p| {
-            matches!(
-                p.change,
-                pbps_model::Change::Role(pbps_model::RoleChange::DropRole { .. })
-            )
-        })
-    }
-
     /// What the schedule is given of the declarations and of the roles the
     /// plan drops; the catalog facts an engine reads are added to the second.
     pub(in crate::engine) fn scheduled_inputs<'a>(
@@ -1287,15 +1274,8 @@ pub(crate) mod defaults {
         Ok(())
     }
 
-    /// The role members and the enum dependents the schedule needs.
+    /// The enum dependents the schedule needs.
     pub(crate) fn schedule_reads(engine: &str, changes: &ChangeSet) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            !changes.changes.iter().any(|p| matches!(
-                p.change,
-                pbps_model::Change::Role(pbps_model::RoleChange::DropRole { .. })
-            )),
-            "{engine} has no step that reads the members of a role this plan drops"
-        );
         anyhow::ensure!(
             !changes.changes.iter().any(|p| matches!(
                 p.change,
@@ -1661,7 +1641,7 @@ pub(crate) mod defaults {
 mod tests {
     use super::sqlite::test_support::{TempDb, now};
     use super::*;
-    use crate::engine::features::cluster_roles;
+    use crate::engine::features::{cluster_roles, database_principals};
     use pbps_sqlite::dialect::Sqlite;
 
     const THIRD: &str = "thirdsql";
@@ -1939,22 +1919,53 @@ mod tests {
     }
 
     #[test]
-    fn a_dropped_role_or_rebuilt_enum_is_refused_by_the_schedule_reads_default() {
-        defaults::schedule_reads(THIRD, &ChangeSet::default()).unwrap();
-        let drop_role = plan(vec![pbps_model::Change::Role(
-            pbps_model::RoleChange::DropRole {
-                uid: uid(pbps_model::UidKind::Role, "old"),
-                name: pbps_model::RoleName::new("old"),
-                members: Vec::new(),
-            },
-        )]);
-        let message = refusal(defaults::schedule_reads(THIRD, &drop_role));
+    fn sqlite_refuses_role_drops_before_checking_rebuilt_enums() {
+        let (_tmp, mut conn) = TempDb::create();
+        let dialect = Sqlite::default();
+        let declared = Schema::default();
+        let ids = IdsFile::default();
+        let empty =
+            now(dialect.read_before_schedule(&mut conn, &ChangeSet::default(), &declared, &ids))
+                .expect("no schedule reads are needed");
+        assert!(empty.role_members.is_none());
+        assert!(empty.enum_rebuild.is_empty());
+        let mut changes = enum_retype(Vec::new());
         assert!(
-            message.contains(THIRD) && message.contains("role"),
-            "{message}"
+            now(database_principals::role_members_before_schedule(
+                &dialect, &mut conn, &changes,
+            ))
+            .expect("an enum change asks for no role memberships")
+            .is_none()
         );
-        assert!(defaults::drops_a_role(&drop_role));
-        assert!(!defaults::drops_a_role(&ChangeSet::default()));
+        let enum_only = refusal(now(
+            dialect.read_before_schedule(&mut conn, &changes, &declared, &ids)
+        ));
+        assert_eq!(
+            enum_only,
+            "sqlite has no step that reads what depends on an enum this plan rebuilds"
+        );
+        changes
+            .changes
+            .push(pbps_model::PlannedChange::new(pbps_model::Change::Role(
+                pbps_model::RoleChange::DropRole {
+                    uid: uid(pbps_model::UidKind::Role, "old"),
+                    name: pbps_model::RoleName::new("old"),
+                    members: Vec::new(),
+                },
+            )));
+        let role = refusal(now(database_principals::role_members_before_schedule(
+            &dialect, &mut conn, &changes,
+        )));
+        assert_eq!(
+            role,
+            "sqlite has no step that reads the members of a role this plan drops"
+        );
+        assert_eq!(
+            refusal(now(
+                dialect.read_before_schedule(&mut conn, &changes, &declared, &ids,)
+            )),
+            role
+        );
     }
 
     #[test]

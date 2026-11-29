@@ -394,15 +394,6 @@ impl PlanSession for Sqlite {
         Ok(*self)
     }
 
-    /// SQLite has no roles; a plan that asks what a dropped role owns was not
-    /// built for SQLite (refused rather than answered empty).
-    async fn role_owned_securables(
-        &self,
-        _conn: &mut Conn,
-    ) -> anyhow::Result<BTreeMap<pbps_model::RoleName, Vec<String>>> {
-        Err(sqlite_has_no_roles("reading what the roles own"))
-    }
-
     /// SQLite's only managed schema is `main` (`pbps_sqlite::validate::SCHEMA`),
     /// compared ASCII case-insensitively as SQLite does: `"main"` spells
     /// itself, `"MAIN"` spells `"main"` (so `refuse_wrongly_spelt` catches the
@@ -1011,7 +1002,11 @@ mod tests {
     #[test]
     fn role_owned_securables_refuses_naming_sqlite_rather_than_answering_empty() {
         let (_tmp, mut conn) = TempDb::create();
-        let err = now(Sqlite::default().role_owned_securables(&mut conn)).unwrap_err();
+        let err = now(features::database_principals::role_owned_securables(
+            &Sqlite::default(),
+            &mut conn,
+        ))
+        .unwrap_err();
         let message = err.to_string();
         assert!(
             message.contains("SQLite") && message.contains("role"),

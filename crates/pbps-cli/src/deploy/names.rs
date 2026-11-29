@@ -3,7 +3,7 @@
 //! already took.
 
 use super::*;
-use crate::engine::features::system_versioning;
+use crate::engine::features::{database_principals, system_versioning};
 use pbps_model::operation::{Operations, OwnerError, Owners, Snapshot};
 
 /// The relation names this plan creates: its tables, the views it creates
@@ -1708,8 +1708,7 @@ pub(super) async fn refuse_taken_role_names_with_session<D: crate::engine::Apply
     // database reads as one name pass every check against the catalog, and
     // the second `CREATE ROLE` fails after everything before it has run
     // (DECISIONS 123).
-    let alike = session
-        .alike_role_names(conn, &wanted)
+    let alike = database_principals::alike_role_names(session, conn, &wanted)
         .await
         .context("cannot compare the declared role names")?;
     if !alike.is_empty() {
@@ -1725,8 +1724,7 @@ pub(super) async fn refuse_taken_role_names_with_session<D: crate::engine::Apply
             pairs.join(", ")
         );
     }
-    let held = session
-        .principal_name_holders(conn, &wanted, &vacated)
+    let held = database_principals::principal_name_holders(session, conn, &wanted, &vacated)
         .await
         .context("cannot read the database principals")?;
     if held.is_empty() {

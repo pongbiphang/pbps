@@ -2,7 +2,7 @@
 //! share around the statements they run.
 
 use super::*;
-use crate::engine::features::{cluster_roles, data_triggers};
+use crate::engine::features::{cluster_roles, data_triggers, database_principals};
 
 /// What the operator asked `apply` to do, as typed.
 pub struct ApplyRequest<'a> {
@@ -822,7 +822,7 @@ pub(super) async fn check_role_drops_with_session<D: crate::engine::ApplySession
     if expected.is_empty() {
         return Ok(());
     }
-    let (members_now, owned_now) = session.role_drop_facts(conn).await?;
+    let (members_now, owned_now) = database_principals::role_drop_facts(session, conn).await?;
     for (name, listed) in expected {
         let listed: std::collections::BTreeSet<&pbps_model::RoleName> = listed.iter().collect();
         let now: std::collections::BTreeSet<&pbps_model::RoleName> = members_now

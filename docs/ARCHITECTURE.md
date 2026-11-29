@@ -86,9 +86,9 @@ pbps-cli       clap, diagnostic output, the deployment commands, exec hooks.
 - Optional connected capabilities (`data_triggers`, `column_collations`,
   `filegroups`, `cross_database`, `system_versioning`, `generated_columns`,
   `row_security`, `module_replacement`, `definer_safety`, `table_expressions`,
-  `conversions`, `extensions` and `cluster_roles`) live as modules under `pbps-cli`'s
-  `engine::features`, declared as one associated type per feature on
-  `engine::features::Features` (DEC-2798.19 to DEC-2798.25).
+  `conversions`, `extensions`, `cluster_roles` and `database_principals`) live as
+  modules under `pbps-cli`'s `engine::features`, declared as one associated type
+  per feature on `engine::features::Features` (DEC-2798.19 to DEC-2798.26).
   Each feature module owns its trait, any per-transaction guard or state, the
   per-engine implementations, and the free functions planning and apply call.
   Every engine selects its own implementation when its checks or reported

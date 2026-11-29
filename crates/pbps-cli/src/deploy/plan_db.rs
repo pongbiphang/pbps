@@ -3,8 +3,8 @@
 use super::*;
 use crate::engine::PlanSession as _;
 use crate::engine::features::{
-    cluster_roles, column_collations, cross_database, data_triggers, extensions, filegroups,
-    system_versioning,
+    cluster_roles, column_collations, cross_database, data_triggers, database_principals,
+    extensions, filegroups, system_versioning,
 };
 use pbps_diff::order::finish;
 
@@ -1231,8 +1231,7 @@ pub(super) async fn plan_db_selected(
             // who owns a securable, not a consequence of a drop. Said here,
             // before anything runs — a staged apply would otherwise commit
             // every DROP MEMBER and then fail on the DROP ROLE.
-            let owned = dialect
-                .role_owned_securables(&mut conn)
+            let owned = database_principals::role_owned_securables(&dialect, &mut conn)
                 .await
                 .context("cannot read what the roles own")?;
             for p in &cs.changes {

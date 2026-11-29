@@ -549,12 +549,6 @@ pub(in crate::engine) fn require_transactional_rebuilds(
     defaults::staged_rebuilds(changes, staged, || Ok(()))
 }
 
-pub(in crate::engine) async fn role_members(
-    conn: &mut Conn,
-) -> anyhow::Result<BTreeMap<pbps_model::RoleName, Vec<pbps_model::RoleName>>> {
-    Ok(pbps_mssql::catalog::role_members(conn).await?)
-}
-
 /// Catalog estimates are advisory. Failure to measure is an unavailable
 /// answer, not a reason to refuse a valid plan (ADR-0012 §3, DECISIONS 430).
 pub(in crate::engine) async fn operational_cost(
@@ -762,13 +756,6 @@ impl PlanSession for pbps_mssql::Mssql {
         Ok(*self)
     }
 
-    async fn role_owned_securables(
-        &self,
-        conn: &mut Conn,
-    ) -> anyhow::Result<BTreeMap<pbps_model::RoleName, Vec<String>>> {
-        Ok(pbps_mssql::catalog::role_owned_securables(conn).await?)
-    }
-
     /// Adds to `hints` the facts about the target that planning a type or an
     /// extension change needs and the differ cannot see.
     ///
@@ -856,22 +843,9 @@ impl PlanSession for pbps_mssql::Mssql {
         _declared: &Schema,
         _recorded_ids: &IdsFile,
     ) -> anyhow::Result<ScheduleReads> {
-        // A role this plan drops still has this environment's members, which
-        // the engine will not drop it over. They are read here, for the
-        // schedule to write into the plan by name, so the artifact the gate
-        // approves lists exactly who is removed (ADR-0005) — never found
-        // again at apply time, where nobody would have reviewed them.
-        // Without a role drop there is nothing to ask. SQL Server has no
-        // enum to rebuild.
-        let role_members = if defaults::drops_a_role(changes) {
-            Some(
-                role_members(conn)
-                    .await
-                    .map_err(|e| e.context("cannot read the role memberships"))?,
-            )
-        } else {
-            None
-        };
+        let role_members =
+            features::database_principals::role_members_before_schedule(self, conn, changes)
+                .await?;
         Ok(ScheduleReads {
             role_members,
             enum_rebuild: BTreeSet::new(),
