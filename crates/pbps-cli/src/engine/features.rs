@@ -18,8 +18,10 @@ pub(crate) mod generated_columns;
 pub(crate) mod grant_safety;
 pub(crate) mod module_replacement;
 pub(crate) mod permission_support;
+pub(crate) mod rehearsal_replay;
 pub(crate) mod retained_expressions;
 pub(crate) mod row_security;
+pub(crate) mod staged_attach;
 pub(crate) mod system_versioning;
 pub(crate) mod table_expressions;
 
@@ -49,6 +51,8 @@ pub(crate) trait Features:
     type PermissionSupport: permission_support::Feature<Self>;
     type GrantSafety: grant_safety::Feature<Self>;
     type RetainedExpressions: retained_expressions::Feature<Self>;
+    type StagedAttach: staged_attach::Feature<Self>;
+    type RehearsalReplay: rehearsal_replay::Feature<Self>;
 }
 
 impl Features for pbps_pg::Postgres {
@@ -69,6 +73,8 @@ impl Features for pbps_pg::Postgres {
     type PermissionSupport = permission_support::Postgres;
     type GrantSafety = grant_safety::Postgres;
     type RetainedExpressions = retained_expressions::Postgres;
+    type StagedAttach = staged_attach::Postgres;
+    type RehearsalReplay = rehearsal_replay::Postgres;
 }
 
 impl Features for pbps_mssql::Mssql {
@@ -89,6 +95,8 @@ impl Features for pbps_mssql::Mssql {
     type PermissionSupport = permission_support::Mssql;
     type GrantSafety = grant_safety::Mssql;
     type RetainedExpressions = retained_expressions::Mssql;
+    type StagedAttach = staged_attach::Mssql;
+    type RehearsalReplay = rehearsal_replay::Absent;
 }
 
 impl Features for pbps_sqlite::dialect::Sqlite {
@@ -109,4 +117,6 @@ impl Features for pbps_sqlite::dialect::Sqlite {
     type PermissionSupport = permission_support::Sqlite;
     type GrantSafety = grant_safety::Sqlite;
     type RetainedExpressions = retained_expressions::Sqlite;
+    type StagedAttach = staged_attach::Sqlite;
+    type RehearsalReplay = rehearsal_replay::Absent;
 }

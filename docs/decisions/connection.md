@@ -2112,3 +2112,56 @@ The module has no `Absent`: no two engines give the same whole answer.
 
 The transaction, statement and closing positions that hold and verify stay on
 `ApplySession`.
+
+<a id="dec-2798-30"></a>
+
+**DEC-2798.30. Rehearsal replay answers through `engine::features::Features`
+(#2798).** `ApplySession::check_rehearsed`, `ApplySession::hold_rehearsed` and
+`ApplySession::confirm_rehearsed` leave the session trait. The transaction,
+staged census and statement positions call the feature functions where they
+called the methods.
+
+- `rehearsal_replay` (`RehearsalReplay`) has a `Postgres` implementation that
+  compares every recorded rehearsal before the first statement, locks and
+  compares one record ahead of its statement, and confirms what the engine did
+  after it. Only PostgreSQL declares `PRESENT = true`.
+- SQL Server and SQLite shared the three trait defaults, so both select the
+  module's `Absent`. It passes a plan that records no rehearsal and refuses, in
+  the defaults' words, a plan that records one and a statement that runs under
+  one.
+- `confirm_rehearsed` (DEC-3083.1) moves with the other two: all three answer
+  for the one record.
+
+The positions, planning's `rehearsal_course` and `rehearse_connected`, and the
+check that a pinned statement runs only from its saved plan stay where they are.
+
+<a id="dec-2798-31"></a>
+
+**DEC-2798.31. Staged attach answers through `engine::features::Features`
+(#2798).** `PlanSession::staged_attach_dialect`,
+`PlanSession::attach_rehearsal_hints`,
+`ApplySession::recover_failed_validation`,
+`ApplySession::standing_scan_checks` and `ApplySession::drop_scan_checks` leave
+the session traits. Connected planning, staged apply and `baseline` call the
+feature functions at the same positions.
+
+- `staged_attach` (`StagedAttach`) has a `Postgres` implementation that reads
+  the attaching tables' constraint names into the planning dialect, asks the
+  resolver's scratch which indexes each attach takes, recovers a failed
+  validation of the temporary `CHECK`, and finds and drops the checks left
+  standing. Only PostgreSQL declares `PRESENT = true`.
+- `Mssql` and `Sqlite` plan with the dialect unchanged, record no rehearsal,
+  recover nothing and find nothing standing. SQLite's read of standing checks
+  keeps its refusal of a connection that is not to a SQLite file, and each keeps
+  its own refusal of a request to drop a check. The two planning defaults are
+  now stated in both.
+- `attach_rehearsal_hints` is here and not in `rehearsal_replay`: it is a
+  planning question about an attach that only PostgreSQL asks, made through the
+  resolver, while the replay module only holds a target to a record already in
+  the plan.
+
+The module has no `Absent`: no two engines give the same whole answer.
+
+Neutral code keeps the decisions around these answers: when a plan is staged,
+whether any check stands, the transaction `baseline` drops them in, and the
+staged steps and checkpoints.

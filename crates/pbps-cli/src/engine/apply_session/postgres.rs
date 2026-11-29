@@ -8,20 +8,6 @@ impl ApplySession for pbps_pg::Postgres {
     fn evidence<'s>(&self, state: &'s Self::State) -> &'s Transaction<Self> {
         state
     }
-    /// A staged attach's temporary CHECK is validated in a step of its own; when
-    /// that step fails, what the rolled-back transaction held is read again to
-    /// say why.
-    async fn recover_failed_validation(
-        &self,
-        conn: &mut Conn,
-        statement: &pbps_dialect::Statement,
-    ) -> Option<String> {
-        let check = statement
-            .scan_check
-            .as_ref()
-            .filter(|check| check.step == pbps_dialect::ScanCheckStep::Validate)?;
-        Some(pbps_pg::staged::recover_failed_validation(conn, check).await)
-    }
     async fn capture_physical_defaults(
         &self,
         state: &mut Self::State,
@@ -50,39 +36,6 @@ impl ApplySession for pbps_pg::Postgres {
         pbps_pg::type_refs::declared::vet(conn, statement, admission, pins, changes, executed)
             .await?;
         Ok(())
-    }
-    async fn check_rehearsed(&self, conn: &mut Conn, changes: &ChangeSet) -> anyhow::Result<()> {
-        Ok(pbps_pg::adoption::check(conn, changes).await?)
-    }
-    async fn hold_rehearsed(
-        &self,
-        conn: &mut Conn,
-        changes: &ChangeSet,
-        pinned: &pbps_model::Change,
-    ) -> anyhow::Result<()> {
-        Ok(pbps_pg::adoption::hold(conn, changes, pinned).await?)
-    }
-    async fn confirm_rehearsed(
-        &self,
-        conn: &mut Conn,
-        changes: &ChangeSet,
-        pinned: &pbps_model::Change,
-    ) -> anyhow::Result<()> {
-        Ok(pbps_pg::adoption::confirm(conn, changes, pinned).await?)
-    }
-    async fn standing_scan_checks(
-        &self,
-        conn: &mut Conn,
-        ids: &IdsFile,
-    ) -> anyhow::Result<Vec<pbps_dialect::ScanCheck>> {
-        Ok(pbps_pg::staged::standing_scan_checks(conn, &ids.tables).await?)
-    }
-    async fn drop_scan_checks(
-        &self,
-        conn: &mut Conn,
-        checks: &[pbps_dialect::ScanCheck],
-    ) -> anyhow::Result<()> {
-        Ok(pbps_pg::staged::drop_scan_checks(conn, checks).await?)
     }
     async fn handover_catalog(
         &self,

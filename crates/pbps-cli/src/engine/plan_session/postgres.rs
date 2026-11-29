@@ -911,37 +911,6 @@ impl PlanSession for pbps_pg::Postgres {
         ))
     }
 
-    /// A staged plan's table-local name facts, read beside its schema facts.
-    /// Identities map a renamed attaching table back to its current catalog
-    /// name. Preserve the project's dialect and ordinary planning's unknown
-    /// server version.
-    async fn staged_attach_dialect(
-        &self,
-        conn: &mut Conn,
-        before: pbps_diff::Side<'_>,
-        after: pbps_diff::Side<'_>,
-    ) -> anyhow::Result<Self> {
-        let attaching = after
-            .ids
-            .tables
-            .iter()
-            .filter_map(|(uid, name)| {
-                let table = after.schema.tables.get(name)?;
-                table.partition_of.as_ref()?;
-                let live = before.ids.tables.get(uid)?;
-                let standing = before.schema.tables.get(live)?;
-                standing
-                    .partition_of
-                    .is_none()
-                    .then(|| (uid.clone(), live.clone()))
-            })
-            .collect();
-        Ok(crate::emission::Engine::with_attach_constraint_names(
-            self,
-            pbps_pg::staged::attach_constraint_names(conn, &attaching).await?,
-        ))
-    }
-
     /// Adds to `hints` the facts about the target that planning a type or an
     /// extension change needs and the differ cannot see: a rebuilt enum or
     /// domain keeps its comment, which `CREATE TYPE` does not copy, and which
@@ -1004,31 +973,6 @@ impl PlanSession for pbps_pg::Postgres {
     /// the text screen (#1460).
     fn computed_column_screen(&self) -> pbps_diff::Screen {
         pbps_diff::Screen::Text
-    }
-
-    async fn attach_rehearsal_hints(
-        &self,
-        scratch: Option<&mut crate::resolution::Entry<'_>>,
-        conn: &mut Conn,
-        target: &crate::db::Target,
-        before: pbps_diff::Side<'_>,
-        after: pbps_diff::Side<'_>,
-        read_back: &Schema,
-        relations: &pbps_model::adoption::Relations,
-        hints: &mut pbps_model::Hints,
-    ) -> anyhow::Result<()> {
-        if let Some(entry) = scratch {
-            let questions = pbps_diff::attach::questions(before, after, self, hints, read_back);
-            if !questions.is_empty() {
-                // The scratch run's future stays out of the planner's, as the
-                // retained comparison's does.
-                hints.attach_rehearsals = Box::pin(crate::resolution::attach::rehearse(
-                    entry, conn, target, before, hints, self, &questions, relations,
-                ))
-                .await?;
-            }
-        }
-        Ok(())
     }
 
     /// Reads the `NOT VALID` checks of the domains standing in the database.

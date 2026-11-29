@@ -8,14 +8,6 @@ impl ApplySession for pbps_mssql::Mssql {
     fn evidence<'s>(&self, state: &'s Self::State) -> &'s Transaction<Self> {
         state
     }
-    /// SQL Server does not emit a staged attach's temporary CHECK.
-    async fn recover_failed_validation(
-        &self,
-        _conn: &mut Conn,
-        _statement: &pbps_dialect::Statement,
-    ) -> Option<String> {
-        None
-    }
     /// SQL Server declares no type, so no physical default is read and the
     /// transaction keeps its empty defaults.
     async fn capture_physical_defaults(
@@ -37,25 +29,6 @@ impl ApplySession for pbps_mssql::Mssql {
         _changes: &ChangeSet,
         _executed: &[pbps_dialect::Statement],
     ) -> anyhow::Result<()> {
-        Ok(())
-    }
-    /// SQL Server's staged plans write no temporary CHECK.
-    async fn standing_scan_checks(
-        &self,
-        _conn: &mut Conn,
-        _ids: &IdsFile,
-    ) -> anyhow::Result<Vec<pbps_dialect::ScanCheck>> {
-        Ok(Vec::new())
-    }
-    async fn drop_scan_checks(
-        &self,
-        _conn: &mut Conn,
-        checks: &[pbps_dialect::ScanCheck],
-    ) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            checks.is_empty(),
-            "SQL Server writes no temporary CHECK for a staged attach, so there is none to drop"
-        );
         Ok(())
     }
     /// SQL Server records no catalog evidence for a baseline.

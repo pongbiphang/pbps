@@ -633,7 +633,10 @@ pub fn cmd_baseline(
             // the read is the snapshot it always was.
             let selected = crate::engine::apply_session::selected(conn.driver());
             let checks = pbps_cli::with_plan_dialect!(&selected, |session| {
-                session.standing_scan_checks(&mut conn, &ids).await?
+                crate::engine::features::staged_attach::standing_scan_checks(
+                    session, &mut conn, &ids,
+                )
+                .await?
             });
             let read = if checks.is_empty() {
                 crate::engine::Read::Snapshot
@@ -648,7 +651,10 @@ pub fn cmd_baseline(
                 // transaction: the read above is the snapshot it always was.
                 if !checks.is_empty() {
                     pbps_cli::with_plan_dialect!(&selected, |session| {
-                        session.drop_scan_checks(&mut conn, &checks).await?
+                        crate::engine::features::staged_attach::drop_scan_checks(
+                            session, &mut conn, &checks,
+                        )
+                        .await?
                     });
                 }
                 let removed: Vec<String> = checks

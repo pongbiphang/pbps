@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::engine::apply_session::Execution;
-use crate::engine::features::{cluster_roles, grant_safety, retained_expressions};
+use crate::engine::features::{cluster_roles, grant_safety, retained_expressions, staged_attach};
 
 /// A staged apply: one logical change, run statement by statement outside a
 /// transaction, with each completion recorded (ADR-0003 decision 2).
@@ -515,10 +515,12 @@ pub(super) async fn apply_staged_under_lock<D: crate::engine::ApplySession>(
             // The preceding ADD committed its NOT VALID CHECK. Recover it
             // after rollback, when catalog reads can run again (DEC-1638.1).
             match result {
-                Err(error) => match dialect.recover_failed_validation(conn, stmt).await {
-                    Some(outcome) => Err(error.context(outcome)),
-                    None => Err(error),
-                },
+                Err(error) => {
+                    match staged_attach::recover_failed_validation(dialect, conn, stmt).await {
+                        Some(outcome) => Err(error.context(outcome)),
+                        None => Err(error),
+                    }
+                }
                 Ok(()) => Ok(()),
             }
         } else {

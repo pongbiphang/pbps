@@ -118,7 +118,7 @@ pub(crate) trait ApplySession: Features {
     ) -> anyhow::Result<()> {
         // What a recorded rehearsal read, in full and before any statement of
         // this plan (DEC-1671.2, DEC-1671.3).
-        self.check_rehearsed(conn, &plan.changes).await?;
+        features::rehearsal_replay::check_rehearsed(self, conn, &plan.changes).await?;
         let admission = opening.approved.admission();
         self.rebuild_window(
             conn,
@@ -199,7 +199,7 @@ pub(crate) trait ApplySession: Features {
         if !resuming {
             // A resume has run some of the plan's drops, so only the compare
             // ahead of each recorded statement is left to it (DEC-1671.2).
-            self.check_rehearsed(conn, &plan.changes).await?;
+            features::rehearsal_replay::check_rehearsed(self, conn, &plan.changes).await?;
             self.check_domain_alterations(conn, &plan.changes, stored)
                 .await?;
             // Every statement starts from a target that still allows it: a resume
@@ -207,52 +207,6 @@ pub(crate) trait ApplySession: Features {
             crate::deploy::recheck_extension_creates(conn, plan).await?;
         }
         Ok(())
-    }
-    /// Holds the target to every rehearsal the plan records, before its first
-    /// statement (DEC-1671.2, DEC-1671.3).
-    ///
-    /// An engine that records none refuses a plan that holds one rather than
-    /// skip it.
-    async fn check_rehearsed(&self, _conn: &mut Conn, changes: &ChangeSet) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            !changes.changes.iter().any(|p| matches!(
-                &p.change,
-                pbps_model::Change::Partition(pbps_model::PartitionChange::AttachPartition {
-                    rehearsal: Some(_),
-                    ..
-                })
-            ) || pbps_model::adoption::record(&p.change).is_some()),
-            "this plan records a rehearsal, which this engine cannot check; plan again against \
-             the database"
-        );
-        Ok(())
-    }
-    /// The same just before one recorded statement runs, in its transaction, as
-    /// `pinned` records it less what the plan has done by then.
-    async fn hold_rehearsed(
-        &self,
-        _conn: &mut Conn,
-        _changes: &ChangeSet,
-        _pinned: &pbps_model::Change,
-    ) -> anyhow::Result<()> {
-        anyhow::bail!(
-            "this statement runs under a rehearsal, which this engine cannot check; plan again \
-             against the database"
-        )
-    }
-    /// And just after that statement, in the same transaction: what the engine
-    /// did is what `pinned` records, or the statement is refused and rolled back
-    /// (DEC-3083.1).
-    async fn confirm_rehearsed(
-        &self,
-        _conn: &mut Conn,
-        _changes: &ChangeSet,
-        _pinned: &pbps_model::Change,
-    ) -> anyhow::Result<()> {
-        anyhow::bail!(
-            "this statement runs under a rehearsal, which this engine cannot check; plan again \
-             against the database"
-        )
     }
     /// Checks the declared types a plan relies on against the pins it holds.
     ///
@@ -374,7 +328,8 @@ pub(crate) trait ApplySession: Features {
                 features::table_expressions::vet_introduced(self, conn, &admission, change).await?;
             }
             if let Some(pinned) = &stmt.rehearsal_pin {
-                self.hold_rehearsed(conn, &plan.changes, pinned).await?;
+                features::rehearsal_replay::hold_rehearsed(self, conn, &plan.changes, pinned)
+                    .await?;
             }
         }
         Ok(())
@@ -439,16 +394,6 @@ pub(crate) trait ApplySession: Features {
         .await?;
         Ok(())
     }
-    /// Recover validation after a staged step's caller has rolled its transaction back.
-    ///
-    /// `None` is the engine's statement that the statement left no validation
-    /// to recover. Required: an answer from an engine that was never asked
-    /// would leave a failed validation unexplained.
-    async fn recover_failed_validation(
-        &self,
-        conn: &mut Conn,
-        statement: &pbps_dialect::Statement,
-    ) -> Option<String>;
     /// Reads the physical defaults of the declared types the plan pins into this
     /// attempt's evidence, where `owner` says who owns the transaction the read
     /// runs in.
@@ -497,41 +442,14 @@ pub(crate) trait ApplySession: Features {
         missing: &[TableName],
         missing_roles: &[pbps_model::RoleName],
     ) -> anyhow::Result<Vec<pbps_model::RoleName>>;
-    /// The temporary CHECKs a staged attach left on its tables, which
-    /// `baseline` takes out before it takes the database as it stands (#1638,
-    /// DEC-1638.1).
-    ///
-    /// Only under the exact name a table's identity in the project's ids file
-    /// gives: never by a prefix. Not from the ledger: `baseline` is the remedy
-    /// for an entry this build cannot read (DECISIONS 203), and a run that dies
-    /// between the `ADD` and the `VALIDATE`'s checkpoint records nothing, so no
-    /// entry's kind or ids can be asked first. No declared constraint can hold
-    /// the name, the database cannot be read while a `NOT VALID` one stands, and
-    /// a validated one is pbps's own.
-    ///
-    /// Required: whether an engine's staged plans write such a CHECK is a fact
-    /// about the engine, and an empty answer from an engine that was never
-    /// asked would let `baseline` read a database with one standing.
-    async fn standing_scan_checks(
-        &self,
-        conn: &mut Conn,
-        ids: &IdsFile,
-    ) -> anyhow::Result<Vec<pbps_dialect::ScanCheck>>;
-    /// Drops `checks`, inside the transaction `baseline` records in (#2127).
-    /// Neutral code decides there is something to drop and names each for the
-    /// record.
-    async fn drop_scan_checks(
-        &self,
-        conn: &mut Conn,
-        checks: &[pbps_dialect::ScanCheck],
-    ) -> anyhow::Result<()>;
     /// The opaque catalog evidence `baseline` asks before it hands a held
     /// partition over (DEC-1852.1, ADR-0018): whether the engine records one
     /// at all, and what it read. Neutral code keeps the refusal, and keeps the
     /// retained parent-and-bound refusal when the answer is `None`.
     ///
-    /// Required, for the reason of [`Self::standing_scan_checks`]: `None` is
-    /// the engine's statement that it records no such evidence.
+    /// Required, for the reason of
+    /// [`standing_scan_checks`](features::staged_attach::standing_scan_checks):
+    /// `None` is the engine's statement that it records no such evidence.
     async fn handover_catalog(
         &self,
         conn: &mut Conn,
@@ -721,7 +639,7 @@ pub(crate) async fn before_statement<S: ApplySession>(
         let plan = plan.ok_or_else(|| {
             anyhow::anyhow!("a statement under a rehearsal runs only from its saved plan")
         })?;
-        session.hold_rehearsed(conn, &plan.changes, pinned).await?;
+        features::rehearsal_replay::hold_rehearsed(session, conn, &plan.changes, pinned).await?;
     }
     // The routines a table expression calls are judged just before the statement
     // that introduces it, with what the plan created earlier in place (DEC-2563.4).
@@ -747,7 +665,7 @@ pub(crate) async fn after_statement<S: ApplySession>(
     executed: &[pbps_dialect::Statement],
 ) -> anyhow::Result<()> {
     if let Some(pinned) = &stmt.rehearsal_pin {
-        session.confirm_rehearsed(conn, changes, pinned).await?;
+        features::rehearsal_replay::confirm_rehearsed(session, conn, changes, pinned).await?;
     }
     if let Some(type_statement) = &stmt.declared_type {
         session
