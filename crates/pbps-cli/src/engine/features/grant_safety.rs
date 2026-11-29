@@ -249,10 +249,6 @@ pub(crate) struct Postgres;
 impl Feature<pbps_pg::Postgres> for Postgres {
     const PRESENT: bool = true;
 
-    /// Check the permissions this deployment will grant, not every permission in
-    /// its recorded snapshot. A removal must not be refused for a grant it no
-    /// longer issues. The server version is checked again on apply because a
-    /// saved plan can travel between environments (DECISIONS 429).
     /// A declared grant whose grantee already owns its target (#261).
     ///
     /// # Why this is a refusal and not a plan
