@@ -1225,9 +1225,27 @@ async fn held_without_ledger(
     let read = match &declared.loaded {
         Some(loaded) => {
             let dialect = crate::dialect_for(declared.dialect);
-            let target = crate::db::target_from_connection(connection, driver);
-            crate::deploy::held_objects(conn, loaded, &declared.ids, dialect.as_ref(), &target)
-                .await
+            // `load_quiet` keeps a routine's argument types as declared, and
+            // the catalog spells them as the engine does: unnormalized, a
+            // PostgreSQL `app.f(int)` matches no `app.f(integer)` and a
+            // database holding it reads as empty. The other commands read through `load`, which
+            // normalizes the same way and refuses a collision with this text.
+            let mut loaded = loaded.clone();
+            let collisions = crate::routine_ids_as_the_dialect_spells_them(
+                &mut loaded.schema,
+                &mut loaded.hints,
+                dialect.as_ref(),
+            );
+            if collisions.is_empty() {
+                let target = crate::db::target_from_connection(connection, driver);
+                crate::deploy::held_objects(conn, &loaded, &declared.ids, dialect.as_ref(), &target)
+                    .await
+            } else {
+                Err(anyhow::anyhow!(
+                    "the declarations have {} problem(s)",
+                    collisions.len()
+                ))
+            }
         }
         None => Err(anyhow::anyhow!("the declarations do not load")),
     };
