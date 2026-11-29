@@ -177,15 +177,19 @@ pub(crate) fn column_fence(cs: &ChangeSet, alike: &[(Column, Column)]) -> Vec<Fe
         .changes
         .iter()
         .enumerate()
-        .filter_map(|(at, p)| match &p.change {
-            Change::Column(ColumnChange::RenameColumn {
+        .filter_map(|(at, p)| {
+            if let Change::Column(ColumnChange::RenameColumn {
                 table, from, to, ..
-            }) => Some((
-                at,
-                (table.clone(), from.clone()),
-                (table.clone(), to.clone()),
-            )),
-            _ => None,
+            }) = &p.change
+            {
+                Some((
+                    at,
+                    (table.clone(), from.clone()),
+                    (table.clone(), to.clone()),
+                ))
+            } else {
+                None
+            }
         })
         .collect();
     let mut out = Vec::new();
