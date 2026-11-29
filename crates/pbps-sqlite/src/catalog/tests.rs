@@ -14,6 +14,7 @@ mod environment;
 mod reader;
 mod refusals;
 mod roundtrip;
+mod triggers;
 mod unnamed;
 
 /// What the reader makes of the database `fresh` holds.

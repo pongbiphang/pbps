@@ -1783,20 +1783,21 @@ primary_key: [id]
 #[test]
 fn validate_matches_every_declared_object_kind_in_the_sqlite_support_table() {
     // Pins the SQLite column of `docs/STATUS.md` against real `pbps validate`:
-    // `table:` and `view:` succeed; all other declaration kinds are refused.
+    // `table:`, `view:` and `trigger:` succeed (a trigger is held in part);
+    // all other declaration kinds are refused.
     let ok = SqliteProject::new("support-ok");
     ok.write_schema("main.items.yml", ITEMS_TABLE);
     ok.write_schema("main.v_items.yml", ITEMS_VIEW);
+    ok.write_schema(
+        "tr.yml",
+        "trigger: main.tr\non: main.items\ndefinition: AFTER INSERT ON items BEGIN SELECT 1; END\n",
+    );
     let out = ok.pbps(&["validate"]);
     assert_eq!(code(&out), 0, "{}", stderr(&out));
 
     let refused_kinds: &[(&str, &str)] = &[
         ("procedure", "procedure: main.p\ndefinition: SELECT 1\n"),
         ("function", "function: main.f\ndefinition: SELECT 1\n"),
-        (
-            "trigger",
-            "trigger: main.tr\non: main.items\ndefinition: AFTER INSERT ON main.items BEGIN SELECT 1; END\n",
-        ),
         (
             "extension",
             "extension: citext\nschema: main\nversion: \"1.6\"\n",
@@ -2104,4 +2105,364 @@ fn the_orm_guide_leaves_out_exactly_the_ledger_tables_and_keeps_application_tabl
         ignored, ledger,
         "the page's Prisma blocks must put @@ignore under the @@map of every ledger table, and of nothing else: {prisma}"
     );
+}
+
+/// A file an application made: tables, a view, and the triggers that keep it, a
+/// body of several statements ending in `CASE ... END` among them.
+const TRIGGERED_FILE: &str = "\
+CREATE TABLE orders (id integer NOT NULL PRIMARY KEY, status text NOT NULL, updated_at integer);
+CREATE TABLE audit (id integer NOT NULL, note text);
+CREATE VIEW open_orders AS SELECT id, status FROM orders WHERE status = 'open';
+CREATE TRIGGER order_added AFTER INSERT ON orders FOR EACH ROW
+BEGIN
+  INSERT INTO audit VALUES (new.id, 'added; really');
+END;
+CREATE TRIGGER order_touch AFTER UPDATE OF status ON orders
+FOR EACH ROW WHEN new.status <> old.status
+BEGIN
+  UPDATE orders SET updated_at = unixepoch() WHERE id = new.id;
+  SELECT CASE WHEN new.status = 'done' THEN 'END' END;
+END;
+CREATE TRIGGER IF NOT EXISTS open_add INSTEAD OF INSERT ON open_orders
+BEGIN
+  INSERT INTO orders (id, status) VALUES (new.id, 'open');
+END; -- the engine keeps nothing after this END
+";
+
+/// The three triggers of [`TRIGGERED_FILE`]: the table or view each is on, and
+/// its name.
+const TRIGGERS: [(&str, &str); 3] = [
+    ("orders", "order_added"),
+    ("orders", "order_touch"),
+    ("open_orders", "open_add"),
+];
+
+fn trigger_file(p: &SqliteProject, (on, name): (&str, &str)) -> PathBuf {
+    p.root
+        .join("schema")
+        .join(format!("main.{on}%2E{name}.trigger.yml"))
+}
+
+/// A database an application made, pulled into a project and adopted.
+fn adopted_triggers(tag: &str) -> SqliteProject {
+    let p = SqliteProject::new(tag);
+    {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut conn = pbps_db::Conn::create(pbps_db::Driver::Sqlite, p.db_str()).unwrap();
+            conn.execute(TRIGGERED_FILE).await.unwrap();
+        });
+    }
+    let pulled = p.pbps(&["pull", "--db", p.db_str()]);
+    assert_eq!(code(&pulled), 0, "{}", stderr(&pulled));
+    let said = format!("{}{}", stdout(&pulled), stderr(&pulled));
+    assert!(!said.contains("is not read"), "{said}");
+    let valid = p.pbps(&["validate"]);
+    assert_eq!(code(&valid), 0, "{}", stderr(&valid));
+    let adopted = p.pbps(&["baseline", "--db", p.db_str(), "--reason", "adopted"]);
+    assert_eq!(code(&adopted), 0, "{}", stderr(&adopted));
+    p
+}
+
+fn schema_text(db: &Path) -> Vec<String> {
+    names(
+        db,
+        "SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL \
+         AND substr(tbl_name, 1, 7) <> '__pbps_' ORDER BY type, name",
+    )
+}
+
+/// `pull` writes one `trigger:` declaration for each trigger of the file, and
+/// planning that pull against the same file changes nothing.
+#[test]
+fn pull_writes_each_trigger_and_a_plan_of_the_pull_against_the_same_file_is_empty() {
+    let p = adopted_triggers("trigger-pull");
+    for (on, name) in TRIGGERS {
+        let text = std::fs::read_to_string(trigger_file(&p, (on, name))).expect(name);
+        assert!(text.contains(&format!("trigger: main.{name}\n")), "{text}");
+        assert!(text.contains(&format!("on: main.{on}\n")), "{text}");
+    }
+    // The body that ends in `CASE ... END` is whole.
+    let touch = std::fs::read_to_string(trigger_file(&p, TRIGGERS[1])).unwrap();
+    assert!(
+        touch.contains("SELECT CASE WHEN new.status = 'done' THEN 'END' END;"),
+        "{touch}"
+    );
+    let plan_file = p.dir.join("same.plan.json");
+    let planned = p.pbps(&[
+        "plan",
+        "--db",
+        p.db_str(),
+        "--out",
+        plan_file.to_str().unwrap(),
+    ]);
+    assert_eq!(code(&planned), 0, "{}", stderr(&planned));
+    assert!(
+        stdout(&planned).contains("No changes"),
+        "{}",
+        stdout(&planned)
+    );
+    let verified = p.pbps(&["verify", "--db", p.db_str()]);
+    assert_eq!(
+        code(&verified),
+        0,
+        "{}{}",
+        stdout(&verified),
+        stderr(&verified)
+    );
+    // Negative: a change to the file outside the tool is drift, so the
+    // comparison above reads the triggers.
+    exec_sqlite(
+        &p.db,
+        "DROP TRIGGER order_added; CREATE TRIGGER order_added AFTER INSERT ON orders \
+         FOR EACH ROW BEGIN INSERT INTO audit VALUES (new.id, 'changed'); END;",
+    );
+    let drifted = p.pbps(&["verify", "--db", p.db_str()]);
+    assert_eq!(
+        code(&drifted),
+        2,
+        "{}{}",
+        stdout(&drifted),
+        stderr(&drifted)
+    );
+    assert!(
+        stdout(&drifted).contains("order_added"),
+        "{}",
+        stdout(&drifted)
+    );
+}
+
+/// Rewrites a declaration of the project, `from` to `to`.
+fn edit_schema(p: &SqliteProject, file: &str, from: &str, to: &str) {
+    let path = p.root.join("schema").join(file);
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains(from), "{file} lacks {from:?}:\n{text}");
+    std::fs::write(&path, text.replace(from, to)).unwrap();
+}
+
+/// The saved plan a refusal would have left, if it had written one.
+fn refused_plan(p: &SqliteProject) -> String {
+    let plan = p.dir.join("refused.plan.json");
+    let out = p.pbps(&["plan", "--db", p.db_str(), "--out", plan.to_str().unwrap()]);
+    let said = format!("{}{}", stdout(&out), stderr(&out));
+    assert_eq!(code(&out), 1, "{said}");
+    assert!(!plan.exists(), "a refused plan is not written:\n{said}");
+    said
+}
+
+/// Creating, changing and dropping a trigger are not built: a plan that would
+/// is refused naming the trigger, and nothing is written or run.
+#[test]
+fn a_plan_that_would_create_change_or_drop_a_trigger_is_refused_before_anything_runs() {
+    let p = adopted_triggers("trigger-refused");
+    let before = schema_text(&p.db);
+    let added = trigger_file(&p, TRIGGERS[0]);
+    let kept = std::fs::read_to_string(&added).unwrap();
+    let refused = |name: &str| {
+        let said = refused_plan(&p);
+        assert!(
+            said.contains("not built yet") && said.contains(name),
+            "{said}"
+        );
+        assert_eq!(schema_text(&p.db), before);
+    };
+
+    // Changed.
+    edit_schema(
+        &p,
+        "main.orders%2Eorder_added.trigger.yml",
+        "really",
+        "truly",
+    );
+    refused("main.orders.order_added");
+    // A staged run is refused for the same reason, not as a view's is.
+    let staged = p.pbps(&["plan", "--db", p.db_str(), "--staged"]);
+    assert_eq!(code(&staged), 1, "{}", stderr(&staged));
+    assert!(
+        stderr(&staged).contains("not built yet") && !stderr(&staged).contains("VIEW"),
+        "{}",
+        stderr(&staged)
+    );
+    // Changed after the body's first statement.
+    std::fs::write(&added, &kept).unwrap();
+    let touch = "main.orders%2Eorder_touch.trigger.yml";
+    edit_schema(&p, touch, "THEN 'END'", "THEN 'closed'");
+    refused("main.orders.order_touch");
+    edit_schema(&p, touch, "THEN 'closed'", "THEN 'END'");
+    // Dropped.
+    std::fs::remove_file(&added).unwrap();
+    refused("main.orders.order_added");
+    std::fs::write(&added, &kept).unwrap();
+    // Created.
+    let new = p.root.join("schema/main.orders%2Eorder_gone.trigger.yml");
+    std::fs::write(
+        &new,
+        "trigger: main.order_gone\non: main.orders\ndefinition: |-\n  \
+         AFTER DELETE ON orders BEGIN SELECT 1; END\n",
+    )
+    .unwrap();
+    refused("main.orders.order_gone");
+
+    // The script of a preview and a new database run no part of a plan that
+    // holds one.
+    let sql = p.dir.join("preview.sql");
+    let preview = p.pbps(&["plan", "--sql", sql.to_str().unwrap()]);
+    assert_eq!(code(&preview), 1, "{}", stderr(&preview));
+    assert!(
+        stderr(&preview).contains("creating the trigger"),
+        "{}",
+        stderr(&preview)
+    );
+    assert!(!sql.exists());
+    let fresh = p.dir.join("fresh.db");
+    let boot = p.pbps(&["bootstrap", "--db", fresh.to_str().unwrap(), "--create"]);
+    assert_eq!(code(&boot), 1, "{}", stderr(&boot));
+    assert!(
+        stderr(&boot).contains("creating the trigger"),
+        "{}",
+        stderr(&boot)
+    );
+    assert!(schema_text(&fresh).is_empty(), "{:?}", schema_text(&fresh));
+    std::fs::remove_file(&new).unwrap();
+
+    // A view taken away takes its trigger with it, which is a drop too.
+    std::fs::remove_file(p.root.join("schema/main.open_orders.view.yml")).unwrap();
+    std::fs::remove_file(trigger_file(&p, TRIGGERS[2])).unwrap();
+    refused("main.open_orders.open_add");
+    assert_eq!(
+        p.pbps(&["verify", "--db", p.db_str()]).status.code(),
+        Some(0)
+    );
+}
+
+/// SQLite rewrites the text of a trigger that names what is renamed, and
+/// making it again is not built: such a rename is refused at the plan, and one
+/// no declared trigger names applies as before.
+#[test]
+fn a_rename_a_declared_trigger_names_is_refused_at_the_plan_and_another_applies() {
+    let column = adopted_triggers("trigger-rename-column");
+    let before = schema_text(&column.db);
+    edit_schema(&column, "main.orders.yml", "updated_at", "touched_at");
+    assert_eq!(
+        code(&column.pbps(&["rename", "main.orders.updated_at", "touched_at"])),
+        0
+    );
+    let said = refused_plan(&column);
+    assert!(
+        said.contains("main.orders.order_touch") && said.contains("rename"),
+        "{said}"
+    );
+    assert_eq!(schema_text(&column.db), before);
+
+    let table = adopted_triggers("trigger-rename-table");
+    let before = schema_text(&table.db);
+    edit_schema(&table, "main.audit.yml", "main.audit", "main.log");
+    assert_eq!(
+        code(&table.pbps(&["rename-table", "main.audit", "main.log"])),
+        0
+    );
+    let said = refused_plan(&table);
+    assert!(said.contains("main.orders.order_added"), "{said}");
+    assert_eq!(schema_text(&table.db), before);
+
+    // Negative: no declared trigger names `note`, so the rename applies and the
+    // triggers are as they were.
+    let free = adopted_triggers("trigger-rename-free");
+    edit_schema(&free, "main.audit.yml", "note:", "remark:");
+    assert_eq!(
+        code(&free.pbps(&["rename", "main.audit.note", "remark"])),
+        0
+    );
+    let plan = free.dir.join("free.plan.json");
+    let planned = free.pbps(&[
+        "plan",
+        "--db",
+        free.db_str(),
+        "--out",
+        plan.to_str().unwrap(),
+    ]);
+    assert_eq!(code(&planned), 0, "{}", stderr(&planned));
+    let applied = free.pbps(&[
+        "apply",
+        "--db",
+        free.db_str(),
+        "--plan",
+        plan.to_str().unwrap(),
+        "--checksum",
+        &plan_checksum(&plan),
+        "--allow",
+        "rename",
+    ]);
+    assert_eq!(code(&applied), 0, "{}", stderr(&applied));
+    assert_eq!(code(&free.pbps(&["verify", "--db", free.db_str()])), 0);
+}
+
+#[test]
+fn validate_refuses_a_trigger_declaration_that_is_not_the_statement_it_says() {
+    let p = SqliteProject::new("trigger-validate");
+    p.write_schema("main.items.yml", ITEMS_TABLE);
+    p.write_schema(
+        "main.other.yml",
+        "table: main.other\ncolumns:\n  id:\n    type: integer\n",
+    );
+    let trigger = |name: &str, on: &str, definition: &str| {
+        format!("trigger: main.{name}\non: main.{on}\ndefinition: |-\n  {definition}\n")
+    };
+    let good = "AFTER INSERT ON items BEGIN SELECT 1; END";
+    p.write_schema("a.trigger.yml", &trigger("g", "items", good));
+    let valid = p.pbps(&["validate"]);
+    assert_eq!(code(&valid), 0, "{}{}", stdout(&valid), stderr(&valid));
+
+    let refused = |file: &str, yaml: &str, said: &[&str]| {
+        p.write_schema(file, yaml);
+        let out = p.pbps(&["validate"]);
+        let text = format!("{}{}", stdout(&out), stderr(&out));
+        assert_ne!(code(&out), 0, "{yaml}");
+        for phrase in said {
+            assert!(text.contains(phrase), "missing {phrase:?} in {text}");
+        }
+        p.remove_schema(file);
+    };
+    // Text after the closing `END`.
+    refused(
+        "b.trigger.yml",
+        &trigger(
+            "after",
+            "items",
+            "AFTER INSERT ON items BEGIN SELECT 1; END; DROP TABLE items",
+        ),
+        &["main.items.after", "must end at the `END`"],
+    );
+    // `on:` and the text disagree.
+    refused(
+        "b.trigger.yml",
+        &trigger("wrong", "other", good),
+        &["main.other.wrong", "its definition puts it on `items`"],
+    );
+    // A table the declarations do not hold.
+    refused(
+        "b.trigger.yml",
+        &trigger(
+            "orphan",
+            "missing",
+            "AFTER INSERT ON missing BEGIN SELECT 1; END",
+        ),
+        &["main.missing.orphan", "not declared here"],
+    );
+    // One name on two tables.
+    refused(
+        "b.trigger.yml",
+        &trigger("G", "other", "AFTER INSERT ON other BEGIN SELECT 1; END"),
+        &["main.items.g", "main.other.G", "one namespace"],
+    );
+    // Negative: another name on the other table is free.
+    p.write_schema(
+        "b.trigger.yml",
+        &trigger("h", "other", "AFTER INSERT ON other BEGIN SELECT 1; END"),
+    );
+    let two = p.pbps(&["validate"]);
+    assert_eq!(code(&two), 0, "{}{}", stdout(&two), stderr(&two));
 }

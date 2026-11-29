@@ -357,9 +357,9 @@ pub fn resolution(scratch: &Connection) -> Result<Resolution, DbError> {
 }
 
 /// Compiles, and does not run, a write of each kind to every table and view
-/// that has a trigger. The reader reads around triggers, and a trigger that names
-/// what is gone is accepted by every statement and fails the application's next
-/// write to its table. `EXPLAIN` compiles the trigger's program with the
+/// that has a trigger. The reader compares a trigger as text, so a trigger that
+/// names what is gone is accepted by every statement and fails the
+/// application's next write to its table. `EXPLAIN` compiles the trigger's program with the
 /// statement (measured: `no such table: main.gone`) and writes nothing.
 ///
 /// A view's columns are read only when the view itself resolved: the pragma of a

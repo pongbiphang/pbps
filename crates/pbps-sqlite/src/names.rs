@@ -65,7 +65,8 @@ pub fn is_synthetic(name: &str) -> bool {
 /// Case is kept as written; nothing is folded in the declarations.
 ///
 /// Columns of one table are checked with the table (`validate_table`), and
-/// triggers have a namespace of their own and are refused anyway.
+/// triggers have a namespace of their own, which the shared check of module
+/// names holds (`Dialect::trigger_names_are_database_wide`).
 #[must_use]
 pub fn check_collisions(schema: &Schema) -> Vec<String> {
     let mut seen: BTreeMap<String, Vec<(&'static str, String, String)>> = BTreeMap::new();

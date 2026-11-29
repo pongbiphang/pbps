@@ -21,6 +21,7 @@
 //! | [`dialect`] | 2 | `Sqlite`, the `Dialect` implementation, and the version floor as a value |
 //! | [`ident`], [`lexis`], [`names`] | 2 | quoting and case, SQLite's own lexis, the case-collision check |
 //! | [`validate`] | 2 | what is refused by name, and what is not built yet |
+//! | `complete` | #3093 | where SQLite says a statement ends, ported |
 //! | [`types`] | 2 | the type table, affinity, STRICT's types, what a type change costs |
 //! | [`keywords`] | 2 | the words SQLite cannot take as a bare name |
 //! | [`emit`], [`ordering`] | 3 | the SQL for the changes SQLite can make in place, and what the scheduler must know to order it |
@@ -38,6 +39,7 @@ use std::borrow::Cow;
 use pbps_dialect::TransactionFraming;
 
 pub mod catalog;
+mod complete;
 pub mod dialect;
 pub mod doctor;
 pub mod drop_requirements;

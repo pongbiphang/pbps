@@ -2568,3 +2568,39 @@ Pinned by `connected_finish_repairs_the_backward_declared_module_leg`,
 `occupied_name_fences_follow_the_accepted_walk_in_both_branches`,
 `column_collation_fences_use_the_last_accepted_positions` and
 `what_a_released_function_is_bound_to_follows_it`.
+
+<a id="dec-3093-1"></a>
+
+**DEC-3093.1. A SQLite trigger is declared as everything after its name and compared as text (#3093, PR 1 of 3).** The declaration is the one PostgreSQL has (`trigger:`, `on:` and a `definition:`); `pull` writes it, `validate` accepts it, and a plan of a pull against the same file is empty. This lifts the clause of DEC-2950.3 that triggers are not built, as far as reading and comparing go.
+
+- **What the engine keeps** (measured on the bundled 3.54.1): `CREATE TRIGGER`, then the name as written, then everything as written up to the closing `END`. `IF NOT EXISTS`, a schema qualifier and `TEMP` are not stored (a temporary trigger is in `temp.sqlite_schema` and is not read), comments and layout inside are kept, and a comment after the final `END` is dropped. So `definition` is what the engine keeps after the name, and nothing interprets it.
+- **Names** (measured): triggers have a namespace of their own, so one may share a table's name, and it is one namespace for the whole database, with ASCII case folded: two triggers of one name collide even on two tables. A new `Dialect::trigger_names_are_database_wide` makes the shared module-name check refuse two declarations of one name; it is `false` by default, since PostgreSQL keeps names per table. A name no view may have (`sqlite_`, a ledger or rename name, a schema other than `main`) is refused for a trigger too.
+- **The table.** `tbl_name` holds the spelling of the statement, so the reader spells `on:` as the read table or view spells it. A trigger whose table or view is not read is left out with it, with the reason, as are one whose text creates another name or puts it on another table than the catalog does. `validate` reads the table of the `ON` clause by PostgreSQL's rule, with SQLite's lexis: the first bare `ON` outside every parenthesis, which a reserved word cannot be by accident. It must be the declared `on:` (ASCII case folded, `main.` allowed).
+- **Comparison** is the view's, `lexis::layout` of `lexis::kept`. `kept` cut at the first `;` in code, which for a trigger is inside the body: two triggers differing after their first statement compared equal. It now cuts only at a `;` that nothing but `;`, white space and comments follow, which for a view is the same place.
+- The rehearsal already compiles each trigger's writes (DEC-2950.16), so a read trigger is covered by what was there for the unread ones.
+
+Pinned by `catalog::tests::triggers` (the measurements and the read), `a_trigger_is_compared_through_every_statement_of_its_body`, `two_triggers_of_one_name_are_refused_even_on_two_tables`, the trigger tests of `validate`, and `pull_writes_each_trigger_and_a_plan_of_the_pull_against_the_same_file_is_empty`.
+
+<a id="dec-3093-2"></a>
+
+**DEC-3093.2. Where a trigger's statement ends is SQLite's completeness rule, ported (#3093).** The definition must end at the `END` that closes the trigger, with nothing after it. `validate` asks whether `CREATE TRIGGER x <definition>;` is complete for the first time at its very end, and whether the last thing written is the `END` itself, since the engine drops a comment after it and the declaration would never read back. The rule is `sqlite3_complete` (`complete.c` of 3.54.1: its token classes and transition table), a lexical rule that holds a `CREATE TRIGGER` open until `;END;`, so a body's `;` and the `END` of a `CASE ... END` end nothing. It is ported to `crates/pbps-sqlite/src/complete.rs` and not called, because the workspace forbids `unsafe` and `rusqlite` 0.43 has no safe wrapper. The runs of comments, strings and quoted names are `lexis`'s. The port is held to the engine: what it calls complete creates the trigger, and what it calls incomplete is refused.
+
+Rejected:
+
+- A scan for `BEGIN ... END` nesting. A `CASE ... END` in a body is where such code goes wrong, and the engine's own rule needs no nesting.
+- An `unsafe` call, or a new crate for one function.
+
+Pinned by `complete::tests` and `a_trigger_definition_that_does_not_end_at_its_closing_end_is_refused_by_name`.
+
+<a id="dec-3093-3"></a>
+
+**DEC-3093.3. Until triggers can be changed, a plan that would create, change or drop one is refused before any statement runs (#3093).** The emitter answers `NotBuilt`, naming the trigger and what it was asked to do, so an offline script and a `bootstrap` stop there, and the connected session refuses first, before the checks that speak of views (a staged run among them). Creating, changing and dropping are the second pull request.
+
+A **rename** of a table or column that a declared trigger names is refused the same way. Measured: SQLite rewrites the trigger's text on such a rename, so a trigger left as declared is not what the database then holds; the plan was written (the rehearsal calls it a spelling difference) and the apply refused its read-back as another session's change. Reading triggers made that reachable, since an unread one was never compared. The differ tears such a trigger down (`schema_bound_teardown`, as it does a view beside a drop), which makes the refusal come from the same place as any other trigger change, and the second pull request makes the same teardown the restatement. A trigger that reaches a renamed column only through a view is not rewritten (measured: the engine refuses the rename or leaves the text), so the trigger has to name the table itself. The scan is lexical (the trigger names the renamed table, and for a column the column too), so it may refuse a rename of a name a trigger only spells the same; the engine's own rewrite is what it must not miss. A column rename also rewrites a double-quoted string in every trigger and view of the database to a single-quoted one (measured: `SELECT "hello"` becomes `SELECT 'hello'`, in a trigger that names nothing renamed; a table rename leaves it). Whether a double-quoted run is a string or a name depends on what the names resolve to, so a column rename tears down every declared trigger that holds one. A trigger the project does not declare is not compared and does not stop a rename.
+
+Rejected:
+
+- Leaving the rename to the rehearsal. It passes, and `--no-rehearse` has none.
+- Recording the rewritten text. The declaration would differ from the database until edited by hand, and the edit could not be planned.
+
+Pinned by `creating_changing_or_dropping_a_trigger_is_refused_as_not_built_naming_it`, `a_trigger_is_torn_down_by_a_rename_that_rewrites_it_and_by_nothing_else`, `a_plan_that_would_create_change_or_drop_a_trigger_is_refused_before_anything_runs` and `a_rename_a_declared_trigger_names_is_refused_at_the_plan_and_another_applies`.

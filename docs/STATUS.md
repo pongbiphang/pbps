@@ -516,7 +516,7 @@ What a project can declare, by the leading key of the declaration file.
 | `view:` | managed | managed | managed |
 | `procedure:` | managed | managed | refused |
 | `function:` | managed | managed | refused |
-| `trigger:` | managed | managed | refused |
+| `trigger:` | managed | managed | partly held |
 | `extension:` | partly held | refused | refused |
 | `role:` | partly held | managed | refused |
 | `enum:` | managed | refused | refused |
@@ -529,7 +529,9 @@ What a project can declare, by the leading key of the declaration file.
 
 On PostgreSQL a `role:` is `partly held` because a plan grants to the role and
 never creates it. An `extension:` and the two text search declarations are
-`partly held` as the tables below say.
+`partly held` as the tables below say. On SQLite a `trigger:` is `partly held`:
+`pull` writes it and a plan compares it, and a plan that would create, change or
+drop one is refused (#3093, DEC-3093.3).
 
 ## PostgreSQL objects and properties pbps does not hold
 
@@ -711,17 +713,18 @@ catalog census.
 
 Measured against the bundled SQLite (`rusqlite`, DEC-2950.1). SQLite manages
 tables (in `main`) and views, with indexes, primary keys, unique constraints,
-checks and foreign keys.
+checks and foreign keys, and reads and compares triggers (#3093). A trigger on a
+table or view that is not read is left out with it.
 
 - **Named.** Pull warns by name and leaves the object out. `validate` refuses
-  declarations of triggers (not built yet) and of kinds SQLite does not have
-  (procedures, functions, roles, extensions, declared types, text search,
-  sequences, cross-database dependencies).
+  declarations of kinds SQLite does not have (procedures, functions, roles,
+  extensions, declared types, text search, sequences, cross-database
+  dependencies).
 
 <!-- generated:sqlite -->
 | Kind | Today | Tracking |
 |---|---|---|
-| Triggers | named | #2950 |
+| Triggers: creating, changing and dropping them | partly held | #3093 |
 | Virtual tables (including FTS and R-Tree) | named |  |
 | Views with a column list | named |  |
 | Objects in `temp` or attached databases | named |  |
@@ -729,8 +732,12 @@ checks and foreign keys.
 
 ### Refused or not built yet on SQLite
 
-- **Not built yet (`validate` refuses by name):** triggers, declared rows (`data:`),
+- **Not built yet (`validate` refuses by name):** declared rows (`data:`),
   generated/computed columns, column or index collations, expression indexes.
+- **Trigger changes (refused by name when planning):** a plan that would create,
+  change or drop a trigger, a rename of a table or column a declared trigger
+  names among them, and any column rename while a declared trigger holds a
+  double-quoted run, since SQLite rewrites the trigger's text (#3093).
 - **Deferred to table rebuild:** in-place changes SQLite's `ALTER TABLE` cannot
   express (altering a column type, adding or changing a primary key, unique
   constraint or foreign key on an existing table, changing an existing column's

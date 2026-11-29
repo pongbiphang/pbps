@@ -4,10 +4,10 @@
 //! Three words for a refusal, as the other dialects use them. `Unsupported`:
 //! SQLite has no such thing (each one is shown to be a syntax error, or to be
 //! absent, on the engine). `NotBuilt`: valid SQLite that version 0 does not
-//! build yet (generated columns, collation, expression indexes, triggers,
-//! declared rows). `Invalid`: SQLite has the feature and the declaration uses
-//! it wrongly. Valid SQLite refused on purpose is listed as a gap in
-//! DEC-2950.2 and pinned by a test that names it.
+//! build yet (generated columns, collation, expression indexes, declared
+//! rows, and changing a trigger, which the emitter says). `Invalid`: SQLite
+//! has the feature and the declaration uses it wrongly. Valid SQLite refused on
+//! purpose is listed as a gap in DEC-2950.2 and pinned by a test that names it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -18,8 +18,9 @@ use pbps_model::{
     ObjectLocalName, Role, Schema, Table, TableName, ValueSource,
 };
 
+use crate::catalog::text;
 use crate::types::DIALECT;
-use crate::{ident, lexis, names, types};
+use crate::{complete, ident, lexis, names, types};
 
 /// The only schema: SQLite's own name for the database a connection opened.
 /// Attached databases are out of scope, and a schema-qualified parent is a
@@ -76,8 +77,8 @@ pub(crate) fn not_built(part: impl Into<String>) -> DialectError {
     }
 }
 
-/// A table or view name: in `main`, writable, not SQLite's own, and not one
-/// of the ledger's, which are taken in the namespace both share.
+/// A table, view or trigger name: in `main`, writable, not SQLite's own, and
+/// not one of the ledger's.
 fn object(kind: &str, schema: &str, local: &str, shown: &str, found: &mut Vec<DialectError>) {
     if schema != SCHEMA {
         found.push(unsupported(format!(
@@ -94,7 +95,16 @@ fn object(kind: &str, schema: &str, local: &str, shown: &str, found: &mut Vec<Di
         )));
     }
     if names::is_ledger(local) {
-        found.push(ledger_name(&format!("the {kind} `{shown}`")));
+        let what = format!("the {kind} `{shown}`");
+        found.push(if kind == "trigger" {
+            // Triggers have a namespace of their own, so the reason is another.
+            invalid(format!(
+                "{what} has the name of a ledger table this tool owns (SPEC §8.1), and an object of \
+                 that name makes the ledger check refuse the file; choose another name"
+            ))
+        } else {
+            ledger_name(&what)
+        });
     }
     if names::is_intermediate(local) {
         found.push(intermediate_name(&format!("the {kind} `{shown}`")));
@@ -582,8 +592,9 @@ pub fn foreign_key_parents(name: &TableName, table: &Table, schema: &Schema) -> 
 }
 
 /// Everything wrong with a declared module. A view is a name in `main` and one
-/// `SELECT`, `WITH` or `VALUES` statement; SQLite has no procedures or
-/// functions, and triggers are not built yet.
+/// `SELECT`, `WITH` or `VALUES` statement; a trigger is a name in `main`, on
+/// the table its `ON` clause names, and a definition that ends where its
+/// statement does; SQLite has no procedures or functions.
 #[must_use]
 pub fn module(id: &ModuleId, module: &Module) -> Vec<DialectError> {
     let name = id.object_name();
@@ -593,7 +604,8 @@ pub fn module(id: &ModuleId, module: &Module) -> Vec<DialectError> {
         ModuleKind::Function => vec![unsupported(format!(
             "functions (`{shown}`); application-defined functions live in the host process"
         ))],
-        ModuleKind::Trigger => vec![not_built(format!("triggers (`{shown}`)"))],
+        // Named with its table: a trigger's own name is not an object's.
+        ModuleKind::Trigger => trigger(id, module),
         ModuleKind::View => {
             let mut found = Vec::new();
             object("view", &name.schema, &name.name, &shown, &mut found);
@@ -626,6 +638,85 @@ pub fn module(id: &ModuleId, module: &Module) -> Vec<DialectError> {
             found
         }
     }
+}
+
+/// Everything wrong with a declared trigger. Its definition is everything after
+/// the name in `CREATE TRIGGER`, which the engine keeps as written (measured,
+/// DEC-3093.1), so it is compared as text and read only for the two things the
+/// declaration says outside it: the table, and where the statement ends.
+fn trigger(id: &ModuleId, module: &Module) -> Vec<DialectError> {
+    let mut found = Vec::new();
+    let shown = id.shown().to_string();
+    let name = id.object_name();
+    object("trigger", &name.schema, &name.name, &shown, &mut found);
+    if id.args().is_some() {
+        found.push(invalid(format!(
+            "the trigger `{shown}` is declared with an argument list; SQLite identifies a trigger \
+             by name"
+        )));
+    }
+    if module.options != ModuleOptions::default() {
+        found.push(unsupported(format!(
+            "module options such as `schemabinding` on a trigger (`{shown}`)"
+        )));
+    }
+    let body = &module.definition;
+    if !lexis::has_token(body) {
+        found.push(invalid(format!(
+            "the trigger `{shown}` has an empty definition"
+        )));
+        return found;
+    }
+    match id.attached_to() {
+        None => found.push(invalid(format!(
+            "the trigger `{shown}` does not say which table it is on (`on:`)"
+        ))),
+        Some(on) => match text::trigger_on(body) {
+            Some(named)
+                if ident::same(&named.table, &on.name)
+                    && named
+                        .schema
+                        .as_deref()
+                        .is_none_or(|schema| ident::same(schema, &on.schema)) => {}
+            Some(named) => found.push(invalid(format!(
+                "the trigger `{shown}` is declared on `{}`, and its definition puts it on \
+                 `{named}`; the table is part of the statement the declaration holds",
+                on.shown()
+            ))),
+            None => found.push(invalid(format!(
+                "the trigger `{shown}` has a definition with no `ON <table>` that can be read; it \
+                 decides which table the trigger is created on, and has to name `{}`",
+                on.shown()
+            ))),
+        },
+    }
+    if !ends_at_its_end(body) {
+        found.push(invalid(format!(
+            "the definition of the trigger `{shown}` must end at the `END` that closes it, with \
+             nothing after it: SQLite keeps no text past that `END`, and anything else after it \
+             would be another statement"
+        )));
+    }
+    found
+}
+
+/// Whether `body` is the rest of one `CREATE TRIGGER` statement that ends at
+/// its closing `END`. SQLite's own completeness rule ([`complete`]) says where
+/// the statement ends: complete with a `;` added, and only there. The last
+/// thing written must be that `END` itself, as a comment after it is dropped by
+/// the engine and the declaration would never read back.
+fn ends_at_its_end(body: &str) -> bool {
+    let body = body.trim_matches(lexis::is_space);
+    let last_is_end = matches!(
+        lexis::pieces(body).last(),
+        Some(lexis::Piece::Code(code))
+            if code
+                .trim_end_matches(lexis::is_space)
+                .rsplit(|c| !ident::identifier_continues(c))
+                .next()
+                .is_some_and(|word| word.eq_ignore_ascii_case("end"))
+    );
+    last_is_end && complete::is_one_statement(&["CREATE TRIGGER x ", body, ";"].concat())
 }
 
 /// SQLite has neither roles nor grants: the file's permissions are the only
@@ -1847,9 +1938,9 @@ mod tests {
         assert!(errors(&table).is_empty(), "{}", said(&errors(&table)));
     }
 
-    /// What SQLite has no object for, and the trigger it has and this does not build.
+    /// What SQLite has no object for.
     #[test]
-    fn routines_and_roles_are_refused_as_unsupported_and_triggers_as_not_built() {
+    fn routines_and_roles_are_refused_as_unsupported() {
         for (kind, sql) in [
             (ModuleKind::Procedure, "CREATE PROCEDURE p() BEGIN END"),
             (ModuleKind::Function, "CREATE FUNCTION f() RETURNS int"),
@@ -1863,17 +1954,187 @@ mod tests {
                 "{kind}"
             );
         }
-        assert!(accepts(
-            "CREATE TABLE t(a); CREATE TRIGGER g AFTER INSERT ON t BEGIN SELECT 1; END"
-        ));
-        let (id, mut module) = view("BEGIN SELECT 1; END");
-        module.kind = ModuleKind::Trigger;
-        assert!(super::module(&id, &module).iter().all(is_not_built));
         assert!(!accepts("CREATE ROLE r") && !accepts("GRANT SELECT ON t TO r"));
         let role = pbps_model::Role::default();
         assert!(is_unsupported(
             &super::role(&pbps_model::RoleName::new("r"), &role)[0]
         ));
+    }
+
+    /// `main.t`'s trigger `g`, with this definition.
+    fn trigger(definition: &str) -> (ModuleId, Module) {
+        trigger_on("t", "g", definition)
+    }
+
+    fn trigger_on(on: &str, name: &str, definition: &str) -> (ModuleId, Module) {
+        let (_, mut module) = view(definition);
+        module.kind = ModuleKind::Trigger;
+        let id = ModuleId::Trigger {
+            on: pbps_model::ObjectName::new("main", on),
+            name: name.into(),
+        };
+        (id, module)
+    }
+
+    fn problems(on: &str, definition: &str) -> Vec<DialectError> {
+        let (id, module) = trigger_on(on, "g", definition);
+        super::module(&id, &module)
+    }
+
+    /// Every definition here is accepted, and the engine makes a trigger of it
+    /// after the name: what a declaration holds is what the engine reads.
+    #[test]
+    fn a_trigger_declared_as_everything_after_its_name_is_accepted() {
+        for (on, definition) in [
+            ("t", "AFTER INSERT ON t BEGIN SELECT 1; END"),
+            ("t", "AFTER INSERT ON t BEGIN SELECT 1; END\n"),
+            (
+                "t",
+                "  BEFORE DELETE ON t FOR EACH ROW BEGIN SELECT 1; END  ",
+            ),
+            (
+                "t",
+                "AFTER UPDATE OF a, \"on\" ON t FOR EACH ROW WHEN new.a <> old.a\n\
+                 BEGIN\n  UPDATE t SET b = 1;\n  SELECT CASE WHEN 1 THEN 2 END;\nEND",
+            ),
+            ("v", "INSTEAD OF INSERT ON v BEGIN SELECT 1; END"),
+            ("t", "AFTER INSERT ON main.t BEGIN SELECT 1; END"),
+            // SQLite folds ASCII case, and reads any of its quotes.
+            ("t", "AFTER INSERT ON T BEGIN SELECT 1; END"),
+            ("t", "AFTER INSERT ON \"t\" BEGIN SELECT 1; END"),
+            ("t", "AFTER INSERT ON [t] BEGIN SELECT 1; END"),
+            (
+                "t",
+                "AFTER INSERT ON /* ON u */ t -- ON u\nBEGIN SELECT 'ON u'; END",
+            ),
+            // The comment before the closing `END` is part of the statement.
+            ("t", "AFTER INSERT ON t BEGIN SELECT 1; -- done\nEND"),
+            ("t", "AFTER INSERT ON t BEGIN SELECT 1; /* done */ end"),
+        ] {
+            let found = problems(on, definition);
+            assert!(found.is_empty(), "{definition:?}: {}", said(&found));
+            let sql = format!(
+                "CREATE TABLE t(a, b, \"on\"); CREATE VIEW v AS SELECT a FROM t; \
+                 CREATE TRIGGER g {definition};"
+            );
+            assert!(accepts(&sql), "the engine takes {definition:?}");
+        }
+    }
+
+    #[test]
+    fn a_trigger_definition_that_does_not_end_at_its_closing_end_is_refused_by_name() {
+        for definition in [
+            "AFTER INSERT ON t BEGIN SELECT 1;",
+            "AFTER INSERT ON t BEGIN SELECT CASE WHEN 1 THEN 2 END;",
+            "AFTER INSERT ON t BEGIN SELECT 1; END;",
+            "AFTER INSERT ON t BEGIN SELECT 1; END ;",
+            "AFTER INSERT ON t BEGIN SELECT 1; END DROP TABLE t",
+            "AFTER INSERT ON t BEGIN SELECT 1; END; DROP TABLE t",
+            "AFTER INSERT ON t BEGIN SELECT 1; END; DELETE FROM t; SELECT 1; END",
+            "AFTER INSERT ON t BEGIN SELECT 1; END -- note",
+            "AFTER INSERT ON t BEGIN SELECT 1; END /* note */",
+            "AFTER INSERT ON t BEGIN SELECT 1; END '",
+            "AFTER INSERT ON t BEGIN SELECT 1; bend",
+            "AFTER INSERT ON t BEGIN SELECT 1 END",
+            "AFTER INSERT ON t BEGIN SELECT 'x; END'",
+            "AFTER INSERT ON t",
+            "AFTER INSERT ON t BEGIN SELECT 1;\0 END",
+        ] {
+            let found = problems("t", definition);
+            assert!(
+                found.iter().any(is_invalid)
+                    && said(&found).contains("must end at the `END`")
+                    && said(&found).contains("main.t.g"),
+                "{definition:?}: {}",
+                said(&found)
+            );
+        }
+        // The engine runs the second statement of the one that holds one.
+        assert!(accepts(
+            "CREATE TABLE t(a); CREATE TRIGGER g AFTER INSERT ON t BEGIN SELECT 1; END; \
+             DROP TABLE t"
+        ));
+    }
+
+    #[test]
+    fn a_trigger_on_another_table_than_its_definition_names_is_refused_by_name() {
+        for definition in [
+            "AFTER INSERT ON u BEGIN SELECT 1; END",
+            "AFTER UPDATE OF t ON u BEGIN SELECT 1; END",
+            "AFTER INSERT ON temp.t BEGIN SELECT 1; END",
+            "AFTER INSERT ON other.t BEGIN SELECT 1; END",
+        ] {
+            let found = problems("t", definition);
+            assert!(
+                found.iter().any(is_invalid)
+                    && said(&found).contains("is declared on `main.t`")
+                    && said(&found).contains("main.t.g"),
+                "{definition}: {}",
+                said(&found)
+            );
+        }
+        // No clause to read: only a comment, a string or a quoted name says it.
+        for definition in [
+            "AFTER INSERT BEGIN SELECT 1; END",
+            "AFTER INSERT /* ON t */ BEGIN SELECT 1; END",
+            "AFTER INSERT \"on t\" BEGIN SELECT 'ON t'; END",
+        ] {
+            let found = problems("t", definition);
+            assert!(
+                said(&found).contains("no `ON <table>`"),
+                "{definition}: {}",
+                said(&found)
+            );
+        }
+    }
+
+    #[test]
+    fn a_trigger_follows_a_views_name_rules_and_takes_no_arguments_or_options() {
+        let body = "AFTER INSERT ON t BEGIN SELECT 1; END";
+        for name in ["sqlite_g", "__pbps_state", "__PBPS_LOCK", "__pbps_rename_a"] {
+            let (id, module) = trigger_on("t", name, body);
+            let found = super::module(&id, &module);
+            assert!(
+                found.iter().any(is_invalid) && said(&found).contains(name),
+                "{name}: {}",
+                said(&found)
+            );
+        }
+        let (_, module) = trigger(body);
+        let elsewhere = ModuleId::Trigger {
+            on: pbps_model::ObjectName::new("other", "t"),
+            name: "g".into(),
+        };
+        let found = super::module(&elsewhere, &module);
+        assert!(
+            found.iter().any(is_unsupported) && said(&found).contains("other.t.g"),
+            "{}",
+            said(&found)
+        );
+        let (id, mut module) = trigger(body);
+        module.options.schemabinding = true;
+        assert!(super::module(&id, &module).iter().any(is_unsupported));
+        for empty in ["", "  \n", "/* c */", "-- c"] {
+            let (id, module) = trigger(empty);
+            let found = super::module(&id, &module);
+            assert!(
+                found.iter().any(is_invalid)
+                    && said(&found).contains("empty definition")
+                    && said(&found).contains("main.t.g"),
+                "{empty:?}: {}",
+                said(&found)
+            );
+        }
+        // Without a table, and with an argument list, a trigger is no identity
+        // SQLite has.
+        let (_, module) = trigger(body);
+        let named = ModuleId::Named(pbps_model::ObjectName::new("main", "g"));
+        assert!(said(&super::module(&named, &module)).contains("which table it is on"));
+        let signed: ModuleId = "main.g(int)".parse().expect("a routine");
+        assert!(said(&super::module(&signed, &module)).contains("argument list"));
+        // Negative: a name that only starts like a kept one is free.
+        let (id, module) = trigger_on("t", "__pbps_states", body);
+        assert!(super::module(&id, &module).is_empty());
     }
 
     /// The reader gives a constraint the file leaves unnamed the name

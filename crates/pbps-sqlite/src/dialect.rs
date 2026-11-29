@@ -85,9 +85,10 @@ impl Dialect for Sqlite {
 
     /// SQLite has no module that is called by a two-part name (no functions or
     /// procedures), so nothing in a definition is one.
-    /// The comparison form of a view's body, read with SQLite's own lexis: only
-    /// layout may separate two bodies that compare equal (the shared scanner
-    /// nests block comments, so it would read some of the text as one).
+    /// The comparison form of a view's body or a trigger's definition, read
+    /// with SQLite's own lexis: only layout may separate two that compare equal
+    /// (the shared scanner nests block comments, so it would read some of the
+    /// text as one).
     fn normalize_definition(&self, definition: &str) -> String {
         // Of what SQLite keeps (`lexis::kept`): a body declared with its `;`
         // is the body SQLite stores without it, for the differ as for the
@@ -199,6 +200,12 @@ impl Dialect for Sqlite {
             ModuleKind::View => true,
             ModuleKind::Procedure | ModuleKind::Function | ModuleKind::Trigger => false,
         }
+    }
+
+    /// Measured: a second trigger of a name fails (`trigger g already
+    /// exists`) on another table too, and in another ASCII case.
+    fn trigger_names_are_database_wide(&self) -> bool {
+        true
     }
 
     /// Measured: an index may not be named like a table, a view or any other
@@ -671,6 +678,97 @@ mod tests {
         assert!(!d.module_matches_declaration(
             &view("SELECT 'a  b' FROM app"),
             &view("SELECT 'a b' FROM app")
+        ));
+    }
+
+    /// A trigger's body holds `;`, and every statement of it is part of the
+    /// trigger: compared up to the first, two triggers that differ after it
+    /// would compare equal, and an edit would go unnoticed.
+    #[test]
+    fn a_trigger_is_compared_through_every_statement_of_its_body() {
+        let d = Sqlite::default();
+        let trigger = |definition: &str| Module {
+            kind: ModuleKind::Trigger,
+            description: None,
+            options: ModuleOptions::default(),
+            definition: definition.into(),
+        };
+        let declared = "AFTER INSERT ON t\nBEGIN\n  UPDATE t SET a = 1;\n  SELECT 2;\nEND\n";
+        let read = "AFTER INSERT ON t BEGIN UPDATE t SET a = 1; SELECT 2; END";
+        assert!(d.module_matches_declaration(&trigger(declared), &trigger(read)));
+        assert_eq!(
+            d.normalize_definition(declared),
+            d.normalize_definition(read)
+        );
+        for other in [
+            "AFTER INSERT ON t BEGIN UPDATE t SET a = 1; SELECT 3; END",
+            "AFTER INSERT ON t BEGIN UPDATE t SET a = 1; END",
+            "AFTER INSERT ON t BEGIN UPDATE t SET a = 2; SELECT 2; END",
+            "AFTER DELETE ON t BEGIN UPDATE t SET a = 1; SELECT 2; END",
+        ] {
+            assert!(
+                !d.module_matches_declaration(&trigger(read), &trigger(other)),
+                "{other}"
+            );
+            assert_ne!(
+                d.normalize_definition(read),
+                d.normalize_definition(other),
+                "{other}"
+            );
+        }
+    }
+
+    /// Trigger names are one namespace for the whole database, in any ASCII
+    /// case, and not the tables'.
+    #[test]
+    fn two_triggers_of_one_name_are_refused_even_on_two_tables() {
+        let d = Sqlite::default();
+        let declare = |triggers: &[(&str, &str)]| {
+            let mut schema = Schema::default();
+            for table in ["a", "b"] {
+                schema
+                    .tables
+                    .insert(TableName::new("main", table), table_with(&["c"]));
+            }
+            for (on, name) in triggers {
+                schema.modules.insert(
+                    ModuleId::Trigger {
+                        on: ObjectName::new("main", *on),
+                        name: (*name).into(),
+                    },
+                    Module {
+                        kind: ModuleKind::Trigger,
+                        description: None,
+                        options: ModuleOptions::default(),
+                        definition: format!("AFTER INSERT ON {on} BEGIN SELECT 1; END"),
+                    },
+                );
+            }
+            schema
+        };
+        for clash in [[("a", "g"), ("b", "g")], [("a", "g"), ("b", "G")]] {
+            let found = check_module_names(&declare(&clash), &d);
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert!(
+                found[0].contains("main.a.") && found[0].contains("main.b."),
+                "{found:?}"
+            );
+            assert!(!accepts(&format!(
+                "CREATE TABLE a(c); CREATE TABLE b(c); \
+                 CREATE TRIGGER {} AFTER INSERT ON a BEGIN SELECT 1; END; \
+                 CREATE TRIGGER {} AFTER INSERT ON b BEGIN SELECT 1; END",
+                clash[0].1, clash[1].1
+            )));
+        }
+        // Negative: other names, one named like a table, and two on one table
+        // are free.
+        let free = declare(&[("a", "g"), ("b", "h"), ("a", "b")]);
+        assert!(check_module_names(&free, &d).is_empty());
+        assert!(accepts(
+            "CREATE TABLE a(c); CREATE TABLE b(c); \
+             CREATE TRIGGER g AFTER INSERT ON a BEGIN SELECT 1; END; \
+             CREATE TRIGGER h AFTER INSERT ON b BEGIN SELECT 1; END; \
+             CREATE TRIGGER b AFTER INSERT ON a BEGIN SELECT 1; END"
         ));
     }
 

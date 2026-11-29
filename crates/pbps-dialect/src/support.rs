@@ -161,6 +161,9 @@ pub const RECORDS: &[Record] = &[
     declared(Postgres, &["view"], Managed),
     declared(SqlServer, &["view"], Managed),
     declared(Sqlite, &["view"], Managed),
+    // Pulled and compared; a plan that would create, change or drop one is
+    // refused (#3093).
+    declared(Sqlite, &["trigger"], Partly),
     declared(Postgres, &["procedure"], Managed),
     declared(SqlServer, &["procedure"], Managed),
     declared(Postgres, &["function"], Managed),
@@ -303,7 +306,12 @@ pub const RECORDS: &[Record] = &[
         MSSQL_CENSUS,
     ),
     // SQLite: what the pull names and leaves out; `validate` refuses what is not built yet.
-    issue(Sqlite, "Triggers", Named, "#2950"),
+    issue(
+        Sqlite,
+        "Triggers: creating, changing and dropping them",
+        Partly,
+        "#3093",
+    ),
     issue(
         Sqlite,
         "Virtual tables (including FTS and R-Tree)",

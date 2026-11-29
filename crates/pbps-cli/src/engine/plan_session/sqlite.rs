@@ -106,6 +106,9 @@ pub(in crate::engine) fn require_transactional_rebuilds(
     changes: &ChangeSet,
     staged: bool,
 ) -> anyhow::Result<()> {
+    // First, so that no later refusal speaks of a trigger as though it were a
+    // view, a staged run's among them.
+    refuse_trigger_changes(changes)?;
     anyhow::ensure!(
         !changes.changes.iter().any(|p| matches!(
             p.change,
@@ -122,6 +125,39 @@ pub(in crate::engine) fn require_transactional_rebuilds(
         );
         Ok(())
     })
+}
+
+/// The refusal of a plan that creates, replaces or drops a trigger: SQLite
+/// triggers are read and compared, and changing one is not built yet (#3093).
+fn trigger_change(id: &pbps_model::ModuleId) -> anyhow::Error {
+    anyhow::anyhow!(
+        "this plan creates, replaces or drops the trigger `{}`, and changing a trigger is not \
+         built yet on SQLite. A rename of a table or column the trigger names replaces it too, \
+         and so does any column rename while the trigger holds a double-quoted name or string, \
+         as SQLite rewrites its text.",
+        id.shown()
+    )
+}
+
+/// [`trigger_change`] for the first change of a plan that touches a trigger.
+fn refuse_trigger_changes(changes: &ChangeSet) -> anyhow::Result<()> {
+    use pbps_model::{Change, ModuleChange as MC, ModuleKind};
+    for planned in &changes.changes {
+        if let Change::Module(MC::CreateModule { id, module } | MC::AlterModule { id, module }) =
+            &planned.change
+            && module.kind == ModuleKind::Trigger
+        {
+            return Err(trigger_change(id));
+        }
+        if let Change::Module(MC::DropModule {
+            id,
+            kind: ModuleKind::Trigger,
+        }) = &planned.change
+        {
+            return Err(trigger_change(id));
+        }
+    }
+    Ok(())
 }
 
 /// Collects every dropped or rebuilt view in `changes` (refusing non-view
@@ -147,12 +183,7 @@ pub(in crate::engine) fn module_dependents_from(
                     id.shown()
                 )
             }
-            pbps_model::ModuleKind::Trigger => {
-                anyhow::bail!(
-                    "SQLite does not support managed triggers yet (`{}`)",
-                    id.shown()
-                )
-            }
+            pbps_model::ModuleKind::Trigger => return Err(trigger_change(&id)),
         }
     }
     Ok(inventory::view_dependents(
@@ -595,6 +626,7 @@ impl PlanSession for Sqlite {
             ValueSource,
         };
         let _ = sqlite_conn(conn)?;
+        refuse_trigger_changes(changes)?;
         for p in &changes.changes {
             if let Change::Module(
                 MC::AlterModule { id, module } | MC::CreateModule { id, module },

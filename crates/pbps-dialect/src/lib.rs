@@ -3216,6 +3216,18 @@ pub trait Dialect {
         true
     }
 
+    /// Whether this engine keeps one namespace for the names of all triggers,
+    /// whichever table each is on, so that two declared triggers may not share a
+    /// name. Names are compared by [`Dialect::fold_ident`].
+    ///
+    /// The default is "no": PostgreSQL keeps a trigger's name per table, and on
+    /// SQL Server a trigger is an object of its table's schema, which the rule
+    /// of [`Dialect::shares_namespace_with_tables`] already holds. SQLite
+    /// keeps one namespace for them in the whole database (measured, #3093).
+    fn trigger_names_are_database_wide(&self) -> bool {
+        false
+    }
+
     /// Whether this engine lets modules of `kind` overload — several objects
     /// of one name, told apart by their argument types.
     ///
@@ -4168,6 +4180,27 @@ pub trait Dialect {
 /// guarantee is not the same as replacing it.
 pub fn check_module_names(schema: &Schema, dialect: &(impl Dialect + ?Sized)) -> Vec<String> {
     let mut problems = Vec::new();
+    if dialect.trigger_names_are_database_wide() {
+        let mut seen: BTreeMap<Cow<'_, str>, &ModuleId> = BTreeMap::new();
+        for id in schema
+            .modules
+            .iter()
+            .filter(|(_, module)| module.kind == ModuleKind::Trigger)
+            .map(|(id, _)| id)
+        {
+            if let Some(first) = seen.insert(dialect.fold_ident(id.name()), id) {
+                problems.push(format!(
+                    "`{first}` and `{id}` are both triggers named `{name}`; {} keeps one \
+                     namespace for all trigger names, so it can hold only one of them, whichever \
+                     tables they are on",
+                    dialect.name(),
+                    name = pbps_model::escape::Escaped(id.name()),
+                    id = id.shown(),
+                    first = first.shown()
+                ));
+            }
+        }
+    }
     // Only the kinds the engine keeps beside tables: the rest have namespaces
     // of their own, where `ModuleId` is already the whole identity.
     let mut shared: BTreeMap<ObjectName, &ModuleId> = BTreeMap::new();
