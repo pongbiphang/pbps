@@ -1702,3 +1702,28 @@ in its success or failure envelope. Catalog warnings never enter saved plans,
 checksums or recorded state, and finding IDs are unrestricted strings in the
 published schema, so no format version changes. Unmanaged policy, probe, hook
 and cleanup warnings retain their separate behavior.
+
+
+<a id="dec-3097-1"></a>
+
+**DEC-3097.1. `plan --db` counts the connected checks that do not apply on one
+line per engine; every other row keeps its own line.** A row whose status is
+`not_applicable` says the check has nothing to do for this plan on this engine:
+on SQLite eleven rows on a plan with no changes, each saying the engine has no
+such step; on PostgreSQL two plan-dependent ones (no partition beside a
+DEFAULT, no numbered column added to an existing table). Printing each one,
+every run, buried the plan under facts nobody can act on. The human output now
+says "N connected checks do not apply to this plan on SQLite (`--format json`
+lists each)", one such line per engine, standing where that engine's first
+such row stood in the contract order the rows are printed in
+(`CONNECTED_CHECK_ORDER`), so a row changing status moves no other line. A row of any other status (`passed`, `listed`, `checked`,
+`deferred`, `unavailable`, `not_attempted`) prints as before, so a check that
+could not run is never folded with one that does not apply, and none reads as
+passed.
+
+The rule is the status, not the engine's name or the wording of a message:
+the same code folds SQLite's rows and PostgreSQL's, and a feature that gains a
+step on an engine leaves the count by changing its row's status. The pointer
+is `--format json`, not `explain --plan`: the rows are a connected answer
+beside the saved plan, not part of it, so a saved plan cannot list them. JSON
+output, the saved plan and its checksum are unchanged.

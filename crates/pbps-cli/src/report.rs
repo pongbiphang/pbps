@@ -1304,6 +1304,53 @@ pub fn offline_plan(
     )
 }
 
+/// The connected-check rows as `plan --db` prints them (#3097).
+///
+/// A row whose status is `not_applicable` says the check does not apply to
+/// this plan on this engine: most say the engine has no step for it at all, a
+/// fact that is the same on every run. Those rows are counted on one line per
+/// engine instead of one line each. Every other row keeps its own line,
+/// whatever its status, so a check that could not run (`unavailable`,
+/// `not_attempted`) is never folded with one that does not apply, and none
+/// reads as passed. The rule is the status, not an engine's name.
+///
+/// The rows are a connected answer beside the saved plan, not part of it, so
+/// `explain --plan` cannot list them; the JSON form of the same command keeps
+/// every row, and the folded line says so.
+pub fn connected_checks(rows: &[crate::engine::ConnectedCheck]) -> String {
+    let folds = |row: &crate::engine::ConnectedCheck| row.status == "not_applicable";
+    let mut out = String::new();
+    // The rows arrive in contract order (`CONNECTED_CHECK_ORDER`), which is
+    // also the order they are printed in: an engine's count stands where its
+    // first folded row stood, so a row changing status moves no other line.
+    let mut counted: Vec<&str> = Vec::new();
+    for row in rows {
+        if !folds(row) {
+            out.push_str(&format!("{}: {}\n", row.name, row.message));
+            continue;
+        }
+        if counted.contains(&row.engine) {
+            continue;
+        }
+        counted.push(row.engine);
+        let count = rows
+            .iter()
+            .filter(|other| folds(other) && other.engine == row.engine)
+            .count();
+        let checks = if count == 1 {
+            "check does"
+        } else {
+            "checks do"
+        };
+        out.push_str(&format!(
+            "{count} connected {checks} not apply to this plan on {} \
+             (`--format json` lists each)\n",
+            row.engine
+        ));
+    }
+    out
+}
+
 pub fn plan(cs: &ChangeSet, names: &PlanNames<'_>) -> String {
     if cs.is_empty() {
         return "No changes.\n".to_owned();
@@ -4099,6 +4146,108 @@ mod tests {
                 assert_eq!(change.table(), Some(&table));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod connected_check_tests {
+    use super::connected_checks;
+    use crate::engine::ConnectedCheck;
+
+    fn row(name: &'static str, engine: &'static str, status: &'static str) -> ConnectedCheck {
+        ConnectedCheck {
+            name,
+            engine,
+            status,
+            message: format!("{name} said {status}"),
+        }
+    }
+
+    #[test]
+    fn rows_that_do_not_apply_are_counted_on_one_line_and_the_rest_keep_theirs() {
+        let rows = [
+            row("permission_support", "SQLite", "not_applicable"),
+            row("module_dependents", "SQLite", "passed"),
+            row("generation_support", "SQLite", "not_applicable"),
+            row("owned_targets", "SQLite", "not_applicable"),
+        ];
+        assert_eq!(
+            connected_checks(&rows),
+            "3 connected checks do not apply to this plan on SQLite \
+             (`--format json` lists each)\n\
+             module_dependents: module_dependents said passed\n"
+        );
+    }
+
+    #[test]
+    fn a_check_that_could_not_run_keeps_its_own_line() {
+        let rows = [
+            row("edition", "SQL Server", "unavailable"),
+            row("operational_cost", "SQL Server", "not_attempted"),
+        ];
+        assert_eq!(
+            connected_checks(&rows),
+            "edition: edition said unavailable\n\
+             operational_cost: operational_cost said not_attempted\n"
+        );
+    }
+
+    #[test]
+    fn a_row_that_turns_from_not_applying_to_unavailable_leaves_the_count_and_shows_its_line() {
+        let mut rows = vec![
+            row("permission_support", "SQLite", "not_applicable"),
+            row("generation_support", "SQLite", "not_applicable"),
+        ];
+        let before = connected_checks(&rows);
+        assert!(before.starts_with("2 connected checks"), "{before}");
+        assert!(!before.contains("generation_support"), "{before}");
+        rows[1] = row("generation_support", "SQLite", "unavailable");
+        let after = connected_checks(&rows);
+        assert_eq!(
+            after,
+            "1 connected check does not apply to this plan on SQLite \
+             (`--format json` lists each)\n\
+             generation_support: generation_support said unavailable\n"
+        );
+    }
+
+    #[test]
+    fn the_count_stands_where_the_first_folded_row_stood() {
+        let rows = [
+            row("permission_support", "SQLite", "passed"),
+            row("drop_blockers", "SQLite", "not_applicable"),
+            row("module_dependents", "SQLite", "passed"),
+            row("logical_slots", "SQLite", "not_applicable"),
+        ];
+        let shown = connected_checks(&rows);
+        let lines: Vec<&str> = shown.lines().collect();
+        assert_eq!(lines.len(), 3, "{shown}");
+        assert!(lines[0].starts_with("permission_support: "), "{shown}");
+        assert!(
+            lines[1].starts_with("2 connected checks do not apply"),
+            "{shown}"
+        );
+        assert!(lines[2].starts_with("module_dependents: "), "{shown}");
+    }
+
+    #[test]
+    fn each_engine_gets_its_own_count_and_no_rows_print_nothing() {
+        assert_eq!(connected_checks(&[]), "");
+        let rows = [
+            row("logical_slots", "PostgreSQL", "not_applicable"),
+            row("permission_support", "SQL Server", "not_applicable"),
+            row("owned_targets", "SQL Server", "not_applicable"),
+        ];
+        let shown = connected_checks(&rows);
+        assert_eq!(shown.lines().count(), 2, "{shown}");
+        assert!(
+            shown.starts_with("1 connected check does not apply to this plan on PostgreSQL"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("2 connected checks do not apply to this plan on SQL Server"),
+            "{shown}"
+        );
     }
 }
 
