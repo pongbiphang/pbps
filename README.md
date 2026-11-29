@@ -17,6 +17,8 @@ out the rest.
 - Tested engine versions, editions and qualification scope:
   [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)
 - Current phase, command surface, open items: [docs/STATUS.md](docs/STATUS.md)
+- Using pbps beside an ORM on SQLite, and keeping the ORM away from pbps's
+  ledger: [docs/ORM.md](docs/ORM.md)
 
 Before the first release, the plan, state and schema-set formats carry no
 compatibility promise.

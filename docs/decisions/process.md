@@ -2290,3 +2290,10 @@ counts it among the shared gate inputs: a PR that changes it cannot present a
 `live-tests.sh` starts on shard zero nor the PostgreSQL runner's fixtures. A
 proof does not repeat a runner's start-up retry (DEC-2875.1); a server that
 crashes while starting fails the proof, which can be recorded again.
+
+<a id="dec-3096-1"></a>
+
+**DEC-3096.1. The ORM guide's test reads the page itself, and the page stays documentation for the gate scope.**
+`docs/ORM.md` tells users how to keep drizzle-kit and Prisma away from pbps's ledger by naming the ledger's tables. A flow test in `crates/pbps-cli/tests/flow_sqlite.rs` reads the page at run time, bootstraps its example and checks those names against the tables pbps creates. It reads the page rather than a copy of its blocks, because the page is what users copy: a copy in the test would pass while the page went stale.
+
+That makes the page the third doc a Rust test reads at run time, beside `docs/STATUS.md` and `docs/ORDERING.md`. The reasoning of DEC-2859.1 holds for it unchanged. The reader is an ordinary `#[test]`, which needs no container and which the non-live gate runs, so a change to the page that breaks it fails there first. The page therefore stays in the documentation class, and the drift test in `scripts/local_gate_scope_test.py` lists it among the known doc reads.
