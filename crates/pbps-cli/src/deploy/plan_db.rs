@@ -3,7 +3,7 @@
 use super::*;
 use crate::engine::PlanSession as _;
 use crate::engine::features::{
-    column_collations, cross_database, data_triggers, filegroups, system_versioning,
+    column_collations, cross_database, data_triggers, extensions, filegroups, system_versioning,
 };
 use pbps_diff::order::finish;
 
@@ -1566,9 +1566,10 @@ pub(super) async fn plan_db_selected(
             changes: extension_changes,
             pins: extension_pins,
             drops: extension_drops,
-        } = dialect
-            .extension_seals(&mut conn, ordered.changes(), manifests, &declared, &resolved.ids)
-            .await?;
+        } = extensions::extension_seals(
+            &dialect, &mut conn, ordered.changes(), manifests, &declared, &resolved.ids,
+        )
+        .await?;
         Ok(Connected::Ordinary(Box::new((
             ordered,
             // The zone this session started in: what every offset-less

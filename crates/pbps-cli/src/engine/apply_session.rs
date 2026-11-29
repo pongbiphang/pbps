@@ -12,7 +12,6 @@ use crate::pins::{Approved, Check};
 use anyhow::Context as _;
 use pbps_dialect::routines::RoutineAdmission;
 
-pub(crate) mod extensions;
 mod mssql;
 mod postgres;
 pub(super) mod sqlite;
@@ -791,19 +790,6 @@ pub(crate) trait ApplySession: Features {
         trusted: &BTreeSet<pbps_model::RoleName>,
         within: pbps_db::TransactionOwner,
     ) -> anyhow::Result<()>;
-    /// The problems with the package state a scratch baseline would assume, one
-    /// sentence each (empty when it holds exactly what `required` names). A
-    /// scratch baseline may assume only package state the scratch actually
-    /// holds. Neutral code refuses with all of them, joined.
-    ///
-    /// Required: whether an engine has packages at all is a fact about it, and
-    /// an empty answer from an engine that was never asked would let a scratch
-    /// stand in for a target whose packages it does not hold.
-    async fn extension_prerequisites(
-        &self,
-        conn: &mut Conn,
-        required: &BTreeMap<pbps_model::ObjectLocalName, pbps_model::Extension>,
-    ) -> anyhow::Result<Vec<String>>;
     /// Reads the potential path of every pinned type, including unchanged
     /// columns, as the roots of the routines a type's input would run. Required,
     /// for the reason of [`Self::replay_type_pins`].

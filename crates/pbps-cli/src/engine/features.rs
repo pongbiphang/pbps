@@ -10,6 +10,7 @@ pub(crate) mod conversions;
 pub(crate) mod cross_database;
 pub(crate) mod data_triggers;
 pub(crate) mod definer_safety;
+pub(crate) mod extensions;
 pub(crate) mod filegroups;
 pub(crate) mod generated_columns;
 pub(crate) mod module_replacement;
@@ -37,6 +38,7 @@ pub(crate) trait Features:
     type DefinerSafety: definer_safety::Feature<Self>;
     type Conversions: conversions::Feature<Self>;
     type TableExpressions: table_expressions::Feature<Self>;
+    type Extensions: extensions::Feature<Self>;
 }
 
 impl Features for pbps_pg::Postgres {
@@ -51,6 +53,7 @@ impl Features for pbps_pg::Postgres {
     type DefinerSafety = definer_safety::Postgres;
     type Conversions = conversions::Postgres;
     type TableExpressions = table_expressions::Postgres;
+    type Extensions = extensions::Postgres;
 }
 
 impl Features for pbps_mssql::Mssql {
@@ -65,6 +68,7 @@ impl Features for pbps_mssql::Mssql {
     type DefinerSafety = definer_safety::Absent;
     type Conversions = conversions::Absent;
     type TableExpressions = table_expressions::Absent;
+    type Extensions = extensions::Absent;
 }
 
 impl Features for pbps_sqlite::dialect::Sqlite {
@@ -79,4 +83,5 @@ impl Features for pbps_sqlite::dialect::Sqlite {
     type DefinerSafety = definer_safety::Sqlite;
     type Conversions = conversions::Sqlite;
     type TableExpressions = table_expressions::Absent;
+    type Extensions = extensions::Absent;
 }

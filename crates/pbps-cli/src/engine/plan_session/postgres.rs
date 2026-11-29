@@ -1362,14 +1362,16 @@ impl PlanSession for pbps_pg::Postgres {
             .filter_map(|(name, _)| Some((recorded_ids.type_uid(name)?.clone(), name.clone())))
             .collect();
         hints.domain_array_holders = pbps_pg::domain_alter::array_holders(conn, &domains).await?;
-        hints.extension_requires =
-            crate::deploy::extension_creates(conn, base, declared, resolved_ids).await?;
-        hints.extension_updates =
-            crate::deploy::extension_update_facts(conn, base, declared, recorded_ids, resolved_ids)
-                .await?;
-        hints.extension_moves =
-            crate::deploy::extension_move_facts(conn, base, declared, recorded_ids, resolved_ids)
-                .await?;
+        features::extensions::read_create_update_move_hints(
+            self,
+            conn,
+            base,
+            declared,
+            recorded_ids,
+            resolved_ids,
+            hints,
+        )
+        .await?;
         // The text search objects the plan would alter in place, and what stands on each.
         let altered = declared
             .search
@@ -1379,9 +1381,14 @@ impl PlanSession for pbps_pg::Postgres {
             .collect();
         hints.search_dependents =
             pbps_pg::search::stale_dependents(conn, &base.search, &altered).await?;
-        hints.extension_drops = crate::deploy::extension_drop_facts(
+        features::extensions::read_drop_hints(
+            self,
             conn,
-            &crate::deploy::retired_extensions(base, declared, recorded_ids, resolved_ids),
+            base,
+            declared,
+            recorded_ids,
+            resolved_ids,
+            hints,
         )
         .await?;
         Ok(())
@@ -1902,25 +1909,6 @@ impl PlanSession for pbps_pg::Postgres {
             pins,
             validation,
             deferred_domain_code,
-        })
-    }
-
-    async fn extension_seals(
-        &self,
-        conn: &mut Conn,
-        changes: &ChangeSet,
-        manifests: crate::rehearsal::connected::Manifests,
-        declared: &Schema,
-        ids: &IdsFile,
-    ) -> anyhow::Result<ExtensionSeals> {
-        let change_pins =
-            crate::deploy::extension_change_pins(conn, changes, &manifests, declared).await?;
-        let pins = crate::deploy::extension_pins(changes, manifests, declared, ids)?;
-        let drops = crate::deploy::extension_drop_pins(conn, changes).await?;
-        Ok(ExtensionSeals {
-            changes: change_pins,
-            pins,
-            drops,
         })
     }
 

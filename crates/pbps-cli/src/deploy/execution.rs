@@ -4,7 +4,10 @@
 use super::*;
 use crate::engine::ApplySession as _;
 use crate::engine::apply_session::Execution;
-use crate::engine::features::{conversions, table_expressions};
+use crate::engine::features::{Features, conversions, table_expressions};
+
+// The extension statement and pin gates already use PostgreSQL's provider.
+type PostgresExtensions = <pbps_pg::Postgres as Features>::Extensions;
 
 /// What this plan implies about the data, asked of the engine (SPEC §7.5).
 ///
@@ -443,17 +446,12 @@ pub(crate) async fn vet_before_extension(
         ExtensionPhase::Update { from } | ExtensionPhase::SetSchema { from } => {
             let pin = sealed_change(plan, extension, "vetted")?;
             let moving = matches!(extension.phase, ExtensionPhase::SetSchema { .. });
-            crate::engine::apply_session::extensions::vet_before_change(
-                conn,
-                extension.name.raw(),
-                pin,
-                from,
-                moving,
-            )
-            .await
-            .map_err(|error| {
-                anyhow::Error::new(error).context("nothing was changed and nothing was recorded")
-            })
+            PostgresExtensions::vet_before_change(conn, extension.name.raw(), pin, from, moving)
+                .await
+                .map_err(|error| {
+                    anyhow::Error::new(error)
+                        .context("nothing was changed and nothing was recorded")
+                })
         }
     }
 }
@@ -493,17 +491,12 @@ pub(crate) async fn vet_after_extension(
         ExtensionPhase::Update { .. } | ExtensionPhase::SetSchema { .. } => {
             let pin = sealed_change(plan, extension, "confirmed")?;
             let moving = matches!(extension.phase, ExtensionPhase::SetSchema { .. });
-            crate::engine::apply_session::extensions::confirm_changed(
-                conn,
-                extension.name.raw(),
-                pin,
-                moving,
-            )
-            .await
-            .map_err(|error| {
-                anyhow::Error::new(error)
-                    .context("the change was rolled back and nothing was recorded")
-            })
+            PostgresExtensions::confirm_changed(conn, extension.name.raw(), pin, moving)
+                .await
+                .map_err(|error| {
+                    anyhow::Error::new(error)
+                        .context("the change was rolled back and nothing was recorded")
+                })
         }
     }
 }
@@ -526,7 +519,7 @@ pub(super) async fn vet_installed_extension(
                 installed.name.shown()
             )
         })?;
-    crate::engine::apply_session::extensions::vet(conn, installed.name.raw(), &pin.manifest)
+    PostgresExtensions::vet(conn, installed.name.raw(), &pin.manifest)
         .await
         .map_err(|error| {
             anyhow::Error::new(error)
@@ -551,7 +544,7 @@ pub(crate) async fn vet_before_extension_drop(
                 dropped.name.shown()
             )
         })?;
-    crate::engine::apply_session::extensions::vet_before_drop(conn, dropped.name.raw(), pin)
+    PostgresExtensions::vet_before_drop(conn, dropped.name.raw(), pin)
         .await
         .map_err(|error| {
             anyhow::Error::new(error).context("nothing was dropped and nothing was recorded")
@@ -565,7 +558,7 @@ pub(super) async fn confirm_extension_dropped(
     conn: &mut Conn,
     dropped: &pbps_dialect::ExtensionStatement,
 ) -> anyhow::Result<()> {
-    crate::engine::apply_session::extensions::confirm_dropped(conn, dropped.name.raw())
+    PostgresExtensions::confirm_dropped(conn, dropped.name.raw())
         .await
         .map_err(|error| {
             anyhow::Error::new(error).context("the drop was rolled back and nothing was recorded")
@@ -588,9 +581,8 @@ pub(crate) async fn recheck_extension_creates(
             .iter()
             .map(|p| p.name.raw().to_owned())
             .collect();
-        let mut problems =
-            crate::engine::apply_session::extensions::drop_problems(conn, &names).await?;
-        let held = crate::engine::apply_session::extensions::installed(conn).await?;
+        let mut problems = PostgresExtensions::drop_problems(conn, &names).await?;
+        let held = PostgresExtensions::installed(conn).await?;
         for pin in &plan.extension_drops {
             if held
                 .get(pin.name.raw())
@@ -634,16 +626,10 @@ pub(crate) async fn recheck_extension_creates(
             .iter()
             .map(|p| (p.name.raw().to_owned(), p.definition.clone()))
             .collect();
-        let mut problems =
-            crate::engine::apply_session::extensions::update_problems(conn, &updates, &creating)
-                .await?;
+        let mut problems = PostgresExtensions::update_problems(conn, &updates, &creating).await?;
         problems.extend(
-            crate::engine::apply_session::extensions::move_problems(
-                conn,
-                &moves,
-                &updates.keys().cloned().collect(),
-            )
-            .await?,
+            PostgresExtensions::move_problems(conn, &moves, &updates.keys().cloned().collect())
+                .await?,
         );
         anyhow::ensure!(
             problems.is_empty(),
@@ -654,7 +640,7 @@ pub(crate) async fn recheck_extension_creates(
     if plan.extension_pins.is_empty() {
         return Ok(());
     }
-    let target = crate::engine::apply_session::extensions::target(conn).await?;
+    let target = PostgresExtensions::target(conn).await?;
     let pinned: BTreeMap<String, pbps_model::Extension> = plan
         .extension_pins
         .iter()
@@ -664,12 +650,7 @@ pub(crate) async fn recheck_extension_creates(
         .extension_pins
         .iter()
         .flat_map(|p| {
-            crate::engine::apply_session::extensions::create_problems(
-                &target,
-                p.name.raw(),
-                &p.definition,
-                &pinned,
-            )
+            PostgresExtensions::create_problems(&target, p.name.raw(), &p.definition, &pinned)
         })
         .collect();
     anyhow::ensure!(

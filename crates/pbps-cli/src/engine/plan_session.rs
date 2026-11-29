@@ -890,25 +890,6 @@ pub(crate) trait PlanSession: Features {
         Ok(DeclaredTypes::default())
     }
 
-    /// The sealed evidence of each package change the plan makes: the
-    /// manifests the rehearsal read, the versions an update walks, and what a
-    /// drop reaches (DEC-2447.6, DEC-2447.10). Reads the target and consumes the
-    /// manifests, since a create the rehearsal did not capture is refused.
-    ///
-    /// Nothing when the plan changes no package; refuses when it does and the
-    /// engine has no packages.
-    async fn extension_seals(
-        &self,
-        _conn: &mut Conn,
-        changes: &ChangeSet,
-        _manifests: crate::rehearsal::connected::Manifests,
-        _declared: &Schema,
-        _ids: &IdsFile,
-    ) -> anyhow::Result<ExtensionSeals> {
-        defaults::extension_seals(self.name(), changes)?;
-        Ok(ExtensionSeals::default())
-    }
-
     /// Holds the pins the plan expects its own packages to bring to the
     /// manifests the rehearsal found (DEC-2447.12).
     ///
@@ -1709,18 +1690,6 @@ pub(crate) mod defaults {
         anyhow::ensure!(
             !tightens_a_domain(changes),
             "{engine} has no step that reads what a tightened domain validates"
-        );
-        Ok(())
-    }
-
-    /// The package changes `Change::Extension(_)` names.
-    pub(crate) fn extension_seals(engine: &str, changes: &ChangeSet) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            !changes
-                .changes
-                .iter()
-                .any(|p| matches!(p.change, pbps_model::Change::Extension(_))),
-            "{engine} has no step that seals the packages a plan creates, updates, moves or drops"
         );
         Ok(())
     }
@@ -2816,8 +2785,7 @@ mod tests {
     }
 
     #[test]
-    fn declared_domain_code_a_declared_type_a_tightened_domain_and_a_package_are_refused_by_their_defaults()
-     {
+    fn declared_domain_code_is_refused_by_the_scratch_default() {
         defaults::domain_code(THIRD, &ChangeSet::default()).unwrap();
         let domain = |default: Option<&str>| {
             plan(vec![pbps_model::Change::Type(
@@ -2838,23 +2806,6 @@ mod tests {
         assert!(message.contains("declared domain"), "{message}");
         // Negative: a domain with no code is not vetted on the scratch.
         defaults::domain_code(THIRD, &domain(None)).unwrap();
-        let ext = plan(vec![pbps_model::Change::Extension(
-            pbps_model::ExtensionChange::DropExtension {
-                uid: uid(pbps_model::UidKind::Extension, "cube"),
-                name: "cube".into(),
-                definition: pbps_model::Extension {
-                    schema: "public".into(),
-                    version: "1".into(),
-                },
-                requirers: Default::default(),
-                releases: Default::default(),
-                index_releases: Default::default(),
-                search_releases: Default::default(),
-            },
-        )]);
-        let message = refusal(defaults::extension_seals(THIRD, &ext));
-        assert!(message.contains("packages"), "{message}");
-        defaults::extension_seals(THIRD, &ChangeSet::default()).unwrap();
     }
 
     #[test]

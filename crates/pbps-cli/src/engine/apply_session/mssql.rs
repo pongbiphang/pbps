@@ -266,18 +266,6 @@ impl ApplySession for pbps_mssql::Mssql {
     ) -> anyhow::Result<Vec<pbps_model::RoleName>> {
         Ok(Vec::new())
     }
-    /// SQL Server has no packages: nothing is required of an empty set, and a
-    /// declared one is refused by name rather than read as satisfied.
-    async fn extension_prerequisites(
-        &self,
-        _conn: &mut Conn,
-        required: &BTreeMap<pbps_model::ObjectLocalName, pbps_model::Extension>,
-    ) -> anyhow::Result<Vec<String>> {
-        if required.is_empty() {
-            return Ok(Vec::new());
-        }
-        anyhow::bail!("PostgreSQL extension prerequisites are unsupported on SQL Server")
-    }
     async fn role_drop_facts(
         &self,
         conn: &mut Conn,

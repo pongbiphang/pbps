@@ -14,6 +14,7 @@
 pub mod connected;
 
 use crate::engine::ApplySession as _;
+use crate::engine::features::extensions;
 use anyhow::Context as _;
 
 use pbps_db::Conn;
@@ -393,7 +394,7 @@ pub async fn rehearse_in<D: pbps_cli::resolver::server::PlanningDialect>(
     }
     let selected = crate::engine::apply_session::selected(conn.driver());
     let problems = pbps_cli::with_plan_dialect!(&selected, |session| {
-        session.extension_prerequisites(conn, &standing).await?
+        extensions::extension_prerequisites(session, conn, &standing).await?
     });
     anyhow::ensure!(problems.is_empty(), "{}", problems.join("; "));
     if !created.is_empty() {
