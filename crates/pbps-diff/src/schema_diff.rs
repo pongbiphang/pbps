@@ -664,6 +664,17 @@ pub(crate) fn diff_partial_rebuilding(
         &changes,
         &mut errs,
     );
+    errs.extend(
+        dialect
+            .stale_names(base.schema, declared.schema, &changes)
+            .into_iter()
+            .map(|stale| DiffError::TriggerKeepsRemovedName {
+                trigger: stale.module,
+                name: stale.name,
+                removal: stale.removal,
+                object: stale.object,
+            }),
+    );
     refuse_temporal_changes(base, declared, &changes, &mut errs);
     refuse_unjoinable_foreign_keys(declared.schema, dialect, &changes, &mut errs);
     refuse_rows_referencing_late_inserts(declared, &changes, &mut errs);

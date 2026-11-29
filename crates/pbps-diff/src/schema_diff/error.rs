@@ -509,4 +509,22 @@ pub enum DiffError {
         table: TableName,
         columns: Vec<ColumnName>,
     },
+
+    /// A trigger the declarations keep that would name something the plan
+    /// removes, on an engine that accepts the change and fails later
+    /// ([`Dialect::stale_names`]). Nothing the trigger names or is on has the
+    /// name afterwards (DEC-3093.6).
+    #[error(
+        "the trigger `{}` would still name `{}`, and this plan {removal} `{object}`: no table or view \
+         the trigger names or is on has that name afterwards. SQLite would keep the trigger and \
+         fail later, so restate or drop it in the same change (DEC-3093.6)",
+        .trigger.shown(),
+        pbps_model::escape::Escaped(.name),
+    )]
+    TriggerKeepsRemovedName {
+        trigger: ModuleId,
+        name: String,
+        removal: &'static str,
+        object: String,
+    },
 }

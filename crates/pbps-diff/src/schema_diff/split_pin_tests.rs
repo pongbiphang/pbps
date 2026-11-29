@@ -1193,6 +1193,15 @@ fn every_refusal() -> Vec<DiffError> {
             table: t(),
             columns: vec!["a".into(), "b".into()],
         },
+        DiffError::TriggerKeepsRemovedName {
+            trigger: ModuleId::Trigger {
+                on: name("app.t"),
+                name: "g".into(),
+            },
+            name: "b".into(),
+            removal: "drops the column",
+            object: "app.t.b".into(),
+        },
     ]
 }
 
@@ -1386,11 +1395,15 @@ fn pinned(error: &DiffError) -> (usize, &'static str) {
             45,
             r#"app.t has a baseline primary key with 2 columns (["a", "b"]); pbps matches data rows only on a single-column key"#,
         ),
+        DiffError::TriggerKeepsRemovedName { .. } => (
+            46,
+            r#"the trigger `app.t.g` would still name `b`, and this plan drops the column `app.t.b`: no table or view the trigger names or is on has that name afterwards. SQLite would keep the trigger and fail later, so restate or drop it in the same change (DEC-3093.6)"#,
+        ),
     }
 }
 
 /// The count of variants of [`DiffError`]: the arms of [`pinned`] number them from zero.
-const REFUSALS: usize = 46;
+const REFUSALS: usize = 47;
 
 #[test]
 fn every_refusal_says_exactly_what_it_said_and_every_variant_is_built() {

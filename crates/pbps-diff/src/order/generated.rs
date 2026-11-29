@@ -661,6 +661,7 @@ pub fn risks(
 ) -> Vec<BTreeSet<RiskClass>> {
     use pbps_model::plan_names::{At, Holder, PlanNames};
 
+    let restating = dialect.ungates_a_restated_trigger();
     let history = cs
         .changes
         .iter()
@@ -670,7 +671,14 @@ pub fn risks(
                 Change::Table(TableChange::CreateTable { .. })
                     | Change::Policy(PolicyChange::DropPolicy { .. })
                     | Change::Policy(PolicyChange::CreatePolicy { .. })
-            )
+            ) || restating
+                && matches!(
+                    p.change,
+                    Change::Module(ModuleChange::DropModule {
+                        id: ModuleId::Trigger { .. },
+                        ..
+                    })
+                )
         })
         .then(|| PlanNames::of(&cs.changes, ids));
     let (names, unreadable_history) = match history {
@@ -713,6 +721,12 @@ pub fn risks(
         }
     }
     let replacements: BTreeSet<_> = dropped.intersection(&installed).cloned().collect();
+    // Unreadable history cannot prove a restatement, so the drop keeps its
+    // gate.
+    let restated = match &names {
+        Some(names) if restating => restated_triggers(cs, names, dialect),
+        Some(_) | None => BTreeSet::new(),
+    };
     let first_write = first_writes(cs, names.as_ref());
     let sources = creation_sources(cs, names.as_ref(), &first_write);
     let installations: BTreeSet<_> = cs
@@ -850,7 +864,71 @@ pub fn risks(
             {
                 risks.extend([RiskClass::Revoke, RiskClass::RowSecurity]);
             }
+            if restated.contains(&at) {
+                risks.remove(&RiskClass::Destructive);
+            }
             risks
+        })
+        .collect()
+}
+
+/// The positions of the trigger drops that a later create restates (#3093,
+/// design §7): the same name, as the engine folds it, on the same table. The
+/// table is held by identity, so a rename between the two does not part them,
+/// while a trigger moved to another table, or a table's name passing to
+/// another table (DEC-1118.1), is a drop. A view has no identity; its name is
+/// what it is.
+fn restated_triggers(
+    cs: &ChangeSet,
+    names: &pbps_model::plan_names::PlanNames<'_>,
+    dialect: &(impl Dialect + ?Sized),
+) -> BTreeSet<usize> {
+    use pbps_model::plan_names::{At, Holder};
+
+    let holder = |on: &pbps_model::ObjectName, at| {
+        let table = TableName::new(on.schema.clone(), on.name.clone());
+        names.holder(&table, At::Before(at))
+    };
+    let same = |a: &str, b: &str| dialect.fold_ident(a) == dialect.fold_ident(b);
+    cs.changes
+        .iter()
+        .enumerate()
+        .filter_map(|(at, dropped)| {
+            let Change::Module(ModuleChange::DropModule {
+                id: ModuleId::Trigger { on, name },
+                ..
+            }) = &dropped.change
+            else {
+                return None;
+            };
+            cs.changes
+                .iter()
+                .enumerate()
+                .skip(at + 1)
+                .any(|(later, created)| {
+                    let Change::Module(ModuleChange::CreateModule {
+                        id:
+                            ModuleId::Trigger {
+                                on: new_on,
+                                name: new_name,
+                            },
+                        ..
+                    }) = &created.change
+                    else {
+                        return false;
+                    };
+                    same(name, new_name)
+                        && match (holder(on, at), holder(new_on, later)) {
+                            (Holder::Tracked(was), Holder::Tracked(is)) => was == is,
+                            (
+                                Holder::Unmanaged | Holder::Vacant,
+                                Holder::Unmanaged | Holder::Vacant,
+                            ) => same(&on.name, &new_on.name),
+                            (Holder::Tracked(_), Holder::Unmanaged | Holder::Vacant)
+                            | (Holder::Unmanaged | Holder::Vacant, Holder::Tracked(_)) => false,
+                        }
+                })
+                .then_some(at)
         })
         .collect()
 }

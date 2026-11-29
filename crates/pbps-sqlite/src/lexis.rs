@@ -519,6 +519,41 @@ pub fn names_or_quotes(text: &str, name: &str, same: impl Fn(&str, &str) -> bool
     named(text, name, same, true)
 }
 
+/// Whether the code of `text` writes `name` as a quoted name (`"…"`, `` `…` ``
+/// or `[…]`) or as a bare word right after a `.`, which neither white space nor
+/// a comment parts from it. For a name that is also a word the syntax writes
+/// bare, such as `END`.
+#[must_use]
+pub fn names_quoted_or_qualified(
+    text: &str,
+    name: &str,
+    same: impl Fn(&str, &str) -> bool,
+) -> bool {
+    let mut after_dot = false;
+    pieces(text).iter().any(|piece| match piece {
+        Piece::Comment(_) => false,
+        Piece::Quoted(run) => {
+            after_dot = false;
+            named(run, name, &same, false)
+        }
+        Piece::Code(code) => {
+            let mut rest = code.trim_start_matches(is_space);
+            while let Some(first) = rest.chars().next() {
+                let word = rest
+                    .find(|c| !crate::ident::identifier_continues(c))
+                    .unwrap_or(rest.len());
+                if word > 0 && after_dot && same(&rest[..word], name) {
+                    return true;
+                }
+                after_dot = word == 0 && first == '.';
+                let past = if word > 0 { word } else { first.len_utf8() };
+                rest = rest[past..].trim_start_matches(is_space);
+            }
+            false
+        }
+    })
+}
+
 /// Whether the code of `text` holds a `*`: a result or an argument that takes
 /// every column there is (`SELECT *`, `t.*`), or a multiplication, which the
 /// scan cannot tell from it without the grammar.
@@ -553,6 +588,35 @@ fn named(text: &str, name: &str, same: impl Fn(&str, &str) -> bool, strings: boo
 mod tests {
     use super::*;
     use crate::tests::{Fresh, accepts};
+
+    #[test]
+    fn a_name_is_found_quoted_or_after_a_dot_and_nowhere_else() {
+        let finds =
+            |text: &str| names_quoted_or_qualified(text, "end", |a, b| a.eq_ignore_ascii_case(b));
+        for text in [
+            "SELECT \"end\"",
+            "SELECT `END`",
+            "SELECT [end]",
+            "SELECT new.end",
+            "SELECT t . /* c */\n -- d\n end",
+            "SELECT \"t\".end",
+        ] {
+            assert!(finds(text), "{text}");
+        }
+        // Negative: bare, in a string or a comment, a longer word, and a bare
+        // word that only follows one after a dot.
+        for text in [
+            "BEGIN SELECT 1; END",
+            "SELECT 'end'",
+            "SELECT 1 /* new.end */",
+            "SELECT t.ends",
+            "SELECT t.a END",
+            "SELECT end.a",
+            "SELECT t.\"a\" END",
+        ] {
+            assert!(!finds(text), "{text}");
+        }
+    }
 
     /// View bodies, with whether SQLite runs a second statement in them (a
     /// table named `smuggled` appears). Each way a `;` can be hidden, and each

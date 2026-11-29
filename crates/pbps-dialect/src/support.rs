@@ -161,8 +161,7 @@ pub const RECORDS: &[Record] = &[
     declared(Postgres, &["view"], Managed),
     declared(SqlServer, &["view"], Managed),
     declared(Sqlite, &["view"], Managed),
-    // Pulled and compared; a plan that would create, change or drop one is
-    // refused (#3093).
+    // Held but for what the row of the SQLite table below names (#3093).
     declared(Sqlite, &["trigger"], Partly),
     declared(Postgres, &["procedure"], Managed),
     declared(SqlServer, &["procedure"], Managed),
@@ -308,9 +307,9 @@ pub const RECORDS: &[Record] = &[
     // SQLite: what the pull names and leaves out; `validate` refuses what is not built yet.
     issue(
         Sqlite,
-        "Triggers: creating, changing and dropping them",
+        "Triggers: a name an undeclared one holds, and rehearsing `UPDATE OF rowid`",
         Partly,
-        "#3093",
+        "#3062; #3019",
     ),
     issue(
         Sqlite,

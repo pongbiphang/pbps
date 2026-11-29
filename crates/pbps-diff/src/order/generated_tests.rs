@@ -1188,6 +1188,42 @@ fn policy_replacement_follows_table_uid_across_rename_but_not_name_reuse() {
     }
 }
 
+/// Only a dialect that says so reads a trigger's drop and create as a
+/// restatement; elsewhere every module drop stays destructive.
+#[test]
+fn a_dialect_that_does_not_restate_triggers_keeps_a_remade_triggers_drop_destructive() {
+    let id = ModuleId::Trigger {
+        on: "app.t".parse().unwrap(),
+        name: "g".into(),
+    };
+    let mut ids = IdsFile::default();
+    ids.tables
+        .insert("t_aaaaaa".parse().unwrap(), "app.t".parse().unwrap());
+    let remade = ChangeSet {
+        changes: [
+            Change::Module(ModuleChange::DropModule {
+                id: id.clone(),
+                kind: ModuleKind::Trigger,
+            }),
+            Change::Module(ModuleChange::CreateModule {
+                id,
+                module: Box::new(Module {
+                    kind: ModuleKind::Trigger,
+                    description: None,
+                    definition: "AFTER INSERT ON app.t EXECUTE FUNCTION app.f()".into(),
+                    options: Default::default(),
+                }),
+            }),
+        ]
+        .map(PlannedChange::new)
+        .into(),
+    };
+    assert_eq!(
+        super::risks(&remade, &ids, &pbps_dialect::MinimalDialect),
+        vec![[RiskClass::Destructive].into(), Default::default()]
+    );
+}
+
 fn with_retired_column_conversion(mut ids: IdsFile) -> IdsFile {
     let retired: Uid = "c_299301".parse().unwrap();
     ids.tombstones.insert(

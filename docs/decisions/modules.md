@@ -2604,3 +2604,75 @@ Rejected:
 - Recording the rewritten text. The declaration would differ from the database until edited by hand, and the edit could not be planned.
 
 Pinned by `creating_changing_or_dropping_a_trigger_is_refused_as_not_built_naming_it`, `a_trigger_is_torn_down_by_a_rename_that_rewrites_it_and_by_nothing_else`, `a_plan_that_would_create_change_or_drop_a_trigger_is_refused_before_anything_runs` and `a_rename_a_declared_trigger_names_is_refused_at_the_plan_and_another_applies`.
+
+<a id="dec-3093-4"></a>
+
+**DEC-3093.4. A SQLite trigger is created, changed and dropped as a view is, and only a drop nobody restates is destructive (#3093, PR 2 of 3).** This lifts DEC-3093.3, whose tests are replaced by the ones named here and below. An edit is `DROP TRIGGER` and `CREATE TRIGGER` in the plan's one transaction, so no write runs without the trigger. The emitter writes `CREATE TRIGGER main."g" <definition>`; the engine stores `CREATE TRIGGER "g" <definition>` (measured), which reads back as declared.
+
+- **Risk.** A create and an edit are in no gated class. A drop is `destructive`, as every module drop already is. A plan that makes a trigger again around a change writes a drop and a create, so on SQLite the differ takes `destructive` off a drop that a later create restates: the same name (ASCII case folded) on the same table. The table is held by identity, so a table rename between the two keeps them a pair. A trigger moved to another table, a table's name passing to another table (DEC-1118.1) and a history that cannot be read keep the gate. A view has no identity, so a trigger on one is paired by the view's name. `Dialect::ungates_a_restated_trigger` is `false` by default: PostgreSQL and SQL Server plans are as they were.
+- **Summary line.** A trigger's create is shown as `+ create trigger (runs on writes to its table or view from now on)` on **every engine**, PostgreSQL and SQL Server among them, since a new trigger acts unasked on all three.
+- **Staged.** `--staged` refuses a plan that edits a trigger or drops and creates one of a name, by name: writes between the two commits would run without it. A renamed table gives its triggers other identities, so the check pairs by name and not by identity.
+- **A name an undeclared trigger holds** is not compared when planning (#3062, PR 3). The rehearsal refuses the plan, since the create fails on the copy; with `--no-rehearse` the create fails at apply inside the plan's transaction and nothing is changed.
+
+Rejected:
+
+- Gating a restatement. A column rename would then ask for `--allow destructive` for a trigger nothing was lost of.
+- Writing a restatement as one `AlterModule`. It runs after the table changes, and the old trigger has to be gone before them.
+
+Pinned by `a_trigger_is_created_dropped_and_edited_on_the_engine_and_reads_back_as_declared`, `a_trigger_drop_is_destructive_and_a_restated_one_is_not`, `a_dialect_that_does_not_restate_triggers_keeps_a_remade_triggers_drop_destructive`, `a_created_triggers_line_says_it_runs_on_writes_and_no_other_line_does`, `a_staged_run_refuses_a_trigger_made_again_under_another_identity`, `a_trigger_is_edited_dropped_and_created_through_the_gate` and `a_trigger_name_nobody_declares_but_the_file_holds_is_refused_by_the_rehearsal_and_else_at_apply`.
+
+<a id="dec-3093-5"></a>
+
+**DEC-3093.5. A trigger is made again around a change where a measurement shows the engine drops it, rewrites it or refuses the change over its old text; only for a refusal is an unedited one naming what the plan drops for good left standing (#3093).** The differ's schema-bound teardown holds the rules, and the create that follows states the declared text. The order among the module classes is the one every engine has: a trigger is created after its table and after the views it is on or names, and dropped before them.
+
+| Measured on the bundled 3.54.1 | The trigger that is made again |
+|---|---|
+| Dropping a view drops the triggers on it | every kept one on a view that is altered, dropped or torn down |
+| **Rewrite:** a table rename rewrites each trigger naming the table; one that reaches it through a view is left alone | one that names the table |
+| **Rewrite:** a column rename rewrites a trigger reaching the column; through a view the engine refuses the rename instead | one that reaches the table, directly or through views, and names the column |
+| **Rewrite:** a column rename **and a column drop** rewrite a double-quoted string, in every trigger, to a single-quoted one; no other statement does | every one holding a double-quoted run, for either |
+| **Refusal:** a column drop is refused for a trigger that reads the column, directly or through a view | one that reaches the table and names the column, but for the exception below |
+| **Refusal:** while a trigger names a table or view that is not there, a table rename, a column rename and a column drop fail on every table; no other statement does | beside such a statement, one reading a view the plan takes down and makes again, but for the exception below |
+
+- **An edited trigger** (its declared text differs from the base, as the differ compares them) comes down before every table rename, column rename and column drop, whatever it reads, and its new text is created after them. Its old text may fail such a statement or be rewritten by it, in ways a scan cannot see: it may have been broken before the plan. The user wrote the new text, so it is what counts.
+- **An unedited trigger** comes down by the table above.
+- **A rewrite is certain**, so an unedited trigger the engine rewrites is made again whatever it names, one naming a column the same plan drops for good among them: the rewrite is certain where the breakage is only a "may". If it does mean what goes, the rehearsal refuses the restated text, but for a bare double-quoted name (DEC-3093.6); without the rehearsal it applies with it.
+- **The one exception** is among the refusals: an unedited trigger that nothing rewrites and that names a column, table or view the plan drops for good is not made again. The engine judges it, and refuses a statement that reads what goes, in the plan's transaction, but for the cases DEC-3093.6 lists. A table or view is given back by one of its name; a column by its table (dropped and added again), or, for a trigger that reaches the table only through views, by a view over it whose declared text names the column. Any mention counts, in a string or as a word of the syntax too, since the text is the one the engine holds. A rename drops nothing for good.
+- **Around a rename** an unedited trigger whose declaration did not follow the new name is made again as declared. The rehearsal refuses the plan where the trigger no longer compiles; without it the plan applies with the stale text, and the next write that fires it fails (DEC-3093.6).
+- The scan is lexical, so it also takes down a sound trigger that only spells a name the same, one that sets a column dropped and added again, and one holding a double-quoted name the engine leaves alone. Made again it is what it was, and in no gated class.
+- A trigger on a view is made again whatever it names, since SQLite drops it with the view: left alone, it would be gone.
+- The order check is told only of the triggers a view takes with it. The other rules depend on the whole plan, and the module classes already put every drop first.
+- A declared trigger that only reads an edited view stands through its replacement, so the connected view-dependent check leaves it alone and takes the ones on the view; an undeclared one on or reading the view refuses the plan, since the plan can make neither again.
+
+Rejected:
+
+- Leaving a trigger the engine rewrites, by a rename or by a quoted string, also where a drop may break it. The rehearsal reads the rewrite as a spelling difference, so a plan is written that never applies: the apply refuses text the plan did not write, says another session changed the file, and records a failed ledger entry (measured).
+- Leaving an edited trigger's old text standing where its new text names what goes. A trigger moved from `t.b` to `u.b` would then need a plan for the edit and another for the drop.
+- Making an unedited trigger again around a drop for good. One that meant what goes is then applied broken, and with no rehearsal nothing says so.
+- Making every trigger that reads a changed view or table again. Most stand, and each drop and create is a statement a reviewer reads.
+
+Pinned by `catalog::tests::triggers` (the measurements), the trigger tests of `ordering`, `emit::tests::triggers` (among them `an_edited_trigger_comes_down_before_every_statement_its_old_text_may_break`, `a_kept_trigger_a_rename_may_rewrite_is_made_again_as_declared`, `a_trigger_reading_a_view_a_renamed_table_replaces_is_made_again`, `a_kept_trigger_that_may_mean_what_is_removed_is_left_for_the_engine_to_refuse` and `a_column_named_like_a_syntax_word_is_held_by_an_unedited_trigger_and_not_by_an_edited_one`), `a_trigger_left_with_a_column_the_plan_drops_is_refused_and_nothing_changes`, `a_trigger_a_column_drop_rewrites_is_made_again_though_it_names_the_column` and `a_rename_a_kept_trigger_did_not_follow_is_refused_by_the_rehearsal`.
+
+<a id="dec-3093-6"></a>
+
+**DEC-3093.6. A plan is refused when a trigger it keeps would name something it removes and nothing the trigger reaches still has the name (#3093).** SQLite accepts a drop of an `UPDATE OF` column (the trigger never fires for it again), and of a column or table that a body writes (the next write fails). One rule covers every kept declared trigger, edited or not. It is refused when its declared text names a removed column, table or view (for a column, the text names its table or the trigger is on it), and after the plan no table or view the text names, or the trigger is on, has that name. A view counts as having any name, as the model holds no view columns. Renames are removals of the old name, which is how a declaration that does not carry the new one is refused. The refusal is the differ's, so a plan made without a database has it.
+
+- **How a text names it.** Never in a string, or a literal `'open'` would refuse the drop of a column `open`. A name that trigger syntax also writes (`BEGIN`, `END`, `FOR`, `EACH`, `ROW`, `OF`, `BEFORE`, `AFTER`, `INSTEAD`, `OLD`, `NEW`) counts only quoted or after a `.`: every trigger writes `END`, so no edit could get a drop of a column `end` through. A bare use of such a name is left to the engine and the rehearsal.
+- A newly declared trigger, and one the same change drops, are not asked.
+- **What the rule cannot judge** is a name something the trigger reaches still holds. The rehearsal compiles a write of every kind against every trigger (DEC-2950.16) and refuses a plan that leaves one failing to compile. With `--no-rehearse`, and in a plan made offline, what happens follows DEC-3093.5. A trigger the engine rewrites, around a rename or for a quoted string, is made again as declared, and applies with whatever stale name that text holds. An unedited one nothing rewrites, left standing beside a drop, makes the engine refuse the statement that reads what goes, at the apply, with nothing changed.
+- **Two cases the engine lets by** (measured): a table dropped after every statement that checks the schema, which is where a plan's table drops come, and a column the trigger only writes (`UPDATE .. SET`, a column list of `INSERT`). Without the rehearsal they apply, and the next write fails.
+- **One case nothing reports** (measured): a column the trigger reads only as a bare double-quoted name, `SELECT "b" FROM t`, while something it reaches still holds the name. Once the column is dropped or renamed, SQLite reads the quotes as a string, so the engine and the rehearsal both accept the trigger, and it writes the string where it wrote the column. A qualified one, `t."b"`, fails to compile and is refused as above.
+- **The connected drop check** no longer reports a declared trigger. It refused every drop a trigger might read, so it refused the plans the rule above accepts. An undeclared trigger still refuses the drop it may read, a `*` counted.
+
+Rejected:
+
+- Refusing every declared trigger that names the removed name. One that rightly uses `u.b` could then never pass a drop of `t.b` in one plan.
+- Treating an unchanged trigger more strictly than an edited one. A correct trigger would have to be edited for no reason.
+
+Pinned by `dropping_a_column_a_kept_trigger_names_is_refused_naming_both`, `dropping_a_table_or_view_a_kept_trigger_names_is_refused`, `a_rename_whose_trigger_keeps_the_old_name_is_refused_naming_both`, `a_name_something_the_trigger_reaches_still_holds_is_left_to_the_rehearsal`, `a_removed_name_that_trigger_syntax_writes_counts_only_quoted_or_qualified`, `a_dropped_table_or_a_written_column_is_taken_by_the_engine_and_reported_by_the_rehearsal`, `a_stale_name_the_differ_cannot_judge_is_refused_by_the_rehearsal`, `a_double_quoted_name_that_goes_becomes_a_string_nothing_reports`, `a_rename_a_kept_trigger_did_not_follow_is_refused_by_the_rehearsal` and `a_column_drop_applies_beside_the_drop_of_the_trigger_that_reads_it`.
+
+<a id="dec-3093-7"></a>
+
+**DEC-3093.7. `validate` holds a trigger to what it is on (#3093, #3158).** SQLite takes `INSTEAD OF` only on a view and `BEFORE`, `AFTER` or no timing only on a table, and takes an `UPDATE OF` column the table does not have, with a trigger that never fires for it (all measured). Both need the whole schema, so a new `Dialect::validate_module_in_schema` reads the head of the definition and refuses each by name. The rowid's three names are columns of the list. A view's columns are not in the model, so a trigger on a view has its list unchecked. The completeness port now ends a `--` comment that runs to the end of the text in the state it follows, as `complete.c` does (#3159); no declaration is judged differently.
+
+Pinned by `a_trigger_timing_that_its_target_kind_does_not_take_is_refused_by_name`, `an_update_of_column_the_table_does_not_have_is_refused_by_name`, `a_triggers_head_gives_its_timing_and_the_columns_of_update_of` and `a_line_comment_that_runs_to_the_end_keeps_the_state_it_follows`.

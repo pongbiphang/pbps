@@ -1221,6 +1221,12 @@ fn a_reader_is_found_whatever_its_ascii_case_and_an_attached_trigger_says_it_is_
                 "BASE_V",
                 "CREATE TRIGGER on_insert INSTEAD OF INSERT ON BASE_V BEGIN SELECT 1; END",
             ),
+            entry(
+                EntryKind::Trigger,
+                "counts",
+                "log",
+                "CREATE TRIGGER counts AFTER INSERT ON log BEGIN SELECT a FROM base_v; END",
+            ),
         ],
         columns: BTreeMap::new(),
         ..Inventory::default()
@@ -1237,13 +1243,52 @@ fn a_reader_is_found_whatever_its_ascii_case_and_an_attached_trigger_says_it_is_
         .iter()
         .find(|d| d.described == "trigger main.on_insert on main.BASE_V")
         .expect("the trigger on the view is a dependent");
-    // A declared trigger is read too, so what is said is that changing one is
-    // not built, never that triggers are not managed.
+    // Nobody declares it, so the plan cannot make it again.
     assert!(
         matches!(&attached.holds, Holds::Unrepresentable(why)
-            if why.contains("dropped with it") && why.contains("not built yet")),
+            if why.contains("dropped with it") && why.contains("not declared")),
         "{:?}",
         attached.holds
+    );
+    let reads = "trigger main.counts on main.log";
+    let reading = readers
+        .iter()
+        .find(|d| d.described == reads)
+        .expect("an undeclared trigger that reads the view is a dependent");
+    assert!(
+        matches!(&reading.holds, Holds::Unrepresentable(why) if why.contains("not declared")),
+        "{:?}",
+        reading.holds
+    );
+
+    // Declared: the one on the view is made again with it, and the one that
+    // only reads it stands through the replacement.
+    let trigger = |on: &str, name: &str| ModuleId::Trigger {
+        on: TableName::new("main", on),
+        name: name.into(),
+    };
+    let known: BTreeSet<ModuleId> =
+        [trigger("base_v", "On_Insert"), trigger("log", "counts")].into();
+    let found = view_dependents(&inventory, std::slice::from_ref(&root), &known)
+        .expect("the inventory is readable");
+    let readers = &found[&root];
+    assert!(
+        readers.iter().any(|d| matches!(&d.holds, Holds::Module(id)
+            if *id == trigger("base_v", "On_Insert"))),
+        "{readers:?}"
+    );
+    assert!(!readers.iter().any(|d| d.described == reads), "{readers:?}");
+    // Negative: a declared trigger of that name on another table is not this one.
+    let elsewhere: BTreeSet<ModuleId> = [trigger("other", "on_insert")].into();
+    let found = view_dependents(&inventory, std::slice::from_ref(&root), &elsewhere)
+        .expect("the inventory is readable");
+    assert!(
+        found[&root]
+            .iter()
+            .any(|d| d.described == "trigger main.on_insert on main.BASE_V"
+                && matches!(d.holds, Holds::Unrepresentable(_))),
+        "{:?}",
+        found[&root]
     );
 }
 
@@ -1621,7 +1666,7 @@ fn drop_eval(
     let sources = pbps_model::physical_sources::PhysicalSources::of(names, stored, stored_ids)
         .expect("sources");
     let inv = read_for_drops(c, &sources)?;
-    drop_blockers(&inv, &sources)
+    drop_blockers(&inv, &sources, stored)
 }
 
 #[test]
@@ -1942,7 +1987,7 @@ fn drop_blockers_refuses_rebuild_changes_absent_targets_and_unreadable_or_missin
         let sources =
             pbps_model::physical_sources::PhysicalSources::of(names, &stored, &stored_ids)
                 .expect("sources");
-        let err = drop_blockers(&Inventory::default(), &sources).unwrap_err();
+        let err = drop_blockers(&Inventory::default(), &sources, &stored).unwrap_err();
         assert!(err.to_string().contains("SQLite"), "{err}");
     }
 
@@ -1966,7 +2011,7 @@ fn drop_blockers_refuses_rebuild_changes_absent_targets_and_unreadable_or_missin
     let sources = pbps_model::physical_sources::PhysicalSources::of(names, &stored, &stored_ids)
         .expect("sources");
     assert!(matches!(
-        drop_blockers(&Inventory::default(), &sources),
+        drop_blockers(&Inventory::default(), &sources, &stored),
         Err(DbError::BadRow(_))
     ));
 
@@ -1981,7 +2026,7 @@ fn drop_blockers_refuses_rebuild_changes_absent_targets_and_unreadable_or_missin
         ..Inventory::default()
     };
     assert!(matches!(
-        drop_blockers(&null_view, &sources),
+        drop_blockers(&null_view, &sources, &stored),
         Err(DbError::BadRow(_))
     ));
 

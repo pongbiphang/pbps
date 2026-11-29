@@ -2143,8 +2143,14 @@ fn trigger_file(p: &SqliteProject, (on, name): (&str, &str)) -> PathBuf {
         .join(format!("main.{on}%2E{name}.trigger.yml"))
 }
 
-/// A database an application made, pulled into a project and adopted.
+/// [`TRIGGERED_FILE`], pulled into a project and adopted.
 fn adopted_triggers(tag: &str) -> SqliteProject {
+    adopted(tag, TRIGGERED_FILE)
+}
+
+/// A database an application made with `file`, pulled into a project and
+/// adopted.
+fn adopted(tag: &str, file: &str) -> SqliteProject {
     let p = SqliteProject::new(tag);
     {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -2153,7 +2159,7 @@ fn adopted_triggers(tag: &str) -> SqliteProject {
             .unwrap();
         rt.block_on(async {
             let mut conn = pbps_db::Conn::create(pbps_db::Driver::Sqlite, p.db_str()).unwrap();
-            conn.execute(TRIGGERED_FILE).await.unwrap();
+            conn.execute(file).await.unwrap();
         });
     }
     let pulled = p.pbps(&["pull", "--db", p.db_str()]);
@@ -2253,151 +2259,502 @@ fn refused_plan(p: &SqliteProject) -> String {
     said
 }
 
-/// Creating, changing and dropping a trigger are not built: a plan that would
-/// is refused naming the trigger, and nothing is written or run.
-#[test]
-fn a_plan_that_would_create_change_or_drop_a_trigger_is_refused_before_anything_runs() {
-    let p = adopted_triggers("trigger-refused");
-    let before = schema_text(&p.db);
-    let added = trigger_file(&p, TRIGGERS[0]);
-    let kept = std::fs::read_to_string(&added).unwrap();
-    let refused = |name: &str| {
-        let said = refused_plan(&p);
-        assert!(
-            said.contains("not built yet") && said.contains(name),
-            "{said}"
-        );
-        assert_eq!(schema_text(&p.db), before);
-    };
-
-    // Changed.
-    edit_schema(
-        &p,
-        "main.orders%2Eorder_added.trigger.yml",
-        "really",
-        "truly",
-    );
-    refused("main.orders.order_added");
-    // A staged run is refused for the same reason, not as a view's is.
-    let staged = p.pbps(&["plan", "--db", p.db_str(), "--staged"]);
-    assert_eq!(code(&staged), 1, "{}", stderr(&staged));
-    assert!(
-        stderr(&staged).contains("not built yet") && !stderr(&staged).contains("VIEW"),
-        "{}",
-        stderr(&staged)
-    );
-    // Changed after the body's first statement.
-    std::fs::write(&added, &kept).unwrap();
-    let touch = "main.orders%2Eorder_touch.trigger.yml";
-    edit_schema(&p, touch, "THEN 'END'", "THEN 'closed'");
-    refused("main.orders.order_touch");
-    edit_schema(&p, touch, "THEN 'closed'", "THEN 'END'");
-    // Dropped.
-    std::fs::remove_file(&added).unwrap();
-    refused("main.orders.order_added");
-    std::fs::write(&added, &kept).unwrap();
-    // Created.
-    let new = p.root.join("schema/main.orders%2Eorder_gone.trigger.yml");
-    std::fs::write(
-        &new,
-        "trigger: main.order_gone\non: main.orders\ndefinition: |-\n  \
-         AFTER DELETE ON orders BEGIN SELECT 1; END\n",
-    )
-    .unwrap();
-    refused("main.orders.order_gone");
-
-    // The script of a preview and a new database run no part of a plan that
-    // holds one.
-    let sql = p.dir.join("preview.sql");
-    let preview = p.pbps(&["plan", "--sql", sql.to_str().unwrap()]);
-    assert_eq!(code(&preview), 1, "{}", stderr(&preview));
-    assert!(
-        stderr(&preview).contains("creating the trigger"),
-        "{}",
-        stderr(&preview)
-    );
-    assert!(!sql.exists());
-    let fresh = p.dir.join("fresh.db");
-    let boot = p.pbps(&["bootstrap", "--db", fresh.to_str().unwrap(), "--create"]);
-    assert_eq!(code(&boot), 1, "{}", stderr(&boot));
-    assert!(
-        stderr(&boot).contains("creating the trigger"),
-        "{}",
-        stderr(&boot)
-    );
-    assert!(schema_text(&fresh).is_empty(), "{:?}", schema_text(&fresh));
-    std::fs::remove_file(&new).unwrap();
-
-    // A view taken away takes its trigger with it, which is a drop too.
-    std::fs::remove_file(p.root.join("schema/main.open_orders.view.yml")).unwrap();
-    std::fs::remove_file(trigger_file(&p, TRIGGERS[2])).unwrap();
-    refused("main.open_orders.open_add");
-    assert_eq!(
-        p.pbps(&["verify", "--db", p.db_str()]).status.code(),
-        Some(0)
-    );
+/// A saved plan of the project against its file: the plan file and what was
+/// said while it was made.
+fn planned(p: &SqliteProject, name: &str, extra: &[&str]) -> (PathBuf, String) {
+    let plan = p.dir.join(name);
+    let mut args = vec!["plan", "--db", p.db_str(), "--out", plan.to_str().unwrap()];
+    args.extend_from_slice(extra);
+    let out = p.pbps(&args);
+    let said = format!("{}{}", stdout(&out), stderr(&out));
+    assert_eq!(code(&out), 0, "{said}");
+    (plan, said)
 }
 
-/// SQLite rewrites the text of a trigger that names what is renamed, and
-/// making it again is not built: such a rename is refused at the plan, and one
-/// no declared trigger names applies as before.
-#[test]
-fn a_rename_a_declared_trigger_names_is_refused_at_the_plan_and_another_applies() {
-    let column = adopted_triggers("trigger-rename-column");
-    let before = schema_text(&column.db);
-    edit_schema(&column, "main.orders.yml", "updated_at", "touched_at");
-    assert_eq!(
-        code(&column.pbps(&["rename", "main.orders.updated_at", "touched_at"])),
-        0
-    );
-    let said = refused_plan(&column);
-    assert!(
-        said.contains("main.orders.order_touch") && said.contains("rename"),
-        "{said}"
-    );
-    assert_eq!(schema_text(&column.db), before);
-
-    let table = adopted_triggers("trigger-rename-table");
-    let before = schema_text(&table.db);
-    edit_schema(&table, "main.audit.yml", "main.audit", "main.log");
-    assert_eq!(
-        code(&table.pbps(&["rename-table", "main.audit", "main.log"])),
-        0
-    );
-    let said = refused_plan(&table);
-    assert!(said.contains("main.orders.order_added"), "{said}");
-    assert_eq!(schema_text(&table.db), before);
-
-    // Negative: no declared trigger names `note`, so the rename applies and the
-    // triggers are as they were.
-    let free = adopted_triggers("trigger-rename-free");
-    edit_schema(&free, "main.audit.yml", "note:", "remark:");
-    assert_eq!(
-        code(&free.pbps(&["rename", "main.audit.note", "remark"])),
-        0
-    );
-    let plan = free.dir.join("free.plan.json");
-    let planned = free.pbps(&[
-        "plan",
-        "--db",
-        free.db_str(),
-        "--out",
-        plan.to_str().unwrap(),
-    ]);
-    assert_eq!(code(&planned), 0, "{}", stderr(&planned));
-    let applied = free.pbps(&[
+fn apply_saved(p: &SqliteProject, plan: &Path, allow: &str) -> Output {
+    let checksum = plan_checksum(plan);
+    let mut args = vec![
         "apply",
         "--db",
-        free.db_str(),
+        p.db_str(),
         "--plan",
         plan.to_str().unwrap(),
         "--checksum",
-        &plan_checksum(&plan),
-        "--allow",
-        "rename",
+        &checksum,
+    ];
+    if !allow.is_empty() {
+        args.extend_from_slice(&["--allow", allow]);
+    }
+    p.pbps(&args)
+}
+
+/// Applies the plan, and holds the file to the declarations: no drift, and
+/// nothing left to plan.
+fn applies_and_settles(p: &SqliteProject, plan: &Path, allow: &str) {
+    let applied = apply_saved(p, plan, allow);
+    assert_eq!(
+        code(&applied),
+        0,
+        "{}{}",
+        stdout(&applied),
+        stderr(&applied)
+    );
+    let verified = p.pbps(&["verify", "--db", p.db_str()]);
+    assert_eq!(
+        code(&verified),
+        0,
+        "{}{}",
+        stdout(&verified),
+        stderr(&verified)
+    );
+    let (_, said) = planned(p, "after.plan.json", &[]);
+    assert!(said.contains("No changes"), "{said}");
+}
+
+const ORDER_ADDED: &str = "main.orders%2Eorder_added.trigger.yml";
+const ORDER_TOUCH: &str = "main.orders%2Eorder_touch.trigger.yml";
+const OPEN_ADD: &str = "main.open_orders%2Eopen_add.trigger.yml";
+
+/// An edit is one drop and one create in no gated class, a drop is
+/// destructive, and a create says that the trigger will run.
+#[test]
+fn a_trigger_is_edited_dropped_and_created_through_the_gate() {
+    let p = adopted_triggers("trigger-change");
+
+    edit_schema(&p, ORDER_ADDED, "added; really", "added; truly");
+    // Staged, the trigger would be absent between two commits.
+    let staged = p.pbps(&["plan", "--db", p.db_str(), "--staged"]);
+    assert_eq!(code(&staged), 1, "{}", stderr(&staged));
+    assert!(
+        stderr(&staged).contains("main.orders.order_added")
+            && stderr(&staged).contains("without --staged")
+            && !stderr(&staged).contains("VIEW"),
+        "{}",
+        stderr(&staged)
+    );
+    let (edit, said) = planned(&p, "edit.plan.json", &[]);
+    assert!(
+        said.contains("restate trigger") && said.contains("needs no --allow"),
+        "{said}"
+    );
+    applies_and_settles(&p, &edit, "");
+    exec_sqlite(&p.db, "INSERT INTO orders VALUES (1, 'new', 0)");
+    assert_eq!(names(&p.db, "SELECT note FROM audit"), ["added; truly"]);
+
+    let kept = std::fs::read_to_string(p.root.join("schema").join(ORDER_ADDED)).unwrap();
+    p.remove_schema(ORDER_ADDED);
+    let (drop, said) = planned(&p, "drop.plan.json", &[]);
+    assert!(
+        said.contains("drop trigger") && said.contains("--allow destructive"),
+        "{said}"
+    );
+    // Negative: the drop asks for the approval a lost column asks for.
+    assert_ne!(code(&apply_saved(&p, &drop, "")), 0);
+    applies_and_settles(&p, &drop, "destructive");
+    assert!(
+        names(
+            &p.db,
+            "SELECT name FROM sqlite_schema WHERE name = 'order_added'"
+        )
+        .is_empty()
+    );
+
+    p.write_schema(ORDER_ADDED, &kept);
+    // A staged run takes a create: nothing is absent that was there.
+    let (_, said) = planned(&p, "staged.plan.json", &["--staged"]);
+    assert!(said.contains("create trigger"), "{said}");
+    let (create, said) = planned(&p, "create.plan.json", &[]);
+    assert!(
+        said.contains("create trigger (runs on writes to its table or view from now on)")
+            && said.contains("needs no --allow"),
+        "{said}"
+    );
+    applies_and_settles(&p, &create, "");
+
+    // A new database takes the triggers from nothing, and a preview writes them.
+    let sql = p.dir.join("preview.sql");
+    let preview = p.pbps(&["plan", "--sql", sql.to_str().unwrap()]);
+    assert_eq!(code(&preview), 0, "{}", stderr(&preview));
+    let fresh = p.dir.join("fresh.db");
+    let boot = p.pbps(&["bootstrap", "--db", fresh.to_str().unwrap(), "--create"]);
+    assert_eq!(code(&boot), 0, "{}", stderr(&boot));
+    assert_eq!(
+        names(
+            &fresh,
+            "SELECT name FROM sqlite_schema WHERE type = 'trigger' \
+             AND substr(tbl_name, 1, 7) <> '__pbps_' ORDER BY name"
+        ),
+        ["open_add", "order_added", "order_touch"]
+    );
+}
+
+/// Declares the orders table's `status` as `state`, in the table and the view
+/// over it, and records the rename.
+fn rename_status(p: &SqliteProject) {
+    edit_schema(p, "main.orders.yml", "status", "state");
+    edit_schema(
+        p,
+        "main.open_orders.view.yml",
+        "SELECT id, status FROM orders WHERE status",
+        "SELECT id, state AS status FROM orders WHERE state",
+    );
+    let renamed = p.pbps(&["rename", "main.orders.status", "state"]);
+    assert_eq!(code(&renamed), 0, "{}", stderr(&renamed));
+}
+
+#[test]
+fn a_rename_with_the_triggers_updated_applies_and_the_next_plan_is_empty() {
+    let p = adopted_triggers("trigger-rename-column");
+    rename_status(&p);
+    edit_schema(&p, ORDER_TOUCH, "UPDATE OF status", "UPDATE OF state");
+    edit_schema(
+        &p,
+        ORDER_TOUCH,
+        "new.status <> old.status",
+        "new.state <> old.state",
+    );
+    edit_schema(&p, ORDER_TOUCH, "new.status = 'done'", "new.state = 'done'");
+    edit_schema(&p, OPEN_ADD, "(id, status)", "(id, state)");
+    let (plan, said) = planned(&p, "rename.plan.json", &[]);
+    assert!(said.contains("--allow rename\n"), "{said}");
+    applies_and_settles(&p, &plan, "rename");
+    exec_sqlite(&p.db, "INSERT INTO open_orders (id) VALUES (7)");
+    assert_eq!(names(&p.db, "SELECT state FROM orders"), ["open"]);
+
+    // A table rename restates the triggers that write it, in no gated class of
+    // their own.
+    let p = adopted_triggers("trigger-rename-table");
+    edit_schema(&p, "main.audit.yml", "main.audit", "main.log");
+    let renamed = p.pbps(&["rename-table", "main.audit", "main.log"]);
+    assert_eq!(code(&renamed), 0, "{}", stderr(&renamed));
+    // Negative: the trigger that still writes `audit` is refused by name.
+    let said = refused_plan(&p);
+    assert!(
+        said.contains("main.orders.order_added") && said.contains("renames the table"),
+        "{said}"
+    );
+    edit_schema(&p, ORDER_ADDED, "INTO audit", "INTO log");
+    let (plan, said) = planned(&p, "table.plan.json", &[]);
+    assert!(said.contains("--allow rename\n"), "{said}");
+    applies_and_settles(&p, &plan, "rename");
+}
+
+/// `open_add` is on a view, so the differ cannot tell whether its `status` is
+/// the table's or the view's: the rehearsal, which compiles the write, refuses
+/// the plan.
+#[test]
+fn a_stale_name_the_differ_cannot_judge_is_refused_by_the_rehearsal() {
+    let p = adopted_triggers("trigger-rehearsed");
+    rename_status(&p);
+    edit_schema(&p, ORDER_TOUCH, "UPDATE OF status", "UPDATE OF state");
+    edit_schema(
+        &p,
+        ORDER_TOUCH,
+        "new.status <> old.status",
+        "new.state <> old.state",
+    );
+    edit_schema(&p, ORDER_TOUCH, "new.status = 'done'", "new.state = 'done'");
+    let before = schema_text(&p.db);
+    let plan = p.dir.join("stale.plan.json");
+    let out = p.pbps(&["plan", "--db", p.db_str(), "--out", plan.to_str().unwrap()]);
+    let said = format!("{}{}", stdout(&out), stderr(&out));
+    // A finding, as every refusal of a rehearsal is.
+    assert_eq!(code(&out), 2, "{said}");
+    assert!(!plan.exists(), "{said}");
+    assert!(
+        said.contains("a trigger does not compile for the write `open_orders (insert)`"),
+        "{said}"
+    );
+    assert_eq!(schema_text(&p.db), before);
+    // Negative: with the trigger updated too, the same plan is written.
+    edit_schema(&p, OPEN_ADD, "(id, status)", "(id, state)");
+    planned(&p, "ok.plan.json", &[]);
+}
+
+/// The trigger reads `orders.kept`, and is on a table with a `kept` of its
+/// own, so a scan cannot tell which of the two its text means.
+const AMBIGUOUS_FILE: &str = "\
+CREATE TABLE orders (id integer, kept integer);
+CREATE TABLE audit (id integer, kept integer);
+CREATE TRIGGER reads AFTER INSERT ON audit BEGIN SELECT orders.kept FROM orders; END;
+";
+
+/// A trigger that may mean the column the plan drops for good is not made again
+/// around the drop: made again, it would apply broken and say nothing. Left
+/// standing, the rehearsal refuses the plan, and without it the engine refuses
+/// the drop at the apply, changing nothing.
+#[test]
+fn a_trigger_left_with_a_column_the_plan_drops_is_refused_and_nothing_changes() {
+    let p = adopted("trigger-left-drop", AMBIGUOUS_FILE);
+    edit_schema(&p, "main.orders.yml", "  kept:\n    type: integer\n", "");
+    let dropped = p.pbps(&["drop", "main.orders.kept", "--reason", "gone"]);
+    assert_eq!(code(&dropped), 0, "{}", stderr(&dropped));
+    let before = schema_text(&p.db);
+    let with = p.dir.join("rehearsed.plan.json");
+    let out = p.pbps(&["plan", "--db", p.db_str(), "--out", with.to_str().unwrap()]);
+    assert_eq!(code(&out), 2, "{}{}", stdout(&out), stderr(&out));
+    assert!(!with.exists());
+    let (plan, said) = planned(&p, "unrehearsed.plan.json", &["--no-rehearse"]);
+    assert!(
+        !said.contains("drop trigger") && !said.contains("create trigger"),
+        "{said}"
+    );
+    let applied = apply_saved(&p, &plan, "destructive");
+    let said = format!("{}{}", stdout(&applied), stderr(&applied));
+    assert_ne!(code(&applied), 0, "{said}");
+    assert!(
+        said.contains("error in trigger reads after drop column"),
+        "{said}"
+    );
+    assert_eq!(schema_text(&p.db), before, "{said}");
+}
+
+/// A rename the declaration did not follow, which the differ cannot judge: the
+/// trigger is made again as declared, so the rehearsal refuses the plan and the
+/// ledger takes no entry. Without the rehearsal it applies with the stale text,
+/// and the next write fails.
+#[test]
+fn a_rename_a_kept_trigger_did_not_follow_is_refused_by_the_rehearsal() {
+    let p = adopted("trigger-left-rename", AMBIGUOUS_FILE);
+    edit_schema(&p, "main.orders.yml", "kept:", "held:");
+    let renamed = p.pbps(&["rename", "main.orders.kept", "held"]);
+    assert_eq!(code(&renamed), 0, "{}", stderr(&renamed));
+    let ledger = || {
+        names(
+            &p.db,
+            "SELECT CAST(id AS TEXT) FROM __pbps_state ORDER BY id",
+        )
+    };
+    let (before, entries) = (schema_text(&p.db), ledger());
+    let plan = p.dir.join("rehearsed.plan.json");
+    let out = p.pbps(&["plan", "--db", p.db_str(), "--out", plan.to_str().unwrap()]);
+    let said = format!("{}{}", stdout(&out), stderr(&out));
+    assert_eq!(code(&out), 2, "{said}");
+    assert!(
+        said.contains("a trigger does not compile for the write `audit (insert)`")
+            && said.contains("no such column: orders.kept"),
+        "{said}"
+    );
+    assert!(!plan.exists(), "{said}");
+    assert_eq!((schema_text(&p.db), ledger()), (before, entries));
+
+    let (plan, said) = planned(&p, "unrehearsed.plan.json", &["--no-rehearse"]);
+    assert!(
+        said.contains("drop trigger") && said.contains("create trigger"),
+        "{said}"
+    );
+    applies_and_settles(&p, &plan, "rename");
+    assert!(
+        names(&p.db, "SELECT sql FROM sqlite_schema WHERE name = 'reads'")[0]
+            .contains("orders.kept")
+    );
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let failed = rt.block_on(async {
+        let mut conn = pbps_db::Conn::connect(pbps_db::Driver::Sqlite, p.db_str())
+            .await
+            .unwrap();
+        conn.execute("INSERT INTO audit VALUES (1, 1)").await
+    });
+    let said = failed
+        .expect_err("the stale trigger fails the write")
+        .to_string();
+    assert!(said.contains("no such column: orders.kept"), "{said}");
+}
+
+/// A column drop rewrites a double-quoted string, so a trigger holding one is
+/// made again though it also names the column that goes, and a scan cannot tell
+/// it means another table's: left standing, the apply would refuse the text the
+/// engine wrote. Without the string nothing rewrites it, and it stands.
+#[test]
+fn a_trigger_a_column_drop_rewrites_is_made_again_though_it_names_the_column() {
+    for (tag, string, made_again) in [
+        ("trigger-rewritten", "\"x\"", true),
+        ("trigger-not-rewritten", "'x'", false),
+    ] {
+        // On `u`, which keeps a `b`, and naming `t`, which loses its own.
+        let file = format!(
+            "CREATE TABLE t (a integer, b integer); \
+             CREATE TABLE u (a integer, b integer); \
+             CREATE TABLE log (y integer); \
+             CREATE TRIGGER g AFTER INSERT ON u BEGIN \
+             INSERT INTO log SELECT u.b FROM u, t WHERE {string} = 'x'; END;"
+        );
+        let p = adopted(tag, &file);
+        edit_schema(&p, "main.t.yml", "  b:\n    type: integer\n", "");
+        let dropped = p.pbps(&["drop", "main.t.b", "--reason", "gone"]);
+        assert_eq!(code(&dropped), 0, "{}", stderr(&dropped));
+        let (plan, said) = planned(&p, "drop.plan.json", &[]);
+        assert_eq!(
+            (
+                said.contains("drop trigger"),
+                said.contains("create trigger")
+            ),
+            (made_again, made_again),
+            "{said}"
+        );
+        applies_and_settles(&p, &plan, "destructive");
+        exec_sqlite(
+            &p.db,
+            "INSERT INTO t VALUES (1); INSERT INTO u VALUES (1, 2)",
+        );
+        assert_eq!(names(&p.db, "SELECT CAST(y AS TEXT) FROM log"), ["2"]);
+    }
+}
+
+/// Records the drop of `orders.updated_at` and declares the table without it.
+fn drop_updated_at(p: &SqliteProject) {
+    let path = p.root.join("schema/main.orders.yml");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let at = text.find("  updated_at:").expect("the column is declared");
+    // The column's own lines are the ones indented further than its name.
+    let rest = &text[at..];
+    let end = rest
+        .match_indices('\n')
+        .map(|(i, _)| i + 1)
+        .find(|&i| !rest[i..].starts_with("    "))
+        .unwrap_or(rest.len());
+    std::fs::write(&path, [&text[..at], &rest[end..]].concat()).unwrap();
+    let dropped = p.pbps(&[
+        "drop",
+        "main.orders.updated_at",
+        "--reason",
+        "no longer kept",
     ]);
-    assert_eq!(code(&applied), 0, "{}", stderr(&applied));
-    assert_eq!(code(&free.pbps(&["verify", "--db", free.db_str()])), 0);
+    assert_eq!(code(&dropped), 0, "{}", stderr(&dropped));
+}
+
+/// A trigger the plan drops no longer stands in the way of the column it
+/// reads; one it keeps does, and so does one nobody declares.
+#[test]
+fn a_column_drop_applies_beside_the_drop_of_the_trigger_that_reads_it() {
+    let p = adopted_triggers("trigger-column-drop");
+    drop_updated_at(&p);
+    let said = refused_plan(&p);
+    assert!(
+        said.contains("main.orders.order_touch") && said.contains("updated_at"),
+        "{said}"
+    );
+    p.remove_schema(ORDER_TOUCH);
+    let (plan, _) = planned(&p, "drop.plan.json", &[]);
+    applies_and_settles(&p, &plan, "destructive");
+
+    // Negative: a trigger the project does not declare cannot be taken down.
+    let p = adopted_triggers("trigger-undeclared-drop");
+    exec_sqlite(
+        &p.db,
+        "CREATE TRIGGER extra AFTER INSERT ON audit BEGIN \
+         SELECT updated_at FROM orders; END",
+    );
+    drop_updated_at(&p);
+    p.remove_schema(ORDER_TOUCH);
+    let said = refused_plan(&p);
+    assert!(
+        said.contains("trigger `main.extra`") && said.contains("may read"),
+        "{said}"
+    );
+}
+
+/// A trigger's name is the whole database's, and one nobody declares is not
+/// compared when planning: the copy refuses the create, and without the
+/// rehearsal the apply does, changing nothing.
+#[test]
+fn a_trigger_name_nobody_declares_but_the_file_holds_is_refused_by_the_rehearsal_and_else_at_apply()
+{
+    let p = adopted_triggers("trigger-name-held");
+    exec_sqlite(
+        &p.db,
+        "CREATE TRIGGER extra AFTER DELETE ON audit BEGIN SELECT 1; END",
+    );
+    p.write_schema(
+        "extra.trigger.yml",
+        "trigger: main.extra\non: main.orders\ndefinition: |-\n  \
+         AFTER DELETE ON orders BEGIN SELECT 2; END\n",
+    );
+    let before = schema_text(&p.db);
+    let plan = p.dir.join("held.plan.json");
+    let refused = p.pbps(&["plan", "--db", p.db_str(), "--out", plan.to_str().unwrap()]);
+    let said = format!("{}{}", stdout(&refused), stderr(&refused));
+    assert_eq!(code(&refused), 2, "{said}");
+    assert!(
+        said.contains("extra") && said.contains("already exists"),
+        "{said}"
+    );
+    assert!(!plan.exists(), "{said}");
+    let (unrehearsed, _) = planned(&p, "unrehearsed.plan.json", &["--no-rehearse"]);
+    let applied = apply_saved(&p, &unrehearsed, "");
+    assert_ne!(code(&applied), 0);
+    assert!(
+        stderr(&applied).contains("already exists"),
+        "{}",
+        stderr(&applied)
+    );
+    assert_eq!(schema_text(&p.db), before);
+}
+
+/// A view is edited by drop and create, which drops its triggers: the plan
+/// makes them again, and refuses where it cannot.
+#[test]
+fn an_edited_view_restates_its_trigger_and_an_undeclared_one_refuses_the_plan() {
+    let edit_view = |p: &SqliteProject| {
+        edit_schema(
+            p,
+            "main.open_orders.view.yml",
+            "SELECT id, status FROM",
+            "SELECT id, status, updated_at FROM",
+        );
+    };
+    let p = adopted_triggers("trigger-view-edit");
+    edit_view(&p);
+    let (plan, said) = planned(&p, "view.plan.json", &[]);
+    assert!(said.contains("needs no --allow"), "{said}");
+    applies_and_settles(&p, &plan, "");
+    exec_sqlite(&p.db, "INSERT INTO open_orders (id) VALUES (9)");
+    assert_eq!(names(&p.db, "SELECT status FROM orders"), ["open"]);
+
+    // A view over the edited one is rebuilt around it, which drops its own
+    // trigger too: the connected schedule makes that one again.
+    let p = adopted_triggers("trigger-view-over");
+    p.write_schema(
+        "main.over.view.yml",
+        "view: main.over\ndefinition: |-\n  SELECT id FROM open_orders\n",
+    );
+    p.write_schema(
+        "over.trigger.yml",
+        "trigger: main.over_add\non: main.over\ndefinition: |-\n  \
+         INSTEAD OF INSERT ON over BEGIN INSERT INTO audit VALUES (new.id, 'over'); END\n",
+    );
+    let (plan, _) = planned(&p, "over.plan.json", &[]);
+    applies_and_settles(&p, &plan, "");
+    edit_view(&p);
+    let (plan, said) = planned(&p, "view.plan.json", &[]);
+    // The view woven over the edited one is gated, as any view's drop is; the
+    // triggers made again around the two are not.
+    assert!(
+        said.contains("destructive    1 change(s)")
+            && said.contains("- drop view  [destructive]")
+            && said.contains(
+                "added by weave: restoration for main.open_orders — trigger main.over_add"
+            ),
+        "{said}"
+    );
+    applies_and_settles(&p, &plan, "destructive");
+    exec_sqlite(&p.db, "INSERT INTO over (id) VALUES (4)");
+    assert_eq!(names(&p.db, "SELECT note FROM audit"), ["over"]);
+
+    let p = adopted_triggers("trigger-view-undeclared");
+    exec_sqlite(
+        &p.db,
+        "CREATE TRIGGER extra INSTEAD OF DELETE ON open_orders BEGIN SELECT 1; END",
+    );
+    edit_view(&p);
+    let said = refused_plan(&p);
+    assert!(
+        said.contains("trigger main.extra on main.open_orders") && said.contains("not declared"),
+        "{said}"
+    );
 }
 
 #[test]
@@ -2451,6 +2808,25 @@ fn validate_refuses_a_trigger_declaration_that_is_not_the_statement_it_says() {
             "AFTER INSERT ON missing BEGIN SELECT 1; END",
         ),
         &["main.missing.orphan", "not declared here"],
+    );
+    // A timing its target does not take, and a column its table does not have.
+    refused(
+        "b.trigger.yml",
+        &trigger(
+            "instead",
+            "other",
+            "INSTEAD OF INSERT ON other BEGIN SELECT 1; END",
+        ),
+        &["main.other.instead", "only on a view"],
+    );
+    refused(
+        "b.trigger.yml",
+        &trigger(
+            "watches",
+            "other",
+            "AFTER UPDATE OF gone ON other BEGIN SELECT 1; END",
+        ),
+        &["main.other.watches", "`UPDATE OF gone`"],
     );
     // One name on two tables.
     refused(
