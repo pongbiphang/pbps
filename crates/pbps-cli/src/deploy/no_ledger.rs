@@ -112,7 +112,7 @@ pub(crate) async fn held_objects(
     )
     .await?;
     // Read before the managed schema is moved out of the read below.
-    let unmapped = unmapped_held(&loaded.schema, &existing.scoped, dialect);
+    let unmapped = unmapped_held(&loaded.schema, ids, &existing, dialect);
     let mut names = occupied_names(
         &existing
             .scoped
@@ -132,21 +132,59 @@ pub(crate) async fn held_objects(
 /// The managed read scopes by identity, so it cannot see them, and without
 /// this a database holding only such objects read as empty: absent from the
 /// identity file is not absent from the database.
+///
+/// Both what the read holds outside the managed set and what it says it left
+/// out or could not express count: a table the catalog refuses to read is
+/// still a table. Each kind is "managed" by the test `managed_limitations`
+/// uses, so nothing it already lists is counted twice.
 fn unmapped_held(
     declared: &pbps_model::Schema,
-    scoped: &pbps_diff::Scoped,
+    ids: &IdsFile,
+    read: &Managed,
     dialect: &dyn Dialect,
 ) -> Vec<String> {
+    use pbps_db::catalog::LimitationTarget;
+    let scoped = &read.scoped;
+    let omitted = || {
+        read.omitted
+            .iter()
+            .chain(read.unreadable.iter().map(|(target, _)| target))
+    };
     let tables = scoped
         .unmanaged
         .iter()
-        .filter(|name| declared.tables.contains_key(*name))
+        .chain(omitted().filter_map(|target| {
+            if let LimitationTarget::Relation(name) = target {
+                Some(name)
+            } else {
+                None
+            }
+        }))
+        .filter(|name| {
+            declared.tables.contains_key(*name) && !ids.tables.values().any(|t| t == *name)
+        })
         .map(|name| name.shown().to_string());
-    let types = scoped
-        .unmanaged_types
-        .iter()
-        .filter(|name| declared.types.contains_key(*name))
-        .map(|name| format!("type {}", name.shown()));
+    let types = declared
+        .types
+        .keys()
+        .filter(|ty| {
+            !ids.types.values().any(|t| t == *ty)
+                && (scoped.unmanaged_types.contains(*ty)
+                    || omitted().any(|target| {
+                        matches!(target, LimitationTarget::Type(name)
+                            if name.schema == ty.schema() && name.name == ty.name())
+                    }))
+        })
+        .map(|ty| format!("type {}", ty.shown()));
+    let search = declared
+        .search
+        .keys()
+        .filter(|name| {
+            !ids.search.values().any(|s| s == *name)
+                && omitted()
+                    .any(|target| matches!(target, LimitationTarget::Search(s) if s == *name))
+        })
+        .map(|name| name.shown().to_string());
     // A PostgreSQL role belongs to the cluster, so finding one says nothing
     // about this database; a SQL Server role is the database's own.
     let roles = scoped
@@ -154,7 +192,14 @@ fn unmapped_held(
         .iter()
         .filter(|name| dialect.manages_roles() && declared.roles.contains_key(*name))
         .map(|name| format!("role {}", name.shown()));
-    tables.chain(types).chain(roles).collect()
+    // One name each, however many of the read's lists it appears in.
+    tables
+        .chain(types)
+        .chain(search)
+        .chain(roles)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 #[cfg(test)]

@@ -1138,6 +1138,29 @@ fn a_file_holding_declared_objects_without_a_ledger_is_named_both_ways() {
             said(&o)
         );
     }
+    // And so does one the catalog cannot read: SQLite takes a bare identifier
+    // as a default, and pbps's reader leaves that table out with a limitation.
+    p.write_schema(
+        "main.odd.yml",
+        "table: main.odd\ncolumns:\n  id:\n    type: integer\n    nullable: false\nprimary_key: [id]\n",
+    );
+    exec_sqlite(
+        &p.db,
+        "CREATE TABLE main.odd (id INTEGER NOT NULL PRIMARY KEY, a int DEFAULT foo);",
+    );
+    for o in [
+        p.pbps_with_env(&["status"], &env),
+        p.pbps_with_env(&["doctor", "--env", "local"], &env),
+        p.pbps(&["verify", "--db", p.db_str()]),
+    ] {
+        assert!(
+            said(&o).contains(
+                "has no pbps ledger, but holds 2 of the declared object(s): main.extra, main.odd"
+            ),
+            "{}",
+            said(&o)
+        );
+    }
     // `plan` never reaches the question: it refuses an identity file that
     // does not name a declaration first, as it always has.
     let plan = p.pbps(&["plan", "--db", p.db_str()]);
