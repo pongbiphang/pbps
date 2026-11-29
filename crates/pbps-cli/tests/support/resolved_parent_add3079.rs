@@ -111,7 +111,7 @@ fn a_resolved_parent_key_applies_where_the_engine_names_a_copy_otherwise() {
 /// Applies `plan` while `made` runs, where `there` holds, from the plan's own
 /// `tag` statement and so after the opening check. It is refused as `why`, and
 /// `added`, the relation the plan would add, is not left behind.
-fn refused_beside(
+pub(super) fn refused_beside(
     p: &Project,
     plan: &Path,
     tag: &str,

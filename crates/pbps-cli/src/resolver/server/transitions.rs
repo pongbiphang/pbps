@@ -227,10 +227,13 @@ fn declared(schema: &Schema, surface: &Surface) -> bool {
             .tables
             .get(table)
             .is_some_and(|table| table.checks.contains_key(name)),
-        Surface::Index { table, name } => schema
-            .tables
-            .get(table)
-            .is_some_and(|table| table.indexes.contains_key(name)),
+        // An exclusion constraint is an index surface of its own name, as the
+        // adapter's ownership has it. Read as undeclared, its records ride on
+        // another surface of the table and its own transition is left empty,
+        // which the projection refuses (#3127).
+        Surface::Index { table, name } => schema.tables.get(table).is_some_and(|table| {
+            table.indexes.contains_key(name) || table.exclude.contains_key(name)
+        }),
         Surface::Module(id) => schema.modules.contains_key(id),
         Surface::Type(name) => schema.types.contains_key(name),
     }

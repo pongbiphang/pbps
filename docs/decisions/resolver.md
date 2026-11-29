@@ -1361,6 +1361,10 @@ sealed without bindings.*
 the adapter proves is of the engine's copy of an index, exclusion, unique
 constraint or primary key the plan adds, where a table is proved to own it.*
 
+*Amended by [DEC-3127.1](#dec-3127-1): a constraint's internal trigger belongs
+to the surface that owns the constraint, which for an exclusion is its index
+surface and not the table's.*
+
 <a id="dec-1498-1"></a>
 
 **DEC-1498.1. The resolver's ordering graph tells tables apart by recorded UID, and an observation keeps each side under its own spelling.**
@@ -7357,3 +7361,59 @@ Pinned by `resolver/additions/tests.rs` (pbps-pg),
 `an_engine_copy_the_adapter_proves_is_the_plans_only_where_a_table_owns_it`, and
 on 16 and 18 by `support/resolved_parent_add3079.rs` and
 `support/resolved_adds1671.rs`.
+
+<a id="dec-3127-1"></a>
+
+**DEC-3127.1. An exclusion constraint is one index surface to every reader: the
+transitions inventory it, and the trigger a deferrable one is rechecked by goes
+with it (#3127; amends DEC-1274.1).**
+
+**Context.** PostgreSQL's ownership classification gives an exclusion's
+constraint and index to an index surface of the constraint's name. Two readers
+did not follow it. The transitions took an index surface as declared only where
+the table declares an *index* of that name, so an added exclusion's own
+transition was empty on both sides. Its records then rode on another surface of
+the table as references, and the projection refuses an empty transition. It
+went unnoticed where the exclusion's transition was itself the first of its
+table, which then carried those references. And a constraint's internal trigger
+was owned only where the constraint was the table's, as a foreign key's are, so
+the trigger of a deferrable exclusion was nobody's.
+
+Measured on 16.15 and 18.6, alike on both, on an ordinary table, with the
+resolver settling each plan; "before" is the base commit:
+
+| Resolved plan | Before | After |
+|---|---|---|
+| add an exclusion, and nothing else on its table | applies | applies |
+| add an exclusion, and beside it a column, a unique constraint, a check, another exclusion or an index sorting before it | fails to plan | applies |
+| add a deferrable exclusion | refused at apply | applies |
+| replace a deferrable exclusion | fails to plan | applies |
+| drop a deferrable exclusion | the closing read fails | applies |
+
+**Decision.**
+
+- A transition's index surface is declared where the table declares an index or
+  an exclusion constraint of that name.
+- An internal trigger of a constraint belongs to the surface that owns the
+  constraint: the table's, or an exclusion's index surface. The trigger is the
+  one the constraint identifies, tied to it by an internal dependency.
+
+Nothing else is credited: a trigger with another kind of edge to the
+constraint, one another constraint identifies and one of an undeclared
+constraint stay unqualified. A plan an earlier build sealed keeps the ownership
+it sealed for each record it holds, so one that drops a deferrable exclusion
+still fails its closing read: plan it again. No format number moves
+(DEC-2412.3). The trigger rule names no kind of table, so a partitioned
+parent's deferrable exclusion gets its owner the same way; #3126 measures and
+pins that shape.
+
+**Rejected.**
+- **Letting an empty transition through.** It is how the projection learns that
+  an inventory was left out.
+- **Giving the trigger to the table surface.** An added exclusion changes no
+  table surface, and a record would then be owned apart from the constraint it
+  goes with.
+
+Pinned by `an_added_exclusion_beside_a_table_change_keeps_its_own_inventory`
+(pbps-cli), `an_exclusions_constraint_trigger_belongs_to_its_index_surface`
+(pbps-pg), and on 16 and 18 by `support/resolved_flat_excl3127.rs`.

@@ -747,9 +747,12 @@ pub(super) fn classify(
                     ("pg_class", "pg_constraint", Surface::Table(_)) => {
                         matches!(property(capture, made, "relkind")?, Some("i" | "I"))
                     }
-                    // A foreign key's internal RI triggers, on its own and on
-                    // the referenced table, are identified by that constraint.
-                    ("pg_trigger", "pg_constraint", Surface::Table(_)) => {
+                    // A constraint's internal triggers, a foreign key's on its
+                    // own and on the referenced table or the one a deferrable
+                    // exclusion rechecks by, are identified by that constraint
+                    // and go with its surface: the table's, or the exclusion's
+                    // own index surface (#3127).
+                    ("pg_trigger", "pg_constraint", Surface::Table(_) | Surface::Index { .. }) => {
                         made.signature.get(1) == Some(maker)
                     }
                     ("pg_attrdef", "column", Surface::Column(_)) => true,
