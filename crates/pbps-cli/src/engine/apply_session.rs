@@ -36,6 +36,7 @@ pub(crate) struct SealedPrerequisites {
 /// Evidence lives for this attempt, while closing verification is always fresh.
 pub(crate) struct Transaction<E: Features> {
     pub data_guard: features::data_triggers::Guard<E>,
+    pub retained: features::retained_expressions::Evidence<E>,
     pub defaults: BTreeMap<pbps_model::Uid, pbps_model::ManagedType>,
 }
 
@@ -44,6 +45,7 @@ impl<E: Features> Default for Transaction<E> {
     fn default() -> Self {
         Self {
             data_guard: Default::default(),
+            retained: Default::default(),
             defaults: BTreeMap::new(),
         }
     }
@@ -62,10 +64,6 @@ pub(crate) trait ApplySession: Features {
     type State: Default;
     fn state<'s>(&self, state: &'s mut Self::State) -> &'s mut Transaction<Self>;
     fn evidence<'s>(&self, state: &'s Self::State) -> &'s Transaction<Self>;
-    fn retained_comparison<'s>(
-        &self,
-        state: &'s Self::State,
-    ) -> Option<&'s dyn pbps_dialect::RetainedComparison>;
     fn rebuild_mode(&self, changes: &ChangeSet, staged: bool) -> anyhow::Result<()>;
     fn rename_targets(&self, names: &pbps_model::plan_names::PlanNames<'_>) -> Vec<RenameTarget>;
 
@@ -132,8 +130,9 @@ pub(crate) trait ApplySession: Features {
             &plan.changes,
         )
         .await?;
-        self.hold_retained(
-            state,
+        features::retained_expressions::hold_retained(
+            self,
+            &mut self.state(state).retained,
             conn,
             &plan.changes,
             Some(&opening.baseline.declared.overlay(opening.before)),
@@ -341,8 +340,9 @@ pub(crate) trait ApplySession: Features {
             .await?;
             features::data_triggers::check(self, conn, &admission, stmt, &guard).await?;
         } else {
-            self.hold_retained(
-                state,
+            features::retained_expressions::hold_retained(
+                self,
+                &mut self.state(state).retained,
                 conn,
                 &plan.changes,
                 Some(&baseline.declared.overlay(previous)),
@@ -402,7 +402,13 @@ pub(crate) trait ApplySession: Features {
                 Ok(())
             }
             Execution::StagedGuardedDdl { previous } => {
-                self.verify_retained(state, conn, previous).await?;
+                features::retained_expressions::verify_retained(
+                    self,
+                    &mut self.state(state).retained,
+                    conn,
+                    previous,
+                )
+                .await?;
                 after_statement(self, conn, admission, stmt, plan, changes, executed).await?;
                 features::definer_safety::refuse_unsafe_definers(
                     self,
@@ -423,7 +429,14 @@ pub(crate) trait ApplySession: Features {
         conn: &mut Conn,
         changes: &ChangeSet,
     ) -> anyhow::Result<()> {
-        self.hold_retained(state, conn, changes, None).await?;
+        features::retained_expressions::hold_retained(
+            self,
+            &mut self.state(state).retained,
+            conn,
+            changes,
+            None,
+        )
+        .await?;
         Ok(())
     }
     /// Recover validation after a staged step's caller has rolled its transaction back.
@@ -463,19 +476,6 @@ pub(crate) trait ApplySession: Features {
         pins: &[pbps_model::DeclaredTypePin],
         changes: &ChangeSet,
         executed: &[pbps_dialect::Statement],
-    ) -> anyhow::Result<()>;
-    async fn hold_retained(
-        &self,
-        state: &mut Self::State,
-        conn: &mut Conn,
-        changes: &ChangeSet,
-        authored: Option<&Schema>,
-    ) -> anyhow::Result<()>;
-    async fn verify_retained(
-        &self,
-        state: &mut Self::State,
-        conn: &mut Conn,
-        after: &Schema,
     ) -> anyhow::Result<()>;
     /// What the database holds, for a recording that takes missing objects out
     /// of the state (#1600, #1606): proves the tables the catalog read did not

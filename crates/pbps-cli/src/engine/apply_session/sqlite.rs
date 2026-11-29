@@ -42,14 +42,6 @@ impl ApplySession for Sqlite {
     fn evidence<'s>(&self, state: &'s Self::State) -> &'s Transaction<Self> {
         state
     }
-    /// Does not exist on this engine: SQLite compares expressions as text and
-    /// holds no parse-tree retained-expression comparator.
-    fn retained_comparison<'s>(
-        &self,
-        _state: &'s Self::State,
-    ) -> Option<&'s dyn pbps_dialect::RetainedComparison> {
-        None
-    }
     /// Does not exist on this engine (partitioned-table rebuilds) plus
     /// SQLite's staged-view-edit refusal: delegates to the helper shared with
     /// [`PlanSession::require_transactional_rebuilds`].
@@ -164,29 +156,6 @@ impl ApplySession for Sqlite {
         anyhow::bail!(
             "SQLite declares no types, so no statement of its own leaves a declared type to vet"
         )
-    }
-    /// Does not exist on this engine: retained parse-tree expressions are a
-    /// PostgreSQL feature; refused if a plan carries any.
-    async fn hold_retained(
-        &self,
-        _state: &mut Self::State,
-        _conn: &mut Conn,
-        changes: &ChangeSet,
-        _authored: Option<&Schema>,
-    ) -> anyhow::Result<()> {
-        refuse_if(
-            pbps_model::retained::expressions(changes).next().is_some(),
-            "retained expressions are not supported on SQLite",
-        )
-    }
-    /// Does not exist on this engine: no retained expressions are held.
-    async fn verify_retained(
-        &self,
-        _state: &mut Self::State,
-        _conn: &mut Conn,
-        _after: &Schema,
-    ) -> anyhow::Result<()> {
-        Ok(())
     }
     /// Exists in `pbps-sqlite` already: SQLite's catalog hides no table from a
     /// connection, so when `missing` is non-empty we verify via

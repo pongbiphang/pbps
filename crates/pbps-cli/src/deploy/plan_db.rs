@@ -829,17 +829,17 @@ pub(super) async fn plan_db_selected(
         // The read-back goes in beside the overlaid base, for the comparisons
         // the engine makes by parse tree (an attach's checks and generation
         // expressions, #1642 review).
-        dialect
-            .retained_expression_hints(
-                scratch.as_mut(),
-                &mut conn,
-                target,
-                pbps_diff::Side { schema: &base, ids: &recorded_ids },
-                pbps_diff::Side { schema: &declared, ids: &resolved.ids },
-                &read_back,
-                &mut hints,
-            )
-            .await?;
+        crate::engine::features::retained_expressions::retained_expression_hints(
+            &dialect,
+            scratch.as_mut(),
+            &mut conn,
+            target,
+            pbps_diff::Side { schema: &base, ids: &recorded_ids },
+            pbps_diff::Side { schema: &declared, ids: &resolved.ids },
+            &read_back,
+            &mut hints,
+        )
+        .await?;
         // Asked before the first diff, which then plans from the answers, as
         // the resolver's own plan does (DEC-1671.2).
         dialect

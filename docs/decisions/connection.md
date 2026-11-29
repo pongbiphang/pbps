@@ -2085,3 +2085,30 @@ before, and bootstrap asks the owner check by itself.
 `support_rows` stays on `PlanSession`. It checks permissions, generation,
 owners and revokes in the same order. SQLite still validates its connection
 before any of the four checks.
+
+<a id="dec-2798-29"></a>
+
+**DEC-2798.29. Retained expressions answer through
+`engine::features::Features` (#2798).** `ApplySession::retained_comparison`,
+`ApplySession::hold_retained`, `ApplySession::verify_retained` and
+`PlanSession::retained_expression_hints` leave the session traits. Connected
+planning, apply and the movement checks call the feature functions at the same
+positions.
+
+- `retained_expressions` (`RetainedExpressions`) has a `Postgres`
+  implementation that asks the resolver's scratch which spellings are the same
+  expression, holds the retained ones before the statements, verifies them
+  afterwards, and offers the verified comparison to the movement check. Only
+  PostgreSQL declares `PRESENT = true`.
+- The held and verified evidence is the feature's `Evidence` type. The apply
+  attempt's `Transaction` carries it, as it carries the data trigger guard, so
+  PostgreSQL's session state is the same `Transaction` as the other engines'.
+- `Mssql` and `Sqlite` hold nothing. Each keeps its own refusal of a plan that
+  carries a retained expression, and answers the comparison, the verification
+  and the planning hints neutrally. The planning default
+  `retained_expression_hints` is now stated in both.
+
+The module has no `Absent`: no two engines give the same whole answer.
+
+The transaction, statement and closing positions that hold and verify stay on
+`ApplySession`.
