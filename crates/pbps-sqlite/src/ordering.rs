@@ -471,8 +471,8 @@ const TRIGGER_WORDS: [&str; 11] = [
 /// Whether a trigger's text names what `removal` removes, as the rules about a
 /// removed name read it (DEC-3093.6): never in a string, a word the trigger
 /// syntax writes itself only quoted or after a `.`, since every trigger writes
-/// `END`, and, for a column, never a word called or right after `AS`, which is
-/// a function's, a table's, an alias or a type.
+/// `END`, and, for a column, never a name, bare or quoted, that is called or
+/// right after `AS`, which is a function's, a table's, an alias or a type.
 fn names_removed(text: &str, removal: &Removal) -> bool {
     let name = removal.name.as_str();
     if TRIGGER_WORDS

@@ -555,22 +555,28 @@ pub fn names_quoted_or_qualified(
 }
 
 /// Whether `text` may name the column `name`, as [`names`] reads it but for two
-/// bare words of code that are never a column: one a `(` follows, which calls a
-/// function or names a table or a type (`length('x')`, `INSERT INTO log(a)`),
-/// and one right after `AS`, which is an alias or a type (`SELECT 1 AS b`). A
-/// comment between them leaves the word counted.
+/// names, bare or quoted, that are never a column: one a `(` follows, which
+/// calls a function or names a table or a type (`length('x')`,
+/// `INSERT INTO log(a)`), and one right after `AS`, which is an alias or a type
+/// (`SELECT 1 AS b`, `SELECT 1 AS "b"`). A comment between them leaves the name
+/// counted.
 #[must_use]
 pub fn may_name_a_column(text: &str, name: &str, same: impl Fn(&str, &str) -> bool) -> bool {
     let word_char = crate::ident::identifier_continues;
+    let pieces = pieces(text);
     let mut after_as = false;
-    pieces(text).iter().any(|piece| match piece {
+    pieces.iter().enumerate().any(|(at, piece)| match piece {
         Piece::Comment(_) => {
             after_as = false;
             false
         }
         Piece::Quoted(run) => {
-            after_as = false;
-            named(run, name, &same, false)
+            let alias = std::mem::take(&mut after_as);
+            let called = matches!(
+                pieces.get(at + 1),
+                Some(Piece::Code(next)) if next.trim_start_matches(is_space).starts_with('(')
+            );
+            !alias && !called && named(run, name, &same, false)
         }
         Piece::Code(code) => {
             let mut rest = *code;
@@ -638,24 +644,33 @@ mod tests {
         for text in [
             "SELECT b FROM t",
             "SELECT t.b",
-            "SELECT \"b\" (1)",
+            "SELECT t.\"b\"",
             "SELECT B + 1",
             "SELECT x AS /* c */ b",
+            "SELECT x AS /* c */ \"b\"",
             "SELECT b /* c */ (1)",
+            "SELECT \"b\" /* c */ (1)",
             "SELECT bas b",
             "SELECT as1 b",
             "SELECT 'x' AS c, b",
+            "SELECT 'x' AS c, \"b\"",
+            "SELECT \"b\" AS c",
         ] {
             assert!(finds(text), "{text}");
         }
-        // Negative: a call, a table's column list, an alias, a type, and a
-        // string or a comment.
+        // Negative: a call, a table's column list, an alias, a type, bare or
+        // quoted, and a string or a comment.
         for text in [
             "SELECT b('x')",
             "SELECT b ('x')",
+            "SELECT \"b\"('x')",
+            "SELECT [b] ('x')",
             "INSERT INTO b(y) VALUES (1)",
             "SELECT 'x' AS b",
             "SELECT 'x' as\n b FROM t",
+            "SELECT a AS \"b\" FROM t",
+            "SELECT a AS [b]",
+            "SELECT a AS `b`",
             "SELECT CAST(1 AS b)",
             "SELECT 'b'",
             "SELECT 1 /* b */",
