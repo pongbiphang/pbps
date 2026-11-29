@@ -89,26 +89,6 @@ pub(crate) trait ApplySession: Features {
         // Nothing binds a saved plan to a server: asked again here (#1502).
         features::system_versioning::refuse_unsupported(self, conn, changes).await
     }
-    fn baseline_grants(
-        &self,
-        plan: &pbps_model::SavedPlan,
-        scoped: &pbps_diff::Scoped,
-        unrevocable: &[pbps_db::catalog::Unrevocable],
-    ) -> anyhow::Result<()> {
-        self.owned_targets(
-            &plan.changes,
-            &plan.ids,
-            &scoped.owners,
-            &scoped.session_role,
-        )?;
-        // And whether *this* connection can take back what the plan revokes,
-        // which `plan` asked of the connection it planned over (#1057). A plan
-        // made as the owner and applied as a least-privilege deployer otherwise
-        // passes the baseline and fails at its `REVOKE`, after earlier statements
-        // of a staged run are already committed.
-        self.unrevocable_grants(&plan.changes, &plan.ids, unrevocable)?;
-        Ok(())
-    }
     fn rename_notes(&self, driver: Driver, report: &ImpactReport) -> Vec<String> {
         impact_notes(driver, report)
     }
@@ -586,27 +566,6 @@ pub(crate) trait ApplySession: Features {
         changes: &ChangeSet,
         trusted: &BTreeSet<pbps_model::RoleName>,
         within: pbps_db::TransactionOwner,
-    ) -> anyhow::Result<()>;
-    /// Refuses a grant on what the connected role will own (#261), which the
-    /// engine writes only as the owner's default entry. Apart from
-    /// [`Self::unrevocable_grants`] because bootstrap asks only this one: it
-    /// revokes nothing. Required, for the reason of
-    /// [`permission_support`](features::permission_support::check).
-    fn owned_targets(
-        &self,
-        changes: &ChangeSet,
-        ids: &IdsFile,
-        owners: &BTreeMap<pbps_model::GrantTarget, pbps_model::RoleName>,
-        session_role: &pbps_model::RoleName,
-    ) -> anyhow::Result<()>;
-    /// Refuses a plan that revokes a grant no `REVOKE` from this connection
-    /// could take away (#251). Required, for the reason of
-    /// [`permission_support`](features::permission_support::check).
-    fn unrevocable_grants(
-        &self,
-        changes: &ChangeSet,
-        ids: &IdsFile,
-        unrevocable: &[pbps_db::catalog::Unrevocable],
     ) -> anyhow::Result<()>;
     /// Predicts existing table, column and key `DROP` dependencies in the
     /// caller's transaction. The other engine's rename reader does not answer

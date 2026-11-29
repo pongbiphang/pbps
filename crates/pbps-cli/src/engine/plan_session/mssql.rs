@@ -662,37 +662,6 @@ pub(in crate::engine) async fn operational_cost(
     }
 }
 
-/// SQL Server grants to an object's owner like any other principal, and its
-/// reader carries no object owner. The owner map is empty on a reader that
-/// carries none, so the loop would find nothing anyway — named so that "this
-/// engine was not asked" reads differently from "this engine was asked and
-/// said no".
-pub(in crate::engine) fn owned_targets() -> ConnectedCheck {
-    ConnectedCheck {
-        name: "owned_targets",
-        engine: "SQL Server",
-        status: "not_applicable",
-        message: "SQL Server grants to an object's owner like any other principal, \
-                  and this reader carries no object owner; the PostgreSQL check for a \
-                  grant no `REVOKE` could ever undo does not apply"
-            .to_owned(),
-    }
-}
-
-/// SQL Server's `REVOKE` names its grantor with `AS`, and its reader carries
-/// no unrevocable grant.
-pub(in crate::engine) fn unrevocable_grants() -> ConnectedCheck {
-    ConnectedCheck {
-        name: "unrevocable_grants",
-        engine: "SQL Server",
-        status: "not_applicable",
-        message: "SQL Server's `REVOKE` names its grantor with `AS`, and this reader \
-                  carries no unrevocable grant; the PostgreSQL check for a grant this \
-                  connection could not take away does not apply"
-            .to_owned(),
-    }
-}
-
 /// Asks the server about a plan's edition-dependent questions, the only place
 /// they can be answered honestly: the edition is a connection-time fact, and
 /// nothing binds a saved plan to an environment. Apply asks it again
@@ -1006,7 +975,7 @@ impl PlanSession for pbps_mssql::Mssql {
         conn: &mut Conn,
         changes: &ChangeSet,
         ids: &IdsFile,
-        _reads: SupportReads<'_>,
+        reads: SupportReads<'_>,
     ) -> anyhow::Result<SupportRows> {
         let permission_support =
             features::permission_support::check(self, conn, changes, ids).await?;
@@ -1016,8 +985,19 @@ impl PlanSession for pbps_mssql::Mssql {
                 self, conn, changes, ids,
             )
             .await?,
-            owned_targets: owned_targets(),
-            unrevocable_grants: unrevocable_grants(),
+            owned_targets: features::grant_safety::owned_targets(
+                self,
+                changes,
+                ids,
+                reads.owners,
+                reads.session_role,
+            )?,
+            unrevocable_grants: features::grant_safety::unrevocable_grants(
+                self,
+                changes,
+                ids,
+                reads.unrevocable,
+            )?,
         })
     }
 

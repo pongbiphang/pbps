@@ -194,23 +194,6 @@ impl ApplySession for pbps_pg::Postgres {
         .await?;
         Ok(())
     }
-    fn owned_targets(
-        &self,
-        changes: &ChangeSet,
-        ids: &IdsFile,
-        owners: &BTreeMap<pbps_model::GrantTarget, pbps_model::RoleName>,
-        session_role: &pbps_model::RoleName,
-    ) -> anyhow::Result<()> {
-        plan_session::postgres::owned_targets(changes, ids, owners, session_role).map(|_| ())
-    }
-    fn unrevocable_grants(
-        &self,
-        changes: &ChangeSet,
-        ids: &IdsFile,
-        unrevocable: &[pbps_db::catalog::Unrevocable],
-    ) -> anyhow::Result<()> {
-        plan_session::postgres::unrevocable_grants(changes, ids, unrevocable).map(|_| ())
-    }
     fn rebuild_mode(&self, changes: &ChangeSet, staged: bool) -> anyhow::Result<()> {
         plan_session::postgres::require_transactional_rebuilds(changes, staged)
     }

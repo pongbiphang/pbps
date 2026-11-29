@@ -2,7 +2,7 @@
 //! share around the statements they run.
 
 use super::*;
-use crate::engine::features::{cluster_roles, data_triggers, database_principals};
+use crate::engine::features::{cluster_roles, data_triggers, database_principals, grant_safety};
 
 /// What the operator asked `apply` to do, as typed.
 pub struct ApplyRequest<'a> {
@@ -395,7 +395,7 @@ pub(super) async fn apply_under_lock<D: crate::engine::ApplySession>(
     // OWNER TO` the grantee after planning reaches here as a clean baseline.
     // The same question `plan` asked, of the database as it stands now
     // (#692): a grant to a target's owner is a no-op no `REVOKE` undoes.
-    dialect.baseline_grants(plan, &scoped, &unrevocable)?;
+    grant_safety::baseline_grants(dialect, plan, &scoped, &unrevocable)?;
 
     // Before the probes, which run declared expressions and so the routines
     // they call (DEC-319.1). Every module the plan holds at any point of its

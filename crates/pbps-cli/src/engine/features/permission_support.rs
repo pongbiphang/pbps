@@ -191,6 +191,10 @@ fn refuse_policy_owner_problems(ownership: Vec<(TableName, bool, bool)>) -> anyh
     Ok(())
 }
 
+/// Check the permissions this deployment will grant, not every permission in
+/// its recorded snapshot. A removal must not be refused for a grant it no
+/// longer issues. The server version is checked again on apply because a
+/// saved plan can travel between environments (DECISIONS 429).
 fn check_granted_permissions(version: i64, changes: &ChangeSet) -> anyhow::Result<ConnectedCheck> {
     let mut roles: BTreeMap<pbps_model::RoleName, pbps_model::Role> = BTreeMap::new();
     for planned in &changes.changes {

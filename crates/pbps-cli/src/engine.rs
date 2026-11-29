@@ -1025,25 +1025,6 @@ fn refuse_drop_reports(
     Ok(())
 }
 
-/// Grants on modules and schemas retain their catalog identity; only an
-/// object tracked as a table participates in the plan's table renames.
-fn stored_grant_target(
-    names: &pbps_model::plan_names::PlanNames<'_>,
-    target: &pbps_model::GrantTarget,
-) -> pbps_model::GrantTarget {
-    if let pbps_model::GrantTarget::Sequence(column) = target
-        && let Some(stored) = names.stored_column(column, pbps_model::plan_names::At::End)
-    {
-        return pbps_model::GrantTarget::Sequence(stored);
-    }
-    if let pbps_model::GrantTarget::Object(table) = target
-        && let Some(stored) = names.stored(table, pbps_model::plan_names::At::End)
-    {
-        return pbps_model::GrantTarget::Object(stored);
-    }
-    target.clone()
-}
-
 /// Catalog addresses of changed columns come from identity, including a
 /// source-named drop whose address is handed to another column later.
 fn changed_column<'c>(
@@ -3947,6 +3928,7 @@ mod plan_name_tests {
 
     #[test]
     fn sequence_revocability_evidence_follows_both_table_and_column_renames() {
+        let dialect = pbps_pg::Postgres::new();
         let (mut changes, ids) = crate::plan_fixture::chain();
         changes.changes.push(PlannedChange::new(Change::Permission(
             GrantChange::Revoke {
@@ -3964,21 +3946,26 @@ mod plan_name_tests {
             why: "the exact sequence grantor cannot be selected".into(),
         };
         assert!(
-            plan_session::postgres::unrevocable_grants(&changes, &ids, &[found.clone()]).is_err()
+            features::grant_safety::unrevocable_grants(&dialect, &changes, &ids, &[found.clone()])
+                .is_err()
         );
         found.target = "sequence::app.original_table.other".parse().unwrap();
         assert!(
-            plan_session::postgres::unrevocable_grants(&changes, &ids, &[found.clone()]).is_ok()
+            features::grant_safety::unrevocable_grants(&dialect, &changes, &ids, &[found.clone()])
+                .is_ok()
         );
         found.target = "sequence::app.original_table.original_column"
             .parse()
             .unwrap();
         found.permission = Permission::Select;
-        assert!(plan_session::postgres::unrevocable_grants(&changes, &ids, &[found]).is_ok());
+        assert!(
+            features::grant_safety::unrevocable_grants(&dialect, &changes, &ids, &[found]).is_ok()
+        );
     }
 
     #[test]
     fn serial_revocability_evidence_follows_its_table_through_renames() {
+        let dialect = pbps_pg::Postgres::new();
         let (mut changes, ids) = crate::plan_fixture::chain();
         changes.changes.push(PlannedChange::new(Change::Permission(
             GrantChange::Revoke {
@@ -3994,19 +3981,24 @@ mod plan_name_tests {
             why: "the sequence grantor cannot be selected".into(),
         };
         assert!(
-            plan_session::postgres::unrevocable_grants(&changes, &ids, &[found.clone()]).is_err()
+            features::grant_safety::unrevocable_grants(&dialect, &changes, &ids, &[found.clone()])
+                .is_err()
         );
         found.permission = Permission::Usage;
         assert!(
-            plan_session::postgres::unrevocable_grants(&changes, &ids, &[found.clone()]).is_ok()
+            features::grant_safety::unrevocable_grants(&dialect, &changes, &ids, &[found.clone()])
+                .is_ok()
         );
         found.permission = Permission::SerialSequences;
         found.target = "app.unmanaged".parse().unwrap();
-        assert!(plan_session::postgres::unrevocable_grants(&changes, &ids, &[found]).is_ok());
+        assert!(
+            features::grant_safety::unrevocable_grants(&dialect, &changes, &ids, &[found]).is_ok()
+        );
     }
 
     #[test]
     fn grant_checks_keep_catalog_ownership_and_grantors_through_a_rename_chain() {
+        let dialect = pbps_pg::Postgres::new();
         let (mut changes, ids) = crate::plan_fixture::chain();
         let target = GrantTarget::Object(TableName::new("app", "final_table"));
         let stored = GrantTarget::Object(TableName::new("app", "original_table"));
@@ -4019,7 +4011,8 @@ mod plan_name_tests {
             })));
         let owners = [(stored.clone(), "owner".into())].into();
         assert!(
-            plan_session::postgres::owned_targets(
+            features::grant_safety::owned_targets(
+                &dialect,
                 &changes,
                 &ids,
                 &owners,
@@ -4028,7 +4021,8 @@ mod plan_name_tests {
             .is_err()
         );
         assert!(
-            plan_session::postgres::owned_targets(
+            features::grant_safety::owned_targets(
+                &dialect,
                 &changes,
                 &ids,
                 &BTreeMap::new(),
@@ -4049,8 +4043,10 @@ mod plan_name_tests {
             permission: Permission::Select,
             why: "the session cannot revoke the stored grant".into(),
         };
-        assert!(plan_session::postgres::unrevocable_grants(&changes, &ids, &[found]).is_err());
-        assert!(plan_session::postgres::unrevocable_grants(&changes, &ids, &[]).is_ok());
+        assert!(
+            features::grant_safety::unrevocable_grants(&dialect, &changes, &ids, &[found]).is_err()
+        );
+        assert!(features::grant_safety::unrevocable_grants(&dialect, &changes, &ids, &[]).is_ok());
     }
 }
 
