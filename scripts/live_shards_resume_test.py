@@ -25,6 +25,9 @@ import unittest
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
+# A caller may export it, as a gate does; every proof recorded here would then
+# name one Cargo directory. A case that wants one sets it itself.
+os.environ.pop("CARGO_TARGET_DIR", None)
 SCRIPTS = ("live-shards.py", "live-transport.py", "gate_rerun.py", "known_flakes.py", "ignored_test_inventory.py",
            "ci_release_scope.py", "live-test-status.sh")
 GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@t"]
@@ -41,6 +44,15 @@ FAKE_CARGO = '''#!{python}
 import json, os, signal, sys, time
 from pathlib import Path
 args = sys.argv[1:]
+if args[:1] == ["metadata"]:
+    assert args == ["metadata", "--format-version", "1", "--no-deps"], args
+    if "FAKE_METADATA" in os.environ:
+        sys.stdout.write(os.environ["FAKE_METADATA"])
+        sys.exit(int(os.environ.get("FAKE_METADATA_CODE", "0")))
+    target = os.environ.get("CARGO_TARGET_DIR") or os.path.join(os.getcwd(), "target")
+    print(json.dumps({{"target_directory": target,
+                      "build_directory": os.environ.get("FAKE_BUILD_DIR") or target}}))
+    sys.exit(0)
 if "--workspace" in args:
     assert args == ["test", "--workspace", "--all-targets", "--no-fail-fast"], args
     assert os.environ["INSTA_UPDATE"] == "no" and os.environ["INSTA_FORCE_PASS"] == "0"
@@ -400,9 +412,10 @@ class IndependentFailures(Harness):
         passes = {}
         for label, commit in (("master", self.master), ("head", git(self.repo, "rev-parse", "HEAD"))):
             path = self.runs / f"{label}-{self.counter}.json"
-            path.write_text(json.dumps({"version": 1, "commit": commit,
+            path.write_text(json.dumps({"version": 2, "commit": commit,
                 "tree": git(self.repo, "rev-parse", commit + "^{tree}"), "inputs": manifest["inputs"],
-                "cargo": cargo, "test": name, "status": "ok", "returncode": 0, "valid": True}))
+                "cargo": cargo, "test": name, "status": "ok", "returncode": 0, "valid": True,
+                "cargo_directories": [str(self.runs / f"target-{label}")]}))
             passes[label] = str(path)
         path = self.runs / f"evidence-{self.counter}.json"
         path.write_text(json.dumps({"version": 1, "pr": "https://github.com/o/r/pull/1#issuecomment-1",
@@ -751,7 +764,7 @@ class IndependentFailures(Harness):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(json.loads(failed.read_text())["status"], "FAILED")
 
-    def image_proof(self, *, worktree=None, env=None):
+    def image_proof(self, *, worktree=None, env=None, check_args=None):
         type(self).counter += 1
         path = self.runs / f"image-proof-{self.counter}.json"
         process_env = {k: v for k, v in os.environ.items()
@@ -761,8 +774,9 @@ class IndependentFailures(Harness):
                            FAKE_REQUIRE_IMAGES=json.dumps(RUNNER_IMAGES))
         process_env.update(env or {})
         result = subprocess.run([sys.executable, str(self.repo / "scripts/live-shards.py"), "proof",
-            "--worktree", str(worktree or self.repo), "--output", str(path), "--name", "a05", *CARGO,
-            "--ignored"], env=process_env, text=True, capture_output=True, timeout=30)
+            "--worktree", str(worktree or self.repo), "--output", str(path),
+            *(check_args or ["--name", "a05", *CARGO, "--ignored"])],
+            env=process_env, text=True, capture_output=True, timeout=30)
         return result, path
 
     def test_runner_dependent_proofs_match_gate_inputs_and_qualify_for_resume(self):
@@ -875,6 +889,150 @@ class IndependentFailures(Harness):
                         self.assertFalse(started.exists())
                     finally:
                         git(self.repo, "reset", "--hard", head)
+
+    def recorded(self, *, master=None, head=None):
+        """A stopped run and its evidence, with both passes recorded by `proof`
+        under the extra environment given for each tree."""
+        _, before = self.drive(fail=["a05"], shards=1, check=1)
+        evidence = self.evidence(before)
+        data = json.loads(evidence.read_text())
+        master_tree = self.runs / f"master-dirs-{self.counter}"
+        git(self.repo, "worktree", "add", "--detach", str(master_tree), self.master)
+        proofs = {}
+        for label, worktree, env in (("master", master_tree, master), ("head", self.repo, head)):
+            result, path = self.image_proof(worktree=worktree, env=env)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            data["names"][0][label + "_pass"] = str(path)
+            proofs[label] = json.loads(path.read_text())
+        evidence.write_text(json.dumps(data))
+        return before, evidence, proofs
+
+    def refused_evidence(self, before, evidence, message):
+        result, after = self.drive("--resume", str(before), "--rerun-unregistered", str(evidence),
+                                   shards=1, check=1)
+        self.assertIn(message, result.stderr)
+        self.assertFalse(after.exists())
+        self.assertFalse(self.trace.exists(), "refused evidence must execute no tests")
+        return result
+
+    def accepted_evidence(self, before, evidence):
+        _, after = self.drive("--resume", str(before), "--rerun-unregistered", str(evidence),
+                              shards=1, check=0)
+        self.assertEqual(self.summary(after)["pg"]["union"], "exact")
+
+    def own_directory(self, name):
+        path = self.runs / f"{name}-{self.counter}"
+        path.mkdir()
+        return path
+
+    def test_proofs_in_one_target_directory_per_tree_are_accepted(self):
+        master, head = self.own_directory("own-master"), self.own_directory("own-head")
+        before, evidence, proofs = self.recorded(master={"CARGO_TARGET_DIR": str(master)},
+                                                 head={"CARGO_TARGET_DIR": str(head)})
+        self.assertEqual([proofs[label]["cargo_directories"] for label in ("master", "head")],
+                         [[str(master.resolve())], [str(head.resolve())]])
+        self.accepted_evidence(before, evidence)
+
+    def test_proofs_of_different_trees_naming_one_target_directory_are_refused(self):
+        shared = str(self.own_directory("shared"))
+        before, evidence, proofs = self.recorded(master={"CARGO_TARGET_DIR": shared},
+                                                 head={"CARGO_TARGET_DIR": shared})
+        self.assertNotEqual(proofs["master"]["tree"], proofs["head"]["tree"])
+        result = self.refused_evidence(before, evidence, "name the same Cargo directory")
+        self.assertIn(str(Path(shared).resolve()), result.stderr)
+        self.assertIn("one Cargo target (and build) directory per proved tree", result.stderr)
+
+    def test_one_target_directory_reached_through_a_symlink_is_still_shared(self):
+        real = self.own_directory("real")
+        link = self.runs / f"link-{self.counter}"
+        link.symlink_to(real, target_is_directory=True)
+        before, evidence, proofs = self.recorded(master={"CARGO_TARGET_DIR": str(real)},
+                                                 head={"CARGO_TARGET_DIR": str(link)})
+        self.assertEqual(proofs["head"]["cargo_directories"], [str(real.resolve())])
+        self.refused_evidence(before, evidence, "name the same Cargo directory")
+
+    def test_one_build_directory_is_shared_even_between_separate_target_directories(self):
+        build = str(self.own_directory("build"))
+        for head in ({"FAKE_BUILD_DIR": build},
+                     # One tree's build directory is the other tree's target.
+                     {"CARGO_TARGET_DIR": build}):
+            with self.subTest(head=sorted(head)):
+                before, evidence, proofs = self.recorded(master={"FAKE_BUILD_DIR": build}, head=head)
+                self.assertIn(str(Path(build).resolve()), proofs["master"]["cargo_directories"])
+                self.refused_evidence(before, evidence, "name the same Cargo directory")
+
+    def test_two_commits_of_one_tree_may_share_a_target_directory(self):
+        git(self.repo, "reset", "-q", "--hard", self.master)
+        git(self.repo, "commit", "-q", "--allow-empty", "-m", "the same tree")
+        shared = {"CARGO_TARGET_DIR": str(self.own_directory("same-tree"))}
+        before, evidence, proofs = self.recorded(master=shared, head=shared)
+        self.assertNotEqual(proofs["master"]["commit"], proofs["head"]["commit"])
+        self.assertEqual(proofs["master"]["tree"], proofs["head"]["tree"])
+        self.accepted_evidence(before, evidence)
+
+    def altered_proof(self, label, change, message):
+        _, before = self.drive(fail=["a05"], shards=1, check=1)
+        evidence = self.evidence(before)
+        path = Path(json.loads(evidence.read_text())["names"][0][label + "_pass"])
+        proof = json.loads(path.read_text())
+        change(proof)
+        path.write_text(json.dumps(proof))
+        self.refused_evidence(before, evidence, message)
+
+    def test_a_pass_proof_without_usable_cargo_directories_is_refused(self):
+        absent = object()
+        for label in ("master", "head"):
+            for value in (absent, None, [], "/", {"/target": True}, [""], ["target"], ["/target", 7]):
+                with self.subTest(label=label, value=value):
+                    def change(proof):
+                        if value is absent:
+                            del proof["cargo_directories"]
+                        else:
+                            proof["cargo_directories"] = value
+                    self.altered_proof(label, change, "does not name the Cargo directories")
+
+    def test_an_old_version_pass_proof_is_refused(self):
+        # The field is present, so only the version can refuse it.
+        for label in ("master", "head"):
+            for version in (1, None, "2"):
+                with self.subTest(label=label, version=version):
+                    self.altered_proof(label, lambda proof: proof.update(version=version),
+                                       "pass proof is not version 2")
+
+    def test_every_kind_of_proof_records_the_directories_cargo_reports(self):
+        target, build = self.own_directory("reported-target"), self.own_directory("reported-build")
+        link = self.runs / f"reported-link-{self.counter}"
+        link.symlink_to(target, target_is_directory=True)
+        both = sorted([str(target.resolve()), str(build.resolve())])
+        env = {"CARGO_TARGET_DIR": str(link), "FAKE_BUILD_DIR": str(build)}
+        for check_args in (None, ["--python", "scripts/check_demo.py"]):
+            with self.subTest(check_args=check_args):
+                result, path = self.image_proof(env=env, check_args=check_args)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                proof = json.loads(path.read_text())
+                self.assertEqual((proof["version"], proof["cargo_directories"]), (2, both))
+        # Cargo before 1.91 reports no build directory, and an unset target
+        # directory may not exist yet.
+        unbuilt = self.runs / f"unbuilt-{self.counter}"
+        result, path = self.image_proof(env={"FAKE_METADATA": json.dumps({"target_directory": str(unbuilt)})})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(json.loads(path.read_text())["cargo_directories"], [str(unbuilt.resolve())])
+
+    def test_unreadable_cargo_metadata_records_no_proof(self):
+        usable = str(self.own_directory("usable"))
+        cases = [("", 101, "cargo metadata failed"),
+                 (json.dumps({"target_directory": usable}), 101, "cargo metadata failed")]
+        cases += [(body, 0, "no usable Cargo directories") for body in (
+            "", "not json", "[]", "{}",
+            *(json.dumps({"target_directory": value}) for value in ("", "target", None, 7)),
+            *(json.dumps({"target_directory": usable, "build_directory": value}) for value in ("", None, 7)))]
+        for body, code, message in cases:
+            with self.subTest(body=body, code=code):
+                result, path = self.image_proof(env={"FAKE_METADATA": body, "FAKE_METADATA_CODE": str(code)})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertFalse(path.exists())
 
     def test_the_check_scope_and_tracking_evidence_are_required(self):
         _, before = self.drive(fail=["a05"], shards=1, check=1)
