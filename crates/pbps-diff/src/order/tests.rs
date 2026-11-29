@@ -3296,8 +3296,8 @@ fn the_final_stage_states_a_backward_effect_leg_in_plain_words() {
         let changes = pbps_model::ChangeSet {
             changes: plan.logical.clone(),
         };
-        finish::offline(
-            super::plan::state(super::propose(changes.clone())),
+        finish::check(
+            &super::propose(changes),
             Inputs {
                 before: crate::Side {
                     schema: &plan.before,
@@ -3310,8 +3310,15 @@ fn the_final_stage_states_a_backward_effect_leg_in_plain_words() {
                 modules: &ModuleDeps::new(),
             },
             &pbps_dialect::MinimalDialect,
+            super::shadow::Stage::Offline,
+            finish::Catalog {
+                slots: None,
+                membership: None,
+            },
+            &[],
+            false,
         )
-        .map(|finished| assert_eq!(finished.changes(), &changes))
+        .map(|repair| assert!(repair.is_none()))
     };
     finish(false).unwrap();
     let error = finish(true).expect_err("the insert runs while the column still refuses it");
@@ -3326,6 +3333,32 @@ fn the_final_stage_states_a_backward_effect_leg_in_plain_words() {
         !message.contains("Uid") && !message.contains("Recorded"),
         "{message}"
     );
+}
+
+#[test]
+fn offline_finish_repairs_the_backward_row_effect_leg() {
+    use super::finish::{self, Inputs};
+    let fixture = insert_beside_a_dropped_column(true);
+    let changes = pbps_model::ChangeSet {
+        changes: fixture.logical.iter().rev().cloned().collect(),
+    };
+    let done = finish::offline(
+        super::plan::state(super::propose(changes)),
+        Inputs {
+            before: crate::Side {
+                schema: &fixture.before,
+                ids: &fixture.before_ids,
+            },
+            after: crate::Side {
+                schema: &fixture.after,
+                ids: &fixture.after_ids,
+            },
+            modules: &ModuleDeps::new(),
+        },
+        &pbps_dialect::MinimalDialect,
+    )
+    .unwrap();
+    assert_eq!(done.changes().changes, fixture.logical);
 }
 
 /// While a NOT NULL column with no default stands, the engine refuses a row

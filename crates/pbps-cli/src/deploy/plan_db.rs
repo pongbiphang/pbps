@@ -1118,7 +1118,12 @@ pub(super) async fn plan_db_selected(
             let ordered = dialect
                 .order_by_catalog(&mut plan_state, &mut conn, &mut cs, frame)
                 .await?;
-            let cs = ordered.finish(cs, frame, dialect.as_ref())?;
+            let cs = ordered.finish(
+                cs,
+                frame,
+                dialect.as_ref(),
+                resolution.as_ref().map(|(_, run, _)| run.changes()),
+            )?;
             let checks = dialect
                 .check_final_order(&plan_state, &mut conn, cs.changes(), frame)
                 .await?;

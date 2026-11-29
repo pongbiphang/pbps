@@ -241,7 +241,7 @@ fn order_and_check_names<S: Clone>(
     inventory: &Inventory,
     changes: &mut PlanningPlan<S>,
     frame: Frame<'_>,
-) -> anyhow::Result<pbps_dialect::slots::CatalogFacts> {
+) -> anyhow::Result<(pbps_dialect::slots::CatalogFacts, Option<super::Fence>)> {
     anyhow::ensure!(
         !crate::deploy::leaves_something_unlogged(changes),
         "SQLite does not support unlogged tables"
@@ -274,7 +274,7 @@ fn order_and_check_names<S: Clone>(
         frame.label,
     )
     .map_err(anyhow::Error::msg)?;
-    Ok(facts)
+    Ok((facts, crate::object_order::column_fence(changes, &cols)))
 }
 
 fn order_name_handovers<S: Clone>(
@@ -470,7 +470,7 @@ impl PlanSession for Sqlite {
         _staged: bool,
     ) -> anyhow::Result<()> {
         let inv = ensure_inventory(state, conn, changes, frame)?.clone();
-        order_and_check_names(self, &inv, changes, frame)?;
+        let _ = order_and_check_names(self, &inv, changes, frame)?;
         Ok(())
     }
 
@@ -585,8 +585,8 @@ impl PlanSession for Sqlite {
         frame: Frame<'_>,
     ) -> anyhow::Result<Ordered> {
         let inv = ensure_inventory(state, conn, changes, frame)?.clone();
-        let facts = order_and_check_names(self, &inv, changes, frame)?;
-        Ok(Ordered::ordinary(Some(facts)))
+        let (facts, fence) = order_and_check_names(self, &inv, changes, frame)?;
+        Ok(Ordered::ordinary(Some(facts), fence.into_iter().collect()))
     }
 
     /// Runs SQLite's four post-ordering checks inside the planning transaction:
@@ -3988,7 +3988,7 @@ mod tests {
                 now(dialect.order_by_catalog(&mut state, &mut conn, &mut scheduled, frame))
                     .expect("order_by_catalog");
             let finished = ordered_check
-                .finish(scheduled, frame, &dialect)
+                .finish(scheduled, frame, &dialect, None)
                 .expect("the scheduled plan passes the final check");
             assert_eq!(check.engine, "SQLite");
             assert_eq!(check.status, "passed");

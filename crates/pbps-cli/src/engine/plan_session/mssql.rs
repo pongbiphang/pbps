@@ -288,6 +288,8 @@ pub(in crate::engine) fn numbered_column_fills() -> ConnectedCheck {
     }
 }
 
+type ComputedEndpoint = (pbps_model::operation::Origin, pbps_model::Change);
+
 /// Orders a SQL Server plan's function drops after the computed columns that
 /// call them, with what each is schema-bound to after it, and refuses what
 /// the catalog's expression edges say the engine will not do (#1431,
@@ -303,7 +305,7 @@ pub(in crate::engine) async fn order_computed_by_edges<S: Clone>(
     conn: &mut Conn,
     cs: &mut PlanningPlan<S>,
     ids: &pbps_model::IdsFile,
-) -> anyhow::Result<Vec<(pbps_model::Change, pbps_model::Change)>> {
+) -> anyhow::Result<Vec<(ComputedEndpoint, ComputedEndpoint)>> {
     let names = pbps_model::plan_names::PlanNames::of(&cs.changes, ids)?;
     let catalog = |at, table: &TableName| computed_catalog_table(&names, table, at);
     // The tables and modules whose expression edges are worth reading.
@@ -422,9 +424,13 @@ pub(in crate::engine) async fn order_computed_by_edges<S: Clone>(
     crate::computed_order::order_by_edges(cs, ids, &edges, &alike)
         .map_err(|why| anyhow::anyhow!("computed_dependencies (SQL Server): {why}"))?;
     let names = pbps_model::plan_names::PlanNames::of(&cs.changes, ids)?;
-    Ok(crate::computed_order::drop_precedence(
-        cs, &names, &edges, &alike,
-    ))
+    let endpoint = |at: usize| (cs.origins()[at].clone(), cs.changes[at].change.clone());
+    Ok(
+        crate::computed_order::drop_precedence(cs, &names, &edges, &alike)
+            .into_iter()
+            .map(|(before, after)| (endpoint(before), endpoint(after)))
+            .collect(),
+    )
 }
 
 /// Refuses a SQL Server computed column this plan adds, new or again, whose
@@ -470,9 +476,9 @@ pub(in crate::engine) async fn order_created_object_names<S: Clone>(
     conn: &mut Conn,
     cs: &mut PlanningPlan<S>,
     label: &str,
-    precedence: &[(pbps_model::Change, pbps_model::Change)],
+    precedence: &[(ComputedEndpoint, ComputedEndpoint)],
     declared: &crate::dependents::schedule::Declarations<'_>,
-) -> anyhow::Result<pbps_dialect::slots::CatalogFacts> {
+) -> anyhow::Result<(pbps_dialect::slots::CatalogFacts, Vec<super::Fence>)> {
     // Column renames first: each one may move a generated default, which the
     // `sys.objects` walk below follows in the order they run (DEC-1366.3).
     let columns = crate::object_order::renamed_column_names(cs);
@@ -544,6 +550,10 @@ pub(in crate::engine) async fn order_created_object_names<S: Clone>(
     // Name equality can reveal a dependency that the earlier lexical passes
     // could not schedule (#2221). Settle it before the final name walk and
     // observer, using the same comparison and existing release mechanism.
+    let value_pairs: Vec<_> = precedence
+        .iter()
+        .map(|(before, after)| (before.1.clone(), after.1.clone()))
+        .collect();
     *cs = pbps_diff::order::catalog_requirements(
         cs.clone(),
         declared.sources.before,
@@ -554,11 +564,45 @@ pub(in crate::engine) async fn order_created_object_names<S: Clone>(
         &pbps_mssql::Mssql,
         &declared.module_deps(),
         &facts,
-        precedence,
+        &value_pairs,
     )
     .map_err(anyhow::Error::msg)?;
-    crate::object_order::order_occupied_objects_under(cs, &occupants, &alike, label, precedence)?;
-    Ok(facts)
+    let at = |(origin, change): &ComputedEndpoint| {
+        let mut positions = cs
+            .origins()
+            .iter()
+            .zip(&cs.changes)
+            .enumerate()
+            .filter(|(_, (o, p))| *o == origin && &p.change == change)
+            .map(|(at, _)| at);
+        match (positions.next(), positions.next()) {
+            (Some(at), None) => Ok(at),
+            _ => Err(anyhow::anyhow!(
+                "cannot locate the computed-column catalog step for {}",
+                pbps_model::Text::from(change.subject()).shown()
+            )),
+        }
+    };
+    let legs = precedence
+        .iter()
+        .map(|(a, b)| Ok((at(a)?, at(b)?)))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let (region, position) = crate::object_order::order_occupied_objects_under(
+        cs,
+        &occupants,
+        &alike,
+        label,
+        &value_pairs,
+    )?;
+    let mut fences = vec![region];
+    fences.extend(crate::object_order::column_fence(cs, &columns));
+    fences.extend(legs.into_iter().map(|(before, after)| super::Fence::Leg {
+        name: "SQL Server computed-column catalog precedence",
+        before: position[before],
+        after: position[after],
+        reason: pbps_model::resolver::OrderReason::Structural,
+    }));
+    Ok((facts, fences))
 }
 
 /// SQL Server keeps a replaced module's state with `CREATE OR ALTER`, so a
@@ -969,7 +1013,7 @@ impl PlanSession for pbps_mssql::Mssql {
         refuse_added_computed_calls(conn, changes, frame.declared.schema).await?;
         // Last of the passes that order the plan, so the order it settles
         // from the catalog is the one checked below and saved (#1366).
-        let facts = order_created_object_names(
+        let (facts, fences) = order_created_object_names(
             conn,
             changes,
             frame.label,
@@ -984,7 +1028,7 @@ impl PlanSession for pbps_mssql::Mssql {
             },
         )
         .await?;
-        Ok(Ordered::ordinary(Some(facts)))
+        Ok(Ordered::ordinary(Some(facts), fences))
     }
 
     async fn check_final_order(

@@ -37,7 +37,7 @@
 //! a default at its fallback name can strand a later rename into that name.
 //! Only a whole order the walk clears is kept.
 
-use pbps_diff::order::PlanningPlan;
+use pbps_diff::order::{PlanningPlan, finish::Fence};
 use std::collections::{BTreeMap, BTreeSet};
 
 use pbps_model::ColumnChange;
@@ -64,12 +64,24 @@ pub(crate) fn order_occupied_objects_under<S: Clone>(
     alike: &[(TableName, TableName)],
     label: &str,
     precedence: &[(Change, Change)],
-) -> anyhow::Result<()> {
+) -> anyhow::Result<(Fence, Vec<usize>)> {
     let facts = NameFacts::new(occupants, alike);
+    let region = |positions| Fence::Region {
+        name: "the SQL Server occupied-name region",
+        positions,
+    };
     let mut walk = Walk::new(&facts);
-    walk.run(&cs.changes);
+    let mut watched = walk.run(&cs.changes);
     if walk.is_clear() {
-        return Ok(());
+        watched.extend(
+            cs.changes
+                .iter()
+                .enumerate()
+                .filter_map(|(at, p)| part(&p.change).is_some().then_some(at)),
+        );
+        watched.sort_unstable();
+        watched.dedup();
+        return Ok((region(watched), (0..cs.changes.len()).collect()));
     }
     let mut search = Search::new(&cs.changes, precedence, &facts);
     let Some(order) = search.run(&facts) else {
@@ -89,13 +101,20 @@ pub(crate) fn order_occupied_objects_under<S: Clone>(
         .proposal(&order)
         .settle(cs.clone())
         .map_err(|refusal| anyhow::anyhow!("{}", refusal.describe(cs)))?;
+    let mut position = vec![0; settled.sequence.len()];
+    for (at, &old) in settled.sequence.iter().enumerate() {
+        position[old] = at;
+    }
+    let mut watched: Vec<_> = search.region.iter().map(|&old| position[old]).collect();
     *cs = search.addressed(settled);
     // The order found is walked once more, as the plan now stands: the same
     // check every other plan gets.
     let mut again = Walk::new(&facts);
-    again.run(&cs.changes);
+    watched.extend(again.run(&cs.changes));
     if again.is_clear() {
-        Ok(())
+        watched.sort_unstable();
+        watched.dedup();
+        Ok((region(watched), position))
     } else {
         Err(again.refusal(&cs.changes, label))
     }
@@ -132,6 +151,27 @@ pub(crate) fn renamed_column_names(cs: &ChangeSet) -> Vec<Column> {
     out.sort();
     out.dedup();
     out
+}
+
+pub(crate) fn column_fence(cs: &ChangeSet, compared: &[Column]) -> Option<Fence> {
+    if compared.is_empty() {
+        return None;
+    }
+    let tables: BTreeSet<_> = compared.iter().map(|(table, _)| table).collect();
+    let positions = cs
+        .changes
+        .iter()
+        .enumerate()
+        .filter_map(|(at, p)| {
+            matches!(&p.change, Change::Column(ColumnChange::RenameColumn { table, .. })
+            if tables.contains(table))
+            .then_some(at)
+        })
+        .collect();
+    Some(Fence::Region {
+        name: "the column-collation rename region",
+        positions,
+    })
 }
 
 /// Orders each table's column renames by which names the database reads as
@@ -642,7 +682,7 @@ mod tests {
         precedence: &[(Change, Change)],
     ) -> anyhow::Result<()> {
         crate::test_planning(cs, |plan| {
-            super::order_occupied_objects_under(plan, occupants, alike, label, precedence)
+            super::order_occupied_objects_under(plan, occupants, alike, label, precedence).map(drop)
         })
     }
     fn order_column_renames(
@@ -1897,10 +1937,61 @@ mod tests {
             ]
         );
         let mut walk = Walk::new(&facts);
-        walk.run(&settled.changes);
+        let _ = walk.run(&settled.changes);
         assert!(walk.is_clear(), "nothing left for a search to propose");
         let again = order(settled.changes.clone(), &[adopted], &[]).unwrap();
         assert_eq!(again.changes, settled.changes);
+    }
+
+    #[test]
+    fn occupied_name_fences_follow_the_accepted_walk_in_both_branches() {
+        let occupant = held("s1.c", "default constraint", Some("s1.old"), Some("x"));
+        let unrelated = PlannedChange::new(Change::Role(pbps_model::RoleChange::CreateRole {
+            uid: "r_aaaaaa".parse().unwrap(),
+            name: "reader".into(),
+        }));
+        let mut plan = pbps_diff::order::propose(ChangeSet {
+            changes: vec![
+                rename("s1.a", "s1.c", &[]),
+                rename("s1.old", "s2.new", &["x"]),
+                unrelated,
+            ],
+        });
+        for expected in [[1, 0, 2], [0, 1, 2]] {
+            let (fence, position) = super::order_occupied_objects_under(
+                &mut plan,
+                std::slice::from_ref(&occupant),
+                &[],
+                "prod",
+                &[],
+            )
+            .unwrap();
+            assert_eq!(position, expected);
+            let Fence::Region { positions, .. } = fence else {
+                panic!("expected region")
+            };
+            assert_eq!(positions, [0, 1]);
+        }
+    }
+
+    #[test]
+    fn column_collation_fences_use_the_last_accepted_positions() {
+        let mut cs = ChangeSet {
+            changes: vec![
+                rename_column("dbo.t", "a", "b"),
+                rename_column("dbo.t", "b", "c"),
+                rename_column("dbo.u", "x", "y"),
+            ],
+        };
+        let compared = renamed_column_names(&cs);
+        order_column_renames(&mut cs, &[], "prod").unwrap();
+        // A later handover can move the unrelated step between the renames.
+        cs.changes.swap(1, 2);
+        let Some(Fence::Region { positions, .. }) = column_fence(&cs, &compared) else {
+            panic!("expected collation region");
+        };
+        assert_eq!(positions, [0, 2]);
+        assert!(column_fence(&cs, &[]).is_none());
     }
 
     /// The plan with the region in `order`, as the search's proposal settles

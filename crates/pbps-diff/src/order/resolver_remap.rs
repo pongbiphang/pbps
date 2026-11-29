@@ -144,13 +144,16 @@ fn carry(
     edges
         .iter()
         .map(|edge| {
-            let before_at = placed[edge.before].leaving(edge.reason);
-            let after_at = placed[edge.after].entering(edge.reason);
+            let OrderEdge {
+                before: before_at,
+                after: after_at,
+                reason,
+            } = project(placed, edge);
             if before_at < after_at {
                 Ok(OrderEdge {
                     before: before_at,
                     after: after_at,
-                    reason: edge.reason,
+                    reason,
                 })
             } else {
                 Err(format!(
@@ -161,6 +164,34 @@ fn carry(
             }
         })
         .collect()
+}
+
+fn project(placed: &[Placement], edge: &OrderEdge) -> OrderEdge {
+    OrderEdge {
+        before: placed[edge.before].leaving(edge.reason),
+        after: placed[edge.after].entering(edge.reason),
+        reason: edge.reason,
+    }
+}
+
+pub(super) fn projected<S, T>(
+    before: &super::PlanningPlan<S>,
+    after: &super::PlanningPlan<T>,
+    describe: impl Fn(&pbps_model::Change) -> String,
+) -> Result<Vec<OrderEdge>, String> {
+    let placed = place(
+        &before.payload,
+        &before.origins,
+        &after.payload,
+        &after.origins,
+        &describe,
+    )?;
+    Ok(before
+        .proof()
+        .edges()
+        .iter()
+        .map(|edge| project(&placed, edge))
+        .collect())
 }
 
 /// The resolver's edges, from its own order to `after`, the order the
@@ -428,6 +459,41 @@ mod tests {
                 edge(1, 2, OrderReason::Binding),
             ])
         );
+    }
+
+    #[test]
+    fn resolver_fences_use_binding_halves_before_checking_direction() {
+        use pbps_model::{ChangeSet, resolver::OrderingProof};
+        let (whole, release, restoration) = split();
+        let (input, drop) = (role("input"), role("drop"));
+        let mut original = crate::order::propose(ChangeSet {
+            changes: vec![input.clone(), whole, drop.clone()],
+        });
+        original.proof = OrderingProof::new(
+            original.changes(),
+            BTreeSet::from([
+                edge(0, 1, OrderReason::Binding),
+                edge(1, 2, OrderReason::Binding),
+            ]),
+        )
+        .unwrap();
+        let mut incoming = crate::order::propose(ChangeSet {
+            changes: vec![input, drop, release, restoration],
+        });
+        incoming.origins = vec![
+            Origin::Whole(0),
+            Origin::Whole(2),
+            Origin::SplitPart(1),
+            Origin::SplitPart(1),
+        ];
+        assert_eq!(
+            projected(&original, &incoming, Change::subject).unwrap(),
+            [
+                edge(0, 3, OrderReason::Binding),
+                edge(2, 1, OrderReason::Binding)
+            ],
+        );
+        assert!(finish(&original, incoming, Change::subject).is_err());
     }
 
     #[test]

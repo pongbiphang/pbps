@@ -257,6 +257,7 @@ pub fn finish_with_read(
             slots: None,
             membership: None,
         },
+        &[],
     )
     .err()
     .expect("the final stage needs the actual stored default binding");
@@ -277,6 +278,7 @@ pub fn finish_with_read(
             slots: None,
             membership: Some(catalog),
         },
+        &[],
     )
     .unwrap();
     assert_eq!(finished.changes(), &sequence);

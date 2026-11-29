@@ -121,8 +121,11 @@ the existing settlements or change their order (DEC-1959.5, DEC-1959.6).
    the baseline after settlement; statement-level name checks use the emitter's
    intermediate-name metadata. The final check reads stated effect and
    annotation legs, membership obligations and name handovers. It replays the
-   requirements and names against the baseline. It returns the same sequence
-   or refuses by name. Standalone plans omit the computed-column releases that
+   requirements and names against the baseline. A backward stated leg can
+   trigger one settlement behind the route's fences. The final stage checks
+   the repaired sequence again, or returns the incoming sequence intact when
+   all its legs already run forward and replay succeeds. Standalone plans
+   omit the computed-column releases that
    need connected ordering. Finishing a PostgreSQL rebuild runs the exact
    verifier on that sequence and its prepared catalog context. Early debug
    observations and live commutation checks still exercise the earlier passes

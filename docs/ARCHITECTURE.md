@@ -206,8 +206,9 @@ statements uses this staged route and must make each statement resumable or
 idempotent under that protocol. Several logical changes needing
 non-transactional execution remain refused until a separate multi-transaction
 design exists. Batch boundaries do not authorize commits.
-Fresh deployment plans pass the final order check in every build. The check
-returns the sequence it reads and names any refusal. Early debug observation
+Fresh deployment plans pass the final order check in every build. The stage
+can repair backward stated legs within the route's fences. It checks the
+result again and names any refusal. Early debug observation
 and live commutation still check the earlier ordering passes and expose missing
 effects. The final check adds no rank, tie-break or saved-plan field.
 

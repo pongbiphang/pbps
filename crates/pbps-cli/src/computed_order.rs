@@ -647,8 +647,7 @@ fn waits_for(
     among(&|position, c: &Change| (is_function && releases(position, c)) || bound(c))
 }
 
-/// Which drop runs before which, as `release` ordered them: each pair is a
-/// change and a drop that waits for it. The rename search reads these to
+/// Which drop runs before which, as `release` ordered them, by position. The rename search reads these to
 /// move a module drop only where its edges allow (#1680), instead of
 /// keeping the place `release` gave it among every drop.
 pub(crate) fn drop_precedence(
@@ -656,11 +655,11 @@ pub(crate) fn drop_precedence(
     names: &PlanNames<'_>,
     edges: &[ExpressionEdge],
     alike: &Alike,
-) -> Vec<(Change, Change)> {
+) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     for at in 0..cs.changes.len() {
         for p in waits_for(&cs.changes, at, edges, names, alike) {
-            out.push((cs.changes[p].change.clone(), cs.changes[at].change.clone()));
+            out.push((p, at));
         }
     }
     out
@@ -736,6 +735,9 @@ mod tests {
         let ids = crate::plan_fixture::ids(cs);
         let names = PlanNames::of(&cs.changes, &ids).unwrap();
         super::drop_precedence(cs, &names, edges, alike)
+            .into_iter()
+            .map(|(a, b)| (cs.changes[a].change.clone(), cs.changes[b].change.clone()))
+            .collect()
     }
 
     use super::*;
@@ -1053,6 +1055,12 @@ mod tests {
                 drop_table("dbo.lookup"),
             ],
         };
+        let ids = crate::plan_fixture::ids(&cs);
+        let names = PlanNames::of(&cs.changes, &ids).unwrap();
+        assert_eq!(
+            super::drop_precedence(&cs, &names, &edges, &Alike::default()),
+            [(0, 1), (1, 2), (1, 3)]
+        );
         let subject = |c: &Change| c.subject().to_string();
         let mut pairs: Vec<(String, String)> = drop_precedence(&cs, &edges, &Alike::default())
             .iter()

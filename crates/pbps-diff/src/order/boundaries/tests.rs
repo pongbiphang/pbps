@@ -709,5 +709,62 @@ fn unread_membership_and_known_empty_membership_have_different_obligations() {
     }
 }
 
+#[test]
+fn a_repaired_membership_plan_requires_a_new_boundary_receipt() {
+    use crate::order::finish::{self, Catalog, Fence, FinishError, Inputs};
+    use pbps_dialect::MinimalDialect;
+    use pbps_model::resolver::OrderReason;
+
+    let (mut draft, ops, effects, state) = fixture();
+    draft
+        .boundaries
+        .discharge(ops.as_slice(), &effects, &state, &[])
+        .unwrap();
+    draft.identities = Some(ops);
+    let plan = plan::canonical(draft, &MinimalDialect).unwrap();
+    let mut schema = pbps_model::Schema::default();
+    let mut ids = pbps_model::IdsFile::default();
+    for (uid, name) in [("t_aaaaaa", "app.p"), ("t_bbbbbb", "app.a")] {
+        let table: TableName = name.parse().unwrap();
+        ids.tables.insert(uid.parse().unwrap(), table.clone());
+        schema.tables.insert(table, Default::default());
+    }
+    ids.roles
+        .insert("r_aaaaaa".parse().unwrap(), "unused".into());
+    let side = crate::Side {
+        schema: &schema,
+        ids: &ids,
+    };
+    let inputs = Inputs {
+        before: side,
+        after: side,
+        modules: &Default::default(),
+    };
+    let catalog = Catalog {
+        slots: None,
+        membership: None,
+    };
+    assert!(finish::connected(plan.clone(), inputs, &MinimalDialect, catalog, &[]).is_ok());
+    let error = finish::connected(
+        plan,
+        inputs,
+        &MinimalDialect,
+        catalog,
+        &[Fence::Leg {
+            name: "the retained test leg",
+            before: 1,
+            after: 0,
+            reason: OrderReason::Structural,
+        }],
+    )
+    .err()
+    .unwrap();
+    assert!(matches!(error, FinishError::Boundary(_)));
+    assert!(
+        error.to_string().contains("no symbolic transfer"),
+        "{error}"
+    );
+}
+
 #[path = "annotations_tests.rs"]
 mod annotations;
