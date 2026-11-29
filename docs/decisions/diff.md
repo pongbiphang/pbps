@@ -10470,6 +10470,9 @@ dropped.*
 *Amended by [DEC-1671.3](#dec-1671-3): the plan says on each loose drop, and on
 the add after it, which of the parent's may take the index.*
 
+*Amended by [DEC-3100.1](#dec-3100-1): a parent's primary key and unique
+constraint over the same columns contest the attached table's keys over them.*
+
 <a id="dec-1671-2"></a>
 
 **DEC-1671.2. With a resolver selected, an attach keeps each index, key and
@@ -10986,3 +10989,79 @@ Pinned by the units
 `a_record_says_what_its_statement_leaves_of_each_relation`, and on 16 and 18 by
 `support/adoption1671.rs`, `support/adds1671.rs` and
 `a_resolved_attach_applies_though_the_engine_takes_what_its_record_does_not_name`.
+
+<a id="dec-3100-1"></a>
+
+**DEC-3100.1. An attach drops each of the table's keys over columns the parent
+holds both a primary key and a unique constraint over (#3100; amends
+DEC-1671.1).**
+
+**Context.** DEC-1671.1 asked only the parent's plain indexes about a table's
+primary key or unique constraint, as if a parent's constraint could claim only
+the table's of its own kind. PostgreSQL 16 pairs them across kinds: each
+constraint index of the parent's, in object-number order, takes the first equal
+one of the table's, in that order. 18 pairs each with its own kind. Measured on
+16.15 and 18.6 (`~/t3100/m/matrix.sh`), both over `(k, n)`, each list in the
+order it was made:
+
+| Parent | Table | 16 | 18 |
+|---|---|---|---|
+| unique, primary key | primary key | refused, `multiple primary keys for table "c" are not allowed` | own kind |
+| primary key, unique | primary key | own kind | own kind |
+| unique, primary key | unique | own kind | own kind |
+| primary key, unique | unique | crossed: the partition has no primary key | own kind |
+| unique, primary key | primary key, unique | crossed | own kind |
+| primary key, unique | unique, primary key | crossed | own kind |
+| either order | none | own kind | own kind |
+
+A unique constraint over the same columns in another order is another key, and
+pairs with neither.
+
+The rule below was also measured over every ordered list of one to three of a
+primary key, a unique constraint, a unique index and a plain index over one
+column pair, the parent's against the table's, 2,639 pairs on each engine that
+pbps plans (`~/t3100/m/loop.sql`, DEC-1671.2's loop). Without it, the plan made
+without a resolver was refused on 16 in 116 pairs and made a copy of another
+kind in 175, and the rehearsal gave no answer in 33. With it, on both engines, no
+attach was refused or made such a copy, every rehearsal answered, and the target
+took what it said.
+
+Through pbps the first row fails at apply and rolls back, and plans the same
+again. A crossed attach applies and verifies clean, and a later detach of it is
+refused (`no clone of ev_pk on "app"."late" to rename`), since it names the copy
+by its kind.
+
+The order is the catalog's, which no declaration holds. Plans of pbps's own
+reach both: a new table's primary key is made inline, ahead of its unique
+constraints, and one plan adding both adds the key first, while a key added in a
+later plan, or changed, leaves the unique constraint the older.
+
+**Decision.** Where the parent holds a primary key and at least one unique
+constraint over the same columns, in the same order, each primary key or unique
+constraint of the attached table's over them is dropped before the attach, as one
+a parent's plain index contests is (DEC-1671.1). The step names each of the
+parent's over those columns. Keys of one kind alone are no contest: the engine
+takes the table's of that kind, and there is nothing to predict.
+
+- **Every engine.** There is no version condition. The creation order and the
+  kind an engine pairs are what DEC-1671.1 predicts nothing from, and connected
+  planning's differ is not given the server's version. A resolver (DEC-1671.2)
+  keeps what its engine takes: on 18 each key, on 16 only one taken by its own
+  kind.
+- **Both kinds are dropped.** Dropping the primary key alone leaves the table's
+  unique constraint to the parent's primary key where that was made first, which
+  crosses a pair that was right before.
+- **Only the parent as it stands is asked.** A plan that changes a parent's keys
+  while it attaches is refused (#2296).
+
+**Cost.** On 18, and on 16 where the order happens to be safe, a key the engine
+would have taken is built again, as a copy under the engine's name. The plan
+needs `destructive` approved, and `--staged`, which applies one change, refuses
+it: such a table drops its key in an earlier plan. A foreign key of an unmanaged
+table's on a dropped key has the connected plan refused at its drop-blocker
+check, naming it, also where the attach applied before this rule. This is the
+point DEC-1671.1 leaves open, and a resolver that keeps the key avoids it.
+
+Pinned by
+`an_attach_releases_the_tables_keys_where_the_parent_holds_both_kinds_over_them`,
+and on 16 and 18 by `support/mixed_keys3100.rs`.

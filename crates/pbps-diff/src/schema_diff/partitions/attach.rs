@@ -17,10 +17,11 @@ pub(in super::super) struct Attached {
     /// The caller drops each before the attach, or keeps it to be refused.
     pub(in super::super) exclusions: Vec<pbps_model::ObjectLocalName>,
     /// The table's key and unique constraints dropped before the attach,
-    /// whose index an index of the parent's might take.
+    /// whose index an index or key of the parent's might take, and its foreign
+    /// keys dropped for their names (#1632).
     pub(in super::super) released: Vec<Change>,
-    /// For each own index, key and exclusion above, the parent's indexes or
-    /// exclusions that might take it, which the plan says (DEC-1671.3). A
+    /// For each own index, key and exclusion above, the parent's indexes, keys
+    /// or exclusions that might take it, which the plan says (DEC-1671.3). A
     /// primary key the base holds no name for is under none.
     pub(in super::super) by:
         BTreeMap<Option<pbps_model::ObjectLocalName>, Vec<pbps_model::ObjectLocalName>>,
@@ -43,7 +44,8 @@ pub(in super::super) struct Attached {
 /// - which index or exclusion the engine adopts is not predicted: each of the
 ///   table's that a parent's might take, by the loose [`may_adopt`] and
 ///   [`may_adopt_exclusion`], is dropped before the attach, but for a lone
-///   certain index (DEC-1671.1);
+///   certain index (DEC-1671.1), and so is each of its keys over columns the
+///   parent holds both a primary key and a unique constraint over (DEC-3100.1);
 /// - its defaults stay, and none of the parent's is given to a column
 ///   without one.
 #[allow(clippy::too_many_arguments)]
@@ -546,7 +548,34 @@ pub(in super::super) fn attached(
         .map(|(n, x)| (n.clone(), x.clone()))
         .collect();
     let mut released = Vec::new();
-    let contested = |columns: &[ColumnName]| taking(&backing(columns));
+    // The parent's that might take the index under a key or unique constraint
+    // of the table's over `columns`: its indexes by the loose match, and its
+    // keys where it holds both kinds over them. Keys of one kind take the
+    // table's of that kind, with nothing to predict. PostgreSQL 16 gives one to
+    // the other kind as well, by the order the indexes were made, which the
+    // model does not hold: a parent's `UNIQUE` made before its primary key
+    // takes the table's key, and the attach is refused over the second key the
+    // engine then builds; taken the other way round, the partition's clones are
+    // of the wrong kinds and no later detach can name them (measured on 16.15,
+    // #3100). So with both kinds each of them might take it, whichever the
+    // engine (DEC-3100.1).
+    let contested = |columns: &[ColumnName]| {
+        let mut theirs = taking(&backing(columns));
+        let unique: Vec<_> = parent
+            .unique
+            .iter()
+            .filter(|(_, u)| u.columns == columns)
+            .map(|(name, _)| name.clone())
+            .collect();
+        if let Some(key) = &parent.primary_key
+            && key.columns == columns
+            && !unique.is_empty()
+        {
+            theirs.extend(key.name.clone());
+            theirs.extend(unique);
+        }
+        theirs
+    };
     if let Some(key) = &table.primary_key
         && let theirs = contested(&key.columns)
         && !theirs.is_empty()

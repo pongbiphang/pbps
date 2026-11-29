@@ -274,6 +274,8 @@ mod index_brin2449_classes;
 mod index_gist2448;
 #[path = "support/loose_drop1671.rs"]
 mod loose_drop1671;
+#[path = "support/mixed_keys3100.rs"]
+mod mixed_keys3100;
 #[path = "support/partition_trigger1811.rs"]
 mod partition_trigger1811;
 #[path = "support/rehearsal1671.rs"]

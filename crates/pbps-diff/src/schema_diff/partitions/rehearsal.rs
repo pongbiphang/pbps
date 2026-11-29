@@ -265,7 +265,7 @@ fn asked(
                         });
                         (name, might_take)
                     // An attach drops a key or a unique constraint only where an
-                    // index of the parent's might take it.
+                    // index or a key of the parent's might take it.
                     } else if let Change::Constraint(ConstraintChange::DropUnique {
                         table: of,
                         name,

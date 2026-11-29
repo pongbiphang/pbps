@@ -431,9 +431,17 @@ fn no_resolver_is_offered_where_one_was_asked_or_would_not_be() {
         .unwrap()
         .primary_key = Some(primary);
     let found = said(&World::of(unnamed.base, unnamed.declared).planned(&[], Vec::new()));
+    // The parent now holds a key beside its unique `p_k` over the same column,
+    // so `p_k` might take the table's too (DEC-3100.1).
     assert_eq!(
         found["-(key)"],
-        loose("p_u", false, false, false, false),
+        vec![Remark::Loose {
+            by: vec!["p_u".into(), "p_k".into()],
+            exclusions: false,
+            new: false,
+            again: false,
+            resolver_could_keep: false,
+        }],
         "{found:?}"
     );
     assert!(!offered(&found));

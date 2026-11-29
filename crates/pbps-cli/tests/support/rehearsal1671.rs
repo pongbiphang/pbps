@@ -197,7 +197,7 @@ pub(super) fn drops(plan: &SavedPlan) -> Vec<String> {
 }
 
 /// Each own index the plan leaves to the attach, with the parent's.
-fn kept(plan: &SavedPlan) -> BTreeMap<String, String> {
+pub(super) fn kept(plan: &SavedPlan) -> BTreeMap<String, String> {
     plan.changes
         .changes
         .iter()
