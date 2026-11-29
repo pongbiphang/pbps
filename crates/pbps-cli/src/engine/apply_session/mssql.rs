@@ -8,29 +8,6 @@ impl ApplySession for pbps_mssql::Mssql {
     fn evidence<'s>(&self, state: &'s Self::State) -> &'s Transaction<Self> {
         state
     }
-    /// SQL Server declares no type, so no physical default is read and the
-    /// transaction keeps its empty defaults.
-    async fn capture_physical_defaults(
-        &self,
-        _state: &mut Self::State,
-        _conn: &mut Conn,
-        _plan: &pbps_model::SavedPlan,
-        _owner: pbps_db::TransactionOwner,
-    ) -> anyhow::Result<()> {
-        Ok(())
-    }
-    /// SQL Server declares no type, so no statement leaves one to compare.
-    async fn vet_declared_type(
-        &self,
-        _conn: &mut Conn,
-        _statement: &pbps_dialect::DeclaredTypeStatement,
-        _admission: &RoutineAdmission,
-        _pins: &[pbps_model::DeclaredTypePin],
-        _changes: &ChangeSet,
-        _executed: &[pbps_dialect::Statement],
-    ) -> anyhow::Result<()> {
-        Ok(())
-    }
     /// SQL Server records no catalog evidence for a baseline.
     async fn handover_catalog(
         &self,
@@ -104,15 +81,6 @@ impl ApplySession for pbps_mssql::Mssql {
         // statement rejected halfway through an apply is precisely what the check
         // at plan time exists to prevent (ADR-0003).
         Ok(plan_session::mssql::edition_verdict(conn, &plan.changes).await?)
-    }
-    /// SQL Server has no declared-type pin, so there is nothing to check.
-    async fn declared_type_replay(
-        &self,
-        _conn: &mut Conn,
-        _approved: &Approved<'_>,
-        _at: Check<'_>,
-    ) -> anyhow::Result<()> {
-        Ok(())
     }
     /// SQL Server pins no routine (DEC-319.1), so no plan of its own holds
     /// routines to read back.

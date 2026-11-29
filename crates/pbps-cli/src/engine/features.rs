@@ -11,6 +11,7 @@ pub(crate) mod conversions;
 pub(crate) mod cross_database;
 pub(crate) mod data_triggers;
 pub(crate) mod database_principals;
+pub(crate) mod declared_types;
 pub(crate) mod definer_safety;
 pub(crate) mod extensions;
 pub(crate) mod filegroups;
@@ -53,6 +54,7 @@ pub(crate) trait Features:
     type RetainedExpressions: retained_expressions::Feature<Self>;
     type StagedAttach: staged_attach::Feature<Self>;
     type RehearsalReplay: rehearsal_replay::Feature<Self>;
+    type DeclaredTypes: declared_types::Feature<Self>;
 }
 
 impl Features for pbps_pg::Postgres {
@@ -75,6 +77,7 @@ impl Features for pbps_pg::Postgres {
     type RetainedExpressions = retained_expressions::Postgres;
     type StagedAttach = staged_attach::Postgres;
     type RehearsalReplay = rehearsal_replay::Postgres;
+    type DeclaredTypes = declared_types::Postgres;
 }
 
 impl Features for pbps_mssql::Mssql {
@@ -97,6 +100,7 @@ impl Features for pbps_mssql::Mssql {
     type RetainedExpressions = retained_expressions::Mssql;
     type StagedAttach = staged_attach::Mssql;
     type RehearsalReplay = rehearsal_replay::Absent;
+    type DeclaredTypes = declared_types::Mssql;
 }
 
 impl Features for pbps_sqlite::dialect::Sqlite {
@@ -119,4 +123,5 @@ impl Features for pbps_sqlite::dialect::Sqlite {
     type RetainedExpressions = retained_expressions::Sqlite;
     type StagedAttach = staged_attach::Sqlite;
     type RehearsalReplay = rehearsal_replay::Absent;
+    type DeclaredTypes = declared_types::Sqlite;
 }

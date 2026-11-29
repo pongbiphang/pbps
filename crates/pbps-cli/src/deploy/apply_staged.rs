@@ -3,7 +3,9 @@
 
 use super::*;
 use crate::engine::apply_session::Execution;
-use crate::engine::features::{cluster_roles, grant_safety, retained_expressions, staged_attach};
+use crate::engine::features::{
+    cluster_roles, declared_types, grant_safety, retained_expressions, staged_attach,
+};
 
 /// A staged apply: one logical change, run statement by statement outside a
 /// transaction, with each completion recorded (ADR-0003 decision 2).
@@ -380,14 +382,14 @@ pub(super) async fn apply_staged_under_lock<D: crate::engine::ApplySession>(
     // Whether this run has a checkpoint to resume from: a resumed run starts
     // on one.
     let mut checkpointed = entry.snapshot.staged.is_some();
-    dialect
-        .capture_physical_defaults(
-            session,
-            conn,
-            plan,
-            pbps_db::TransactionOwner::OwnTransaction,
-        )
-        .await?;
+    declared_types::capture_physical_defaults(
+        dialect,
+        &mut dialect.state(session).declared_types,
+        conn,
+        plan,
+        pbps_db::TransactionOwner::OwnTransaction,
+    )
+    .await?;
     for (i, stmt) in statements.iter().enumerate().skip(start) {
         // Before each step, including the first after a resume, which skips
         // the check before the probes along with the probes.
@@ -728,7 +730,7 @@ pub(super) async fn apply_staged_under_lock<D: crate::engine::ApplySession>(
                 total,
             },
             retained_expressions::retained_comparison(dialect, &dialect.evidence(session).retained),
-            &dialect.evidence(session).defaults,
+            declared_types::physical_defaults(dialect, &dialect.evidence(session).declared_types),
         )?;
         previous = recorded;
     }
@@ -801,7 +803,7 @@ pub(super) async fn apply_staged_under_lock<D: crate::engine::ApplySession>(
             target.environment(),
             StagedRead::Closing { total },
             retained_expressions::retained_comparison(dialect, &dialect.evidence(session).retained),
-            &dialect.evidence(session).defaults,
+            declared_types::physical_defaults(dialect, &dialect.evidence(session).declared_types),
         )?;
         // The same read, and the half of it no `Schema` holds. Refused here for
         // the reason the movement check above is: this is the last window, and

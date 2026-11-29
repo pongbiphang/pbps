@@ -19,6 +19,7 @@ use pbps_model::escape::Escaped;
 use pbps_model::{ModuleId, RoutineArg, RoutineId, RoutinePin, RoutinePins, TableName};
 
 use crate::db::Target;
+use crate::engine::features::declared_types;
 use pbps_config::Project;
 
 /// The versioned rule every pin digest is made under. v2 is one digest per
@@ -295,7 +296,7 @@ pub(crate) async fn check_with_session<D: crate::engine::ApplySession>(
         plan,
         managed,
     } = *approved;
-    session.declared_type_replay(conn, approved, at).await?;
+    declared_types::declared_type_replay(session, conn, approved, at).await?;
     session.external_catalog(conn, approved, at).await?;
     check_selected(session, conn, approved, at).await?;
     let pins = plan.routine_pins.as_ref();

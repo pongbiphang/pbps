@@ -1410,36 +1410,6 @@ impl PlanSession for pbps_pg::Postgres {
         })
     }
 
-    async fn declared_types(
-        &self,
-        conn: &mut Conn,
-        read_back: &Schema,
-        recorded_ids: &IdsFile,
-        declared: &Schema,
-        ids: &IdsFile,
-        changes: &ChangeSet,
-    ) -> anyhow::Result<DeclaredTypes> {
-        let pins = pbps_pg::type_refs::declared::seal(read_back, recorded_ids, declared, ids);
-        let validation = check_domain_alterations(conn, changes, recorded_ids).await?;
-        let deferred_domain_code = pins
-            .iter()
-            .any(|pin| {
-                matches!(&pin.definition, pbps_model::ManagedType::Domain { default, checks, .. }
-                    if default.is_some() || !checks.is_empty())
-            })
-            .then(|| ConnectedCheck {
-                name: "declared-domain-code",
-                engine: "PostgreSQL",
-                status: "deferred",
-                message: "Declared domain checks and defaults are vetted inside apply, immediately after their type statements.".into(),
-            });
-        Ok(DeclaredTypes {
-            pins,
-            validation,
-            deferred_domain_code,
-        })
-    }
-
     fn prove_plan_pins(
         &self,
         type_pins: &[pbps_model::TypePin],

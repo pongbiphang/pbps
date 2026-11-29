@@ -3,7 +3,8 @@
 
 use super::*;
 use crate::engine::features::{
-    cluster_roles, data_triggers, database_principals, grant_safety, retained_expressions,
+    cluster_roles, data_triggers, database_principals, declared_types, grant_safety,
+    retained_expressions,
 };
 
 /// What the operator asked `apply` to do, as typed.
@@ -484,14 +485,14 @@ pub(super) async fn apply_under_lock<D: crate::engine::ApplySession>(
         if let Some(resolved) = resolved {
             resolved.before_statements(conn).await?;
         }
-        dialect
-            .capture_physical_defaults(
-                session,
-                conn,
-                plan,
-                pbps_db::TransactionOwner::CallersTransaction,
-            )
-            .await?;
+        declared_types::capture_physical_defaults(
+            dialect,
+            &mut dialect.state(session).declared_types,
+            conn,
+            plan,
+            pbps_db::TransactionOwner::CallersTransaction,
+        )
+        .await?;
         execute_statements(conn, dialect, session, statements, &approved, progress).await?;
         dialect.after_statements(conn, plan, &original_ids).await?;
 
@@ -588,7 +589,7 @@ pub(super) async fn apply_under_lock<D: crate::engine::ApplySession>(
                     changes: &plan.changes,
                     ids: &plan.ids,
                 },
-                &evidence.defaults,
+                declared_types::physical_defaults(dialect, &evidence.declared_types),
             )
             .with_retained(retained_expressions::retained_comparison(
                 dialect,

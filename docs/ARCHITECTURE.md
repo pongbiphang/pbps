@@ -88,9 +88,9 @@ pbps-cli       clap, diagnostic output, the deployment commands, exec hooks.
   `row_security`, `module_replacement`, `definer_safety`, `table_expressions`,
   `conversions`, `extensions`, `cluster_roles`, `database_principals`,
   `permission_support`, `grant_safety`, `retained_expressions`,
-  `rehearsal_replay` and `staged_attach`) live as modules under `pbps-cli`'s
-  `engine::features`, declared as one associated type per feature on
-  `engine::features::Features` (DEC-2798.19 to DEC-2798.31).
+  `rehearsal_replay`, `staged_attach` and `declared_types`) live as modules
+  under `pbps-cli`'s `engine::features`, declared as one associated type per
+  feature on `engine::features::Features` (DEC-2798.19 to DEC-2798.32).
   Each feature module owns its trait, any per-transaction guard or state, the
   per-engine implementations, and the free functions planning and apply call.
   Every engine selects its own implementation when its checks or reported

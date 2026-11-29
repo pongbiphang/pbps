@@ -262,18 +262,6 @@ pub(crate) enum DomainCode {
     },
 }
 
-/// The declared types a plan is pinned to and the rows about them.
-#[derive(Debug, Default)]
-pub(crate) struct DeclaredTypes {
-    pub pins: Vec<pbps_model::DeclaredTypePin>,
-    /// What a domain the plan tightens validates (DEC-1635.8).
-    pub validation: Option<ConnectedCheck>,
-    /// The row saying declared domain code is vetted inside apply, for a plan
-    /// that declares some. Neutral code adds it unless the scratch vet already
-    /// left a row of that name.
-    pub deferred_domain_code: Option<ConnectedCheck>,
-}
-
 /// The sealed evidence of each package change the plan makes.
 #[derive(Debug, Default)]
 pub(crate) struct ExtensionSeals {
@@ -801,26 +789,6 @@ pub(crate) trait PlanSession: Features {
     ) -> anyhow::Result<DomainCode> {
         defaults::domain_code(self.name(), changes)?;
         Ok(DomainCode::NotAsked)
-    }
-
-    /// The declared types the plan is pinned to, and what the target says of
-    /// the domains it tightens (DEC-1635.8). Also the deferred row for
-    /// declared domain code that apply vets inside its own transaction, when
-    /// the plan declares some.
-    ///
-    /// Nothing when the plan declares no type and tightens no domain; refuses
-    /// when it does and the engine has no step for it.
-    async fn declared_types(
-        &self,
-        _conn: &mut Conn,
-        read_back: &Schema,
-        recorded_ids: &IdsFile,
-        declared: &Schema,
-        ids: &IdsFile,
-        changes: &ChangeSet,
-    ) -> anyhow::Result<DeclaredTypes> {
-        defaults::declared_types(self.name(), read_back, recorded_ids, declared, ids, changes)?;
-        Ok(DeclaredTypes::default())
     }
 
     /// Holds the pins the plan expects its own packages to bring to the
@@ -1498,27 +1466,6 @@ pub(crate) mod defaults {
         anyhow::ensure!(
             !crate::resolution::domain::needed(changes),
             "{engine} has no step that vets the CHECK and DEFAULT code of a declared domain"
-        );
-        Ok(())
-    }
-
-    /// The declared types `type_refs::declared::seal` would pin, and a domain the
-    /// plan tightens (`tightens_a_domain`).
-    pub(crate) fn declared_types(
-        engine: &str,
-        read_back: &Schema,
-        recorded_ids: &IdsFile,
-        declared: &Schema,
-        ids: &IdsFile,
-        changes: &ChangeSet,
-    ) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            pbps_pg::type_refs::declared::seal(read_back, recorded_ids, declared, ids).is_empty(),
-            "{engine} has no step that pins the types a plan declares"
-        );
-        anyhow::ensure!(
-            !tightens_a_domain(changes),
-            "{engine} has no step that reads what a tightened domain validates"
         );
         Ok(())
     }
@@ -2697,54 +2644,6 @@ mod tests {
         assert!(message.contains("declared domain"), "{message}");
         // Negative: a domain with no code is not vetted on the scratch.
         defaults::domain_code(THIRD, &domain(None)).unwrap();
-    }
-
-    #[test]
-    fn a_declared_type_or_a_tightened_domain_is_refused_by_the_declared_types_default() {
-        let (schema, ids, none) = (Schema::default(), IdsFile::default(), ChangeSet::default());
-        defaults::declared_types(THIRD, &schema, &ids, &schema, &ids, &none).unwrap();
-        let name: pbps_model::TypeRef = "app.mood".parse().unwrap();
-        let mut declared = Schema::default();
-        declared.types.insert(
-            name.clone(),
-            pbps_model::ManagedType::Enum {
-                values: vec!["ok".into()],
-            },
-        );
-        let mut named = IdsFile::default();
-        named
-            .types
-            .insert(uid(pbps_model::UidKind::Type, "app.mood"), name.clone());
-        let message = refusal(defaults::declared_types(
-            THIRD, &schema, &ids, &declared, &named, &none,
-        ));
-        assert!(
-            message.contains(THIRD) && message.contains("types a plan declares"),
-            "{message}"
-        );
-        // Negative: a declared type the ids file does not name is not pinned.
-        defaults::declared_types(THIRD, &schema, &ids, &declared, &ids, &none).unwrap();
-        let domain = |half| {
-            plan(vec![pbps_model::Change::TypeValue(
-                pbps_model::TypeValueChange::AlterDomain {
-                    uid: uid(pbps_model::UidKind::Type, "app.d"),
-                    name: "app.d".parse().unwrap(),
-                    from: Box::new(pbps_model::ManagedType::Enum { values: Vec::new() }),
-                    to: Box::new(pbps_model::ManagedType::Enum { values: Vec::new() }),
-                    half,
-                },
-            )])
-        };
-        let tighten = domain(pbps_model::DomainHalf::Tighten);
-        assert!(tightens_a_domain(&tighten));
-        let message = refusal(defaults::declared_types(
-            THIRD, &schema, &ids, &schema, &ids, &tighten,
-        ));
-        assert!(message.contains("tightened domain"), "{message}");
-        // Negative: loosening a domain scans nothing.
-        let loosen = domain(pbps_model::DomainHalf::Loosen);
-        assert!(!tightens_a_domain(&loosen));
-        defaults::declared_types(THIRD, &schema, &ids, &schema, &ids, &loosen).unwrap();
     }
 
     #[test]
