@@ -3300,6 +3300,7 @@
         "resolver::server::scratch::mssql_live_tests::docker2410::a_sql_server_container_stopped_after_a_running_observation_is_removed_at_once",
         "resolver::server::scratch::mssql_live_tests::docker2410::a_sql_server_keeper_that_connects_between_the_two_reads_is_alive_and_not_yet_kept",
         "resolver::server::scratch::mssql_live_tests::docker2410::a_sql_server_container_another_sweep_removes_before_the_next_read_passes_as_absent",
+        "resolver::server::scratch::mssql_live_tests::docker2410::a_sql_server_container_another_sweep_removes_before_its_inspect_passes_as_absent",
         "resolver::server::scratch::mssql_live_tests::same_instance2270::same_instance_allow_keeps_containment_and_comparison",
         "resolver::server::scratch::mssql_live_tests::same_instance2270::another_instance_does_not_require_file_consent",
         "resolver::server::scratch::mssql_live_tests::same_instance2270::same_instance_automatic_externals_use_catalog_rendering_only",
