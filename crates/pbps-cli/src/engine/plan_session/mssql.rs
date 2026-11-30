@@ -7,9 +7,6 @@
 
 use super::*;
 
-/// Only the PostgreSQL differ plans a table rebuild.
-pub(super) const TABLE_REBUILD_REFUSAL: &str = "this engine does not support table rebuilds";
-
 /// Every declared filegroup with where it is declared, and whether that
 /// object sits where its table does when it names none (`follows`): an object
 /// on the default filegroup reads back as none unless its table is elsewhere.
@@ -548,15 +545,6 @@ pub(in crate::engine) async fn order_created_object_names<S: Clone>(
     Ok((facts, fences))
 }
 
-/// SQL Server keeps a replaced module's state with `CREATE OR ALTER`, so a
-/// staged run needs no transaction for it.
-pub(in crate::engine) fn require_transactional_rebuilds(
-    changes: &ChangeSet,
-    staged: bool,
-) -> anyhow::Result<()> {
-    defaults::staged_rebuilds(changes, staged, || Ok(()))
-}
-
 /// Catalog estimates are advisory. Failure to measure is an unavailable
 /// answer, not a reason to refuse a valid plan (ADR-0012 §3, DECISIONS 430).
 pub(in crate::engine) async fn operational_cost(
@@ -762,14 +750,6 @@ impl PlanSession for pbps_mssql::Mssql {
         Ok(())
     }
 
-    fn require_transactional_rebuilds(
-        &self,
-        changes: &ChangeSet,
-        staged: bool,
-    ) -> anyhow::Result<()> {
-        require_transactional_rebuilds(changes, staged)
-    }
-
     /// SQL Server has no `UNLOGGED` table and no relation namespace this
     /// position reads: its names are walked once the plan is ordered
     /// ([`Self::order_by_catalog`]).
@@ -810,22 +790,26 @@ impl PlanSession for pbps_mssql::Mssql {
 
     async fn schedule<S: pbps_diff::order::RouteState<Self>>(
         &self,
-        _state: &mut PlanState,
+        state: &mut PlanState,
         conn: &mut Conn,
         changes: PlanningPlan<S>,
         frame: Frame<'_>,
         role_members: Option<&RoleMembers>,
         again: &dyn Fn(&BTreeSet<pbps_model::ModuleId>) -> anyhow::Result<PlanningPlan<S>>,
     ) -> anyhow::Result<(PlanningPlan<S::Output>, ConnectedCheck)> {
-        anyhow::ensure!(
-            !changes.changes.iter().any(|p| matches!(
-                p.change,
-                pbps_model::Change::Partition(
-                    pbps_model::PartitionChange::RebuildPartitionedTable(_)
-                )
-            )),
-            "{TABLE_REBUILD_REFUSAL}"
-        );
+        if features::table_rebuilds::has_partition_rebuild(&changes) {
+            return features::table_rebuilds::expand_table_rebuild(
+                self,
+                conn,
+                state.as_ref(),
+                changes,
+                frame.base,
+                frame.declared,
+                frame.hints,
+            )
+            .await
+            .map(|(changes, check, _)| (changes, check));
+        }
         account_for_module_dependents(
             conn,
             changes,

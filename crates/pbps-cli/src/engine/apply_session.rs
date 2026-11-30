@@ -54,7 +54,6 @@ pub(crate) trait ApplySession: Features {
     type State: Default;
     fn state<'s>(&self, state: &'s mut Self::State) -> &'s mut Transaction<Self>;
     fn evidence<'s>(&self, state: &'s Self::State) -> &'s Transaction<Self>;
-    fn rebuild_mode(&self, changes: &ChangeSet, staged: bool) -> anyhow::Result<()>;
     fn rename_targets(&self, names: &pbps_model::plan_names::PlanNames<'_>) -> Vec<RenameTarget>;
 
     async fn connection_support(
@@ -110,7 +109,8 @@ pub(crate) trait ApplySession: Features {
         // this plan (DEC-1671.2, DEC-1671.3).
         features::rehearsal_replay::check_rehearsed(self, conn, &plan.changes).await?;
         let admission = opening.approved.admission();
-        self.rebuild_window(
+        features::table_rebuilds::rebuild_window(
+            self,
             conn,
             &admission,
             pbps_diff::Side {
@@ -418,17 +418,6 @@ pub(crate) trait ApplySession: Features {
         wanted: &[TableName],
         observed: &[TableName],
     ) -> anyhow::Result<Vec<TableName>>;
-    /// Holds the source of each partitioned-table rebuild still and recertifies,
-    /// before the first statement, that the shape and the dependency closure the
-    /// plan was made over are the ones now there. Required: an engine that was
-    /// never asked must not read as one with no window to hold.
-    async fn rebuild_window(
-        &self,
-        conn: &mut Conn,
-        admission: &RoutineAdmission,
-        before: pbps_diff::Side<'_>,
-        changes: &ChangeSet,
-    ) -> anyhow::Result<()>;
     /// The apply's half of #314: the saved plan must still remove, before each
     /// module's drop, everything that depends on that module now. A dependent
     /// created after planning is one the approver never saw; the plan is refused

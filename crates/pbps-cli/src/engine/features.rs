@@ -26,6 +26,7 @@ pub(crate) mod row_security;
 pub(crate) mod staged_attach;
 pub(crate) mod system_versioning;
 pub(crate) mod table_expressions;
+pub(crate) mod table_rebuilds;
 pub(crate) mod type_pin_replay;
 pub(crate) mod type_prerequisites;
 pub(crate) mod type_rebuilds;
@@ -63,6 +64,7 @@ pub(crate) trait Features:
     type TypePrerequisites: type_prerequisites::Feature<Self>;
     type TypePinReplay: type_pin_replay::Feature<Self>;
     type RoutinePins: routine_pins::Feature<Self>;
+    type TableRebuilds: table_rebuilds::Feature<Self>;
 }
 
 impl Features for pbps_pg::Postgres {
@@ -90,6 +92,7 @@ impl Features for pbps_pg::Postgres {
     type TypePrerequisites = type_prerequisites::Postgres;
     type TypePinReplay = type_pin_replay::Postgres;
     type RoutinePins = routine_pins::Postgres;
+    type TableRebuilds = table_rebuilds::Postgres;
 }
 
 impl Features for pbps_mssql::Mssql {
@@ -117,6 +120,7 @@ impl Features for pbps_mssql::Mssql {
     type TypePrerequisites = type_prerequisites::Mssql;
     type TypePinReplay = type_pin_replay::Mssql;
     type RoutinePins = routine_pins::Mssql;
+    type TableRebuilds = table_rebuilds::Mssql;
 }
 
 impl Features for pbps_sqlite::dialect::Sqlite {
@@ -144,4 +148,5 @@ impl Features for pbps_sqlite::dialect::Sqlite {
     type TypePrerequisites = type_prerequisites::Sqlite;
     type TypePinReplay = type_pin_replay::Sqlite;
     type RoutinePins = routine_pins::Sqlite;
+    type TableRebuilds = table_rebuilds::Sqlite;
 }

@@ -1,8 +1,8 @@
 //! SQLite's positions of a connected plan (#2950).
 //!
-//! Implements the required methods of [`PlanSession`], the 4 non-catalog plan
-//! gates (`require_transactional_rebuilds`, `vet_plan_sites`, `support_rows`,
-//! `server_limits`), the 3 name-namespace methods
+//! Implements the required methods of [`PlanSession`], the non-catalog plan
+//! gates (`vet_plan_sites`, `support_rows`, `server_limits`), the 3
+//! name-namespace methods
 //! (`refuse_occupied_relation_names`, `check_names_against_catalog`,
 //! `order_by_catalog`), connected view-dependent scheduling (`schedule`), and
 //! the post-ordering drop-blocker and final-order checks (`check_final_order`).
@@ -93,73 +93,6 @@ pub(in crate::engine) fn preflight_verdict(
         refused_online: Vec::new(),
         runs: format!("SQLite {}", c.version()?),
         warnings: verdict.notes,
-    })
-}
-
-/// Does not exist on this engine (partitioned-table rebuilds) plus SQLite's
-/// staged-view-edit refusal: SQLite replaces a view with `DROP VIEW` followed
-/// by `CREATE VIEW` rather than `CREATE OR ALTER`, so a staged run would leave
-/// the view absent between two commits, while SQLite runs DDL in a transaction
-/// so an unstaged apply is atomic. Shared with [`ApplySession::rebuild_mode`]
-/// so plan and apply cannot drift.
-pub(in crate::engine) fn require_transactional_rebuilds(
-    changes: &ChangeSet,
-    staged: bool,
-) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        !changes.changes.iter().any(|p| matches!(
-            p.change,
-            pbps_model::Change::Partition(pbps_model::PartitionChange::RebuildPartitionedTable(_))
-        )),
-        "SQLite does not support partitioned-table rebuilds"
-    );
-    // First, so that the view's refusal never speaks of a trigger.
-    if staged && let Some(id) = replaced_trigger(changes) {
-        anyhow::bail!(
-            "SQLite replaces the trigger `{}` with DROP TRIGGER and CREATE TRIGGER, so a staged \
-             run would commit with the trigger absent, and writes would run without it; SQLite \
-             runs DDL in a transaction, so apply without --staged",
-            id.shown()
-        );
-    }
-    defaults::staged_rebuilds(changes, staged, || {
-        anyhow::ensure!(
-            !staged || rebuilt_modules(changes).is_empty(),
-            "SQLite replaces a view with DROP VIEW and CREATE VIEW, so a staged run would leave \
-             the view absent between two commits; SQLite runs DDL in a transaction, so apply \
-             without --staged"
-        );
-        Ok(())
-    })
-}
-
-/// The first trigger the plan replaces: one it edits, or one it drops and
-/// creates again under the same name, which on SQLite is the whole database's.
-/// A renamed table gives its triggers other identities, so
-/// [`rebuilt_modules`], which pairs by identity, does not see them.
-fn replaced_trigger(changes: &ChangeSet) -> Option<&pbps_model::ModuleId> {
-    use pbps_model::{Change, ModuleChange as MC, ModuleId, ModuleKind};
-    let created = |name: &str| {
-        changes.changes.iter().any(|p| {
-            matches!(&p.change, Change::Module(MC::CreateModule {
-                id: ModuleId::Trigger { name: other, .. },
-                ..
-            }) if pbps_sqlite::ident::same(other, name))
-        })
-    };
-    changes.changes.iter().find_map(|p| {
-        if let Change::Module(MC::AlterModule { id, module }) = &p.change
-            && module.kind == ModuleKind::Trigger
-        {
-            Some(id)
-        } else if let Change::Module(MC::DropModule { id, .. }) = &p.change
-            && let ModuleId::Trigger { name, .. } = id
-            && created(name)
-        {
-            Some(id)
-        } else {
-            None
-        }
     })
 }
 
@@ -473,17 +406,6 @@ impl PlanSession for Sqlite {
         Ok(())
     }
 
-    /// Does not exist on this engine (partitioned-table rebuilds) plus
-    /// SQLite's staged-view-edit refusal: delegates to the helper shared with
-    /// [`ApplySession::rebuild_mode`].
-    fn require_transactional_rebuilds(
-        &self,
-        changes: &ChangeSet,
-        staged: bool,
-    ) -> anyhow::Result<()> {
-        require_transactional_rebuilds(changes, staged)
-    }
-
     /// Reads `main.sqlite_schema` and touched `table_xinfo` columns (without
     /// loading virtual-table modules), orders handovers, refuses whole-file
     /// collisions, and caches the inventory in [`PlanState`].
@@ -516,15 +438,19 @@ impl PlanSession for Sqlite {
         _again: &dyn Fn(&BTreeSet<pbps_model::ModuleId>) -> anyhow::Result<PlanningPlan<S>>,
     ) -> anyhow::Result<(PlanningPlan<S::Output>, ConnectedCheck)> {
         let _ = sqlite_conn(conn)?;
-        anyhow::ensure!(
-            !changes.changes.iter().any(|p| matches!(
-                p.change,
-                pbps_model::Change::Partition(
-                    pbps_model::PartitionChange::RebuildPartitionedTable(_)
-                )
-            )),
-            "SQLite does not support partitioned-table rebuilds"
-        );
+        if features::table_rebuilds::has_partition_rebuild(&changes) {
+            return features::table_rebuilds::expand_table_rebuild(
+                self,
+                conn,
+                state.as_ref(),
+                changes,
+                frame.base,
+                frame.declared,
+                frame.hints,
+            )
+            .await
+            .map(|(changes, check, _)| (changes, check));
+        }
         if role_members.is_some()
             || changes
                 .changes
@@ -1487,16 +1413,18 @@ mod tests {
                 }),
             })
         };
+        let dialect = Sqlite::default();
+        let gate = |changes: &ChangeSet, staged| {
+            crate::engine::require_transactional_rebuilds(&dialect, changes, staged)
+        };
         for (on, name) in [("t2", "g"), ("t2", "G"), ("t", "g")] {
             let remade = change_set(vec![drop("t", "g"), create(on, name)]);
-            let refused = require_transactional_rebuilds(&remade, true)
-                .unwrap_err()
-                .to_string();
+            let refused = gate(&remade, true).unwrap_err().to_string();
             assert!(
                 refused.contains("main.t.g") && refused.contains("without --staged"),
                 "{refused}"
             );
-            require_transactional_rebuilds(&remade, false).expect("unstaged");
+            gate(&remade, false).expect("unstaged");
         }
         // Negative: nothing that stood is absent between two commits.
         for alone in [
@@ -1504,7 +1432,7 @@ mod tests {
             vec![create("t", "g")],
             vec![drop("t", "g"), create("t", "h")],
         ] {
-            require_transactional_rebuilds(&change_set(alone), true).expect("staged");
+            gate(&change_set(alone), true).expect("staged");
         }
     }
 
@@ -1516,15 +1444,16 @@ mod tests {
         };
 
         let dialect = Sqlite::default();
+        let gate = |changes: &ChangeSet, staged| {
+            crate::engine::require_transactional_rebuilds(&dialect, changes, staged)
+        };
         let view_id = ModuleId::Named(TableName::new("main", "v"));
 
         let alter_view = change_set(vec![Change::Module(ModuleChange::AlterModule {
             id: view_id.clone(),
             module: view_module("SELECT 1"),
         })]);
-        dialect
-            .require_transactional_rebuilds(&alter_view, false)
-            .expect("unstaged view edit passes");
+        gate(&alter_view, false).expect("unstaged view edit passes");
 
         // Plain non-rebuild change passes even when staged.
         let create_table = change_set(vec![Change::Table(TableChange::CreateTable {
@@ -1534,15 +1463,11 @@ mod tests {
             beside_default: None,
             moves_at_most: None,
         })]);
-        dialect
-            .require_transactional_rebuilds(&create_table, true)
-            .expect("staged create table passes");
+        gate(&create_table, true).expect("staged create table passes");
 
         // Negative: staged view edit is refused naming SQLite and telling the
-        // operator to apply without `--staged`, aligned with `ApplySession::rebuild_mode`.
-        let staged_err = dialect
-            .require_transactional_rebuilds(&alter_view, true)
-            .unwrap_err();
+        // operator to apply without `--staged`.
+        let staged_err = gate(&alter_view, true).unwrap_err();
         let staged_msg = staged_err.to_string();
         assert!(
             staged_msg.contains("SQLite")
@@ -1550,11 +1475,6 @@ mod tests {
                 && staged_msg.contains("without --staged"),
             "{staged_msg}"
         );
-        let apply_msg = dialect
-            .rebuild_mode(&alter_view, true)
-            .unwrap_err()
-            .to_string();
-        assert_eq!(staged_msg, apply_msg);
 
         // Negative: drop+create view rebuild is also refused when staged.
         let drop_create = change_set(vec![
@@ -1567,17 +1487,13 @@ mod tests {
                 module: view_module("SELECT 2"),
             }),
         ]);
-        let dc_err = dialect
-            .require_transactional_rebuilds(&drop_create, true)
-            .unwrap_err();
+        let dc_err = gate(&drop_create, true).unwrap_err();
         assert!(
             dc_err.to_string().contains("SQLite")
                 && dc_err.to_string().contains("without --staged"),
             "{dc_err}"
         );
-        dialect
-            .require_transactional_rebuilds(&drop_create, false)
-            .expect("unstaged drop+create passes");
+        gate(&drop_create, false).expect("unstaged drop+create passes");
 
         // Negative: partitioned-table rebuild is refused both staged and
         // unstaged, naming SQLite.
@@ -1610,19 +1526,10 @@ mod tests {
             })),
         )]);
         for staged in [false, true] {
-            let err = dialect
-                .require_transactional_rebuilds(&part_rebuild, staged)
-                .unwrap_err();
+            let err = gate(&part_rebuild, staged).unwrap_err();
             assert!(
                 err.to_string().contains("SQLite") && err.to_string().contains("partitioned-table"),
                 "staged={staged}: {err}"
-            );
-            assert_eq!(
-                err.to_string(),
-                dialect
-                    .rebuild_mode(&part_rebuild, staged)
-                    .unwrap_err()
-                    .to_string()
             );
         }
     }
@@ -3006,8 +2913,7 @@ mod tests {
             dialect
                 .refuse_occupied_relation_names(&plan, &scoped, &[], &[], "test.db")
                 .map_err(|e| ("refuse_occupied_relation_names", e.to_string()))?;
-            dialect
-                .require_transactional_rebuilds(&plan, false)
+            crate::engine::require_transactional_rebuilds(&dialect, &plan, false)
                 .map_err(|e| ("require_transactional_rebuilds", e.to_string()))?;
             now(dialect.check_names_against_catalog(&mut state, &mut conn, &mut plan, frame, false))
                 .map_err(|e| ("check_names_against_catalog", e.to_string()))?;

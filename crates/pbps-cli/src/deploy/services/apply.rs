@@ -111,7 +111,7 @@ pub(in crate::deploy) async fn apply_async(
         }
 
         let statements = crate::statements(plan, dialect)?;
-        dialect.rebuild_mode(&plan.changes, staged)?;
+        crate::engine::require_transactional_rebuilds(dialect, &plan.changes, staged)?;
         // Only for a transactional plan. A staged one exists *because* its
         // statement cannot run inside a transaction (ADR-0003): `plan --db
         // --staged` accepts it deliberately, and rejecting it here would leave

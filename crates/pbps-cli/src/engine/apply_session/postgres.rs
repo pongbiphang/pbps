@@ -25,9 +25,6 @@ impl ApplySession for pbps_pg::Postgres {
         // creates, so taking its uid out of the state would change no plan.
         Ok(Vec::new())
     }
-    fn rebuild_mode(&self, changes: &ChangeSet, staged: bool) -> anyhow::Result<()> {
-        plan_session::postgres::require_transactional_rebuilds(changes, staged)
-    }
     /// Every rename in a plan, as the objects they are renamed *from* — the name
     /// the catalog still knows them by. A module rename is a drop plus a create,
     /// and only SQL Server asks the drop side through the rename-impact query.
@@ -111,16 +108,6 @@ impl ApplySession for pbps_pg::Postgres {
         observed: &[TableName],
     ) -> anyhow::Result<Vec<TableName>> {
         Ok(pbps_pg::catalog::matching_table_names(wanted, observed))
-    }
-    async fn rebuild_window(
-        &self,
-        conn: &mut Conn,
-        admission: &RoutineAdmission,
-        before: pbps_diff::Side<'_>,
-        changes: &ChangeSet,
-    ) -> anyhow::Result<()> {
-        pbps_pg::rebuild::window(conn, admission, before, changes).await?;
-        Ok(())
     }
     async fn check_module_dependency_facts(
         &self,

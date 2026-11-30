@@ -1,4 +1,6 @@
-//! Connected module replacement checks (DEC-2798.21).
+//! Whether replacing a module loses its catalog state: the connected check
+//! (DEC-2798.21), and the module replacement's part of the staging gate
+//! (DEC-2798.38).
 
 use pbps_cli::resolver::server::PlanningDialect;
 use pbps_db::Conn;
@@ -27,6 +29,12 @@ pub(crate) trait Feature<E: crate::emission::Engine + PlanningDialect> {
         changes: &ChangeSet,
         after: bool,
     ) -> anyhow::Result<ConnectedCheck>;
+
+    /// Refuses a staged run of a plan that replaces a module whose catalog
+    /// state would not last through the commits between its statements: the
+    /// module replacement's part of the staging gate
+    /// (`require_transactional_rebuilds`).
+    fn require_transactional(dialect: &E, changes: &ChangeSet, staged: bool) -> anyhow::Result<()>;
 }
 
 /// Dispatches [`Feature::check_module_rebuilds`] from a concrete `dialect` value.
@@ -37,6 +45,15 @@ pub(crate) async fn check_module_rebuilds<E: Features>(
     after: bool,
 ) -> anyhow::Result<ConnectedCheck> {
     E::ModuleReplacement::check_module_rebuilds(dialect, conn, changes, after).await
+}
+
+/// Dispatches [`Feature::require_transactional`] from a concrete `dialect` value.
+pub(crate) fn require_transactional<E: Features>(
+    dialect: &E,
+    changes: &ChangeSet,
+    staged: bool,
+) -> anyhow::Result<()> {
+    E::ModuleReplacement::require_transactional(dialect, changes, staged)
 }
 
 /// Zero-size marker for engines without the connected module replacement check.
@@ -74,6 +91,21 @@ impl<E: crate::emission::Engine + PlanningDialect> Feature<E> for Absent {
         _after: bool,
     ) -> anyhow::Result<ConnectedCheck> {
         Self::check(E::NAME, changes)
+    }
+
+    /// Refuses a staged module rebuild: nothing here keeps its catalog state.
+    fn require_transactional(
+        _dialect: &E,
+        changes: &ChangeSet,
+        staged: bool,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !staged || rebuilt_modules(changes).is_empty(),
+            "{} has no step that keeps a replaced module's catalog state across the \
+             commits of a staged run; remove --staged and plan again",
+            E::NAME
+        );
+        Ok(())
     }
 }
 
@@ -115,6 +147,22 @@ impl Feature<pbps_pg::Postgres> for Postgres {
             ),
         })
     }
+
+    /// PostgreSQL's module rebuild keeps its catalog state only inside the one
+    /// transaction a staged run does not have (ADR-0009 §3).
+    fn require_transactional(
+        _dialect: &pbps_pg::Postgres,
+        changes: &ChangeSet,
+        staged: bool,
+    ) -> anyhow::Result<()> {
+        if staged && !rebuilt_modules(changes).is_empty() {
+            anyhow::bail!(
+                "PostgreSQL module rebuilds require a transaction to preserve their catalog state \
+                 (ADR-0009 §3); remove --staged and plan again"
+            );
+        }
+        Ok(())
+    }
 }
 
 /// SQL Server's `CREATE OR ALTER` retains module state, so the PostgreSQL
@@ -137,10 +185,52 @@ impl Feature<pbps_mssql::Mssql> for Mssql {
             message: "SQL Server uses CREATE OR ALTER to retain module state; the PostgreSQL drop/recreate check does not apply".into(),
         })
     }
+
+    /// SQL Server keeps a replaced module's state with `CREATE OR ALTER`, so a
+    /// staged run needs no transaction for it.
+    fn require_transactional(
+        _dialect: &pbps_mssql::Mssql,
+        _changes: &ChangeSet,
+        _staged: bool,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
 }
 
 /// SQLite's answer for plain view replacement.
 pub(crate) struct Sqlite;
+
+impl Sqlite {
+    /// The first trigger the plan replaces: one it edits, or one it drops and
+    /// creates again under the same name, which on SQLite is the whole database's.
+    /// A renamed table gives its triggers other identities, so
+    /// [`rebuilt_modules`], which pairs by identity, does not see them.
+    fn replaced_trigger(changes: &ChangeSet) -> Option<&pbps_model::ModuleId> {
+        use pbps_model::{Change, ModuleChange as MC, ModuleId, ModuleKind};
+        let created = |name: &str| {
+            changes.changes.iter().any(|p| {
+                matches!(&p.change, Change::Module(MC::CreateModule {
+                    id: ModuleId::Trigger { name: other, .. },
+                    ..
+                }) if pbps_sqlite::ident::same(other, name))
+            })
+        };
+        changes.changes.iter().find_map(|p| {
+            if let Change::Module(MC::AlterModule { id, module }) = &p.change
+                && module.kind == ModuleKind::Trigger
+            {
+                Some(id)
+            } else if let Change::Module(MC::DropModule { id, .. }) = &p.change
+                && let ModuleId::Trigger { name, .. } = id
+                && created(name)
+            {
+                Some(id)
+            } else {
+                None
+            }
+        })
+    }
+}
 
 impl Feature<pbps_sqlite::dialect::Sqlite> for Sqlite {
     const PRESENT: bool = false;
@@ -156,6 +246,33 @@ impl Feature<pbps_sqlite::dialect::Sqlite> for Sqlite {
             "before_a_rebuild",
             "SQLite has no grants or module options for a view replacement to lose",
         ))
+    }
+
+    /// SQLite replaces a view or a trigger with `DROP` followed by `CREATE`
+    /// rather than `CREATE OR ALTER`, so a staged run would leave it absent
+    /// between two commits, while SQLite runs DDL in a transaction so an
+    /// unstaged apply is atomic.
+    fn require_transactional(
+        _dialect: &pbps_sqlite::dialect::Sqlite,
+        changes: &ChangeSet,
+        staged: bool,
+    ) -> anyhow::Result<()> {
+        // First, so that the view's refusal never speaks of a trigger.
+        if staged && let Some(id) = Self::replaced_trigger(changes) {
+            anyhow::bail!(
+                "SQLite replaces the trigger `{}` with DROP TRIGGER and CREATE TRIGGER, so a staged \
+                 run would commit with the trigger absent, and writes would run without it; SQLite \
+                 runs DDL in a transaction, so apply without --staged",
+                id.shown()
+            );
+        }
+        anyhow::ensure!(
+            !staged || rebuilt_modules(changes).is_empty(),
+            "SQLite replaces a view with DROP VIEW and CREATE VIEW, so a staged run would leave \
+             the view absent between two commits; SQLite runs DDL in a transaction, so apply \
+             without --staged"
+        );
+        Ok(())
     }
 }
 
@@ -307,6 +424,120 @@ mod tests {
                 row.message,
                 "SQLite has no step for this check: SQLite has no grants or module options for a view replacement to lose"
             );
+        }
+    }
+
+    const POSTGRES_STAGED: &str = "PostgreSQL module rebuilds require a transaction to preserve their catalog state (ADR-0009 §3); remove --staged and plan again";
+    const ABSENT_STAGED: &str = "SQL Server has no step that keeps a replaced module's catalog state across the commits of a staged run; remove --staged and plan again";
+    const SQLITE_VIEW: &str = "SQLite replaces a view with DROP VIEW and CREATE VIEW, so a staged run would leave the view absent between two commits; SQLite runs DDL in a transaction, so apply without --staged";
+    const SQLITE_TRIGGER: &str = "SQLite replaces the trigger `main.t.g` with DROP TRIGGER and CREATE TRIGGER, so a staged run would commit with the trigger absent, and writes would run without it; SQLite runs DDL in a transaction, so apply without --staged";
+
+    fn changes(changes: impl IntoIterator<Item = Change>) -> ChangeSet {
+        ChangeSet {
+            changes: changes.into_iter().map(PlannedChange::new).collect(),
+        }
+    }
+
+    fn view() -> ModuleId {
+        ModuleId::Named(TableName::new("main", "v"))
+    }
+
+    fn trigger_on(table: &str) -> ModuleId {
+        ModuleId::Trigger {
+            on: TableName::new("main", table),
+            name: "g".into(),
+        }
+    }
+
+    fn dropped(id: ModuleId, kind: ModuleKind) -> Change {
+        Change::Module(ModuleChange::DropModule { id, kind })
+    }
+
+    fn created(id: ModuleId, kind: ModuleKind) -> Change {
+        Change::Module(ModuleChange::CreateModule {
+            id,
+            module: Box::new(Module {
+                kind,
+                description: None,
+                definition: "SELECT 1".into(),
+                options: Default::default(),
+            }),
+        })
+    }
+
+    /// Plans that replace no module: one dropped, one created, nothing.
+    fn no_replacement() -> [ChangeSet; 3] {
+        [
+            changes([dropped(view(), ModuleKind::View)]),
+            changes([created(view(), ModuleKind::View)]),
+            ChangeSet::default(),
+        ]
+    }
+
+    fn staged_refusal<E: Features>(dialect: &E, plan: &ChangeSet) -> String {
+        require_transactional(dialect, plan, true)
+            .expect_err("a staged replacement is refused")
+            .to_string()
+    }
+
+    #[test]
+    fn postgres_refuses_a_module_replacement_only_in_a_staged_run() {
+        let postgres = pbps_pg::Postgres::new();
+        let recreated = changes([
+            dropped(view(), ModuleKind::View),
+            created(view(), ModuleKind::View),
+        ]);
+        for plan in [replace_view(), recreated] {
+            assert_eq!(staged_refusal(&postgres, &plan), POSTGRES_STAGED);
+            require_transactional(&postgres, &plan, false).expect("unstaged");
+        }
+        for plan in no_replacement() {
+            require_transactional(&postgres, &plan, true).expect("nothing replaced");
+        }
+    }
+
+    #[test]
+    fn sql_server_replaces_a_module_in_a_staged_run() {
+        for staged in [false, true] {
+            require_transactional(&pbps_mssql::Mssql, &replace_view(), staged)
+                .expect("CREATE OR ALTER keeps the module's state");
+        }
+    }
+
+    #[test]
+    fn sqlite_refuses_a_staged_trigger_replacement_before_a_view_replacement() {
+        let sqlite = pbps_sqlite::dialect::Sqlite::default();
+        let remade = changes([
+            dropped(trigger_on("t"), ModuleKind::Trigger),
+            created(trigger_on("t"), ModuleKind::Trigger),
+        ]);
+        let mut both = replace_view();
+        both.changes.extend(remade.changes.clone());
+        for plan in [remade, both] {
+            assert_eq!(staged_refusal(&sqlite, &plan), SQLITE_TRIGGER);
+            require_transactional(&sqlite, &plan, false).expect("unstaged");
+        }
+        assert_eq!(staged_refusal(&sqlite, &replace_view()), SQLITE_VIEW);
+        require_transactional(&sqlite, &replace_view(), false).expect("unstaged");
+        for plan in no_replacement() {
+            require_transactional(&sqlite, &plan, true).expect("nothing replaced");
+        }
+    }
+
+    #[test]
+    fn absent_refuses_a_staged_module_replacement_naming_the_engine() {
+        let ask = |plan: &ChangeSet, staged| {
+            <Absent as Feature<pbps_mssql::Mssql>>::require_transactional(
+                &pbps_mssql::Mssql,
+                plan,
+                staged,
+            )
+        };
+        let refused = ask(&replace_view(), true).expect_err("nothing keeps the state");
+        assert_eq!(refused.to_string(), ABSENT_STAGED);
+        ask(&replace_view(), false).expect("unstaged");
+        for plan in no_replacement() {
+            ask(&plan, true).expect("nothing replaced");
         }
     }
 }

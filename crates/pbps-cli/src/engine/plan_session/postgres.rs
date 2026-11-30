@@ -242,58 +242,6 @@ pub(in crate::engine) async fn refuse_published_unlogged(
     crate::deploy::refuse_published_unlogged(&made_unlogged, &naming)
 }
 
-/// A table rebuild expands at the existing connected continuation.
-pub(in crate::engine) async fn expand_table_rebuild<
-    S: pbps_diff::order::RouteState<D>,
-    D: crate::emission::Engine,
->(
-    conn: &mut Conn,
-    admission: &pbps_dialect::routines::RoutineAdmission,
-    changes: PlanningPlan<S>,
-    before: pbps_diff::Side<'_>,
-    desired: pbps_diff::Side<'_>,
-    hints: &pbps_model::Hints,
-    dialect: &D,
-) -> anyhow::Result<(PlanningPlan<S::Output>, ConnectedCheck, RebuildVerification)> {
-    let (links, cap) = changes
-        .changes
-        .first()
-        .and_then(|p| {
-            if let pbps_model::Change::Partition(
-                pbps_model::PartitionChange::RebuildPartitionedTable(r),
-            ) = &p.change
-            {
-                Some((r.earlier.len() + 1, r.cap()))
-            } else {
-                None
-            }
-        })
-        .ok_or_else(|| anyhow::anyhow!("missing qualified rebuild root"))?;
-    let (changes, observed, verification) =
-        pbps_pg::rebuild::plan(conn, admission, changes, before, desired, hints, dialect).await?;
-    Ok((
-        changes,
-        ConnectedCheck {
-            name: "blocking_rewrite",
-            engine: "PostgreSQL",
-            status: if observed.is_some() {
-                "checked"
-            } else {
-                "unchecked"
-            },
-            message: match observed {
-                Some((rows, bytes)) => format!(
-                    "blocking rewrite composed over {links} approved links: {rows} observed rows, max_rows {cap}, {bytes} total bytes; about twice the disk space while both trees exist; the full copy is written to WAL and can delay replicas",
-                ),
-                None => format!(
-                    "blocking rewrite composed over {links} approved links, max_rows {cap}: the rows were not observed because a conversion routine awaits source review; apply observes them before copying; about twice the disk space while both trees exist; the full copy is written to WAL and can delay replicas",
-                ),
-            },
-        },
-        verification,
-    ))
-}
-
 /// The planner's half of #314: reads what depends on every module this plan
 /// drops and puts each dependent on the right side of that drop, in the plan
 /// the approver sees (`dependents::weave`, which the schedule runs over the
@@ -611,25 +559,6 @@ pub(in crate::engine) async fn numbered_column_fills(
     Ok(fills_listed(&fills, &publications, &slots))
 }
 
-/// PostgreSQL's module rebuild keeps its catalog state only inside the one
-/// transaction a staged run does not have (ADR-0009 §3). Rebuilds must keep
-/// their locks, checks and DDL in one transaction, and so must the revoke that
-/// closes a routine this plan creates.
-pub(in crate::engine) fn require_transactional_rebuilds(
-    changes: &ChangeSet,
-    staged: bool,
-) -> anyhow::Result<()> {
-    defaults::staged_rebuilds(changes, staged, || {
-        if staged && !rebuilt_modules(changes).is_empty() {
-            anyhow::bail!(
-                "PostgreSQL module rebuilds require a transaction to preserve their catalog state \
-                 (ADR-0009 §3); remove --staged and plan again"
-            );
-        }
-        Ok(())
-    })
-}
-
 /// Catalog estimates are advisory. Failure to measure is an unavailable
 /// answer, not a reason to refuse a valid plan (ADR-0012 §3, DECISIONS 430).
 pub(in crate::engine) async fn operational_cost(
@@ -861,14 +790,6 @@ impl PlanSession for pbps_pg::Postgres {
         )
     }
 
-    fn require_transactional_rebuilds(
-        &self,
-        changes: &ChangeSet,
-        staged: bool,
-    ) -> anyhow::Result<()> {
-        require_transactional_rebuilds(changes, staged)
-    }
-
     async fn check_names_against_catalog<S: Clone>(
         &self,
         state: &mut PlanState,
@@ -925,22 +846,15 @@ impl PlanSession for pbps_pg::Postgres {
         role_members: Option<&RoleMembers>,
         again: &dyn Fn(&BTreeSet<pbps_model::ModuleId>) -> anyhow::Result<PlanningPlan<S>>,
     ) -> anyhow::Result<(PlanningPlan<S::Output>, ConnectedCheck)> {
-        if changes.changes.iter().any(|p| {
-            matches!(
-                p.change,
-                pbps_model::Change::Partition(
-                    pbps_model::PartitionChange::RebuildPartitionedTable(_)
-                )
-            )
-        }) {
-            let (changes, check, verification) = expand_table_rebuild(
+        if features::table_rebuilds::has_partition_rebuild(&changes) {
+            let (changes, check, verification) = features::table_rebuilds::expand_table_rebuild(
+                self,
                 conn,
                 &state.admission,
                 changes,
                 frame.base,
                 frame.declared,
                 frame.hints,
-                self,
             )
             .await?;
             state.rebuild_verification = Some(verification);
