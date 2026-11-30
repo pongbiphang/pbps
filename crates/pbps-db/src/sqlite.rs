@@ -798,8 +798,15 @@ impl Connection {
     /// commit fails, the transaction is rolled back here. If rollback leaves
     /// the connection inside the transaction, the error says so.
     pub fn commit(&self, framing: &TransactionFraming) -> Result<(), DbError> {
+        self.commit_within(framing, COMMIT_BUSY_RETRY)
+    }
+
+    /// [`Self::commit`] with its retry window given. A test widens it, so a
+    /// runner slow to schedule the test's own threads cannot close the window
+    /// before the test releases the reader.
+    fn commit_within(&self, framing: &TransactionFraming, window: Duration) -> Result<(), DbError> {
         retry_busy(
-            std::time::Instant::now() + COMMIT_BUSY_RETRY,
+            std::time::Instant::now() + window,
             || self.in_transaction(),
             || self.execute_batch(&framing.commit),
         )
@@ -1324,8 +1331,10 @@ mod tests {
         assert_eq!(count(&probe, "PRAGMA busy_timeout"), 0);
         assert_eq!(count(&probe, "SELECT count(*) FROM existing"), 0);
 
+        // A window far past the probe's deadline: the release below is then
+        // in time however late the runner schedules this thread.
         let committing = std::thread::spawn(move || {
-            let result = writer.commit(&IMMEDIATE);
+            let result = writer.commit_within(&IMMEDIATE, Duration::from_secs(30));
             (writer, result)
         });
         // RESERVED allows reads. The first refused read observes the writer
