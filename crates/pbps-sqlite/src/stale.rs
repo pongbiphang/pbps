@@ -211,7 +211,19 @@ impl Skeleton {
         let Some(kind) = rehearsal::trigger_event(definition) else {
             return Ok([None, None]);
         };
-        let sql = match rehearsal::write(&self.0, on, kind) {
+        // An update fires a trigger `OF` a list only when it sets a name of the
+        // list, and the rowid's names are not among the columns a table lists:
+        // so such a trigger is asked with an update of its own list.
+        let listed = (kind == "update")
+            .then(|| catalog::text::trigger_head(definition))
+            .flatten()
+            .map(|head| head.update_of)
+            .filter(|columns| !columns.is_empty());
+        let built = match listed {
+            Some(columns) => Ok(Some(update_of(on, &columns))),
+            None => rehearsal::write(&self.0, on, kind),
+        };
+        let sql = match built {
             Ok(Some(sql)) => sql,
             Ok(None) => return Ok([None, None]),
             // The columns of a view that does not resolve: the engine's answer
@@ -267,6 +279,23 @@ fn bare(table: &Table) -> Table {
     table.checks.clear();
     table.foreign_keys.clear();
     table
+}
+
+/// An update of `on` that sets each of `columns` to itself, compiled and not
+/// run, which fires a trigger `UPDATE OF` them.
+fn update_of(on: &str, columns: &[String]) -> String {
+    let sets: Vec<String> = columns
+        .iter()
+        .map(|column| {
+            let column = rehearsal::quote(column);
+            format!("{column} = {column}")
+        })
+        .collect();
+    format!(
+        "EXPLAIN UPDATE main.{} SET {}",
+        rehearsal::quote(on),
+        sets.join(", ")
+    )
 }
 
 /// A column of the trigger's `UPDATE OF` that the base's target has and the

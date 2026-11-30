@@ -1433,6 +1433,42 @@ fn an_update_of_column_the_target_loses_is_refused_though_the_engine_says_nothin
     }
 }
 
+/// A trigger `UPDATE OF` the rowid fires only for an update that sets it, and
+/// no column a table lists is the rowid: so it is asked with an update of its
+/// own list, and a stale name in its body is read under each of the rowid's
+/// three names.
+#[test]
+fn a_trigger_of_the_rowid_is_asked_with_an_update_that_fires_it() {
+    let mut dropped = tables(&[]);
+    dropped
+        .tables
+        .insert(tn("t"), table(&[("a", col("integer"))]));
+    for name in ["rowid", "oid", "_rowid_"] {
+        let on_t =
+            |body: &str| format!("AFTER UPDATE OF {name} ON t BEGIN INSERT INTO log {body}; END");
+        let quoted = on_t("SELECT \"b\" FROM t");
+        let kept = [("t", "g", quoted.as_str())];
+        let refusal = refused(
+            &with(tables(&[]), &kept),
+            &with(dropped.clone(), &kept),
+            &[],
+        );
+        assert!(
+            refusal.contains("trigger `main.t.g`")
+                && refusal.contains("drops the column `main.t.b`"),
+            "{name}: {refusal}"
+        );
+        // Negative: the same body with a string written as one applies.
+        let string = on_t("SELECT 'b' FROM t");
+        let kept = [("t", "g", string.as_str())];
+        applied(
+            &with(tables(&[]), &kept),
+            &with(dropped.clone(), &kept),
+            &[],
+        );
+    }
+}
+
 /// The databases asked hold what a name resolves against and nothing a write
 /// compiles beside the triggers. Each body's stale name is a quoted one, which
 /// only the compile with strings off reads, so whatever failed first in that

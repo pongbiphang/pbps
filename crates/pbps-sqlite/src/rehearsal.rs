@@ -532,7 +532,7 @@ fn visible_columns(scratch: &Connection, of: &str) -> Result<Vec<Record>, DbErro
     Ok(kept)
 }
 
-fn quote(name: &str) -> String {
+pub(crate) fn quote(name: &str) -> String {
     ["\"", &name.replace('"', "\"\""), "\""].concat()
 }
 
