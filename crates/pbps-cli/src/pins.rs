@@ -19,7 +19,7 @@ use pbps_model::escape::Escaped;
 use pbps_model::{ModuleId, RoutineArg, RoutineId, RoutinePin, RoutinePins, TableName};
 
 use crate::db::Target;
-use crate::engine::features::{declared_types, type_pin_replay};
+use crate::engine::features::{declared_types, routine_pins, type_pin_replay};
 use pbps_config::Project;
 
 /// The versioned rule every pin digest is made under. v2 is one digest per
@@ -225,8 +225,7 @@ pub(crate) async fn seal<S: crate::engine::PlanSession>(
     target: &Target,
     managed: &BTreeSet<ModuleId>,
 ) -> anyhow::Result<Option<RoutinePins>> {
-    let Some(read) = session
-        .pinned_routines(conn)
+    let Some(read) = routine_pins::pinned_routines(session, conn)
         .await
         .context("could not read the routines this plan pins (DEC-319.1)")?
     else {
@@ -300,12 +299,14 @@ pub(crate) async fn check_with_session<D: crate::engine::ApplySession>(
     type_pin_replay::external_catalog(session, conn, approved, at).await?;
     check_selected(session, conn, approved, at).await?;
     let pins = plan.routine_pins.as_ref();
-    let Some(read) = session.replaceable_rows(conn, at).await.with_context(|| {
-        format!(
-            "could not read the routines this plan pins, {} (DEC-319.1)",
-            at.when()
-        )
-    })?
+    let Some(read) = routine_pins::replaceable_rows(session, conn, at)
+        .await
+        .with_context(|| {
+            format!(
+                "could not read the routines this plan pins, {} (DEC-319.1)",
+                at.when()
+            )
+        })?
     else {
         return Ok(());
     };
@@ -410,7 +411,7 @@ async fn check_selected<D: crate::engine::ApplySession>(
     if project.config.pin_type_routines != plan.pin_type_routines {
         bail!("pin_type_routines changed since planning; plan again against the database");
     }
-    let roots = session.reviewed_input_roots(conn, approved, at).await?;
+    let roots = routine_pins::reviewed_input_roots(session, conn, approved, at).await?;
     // The plan also holds what its expressions reached; the sites that run them
     // check that set themselves (`Admission::approving`).
     let expected: BTreeSet<_> = plan.type_routines.iter().map(|r| r.oid).collect();
@@ -423,9 +424,9 @@ async fn check_selected<D: crate::engine::ApplySession>(
         }
         bail!("the plan has no reviewed type routine pins; plan again");
     };
-    let (read, sources) = session
-        .selected_rows(conn, at, &expected.into_iter().collect::<Vec<_>>())
-        .await?;
+    let (read, sources) =
+        routine_pins::selected_rows(session, conn, at, &expected.into_iter().collect::<Vec<_>>())
+            .await?;
     let key = key(project, target).map_err(anyhow::Error::msg)?;
     let now = digests(&key, &unmanaged(read.routines, &BTreeSet::new()));
     let changed = differing(&pins.routines, &now);

@@ -81,29 +81,6 @@ impl ApplySession for Sqlite {
         };
         pbps_sqlite::drop_requirements::check(c, guard).map_err(DbError::Refused)
     }
-    /// Does not exist on this engine (signature has no "no routines" value,
-    /// only a refusal): SQLite has no stored routines and pins none.
-    async fn selected_rows(
-        &self,
-        _conn: &mut Conn,
-        _at: Check<'_>,
-        _roots: &[i64],
-    ) -> Result<(pbps_dialect::routines::Read, Vec<pbps_model::TypeRoutine>), DbError> {
-        Err(DbError::Refused(
-            "SQLite has no stored routines and pins none, so there is none to read for a plan's \
-             type input paths"
-                .to_owned(),
-        ))
-    }
-    /// Does not exist on this engine: SQLite has no stored routines and pins none.
-    async fn replaceable_rows(
-        &self,
-        conn: &mut Conn,
-        _at: Check<'_>,
-    ) -> Result<Option<pbps_dialect::routines::Read>, DbError> {
-        let _ = sqlite_conn(conn)?;
-        Ok(None)
-    }
     /// Exists in `pbps-sqlite` already: SQLite's catalog hides no table from a
     /// connection, so when `missing` is non-empty we verify via
     /// `pbps_sqlite::catalog` (matching whether a transaction is open) that
@@ -270,26 +247,13 @@ impl ApplySession for Sqlite {
         }
         Ok(())
     }
-    /// Does not exist on this engine: SQLite has no type input routines to
-    /// review; refuses if a plan asks to pin or carries type pins.
-    async fn reviewed_input_roots(
-        &self,
-        _conn: &mut Conn,
-        approved: &Approved<'_>,
-        _at: Check<'_>,
-    ) -> anyhow::Result<BTreeSet<i64>> {
-        refuse_if(
-            approved.plan.pin_type_routines || !approved.plan.type_pins.is_empty(),
-            "SQLite has no type input routines to review",
-        )?;
-        Ok(BTreeSet::new())
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::engine::plan_session::sqlite::test_support::{TempDb, now};
+    use crate::pins::Check;
     use pbps_model::{
         ColumnChange, DropGuard, DropRequirement, ModuleChange, ModuleId, ModuleKind, PlanBaseline,
         PlanOrigin, PlannedChange, SavedPlan, Strategy, TableChange, Uid, UidKind,
@@ -751,9 +715,13 @@ mod tests {
             &[],
         )));
         assert!(
-            now(dialect.replaceable_rows(&mut conn, Check::BeforeProbes))
-                .expect("ok")
-                .is_none()
+            now(features::routine_pins::replaceable_rows(
+                &dialect,
+                &mut conn,
+                Check::BeforeProbes
+            ))
+            .expect("ok")
+            .is_none()
         );
         assert!(
             now(features::staged_attach::standing_scan_checks(
@@ -810,7 +778,13 @@ mod tests {
         );
 
         // Negative: foreign engine features refuse naming SQLite.
-        let sel_err = now(dialect.selected_rows(&mut conn, Check::BeforeProbes, &[1])).unwrap_err();
+        let sel_err = now(features::routine_pins::selected_rows(
+            &dialect,
+            &mut conn,
+            Check::BeforeProbes,
+            &[1],
+        ))
+        .unwrap_err();
         assert!(
             sel_err.to_string().contains("SQLite") && sel_err.to_string().contains("routines"),
             "{sel_err}"

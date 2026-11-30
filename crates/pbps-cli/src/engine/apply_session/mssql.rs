@@ -56,27 +56,6 @@ impl ApplySession for pbps_mssql::Mssql {
         // at plan time exists to prevent (ADR-0003).
         Ok(plan_session::mssql::edition_verdict(conn, &plan.changes).await?)
     }
-    /// SQL Server pins no routine (DEC-319.1), so no plan of its own holds
-    /// routines to read back.
-    async fn selected_rows(
-        &self,
-        _conn: &mut Conn,
-        _at: Check<'_>,
-        _roots: &[i64],
-    ) -> Result<(pbps_dialect::routines::Read, Vec<pbps_model::TypeRoutine>), DbError> {
-        Err(DbError::Refused(
-            "SQL Server pins no routine, so there is none to read for a plan's type input paths"
-                .to_owned(),
-        ))
-    }
-    /// SQL Server pins no routine (DEC-319.1).
-    async fn replaceable_rows(
-        &self,
-        _conn: &mut Conn,
-        _at: Check<'_>,
-    ) -> Result<Option<pbps_dialect::routines::Read>, DbError> {
-        Ok(None)
-    }
     async fn requirement(
         &self,
         conn: &mut Conn,
@@ -137,17 +116,6 @@ impl ApplySession for pbps_mssql::Mssql {
     ) -> anyhow::Result<()> {
         let found = plan_session::mssql::module_dependents(conn, changes).await?;
         refuse_unaccounted_dependents("SQL Server", changes, &found, names, stored, stored_ids)
-    }
-    async fn reviewed_input_roots(
-        &self,
-        _conn: &mut Conn,
-        approved: &Approved<'_>,
-        _at: Check<'_>,
-    ) -> anyhow::Result<BTreeSet<i64>> {
-        plan_session::mssql::type_input_routines(
-            &approved.plan.type_pins,
-            approved.plan.pin_type_routines,
-        )
     }
 }
 

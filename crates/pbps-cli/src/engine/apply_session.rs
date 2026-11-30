@@ -8,7 +8,7 @@
 //! available to planning until its own route moves.
 //! Staged apply, snapshot, baseline and bootstrap use the positions.
 use super::*;
-use crate::pins::{Approved, Check};
+use crate::pins::Approved;
 use pbps_dialect::routines::RoutineAdmission;
 
 mod mssql;
@@ -215,30 +215,6 @@ pub(crate) trait ApplySession: Features {
         }
         Ok(())
     }
-    /// Reads the routines `roots` name, with their sources, where `at` says who
-    /// owns the transaction the read runs in: the routines a plan's type input
-    /// paths would run, to compare with what the plan pinned (DEC-2181.2).
-    ///
-    /// Required: an engine that pins no routine refuses by name. An empty read
-    /// from one never asked would let a pin check pass over routines nothing
-    /// read.
-    async fn selected_rows(
-        &self,
-        conn: &mut Conn,
-        at: Check<'_>,
-        roots: &[i64],
-    ) -> Result<(pbps_dialect::routines::Read, Vec<pbps_model::TypeRoutine>), DbError>;
-    /// Reads the routines a plan pins against replacement (DEC-319.1), where
-    /// `at` says who owns the transaction the read runs in. `None` is the
-    /// engine's statement that it pins no routine, which a caller reads as
-    /// "nothing to check".
-    ///
-    /// Required, for the reason of [`Self::selected_rows`].
-    async fn replaceable_rows(
-        &self,
-        conn: &mut Conn,
-        at: Check<'_>,
-    ) -> Result<Option<pbps_dialect::routines::Read>, DbError>;
     async fn before_transactional_statement(
         &self,
         conn: &mut Conn,
@@ -486,16 +462,6 @@ pub(crate) trait ApplySession: Features {
         stored: &Schema,
         stored_ids: &IdsFile,
     ) -> anyhow::Result<()>;
-    /// Reads the potential path of every pinned type, including unchanged
-    /// columns, as the roots of the routines a type's input would run. Required,
-    /// for the reason of
-    /// [`replay_type_pins`](features::type_pin_replay::Feature::replay_type_pins).
-    async fn reviewed_input_roots(
-        &self,
-        conn: &mut Conn,
-        approved: &Approved<'_>,
-        at: Check<'_>,
-    ) -> anyhow::Result<BTreeSet<i64>>;
 }
 
 /// Preserved adapters have only a connection; the apply service already has

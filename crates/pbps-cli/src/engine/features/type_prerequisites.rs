@@ -33,10 +33,9 @@ use pbps_model::{
     ChangeSet, ExtensionChangePin, ExtensionPin, ProviderPin, RoleName, Schema, TypePin,
 };
 
-use super::Features;
+use super::{Features, routine_pins};
 use crate::engine::Prerequisites;
 use crate::engine::apply_session::sqlite::refuse_if;
-use crate::engine::plan_session::{mssql, postgres};
 
 /// What sealing read of the type and provider prerequisites, at bootstrap or for
 /// a connected plan: the pins to hold the target to, and the roots of the
@@ -287,7 +286,8 @@ impl Postgres {
         pin_routines: bool,
     ) -> anyhow::Result<Prerequisites> {
         let pins = pbps_pg::type_refs::seal(conn, schemas, changes, trusted).await?;
-        postgres::type_input_routines(conn, &pins, trusted, pin_routines, false).await?;
+        routine_pins::Postgres::type_input_routines(conn, &pins, trusted, pin_routines, false)
+            .await?;
         let providers = pbps_pg::class_pins::seal(conn, schemas, changes).await?;
         Ok(Prerequisites {
             types: pins,
@@ -307,8 +307,14 @@ impl Postgres {
         pin_routines: bool,
     ) -> anyhow::Result<(Prerequisites, BTreeSet<i64>)> {
         let pins = Self::seal_type_pins(conn, &[declared], changes, trusted, pin_routines).await?;
-        let roots =
-            postgres::type_input_routines(conn, &pins.types, trusted, pin_routines, false).await?;
+        let roots = routine_pins::Postgres::type_input_routines(
+            conn,
+            &pins.types,
+            trusted,
+            pin_routines,
+            false,
+        )
+        .await?;
         Ok((pins, roots))
     }
 
@@ -321,7 +327,8 @@ impl Postgres {
         pin_routines: bool,
     ) -> anyhow::Result<Prerequisites> {
         let pins = pbps_pg::type_refs::seal_sides(conn, base, desired, changes, trusted).await?;
-        postgres::type_input_routines(conn, &pins, trusted, pin_routines, false).await?;
+        routine_pins::Postgres::type_input_routines(conn, &pins, trusted, pin_routines, false)
+            .await?;
         let providers =
             pbps_pg::class_pins::seal(conn, &[base.schema, desired.schema], changes).await?;
         Ok(Prerequisites {
@@ -374,11 +381,15 @@ impl Feature<pbps_pg::Postgres> for Postgres {
     ) -> anyhow::Result<bool> {
         let pins =
             Self::seal_plan_type_pins(conn, base, desired, changes, trusted, pin_routines).await?;
-        Ok(
-            !postgres::type_input_routines(conn, &pins.types, trusted, pin_routines, false)
-                .await?
-                .is_empty(),
+        Ok(!routine_pins::Postgres::type_input_routines(
+            conn,
+            &pins.types,
+            trusted,
+            pin_routines,
+            false,
         )
+        .await?
+        .is_empty())
     }
 
     /// Seals both sides and returns the input roots beside the pins.
@@ -393,8 +404,14 @@ impl Feature<pbps_pg::Postgres> for Postgres {
     ) -> anyhow::Result<SealedPrerequisites> {
         let pins =
             Self::seal_plan_type_pins(conn, base, desired, changes, trusted, pin_routines).await?;
-        let input_roots =
-            postgres::type_input_routines(conn, &pins.types, trusted, pin_routines, false).await?;
+        let input_roots = routine_pins::Postgres::type_input_routines(
+            conn,
+            &pins.types,
+            trusted,
+            pin_routines,
+            false,
+        )
+        .await?;
         Ok(SealedPrerequisites { pins, input_roots })
     }
 
@@ -437,7 +454,7 @@ impl Mssql {
         pin_routines: bool,
     ) -> anyhow::Result<(Prerequisites, BTreeSet<i64>)> {
         let pins = Self::seal_type_pins(trusted)?;
-        let roots = mssql::type_input_routines(&pins.types, pin_routines)?;
+        let roots = routine_pins::Mssql::type_input_routines(&pins.types, pin_routines)?;
         Ok((pins, roots))
     }
 }
@@ -481,7 +498,7 @@ impl Feature<pbps_mssql::Mssql> for Mssql {
         pin_routines: bool,
     ) -> anyhow::Result<bool> {
         let pins = Self::seal_type_pins(trusted)?;
-        Ok(!mssql::type_input_routines(&pins.types, pin_routines)?.is_empty())
+        Ok(!routine_pins::Mssql::type_input_routines(&pins.types, pin_routines)?.is_empty())
     }
 
     /// Refuses either setting; otherwise nothing, whatever the sides and changes hold.
@@ -497,7 +514,7 @@ impl Feature<pbps_mssql::Mssql> for Mssql {
         // The sealing step refuses `trusted_roles`; the routine pins that
         // follow refuse `pin_type_routines` in their own words.
         let pins = Self::seal_type_pins(trusted)?;
-        let input_roots = mssql::type_input_routines(&pins.types, pin_routines)?;
+        let input_roots = routine_pins::Mssql::type_input_routines(&pins.types, pin_routines)?;
         Ok(SealedPrerequisites { pins, input_roots })
     }
 

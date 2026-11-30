@@ -2350,3 +2350,37 @@ exist. The reader of the routines a type's input runs and the routine reads on
 the session traits stay where they are. `pins::seal_selected` keeps its own
 PostgreSQL read, because only PostgreSQL gives it a root or a reviewed routine
 to read. This is the module [DEC-2798.35](#dec-2798-35) left the comparing to.
+
+<a id="dec-2798-37"></a>
+
+**DEC-2798.37. The routine reads behind pinning answer through
+`engine::features::Features` (#2798).** `ApplySession::selected_rows`,
+`ApplySession::replaceable_rows`, `ApplySession::reviewed_input_roots` and
+`PlanSession::pinned_routines` leave the session traits. The routine seal of a
+plan and the routine check of an approved one call the feature functions at the
+same four positions.
+
+- `routine_pins` (`RoutinePins`) has a `Postgres` implementation that reads from
+  `pg_proc` the routines a plan pins and the ones its review selected, and reads
+  the roots that only a review admits on the input paths of a plan's types. Only
+  PostgreSQL declares `PRESENT = true`.
+- `Mssql` pins no routine: it answers that there is no pin set, refuses to read
+  selected routines, and answers no input root, refusing a plan that opts in or
+  holds a type pin.
+- `Sqlite` has no stored routine: it answers that there is no pin set once the
+  connection is its own, refuses to read selected routines, and answers no input
+  root, refusing the opt-in and a type pin in its own words.
+- The PostgreSQL and SQL Server readers of a type's input roots move with them.
+  Type sealing and bootstrap's recheck call them there.
+
+The module has no `Absent`: SQL Server and SQLite differ in words, and in
+whether they check the connection.
+
+`PlanSession::seal_plan_facts` is one provided body for every engine, because
+the PostgreSQL and SQL Server overrides took the same steps as it. It asks for
+the type prerequisites and then calls `pins::seal_selected` and `pins::seal`
+itself: a function of the module for those two calls would have one caller and
+no engine variation, and would go straight back into `pins.rs`, which is a
+framework for a single case. `pins.rs` keeps the orchestration: the order of the
+checks, the digests and the comparisons. This is the module
+[DEC-2798.36](#dec-2798-36) left the routine reads to.
