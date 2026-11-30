@@ -24,20 +24,6 @@ impl ApplySession for pbps_mssql::Mssql {
         prove_tables_absent(conn, missing).await?;
         absent_roles(conn, missing_roles).await
     }
-    async fn recheck_prerequisites(
-        &self,
-        _conn: &mut Conn,
-        expected: &Prerequisites,
-        _changes: &ChangeSet,
-        _trusted: &BTreeSet<pbps_model::RoleName>,
-        _within: pbps_db::TransactionOwner,
-    ) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            expected.types.is_empty() && expected.providers.is_empty(),
-            "SQL Server does not support type references"
-        );
-        Ok(())
-    }
     fn rebuild_mode(&self, changes: &ChangeSet, staged: bool) -> anyhow::Result<()> {
         plan_session::mssql::require_transactional_rebuilds(changes, staged)
     }
@@ -151,19 +137,6 @@ impl ApplySession for pbps_mssql::Mssql {
     ) -> anyhow::Result<()> {
         let found = plan_session::mssql::module_dependents(conn, changes).await?;
         refuse_unaccounted_dependents("SQL Server", changes, &found, names, stored, stored_ids)
-    }
-    async fn replay_type_pins(
-        &self,
-        _conn: &mut Conn,
-        plan: &pbps_model::SavedPlan,
-        trusted: &BTreeSet<pbps_model::RoleName>,
-        _within: pbps_db::TransactionOwner,
-    ) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            plan.type_pins.is_empty() && plan.provider_pins.is_empty() && trusted.is_empty(),
-            "this SQL Server plan carries PostgreSQL type prerequisites"
-        );
-        Ok(())
     }
     async fn reviewed_input_roots(
         &self,

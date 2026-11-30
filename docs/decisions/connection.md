@@ -2320,3 +2320,33 @@ Retry COMMIT for up to 100 ms from the first attempt, with the connection's
 busy timeout left as set. If COMMIT still fails, roll back as before. This
 narrows DEC-2950.1 at transaction close. The connection still defaults to
 zero wait for lock acquisition, and the ledger still selects its own timeout.
+
+<a id="dec-2798-36"></a>
+
+**DEC-2798.36. Replaying and rechecking type prerequisites answers through
+`engine::features::Features` (#2798).** `ApplySession::external_catalog`,
+`ApplySession::replay_type_pins` and `ApplySession::recheck_prerequisites`
+leave the session trait. The check of an approved plan, and bootstrap before and
+inside its transaction, call the feature functions at the same positions.
+
+- `type_pin_replay` (`TypePinReplay`) has a `Postgres` implementation that
+  replays a saved plan's trusted roles and its type and provider pins against
+  the target, and rechecks the pins bootstrap sealed and the eligibility of
+  their input paths. Only PostgreSQL declares `PRESENT = true`.
+- `Mssql` has no such prerequisite: its replay refuses any pin or trusted role,
+  and its recheck refuses a pin and passes the trusted roles.
+- `Sqlite` has none either: its replay and its recheck each refuse any pin or
+  trusted role, in their own words.
+- `external_catalog` is a free function of the module and no engine's answer: it
+  refuses changed `trusted_roles`, then a recorded external type without a pin,
+  and then asks the engine to replay. The guard for that pin moves with it.
+
+The module has no `Absent`: SQL Server and SQLite differ in words, and in what
+their rechecks refuse.
+
+Replay and recheck stay two answers: the recheck takes the pins bootstrap has
+just sealed, with no declared type pin and no check that the trusted roles
+exist. The reader of the routines a type's input runs and the routine reads on
+the session traits stay where they are. `pins::seal_selected` keeps its own
+PostgreSQL read, because only PostgreSQL gives it a root or a reviewed routine
+to read. This is the module [DEC-2798.35](#dec-2798-35) left the comparing to.

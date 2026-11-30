@@ -14,7 +14,8 @@
 //! expects its own package to bring cannot be read yet, so its placeholder is
 //! proved against the package evidence once the rehearsal has it
 //! (DEC-2447.12). The positions that call these stay where they are. Comparing a
-//! target with sealed pins again is not here.
+//! target with sealed pins again is
+//! [`type_pin_replay`](super::type_pin_replay)'s.
 //!
 //! [`Postgres`] answers all of it. [`Mssql`] and [`Sqlite`] have no such
 //! prerequisite: each refuses `trusted_roles` and `pin_type_routines`, in its
