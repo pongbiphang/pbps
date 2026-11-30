@@ -2585,6 +2585,9 @@ apply holding the table to its declared shape; and the unit tests
 `a_partition_declared_as_its_parents_shape_is_detached`, which fails without
 the shape check, without the type normalization, or without the renames, and `a_detach_renames_what_it_keeps_around_one_batch`.
 
+*Amended by [DEC-3142.1](#dec-3142-1): a key's clone is found by the declared
+kind, which need not be the clone of the parent constraint of that name.*
+
 <a id="dec-1565-1"></a>
 
 **DEC-1565.1. A detach chooses its temporary names from the live catalog, and
@@ -7335,6 +7338,9 @@ The flows cover renamed index, primary-key and unique clones, a handover
 chain, a per-detach exchange, cycles, retained and unnamed-key holders,
 row preservation, verify and an empty next plan on both server versions.
 
+*Amended by [DEC-3142.1](#dec-3142-1): an exchanged key clone is released under
+the parent constraint whose declared name it takes.*
+
 <a id="dec-1558-2"></a>
 
 **DEC-1558.2. A rename claiming a detached clone's name joins the existing
@@ -11065,3 +11071,67 @@ point DEC-1671.1 leaves open, and a resolver that keeps the key avoids it.
 Pinned by
 `an_attach_releases_the_tables_keys_where_the_parent_holds_both_kinds_over_them`,
 and on 16 and 18 by `support/mixed_keys3100.rs`.
+
+<a id="dec-3142-1"></a>
+
+**DEC-3142.1. A detach gives each declared key a clone of that kind, exchanging
+the names of crossed clones, and a connected plan refuses a crossing no exchange
+undoes (#3142; amends DEC-1544.1 and DEC-1558.1).**
+
+**Context.** DEC-3100.1 stops pbps from planning an attach that crosses a
+parent's keys. A partition attached by hand, or by an earlier pbps, still
+stands crossed, and verifies clean. DEC-1544.1's batch found the primary key's
+clone as the partition's constraint of kind `p`, and a unique constraint's
+through `conparentid`, as if each clone were of its parent's kind. Measured
+through pbps on 16.15 (`~/t3142/m/all.sh`), each list in the order made, all over
+one column list:
+
+| Parent | Table | The partition holds | The detach did |
+|---|---|---|---|
+| primary key, unique | unique | two unique constraints | `no clone of ev_pk` |
+| primary key | unique | a unique constraint | `no clone of ev_pk` |
+| unique, primary key, unique | unique, unique | three unique constraints | `no clone of ev_pk` |
+| unique | primary key | a primary key | refused on the read-back |
+| unique, unique | primary key, unique | a primary key and a unique constraint | refused on the read-back |
+| unique, primary key | primary key, unique | each the other's clone | `constraint "pbps_t1_0" ... does not exist` |
+| primary key, unique | unique, primary key | each the other's clone | the same |
+| unique, unique, primary key | primary key, unique, unique | the primary key and one unique exchanged | the same |
+
+18.6 pairs each constraint with its own kind in every row.
+
+**Decision.** A detach changes names, never a constraint's kind. A parent key's
+declared name goes to a clone of that key's kind: the parent constraint's own
+clone where it is of that kind, and otherwise the clone, of that kind, of a
+parent constraint of the other kind over the same columns in the same order. So
+where the partition holds both kinds crossed over one column list, the two
+exchange names, every declared key lands on its kind, and no index is rebuilt.
+A unique constraint over other columns is no stand-in.
+
+Where no clone qualifies, the declared table needs a key the partition has no
+constraint of that kind for. The connected plan refuses it, naming the parent's
+constraint and the partition's, before anything is saved. The way out is outside
+pbps: detach and replace the constraint in one transaction, then
+`pbps baseline --reason`.
+
+**Alternative rejected: drop the wrong constraint and add the declared one in the
+same batch.** It would rebuild an index under the detach's lock, drop a
+constraint a foreign key may be bound to, and do both inside a change that
+declares neither: the plan, its risks and its statement are fixed before apply
+reads which clone is which. The batch is given names, not definitions.
+
+**One query.** The batch and the connected plan ask the same lookup
+(`detached_key_lookup`), so what the plan admits is what apply finds. An unnamed
+declared primary key is asked about too, though nothing is renamed to it. A
+parent key with no clone at all is left to the batch's guard. A crossing made
+between plan and apply is refused at apply and rolls back: by the batch
+(`no clone of ... to rename`), or, where the primary key it takes is declared
+unnamed, by the read-back.
+
+DEC-1558.1's clone-name read reports each key's clone under the parent
+constraint whose declared name it takes, so an exchanged clone's catalog name is
+still handed over.
+
+Pinned by `a_detach_finds_every_constraint_clone_through_its_parents_constraint`
+and `a_detach_a_rename_cannot_uncross_is_refused_naming_each_pair`, on 16 by
+`a_detach_reads_crossed_key_clones_as_its_renames_pair_them`, and on 16 and 18
+by `support/crossed_detach3142.rs`.

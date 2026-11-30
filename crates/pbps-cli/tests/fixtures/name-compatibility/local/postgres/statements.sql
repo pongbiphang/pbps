@@ -107,7 +107,7 @@ line[31m\‮名前child4']::name[];
     ns pg_catalog.oid := '"app"'::pg_catalog.regnamespace::pg_catalog.oid;
 BEGIN
     LOCK TABLE ONLY "app"."parent" IN ACCESS EXCLUSIVE MODE;
-    c := (SELECT k.conname FROM pg_catalog.pg_constraint k WHERE k.conrelid = o AND k.contype = 'p');
+    c := (SELECT k.conname FROM pg_catalog.pg_constraint pk JOIN pg_catalog.pg_constraint q ON q.conrelid = pk.conrelid AND (q.oid = pk.oid OR (q.contype <> pk.contype AND q.contype IN ('p', 'u') AND q.conkey OPERATOR(pg_catalog.=) pk.conkey)) JOIN pg_catalog.pg_constraint k ON k.conparentid = q.oid WHERE k.conrelid = o AND k.contype = pk.contype AND pk.conrelid = '"app"."parent"'::pg_catalog.regclass::pg_catalog.oid AND pk.contype = 'p' ORDER BY q.oid = pk.oid DESC LIMIT 1);
     IF c IS NULL THEN
         RAISE EXCEPTION 'no clone of % on % to rename', 'local
 line[31m\‮名前parent0', '"app"."child"';
@@ -127,8 +127,8 @@ line[31m\‮名前child0' THEN
         tmp[1] := t;
         EXECUTE pg_catalog.format('ALTER TABLE "app"."child" RENAME CONSTRAINT %I TO %I', c, t);
     END IF;
-    c := (SELECT k.conname FROM pg_catalog.pg_constraint k JOIN pg_catalog.pg_constraint pk ON pk.oid = k.conparentid WHERE k.conrelid = o AND pk.conrelid = '"app"."parent"'::pg_catalog.regclass::pg_catalog.oid AND pk.conname = 'local
-line[31m\‮名前parent1');
+    c := (SELECT k.conname FROM pg_catalog.pg_constraint pk JOIN pg_catalog.pg_constraint q ON q.conrelid = pk.conrelid AND (q.oid = pk.oid OR (q.contype <> pk.contype AND q.contype IN ('p', 'u') AND q.conkey OPERATOR(pg_catalog.=) pk.conkey)) JOIN pg_catalog.pg_constraint k ON k.conparentid = q.oid WHERE k.conrelid = o AND k.contype = pk.contype AND pk.conrelid = '"app"."parent"'::pg_catalog.regclass::pg_catalog.oid AND pk.conname = 'local
+line[31m\‮名前parent1' ORDER BY q.oid = pk.oid DESC LIMIT 1);
     IF c IS NULL THEN
         RAISE EXCEPTION 'no clone of % on % to rename', 'local
 line[31m\‮名前parent1', '"app"."child"';

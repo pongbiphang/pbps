@@ -1,5 +1,8 @@
 //! Captured on unchanged master e7a290af before #2084 step 4's production edits.
 //! Index and constraint identities retain the original artifact and SQL bytes.
+//! One deliberate change since: the detach batch's primary key and unique
+//! constraint lookups in `postgres/statements.sql` (#3142, DEC-3142.1). The
+//! names inside them keep the captured bytes.
 
 use pbps_dialect::Dialect;
 use pbps_model::*;

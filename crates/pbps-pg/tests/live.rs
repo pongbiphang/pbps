@@ -8812,6 +8812,99 @@ async fn a_detach_reads_an_exclusions_clone_through_its_parents_constraint() {
     drop_schema(&mut a, &s).await;
 }
 
+/// Where 16 attached a partition's unique constraint as the clone of its parent's primary key
+/// and its primary key as the unique one's, the read reports each clone under the parent
+/// constraint whose declared name it takes, as the detach renames them (#3142), and finds no
+/// key it cannot give. Negative: a partition with no primary key to exchange is reported as it
+/// stands, and its parent's primary key as crossed.
+#[tokio::test]
+#[ignore = "needs a live PostgreSQL 16; set PBPS_TEST_PG_OLD_DB (see scripts/live-tests-pg.sh)"]
+async fn a_detach_reads_crossed_key_clones_as_its_renames_pair_them() {
+    use pbps_model::{DetachedKind as K, DetachedName};
+    let old = std::env::var("PBPS_TEST_PG_OLD_DB").expect("the PostgreSQL 16 fixture");
+    let s = emit_schema("detach_crossed");
+    let mut a = Conn::connect(Driver::Postgres, &old).await.unwrap();
+    fresh(&mut a, &s).await;
+    // Both parents hold the unique constraint and the primary key over the same
+    // columns; `ev_1` holds both kinds, `log_1` a unique constraint alone.
+    a.execute(&format!(
+        "CREATE TABLE {s}.ev (k integer NOT NULL) PARTITION BY RANGE (k);
+         ALTER TABLE {s}.ev ADD CONSTRAINT ev_uq UNIQUE (k);
+         ALTER TABLE {s}.ev ADD CONSTRAINT ev_pk PRIMARY KEY (k);
+         CREATE TABLE {s}.ev_1 (k integer NOT NULL);
+         ALTER TABLE {s}.ev_1 ADD CONSTRAINT own_pk PRIMARY KEY (k);
+         ALTER TABLE {s}.ev_1 ADD CONSTRAINT own_uq UNIQUE (k);
+         ALTER TABLE {s}.ev ATTACH PARTITION {s}.ev_1 FOR VALUES FROM (0) TO (10);
+         CREATE TABLE {s}.log (k integer NOT NULL) PARTITION BY RANGE (k);
+         ALTER TABLE {s}.log ADD CONSTRAINT log_pk PRIMARY KEY (k);
+         ALTER TABLE {s}.log ADD CONSTRAINT log_uq UNIQUE (k);
+         CREATE TABLE {s}.log_1 (k integer NOT NULL);
+         ALTER TABLE {s}.log_1 ADD CONSTRAINT taken UNIQUE (k);
+         ALTER TABLE {s}.log ATTACH PARTITION {s}.log_1 FOR VALUES FROM (0) TO (10);"
+    ))
+    .await
+    .expect("the trees");
+    for (partition, parent, pairs, crossed) in [
+        (
+            "ev_1",
+            "ev",
+            [
+                (K::PrimaryKey, "ev_uq", "own_pk"),
+                (K::Unique, "ev_uq", "own_uq"),
+            ],
+            None,
+        ),
+        (
+            "log_1",
+            "log",
+            [
+                (K::Unique, "log_uq", "log_1_k_key"),
+                (K::Unique, "log_pk", "taken"),
+            ],
+            Some(("log_pk", "taken")),
+        ),
+    ] {
+        let table = TableName::new(&s, partition);
+        let parent_table = TableName::new(&s, parent);
+        let clones = pbps_pg::catalog::detach_clone_names(&mut a, &table, &parent_table)
+            .await
+            .expect("the clones");
+        let mut found: Vec<_> = clones
+            .iter()
+            .map(|c| (c.kind, c.parent.raw(), c.name.name.as_str()))
+            .collect();
+        found.sort_by_key(|(_, _, name)| *name != pairs[0].2);
+        assert_eq!(found, pairs, "{partition}");
+        // The declared primary key is unnamed here, and the parent's name for
+        // its own unknown: it is still found, by its kind.
+        let names = [
+            DetachedName {
+                kind: K::PrimaryKey,
+                parent: Default::default(),
+                name: None,
+            },
+            DetachedName {
+                kind: K::Unique,
+                parent: format!("{parent}_uq").into(),
+                name: Some("arch_uq".into()),
+            },
+        ];
+        let keys = pbps_pg::catalog::crossed_detach_keys(&mut a, &table, &parent_table, &names)
+            .await
+            .expect("the keys");
+        let keys: Vec<_> = keys
+            .iter()
+            .map(|k| (k.kind, k.parent.as_str(), k.clone.as_str()))
+            .collect();
+        let expected: Vec<_> = crossed
+            .into_iter()
+            .map(|(parent, clone)| (K::PrimaryKey, parent, clone))
+            .collect();
+        assert_eq!(keys, expected, "{partition}");
+    }
+    drop_schema(&mut a, &s).await;
+}
+
 /// A detach calls no operator a user of the table's schema could add (#1544).
 /// The batch runs on that schema's path, and an operator matching its
 /// arguments exactly is chosen over a built-in that needs a cast even with

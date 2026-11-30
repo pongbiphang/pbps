@@ -3750,6 +3750,39 @@ fn a_detach_admits_its_exact_retained_clones_and_internal_exchanges() {
     }
 }
 
+#[test]
+fn a_detach_a_rename_cannot_uncross_is_refused_naming_each_pair() {
+    use pbps_model::DetachedKind as K;
+    use pbps_pg::catalog::CrossedKey;
+    let table = TableName::new("app", "late");
+    let parent = TableName::new("app", "ev");
+    let crossed = |kind, parent: &str, clone: &str| CrossedKey {
+        kind,
+        parent: parent.to_owned(),
+        clone: clone.to_owned(),
+    };
+    refuse_crossed_detach(&table, &parent, &[]).expect("nothing crossed, nothing refused");
+    let error = refuse_crossed_detach(
+        &table,
+        &parent,
+        &[
+            crossed(K::PrimaryKey, "ev_pk", "own_uq"),
+            crossed(K::Unique, "ev_uq", "own\npk"),
+        ],
+    )
+    .expect_err("a key of a kind the partition holds no clone of")
+    .to_string();
+    for said in [
+        "`app.late` cannot be detached from `app.ev`",
+        "the primary key `ev_pk` of `app.ev` is held as the unique constraint `own_uq`",
+        // A name is shown escaped.
+        "the unique constraint `ev_uq` of `app.ev` is held as the primary key `own\\npk`",
+        "pbps baseline --reason",
+    ] {
+        assert!(error.contains(said), "{said}\n{error}");
+    }
+}
+
 enum CloneRelease {
     Detach,
     Drop,

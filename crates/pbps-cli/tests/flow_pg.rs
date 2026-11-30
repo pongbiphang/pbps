@@ -244,6 +244,8 @@ mod adoption1671;
 mod adoption_class2961;
 #[path = "support/comments2729.rs"]
 mod comments2729;
+#[path = "support/crossed_detach3142.rs"]
+mod crossed_detach3142;
 #[path = "support/exclude2448.rs"]
 mod exclude2448;
 #[path = "support/exclude2448_operators.rs"]
