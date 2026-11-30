@@ -497,7 +497,15 @@ pub(crate) trait PlanSession: Features {
         changes: &mut PlanningPlan<S>,
         frame: Frame<'_>,
     ) -> anyhow::Result<Ordered> {
-        defaults::generated_input_ordering(self.name(), changes)?;
+        features::generated_columns::release_generated_inputs(
+            self,
+            conn,
+            changes,
+            frame.recorded,
+            frame.written,
+            &frame.hints.annotations.modules(frame.written.schema),
+        )
+        .await?;
         features::computed_column_order::order_computed_columns(
             self,
             conn,
@@ -927,25 +935,6 @@ pub(crate) mod defaults {
                 )
             )),
             "{engine} has no step that plans a table rebuild"
-        );
-        Ok(())
-    }
-
-    /// The pass of [`PlanSession::order_by_catalog`] ahead of the computed
-    /// columns', the generated-input release, refused for what its step selects
-    /// from the plan: any column retype or drop (`row_security::column_edit`),
-    /// because the generated columns that read a column are in the catalog and
-    /// not always in `declared`.
-    pub(crate) fn generated_input_ordering(
-        engine: &str,
-        changes: &ChangeSet,
-    ) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            !changes
-                .changes
-                .iter()
-                .any(|p| crate::row_security::column_edit(&p.change).is_some()),
-            "{engine} has no step that orders the retype or drop of a column a generated column reads"
         );
         Ok(())
     }
@@ -1496,23 +1485,9 @@ mod tests {
     }
 
     #[test]
-    fn the_catalog_ordering_default_passes_an_empty_plan_and_refuses_a_column_edit() {
-        defaults::generated_input_ordering(THIRD, &ChangeSet::default()).unwrap();
+    fn the_name_ordering_default_passes_an_empty_plan_and_a_persistence_change() {
         name_ordering(&ChangeSet::default()).unwrap();
-        // The generated columns that read a column are in the catalog, not
-        // necessarily in the declarations: any retype or drop is refused.
-        let drop = plan(vec![pbps_model::Change::Column(
-            pbps_model::ColumnChange::DropColumn {
-                uid: uid(pbps_model::UidKind::Column, "app.t.a"),
-                column: column_ref("a"),
-            },
-        )]);
-        let message = refusal(defaults::generated_input_ordering(THIRD, &drop));
-        assert!(
-            message.contains(THIRD) && message.contains("generated column"),
-            "{message}"
-        );
-        // Negative: a change of persistence reads no generated column.
+        // A change of persistence creates and moves no name.
         let nullable = plan(vec![pbps_model::Change::TableProperty(
             pbps_model::TablePropertyChange::SetTablePersistence {
                 uid: uid(pbps_model::UidKind::Table, "app.t"),
@@ -1520,7 +1495,6 @@ mod tests {
                 unlogged: false,
             },
         )]);
-        defaults::generated_input_ordering(THIRD, &nullable).unwrap();
         name_ordering(&nullable).unwrap();
     }
 
