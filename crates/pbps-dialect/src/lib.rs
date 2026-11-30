@@ -3758,6 +3758,20 @@ pub trait Dialect {
         Ok(pbps_model::operation::Effects::default())
     }
 
+    /// Project opening expression inputs for the operations' retirement scope.
+    /// Unread entries in that scope block a retirement because no reverse
+    /// index can establish which input they still hold.
+    fn opening_bindings(
+        &self,
+        _operations: &[pbps_model::operation::Operation],
+        _before: pbps_model::operation::Snapshot<'_>,
+        _owners: &dyn pbps_model::operation::Owners,
+        evidence: Option<&pbps_model::operation::OpeningBindings>,
+    ) -> Result<pbps_model::operation::OpeningBindings, pbps_model::operation::BindingReadError>
+    {
+        Ok(evidence.cloned().unwrap_or_default())
+    }
+
     /// Operation-local membership clauses over the analysis's shared lineage.
     #[allow(clippy::too_many_arguments)]
     fn symbolic_effects(

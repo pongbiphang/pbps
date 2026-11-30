@@ -2,12 +2,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use pbps_model::ModuleDeps;
 use pbps_model::operation::{
-    Effects, Incarnation, ObjectKey, Operation, OperationId, Recorded, Requirement, Resource,
-    Snapshot, baseline_bindings, baseline_keys, holds_unknown,
+    Binding, BindingRead, ColumnKey, Effects, Facet, Incarnation, ObjectKey, OpeningBindings,
+    Operation, OperationId, Recorded, Requirement, Resource, Snapshot, Version, baseline_bindings,
+    baseline_keys, holds_unknown,
 };
 use pbps_model::plan_names::At;
+use pbps_model::{IdsFile, ModuleDeps, Uid};
+
+use super::lifetime::{FactIndex, LifetimeProblem};
 
 /// Where an edge came from. Internal and never sealed: the sealed vocabulary
 /// is `OrderReason`, which S3 maps each of these to.
@@ -76,6 +79,50 @@ pub enum Because {
     Declared,
     /// Created policies follow the build; RLS flags follow policies.
     RowSecurity,
+    VersionSpan(Version),
+    NeedsVersion(Version),
+    ReadsVersion(Version),
+    InstallsBinding(Binding),
+    BindingBeforeRelease(Binding),
+    ReleasesConsumerBinding(Binding),
+    ReleasesBinding(Binding),
+}
+
+impl Because {
+    pub(super) fn explain_binding(&self) -> Option<String> {
+        use super::lifetime::{binding, version};
+        let reason = if let Self::VersionSpan(v) = self {
+            format!("the first starts {} before the second ends it", version(v))
+        } else if let Self::NeedsVersion(v) = self {
+            format!("the first starts {} for the second to read", version(v))
+        } else if let Self::ReadsVersion(v) = self {
+            format!("the first reads {} before the second ends it", version(v))
+        } else if let Self::InstallsBinding(b) = self {
+            format!(
+                "the second installs the binding from {} after the first supplies an endpoint",
+                binding(b)
+            )
+        } else if let Self::BindingBeforeRelease(b) = self {
+            format!(
+                "the first installs the binding from {}, which the second releases",
+                binding(b)
+            )
+        } else if let Self::ReleasesConsumerBinding(b) | Self::ReleasesBinding(b) = self {
+            let ended = if matches!(self, Self::ReleasesBinding(_)) {
+                &b.input
+            } else {
+                &b.consumer
+            };
+            format!(
+                "the first releases the binding from {} before the second ends {}",
+                binding(b),
+                version(ended)
+            )
+        } else {
+            return None;
+        };
+        Some(reason)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -109,6 +156,7 @@ pub struct Graph {
     pub unmet: Vec<Unmet>,
     pub ambiguous: Vec<Ambiguous>,
     pub symbolic_unmet: Vec<super::membership::Problem>,
+    pub binding_problem: Option<super::LifetimeProblem>,
 }
 
 impl Graph {
@@ -170,6 +218,8 @@ pub struct Baseline {
     held: BTreeSet<ObjectKey>,
     bindings: BTreeMap<ObjectKey, Recorded>,
     pub(crate) symbolic: pbps_model::operation::symbolic::State,
+    pub(super) opening: OpeningBindings,
+    column_tables: BTreeMap<Uid, Uid>,
 }
 
 impl Baseline {
@@ -177,6 +227,50 @@ impl Baseline {
     pub fn with_symbolic(mut self, state: pbps_model::operation::symbolic::State) -> Self {
         self.symbolic = state;
         self
+    }
+
+    /// Opening evidence is an input to verification, never an order receipt.
+    pub fn with_opening_bindings(mut self, opening: OpeningBindings, ids: [&IdsFile; 2]) -> Self {
+        self.column_tables.clear();
+        if opening
+            .values()
+            .any(|read| matches!(read, Err(_) | Ok(BindingRead::Unqueried)))
+        {
+            // Only unread bindings need this lookup. A column UID keeps its
+            // table UID even when the snapshots spell the table differently.
+            for ids in ids {
+                let index = ids.index();
+                self.column_tables
+                    .extend(ids.columns.iter().filter_map(|(uid, column)| {
+                        Some((uid.clone(), index.table_uid(&column.table)?.clone()))
+                    }));
+            }
+        }
+        self.opening = opening;
+        self
+    }
+
+    pub(super) fn version_table<'a>(&'a self, version: &'a Version) -> Option<&'a Uid> {
+        match &version.object {
+            ObjectKey::Table(table)
+            | ObjectKey::Part { table, .. }
+            | ObjectKey::Column(ColumnKey::Partition { table, .. })
+            | ObjectKey::Default(ColumnKey::Partition { table, .. }) => Some(table.uid()),
+            ObjectKey::Column(ColumnKey::Recorded(column))
+            | ObjectKey::Default(ColumnKey::Recorded(column)) => {
+                self.column_tables.get(column.uid())
+            }
+            ObjectKey::Type(_)
+            | ObjectKey::Search(_)
+            | ObjectKey::Role(_)
+            | ObjectKey::Extension(_)
+            | ObjectKey::Module(_)
+            | ObjectKey::NotNull(_)
+            | ObjectKey::Grant { .. }
+            | ObjectKey::Row { .. }
+            | ObjectKey::Rows { .. }
+            | ObjectKey::ColumnOrder(_) => None,
+        }
     }
     /// What the baseline holds, by key. A name that cannot be read is the
     /// refusal: a baseline built around it would answer "not held" for an
@@ -191,7 +285,7 @@ impl Baseline {
                 .into_iter()
                 .map(|b| (b.surface, b.target))
                 .collect(),
-            symbolic: Default::default(),
+            ..Self::default()
         })
     }
 
@@ -204,8 +298,7 @@ impl Baseline {
     pub fn from_keys(keys: impl IntoIterator<Item = ObjectKey>) -> Self {
         Self {
             held: keys.into_iter().collect(),
-            bindings: BTreeMap::new(),
-            symbolic: Default::default(),
+            ..Self::default()
         }
     }
 
@@ -291,6 +384,8 @@ fn normalised(effects: &Effects, incarnations: bool) -> Effects {
     Effects {
         symbolic: effects.symbolic.clone(),
         bindings: effects.bindings.clone(),
+        // The fact index reads the original versions independently.
+        lifetimes: Vec::new(),
         creates: effects.creates.iter().map(merge).collect(),
         removes: effects
             .removes
@@ -387,7 +482,27 @@ pub fn graph(
     declared: &ModuleDeps,
     checks: Checks,
 ) -> Graph {
+    let facts = FactIndex::of(effects, baseline);
+    graph_indexed(operations, effects, baseline, declared, checks, &facts)
+}
+
+pub(super) fn graph_indexed(
+    operations: &[Operation],
+    effects: &[Effects],
+    baseline: &Baseline,
+    declared: &ModuleDeps,
+    checks: Checks,
+    facts: &Result<Option<FactIndex<'_>>, LifetimeProblem>,
+) -> Graph {
     assert_eq!(operations.len(), effects.len());
+    let (lifetime_edges, binding_problem) = match facts {
+        Ok(Some(facts)) => match facts.legs() {
+            Ok(edges) => (edges, None),
+            Err(problem) => (BTreeSet::new(), Some(problem)),
+        },
+        Ok(None) => (BTreeSet::new(), None),
+        Err(problem) => (BTreeSet::new(), Some(problem.clone())),
+    };
     let effects: Vec<Effects> = effects
         .iter()
         .map(|fx| normalised(fx, checks.incarnations))
@@ -680,6 +795,25 @@ pub fn graph(
             let mut ordered: Vec<usize> = writers.iter().copied().collect();
             ordered.sort_by_key(|&i| operations[i].id());
             for pair in ordered.windows(2) {
+                // Only the typed span of this very resource replaces the
+                // by-ID fallback. The same steps can also write row values.
+                if !lifetime_edges.is_empty()
+                    && let Resource::Object(object, incarnation) = resource
+                    && [Facet::Definition, Facet::Shape].into_iter().any(|facet| {
+                        lifetime_edges.contains(&Edge {
+                            before: pair[1],
+                            after: pair[0],
+                            source: Source::Binding,
+                            because: Because::VersionSpan(Version {
+                                object: object.clone(),
+                                facet,
+                                incarnation: *incarnation,
+                            }),
+                        })
+                    })
+                {
+                    continue;
+                }
                 edge(
                     pair[0],
                     pair[1],
@@ -695,11 +829,13 @@ pub fn graph(
     declared_edges(operations, declared, &mut |a, b| {
         edge(a, b, Source::Annotation, Because::Declared)
     });
+    edges.extend(lifetime_edges);
     let mut result = Graph {
         edges,
         unmet,
         ambiguous,
         symbolic_unmet: Vec::new(),
+        binding_problem,
     };
     super::membership::extend(&mut result, operations, &effects, &baseline.symbolic);
     result

@@ -3,7 +3,8 @@
 use crate::Side;
 use pbps_dialect::{Dialect, slots::CatalogFacts};
 use pbps_model::operation::{
-    MembershipCatalog, ModuleEdits, OperationId, Operations, OwnerError, PlanOwners, Snapshot,
+    BindingReadError, MembershipCatalog, ModuleEdits, OperationId, Operations, OwnerError,
+    PlanOwners, Snapshot,
 };
 use pbps_model::plan_names::{PlanNames, PlanNamesError};
 use pbps_model::resolver::{OrderReason, OrderingProof};
@@ -12,13 +13,13 @@ use pbps_model::{Change, ChangeSet, Finding, ModuleDeps, PlanMode, Text};
 pub use super::plan::{Standalone, StandaloneScheduled};
 #[path = "finish/repair.rs"]
 mod repair;
-use super::rebuild;
 use super::schedule::{Constraint, Schedule};
 use super::shadow::{self, Stage};
 use super::slots;
 use super::{
     Baseline, Because, CanonicalPlan, Checks, DiffPlan, OrderedPlan, PlanningPlan, Source,
 };
+use super::{lifetime, rebuild};
 
 /// Select the standalone route before running the shared scheduler.
 pub fn standalone(plan: DiffPlan) -> PlanningPlan<Standalone> {
@@ -91,6 +92,14 @@ pub enum FinishError {
     Symbolic { step: String, reason: String },
     #[error("final order cannot replay: {0}")]
     Replay(String),
+    #[error("final order cannot check opening bindings for {subject}: {cause}")]
+    BindingRead {
+        subject: String,
+        #[source]
+        cause: BindingReadError,
+    },
+    #[error("final order cannot satisfy a binding: {0}")]
+    Lifetime(String),
     #[error("{0}")]
     PendingExpansion(String),
     #[error("{0}")]
@@ -401,13 +410,44 @@ pub(super) fn check<S>(
             cause: unread.error.clone(),
         })?;
     let baseline = baseline.with_symbolic(analysis.symbolic.clone());
-    let graph = super::graph(ops, effects, &baseline, inputs.modules, Checks::ALL);
+    let has_lifetimes = effects.iter().any(|fx| !fx.lifetimes.is_empty());
+    let baseline = if has_lifetimes {
+        let opening = dialect
+            .opening_bindings(ops, before, &owners, None)
+            .map_err(|cause| FinishError::BindingRead {
+                subject: "the opening snapshot".into(),
+                cause,
+            })?;
+        baseline.with_opening_bindings(opening, [before.ids, after.ids])
+    } else {
+        baseline
+    };
+    let lifetime_error = |problem: &super::LifetimeProblem| {
+        if let lifetime::Problem::Read(subject, cause) = problem.kind.as_ref() {
+            FinishError::BindingRead {
+                subject: format!("{} at {}", lifetime::version(subject), label(problem.at)),
+                cause: cause.clone(),
+            }
+        } else {
+            FinishError::Lifetime(problem.describe(label))
+        }
+    };
+    let facts = if has_lifetimes {
+        lifetime::FactIndex::of(effects, &baseline)
+    } else {
+        Ok(None)
+    };
+    let graph =
+        super::edges::graph_indexed(ops, effects, &baseline, inputs.modules, Checks::ALL, &facts);
     if let Some(problem) = graph.symbolic_unmet.first() {
         let obligation = super::schedule::symbolic_obligation(problem, ops);
         return Err(FinishError::Symbolic {
             step: label(obligation.operation),
             reason: obligation.refusal,
         });
+    }
+    if let Some(problem) = &graph.binding_problem {
+        return Err(lifetime_error(problem));
     }
     let stated_edges = graph
         .edges
@@ -499,6 +539,15 @@ pub(super) fn check<S>(
                     "both write the same thing and keep their base order".into()
                 }
                 Because::Replaces(_) => "the first ends what the second replaces".into(),
+                Because::VersionSpan(_)
+                | Because::NeedsVersion(_)
+                | Because::ReadsVersion(_)
+                | Because::InstallsBinding(_)
+                | Because::BindingBeforeRelease(_)
+                | Because::ReleasesConsumerBinding(_)
+                | Because::ReleasesBinding(_) => {
+                    edge.because.explain_binding().expect("a binding reason")
+                }
             };
             return Err(backward(edge.before, edge.after, reason));
         }
@@ -522,6 +571,9 @@ pub(super) fn check<S>(
     let replay = super::verify::replay(ops, effects, &baseline, Checks::ALL);
     if let Some(reason) = shadow::judge_effects(ops, &graph, &replay, stage, name).first_failure() {
         return Err(FinishError::Replay(reason));
+    }
+    if let Some(facts) = facts.map_err(|problem| lifetime_error(&problem))? {
+        facts.replay().map_err(|problem| lifetime_error(&problem))?;
     }
     slot_owner()?;
     let names = shadow::judge_slot_rows(
@@ -592,7 +644,7 @@ mod tests {
     }
 
     #[test]
-    fn final_stage_preserves_the_complete_change_sequence() {
+    fn final_stage_preserves_order_ids_and_bytes_without_lifetime_facts() {
         let captured = pbps_model::operation::Captured {
             before: [("app.retained".parse().unwrap(), Default::default())].into(),
             ..Default::default()
@@ -620,6 +672,7 @@ mod tests {
         ids.roles
             .insert("r_aaaaab".parse().unwrap(), "writer".into());
         let after = Side { ids: &ids, ..side };
+        let dialect = ExpressionFacts { emits: false };
         let finished = offline(
             intermediate,
             Inputs {
@@ -627,13 +680,13 @@ mod tests {
                 after,
                 modules: &Default::default(),
             },
-            &MinimalDialect,
+            &dialect,
         )
         .unwrap();
         assert_eq!(finished.changes(), &before);
         assert_eq!(finished.plan.captured(), &captured);
         assert_eq!(finished.plan.identities.as_ref(), Some(&operations));
-        let ordered = finished.ordered(PlanMode::Transactional, &MinimalDialect);
+        let ordered = finished.ordered(PlanMode::Transactional, &dialect);
         assert_eq!(ordered.changes(), &before);
         assert_eq!(ordered.proof(), &proof);
         assert_eq!(ordered.origins(), origins);
@@ -959,6 +1012,138 @@ mod tests {
         assert!(matches!(error, FinishError::FenceBlocked { .. }));
         assert!(error.to_string().contains("the resolver's retained order"));
         assert!(connected_views(changes, &modules, &[]).is_ok());
+    }
+
+    struct ExpressionFacts {
+        emits: bool,
+    }
+
+    impl Dialect for ExpressionFacts {
+        fn name(&self) -> &'static str {
+            "expression facts fixture"
+        }
+        fn lexicon(&self) -> pbps_dialect::Lexicon {
+            MinimalDialect.lexicon()
+        }
+        fn quote_ident(&self, ident: &str) -> Result<String, pbps_dialect::DialectError> {
+            MinimalDialect.quote_ident(ident)
+        }
+        fn normalize_type(
+            &self,
+            ty: &pbps_model::ColumnType,
+        ) -> Result<pbps_model::ColumnType, pbps_dialect::DialectError> {
+            MinimalDialect.normalize_type(ty)
+        }
+        fn type_change_risk(
+            &self,
+            from: &pbps_model::ColumnType,
+            to: &pbps_model::ColumnType,
+        ) -> pbps_dialect::TypeChangeRisk {
+            MinimalDialect.type_change_risk(from, to)
+        }
+        fn validate_table(
+            &self,
+            name: &pbps_model::TableName,
+            table: &pbps_model::Table,
+        ) -> Vec<pbps_dialect::DialectError> {
+            MinimalDialect.validate_table(name, table)
+        }
+        fn transaction_framing(
+            &self,
+            zone: &pbps_model::SessionZone,
+        ) -> pbps_dialect::TransactionFraming {
+            MinimalDialect.transaction_framing(zone)
+        }
+        fn probe_framing(&self) -> Option<pbps_dialect::TransactionFraming> {
+            MinimalDialect.probe_framing()
+        }
+        fn fold_ident<'a>(&self, ident: &'a str) -> std::borrow::Cow<'a, str> {
+            MinimalDialect.fold_ident(ident)
+        }
+        fn intermediate_tables(
+            &self,
+            change: &Change,
+            strategy: pbps_model::Strategy,
+        ) -> Result<Vec<pbps_model::TableName>, pbps_dialect::DialectError> {
+            MinimalDialect.intermediate_tables(change, strategy)
+        }
+        fn engine_effects(
+            &self,
+            op: &pbps_model::operation::Operation,
+            _owners: &dyn pbps_model::operation::Owners,
+            _before: Snapshot<'_>,
+            _after: Snapshot<'_>,
+            _catalog: Option<&CatalogFacts>,
+            _captured: &pbps_model::operation::Captured,
+        ) -> Result<pbps_model::operation::Effects, OwnerError> {
+            use pbps_model::operation::{Facet, Incarnation, Lifetime, ObjectKey, Version};
+            if !self.emits {
+                return Ok(Default::default());
+            }
+            let shape = Version {
+                object: ObjectKey::Module("app.provider".parse().unwrap()),
+                facet: Facet::Shape,
+                incarnation: Incarnation::Final,
+            };
+            let fact = if matches!(op.change(), Change::Module(pbps_model::ModuleChange::CreateModule { id, .. }) if id == &"app.provider".parse().unwrap())
+            {
+                Lifetime::Starts(shape)
+            } else {
+                Lifetime::Needs(shape)
+            };
+            Ok(pbps_model::operation::Effects {
+                lifetimes: vec![fact],
+                ..Default::default()
+            })
+        }
+        fn opening_bindings(
+            &self,
+            _operations: &[pbps_model::operation::Operation],
+            _before: Snapshot<'_>,
+            _owners: &dyn pbps_model::operation::Owners,
+            evidence: Option<&pbps_model::operation::OpeningBindings>,
+        ) -> Result<pbps_model::operation::OpeningBindings, BindingReadError> {
+            assert!(self.emits, "opening bindings require a lifetime fact");
+            Ok(evidence.cloned().unwrap_or_default())
+        }
+    }
+
+    #[test]
+    fn final_order_repairs_a_stated_lifetime_leg_only_inside_the_fence() {
+        let changes = views(&["consumer", "provider"]);
+        let side = Side {
+            schema: &Default::default(),
+            ids: &Default::default(),
+        };
+        let inputs = Inputs {
+            before: side,
+            after: side,
+            modules: &Default::default(),
+        };
+        let catalog = Catalog {
+            slots: None,
+            membership: None,
+        };
+        let dialect = ExpressionFacts { emits: true };
+        let plan = super::super::plan::canonical(propose(changes.clone()), &dialect).unwrap();
+        let fence = Fence::Region {
+            name: "the PostgreSQL catalog passes",
+            positions: vec![0, 1],
+        };
+        let error = connected(plan.clone(), inputs, &dialect, catalog, &[fence])
+            .err()
+            .unwrap();
+        assert!(matches!(error, FinishError::FenceBlocked { .. }));
+        let message = error.to_string();
+        assert!(
+            message.contains("app.consumer") && message.contains("app.provider"),
+            "{message}"
+        );
+        let repaired = connected(plan, inputs, &dialect, catalog, &[]).unwrap();
+        assert_eq!(
+            repaired.changes().changes,
+            [changes.changes[1].clone(), changes.changes[0].clone()]
+        );
     }
 
     struct UnreadMembership;

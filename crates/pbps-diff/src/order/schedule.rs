@@ -282,6 +282,12 @@ impl Schedule {
             let obligation = symbolic_obligation(issue, operations);
             schedule.obligation(obligation.operation, obligation.refusal);
         }
+        if let Some(problem) = &graph.binding_problem {
+            schedule.obligation(
+                problem.at,
+                problem.describe(|at| super::lifetime::step(operations, at)),
+            );
+        }
         schedule
     }
 
@@ -823,6 +829,13 @@ pub fn reason(edge: &Edge, operations: &[Operation]) -> OrderReason {
             operations,
         ),
         Source::Effect | Source::Lexical | Source::Catalog | Source::Guess => match &edge.because {
+            Because::VersionSpan(_)
+            | Because::NeedsVersion(_)
+            | Because::ReadsVersion(_)
+            | Because::InstallsBinding(_)
+            | Because::BindingBeforeRelease(_)
+            | Because::ReleasesConsumerBinding(_)
+            | Because::ReleasesBinding(_) => OrderReason::Binding,
             Because::Boundary(_) => OrderReason::Structural,
             Because::Restores(_) => OrderReason::Restoration,
             Because::Creates(key)
