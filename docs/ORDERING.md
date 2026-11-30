@@ -121,7 +121,8 @@ the existing settlements or change their order (DEC-1959.5, DEC-1959.6).
    the baseline after settlement; statement-level name checks use the emitter's
    intermediate-name metadata. The final check reads stated effect and
    annotation legs, membership obligations and name handovers. It replays the
-   requirements and names against the baseline. A backward stated leg can
+   requirements and names against the baseline, and replays exact lifetimes
+   and standing bindings separately (DEC-2993.13). A backward stated leg can
    trigger one settlement behind the route's fences. The final stage checks
    the repaired sequence again, or returns the incoming sequence intact when
    all its legs already run forward and replay succeeds. Standalone plans

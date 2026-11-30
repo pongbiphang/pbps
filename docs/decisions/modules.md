@@ -2722,3 +2722,19 @@ Some tests that DEC-3093.5 and DEC-3093.6 name are replaced:
 | `a_stale_name_the_differ_cannot_judge_is_refused_by_the_rehearsal` | `a_trigger_the_differ_cannot_judge_is_refused_by_the_rehearsal` |
 | `a_double_quoted_name_that_goes_becomes_a_string_nothing_reports` | `a_double_quoted_name_that_goes_is_refused_though_the_engine_reads_it_as_a_string` |
 | `a_kept_trigger_that_may_mean_what_is_removed_is_left_for_the_engine_to_refuse` | `a_stale_name_behind_what_the_model_lacks_is_left_for_the_engine_to_refuse` |
+
+<a id="dec-2993-13"></a>
+
+**DEC-2993.13. Exact lifetimes and standing bindings are one effect family, checked by their own replay (#2993).** Many ordering facts the ranks still hold have one shape: a step installs, reads or retires an exact version of an object, and a consumer keeps holding an input until it is released. `pbps-model` states that shape once: `Version` (object, facet, incarnation), `Binding` (consumer, input), and `Lifetime` (`Starts`, `Ends`, `Needs`, `Binds`, `Unbinds`) carried on `Effects`. The differ indexes the facts once. The graph derives install and release legs from the index, and the final stage replays live versions and bindings as a separate check beside the slot and effect replays, so a backward order is repaired behind the route's fences or refused naming both steps and the bound versions.
+
+The opening bindings come from a dialect hook as a fallible read. Unqueried, absent, observed-empty and failed are four answers, never one: an unread consumer can hide an input, so it blocks a retirement on its own table, and every retirement when its table is unknown. An observed binding whose input the baseline cannot place is incomplete, not "bound to nothing". A plan with no lifetime facts skips the hook, the index and the replay, and keeps its order, ids and bytes.
+
+This entry lands the core alone. No shipped dialect emits a lifetime fact yet; the producers (PostgreSQL generated columns first, then SQL Server computed columns and CHECK and index readers) follow in their own pull requests, and the ranks stay until slice 4 retires them.
+
+Rejected:
+
+- A negative requirement only ("this old instance must be gone"). It cannot say which consumer still holds which input, or install a new binding on a replacement.
+- Leg pairs computed by each dialect. Every producer would rebuild the lifetime logic.
+- Letting the graph alone check the order. A replay that does not read the graph catches a leg the graph forgot.
+
+Pinned by `order::lifetime::tests` (install and release legs, same-name replacement, scoped and unscoped unread reads, absent versus empty, duplicate boundaries) and `final_stage_preserves_order_ids_and_bytes_without_lifetime_facts`.
