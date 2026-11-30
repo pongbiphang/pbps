@@ -3,9 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use pbps_model::operation::{
-    Binding, BindingRead, ColumnKey, Effects, Facet, Incarnation, ObjectKey, OpeningBindings,
-    Operation, OperationId, Recorded, Requirement, Resource, Snapshot, Version, baseline_bindings,
-    baseline_keys, holds_unknown,
+    Binding, BindingRead, BindingReadError, ColumnKey, Effects, Facet, Incarnation, ObjectKey,
+    OpeningBindings, Operation, OperationId, Recorded, Requirement, Resource, Snapshot, Version,
+    baseline_bindings, baseline_keys, holds_unknown,
 };
 use pbps_model::plan_names::At;
 use pbps_model::{IdsFile, ModuleDeps, Uid};
@@ -233,7 +233,22 @@ impl Baseline {
     }
 
     /// Opening evidence is an input to verification, never an order receipt.
-    pub fn with_opening_bindings(mut self, opening: OpeningBindings, ids: [&IdsFile; 2]) -> Self {
+    pub fn with_opening_bindings(
+        mut self,
+        mut opening: OpeningBindings,
+        ids: [&IdsFile; 2],
+    ) -> Self {
+        // "Absent" for an object the baseline holds contradicts it. Taken at
+        // its word it would hide a live consumer, so it counts as a failed read
+        // and blocks what any unread consumer blocks.
+        for (subject, read) in &mut opening {
+            if matches!(read, Ok(BindingRead::Absent)) && self.holds(&subject.object) == Some(true)
+            {
+                *read = Err(BindingReadError::Conflicting {
+                    subject: Box::new(subject.object.clone()),
+                });
+            }
+        }
         self.column_tables.clear();
         if opening
             .values()

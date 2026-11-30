@@ -154,9 +154,15 @@ fn checked_empty_absence_unqueried_and_original_failures_remain_distinct() {
     });
     for (read, expected) in [
         (Ok(BindingRead::Observed(BTreeSet::new())), None),
+        // The baseline holds the subject, so "absent" contradicts it.
         (
             Ok(BindingRead::Absent),
-            Some(Problem::Missing(subject.clone())),
+            Some(Problem::Read(
+                subject.clone(),
+                BindingReadError::Conflicting {
+                    subject: Box::new(subject.object.clone()),
+                },
+            )),
         ),
         (
             Ok(BindingRead::Unqueried),
@@ -510,4 +516,29 @@ fn a_pass_without_opening_evidence_takes_an_opening_unbind_at_its_word() {
         *legs(&plan, &read).unwrap_err().kind,
         Problem::Unbound(binding)
     );
+}
+
+#[test]
+fn an_absent_read_of_a_held_reader_is_a_conflict_not_a_missing_consumer() {
+    let (ids, reader, input, _) = local_versions();
+    let retirement = [effects([Lifetime::Ends(input.clone())])];
+    // The baseline holds the reader, so "absent" contradicts it.
+    let held = Baseline::from_keys([reader.object.clone(), input.object.clone()])
+        .with_opening_bindings(
+            [(reader.clone(), Ok(BindingRead::Absent))].into(),
+            [&ids; 2],
+        );
+    let conflict = Problem::Read(
+        reader.clone(),
+        BindingReadError::Conflicting {
+            subject: Box::new(reader.object.clone()),
+        },
+    );
+    assert_eq!(*legs(&retirement, &held).unwrap_err().kind, conflict);
+    assert_eq!(*replay(&retirement, &held).unwrap_err().kind, conflict);
+    // Where the baseline does not hold the reader, "absent" agrees with it.
+    let gone = Baseline::from_keys([input.object.clone()])
+        .with_opening_bindings([(reader, Ok(BindingRead::Absent))].into(), [&ids; 2]);
+    assert!(legs(&retirement, &gone).is_ok());
+    assert!(replay(&retirement, &gone).is_ok());
 }
