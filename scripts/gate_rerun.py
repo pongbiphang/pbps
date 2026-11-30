@@ -15,6 +15,8 @@ import stat
 
 
 CARGO_CHECK = "quick/cargo-test"
+# 2 added `cargo_directories`, without which independence cannot be judged (#3106).
+PROOF_VERSION = 2
 
 
 def require(condition, message):
@@ -107,13 +109,18 @@ def cargo_check(root):
 
 def proof(path, root, commit, tree, inputs, cargo, name):
     data = read(path)
-    require(isinstance(data, dict) and data.get("version") == 1
-            and data.get("commit") == commit and data.get("tree") == tree
+    require(isinstance(data, dict) and data.get("version") == PROOF_VERSION,
+            f"pass proof is not version {PROOF_VERSION}; record it again with this driver's `proof`: {path}")
+    require(data.get("commit") == commit and data.get("tree") == tree
             and data.get("inputs") == inputs and data.get("cargo") == list(cargo)
             and data.get("test") == name and data.get("status") == "ok"
             and type(data.get("returncode")) is int and data["returncode"] == 0
             and data.get("valid") is True,
             f"pass proof does not prove this exact isolated check: {path}")
+    directories = data.get("cargo_directories")
+    require(isinstance(directories, list) and directories
+            and all(isinstance(d, str) and os.path.isabs(d) for d in directories),
+            f"pass proof does not name the Cargo directories it built into: {path}")
     require(git(root, "rev-parse", commit + "^{tree}") == tree,
             f"pass proof tree differs from its commit: {path}")
     return data
@@ -183,6 +190,15 @@ def load(path, root, tree, inputs):
         passes = {"master": proof(evidence_dir / entry["master_pass"], root, master,
                   git(root, "rev-parse", master + "^{tree}"), inputs, cargo, name),
                   "head": proof(evidence_dir / entry["head_pass"], root, head, tree, inputs, cargo, name)}
+        # In a shared directory Cargo can read one tree's build as fresh for the
+        # other, so a pass may belong to the other tree's binary (#3106). Compare
+        # the directories, not binary hashes: equal binaries are legitimate when
+        # the trees differ only outside the crates.
+        shared = sorted(set(passes["master"]["cargo_directories"]) & set(passes["head"]["cargo_directories"]))
+        require(passes["master"]["tree"] == passes["head"]["tree"] or not shared,
+                f"the master and head pass proofs of {name} are of different trees but name the same Cargo "
+                f"directory: {shared}. Record both again with one Cargo target (and build) directory per "
+                "proved tree, each one no other tree has built into; see docs/GATE-RERUN.md")
         key = (tuple(cargo), name)
         require(key not in entries, "duplicate rerun name")
         entries[key] = dict(entry, pr=data["pr"], master=master, head=head, proofs=passes)

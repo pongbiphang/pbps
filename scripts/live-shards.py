@@ -1315,6 +1315,32 @@ def run_with_resolver_fixtures(command, assigned, source):
                          settle=fixtures.settle)
 
 
+def cargo_directories(env):
+    """The canonical directories Cargo says it builds ROOT's executables into (#3106).
+
+    Two proofs that share one can run each other's binaries: Cargo names an
+    artifact by the workspace-relative package and trusts file times, so a tree
+    checked out before the other tree's build reads as already built. Ask Cargo
+    rather than the environment, which covers an unset variable, a `target`
+    symlink and `.cargo/config` alike.
+    """
+    result = subprocess.run(["cargo", "metadata", "--format-version", "1", "--no-deps"],
+                            cwd=ROOT, env=env, text=True, capture_output=True)
+    require(result.returncode == 0, f"cargo metadata failed: {result.stderr.strip()}")
+    problem = "cargo metadata reports no usable Cargo directories"
+    try:
+        data = json.loads(result.stdout)
+        # `build.build-dir` can move the test executables out of the target
+        # directory. Cargo before 1.91 has no such directory and reports none.
+        reported = [data["target_directory"]]
+        if "build_directory" in data:
+            reported.append(data["build_directory"])
+    except (ValueError, KeyError, TypeError) as error:
+        raise ValueError(f"{problem}: {error!r}") from error
+    require(all(isinstance(path, str) and os.path.isabs(path) for path in reported), f"{problem}: {reported}")
+    return sorted({str(Path(path).resolve()) for path in reported})
+
+
 def record_proof(argv):
     global ROOT
     parser = argparse.ArgumentParser(description="Record one isolated pass for rerun independence evidence")
@@ -1355,6 +1381,10 @@ def record_proof(argv):
     else:
         require(args.name and args.cargo, "proof needs a cargo invocation and exact --name")
         cargo, flags, _ = libtest_args(args.cargo)
+        # `cargo metadata` above reports the workspace's own directories. These
+        # options would build elsewhere, or another workspace, unrecorded (#3106).
+        moved = [a for a in cargo if a.split("=", 1)[0] in ("--target-dir", "--config", "--manifest-path")]
+        require(not moved, f"a pass proof records where Cargo builds; set it in the environment, not with {moved}")
         name = args.name
         command = ["cargo", *cargo, *flags, "--exact", "--test-threads=1", "--format=pretty",
                    "--color=never", args.name]
@@ -1364,9 +1394,12 @@ def record_proof(argv):
         else:
             ran = run_tests(command, [name], env=child)
         results, code, _, valid, _ = ran
+    # Every kind records them, whole Python checks too: one of CI's builds the
+    # workspace's test binaries and runs them (`ignored_test_inventory.py`).
+    directories = cargo_directories(env)
     require(tree_identity(ROOT) == tree, "worktree changed during the isolated check")
-    proof = {"version": 1, "commit": git_output(ROOT, "rev-parse", "HEAD").strip(),
-             "tree": tree, "inputs": inputs, "cargo": cargo, "test": name,
+    proof = {"version": RERUN.PROOF_VERSION, "commit": git_output(ROOT, "rev-parse", "HEAD").strip(),
+             "tree": tree, "inputs": inputs, "cargo": cargo, "test": name, "cargo_directories": directories,
              "returncode": code, "valid": valid, "status": "ok" if valid and code == 0 else "FAILED"}
     write_atomic(args.output, json.dumps(proof, indent=2) + "\n")
     return int(not valid or code != 0)

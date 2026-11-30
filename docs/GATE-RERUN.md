@@ -12,6 +12,24 @@ execute only the named live test, or the whole named Python/Cargo check, and rec
 commit, tree, input digest and validated result. Keep outputs outside both
 worktrees.
 
+**Use one target directory per proved tree** (DEC-3106.1). In a shared one,
+Cargo can read the other tree's build as fresh and run its binary, even when the
+crates differ. `proof` records the canonical directories `cargo metadata`
+reports for the proved worktree, its target and build directories, and
+`--rerun-unregistered` refuses a `master` pass and a head pass of different trees
+that name a directory in common, through a symlink too. This applies to whole
+Python and Cargo checks as well.
+
+- Set `CARGO_TARGET_DIR` for each tree, as below, to a directory no other tree
+  has built into. Unset, each worktree's own `target` serves, if it does not
+  lead to a shared directory.
+- A `build.build-dir` setting must separate the trees too, for example with
+  `{workspace-path-hash}`. `CARGO_BUILD_BUILD_DIR` is part of the inputs digest,
+  so its text must match the gate's.
+- Only the two proofs are compared. A directory that the gate or a discarded
+  proof built **another** tree into is not detected, and a new proof in it is
+  not independent. After a refusal, record both proofs again in clean ones.
+
 For isolated live tests, `proof` supplies the three scratch/dev image defaults
 from the clean worktree's runner scripts only to the child, refuses an unreadable
 or unrecognized default, and keeps explicit caller overrides in the input digest.
@@ -35,6 +53,7 @@ these changes the digest. The flag does not start the Express fixture or any
 PostgreSQL fixture.
 
 ```sh
+CARGO_TARGET_DIR=/targets/head \
 python3 /path/to/pr/scripts/live-shards.py proof --worktree /path/to/pr \
   --resolver-mssql-fixtures --output /evidence/head.json --name module::property \
   test --profile live-test -p pbps-cli --lib -- --ignored
@@ -43,9 +62,11 @@ python3 /path/to/pr/scripts/live-shards.py proof --worktree /path/to/pr \
 For example:
 
 ```sh
+CARGO_TARGET_DIR=/targets/master \
 python3 /path/to/pr/scripts/live-shards.py proof --worktree /path/to/master \
   --output /evidence/master.json --name module::property \
   test -p pbps-cli --test flow -- --ignored
+CARGO_TARGET_DIR=/targets/head \
 python3 /path/to/pr/scripts/live-shards.py proof --worktree /path/to/pr \
   --output /evidence/head.json --name module::property \
   test -p pbps-cli --test flow -- --ignored
@@ -66,8 +87,10 @@ One attempt reruns that entire step, including its successful tests. It does
 not create per-test receipts. An isolated proof must also run the whole step:
 
 ```sh
+CARGO_TARGET_DIR=/targets/master \
 python3 /path/to/pr/scripts/live-shards.py proof --worktree /path/to/master \
   --cargo-check --output /evidence/master.json
+CARGO_TARGET_DIR=/targets/head \
 python3 /path/to/pr/scripts/live-shards.py proof --worktree /path/to/pr \
   --cargo-check --output /evidence/head.json
 ```
@@ -116,7 +139,9 @@ scope review in the PR, then write a JSON evidence file:
 }
 ```
 
-Proof paths are relative to the evidence file or absolute. `paths` contains
+Proof paths are relative to the evidence file or absolute. A proof is the
+version 2 file `proof` writes; an older one, or one without `cargo_directories`,
+is refused. `paths` contains
 tracked repository paths, including the defining file and every external
 module/fixture it uses; directory paths cover their descendants. Scope paths must be literal,
 repo-relative POSIX spellings from the tracked tree: no root `.`, dot or parent
@@ -155,5 +180,5 @@ the evidence file, with the ordinary issue and expiry fields.
 Resume inputs also pin Python startup flags, the executable/search path,
 Cargo/Rust/Python/Node and Git configuration environment, locale, temporary-directory
 settings (`TMPDIR`, `TMP`, `TEMP`), and the UTC
-expiry day. Build jobs and the target directory are scheduling/storage settings. Keep that context identical for isolated proofs
-and resumption; a different expiry day requires fresh evidence.
+expiry day. Build jobs and the target directory are scheduling/storage settings, outside the digest. Keep the digested context identical for isolated proofs
+and resumption, with one target directory per proved tree; a different expiry day requires fresh evidence.
