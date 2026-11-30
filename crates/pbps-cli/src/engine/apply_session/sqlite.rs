@@ -154,21 +154,6 @@ impl ApplySession for Sqlite {
         let _ = sqlite_conn(conn)?;
         Ok(None)
     }
-    /// Does not exist on this engine: SQLite has no type, provider or
-    /// trusted-role prerequisites; refuses if any are present.
-    async fn recheck_prerequisites(
-        &self,
-        _conn: &mut Conn,
-        expected: &Prerequisites,
-        _changes: &ChangeSet,
-        trusted: &BTreeSet<pbps_model::RoleName>,
-        _within: pbps_db::TransactionOwner,
-    ) -> anyhow::Result<()> {
-        refuse_if(
-            !expected.types.is_empty() || !expected.providers.is_empty() || !trusted.is_empty(),
-            "SQLite does not support type, provider or trusted-role prerequisites",
-        )
-    }
     /// Exists in `pbps-sqlite` already: checks existing SQLite catalog drop
     /// blockers inside the caller's transaction through the same function as
     /// [`PlanSession::check_final_order`].
@@ -284,20 +269,6 @@ impl ApplySession for Sqlite {
             );
         }
         Ok(())
-    }
-    /// Does not exist on this engine: SQLite has no type, provider or
-    /// trusted-role pins; refuses if a plan carries any.
-    async fn replay_type_pins(
-        &self,
-        _conn: &mut Conn,
-        plan: &pbps_model::SavedPlan,
-        trusted: &BTreeSet<pbps_model::RoleName>,
-        _within: pbps_db::TransactionOwner,
-    ) -> anyhow::Result<()> {
-        refuse_if(
-            !plan.type_pins.is_empty() || !plan.provider_pins.is_empty() || !trusted.is_empty(),
-            "this SQLite plan carries PostgreSQL type prerequisites",
-        )
     }
     /// Does not exist on this engine: SQLite has no type input routines to
     /// review; refuses if a plan asks to pin or carries type pins.

@@ -25,26 +25,6 @@ impl ApplySession for pbps_pg::Postgres {
         // creates, so taking its uid out of the state would change no plan.
         Ok(Vec::new())
     }
-    async fn recheck_prerequisites(
-        &self,
-        conn: &mut Conn,
-        expected: &Prerequisites,
-        changes: &ChangeSet,
-        trusted: &BTreeSet<pbps_model::RoleName>,
-        within: pbps_db::TransactionOwner,
-    ) -> anyhow::Result<()> {
-        pbps_pg::type_refs::check(conn, within, &expected.types, &[], changes).await?;
-        pbps_pg::class_pins::check(conn, within, &expected.providers, changes).await?;
-        plan_session::postgres::type_input_routines(
-            conn,
-            &expected.types,
-            trusted,
-            false,
-            matches!(within, pbps_db::TransactionOwner::CallersTransaction),
-        )
-        .await?;
-        Ok(())
-    }
     fn rebuild_mode(&self, changes: &ChangeSet, staged: bool) -> anyhow::Result<()> {
         plan_session::postgres::require_transactional_rebuilds(changes, staged)
     }
@@ -169,25 +149,6 @@ impl ApplySession for pbps_pg::Postgres {
     ) -> anyhow::Result<()> {
         let found = plan_session::postgres::module_dependents(conn, changes).await?;
         refuse_unaccounted_dependents("PostgreSQL", changes, &found, names, stored, stored_ids)
-    }
-    async fn replay_type_pins(
-        &self,
-        conn: &mut Conn,
-        plan: &pbps_model::SavedPlan,
-        trusted: &BTreeSet<pbps_model::RoleName>,
-        within: pbps_db::TransactionOwner,
-    ) -> anyhow::Result<()> {
-        pbps_pg::type_refs::trusted_roles(conn, trusted).await?;
-        pbps_pg::type_refs::check(
-            conn,
-            within,
-            &plan.type_pins,
-            &plan.declared_type_pins,
-            &plan.changes,
-        )
-        .await?;
-        pbps_pg::class_pins::check(conn, within, &plan.provider_pins, &plan.changes).await?;
-        Ok(())
     }
     async fn reviewed_input_roots(
         &self,

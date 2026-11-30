@@ -6,7 +6,7 @@ use crate::engine::ApplySession as _;
 use crate::engine::PlanSession as _;
 use crate::engine::features::{
     cluster_roles, column_collations, definer_safety, filegroups, grant_safety, permission_support,
-    system_versioning, type_prerequisites,
+    system_versioning, type_pin_replay, type_prerequisites,
 };
 use pbps_diff::order::finish;
 
@@ -699,15 +699,15 @@ pub(super) async fn bootstrap_async(
                     &target.label,
                 )?;
 
-                dialect
-                    .recheck_prerequisites(
-                        &mut conn,
-                        &bootstrap_pins,
-                        cs,
-                        &project.config.trusted_roles,
-                        pbps_db::TransactionOwner::OwnTransaction,
-                    )
-                    .await?;
+                type_pin_replay::recheck_prerequisites(
+                    &dialect,
+                    &mut conn,
+                    &bootstrap_pins,
+                    cs,
+                    &project.config.trusted_roles,
+                    pbps_db::TransactionOwner::OwnTransaction,
+                )
+                .await?;
                 transaction_attempted = true;
                 execute_transaction_body(
                     &mut conn,
@@ -781,15 +781,15 @@ pub(super) async fn bootstrap_async(
                     .without_roles(&gone)
                     .without_types(&built.missing_types);
                 held.extensions.clone_from(&prerequisite_ids.extensions);
-                dialect
-                    .recheck_prerequisites(
-                        &mut conn,
-                        &bootstrap_pins,
-                        cs,
-                        &project.config.trusted_roles,
-                        pbps_db::TransactionOwner::CallersTransaction,
-                    )
-                    .await?;
+                type_pin_replay::recheck_prerequisites(
+                    &dialect,
+                    &mut conn,
+                    &bootstrap_pins,
+                    cs,
+                    &project.config.trusted_roles,
+                    pbps_db::TransactionOwner::CallersTransaction,
+                )
+                .await?;
                 let snapshot = with_provenance(
                     project.root(),
                     bootstrap_record(dialect.as_ref().name(), built, held, &loaded, operator)?,

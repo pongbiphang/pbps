@@ -4117,51 +4117,6 @@ pub struct Prerequisites {
     pub providers: Vec<pbps_model::ProviderPin>,
 }
 
-/// Requirements already classified as external cannot borrow a lifecycle name.
-fn require_type_pins(
-    pins: &[pbps_model::TypePin],
-    required: &BTreeSet<pbps_model::TypeRef>,
-) -> anyhow::Result<()> {
-    for reference in required {
-        if !pins
-            .iter()
-            .any(|pin| pin.schema == reference.schema() && pin.name == reference.name())
-        {
-            anyhow::bail!(
-                "plan has no type pin for `{reference}`; plan again against the database",
-                reference = reference.shown(),
-            );
-        }
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod type_pin_identity_tests {
-    use super::*;
-
-    #[test]
-    fn every_external_identity_requires_its_own_pin() {
-        let required = ["app.mood".parse().unwrap()].into();
-        assert!(require_type_pins(&[], &required).is_err());
-        let pin = pbps_model::TypePin {
-            schema: "app".into(),
-            name: "mood".into(),
-            oid: 1,
-            kind: "enum".into(),
-            digest: "ab".repeat(32),
-            provider: None,
-        };
-        require_type_pins(std::slice::from_ref(&pin), &required).unwrap();
-        let other = pbps_model::TypePin {
-            name: "other".into(),
-            ..pin
-        };
-        assert!(require_type_pins(&[other], &required).is_err());
-        require_type_pins(&[], &BTreeSet::new()).unwrap();
-    }
-}
-
 /// Column references in a recorded or declared schema.
 pub fn type_references(schema: &Schema) -> BTreeSet<pbps_model::TypeRef> {
     pbps_pg::type_refs::references(&[schema], &ChangeSet::default())

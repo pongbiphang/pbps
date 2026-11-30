@@ -215,21 +215,6 @@ pub(crate) trait ApplySession: Features {
         }
         Ok(())
     }
-    async fn external_catalog(
-        &self,
-        conn: &mut Conn,
-        approved: &Approved<'_>,
-        at: Check<'_>,
-    ) -> anyhow::Result<()> {
-        let plan = approved.plan;
-        let trusted = &approved.project.config.trusted_roles;
-        if &plan.trusted_roles != trusted {
-            anyhow::bail!("trusted_roles changed since planning; plan again against the database");
-        }
-        require_type_pins(&plan.type_pins, &approved.managed.references)?;
-        self.replay_type_pins(conn, plan, trusted, at.within())
-            .await
-    }
     /// Reads the routines `roots` name, with their sources, where `at` says who
     /// owns the transaction the read runs in: the routines a plan's type input
     /// paths would run, to compare with what the plan pinned (DEC-2181.2).
@@ -423,22 +408,6 @@ pub(crate) trait ApplySession: Features {
         &self,
         conn: &mut Conn,
     ) -> Result<Option<pbps_model::baseline_evidence::BaselineCatalog>, DbError>;
-    /// Reads the prerequisites again and refuses what changed since `expected`
-    /// was sealed: before the transaction begins, when it opens, before every
-    /// statement and before the recording. `within` says who owns the
-    /// transaction the reads run in.
-    ///
-    /// Required: whether an engine has type prerequisites at all is a fact about
-    /// it, and an engine that was never asked must not read as one whose
-    /// prerequisites cannot have changed.
-    async fn recheck_prerequisites(
-        &self,
-        conn: &mut Conn,
-        expected: &Prerequisites,
-        changes: &ChangeSet,
-        trusted: &BTreeSet<pbps_model::RoleName>,
-        within: pbps_db::TransactionOwner,
-    ) -> anyhow::Result<()>;
     /// Predicts existing table, column and key `DROP` dependencies in the
     /// caller's transaction. The other engine's rename reader does not answer
     /// this question (issue 254). Required, for the reason of
@@ -517,21 +486,10 @@ pub(crate) trait ApplySession: Features {
         stored: &Schema,
         stored_ids: &IdsFile,
     ) -> anyhow::Result<()>;
-    /// Refuses changed type prerequisites before replay proceeds; neutral code
-    /// has already refused a changed `trusted_roles` and a type without a pin.
-    /// `within` says who owns the transaction the reads run in. Required: an
-    /// engine that was never asked must not read as one whose plan carries no
-    /// type prerequisite.
-    async fn replay_type_pins(
-        &self,
-        conn: &mut Conn,
-        plan: &pbps_model::SavedPlan,
-        trusted: &BTreeSet<pbps_model::RoleName>,
-        within: pbps_db::TransactionOwner,
-    ) -> anyhow::Result<()>;
     /// Reads the potential path of every pinned type, including unchanged
     /// columns, as the roots of the routines a type's input would run. Required,
-    /// for the reason of [`Self::replay_type_pins`].
+    /// for the reason of
+    /// [`replay_type_pins`](features::type_pin_replay::Feature::replay_type_pins).
     async fn reviewed_input_roots(
         &self,
         conn: &mut Conn,

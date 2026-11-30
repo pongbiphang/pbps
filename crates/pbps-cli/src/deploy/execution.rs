@@ -4,7 +4,7 @@
 use super::*;
 use crate::engine::ApplySession as _;
 use crate::engine::apply_session::Execution;
-use crate::engine::features::{Features, conversions, table_expressions};
+use crate::engine::features::{Features, conversions, table_expressions, type_pin_replay};
 
 // The extension statement and pin gates already use PostgreSQL's provider.
 type PostgresExtensions = <pbps_pg::Postgres as Features>::Extensions;
@@ -313,16 +313,14 @@ pub(super) async fn execute_transaction_body<D: crate::engine::ApplySession>(
         .await
         .context("cannot open a transaction")?;
     let within = pbps_db::TransactionOwner::CallersTransaction;
-    dialect
-        .recheck_prerequisites(conn, type_pins, changes, trusted, within)
+    type_pin_replay::recheck_prerequisites(dialect, conn, type_pins, changes, trusted, within)
         .await?;
     // One state for the body: under `Execution::Transactional` the hooks read
     // the default evidence and write none, so it is the state each statement
     // got when it was made afresh.
     let mut state = D::State::default();
     for position in 0..statements.len() {
-        dialect
-            .recheck_prerequisites(conn, type_pins, changes, trusted, within)
+        type_pin_replay::recheck_prerequisites(dialect, conn, type_pins, changes, trusted, within)
             .await?;
         execute_statement_with_session(
             dialect, conn, statements, position, &mut state, None, changes, trusted, None,
