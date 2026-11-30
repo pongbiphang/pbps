@@ -473,8 +473,8 @@ const TRIGGER_WORDS: [&str; 11] = [
 /// syntax writes itself, or one SQLite reserves, only quoted or after a `.`,
 /// since every trigger writes `END` and `ON`, and a reserved word never stands
 /// bare as a name (measured in [`crate::keywords`]); and, for a column, never a
-/// name, bare or quoted, that is called or right after `AS`, which is a
-/// function's, a table's, an alias or a type.
+/// name, bare or quoted, that is called, qualifies another or is right after
+/// `AS`, which is a function's, a schema's, a table's, an alias or a type.
 fn names_removed(text: &str, removal: &Removal) -> bool {
     let name = removal.name.as_str();
     if crate::keywords::is_reserved(name)

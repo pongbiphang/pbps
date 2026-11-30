@@ -554,15 +554,18 @@ pub fn names_quoted_or_qualified(
     })
 }
 
-/// Whether `text` may name the column `name`, as [`names`] reads it but for two
-/// names, bare or quoted, that are never a column: one a `(` follows, which
-/// calls a function or names a table or a type (`length('x')`,
-/// `INSERT INTO log(a)`), and one right after `AS`, which is an alias or a type
-/// (`SELECT 1 AS b`, `SELECT 1 AS "b"`). A comment between them leaves the name
-/// counted.
+/// Whether `text` may name the column `name`, as [`names`] reads it but for
+/// three names, bare or quoted, that are never a column: one a `(` follows,
+/// which calls a function or names a table or a type (`length('x')`,
+/// `INSERT INTO log(a)`); one a `.` follows, which is a schema's, a table's or
+/// an alias's (`b.a`, `"b".*`); and one right after `AS`, which is an alias or a
+/// type (`SELECT 1 AS b`, `SELECT 1 AS "b"`). A comment between them leaves the
+/// name counted.
 #[must_use]
 pub fn may_name_a_column(text: &str, name: &str, same: impl Fn(&str, &str) -> bool) -> bool {
     let word_char = crate::ident::identifier_continues;
+    let calls_or_qualifies =
+        |after: &str| after.trim_start_matches(is_space).starts_with(['(', '.']);
     let pieces = pieces(text);
     let mut after_as = false;
     pieces.iter().enumerate().any(|(at, piece)| match piece {
@@ -572,11 +575,11 @@ pub fn may_name_a_column(text: &str, name: &str, same: impl Fn(&str, &str) -> bo
         }
         Piece::Quoted(run) => {
             let alias = std::mem::take(&mut after_as);
-            let called = matches!(
+            let not_a_column = matches!(
                 pieces.get(at + 1),
-                Some(Piece::Code(next)) if next.trim_start_matches(is_space).starts_with('(')
+                Some(Piece::Code(next)) if calls_or_qualifies(next)
             );
-            !alias && !called && named(run, name, &same, false)
+            !alias && !not_a_column && named(run, name, &same, false)
         }
         Piece::Code(code) => {
             let mut rest = *code;
@@ -588,8 +591,7 @@ pub fn may_name_a_column(text: &str, name: &str, same: impl Fn(&str, &str) -> bo
                 rest = &rest[start..];
                 let end = rest.find(|c| !word_char(c)).unwrap_or(rest.len());
                 let (word, after) = rest.split_at(end);
-                let called = after.trim_start_matches(is_space).starts_with('(');
-                if same(word, name) && !called && !after_as {
+                if same(word, name) && !calls_or_qualifies(after) && !after_as {
                     return true;
                 }
                 after_as = word.eq_ignore_ascii_case("as");
@@ -655,12 +657,18 @@ mod tests {
             "SELECT 'x' AS c, b",
             "SELECT 'x' AS c, \"b\"",
             "SELECT \"b\" AS c",
+            "SELECT b /* c */ .a",
         ] {
             assert!(finds(text), "{text}");
         }
-        // Negative: a call, a table's column list, an alias, a type, bare or
-        // quoted, and a string or a comment.
+        // Negative: a call, a table's column list, a qualifier, an alias, a
+        // type, bare or quoted, and a string or a comment.
         for text in [
+            "SELECT b.a FROM u AS b",
+            "SELECT b . a FROM u AS b",
+            "SELECT \"b\".a FROM u AS \"b\"",
+            "SELECT [b] .* FROM u AS [b]",
+            "SELECT main.b.a",
             "SELECT b('x')",
             "SELECT b ('x')",
             "SELECT \"b\"('x')",

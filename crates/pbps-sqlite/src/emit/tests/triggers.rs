@@ -928,6 +928,7 @@ fn a_moved_trigger_a_call_and_an_alias_are_not_held_to_a_removed_column() {
         ("length", "INSERT INTO log SELECT length('x') FROM t"),
         ("b", "INSERT INTO log SELECT 1 AS b FROM t"),
         ("b", "INSERT INTO log SELECT a AS \"b\" FROM t"),
+        ("b", "INSERT INTO log SELECT b.y FROM t, log AS b"),
         ("b", "INSERT INTO log(y) SELECT CAST(a AS b) FROM t"),
     ] {
         judged(name, "log", "log", body).unwrap_or_else(|e| panic!("{body}: {e}"));
