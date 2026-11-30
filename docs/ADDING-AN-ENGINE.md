@@ -132,6 +132,8 @@ writing code.
   owner or rule.
 - `scripts/local_gate_scope_test.py` fails if a live runner invokes a `scripts/`
   helper that `local_gate_scope.py::KEEP_FULL` does not cover.
+- `scripts/live_shards_resume_test.py` fails if a live runner reads a `scripts/`
+  file that `gate_rerun.py::RUNNER_INPUTS` does not list.
 
 ## 6. What nobody tells you (check these by hand)
 

@@ -1720,6 +1720,8 @@ rule cannot see is the same lines landing where master changed their meaning; th
 is the interaction every unrebased pull request already carries to the merge group
 (DECISIONS 502), and a miss costs one ejection, against an observed 1.8 % rate of
 live failures after a full local gate (5 of 271 merge-group runs).
+*Amended by [DEC-3177.1](#dec-3177-1): the live runners' reads that a patch must
+not touch are the one list `gate_rerun.RUNNER_INPUTS`.*
 
 
 <a id="dec-2584-1"></a>
@@ -2378,7 +2380,46 @@ test in their place. The inputs digest stays the caller's environment.
   the status and start-up helpers, fixture admission and its matrix, the
   PostgreSQL extension, durability and history-fixture files (`SHARED_INPUTS`).
   A test fails when the runners come to name a script the list lacks.
+  *Amended by [DEC-3177.1](#dec-3177-1): that list now includes
+  `RUNNER_INPUTS`, which adds the TLS driver and the flake judge.*
 
 *Limit.* A proof starts its set's servers only. The TLS cases that
 `live-transport.py` runs build their own fixtures and are not served by this
 option.
+
+<a id="dec-3177-1"></a>
+
+**DEC-3177.1. What the live runners read is one list, and the rules that need it
+take it whole.** `gate_scope.py`'s `BLOCKED` and `gate_rerun.SHARED_INPUTS` each
+spelled those files by hand, and only the second was checked against the
+runners. `BLOCKED` lacked `install-pg-partman.sh` and
+`compatibility-matrix.json`, so a rebased pull request that edited either one
+could read as `unchanged` and skip a full gate that DEC-2553.3 asks of it
+(#3177). `gate_rerun.RUNNER_INPUTS` now names every
+file under `scripts/` that the two runners lead to: what they source, execute or
+copy into a fixture, and what those scripts import or read. One test derives that
+set from the runners and fails on a read the list lacks and on an entry nothing
+reads. A file the walk reaches that no live run reads from the head is excluded
+there, with the reason.
+
+- *Two rules, one base.* The rules keep their own meanings. `SHARED_INPUTS` (a
+  targeted rerun compares two servers) is the manifests, toolchain, Cargo
+  configuration and `ci.yml`, plus the list. `BLOCKED` (a rebase of this patch
+  needs a full gate) is wider: all of `.github/`, any manifest, every
+  `scripts/live[-_]*` and fixture whether or not a runner reads it,
+  `gate_scope.py` and the flake register, plus the list.
+- *In `gate_rerun.py`, not a new module.* Both rules and the driver already treat
+  that file as a gate input, so no new file has to join three lists.
+- *Two files join the rerun's shared inputs.* `live-transport.py`, which shard
+  zero runs, and `known_flakes.py`, which judges a resume, are reads of a live
+  run that DEC-3105.1's set-up walk did not reach.
+- *`local_gate_scope.py` is not derived from it.* Its allow-list already held
+  every entry, and it answers a wider question (crates, schemas and compiled-in
+  documents) with a reason per class. A test requires each entry to keep the full
+  gate.
+- *Unchanged.* As DEC-2553.3 says, `gate_scope.py` judges the pull request's two
+  patches. A change that master alone made to a live input is not in either one,
+  and stays the interaction the merge group tests.
+
+*Limit.* The walk matches names written in the scripts, so a name assembled from
+variables is invisible to it.

@@ -172,8 +172,8 @@ components, absolute paths, empty strings, trailing `/` or glob characters.
 Duplicate JSON fields are refused. The driver
 also protects a Rust file's same-named module directory (`mod.rs` protects its
 parent directory) and the shared gate and build inputs (`SHARED_INPUTS` in
-`scripts/gate_rerun.py`), the runners and everything their fixture set-up reads
-among them. For an individual live test,
+`scripts/gate_rerun.py`), everything a live run reads under `scripts/`
+(`RUNNER_INPUTS`) among them. For an individual live test,
 it checks the defining Rust function exists. Macro-generated names with no verifiable defining function
 are conservatively refused. The operator remains responsible for reviewing
 the complete external dependency scope; a file list alone cannot establish
