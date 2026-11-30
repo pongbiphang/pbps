@@ -2209,6 +2209,48 @@ pub(crate) fn create_index_on(
     Ok(s)
 }
 
+/// The condition under which `pk`, a constraint of the table `parent` (an
+/// `oid` expression), is the key or unique constraint `n` names the clone of.
+/// A primary key goes by its kind, since a table holds one and its name may
+/// be unknown here.
+pub(crate) fn detached_key_slot(parent: &str, n: &pbps_model::DetachedName) -> String {
+    let which = if n.kind == pbps_model::DetachedKind::PrimaryKey {
+        "pk.contype = 'p'".to_owned()
+    } else {
+        format!("pk.conname = {}", literal(n.parent.raw()))
+    };
+    format!("pk.conrelid = {parent} AND {which}")
+}
+
+/// The constraint of the partition `table` (an `oid` expression) that takes
+/// the declared name of the parent's key `slot` selects, always of that
+/// key's kind: a detach changes no constraint's kind (#3142, DEC-3142.1).
+///
+/// It is the parent constraint's own clone where the kinds agree. PostgreSQL
+/// 16 can attach a table's unique constraint as the clone of a parent's
+/// primary key, and its primary key as the clone of a unique one. Where it
+/// did both over the same columns, the two exchange names: each clone of the
+/// needed kind stands in for the other's parent. Where no clone of the kind
+/// is there, the query has no row.
+///
+/// The same text answers the plan and the apply, so the two cannot disagree.
+/// It keeps to the block's rule of reaching no operator a schema's user could
+/// add (DEC-1544.1): no built-in `=` takes exactly `int2[]`, and an operator
+/// that does wins wherever its schema is on the path (measured on 16 and 18),
+/// so that one is spelled `OPERATOR(pg_catalog.=)`; the rest are built-ins'
+/// exact signatures.
+pub(crate) fn detached_key_lookup(table: &str, slot: &str) -> String {
+    format!(
+        "SELECT k.conname FROM pg_catalog.pg_constraint pk \
+         JOIN pg_catalog.pg_constraint q ON q.conrelid = pk.conrelid \
+         AND (q.oid = pk.oid OR (q.contype <> pk.contype AND q.contype IN ('p', 'u') \
+         AND q.conkey OPERATOR(pg_catalog.=) pk.conkey)) \
+         JOIN pg_catalog.pg_constraint k ON k.conparentid = q.oid \
+         WHERE k.conrelid = {table} AND k.contype = pk.contype AND {slot} \
+         ORDER BY q.oid = pk.oid DESC LIMIT 1"
+    )
+}
+
 /// Detaches a partition and gives what it keeps the declared names (#1544,
 /// DEC-1544.1), in one batch, so no apply stops between the two.
 ///
@@ -2217,7 +2259,9 @@ pub(crate) fn create_index_on(
 /// and after the detach nothing links it to its parent any more
 /// (`conparentid` is 0, the index leaves `pg_inherits`). So the clones are
 /// found through their parents before the detach, in a `DO` block as
-/// [`drop_primary_key`] handles an engine-chosen name. An inherited CHECK
+/// [`drop_primary_key`] handles an engine-chosen name. A key's and a unique
+/// constraint's go through [`detached_key_lookup`], since a clone is not
+/// always of its parent's kind (#3142). An inherited CHECK
 /// refuses a rename while attached, and keeps its parent's name, which the
 /// plan knows, so it is renamed after. A clone not found is an error, which
 /// rolls the batch back, rather than a rename skipped.
@@ -2279,12 +2323,11 @@ fn detach_partition(
                 ));
                 None
             }
-            K::PrimaryKey => Some(
-                "SELECT k.conname FROM pg_catalog.pg_constraint k \
-                 WHERE k.conrelid = o AND k.contype = 'p'"
-                    .to_owned(),
-            ),
-            K::Unique | K::ForeignKey | K::Exclusion => Some(format!(
+            K::PrimaryKey | K::Unique => {
+                let parent = format!("{}::pg_catalog.regclass::pg_catalog.oid", literal(&p));
+                Some(detached_key_lookup("o", &detached_key_slot(&parent, n)))
+            }
+            K::ForeignKey | K::Exclusion => Some(format!(
                 "SELECT k.conname FROM pg_catalog.pg_constraint k \
                  JOIN pg_catalog.pg_constraint pk ON pk.oid = k.conparentid \
                  WHERE k.conrelid = o \
@@ -6141,6 +6184,76 @@ mod tests {
         );
     }
 
+    /// No clone of a constraint is found by the partition's own kind alone: PostgreSQL 16
+    /// attaches a unique constraint as the clone of a parent's primary key (#3142). A key's
+    /// clone is of the parent key's kind, taken from the parent's own constraint or from the
+    /// one over the same columns whose clone stands in; the primary key is found without the
+    /// parent's name, which may be unknown. Negative: a foreign key and an exclusion have no
+    /// stand-in, and an index is found through `pg_inherits`.
+    #[test]
+    fn a_detach_finds_every_constraint_clone_through_its_parents_constraint() {
+        use pbps_model::{DetachedKind as K, DetachedName};
+        let lookup = |kind, parent: &str| {
+            let sql = Postgres::new()
+                .fixture_emit(
+                    &Change::Partition(PartitionChange::DetachPartition {
+                        uid: "t_aaaaaa".parse().unwrap(),
+                        table: "app.p1".parse().unwrap(),
+                        parent: "app.ev".parse().unwrap(),
+                        names: vec![DetachedName {
+                            kind,
+                            parent: parent.into(),
+                            name: Some("arch".into()),
+                        }],
+                        shape: Box::default(),
+                    }),
+                    Default::default(),
+                )
+                .expect("emit")
+                .remove(0)
+                .sql;
+            let from = sql.find("    c := (").expect(&sql);
+            sql[from..from + sql[from..].find(";\n").expect(&sql)].to_owned()
+        };
+        let of_parent = "pk.conrelid = '\"app\".\"ev\"'::pg_catalog.regclass::pg_catalog.oid";
+        for (kind, parent, slot) in [
+            (K::PrimaryKey, "", "pk.contype = 'p'"),
+            (K::PrimaryKey, "ev_pk", "pk.contype = 'p'"),
+            (K::Unique, "ev_uq", "pk.conname = 'ev_uq'"),
+        ] {
+            let found = lookup(kind, parent);
+            for needle in [
+                "JOIN pg_catalog.pg_constraint k ON k.conparentid = q.oid",
+                "WHERE k.conrelid = o AND k.contype = pk.contype",
+                "q.contype <> pk.contype AND q.contype IN ('p', 'u')",
+                "q.conkey OPERATOR(pg_catalog.=) pk.conkey",
+                "ORDER BY q.oid = pk.oid DESC LIMIT 1",
+                of_parent,
+                slot,
+            ] {
+                assert!(found.contains(needle), "{needle}\n{found}");
+            }
+            // The leading space keeps `pk.contype` out of it.
+            assert!(!found.contains(" k.contype = 'p'"), "{found}");
+        }
+        assert!(!lookup(K::PrimaryKey, "ev_pk").contains("'ev_pk'"));
+        for (kind, parent) in [(K::ForeignKey, "ev_fk"), (K::Exclusion, "ev_xc")] {
+            let found = lookup(kind, parent);
+            assert!(
+                found.contains("JOIN pg_catalog.pg_constraint pk ON pk.oid = k.conparentid")
+                    && found.contains(of_parent)
+                    && found.contains(&format!("pk.conname = '{parent}'"))
+                    && !found.contains("q.contype"),
+                "{found}"
+            );
+        }
+        let index = lookup(K::Index, "ev_n");
+        assert!(
+            index.contains("pg_catalog.pg_inherits") && !index.contains("conparentid"),
+            "{index}"
+        );
+    }
+
     /// A detach finds the clones it keeps through their parents before it
     /// detaches, and the checks after, in one batch. Every name moves to a
     /// temporary one the catalog says is free, then every declared name is
@@ -6243,7 +6356,11 @@ mod tests {
         // A named key is found and renamed like any other clone, and its
         // claim is checked in both of its namespaces.
         let named = detach("app.p3", vec![name(K::PrimaryKey, "ev_pk", Some("p3_pk"))]);
-        assert!(named[0].contains("contype = 'p'"), "{named:?}");
+        assert!(
+            named[0].contains("JOIN pg_catalog.pg_constraint k ON k.conparentid = q.oid")
+                && named[0].contains("pk.contype = 'p'"),
+            "{named:?}"
+        );
         assert!(named[0].contains("tmp[1], 'p3_pk')"), "{named:?}");
         assert!(named[0].contains("COALESCE("), "{named:?}");
         // Negative: nothing to rename, nothing but the detach.

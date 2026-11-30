@@ -131,6 +131,10 @@ pub(in crate::engine) async fn refuse_created_name_occupants<S: Clone>(
             else {
                 continue;
             };
+            // A key no rename can give its declared kind is refused here,
+            // with both constraints named, not at apply (#3142).
+            let crossed = pbps_pg::catalog::crossed_detach_keys(conn, table, parent, names).await?;
+            crate::deploy::refuse_crossed_detach(table, parent, &crossed)?;
             let clones = pbps_pg::catalog::detach_clone_names(conn, table, parent).await?;
             let slots = crate::deploy::detach_clone_slots(uid, names, &clones);
             detach_releases.extend(slots.detach_releases);

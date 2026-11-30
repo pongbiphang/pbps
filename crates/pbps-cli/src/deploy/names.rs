@@ -488,6 +488,46 @@ pub(crate) fn occupant_slots(
     }
 }
 
+/// Refuses a detach of a partition whose key clones are crossed beyond what a
+/// rename can undo: the declared table would need a key of a kind the
+/// partition holds no clone of, and a detach neither builds nor drops one
+/// (#3142, DEC-3142.1). Each such pair is named.
+pub(crate) fn refuse_crossed_detach(
+    table: &TableName,
+    parent: &TableName,
+    crossed: &[pbps_pg::catalog::CrossedKey],
+) -> anyhow::Result<()> {
+    if crossed.is_empty() {
+        return Ok(());
+    }
+    let pairs: Vec<String> = crossed
+        .iter()
+        .map(|c| {
+            let (wanted, held) = if c.kind == pbps_model::DetachedKind::PrimaryKey {
+                ("primary key", "unique constraint")
+            } else {
+                ("unique constraint", "primary key")
+            };
+            format!(
+                "the {wanted} `{}` of `{}` is held as the {held} `{}`",
+                pbps_model::escape::Escaped(&c.parent),
+                parent.shown(),
+                pbps_model::escape::Escaped(&c.clone),
+            )
+        })
+        .collect();
+    bail!(
+        "`{}` cannot be detached from `{}`: it was attached with crossed key clones, which a \
+         detach can rename but not turn into the other kind.\n  {}\nDetach it outside pbps and, \
+         in the same transaction, replace each constraint named as held above with one of the \
+         kind wanted, under the declared name; then record the result with \
+         `pbps baseline --reason` (DEC-3142.1).",
+        table.shown(),
+        parent.shown(),
+        pairs.join("\n  "),
+    );
+}
+
 /// Names a detach certainly vacates or retains, not every index on its
 /// table. An unnamed key keeps its engine name, and ambiguity keeps the DO
 /// guard's existing refusal instead of inventing a release (DEC-1558.1).

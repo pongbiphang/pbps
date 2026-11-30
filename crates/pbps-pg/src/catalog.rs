@@ -4045,6 +4045,12 @@ pub struct DetachClone {
 /// Reads the same index-inheritance links the detach block follows. Missing
 /// or ambiguous matches are left to that block's existing guard by the
 /// caller; they are not evidence that a name becomes free.
+///
+/// A key's clone is reported under the parent's constraint whose declared
+/// name it takes. Where a unique constraint is the clone of the parent's
+/// primary key and the partition's primary key the clone of a unique one over
+/// the same columns, the former stands for that unique one, as
+/// [`crate::emit::detached_key_lookup`] pairs them (#3142).
 pub async fn detach_clone_names(
     conn: &mut Conn,
     table: &TableName,
@@ -4053,7 +4059,13 @@ pub async fn detach_clone_names(
     let rows = conn
         .query_with(
             "SELECT ci.relname AS clone_name,
-                COALESCE(pk.conname, pi.relname) AS parent_name,
+                COALESCE((SELECT q.conname FROM pg_catalog.pg_constraint own
+                            JOIN pg_catalog.pg_constraint q ON q.oid = own.conparentid
+                           WHERE k.contype = 'u' AND pk.contype = 'p'
+                             AND own.conrelid = t.oid AND own.contype = 'p'
+                             AND q.conrelid = pk.conrelid AND q.contype = 'u'
+                             AND q.conkey OPERATOR(pg_catalog.=) pk.conkey),
+                         pk.conname, pi.relname) AS parent_name,
                 COALESCE(k.contype::text, 'i') AS kind
            FROM pg_catalog.pg_namespace tn
            JOIN pg_catalog.pg_class t ON t.relnamespace = tn.oid
@@ -4102,6 +4114,81 @@ pub async fn detach_clone_names(
         });
     }
     Ok(clones)
+}
+
+/// A key of the parent's that a detach cannot give its declared name: the
+/// partition's clone of it is of the other kind, and no clone of the declared
+/// kind stands in for it (#3142, DEC-3142.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CrossedKey {
+    /// `PrimaryKey` or `Unique`, the parent constraint's and the declared
+    /// one's; the clone is of the other.
+    pub kind: pbps_model::DetachedKind,
+    pub parent: String,
+    pub clone: String,
+}
+
+/// Each key among `names` whose clone on `table` the detach block would not
+/// find, asked with the block's own lookup. A parent's key with no clone at
+/// all is not one: it is left to the block's guard.
+pub async fn crossed_detach_keys(
+    conn: &mut Conn,
+    table: &TableName,
+    parent: &TableName,
+    names: &[pbps_model::DetachedName],
+) -> Result<Vec<CrossedKey>, DbError> {
+    use pbps_model::DetachedKind as K;
+    let mut crossed = Vec::new();
+    for n in names {
+        // A name the declaration leaves unnamed is asked too: nothing is
+        // renamed to it, but the table still needs a key of that kind.
+        if !matches!(n.kind, K::PrimaryKey | K::Unique) {
+            continue;
+        }
+        let slot = crate::emit::detached_key_slot("r.parent", n);
+        let found = crate::emit::detached_key_lookup("r.partition", &slot);
+        let sql = format!(
+            "WITH r(partition, parent) AS (SELECT
+                (SELECT c.oid FROM pg_catalog.pg_class c
+                   JOIN pg_catalog.pg_namespace s ON s.oid = c.relnamespace
+                  WHERE s.nspname = $1 AND c.relname = $2),
+                (SELECT c.oid FROM pg_catalog.pg_class c
+                   JOIN pg_catalog.pg_namespace s ON s.oid = c.relnamespace
+                  WHERE s.nspname = $3 AND c.relname = $4))
+             SELECT pk.conname AS parent_name, own.conname AS clone_name
+               FROM r
+               JOIN pg_catalog.pg_constraint pk ON {slot}
+               JOIN pg_catalog.pg_constraint own
+                 ON own.conrelid = r.partition AND own.conparentid = pk.oid
+              WHERE ({found}) IS NULL"
+        );
+        let rows = conn
+            .query_with(
+                &sql,
+                &[
+                    Param::Str(&table.schema),
+                    Param::Str(&table.name),
+                    Param::Str(&parent.schema),
+                    Param::Str(&parent.name),
+                ],
+            )
+            .await?;
+        for row in &rows {
+            let text = |column: &str| -> Result<String, DbError> {
+                row.try_get::<&str>(column)?
+                    .map(str::to_owned)
+                    .ok_or_else(|| {
+                        DbError::BadRow(format!("the crossed-key query returned a NULL {column}"))
+                    })
+            };
+            crossed.push(CrossedKey {
+                kind: n.kind,
+                parent: text("parent_name")?,
+                clone: text("clone_name")?,
+            });
+        }
+    }
+    Ok(crossed)
 }
 
 /// The [`NameOccupant`]s at `names`, and those `owners` own (their indexes
