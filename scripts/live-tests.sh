@@ -83,6 +83,15 @@ source scripts/resolver-mssql-fixtures.sh
 # for every user, and no test ran it.
 export PBPS_TEST_DEV_IMAGE="${PBPS_TEST_DEV_IMAGE:-$IMAGE}"
 
+# `live-shards.py proof --fixtures` ends here (DEC-3105.1): the fixtures are up
+# and admitted and their variables exported, so the one command it names runs in
+# place of the suite. An argument, not a variable: nothing a caller exports can
+# turn a gate run into this.
+if [[ ${1:-} == --proof-command ]]; then
+    shift
+    exec "$@"
+fi
+
 # The dialect's live tests, then the CLI's dev-database rehearsal (SPEC §9.3),
 # which needs the same server and is `#[ignore]`d for the same reason.
 # The assertion census reads the whole instance: every user database, the

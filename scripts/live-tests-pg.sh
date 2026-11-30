@@ -136,6 +136,15 @@ export PBPS_TEST_PG_OLD_CONTAINER="$OLD_NAME"
 export PBPS_TEST_PG_SCRATCH_IMAGE=${PBPS_TEST_PG_SCRATCH_IMAGE:-$IMAGE}
 export PBPS_TEST_PG_OLD_SCRATCH_IMAGE=${PBPS_TEST_PG_OLD_SCRATCH_IMAGE:-$OLD_IMAGE}
 
+# `live-shards.py proof --fixtures` ends here (DEC-3105.1): the fixtures are up
+# and admitted and their variables exported, so the one command it names runs in
+# place of the suite. An argument, not a variable: nothing a caller exports can
+# turn a gate run into this.
+if [[ ${1:-} == --proof-command ]]; then
+    shift
+    exec "$@"
+fi
+
 # One of these tests waits out `pbps_db::CONNECT_TIMEOUT` on purpose — a
 # firewall that drops rather than refuses is a category of its own, and thirty
 # seconds is what proves the wait is bounded. It is why this suite takes half a
