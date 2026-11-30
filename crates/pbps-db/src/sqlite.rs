@@ -46,6 +46,12 @@ use rusqlite::types::{Value as DriverValue, ValueRef};
 
 use crate::DbError;
 
+// A rollback-journal COMMIT holds PENDING, so new readers cannot enter and
+// the readers already inside the window can finish their statements. Retry
+// without changing the connection's busy timeout so there is no setting to
+// restore after COMMIT (DEC-3147.1).
+const COMMIT_BUSY_RETRY: Duration = Duration::from_millis(100);
+
 /// Whether opening may create the file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpenMode {
@@ -305,9 +311,9 @@ impl Connection {
     /// `Driver` with code 26 for a file that is not a database, `Refused` for a
     /// write-protected one).
     ///
-    /// The busy timeout is 0: a second deployer is refused at once. The
-    /// library's own default waits 5 seconds, and whether and how long to wait
-    /// for the apply lock is a decision of the state layer, not of an open.
+    /// The busy timeout is 0: a second deployer is refused at once unless the
+    /// state layer sets a wait for the apply lock. A transaction that already
+    /// holds the write lock can retry briefly at [`Self::commit`] (DEC-3147.1).
     pub fn open(path: &Path, mode: OpenMode) -> Result<Self, DbError> {
         let shown = path.display().to_string();
         if shown.is_empty() || shown == ":memory:" {
@@ -501,9 +507,11 @@ impl Connection {
             self.inner.execute_batch("BEGIN").map_err(driver_error)?;
         }
         // The read that takes the lock; a `BEGIN` alone takes none.
-        let done = retry_busy(deadline, || {
-            self.query("SELECT count(*) FROM sqlite_schema", &[])
-        })
+        let done = retry_busy(
+            deadline,
+            || true,
+            || self.query("SELECT count(*) FROM sqlite_schema", &[]),
+        )
         .and_then(|_| work());
         if own {
             // A read transaction: there is nothing to undo, and a failure to end
@@ -786,17 +794,23 @@ impl Connection {
             .map_err(|e| driver_error(e).context("opening a SQLite transaction"))
     }
 
-    /// Commits. A commit that fails is rolled back here, so the caller is
-    /// never left to guess whether the transaction is still open; if even the
-    /// rollback leaves the connection inside it, the error says so.
-    pub fn commit(&mut self, framing: &TransactionFraming) -> Result<(), DbError> {
-        match self.inner.execute_batch(&framing.commit) {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                let failure = driver_error(e).context("committing the SQLite transaction");
-                Err(self.abandon(framing, failure))
-            }
-        }
+    /// Commits, retrying BUSY briefly while the transaction stays open. If
+    /// commit fails, the transaction is rolled back here. If rollback leaves
+    /// the connection inside the transaction, the error says so.
+    pub fn commit(&self, framing: &TransactionFraming) -> Result<(), DbError> {
+        self.commit_within(framing, COMMIT_BUSY_RETRY)
+    }
+
+    /// [`Self::commit`] with its retry window given. A test widens it, so a
+    /// runner slow to schedule the test's own threads cannot close the window
+    /// before the test releases the reader.
+    fn commit_within(&self, framing: &TransactionFraming, window: Duration) -> Result<(), DbError> {
+        retry_busy(
+            std::time::Instant::now() + window,
+            || self.in_transaction(),
+            || self.execute_batch(&framing.commit),
+        )
+        .map_err(|error| self.abandon(framing, error.context("committing the SQLite transaction")))
     }
 
     /// Rolls back. A rollback that fails because the engine already ended the
@@ -865,19 +879,22 @@ fn enable_foreign_keys(inner: &rusqlite::Connection) -> Result<(), DbError> {
     }
 }
 
-/// Runs `read` again, every 10 ms, while it fails busy and `deadline` is ahead;
-/// a busy failure at the deadline is the answer. Any other failure is at once.
+/// Runs `attempt` again, every 10 ms, while it fails busy, `can_retry` permits
+/// another attempt and `deadline` is ahead; a busy failure at the deadline is
+/// the answer. Any other failure, or one `can_retry` refuses, is at once.
 fn retry_busy<T>(
     deadline: std::time::Instant,
-    mut read: impl FnMut() -> Result<T, DbError>,
+    can_retry: impl Fn() -> bool,
+    mut attempt: impl FnMut() -> Result<T, DbError>,
 ) -> Result<T, DbError> {
     loop {
-        match read() {
+        match attempt() {
             Err(error)
                 if error
                     .server_error_code()
                     .and_then(|code| code.parse::<u32>().ok())
-                    .is_some_and(|code| code & 0xff == 5) =>
+                    .is_some_and(|code| code & 0xff == 5)
+                    && can_retry() =>
             {
                 let left = deadline.saturating_duration_since(std::time::Instant::now());
                 if left.is_zero() {
@@ -1281,6 +1298,136 @@ mod tests {
             })
             .expect("first transaction");
         assert_eq!(count(&second, "SELECT count(*) FROM sqlite_schema"), 1);
+    }
+
+    fn writer_with_a_rollback_journal_reader() -> (TempDir, Connection, Connection) {
+        let dir = dir();
+        let path = dir.path().join("shared.db");
+        let mut writer = Connection::open(&path, OpenMode::CreateIfMissing).expect("writer");
+        let mode = writer
+            .query("PRAGMA journal_mode = DELETE", &[])
+            .expect("journal");
+        assert_eq!(mode[0].text(0).expect("mode"), "delete");
+        assert_eq!(count(&writer, "PRAGMA busy_timeout"), 0);
+        writer
+            .execute_batch("CREATE TABLE existing (x)")
+            .expect("made");
+        let reader = Connection::open(&path, OpenMode::ExistingOnly).expect("reader");
+        reader
+            .execute_batch("BEGIN; SELECT * FROM existing")
+            .expect("read transaction holds SHARED");
+        writer.begin(&IMMEDIATE).expect("write transaction");
+        writer
+            .execute_batch("CREATE TABLE added (x); INSERT INTO existing VALUES (1)")
+            .expect("changes inside the transaction");
+        (dir, writer, reader)
+    }
+
+    #[test]
+    fn a_busy_commit_keeps_its_changes_when_the_reader_leaves() {
+        let (dir, writer, reader) = writer_with_a_rollback_journal_reader();
+        let probe =
+            Connection::open(&dir.path().join("shared.db"), OpenMode::ExistingOnly).expect("probe");
+        assert_eq!(count(&probe, "PRAGMA busy_timeout"), 0);
+        assert_eq!(count(&probe, "SELECT count(*) FROM existing"), 0);
+
+        // A window far past the probe's deadline: the release below is then
+        // in time however late the runner schedules this thread.
+        let committing = std::thread::spawn(move || {
+            let result = writer.commit_within(&IMMEDIATE, Duration::from_secs(30));
+            (writer, result)
+        });
+        // RESERVED allows reads. The first refused read observes the writer
+        // holding PENDING while the original reader still prevents EXCLUSIVE.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let pending = loop {
+            match probe.query("SELECT count(*) FROM existing", &[]) {
+                Ok(_) if committing.is_finished() || Instant::now() >= deadline => break false,
+                Ok(_) => std::thread::yield_now(),
+                Err(error) => {
+                    assert_eq!(error.server_error_code().as_deref(), Some("5"), "{error:?}");
+                    break true;
+                }
+            }
+        };
+        reader.execute_batch("ROLLBACK").expect("reader leaves");
+        let (writer, result) = committing.join().expect("writer finished");
+        result.expect("commit after the reader left");
+        assert!(
+            pending,
+            "new readers were refused before releasing the original reader"
+        );
+        assert!(!writer.in_transaction());
+        assert_eq!(count(&writer, "PRAGMA busy_timeout"), 0);
+        assert_eq!(count(&probe, "SELECT count(*) FROM added"), 0);
+        assert_eq!(count(&probe, "SELECT x FROM existing"), 1);
+    }
+
+    #[test]
+    fn a_commit_with_a_reader_that_stays_waits_then_rolls_back() {
+        let (_dir, writer, reader) = writer_with_a_rollback_journal_reader();
+        let started = Instant::now();
+        let failure = writer
+            .commit(&IMMEDIATE)
+            .expect_err("reader still holds SHARED");
+        assert_eq!(failure.server_error_code().as_deref(), Some("5"));
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_millis(100), "waited {elapsed:?}");
+        assert!(reader.in_transaction());
+        assert!(!writer.in_transaction());
+        assert_eq!(count(&writer, "PRAGMA busy_timeout"), 0);
+        assert_eq!(
+            count(
+                &writer,
+                "SELECT count(*) FROM sqlite_schema WHERE name = 'added'"
+            ),
+            0
+        );
+        assert_eq!(count(&writer, "SELECT count(*) FROM existing"), 0);
+    }
+
+    #[test]
+    fn a_deferred_foreign_key_commit_failure_rolls_back_without_retry() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let mut writer = Connection::open_in_memory().expect("writer");
+        writer
+            .execute_batch(
+                "CREATE TABLE parent (id PRIMARY KEY); \
+             CREATE TABLE child (id REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED)",
+            )
+            .expect("schema");
+        writer.begin(&IMMEDIATE).expect("write transaction");
+        writer
+            .execute_batch("INSERT INTO child VALUES (1)")
+            .expect("deferred violation");
+
+        // Count the prepared transaction statements to check the retry policy
+        // independently of how long the test thread takes to run.
+        let statements = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&statements);
+        writer
+            .inner
+            .authorizer(Some(move |context: AuthContext<'_>| {
+                if matches!(context.action, AuthAction::Transaction { .. }) {
+                    observed.fetch_add(1, Ordering::Relaxed);
+                }
+                Authorization::Allow
+            }))
+            .expect("observe transaction statements");
+        let failure = writer.commit(&IMMEDIATE).expect_err("deferred foreign key");
+        assert_eq!(failure.server_error_code().as_deref(), Some("787"));
+        assert_eq!(
+            statements.load(Ordering::Relaxed),
+            2,
+            "one COMMIT and one ROLLBACK"
+        );
+        assert!(!writer.in_transaction());
+        assert_eq!(count(&writer, "SELECT count(*) FROM child"), 0);
     }
 
     #[test]

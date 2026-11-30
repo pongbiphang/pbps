@@ -342,7 +342,7 @@ fn a_unit_that_reads_before_it_writes_waits_for_another_writer() {
                 .expect("holds the write lock");
             held.send(()).expect("told");
             std::thread::sleep(std::time::Duration::from_millis(300));
-            other.execute_batch("COMMIT").expect("commits");
+            other.commit(&crate::TRANSACTION).expect("commits");
         });
         wait_for_it.recv().expect("the writer holds the lock");
         let c = fresh.connection();

@@ -242,31 +242,32 @@ pub(super) fn create(c: &Connection, missing: &[&Recipe]) -> Result<(), DbError>
 /// engine refuses that at once, without waiting, because waiting could be a
 /// deadlock (measured: six runs taking the lock on a new file, one in about a
 /// hundred attempts answered "busy" within milliseconds). Taking the write lock
-/// first waits for it like any statement. A commit that fails there (a reader in
-/// the journal mode where readers block a commit) leaves the transaction this
-/// function opened; it is rolled back.
+/// first waits for it like any statement. The driver's commit can give a
+/// rollback-journal reader time to leave and rolls back the unit if it fails.
 pub(super) fn in_a_unit<T>(
     c: &Connection,
     work: impl FnOnce() -> Result<T, DbError>,
 ) -> Result<T, DbError> {
-    let nested = c.in_transaction();
-    let (open, keep) = if nested {
-        (format!("SAVEPOINT {UNIT}"), format!("RELEASE {UNIT}"))
-    } else {
-        ("BEGIN IMMEDIATE".to_owned(), "COMMIT".to_owned())
-    };
-    c.execute_batch(&open)?;
+    if !c.in_transaction() {
+        let framing = &crate::TRANSACTION;
+        c.execute_batch(&framing.begin)?;
+        return match work() {
+            Ok(value) => c.commit(framing).map(|()| value),
+            Err(error) => {
+                let _ = c.execute_batch(&framing.rollback);
+                Err(error)
+            }
+        };
+    }
+
+    c.execute_batch(&format!("SAVEPOINT {UNIT}"))?;
     let outcome = work().and_then(|value| {
-        c.execute_batch(&keep)?;
+        c.execute_batch(&format!("RELEASE {UNIT}"))?;
         Ok(value)
     });
     if outcome.is_err() {
         // Its own failure is dropped so it cannot replace the one that caused it.
-        let _ = if nested {
-            c.execute_batch(&format!("ROLLBACK TO {UNIT}; RELEASE {UNIT}"))
-        } else {
-            c.execute_batch("ROLLBACK")
-        };
+        let _ = c.execute_batch(&format!("ROLLBACK TO {UNIT}; RELEASE {UNIT}"));
     }
     outcome
 }
