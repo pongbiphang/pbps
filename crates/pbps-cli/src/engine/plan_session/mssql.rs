@@ -7,21 +7,8 @@
 
 use super::*;
 
-/// Its `trusted_roles` sibling moved to `engine::features::type_prerequisites`.
-pub(super) const PIN_ROUTINES_REFUSAL: &str = "pin_type_routines is supported only on PostgreSQL";
 /// Only the PostgreSQL differ plans a table rebuild.
 pub(super) const TABLE_REBUILD_REFUSAL: &str = "this engine does not support table rebuilds";
-
-pub(in crate::engine) fn type_input_routines(
-    pins: &[pbps_model::TypePin],
-    pin_routines: bool,
-) -> anyhow::Result<BTreeSet<i64>> {
-    if !pin_routines && pins.is_empty() {
-        Ok(BTreeSet::new())
-    } else {
-        anyhow::bail!("{PIN_ROUTINES_REFUSAL}")
-    }
-}
 
 /// Every declared filegroup with where it is declared, and whether that
 /// object sits where its table does when it names none (`follows`): an object
@@ -983,56 +970,6 @@ impl PlanSession for pbps_mssql::Mssql {
         ids: &IdsFile,
     ) -> crate::cost::CostReport {
         operational_cost(conn, changes, ids).await
-    }
-
-    /// SQL Server pins no routine (DEC-319.1).
-    async fn pinned_routines(
-        &self,
-        _conn: &mut Conn,
-    ) -> Result<Option<pbps_dialect::routines::Read>, DbError> {
-        Ok(None)
-    }
-
-    async fn seal_plan_facts(
-        &self,
-        state: &PlanState,
-        conn: &mut Conn,
-        project: &pbps_config::Project,
-        target: &crate::db::Target,
-        frame: Frame<'_>,
-        changes: &ChangeSet,
-        managed: &BTreeSet<pbps_model::ModuleId>,
-    ) -> anyhow::Result<SealedFacts> {
-        let features::type_prerequisites::SealedPrerequisites {
-            pins:
-                Prerequisites {
-                    types: type_pins,
-                    providers: provider_pins,
-                },
-            input_roots,
-        } = features::type_prerequisites::seal_plan_prerequisites(
-            self,
-            conn,
-            pbps_diff::Side {
-                schema: &frame.baseline.schema,
-                ids: frame.recorded.ids,
-            },
-            frame.written,
-            changes,
-            &project.config.trusted_roles,
-            project.config.pin_type_routines,
-        )
-        .await?;
-        let reviewed =
-            crate::pins::seal_selected(conn, project, target, input_roots, &state.admission)
-                .await?;
-        let routine_pins = crate::pins::seal(self, conn, project, target, managed).await?;
-        Ok(SealedFacts {
-            type_pins,
-            provider_pins,
-            reviewed,
-            routine_pins,
-        })
     }
 
     /// SQL Server has no tool that creates partitions for a parent, and no

@@ -645,25 +645,15 @@ pub(crate) trait PlanSession: Features {
         }
     }
 
-    /// Reads the routines a plan pins against replacement (DEC-319.1), in a
-    /// transaction of its own. `None` is the engine's statement that it pins no
-    /// routine, which [`crate::pins::seal`] reads as "nothing to seal".
-    ///
-    /// Required: whether an engine's roles can replace a routine is a fact about
-    /// it, and an answer from an engine that was never asked would seal a plan
-    /// over routines nothing pinned.
-    async fn pinned_routines(
-        &self,
-        conn: &mut Conn,
-    ) -> Result<Option<pbps_dialect::routines::Read>, DbError>;
-
     /// Seals what the plan is pinned to besides its changes: the types and
     /// classes it references, the routines the review admitted, and the
     /// routines outside the managed set a role short of a superuser can
     /// replace (DEC-319.1, DEC-2181.2, DEC-2563.2).
     ///
-    /// Nothing pinned when the plan references no type or class; refuses when
-    /// it does and the engine has no step to read them.
+    /// One body for every engine: they differ in what
+    /// [`type_prerequisites`](features::type_prerequisites::seal_plan_prerequisites)
+    /// and [`routine_pins`](features::routine_pins::pinned_routines) answer. An
+    /// engine with no step to read a referenced type or class refuses it there.
     #[allow(clippy::too_many_arguments)]
     async fn seal_plan_facts(
         &self,
@@ -704,6 +694,9 @@ pub(crate) trait PlanSession: Features {
             self.site_admission(state),
         )
         .await?;
+        // Last, so that the routines are sealed as close to the gate as the
+        // plan can get them. The managed set is the one `apply` rebuilds from
+        // the ledger and the plan: what was recorded, and what is declared.
         let routine_pins = crate::pins::seal(self, conn, project, target, managed).await?;
         Ok(SealedFacts {
             type_pins,
@@ -2226,10 +2219,6 @@ mod tests {
         assert_eq!(
             pg_dependencies,
             "PostgreSQL does not support cross-database dependencies"
-        );
-        assert_eq!(
-            mssql::PIN_ROUTINES_REFUSAL,
-            "pin_type_routines is supported only on PostgreSQL"
         );
     }
 }

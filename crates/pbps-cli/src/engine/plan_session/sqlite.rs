@@ -1,6 +1,6 @@
 //! SQLite's positions of a connected plan (#2950).
 //!
-//! Implements the 7 required methods of [`PlanSession`], the 4 non-catalog plan
+//! Implements the required methods of [`PlanSession`], the 4 non-catalog plan
 //! gates (`require_transactional_rebuilds`, `vet_plan_sites`, `support_rows`,
 //! `server_limits`), the 3 name-namespace methods
 //! (`refuse_occupied_relation_names`, `check_names_against_catalog`,
@@ -768,15 +768,6 @@ impl PlanSession for Sqlite {
         })
     }
 
-    /// SQLite has no stored routines, so it pins none.
-    async fn pinned_routines(
-        &self,
-        conn: &mut Conn,
-    ) -> Result<Option<pbps_dialect::routines::Read>, DbError> {
-        let _ = sqlite_conn(conn)?;
-        Ok(None)
-    }
-
     /// SQLite has no partitioned tables and no partition-maintenance tool.
     async fn maintained_partitions(
         &self,
@@ -1054,7 +1045,7 @@ mod tests {
         let dialect = Sqlite::default();
         assert_eq!(dialect.computed_column_screen(), pbps_diff::Screen::Text);
         assert!(
-            now(dialect.pinned_routines(&mut conn))
+            now(features::routine_pins::pinned_routines(&dialect, &mut conn))
                 .expect("ok")
                 .is_none()
         );

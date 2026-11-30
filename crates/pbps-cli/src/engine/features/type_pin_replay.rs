@@ -25,10 +25,9 @@ use pbps_cli::resolver::server::PlanningDialect;
 use pbps_db::Conn;
 use pbps_model::{ChangeSet, RoleName, SavedPlan};
 
-use super::Features;
+use super::{Features, routine_pins};
 use crate::engine::Prerequisites;
 use crate::engine::apply_session::sqlite::refuse_if;
-use crate::engine::plan_session;
 use crate::pins::{Approved, Check};
 
 /// Whether engine `E` replays type prerequisites. An engine that only refuses
@@ -177,7 +176,7 @@ impl Feature<pbps_pg::Postgres> for Postgres {
     ) -> anyhow::Result<()> {
         pbps_pg::type_refs::check(conn, within, &expected.types, &[], changes).await?;
         pbps_pg::class_pins::check(conn, within, &expected.providers, changes).await?;
-        plan_session::postgres::type_input_routines(
+        routine_pins::Postgres::type_input_routines(
             conn,
             &expected.types,
             trusted,

@@ -67,23 +67,6 @@ impl ApplySession for pbps_pg::Postgres {
         plan_session::postgres::refuse_published_unlogged(conn, &plan.changes, &plan.ids).await?;
         Ok(plan_session::postgres::edition_verdict())
     }
-    /// The routines are read from `pg_proc`.
-    async fn selected_rows(
-        &self,
-        conn: &mut Conn,
-        at: Check<'_>,
-        roots: &[i64],
-    ) -> Result<(pbps_dialect::routines::Read, Vec<pbps_model::TypeRoutine>), DbError> {
-        pbps_pg::pins::selected(conn, at.within(), roots).await
-    }
-    /// The routines are read from `pg_proc`.
-    async fn replaceable_rows(
-        &self,
-        conn: &mut Conn,
-        at: Check<'_>,
-    ) -> Result<Option<pbps_dialect::routines::Read>, DbError> {
-        pbps_pg::pins::read(conn, at.within()).await.map(Some)
-    }
     async fn requirement(
         &self,
         conn: &mut Conn,
@@ -149,20 +132,5 @@ impl ApplySession for pbps_pg::Postgres {
     ) -> anyhow::Result<()> {
         let found = plan_session::postgres::module_dependents(conn, changes).await?;
         refuse_unaccounted_dependents("PostgreSQL", changes, &found, names, stored, stored_ids)
-    }
-    async fn reviewed_input_roots(
-        &self,
-        conn: &mut Conn,
-        approved: &Approved<'_>,
-        at: Check<'_>,
-    ) -> anyhow::Result<BTreeSet<i64>> {
-        plan_session::postgres::type_input_routines(
-            conn,
-            &approved.plan.type_pins,
-            &approved.project.config.trusted_roles,
-            approved.plan.pin_type_routines,
-            matches!(at.within(), pbps_db::TransactionOwner::CallersTransaction),
-        )
-        .await
     }
 }

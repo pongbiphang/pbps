@@ -65,27 +65,6 @@ impl AsMut<RoutineAdmission> for PlanState {
     }
 }
 
-pub(in crate::engine) async fn type_input_routines(
-    conn: &mut Conn,
-    pins: &[pbps_model::TypePin],
-    trusted: &BTreeSet<pbps_model::RoleName>,
-    pin_routines: bool,
-    inside: bool,
-) -> anyhow::Result<BTreeSet<i64>> {
-    let within = if inside {
-        pbps_db::TransactionOwner::CallersTransaction
-    } else {
-        pbps_db::TransactionOwner::OwnTransaction
-    };
-    // Where each type is now: a placeholder names a type the plan itself
-    // brings and is not read, and a type its package's move carried is
-    // found under the name the move gave it (DEC-2447.12).
-    let references = pbps_pg::type_refs::current_references(conn, within, pins).await?;
-    let admission =
-        pbps_dialect::routines::RoutineAdmission::new(trusted.iter().cloned(), pin_routines);
-    Ok(pbps_pg::type_refs::input_routines(conn, within, &references, &admission).await?)
-}
-
 /// Refuses a name this plan creates that a PostgreSQL relation-namespace
 /// entry outside the catalog inventory already holds (#951). SQL Server's
 /// `sys.objects` walk also orders the plan, so it runs after every pass that
@@ -1133,61 +1112,6 @@ impl PlanSession for pbps_pg::Postgres {
         ids: &IdsFile,
     ) -> crate::cost::CostReport {
         operational_cost(conn, changes, ids).await
-    }
-
-    /// The routines are read from `pg_proc`.
-    async fn pinned_routines(
-        &self,
-        conn: &mut Conn,
-    ) -> Result<Option<pbps_dialect::routines::Read>, DbError> {
-        pbps_pg::pins::read(conn, pbps_db::TransactionOwner::OwnTransaction)
-            .await
-            .map(Some)
-    }
-
-    async fn seal_plan_facts(
-        &self,
-        state: &PlanState,
-        conn: &mut Conn,
-        project: &pbps_config::Project,
-        target: &crate::db::Target,
-        frame: Frame<'_>,
-        changes: &ChangeSet,
-        managed: &BTreeSet<pbps_model::ModuleId>,
-    ) -> anyhow::Result<SealedFacts> {
-        let features::type_prerequisites::SealedPrerequisites {
-            pins:
-                Prerequisites {
-                    types: type_pins,
-                    providers: provider_pins,
-                },
-            input_roots,
-        } = features::type_prerequisites::seal_plan_prerequisites(
-            self,
-            conn,
-            pbps_diff::Side {
-                schema: &frame.baseline.schema,
-                ids: frame.recorded.ids,
-            },
-            frame.written,
-            changes,
-            &project.config.trusted_roles,
-            project.config.pin_type_routines,
-        )
-        .await?;
-        let reviewed =
-            crate::pins::seal_selected(conn, project, target, input_roots, &state.admission)
-                .await?;
-        // Last, so that the routines are sealed as close to the gate as the
-        // plan can get them. The managed set is the one `apply` rebuilds from
-        // the ledger and the plan: what was recorded, and what is declared.
-        let routine_pins = crate::pins::seal(self, conn, project, target, managed).await?;
-        Ok(SealedFacts {
-            type_pins,
-            provider_pins,
-            reviewed,
-            routine_pins,
-        })
     }
 
     async fn key_name_holders(
