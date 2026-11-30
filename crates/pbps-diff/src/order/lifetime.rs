@@ -241,6 +241,30 @@ impl<'a> FactIndex<'a> {
         for binding in opening(baseline, effects, first)? {
             facts.bindings.entry(binding).or_default().opening = true;
         }
+        // A pass that read no opening evidence cannot tell an absent binding
+        // from an unread one, so it takes an unbind of two opening versions at
+        // its word. The final stage reads the evidence and replays it.
+        if !baseline.opening_read {
+            for b in effects
+                .iter()
+                .flat_map(|fx| &fx.lifetimes)
+                .filter_map(|fact| match fact {
+                    Lifetime::Unbinds(b)
+                        if b.consumer.incarnation == Incarnation::Base
+                            && b.input.incarnation == Incarnation::Base =>
+                    {
+                        Some(b)
+                    }
+                    Lifetime::Starts(_)
+                    | Lifetime::Ends(_)
+                    | Lifetime::Needs(_)
+                    | Lifetime::Binds(_)
+                    | Lifetime::Unbinds(_) => None,
+                })
+            {
+                facts.bindings.entry(b).or_default().opening = true;
+            }
+        }
         for (at, fx) in effects.iter().enumerate().skip(first) {
             for fact in &fx.lifetimes {
                 let (slot, version, boundary) = match fact {

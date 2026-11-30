@@ -219,6 +219,9 @@ pub struct Baseline {
     bindings: BTreeMap<ObjectKey, Recorded>,
     pub(crate) symbolic: pbps_model::operation::symbolic::State,
     pub(super) opening: OpeningBindings,
+    /// Whether a pass read the opening bindings at all. The settlement
+    /// passes before the final stage do not; only the final check does.
+    pub(super) opening_read: bool,
     column_tables: BTreeMap<Uid, Uid>,
 }
 
@@ -247,6 +250,7 @@ impl Baseline {
             }
         }
         self.opening = opening;
+        self.opening_read = true;
         self
     }
 

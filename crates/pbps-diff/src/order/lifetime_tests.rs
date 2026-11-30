@@ -475,3 +475,39 @@ fn one_version_cannot_start_at_two_distinct_steps() {
         Problem::AlreadyLive(version)
     );
 }
+
+#[test]
+fn a_pass_without_opening_evidence_takes_an_opening_unbind_at_its_word() {
+    let consumer = definition("app.reader", Incarnation::Base);
+    let input = definition("app.input", Incarnation::Base);
+    let binding = Binding {
+        consumer: consumer.clone(),
+        input: input.clone(),
+    };
+    // The input's end comes first in the incoming order, the release second.
+    let plan = [
+        effects([Lifetime::Ends(input.clone())]),
+        effects([Lifetime::Unbinds(binding.clone())]),
+    ];
+    let unread = Baseline::from_keys([consumer.object.clone(), input.object.clone()]);
+    assert_eq!(
+        legs(&plan, &unread).unwrap(),
+        BTreeSet::from([Edge {
+            before: 1,
+            after: 0,
+            source: Source::Binding,
+            because: Because::ReleasesBinding(binding.clone()),
+        }])
+    );
+
+    // Read evidence that the binding is not there still refuses the unbind.
+    let read = Baseline::from_keys([consumer.object.clone(), input.object.clone()])
+        .with_opening_bindings(
+            [(consumer, Ok(BindingRead::Observed(BTreeSet::new())))].into(),
+            [&IdsFile::default(), &IdsFile::default()],
+        );
+    assert_eq!(
+        *legs(&plan, &read).unwrap_err().kind,
+        Problem::Unbound(binding)
+    );
+}
