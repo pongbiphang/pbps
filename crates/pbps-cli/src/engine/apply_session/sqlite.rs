@@ -286,17 +286,6 @@ impl ApplySession for Sqlite {
         });
         refuse_if(rebuilds, "SQLite has no enum types to rebuild")
     }
-    /// Does not exist on this engine: SQLite has no domains; refuses if a plan
-    /// tightens one.
-    async fn check_domain_alterations(
-        &self,
-        _conn: &mut Conn,
-        changes: &ChangeSet,
-        _stored: &IdsFile,
-    ) -> anyhow::Result<Option<ConnectedCheck>> {
-        refuse_if(tightens_a_domain(changes), "SQLite has no domains to alter")?;
-        Ok(None)
-    }
     /// Reads `main.sqlite_schema` inside the apply's open transaction and
     /// checks every view and trigger that may read a view dropped or replaced
     /// by this plan, refusing any reader the plan does not remove first.
@@ -871,9 +860,11 @@ mod tests {
             "not_applicable"
         );
         assert!(
-            now(dialect.check_domain_alterations(&mut conn, &empty_cs, &empty_ids))
-                .expect("ok")
-                .is_none()
+            now(features::declared_types::check_domain_alterations(
+                &dialect, &mut conn, &empty_cs, &empty_ids,
+            ))
+            .expect("ok")
+            .is_none()
         );
         assert!(
             now(features::cluster_roles::external_role_renames(

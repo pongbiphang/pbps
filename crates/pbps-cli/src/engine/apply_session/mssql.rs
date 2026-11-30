@@ -163,15 +163,6 @@ impl ApplySession for pbps_mssql::Mssql {
     ) -> anyhow::Result<()> {
         Ok(())
     }
-    /// SQL Server has no domain.
-    async fn check_domain_alterations(
-        &self,
-        _conn: &mut Conn,
-        _changes: &ChangeSet,
-        _stored: &IdsFile,
-    ) -> anyhow::Result<Option<ConnectedCheck>> {
-        Ok(None)
-    }
     async fn check_module_dependency_facts(
         &self,
         conn: &mut Conn,

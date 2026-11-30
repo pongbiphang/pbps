@@ -82,18 +82,6 @@ pub(super) mod mssql;
 pub(super) mod postgres;
 pub(super) mod sqlite;
 
-/// A `NOT VALID` check of a standing domain, as a position reports it.
-///
-/// The shape of `pbps_pg::domain_alter::NotValid`, owned by the pipeline's
-/// side of the seam so that no engine crate's type appears in `plan_db.rs`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct StandingNotValid {
-    pub domain: pbps_model::TypeRef,
-    pub check: String,
-    /// The statement that validates it, for a person to run.
-    pub remedy: String,
-}
-
 /// The members of the roles a plan drops, as the schedule takes them.
 pub(crate) type RoleMembers = crate::dependents::schedule::RoleMembers;
 
@@ -245,23 +233,6 @@ pub(crate) struct SealedFacts {
     pub routine_pins: Option<pbps_model::RoutinePins>,
 }
 
-/// The answer of the declared-domain code vet, for neutral code to act on: a
-/// refusal ends the plan with a finding after the scratch is confirmed gone.
-pub(crate) enum DomainCode {
-    /// The plan declares no domain code, or the engine has no domains.
-    NotAsked,
-    /// The scratch vet passed.
-    Passed(ConnectedCheck),
-    /// The code was refused.
-    Refused(crate::output::Finding),
-    /// The scratch could not answer; apply vets the code in its transaction.
-    Unavailable {
-        row: ConnectedCheck,
-        /// The policy-controlled warning, when the project asks for one.
-        finding: Option<pbps_model::Finding>,
-    },
-}
-
 /// The sealed evidence of each package change the plan makes.
 #[derive(Debug, Default)]
 pub(crate) struct ExtensionSeals {
@@ -371,18 +342,6 @@ pub(crate) trait PlanSession: Features {
     /// How the differ judges a computed column that stands throughout the plan
     /// (#1460). Required: it applies to every plan, so no value is neutral.
     fn computed_column_screen(&self) -> pbps_diff::Screen;
-
-    /// The `NOT VALID` checks of the domains standing in the database. The
-    /// pipeline asks only when the base holds a domain.
-    ///
-    /// Refuses by default: a domain is declared and the engine has no step to
-    /// read its checks, which is not "none stand".
-    async fn standing_not_valid_domain_checks(
-        &self,
-        _conn: &mut Conn,
-    ) -> anyhow::Result<Vec<StandingNotValid>> {
-        defaults::standing_domain_checks(self.name())
-    }
 
     /// Seals the type prerequisites of the ordinary plan, from the base and
     /// the declarations and the first diff, and says whether the routines the
@@ -771,26 +730,6 @@ pub(crate) trait PlanSession: Features {
         })
     }
 
-    /// Vets the `CHECK` and `DEFAULT` code of the domains the plan declares on
-    /// the resolver's scratch, before the plan is sealed (DEC-2309.1). The
-    /// verdict is returned for neutral code to act on, since a refusal ends the
-    /// plan with a finding and the scratch has to be confirmed gone first.
-    ///
-    /// `NotAsked` when the plan declares no domain code; refuses when it does
-    /// and the engine has no step to vet it.
-    async fn declared_domain_code(
-        &self,
-        _scratch: Option<&mut crate::resolution::Entry<'_>>,
-        _conn: &mut Conn,
-        _target: &crate::db::Target,
-        _project: &pbps_config::Project,
-        _desired: pbps_diff::Side<'_>,
-        changes: &ChangeSet,
-    ) -> anyhow::Result<DomainCode> {
-        defaults::domain_code(self.name(), changes)?;
-        Ok(DomainCode::NotAsked)
-    }
-
     /// Holds the pins the plan expects its own packages to bring to the
     /// manifests the rehearsal found (DEC-2447.12).
     ///
@@ -1046,10 +985,6 @@ pub(crate) mod defaults {
             "{engine} has no step that reads the target facts a type or an extension change needs"
         );
         Ok(())
-    }
-
-    pub(crate) fn standing_domain_checks(engine: &str) -> anyhow::Result<Vec<StandingNotValid>> {
-        anyhow::bail!("{engine} has no step that reads the NOT VALID checks of its domains")
     }
 
     /// Whether the plan creates, takes or moves a name in a namespace the
@@ -1461,15 +1396,6 @@ pub(crate) mod defaults {
         Ok(())
     }
 
-    /// The domain code `resolution::domain::needed` selects.
-    pub(crate) fn domain_code(engine: &str, changes: &ChangeSet) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            !crate::resolution::domain::needed(changes),
-            "{engine} has no step that vets the CHECK and DEFAULT code of a declared domain"
-        );
-        Ok(())
-    }
-
     /// The proofs every pin the plan holds would be put to. Any pin at all is
     /// refused: which of them are planned placeholders is the engine's to say.
     pub(crate) fn plan_pins(
@@ -1665,15 +1591,6 @@ mod tests {
         let message = refusal(defaults::rebuild_hints(THIRD, &base, &Schema::default()));
         assert!(
             message.contains(THIRD) && message.contains("type"),
-            "{message}"
-        );
-    }
-
-    #[test]
-    fn a_standing_domain_check_question_is_refused_not_answered_with_none() {
-        let message = refusal(defaults::standing_domain_checks(THIRD));
-        assert!(
-            message.contains(THIRD) && message.contains("NOT VALID"),
             "{message}"
         );
     }
@@ -2620,30 +2537,6 @@ mod tests {
         assert!(message.contains("operator classes"), "{message}");
         // Negative: the engine's own operator names no package.
         check(&excluded(pbps_model::OperatorRef::symbol("&&").unwrap())).unwrap();
-    }
-
-    #[test]
-    fn declared_domain_code_is_refused_by_the_scratch_default() {
-        defaults::domain_code(THIRD, &ChangeSet::default()).unwrap();
-        let domain = |default: Option<&str>| {
-            plan(vec![pbps_model::Change::Type(
-                pbps_model::TypeChange::CreateType {
-                    uid: uid(pbps_model::UidKind::Type, "app.d"),
-                    name: "app.d".parse().unwrap(),
-                    definition: Box::new(pbps_model::ManagedType::Domain {
-                        base: "integer".parse().unwrap(),
-                        not_null: false,
-                        default: default.map(Into::into),
-                        checks: Default::default(),
-                        collation: None,
-                    }),
-                },
-            )])
-        };
-        let message = refusal(defaults::domain_code(THIRD, &domain(Some("1"))));
-        assert!(message.contains("declared domain"), "{message}");
-        // Negative: a domain with no code is not vetted on the scratch.
-        defaults::domain_code(THIRD, &domain(None)).unwrap();
     }
 
     #[test]

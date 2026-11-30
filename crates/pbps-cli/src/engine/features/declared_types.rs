@@ -1,4 +1,5 @@
-//! Holding the types a project declares to their pins (DEC-2798.32).
+//! Holding the types a project declares to their pins (DEC-2798.32), and
+//! validating what a plan does to a domain (DEC-2798.33).
 //!
 //! Connected planning seals a pin for each declared type: the definition the
 //! project declares and the one the plan found. Wherever apply checks pins, it
@@ -9,17 +10,21 @@
 //! What apply read lives here for one apply attempt. The positions that call
 //! these stay where they are.
 //!
-//! Domain validation (what a tightened domain validates, the standing
-//! `NOT VALID` checks and the scratch vet of declared domain code) is still
-//! answered by the two session traits, and moves into this module in the next
-//! change.
+//! A domain is validated at further positions. Connected planning reports the
+//! standing `NOT VALID` checks of the domains the target holds, vets declared
+//! `CHECK` and `DEFAULT` code on the resolver's scratch, and reads what a
+//! tightened domain validates. Apply reads the last again inside its
+//! transaction, and in the census of a staged run that is not a resume.
 //!
 //! [`Postgres`] answers all of it. [`Mssql`] and [`Sqlite`] declare no type: in
 //! planning both refuse, naming the engine, a declared type that would be
 //! pinned and a tightened domain. At apply SQL Server reads and compares
 //! nothing, while SQLite refuses in its own words a plan that carries
-//! declared-type pins and a statement that leaves a type to vet. The module
-//! therefore has no `Absent`.
+//! declared-type pins and a statement that leaves a type to vet. Asked about
+//! domains, SQL Server answers that there is nothing to scan, no check standing
+//! and no code to vet. SQLite refuses a tightened domain at apply, the question
+//! about standing checks, and declared domain code, and otherwise answers
+//! nothing. The module therefore has no `Absent`.
 
 use std::collections::BTreeMap;
 
@@ -31,9 +36,8 @@ use pbps_dialect::{DeclaredTypeStatement, Statement};
 use pbps_model::{ChangeSet, DeclaredTypePin, IdsFile, ManagedType, SavedPlan, Schema, Uid};
 
 use super::Features;
+use crate::engine::ConnectedCheck;
 use crate::engine::apply_session::sqlite::refuse_if;
-use crate::engine::plan_session::postgres::check_domain_alterations;
-use crate::engine::{ConnectedCheck, tightens_a_domain};
 use crate::pins::{Approved, Check};
 
 /// What one apply attempt carries between this feature's positions for engine
@@ -52,6 +56,35 @@ pub(crate) struct DeclaredTypes {
     pub deferred_domain_code: Option<ConnectedCheck>,
 }
 
+/// A `NOT VALID` check of a standing domain, as a position reports it.
+///
+/// The shape of `pbps_pg::domain_alter::NotValid`, owned by the pipeline's
+/// side of the seam so that no engine crate's type appears in `plan_db.rs`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StandingNotValid {
+    pub domain: pbps_model::TypeRef,
+    pub check: String,
+    /// The statement that validates it, for a person to run.
+    pub remedy: String,
+}
+
+/// The answer of the declared-domain code vet, for neutral code to act on: a
+/// refusal ends the plan with a finding after the scratch is confirmed gone.
+pub(crate) enum DomainCode {
+    /// The plan declares no domain code, or the engine has no domains.
+    NotAsked,
+    /// The scratch vet passed.
+    Passed(ConnectedCheck),
+    /// The code was refused.
+    Refused(crate::output::Finding),
+    /// The scratch could not answer; apply vets the code in its transaction.
+    Unavailable {
+        row: ConnectedCheck,
+        /// The policy-controlled warning, when the project asks for one.
+        finding: Option<pbps_model::Finding>,
+    },
+}
+
 /// Whether engine `E` pins declared types. An engine that only refuses them, or
 /// passes what it was given, does not.
 #[cfg_attr(not(test), allow(dead_code))]
@@ -59,7 +92,8 @@ pub(crate) const fn is_present<E: Features>() -> bool {
     <E::DeclaredTypes as Feature<E>>::PRESENT
 }
 
-/// Pinning the declared types of a plan, and holding apply to the pins.
+/// Pinning the declared types of a plan, holding apply to the pins, and
+/// validating what the plan does to a domain.
 #[allow(async_fn_in_trait)]
 pub(crate) trait Feature<E: crate::emission::Engine + PlanningDialect> {
     const PRESENT: bool;
@@ -133,6 +167,45 @@ pub(crate) trait Feature<E: crate::emission::Engine + PlanningDialect> {
         ids: &IdsFile,
         changes: &ChangeSet,
     ) -> anyhow::Result<DeclaredTypes>;
+
+    /// What a tightened domain validates, and a refusal where the engine would
+    /// refuse (DEC-1635.8). `None` when no domain in the plan gains a check or
+    /// `NOT NULL`, so a plan without one reports nothing new, and `None` from an
+    /// engine with no domain.
+    async fn check_domain_alterations(
+        dialect: &E,
+        conn: &mut Conn,
+        changes: &ChangeSet,
+        stored: &IdsFile,
+    ) -> anyhow::Result<Option<ConnectedCheck>>;
+
+    /// The `NOT VALID` checks of the domains standing in the database. The
+    /// pipeline asks only when the base holds a domain.
+    ///
+    /// An engine with domains and no step to read their checks must refuse:
+    /// that is not "none stand".
+    async fn standing_not_valid_domain_checks(
+        dialect: &E,
+        conn: &mut Conn,
+    ) -> anyhow::Result<Vec<StandingNotValid>>;
+
+    /// Vets the `CHECK` and `DEFAULT` code of the domains the plan declares on
+    /// the resolver's scratch, before the plan is sealed (DEC-2309.1). The
+    /// verdict is returned for neutral code to act on, since a refusal ends the
+    /// plan with a finding and the scratch has to be confirmed gone first.
+    ///
+    /// `NotAsked` when the plan declares no domain code, and always from an
+    /// engine with no domain; an engine with no step to vet declared code
+    /// refuses it.
+    async fn declared_domain_code(
+        dialect: &E,
+        scratch: Option<&mut crate::resolution::Entry<'_>>,
+        conn: &mut Conn,
+        target: &crate::db::Target,
+        project: &pbps_config::Project,
+        desired: pbps_diff::Side<'_>,
+        changes: &ChangeSet,
+    ) -> anyhow::Result<DomainCode>;
 }
 
 /// Dispatches [`Feature::physical_defaults`] from a concrete `dialect` value.
@@ -202,6 +275,57 @@ pub(crate) async fn declared_types<E: Features>(
         changes,
     )
     .await
+}
+
+/// Dispatches [`Feature::check_domain_alterations`] from a concrete `dialect`
+/// value.
+pub(crate) async fn check_domain_alterations<E: Features>(
+    dialect: &E,
+    conn: &mut Conn,
+    changes: &ChangeSet,
+    stored: &IdsFile,
+) -> anyhow::Result<Option<ConnectedCheck>> {
+    E::DeclaredTypes::check_domain_alterations(dialect, conn, changes, stored).await
+}
+
+/// Dispatches [`Feature::standing_not_valid_domain_checks`] from a concrete
+/// `dialect` value.
+pub(crate) async fn standing_not_valid_domain_checks<E: Features>(
+    dialect: &E,
+    conn: &mut Conn,
+) -> anyhow::Result<Vec<StandingNotValid>> {
+    E::DeclaredTypes::standing_not_valid_domain_checks(dialect, conn).await
+}
+
+/// Dispatches [`Feature::declared_domain_code`] from a concrete `dialect`
+/// value.
+pub(crate) async fn declared_domain_code<E: Features>(
+    dialect: &E,
+    scratch: Option<&mut crate::resolution::Entry<'_>>,
+    conn: &mut Conn,
+    target: &crate::db::Target,
+    project: &pbps_config::Project,
+    desired: pbps_diff::Side<'_>,
+    changes: &ChangeSet,
+) -> anyhow::Result<DomainCode> {
+    E::DeclaredTypes::declared_domain_code(
+        dialect, scratch, conn, target, project, desired, changes,
+    )
+    .await
+}
+
+/// Whether the plan gives a domain a check or NOT NULL it did not have: the
+/// change whose scan `check_domain_alterations` reports.
+fn tightens_a_domain(changes: &ChangeSet) -> bool {
+    changes.changes.iter().any(|p| {
+        matches!(
+            p.change,
+            pbps_model::Change::TypeValue(pbps_model::TypeValueChange::AlterDomain {
+                half: pbps_model::DomainHalf::Tighten,
+                ..
+            })
+        )
+    })
 }
 
 /// What an engine with no step for declared types holds planning to: it refuses,
@@ -319,7 +443,7 @@ impl Feature<pbps_pg::Postgres> for Postgres {
     /// Seals the pins, reads what a tightened domain validates, and defers
     /// declared domain code to apply.
     async fn declared_types(
-        _dialect: &pbps_pg::Postgres,
+        dialect: &pbps_pg::Postgres,
         conn: &mut Conn,
         read_back: &Schema,
         recorded_ids: &IdsFile,
@@ -328,7 +452,8 @@ impl Feature<pbps_pg::Postgres> for Postgres {
         changes: &ChangeSet,
     ) -> anyhow::Result<DeclaredTypes> {
         let pins = pbps_pg::type_refs::declared::seal(read_back, recorded_ids, declared, ids);
-        let validation = check_domain_alterations(conn, changes, recorded_ids).await?;
+        let validation =
+            Self::check_domain_alterations(dialect, conn, changes, recorded_ids).await?;
         let deferred_domain_code = pins
             .iter()
             .any(|pin| {
@@ -345,6 +470,100 @@ impl Feature<pbps_pg::Postgres> for Postgres {
             pins,
             validation,
             deferred_domain_code,
+        })
+    }
+
+    /// Lists the tables each tightened domain validates, and refuses where
+    /// PostgreSQL would (DEC-1635.8). Planning asks it and apply asks it again.
+    async fn check_domain_alterations(
+        _dialect: &pbps_pg::Postgres,
+        conn: &mut Conn,
+        changes: &ChangeSet,
+        stored: &IdsFile,
+    ) -> anyhow::Result<Option<ConnectedCheck>> {
+        if !tightens_a_domain(changes) {
+            return Ok(None);
+        }
+        let tightened = pbps_pg::domain_alter::census(conn, changes, stored)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let message = tightened
+            .scans
+            .iter()
+            .map(|(domain, tables)| {
+                if tables.is_empty() {
+                    format!("{} validates no table (no column uses it)", domain.shown())
+                } else {
+                    format!(
+                        "{} validates every row of {} under a lock held to commit",
+                        domain.shown(),
+                        tables.join(", ")
+                    )
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        Ok(Some(ConnectedCheck {
+            name: "domain-validation",
+            engine: "PostgreSQL",
+            status: "listed",
+            message,
+        }))
+    }
+
+    /// Reads the `NOT VALID` checks of the domains standing in the database.
+    ///
+    /// PostgreSQL has them.
+    async fn standing_not_valid_domain_checks(
+        _dialect: &pbps_pg::Postgres,
+        conn: &mut Conn,
+    ) -> anyhow::Result<Vec<StandingNotValid>> {
+        Ok(pbps_pg::domain_alter::not_valid(conn)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+            .into_iter()
+            .map(|found| StandingNotValid {
+                domain: found.domain,
+                check: found.check,
+                remedy: found.remedy,
+            })
+            .collect())
+    }
+
+    /// Vets the code on the scratch, when the plan declares some and there is a
+    /// scratch to vet it on.
+    async fn declared_domain_code(
+        _dialect: &pbps_pg::Postgres,
+        scratch: Option<&mut crate::resolution::Entry<'_>>,
+        conn: &mut Conn,
+        target: &crate::db::Target,
+        project: &pbps_config::Project,
+        desired: pbps_diff::Side<'_>,
+        changes: &ChangeSet,
+    ) -> anyhow::Result<DomainCode> {
+        use crate::resolution::domain::{Verdict, needed, vet};
+        // The declared domain `CHECK` and `DEFAULT` code is vetted on the
+        // resolver's scratch before the plan is sealed: PostgreSQL has domains.
+        let Some(entry) = scratch.filter(|_| needed(changes)) else {
+            return Ok(DomainCode::NotAsked);
+        };
+        Ok(match vet(entry, conn, target, project, desired).await {
+            Verdict::Passed => DomainCode::Passed(ConnectedCheck {
+                name: "declared-domain-code",
+                engine: "PostgreSQL",
+                status: "checked",
+                message: "Declared domain CHECK and DEFAULT code passed the advisory scratch vet; apply repeats its own in-transaction vet.".into(),
+            }),
+            Verdict::Refused(finding) => DomainCode::Refused(finding),
+            Verdict::Unavailable(finding) => DomainCode::Unavailable {
+                row: ConnectedCheck {
+                    name: "declared-domain-code",
+                    engine: "PostgreSQL",
+                    status: "deferred",
+                    message: "Scratch could not answer the advisory domain-code vet; apply vets CHECK and DEFAULT code in its transaction.".into(),
+                },
+                finding,
+            },
         })
     }
 }
@@ -418,6 +637,39 @@ impl Feature<pbps_mssql::Mssql> for Mssql {
             changes,
         )?;
         Ok(DeclaredTypes::default())
+    }
+
+    /// SQL Server has no domain.
+    async fn check_domain_alterations(
+        _dialect: &pbps_mssql::Mssql,
+        _conn: &mut Conn,
+        _changes: &ChangeSet,
+        _stored: &IdsFile,
+    ) -> anyhow::Result<Option<ConnectedCheck>> {
+        Ok(None)
+    }
+
+    /// Reads the `NOT VALID` checks of the domains standing in the database.
+    ///
+    /// SQL Server has no domains, so it answers none.
+    async fn standing_not_valid_domain_checks(
+        _dialect: &pbps_mssql::Mssql,
+        _conn: &mut Conn,
+    ) -> anyhow::Result<Vec<StandingNotValid>> {
+        Ok(Vec::new())
+    }
+
+    /// SQL Server has no domains.
+    async fn declared_domain_code(
+        _dialect: &pbps_mssql::Mssql,
+        _scratch: Option<&mut crate::resolution::Entry<'_>>,
+        _conn: &mut Conn,
+        _target: &crate::db::Target,
+        _project: &pbps_config::Project,
+        _desired: pbps_diff::Side<'_>,
+        _changes: &ChangeSet,
+    ) -> anyhow::Result<DomainCode> {
+        Ok(DomainCode::NotAsked)
     }
 }
 
@@ -504,6 +756,49 @@ impl Feature<pbps_sqlite::dialect::Sqlite> for Sqlite {
         )?;
         Ok(DeclaredTypes::default())
     }
+
+    /// Does not exist on this engine: SQLite has no domains; refuses if a plan
+    /// tightens one.
+    async fn check_domain_alterations(
+        _dialect: &pbps_sqlite::dialect::Sqlite,
+        _conn: &mut Conn,
+        changes: &ChangeSet,
+        _stored: &IdsFile,
+    ) -> anyhow::Result<Option<ConnectedCheck>> {
+        refuse_if(tightens_a_domain(changes), "SQLite has no domains to alter")?;
+        Ok(None)
+    }
+
+    /// Refused: the engine has no step to read a domain's checks, which is not
+    /// "none stand".
+    async fn standing_not_valid_domain_checks(
+        dialect: &pbps_sqlite::dialect::Sqlite,
+        _conn: &mut Conn,
+    ) -> anyhow::Result<Vec<StandingNotValid>> {
+        anyhow::bail!(
+            "{} has no step that reads the NOT VALID checks of its domains",
+            dialect.name()
+        )
+    }
+
+    /// `NotAsked`, after refusing the declared domain code that
+    /// `resolution::domain::needed` selects.
+    async fn declared_domain_code(
+        dialect: &pbps_sqlite::dialect::Sqlite,
+        _scratch: Option<&mut crate::resolution::Entry<'_>>,
+        _conn: &mut Conn,
+        _target: &crate::db::Target,
+        _project: &pbps_config::Project,
+        _desired: pbps_diff::Side<'_>,
+        changes: &ChangeSet,
+    ) -> anyhow::Result<DomainCode> {
+        anyhow::ensure!(
+            !crate::resolution::domain::needed(changes),
+            "{} has no step that vets the CHECK and DEFAULT code of a declared domain",
+            dialect.name()
+        );
+        Ok(DomainCode::NotAsked)
+    }
 }
 
 #[cfg(test)]
@@ -513,11 +808,16 @@ mod tests {
     use pbps_config::DialectName;
     use pbps_db::Driver;
     use pbps_model::{
-        Change, DomainHalf, PlanBaseline, PlanOrigin, PlannedChange, TypeRef, TypeValueChange,
-        UidKind,
+        Change, DomainHalf, PlanBaseline, PlanOrigin, PlannedChange, TypeChange, TypeRef,
+        TypeValueChange, UidKind,
     };
 
     const UNPINNED: &str = "plan has no declared type pin for uid";
+    const SQLITE_SCAN: &str = "SQLite has no domains to alter";
+    const SQLITE_STANDING: &str =
+        "sqlite has no step that reads the NOT VALID checks of its domains";
+    const SQLITE_CODE: &str =
+        "sqlite has no step that vets the CHECK and DEFAULT code of a declared domain";
     const SQLITE_PINS: &str =
         "SQLite declares no types, so a plan carrying declared-type pins was not built for it";
     const SQLITE_STATEMENT: &str =
@@ -606,6 +906,17 @@ mod tests {
         plan
     }
 
+    fn project() -> pbps_config::Project {
+        pbps_config::Project {
+            root: std::path::PathBuf::from("."),
+            config: pbps_config::Config::parse(
+                "dialect: postgres\n",
+                std::path::Path::new("pbps.yml"),
+            )
+            .expect("config"),
+        }
+    }
+
     /// Checks, before the probes, a plan holding `pins` over a recorded scope
     /// that requires `required`.
     fn replay<E: Features>(
@@ -614,14 +925,7 @@ mod tests {
         pins: &[DeclaredTypePin],
         required: &[Uid],
     ) -> anyhow::Result<()> {
-        let project = pbps_config::Project {
-            root: std::path::PathBuf::from("."),
-            config: pbps_config::Config::parse(
-                "dialect: postgres\n",
-                std::path::Path::new("pbps.yml"),
-            )
-            .expect("config"),
-        };
+        let project = project();
         let target = crate::db::target_from_connection("unused.db", Driver::Sqlite);
         let plan = saved(pins);
         let managed = crate::pins::Managed {
@@ -693,6 +997,76 @@ mod tests {
             &IdsFile::default(),
             declared,
             ids,
+            changes,
+        ))
+    }
+
+    /// A plan creating a domain whose only code, if any, is `default`.
+    fn creating(default: Option<&str>) -> ChangeSet {
+        ChangeSet {
+            changes: vec![PlannedChange::new(Change::Type(TypeChange::CreateType {
+                uid: type_uid(),
+                name: type_name(),
+                definition: Box::new(domain(default, None)),
+            }))],
+        }
+    }
+
+    /// Asks, as apply does, what the domains `changes` tightens validate.
+    fn scanned<E: Features>(
+        dialect: &E,
+        conn: &mut Conn,
+        changes: &ChangeSet,
+    ) -> anyhow::Result<Option<ConnectedCheck>> {
+        now(check_domain_alterations(
+            dialect,
+            conn,
+            changes,
+            &IdsFile::default(),
+        ))
+    }
+
+    fn standing<E: Features>(
+        dialect: &E,
+        conn: &mut Conn,
+    ) -> anyhow::Result<Vec<StandingNotValid>> {
+        now(standing_not_valid_domain_checks(dialect, conn))
+    }
+
+    /// Asks for the vet of the code `changes` declares, handing over a scratch
+    /// entry when `scratched`.
+    fn vetted<E: Features>(
+        dialect: &E,
+        conn: &mut Conn,
+        changes: &ChangeSet,
+        scratched: bool,
+    ) -> anyhow::Result<DomainCode> {
+        let project = project();
+        let target = crate::db::target_from_connection("unused.db", Driver::Sqlite);
+        let selection = pbps_config::resolver::ResolverSelection {
+            name: "local".into(),
+            source: pbps_config::resolver::SelectionSource::Cli,
+            profile: pbps_config::resolver::ResolverProfile::Server {
+                same_instance: None,
+                url_env: "PBPS_UNUSED".into(),
+                standard: None,
+                externals: None,
+                outside_writes: Default::default(),
+            },
+            status: pbps_config::resolver::SelectionStatus::NotAcquired,
+        };
+        let mut entry = crate::resolution::Entry::new(&selection, &project, &target);
+        let (schema, ids) = (Schema::default(), IdsFile::default());
+        now(declared_domain_code(
+            dialect,
+            scratched.then_some(&mut entry),
+            conn,
+            &target,
+            &project,
+            pbps_diff::Side {
+                schema: &schema,
+                ids: &ids,
+            },
             changes,
         ))
     }
@@ -909,5 +1283,115 @@ mod tests {
     #[test]
     fn sqlite_refuses_to_plan_a_declared_type_or_a_tightened_domain() {
         refuses_what_it_cannot_pin(&pbps_sqlite::dialect::Sqlite::default(), "sqlite");
+    }
+
+    #[test]
+    fn postgres_does_not_pass_a_tightened_domain_it_cannot_scan() {
+        let postgres = pbps_pg::Postgres::new();
+        let (_tmp, mut conn) = TempDb::create();
+        // The connection holds no PostgreSQL catalog.
+        scanned(&postgres, &mut conn, &altering(DomainHalf::Tighten))
+            .expect_err("an unread domain is not one that validates nothing");
+        // Negative: a plan that tightens nothing reads nothing and reports no row.
+        for changes in [altering(DomainHalf::Loosen), ChangeSet::default()] {
+            let row = scanned(&postgres, &mut conn, &changes).expect("nothing to scan");
+            assert!(row.is_none(), "{row:?}");
+        }
+    }
+
+    #[test]
+    fn postgres_does_not_report_unread_standing_checks_as_none() {
+        let (_tmp, mut conn) = TempDb::create();
+        standing(&pbps_pg::Postgres::new(), &mut conn)
+            .expect_err("an unreadable catalog is not one without NOT VALID checks");
+    }
+
+    #[test]
+    fn postgres_vets_domain_code_only_with_a_scratch_and_defers_one_it_cannot_ask() {
+        let postgres = pbps_pg::Postgres::new();
+        let (_tmp, mut conn) = TempDb::create();
+        // The connection has no PostgreSQL identity, so the scratch cannot answer.
+        let answer = vetted(&postgres, &mut conn, &creating(Some("1")), true)
+            .expect("an unanswered vet is a verdict, not an error");
+        let DomainCode::Unavailable { row, finding } = answer else {
+            panic!("an unanswered vet must not pass or refuse the code");
+        };
+        assert_eq!(
+            (row.name, row.engine, row.status),
+            ("declared-domain-code", "PostgreSQL", "deferred")
+        );
+        assert_eq!(
+            row.message,
+            "Scratch could not answer the advisory domain-code vet; apply vets CHECK and DEFAULT \
+             code in its transaction."
+        );
+        assert!(finding.is_some(), "the default policy warns");
+        // Negative: without a scratch, or without code, nothing is asked.
+        for (changes, scratched) in [
+            (creating(Some("1")), false),
+            (creating(None), true),
+            (ChangeSet::default(), true),
+        ] {
+            let answer = vetted(&postgres, &mut conn, &changes, scratched).expect("not asked");
+            assert!(matches!(answer, DomainCode::NotAsked));
+        }
+    }
+
+    #[test]
+    fn sql_server_answers_every_domain_question_with_nothing() {
+        let mssql = pbps_mssql::Mssql;
+        let (_tmp, mut conn) = TempDb::create();
+        let row = scanned(&mssql, &mut conn, &altering(DomainHalf::Tighten))
+            .expect("apply passes a tightened domain");
+        assert!(row.is_none(), "{row:?}");
+        assert!(
+            standing(&mssql, &mut conn)
+                .expect("no check stands")
+                .is_empty()
+        );
+        for scratched in [false, true] {
+            let answer = vetted(&mssql, &mut conn, &creating(Some("1")), scratched)
+                .expect("no code is vetted");
+            assert!(matches!(answer, DomainCode::NotAsked));
+        }
+    }
+
+    #[test]
+    fn sqlite_refuses_to_apply_a_tightened_domain() {
+        let sqlite = pbps_sqlite::dialect::Sqlite::default();
+        let (_tmp, mut conn) = TempDb::create();
+        let refusal = scanned(&sqlite, &mut conn, &altering(DomainHalf::Tighten))
+            .expect_err("a tightened domain cannot be scanned");
+        assert_eq!(refusal.to_string(), SQLITE_SCAN);
+        // Negative: loosening, or changing nothing, passes without a row.
+        for changes in [altering(DomainHalf::Loosen), ChangeSet::default()] {
+            let row = scanned(&sqlite, &mut conn, &changes).expect("nothing to scan");
+            assert!(row.is_none(), "{row:?}");
+        }
+    }
+
+    #[test]
+    fn sqlite_refuses_the_standing_domain_check_question_rather_than_answer_none() {
+        let (_tmp, mut conn) = TempDb::create();
+        let refusal = standing(&pbps_sqlite::dialect::Sqlite::default(), &mut conn)
+            .expect_err("an unasked question is not one without NOT VALID checks");
+        assert_eq!(refusal.to_string(), SQLITE_STANDING);
+    }
+
+    #[test]
+    fn sqlite_refuses_declared_domain_code_with_or_without_a_scratch() {
+        let sqlite = pbps_sqlite::dialect::Sqlite::default();
+        let (_tmp, mut conn) = TempDb::create();
+        for scratched in [false, true] {
+            let Err(refusal) = vetted(&sqlite, &mut conn, &creating(Some("1")), scratched) else {
+                panic!("code nothing can vet must be refused");
+            };
+            assert_eq!(refusal.to_string(), SQLITE_CODE);
+        }
+        // Negative: a domain with no code, and an empty plan, are not vetted.
+        for changes in [creating(None), ChangeSet::default()] {
+            let answer = vetted(&sqlite, &mut conn, &changes, false).expect("no code to vet");
+            assert!(matches!(answer, DomainCode::NotAsked));
+        }
     }
 }

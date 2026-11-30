@@ -779,16 +779,6 @@ impl PlanSession for pbps_mssql::Mssql {
         pbps_diff::Screen::Catalog
     }
 
-    /// Reads the `NOT VALID` checks of the domains standing in the database.
-    ///
-    /// SQL Server has no domains, so it answers none.
-    async fn standing_not_valid_domain_checks(
-        &self,
-        _conn: &mut Conn,
-    ) -> anyhow::Result<Vec<StandingNotValid>> {
-        Ok(Vec::new())
-    }
-
     async fn seal_plan_type_review(
         &self,
         _conn: &mut Conn,
@@ -1066,18 +1056,6 @@ impl PlanSession for pbps_mssql::Mssql {
         })
     }
 
-    /// SQL Server has no domains.
-    async fn declared_domain_code(
-        &self,
-        _scratch: Option<&mut crate::resolution::Entry<'_>>,
-        _conn: &mut Conn,
-        _target: &crate::db::Target,
-        _project: &pbps_config::Project,
-        _desired: pbps_diff::Side<'_>,
-        _changes: &ChangeSet,
-    ) -> anyhow::Result<DomainCode> {
-        Ok(DomainCode::NotAsked)
-    }
     /// SQL Server has no tool that creates partitions for a parent, and no
     /// partitioned table in this model.
     async fn maintained_partitions(
