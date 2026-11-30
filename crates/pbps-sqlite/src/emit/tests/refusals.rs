@@ -128,54 +128,56 @@ fn what_sqlite_cannot_change_in_place_is_the_rebuilds() {
     }
 }
 
-/// A trigger is read and compared (#3093). A change to one writes no
-/// statement and says so, naming it: never a view's statement, and nothing left
-/// to fail at apply.
+/// What validation refuses of a trigger, the emitter writes no statement for,
+/// and the answer names it.
 #[test]
-fn creating_changing_or_dropping_a_trigger_is_refused_as_not_built_naming_it() {
+fn a_trigger_validation_refuses_writes_no_statement_and_is_named() {
     let id = ModuleId::Trigger {
         on: pbps_model::ObjectName::new("main", "t"),
         name: "g".into(),
     };
-    let module = || {
+    let module = |definition: &str| {
         Box::new(Module {
             kind: ModuleKind::Trigger,
             description: None,
             options: Default::default(),
-            definition: "AFTER INSERT ON t BEGIN SELECT 1; END".into(),
+            definition: definition.into(),
         })
     };
-    for (doing, change) in [
-        (
-            "creating",
+    // A second statement after the closing `END`, and another table than `on:`.
+    for definition in [
+        "AFTER INSERT ON t BEGIN SELECT 1; END; DELETE FROM t",
+        "AFTER INSERT ON u BEGIN SELECT 1; END",
+    ] {
+        for change in [
             ModuleChange::CreateModule {
                 id: id.clone(),
-                module: module(),
+                module: module(definition),
             },
-        ),
-        (
-            "changing",
             ModuleChange::AlterModule {
                 id: id.clone(),
-                module: module(),
+                module: module(definition),
             },
-        ),
-        (
-            "dropping",
-            ModuleChange::DropModule {
-                id: id.clone(),
-                kind: ModuleKind::Trigger,
-            },
-        ),
-    ] {
-        match statements(&Sqlite::default(), Change::Module(change)) {
-            Err(DialectError::NotBuilt {
-                dialect: "sqlite",
-                part,
-            }) => assert!(part.contains(doing) && part.contains("main.t.g"), "{part}"),
-            other => panic!("{doing}: {other:?}"),
+        ] {
+            let refused = statements(&Sqlite::default(), Change::Module(change))
+                .expect_err(definition)
+                .to_string();
+            assert!(refused.contains("main.t.g"), "{refused}");
         }
     }
+    // Negative: the same change with a definition of its own table is written.
+    let created = statements(
+        &Sqlite::default(),
+        Change::Module(ModuleChange::CreateModule {
+            id: id.clone(),
+            module: module("AFTER INSERT ON t BEGIN SELECT 1; END\n"),
+        }),
+    )
+    .expect("a statement");
+    assert_eq!(
+        sql_text(&created),
+        ["CREATE TRIGGER main.\"g\" AFTER INSERT ON t BEGIN SELECT 1; END;"]
+    );
 }
 
 #[test]

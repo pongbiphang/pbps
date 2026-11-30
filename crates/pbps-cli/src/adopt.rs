@@ -474,7 +474,10 @@ pub(crate) fn leave_out_what_validate_refuses(pulled: &mut Pulled, dialect: &dyn
         .modules
         .iter()
         .filter_map(|(id, module)| {
-            let why = rendered(dialect.validate_module(id, module));
+            // In the schema, as `validate` asks: a SQLite trigger is also held
+            // to what it is on (DEC-3093.7), and one that fails there is this
+            // module's alone to leave out.
+            let why = rendered(dialect.validate_module_in_schema(id, module, schema));
             (!why.is_empty()).then(|| (id.clone(), module.kind, why.join("; ")))
         })
         .collect();
@@ -1199,6 +1202,53 @@ mod tests {
 
     fn pg() -> Box<dyn Dialect> {
         Box::new(pbps_pg::Postgres::new())
+    }
+
+    /// A trigger `validate` refuses only against the schema, here an
+    /// `UPDATE OF` a column its table lacks, is left out alone, as any refused
+    /// module is: it does not reach `check_staged` and refuse the whole
+    /// adoption (DEC-3093.7).
+    #[test]
+    fn a_trigger_refused_against_its_table_is_left_out_alone_and_named() {
+        let trigger = |name: &str, definition: &str| {
+            (
+                pbps_model::ModuleId::Trigger {
+                    on: pbps_model::ObjectName::new("main", "t"),
+                    name: name.into(),
+                },
+                pbps_model::Module {
+                    kind: pbps_model::ModuleKind::Trigger,
+                    description: None,
+                    options: Default::default(),
+                    definition: definition.to_owned(),
+                },
+            )
+        };
+        let mut t = pbps_model::Table::default();
+        t.columns.insert(
+            "a".into(),
+            pbps_model::Column::new("integer".parse().expect("a type")),
+        );
+        let mut pulled = Pulled::default();
+        pulled.schema.tables.insert(TableName::new("main", "t"), t);
+        for (id, module) in [
+            trigger("kept", "AFTER UPDATE OF a ON t BEGIN SELECT 1; END"),
+            trigger("watches", "AFTER UPDATE OF zz ON t BEGIN SELECT 1; END"),
+        ] {
+            pulled.schema.modules.insert(id, module);
+        }
+        leave_out_what_validate_refuses(&mut pulled, &pbps_sqlite::dialect::Sqlite::default());
+        let names: Vec<&str> = pulled.schema.modules.keys().map(|id| id.name()).collect();
+        assert_eq!(names, ["kept"]);
+        assert_eq!(pulled.schema.tables.len(), 1);
+        let [left] = pulled.unmanaged_modules.as_slice() else {
+            panic!("{:?}", pulled.unmanaged_modules);
+        };
+        assert!(
+            left.why.contains("main.t.watches") && left.why.contains("UPDATE OF zz"),
+            "{}",
+            left.why
+        );
     }
 
     #[test]

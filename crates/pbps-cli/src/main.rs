@@ -3872,7 +3872,7 @@ fn declaration_problems_with_sources(
         }
     }
     for (name, module) in modules {
-        for e in dialect.validate_module(name, module) {
+        for e in dialect.validate_module_in_schema(name, module, schema) {
             out.push((
                 "dialect.rejected",
                 format!("{name}: {e}", name = name.shown()),

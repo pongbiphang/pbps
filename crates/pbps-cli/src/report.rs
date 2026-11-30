@@ -2364,8 +2364,15 @@ pub fn describe(c: &Change) -> String {
         Change::Index(IndexChange::DropIndex { name, .. }) => {
             format!("- index {name}", name = name.shown(),)
         }
+        // A new trigger acts without being asked, on every engine, so its line
+        // says so (#3093, design §7).
         Change::Module(ModuleChange::CreateModule { module, .. }) => {
-            format!("+ create {}", module.kind)
+            let runs = if module.kind == pbps_model::ModuleKind::Trigger {
+                " (runs on writes to its table or view from now on)"
+            } else {
+                ""
+            };
+            format!("+ create {}{runs}", module.kind)
         }
         // "restate", not "alter": the whole definition is sent, which is what
         // `CREATE OR ALTER` does and what the reviewer is approving.
@@ -2765,6 +2772,49 @@ mod tests {
         let clean = drift(&report);
         assert!(clean.contains("No drift"));
         assert!(!clean.contains("Three ways out"));
+    }
+
+    #[test]
+    fn a_created_triggers_line_says_it_runs_on_writes_and_no_other_line_does() {
+        use pbps_model::{Change, Module, ModuleChange, ModuleId, ModuleKind};
+        let id: ModuleId = ModuleId::Trigger {
+            on: "app.t".parse().unwrap(),
+            name: "g".into(),
+        };
+        let module = |kind| {
+            Box::new(Module {
+                kind,
+                description: None,
+                definition: "x".into(),
+                options: Default::default(),
+            })
+        };
+        let created = |kind| {
+            super::describe(&Change::Module(ModuleChange::CreateModule {
+                id: id.clone(),
+                module: module(kind),
+            }))
+        };
+        assert_eq!(
+            created(ModuleKind::Trigger),
+            "+ create trigger (runs on writes to its table or view from now on)"
+        );
+        // Negative: another kind's create, and a trigger restated or dropped.
+        assert_eq!(created(ModuleKind::View), "+ create view");
+        assert_eq!(
+            super::describe(&Change::Module(ModuleChange::AlterModule {
+                id: id.clone(),
+                module: module(ModuleKind::Trigger),
+            })),
+            "~ restate trigger"
+        );
+        assert_eq!(
+            super::describe(&Change::Module(ModuleChange::DropModule {
+                id: id.clone(),
+                kind: ModuleKind::Trigger,
+            })),
+            "- drop trigger"
+        );
     }
 
     #[test]

@@ -13,7 +13,7 @@ use pbps_model::physical_sources::{PhysicalSources, Source};
 use pbps_model::plan_names::At;
 use pbps_model::{
     Change, ChangeSet, ColumnChange as CC, ColumnRef, ConstraintChange as KC, IndexChange,
-    ModuleChange as MC, ModuleKind, ObjectLocalName, TableChange, TableName,
+    ModuleChange as MC, ModuleKind, ObjectLocalName, Schema, TableChange, TableName,
 };
 
 use super::{
@@ -178,9 +178,17 @@ struct State<'a> {
 /// `sources` against `inventory`, clearing blockers removed earlier in the
 /// plan, refusing rebuild-requiring/unsupported changes, and treating absent
 /// targets and unreadable/missing metadata as errors.
+///
+/// A trigger the `recorded` schema declares blocks nothing here: the differ
+/// refuses one left naming a removed name (DEC-3093.6), the plan takes down and
+/// makes again the ones DEC-3093.5 says, and the engine itself and the
+/// rehearsal answer for the rest.
+/// What blocks is a trigger nobody declares, which this plan can neither edit
+/// nor make again.
 pub fn drop_blockers(
     inventory: &Inventory,
     sources: &PhysicalSources<'_>,
+    recorded: &Schema,
 ) -> Result<Vec<DropReport>, DbError> {
     let changes = sources.names().changes();
     let mut has_inspect = false;
@@ -209,7 +217,12 @@ pub fn drop_blockers(
                     .unwrap_or_else(|_| sql.to_owned());
                 views.push((entry.name.clone(), Some(body)));
             }
-            EntryKind::Trigger => triggers.push((entry, require_stored_sql(entry)?)),
+            EntryKind::Trigger => {
+                let sql = require_stored_sql(entry)?;
+                if !super::declares_trigger(recorded, &entry.name) {
+                    triggers.push((entry, sql));
+                }
+            }
             EntryKind::Table | EntryKind::Index => {}
         }
     }

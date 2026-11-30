@@ -1254,6 +1254,54 @@ pub(crate) fn trigger_on(definition: &str) -> Option<TriggerOn> {
     on_clause(&mut p)
 }
 
+/// When a trigger runs, as the head of its definition says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Timing {
+    /// Written, or left out: SQLite's default.
+    Before,
+    After,
+    InsteadOf,
+}
+
+/// The head of a trigger's definition:
+/// `[BEFORE | AFTER | INSTEAD OF] event [OF column, ..] ON ..`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TriggerHead {
+    pub timing: Timing,
+    /// The columns of `UPDATE OF`, unquoted; empty without that clause.
+    pub update_of: Vec<String>,
+}
+
+/// The head of a trigger's definition, up to its `ON`. `None` for a text that
+/// does not start that way, which the engine refuses too.
+pub(crate) fn trigger_head(definition: &str) -> Option<TriggerHead> {
+    let mut p = Parser::lexed("", definition, true).ok()?;
+    let timing = if p.eat_word("after") {
+        Timing::After
+    } else if p.eat_word("instead") {
+        p.expect_word("of").ok()?;
+        Timing::InsteadOf
+    } else {
+        p.eat_word("before");
+        Timing::Before
+    };
+    let mut update_of = Vec::new();
+    if p.eat_word("update") {
+        if p.eat_word("of") {
+            loop {
+                update_of.push(p.name("a column's name").ok()?);
+                if !p.eat_punct(',') {
+                    break;
+                }
+            }
+        }
+    } else if !(p.eat_word("insert") || p.eat_word("delete")) {
+        return None;
+    }
+    p.expect_word("on").ok()?;
+    Some(TriggerHead { timing, update_of })
+}
+
 /// [`trigger_on`] from the parser's cursor.
 fn on_clause(p: &mut Parser<'_>) -> Option<TriggerOn> {
     let mut depth = 0usize;

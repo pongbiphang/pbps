@@ -117,7 +117,8 @@ impl Dialect for Sqlite {
     }
 
     /// The views a change leaves invalid, which SQLite then refuses to rename
-    /// or drop a column beside (see `ordering`).
+    /// or drop a column beside, and the triggers that cannot stand beside the
+    /// change (see `ordering`).
     fn schema_bound_teardown(
         &self,
         base: &pbps_model::Schema,
@@ -125,6 +126,21 @@ impl Dialect for Sqlite {
         changes: &[Change],
     ) -> std::collections::BTreeSet<ModuleId> {
         ordering::teardown(base, declared, changes)
+    }
+
+    fn stale_names(
+        &self,
+        base: &pbps_model::Schema,
+        declared: &pbps_model::Schema,
+        changes: &[Change],
+    ) -> Vec<pbps_dialect::StaleName> {
+        ordering::stale_names(base, declared, changes)
+    }
+
+    /// A trigger made again around a change is not a drop anyone asked for
+    /// (design §7 of #3093).
+    fn ungates_a_restated_trigger(&self) -> bool {
+        true
     }
 
     fn engine_effects(
@@ -181,6 +197,16 @@ impl Dialect for Sqlite {
 
     fn validate_module(&self, id: &ModuleId, module: &Module) -> Vec<DialectError> {
         validate::module(id, module)
+    }
+
+    /// A trigger is also held to what it is on: the timing and `UPDATE OF`.
+    fn validate_module_in_schema(
+        &self,
+        id: &ModuleId,
+        module: &Module,
+        schema: &pbps_model::Schema,
+    ) -> Vec<DialectError> {
+        validate::module_in_schema(id, module, schema)
     }
 
     fn validate_role(

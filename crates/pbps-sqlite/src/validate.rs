@@ -4,9 +4,9 @@
 //! Three words for a refusal, as the other dialects use them. `Unsupported`:
 //! SQLite has no such thing (each one is shown to be a syntax error, or to be
 //! absent, on the engine). `NotBuilt`: valid SQLite that version 0 does not
-//! build yet (generated columns, collation, expression indexes, declared
-//! rows, and changing a trigger, which the emitter says). `Invalid`: SQLite
-//! has the feature and the declaration uses it wrongly. Valid SQLite refused on
+//! build yet (generated columns, collation, expression indexes and declared
+//! rows). `Invalid`: SQLite has the feature and the declaration uses it
+//! wrongly. Valid SQLite refused on
 //! purpose is listed as a gap in DEC-2950.2 and pinned by a test that names it.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -638,6 +638,64 @@ pub fn module(id: &ModuleId, module: &Module) -> Vec<DialectError> {
             found
         }
     }
+}
+
+/// What [`module`] cannot see of a trigger: what the schema holds under `on:`.
+/// SQLite takes `INSTEAD OF` only on a view and `BEFORE` and `AFTER` only on a
+/// table (#3158), and takes an `UPDATE OF` column the table does not have, with
+/// a trigger that then never fires for it (both measured). A view's columns are
+/// not in the model, so its `UPDATE OF` list is not checked. A target the
+/// schema does not declare is the shared name check's to report.
+#[must_use]
+pub fn module_in_schema(id: &ModuleId, module: &Module, schema: &Schema) -> Vec<DialectError> {
+    let mut found = self::module(id, module);
+    let (ModuleKind::Trigger, Some(on)) = (module.kind, id.attached_to()) else {
+        return found;
+    };
+    let Some(head) = text::trigger_head(&module.definition) else {
+        return found;
+    };
+    let shown = id.shown().to_string();
+    let table = schema
+        .tables
+        .get(&TableName::new(on.schema.clone(), on.name.clone()));
+    let on_a_view = schema.modules.iter().any(|(other, m)| {
+        m.kind == ModuleKind::View && other.referenced_name().as_ref() == Some(on)
+    });
+    let instead = head.timing == text::Timing::InsteadOf;
+    if instead && table.is_some() {
+        found.push(invalid(format!(
+            "the trigger `{shown}` is `INSTEAD OF` and is on the table `{}`; SQLite takes \
+             `INSTEAD OF` only on a view",
+            on.shown()
+        )));
+    }
+    if !instead && on_a_view {
+        found.push(invalid(format!(
+            "the trigger `{shown}` is on the view `{}` and is not `INSTEAD OF`; SQLite takes \
+             `BEFORE`, `AFTER` and a trigger with neither only on a table",
+            on.shown()
+        )));
+    }
+    if let Some(table) = table {
+        for column in &head.update_of {
+            // The rowid's three names are columns an update can list.
+            let held = crate::emit::is_rowid_name(column)
+                || table
+                    .columns
+                    .keys()
+                    .any(|name| ident::same(name.raw(), column));
+            if !held {
+                found.push(invalid(format!(
+                    "the trigger `{shown}` watches `UPDATE OF {}`, and `{}` has no such column; \
+                     SQLite creates the trigger and never fires it for that name",
+                    pbps_model::escape::Escaped(column),
+                    on.shown()
+                )));
+            }
+        }
+    }
+    found
 }
 
 /// Everything wrong with a declared trigger. Its definition is everything after
@@ -2054,6 +2112,103 @@ mod tests {
             "CREATE TABLE t(a); CREATE TRIGGER g AFTER INSERT ON t BEGIN SELECT 1; END; \
              DROP TABLE t"
         ));
+    }
+
+    /// What the schema holds under `on:`: the table `t(a, b)` and the view `v`.
+    fn targets() -> Schema {
+        let mut schema = Schema::default();
+        let mut t = Table::default();
+        for name in ["a", "b"] {
+            t.columns.insert(
+                name.into(),
+                pbps_model::Column::new("integer".parse().expect("a type")),
+            );
+        }
+        schema.tables.insert(TableName::new("main", "t"), t);
+        let (_, v) = view("SELECT a FROM t");
+        schema
+            .modules
+            .insert(ModuleId::Named(TableName::new("main", "v")), v);
+        schema
+    }
+
+    fn in_schema(on: &str, definition: &str) -> Vec<DialectError> {
+        let (id, module) = trigger_on(on, "g", definition);
+        super::module_in_schema(&id, &module, &targets())
+    }
+
+    /// The engine's own answer to the declaration, on the same targets.
+    fn engine_takes(definition: &str) -> bool {
+        accepts(&format!(
+            "CREATE TABLE t(a, b); CREATE VIEW v AS SELECT a FROM t; \
+             CREATE TRIGGER g {definition}"
+        ))
+    }
+
+    #[test]
+    fn a_trigger_timing_that_its_target_kind_does_not_take_is_refused_by_name() {
+        for timing in [
+            "",
+            "BEFORE ",
+            "AFTER ",
+            "INSTEAD OF ",
+            "instead /* x */ of ",
+        ] {
+            for event in ["INSERT", "UPDATE", "DELETE", "UPDATE OF a"] {
+                for on in ["t", "v"] {
+                    let definition = format!("{timing}{event} ON {on} BEGIN SELECT 1; END");
+                    let fits = timing.to_ascii_lowercase().starts_with("instead") == (on == "v");
+                    let found = in_schema(on, &definition);
+                    assert_eq!(found.is_empty(), fits, "{definition}: {found:?}");
+                    assert_eq!(engine_takes(&definition), fits, "{definition}");
+                    if !fits {
+                        let said = said(&found);
+                        assert!(
+                            said.contains(&format!("main.{on}.g")) && said.contains("INSTEAD OF"),
+                            "{said}"
+                        );
+                    }
+                }
+            }
+        }
+        // Negative: a target the schema does not declare is the shared name
+        // check's to report.
+        assert!(in_schema("gone", "INSTEAD OF INSERT ON gone BEGIN SELECT 1; END").is_empty());
+    }
+
+    #[test]
+    fn an_update_of_column_the_table_does_not_have_is_refused_by_name() {
+        for (list, missing) in [
+            ("a", None),
+            ("a, b", None),
+            ("\"A\", [b], `a`, 'b'", None),
+            ("rowid", None),
+            ("_ROWID_, oid", None),
+            ("c", Some("c")),
+            ("a, gone", Some("gone")),
+            ("\"a b\"", Some("a b")),
+        ] {
+            let definition = format!("AFTER UPDATE OF {list} ON t BEGIN SELECT 1; END");
+            let found = in_schema("t", &definition);
+            // The engine takes each of them, which is why this says it.
+            assert!(engine_takes(&definition), "{definition}");
+            match missing {
+                None => assert!(found.is_empty(), "{definition}: {found:?}"),
+                Some(column) => {
+                    let said = said(&found);
+                    assert_eq!(found.len(), 1, "{said}");
+                    assert!(
+                        said.contains("main.t.g")
+                            && said.contains(&format!("`UPDATE OF {column}`")),
+                        "{said}"
+                    );
+                }
+            }
+        }
+        // Negative: a view's columns are not in the model, and a body is not
+        // the list.
+        assert!(in_schema("v", "INSTEAD OF UPDATE OF nope ON v BEGIN SELECT 1; END").is_empty());
+        assert!(in_schema("t", "AFTER UPDATE ON t BEGIN SELECT nope FROM t; END").is_empty());
     }
 
     #[test]

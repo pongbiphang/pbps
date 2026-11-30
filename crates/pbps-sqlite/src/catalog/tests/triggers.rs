@@ -245,7 +245,7 @@ fn a_trigger_made_again_from_its_declaration_reads_back_as_itself_and_the_plan_i
     }
     assert_eq!(read(&mut again).schema, pulled.schema);
     // Negative: layout aside, a statement of the body that differs is a change,
-    // and the plan for it is refused as one this does not build.
+    // and the plan for it makes the trigger again.
     let same = plan(
         (&pulled.schema, &ids(&pulled.schema, &[])),
         (&pulled.schema, &ids(&pulled.schema, &[])),
@@ -259,15 +259,18 @@ fn a_trigger_made_again_from_its_declaration_reads_back_as_itself_and_the_plan_i
         .get_mut(&trigger_id("orders", "order_touch"))
         .expect("declared");
     touch.definition = touch.definition.replace("'done'", "'closed'");
-    let refused = plan(
+    let edited = plan(
         (&pulled.schema, &ids(&pulled.schema, &[])),
         (&declared, &ids(&declared, &[])),
         &Sqlite::default(),
     )
-    .expect_err("an edit is not built");
+    .expect("an edit plans");
+    let sql: Vec<&str> = edited.iter().map(|s| s.sql.as_str()).collect();
+    assert_eq!(sql.len(), 2, "{sql:#?}");
+    assert_eq!(sql[0], "DROP TRIGGER main.\"order_touch\";");
     assert!(
-        refused.contains("changing the trigger") && refused.contains("order_touch"),
-        "{refused}"
+        sql[1].starts_with("CREATE TRIGGER main.\"order_touch\" AFTER UPDATE"),
+        "{sql:#?}"
     );
 }
 
@@ -401,4 +404,316 @@ fn a_trigger_whose_text_disagrees_with_the_catalog_is_left_out_with_the_reason()
         definition(&pulled, "v", "g"),
         "INSTEAD OF INSERT ON V BEGIN SELECT 1; END"
     );
+}
+
+// What changing a trigger and what is around it does (#3093, PR 2): the
+// measurements the plan's order, its restatements and its refusals rest on.
+
+/// Tables, two columns `b`, and a view over `t`.
+const AROUND: &str = "CREATE TABLE t(a int, b int, c int NOT NULL, CONSTRAINT k CHECK (a > 0)); \
+     CREATE TABLE u(x, b); CREATE TABLE log(y); CREATE INDEX i ON u(x); \
+     CREATE VIEW v AS SELECT * FROM t;";
+
+/// `AROUND` with `sql` run on it.
+fn around(sql: &str) -> Fresh {
+    let mut fresh = Fresh::memory();
+    fresh
+        .connection()
+        .execute_batch(&[AROUND, sql].concat())
+        .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    fresh
+}
+
+/// The statements SQLite checks the whole schema before.
+const CHECKED: [&str; 3] = [
+    "ALTER TABLE u RENAME TO u2",
+    "ALTER TABLE u RENAME COLUMN x TO x2",
+    "ALTER TABLE u DROP COLUMN b",
+];
+
+/// Every other statement a plan writes around its modules.
+const UNCHECKED: [&str; 10] = [
+    "ALTER TABLE t ADD COLUMN z",
+    "ALTER TABLE t ALTER COLUMN b SET NOT NULL",
+    "ALTER TABLE t ALTER COLUMN c DROP NOT NULL",
+    "ALTER TABLE t ADD CONSTRAINT k2 CHECK (b > 0)",
+    "ALTER TABLE t DROP CONSTRAINT k",
+    "CREATE INDEX i2 ON t(a)",
+    "DROP INDEX i",
+    "CREATE TABLE more(m)",
+    "CREATE VIEW more AS SELECT 1 AS one",
+    "DROP TABLE log",
+];
+
+#[test]
+fn a_trigger_naming_what_is_not_there_fails_the_checked_statements_on_every_table() {
+    for broken in [
+        "CREATE TRIGGER g AFTER INSERT ON t BEGIN SELECT 1 FROM gone; END",
+        "CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO gone VALUES (1); END",
+        "CREATE TRIGGER g AFTER INSERT ON t BEGIN SELECT new.nope; END",
+        "CREATE TRIGGER g AFTER INSERT ON t WHEN new.nope BEGIN SELECT 1; END",
+        "CREATE TRIGGER g AFTER INSERT ON t BEGIN SELECT nope FROM t; END",
+        // A view that is away: what reads it is broken until it is back.
+        "CREATE TRIGGER g AFTER INSERT ON t BEGIN SELECT a FROM v; END; DROP VIEW v",
+    ] {
+        for statement in CHECKED {
+            let said = around(broken)
+                .connection()
+                .execute_batch(statement)
+                .expect_err(broken)
+                .to_string();
+            assert!(said.contains("error in trigger g"), "{statement}: {said}");
+        }
+        for statement in UNCHECKED {
+            // The one that makes the view again is the repair itself.
+            around(broken)
+                .connection()
+                .execute_batch(statement)
+                .unwrap_or_else(|e| panic!("{broken}; {statement}: {e}"));
+        }
+    }
+    // Negative: a missing `UPDATE SET` target and a missing `UPDATE OF` column
+    // are not checked.
+    for silent in [
+        "CREATE TRIGGER g AFTER INSERT ON t BEGIN UPDATE t SET nope = 1; END",
+        "CREATE TRIGGER g AFTER UPDATE OF nope ON t BEGIN SELECT 1; END",
+    ] {
+        for statement in CHECKED {
+            around(silent)
+                .connection()
+                .execute_batch(statement)
+                .unwrap_or_else(|e| panic!("{silent}; {statement}: {e}"));
+        }
+    }
+    // A view dropped and made again later in one transaction is away meanwhile.
+    let mut fresh = around("CREATE TRIGGER g AFTER INSERT ON log BEGIN SELECT a FROM v; END");
+    let said = fresh
+        .connection()
+        .execute_batch(
+            "BEGIN; DROP VIEW v; ALTER TABLE u RENAME TO u2; \
+             CREATE VIEW v AS SELECT * FROM t; COMMIT",
+        )
+        .expect_err("the view is away")
+        .to_string();
+    assert!(said.contains("no such table"), "{said}");
+}
+
+#[test]
+fn a_trigger_is_created_with_names_that_do_not_resolve_except_its_target() {
+    for sql in [
+        "CREATE TRIGGER g AFTER UPDATE OF nope ON t BEGIN SELECT 1; END",
+        "CREATE TRIGGER g AFTER INSERT ON t WHEN new.nope BEGIN SELECT 1; END",
+        "CREATE TRIGGER g AFTER INSERT ON t WHEN (SELECT 1 FROM nope) BEGIN SELECT 1; END",
+        "CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO nope VALUES (1); END",
+        "CREATE TRIGGER g INSTEAD OF UPDATE OF nope ON v BEGIN SELECT 1; END",
+    ] {
+        around(sql);
+    }
+    let said = refusal("CREATE TRIGGER g AFTER INSERT ON nope BEGIN SELECT 1; END");
+    assert!(said.contains("no such table"), "{said}");
+}
+
+/// What one statement does to one trigger.
+#[derive(Debug, PartialEq, Eq)]
+enum Does {
+    Refused,
+    Rewrites,
+    Leaves,
+}
+
+fn does(trigger: &str, statement: &str) -> Does {
+    let mut fresh = around(&format!("CREATE TRIGGER g {trigger}"));
+    let before = stored(&mut fresh, "g");
+    match fresh.connection().execute_batch(statement) {
+        Err(_) => Does::Refused,
+        Ok(()) if stored(&mut fresh, "g") != before => Does::Rewrites,
+        Ok(()) => Does::Leaves,
+    }
+}
+
+#[test]
+fn a_rename_rewrites_a_trigger_and_a_column_change_through_a_view_is_refused() {
+    use Does::{Leaves, Refused, Rewrites};
+    let rename_column = "ALTER TABLE t RENAME COLUMN b TO d";
+    let drop_column = "ALTER TABLE t DROP COLUMN b";
+    let rename_table = "ALTER TABLE t RENAME TO t2";
+    for (trigger, on_rename, on_drop, on_table) in [
+        // Reached directly: rewritten by a rename, refused for a drop.
+        (
+            "AFTER INSERT ON log BEGIN SELECT b FROM t; END",
+            Rewrites,
+            Refused,
+            Rewrites,
+        ),
+        (
+            "AFTER INSERT ON t BEGIN SELECT new.b; END",
+            Rewrites,
+            Refused,
+            Rewrites,
+        ),
+        (
+            "AFTER INSERT ON t WHEN new.b BEGIN SELECT 1; END",
+            Rewrites,
+            Refused,
+            Rewrites,
+        ),
+        // An `UPDATE OF` list and an `UPDATE SET` target let the column go.
+        (
+            "AFTER UPDATE OF b ON t BEGIN SELECT 1; END",
+            Rewrites,
+            Leaves,
+            Rewrites,
+        ),
+        (
+            "AFTER INSERT ON log BEGIN UPDATE t SET b = 1; END",
+            Rewrites,
+            Leaves,
+            Rewrites,
+        ),
+        // Reached through a view: refused, and a table rename leaves it.
+        (
+            "AFTER INSERT ON log BEGIN SELECT b FROM v; END",
+            Refused,
+            Refused,
+            Leaves,
+        ),
+        (
+            "INSTEAD OF INSERT ON v BEGIN SELECT new.b; END",
+            Refused,
+            Refused,
+            Leaves,
+        ),
+        // A star and a column list take what the drop leaves.
+        (
+            "AFTER INSERT ON log BEGIN INSERT INTO log SELECT * FROM t; END",
+            Leaves,
+            Leaves,
+            Rewrites,
+        ),
+        (
+            "AFTER INSERT ON log BEGIN INSERT INTO t (a, b, c) VALUES (1, 2, 3); END",
+            Rewrites,
+            Leaves,
+            Rewrites,
+        ),
+    ] {
+        assert_eq!(does(trigger, rename_column), on_rename, "{trigger}");
+        assert_eq!(does(trigger, drop_column), on_drop, "{trigger}");
+        assert_eq!(does(trigger, rename_table), on_table, "{trigger}");
+    }
+}
+
+#[test]
+fn a_column_rename_and_a_column_drop_rewrite_a_double_quoted_string_and_nothing_else_does() {
+    let trigger = "AFTER INSERT ON t BEGIN SELECT \"hello\"; END";
+    for statement in [
+        "ALTER TABLE u RENAME COLUMN x TO x2",
+        "ALTER TABLE u DROP COLUMN b",
+    ] {
+        assert_eq!(does(trigger, statement), Does::Rewrites, "{statement}");
+    }
+    for statement in UNCHECKED.into_iter().chain(["ALTER TABLE u RENAME TO u2"]) {
+        assert_eq!(does(trigger, statement), Does::Leaves, "{statement}");
+    }
+    // A view's string is rewritten by the same two statements.
+    for (statement, rewritten) in [
+        ("ALTER TABLE u DROP COLUMN b", true),
+        ("ALTER TABLE u RENAME COLUMN x TO x2", true),
+        ("ALTER TABLE u RENAME TO u2", false),
+    ] {
+        let mut fresh = around("CREATE VIEW says AS SELECT \"hi\" AS k FROM log");
+        let c = fresh.connection();
+        c.execute_batch(statement).expect(statement);
+        let stored = c
+            .query("SELECT sql FROM sqlite_schema WHERE name = 'says'", &[])
+            .expect("the view")[0]
+            .text(0)
+            .expect("text")
+            .to_owned();
+        assert_eq!(stored.contains("'hi'"), rewritten, "{statement}: {stored}");
+    }
+    // The restatement: dropped before, made again after, it is stored as
+    // declared.
+    let mut fresh = around(&format!("CREATE TRIGGER g {trigger}"));
+    fresh
+        .connection()
+        .execute_batch(&format!(
+            "BEGIN; DROP TRIGGER main.\"g\"; ALTER TABLE u DROP COLUMN b; \
+             CREATE TRIGGER main.\"g\" {trigger}; COMMIT"
+        ))
+        .expect("the restatement");
+    assert_eq!(
+        stored(&mut fresh, "g"),
+        format!("CREATE TRIGGER \"g\" {trigger}")
+    );
+}
+
+#[test]
+fn dropping_a_table_or_view_drops_its_triggers() {
+    for (trigger, dropped) in [
+        (
+            "CREATE TRIGGER g INSTEAD OF INSERT ON v BEGIN SELECT 1; END",
+            "DROP VIEW v",
+        ),
+        (
+            "CREATE TRIGGER g AFTER INSERT ON t BEGIN SELECT 1; END",
+            "DROP VIEW v; DROP TABLE t",
+        ),
+    ] {
+        let mut fresh = around(trigger);
+        let c = fresh.connection();
+        c.execute_batch(dropped).expect(dropped);
+        let said = c
+            .execute_batch("DROP TRIGGER g")
+            .expect_err("it went with its target")
+            .to_string();
+        assert!(said.contains("no such trigger"), "{said}");
+    }
+    // Negative: a view's drop leaves a table's trigger, named in either case.
+    let mut fresh = around("CREATE TRIGGER g AFTER INSERT ON t BEGIN SELECT 1; END");
+    fresh
+        .connection()
+        .execute_batch("DROP VIEW v; DROP TRIGGER main.\"G\"")
+        .expect("the trigger stands");
+}
+
+#[test]
+fn update_of_fires_only_for_a_spelling_it_lists_and_ignores_a_column_that_is_gone() {
+    // (the list, the table's shape, the update, whether the trigger fired)
+    for (listed, shape, write, fires) in [
+        ("rowid", "a, b", "rowid = rowid", true),
+        ("_rowid_", "a, b", "_rowid_ = _rowid_", true),
+        ("oid", "a, b", "oid = oid", true),
+        // Another name of the same rowid is another column to the list.
+        ("rowid", "a, b", "oid = oid", false),
+        ("rowid", "a INTEGER PRIMARY KEY, b", "a = a", false),
+        ("\"B\"", "a, b", "b = b", true),
+        ("'b'", "a, b", "b = b", true),
+        ("[b], `a`", "a, b", "b = b", true),
+        ("a", "a, b", "b = b", false),
+    ] {
+        let mut fresh = Fresh::memory();
+        let c = fresh.connection();
+        c.execute_batch(&format!(
+            "CREATE TABLE r({shape}); CREATE TABLE seen(w); \
+             CREATE TRIGGER g AFTER UPDATE OF {listed} ON r BEGIN INSERT INTO seen VALUES (1); END; \
+             INSERT INTO r (a, b) VALUES (1, 2); UPDATE r SET {write}"
+        ))
+        .unwrap_or_else(|e| panic!("{listed}: {e}"));
+        let fired = c.query("SELECT count(*) FROM seen", &[]).expect("count")[0]
+            .integer(0)
+            .expect("integer");
+        assert_eq!(fired == 1, fires, "{listed} on {write}");
+    }
+    // The dropped column stays in the list and no update is of it any more; the
+    // columns beside it still fire the trigger.
+    let mut fresh = Fresh::memory();
+    let c = fresh.connection();
+    c.execute_batch(
+        "CREATE TABLE r(a, b); CREATE TABLE seen(w); \
+         CREATE TRIGGER g AFTER UPDATE OF a, b ON r BEGIN INSERT INTO seen VALUES (1); END; \
+         ALTER TABLE r DROP COLUMN b; INSERT INTO r VALUES (1); UPDATE r SET a = a",
+    )
+    .expect("the drop is accepted");
+    assert!(stored(&mut fresh, "g").contains("UPDATE OF a, b"));
 }

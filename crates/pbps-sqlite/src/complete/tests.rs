@@ -96,11 +96,48 @@ fn a_complete_statement_that_does_not_end_the_text_is_not_one_statement() {
     ));
 }
 
+/// A `--` comment with no line end after it ends the text in the state it
+/// follows (#3159). The answers are `sqlite3_complete`'s, asked through
+/// Python's `complete_statement` (3.46.1 and 3.53.1 agree); the bundled library
+/// cannot be asked (see the module documentation).
+#[test]
+fn a_line_comment_that_runs_to_the_end_keeps_the_state_it_follows() {
+    for (sql, complete) in [
+        (
+            "CREATE TRIGGER g AFTER INSERT ON t BEGIN SELECT 1; END; -- c",
+            true,
+        ),
+        (
+            "CREATE TRIGGER g AFTER INSERT ON t BEGIN SELECT 1; END -- c;",
+            false,
+        ),
+        ("SELECT 1; -- c", true),
+        ("; -- c", true),
+        ("SELECT 1 -- c", false),
+        ("-- c", false),
+        (
+            "CREATE TRIGGER g AFTER INSERT ON t BEGIN SELECT 1; -- c",
+            false,
+        ),
+        // Negative: a `/*` left open completes nothing, whatever it follows.
+        (
+            "CREATE TRIGGER g AFTER INSERT ON t BEGIN SELECT 1; END; /* c",
+            false,
+        ),
+        ("SELECT 1; /* c", false),
+    ] {
+        assert_eq!(is_complete(sql), complete, "{sql}");
+    }
+    // What `validate` asks is unchanged: the statement ends at its `;`, and a
+    // comment after it is something after it.
+    assert!(!is_one_statement(
+        "CREATE TRIGGER g AFTER INSERT ON t BEGIN SELECT 1; END; -- c"
+    ));
+}
+
 #[test]
 fn an_open_comment_string_or_name_is_incomplete() {
     for sql in [
-        "CREATE TRIGGER g AFTER INSERT ON t BEGIN SELECT 1; END; -- c",
-        "CREATE TRIGGER g AFTER INSERT ON t BEGIN SELECT 1; END -- c;",
         "CREATE TRIGGER g AFTER INSERT ON t BEGIN SELECT 1; END; /* c",
         "CREATE TRIGGER g AFTER INSERT ON t BEGIN SELECT 1; END; 'c",
         "SELECT 1; \"c",

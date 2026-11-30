@@ -106,9 +106,6 @@ pub(in crate::engine) fn require_transactional_rebuilds(
     changes: &ChangeSet,
     staged: bool,
 ) -> anyhow::Result<()> {
-    // First, so that no later refusal speaks of a trigger as though it were a
-    // view, a staged run's among them.
-    refuse_trigger_changes(changes)?;
     anyhow::ensure!(
         !changes.changes.iter().any(|p| matches!(
             p.change,
@@ -116,6 +113,15 @@ pub(in crate::engine) fn require_transactional_rebuilds(
         )),
         "SQLite does not support partitioned-table rebuilds"
     );
+    // First, so that the view's refusal never speaks of a trigger.
+    if staged && let Some(id) = replaced_trigger(changes) {
+        anyhow::bail!(
+            "SQLite replaces the trigger `{}` with DROP TRIGGER and CREATE TRIGGER, so a staged \
+             run would commit with the trigger absent, and writes would run without it; SQLite \
+             runs DDL in a transaction, so apply without --staged",
+            id.shown()
+        );
+    }
     defaults::staged_rebuilds(changes, staged, || {
         anyhow::ensure!(
             !staged || rebuilt_modules(changes).is_empty(),
@@ -127,37 +133,34 @@ pub(in crate::engine) fn require_transactional_rebuilds(
     })
 }
 
-/// The refusal of a plan that creates, replaces or drops a trigger: SQLite
-/// triggers are read and compared, and changing one is not built yet (#3093).
-fn trigger_change(id: &pbps_model::ModuleId) -> anyhow::Error {
-    anyhow::anyhow!(
-        "this plan creates, replaces or drops the trigger `{}`, and changing a trigger is not \
-         built yet on SQLite. A rename of a table or column the trigger names replaces it too, \
-         and so does any column rename while the trigger holds a double-quoted name or string, \
-         as SQLite rewrites its text.",
-        id.shown()
-    )
-}
-
-/// [`trigger_change`] for the first change of a plan that touches a trigger.
-fn refuse_trigger_changes(changes: &ChangeSet) -> anyhow::Result<()> {
-    use pbps_model::{Change, ModuleChange as MC, ModuleKind};
-    for planned in &changes.changes {
-        if let Change::Module(MC::CreateModule { id, module } | MC::AlterModule { id, module }) =
-            &planned.change
+/// The first trigger the plan replaces: one it edits, or one it drops and
+/// creates again under the same name, which on SQLite is the whole database's.
+/// A renamed table gives its triggers other identities, so
+/// [`rebuilt_modules`], which pairs by identity, does not see them.
+fn replaced_trigger(changes: &ChangeSet) -> Option<&pbps_model::ModuleId> {
+    use pbps_model::{Change, ModuleChange as MC, ModuleId, ModuleKind};
+    let created = |name: &str| {
+        changes.changes.iter().any(|p| {
+            matches!(&p.change, Change::Module(MC::CreateModule {
+                id: ModuleId::Trigger { name: other, .. },
+                ..
+            }) if pbps_sqlite::ident::same(other, name))
+        })
+    };
+    changes.changes.iter().find_map(|p| {
+        if let Change::Module(MC::AlterModule { id, module }) = &p.change
             && module.kind == ModuleKind::Trigger
         {
-            return Err(trigger_change(id));
-        }
-        if let Change::Module(MC::DropModule {
-            id,
-            kind: ModuleKind::Trigger,
-        }) = &planned.change
+            Some(id)
+        } else if let Change::Module(MC::DropModule { id, .. }) = &p.change
+            && let ModuleId::Trigger { name, .. } = id
+            && created(name)
         {
-            return Err(trigger_change(id));
+            Some(id)
+        } else {
+            None
         }
-    }
-    Ok(())
+    })
 }
 
 /// Collects every dropped or rebuilt view in `changes` (refusing non-view
@@ -183,7 +186,8 @@ pub(in crate::engine) fn module_dependents_from(
                     id.shown()
                 )
             }
-            pbps_model::ModuleKind::Trigger => return Err(trigger_change(&id)),
+            // Nothing depends on a trigger.
+            pbps_model::ModuleKind::Trigger => {}
         }
     }
     Ok(inventory::view_dependents(
@@ -234,7 +238,7 @@ pub(in crate::engine) fn check_drop_blockers(
     let names = pbps_model::plan_names::PlanNames::of(&changes.changes, ids)?;
     let sources = pbps_model::physical_sources::PhysicalSources::of(names, stored, stored_ids)?;
     let inv = inventory::read_for_drops(c, &sources)?;
-    let reports = inventory::drop_blockers(&inv, &sources)?;
+    let reports = inventory::drop_blockers(&inv, &sources, stored)?;
     refuse_drop_reports("SQLite", &reports)?;
     Ok(ConnectedCheck {
         name: "drop_blockers",
@@ -626,7 +630,7 @@ impl PlanSession for Sqlite {
             ValueSource,
         };
         let _ = sqlite_conn(conn)?;
-        refuse_trigger_changes(changes)?;
+        let held = |kind| matches!(kind, ModuleKind::View | ModuleKind::Trigger);
         for p in &changes.changes {
             if let Change::Module(
                 MC::AlterModule { id, module } | MC::CreateModule { id, module },
@@ -634,14 +638,14 @@ impl PlanSession for Sqlite {
             {
                 let shown = id.shown();
                 anyhow::ensure!(
-                    module.kind == ModuleKind::View && module.options == ModuleOptions::default(),
-                    "SQLite only supports plain views, not {} (`{shown}`)",
+                    held(module.kind) && module.options == ModuleOptions::default(),
+                    "SQLite only supports plain views and triggers, not {} (`{shown}`)",
                     module.kind
                 );
             } else if let Change::Module(MC::DropModule { id, kind }) = &p.change {
                 anyhow::ensure!(
-                    *kind == ModuleKind::View,
-                    "SQLite only supports views, not {kind} (`{}`)",
+                    held(*kind),
+                    "SQLite only supports views and triggers, not {kind} (`{}`)",
                     id.shown()
                 );
             }
@@ -1462,6 +1466,55 @@ mod tests {
         ))
         .unwrap_err();
         assert_eq!(at_apply.to_string(), temporal_err.to_string());
+    }
+
+    /// A renamed table gives its trigger another identity, so the plan drops one
+    /// trigger and creates another: staged, writes would run without it between
+    /// the two commits.
+    #[test]
+    fn a_staged_run_refuses_a_trigger_made_again_under_another_identity() {
+        use pbps_model::{Change, ModuleChange, ModuleId, ModuleKind};
+
+        let id = |on: &str, name: &str| ModuleId::Trigger {
+            on: TableName::new("main", on),
+            name: name.into(),
+        };
+        let drop = |on: &str, name: &str| {
+            Change::Module(ModuleChange::DropModule {
+                id: id(on, name),
+                kind: ModuleKind::Trigger,
+            })
+        };
+        let create = |on: &str, name: &str| {
+            Change::Module(ModuleChange::CreateModule {
+                id: id(on, name),
+                module: Box::new(pbps_model::Module {
+                    kind: ModuleKind::Trigger,
+                    description: None,
+                    definition: format!("AFTER INSERT ON {on} BEGIN SELECT 1; END"),
+                    options: Default::default(),
+                }),
+            })
+        };
+        for (on, name) in [("t2", "g"), ("t2", "G"), ("t", "g")] {
+            let remade = change_set(vec![drop("t", "g"), create(on, name)]);
+            let refused = require_transactional_rebuilds(&remade, true)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                refused.contains("main.t.g") && refused.contains("without --staged"),
+                "{refused}"
+            );
+            require_transactional_rebuilds(&remade, false).expect("unstaged");
+        }
+        // Negative: nothing that stood is absent between two commits.
+        for alone in [
+            vec![drop("t", "g")],
+            vec![create("t", "g")],
+            vec![drop("t", "g"), create("t", "h")],
+        ] {
+            require_transactional_rebuilds(&change_set(alone), true).expect("staged");
+        }
     }
 
     #[test]

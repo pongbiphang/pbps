@@ -3,7 +3,7 @@
 
 use super::super::{
     Conflict, Constraint, Deferral, Kind, Marked, Marker, Place, Reaction, TableText, Target,
-    index, table, view,
+    Timing, index, table, trigger_head, view,
 };
 use super::facts::stored;
 use crate::tests::Fresh;
@@ -652,4 +652,59 @@ fn a_temporary_view_is_refused_as_one_and_not_as_a_missing_word() {
             .what()
             .contains("temporary view")
     );
+}
+
+#[test]
+fn a_triggers_head_gives_its_timing_and_the_columns_of_update_of() {
+    let head =
+        |definition: &str| trigger_head(definition).map(|head| (head.timing, head.update_of));
+    for (definition, timing, columns) in [
+        ("INSERT ON t BEGIN SELECT 1; END", Timing::Before, &[][..]),
+        (
+            "before delete on t BEGIN SELECT 1; END",
+            Timing::Before,
+            &[],
+        ),
+        ("AFTER UPDATE ON t BEGIN SELECT 1; END", Timing::After, &[]),
+        (
+            "-- c\n INSTEAD /* of */ OF INSERT ON v BEGIN SELECT 1; END",
+            Timing::InsteadOf,
+            &[],
+        ),
+        (
+            "AFTER UPDATE OF a, \"b c\", [on], `d`, 'e' ON t BEGIN SELECT 1; END",
+            Timing::After,
+            &["a", "b c", "on", "d", "e"],
+        ),
+    ] {
+        assert_eq!(
+            head(definition),
+            Some((timing, names(columns))),
+            "{definition}"
+        );
+    }
+    // Negative: a head the engine refuses too is not read.
+    for definition in [
+        "",
+        "ON t BEGIN SELECT 1; END",
+        "INSTEAD INSERT ON t BEGIN SELECT 1; END",
+        "AFTER TRUNCATE ON t BEGIN SELECT 1; END",
+        "AFTER UPDATE OF ON t BEGIN SELECT 1; END",
+        "AFTER UPDATE OF a, ON t BEGIN SELECT 1; END",
+        "AFTER INSERT t BEGIN SELECT 1; END",
+    ] {
+        assert_eq!(head(definition), None, "{definition}");
+        let mut fresh = Fresh::memory();
+        fresh
+            .connection()
+            .execute_batch("CREATE TABLE t(a)")
+            .expect("table");
+        assert!(
+            fresh
+                .connection()
+                .execute_batch(&format!("CREATE TRIGGER g {definition}"))
+                .is_err(),
+            "{definition}"
+        );
+    }
 }

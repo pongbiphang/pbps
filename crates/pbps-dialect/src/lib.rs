@@ -2513,6 +2513,20 @@ fn opens_escape_string(text: &str, at: usize) -> bool {
     }
 }
 
+/// A module a plan keeps that would still name something the plan removes
+/// ([`Dialect::stale_names`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaleName {
+    /// The module the declarations keep.
+    pub module: ModuleId,
+    /// The name its text holds, as the removed object spelt it.
+    pub name: String,
+    /// What the plan does, as a refusal says it ("drops the column").
+    pub removal: &'static str,
+    /// The removed object's full name, escaped as a message shows it.
+    pub object: String,
+}
+
 /// Managed dependents an engine requires rebuilt around a column type change.
 /// The differ turns these facts into ordinary changes before ordering and risk
 /// classification. Expressions are opaque, so CHECKs and filtered indexes are
@@ -3204,6 +3218,19 @@ pub trait Dialect {
         Vec::new()
     }
 
+    /// [`Dialect::validate_module`] with the whole schema at hand, for what a
+    /// module's own declaration cannot say, such as what kind of object a
+    /// trigger is on (#3158). The default asks no more than the module alone
+    /// does.
+    fn validate_module_in_schema(
+        &self,
+        id: &ModuleId,
+        module: &Module,
+        _schema: &Schema,
+    ) -> Vec<DialectError> {
+        self.validate_module(id, module)
+    }
+
     /// Whether this engine keeps modules of `kind` in the same namespace as
     /// tables, so that a table and a module may not share a name.
     ///
@@ -3497,6 +3524,26 @@ pub trait Dialect {
         _changes: &[Change],
     ) -> BTreeSet<ModuleId> {
         BTreeSet::new()
+    }
+
+    /// The modules this plan keeps that would be left naming something it
+    /// removes, on an engine that accepts such a change and fails later. The
+    /// differ refuses the plan for each. Dialects whose engine refuses or
+    /// follows such a change return none.
+    fn stale_names(
+        &self,
+        _base: &Schema,
+        _declared: &Schema,
+        _changes: &[Change],
+    ) -> Vec<StaleName> {
+        Vec::new()
+    }
+
+    /// Whether a plan that drops a trigger and creates one of the same name on
+    /// the same table restates it, so that the drop destroys nothing and is not
+    /// gated. The default answers "no": every module drop is `destructive`.
+    fn ungates_a_restated_trigger(&self) -> bool {
+        false
     }
 
     /// This argument type as the engine spells it *in a routine's identity*.

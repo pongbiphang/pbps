@@ -1291,3 +1291,63 @@ fn a_database_busy_for_the_size_read_gets_the_sentence_and_the_way_out_too() {
     // Negative: free, it is copied.
     assert!(scratch_within(db.connection(), SCRATCH_LIMIT, Duration::from_millis(150)).is_ok());
 }
+
+/// A trigger made again after a change, still saying what the change removed:
+/// SQLite creates it, and the resolution says so. A stale `UPDATE OF` column is
+/// the one it does not (#3017), which `validate` refuses (#3093).
+#[test]
+fn the_resolution_reports_a_trigger_made_again_with_a_stale_name_but_not_in_update_of() {
+    const SETUP: &str = "CREATE TABLE t(a, b); CREATE TABLE u(x); \
+         CREATE TRIGGER g AFTER INSERT ON u BEGIN SELECT 1; END";
+    for (change, made_again, said) in [
+        (
+            "ALTER TABLE t RENAME COLUMN b TO d",
+            "AFTER INSERT ON u BEGIN SELECT b FROM t; END",
+            Some("no such column: b"),
+        ),
+        (
+            "ALTER TABLE t RENAME COLUMN b TO d",
+            "AFTER INSERT ON t WHEN new.b BEGIN SELECT 1; END",
+            Some("no such column: new.b"),
+        ),
+        (
+            "ALTER TABLE t RENAME TO t2",
+            "AFTER INSERT ON u BEGIN UPDATE t SET a = 1; END",
+            Some("no such table: main.t"),
+        ),
+        (
+            "ALTER TABLE t DROP COLUMN b",
+            "AFTER INSERT ON u BEGIN UPDATE t SET b = 1; END",
+            Some("no such column: b"),
+        ),
+        (
+            "ALTER TABLE t DROP COLUMN b",
+            "AFTER UPDATE OF b ON t BEGIN SELECT 1; END",
+            None,
+        ),
+        // Negative: a trigger that names nothing removed.
+        (
+            "ALTER TABLE t DROP COLUMN b",
+            "AFTER INSERT ON u BEGIN SELECT a FROM t; END",
+            None,
+        ),
+    ] {
+        let mut db = file(SETUP);
+        let c = db.connection();
+        let before = super::resolution(c).expect("before");
+        c.execute_batch(&format!(
+            "DROP TRIGGER g; {change}; CREATE TRIGGER g {made_again}"
+        ))
+        .unwrap_or_else(|e| panic!("{made_again}: {e}"));
+        let new = super::resolution(c)
+            .expect("after")
+            .new_since(&before, &super::Renamed::default());
+        match said {
+            Some(said) => assert!(
+                !new.is_empty() && new.iter().all(|line| line.contains(said)),
+                "{made_again}: {new:?}"
+            ),
+            None => assert!(new.is_empty(), "{made_again}: {new:?}"),
+        }
+    }
+}

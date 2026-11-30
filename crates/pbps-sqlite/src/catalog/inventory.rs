@@ -19,7 +19,9 @@ use pbps_model::operation::{
 };
 use pbps_model::physical_sources::PhysicalSources;
 use pbps_model::plan_names::PlanNames;
-use pbps_model::{Change, ChangeSet, ColumnChange, ModuleId, ModuleKind, TableChange, TableName};
+use pbps_model::{
+    Change, ChangeSet, ColumnChange, ModuleId, ModuleKind, Schema, TableChange, TableName,
+};
 
 use crate::catalog::facts;
 use crate::catalog::text::{self, Kind as TextKind};
@@ -710,6 +712,19 @@ pub fn view_dependents(
             .unwrap_or_else(|| ModuleId::Named(TableName::new(crate::validate::SCHEMA, name)))
     };
 
+    let resolve_trigger = |name: &str, on: &str| -> Option<ModuleId> {
+        known_modules
+            .iter()
+            .find(|id| {
+                matches!(id, ModuleId::Trigger { .. })
+                    && ident::same(id.name(), name)
+                    && id
+                        .attached_to()
+                        .is_some_and(|table| ident::same(&table.name, on))
+            })
+            .cloned()
+    };
+
     let mut out = BTreeMap::new();
     for root in views {
         let ModuleId::Named(root_name) = root else {
@@ -777,6 +792,14 @@ pub fn view_dependents(
                     if !attached && !sql_may_read(body, &target) {
                         continue;
                     }
+                    let declared = resolve_trigger(&trigger.name, &trigger.table);
+                    // A declared trigger that only reads the view stands
+                    // through its replacement: nothing runs between the drop
+                    // and the create that SQLite checks it against, and the
+                    // differ takes it down where something does (DEC-3093.5).
+                    if declared.is_some() && !attached {
+                        continue;
+                    }
                     let key = format!("trigger:{}", ident::fold(&trigger.name));
                     if let Some(parent) = &parent_key {
                         depends_on_me
@@ -789,15 +812,21 @@ pub fn view_dependents(
                             "trigger main.{} on main.{}",
                             trigger.name, trigger.table
                         ),
-                        holds: Holds::Unrepresentable(if attached {
-                            "an INSTEAD OF trigger on this view would be dropped with it by \
-                             SQLite, and changing a trigger is not built yet on SQLite"
-                                .to_owned()
-                        } else {
-                            "changing a trigger is not built yet on SQLite, so this plan cannot \
-                             remove or restore it"
-                                .to_owned()
-                        }),
+                        holds: declared.map_or_else(
+                            || {
+                                Holds::Unrepresentable(if attached {
+                                    "an INSTEAD OF trigger on this view would be dropped with it \
+                                     by SQLite, and it is not declared, so this plan cannot make \
+                                     it again"
+                                        .to_owned()
+                                } else {
+                                    "it is not declared, so this plan cannot remove it or make \
+                                     it again"
+                                        .to_owned()
+                                })
+                            },
+                            Holds::Module,
+                        ),
                     });
                 }
             }
@@ -806,6 +835,15 @@ pub fn view_dependents(
         out.insert(root.clone(), drop_order(found, &depends_on_me));
     }
     Ok(out)
+}
+
+/// Whether `schema` declares a trigger of this name. A trigger's name is the
+/// whole database's, as SQLite compares it.
+fn declares_trigger(schema: &Schema, name: &str) -> bool {
+    schema
+        .modules
+        .iter()
+        .any(|(id, module)| module.kind == ModuleKind::Trigger && ident::same(id.name(), name))
 }
 
 fn require_stored_sql(entry: &SchemaEntry) -> Result<&str, DbError> {

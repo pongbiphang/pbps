@@ -126,14 +126,15 @@ fn run(sql: &str) -> (Machine, bool) {
                 at += code.len();
             }
             Piece::Comment(comment) => {
-                // A `--` comment is closed by the line end after it, which is
-                // there when anything follows; a `/*` by its `*/`.
-                let closed = if comment.starts_with("--") {
-                    index + 1 < pieces.len()
-                } else {
-                    lexis::closes(*piece)
-                };
-                if !closed {
+                // A `--` comment that runs to the end of the text, with no
+                // line end after it, ends the run with the state as it is, as
+                // `complete.c` does (#3159). A `/*` left open completes
+                // nothing.
+                if comment.starts_with("--") {
+                    if index + 1 == pieces.len() {
+                        break;
+                    }
+                } else if !lexis::closes(*piece) {
                     return (machine, false);
                 }
                 at += comment.len();

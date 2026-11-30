@@ -519,6 +519,92 @@ pub fn names_or_quotes(text: &str, name: &str, same: impl Fn(&str, &str) -> bool
     named(text, name, same, true)
 }
 
+/// Whether the code of `text` writes `name` as a quoted name (`"…"`, `` `…` ``
+/// or `[…]`) or as a bare word right after a `.`, which neither white space nor
+/// a comment parts from it. For a name that is also a word the syntax writes
+/// bare, such as `END`.
+#[must_use]
+pub fn names_quoted_or_qualified(
+    text: &str,
+    name: &str,
+    same: impl Fn(&str, &str) -> bool,
+) -> bool {
+    let mut after_dot = false;
+    pieces(text).iter().any(|piece| match piece {
+        Piece::Comment(_) => false,
+        Piece::Quoted(run) => {
+            after_dot = false;
+            named(run, name, &same, false)
+        }
+        Piece::Code(code) => {
+            let mut rest = code.trim_start_matches(is_space);
+            while let Some(first) = rest.chars().next() {
+                let word = rest
+                    .find(|c| !crate::ident::identifier_continues(c))
+                    .unwrap_or(rest.len());
+                if word > 0 && after_dot && same(&rest[..word], name) {
+                    return true;
+                }
+                after_dot = word == 0 && first == '.';
+                let past = if word > 0 { word } else { first.len_utf8() };
+                rest = rest[past..].trim_start_matches(is_space);
+            }
+            false
+        }
+    })
+}
+
+/// Whether `text` may name the column `name`, as [`names`] reads it but for
+/// three names, bare or quoted, that are never a column: one a `(` follows,
+/// which calls a function or names a table or a type (`length('x')`,
+/// `INSERT INTO log(a)`); one a `.` follows, which is a schema's, a table's or
+/// an alias's (`b.a`, `"b".*`); and one right after `AS`, which is an alias or a
+/// type (`SELECT 1 AS b`, `SELECT 1 AS "b"`). A comment between them leaves the
+/// name counted.
+#[must_use]
+pub fn may_name_a_column(text: &str, name: &str, same: impl Fn(&str, &str) -> bool) -> bool {
+    let word_char = crate::ident::identifier_continues;
+    let calls_or_qualifies =
+        |after: &str| after.trim_start_matches(is_space).starts_with(['(', '.']);
+    let pieces = pieces(text);
+    let mut after_as = false;
+    pieces.iter().enumerate().any(|(at, piece)| match piece {
+        Piece::Comment(_) => {
+            after_as = false;
+            false
+        }
+        Piece::Quoted(run) => {
+            let alias = std::mem::take(&mut after_as);
+            let not_a_column = matches!(
+                pieces.get(at + 1),
+                Some(Piece::Code(next)) if calls_or_qualifies(next)
+            );
+            !alias && !not_a_column && named(run, name, &same, false)
+        }
+        Piece::Code(code) => {
+            let mut rest = *code;
+            while let Some(start) = rest.find(word_char) {
+                // Only white space may part `AS` from its word.
+                if !rest[..start].chars().all(is_space) {
+                    after_as = false;
+                }
+                rest = &rest[start..];
+                let end = rest.find(|c| !word_char(c)).unwrap_or(rest.len());
+                let (word, after) = rest.split_at(end);
+                if same(word, name) && !calls_or_qualifies(after) && !after_as {
+                    return true;
+                }
+                after_as = word.eq_ignore_ascii_case("as");
+                rest = after;
+            }
+            if !rest.chars().all(is_space) {
+                after_as = false;
+            }
+            false
+        }
+    })
+}
+
 /// Whether the code of `text` holds a `*`: a result or an argument that takes
 /// every column there is (`SELECT *`, `t.*`), or a multiplication, which the
 /// scan cannot tell from it without the grammar.
@@ -553,6 +639,82 @@ fn named(text: &str, name: &str, same: impl Fn(&str, &str) -> bool, strings: boo
 mod tests {
     use super::*;
     use crate::tests::{Fresh, accepts};
+
+    #[test]
+    fn a_called_word_and_an_alias_are_not_a_column() {
+        let finds = |text: &str| may_name_a_column(text, "b", |a, b| a.eq_ignore_ascii_case(b));
+        for text in [
+            "SELECT b FROM t",
+            "SELECT t.b",
+            "SELECT t.\"b\"",
+            "SELECT B + 1",
+            "SELECT x AS /* c */ b",
+            "SELECT x AS /* c */ \"b\"",
+            "SELECT b /* c */ (1)",
+            "SELECT \"b\" /* c */ (1)",
+            "SELECT bas b",
+            "SELECT as1 b",
+            "SELECT 'x' AS c, b",
+            "SELECT 'x' AS c, \"b\"",
+            "SELECT \"b\" AS c",
+            "SELECT b /* c */ .a",
+        ] {
+            assert!(finds(text), "{text}");
+        }
+        // Negative: a call, a table's column list, a qualifier, an alias, a
+        // type, bare or quoted, and a string or a comment.
+        for text in [
+            "SELECT b.a FROM u AS b",
+            "SELECT b . a FROM u AS b",
+            "SELECT \"b\".a FROM u AS \"b\"",
+            "SELECT [b] .* FROM u AS [b]",
+            "SELECT main.b.a",
+            "SELECT b('x')",
+            "SELECT b ('x')",
+            "SELECT \"b\"('x')",
+            "SELECT [b] ('x')",
+            "INSERT INTO b(y) VALUES (1)",
+            "SELECT 'x' AS b",
+            "SELECT 'x' as\n b FROM t",
+            "SELECT a AS \"b\" FROM t",
+            "SELECT a AS [b]",
+            "SELECT a AS `b`",
+            "SELECT CAST(1 AS b)",
+            "SELECT 'b'",
+            "SELECT 1 /* b */",
+        ] {
+            assert!(!finds(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_name_is_found_quoted_or_after_a_dot_and_nowhere_else() {
+        let finds =
+            |text: &str| names_quoted_or_qualified(text, "end", |a, b| a.eq_ignore_ascii_case(b));
+        for text in [
+            "SELECT \"end\"",
+            "SELECT `END`",
+            "SELECT [end]",
+            "SELECT new.end",
+            "SELECT t . /* c */\n -- d\n end",
+            "SELECT \"t\".end",
+        ] {
+            assert!(finds(text), "{text}");
+        }
+        // Negative: bare, in a string or a comment, a longer word, and a bare
+        // word that only follows one after a dot.
+        for text in [
+            "BEGIN SELECT 1; END",
+            "SELECT 'end'",
+            "SELECT 1 /* new.end */",
+            "SELECT t.ends",
+            "SELECT t.a END",
+            "SELECT end.a",
+            "SELECT t.\"a\" END",
+        ] {
+            assert!(!finds(text), "{text}");
+        }
+    }
 
     /// View bodies, with whether SQLite runs a second statement in them (a
     /// table named `smuggled` appears). Each way a `;` can be hidden, and each

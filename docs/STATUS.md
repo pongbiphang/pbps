@@ -530,8 +530,8 @@ What a project can declare, by the leading key of the declaration file.
 On PostgreSQL a `role:` is `partly held` because a plan grants to the role and
 never creates it. An `extension:` and the two text search declarations are
 `partly held` as the tables below say. On SQLite a `trigger:` is `partly held`:
-`pull` writes it and a plan compares it, and a plan that would create, change or
-drop one is refused (#3093, DEC-3093.3).
+`pull` writes it, a plan compares it, and a plan creates, changes and drops it
+(#3093); what is still missing is in the SQLite table below.
 
 ## PostgreSQL objects and properties pbps does not hold
 
@@ -712,9 +712,9 @@ catalog census.
 ## SQLite objects and properties pbps does not hold
 
 Measured against the bundled SQLite (`rusqlite`, DEC-2950.1). SQLite manages
-tables (in `main`) and views, with indexes, primary keys, unique constraints,
-checks and foreign keys, and reads and compares triggers (#3093). A trigger on a
-table or view that is not read is left out with it.
+tables (in `main`), views and triggers (#3093), with indexes, primary keys,
+unique constraints, checks and foreign keys. A trigger on a table or view that
+is not read is left out with it.
 
 - **Named.** Pull warns by name and leaves the object out. `validate` refuses
   declarations of kinds SQLite does not have (procedures, functions, roles,
@@ -724,7 +724,7 @@ table or view that is not read is left out with it.
 <!-- generated:sqlite -->
 | Kind | Today | Tracking |
 |---|---|---|
-| Triggers: creating, changing and dropping them | partly held | #3093 |
+| Triggers: a name an undeclared one holds, and rehearsing `UPDATE OF rowid` | partly held | #3062; #3019 |
 | Virtual tables (including FTS and R-Tree) | named |  |
 | Views with a column list | named |  |
 | Objects in `temp` or attached databases | named |  |
@@ -734,10 +734,14 @@ table or view that is not read is left out with it.
 
 - **Not built yet (`validate` refuses by name):** declared rows (`data:`),
   generated/computed columns, column or index collations, expression indexes.
-- **Trigger changes (refused by name when planning):** a plan that would create,
-  change or drop a trigger, a rename of a table or column a declared trigger
-  names among them, and any column rename while a declared trigger holds a
-  double-quoted run, since SQLite rewrites the trigger's text (#3093).
+- **Trigger declarations `validate` refuses:** `INSTEAD OF` on a table,
+  `BEFORE` or `AFTER` on a view, and an `UPDATE OF` column its table does not
+  have (DEC-3093.7).
+- **Trigger plans refused by name:** one that leaves a kept trigger naming a
+  column, table or view it removes or renames, where nothing the trigger names
+  or is on still has the name (DEC-3093.6); `--staged` with a trigger made
+  again; and a column drop, or a view change, that an undeclared trigger stands
+  in the way of.
 - **Deferred to table rebuild:** in-place changes SQLite's `ALTER TABLE` cannot
   express (altering a column type, adding or changing a primary key, unique
   constraint or foreign key on an existing table, changing an existing column's
