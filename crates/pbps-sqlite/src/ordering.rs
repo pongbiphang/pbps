@@ -48,20 +48,18 @@
 //! reports: a table dropped after every checked statement of its plan, and a
 //! column the trigger only writes. A rewrite is certain where the breakage is
 //! only a "may", so a rewritten trigger is made again whatever it names: left
-//! standing, the apply would refuse the text the engine wrote. If it does mean
-//! what goes, the rehearsal refuses the restated text, but for a bare
-//! double-quoted name, which SQLite then reads as a string (DEC-3093.6).
+//! standing, the apply would refuse the text the engine wrote.
 //!
 //! These rules depend on the whole plan, so the order check is told only of the
 //! triggers a view takes with it.
 //!
-//! What the differ refuses before any of that is a separate question
-//! ([`stale_names`]).
+//! Whether the plan is refused for a trigger it keeps is a separate question,
+//! asked of the engine and not of a scan (`stale`, DEC-3171.1). It refuses
+//! most of what the paragraphs above leave to the engine or the rehearsal.
 //!
 
 use std::collections::BTreeSet;
 
-use pbps_dialect::StaleName;
 use pbps_model::escape::Escaped;
 use pbps_model::operation::{
     Effects, Operation, OwnerError, Owners, Requirement, Snapshot, base_table, module_key,
@@ -446,7 +444,7 @@ fn may_be_broken_after(
 }
 
 /// What the plan's own renames say a table was called.
-fn old_names(changes: &[Change]) -> impl Fn(&TableName) -> String + '_ {
+pub(crate) fn old_names(changes: &[Change]) -> impl Fn(&TableName) -> String + '_ {
     |table| {
         changes
             .iter()
@@ -462,36 +460,8 @@ fn old_names(changes: &[Change]) -> impl Fn(&TableName) -> String + '_ {
     }
 }
 
-/// The words SQLite's trigger syntax writes that can also name a column or a
-/// table.
-const TRIGGER_WORDS: [&str; 11] = [
-    "begin", "end", "for", "each", "row", "of", "before", "after", "instead", "old", "new",
-];
-
-/// Whether a trigger's text names what `removal` removes, as the rules about a
-/// removed name read it (DEC-3093.6): never in a string; a word the trigger
-/// syntax writes itself, or one SQLite reserves, only quoted or after a `.`,
-/// since every trigger writes `END` and `ON`, and a reserved word never stands
-/// bare as a name (measured in [`crate::keywords`]); and, for a column, never a
-/// name, bare or quoted, that is called, qualifies another or is right after
-/// `AS`, which is a function's, a schema's, a table's, an alias or a type.
-fn names_removed(text: &str, removal: &Removal) -> bool {
-    let name = removal.name.as_str();
-    if crate::keywords::is_reserved(name)
-        || TRIGGER_WORDS
-            .iter()
-            .any(|word| word.eq_ignore_ascii_case(name))
-    {
-        lexis::names_quoted_or_qualified(text, name, ident::same)
-    } else if removal.column_of.is_empty() {
-        may_name(text, name)
-    } else {
-        lexis::may_name_a_column(text, name, ident::same)
-    }
-}
-
 /// What the plan's changes remove, under the names the baseline's texts give.
-fn removals(changes: &[Change], was: &dyn Fn(&TableName) -> String) -> Vec<Removal> {
+pub(crate) fn removals(changes: &[Change], was: &dyn Fn(&TableName) -> String) -> Vec<Removal> {
     changes
         .iter()
         .filter_map(|change| Removal::of(change, was))
@@ -499,13 +469,13 @@ fn removals(changes: &[Change], was: &dyn Fn(&TableName) -> String) -> Vec<Remov
 }
 
 /// A name a change removes from the database.
-struct Removal {
-    name: String,
+pub(crate) struct Removal {
+    pub(crate) name: String,
     /// For a column, its table under each name a text may give it; empty for a
     /// table or a view, which a text reaches by naming it.
-    column_of: Vec<String>,
-    verb: &'static str,
-    object: String,
+    pub(crate) column_of: Vec<String>,
+    pub(crate) verb: &'static str,
+    pub(crate) object: String,
 }
 
 impl Removal {
@@ -554,76 +524,41 @@ impl Removal {
     }
 }
 
-/// The triggers the plan keeps that would be left naming something it removes
-/// (design §4 of #3093). SQLite accepts most of these: a dropped `UPDATE OF`
-/// column leaves a trigger that never fires, and a dropped table one that fails
-/// the next write that fires it.
-///
-/// A kept trigger, edited or not, is refused when its declared text names the
-/// removed name ([`names_removed`]), of the table it is removed from, and no
-/// table or view the text names (or the trigger is on) still has that name
-/// afterwards; a view counts as having any name, as its columns are not in the
-/// model. So a refusal means the name is gone from everything the trigger
-/// reaches. Where something it reaches still holds the name, a scan cannot tell
-/// which one the text means, and that case is left to the engine and the
-/// rehearsal, which compiles a write of every kind against every trigger
-/// ([`teardown`] says which of them are made again around the change). A string
-/// is not read as the removed name: `'open'` would otherwise refuse the drop of
-/// a column `open`.
-pub(crate) fn stale_names(base: &Schema, declared: &Schema, changes: &[Change]) -> Vec<StaleName> {
-    let was = old_names(changes);
-    let removals = removals(changes, &was);
-    let mut found: Vec<StaleName> = Vec::new();
-    // Kept: the same name, which is the whole database's, on the same table,
-    // which a renamed table's triggers are declared on under its new name. A
-    // trigger moved to another table is created, and the engine and the
-    // rehearsal judge it as any new one.
-    let kept = of_kind(declared, ModuleKind::Trigger).filter(|(id, _)| {
-        let Some(on) = id.attached_to() else {
-            return false;
-        };
-        let on_was = was(&TableName::new(on.schema.clone(), on.name.clone()));
-        of_kind(base, ModuleKind::Trigger).any(|(old, _)| {
-            ident::same(old.name(), id.name())
-                && old
-                    .attached_to()
-                    .is_some_and(|before| ident::same(&before.name, &on_was))
+/// A trigger both sides declare, as each declares it.
+pub(crate) struct Kept<'a> {
+    pub(crate) id: &'a ModuleId,
+    pub(crate) now: &'a Module,
+    pub(crate) old_id: &'a ModuleId,
+    pub(crate) old: &'a Module,
+}
+
+/// The triggers the plan keeps: the same name, which is the whole database's,
+/// on the same table, which a renamed table's triggers are declared on under
+/// its new name. A trigger moved to another table is created, and the engine
+/// and the rehearsal judge it as any new one.
+pub(crate) fn kept_triggers<'a>(
+    base: &'a Schema,
+    declared: &'a Schema,
+    was: &dyn Fn(&TableName) -> String,
+) -> Vec<Kept<'a>> {
+    of_kind(declared, ModuleKind::Trigger)
+        .filter_map(|(id, now)| {
+            let on = id.attached_to()?;
+            let on_was = was(&TableName::new(on.schema.clone(), on.name.clone()));
+            let (old_id, old) = of_kind(base, ModuleKind::Trigger).find(|(old, _)| {
+                ident::same(old.name(), id.name())
+                    && old
+                        .attached_to()
+                        .is_some_and(|before| ident::same(&before.name, &on_was))
+            })?;
+            Some(Kept {
+                id,
+                now,
+                old_id,
+                old,
+            })
         })
-    });
-    for (id, trigger) in kept {
-        let text = &trigger.definition;
-        for removal in &removals {
-            let name = removal.name.as_str();
-            let reaches = removal.column_of.is_empty()
-                || trigger_reads(id, text, removal.column_of.iter().map(String::as_str));
-            if !reaches || !names_removed(text, removal) {
-                continue;
-            }
-            let table_holds = declared.tables.iter().any(|(table, held)| {
-                trigger_reads(id, text, [table.name.as_str()])
-                    && (ident::same(&table.name, name)
-                        || held.columns.keys().any(|c| ident::same(c.raw(), name)))
-            });
-            let a_view = views(declared).any(|(view, _)| {
-                view.referenced_name()
-                    .is_some_and(|view| trigger_reads(id, text, [view.name.as_str()]))
-            });
-            if !table_holds
-                && !a_view
-                && !found
-                    .iter()
-                    .any(|f| f.module == *id && ident::same(&f.name, name))
-            {
-                found.push(StaleName {
-                    module: id.clone(),
-                    name: removal.name.clone(),
-                    removal: removal.verb,
-                    object: removal.object.clone(),
-                });
-            }
-        }
-    }
-    found
+        .collect()
 }
 
 /// What only SQLite knows about a step: the checks and filtered indexes that

@@ -260,6 +260,9 @@ above: CLI owns resolver lifecycle and reporting; the engine crates own
 environment queries, compatibility rules, scratch DDL and binding extraction;
 `pbps-db` owns transport, not SQL or provisioning. Connected work continues
 through `pbps-cli::engine`, not I/O on the pure `Dialect` trait or in the differ.
+A dialect may ask a private, empty, in-memory database of its own engine how a
+declared text resolves: it reaches no target, file or network, and its answer
+depends only on the schemas it is given (DEC-3171.1).
 
 Shared deterministic plan evidence belongs beside semantic `Schema`, never in
 its equality or as driver-specific types. Only order's immutable OrderedPlan

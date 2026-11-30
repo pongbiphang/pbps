@@ -511,13 +511,14 @@ pub enum DiffError {
     },
 
     /// A trigger the declarations keep that would name something the plan
-    /// removes, on an engine that accepts the change and fails later
-    /// ([`Dialect::stale_names`]). Nothing the trigger names or is on has the
-    /// name afterwards (DEC-3093.6).
+    /// removes, on an engine that accepts the change and keeps the trigger
+    /// ([`Dialect::stale_names`]). The engine no longer finds the name where
+    /// the trigger uses it, though another object may still hold a name spelt
+    /// the same (DEC-3093.6, DEC-3171.1).
     #[error(
-        "the trigger `{}` would still name `{}`, and this plan {removal} `{object}`: no table or view \
-         the trigger names or is on has that name afterwards. SQLite would keep the trigger and \
-         fail later, so restate or drop it in the same change (DEC-3093.6)",
+        "the trigger `{}` would still name `{}`, and this plan {removal} `{object}`: SQLite would \
+         no longer find that name where the trigger uses it, yet would keep the trigger, so \
+         restate or drop it in the same change (DEC-3093.6, DEC-3171.1)",
         .trigger.shown(),
         pbps_model::escape::Escaped(.name),
     )]
@@ -527,4 +528,14 @@ pub enum DiffError {
         removal: &'static str,
         object: String,
     },
+
+    /// The dialect could not say whether a trigger the declarations keep would
+    /// still name something the plan removes ([`Dialect::stale_names`]). The
+    /// plan is refused: no answer is not "nothing is stale" (DEC-3171.1).
+    #[error(
+        "whether a kept trigger would still name something this plan removes could not be asked: \
+         {} (DEC-3171.1)",
+        pbps_model::escape::Escaped(.reason),
+    )]
+    StaleNamesUnanswered { reason: String },
 }

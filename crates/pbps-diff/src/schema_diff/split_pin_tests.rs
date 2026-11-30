@@ -1202,6 +1202,9 @@ fn every_refusal() -> Vec<DiffError> {
             removal: "drops the column",
             object: "app.t.b".into(),
         },
+        DiffError::StaleNamesUnanswered {
+            reason: "out of memory".into(),
+        },
     ]
 }
 
@@ -1397,13 +1400,17 @@ fn pinned(error: &DiffError) -> (usize, &'static str) {
         ),
         DiffError::TriggerKeepsRemovedName { .. } => (
             46,
-            r#"the trigger `app.t.g` would still name `b`, and this plan drops the column `app.t.b`: no table or view the trigger names or is on has that name afterwards. SQLite would keep the trigger and fail later, so restate or drop it in the same change (DEC-3093.6)"#,
+            r#"the trigger `app.t.g` would still name `b`, and this plan drops the column `app.t.b`: SQLite would no longer find that name where the trigger uses it, yet would keep the trigger, so restate or drop it in the same change (DEC-3093.6, DEC-3171.1)"#,
+        ),
+        DiffError::StaleNamesUnanswered { .. } => (
+            47,
+            r#"whether a kept trigger would still name something this plan removes could not be asked: out of memory (DEC-3171.1)"#,
         ),
     }
 }
 
 /// The count of variants of [`DiffError`]: the arms of [`pinned`] number them from zero.
-const REFUSALS: usize = 47;
+const REFUSALS: usize = 48;
 
 #[test]
 fn every_refusal_says_exactly_what_it_said_and_every_variant_is_built() {

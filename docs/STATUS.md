@@ -738,10 +738,10 @@ is not read is left out with it.
   `BEFORE` or `AFTER` on a view, and an `UPDATE OF` column its table does not
   have (DEC-3093.7).
 - **Trigger plans refused by name:** one that leaves a kept trigger naming a
-  column, table or view it removes or renames, where nothing the trigger names
-  or is on still has the name (DEC-3093.6); `--staged` with a trigger made
-  again; and a column drop, or a view change, that an undeclared trigger stands
-  in the way of.
+  column, table or view it removes or renames, as the bundled SQLite resolves
+  the trigger against the result, with or without a database (DEC-3093.6,
+  DEC-3171.1); `--staged` with a trigger made again; and a column drop, or a view
+  change, that an undeclared trigger stands in the way of.
 - **Deferred to table rebuild:** in-place changes SQLite's `ALTER TABLE` cannot
   express (altering a column type, adding or changing a primary key, unique
   constraint or foreign key on an existing table, changing an existing column's

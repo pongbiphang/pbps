@@ -486,15 +486,12 @@ fn a_trigger_that_stops_reading_a_dropped_view_is_gone_before_a_rename() {
     assert!(out.at("DROP TRIGGER main.\"g\"") < rename, "{:#?}", out.sql);
 }
 
-/// Runs the plan from `base` to `declared` on a database of `base`, in one
-/// transaction as an apply does, and returns its statements and the engine's
-/// refusal of the one it would not take; the database is then as it was.
-fn engine_refuses(
-    base: &Schema,
-    declared: &Schema,
-    seeds: &[(&str, &str)],
-) -> (Vec<String>, String) {
-    let (base_ids, declared_ids) = (ids(base, &[]), ids(declared, seeds));
+/// Runs the plan from `base` to `declared` on a database of `base` in which
+/// `by_hand` has run, in one transaction as an apply does, and returns its
+/// statements and the engine's refusal of the one it would not take; the
+/// database is then as it was.
+fn engine_refuses(base: &Schema, declared: &Schema, by_hand: &str) -> (Vec<String>, String) {
+    let (base_ids, declared_ids) = (ids(base, &[]), ids(declared, &[]));
     let out = plan(
         (base, &base_ids),
         (declared, &declared_ids),
@@ -502,6 +499,7 @@ fn engine_refuses(
     )
     .expect("the differ lets it by");
     let mut db = made(base, &base_ids);
+    db.connection().execute_batch(by_hand).expect("by hand");
     let before = introspect(db.connection()).expect("reads").schema;
     db.connection().execute_batch("BEGIN").expect("begin");
     let said = run(db.connection(), &out).expect_err("the engine refuses a statement");
@@ -513,61 +511,46 @@ fn engine_refuses(
     )
 }
 
-/// Rule D cannot judge a name something the trigger reaches still holds. The
-/// trigger is then left standing, and where it does mean what the plan removes,
-/// the engine refuses the statement: nothing is applied broken and silent.
+/// The differ asks about one error at a time. A trigger that reads an object the
+/// model does not hold is refused for that first, which names nothing the plan
+/// removes, so a stale name after it is the engine's: it refuses the statement,
+/// and nothing is applied broken and silent.
 #[test]
-fn a_kept_trigger_that_may_mean_what_is_removed_is_left_for_the_engine_to_refuse() {
+fn a_stale_name_behind_what_the_model_lacks_is_left_for_the_engine_to_refuse() {
     let mut shorter = tables(&[]);
     shorter
         .tables
         .insert(tn("t"), table(&[("a", col("integer"))]));
-    // It reads `t.b`; `u`, which it is on, has a `b` too.
+    // `unmodelled` is in the database and in no declaration.
     let reads = [(
         "u",
         "g",
-        "AFTER INSERT ON u BEGIN INSERT INTO log SELECT t.b FROM t; END",
+        "AFTER INSERT ON u BEGIN SELECT 1 FROM unmodelled; INSERT INTO log SELECT t.b FROM t; END",
     )];
-    let (sql, said) = engine_refuses(&with(tables(&[]), &reads), &with(shorter, &reads), &[]);
+    let (sql, said) = engine_refuses(
+        &with(tables(&[]), &reads),
+        &with(shorter, &reads),
+        "CREATE TABLE unmodelled(x)",
+    );
     assert!(!sql.iter().any(|s| s.contains("TRIGGER")), "{sql:#?}");
     assert!(
-        said.contains("DROP COLUMN") && said.contains("error in trigger g"),
-        "{said}"
-    );
-    // A dropped view the trigger reads, which rule D leaves because it names
-    // another view: the rename that follows fails.
-    let reads = [(
-        "log",
-        "g",
-        "AFTER INSERT ON log BEGIN SELECT 1 FROM v, w; END",
-    )];
-    let base = with(
-        tables(&[("v", "SELECT a FROM t"), ("w", "SELECT a FROM t")]),
-        &reads,
-    );
-    let mut declared = tables(&[("w", "SELECT a FROM t")]);
-    declared.tables.insert(tn("t"), ac());
-    let (sql, said) = engine_refuses(&base, &with(declared, &reads), &[("t.c", "t.b")]);
-    assert!(!sql.iter().any(|s| s.contains("TRIGGER")), "{sql:#?}");
-    assert!(
-        said.contains("RENAME COLUMN") && said.contains("error in trigger g"),
+        said.contains("DROP COLUMN") && said.contains("no such column: t.b"),
         "{said}"
     );
 }
 
-/// The two stale names no statement is refused for, left standing or not: a
-/// table dropped after every checked statement of its plan, and a column a
-/// trigger only writes. The rehearsal's compile reports both.
+/// The two stale names no statement is refused for: a table dropped after every
+/// checked statement of its plan, and a column a trigger only writes. The engine
+/// takes both, and the differ refuses them.
 #[test]
-fn a_dropped_table_or_a_written_column_is_taken_by_the_engine_and_reported_by_the_rehearsal() {
+fn a_dropped_table_or_a_written_column_the_engine_would_take_is_refused_by_the_differ() {
     let mut without = tables(&[("w", "SELECT a FROM t")]);
     without.tables.remove(&tn("u"));
-    without.tables.insert(tn("t"), ac());
     let mut shorter = tables(&[]);
     shorter
         .tables
         .insert(tn("t"), table(&[("a", col("integer"))]));
-    for (base, declared, trigger, seeds, said) in [
+    for (base, declared, trigger, by_hand, said) in [
         (
             tables(&[("w", "SELECT a FROM t")]),
             without,
@@ -576,85 +559,86 @@ fn a_dropped_table_or_a_written_column_is_taken_by_the_engine_and_reported_by_th
                 "g",
                 "AFTER INSERT ON log BEGIN SELECT 1 FROM u, w; END",
             ),
-            vec![("t.c", "t.b")],
-            "no such table: main.u",
+            "DROP TABLE u",
+            "drops the table `main.u`",
         ),
         (
             tables(&[]),
             shorter,
             ("u", "g", "AFTER INSERT ON u BEGIN UPDATE t SET b = 1; END"),
-            Vec::new(),
-            "no such column: b",
+            "ALTER TABLE t DROP COLUMN b",
+            "drops the column `main.t.b`",
         ),
     ] {
         let triggers = [trigger];
         let (base, declared) = (with(base, &triggers), with(declared, &triggers));
-        let (base_ids, declared_ids) = (ids(&base, &[]), ids(&declared, &seeds));
-        let out = plan(
-            (&base, &base_ids),
-            (&declared, &declared_ids),
-            &Sqlite::default(),
-        )
-        .expect("the differ lets it by");
-        assert!(
-            !out.iter().any(|s| s.sql.contains("TRIGGER")),
-            "{:#?}",
-            sql_text(&out)
-        );
-        let mut db = made(&base, &base_ids);
-        let before = crate::rehearsal::resolution(db.connection()).expect("resolves");
-        run(db.connection(), &out).expect("the engine takes every statement");
-        let broken = crate::rehearsal::resolution(db.connection())
-            .expect("resolves")
-            .new_since(&before, &crate::rehearsal::Renamed::default());
-        assert!(
-            !broken.is_empty() && broken.iter().all(|line| line.contains(said)),
-            "{said}: {broken:?}"
-        );
+        let mut db = made(&base, &ids(&base, &[]));
+        db.connection()
+            .execute_batch(by_hand)
+            .expect("the engine takes it");
+        let refusal = refused(&base, &declared, &[]);
+        assert!(refusal.contains(said), "{said}: {refusal}");
     }
 }
 
-/// The case nothing reports (DEC-3093.6), held here so that a change in it
-/// shows: a double-quoted name that no longer resolves is a string to SQLite,
-/// so the trigger compiles and writes the name where it wrote the column. `u`
-/// keeps a `b`, so the differ lets the plan by.
+/// A double-quoted name that no longer resolves is a string to SQLite: the drop
+/// applies, the trigger compiles and writes the name where it wrote the column,
+/// and nothing after the plan reports it. The differ asks with such strings off
+/// and refuses it, for a drop and for a rename.
 #[test]
-fn a_double_quoted_name_that_goes_becomes_a_string_nothing_reports() {
-    let reads = [(
-        "u",
-        "g",
-        "AFTER INSERT ON u BEGIN INSERT INTO log SELECT \"b\" FROM t WHERE new.b IS NOT NULL; END",
-    )];
+fn a_double_quoted_name_that_goes_is_refused_though_the_engine_reads_it_as_a_string() {
+    let on_u = |body: &str| format!("AFTER INSERT ON u BEGIN INSERT INTO log {body}; END");
+    let quoted = on_u("SELECT \"b\" FROM t");
+    let kept = [("u", "g", quoted.as_str())];
+    let base = with(tables(&[]), &kept);
+    let mut db = made(&base, &ids(&base, &[]));
+    db.connection()
+        .execute_batch(
+            "ALTER TABLE t DROP COLUMN b; INSERT INTO t VALUES (1); \
+             INSERT INTO u VALUES (1, 'x')",
+        )
+        .expect("the engine takes it");
+    let wrote = db
+        .connection()
+        .query("SELECT y FROM log", &[])
+        .expect("the log");
+    assert_eq!(wrote[0].text(0).expect("text"), "b");
+
     let mut dropped = tables(&[]);
     dropped
         .tables
         .insert(tn("t"), table(&[("a", col("integer"))]));
     let mut renamed = tables(&[]);
     renamed.tables.insert(tn("t"), ac());
-    for (declared, seeds, row) in [
-        (dropped, Vec::new(), "(1)"),
-        (renamed, vec![("t.c", "t.b")], "(1, 'x')"),
+    for (declared, seeds, said) in [
+        (dropped.clone(), Vec::new(), "drops the column `main.t.b`"),
+        (
+            renamed,
+            vec![("t.c", "t.b")],
+            "renames the column `main.t.b`",
+        ),
     ] {
-        let mut out = applied(&with(tables(&[]), &reads), &with(declared, &reads), &seeds);
-        let db = out.db.connection();
+        let refusal = refused(&base, &with(declared, &kept), &seeds);
         assert!(
-            crate::rehearsal::resolution(db)
-                .expect("resolves")
-                .failing()
-                .is_empty()
+            refusal.contains("trigger `main.u.g`") && refusal.contains(said),
+            "{said}: {refusal}"
         );
-        db.execute_batch(&format!(
-            "INSERT INTO t VALUES {row}; INSERT INTO u VALUES (1, 'x')"
-        ))
-        .expect("a write");
-        let wrote = db.query("SELECT y FROM log", &[]).expect("the log");
-        assert_eq!(wrote[0].text(0).expect("text"), "b");
+    }
+    // Negative: a string written as one, and a quoted name `u` still holds.
+    for body in ["SELECT 'b' FROM t", "SELECT \"b\" FROM u"] {
+        let definition = on_u(body);
+        let kept = [("u", "g", definition.as_str())];
+        applied(
+            &with(tables(&[]), &kept),
+            &with(dropped.clone(), &kept),
+            &[],
+        );
     }
 }
 
 /// A column named like a word of the syntax: a trigger left as it was and
-/// reading it bare is the engine's to refuse, and one edited to stop reading it
-/// is made again before the drop, for all the `END` it still writes.
+/// reading it bare is refused, and one edited to stop reading it is made again
+/// before the drop, for all the `END` it still writes.
 #[test]
 fn a_column_named_like_a_syntax_word_is_held_by_an_unedited_trigger_and_not_by_an_edited_one() {
     let booking = |columns: &[&str], definition: &str| {
@@ -671,9 +655,11 @@ fn a_column_named_like_a_syntax_word_is_held_by_an_unedited_trigger_and_not_by_a
         )
     };
     let bare = "AFTER INSERT ON log BEGIN SELECT end FROM booking; END";
-    let (sql, said) = engine_refuses(&booking(&["a", "end"], bare), &booking(&["a"], bare), &[]);
-    assert!(!sql.iter().any(|s| s.contains("TRIGGER")), "{sql:#?}");
-    assert!(said.contains("error in trigger g"), "{said}");
+    let said = refused(&booking(&["a", "end"], bare), &booking(&["a"], bare), &[]);
+    assert!(
+        said.contains("drops the column `main.booking.end`"),
+        "{said}"
+    );
 
     for before in [
         bare,
@@ -696,17 +682,16 @@ fn a_column_named_like_a_syntax_word_is_held_by_an_unedited_trigger_and_not_by_a
     }
 }
 
-/// A rename the trigger's declaration did not follow, which rule D leaves: the
-/// engine would rewrite the trigger's text, and the plan makes it again as
-/// declared. It then says what it said before the rename, which the rehearsal
-/// reports.
+/// A trigger the engine may rewrite for a rename, which the scan cannot rule
+/// out, is made again as declared: this one reads `u.b`, which the rename of
+/// `t.b` leaves alone, so it says afterwards what it said before.
 #[test]
 fn a_kept_trigger_a_rename_may_rewrite_is_made_again_as_declared() {
-    // It reads `t.b` and is on `u`, which has a `b`.
+    // It names `t` and a `b`, which is `u`'s.
     let reads = [(
         "u",
         "g",
-        "AFTER INSERT ON u BEGIN INSERT INTO log SELECT t.b FROM t; END",
+        "AFTER INSERT ON u BEGIN INSERT INTO log SELECT u.b FROM t, u; END",
     )];
     let base = with(tables(&[]), &reads);
     let mut declared = tables(&[]);
@@ -722,10 +707,7 @@ fn a_kept_trigger_a_rename_may_rewrite_is_made_again_as_declared() {
     let broken = crate::rehearsal::resolution(out.db.connection())
         .expect("resolves")
         .failing();
-    assert!(
-        !broken.is_empty() && broken.iter().all(|l| l.contains("no such column: t.b")),
-        "{broken:?}"
-    );
+    assert!(broken.is_empty(), "{broken:?}");
 }
 
 /// A rename drops nothing for good, so it leaves no refusal standing. Here a
@@ -827,10 +809,11 @@ fn an_edited_trigger_comes_down_before_every_statement_its_old_text_may_break() 
 }
 
 /// Every trigger writes `END` and `ON`, and most `FOR EACH ROW`, `new.` and
-/// `old.`, so those words, and every word SQLite reserves, name a removed
-/// column or table only quoted or after a `.` (DEC-3093.6).
+/// `old.`, so a column or table may be spelt like a word the trigger writes
+/// anyway. The engine tells the two apart: such a name counts where it reads it
+/// as the removed column, bare, quoted or after a `.` (DEC-3171.1).
 #[test]
-fn a_removed_name_that_trigger_syntax_writes_counts_only_quoted_or_qualified() {
+fn a_removed_name_that_trigger_syntax_writes_counts_where_the_engine_reads_it() {
     let booking = |columns: &[&str], definition: &str| {
         let columns: Vec<(&str, Column)> = columns.iter().map(|c| (*c, col("integer"))).collect();
         with(
@@ -846,7 +829,7 @@ fn a_removed_name_that_trigger_syntax_writes_counts_only_quoted_or_qualified() {
         let (bi, di) = (ids(&base, &[]), ids(&declared, &[]));
         diffed((&base, &bi), (&declared, &di))
     };
-    let plain = "AFTER INSERT ON booking FOR EACH ROW BEGIN SELECT old.a, new.a; END";
+    let plain = "AFTER UPDATE ON booking FOR EACH ROW BEGIN SELECT old.a, new.a; END";
     for name in ["end", "row", "old", "new", "END", "for", "each", "begin"] {
         judged(name, plain).unwrap_or_else(|e| panic!("{name}: {e}"));
     }
@@ -860,13 +843,8 @@ fn a_removed_name_that_trigger_syntax_writes_counts_only_quoted_or_qualified() {
     ] {
         judged(name, writes).unwrap_or_else(|e| panic!("{name}: {e}"));
     }
-    // A bare use is left to the engine and the rehearsal.
-    judged(
-        "end",
-        "AFTER INSERT ON booking BEGIN SELECT 1 FROM booking WHERE end > 0; END",
-    )
-    .expect("bare");
     for (name, body) in [
+        ("end", "SELECT 1 FROM booking WHERE end > 0"),
         ("end", "SELECT \"end\" FROM booking"),
         ("end", "SELECT new.end"),
         ("end", "SELECT new /* c */ . END"),
@@ -889,8 +867,8 @@ fn a_removed_name_that_trigger_syntax_writes_counts_only_quoted_or_qualified() {
 
 /// The removed-name rule judges only a kept trigger, the same name on the same
 /// table: one moved to another table is created, and the engine and the
-/// rehearsal judge it as any new one. A word that is called or follows `AS` is
-/// never the removed column (DEC-3093.6).
+/// rehearsal judge it as any new one. A call, an alias or a type spelt like the
+/// removed column is not that column (DEC-3093.6, DEC-3171.1).
 #[test]
 fn a_moved_trigger_a_call_and_an_alias_are_not_held_to_a_removed_column() {
     let at = |columns: &[&str], on: &str, body: &str| {
@@ -1102,12 +1080,10 @@ fn a_rename_whose_trigger_keeps_the_old_name_is_refused_naming_both() {
     );
 }
 
-/// Where something the trigger names or is on still holds the name, a scan
-/// cannot tell which one the text means, and the differ lets it by: the
-/// rehearsal compiles it. A trigger the plan edits away from the name, drops or
-/// newly creates is none of this refusal's.
+/// A name the plan removes is not stale where the engine finds it elsewhere, or
+/// where the text only spells it.
 #[test]
-fn a_name_something_the_trigger_reaches_still_holds_is_left_to_the_rehearsal() {
+fn a_kept_trigger_that_resolves_without_what_goes_is_accepted() {
     let mut shorter = tables(&[("v", "SELECT a FROM t")]);
     shorter
         .tables
@@ -1116,12 +1092,12 @@ fn a_name_something_the_trigger_reaches_still_holds_is_left_to_the_rehearsal() {
     for (on, definition) in [
         // `u` is on and has its own `b`.
         ("u", "AFTER INSERT ON u BEGIN UPDATE t SET a = new.b; END"),
-        // A view counts as having any name.
-        ("log", "AFTER INSERT ON log BEGIN SELECT b FROM v, t; END"),
+        // Ambiguous before the plan and `u`'s after it.
+        ("log", "AFTER INSERT ON log BEGIN SELECT b FROM u, t; END"),
         // A string and a comment name nothing.
         ("t", "AFTER INSERT ON t BEGIN SELECT 'b'; END"),
         ("t", "AFTER INSERT ON t BEGIN SELECT 1 /* b */; END"),
-        // A column of that name on a table the trigger never reaches.
+        // A result's own name.
         ("log", "AFTER INSERT ON log BEGIN SELECT 1 AS b; END"),
     ] {
         let base = with(full.clone(), &[(on, "g", definition)]);
@@ -1129,21 +1105,695 @@ fn a_name_something_the_trigger_reaches_still_holds_is_left_to_the_rehearsal() {
         let (bi, di) = (ids(&base, &[]), ids(&declared, &[]));
         diffed((&base, &bi), (&declared, &di)).unwrap_or_else(|e| panic!("{definition}: {e}"));
     }
-    let names_b = [("t", "g", "AFTER INSERT ON t BEGIN SELECT new.b; END")];
-    let base = with(full.clone(), &names_b);
-    // Edited to stop naming it, dropped with it, and one that is new.
-    for declared in [
-        with(
-            shorter.clone(),
-            &[("t", "g", "AFTER INSERT ON t BEGIN SELECT new.a; END")],
+}
+
+/// The tables the issue's measurements remove from: `t` has a column spelt like
+/// each word a case reads, and `u(a, t)`, `log(y)`, `gone(x)` and `length(x)`
+/// stand beside it.
+fn spelt() -> Schema {
+    let of = |names: &[&str]| {
+        let columns: Vec<(&str, Column)> = names.iter().map(|c| (*c, col("integer"))).collect();
+        table(&columns)
+    };
+    let words = [
+        "a", "b", "update", "abort", "replace", "length", "end", "row",
+    ];
+    schema(
+        &[
+            ("t", of(&words)),
+            ("u", of(&["a", "t"])),
+            ("log", of(&["y"])),
+            ("gone", of(&["x"])),
+            ("length", of(&["x"])),
+        ],
+        &[],
+    )
+}
+
+/// `schema` without the table `gone`, or without the column `gone` names as
+/// `table.column`.
+fn without(mut schema: Schema, gone: &str) -> Schema {
+    if let Some((of, column)) = gone.split_once('.') {
+        let held = &mut schema.tables.get_mut(&tn(of)).expect("the table").columns;
+        let had = held.len();
+        held.retain(|name, _| name.raw() != column);
+        assert_eq!(held.len() + 1, had, "{gone}");
+    } else {
+        schema.tables.remove(&tn(gone)).expect("the table");
+    }
+    schema
+}
+
+fn after_insert(on: &str, body: &str) -> String {
+    format!("AFTER INSERT ON {on} BEGIN {body}; END")
+}
+
+#[test]
+fn a_kept_trigger_naming_what_the_result_lacks_is_refused_naming_both() {
+    for (gone, body, said) in [
+        (
+            "t.b",
+            "INSERT INTO log SELECT b FROM t",
+            "drops the column `main.t.b`",
         ),
-        shorter.clone(),
-        with(
-            shorter,
-            &[("t", "other", "AFTER INSERT ON t BEGIN SELECT new.b; END")],
+        (
+            "gone",
+            "INSERT INTO gone VALUES (1)",
+            "drops the table `main.gone`",
+        ),
+        // A table it reaches has a column of the dropped table's name (#3170).
+        (
+            "gone",
+            "INSERT INTO gone SELECT t FROM u",
+            "drops the table `main.gone`",
+        ),
+        ("t", "INSERT INTO t SELECT 1", "drops the table `main.t`"),
+        // Left to itself SQLite reads `"b"` as a string once `t.b` goes (#3166).
+        (
+            "t.b",
+            "INSERT INTO log SELECT \"b\" FROM t",
+            "drops the column `main.t.b`",
         ),
     ] {
-        let (bi, di) = (ids(&base, &[]), ids(&declared, &[]));
-        diffed((&base, &bi), (&declared, &di)).unwrap_or_else(|e| panic!("{declared:?}: {e}"));
+        let definition = after_insert("u", body);
+        let kept = [("u", "g", definition.as_str())];
+        let refusal = refused(
+            &with(spelt(), &kept),
+            &with(without(spelt(), gone), &kept),
+            &[],
+        );
+        let name = gone.rsplit('.').next().expect("a name");
+        assert!(
+            refusal.contains(&format!("the trigger `main.u.g` would still name `{name}`"))
+                && refusal.contains(said),
+            "{body}: {refusal}"
+        );
     }
+}
+
+/// Each of these spells a name the plan removes and does not mean it. The drop
+/// applies, and the trigger left standing or made again still writes its row.
+#[test]
+fn a_drop_beside_a_kept_trigger_that_only_spells_the_name_applies() {
+    const ONE: &str = "INSERT INTO u VALUES (1, 2)";
+    // A row of `t` first, for a body that reads it.
+    const WITH_T: &str = "INSERT INTO t(a) VALUES (1); INSERT INTO u VALUES (1, 2)";
+    let fires = |gone: &str, on: &str, definition: &str, fire: &str| {
+        let kept = [(on, "g", definition)];
+        let mut out = applied(
+            &with(spelt(), &kept),
+            &with(without(spelt(), gone), &kept),
+            &[],
+        );
+        out.db
+            .connection()
+            .execute_batch(fire)
+            .unwrap_or_else(|e| panic!("{definition}: {e}"));
+        assert_eq!(count(&mut out.db, "log"), 1, "{definition}");
+    };
+    for (gone, body, fire) in [
+        // A qualifier, and an alias after `AS`.
+        ("t.b", "INSERT INTO log SELECT b.a FROM u AS b", ONE),
+        ("t.b", "INSERT INTO log SELECT a AS b FROM t", WITH_T),
+        // Words of the syntax.
+        (
+            "t.abort",
+            "SELECT RAISE(ABORT, 'no') WHERE new.a < 0; INSERT INTO log VALUES (new.a)",
+            ONE,
+        ),
+        (
+            "t.replace",
+            "INSERT OR REPLACE INTO log VALUES (new.a)",
+            ONE,
+        ),
+        // An alias without `AS`, and one with a comment before it.
+        ("t.b", "INSERT INTO log SELECT b.a FROM u b", ONE),
+        (
+            "t.b",
+            "INSERT INTO log SELECT a AS /* c */ b FROM t",
+            WITH_T,
+        ),
+        // A call that shares a dropped table's name, and a dropped column's.
+        ("length", "INSERT INTO log VALUES (length('x'))", ONE),
+        (
+            "t.length",
+            "INSERT INTO log SELECT length('x') FROM t",
+            WITH_T,
+        ),
+        // `u`'s column, not the dropped table of its name.
+        ("t", "INSERT INTO log SELECT t FROM u", ONE),
+    ] {
+        fires(gone, "u", &after_insert("u", body), fire);
+    }
+    // The trigger's own `AFTER UPDATE ON`, beside a dropped column `"update"`.
+    fires(
+        "t.update",
+        "t",
+        "AFTER UPDATE ON t BEGIN INSERT INTO log VALUES (new.a); END",
+        "INSERT INTO t(a) VALUES (1); UPDATE t SET a = 2",
+    );
+}
+
+#[test]
+fn a_column_read_bare_and_dropped_is_refused_whatever_word_it_spells() {
+    for column in ["abort", "replace", "end", "row"] {
+        let definition = after_insert("u", &format!("SELECT {column} FROM t"));
+        let kept = [("u", "g", definition.as_str())];
+        let gone = format!("t.{column}");
+        let refusal = refused(
+            &with(spelt(), &kept),
+            &with(without(spelt(), &gone), &kept),
+            &[],
+        );
+        assert!(
+            refusal.contains(&format!("drops the column `main.t.{column}`")),
+            "{column}: {refusal}"
+        );
+    }
+}
+
+/// An object the model does not hold is absent from the databases asked, and
+/// the engine's refusal for it names nothing the plan removes.
+#[test]
+fn a_trigger_reading_what_the_model_does_not_hold_is_not_refused_by_the_differ() {
+    let definition = after_insert("u", "SELECT b FROM unmodelled");
+    let kept = [("u", "g", definition.as_str())];
+    let base = with(spelt(), &kept);
+    let declared = with(without(spelt(), "t.b"), &kept);
+    let (bi, di) = (ids(&base, &[]), ids(&declared, &[]));
+    diffed((&base, &bi), (&declared, &di)).expect("the rehearsal's to judge");
+}
+
+/// A write the plan breaks in words that name nothing it removes, here an
+/// insert left with a value too many, is the rehearsal's to refuse.
+#[test]
+fn a_refusal_that_names_nothing_removed_is_not_the_differs() {
+    let definition = after_insert("u", "INSERT INTO t VALUES (1, 'x')");
+    let kept = [("u", "g", definition.as_str())];
+    let base = with(tables(&[]), &kept);
+    let mut shorter = tables(&[]);
+    shorter
+        .tables
+        .insert(tn("t"), table(&[("a", col("integer"))]));
+    let declared = with(shorter, &kept);
+    let (bi, di) = (ids(&base, &[]), ids(&declared, &[]));
+    diffed((&base, &bi), (&declared, &di)).expect("the rehearsal's to judge");
+    // The write does break: the engine says so, naming no column.
+    let mut db = made(&declared, &di);
+    let said = db
+        .connection()
+        .execute_batch("INSERT INTO u VALUES (1, 'x')")
+        .expect_err("a value too many");
+    assert!(
+        said.to_string()
+            .contains("table t has 1 columns but 2 values were supplied"),
+        "{said}"
+    );
+}
+
+/// A trigger the plan edits away from the name, drops, moves or newly creates
+/// is none of this refusal's.
+#[test]
+fn only_a_kept_trigger_is_asked_about_what_a_plan_removes() {
+    let stale = "AFTER INSERT ON log BEGIN SELECT b FROM t; END";
+    let base = with(spelt(), &[("log", "g", stale)]);
+    let shorter = without(spelt(), "t.b");
+    // Negative: kept, it is refused.
+    refused(&base, &with(shorter.clone(), &[("log", "g", stale)]), &[]);
+    for (what, declared) in [
+        (
+            "edited away from the name",
+            with(
+                shorter.clone(),
+                &[("log", "g", "AFTER INSERT ON log BEGIN SELECT a FROM t; END")],
+            ),
+        ),
+        ("dropped with it", shorter.clone()),
+        (
+            "moved",
+            with(
+                shorter.clone(),
+                &[("u", "g", "AFTER INSERT ON u BEGIN SELECT b FROM t; END")],
+            ),
+        ),
+        ("newly created", with(shorter, &[("log", "other", stale)])),
+    ] {
+        let (bi, di) = (ids(&base, &[]), ids(&declared, &[]));
+        diffed((&base, &bi), (&declared, &di)).unwrap_or_else(|e| panic!("{what}: {e}"));
+    }
+}
+
+/// What failed before the plan, in the same words, is not the plan's: a string
+/// written in double quotes, in a body or in a view, and a trigger broken
+/// already.
+#[test]
+fn a_refusal_the_trigger_had_before_the_plan_is_not_the_plans() {
+    let with_view = |mut s: Schema| {
+        let views = [("v", "SELECT \"b\" AS x FROM log")];
+        s.modules.extend(schema(&[], &views).modules);
+        s
+    };
+    let shorter = without(spelt(), "t.b");
+    for (on, definition) in [
+        (
+            "u",
+            "AFTER INSERT ON u BEGIN INSERT INTO log VALUES (\"b\"); END",
+        ),
+        ("log", "AFTER INSERT ON log BEGIN SELECT x FROM v; END"),
+        // `u` never had a `b`: broken already, for a compile, and for the
+        // schema check alone.
+        ("u", "AFTER INSERT ON u BEGIN SELECT u.b FROM u; END"),
+        (
+            "u",
+            "AFTER INSERT ON u BEGIN SELECT a FROM u ORDER BY b; END",
+        ),
+    ] {
+        let kept = [(on, "g", definition)];
+        let base = with(with_view(spelt()), &kept);
+        let declared = with(with_view(shorter.clone()), &kept);
+        let (bi, di) = (ids(&base, &[]), ids(&declared, &[]));
+        diffed((&base, &bi), (&declared, &di)).unwrap_or_else(|e| panic!("{definition}: {e}"));
+    }
+    // The base is asked with the base's own text, on the table's old name.
+    let before = "AFTER INSERT ON t BEGIN INSERT INTO log VALUES (\"b\"); END";
+    let after = "AFTER INSERT ON t2 BEGIN INSERT INTO log VALUES (\"b\"); END";
+    let base = with(spelt(), &[("t", "g", before)]);
+    let mut declared = without(spelt(), "t.b");
+    let t = declared.tables.remove(&tn("t")).expect("t");
+    declared.tables.insert(tn("t2"), t);
+    let declared = with(declared, &[("t2", "g", after)]);
+    let (bi, di) = (ids(&base, &[]), ids(&declared, &[("t2", "t")]));
+    diffed((&base, &bi), (&declared, &di)).expect("the same string before and after");
+    // Negative: the stale reference itself, kept, and brought in by an edit.
+    let stale = "AFTER INSERT ON log BEGIN SELECT b FROM t; END";
+    for before in [stale, "AFTER INSERT ON log BEGIN SELECT 1; END"] {
+        refused(
+            &with(spelt(), &[("log", "g", before)]),
+            &with(shorter.clone(), &[("log", "g", stale)]),
+            &[],
+        );
+    }
+}
+
+/// SQLite takes an `UPDATE OF` column its target does not have and never fires
+/// the trigger for it, so no compile says it went: of a table, or of a view
+/// that takes its columns from one.
+#[test]
+fn an_update_of_column_the_target_loses_is_refused_though_the_engine_says_nothing() {
+    let star = [("v", "SELECT * FROM t")];
+    let mut shorter = tables(&star);
+    shorter
+        .tables
+        .insert(tn("t"), table(&[("a", col("integer"))]));
+    for (on, definition, lost) in [
+        ("t", "AFTER UPDATE OF b ON t BEGIN SELECT 1; END", true),
+        ("v", "INSTEAD OF UPDATE OF b ON v BEGIN SELECT 1; END", true),
+        // Negative: a column that stays, the rowid's name, and a name the
+        // target never had, which is validation's to refuse.
+        ("t", "AFTER UPDATE OF a ON t BEGIN SELECT 1; END", false),
+        (
+            "v",
+            "INSTEAD OF UPDATE OF a ON v BEGIN SELECT 1; END",
+            false,
+        ),
+        ("t", "AFTER UPDATE OF rowid ON t BEGIN SELECT 1; END", false),
+        ("log", "AFTER UPDATE OF b ON log BEGIN SELECT 1; END", false),
+    ] {
+        let kept = [(on, "g", definition)];
+        let base = with(tables(&star), &kept);
+        let declared = with(shorter.clone(), &kept);
+        let (bi, di) = (ids(&base, &[]), ids(&declared, &[]));
+        match diffed((&base, &bi), (&declared, &di)) {
+            Err(said) => assert!(
+                lost && said.contains("drops the column `main.t.b`"),
+                "{definition}: {said}"
+            ),
+            Ok(_) => assert!(!lost, "{definition}"),
+        }
+    }
+}
+
+/// A trigger `UPDATE OF` the rowid fires only for an update that sets it, and
+/// no column a table lists is the rowid: so it is asked with an update of its
+/// own list, and a stale name in its body is read under each of the rowid's
+/// three names.
+#[test]
+fn a_trigger_of_the_rowid_is_asked_with_an_update_that_fires_it() {
+    let mut dropped = tables(&[]);
+    dropped
+        .tables
+        .insert(tn("t"), table(&[("a", col("integer"))]));
+    for name in ["rowid", "oid", "_rowid_"] {
+        let on_t =
+            |body: &str| format!("AFTER UPDATE OF {name} ON t BEGIN INSERT INTO log {body}; END");
+        let quoted = on_t("SELECT \"b\" FROM t");
+        let kept = [("t", "g", quoted.as_str())];
+        let refusal = refused(
+            &with(tables(&[]), &kept),
+            &with(dropped.clone(), &kept),
+            &[],
+        );
+        assert!(
+            refusal.contains("trigger `main.t.g`")
+                && refusal.contains("drops the column `main.t.b`"),
+            "{name}: {refusal}"
+        );
+        // Negative: the same body with a string written as one applies.
+        let string = on_t("SELECT 'b' FROM t");
+        let kept = [("t", "g", string.as_str())];
+        applied(
+            &with(tables(&[]), &kept),
+            &with(dropped.clone(), &kept),
+            &[],
+        );
+    }
+}
+
+/// The databases asked hold what a name resolves against and nothing a write
+/// compiles beside the triggers. Each body's stale name is a quoted one, which
+/// only the compile with strings off reads, so whatever failed first in that
+/// compile would hide it.
+#[test]
+fn a_default_a_check_or_a_foreign_key_neither_hides_nor_fakes_a_stale_name() {
+    let heavy = |t: &[&str], change: &dyn Fn(&mut Table)| {
+        let columns: Vec<(&str, Column)> = t.iter().map(|c| (*c, col("integer"))).collect();
+        let mut held = tables(&[]);
+        held.tables.insert(tn("t"), table(&columns));
+        let mut u = table(&[("a", col("integer")), ("d", col("integer"))]);
+        change(&mut u);
+        held.tables.insert(tn("u"), u);
+        held
+    };
+    let judged = |change: &dyn Fn(&mut Table), body: &str| {
+        let definition = after_insert("u", body);
+        let kept = [("u", "g", definition.as_str())];
+        let base = with(heavy(&["a", "b"], change), &kept);
+        let declared = with(heavy(&["a"], change), &kept);
+        let (bi, di) = (ids(&base, &[]), ids(&declared, &[]));
+        diffed((&base, &bi), (&declared, &di))
+    };
+    let quoted = "INSERT INTO log SELECT \"b\" FROM t";
+    let default = |u: &mut Table| {
+        u.columns.get_mut("d").expect("d").value_source =
+            pbps_model::ValueSource::Default("nofunc()".to_owned());
+    };
+    let check = |u: &mut Table| {
+        u.checks.insert(
+            pbps_model::ObjectLocalName::new("c"),
+            pbps_model::CheckConstraint {
+                expression: "nofunc(a)".to_owned(),
+            },
+        );
+    };
+    // `log.y` is no key, so a write to `u` fails to compile with the key on.
+    let foreign_key = |to: &'static str| {
+        move |u: &mut Table| {
+            u.foreign_keys.insert(
+                pbps_model::ObjectLocalName::new("f"),
+                pbps_model::ForeignKey {
+                    columns: vec!["d".into()],
+                    references_table: tn(to),
+                    references_columns: vec!["y".into()],
+                    on_delete: pbps_model::ReferentialAction::NoAction,
+                    on_update: pbps_model::ReferentialAction::NoAction,
+                },
+            );
+        }
+    };
+    // The keys and indexes stay: without them these bodies fail first.
+    let primary = |u: &mut Table| {
+        u.columns.get_mut("a").expect("a").nullable = false;
+        u.primary_key = Some(pbps_model::PrimaryKey {
+            name: None,
+            columns: vec!["a".into()],
+            storage_parameters: Default::default(),
+            filegroup: None,
+        });
+    };
+    let index = |unique: bool| {
+        move |u: &mut Table| {
+            u.indexes.insert(
+                pbps_model::ObjectLocalName::new("i"),
+                super::golden::index(&["d"], unique, None),
+            );
+        }
+    };
+    let mismatched = foreign_key("log");
+    let unique = index(true);
+    let plain = index(false);
+    type Alteration<'a> = &'a dyn Fn(&mut Table);
+    let cases: [(Alteration<'_>, String); 6] = [
+        (&default, quoted.to_owned()),
+        (&check, quoted.to_owned()),
+        (&mismatched, quoted.to_owned()),
+        (
+            &primary,
+            format!("INSERT INTO u(a) VALUES (1) ON CONFLICT(a) DO NOTHING; {quoted}"),
+        ),
+        (
+            &unique,
+            format!("INSERT INTO u(d) VALUES (1) ON CONFLICT(d) DO NOTHING; {quoted}"),
+        ),
+        (
+            &plain,
+            format!("SELECT a FROM u INDEXED BY i WHERE d = 1; {quoted}"),
+        ),
+    ];
+    for (change, body) in cases {
+        let said = judged(change, &body).expect_err(&body);
+        assert!(
+            said.contains("drops the column `main.t.b`"),
+            "{body}: {said}"
+        );
+    }
+    // Negative: a foreign key left pointing at a table the plan drops fails a
+    // write in the words of a removed table. No trigger of this one names it.
+    let dangling = foreign_key("gone");
+    let kept = [("u", "g", "AFTER INSERT ON u BEGIN SELECT 1; END")];
+    let mut base = heavy(&["a"], &dangling);
+    base.tables
+        .insert(tn("gone"), table(&[("y", col("integer"))]));
+    let (base, declared) = (with(base, &kept), with(heavy(&["a"], &dangling), &kept));
+    let (bi, di) = (ids(&base, &[]), ids(&declared, &[]));
+    if let Err(said) = diffed((&base, &bi), (&declared, &di)) {
+        assert!(!said.contains("would still name"), "{said}");
+    }
+}
+
+/// One case for each form the engine's refusal takes (see `stale`).
+#[test]
+fn every_way_the_engine_names_what_is_gone_is_read() {
+    let views = [("v", "SELECT a FROM t"), ("w", "SELECT a FROM t")];
+    let full = tables(&views);
+    let mut shorter = tables(&views);
+    shorter
+        .tables
+        .insert(tn("t"), table(&[("a", col("integer"))]));
+    let mut without_u = tables(&views);
+    without_u.tables.remove(&tn("u"));
+    let without_v = tables(&[("w", "SELECT a FROM t")]);
+    let mut column_renamed = tables(&views);
+    column_renamed.tables.insert(tn("t"), ac());
+    let mut table_renamed = tables(&views);
+    let t = table_renamed.tables.remove(&tn("t")).expect("t");
+    table_renamed.tables.insert(tn("t2"), t);
+
+    let column = "drops the column `main.t.b`";
+    let table_gone = "drops the table `main.u`";
+    for (on, body, declared, seeds, said) in [
+        ("log", "SELECT b FROM t", &shorter, &[][..], column),
+        ("log", "SELECT x.b FROM t AS x", &shorter, &[], column),
+        ("log", "SELECT t.b FROM t", &shorter, &[], column),
+        ("t", "SELECT new.b", &shorter, &[], column),
+        ("log", "SELECT \"b\" FROM t", &shorter, &[], column),
+        (
+            "log",
+            "INSERT INTO t(b) VALUES ('x')",
+            &shorter,
+            &[],
+            column,
+        ),
+        ("log", "UPDATE t SET b = 'x'", &shorter, &[], column),
+        (
+            "log",
+            "SELECT 1 FROM t JOIN u USING (b)",
+            &shorter,
+            &[],
+            column,
+        ),
+        // A view beside it holds no `b` and does not stand in for it.
+        ("log", "SELECT b FROM v, t", &shorter, &[], column),
+        ("log", "SELECT 1 FROM u", &without_u, &[], table_gone),
+        ("log", "SELECT u.* FROM u", &without_u, &[], table_gone),
+        // The trigger's own table.
+        ("u", "SELECT 1", &without_u, &[], table_gone),
+        (
+            "log",
+            "SELECT 1 FROM v, w",
+            &without_v,
+            &[],
+            "drops the view `main.v`",
+        ),
+        (
+            "log",
+            "SELECT t.b FROM t",
+            &column_renamed,
+            &[("t.c", "t.b")],
+            "renames the column `main.t.b`",
+        ),
+        (
+            "log",
+            "UPDATE t SET a = 1",
+            &table_renamed,
+            &[("t2", "t")],
+            "renames the table `main.t`",
+        ),
+    ] {
+        let definition = after_insert(on, body);
+        let kept = [(on, "g", definition.as_str())];
+        let refusal = refused(
+            &with(full.clone(), &kept),
+            &with(declared.clone(), &kept),
+            seeds,
+        );
+        assert!(
+            refusal.contains(&format!("trigger `main.{on}.g`")) && refusal.contains(said),
+            "{body}: {refusal}"
+        );
+    }
+    // An edit that follows a rename and misses a qualifier: the old table is
+    // named as a column's.
+    let refusal = refused(
+        &with(
+            full,
+            &[(
+                "log",
+                "g",
+                "AFTER INSERT ON log BEGIN UPDATE t SET a = t.a; END",
+            )],
+        ),
+        &with(
+            table_renamed,
+            &[(
+                "log",
+                "g",
+                "AFTER INSERT ON log BEGIN UPDATE t2 SET a = t.a; END",
+            )],
+        ),
+        &[("t2", "t")],
+    );
+    assert!(refusal.contains("renames the table `main.t`"), "{refusal}");
+}
+
+/// SQLite ignores the `ORDER BY` of a `SELECT` in a trigger when it compiles a
+/// write, and reads it before every later rename, which a name that is gone
+/// then fails.
+#[test]
+fn a_name_read_only_in_an_order_by_is_refused_by_the_schema_check() {
+    let definition = "AFTER INSERT ON log BEGIN SELECT a FROM t ORDER BY b; END";
+    let kept = [("log", "g", definition)];
+    let base = with(tables(&[]), &kept);
+    let mut shorter = tables(&[]);
+    shorter
+        .tables
+        .insert(tn("t"), table(&[("a", col("integer"))]));
+    let mut renamed = tables(&[]);
+    renamed.tables.insert(tn("t"), ac());
+    for (declared, seeds, said) in [
+        (shorter.clone(), Vec::new(), "drops the column `main.t.b`"),
+        (
+            renamed,
+            vec![("t.c", "t.b")],
+            "renames the column `main.t.b`",
+        ),
+    ] {
+        let refusal = refused(&base, &with(declared, &kept), &seeds);
+        assert!(refusal.contains(said), "{said}: {refusal}");
+    }
+    // Negative: ordered by what stays.
+    let kept = [(
+        "log",
+        "g",
+        "AFTER INSERT ON log BEGIN SELECT a FROM t ORDER BY a; END",
+    )];
+    applied(&with(tables(&[]), &kept), &with(shorter, &kept), &[]);
+}
+
+/// A string written in double quotes stops the compile with strings off before
+/// it reaches a bare name that is gone, and a view the result cannot resolve
+/// stops the schema check: the compile as written still reads the name.
+#[test]
+fn a_bare_stale_name_is_found_behind_a_quoted_string_beside_a_broken_view() {
+    let mut base = spelt();
+    base.modules
+        .extend(schema(&[], &[("v", "SELECT zz FROM t")]).modules);
+    let declared = without(base.clone(), "t.b");
+    let definition = after_insert("u", "INSERT INTO log VALUES (\"open\"); SELECT b FROM t");
+    let kept = [("u", "g", definition.as_str())];
+    let refusal = refused(&with(base, &kept), &with(declared, &kept), &[]);
+    assert!(refusal.contains("drops the column `main.t.b`"), "{refusal}");
+}
+
+/// A view the plan leaves broken breaks the trigger that reads it.
+#[test]
+fn a_kept_trigger_reading_a_view_the_plan_breaks_is_refused() {
+    let reads = [("log", "g", "AFTER INSERT ON log BEGIN SELECT * FROM v; END")];
+    let judged = |view: &str| {
+        let views = [("v", view)];
+        let base = with(tables(&views), &reads);
+        let mut declared = tables(&views);
+        declared
+            .tables
+            .insert(tn("t"), table(&[("a", col("integer"))]));
+        let declared = with(declared, &reads);
+        let (bi, di) = (ids(&base, &[]), ids(&declared, &[]));
+        diffed((&base, &bi), (&declared, &di))
+    };
+    let said = judged("SELECT b FROM t").expect_err("broken by the plan");
+    assert!(said.contains("drops the column `main.t.b`"), "{said}");
+    // Negative: broken before the plan, in the same words.
+    judged("SELECT zz FROM t").expect("not the plan's");
+}
+
+/// What one error at a time cannot say, and the other limits DEC-3171.1
+/// records, held here so that a change in one shows.
+#[test]
+fn what_one_answer_cannot_say_stays_as_recorded() {
+    let shorter = without(spelt(), "t.b");
+    for body in [
+        // The first error is not about the plan, and hides the second.
+        "SELECT * FROM unmodelled; SELECT b FROM t",
+        // A string written `"open"` stops the compile with strings off, before
+        // the plan and after it.
+        "INSERT INTO log VALUES (\"open\"); INSERT INTO log SELECT \"b\" FROM t",
+    ] {
+        let definition = after_insert("u", body);
+        let kept = [("u", "g", definition.as_str())];
+        let base = with(spelt(), &kept);
+        let declared = with(shorter.clone(), &kept);
+        let (bi, di) = (ids(&base, &[]), ids(&declared, &[]));
+        diffed((&base, &bi), (&declared, &di)).unwrap_or_else(|e| panic!("{body}: {e}"));
+    }
+    // A plan that brings in a string spelt like a column it removes.
+    refused(
+        &with(
+            spelt(),
+            &[("log", "g", "AFTER INSERT ON log BEGIN SELECT 1; END")],
+        ),
+        &with(
+            shorter,
+            &[("log", "g", "AFTER INSERT ON log BEGIN SELECT \"b\"; END")],
+        ),
+        &[],
+    );
+    // A bare name two removed columns hold is laid to the plan's first, here
+    // `t`'s although the trigger reads `u`'s.
+    let definition = after_insert("log", "SELECT a FROM u");
+    let kept = [("log", "g", definition.as_str())];
+    let refusal = refused(
+        &with(spelt(), &kept),
+        &with(without(without(spelt(), "t.a"), "u.a"), &kept),
+        &[],
+    );
+    assert!(refusal.contains("drops the column `main.t.a`"), "{refusal}");
 }

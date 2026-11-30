@@ -2676,3 +2676,49 @@ Pinned by `dropping_a_column_a_kept_trigger_names_is_refused_naming_both`, `drop
 **DEC-3093.7. `validate` holds a trigger to what it is on (#3093, #3158).** SQLite takes `INSTEAD OF` only on a view and `BEFORE`, `AFTER` or no timing only on a table, and takes an `UPDATE OF` column the table does not have, with a trigger that never fires for it (all measured). Both need the whole schema, so a new `Dialect::validate_module_in_schema` reads the head of the definition and refuses each by name. The rowid's three names are columns of the list. A view's columns are not in the model, so a trigger on a view has its list unchecked. The completeness port now ends a `--` comment that runs to the end of the text in the state it follows, as `complete.c` does (#3159); no declaration is judged differently.
 
 Pinned by `a_trigger_timing_that_its_target_kind_does_not_take_is_refused_by_name`, `an_update_of_column_the_table_does_not_have_is_refused_by_name`, `a_triggers_head_gives_its_timing_and_the_columns_of_update_of` and `a_line_comment_that_runs_to_the_end_keeps_the_state_it_follows`.
+
+<a id="dec-3171-1"></a>
+
+**DEC-3171.1. Whether a trigger a SQLite plan keeps would still name what the plan removes is asked of the bundled engine, on empty in-memory databases of the declarations (#3171).** This narrows [DEC-3093.6](#dec-3093-6). Which triggers are asked and why a plan is refused stand; how a text names what goes is no longer read by a scan. Each review of the scan found another spelling it could not tell from a name (an alias, a call, a keyword), and it let by a dropped table that a same-named column stood for (#3170) and a double-quoted name that turned into a string (#3166). `crates/pbps-sqlite/src/stale.rs`.
+
+- **Two databases**, the base the plan starts from and the result it leaves (`Connection::open_in_memory`), opened only where there is both a removal and a kept trigger. Tables and views are created as the emitter writes them, with no row. A table loses its column defaults, identity and collation, its CHECKs and its foreign keys: a write compiles them beside the triggers, where a failure of one hides a trigger's own or reads as a removed table (measured: a foreign key to a table that is gone fails a write with `no such table: main.<it>`). Keys and indexes stay, since an upsert's target is one and a body's `SELECT` may write `INDEXED BY`. What the emitter or the engine refuses to create is left out, as is what the model does not hold.
+- **Four questions**, of one trigger at a time inside a savepoint that is rolled back; the first that finds something answers:
+  1. An `UPDATE OF` column that the target had and has no more, with the list read by the parser `validate` uses. SQLite takes such a list and never fires the trigger for it, so no compile says it. The columns are asked of the databases, so a view that takes its columns from a table is covered.
+  2. One write of the trigger's event, compiled with `EXPLAIN` by the builder the rehearsal uses (DEC-2950.16). A trigger `UPDATE OF` a list is asked with an update of that list instead. The builder sets every column the table lists, and the rowid's names are not among them, so a trigger `UPDATE OF rowid` would never fire and its body would go unread.
+  3. The same through `Connection::prepare_authorized`, which turns `DQS_DML` off for the compile. Measured: a trigger's body and a view's are resolved when the write is compiled, under the setting in force then; the setting at `CREATE` and `DQS_DDL` have no part in it.
+  4. The check SQLite makes of every trigger before it renames a column, run by renaming a column of a probe table. Its name starts with `__pbps_rename_`, which `validate` refuses for any declaration. Measured: a compile ignores the `ORDER BY` of a `SELECT` in a body, so a rename applied with the trigger made again as declared, and every later rename and column drop then failed on it.
+- **When a refusal counts.** Its whole message must be one of the engine's forms for a removal, ASCII case folded: for a column, `no such column: c`, the same behind any qualifier, the form for a double-quoted name, `table T has no column named c` and `cannot join using column c - column not present in both tables`; for a table or view `n`, `no such table: n` or `main.n`, and `no such column:` qualified by `n`. The engine's message is read, and the trigger's body is never scanned. Where several removals fit: the column of the table the reference names (`new` and `old` being the trigger's table), then a removed table that qualifies the reference, then a column matched by its name alone, the longest name first and then in the plan's order.
+- **And it must be new.** The same question, of the base's trigger in the base, must not have got the same words. What failed so before the plan is not the plan's, so a double-quoted string and a trigger already broken refuse nothing.
+- **One refusal for each trigger.** The engine reports one error.
+- **A question that cannot be asked is an error.** Primary result code 1 is the engine's answer about a text. Any other failure, a database that does not open, or a schema check that answers with something other than a schema's error, is an `Err` of `Dialect::stale_names`, and the differ refuses the plan (`DiffError::StaleNamesUnanswered`).
+- **The `Dialect` stays pure** (`docs/ARCHITECTURE.md`): these databases reach no target, file or network, and the answer depends only on the two schemas and the changes. A plan made without a database has the refusal, and a connected plan has it too.
+- **What DEC-3093.6 left unjudged is refused**: a name another object the trigger reaches still holds, a table dropped after every checked statement, a column the trigger only writes, and a bare double-quoted name that goes. A kept trigger that reads a view the plan leaves broken is refused as well, naming the removed column although the view's text holds it.
+
+Limits, each left to the rehearsal or the apply:
+
+- An error that names no removal and comes first hides a later one. To hide it from the schema check as well takes an object the model does not hold, or a view the result cannot resolve together with such an error.
+- A double-quoted string written before a double-quoted name that goes hides it: the compile with strings off stops at the string, before the plan and after.
+- A plan that brings a double-quoted string spelt like a column it removes into a trigger is refused. Single quotes mend it.
+- A bare name that two removed columns hold is laid to the plan's first.
+
+Rejected:
+
+- Narrowing the scan again. It rebuilds SQLite's name resolution word by word.
+- The write compile alone. It lets by the `ORDER BY` case, which the scan refused.
+- The schema check alone. It reaches no trigger past a broken view, says nothing of an `UPDATE OF` column, and runs with double-quoted strings on.
+- Asking only the result. A string written in double quotes would then refuse every plan that removes a column of that name.
+- A new switch on `Connection` for double-quoted strings. `prepare_authorized` already turns them off for the one compile.
+
+Pinned by `a_kept_trigger_naming_what_the_result_lacks_is_refused_naming_both`, `a_drop_beside_a_kept_trigger_that_only_spells_the_name_applies`, `a_column_read_bare_and_dropped_is_refused_whatever_word_it_spells`, `a_trigger_reading_what_the_model_does_not_hold_is_not_refused_by_the_differ`, `a_refusal_that_names_nothing_removed_is_not_the_differs`, `only_a_kept_trigger_is_asked_about_what_a_plan_removes`, `a_refusal_the_trigger_had_before_the_plan_is_not_the_plans`, `an_update_of_column_the_target_loses_is_refused_though_the_engine_says_nothing`, `a_default_a_check_or_a_foreign_key_neither_hides_nor_fakes_a_stale_name`, `every_way_the_engine_names_what_is_gone_is_read`, `a_name_read_only_in_an_order_by_is_refused_by_the_schema_check`, `a_bare_stale_name_is_found_behind_a_quoted_string_beside_a_broken_view`, `a_kept_trigger_reading_a_view_the_plan_breaks_is_refused`, `what_one_answer_cannot_say_stays_as_recorded`, `a_refusal_names_a_removal_only_in_the_engines_own_words`, `a_refusal_is_laid_to_the_removal_it_qualifies`, `a_failure_that_is_not_about_the_text_is_an_error_and_not_nothing_stale`, `the_schema_check_says_what_it_found_of_the_trigger`, `a_dialect_that_cannot_answer_about_stale_names_refuses_the_plan`, `a_trigger_of_the_rowid_is_asked_with_an_update_that_fires_it` and `a_connected_plan_that_turns_a_triggers_quoted_name_into_a_string_is_refused`.
+
+Some tests that DEC-3093.5 and DEC-3093.6 name are replaced:
+
+| Named there | Now |
+|---|---|
+| `a_name_something_the_trigger_reaches_still_holds_is_left_to_the_rehearsal` | `a_kept_trigger_that_resolves_without_what_goes_is_accepted` and `only_a_kept_trigger_is_asked_about_what_a_plan_removes` |
+| `a_removed_name_that_trigger_syntax_writes_counts_only_quoted_or_qualified` | `a_removed_name_that_trigger_syntax_writes_counts_where_the_engine_reads_it` |
+| `a_called_word_and_an_alias_are_not_a_column` (gone with the scan) | `a_drop_beside_a_kept_trigger_that_only_spells_the_name_applies` |
+| `a_dropped_table_or_a_written_column_is_taken_by_the_engine_and_reported_by_the_rehearsal` | `a_dropped_table_or_a_written_column_the_engine_would_take_is_refused_by_the_differ` |
+| `a_stale_name_the_differ_cannot_judge_is_refused_by_the_rehearsal` | `a_trigger_the_differ_cannot_judge_is_refused_by_the_rehearsal` |
+| `a_double_quoted_name_that_goes_becomes_a_string_nothing_reports` | `a_double_quoted_name_that_goes_is_refused_though_the_engine_reads_it_as_a_string` |
+| `a_kept_trigger_that_may_mean_what_is_removed_is_left_for_the_engine_to_refuse` | `a_stale_name_behind_what_the_model_lacks_is_left_for_the_engine_to_refuse` |

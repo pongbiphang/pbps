@@ -22580,3 +22580,94 @@ fn the_extension_passes_take_the_engines_answer_and_name_an_engine_without_packa
         }
     );
 }
+
+/// `MinimalDialect` with the answer about stale names it was given.
+struct AnswersStaleNames(Result<Vec<pbps_dialect::StaleName>, String>);
+
+impl Dialect for AnswersStaleNames {
+    fn name(&self) -> &'static str {
+        "answers-stale-names"
+    }
+    fn stale_names(
+        &self,
+        _base: &Schema,
+        _declared: &Schema,
+        _changes: &[Change],
+    ) -> Result<Vec<pbps_dialect::StaleName>, String> {
+        self.0.clone()
+    }
+    fn quote_ident(&self, ident: &str) -> Result<String, pbps_dialect::DialectError> {
+        MinimalDialect.quote_ident(ident)
+    }
+    fn intermediate_tables(
+        &self,
+        change: &Change,
+        strategy: pbps_model::Strategy,
+    ) -> Result<Vec<pbps_model::TableName>, pbps_dialect::DialectError> {
+        MinimalDialect.intermediate_tables(change, strategy)
+    }
+    fn normalize_type(
+        &self,
+        ty: &pbps_model::ColumnType,
+    ) -> Result<pbps_model::ColumnType, pbps_dialect::DialectError> {
+        MinimalDialect.normalize_type(ty)
+    }
+    fn type_change_risk(
+        &self,
+        from: &pbps_model::ColumnType,
+        to: &pbps_model::ColumnType,
+    ) -> pbps_dialect::TypeChangeRisk {
+        MinimalDialect.type_change_risk(from, to)
+    }
+    fn fold_ident<'a>(&self, ident: &'a str) -> std::borrow::Cow<'a, str> {
+        MinimalDialect.fold_ident(ident)
+    }
+    fn lexicon(&self) -> pbps_dialect::Lexicon {
+        MinimalDialect.lexicon()
+    }
+    fn validate_table(
+        &self,
+        name: &pbps_model::TableName,
+        table: &Table,
+    ) -> Vec<pbps_dialect::DialectError> {
+        MinimalDialect.validate_table(name, table)
+    }
+    fn transaction_framing(
+        &self,
+        zone: &pbps_model::SessionZone,
+    ) -> pbps_dialect::TransactionFraming {
+        MinimalDialect.transaction_framing(zone)
+    }
+    fn probe_framing(&self) -> Option<pbps_dialect::TransactionFraming> {
+        MinimalDialect.probe_framing()
+    }
+}
+
+/// No answer to the question is not "nothing is stale" (DEC-3171.1).
+#[test]
+fn a_dialect_that_cannot_answer_about_stale_names_refuses_the_plan() {
+    let (schema, ids) = (Schema::default(), IdsFile::default());
+    let side = || Side {
+        schema: &schema,
+        ids: &ids,
+    };
+    let asked = |answer| {
+        diff(
+            side(),
+            side(),
+            &AnswersStaleNames(answer),
+            &Hints::default(),
+        )
+        .map(|_| ())
+    };
+    let errors = asked(Err("the database did not open".into())).expect_err("refused");
+    assert!(
+        matches!(
+            errors.as_slice(),
+            [DiffError::StaleNamesUnanswered { reason }] if reason == "the database did not open"
+        ),
+        "{errors:?}"
+    );
+    // Negative: an empty answer is an answer.
+    asked(Ok(Vec::new())).expect("planned");
+}

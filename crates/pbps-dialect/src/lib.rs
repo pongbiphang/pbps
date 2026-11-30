@@ -3530,13 +3530,16 @@ pub trait Dialect {
     /// removes, on an engine that accepts such a change and fails later. The
     /// differ refuses the plan for each. Dialects whose engine refuses or
     /// follows such a change return none.
+    ///
+    /// An `Err` says why the question could not be asked, and the differ
+    /// refuses the plan with it: no answer is not an empty one (DEC-3171.1).
     fn stale_names(
         &self,
         _base: &Schema,
         _declared: &Schema,
         _changes: &[Change],
-    ) -> Vec<StaleName> {
-        Vec::new()
+    ) -> Result<Vec<StaleName>, String> {
+        Ok(Vec::new())
     }
 
     /// Whether a plan that drops a trigger and creates one of the same name on
