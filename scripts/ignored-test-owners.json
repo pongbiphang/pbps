@@ -2962,6 +2962,7 @@
         "resolver::server::scratch::live_tests::docker2410_tests::a_container_that_never_connected_is_kept_inside_the_grace_and_removed_after_it",
         "resolver::server::scratch::live_tests::docker2410_tests::a_live_runs_container_is_never_touched_even_past_the_grace",
         "resolver::server::scratch::live_tests::docker2410_tests::a_container_stopped_after_a_running_observation_is_removed_at_once",
+        "resolver::server::scratch::live_tests::docker2410_tests::a_container_another_sweep_removes_before_its_inspect_passes_as_absent",
         "resolver::server::scratch::live_tests::docker2410_tests::a_container_that_has_exited_is_removed_at_once",
         "resolver::server::scratch::live_tests::docker2410_tests::a_keeper_that_connects_between_the_two_reads_is_alive_and_not_yet_kept",
         "resolver::server::scratch::live_tests::docker2410_tests::a_container_from_another_tool_or_without_a_token_is_never_touched",
