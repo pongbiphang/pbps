@@ -76,6 +76,18 @@ FIXTURES = {
 # Fixture identity is chosen per shard, so it cannot change what a test proves.
 FIXTURE_VARIABLES = {v for fixtures in FIXTURES.values() for name, port, _, _ in fixtures
                      for v in (name, port)}
+# What `proof --fixtures` starts for its one test (DEC-3105.1): the suite whose
+# containers it owns, the kinds among them it starts, and the shard its runner
+# sets up as. Only shard zero starts Express, so `mssql` stands for another one.
+# None sources the resolver script alone, as CI's resolver job does.
+PROOF_FIXTURES = {
+    "pg": ("pg", ("pg", "pg16", "pg-scratch"), "0/1"),
+    "mssql": ("mssql", ("mssql", "mssql-scratch"), "1/2"),
+    "mssql-express": ("mssql", ("mssql", "mssql-express", "mssql-scratch"), "0/1"),
+    "resolver-mssql": ("mssql", ("mssql", "mssql-scratch"), None),
+}
+# A runner given this first argument runs the rest of its arguments instead of its suite.
+PROOF_COMMAND = "--proof-command"
 
 
 def require(condition, message):
@@ -1286,31 +1298,45 @@ def proof_environment(source):
     return env
 
 
-def run_with_resolver_fixtures(command, assigned, source):
-    """Run an isolated check as a SQL Server shard does: source the runner's
-    resolver fixtures, on containers this proof creates and removes (DEC-3088.1).
+def run_with_fixtures(selected, command, assigned, source):
+    """Run an isolated check on the fixtures a shard gives it, on containers this
+    proof creates and removes (DEC-3088.1, DEC-3105.1).
 
-    The connection variables and the image exist only in that child. The proof's
-    inputs digest stays the caller's environment, as the gate's does.
+    The runner, or the resolver script, from the proved worktree starts them and
+    then execs the check. The connection variables and images exist only in that
+    child; the proof's inputs digest stays the caller's environment, as the
+    gate's does.
     """
+    suite, kinds, shard = PROOF_FIXTURES[selected]
+    names = [name for name, _, kind, _ in FIXTURES[suite] if kind in kinds]
     # Every name carries this process's id, the caller's prefix or names
-    # included: the sourced script reuses a container of its names, so two
-    # proofs on one name could share and remove each other's servers. A second
-    # proof on the same ports then fails to start and removes only its own.
+    # included: a runner reuses a container of its names, so two proofs on one
+    # name could share and remove each other's servers. A second proof on the
+    # same ports then fails to start and removes only its own.
     pid = os.getpid()
     env = dict(source, PBPS_LIVE_PREFIX=f"{source.get('PBPS_LIVE_PREFIX') or 'pbps-proof'}{pid}-")
-    for name in ("PBPS_TEST_MSSQL_NAME", "PBPS_TEST_MSSQL_SCRATCH_NAME"):
+    for name in names:
         if env.get(name):
             env[name] = f"{env[name]}-{pid}"
-    # The runner sets NAME to its own primary before sourcing the script; an
-    # inherited one would start, or reuse, a container outside the owned names.
+    # A runner sets NAME to its own primary before sourcing the resolver script;
+    # an inherited one would start, or reuse, a container outside the owned names.
     env.pop("NAME", None)
-    # Only the two servers the script starts: an Express port the proof never
-    # uses must not refuse a caller's ports.
-    env = fixture_env("mssql", 0, env, kinds=("mssql", "mssql-scratch"))
-    # `set -e` first: a script that cannot be sourced must not reach the test.
-    shell = ["bash", "-c", 'set -e; source scripts/resolver-mssql-fixtures.sh; exec "$@"', "resolver-proof"]
-    with FixtureRun((env["PBPS_TEST_MSSQL_NAME"], env["PBPS_TEST_MSSQL_SCRATCH_NAME"])) as fixtures:
+    # Only the servers this set starts: a port the proof never uses must not
+    # refuse a caller's ports.
+    env = fixture_env(suite, 0, env, kinds=kinds)
+    if shard is None:
+        # `set -e` first: a script that cannot be sourced must not reach the test.
+        shell = ["bash", "-c", 'set -e; source scripts/resolver-mssql-fixtures.sh; exec "$@"', "resolver-proof"]
+    else:
+        runner = f"scripts/{RUNNERS[suite]}"
+        # A runner without the entry would take the check for extra libtest
+        # arguments and go on through its suite instead.
+        require(f"if [[ ${{1:-}} == {PROOF_COMMAND} ]]; then"
+                in git_output(ROOT, "show", f"HEAD:{runner}").splitlines(),
+                f"--fixtures {selected}: {runner} of the proved tree has no {PROOF_COMMAND} entry")
+        env.update(PBPS_LIVE_ACTIVE="1", PBPS_LIVE_SHARD=shard)
+        shell = ["bash", runner, PROOF_COMMAND]
+    with FixtureRun(env[name] for name in names) as fixtures:
         return run_tests([*shell, *command], assigned, env=env, start=fixtures.start,
                          settle=fixtures.settle)
 
@@ -1349,12 +1375,16 @@ def record_proof(argv):
     parser.add_argument("--python", help="whole Python check path, instead of a cargo test")
     parser.add_argument("--cargo-check", action="store_true", help="the whole canonical non-live Cargo step")
     parser.add_argument("--name", help="exact Rust test name")
-    parser.add_argument("--resolver-mssql-fixtures", action="store_true",
-                        help="start the SQL Server resolver fixtures for this one test, then remove them")
+    parser.add_argument("--fixtures", choices=sorted(PROOF_FIXTURES),
+                        help="start these live fixtures for this one test, then remove them")
     parser.add_argument("cargo", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
-    require(not args.resolver_mssql_fixtures or not (args.python or args.cargo_check),
-            "--resolver-mssql-fixtures serves one exact Rust test, not a whole Python or Cargo check")
+    require(not args.fixtures or not (args.python or args.cargo_check),
+            "--fixtures serves one exact Rust test, not a whole Python or Cargo check")
+    # The driver's one inventory of what a test needs. Any other test panics
+    # without its fixtures, so a wrong or missing set records FAILED.
+    require(args.name not in EXPRESS_TESTS or args.fixtures == "mssql-express",
+            f"{args.name} needs the Express server; prove it with --fixtures mssql-express")
     args.output = args.output.resolve()
     if args.worktree is not None:
         ROOT = args.worktree.resolve(strict=True)
@@ -1389,8 +1419,8 @@ def record_proof(argv):
         command = ["cargo", *cargo, *flags, "--exact", "--test-threads=1", "--format=pretty",
                    "--color=never", args.name]
         child = proof_environment(env)
-        if args.resolver_mssql_fixtures:
-            ran = run_with_resolver_fixtures(command, [name], child)
+        if args.fixtures:
+            ran = run_with_fixtures(args.fixtures, command, [name], child)
         else:
             ran = run_tests(command, [name], env=child)
         results, code, _, valid, _ = ran

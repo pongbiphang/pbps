@@ -2291,6 +2291,11 @@ counts it among the shared gate inputs: a PR that changes it cannot present a
 proof does not repeat a runner's start-up retry (DEC-2875.1); a server that
 crashes while starting fails the proof, which can be recorded again.
 
+*Amended by [DEC-3105.1](#dec-3105-1): the flag is now `--fixtures
+resolver-mssql`, one value beside the PostgreSQL and SQL Server runners' own
+fixtures, which removes the first limit; the runners' sets repeat the start-up
+retry, and the files their set-up reads are shared gate inputs.*
+
 <a id="dec-3096-1"></a>
 
 **DEC-3096.1. The ORM guide's test reads the page itself, and the page stays documentation for the gate scope.**
@@ -2328,3 +2333,52 @@ whose directories intersect. A proof without them, or of version 1, is refused.
 *Limit.* Only the two proofs are compared. A directory that the gate or a
 discarded proof built another tree into is not detected; `docs/GATE-RERUN.md`
 asks for clean ones.
+
+<a id="dec-3105-1"></a>
+
+**DEC-3105.1. A proof starts a live test's fixtures through the proved tree's own
+set-up, chosen by one option.** After DEC-3088.1, a PostgreSQL live test or a SQL
+Server Express test still had no usable isolated proof: without the runner's
+variables it failed, and exporting them changed the inputs digest (#3105).
+`proof --fixtures pg|mssql|mssql-express|resolver-mssql` names the set. The
+driver assigns shard-zero names and ports to that set's containers, owns them as
+DEC-3088.1 says, and runs the proved tree's runner, which starts, admits and
+configures them and exports the variables as in a gate shard, then runs the one
+test in their place. The inputs digest stays the caller's environment.
+
+- *An entry in each runner, `--proof-command <command>`.* The set-up of both
+  live runners is written in the runners, before their first test. At that
+  boundary each one execs the command given after the marker. *Why not start the
+  containers from the driver:* that is a second copy of the images, readiness
+  waits, extension installs, admission and exports, and a proof would drift from
+  a shard. *Why not move the set-up into sourced scripts:* it moves most of both
+  runners and the pins that `proof_environment`, CI's checks and their tests
+  read, to reach the same boundary. *Why not intercept the runner's first
+  `cargo` call:* the boundary would be implicit, and the driver would have to
+  abort the runner to end it. *Why an argument and not a variable:* an inherited
+  variable could turn a gate shard into a run of nothing.
+- *A runner without the entry is refused.* It would take the command for extra
+  libtest arguments and go on through its suite instead of running the one test.
+  The driver looks for the entry in the proved commit first, so a tree older
+  than this cannot be proved on a runner's fixtures.
+- *Which shard.* Only shard zero starts Express, so `mssql-express` stands for
+  shard zero and `mssql` for another shard, which unsets
+  `PBPS_TEST_EXPRESS_DB`. `pg` has one form. `resolver-mssql` sources only the
+  resolver script, as CI's `resolver-mssql` job does.
+- *Express is checked, the other suites are not.* A test in `EXPRESS_TESTS` is
+  refused without `mssql-express`: the driver already holds that list to keep
+  those tests on shard zero. It holds none of which tests need PostgreSQL or SQL
+  Server, and one derived from the runners' `cargo` selections would be a second
+  command list. It is not needed for soundness: a test without its connection
+  variable panics, so the proof records `FAILED` and is refused. The one
+  variable a test skips on, `PBPS_TEST_DEV_IMAGE`, reaches every proof
+  (DEC-2749.1).
+- *Shared gate inputs.* A proof now runs more of its own tree, so
+  `--rerun-unregistered` also refuses a PR that edits what that set-up reads:
+  the status and start-up helpers, fixture admission and its matrix, the
+  PostgreSQL extension, durability and history-fixture files (`SHARED_INPUTS`).
+  A test fails when the runners come to name a script the list lacks.
+
+*Limit.* A proof starts its set's servers only. The TLS cases that
+`live-transport.py` runs build their own fixtures and are not served by this
+option.

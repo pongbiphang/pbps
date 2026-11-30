@@ -15,6 +15,18 @@ import stat
 
 
 CARGO_CHECK = "quick/cargo-test"
+# Gate and build inputs every check shares. `proof` runs each proved tree's
+# runners, resolver fixtures script and what they read to start fixtures
+# (DEC-3088.1, DEC-3105.1), and reads its image pins from the runners
+# (DEC-2749.1, #3107), so a PR that edits any of them would compare two passes
+# on two different servers.
+SHARED_INPUTS = (
+    "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo", ".github/workflows/ci.yml",
+    "scripts/live-shards.py", "scripts/gate_rerun.py",
+    "scripts/live-tests.sh", "scripts/live-tests-pg.sh", "scripts/resolver-mssql-fixtures.sh",
+    "scripts/live-test-status.sh", "scripts/live-sqlserver-start.sh", "scripts/check-live-fixture.py",
+    "scripts/compatibility-matrix.json", "scripts/install-pg-partman.sh", "scripts/live-pg-nondurable.sh",
+    "scripts/fixtures/pg-history695")
 # 2 added `cargo_directories`, without which independence cannot be judged (#3106).
 PROOF_VERSION = 2
 
@@ -174,14 +186,7 @@ def load(path, root, tree, inputs):
         # A Rust file is a module together with its same-named directory. A
         # mod.rs owns its directory; the operator adds every external fixture.
         module = source.parent if source.name == "mod.rs" else source.with_suffix("")
-        # `proof` sources the resolver fixtures and reads its image pins from
-        # each proved tree's runners (DEC-2749.1), so a PR that edits any of
-        # them would compare two passes on two different servers (#3107).
-        scope = [*paths, module, *(PurePosixPath(p) for p in (
-                 "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo",
-                 ".github/workflows/ci.yml", "scripts/live-shards.py", "scripts/gate_rerun.py",
-                 "scripts/resolver-mssql-fixtures.sh", "scripts/live-tests.sh",
-                 "scripts/live-tests-pg.sh"))]
+        scope = [*paths, module, *map(PurePosixPath, SHARED_INPUTS)]
         hits = [str(p) for p in changed if any(overlaps(p, s) for s in scope)]
         require(not hits, f"PR diff touches the test file, module, fixture or gate inputs: {hits}")
         evidence_dir = Path(path).resolve().parent

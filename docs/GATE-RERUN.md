@@ -34,29 +34,52 @@ For isolated live tests, `proof` supplies the three scratch/dev image defaults
 from the clean worktree's runner scripts only to the child, refuses an unreadable
 or unrecognized default, and keeps explicit caller overrides in the input digest.
 
-A test that needs the owned SQL Server resolver fixtures (`PBPS_TEST_DB`,
-`PBPS_TEST_MSSQL_SCRATCH_DB`, `PBPS_TEST_RESOLVER_MSSQL_IMAGE`) takes
-`--resolver-mssql-fixtures` on both proofs (DEC-3088.1). Do not start the
-fixtures yourself and **do not export those variables**: they would enter the
-proof's input digest, and the resume would refuse it. With the flag, `proof`
-sources the proved tree's `scripts/resolver-mssql-fixtures.sh`, as a SQL Server
-shard does, and only the test sees what it exports. It starts two SQL Servers
-and removes both when the proof ends, including a failed or interrupted one. It
-refuses a container that already has one of its names. Every name carries the
-proof's process id, `pbps-proof<pid>-s0-mssql` and
-`pbps-proof<pid>-s0-mssql-scratch` by default, and a caller's `PBPS_LIVE_PREFIX`
-or `PBPS_TEST_MSSQL_NAME` gets it too, so two proofs never share a server. The
-default ports are 26330 and 26332, which are also a default gate's first shard
-ports; a second proof on them fails to start and removes only its own. While those are taken, set
-`PBPS_LIVE_PREFIX`, `PBPS_TEST_PORT` and `PBPS_TEST_MSSQL_SCRATCH_PORT`; none of
-these changes the digest. The flag does not start the Express fixture or any
-PostgreSQL fixture.
+A live test takes `--fixtures <set>` on both proofs (DEC-3088.1, DEC-3105.1).
+Do not start the fixtures yourself and **do not export their connection
+variables** (`PBPS_TEST_DB`, `PBPS_TEST_PG_DB` and the rest): they would enter
+the proof's input digest, and the resume would refuse it. With the option,
+`proof` runs the proved tree's own set-up, the same one a gate shard runs, and
+only the test sees what it exports. Pick the set by what the test needs:
+
+| `--fixtures` | Set-up from the proved tree | Servers | Default ports | What the test gets, beside the image defaults |
+|---|---|---|---|---|
+| `pg` | `scripts/live-tests-pg.sh` | PostgreSQL 18, 16 and scratch | 27320, 27321, 27322 | `PBPS_TEST_PG_DB`, `PBPS_TEST_PG_OLD_DB`, `PBPS_TEST_PG_SCRATCH_DB`, `PBPS_TEST_PG_CONTAINER`, `PBPS_TEST_PG_OLD_CONTAINER` |
+| `mssql` | `scripts/live-tests.sh`, as a shard other than zero | SQL Server primary and scratch | 26330, 26332 | `PBPS_TEST_DB`, `PBPS_TEST_MSSQL_SCRATCH_DB`, `PBPS_TEST_RESOLVER_MSSQL_IMAGE` |
+| `mssql-express` | `scripts/live-tests.sh`, as shard zero | primary, Express and scratch | 26330, 26331, 26332 | the `mssql` variables and `PBPS_TEST_EXPRESS_DB` |
+| `resolver-mssql` | `scripts/resolver-mssql-fixtures.sh` alone, as CI's `resolver-mssql` job does | SQL Server primary and scratch | 26330, 26332 | the `mssql` variables |
+
+- A test the driver lists as needing Express (`EXPRESS_TESTS`) is refused
+  without `mssql-express`. The driver has no such list for the other sets: a
+  test that lacks its connection fails, so the proof records `FAILED`.
+- The two runners take `--proof-command <command>` as their first argument:
+  they start and admit their fixtures, then run that command instead of the
+  suite. A tree whose runner lacks the entry is refused before anything starts;
+  rebase it, or fetch an `origin/master` that has it.
+- `proof` removes its servers when it ends, including after a failed or
+  interrupted run or start. It refuses a container that already has one of its
+  names.
+- Every name carries the proof's process id, `pbps-proof<pid>-s0-<kind>` by
+  default (`pg`, `pg16`, `pg-scratch`, `mssql`, `mssql-express`; the SQL Server
+  scratch is `...-s0-mssql-scratch`). A caller's `PBPS_LIVE_PREFIX` or fixture
+  name variable gets it too, so two proofs never share a server.
+- The default ports are also a default gate's first shard ports; a second user
+  of them fails to start and removes only its own. While they are taken, set the
+  suite's port variables (`PBPS_TEST_PG_PORT`, `PBPS_TEST_PG_OLD_PORT`,
+  `PBPS_TEST_PG_SCRATCH_PORT`, or `PBPS_TEST_PORT`,
+  `PBPS_TEST_EXPRESS_PORT`, `PBPS_TEST_MSSQL_SCRATCH_PORT`), outside the host's
+  ephemeral range. Names, ports and `PBPS_LIVE_PREFIX` do not change the digest.
+- One set per proof, and only for an exact Rust test: `--python` and
+  `--cargo-check` refuse the option.
 
 ```sh
 CARGO_TARGET_DIR=/targets/head \
 python3 /path/to/pr/scripts/live-shards.py proof --worktree /path/to/pr \
-  --resolver-mssql-fixtures --output /evidence/head.json --name module::property \
-  test --profile live-test -p pbps-cli --lib -- --ignored
+  --fixtures pg --output /evidence/head.json --name module::property \
+  test -p pbps-pg --test live -- --ignored
+CARGO_TARGET_DIR=/targets/head \
+python3 /path/to/pr/scripts/live-shards.py proof --worktree /path/to/pr \
+  --fixtures mssql-express --output /evidence/express.json --name module::property \
+  test -p pbps-mssql --test live -- --ignored
 ```
 
 For example:
@@ -148,7 +171,8 @@ repo-relative POSIX spellings from the tracked tree: no root `.`, dot or parent
 components, absolute paths, empty strings, trailing `/` or glob characters.
 Duplicate JSON fields are refused. The driver
 also protects a Rust file's same-named module directory (`mod.rs` protects its
-parent directory) and shared gate/build inputs, the resolver fixtures script
+parent directory) and the shared gate and build inputs (`SHARED_INPUTS` in
+`scripts/gate_rerun.py`), the runners and everything their fixture set-up reads
 among them. For an individual live test,
 it checks the defining Rust function exists. Macro-generated names with no verifiable defining function
 are conservatively refused. The operator remains responsible for reviewing
