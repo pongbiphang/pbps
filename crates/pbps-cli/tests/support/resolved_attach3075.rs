@@ -107,7 +107,8 @@ impl Project {
         self.own.connection()
     }
 
-    fn run(&self, args: &[&str]) -> Output {
+    /// Runs the project with its environment's connection at hand.
+    pub(super) fn run(&self, args: &[&str]) -> Output {
         self.d.run_with_env(args, &[(TARGET, self.connection())])
     }
 

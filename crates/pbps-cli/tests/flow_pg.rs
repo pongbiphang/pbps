@@ -288,6 +288,8 @@ mod resolved_attach3075;
 mod resolved_flat_excl3127;
 #[path = "support/resolved_parent_add3079.rs"]
 mod resolved_parent_add3079;
+#[path = "support/resolved_part_excl3126.rs"]
+mod resolved_part_excl3126;
 
 #[path = "support/grant_advisories2446.rs"]
 mod grant_advisories2446;
