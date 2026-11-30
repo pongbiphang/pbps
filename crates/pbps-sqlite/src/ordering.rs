@@ -469,15 +469,18 @@ const TRIGGER_WORDS: [&str; 11] = [
 ];
 
 /// Whether a trigger's text names what `removal` removes, as the rules about a
-/// removed name read it (DEC-3093.6): never in a string, a word the trigger
-/// syntax writes itself only quoted or after a `.`, since every trigger writes
-/// `END`, and, for a column, never a name, bare or quoted, that is called or
-/// right after `AS`, which is a function's, a table's, an alias or a type.
+/// removed name read it (DEC-3093.6): never in a string; a word the trigger
+/// syntax writes itself, or one SQLite reserves, only quoted or after a `.`,
+/// since every trigger writes `END` and `ON`, and a reserved word never stands
+/// bare as a name (measured in [`crate::keywords`]); and, for a column, never a
+/// name, bare or quoted, that is called or right after `AS`, which is a
+/// function's, a table's, an alias or a type.
 fn names_removed(text: &str, removal: &Removal) -> bool {
     let name = removal.name.as_str();
-    if TRIGGER_WORDS
-        .iter()
-        .any(|word| word.eq_ignore_ascii_case(name))
+    if crate::keywords::is_reserved(name)
+        || TRIGGER_WORDS
+            .iter()
+            .any(|word| word.eq_ignore_ascii_case(name))
     {
         lexis::names_quoted_or_qualified(text, name, ident::same)
     } else if removal.column_of.is_empty() {

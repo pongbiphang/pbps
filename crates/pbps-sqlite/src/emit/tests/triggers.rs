@@ -826,9 +826,9 @@ fn an_edited_trigger_comes_down_before_every_statement_its_old_text_may_break() 
     );
 }
 
-/// Every trigger writes `END`, and most `FOR EACH ROW`, `new.` and `old.`, so
-/// those words name a removed column or table only quoted or after a `.`
-/// (DEC-3093.6).
+/// Every trigger writes `END` and `ON`, and most `FOR EACH ROW`, `new.` and
+/// `old.`, so those words, and every word SQLite reserves, name a removed
+/// column or table only quoted or after a `.` (DEC-3093.6).
 #[test]
 fn a_removed_name_that_trigger_syntax_writes_counts_only_quoted_or_qualified() {
     let booking = |columns: &[&str], definition: &str| {
@@ -850,6 +850,16 @@ fn a_removed_name_that_trigger_syntax_writes_counts_only_quoted_or_qualified() {
     for name in ["end", "row", "old", "new", "END", "for", "each", "begin"] {
         judged(name, plain).unwrap_or_else(|e| panic!("{name}: {e}"));
     }
+    // The reserved words of a trigger's head and its statements.
+    let writes = "AFTER UPDATE ON booking FOR EACH ROW WHEN new.a IS NOT NULL BEGIN \
+        INSERT INTO booking(a) VALUES (1); UPDATE booking SET a = 2 WHERE a = 1; \
+        DELETE FROM booking WHERE a IN (SELECT a FROM booking); END";
+    for name in [
+        "update", "on", "when", "is", "not", "null", "insert", "into", "values", "set", "where",
+        "delete", "from", "in", "select", "UPDATE",
+    ] {
+        judged(name, writes).unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
     // A bare use is left to the engine and the rehearsal.
     judged(
         "end",
@@ -863,6 +873,9 @@ fn a_removed_name_that_trigger_syntax_writes_counts_only_quoted_or_qualified() {
         ("row", "SELECT [row] FROM booking"),
         ("old", "SELECT new.old"),
         ("new", "SELECT booking.new FROM booking"),
+        ("update", "SELECT \"update\" FROM booking"),
+        ("on", "SELECT new.[on]"),
+        ("select", "SELECT `select` FROM booking"),
     ] {
         let definition = format!("AFTER INSERT ON booking BEGIN {body}; END");
         let said = judged(name, &definition).expect_err(&definition);
