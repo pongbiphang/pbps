@@ -139,8 +139,13 @@ fn unread_opening(baseline: &Baseline, effects: &[Effects]) -> Option<LifetimePr
     };
     for (at, fx) in effects.iter().enumerate() {
         let Some((subject, read)) = fx.lifetimes.iter().find_map(|fact| match fact {
+            // A retired version with no table (a module, say) may be any
+            // unread consumer's input, so every unread read blocks it.
             Lifetime::Ends(v) => failed(v)
-                .or_else(|| by_table.get(baseline.version_table(v)?).copied())
+                .or_else(|| match baseline.version_table(v) {
+                    Some(table) => by_table.get(table).copied(),
+                    None => by_table.values().next().copied(),
+                })
                 .or(unknown_table),
             Lifetime::Unbinds(b) => failed(&b.consumer),
             Lifetime::Starts(_) | Lifetime::Needs(_) | Lifetime::Binds(_) => None,

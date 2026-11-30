@@ -61,6 +61,10 @@ pub enum BindingReadError {
     },
     #[error("the opening binding facts disagree")]
     Conflicting { subject: Box<ObjectKey> },
+    /// The dialect states lifetimes but has no way to read opening bindings.
+    /// An empty answer would claim no consumer holds anything.
+    #[error("the dialect does not read opening bindings")]
+    NotRead,
 }
 
 /// A complete opening read or its original failure.

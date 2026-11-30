@@ -3761,6 +3761,10 @@ pub trait Dialect {
     /// Project opening expression inputs for the operations' retirement scope.
     /// Unread entries in that scope block a retirement because no reverse
     /// index can establish which input they still hold.
+    ///
+    /// The default reads nothing, so it fails closed unless the caller
+    /// supplied the evidence: an empty map would say no consumer holds any
+    /// input. Only a plan that states lifetimes asks.
     fn opening_bindings(
         &self,
         _operations: &[pbps_model::operation::Operation],
@@ -3769,7 +3773,9 @@ pub trait Dialect {
         evidence: Option<&pbps_model::operation::OpeningBindings>,
     ) -> Result<pbps_model::operation::OpeningBindings, pbps_model::operation::BindingReadError>
     {
-        Ok(evidence.cloned().unwrap_or_default())
+        evidence
+            .cloned()
+            .ok_or(pbps_model::operation::BindingReadError::NotRead)
     }
 
     /// Operation-local membership clauses over the analysis's shared lineage.

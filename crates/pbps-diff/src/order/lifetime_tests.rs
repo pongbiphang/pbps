@@ -542,3 +542,40 @@ fn an_absent_read_of_a_held_reader_is_a_conflict_not_a_missing_consumer() {
     assert!(legs(&retirement, &gone).is_ok());
     assert!(replay(&retirement, &gone).is_ok());
 }
+
+#[test]
+fn a_retirement_with_no_table_is_blocked_by_any_unread_reader() {
+    let (ids, reader, _, _) = local_versions();
+    let failure = incomplete(&reader);
+    // A module has no table, so the reader's own table cannot rule it out.
+    let module = definition("app.input", Incarnation::Base);
+    let baseline = Baseline::from_keys([module.object.clone()])
+        .with_opening_bindings([(reader.clone(), Err(failure.clone()))].into(), [&ids; 2]);
+    let retirement = [effects([Lifetime::Ends(module)])];
+    let expected = Problem::Read(reader, failure);
+    assert_eq!(*legs(&retirement, &baseline).unwrap_err().kind, expected);
+    assert_eq!(*replay(&retirement, &baseline).unwrap_err().kind, expected);
+}
+
+#[test]
+fn the_default_hook_refuses_to_answer_without_supplied_evidence() {
+    use pbps_dialect::Dialect;
+    let (ids, reader, _, _) = local_versions();
+    let schema = Schema::default();
+    let before = Snapshot {
+        schema: &schema,
+        ids: &ids,
+    };
+    let owners = PlanOwners::new(PlanNames::of(&[], &ids).unwrap(), &ids, &ids);
+    let dialect = pbps_dialect::MinimalDialect;
+    assert_eq!(
+        dialect.opening_bindings(&[], before, &owners, None),
+        Err(BindingReadError::NotRead)
+    );
+    let supplied: pbps_model::operation::OpeningBindings =
+        [(reader, Ok(BindingRead::Observed(BTreeSet::new())))].into();
+    assert_eq!(
+        dialect.opening_bindings(&[], before, &owners, Some(&supplied)),
+        Ok(supplied)
+    );
+}
