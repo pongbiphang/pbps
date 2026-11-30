@@ -1544,6 +1544,9 @@ NOT_RUNNER_INPUTS = {
 }
 
 
+LIST_DECLARATION = re.compile(r"^(RUNNER_INPUTS|SHARED_INPUTS) = \(.*?\)$", re.DOTALL | re.MULTILINE)
+
+
 def live_reads(root):
     """Every file under `root`/scripts that the two live runners lead to.
 
@@ -1559,6 +1562,9 @@ def live_reads(root):
     while queue:
         lines = (scripts / queue.pop()).read_text(encoding="utf-8").splitlines()
         code = "\n".join(line for line in lines if not line.lstrip().startswith("#"))
+        # The lists this walk checks name every input; were they read as code,
+        # each entry would vouch for itself and a lost read could never show.
+        code = LIST_DECLARATION.sub("", code)
         for name in names:
             written = re.search(rf"(?<![\w.-]){re.escape(name)}(?![\w-])", code)
             imported = name.endswith(".py") and re.search(
@@ -1586,6 +1592,20 @@ class RunnerInputs(unittest.TestCase):
         self.assertEqual(sorted(set(self.RERUN.RUNNER_INPUTS) - found), [])
         self.assertEqual(sorted(set(NOT_RUNNER_INPUTS) - found), [])
         self.assertEqual(sorted(set(NOT_RUNNER_INPUTS) & set(self.RERUN.RUNNER_INPUTS)), [])
+
+    def test_a_read_that_is_gone_is_found_though_the_file_and_its_entry_stay(self):
+        # Negative: the file stays in the tree and in `RUNNER_INPUTS`; only its
+        # one real reader stops naming it, and the list alone must not count.
+        with tempfile.TemporaryDirectory(prefix="pbps-reads-") as directory:
+            scripts = Path(directory) / "scripts"
+            shutil.copytree(ROOT / "scripts", scripts, ignore=shutil.ignore_patterns("__pycache__"))
+            self.assertIn("scripts/compatibility-matrix.json", live_reads(Path(directory)))
+            reader = scripts / "check-live-fixture.py"
+            text = reader.read_text()
+            self.assertIn('with_name("compatibility-matrix.json")', text)
+            reader.write_text(text.replace('with_name("compatibility-matrix.json")', 'with_name("x")'))
+            self.assertIn("compatibility-matrix.json", (scripts / "gate_rerun.py").read_text())
+            self.assertNotIn("scripts/compatibility-matrix.json", live_reads(Path(directory)))
 
     def test_every_runner_input_is_a_shared_gate_input(self):
         self.assertLessEqual(set(self.RERUN.RUNNER_INPUTS), set(self.RERUN.SHARED_INPUTS))
