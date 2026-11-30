@@ -8,35 +8,6 @@ impl ApplySession for pbps_pg::Postgres {
     fn evidence<'s>(&self, state: &'s Self::State) -> &'s Transaction<Self> {
         state
     }
-    async fn capture_physical_defaults(
-        &self,
-        state: &mut Self::State,
-        conn: &mut Conn,
-        plan: &pbps_model::SavedPlan,
-        owner: pbps_db::TransactionOwner,
-    ) -> anyhow::Result<()> {
-        self.state(state).defaults = pbps_pg::type_refs::declared::capture_defaults(
-            conn,
-            &plan.declared_type_pins,
-            &plan.changes,
-            owner,
-        )
-        .await?;
-        Ok(())
-    }
-    async fn vet_declared_type(
-        &self,
-        conn: &mut Conn,
-        statement: &pbps_dialect::DeclaredTypeStatement,
-        admission: &RoutineAdmission,
-        pins: &[pbps_model::DeclaredTypePin],
-        changes: &ChangeSet,
-        executed: &[pbps_dialect::Statement],
-    ) -> anyhow::Result<()> {
-        pbps_pg::type_refs::declared::vet(conn, statement, admission, pins, changes, executed)
-            .await?;
-        Ok(())
-    }
     async fn handover_catalog(
         &self,
         conn: &mut Conn,
@@ -133,42 +104,6 @@ impl ApplySession for pbps_pg::Postgres {
         // A publication can list the table between the plan and this apply (#1489).
         plan_session::postgres::refuse_published_unlogged(conn, &plan.changes, &plan.ids).await?;
         Ok(plan_session::postgres::edition_verdict())
-    }
-    /// PostgreSQL requires a pin for every declared type and compares each with
-    /// the database.
-    async fn declared_type_replay(
-        &self,
-        conn: &mut Conn,
-        approved: &Approved<'_>,
-        at: Check<'_>,
-    ) -> anyhow::Result<()> {
-        let Approved {
-            project,
-            plan,
-            managed,
-            ..
-        } = *approved;
-        crate::pins::require_declared_types(
-            &managed.declared_types,
-            &plan.declared_type_pins,
-            &plan.changes,
-        )?;
-        pbps_pg::type_refs::declared::check(
-            conn,
-            &plan.declared_type_pins,
-            &crate::pins::applying(project, plan),
-            at.within(),
-            matches!(
-                at,
-                Check::BeforeRecording { .. }
-                    | Check::BeforeCommit { .. }
-                    | Check::BeforeClosing { .. }
-            ),
-            &plan.changes,
-            at.executed(),
-        )
-        .await?;
-        Ok(())
     }
     /// The routines are read from `pg_proc`.
     async fn selected_rows(

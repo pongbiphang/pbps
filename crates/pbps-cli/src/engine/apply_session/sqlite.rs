@@ -81,20 +81,6 @@ impl ApplySession for Sqlite {
         };
         pbps_sqlite::drop_requirements::check(c, guard).map_err(DbError::Refused)
     }
-    /// Does not exist on this engine: SQLite declares no user-defined types,
-    /// so no declared-type pins exist to replay (refused if a plan carries any).
-    async fn declared_type_replay(
-        &self,
-        _conn: &mut Conn,
-        approved: &Approved<'_>,
-        _at: Check<'_>,
-    ) -> anyhow::Result<()> {
-        refuse_if(
-            !approved.plan.declared_type_pins.is_empty()
-                || !approved.managed.declared_types.is_empty(),
-            "SQLite declares no types, so a plan carrying declared-type pins was not built for it",
-        )
-    }
     /// Does not exist on this engine (signature has no "no routines" value,
     /// only a refusal): SQLite has no stored routines and pins none.
     async fn selected_rows(
@@ -117,36 +103,6 @@ impl ApplySession for Sqlite {
     ) -> Result<Option<pbps_dialect::routines::Read>, DbError> {
         let _ = sqlite_conn(conn)?;
         Ok(None)
-    }
-    /// Does not exist on this engine: SQLite declares no user-defined types,
-    /// so there are no physical type defaults to capture.
-    async fn capture_physical_defaults(
-        &self,
-        _state: &mut Self::State,
-        _conn: &mut Conn,
-        plan: &pbps_model::SavedPlan,
-        _owner: pbps_db::TransactionOwner,
-    ) -> anyhow::Result<()> {
-        refuse_if(
-            !plan.declared_type_pins.is_empty(),
-            "SQLite declares no types, so a plan carrying declared-type pins was not built for it",
-        )
-    }
-    /// Does not exist on this engine: SQLite declares no types, so no
-    /// statement of its own carries a `DeclaredTypeStatement` (only called
-    /// when one is present, so refuse by name).
-    async fn vet_declared_type(
-        &self,
-        _conn: &mut Conn,
-        _statement: &pbps_dialect::DeclaredTypeStatement,
-        _admission: &RoutineAdmission,
-        _pins: &[pbps_model::DeclaredTypePin],
-        _changes: &ChangeSet,
-        _executed: &[pbps_dialect::Statement],
-    ) -> anyhow::Result<()> {
-        anyhow::bail!(
-            "SQLite declares no types, so no statement of its own leaves a declared type to vet"
-        )
     }
     /// Exists in `pbps-sqlite` already: SQLite's catalog hides no table from a
     /// connection, so when `missing` is non-empty we verify via

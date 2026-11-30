@@ -37,7 +37,7 @@ pub(crate) struct SealedPrerequisites {
 pub(crate) struct Transaction<E: Features> {
     pub data_guard: features::data_triggers::Guard<E>,
     pub retained: features::retained_expressions::Evidence<E>,
-    pub defaults: BTreeMap<pbps_model::Uid, pbps_model::ManagedType>,
+    pub declared_types: features::declared_types::Evidence<E>,
 }
 
 // Written by hand because `#[derive(Default)]` would require `E: Default`.
@@ -46,7 +46,7 @@ impl<E: Features> Default for Transaction<E> {
         Self {
             data_guard: Default::default(),
             retained: Default::default(),
-            defaults: BTreeMap::new(),
+            declared_types: Default::default(),
         }
     }
 }
@@ -208,16 +208,6 @@ pub(crate) trait ApplySession: Features {
         }
         Ok(())
     }
-    /// Checks the declared types a plan relies on against the pins it holds.
-    ///
-    /// Required: an engine that was never asked must not read as one whose
-    /// declared types need no pin.
-    async fn declared_type_replay(
-        &self,
-        conn: &mut Conn,
-        approved: &Approved<'_>,
-        at: Check<'_>,
-    ) -> anyhow::Result<()>;
     async fn external_catalog(
         &self,
         conn: &mut Conn,
@@ -394,34 +384,6 @@ pub(crate) trait ApplySession: Features {
         .await?;
         Ok(())
     }
-    /// Reads the physical defaults of the declared types the plan pins into this
-    /// attempt's evidence, where `owner` says who owns the transaction the read
-    /// runs in.
-    ///
-    /// Required: whether an engine declares types at all is a fact about it,
-    /// and an answer from an engine that was never asked would leave a declared
-    /// type's default to be compared as if the database had none.
-    async fn capture_physical_defaults(
-        &self,
-        state: &mut Self::State,
-        conn: &mut Conn,
-        plan: &pbps_model::SavedPlan,
-        owner: pbps_db::TransactionOwner,
-    ) -> anyhow::Result<()>;
-    /// Compares the declared type a statement left with what the catalog holds,
-    /// inside the transaction that ran it: `pins` are what the plan pinned and
-    /// `executed` the statements that ran before it.
-    ///
-    /// Required: a declared type the engine did not compare must not read as verified.
-    async fn vet_declared_type(
-        &self,
-        conn: &mut Conn,
-        statement: &pbps_dialect::DeclaredTypeStatement,
-        admission: &RoutineAdmission,
-        pins: &[pbps_model::DeclaredTypePin],
-        changes: &ChangeSet,
-        executed: &[pbps_dialect::Statement],
-    ) -> anyhow::Result<()>;
     /// What the database holds, for a recording that takes missing objects out
     /// of the state (#1600, #1606): proves the tables the catalog read did not
     /// return are absent and not hidden, then returns the roles it proves
@@ -668,16 +630,16 @@ pub(crate) async fn after_statement<S: ApplySession>(
         features::rehearsal_replay::confirm_rehearsed(session, conn, changes, pinned).await?;
     }
     if let Some(type_statement) = &stmt.declared_type {
-        session
-            .vet_declared_type(
-                conn,
-                type_statement,
-                admission,
-                plan.map_or(&[][..], |p| p.declared_type_pins.as_slice()),
-                changes,
-                executed,
-            )
-            .await?;
+        features::declared_types::vet_declared_type(
+            session,
+            conn,
+            type_statement,
+            admission,
+            plan.map_or(&[][..], |p| p.declared_type_pins.as_slice()),
+            changes,
+            executed,
+        )
+        .await?;
     }
     if let Some(extension) = &stmt.extension {
         crate::deploy::vet_after_extension(conn, extension, plan).await?;

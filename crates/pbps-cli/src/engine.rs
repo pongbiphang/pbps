@@ -183,8 +183,8 @@ pub(crate) use plan_session::postgres::{
     account_for_module_dependents, check_drop_blockers, check_module_dependents_fixture,
 };
 pub(crate) use plan_session::{
-    DeclaredTypes, DomainCode, ExtensionSeals, Frame, PlanSession, SealedFacts, ServerLimits,
-    SupportReads, SupportRows, in_contract_order,
+    DomainCode, ExtensionSeals, Frame, PlanSession, SealedFacts, ServerLimits, SupportReads,
+    SupportRows, in_contract_order,
 };
 
 /// Execute one staged DDL statement, including recovery owned by its engine.

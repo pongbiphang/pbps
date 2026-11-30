@@ -4,7 +4,7 @@ use super::*;
 use crate::engine::PlanSession as _;
 use crate::engine::features::{
     cluster_roles, column_collations, cross_database, data_triggers, database_principals,
-    extensions, filegroups, system_versioning,
+    declared_types, extensions, filegroups, system_versioning,
 };
 use pbps_diff::order::finish;
 
@@ -1502,20 +1502,20 @@ pub(super) async fn plan_db_selected(
                 Some(Resolution { name, asked, evidence })
             }
         };
-        let crate::engine::DeclaredTypes {
+        let declared_types::DeclaredTypes {
             pins: declared_type_pins,
             validation: domain_validation,
             deferred_domain_code,
-        } = dialect
-            .declared_types(
-                &mut conn,
-                &read_back,
-                &recorded_ids,
-                &declared,
-                &resolved.ids,
-                cs.changes(),
-            )
-            .await?;
+        } = declared_types::declared_types(
+            &dialect,
+            &mut conn,
+            &read_back,
+            &recorded_ids,
+            &declared,
+            &resolved.ids,
+            cs.changes(),
+        )
+        .await?;
         // The rehearsal, last: it runs the plan as it will be written, on the
         // scratch the resolver used or would have used (#2379), or in process
         // on a page copy for SQLite (DEC-2950.16).

@@ -2165,3 +2165,42 @@ The module has no `Absent`: no two engines give the same whole answer.
 Neutral code keeps the decisions around these answers: when a plan is staged,
 whether any check stands, the transaction `baseline` drops them in, and the
 staged steps and checkpoints.
+
+<a id="dec-2798-32"></a>
+
+**DEC-2798.32. Declared type checks answer through
+`engine::features::Features` (#2798).** `ApplySession::declared_type_replay`,
+`ApplySession::capture_physical_defaults`,
+`ApplySession::vet_declared_type` and `PlanSession::declared_types` leave the
+session traits. The pin check, the transactional and staged apply paths, the
+statement position and connected planning call the feature functions at the same
+positions.
+
+- `declared_types` (`DeclaredTypes`) has a `Postgres` implementation that seals
+  the pins, requires one for every declared type and compares them with the
+  database, reads the physical definitions before the statements, and compares
+  what each declared-type statement left. Only PostgreSQL declares
+  `PRESENT = true`.
+- `Mssql` and `Sqlite` state the planning answer both inherited: a declared type
+  that would be pinned and a tightened domain are refused, naming the engine. At
+  apply SQL Server compares nothing, and SQLite keeps its refusals of
+  declared-type pins and of a statement that leaves a type to vet. The module
+  therefore has no `Absent`.
+- The physical definitions leave `Transaction` for the feature's `Evidence`,
+  which is zero-sized on the two engines that read none. Neutral code reads the
+  map, because the movement check judges both apply paths against it, so the
+  feature adds `physical_defaults` to hand it out. It is empty on those two
+  engines.
+
+This is the first of two changes to the module. Domain validation
+(`ApplySession::check_domain_alterations`,
+`PlanSession::standing_not_valid_domain_checks` and
+`PlanSession::declared_domain_code`) moves into it in the next one. Until then
+the PostgreSQL planning answer calls the domain read in `plan_session`, and the
+other two call `tightens_a_domain`.
+
+Sealing and rechecking *external* type prerequisites is not part of this
+capability: `seal_declared_type_pins`, despite its name, and
+`seal_plan_type_review` stay for the module that owns those prerequisites. The
+positions, and neutral code's use of the pins and rows a plan carries, stay where
+they are.
