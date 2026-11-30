@@ -2192,15 +2192,41 @@ positions.
   feature adds `physical_defaults` to hand it out. It is empty on those two
   engines.
 
-This is the first of two changes to the module. Domain validation
+This was the first of two changes to the module. Domain validation
 (`ApplySession::check_domain_alterations`,
 `PlanSession::standing_not_valid_domain_checks` and
-`PlanSession::declared_domain_code`) moves into it in the next one. Until then
-the PostgreSQL planning answer calls the domain read in `plan_session`, and the
-other two call `tightens_a_domain`.
+`PlanSession::declared_domain_code`) has since moved into it
+([DEC-2798.33](#dec-2798-33)).
 
 Sealing and rechecking *external* type prerequisites is not part of this
 capability: `seal_declared_type_pins`, despite its name, and
 `seal_plan_type_review` stay for the module that owns those prerequisites. The
 positions, and neutral code's use of the pins and rows a plan carries, stay where
 they are.
+
+<a id="dec-2798-33"></a>
+
+**DEC-2798.33. Domain validation answers through the `declared_types` feature
+(#2798).** `ApplySession::check_domain_alterations`,
+`PlanSession::standing_not_valid_domain_checks` and
+`PlanSession::declared_domain_code` leave the session traits for the module of
+[DEC-2798.32](#dec-2798-32). The check as the apply's transaction opens, the
+staged census of a run that is not a resume, the standing-check warnings of
+connected planning and its vet before the plan is sealed call the feature
+functions at the same positions.
+
+- `Postgres` lists what each tightened domain validates, reads the standing
+  `NOT VALID` checks, and vets declared domain code on the resolver's scratch.
+  Planning and apply ask the scan of one answer.
+- `Mssql` has no domain: no scan, no standing check and no code to vet.
+- `Sqlite` refuses a tightened domain at apply. It states the two planning
+  answers it inherited: the question about standing checks and declared domain
+  code are refused, naming the engine.
+- `StandingNotValid` and `DomainCode`, the results of those answers, and
+  `tightens_a_domain` move with them. The scratch vet stays in
+  `resolution::domain`, which owns the scratch's lifecycle.
+
+Neutral code keeps the decisions around these answers: it asks for the standing
+checks only when the recorded schema holds a domain, drops those of domains it
+does not manage, and ends the plan on a refused vet after the scratch is
+confirmed gone.

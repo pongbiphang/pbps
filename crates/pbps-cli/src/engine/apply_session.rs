@@ -146,8 +146,13 @@ pub(crate) trait ApplySession: Features {
             .await?;
         self.check_enum_rebuild_census(conn, &plan.changes, opening.recorded_ids, false)
             .await?;
-        self.check_domain_alterations(conn, &plan.changes, opening.recorded_ids)
-            .await?;
+        features::declared_types::check_domain_alterations(
+            self,
+            conn,
+            &plan.changes,
+            opening.recorded_ids,
+        )
+        .await?;
         crate::deploy::recheck_extension_creates(conn, plan).await?;
         self.drop_blockers(conn, plan, opening.scoped, opening.recorded_ids)
             .await?;
@@ -200,7 +205,7 @@ pub(crate) trait ApplySession: Features {
             // A resume has run some of the plan's drops, so only the compare
             // ahead of each recorded statement is left to it (DEC-1671.2).
             features::rehearsal_replay::check_rehearsed(self, conn, &plan.changes).await?;
-            self.check_domain_alterations(conn, &plan.changes, stored)
+            features::declared_types::check_domain_alterations(self, conn, &plan.changes, stored)
                 .await?;
             // Every statement starts from a target that still allows it: a resume
             // only re-asks for the packages whose statement has not run.
@@ -506,16 +511,6 @@ pub(crate) trait ApplySession: Features {
         stored: &IdsFile,
         resuming: bool,
     ) -> anyhow::Result<()>;
-    /// What a tightened domain validates, and a refusal where the engine would
-    /// refuse (DEC-1635.8). `None` when no domain in the plan gains a check or
-    /// `NOT NULL`, so a plan without one reports nothing new, and `None` from an
-    /// engine with no domain.
-    async fn check_domain_alterations(
-        &self,
-        conn: &mut Conn,
-        changes: &ChangeSet,
-        stored: &IdsFile,
-    ) -> anyhow::Result<Option<ConnectedCheck>>;
     /// The apply's half of #314: the saved plan must still remove, before each
     /// module's drop, everything that depends on that module now. A dependent
     /// created after planning is one the approver never saw; the plan is refused

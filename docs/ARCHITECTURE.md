@@ -90,7 +90,7 @@ pbps-cli       clap, diagnostic output, the deployment commands, exec hooks.
   `permission_support`, `grant_safety`, `retained_expressions`,
   `rehearsal_replay`, `staged_attach` and `declared_types`) live as modules
   under `pbps-cli`'s `engine::features`, declared as one associated type per
-  feature on `engine::features::Features` (DEC-2798.19 to DEC-2798.32).
+  feature on `engine::features::Features` (DEC-2798.19 to DEC-2798.33).
   Each feature module owns its trait, any per-transaction guard or state, the
   per-engine implementations, and the free functions planning and apply call.
   Every engine selects its own implementation when its checks or reported

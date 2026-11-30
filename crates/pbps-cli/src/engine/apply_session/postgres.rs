@@ -197,14 +197,6 @@ impl ApplySession for pbps_pg::Postgres {
             .map(|_| ())
             .map_err(|e| anyhow::anyhow!("{e}"))
     }
-    async fn check_domain_alterations(
-        &self,
-        conn: &mut Conn,
-        changes: &ChangeSet,
-        stored: &IdsFile,
-    ) -> anyhow::Result<Option<ConnectedCheck>> {
-        plan_session::postgres::check_domain_alterations(conn, changes, stored).await
-    }
     async fn check_module_dependency_facts(
         &self,
         conn: &mut Conn,

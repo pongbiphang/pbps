@@ -183,8 +183,8 @@ pub(crate) use plan_session::postgres::{
     account_for_module_dependents, check_drop_blockers, check_module_dependents_fixture,
 };
 pub(crate) use plan_session::{
-    DomainCode, ExtensionSeals, Frame, PlanSession, SealedFacts, ServerLimits, SupportReads,
-    SupportRows, in_contract_order,
+    ExtensionSeals, Frame, PlanSession, SealedFacts, ServerLimits, SupportReads, SupportRows,
+    in_contract_order,
 };
 
 /// Execute one staged DDL statement, including recovery owned by its engine.
@@ -991,20 +991,6 @@ pub struct ConnectedCheck {
     pub engine: &'static str,
     pub status: &'static str,
     pub message: String,
-}
-
-/// Whether the plan gives a domain a check or NOT NULL it did not have: the
-/// change whose scan `check_domain_alterations` reports.
-pub(in crate::engine) fn tightens_a_domain(changes: &ChangeSet) -> bool {
-    changes.changes.iter().any(|p| {
-        matches!(
-            p.change,
-            pbps_model::Change::TypeValue(pbps_model::TypeValueChange::AlterDomain {
-                half: pbps_model::DomainHalf::Tighten,
-                ..
-            })
-        )
-    })
 }
 
 fn refuse_drop_reports(

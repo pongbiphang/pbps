@@ -829,44 +829,6 @@ pub(in crate::engine) fn edition_verdict() -> EditionVerdict {
     }
 }
 
-/// What a tightened domain validates, and a refusal where the engine would
-/// refuse (DEC-1635.8); apply asks it again
-/// (`ApplySession::check_domain_alterations`).
-pub(in crate::engine) async fn check_domain_alterations(
-    conn: &mut Conn,
-    changes: &ChangeSet,
-    stored: &pbps_model::IdsFile,
-) -> anyhow::Result<Option<ConnectedCheck>> {
-    if !tightens_a_domain(changes) {
-        return Ok(None);
-    }
-    let tightened = pbps_pg::domain_alter::census(conn, changes, stored)
-        .await
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-    let message = tightened
-        .scans
-        .iter()
-        .map(|(domain, tables)| {
-            if tables.is_empty() {
-                format!("{} validates no table (no column uses it)", domain.shown())
-            } else {
-                format!(
-                    "{} validates every row of {} under a lock held to commit",
-                    domain.shown(),
-                    tables.join(", ")
-                )
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("; ");
-    Ok(Some(ConnectedCheck {
-        name: "domain-validation",
-        engine: "PostgreSQL",
-        status: "listed",
-        message,
-    }))
-}
-
 impl PlanSession for pbps_pg::Postgres {
     type State = PlanState;
 
@@ -973,25 +935,6 @@ impl PlanSession for pbps_pg::Postgres {
     /// the text screen (#1460).
     fn computed_column_screen(&self) -> pbps_diff::Screen {
         pbps_diff::Screen::Text
-    }
-
-    /// Reads the `NOT VALID` checks of the domains standing in the database.
-    ///
-    /// PostgreSQL has them.
-    async fn standing_not_valid_domain_checks(
-        &self,
-        conn: &mut Conn,
-    ) -> anyhow::Result<Vec<StandingNotValid>> {
-        Ok(pbps_pg::domain_alter::not_valid(conn)
-            .await
-            .map_err(|e| anyhow::anyhow!("{e}"))?
-            .into_iter()
-            .map(|found| StandingNotValid {
-                domain: found.domain,
-                check: found.check,
-                remedy: found.remedy,
-            })
-            .collect())
     }
 
     async fn seal_plan_type_review(
@@ -1372,41 +1315,6 @@ impl PlanSession for pbps_pg::Postgres {
             provider_pins,
             reviewed,
             routine_pins,
-        })
-    }
-
-    async fn declared_domain_code(
-        &self,
-        scratch: Option<&mut crate::resolution::Entry<'_>>,
-        conn: &mut Conn,
-        target: &crate::db::Target,
-        project: &pbps_config::Project,
-        desired: pbps_diff::Side<'_>,
-        changes: &ChangeSet,
-    ) -> anyhow::Result<DomainCode> {
-        use crate::resolution::domain::{Verdict, needed, vet};
-        // The declared domain `CHECK` and `DEFAULT` code is vetted on the
-        // resolver's scratch before the plan is sealed: PostgreSQL has domains.
-        let Some(entry) = scratch.filter(|_| needed(changes)) else {
-            return Ok(DomainCode::NotAsked);
-        };
-        Ok(match vet(entry, conn, target, project, desired).await {
-            Verdict::Passed => DomainCode::Passed(ConnectedCheck {
-                name: "declared-domain-code",
-                engine: "PostgreSQL",
-                status: "checked",
-                message: "Declared domain CHECK and DEFAULT code passed the advisory scratch vet; apply repeats its own in-transaction vet.".into(),
-            }),
-            Verdict::Refused(finding) => DomainCode::Refused(finding),
-            Verdict::Unavailable(finding) => DomainCode::Unavailable {
-                row: ConnectedCheck {
-                    name: "declared-domain-code",
-                    engine: "PostgreSQL",
-                    status: "deferred",
-                    message: "Scratch could not answer the advisory domain-code vet; apply vets CHECK and DEFAULT code in its transaction.".into(),
-                },
-                finding,
-            },
         })
     }
 

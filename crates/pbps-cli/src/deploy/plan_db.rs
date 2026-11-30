@@ -47,7 +47,7 @@ pub(super) async fn domain_check_not_valid_warnings<D: crate::engine::PlanSessio
     {
         return Ok(Vec::new());
     }
-    let standing = dialect.standing_not_valid_domain_checks(conn).await?;
+    let standing = declared_types::standing_not_valid_domain_checks(dialect, conn).await?;
     Ok(standing
         .into_iter()
         .filter(|found| recorded.types.contains_key(&found.domain))
@@ -1423,20 +1423,20 @@ pub(super) async fn plan_db_selected(
             .await?;
         let mut domain_vet_unavailable = false;
         let mut domain_code = None;
-        match dialect
-            .declared_domain_code(
-                scratch.as_mut(),
-                &mut conn,
-                target,
-                project,
-                desired_side,
-                cs.changes(),
-            )
-            .await?
+        match declared_types::declared_domain_code(
+            &dialect,
+            scratch.as_mut(),
+            &mut conn,
+            target,
+            project,
+            desired_side,
+            cs.changes(),
+        )
+        .await?
         {
-            crate::engine::DomainCode::NotAsked => {}
-            crate::engine::DomainCode::Passed(row) => domain_code = Some(row),
-            crate::engine::DomainCode::Refused(finding) => {
+            declared_types::DomainCode::NotAsked => {}
+            declared_types::DomainCode::Passed(row) => domain_code = Some(row),
+            declared_types::DomainCode::Refused(finding) => {
                 if let Some(entry) = scratch.as_mut() {
                     entry.finish().await.map_err(|refused| match refused {
                         crate::resolution::Refused::Unanswerable(error) => error,
@@ -1445,7 +1445,7 @@ pub(super) async fn plan_db_selected(
                 }
                 return Ok(Connected::Refused { finding, findings });
             }
-            crate::engine::DomainCode::Unavailable { row, finding } => {
+            declared_types::DomainCode::Unavailable { row, finding } => {
                 domain_vet_unavailable = true;
                 domain_code = Some(row);
                 if let Some(finding) = finding {
