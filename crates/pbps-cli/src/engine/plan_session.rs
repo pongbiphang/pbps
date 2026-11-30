@@ -288,12 +288,20 @@ pub(crate) trait PlanSession: Features {
     async fn seal_declared_type_pins(
         &self,
         _state: &mut Self::State,
-        _conn: &mut Conn,
-        _declared: &Schema,
+        conn: &mut Conn,
+        declared: &Schema,
         trusted: &BTreeSet<pbps_model::RoleName>,
         pin_routines: bool,
     ) -> anyhow::Result<()> {
-        defaults::type_review(self.name(), trusted, pin_routines).map(|_| ())
+        features::type_prerequisites::seal_declared_type_pins(
+            self,
+            conn,
+            declared,
+            trusted,
+            pin_routines,
+        )
+        .await
+        .map(|_| ())
     }
 
     /// Asks the engine how it reads every declared value (DECISIONS 101, 106).
@@ -343,25 +351,6 @@ pub(crate) trait PlanSession: Features {
     /// How the differ judges a computed column that stands throughout the plan
     /// (#1460). Required: it applies to every plan, so no value is neutral.
     fn computed_column_screen(&self) -> pbps_diff::Screen;
-
-    /// Seals the type prerequisites of the ordinary plan, from the base and
-    /// the declarations and the first diff, and says whether the routines the
-    /// types' input paths call still need review (DEC-2181.2). Neutral code
-    /// reads the answer, so it is a return value and not state.
-    ///
-    /// Neutral (`false`) when `trusted_roles` and `pin_type_routines` are
-    /// unused; refuses either when used and the engine has no step for it.
-    async fn seal_plan_type_review(
-        &self,
-        _conn: &mut Conn,
-        _base: pbps_diff::Side<'_>,
-        _desired: pbps_diff::Side<'_>,
-        _changes: &ChangeSet,
-        trusted: &BTreeSet<pbps_model::RoleName>,
-        pin_routines: bool,
-    ) -> anyhow::Result<bool> {
-        defaults::type_review(self.name(), trusted, pin_routines)
-    }
 
     /// Reads connected catalog dependency facts for the lightweight binding
     /// assessment (DEC-2987.1). `Ok(None)` means this engine supplies no facts,
@@ -690,51 +679,38 @@ pub(crate) trait PlanSession: Features {
             schema: &frame.baseline.schema,
             ids: frame.recorded.ids,
         };
-        defaults::plan_prerequisites(
-            self.name(),
+        let features::type_prerequisites::SealedPrerequisites {
+            pins:
+                Prerequisites {
+                    types: type_pins,
+                    providers: provider_pins,
+                },
+            input_roots,
+        } = features::type_prerequisites::seal_plan_prerequisites(
+            self,
+            conn,
             base,
             frame.written,
             changes,
             &project.config.trusted_roles,
             project.config.pin_type_routines,
-        )?;
-        // `plan_prerequisites` refused `pin_type_routines`, and the plan names no
-        // type, so no type's input has a routine to read.
+        )
+        .await?;
         let reviewed = crate::pins::seal_selected(
             conn,
             project,
             target,
-            BTreeSet::new(),
+            input_roots,
             self.site_admission(state),
         )
         .await?;
         let routine_pins = crate::pins::seal(self, conn, project, target, managed).await?;
         Ok(SealedFacts {
-            type_pins: Vec::new(),
-            provider_pins: Vec::new(),
+            type_pins,
+            provider_pins,
             reviewed,
             routine_pins,
         })
-    }
-
-    /// Holds the pins the plan expects its own packages to bring to the
-    /// manifests the rehearsal found (DEC-2447.12).
-    ///
-    /// Nothing to prove when no pin is planned; refuses otherwise.
-    fn prove_plan_pins(
-        &self,
-        type_pins: &[pbps_model::TypePin],
-        provider_pins: &[pbps_model::ProviderPin],
-        extension_pins: &[pbps_model::ExtensionPin],
-        extension_changes: &[pbps_model::ExtensionChangePin],
-    ) -> Result<(), String> {
-        defaults::plan_pins(
-            self.name(),
-            type_pins,
-            provider_pins,
-            extension_pins,
-            extension_changes,
-        )
     }
 
     /// What holds the names the unnamed keys of `prefixes` could take, in the
@@ -918,25 +894,6 @@ pub(in crate::engine) fn computed_edge_objects(
 /// documentation). Every refusal names the engine and the feature.
 pub(crate) mod defaults {
     use super::*;
-
-    /// Both `trusted_roles` and `pin_type_routines` are PostgreSQL features; an
-    /// engine that has no step for them must not read "unused" from "ignored".
-    /// The answer is that no routine needs review.
-    pub(crate) fn type_review(
-        engine: &str,
-        trusted: &BTreeSet<pbps_model::RoleName>,
-        pin_routines: bool,
-    ) -> anyhow::Result<bool> {
-        anyhow::ensure!(
-            trusted.is_empty(),
-            "trusted_roles is not supported by {engine}: it has no step that seals type prerequisites"
-        );
-        anyhow::ensure!(
-            !pin_routines,
-            "pin_type_routines is not supported by {engine}: it has no step that reads type input routines"
-        );
-        Ok(false)
-    }
 
     /// Only PostgreSQL names an unnamed key's index after what its schema
     /// holds, and resolves a literal along a search path.
@@ -1321,52 +1278,6 @@ pub(crate) mod defaults {
         })
     }
 
-    /// What the seal reads of the plan: the types it references from outside
-    /// (`type_refs::external_references`), the classes and operators its
-    /// schemas name (`class_pins::uses_providers`), after the settings
-    /// [`type_review`] refuses.
-    pub(crate) fn plan_prerequisites(
-        engine: &str,
-        base: pbps_diff::Side<'_>,
-        desired: pbps_diff::Side<'_>,
-        changes: &ChangeSet,
-        trusted: &BTreeSet<pbps_model::RoleName>,
-        pin_routines: bool,
-    ) -> anyhow::Result<()> {
-        type_review(engine, trusted, pin_routines)?;
-        anyhow::ensure!(
-            pbps_pg::type_refs::external_references(base, desired, changes).is_empty(),
-            "{engine} has no step that seals the types a plan references"
-        );
-        anyhow::ensure!(
-            !pbps_pg::class_pins::uses_providers(&[base.schema, desired.schema]),
-            "{engine} has no step that seals the operator classes a plan's indexes use"
-        );
-        Ok(())
-    }
-
-    /// The proofs every pin the plan holds would be put to. Any pin at all is
-    /// refused: which of them are planned placeholders is the engine's to say.
-    pub(crate) fn plan_pins(
-        engine: &str,
-        type_pins: &[pbps_model::TypePin],
-        provider_pins: &[pbps_model::ProviderPin],
-        extension_pins: &[pbps_model::ExtensionPin],
-        extension_changes: &[pbps_model::ExtensionChangePin],
-    ) -> Result<(), String> {
-        if type_pins.is_empty()
-            && provider_pins.is_empty()
-            && extension_pins.is_empty()
-            && extension_changes.is_empty()
-        {
-            Ok(())
-        } else {
-            Err(format!(
-                "{engine} has no step that proves the pins a plan holds against its packages"
-            ))
-        }
-    }
-
     /// A `connected_checks` row for a check the engine has no step for.
     pub(crate) fn not_applicable(
         engine: &'static str,
@@ -1391,13 +1302,6 @@ mod tests {
 
     const THIRD: &str = "thirdsql";
 
-    fn roles(names: &[&str]) -> BTreeSet<pbps_model::RoleName> {
-        names
-            .iter()
-            .map(|n| pbps_model::RoleName::new(*n))
-            .collect()
-    }
-
     fn refusal<T>(result: anyhow::Result<T>) -> String {
         match result {
             Ok(_) => panic!("the default must refuse"),
@@ -1419,29 +1323,6 @@ mod tests {
         assert!(holders.contains("key names"), "{holders}");
         let resolves = refusal(defaults::later_relation_question::<bool>(THIRD));
         assert!(resolves.contains("already resolves"), "{resolves}");
-    }
-
-    #[test]
-    fn unused_type_pin_settings_review_nothing_by_default() {
-        assert!(!defaults::type_review(THIRD, &BTreeSet::new(), false).unwrap());
-    }
-
-    #[test]
-    fn trusted_roles_and_pinned_routines_are_refused_naming_the_engine() {
-        let message = refusal(defaults::type_review(THIRD, &roles(&["admin"]), false));
-        assert!(
-            message.contains("trusted_roles") && message.contains(THIRD),
-            "{message}"
-        );
-        let message = refusal(defaults::type_review(THIRD, &BTreeSet::new(), true));
-        assert!(
-            message.contains("pin_type_routines") && message.contains(THIRD),
-            "{message}"
-        );
-        // The first of the two to fail is trusted_roles, as the sealing step
-        // precedes the routine read it feeds.
-        let message = refusal(defaults::type_review(THIRD, &roles(&["admin"]), true));
-        assert!(message.contains("trusted_roles"), "{message}");
     }
 
     #[test]
@@ -2323,184 +2204,6 @@ mod tests {
     }
 
     #[test]
-    fn a_schema_naming_a_type_or_a_class_is_refused_by_the_prerequisite_default() {
-        fn side<'a>(schema: &'a Schema, ids: &'a IdsFile) -> pbps_diff::Side<'a> {
-            pbps_diff::Side { schema, ids }
-        }
-        let (schema, ids) = (Schema::default(), IdsFile::default());
-        let none = BTreeSet::new();
-        defaults::plan_prerequisites(
-            THIRD,
-            side(&schema, &ids),
-            side(&schema, &ids),
-            &ChangeSet::default(),
-            &none,
-            false,
-        )
-        .unwrap();
-        // The settings the type steps seal are refused first, as for the review.
-        let message = refusal(defaults::plan_prerequisites(
-            THIRD,
-            side(&schema, &ids),
-            side(&schema, &ids),
-            &ChangeSet::default(),
-            &roles(&["admin"]),
-            false,
-        ));
-        assert!(message.contains("trusted_roles"), "{message}");
-        // A column of a type the plan did not declare is a reference to seal.
-        let mut declared = Schema::default();
-        let mut column = pbps_model::Column::new("app.mood".parse().unwrap());
-        column.nullable = true;
-        declared
-            .tables
-            .entry(table_name())
-            .or_default()
-            .columns
-            .insert("m".into(), column);
-        let created = plan(vec![pbps_model::Change::Table(
-            pbps_model::TableChange::CreateTable {
-                uid: uid(pbps_model::UidKind::Table, "app.t"),
-                name: table_name(),
-                table: Box::new(declared.tables[&table_name()].clone()),
-                beside_default: None,
-                moves_at_most: None,
-            },
-        )]);
-        let ids = crate::plan_fixture::ids(&created);
-        let referenced = pbps_pg::type_refs::external_references(
-            side(&schema, &ids),
-            side(&declared, &ids),
-            &created,
-        );
-        assert!(!referenced.is_empty(), "the fixture must reference a type");
-        let message = refusal(defaults::plan_prerequisites(
-            THIRD,
-            side(&schema, &ids),
-            side(&declared, &ids),
-            &created,
-            &none,
-            false,
-        ));
-        assert!(message.contains("seals the types"), "{message}");
-    }
-
-    #[test]
-    fn a_package_operator_class_is_refused_by_the_prerequisite_default_and_an_engine_one_is_not() {
-        let indexed = |class: &str| {
-            let mut schema = Schema::default();
-            schema
-                .tables
-                .entry(table_name())
-                .or_default()
-                .indexes
-                .insert(
-                    "i".into(),
-                    pbps_model::Index {
-                        columns: vec![pbps_model::IndexColumn {
-                            key: pbps_model::IndexKey::Column("body".into()),
-                            descending: false,
-                            opclass: Some(class.parse().unwrap()),
-                            collation: None,
-                            opclass_parameters: Default::default(),
-                        }],
-                        include: Vec::new(),
-                        unique: false,
-                        filter: None,
-                        method: Default::default(),
-                        storage_parameters: Default::default(),
-                        filegroup: None,
-                    },
-                );
-            schema
-        };
-        let ids = IdsFile::default();
-        let (none, empty) = (BTreeSet::new(), Schema::default());
-        let check = |schema: &Schema| {
-            defaults::plan_prerequisites(
-                THIRD,
-                pbps_diff::Side {
-                    schema: &empty,
-                    ids: &ids,
-                },
-                pbps_diff::Side { schema, ids: &ids },
-                &ChangeSet::default(),
-                &none,
-                false,
-            )
-        };
-        let message = refusal(check(&indexed("ext.trgm_ops")));
-        assert!(message.contains("operator classes"), "{message}");
-        // Negative: the method's own class is no package's.
-        check(&indexed("text_ops")).unwrap();
-        // A package operator in an exclusion constraint is a use of its own.
-        let excluded = |operator: pbps_model::OperatorRef| {
-            let mut schema = Schema::default();
-            schema
-                .tables
-                .entry(table_name())
-                .or_default()
-                .exclude
-                .insert(
-                    "x".into(),
-                    pbps_model::ExclusionConstraint {
-                        method: pbps_model::IndexMethod::Gist,
-                        keys: vec![pbps_model::ExclusionKey {
-                            key: pbps_model::IndexColumn {
-                                key: pbps_model::IndexKey::Column("body".into()),
-                                descending: false,
-                                opclass: None,
-                                collation: None,
-                                opclass_parameters: Default::default(),
-                            },
-                            operator,
-                        }],
-                        include: Vec::new(),
-                        filter: None,
-                        storage_parameters: Default::default(),
-                        timing: pbps_model::ExclusionTiming::Immediate,
-                    },
-                );
-            schema
-        };
-        let message = refusal(check(&excluded(
-            pbps_model::OperatorRef::in_schema("ext", "&&").unwrap(),
-        )));
-        assert!(message.contains("operator classes"), "{message}");
-        // Negative: the engine's own operator names no package.
-        check(&excluded(pbps_model::OperatorRef::symbol("&&").unwrap())).unwrap();
-    }
-
-    #[test]
-    fn a_held_pin_is_refused_by_the_proof_default_and_none_is_not() {
-        defaults::plan_pins(THIRD, &[], &[], &[], &[]).unwrap();
-        let pin = pbps_model::TypePin {
-            schema: "app".into(),
-            name: "mood".into(),
-            oid: 0,
-            kind: "planned".into(),
-            digest: String::new(),
-            provider: None,
-        };
-        let message =
-            defaults::plan_pins(THIRD, std::slice::from_ref(&pin), &[], &[], &[]).unwrap_err();
-        assert!(message.contains(THIRD), "{message}");
-        let provider = pbps_model::ProviderPin {
-            kind: pbps_model::ProviderKind::Class,
-            schema: "app".into(),
-            name: "trgm_ops".into(),
-            method: "gin".into(),
-            oid: 0,
-            digest: String::new(),
-            planned: true,
-            provider: None,
-        };
-        let message =
-            defaults::plan_pins(THIRD, &[], std::slice::from_ref(&provider), &[], &[]).unwrap_err();
-        assert!(message.contains(THIRD), "{message}");
-    }
-
-    #[test]
     fn the_two_engines_inherit_no_default_text_for_their_own_features() {
         // The existing engines keep their exact wording: none of the generic
         // refusals above can be reached through them.
@@ -2523,10 +2226,6 @@ mod tests {
         assert_eq!(
             pg_dependencies,
             "PostgreSQL does not support cross-database dependencies"
-        );
-        assert_eq!(
-            mssql::TRUSTED_ROLES_REFUSAL,
-            "trusted_roles is supported only on PostgreSQL"
         );
         assert_eq!(
             mssql::PIN_ROUTINES_REFUSAL,

@@ -25,6 +25,7 @@ pub(crate) mod row_security;
 pub(crate) mod staged_attach;
 pub(crate) mod system_versioning;
 pub(crate) mod table_expressions;
+pub(crate) mod type_prerequisites;
 pub(crate) mod type_rebuilds;
 
 /// The optional features an engine implements or declares absent.
@@ -57,6 +58,7 @@ pub(crate) trait Features:
     type RehearsalReplay: rehearsal_replay::Feature<Self>;
     type DeclaredTypes: declared_types::Feature<Self>;
     type TypeRebuilds: type_rebuilds::Feature<Self>;
+    type TypePrerequisites: type_prerequisites::Feature<Self>;
 }
 
 impl Features for pbps_pg::Postgres {
@@ -81,6 +83,7 @@ impl Features for pbps_pg::Postgres {
     type RehearsalReplay = rehearsal_replay::Postgres;
     type DeclaredTypes = declared_types::Postgres;
     type TypeRebuilds = type_rebuilds::Postgres;
+    type TypePrerequisites = type_prerequisites::Postgres;
 }
 
 impl Features for pbps_mssql::Mssql {
@@ -105,6 +108,7 @@ impl Features for pbps_mssql::Mssql {
     type RehearsalReplay = rehearsal_replay::Absent;
     type DeclaredTypes = declared_types::Mssql;
     type TypeRebuilds = type_rebuilds::Mssql;
+    type TypePrerequisites = type_prerequisites::Mssql;
 }
 
 impl Features for pbps_sqlite::dialect::Sqlite {
@@ -129,4 +133,5 @@ impl Features for pbps_sqlite::dialect::Sqlite {
     type RehearsalReplay = rehearsal_replay::Absent;
     type DeclaredTypes = declared_types::Sqlite;
     type TypeRebuilds = type_rebuilds::Sqlite;
+    type TypePrerequisites = type_prerequisites::Sqlite;
 }

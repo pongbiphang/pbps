@@ -6,7 +6,7 @@ use crate::engine::ApplySession as _;
 use crate::engine::PlanSession as _;
 use crate::engine::features::{
     cluster_roles, column_collations, definer_safety, filegroups, grant_safety, permission_support,
-    system_versioning,
+    system_versioning, type_prerequisites,
 };
 use pbps_diff::order::finish;
 
@@ -70,15 +70,15 @@ pub(super) async fn bootstrap_type_pins<D: crate::engine::ApplySession>(
     changes: &pbps_model::ChangeSet,
     project: &Project,
 ) -> anyhow::Result<crate::engine::Prerequisites> {
-    let sealed = session
-        .seal_prerequisites(
-            conn,
-            schema,
-            changes,
-            &project.config.trusted_roles,
-            project.config.pin_type_routines,
-        )
-        .await?;
+    let sealed = type_prerequisites::seal_prerequisites(
+        session,
+        conn,
+        schema,
+        changes,
+        &project.config.trusted_roles,
+        project.config.pin_type_routines,
+    )
+    .await?;
     if !sealed.input_roots.is_empty() {
         bail!(
             "immediate bootstrap cannot run type routines without a reviewed saved plan; baseline an empty target, then plan, review and apply (DEC-2181.2)"

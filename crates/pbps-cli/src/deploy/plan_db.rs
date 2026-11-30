@@ -4,7 +4,7 @@ use super::*;
 use crate::engine::PlanSession as _;
 use crate::engine::features::{
     cluster_roles, column_collations, cross_database, data_triggers, database_principals,
-    declared_types, extensions, filegroups, system_versioning, type_rebuilds,
+    declared_types, extensions, filegroups, system_versioning, type_prerequisites, type_rebuilds,
 };
 use pbps_diff::order::finish;
 
@@ -913,16 +913,16 @@ pub(super) async fn plan_db_selected(
         findings.extend(type_replacement_warnings(&recorded_ids, &resolved.ids, cs.changes(), json));
         findings.extend(domain_check_not_valid_warnings(&dialect, &mut conn, &base, json).await?);
 
-        let needs_review = dialect
-            .seal_plan_type_review(
-                &mut conn,
-                pbps_diff::Side { schema: &base, ids: &recorded_ids },
-                pbps_diff::Side { schema: &declared, ids: &resolved.ids },
-                &cs,
-                &project.config.trusted_roles,
-                project.config.pin_type_routines,
-            )
-            .await?;
+        let needs_review = type_prerequisites::seal_plan_type_review(
+            &dialect,
+            &mut conn,
+            pbps_diff::Side { schema: &base, ids: &recorded_ids },
+            pbps_diff::Side { schema: &declared, ids: &resolved.ids },
+            &cs,
+            &project.config.trusted_roles,
+            project.config.pin_type_routines,
+        )
+        .await?;
         // DEC-1515.1's three cases, decided from this ordinary plan before any
         // pass asks the catalog about it: case 2 then opens nothing a
         // resolver owns, and case 3 hands the resolver the plan it re-derives.
@@ -1846,14 +1846,14 @@ pub(super) async fn plan_db_selected(
         plan.extension_changes = extension_changes;
         // A type the plan expects its own package to bring must be one the
         // rehearsal found in that package (DEC-2447.12).
-        dialect
-            .prove_plan_pins(
-                &plan.type_pins,
-                &plan.provider_pins,
-                &plan.extension_pins,
-                &plan.extension_changes,
-            )
-            .map_err(anyhow::Error::msg)?;
+        type_prerequisites::prove_plan_pins(
+            &dialect,
+            &plan.type_pins,
+            &plan.provider_pins,
+            &plan.extension_pins,
+            &plan.extension_changes,
+        )
+        .map_err(anyhow::Error::msg)?;
         if let Some(resolution) = resolution {
             plan = plan.with_resolution(resolution.evidence).map_err(|e| {
             anyhow::anyhow!(

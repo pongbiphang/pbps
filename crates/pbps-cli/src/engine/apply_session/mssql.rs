@@ -24,18 +24,6 @@ impl ApplySession for pbps_mssql::Mssql {
         prove_tables_absent(conn, missing).await?;
         absent_roles(conn, missing_roles).await
     }
-    async fn seal_prerequisites(
-        &self,
-        _conn: &mut Conn,
-        _declared: &Schema,
-        _changes: &ChangeSet,
-        trusted: &BTreeSet<pbps_model::RoleName>,
-        pin_routines: bool,
-    ) -> anyhow::Result<SealedPrerequisites> {
-        let (pins, input_roots) =
-            plan_session::mssql::seal_with_input_roots(trusted, pin_routines)?;
-        Ok(SealedPrerequisites { pins, input_roots })
-    }
     async fn recheck_prerequisites(
         &self,
         _conn: &mut Conn,

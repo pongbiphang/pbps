@@ -25,24 +25,6 @@ impl ApplySession for pbps_pg::Postgres {
         // creates, so taking its uid out of the state would change no plan.
         Ok(Vec::new())
     }
-    async fn seal_prerequisites(
-        &self,
-        conn: &mut Conn,
-        declared: &Schema,
-        changes: &ChangeSet,
-        trusted: &BTreeSet<pbps_model::RoleName>,
-        pin_routines: bool,
-    ) -> anyhow::Result<SealedPrerequisites> {
-        let (pins, input_roots) = plan_session::postgres::seal_with_input_roots(
-            conn,
-            declared,
-            changes,
-            trusted,
-            pin_routines,
-        )
-        .await?;
-        Ok(SealedPrerequisites { pins, input_roots })
-    }
     async fn recheck_prerequisites(
         &self,
         conn: &mut Conn,
