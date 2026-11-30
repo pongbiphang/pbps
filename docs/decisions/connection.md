@@ -2307,3 +2307,16 @@ target with sealed pins again (`recheck_prerequisites`, `external_catalog` and
 `replay_type_pins`) and the routine pins stay on the session traits. This is the
 module [DEC-2798.32](#dec-2798-32) left the sealing to, and
 [DEC-2798.24](#dec-2798-24) the proof.
+
+<a id="dec-3147-1"></a>
+
+**DEC-3147.1. A typed SQLite COMMIT retries BUSY briefly while its transaction
+remains open (#3147).** In a rollback journal, a waiting writer can hold SHARED
+while trying for RESERVED. A bundled-library probe made COMMIT return code 5
+in that window. The committing writer held PENDING, which bars new readers,
+and the same COMMIT succeeded after the waiter released SHARED.
+
+Retry COMMIT for up to 100 ms from the first attempt, with the connection's
+busy timeout left as set. If COMMIT still fails, roll back as before. This
+narrows DEC-2950.1 at transaction close. The connection still defaults to
+zero wait for lock acquisition, and the ledger still selects its own timeout.
