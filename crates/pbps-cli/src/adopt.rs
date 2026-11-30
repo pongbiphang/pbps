@@ -16,6 +16,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::Context as _;
 use pbps_db::catalog::{LimitationTarget, Pulled, Unexpressible, UnmanagedModule};
@@ -942,9 +943,34 @@ impl Stage {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let path =
-            std::env::temp_dir().join(format!("pbps-{what}-stage-{}-{nonce}", std::process::id()));
-        std::fs::create_dir_all(&path)
+        Self::read_at(what, nonce)
+    }
+
+    /// The stage for one reading of the clock. Apart from [`Stage::new`] so
+    /// that a test can give two stages the same reading.
+    fn read_at(what: &str, nonce: u128) -> anyhow::Result<Self> {
+        // The clock alone does not tell two stages of one process apart: two
+        // calls within its resolution read the same value (#3121).
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+        Self::create(std::env::temp_dir().join(format!(
+            "pbps-{what}-stage-{}-{nonce}-{serial}",
+            std::process::id()
+        )))
+    }
+
+    /// Makes `path` this stage's own directory, or refuses.
+    ///
+    /// `create_dir` for the leaf, because `create_dir_all` accepts a directory
+    /// that is already there, and the guard would then share it and remove it.
+    /// A taken name fails rather than moving on to the next serial: the serial
+    /// already separates this process's stages, so what holds the name is not
+    /// ours (a leftover after pid reuse, or something planted), and it is left
+    /// for the operator to see. Running the command again names a new one.
+    fn create(path: PathBuf) -> anyhow::Result<Self> {
+        path.parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::create_dir(&path))
             .with_context(|| format!("cannot create staging directory `{}`", path.display()))?;
         Ok(Self(path))
     }
@@ -2065,5 +2091,95 @@ mod tests {
             extension_scope(&schema, None, &[], &[protected]).unwrap(),
             ["citext".into()].into()
         );
+    }
+
+    /// Stages of one process with the same name are distinct directories even
+    /// when the clock reads the same for all of them, one after the other or
+    /// from many threads, and each goes away with its guard (#3121).
+    #[test]
+    fn stages_of_one_process_never_share_a_directory() {
+        // One real reading held still: what a coarse clock gives, without a
+        // fixed value that an earlier run's leftover could already hold.
+        let held = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let stage = || Stage::read_at("stage3121", held).unwrap();
+        let mut stages = vec![
+            stage(),
+            stage(),
+            Stage::new("stage3121").unwrap(),
+            Stage::new("stage3121").unwrap(),
+        ];
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        (0..16).map(|_| stage()).collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            for thread in threads {
+                stages.extend(thread.join().unwrap());
+            }
+        });
+
+        let paths: BTreeSet<PathBuf> = stages.iter().map(|s| s.path().to_owned()).collect();
+        assert_eq!(paths.len(), stages.len());
+        for path in &paths {
+            assert!(path.is_dir(), "{}", path.display());
+        }
+        // Dropping one removes its own directory, contents and all, and no
+        // other stage's.
+        let first = stages.remove(0);
+        let gone = first.path().to_owned();
+        std::fs::write(gone.join("staged.yml"), "x").unwrap();
+        drop(first);
+        assert!(!gone.exists());
+        assert!(stages.iter().all(|s| s.path().is_dir()));
+        drop(stages);
+        for path in &paths {
+            assert!(!path.exists(), "{}", path.display());
+        }
+    }
+
+    /// A directory that is already there is not this stage's: it is refused,
+    /// and neither it nor what it holds is touched (#3121).
+    #[test]
+    fn a_stage_refuses_a_directory_that_already_exists_and_leaves_it_alone() {
+        let root = Stage::new("stage3121-taken").unwrap();
+        let taken = root.path().join("leaf");
+        std::fs::create_dir(&taken).unwrap();
+        let held = taken.join("staged.yml");
+        std::fs::write(&held, "another stage's").unwrap();
+
+        let error = Stage::create(taken.clone())
+            .err()
+            .expect("an existing directory is never shared");
+
+        assert_eq!(
+            error
+                .downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
+            Some(std::io::ErrorKind::AlreadyExists),
+            "{error:#}"
+        );
+        assert!(error.to_string().contains("leaf"), "{error:#}");
+        assert_eq!(std::fs::read_to_string(&held).unwrap(), "another stage's");
+    }
+
+    /// Only the leaf has to be new: a temporary directory that is named but not
+    /// there yet is still made, and stays when the stage goes.
+    #[test]
+    fn a_stage_creates_a_missing_parent_and_removes_only_its_own_directory() {
+        let root = Stage::new("stage3121-parent").unwrap();
+        let parent = root.path().join("absent");
+        let stage = Stage::create(parent.join("leaf")).unwrap();
+        assert!(stage.path().is_dir());
+        drop(stage);
+        assert!(!parent.join("leaf").exists());
+        assert!(parent.is_dir());
     }
 }
