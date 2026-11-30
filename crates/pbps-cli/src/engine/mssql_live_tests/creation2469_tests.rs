@@ -1,6 +1,6 @@
 use super::*;
 use crate::computed_order::annotations_tests::fixture;
-use crate::engine::plan_session::mssql::refuse_added_computed_calls;
+use crate::engine::features::computed_column_order;
 
 #[tokio::test]
 #[ignore = "needs a live SQL Server; set PBPS_TEST_DB"]
@@ -32,12 +32,12 @@ async fn checked_generation_edges_use_complete_catalog_collation_facts() {
             .expression = format!("app.[{called}]()");
         let engine = pbps_mssql::Mssql;
         let plan = f.compile(&engine).unwrap();
-        refuse_added_computed_calls(&mut conn, &plan, &f.schema)
+        computed_column_order::Mssql::refuse_added_computed_calls(&mut conn, &plan, &f.schema)
             .await
             .unwrap();
         let plain = order::propose(plan.changes().clone());
         assert!(
-            refuse_added_computed_calls(&mut conn, &plain, &f.schema)
+            computed_column_order::Mssql::refuse_added_computed_calls(&mut conn, &plain, &f.schema)
                 .await
                 .is_err()
         );

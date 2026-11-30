@@ -6,6 +6,7 @@
 //! functions here, so each body is written once.
 
 use super::*;
+use crate::engine::features::computed_column_order::ComputedEndpoint;
 
 /// Every declared filegroup with where it is declared, and whether that
 /// object sits where its table does when it names none (`follows`): an object
@@ -225,183 +226,6 @@ pub(in crate::engine) fn numbered_column_fills() -> ConnectedCheck {
         status: "not_applicable",
         message: "SQL Server has no logical decoding this model reads".to_owned(),
     }
-}
-
-type ComputedEndpoint = (pbps_model::operation::Origin, pbps_model::Change);
-
-/// Orders a SQL Server plan's function drops after the computed columns that
-/// call them, with what each is schema-bound to after it, and refuses what
-/// the catalog's expression edges say the engine will not do (#1431,
-/// DEC-1431.1). Reads the edges of the tables and modules the plan touches,
-/// under the names the catalog has them by. PostgreSQL has no computed
-/// columns, and its generated ones are `release_generated_inputs`'s.
-///
-/// Returns which drop waits for which by those edges, for the rename search
-/// that runs after it ([`order_created_object_names`], #1680): empty where
-/// no edge was read.
-#[allow(clippy::wildcard_enum_match_arm)]
-pub(in crate::engine) async fn order_computed_by_edges<S: Clone>(
-    conn: &mut Conn,
-    cs: &mut PlanningPlan<S>,
-    ids: &pbps_model::IdsFile,
-) -> anyhow::Result<Vec<(ComputedEndpoint, ComputedEndpoint)>> {
-    let names = pbps_model::plan_names::PlanNames::of(&cs.changes, ids)?;
-    let catalog = |at, table: &TableName| computed_catalog_table(&names, table, at);
-    // The tables and modules whose expression edges are worth reading.
-    let objects = computed_edge_objects(&names, cs.changes());
-    if objects.is_empty() {
-        return Ok(Vec::new());
-    }
-    // The edges refuse or move only these: a column a computed column of its
-    // own table reads, a function one calls, a computed column a module is
-    // bound to, and drops `release` orders, which takes two. A plan with none
-    // of them, such as one adding a computed column or dropping one view,
-    // needs no edge read and so no grant that makes one complete (#1643
-    // review).
-    let mut inputs: Vec<pbps_model::TableName> = Vec::new();
-    let mut drops = 0;
-    let mut decides = false;
-    for (at, p) in cs.changes.iter().enumerate() {
-        match &p.change {
-            pbps_model::Change::Column(pbps_model::ColumnChange::RenameColumn {
-                table, ..
-            }) => inputs.push(catalog(at, table)),
-            pbps_model::Change::Column(pbps_model::ColumnChange::DropColumn { column, .. })
-            | pbps_model::Change::Column(pbps_model::ColumnChange::AlterColumnType {
-                column,
-                ..
-            })
-            | pbps_model::Change::Column(pbps_model::ColumnChange::AlterColumnNullability {
-                column,
-                ..
-            }) => {
-                inputs.push(catalog(at, &column.table));
-            }
-            pbps_model::Change::Column(pbps_model::ColumnChange::DropComputedColumn { .. }) => {
-                decides = true
-            }
-            pbps_model::Change::Module(pbps_model::ModuleChange::AlterModule {
-                module, ..
-            }) => {
-                decides |= module.kind == pbps_model::ModuleKind::Function;
-            }
-            pbps_model::Change::Module(pbps_model::ModuleChange::DropModule { kind, .. }) => {
-                decides |= *kind == pbps_model::ModuleKind::Function;
-                drops += 1;
-            }
-            pbps_model::Change::Table(pbps_model::TableChange::DropTable { .. }) => drops += 1,
-            _ => {}
-        }
-    }
-    let modules_dropped = cs.changes.iter().any(|p| {
-        matches!(
-            p.change,
-            pbps_model::Change::Module(pbps_model::ModuleChange::DropModule { .. })
-        )
-    });
-    decides |= modules_dropped && drops > 1;
-    if !decides {
-        decides = pbps_mssql::catalog::may_hold_computed_columns(conn, &inputs)
-            .await
-            .map_err(|e| {
-                anyhow::Error::new(e)
-                    .context("cannot read whether a changed column's table has computed columns")
-            })?;
-    }
-    if !decides {
-        return Ok(Vec::new());
-    }
-    // An empty read is "no edge" only where no referrer the pass decides by
-    // can be hidden (#1462).
-    let mut targets = pbps_mssql::catalog::ReferrerTargets::default();
-    for (at, p) in cs.changes.iter().enumerate() {
-        match &p.change {
-            pbps_model::Change::Module(pbps_model::ModuleChange::AlterModule { id, module })
-                if module.kind == pbps_model::ModuleKind::Function =>
-            {
-                targets.functions.push(id.object_name());
-            }
-            pbps_model::Change::Module(pbps_model::ModuleChange::DropModule {
-                id,
-                kind: pbps_model::ModuleKind::Function,
-            }) => targets.functions.push(id.object_name()),
-            pbps_model::Change::Column(pbps_model::ColumnChange::DropComputedColumn {
-                table,
-                name,
-                ..
-            }) => {
-                targets
-                    .computed_columns
-                    .push((catalog(at, table), name.clone()));
-            }
-            _ => {}
-        }
-    }
-    pbps_mssql::catalog::prove_referrers_visible(conn, &targets)
-        .await
-        .map_err(|e| {
-            anyhow::Error::new(e).context(
-                "cannot prove the catalog shows everything that calls what this plan changes",
-            )
-        })?;
-    let edges = pbps_mssql::catalog::expression_edges(conn, &objects).await?;
-    if edges.is_empty() {
-        return Ok(Vec::new());
-    }
-    // One group: whether two strings are one name is the collation's, not
-    // the kind of object they name.
-    let spellings: Vec<String> = crate::computed_order::spellings(cs, &edges)
-        .into_iter()
-        .collect();
-    let grouped: Vec<(usize, String)> = spellings.iter().map(|s| (0, s.clone())).collect();
-    let alike = crate::computed_order::Alike::from_pairs(
-        pbps_mssql::catalog::column_names_alike(conn, &grouped)
-            .await?
-            .into_iter()
-            .map(|(a, b)| (spellings[a].clone(), spellings[b].clone())),
-    );
-    crate::computed_order::order_by_edges(cs, ids, &edges, &alike)
-        .map_err(|why| anyhow::anyhow!("computed_dependencies (SQL Server): {why}"))?;
-    let names = pbps_model::plan_names::PlanNames::of(&cs.changes, ids)?;
-    let endpoint = |at: usize| (cs.origins()[at].clone(), cs.changes[at].change.clone());
-    Ok(
-        crate::computed_order::drop_precedence(cs, &names, &edges, &alike)
-            .into_iter()
-            .map(|(before, after)| (endpoint(before), endpoint(after)))
-            .collect(),
-    )
-}
-
-/// Refuses a SQL Server computed column this plan adds, new or again, whose
-/// expression calls a function the plan creates, alters or drops, comparing
-/// the names under the database's collation (#1459, DEC-1459.1). Only the
-/// collation is asked, not `sys.sql_expression_dependencies`, which has no
-/// edge for an expression not yet stored, so no grant beyond reading names.
-pub(in crate::engine) async fn refuse_added_computed_calls<S>(
-    conn: &mut Conn,
-    cs: &pbps_diff::order::PlanningPlan<S>,
-    declared: &pbps_model::Schema,
-) -> anyhow::Result<()> {
-    let dialect = pbps_mssql::Mssql;
-    let spellings: Vec<String> =
-        crate::computed_order::added_call_spellings(cs, declared, &dialect)
-            .into_iter()
-            .collect();
-    if spellings.is_empty() {
-        return Ok(());
-    }
-    let grouped: Vec<(usize, String)> = spellings.iter().map(|s| (0, s.clone())).collect();
-    let alike = crate::computed_order::Alike::from_pairs(
-        pbps_mssql::catalog::column_names_alike(conn, &grouped)
-            .await?
-            .into_iter()
-            .map(|(a, b)| (spellings[a].clone(), spellings[b].clone()))
-            // Successful catalog comparison covers every supplied spelling;
-            // the query reports distinct pairs only, not reflexive rows.
-            .chain(spellings.iter().map(|s| (s.clone(), s.clone()))),
-    );
-    crate::computed_order::refuse_added_calls_in(cs, declared, &dialect, &alike)
-        .map_err(|why| anyhow::anyhow!("computed_dependencies (SQL Server): {why}"))
 }
 
 /// Orders this plan's column and table renames on SQL Server from what the
@@ -731,12 +555,6 @@ impl PlanSession for pbps_mssql::Mssql {
         features::type_rebuilds::read_type_hints(self, conn, base, recorded_ids, hints).await
     }
 
-    /// SQL Server's are judged by the catalog's edges
-    /// (`order_computed_by_edges`), under the database's collation.
-    fn computed_column_screen(&self) -> pbps_diff::Screen {
-        pbps_diff::Screen::Catalog
-    }
-
     /// SQL Server's namespace is asked after the passes of the connected
     /// plan instead, with the walk that also orders it (#1077).
     fn refuse_occupied_relation_names(
@@ -836,10 +654,14 @@ impl PlanSession for pbps_mssql::Mssql {
         // A computed column's function drops after it, by the catalog's
         // edges (DEC-1431.1): before the rename walk, which moves a module
         // drop only between the drops these edges order it among (#1680).
-        let precedence = order_computed_by_edges(conn, changes, frame.written.ids).await?;
-        // What an added computed column calls has no edge yet; its names are
-        // compared under the collation instead (#1459).
-        refuse_added_computed_calls(conn, changes, frame.declared.schema).await?;
+        let precedence = features::computed_column_order::order_computed_columns(
+            self,
+            conn,
+            changes,
+            frame.written.ids,
+            frame.declared.schema,
+        )
+        .await?;
         // Last of the passes that order the plan, so the order it settles
         // from the catalog is the one checked below and saved (#1366).
         let (facts, fences) = order_created_object_names(

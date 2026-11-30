@@ -887,19 +887,6 @@ mod type_slot_tests {
     }
 }
 
-/// Catalog reads precede the plan, while the caller names an object at its
-/// statement boundary. Keep that translation identical for the edge query,
-/// its visibility proof, and the preliminary computed-column presence read.
-fn computed_catalog_table(
-    names: &pbps_model::plan_names::PlanNames<'_>,
-    table: &TableName,
-    at: usize,
-) -> TableName {
-    names
-        .stored(table, pbps_model::plan_names::At::Before(at))
-        .unwrap_or_else(|| table.clone())
-}
-
 /// What the `sys.objects` reads found, as name slots for the slot replay
 /// (#1964, DEC-1964.2): the occupants, every name compared under the
 /// collation, and the pairs it reports alike. Column and role names are
@@ -4051,25 +4038,6 @@ mod plan_name_tests {
     use pbps_model::ColumnChange;
     use pbps_model::GrantChange;
     use pbps_model::{Change, GrantTarget, Permission, PlannedChange};
-
-    #[test]
-    fn computed_catalog_reads_use_the_original_holder_at_each_statement() {
-        let (changes, ids) = crate::plan_fixture::chain();
-        let names = pbps_model::plan_names::PlanNames::of(&changes.changes, &ids).unwrap();
-        let original = TableName::new("app", "original_table");
-        for (at, name) in [
-            (0, "original_table"),
-            (1, "temporary_table"),
-            (2, "final_table"),
-        ] {
-            assert_eq!(
-                computed_catalog_table(&names, &TableName::new("app", name), at),
-                original
-            );
-        }
-        let unmanaged = TableName::new("app", "external_table");
-        assert_eq!(computed_catalog_table(&names, &unmanaged, 2), unmanaged);
-    }
 
     #[test]
     fn a_generated_readers_release_survives_table_and_column_rename_chains() {
