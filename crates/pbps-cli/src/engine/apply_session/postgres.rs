@@ -177,26 +177,6 @@ impl ApplySession for pbps_pg::Postgres {
         pbps_pg::rebuild::window(conn, admission, before, changes).await?;
         Ok(())
     }
-    async fn check_enum_rebuild_census(
-        &self,
-        conn: &mut Conn,
-        changes: &ChangeSet,
-        stored: &IdsFile,
-        resuming: bool,
-    ) -> anyhow::Result<()> {
-        if !changes.changes.iter().any(|p| {
-            matches!(
-                p.change,
-                pbps_model::Change::TypeValue(pbps_model::TypeValueChange::EnumRebuild { .. })
-            )
-        }) {
-            return Ok(());
-        }
-        pbps_pg::type_rebuild::census(conn, changes, None, stored, resuming)
-            .await
-            .map(|_| ())
-            .map_err(|e| anyhow::anyhow!("{e}"))
-    }
     async fn check_module_dependency_facts(
         &self,
         conn: &mut Conn,

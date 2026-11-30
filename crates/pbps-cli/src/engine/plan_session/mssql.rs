@@ -763,14 +763,14 @@ impl PlanSession for pbps_mssql::Mssql {
     /// SQL Server has no such types or extensions, so it adds nothing.
     async fn type_rebuild_hints(
         &self,
-        _conn: &mut Conn,
-        _base: &Schema,
+        conn: &mut Conn,
+        base: &Schema,
         _declared: &Schema,
-        _recorded_ids: &IdsFile,
+        recorded_ids: &IdsFile,
         _resolved_ids: &IdsFile,
-        _hints: &mut pbps_model::Hints,
+        hints: &mut pbps_model::Hints,
     ) -> anyhow::Result<()> {
-        Ok(())
+        features::type_rebuilds::read_type_hints(self, conn, base, recorded_ids, hints).await
     }
 
     /// SQL Server's are judged by the catalog's edges
@@ -831,15 +831,23 @@ impl PlanSession for pbps_mssql::Mssql {
         &self,
         conn: &mut Conn,
         changes: &ChangeSet,
-        _declared: &Schema,
-        _recorded_ids: &IdsFile,
+        declared: &Schema,
+        recorded_ids: &IdsFile,
     ) -> anyhow::Result<ScheduleReads> {
         let role_members =
             features::database_principals::role_members_before_schedule(self, conn, changes)
                 .await?;
+        let enum_rebuild = features::type_rebuilds::enum_dependents_before_schedule(
+            self,
+            conn,
+            changes,
+            Some(declared),
+            recorded_ids,
+        )
+        .await?;
         Ok(ScheduleReads {
             role_members,
-            enum_rebuild: BTreeSet::new(),
+            enum_rebuild,
         })
     }
 
@@ -946,18 +954,6 @@ impl PlanSession for pbps_mssql::Mssql {
         // SQL Server vets the requirement a drop is guarded by. It records no
         // conversion's expression and binds no table expression this way.
         vet_drop_requirements(self, conn, &state.admission, names).await
-    }
-
-    /// SQL Server has neither enums nor domains, so no row is stranded.
-    async fn probe_stranded_rows(
-        &self,
-        _state: &PlanState,
-        _conn: &mut Conn,
-        _changes: &ChangeSet,
-        _frame: Frame<'_>,
-        _progress: Option<&crate::deploy::services::Progress>,
-    ) -> anyhow::Result<Option<anyhow::Result<()>>> {
-        Ok(None)
     }
 
     async fn support_rows(

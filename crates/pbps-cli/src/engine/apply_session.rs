@@ -144,8 +144,14 @@ pub(crate) trait ApplySession: Features {
             .await?;
         features::module_replacement::check_module_rebuilds(self, conn, &plan.changes, false)
             .await?;
-        self.check_enum_rebuild_census(conn, &plan.changes, opening.recorded_ids, false)
-            .await?;
+        features::type_rebuilds::check_enum_rebuild_census(
+            self,
+            conn,
+            &plan.changes,
+            opening.recorded_ids,
+            false,
+        )
+        .await?;
         features::declared_types::check_domain_alterations(
             self,
             conn,
@@ -199,8 +205,14 @@ pub(crate) trait ApplySession: Features {
         stored: &IdsFile,
         resuming: bool,
     ) -> anyhow::Result<()> {
-        self.check_enum_rebuild_census(conn, &plan.changes, stored, resuming)
-            .await?;
+        features::type_rebuilds::check_enum_rebuild_census(
+            self,
+            conn,
+            &plan.changes,
+            stored,
+            resuming,
+        )
+        .await?;
         if !resuming {
             // A resume has run some of the plan's drops, so only the compare
             // ahead of each recorded statement is left to it (DEC-1671.2).
@@ -496,20 +508,6 @@ pub(crate) trait ApplySession: Features {
         admission: &RoutineAdmission,
         before: pbps_diff::Side<'_>,
         changes: &ChangeSet,
-    ) -> anyhow::Result<()>;
-    /// Recounts, where the plan runs, the dependents of the enums it rebuilds: a
-    /// dependent that appeared on an enum after the plan was made is refused by
-    /// name before the first statement (DEC-1635.7). Inside the apply's own
-    /// transaction, after the lock.
-    ///
-    /// Required: an engine that was never asked must not read as one with no enum
-    /// to rebuild.
-    async fn check_enum_rebuild_census(
-        &self,
-        conn: &mut Conn,
-        changes: &ChangeSet,
-        stored: &IdsFile,
-        resuming: bool,
     ) -> anyhow::Result<()>;
     /// The apply's half of #314: the saved plan must still remove, before each
     /// module's drop, everything that depends on that module now. A dependent

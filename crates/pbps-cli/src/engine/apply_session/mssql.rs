@@ -153,16 +153,6 @@ impl ApplySession for pbps_mssql::Mssql {
     ) -> anyhow::Result<()> {
         Ok(())
     }
-    /// SQL Server has no enum to rebuild.
-    async fn check_enum_rebuild_census(
-        &self,
-        _conn: &mut Conn,
-        _changes: &ChangeSet,
-        _stored: &IdsFile,
-        _resuming: bool,
-    ) -> anyhow::Result<()> {
-        Ok(())
-    }
     async fn check_module_dependency_facts(
         &self,
         conn: &mut Conn,

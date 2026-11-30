@@ -4,7 +4,7 @@ use super::*;
 use crate::engine::PlanSession as _;
 use crate::engine::features::{
     cluster_roles, column_collations, cross_database, data_triggers, database_principals,
-    declared_types, extensions, filegroups, system_versioning,
+    declared_types, extensions, filegroups, system_versioning, type_rebuilds,
 };
 use pbps_diff::order::finish;
 
@@ -1203,9 +1203,15 @@ pub(super) async fn plan_db_selected(
         // narrower base cannot hold, are counted now, by the same probes the
         // apply runs, so the plan is refused by name and with a count before
         // anything is written (DEC-1635.7, DEC-1635.9).
-        if let Some(result) = dialect
-            .probe_stranded_rows(&plan_state, &mut conn, cs.changes(), frame, owned)
-            .await?
+        if let Some(result) = type_rebuilds::probe_stranded_rows(
+            &dialect,
+            &mut conn,
+            dialect.site_admission(&plan_state),
+            cs.changes(),
+            frame,
+            owned,
+        )
+        .await?
         {
             if let Some(owned) = owned {
                 findings.extend(owned.findings.take());

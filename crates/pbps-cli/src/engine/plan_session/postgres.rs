@@ -313,32 +313,6 @@ pub(in crate::engine) async fn refuse_published_unlogged(
     crate::deploy::refuse_published_unlogged(&made_unlogged, &naming)
 }
 
-/// The modules a plan must rebuild around the enums it rebuilds and does not
-/// yet, found in the planning transaction (DEC-1635.7).
-///
-/// What stands on a rebuilt enum comes down and goes back through the module
-/// rebuild, and anything else is refused by name. Only PostgreSQL has enums
-/// to rebuild; SQL Server has no module to add.
-pub(in crate::engine) async fn enum_rebuild_dependents(
-    conn: &mut Conn,
-    changes: &ChangeSet,
-    declared: Option<&Schema>,
-    before: &IdsFile,
-) -> anyhow::Result<BTreeSet<pbps_model::ModuleId>> {
-    if !changes.changes.iter().any(|p| {
-        matches!(
-            p.change,
-            pbps_model::Change::TypeValue(pbps_model::TypeValueChange::EnumRebuild { .. })
-        )
-    }) {
-        return Ok(BTreeSet::new());
-    }
-    let census = pbps_pg::type_rebuild::census(conn, changes, declared, before, false)
-        .await
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-    Ok(census.rebuild)
-}
-
 /// A table rebuild expands at the existing connected continuation.
 pub(in crate::engine) async fn expand_table_rebuild<
     S: pbps_diff::order::RouteState<D>,
@@ -889,16 +863,8 @@ impl PlanSession for pbps_pg::Postgres {
         resolved_ids: &IdsFile,
         hints: &mut pbps_model::Hints,
     ) -> anyhow::Result<()> {
-        let types: Vec<_> = base.types.keys().cloned().collect();
         hints.target_read = true;
-        hints.enum_comments = pbps_pg::type_rebuild::comments(conn, &types).await?;
-        let domains: Vec<_> = base
-            .types
-            .iter()
-            .filter(|(_, ty)| matches!(ty, pbps_model::ManagedType::Domain { .. }))
-            .filter_map(|(name, _)| Some((recorded_ids.type_uid(name)?.clone(), name.clone())))
-            .collect();
-        hints.domain_array_holders = pbps_pg::domain_alter::array_holders(conn, &domains).await?;
+        features::type_rebuilds::read_type_hints(self, conn, base, recorded_ids, hints).await?;
         features::extensions::read_create_update_move_hints(
             self,
             conn,
@@ -1020,8 +986,14 @@ impl PlanSession for pbps_pg::Postgres {
         let role_members =
             features::database_principals::role_members_before_schedule(self, conn, changes)
                 .await?;
-        let enum_rebuild =
-            enum_rebuild_dependents(conn, changes, Some(declared), recorded_ids).await?;
+        let enum_rebuild = features::type_rebuilds::enum_dependents_before_schedule(
+            self,
+            conn,
+            changes,
+            Some(declared),
+            recorded_ids,
+        )
+        .await?;
         Ok(ScheduleReads {
             role_members,
             enum_rebuild,
@@ -1170,40 +1142,6 @@ impl PlanSession for pbps_pg::Postgres {
             on_note,
         )
         .await
-    }
-
-    async fn probe_stranded_rows(
-        &self,
-        state: &PlanState,
-        conn: &mut Conn,
-        changes: &ChangeSet,
-        frame: Frame<'_>,
-        progress: Option<&crate::deploy::services::Progress>,
-    ) -> anyhow::Result<Option<anyhow::Result<()>>> {
-        // Rows that hold a label an enum rebuild removes, or that a domain's
-        // narrower base cannot hold, are counted now, by the same probes the
-        // apply runs, so the plan is refused by name and with a count before
-        // anything is written (DEC-1635.7, DEC-1635.9).
-        if !enum_retype_strands_rows(changes) {
-            return Ok(None);
-        }
-        let names = pbps_model::plan_names::PlanNames::of(&changes.changes, frame.written.ids)?;
-        Ok(Some(
-            crate::deploy::run_probes_observed(
-                conn,
-                &state.admission,
-                self,
-                &names,
-                &crate::deploy::probe_partitions(frame.recorded.schema, &names),
-                Some(pbps_model::operation::Snapshot {
-                    schema: frame.recorded.schema,
-                    ids: frame.recorded.ids,
-                }),
-                None,
-                progress,
-            )
-            .await,
-        ))
     }
 
     async fn support_rows(

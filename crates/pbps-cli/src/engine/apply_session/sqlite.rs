@@ -269,23 +269,6 @@ impl ApplySession for Sqlite {
             "SQLite does not support partitioned-table rebuilds",
         )
     }
-    /// Does not exist on this engine: SQLite has no enum types; refuses if a
-    /// plan carries an enum rebuild.
-    async fn check_enum_rebuild_census(
-        &self,
-        _conn: &mut Conn,
-        changes: &ChangeSet,
-        _stored: &IdsFile,
-        _resuming: bool,
-    ) -> anyhow::Result<()> {
-        let rebuilds = has_change(changes, |c| {
-            matches!(
-                c,
-                Change::TypeValue(pbps_model::TypeValueChange::EnumRebuild { .. })
-            )
-        });
-        refuse_if(rebuilds, "SQLite has no enum types to rebuild")
-    }
     /// Reads `main.sqlite_schema` inside the apply's open transaction and
     /// checks every view and trigger that may read a view dropped or replaced
     /// by this plan, refusing any reader the plan does not remove first.
