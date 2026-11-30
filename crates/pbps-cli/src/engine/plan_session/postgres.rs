@@ -65,56 +65,6 @@ impl AsMut<RoutineAdmission> for PlanState {
     }
 }
 
-pub(in crate::engine) async fn seal_type_pins(
-    conn: &mut Conn,
-    schemas: &[&Schema],
-    changes: &ChangeSet,
-    trusted: &BTreeSet<pbps_model::RoleName>,
-    pin_routines: bool,
-) -> anyhow::Result<Prerequisites> {
-    let pins = pbps_pg::type_refs::seal(conn, schemas, changes, trusted).await?;
-    type_input_routines(conn, &pins, trusted, pin_routines, false).await?;
-    let providers = pbps_pg::class_pins::seal(conn, schemas, changes).await?;
-    Ok(Prerequisites {
-        types: pins,
-        providers,
-    })
-}
-
-/// The sealing and the read of the routines each sealed type's input path
-/// would run, as one step: planning keeps whether any needs review, bootstrap
-/// refuses them. The roots are read twice, as the pipeline always read them:
-/// once inside the seal, whose failure refuses, and again here for the answer.
-pub(in crate::engine) async fn seal_with_input_roots(
-    conn: &mut Conn,
-    declared: &Schema,
-    changes: &ChangeSet,
-    trusted: &BTreeSet<pbps_model::RoleName>,
-    pin_routines: bool,
-) -> anyhow::Result<(Prerequisites, BTreeSet<i64>)> {
-    let pins = seal_type_pins(conn, &[declared], changes, trusted, pin_routines).await?;
-    let roots = type_input_routines(conn, &pins.types, trusted, pin_routines, false).await?;
-    Ok((pins, roots))
-}
-
-pub(in crate::engine) async fn seal_plan_type_pins(
-    conn: &mut Conn,
-    base: pbps_diff::Side<'_>,
-    desired: pbps_diff::Side<'_>,
-    changes: &ChangeSet,
-    trusted: &BTreeSet<pbps_model::RoleName>,
-    pin_routines: bool,
-) -> anyhow::Result<Prerequisites> {
-    let pins = pbps_pg::type_refs::seal_sides(conn, base, desired, changes, trusted).await?;
-    type_input_routines(conn, &pins, trusted, pin_routines, false).await?;
-    let providers =
-        pbps_pg::class_pins::seal(conn, &[base.schema, desired.schema], changes).await?;
-    Ok(Prerequisites {
-        types: pins,
-        providers,
-    })
-}
-
 pub(in crate::engine) async fn type_input_routines(
     conn: &mut Conn,
     pins: &[pbps_model::TypePin],
@@ -814,10 +764,14 @@ impl PlanSession for pbps_pg::Postgres {
         trusted: &BTreeSet<pbps_model::RoleName>,
         pin_routines: bool,
     ) -> anyhow::Result<()> {
-        let (_, roots) =
-            seal_with_input_roots(conn, declared, &Default::default(), trusted, pin_routines)
-                .await?;
-        state.type_routines_need_review = !roots.is_empty();
+        state.type_routines_need_review = features::type_prerequisites::seal_declared_type_pins(
+            self,
+            conn,
+            declared,
+            trusted,
+            pin_routines,
+        )
+        .await?;
         Ok(())
     }
 
@@ -901,23 +855,6 @@ impl PlanSession for pbps_pg::Postgres {
     /// the text screen (#1460).
     fn computed_column_screen(&self) -> pbps_diff::Screen {
         pbps_diff::Screen::Text
-    }
-
-    async fn seal_plan_type_review(
-        &self,
-        conn: &mut Conn,
-        base: pbps_diff::Side<'_>,
-        desired: pbps_diff::Side<'_>,
-        changes: &ChangeSet,
-        trusted: &BTreeSet<pbps_model::RoleName>,
-        pin_routines: bool,
-    ) -> anyhow::Result<bool> {
-        let pins = seal_plan_type_pins(conn, base, desired, changes, trusted, pin_routines).await?;
-        Ok(
-            !type_input_routines(conn, &pins.types, trusted, pin_routines, false)
-                .await?
-                .is_empty(),
-        )
     }
 
     async fn dependency_facts(
@@ -1218,10 +1155,15 @@ impl PlanSession for pbps_pg::Postgres {
         changes: &ChangeSet,
         managed: &BTreeSet<pbps_model::ModuleId>,
     ) -> anyhow::Result<SealedFacts> {
-        let Prerequisites {
-            types: type_pins,
-            providers: provider_pins,
-        } = seal_plan_type_pins(
+        let features::type_prerequisites::SealedPrerequisites {
+            pins:
+                Prerequisites {
+                    types: type_pins,
+                    providers: provider_pins,
+                },
+            input_roots,
+        } = features::type_prerequisites::seal_plan_prerequisites(
+            self,
             conn,
             pbps_diff::Side {
                 schema: &frame.baseline.schema,
@@ -1231,14 +1173,6 @@ impl PlanSession for pbps_pg::Postgres {
             changes,
             &project.config.trusted_roles,
             project.config.pin_type_routines,
-        )
-        .await?;
-        let input_roots = type_input_routines(
-            conn,
-            &type_pins,
-            &project.config.trusted_roles,
-            project.config.pin_type_routines,
-            false,
         )
         .await?;
         let reviewed =
@@ -1256,18 +1190,6 @@ impl PlanSession for pbps_pg::Postgres {
         })
     }
 
-    fn prove_plan_pins(
-        &self,
-        type_pins: &[pbps_model::TypePin],
-        provider_pins: &[pbps_model::ProviderPin],
-        extension_pins: &[pbps_model::ExtensionPin],
-        extension_changes: &[pbps_model::ExtensionChangePin],
-    ) -> Result<(), String> {
-        // A type the plan expects its own package to bring must be one the
-        // rehearsal found in that package (DEC-2447.12).
-        pbps_pg::type_refs::provider_proof(type_pins, extension_pins, extension_changes)?;
-        pbps_pg::class_pins::proof(provider_pins, extension_pins, extension_changes)
-    }
     async fn key_name_holders(
         &self,
         conn: &mut Conn,

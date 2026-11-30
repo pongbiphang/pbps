@@ -2268,3 +2268,42 @@ position and keep their order, the extension drop read after the search read.
 ([DEC-2798.26](#dec-2798-26)). Neutral code keeps the decisions around these
 answers: it plans again around the modules found, and records the probes' notes
 before it raises their refusal.
+
+<a id="dec-2798-35"></a>
+
+**DEC-2798.35. Sealing and proving type prerequisites answers through
+`engine::features::Features` (#2798).** `ApplySession::seal_prerequisites`,
+`PlanSession::seal_plan_type_review` and `PlanSession::prove_plan_pins` leave
+the session traits. Bootstrap's sealing gate and connected planning's type
+review and final proof call the feature functions at the same positions.
+`PlanSession::seal_declared_type_pins` and `PlanSession::seal_plan_facts` stay
+as positions, and each engine's calls the feature for the prerequisites' part of
+it.
+
+- `type_prerequisites` (`TypePrerequisites`) has a `Postgres` implementation
+  that seals the type and provider pins a plan relies on, reads the roots of the
+  routines their input paths run, and proves each planned pin against the
+  package evidence. Only PostgreSQL declares `PRESENT = true`.
+- `Mssql` has no such prerequisite: it refuses `trusted_roles` and then
+  `pin_type_routines` in its own words, seals nothing otherwise, and refuses any
+  evidence put to the proof.
+- `Sqlite` states the planning answers it inherited: the two settings, a
+  referenced type, a package's operator class and any evidence put to the proof
+  are refused, naming the dialect. At bootstrap it keeps its refusals of the two
+  settings, which name `SQLite`, and of a declared type.
+- `SealedPrerequisites` moves with them and is now the answer of both the
+  bootstrap seal and the saved plan's. The planning defaults for the settings,
+  the saved plan's seal and the proof move with their only callers.
+
+The module has no `Absent`: SQL Server and SQLite differ in words and in what
+they refuse.
+
+`seal_declared_type_pins` returns whether a routine still needs review, and the
+position keeps it in the engine's state, because only the misspelling probe
+reads it. `seal_plan_facts` asks for the prerequisites first and seals the
+reviewed routines and then the routine pins where it did. Reading the routines a
+type's input runs stays a reader the module shares with apply. Comparing a
+target with sealed pins again (`recheck_prerequisites`, `external_catalog` and
+`replay_type_pins`) and the routine pins stay on the session traits. This is the
+module [DEC-2798.32](#dec-2798-32) left the sealing to, and
+[DEC-2798.24](#dec-2798-24) the proof.

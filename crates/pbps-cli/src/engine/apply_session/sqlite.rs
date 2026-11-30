@@ -154,26 +154,6 @@ impl ApplySession for Sqlite {
         let _ = sqlite_conn(conn)?;
         Ok(None)
     }
-    /// Does not exist on this engine: SQLite has no roles, declared types,
-    /// operator classes or stored routines; refuses if any are requested.
-    async fn seal_prerequisites(
-        &self,
-        _conn: &mut Conn,
-        declared: &Schema,
-        _changes: &ChangeSet,
-        trusted: &BTreeSet<pbps_model::RoleName>,
-        pin_routines: bool,
-    ) -> anyhow::Result<SealedPrerequisites> {
-        plan_session::defaults::type_review("SQLite", trusted, pin_routines)?;
-        refuse_if(
-            !declared.types.is_empty(),
-            "SQLite does not support declared types",
-        )?;
-        Ok(SealedPrerequisites {
-            pins: Prerequisites::default(),
-            input_roots: BTreeSet::new(),
-        })
-    }
     /// Does not exist on this engine: SQLite has no type, provider or
     /// trusted-role prerequisites; refuses if any are present.
     async fn recheck_prerequisites(

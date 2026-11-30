@@ -23,16 +23,6 @@ pub(crate) enum Execution<'a> {
     StagedRow,
 }
 
-/// What a bootstrap's sealing step read of the prerequisites its declarations
-/// rely on: the pins to replay, and the roots of the routines a declared type's
-/// input path would run. Facts only: whether a root is refused is neutral code's
-/// decision, because bootstrap's gate is stronger than planning's, which defers
-/// the same roots to review.
-pub(crate) struct SealedPrerequisites {
-    pub pins: Prerequisites,
-    pub input_roots: BTreeSet<i64>,
-}
-
 /// Evidence lives for this attempt, while closing verification is always fresh.
 pub(crate) struct Transaction<E: Features> {
     pub data_guard: features::data_triggers::Guard<E>,
@@ -433,29 +423,14 @@ pub(crate) trait ApplySession: Features {
         &self,
         conn: &mut Conn,
     ) -> Result<Option<pbps_model::baseline_evidence::BaselineCatalog>, DbError>;
-    /// Seals the type and provider prerequisites of `declared` and reads the
-    /// roots of the routines a declared type's input path would run, as
-    /// bootstrap does at its probe and on its execution connection. One
-    /// implementation for the sealing and the read, so the two cannot disagree
-    /// about what was sealed; the returned facts are bootstrap's to refuse.
-    ///
-    /// Required: whether an engine has type prerequisites at all is a fact about
-    /// it, and an empty answer from an engine that was never asked would let a
-    /// bootstrap build over types nothing sealed.
-    async fn seal_prerequisites(
-        &self,
-        conn: &mut Conn,
-        declared: &Schema,
-        changes: &ChangeSet,
-        trusted: &BTreeSet<pbps_model::RoleName>,
-        pin_routines: bool,
-    ) -> anyhow::Result<SealedPrerequisites>;
     /// Reads the prerequisites again and refuses what changed since `expected`
     /// was sealed: before the transaction begins, when it opens, before every
     /// statement and before the recording. `within` says who owns the
     /// transaction the reads run in.
     ///
-    /// Required, for the reason of [`Self::seal_prerequisites`].
+    /// Required: whether an engine has type prerequisites at all is a fact about
+    /// it, and an engine that was never asked must not read as one whose
+    /// prerequisites cannot have changed.
     async fn recheck_prerequisites(
         &self,
         conn: &mut Conn,

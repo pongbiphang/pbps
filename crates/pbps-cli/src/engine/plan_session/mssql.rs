@@ -7,34 +7,10 @@
 
 use super::*;
 
-/// SQL Server has no `trusted_roles`; its wording is its own, not the
-/// default's.
-pub(super) const TRUSTED_ROLES_REFUSAL: &str = "trusted_roles is supported only on PostgreSQL";
+/// Its `trusted_roles` sibling moved to `engine::features::type_prerequisites`.
 pub(super) const PIN_ROUTINES_REFUSAL: &str = "pin_type_routines is supported only on PostgreSQL";
 /// Only the PostgreSQL differ plans a table rebuild.
 pub(super) const TABLE_REBUILD_REFUSAL: &str = "this engine does not support table rebuilds";
-
-pub(in crate::engine) fn seal_type_pins(
-    trusted: &BTreeSet<pbps_model::RoleName>,
-) -> anyhow::Result<Prerequisites> {
-    if trusted.is_empty() {
-        Ok(Prerequisites::default())
-    } else {
-        anyhow::bail!("{TRUSTED_ROLES_REFUSAL}")
-    }
-}
-
-/// The sealing, then the read it feeds: the order of the two refusals is the
-/// order of the two steps. The roots are empty or refused, because the engine
-/// has no input routine to read.
-pub(in crate::engine) fn seal_with_input_roots(
-    trusted: &BTreeSet<pbps_model::RoleName>,
-    pin_routines: bool,
-) -> anyhow::Result<(Prerequisites, BTreeSet<i64>)> {
-    let pins = seal_type_pins(trusted)?;
-    let roots = type_input_routines(&pins.types, pin_routines)?;
-    Ok((pins, roots))
-}
 
 pub(in crate::engine) fn type_input_routines(
     pins: &[pbps_model::TypePin],
@@ -725,12 +701,19 @@ impl PlanSession for pbps_mssql::Mssql {
     async fn seal_declared_type_pins(
         &self,
         _state: &mut PlanState,
-        _conn: &mut Conn,
-        _declared: &Schema,
+        conn: &mut Conn,
+        declared: &Schema,
         trusted: &BTreeSet<pbps_model::RoleName>,
         pin_routines: bool,
     ) -> anyhow::Result<()> {
-        seal_with_input_roots(trusted, pin_routines)?;
+        features::type_prerequisites::seal_declared_type_pins(
+            self,
+            conn,
+            declared,
+            trusted,
+            pin_routines,
+        )
+        .await?;
         Ok(())
     }
 
@@ -777,19 +760,6 @@ impl PlanSession for pbps_mssql::Mssql {
     /// (`order_computed_by_edges`), under the database's collation.
     fn computed_column_screen(&self) -> pbps_diff::Screen {
         pbps_diff::Screen::Catalog
-    }
-
-    async fn seal_plan_type_review(
-        &self,
-        _conn: &mut Conn,
-        _base: pbps_diff::Side<'_>,
-        _desired: pbps_diff::Side<'_>,
-        _changes: &ChangeSet,
-        trusted: &BTreeSet<pbps_model::RoleName>,
-        pin_routines: bool,
-    ) -> anyhow::Result<bool> {
-        let pins = seal_type_pins(trusted)?;
-        Ok(!type_input_routines(&pins.types, pin_routines)?.is_empty())
     }
 
     /// SQL Server's namespace is asked after the passes of the connected
@@ -1029,17 +999,30 @@ impl PlanSession for pbps_mssql::Mssql {
         conn: &mut Conn,
         project: &pbps_config::Project,
         target: &crate::db::Target,
-        _frame: Frame<'_>,
-        _changes: &ChangeSet,
+        frame: Frame<'_>,
+        changes: &ChangeSet,
         managed: &BTreeSet<pbps_model::ModuleId>,
     ) -> anyhow::Result<SealedFacts> {
-        // The sealing step refuses `trusted_roles`; the routine pins that
-        // follow refuse `pin_type_routines` in their own words.
-        let Prerequisites {
-            types: type_pins,
-            providers: provider_pins,
-        } = seal_type_pins(&project.config.trusted_roles)?;
-        let input_roots = type_input_routines(&type_pins, project.config.pin_type_routines)?;
+        let features::type_prerequisites::SealedPrerequisites {
+            pins:
+                Prerequisites {
+                    types: type_pins,
+                    providers: provider_pins,
+                },
+            input_roots,
+        } = features::type_prerequisites::seal_plan_prerequisites(
+            self,
+            conn,
+            pbps_diff::Side {
+                schema: &frame.baseline.schema,
+                ids: frame.recorded.ids,
+            },
+            frame.written,
+            changes,
+            &project.config.trusted_roles,
+            project.config.pin_type_routines,
+        )
+        .await?;
         let reviewed =
             crate::pins::seal_selected(conn, project, target, input_roots, &state.admission)
                 .await?;
