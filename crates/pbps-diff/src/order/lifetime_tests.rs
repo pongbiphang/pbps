@@ -579,3 +579,32 @@ fn the_default_hook_refuses_to_answer_without_supplied_evidence() {
         Ok(supplied)
     );
 }
+
+#[test]
+fn no_step_can_start_an_opening_version() {
+    let opening = definition("app.input", Incarnation::Base);
+    let consumer = definition("app.reader", Incarnation::Final);
+    // The baseline does not hold the input, so only the start could make it live.
+    let plan = [
+        effects([Lifetime::Starts(opening.clone())]),
+        effects([
+            Lifetime::Starts(consumer.clone()),
+            Lifetime::Needs(opening.clone()),
+        ]),
+    ];
+    let baseline = Baseline::empty();
+    let expected = Problem::OpeningStart(opening.clone());
+    assert_eq!(*legs(&plan, &baseline).unwrap_err().kind, expected);
+    assert_eq!(*replay(&plan, &baseline).unwrap_err().kind, expected);
+    // The same start of the new version is an ordinary birth.
+    let born = Version {
+        incarnation: Incarnation::Final,
+        ..opening
+    };
+    let plan = [
+        effects([Lifetime::Starts(born.clone())]),
+        effects([Lifetime::Starts(consumer), Lifetime::Needs(born)]),
+    ];
+    assert!(legs(&plan, &baseline).is_ok());
+    assert!(replay(&plan, &baseline).is_ok());
+}

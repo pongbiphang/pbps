@@ -19,6 +19,7 @@ pub struct LifetimeProblem {
 pub(super) enum Problem {
     Missing(Version),
     AlreadyLive(Version),
+    OpeningStart(Version),
     Duplicate(usize, &'static str, Version),
     Read(Version, BindingReadError),
     Unqueried(Version),
@@ -42,6 +43,12 @@ impl LifetimeProblem {
         let action = match self.kind.as_ref() {
             Problem::Missing(v) => format!("needs {} to be live", version(v)),
             Problem::AlreadyLive(v) => format!("starts {} again", version(v)),
+            Problem::OpeningStart(v) => {
+                format!(
+                    "starts {}, which only the opening snapshot holds",
+                    version(v)
+                )
+            }
             Problem::Duplicate(first, boundary, v) => {
                 format!("and {} both {boundary} {}", name(*first), version(v))
             }
@@ -225,7 +232,9 @@ pub(super) struct FactIndex<'a> {
     versions: BTreeMap<&'a Version, Extent>,
     bindings: BTreeMap<&'a Binding, Extent>,
     reads: Vec<(usize, &'a Version)>,
-    duplicate: Option<LifetimeProblem>,
+    /// The first fact no order can satisfy: a duplicate boundary, or a start
+    /// of an opening version.
+    invalid: Option<LifetimeProblem>,
 }
 
 impl<'a> FactIndex<'a> {
@@ -241,7 +250,7 @@ impl<'a> FactIndex<'a> {
             versions: BTreeMap::new(),
             bindings: BTreeMap::new(),
             reads: Vec::new(),
-            duplicate: None,
+            invalid: None,
         };
         for binding in opening(baseline, effects, first)? {
             facts.bindings.entry(binding).or_default().opening = true;
@@ -273,6 +282,13 @@ impl<'a> FactIndex<'a> {
         for (at, fx) in effects.iter().enumerate().skip(first) {
             for fact in &fx.lifetimes {
                 let (slot, version, boundary) = match fact {
+                    // An opening version is the baseline's own; no step makes it.
+                    Lifetime::Starts(v) if v.incarnation == Incarnation::Base => {
+                        if facts.invalid.is_none() {
+                            facts.invalid = Some(Problem::OpeningStart(v.clone()).at(at));
+                        }
+                        continue;
+                    }
                     Lifetime::Starts(v) => {
                         (&mut facts.versions.entry(v).or_default().start, v, "start")
                     }
@@ -293,8 +309,8 @@ impl<'a> FactIndex<'a> {
                     }
                 };
                 let first = *slot.get_or_insert(at);
-                if first != at && facts.duplicate.is_none() {
-                    facts.duplicate =
+                if first != at && facts.invalid.is_none() {
+                    facts.invalid =
                         Some(Problem::Duplicate(first, boundary, version.clone()).at(at));
                 }
             }
@@ -324,7 +340,7 @@ impl<'a> FactIndex<'a> {
     }
 
     pub(super) fn legs(&self) -> Result<BTreeSet<Edge>, LifetimeProblem> {
-        if let Some(problem) = &self.duplicate {
+        if let Some(problem) = &self.invalid {
             return Err(problem.clone());
         }
         let mut edges = BTreeSet::new();
@@ -417,7 +433,7 @@ impl<'a> FactIndex<'a> {
                 first = Some(problem.at(at));
             }
         };
-        if let Some(problem) = &self.duplicate {
+        if let Some(problem) = &self.invalid {
             if let Problem::Duplicate(_, "start", v) = problem.kind.as_ref() {
                 fail(problem.at, Problem::AlreadyLive(v.clone()));
             } else {
