@@ -2439,21 +2439,15 @@ fn a_rename_with_the_triggers_updated_applies_and_the_next_plan_is_empty() {
     applies_and_settles(&p, &plan, "rename");
 }
 
-/// `open_add` is on a view, so the differ cannot tell whether its `status` is
-/// the table's or the view's: the rehearsal, which compiles the write, refuses
-/// the plan.
+/// `order_added` writes `audit` with no column list. Once a column of `audit`
+/// goes, its insert has a value too many, which names nothing the plan removes:
+/// the rehearsal, which compiles the write, refuses the plan.
 #[test]
-fn a_stale_name_the_differ_cannot_judge_is_refused_by_the_rehearsal() {
+fn a_trigger_the_differ_cannot_judge_is_refused_by_the_rehearsal() {
     let p = adopted_triggers("trigger-rehearsed");
-    rename_status(&p);
-    edit_schema(&p, ORDER_TOUCH, "UPDATE OF status", "UPDATE OF state");
-    edit_schema(
-        &p,
-        ORDER_TOUCH,
-        "new.status <> old.status",
-        "new.state <> old.state",
-    );
-    edit_schema(&p, ORDER_TOUCH, "new.status = 'done'", "new.state = 'done'");
+    edit_schema(&p, "main.audit.yml", "  note:\n    type: text\n", "");
+    let dropped = p.pbps(&["drop", "main.audit.note", "--reason", "gone"]);
+    assert_eq!(code(&dropped), 0, "{}", stderr(&dropped));
     let before = schema_text(&p.db);
     let plan = p.dir.join("stale.plan.json");
     let out = p.pbps(&["plan", "--db", p.db_str(), "--out", plan.to_str().unwrap()]);
@@ -2462,22 +2456,29 @@ fn a_stale_name_the_differ_cannot_judge_is_refused_by_the_rehearsal() {
     assert_eq!(code(&out), 2, "{said}");
     assert!(!plan.exists(), "{said}");
     assert!(
-        said.contains("a trigger does not compile for the write `open_orders (insert)`"),
+        said.contains("a trigger does not compile for the write `orders (insert)`"),
         "{said}"
     );
     assert_eq!(schema_text(&p.db), before);
     // Negative: with the trigger updated too, the same plan is written.
-    edit_schema(&p, OPEN_ADD, "(id, status)", "(id, state)");
+    edit_schema(&p, ORDER_ADDED, "(new.id, 'added; really')", "(new.id)");
     planned(&p, "ok.plan.json", &[]);
 }
 
-/// The trigger reads `orders.kept`, and is on a table with a `kept` of its
-/// own, so a scan cannot tell which of the two its text means.
-const AMBIGUOUS_FILE: &str = "\
+/// The trigger reads `orders.kept` after a table no declaration holds. The
+/// differ asks about one error at a time, and that table's comes first.
+const BEHIND_FILE: &str = "\
 CREATE TABLE orders (id integer, kept integer);
 CREATE TABLE audit (id integer, kept integer);
-CREATE TRIGGER reads AFTER INSERT ON audit BEGIN SELECT orders.kept FROM orders; END;
+CREATE TRIGGER reads AFTER INSERT ON audit BEGIN SELECT 1 FROM extra; SELECT orders.kept FROM orders; END;
 ";
+
+/// [`BEHIND_FILE`], adopted, with the table the trigger reads first made after.
+fn adopted_behind(tag: &str) -> SqliteProject {
+    let p = adopted(tag, BEHIND_FILE);
+    exec_sqlite(&p.db, "CREATE TABLE extra (x integer)");
+    p
+}
 
 /// A trigger that may mean the column the plan drops for good is not made again
 /// around the drop: made again, it would apply broken and say nothing. Left
@@ -2485,7 +2486,7 @@ CREATE TRIGGER reads AFTER INSERT ON audit BEGIN SELECT orders.kept FROM orders;
 /// the drop at the apply, changing nothing.
 #[test]
 fn a_trigger_left_with_a_column_the_plan_drops_is_refused_and_nothing_changes() {
-    let p = adopted("trigger-left-drop", AMBIGUOUS_FILE);
+    let p = adopted_behind("trigger-left-drop");
     edit_schema(&p, "main.orders.yml", "  kept:\n    type: integer\n", "");
     let dropped = p.pbps(&["drop", "main.orders.kept", "--reason", "gone"]);
     assert_eq!(code(&dropped), 0, "{}", stderr(&dropped));
@@ -2509,13 +2510,76 @@ fn a_trigger_left_with_a_column_the_plan_drops_is_refused_and_nothing_changes() 
     assert_eq!(schema_text(&p.db), before, "{said}");
 }
 
+/// The trigger reads `t.b` as a bare double-quoted name, which SQLite reads as a
+/// string once the column is gone (#3166).
+const QUOTED_FILE: &str = "\
+CREATE TABLE t (a integer, b integer);
+CREATE TABLE u (a integer, b integer);
+CREATE TABLE log (y integer);
+CREATE TRIGGER g AFTER INSERT ON u BEGIN INSERT INTO log SELECT \"b\" FROM t WHERE new.b IS NOT NULL; END;
+";
+
+/// Neither the engine nor the rehearsal refuses it, so the differ does, of a
+/// plan made against the database too: nothing is written and nothing recorded.
+#[test]
+fn a_connected_plan_that_turns_a_triggers_quoted_name_into_a_string_is_refused() {
+    for (tag, from, to, command, said_so) in [
+        (
+            "trigger-quoted-drop",
+            "  b:\n    type: integer\n",
+            "",
+            ["drop", "main.t.b", "--reason", "gone"].as_slice(),
+            "drops the column `main.t.b`",
+        ),
+        (
+            "trigger-quoted-rename",
+            "  b:\n",
+            "  c:\n",
+            ["rename", "main.t.b", "c"].as_slice(),
+            "renames the column `main.t.b`",
+        ),
+    ] {
+        let p = adopted(tag, QUOTED_FILE);
+        edit_schema(&p, "main.t.yml", from, to);
+        let recorded = p.pbps(command);
+        assert_eq!(code(&recorded), 0, "{}", stderr(&recorded));
+        let ledger = || {
+            names(
+                &p.db,
+                "SELECT CAST(id AS TEXT) FROM __pbps_state ORDER BY id",
+            )
+        };
+        let before = (schema_text(&p.db), ledger());
+        let said = refused_plan(&p);
+        assert!(
+            said.contains("the trigger `main.u.g` would still name `b`") && said.contains(said_so),
+            "{said}"
+        );
+        assert_eq!((schema_text(&p.db), ledger()), before);
+        // Negative: written as a string, the same change is planned and applies.
+        edit_schema(
+            &p,
+            "main.u%2Eg.trigger.yml",
+            "SELECT \"b\" FROM t",
+            "SELECT 'b' FROM t",
+        );
+        let (plan, _) = planned(&p, "string.plan.json", &[]);
+        let allow = if command[0] == "drop" {
+            "destructive"
+        } else {
+            "rename"
+        };
+        applies_and_settles(&p, &plan, allow);
+    }
+}
+
 /// A rename the declaration did not follow, which the differ cannot judge: the
 /// trigger is made again as declared, so the rehearsal refuses the plan and the
 /// ledger takes no entry. Without the rehearsal it applies with the stale text,
 /// and the next write fails.
 #[test]
 fn a_rename_a_kept_trigger_did_not_follow_is_refused_by_the_rehearsal() {
-    let p = adopted("trigger-left-rename", AMBIGUOUS_FILE);
+    let p = adopted_behind("trigger-left-rename");
     edit_schema(&p, "main.orders.yml", "kept:", "held:");
     let renamed = p.pbps(&["rename", "main.orders.kept", "held"]);
     assert_eq!(code(&renamed), 0, "{}", stderr(&renamed));

@@ -47,7 +47,7 @@ pub(super) fn emit(change: &TableChange) -> Sql {
 /// constraints are part of the statement that makes the table, written as named
 /// table constraints: a constraint's name exists only in the stored text, and a
 /// table-level clause is what `DROP CONSTRAINT` can find later.
-fn create(name: &TableName, table: &Table) -> Sql {
+pub(crate) fn create(name: &TableName, table: &Table) -> Sql {
     // The declaration's own refusals, repeated: a saved plan can carry a table
     // validation never saw.
     if let Some(error) = validate::table(name, table).into_iter().next() {

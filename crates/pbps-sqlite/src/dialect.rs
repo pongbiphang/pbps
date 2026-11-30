@@ -17,7 +17,7 @@ use pbps_model::{
 };
 
 use crate::{DEFAULT_VERSION_FLOOR, TRANSACTION, Version, ident, lexis, types, validate};
-use crate::{emit, ordering};
+use crate::{emit, ordering, stale};
 
 /// The SQLite dialect. Holds the version floor as a value: the
 /// oldest SQLite the project targets, which later items gate what they write
@@ -133,8 +133,8 @@ impl Dialect for Sqlite {
         base: &pbps_model::Schema,
         declared: &pbps_model::Schema,
         changes: &[Change],
-    ) -> Vec<pbps_dialect::StaleName> {
-        ordering::stale_names(base, declared, changes)
+    ) -> Result<Vec<pbps_dialect::StaleName>, String> {
+        stale::stale_names(base, declared, changes).map_err(|error| stale::explained(&error))
     }
 
     /// A trigger made again around a change is not a drop anyone asked for

@@ -375,21 +375,16 @@ fn triggers(
     )?;
     for owner in &owners {
         let owner = owner.text(0)?;
-        let target = format!("main.{}", quote(owner));
         // A view takes a write only of a kind it has an `INSTEAD OF` trigger for
         // (measured: the others are refused as writes to a view, with no trigger
         // at fault), so only those are asked of it. A table takes every kind.
         let asked = view_writes(scratch, owner)?;
         let asks = |kind: &str| asked.as_ref().is_none_or(|kinds| kinds.contains(kind));
         let mut writes = Vec::new();
-        if asks("insert") {
-            writes.push((
-                "insert",
-                format!("EXPLAIN INSERT INTO {target} DEFAULT VALUES"),
-            ));
-        }
-        if asks("delete") {
-            writes.push(("delete", format!("EXPLAIN DELETE FROM {target}")));
+        for kind in ["insert", "delete"] {
+            if asks(kind) {
+                writes.extend(write(scratch, owner, kind)?.map(|sql| (kind, sql)));
+            }
         }
         // A trigger's owner is stored as the trigger wrote it, and a view's name
         // as the view did: one name to the engine, whatever the case.
@@ -405,18 +400,7 @@ fn triggers(
             });
         }
         if asks("update") && !broken {
-            // Every column is set to itself, so a trigger `OF` any column fires.
-            let mut sets = Vec::new();
-            for column in &visible_columns(scratch, owner)? {
-                let name = quote(column.text(table_xinfo::NAME)?);
-                sets.push(format!("{name} = {name}"));
-            }
-            if !sets.is_empty() {
-                writes.push((
-                    "update",
-                    format!("EXPLAIN UPDATE {target} SET {}", sets.join(", ")),
-                ));
-            }
+            writes.extend(write(scratch, owner, "update")?.map(|sql| ("update", sql)));
         }
         for (kind, sql) in writes {
             if let Err(error) = scratch.query(&sql, &[]) {
@@ -430,6 +414,33 @@ fn triggers(
         }
     }
     Ok(())
+}
+
+/// One write of `kind` (`insert`, `delete` or `update`) to the table or view
+/// `owner`, as a statement that compiles the triggers it fires and runs none of
+/// them. `None` for an update of a relation with no column a statement can set,
+/// and for any other `kind`. An update reads the relation's columns, which
+/// fails for a view that does not resolve.
+pub(crate) fn write(
+    scratch: &Connection,
+    owner: &str,
+    kind: &str,
+) -> Result<Option<String>, DbError> {
+    let target = format!("main.{}", quote(owner));
+    Ok(match kind {
+        "insert" => Some(format!("EXPLAIN INSERT INTO {target} DEFAULT VALUES")),
+        "delete" => Some(format!("EXPLAIN DELETE FROM {target}")),
+        "update" => {
+            // Every column is set to itself, so a trigger `OF` any column fires.
+            let mut sets = Vec::new();
+            for column in &visible_columns(scratch, owner)? {
+                let name = quote(column.text(table_xinfo::NAME)?);
+                sets.push(format!("{name} = {name}"));
+            }
+            (!sets.is_empty()).then(|| format!("EXPLAIN UPDATE {target} SET {}", sets.join(", ")))
+        }
+        _ => None,
+    })
 }
 
 /// The kinds of write the view `owner` has a trigger for, or `None` when
@@ -467,7 +478,7 @@ fn view_writes(
 /// The event of a `CREATE TRIGGER` definition: the first of `DELETE`, `INSERT`
 /// and `UPDATE` as a bare word in its code. The three are reserved, so none can
 /// be the trigger's unquoted name, and a quoted name or a comment is not code.
-fn trigger_event(definition: &str) -> Option<&'static str> {
+pub(crate) fn trigger_event(definition: &str) -> Option<&'static str> {
     for piece in lexis::pieces(definition) {
         let lexis::Piece::Code(code) = piece else {
             continue;

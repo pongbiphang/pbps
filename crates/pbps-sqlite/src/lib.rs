@@ -29,6 +29,7 @@
 //! | [`state`] | 5 | the ledger and the lock, as SQL |
 //! | [`preflight`] | 6 | checks before a plan runs |
 //! | [`rehearsal`], [`drop_requirements`] | 6 | the scratch a plan is rehearsed on, and what a statement does not check |
+//! | `stale` | #3171 | whether a kept trigger would still name what a plan removes, asked of a private database |
 //!
 //! The functions of those modules are synchronous and take a
 //! `pbps_db::sqlite::Connection`; the wiring (item 7) runs them on a blocking
@@ -53,6 +54,7 @@ pub mod ordering;
 mod pragma;
 pub mod preflight;
 pub mod rehearsal;
+mod stale;
 pub mod state;
 #[cfg(test)]
 mod tests;

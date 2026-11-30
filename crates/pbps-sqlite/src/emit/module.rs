@@ -28,7 +28,7 @@ fn name_of(id: &ModuleId) -> TableName {
     TableName::new(name.schema, name.name)
 }
 
-fn create(
+pub(crate) fn create(
     id: &ModuleId,
     module: &Module,
 ) -> Result<pbps_dialect::Statement, pbps_dialect::DialectError> {

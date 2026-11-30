@@ -44,9 +44,9 @@ use crate::{Version, ident, lexis};
 mod column;
 mod constraint;
 mod index;
-mod module;
+pub(crate) mod module;
 mod refused;
-mod table;
+pub(crate) mod table;
 #[cfg(test)]
 pub(crate) mod tests;
 
