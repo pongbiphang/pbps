@@ -329,14 +329,15 @@ pub(crate) trait PlanSession: Features {
     /// it does and the engine has no step to read their facts.
     async fn type_rebuild_hints(
         &self,
-        _conn: &mut Conn,
+        conn: &mut Conn,
         base: &Schema,
         declared: &Schema,
-        _recorded_ids: &IdsFile,
+        recorded_ids: &IdsFile,
         _resolved_ids: &IdsFile,
-        _hints: &mut pbps_model::Hints,
+        hints: &mut pbps_model::Hints,
     ) -> anyhow::Result<()> {
-        defaults::rebuild_hints(self.name(), base, declared)
+        defaults::rebuild_hints(self.name(), base, declared)?;
+        features::type_rebuilds::read_type_hints(self, conn, base, recorded_ids, hints).await
     }
 
     /// How the differ judges a computed column that stands throughout the plan
@@ -448,16 +449,23 @@ pub(crate) trait PlanSession: Features {
         &self,
         conn: &mut Conn,
         changes: &ChangeSet,
-        _declared: &Schema,
-        _recorded_ids: &IdsFile,
+        declared: &Schema,
+        recorded_ids: &IdsFile,
     ) -> anyhow::Result<ScheduleReads> {
         let role_members =
             features::database_principals::role_members_before_schedule(self, conn, changes)
                 .await?;
-        defaults::schedule_reads(self.name(), changes)?;
+        let enum_rebuild = features::type_rebuilds::enum_dependents_before_schedule(
+            self,
+            conn,
+            changes,
+            Some(declared),
+            recorded_ids,
+        )
+        .await?;
         Ok(ScheduleReads {
             role_members,
-            ..ScheduleReads::default()
+            enum_rebuild,
         })
     }
 
@@ -579,27 +587,6 @@ pub(crate) trait PlanSession: Features {
             on_note,
         )
         .await
-    }
-
-    /// Counts, by the same probes apply runs, the rows an enum retype or a
-    /// narrower domain base would strand, so the plan is refused by name and
-    /// with a count before anything is written (DEC-1635.7, DEC-1635.9).
-    /// `Ok(None)` when the plan asks nothing of the rows; the outer error is
-    /// the plan's names failing to resolve, and the inner result is the
-    /// probes' own, which neutral code keeps until it has recorded the notes
-    /// the probes made.
-    ///
-    /// Refuses (as the probes' result) a plan that retypes an enum when the
-    /// engine has no step to count them.
-    async fn probe_stranded_rows(
-        &self,
-        _state: &Self::State,
-        _conn: &mut Conn,
-        changes: &ChangeSet,
-        _frame: Frame<'_>,
-        _progress: Option<&crate::deploy::services::Progress>,
-    ) -> anyhow::Result<Option<anyhow::Result<()>>> {
-        Ok(defaults::stranded_rows(self.name(), changes))
     }
 
     /// The checks of what the server and the target support of this plan's
@@ -869,21 +856,6 @@ pub(crate) fn in_contract_order(mut rows: Vec<ConnectedCheck>) -> Vec<ConnectedC
     rows
 }
 
-/// Whether the plan retypes an enum so that rows could be stranded: a cast that
-/// changes the labels' meaning, or a relabel that removes one. The selection
-/// the plan-time probes are asked for, shared with the default of
-/// [`PlanSession::probe_stranded_rows`].
-pub(in crate::engine) fn enum_retype_strands_rows(changes: &ChangeSet) -> bool {
-    changes.changes.iter().any(|p| {
-        matches!(&p.change, pbps_model::Change::TypeValue(pbps_model::TypeValueChange::EnumRebuild {
-            step: pbps_model::EnumRebuildStep::Retype { values, .. }, ..
-        }) if match values.as_ref() {
-            pbps_model::ValueChange::Cast { from, to, .. } => from != to,
-            pbps_model::ValueChange::Relabel { removed } => !removed.is_empty(),
-        })
-    })
-}
-
 /// The tables and modules a plan touches that a SQL Server expression edge can
 /// name, under the names the catalog has them by: a computed column, a column
 /// it reads, its table, or a module. The first selection of
@@ -1147,18 +1119,6 @@ pub(crate) mod defaults {
         Ok(())
     }
 
-    /// The enum dependents the schedule needs.
-    pub(crate) fn schedule_reads(engine: &str, changes: &ChangeSet) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            !changes.changes.iter().any(|p| matches!(
-                p.change,
-                pbps_model::Change::TypeValue(pbps_model::TypeValueChange::EnumRebuild { .. })
-            )),
-            "{engine} has no step that reads what depends on an enum this plan rebuilds"
-        );
-        Ok(())
-    }
-
     pub(crate) fn module_dependents(engine: &str, changes: &ChangeSet) -> anyhow::Result<()> {
         // The classifier the schedule itself uses: a module dropped for good and
         // one the plan drops and recreates (`AlterModule`) both have dependents.
@@ -1329,17 +1289,6 @@ pub(crate) mod defaults {
             "{engine} has no step that vets the requirement a drop is guarded by"
         );
         Ok(())
-    }
-
-    /// The probes of the rows an enum retype strands, as the probes' own result:
-    /// `None` when nothing is asked, `Some(Err)` when it is and the engine has
-    /// no step to count them.
-    pub(crate) fn stranded_rows(engine: &str, changes: &ChangeSet) -> Option<anyhow::Result<()>> {
-        enum_retype_strands_rows(changes).then(|| {
-            Err(anyhow::anyhow!(
-                "{engine} has no step that counts the rows an enum retype or a narrower domain base strands"
-            ))
-        })
     }
 
     /// The server's answers about the plan, by the selectors of the SQL Server
@@ -2221,23 +2170,6 @@ mod tests {
                 },
             },
         )])
-    }
-
-    #[test]
-    fn an_enum_retype_that_removes_a_label_is_probed_by_no_default_and_refused_instead() {
-        let stranded = enum_retype(vec!["sad".into()]);
-        assert!(enum_retype_strands_rows(&stranded));
-        let message = refusal(defaults::stranded_rows(THIRD, &stranded).expect("asked"));
-        assert!(
-            message.contains(THIRD) && message.contains("strands"),
-            "{message}"
-        );
-        // Negative: a retype that removes no label strands nothing, and a plan
-        // with no retype asks nothing.
-        let harmless = enum_retype(Vec::new());
-        assert!(!enum_retype_strands_rows(&harmless));
-        assert!(defaults::stranded_rows(THIRD, &harmless).is_none());
-        assert!(defaults::stranded_rows(THIRD, &ChangeSet::default()).is_none());
     }
 
     fn grant() -> pbps_model::Change {

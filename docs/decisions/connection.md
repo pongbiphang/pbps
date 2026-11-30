@@ -2230,3 +2230,41 @@ Neutral code keeps the decisions around these answers: it asks for the standing
 checks only when the recorded schema holds a domain, drops those of domains it
 does not manage, and ends the plan on a refused vet after the scratch is
 confirmed gone.
+
+<a id="dec-2798-34"></a>
+
+**DEC-2798.34. What a type rebuild asks of the target answers through
+`engine::features::Features` (#2798).**
+`ApplySession::check_enum_rebuild_census` and
+`PlanSession::probe_stranded_rows` leave the session traits. The census as the
+apply's transaction opens, the staged census and connected planning's probe of
+stranded rows call the feature functions at the same positions.
+`PlanSession::type_rebuild_hints` and `PlanSession::read_before_schedule` stay
+as positions, and each engine's calls the feature for the types' part of it.
+
+- `type_rebuilds` (`TypeRebuilds`) has a `Postgres` implementation that counts
+  the enum dependents again at apply, reads the enum comments and the domains an
+  array holds, finds the modules over a rebuilt enum before the schedule, and
+  counts the rows an enum retype would strand. Only PostgreSQL declares
+  `PRESENT = true`.
+- `Mssql` rebuilds no type: nothing to count, no hint, no module and no stranded
+  row.
+- `Sqlite` keeps its refusal of an enum rebuild at apply. It states the two
+  planning answers it inherited: reading what depends on a rebuilt enum, and
+  counting the rows a retype strands, are refused, naming the engine. Its hint
+  position keeps the guard that types share with extensions and then asks the
+  feature, which refuses a base type in the same words. Only a caller of that
+  answer alone reaches the second refusal.
+- `enum_retype_strands_rows` moves with them. The probe takes the site admission
+  in place of the plan's state, and its caller reads it from
+  `PlanSession::site_admission`.
+
+The module has no `Absent`: no two engines give the same whole answer.
+
+In `type_rebuild_hints` the extension reads and the text search read stay at the
+position and keep their order, the extension drop read after the search read.
+`target_read` stays there too, because only the text search differ reads it. In
+`read_before_schedule` the role question stays ahead of the enum question
+([DEC-2798.26](#dec-2798-26)). Neutral code keeps the decisions around these
+answers: it plans again around the modules found, and records the probes' notes
+before it raises their refusal.

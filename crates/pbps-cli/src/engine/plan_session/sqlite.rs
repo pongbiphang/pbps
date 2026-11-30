@@ -3004,8 +3004,15 @@ mod tests {
                 .map_err(|e| ("plan_names", e.to_string()))?;
             now(dialect.vet_plan_sites(&state, &mut conn, &plan_names, &mut |_| {}))
                 .map_err(|e| ("vet_plan_sites", e.to_string()))?;
-            let _ = now(dialect.probe_stranded_rows(&state, &mut conn, &plan, frame, None))
-                .map_err(|e| ("probe_stranded_rows", e.to_string()))?;
+            let _ = now(crate::engine::features::type_rebuilds::probe_stranded_rows(
+                &dialect,
+                &mut conn,
+                dialect.site_admission(&state),
+                &plan,
+                frame,
+                None,
+            ))
+            .map_err(|e| ("probe_stranded_rows", e.to_string()))?;
             let owners = BTreeMap::new();
             let role = RoleName::new("");
             now(dialect.support_rows(
