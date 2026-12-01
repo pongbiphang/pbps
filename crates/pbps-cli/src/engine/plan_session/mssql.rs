@@ -417,43 +417,6 @@ pub(in crate::engine) async fn operational_cost(
     }
 }
 
-/// Asks the server about a plan's edition-dependent questions, the only place
-/// they can be answered honestly: the edition is a connection-time fact, and
-/// nothing binds a saved plan to an environment. Apply asks it again
-/// (`ApplySession::preflight_limits`).
-pub(in crate::engine) async fn edition_verdict(
-    conn: &mut Conn,
-    changes: &ChangeSet,
-) -> Result<EditionVerdict, DbError> {
-    let edition = pbps_mssql::edition::edition(conn).await?;
-    Ok(EditionVerdict {
-        refused_online: pbps_mssql::edition::online_not_supported(changes, &edition),
-        runs: edition.name().to_owned(),
-        warnings: pbps_mssql::edition::size_of_data_warnings(changes, &edition),
-    })
-}
-
-/// The SQL Server body of `unsupported_temporal`.
-pub(in crate::engine) async fn unsupported_temporal(
-    conn: &mut Conn,
-    changes: &ChangeSet,
-) -> anyhow::Result<Vec<String>> {
-    if !pbps_mssql::temporal::needs_the_question(changes) {
-        return Ok(Vec::new());
-    }
-    if pbps_mssql::temporal::has_history_retention(conn).await? {
-        return Ok(Vec::new());
-    }
-    let versioned = if pbps_mssql::temporal::needs_the_catalog(changes) {
-        pbps_mssql::temporal::system_versioned_tables(conn).await?
-    } else {
-        Default::default()
-    };
-    Ok(pbps_mssql::temporal::refused_without_retention(
-        changes, &versioned,
-    ))
-}
-
 /// What SQL Server carries from one position of a plan to a later one: only the
 /// site admission every engine's state holds, which its sites never admit
 /// anything into. Its misspelling probe asks nothing of a type-routine review.
@@ -749,12 +712,13 @@ impl PlanSession for pbps_mssql::Mssql {
         // honestly: whether ONLINE will be accepted at all, and whether an
         // addition that is metadata-only on Enterprise rewrites every row
         // here. An offline plan has to assume the conservative answer.
-        let edition = edition_verdict(conn, changes).await?;
+        let edition = features::server_verdict::at_plan(self, conn, changes).await?;
         // A server fact like the edition: 2016 has no history retention and
         // no cascading key from a system-versioned table (#1502). Answered,
         // it is a finding, as the edition's is; a failure to ask stays an
         // error (#1630).
-        let temporal = unsupported_temporal(conn, changes).await?;
+        let temporal =
+            features::system_versioning::Mssql::unsupported_temporal(conn, changes).await?;
         Ok(ServerLimits { edition, temporal })
     }
 

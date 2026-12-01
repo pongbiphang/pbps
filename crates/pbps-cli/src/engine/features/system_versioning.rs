@@ -162,6 +162,32 @@ impl<E: crate::emission::Engine + PlanningDialect> Feature<E> for Absent {
 /// SQL Server's system-versioned table and history checks.
 pub(crate) struct Mssql;
 
+impl Mssql {
+    /// The system-versioned tables of a plan that this server cannot take, each
+    /// named; empty when it takes them all. Nothing is read for a plan that asks
+    /// no such question. `plan --db` reports the answer as a finding, and apply
+    /// refuses on it.
+    pub(in crate::engine) async fn unsupported_temporal(
+        conn: &mut Conn,
+        changes: &ChangeSet,
+    ) -> anyhow::Result<Vec<String>> {
+        if !pbps_mssql::temporal::needs_the_question(changes) {
+            return Ok(Vec::new());
+        }
+        if pbps_mssql::temporal::has_history_retention(conn).await? {
+            return Ok(Vec::new());
+        }
+        let versioned = if pbps_mssql::temporal::needs_the_catalog(changes) {
+            pbps_mssql::temporal::system_versioned_tables(conn).await?
+        } else {
+            Default::default()
+        };
+        Ok(pbps_mssql::temporal::refused_without_retention(
+            changes, &versioned,
+        ))
+    }
+}
+
 impl Feature<pbps_mssql::Mssql> for Mssql {
     const PRESENT: bool = true;
 
@@ -214,9 +240,7 @@ impl Feature<pbps_mssql::Mssql> for Mssql {
         conn: &mut Conn,
         changes: &ChangeSet,
     ) -> anyhow::Result<()> {
-        match crate::engine::temporal_refusal(
-            &crate::engine::plan_session::mssql::unsupported_temporal(conn, changes).await?,
-        ) {
+        match crate::engine::temporal_refusal(&Self::unsupported_temporal(conn, changes).await?) {
             Some(refusal) => Err(anyhow::anyhow!(refusal)),
             None => Ok(()),
         }
@@ -249,15 +273,75 @@ impl Feature<pbps_mssql::Mssql> for Mssql {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::plan_session::sqlite::test_support::{TempDb, now};
+    use crate::engine::plan_session::sqlite::test_support::{TempDb, locked_file, now};
     use pbps_config::DialectName;
     use pbps_model::{
-        Change, Column, ForeignKey, PlannedChange, ReferentialAction, SystemTime, SystemVersioning,
-        Table, TableChange, Uid, UidKind,
+        Change, Column, ConstraintChange, ForeignKey, PlannedChange, ReferentialAction, SystemTime,
+        SystemVersioning, Table, TableChange, Uid, UidKind,
     };
+
+    /// What a connection that is not a server's says to a catalog read.
+    const FOREIGN_QUERY: &str = "returning rows is not available on a SQLite connection";
 
     const fn present_of<E: Features>(_: &E) -> bool {
         is_present::<E>()
+    }
+
+    /// A foreign key added with `on_delete`; only a cascading one is a question
+    /// for a server without history retention.
+    fn added_key(on_delete: ReferentialAction) -> ChangeSet {
+        ChangeSet {
+            changes: vec![PlannedChange::new(Change::Constraint(
+                ConstraintChange::AddForeignKey {
+                    table: TableName::new("app", "child"),
+                    name: "fk_parent".into(),
+                    constraint: Box::new(ForeignKey {
+                        columns: vec!["parent_id".into()],
+                        references_table: TableName::new("app", "parent"),
+                        references_columns: vec!["id".into()],
+                        on_delete,
+                        on_update: Default::default(),
+                    }),
+                },
+            ))],
+        }
+    }
+
+    #[test]
+    fn sql_server_reads_nothing_for_a_plan_with_no_temporal_question() {
+        let (_tmp, _locker, mut conn) = locked_file();
+        for plain in [ChangeSet::default(), added_key(Default::default())] {
+            let listed = now(Mssql::unsupported_temporal(&mut conn, &plain))
+                .expect("the server is not asked");
+            assert!(listed.is_empty(), "{listed:?}");
+            now(refuse_unsupported(&pbps_mssql::Mssql, &mut conn, &plain))
+                .expect("nothing to refuse");
+        }
+        // Negative: a plan with a question is not answered without the server.
+        let asking = added_key(ReferentialAction::Cascade);
+        now(Mssql::unsupported_temporal(&mut conn, &asking)).expect_err("the server is asked");
+    }
+
+    #[test]
+    fn sql_server_asks_its_server_about_a_temporal_question_and_never_assumes_support() {
+        let (_tmp, _locker, mut conn) = locked_file();
+        let asking = added_key(ReferentialAction::Cascade);
+        let listed = now(Mssql::unsupported_temporal(&mut conn, &asking))
+            .expect_err("an unread server is not one that takes the plan")
+            .to_string();
+        let refused = now(refuse_unsupported(&pbps_mssql::Mssql, &mut conn, &asking))
+            .expect_err("apply asks the same")
+            .to_string();
+        for message in [listed, refused] {
+            assert!(message.contains(FOREIGN_QUERY), "{message}");
+        }
+        // Negative: an engine without the question accepts the same key.
+        now(refuse_unsupported(
+            &pbps_pg::Postgres::new(),
+            &mut conn,
+            &asking,
+        ))
+        .expect("PostgreSQL takes a cascading key");
     }
 
     #[test]

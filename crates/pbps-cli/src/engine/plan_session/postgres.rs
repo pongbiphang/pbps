@@ -521,18 +521,6 @@ pub(crate) async fn check_module_dependents_fixture(
         .await
 }
 
-/// No editions, so no hint is refused for one and no addition is
-/// metadata-only elsewhere and a rewrite here: whether a PostgreSQL change
-/// rewrites the table is the type's question, and the pure dialect answers
-/// it at plan time (ADR-0012, `pbps_pg::estimate`).
-pub(in crate::engine) fn edition_verdict() -> EditionVerdict {
-    EditionVerdict {
-        refused_online: Vec::new(),
-        runs: "PostgreSQL".to_owned(),
-        warnings: Vec::new(),
-    }
-}
-
 impl PlanSession for pbps_pg::Postgres {
     type State = PlanState;
 
@@ -883,11 +871,11 @@ impl PlanSession for pbps_pg::Postgres {
 
     async fn server_limits(
         &self,
-        _conn: &mut Conn,
-        _changes: &ChangeSet,
+        conn: &mut Conn,
+        changes: &ChangeSet,
     ) -> anyhow::Result<ServerLimits> {
         Ok(ServerLimits {
-            edition: edition_verdict(),
+            edition: features::server_verdict::at_plan(self, conn, changes).await?,
             temporal: Vec::new(),
         })
     }

@@ -2431,8 +2431,8 @@ every engine and no feature owns it yet.
 PostgreSQL refuses a staged module rebuild, SQL Server passes it because
 `CREATE OR ALTER` keeps the module's state, and SQLite refuses a staged trigger
 replacement and then a staged view replacement. Its `Absent` refuses a staged
-module rebuild in the words of the removed trait default, naming the engine as
-every `Absent` does ([DEC-2798.19](#dec-2798-19)).
+module rebuild in the words of the removed trait default, naming the engine by
+`PlanningDialect::NAME`.
 
 `PlanSession::refuse_occupied_relation_names` stays on its trait, for the module
 that will read the target's names, because it asks whether a name the plan
@@ -2457,7 +2457,7 @@ functions where they called these.
 - `Absent` screens by text. Its order refuses a plan that touches what an edge
   could name or adds a computed column whose calls would be compared, and moves
   nothing: it is the provided default position's refusal, moved from it and
-  naming the engine as every `Absent` does ([DEC-2798.19](#dec-2798-19)).
+  naming the engine by `PlanningDialect::NAME`.
 
 The screen is the feature's and not a `Profile` fact because it is half of a
 pair: a catalog screen leaves the standing computed columns to the edges
@@ -2498,8 +2498,8 @@ these.
   in their models.
 - `Absent` refuses a plan that retypes or drops a column, because the columns
   that read one are in the catalog, and moves nothing otherwise. It is the
-  provided default position's refusal, moved from it and naming the engine as
-  every `Absent` does ([DEC-2798.19](#dec-2798-19)).
+  provided default position's refusal, moved from it and naming the engine by
+  `PlanningDialect::NAME`.
 
 SQL Server and SQLite answer for themselves instead of naming `Absent`, because
 they already hold answers to the check with their own words, and `Absent`'s
@@ -2549,8 +2549,7 @@ where they are.
   new identity or sequence column. Neither answer reads the file, so neither
   checks the connection: SQLite's position does that first.
 - `Absent` is the provided default position's two refusals, moved from it and
-  naming the engine as every `Absent` does
-  ([DEC-2798.19](#dec-2798-19)).
+  naming the engine by `PlanningDialect::NAME`.
 
 SQL Server and SQLite answer for themselves instead of naming `Absent`: their
 words differ from it, and SQLite refuses more.
@@ -2598,4 +2597,51 @@ refusal of a handover stays with `baseline`, which keeps its parent-and-bound
 refusal where the answer is `None`.
 
 Nothing is kept for a later step: each answer goes back to the caller that
+asked.
+
+<a id="dec-2798-43"></a>
+
+**DEC-2798.43. What the connected server says of running a plan answers through
+`engine::features::server_verdict` (#2798).** The `EditionVerdict` that
+`plan --db` reads and apply asks again leaves the two sessions and the planning
+defaults for one module. It is not named `edition_limits`, as the census had it:
+only SQL Server's answer is about an edition. The module answers two functions,
+one per stage, so that SQLite's one preflight stays whole and its library's
+stage stays inside its answers.
+
+- `Postgres` answers that nothing is refused, without reading or checking the
+  connection.
+- `Mssql` reads the server's edition and judges the plan by it, at both stages.
+- `Sqlite` refuses a connection that is not to a SQLite file, then any
+  `strategy: online`. Then it checks the connection's settings, the library and
+  the ledger, and notes the version floor. At apply it also probes that the file
+  can be written.
+- `Absent` is the provided planning position's first refusal and its neutral
+  verdict, and gives the same answer at apply, so an apply neither refuses what
+  the plan accepted nor accepts what it refused.
+
+`PlanSession::server_limits` and `ApplySession::preflight_limits` stay
+positions. The planning one also answers for system-versioned tables: SQL Server
+reads them, SQLite refuses them, PostgreSQL asks nothing, and the provided
+default refuses a plan that asks whether the server takes them. PostgreSQL's
+apply position checks its unlogged relations first. So neither method has one
+shared body. The default's temporal refusal stays beside its position
+(`defaults::server_temporal`). `system_versioning`'s `Absent` is not its home:
+that answer must accept an ordinary cascading foreign key, which this refusal
+does not.
+
+SQL Server's read of the temporal tables the server cannot take moves to
+`system_versioning::Mssql::unsupported_temporal`, which the planning position
+and that module's apply check both call. This supersedes the end of
+[DEC-2798.20](#dec-2798-20)'s last sentence, which kept it in
+`plan_session::mssql`; the wrapper the same sentence keeps on `ApplySession`
+stays.
+
+`Absent` answers spell the engine in two ways: `E::NAME`, which is
+`PlanningDialect::NAME` (`SQLite`), and `Dialect::name()` (`sqlite`). The rule
+here: where a shipped engine selects an `Absent`, the answer keeps the spelling
+of the default it replaces, because a user reads it. No shipped engine selects
+this one, and it keeps the replaced default's `Dialect::name()` all the same.
+
+Nothing is kept for a later step: each answer goes back to the position that
 asked.

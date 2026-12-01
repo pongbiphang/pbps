@@ -618,10 +618,15 @@ pub(crate) trait PlanSession: Features {
     /// refuses when it does and the engine has no step to ask the server.
     async fn server_limits(
         &self,
-        _conn: &mut Conn,
+        conn: &mut Conn,
         changes: &ChangeSet,
     ) -> anyhow::Result<ServerLimits> {
-        defaults::server_limits(self.name(), changes)
+        let edition = features::server_verdict::at_plan(self, conn, changes).await?;
+        defaults::server_temporal(self.name(), changes)?;
+        Ok(ServerLimits {
+            edition,
+            temporal: Vec::new(),
+        })
     }
 
     /// What the plan costs the target, from the catalog's estimates, once the
@@ -1004,34 +1009,17 @@ pub(crate) mod defaults {
         Ok(())
     }
 
-    /// The server's answers about the plan, by the selectors of the SQL Server
-    /// steps: `strategy: online` on a change that takes it
-    /// (`edition::online_requests`), a NOT NULL column with a DEFAULT
-    /// (`edition::rewrites_every_row_on_standard`), and the system-versioned
-    /// tables a server without retention refuses (`temporal::needs_the_question`).
-    pub(crate) fn server_limits(
-        engine: &'static str,
-        changes: &ChangeSet,
-    ) -> anyhow::Result<ServerLimits> {
-        anyhow::ensure!(
-            pbps_mssql::edition::online_requests(changes).is_empty()
-                && !changes.changes.iter().any(|p| {
-                    pbps_mssql::edition::rewrites_every_row_on_standard(&p.change).is_some()
-                }),
-            "{engine} has no step that asks the server which of the plan's online hints and rewrites its edition changes"
-        );
+    /// Refuses a plan that asks whether the server takes its system-versioned
+    /// tables, by the selector of the SQL Server step
+    /// (`temporal::needs_the_question`). It stays beside the position and not in
+    /// `system_versioning`, whose `Absent` answers a narrower question and
+    /// accepts an ordinary cascading key.
+    pub(crate) fn server_temporal(engine: &'static str, changes: &ChangeSet) -> anyhow::Result<()> {
         anyhow::ensure!(
             !pbps_mssql::temporal::needs_the_question(changes),
             "{engine} has no step that asks the server whether it takes the plan's system-versioned tables"
         );
-        Ok(ServerLimits {
-            edition: EditionVerdict {
-                refused_online: Vec::new(),
-                runs: engine.to_owned(),
-                warnings: Vec::new(),
-            },
-            temporal: Vec::new(),
-        })
+        Ok(())
     }
 
     /// A `connected_checks` row for a check the engine has no step for.
@@ -1053,7 +1041,7 @@ pub(crate) mod defaults {
 mod tests {
     use super::sqlite::test_support::{TempDb, now};
     use super::*;
-    use crate::engine::features::{cluster_roles, database_principals};
+    use crate::engine::features::{cluster_roles, database_principals, server_verdict};
     use pbps_sqlite::dialect::Sqlite;
 
     const THIRD: &str = "thirdsql";
@@ -1782,10 +1770,13 @@ mod tests {
     #[test]
     fn an_online_hint_a_defaulted_required_column_or_a_temporal_table_is_refused_by_the_server_default()
      {
-        let none = defaults::server_limits(THIRD, &ChangeSet::default()).unwrap();
-        assert_eq!(none.edition.runs, THIRD);
-        assert!(none.edition.refused_online.is_empty() && none.edition.warnings.is_empty());
-        assert!(none.temporal.is_empty());
+        // The default's two questions, in the two places that now ask them.
+        let edition = |changes: &ChangeSet| server_verdict::Absent::check(THIRD, changes);
+        let temporal = |changes: &ChangeSet| defaults::server_temporal(THIRD, changes);
+        let none = edition(&ChangeSet::default()).unwrap();
+        assert_eq!(none.runs, THIRD);
+        assert!(none.refused_online.is_empty() && none.warnings.is_empty());
+        temporal(&ChangeSet::default()).unwrap();
         let mut required = pbps_model::Column::new("integer".parse().unwrap());
         required.nullable = false;
         required.value_source = pbps_model::ValueSource::Default("1".into());
@@ -1799,7 +1790,7 @@ mod tests {
                 },
             )])
         };
-        let message = refusal(defaults::server_limits(THIRD, &added(required.clone())));
+        let message = refusal(edition(&added(required.clone())));
         assert!(
             message.contains(THIRD) && message.contains("edition"),
             "{message}"
@@ -1807,14 +1798,14 @@ mod tests {
         // Negative: a nullable column, or one with no default, rewrites no row.
         let mut nullable = required.clone();
         nullable.nullable = true;
-        defaults::server_limits(THIRD, &added(nullable)).unwrap();
+        edition(&added(nullable)).unwrap();
         required.value_source = pbps_model::ValueSource::None;
-        defaults::server_limits(THIRD, &added(required)).unwrap();
+        edition(&added(required)).unwrap();
         // A change that asks `ONLINE`.
         let mut online = retype_plan();
         online.changes[0].strategy.online = true;
         assert!(!pbps_mssql::edition::online_requests(&online).is_empty());
-        refusal(defaults::server_limits(THIRD, &online));
+        refusal(edition(&online));
         // A cascading key is a question for a server that keeps no history.
         let cascading = plan(vec![pbps_model::Change::Constraint(
             pbps_model::ConstraintChange::AddForeignKey {
@@ -1830,8 +1821,9 @@ mod tests {
             },
         )]);
         assert!(pbps_mssql::temporal::needs_the_question(&cascading));
-        let message = refusal(defaults::server_limits(THIRD, &cascading));
+        let message = refusal(temporal(&cascading));
         assert!(message.contains("system-versioned"), "{message}");
+        edition(&cascading).unwrap();
         // Negative: a key that restricts asks it nothing.
         let mut restricting = cascading.clone();
         if let pbps_model::Change::Constraint(pbps_model::ConstraintChange::AddForeignKey {
@@ -1842,7 +1834,7 @@ mod tests {
             constraint.on_delete = Default::default();
         }
         assert!(!pbps_mssql::temporal::needs_the_question(&restricting));
-        defaults::server_limits(THIRD, &restricting).unwrap();
+        temporal(&restricting).unwrap();
         // Negative: the hint on a change that takes no `ONLINE` asks nothing.
         let mut inert = plan(vec![pbps_model::Change::TableProperty(
             pbps_model::TablePropertyChange::SetTablePersistence {
@@ -1853,7 +1845,8 @@ mod tests {
         )]);
         inert.changes[0].strategy.online = true;
         assert!(pbps_mssql::edition::online_requests(&inert).is_empty());
-        defaults::server_limits(THIRD, &inert).unwrap();
+        edition(&inert).unwrap();
+        temporal(&inert).unwrap();
     }
 
     #[test]

@@ -61,41 +61,6 @@ pub(in crate::engine) fn sqlite_has_no_roles(question: &str) -> anyhow::Error {
     )
 }
 
-/// Shared connection, library, ledger and `strategy: online` preflight for
-/// both [`PlanSession::server_limits`] (`Stage::Plan`) and
-/// [`ApplySession::preflight_limits`] (`Stage::Apply`), so the two gates
-/// cannot drift.
-pub(in crate::engine) fn preflight_verdict(
-    dialect: &Sqlite,
-    conn: &mut Conn,
-    changes: &ChangeSet,
-    stage: pbps_sqlite::preflight::Stage,
-) -> anyhow::Result<EditionVerdict> {
-    let c = sqlite_conn(conn)?;
-    let online: Vec<String> = changes
-        .changes
-        .iter()
-        .filter(|p| p.strategy.online)
-        .map(|p| pbps_model::escape::Escaped(&p.change.subject()).to_string())
-        .collect();
-    if !online.is_empty() {
-        anyhow::bail!(
-            "SQLite does not support `strategy: online` (requested for {}); remove \
-             `strategy: online` and plan again",
-            online.join(", ")
-        );
-    }
-    let verdict = pbps_sqlite::preflight::before_apply(c, changes, dialect.floor(), stage)?;
-    if !verdict.problems.is_empty() {
-        anyhow::bail!("{}", pbps_sqlite::preflight::refusal(&verdict.problems));
-    }
-    Ok(EditionVerdict {
-        refused_online: Vec::new(),
-        runs: format!("SQLite {}", c.version()?),
-        warnings: verdict.notes,
-    })
-}
-
 /// Collects every dropped or rebuilt view in `changes` (refusing non-view
 /// modules on SQLite) and resolves its catalog readers from `inventory` through
 /// [`inventory::view_dependents`]. Shared by [`PlanSession::schedule`] and
@@ -651,18 +616,19 @@ impl PlanSession for Sqlite {
     }
 
     /// Exists in `pbps-sqlite` already plus "does not exist on this engine"
-    /// for server editions and system-versioned tables: delegates to the
-    /// helper shared with [`ApplySession::preflight_limits`] at `Stage::Plan`
-    /// (skipping the file-writability probe), surfaces floor notes through
-    /// `edition.warnings`, refuses `strategy: online` on any change, and
-    /// refuses any system-versioned table by name. Ordinary cascading foreign
-    /// keys and `NOT NULL DEFAULT` additions pass.
+    /// for server editions and system-versioned tables: asks the planning
+    /// answer of [`features::server_verdict`] (every check
+    /// [`ApplySession::preflight_limits`] makes but the file-writability
+    /// probe), surfaces floor notes through `edition.warnings`, refuses
+    /// `strategy: online` on any change, and refuses any system-versioned table
+    /// by name. Ordinary cascading foreign keys and `NOT NULL DEFAULT`
+    /// additions pass.
     async fn server_limits(
         &self,
         conn: &mut Conn,
         changes: &ChangeSet,
     ) -> anyhow::Result<ServerLimits> {
-        let edition = preflight_verdict(self, conn, changes, pbps_sqlite::preflight::Stage::Plan)?;
+        let edition = features::server_verdict::at_plan(self, conn, changes).await?;
         features::system_versioning::refuse_unsupported(self, conn, changes).await?;
         Ok(ServerLimits {
             edition,
@@ -1240,8 +1206,8 @@ mod tests {
         let dialect = Sqlite::default();
 
         // Plain plan carrying both a `NOT NULL DEFAULT` column addition and an
-        // ordinary table with `ON DELETE CASCADE` (both refused by
-        // `defaults::server_limits`).
+        // ordinary table with `ON DELETE CASCADE` (both refused by the
+        // provided default position).
         let mut required_default = Column::new("integer".parse().expect("type"));
         required_default.nullable = false;
         required_default.value_source = ValueSource::Default("0".into());

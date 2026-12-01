@@ -44,7 +44,7 @@ impl ApplySession for pbps_mssql::Mssql {
         // server, or to the same one after an edition change, and an `ONLINE = ON`
         // statement rejected halfway through an apply is precisely what the check
         // at plan time exists to prevent (ADR-0003).
-        Ok(plan_session::mssql::edition_verdict(conn, &plan.changes).await?)
+        features::server_verdict::at_apply(self, conn, &plan.changes).await
     }
     async fn requirement(
         &self,

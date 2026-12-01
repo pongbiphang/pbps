@@ -56,7 +56,7 @@ impl ApplySession for pbps_pg::Postgres {
         .await?;
         // A publication can list the table between the plan and this apply (#1489).
         plan_session::postgres::refuse_published_unlogged(conn, &plan.changes, &plan.ids).await?;
-        Ok(plan_session::postgres::edition_verdict())
+        features::server_verdict::at_apply(self, conn, &plan.changes).await
     }
     async fn requirement(
         &self,
