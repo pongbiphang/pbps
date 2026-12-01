@@ -18,6 +18,7 @@ pub(crate) mod extensions;
 pub(crate) mod filegroups;
 pub(crate) mod generated_columns;
 pub(crate) mod grant_safety;
+pub(crate) mod logical_replication;
 pub(crate) mod module_replacement;
 pub(crate) mod permission_support;
 pub(crate) mod rehearsal_replay;
@@ -67,6 +68,7 @@ pub(crate) trait Features:
     type RoutinePins: routine_pins::Feature<Self>;
     type TableRebuilds: table_rebuilds::Feature<Self>;
     type ComputedColumnOrder: computed_column_order::Feature<Self>;
+    type LogicalReplication: logical_replication::Feature<Self>;
 }
 
 impl Features for pbps_pg::Postgres {
@@ -96,6 +98,7 @@ impl Features for pbps_pg::Postgres {
     type RoutinePins = routine_pins::Postgres;
     type TableRebuilds = table_rebuilds::Postgres;
     type ComputedColumnOrder = computed_column_order::Absent;
+    type LogicalReplication = logical_replication::Postgres;
 }
 
 impl Features for pbps_mssql::Mssql {
@@ -125,6 +128,7 @@ impl Features for pbps_mssql::Mssql {
     type RoutinePins = routine_pins::Mssql;
     type TableRebuilds = table_rebuilds::Mssql;
     type ComputedColumnOrder = computed_column_order::Mssql;
+    type LogicalReplication = logical_replication::Mssql;
 }
 
 impl Features for pbps_sqlite::dialect::Sqlite {
@@ -154,4 +158,5 @@ impl Features for pbps_sqlite::dialect::Sqlite {
     type RoutinePins = routine_pins::Sqlite;
     type TableRebuilds = table_rebuilds::Sqlite;
     type ComputedColumnOrder = computed_column_order::Absent;
+    type LogicalReplication = logical_replication::Sqlite;
 }

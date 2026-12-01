@@ -545,10 +545,7 @@ impl PlanSession for Sqlite {
         changes: &ChangeSet,
         frame: Frame<'_>,
     ) -> anyhow::Result<FinalOrderChecks> {
-        use pbps_model::{
-            Change, ColumnChange, ModuleChange as MC, ModuleKind, ModuleOptions, TableChange,
-            ValueSource,
-        };
+        use pbps_model::{Change, ModuleChange as MC, ModuleKind, ModuleOptions};
         let _ = sqlite_conn(conn)?;
         let held = |kind| matches!(kind, ModuleKind::View | ModuleKind::Trigger);
         for p in &changes.changes {
@@ -579,35 +576,20 @@ impl PlanSession for Sqlite {
             frame.recorded.schema,
             frame.recorded.ids,
         )?;
-        let no_slots = "SQLite has no partitions or logical replication slots";
-        anyhow::ensure!(
-            !changes.changes.iter().any(|p| matches!(
-                p.change,
-                Change::Table(TableChange::CreateTable {
-                    beside_default: Some(_),
-                    ..
-                }) | Change::Partition(_)
-            )),
-            "{no_slots}"
-        );
-        let no_num = "SQLite has no identity or sequence columns and no logical decoding";
-        anyhow::ensure!(
-            !changes.changes.iter().any(|p| matches!(
-                &p.change,
-                Change::Column(ColumnChange::AddColumn { column, .. })
-                    if matches!(column.value_source, ValueSource::Identity(_) | ValueSource::Sequence(_))
-            )),
-            "{no_num}"
-        );
+        let logical_slots =
+            features::logical_replication::logical_slots(self, conn, changes).await?;
+        let numbered_column_fills = features::logical_replication::numbered_column_fills(
+            self,
+            conn,
+            changes,
+            frame.written.ids,
+        )
+        .await?;
         Ok(FinalOrderChecks {
             rebuilds,
             drop_blockers,
-            logical_slots: defaults::not_applicable("SQLite", "logical_slots", no_slots),
-            numbered_column_fills: defaults::not_applicable(
-                "SQLite",
-                "numbered_column_fills",
-                no_num,
-            ),
+            logical_slots,
+            numbered_column_fills,
         })
     }
 
