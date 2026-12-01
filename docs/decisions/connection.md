@@ -2729,3 +2729,54 @@ its refusal is worded for that step.
 No name walk moves. PostgreSQL's replay and SQL Server's collation walk at the
 catalog-order position, and SQLite's inventory walk at both name positions, stay
 where they are.
+
+<a id="dec-2798-46"></a>
+
+**DEC-2798.46. What a plan that leaves a relation unlogged asks, the dependency
+facts and the text search hints answer through `engine::features` (#2798).**
+
+`unlogged_relations` (`UnloggedRelations`) refuses what the target, or the
+engine, cannot take of the tables and partitions a plan leaves `UNLOGGED`
+([DEC-1489.1](diff.md#dec-1489-1),
+[DEC-1595.1](diff.md#dec-1595-1)).
+
+- `Postgres` reads the keys that reference an unlogged partition's parent, then
+  the publications that list a table made unlogged. Planning and apply both ask
+  it, because both ran the two checks in that order over the same arguments.
+- `Sqlite` has no unlogged table and refuses from the plan alone. Its session's
+  name walk calls the marker's function where the check stood, so both positions
+  that walk still ask it after the inventory read.
+- `Absent` is the provided catalog-name position's second refusal, moved from it
+  and naming the engine by `Dialect::name()`, as it did. SQL Server selects it:
+  its dialect refuses to declare an unlogged table, and neither of its positions
+  asks. A position that starts asking must choose its answer first, as
+  [DEC-2798.39](#dec-2798-39) says of its `Absent`.
+
+`PlanSession::check_names_against_catalog` and
+`ApplySession::preflight_limits` stay positions. SQL Server's and SQLite's
+pre-flights are the same call, but one body for all three would ask
+`unlogged_relations` for them too: SQL Server's selection would then refuse what
+its pre-flight accepts, and SQLite's apply would gain a refusal. The provided
+catalog-name position keeps its refusal of a plan that names something, then
+asks the engine's selection.
+
+`dependency_facts` (`DependencyFacts`) reads the catalog facts of
+[DEC-2987.1](resolver.md#dec-2987-1). It is not named `resolver_facts`, as the
+census had it: the narrowing of rebuild candidates reads it with no resolver
+selected ([DEC-2987.5](resolver.md#dec-2987-5)).
+`PlanSession::dependency_facts` was wholly this capability's, so it leaves the
+session, and both callers ask the module. `Postgres` reads its catalog.
+`Absent`, which SQL Server and SQLite select, answers `None` as the provided
+method did: no facts, which keeps the plan-level answer and every candidate
+rebuild.
+
+`text_search_hints` (`TextSearchHints`) records what stands on each text search
+object a plan would alter in place ([DEC-2728.4](pull.md#dec-2728-4)).
+PostgreSQL's type-rebuild hints position asks it between its two extension
+reads, where the read stood, and stays a position. `Postgres` reads the
+dependents. `Absent`, which SQL Server and SQLite select, adds nothing and
+replaces no default: the differ refuses an in-place alteration whose object has
+no entry or whose target was not read, so an absent entry never reads as an
+object nothing stands on.
+
+None of the three modules keeps anything for a later step.

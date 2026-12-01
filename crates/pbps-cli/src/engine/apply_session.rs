@@ -384,9 +384,10 @@ pub(crate) trait ApplySession: Features {
         stored_ids: &IdsFile,
     ) -> anyhow::Result<()>;
     /// What the connected server can take of a saved plan, asked again where the
-    /// plan runs: a catalog read refused in the caller's transaction (a failed
-    /// read is an error, never "no referencers" or "unpublished"), then the
-    /// edition verdict (ADR-0003). Required, for the reason of
+    /// plan runs. An engine that asks [`features::unlogged_relations`] here asks
+    /// it first, of a catalog read in the caller's transaction (a failed read is
+    /// an error, never "no referencers" or "unpublished"); the edition verdict
+    /// follows (ADR-0003). Required, for the reason of
     /// [`permission_support`](features::permission_support::check).
     async fn preflight_limits(
         &self,

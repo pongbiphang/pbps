@@ -41,59 +41,6 @@ impl AsMut<RoutineAdmission> for PlanState {
     }
 }
 
-/// Refuses an `UNLOGGED` partition this plan creates under a parent that a
-/// permanent table outside the declarations references (#1595,
-/// DEC-1595.1), asked of the catalog in the caller's transaction. A failed
-/// read is an error, never "no referencers": the engine accepts the
-/// partition, so nothing later would catch what this missed. Apply asks it
-/// again.
-pub(in crate::engine) async fn refuse_unlogged_partition_referencers(
-    conn: &mut Conn,
-    cs: &ChangeSet,
-    ids: &pbps_model::IdsFile,
-    staged: bool,
-) -> anyhow::Result<()> {
-    // Each parent under the name the catalog has it by: the partition names
-    // it as declared, after a rename this plan may run first (#1613, #1690).
-    let names = pbps_model::plan_names::PlanNames::of(&cs.changes, ids)?;
-    let parents = crate::deploy::stored_unlogged_parents(&names);
-    if parents.is_empty() {
-        return Ok(());
-    }
-    let referencers = pbps_pg::catalog::permanent_referencers(conn, &parents)
-        .await
-        .map_err(|e| {
-            anyhow::Error::new(e).context(
-                "cannot read the foreign keys that reference a parent this plan adds an unlogged \
-                 partition to",
-            )
-        })?;
-    crate::deploy::refuse_permanent_referencers(cs, &names, &referencers, staged)
-}
-
-/// Refuses making a table unlogged while a publication names it (#1489,
-/// DEC-1489.1), asked of the catalog in the caller's transaction. A failed
-/// read is an error, never "unpublished". Apply asks it again.
-pub(in crate::engine) async fn refuse_published_unlogged(
-    conn: &mut Conn,
-    cs: &ChangeSet,
-    ids: &pbps_model::IdsFile,
-) -> anyhow::Result<()> {
-    let names = pbps_model::plan_names::PlanNames::of(&cs.changes, ids)?;
-    let made_unlogged = crate::deploy::tables_made_unlogged(&names);
-    if made_unlogged.is_empty() {
-        return Ok(());
-    }
-    let stored: Vec<TableName> = made_unlogged.iter().map(|(_, s)| s.clone()).collect();
-    let naming = pbps_pg::catalog::publications_naming(conn, &stored)
-        .await
-        .map_err(|e| {
-            anyhow::Error::new(e)
-                .context("cannot read the publications of a table this plan makes unlogged")
-        })?;
-    crate::deploy::refuse_published_unlogged(&made_unlogged, &naming)
-}
-
 /// The planner's half of #314: reads what depends on every module this plan
 /// drops and puts each dependent on the right side of that drop, in the plan
 /// the approver sees (`dependents::weave`, which the schedule runs over the
@@ -380,15 +327,7 @@ impl PlanSession for pbps_pg::Postgres {
             hints,
         )
         .await?;
-        // The text search objects the plan would alter in place, and what stands on each.
-        let altered = declared
-            .search
-            .iter()
-            .filter(|(name, now)| base.search.get(*name).is_some_and(|was| was != *now))
-            .map(|(name, _)| name.clone())
-            .collect();
-        hints.search_dependents =
-            pbps_pg::search::stale_dependents(conn, &base.search, &altered).await?;
+        features::text_search_hints::read_search_hints(self, conn, base, declared, hints).await?;
         features::extensions::read_drop_hints(
             self,
             conn,
@@ -400,14 +339,6 @@ impl PlanSession for pbps_pg::Postgres {
         )
         .await?;
         Ok(())
-    }
-
-    async fn dependency_facts(
-        &self,
-        conn: &mut Conn,
-        needed: &pbps_diff::resolver::FactsNeeded,
-    ) -> Result<Option<pbps_model::resolver::DependencyFacts>, DbError> {
-        pbps_pg::resolver::facts::read(conn, needed).await.map(Some)
     }
 
     async fn check_names_against_catalog<S: Clone>(
@@ -435,8 +366,8 @@ impl PlanSession for pbps_pg::Postgres {
             )
             .await?,
         );
-        refuse_unlogged_partition_referencers(conn, changes, frame.written.ids, staged).await?;
-        refuse_published_unlogged(conn, changes, frame.written.ids).await?;
+        features::unlogged_relations::refuse(self, conn, changes, frame.written.ids, staged)
+            .await?;
         Ok(())
     }
 

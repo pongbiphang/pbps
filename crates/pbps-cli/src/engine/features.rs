@@ -14,6 +14,7 @@ pub(crate) mod data_triggers;
 pub(crate) mod database_principals;
 pub(crate) mod declared_types;
 pub(crate) mod definer_safety;
+pub(crate) mod dependency_facts;
 pub(crate) mod extensions;
 pub(crate) mod filegroups;
 pub(crate) mod generated_columns;
@@ -34,9 +35,11 @@ pub(crate) mod system_versioning;
 pub(crate) mod table_expressions;
 pub(crate) mod table_rebuilds;
 pub(crate) mod target_names;
+pub(crate) mod text_search_hints;
 pub(crate) mod type_pin_replay;
 pub(crate) mod type_prerequisites;
 pub(crate) mod type_rebuilds;
+pub(crate) mod unlogged_relations;
 pub(crate) mod value_spellings;
 
 /// The optional features an engine implements or declares absent.
@@ -81,6 +84,9 @@ pub(crate) trait Features:
     type ValueSpellings: value_spellings::Feature<Self>;
     type OperationalCost: operational_cost::Feature<Self>;
     type TargetNames: target_names::Feature<Self>;
+    type UnloggedRelations: unlogged_relations::Feature<Self>;
+    type DependencyFacts: dependency_facts::Feature<Self>;
+    type TextSearchHints: text_search_hints::Feature<Self>;
 }
 
 impl Features for pbps_pg::Postgres {
@@ -117,6 +123,9 @@ impl Features for pbps_pg::Postgres {
     type ValueSpellings = value_spellings::Postgres;
     type OperationalCost = operational_cost::Postgres;
     type TargetNames = target_names::Postgres;
+    type UnloggedRelations = unlogged_relations::Postgres;
+    type DependencyFacts = dependency_facts::Postgres;
+    type TextSearchHints = text_search_hints::Postgres;
 }
 
 impl Features for pbps_mssql::Mssql {
@@ -153,6 +162,9 @@ impl Features for pbps_mssql::Mssql {
     type ValueSpellings = value_spellings::Mssql;
     type OperationalCost = operational_cost::Mssql;
     type TargetNames = target_names::Mssql;
+    type UnloggedRelations = unlogged_relations::Absent;
+    type DependencyFacts = dependency_facts::Absent;
+    type TextSearchHints = text_search_hints::Absent;
 }
 
 impl Features for pbps_sqlite::dialect::Sqlite {
@@ -189,4 +201,7 @@ impl Features for pbps_sqlite::dialect::Sqlite {
     type ValueSpellings = value_spellings::Sqlite;
     type OperationalCost = operational_cost::Absent;
     type TargetNames = target_names::Sqlite;
+    type UnloggedRelations = unlogged_relations::Sqlite;
+    type DependencyFacts = dependency_facts::Absent;
+    type TextSearchHints = text_search_hints::Absent;
 }
