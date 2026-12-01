@@ -699,9 +699,10 @@ pub async fn read_rows(
         .await
 }
 
-/// What [`refuse_created_name_occupants`] read of a PostgreSQL target: the
-/// name occupants the plan's names and moves meet, and the tables and views
-/// at the carried names.
+/// What
+/// [`refuse_created_name_occupants`](features::target_names::Postgres::refuse_created_name_occupants)
+/// read of a PostgreSQL target: the name occupants the plan's names and moves
+/// meet, and the tables and views at the carried names.
 pub struct NameFacts {
     type_occupants: Vec<TableName>,
     occupants: Vec<pbps_pg::catalog::NameOccupant>,
@@ -1617,24 +1618,6 @@ pub enum Absent {
 pub async fn planning_dialect(conn: &mut Conn) -> anyhow::Result<pbps_pg::Postgres> {
     Ok(pbps_pg::Postgres::new()
         .with_server_version(pbps_pg::roles::server_version_num(conn).await?))
-}
-
-/// Whether a literal [`crate::dependents::names_a_later_relation`] read as a
-/// later relation already resolves to one on the target, searching its
-/// schemas in order as the write path would (#1589).
-pub(crate) async fn resolves_now(
-    conn: &mut Conn,
-    name: &crate::dependents::LaterName,
-) -> anyhow::Result<bool> {
-    for schema in &name.searched {
-        if pbps_pg::modules::relation_exists(conn, schema, &name.name)
-            .await
-            .map_err(|e| anyhow::anyhow!("looking up {schema}.{} on the target: {e}", name.name))?
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 /// What the saved plan must still remove before each module's drop, given the

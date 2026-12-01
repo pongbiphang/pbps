@@ -1,11 +1,10 @@
 //! SQLite's positions of a connected plan (#2950).
 //!
 //! Implements the required methods of [`PlanSession`], the non-catalog plan
-//! gates (`vet_plan_sites`, `support_rows`, `server_limits`), the 3
-//! name-namespace methods
-//! (`refuse_occupied_relation_names`, `check_names_against_catalog`,
-//! `order_by_catalog`), connected view-dependent scheduling (`schedule`), and
-//! the post-ordering drop-blocker and final-order checks (`check_final_order`).
+//! gates (`vet_plan_sites`, `support_rows`, `server_limits`), the 2
+//! name-namespace methods (`check_names_against_catalog`, `order_by_catalog`),
+//! connected view-dependent scheduling (`schedule`), and the post-ordering
+//! drop-blocker and final-order checks (`check_final_order`).
 
 use super::*;
 use pbps_dialect::Dialect as _;
@@ -328,24 +327,6 @@ impl PlanSession for Sqlite {
                 (name.clone(), spelled)
             })
             .collect())
-    }
-
-    /// Asked later, of the whole file: this position exists for an engine
-    /// whose catalog read can miss an object, and it answers from what the
-    /// model could not read. SQLite's `sqlite_schema` is readable whole, so
-    /// [`PlanSession::check_names_against_catalog`], which runs next, sees
-    /// every table, view and index there is, managed or not, and compares
-    /// them by SQLite's own rule. A second answer here could only disagree
-    /// with it. SQL Server answers the same way for the same reason.
-    fn refuse_occupied_relation_names(
-        &self,
-        _changes: &ChangeSet,
-        _scoped: &pbps_diff::Scoped,
-        _unreadable: &[(pbps_db::catalog::LimitationTarget, String)],
-        _unmanaged_relations: &[TableName],
-        _label: &str,
-    ) -> anyhow::Result<()> {
-        Ok(())
     }
 
     /// Reads `main.sqlite_schema` and touched `table_xinfo` columns (without
@@ -1746,7 +1727,8 @@ mod tests {
         unmanaged_relations: &[TableName],
     ) -> anyhow::Result<(PlanState, Ordered)> {
         let scoped = scoped_of(base, base_ids);
-        dialect.refuse_occupied_relation_names(
+        features::target_names::refuse_occupied_relation_names(
+            dialect,
             plan,
             &scoped,
             &[],
@@ -2848,9 +2830,15 @@ mod tests {
             };
             let mut state = PlanState::default();
 
-            dialect
-                .refuse_occupied_relation_names(&plan, &scoped, &[], &[], "test.db")
-                .map_err(|e| ("refuse_occupied_relation_names", e.to_string()))?;
+            features::target_names::refuse_occupied_relation_names(
+                &dialect,
+                &plan,
+                &scoped,
+                &[],
+                &[],
+                "test.db",
+            )
+            .map_err(|e| ("refuse_occupied_relation_names", e.to_string()))?;
             crate::engine::require_transactional_rebuilds(&dialect, &plan, false)
                 .map_err(|e| ("require_transactional_rebuilds", e.to_string()))?;
             now(dialect.check_names_against_catalog(&mut state, &mut conn, &mut plan, frame, false))

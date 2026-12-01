@@ -4,7 +4,7 @@ use super::*;
 use crate::engine::PlanSession as _;
 use crate::engine::features::{
     cluster_roles, column_collations, cross_database, data_triggers, database_principals,
-    declared_types, extensions, filegroups, operational_cost, system_versioning,
+    declared_types, extensions, filegroups, operational_cost, system_versioning, target_names,
     type_prerequisites, type_rebuilds,
 };
 use pbps_diff::order::finish;
@@ -1067,7 +1067,8 @@ pub(super) async fn plan_db_selected(
         // Before anything is checked against the plan: a name it creates that
         // the database already uses, outside what this project records, is a
         // `CREATE` the engine will refuse (#316, #320, #323).
-        dialect.refuse_occupied_relation_names(
+        target_names::refuse_occupied_relation_names(
+            &dialect,
             &cs,
             &scoped,
             &managed.unreadable,

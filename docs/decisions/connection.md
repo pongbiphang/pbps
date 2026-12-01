@@ -2687,3 +2687,45 @@ session.
 
 Neither module keeps anything for a later step: each answer goes back to the
 caller that asked.
+
+<a id="dec-2798-45"></a>
+
+**DEC-2798.45. Which names a connected plan's target already holds answers
+through `engine::features::target_names` (#2798).** The planning session's
+`refuse_occupied_relation_names`, `key_name_holders` and `later_name_resolves`
+were each wholly this capability's, so they leave the session, and their callers
+ask the module's dispatch functions where they asked it. This fulfils the last
+paragraph of [DEC-2798.38](#dec-2798-38), which kept the first of them for this
+module.
+
+- `Postgres` compares the names the plan creates with what the inventory left
+  unmanaged or could not read, and reads the target for the two later-name
+  questions bootstrap asks.
+- `Mssql` and `Sqlite` refuse nothing at the first question, because each asks
+  about the names later in its plan. Both refuse the later-name questions in
+  `Absent`'s words.
+- `Absent` is the removed provided methods: it refuses a plan that creates a
+  name, and both later-name questions, so that an engine that was never asked
+  does not read as one where nothing holds a name. It spells the engine with
+  `Dialect::name()`, as the methods it replaces did: SQL Server and SQLite give
+  the later-name words through their own answers, and what a user reads keeps
+  its spelling ([DEC-2798.43](#dec-2798-43)).
+
+`PlanSession::check_names_against_catalog` stays a position: PostgreSQL's also
+checks unlogged relations, SQLite's walks the inventory its session caches for
+the schedule too, SQL Server asks nothing there, and the provided default keeps
+its refusal of a plan that names something. PostgreSQL's namespace read moves to
+`Postgres::refuse_created_name_occupants`, a function of the marker and not an
+answer of the trait, because only PostgreSQL's position has a read to make. What
+it returns stays `engine::NameFacts`, which that session keeps for the
+catalog-order position to replay (#1767), so the module keeps nothing for a
+later step.
+
+The later-name lookup moves with it to `Postgres::resolves_now`, which the
+module's answer and PostgreSQL's schedule both call, and so does the conversion
+of a key-name holder. The schedule's own read of the holders stays where it is:
+its refusal is worded for that step.
+
+No name walk moves. PostgreSQL's replay and SQL Server's collation walk at the
+catalog-order position, and SQLite's inventory walk at both name positions, stay
+where they are.

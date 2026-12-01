@@ -354,26 +354,6 @@ pub(crate) trait PlanSession: Features {
         Ok(None)
     }
 
-    /// Refuses a name this plan creates that the target already uses outside
-    /// what the project records (#316, #320, #323, DEC-316.1). Asked before
-    /// anything is checked against the plan, and before the planning
-    /// transaction opens.
-    ///
-    /// Neutral when the plan creates no relation name; refuses when it does
-    /// and the engine has no step to ask the namespace. An engine that asks
-    /// it later, with the passes that order the plan, overrides this to
-    /// accept (SQL Server, #1077).
-    fn refuse_occupied_relation_names(
-        &self,
-        changes: &ChangeSet,
-        _scoped: &pbps_diff::Scoped,
-        _unreadable: &[(pbps_db::catalog::LimitationTarget, String)],
-        _unmanaged_relations: &[TableName],
-        _label: &str,
-    ) -> anyhow::Result<()> {
-        defaults::occupied_relation_names(self.name(), changes)
-    }
-
     /// Reads the target's names in the planning transaction, orders the
     /// moves the plan carries after what holds their names, and refuses what
     /// is left: the names the plan creates or takes, an `UNLOGGED` partition
@@ -691,36 +671,6 @@ pub(crate) trait PlanSession: Features {
         })
     }
 
-    /// What holds the names the unnamed keys of `prefixes` could take, in the
-    /// key's schema and in any schema a later partition may be in (#1619,
-    /// #1645). Bootstrap asks it of the target before it writes a script, to
-    /// judge a literal that names a relation created only after it; the
-    /// schedule of a connected plan asks the same of the same catalog. Neutral
-    /// code judges the answer.
-    ///
-    /// Refuses when the engine has no step for it: an answer of "nothing holds
-    /// them" from an engine that was never asked would let an index be named
-    /// after a name the database already holds.
-    async fn key_name_holders(
-        &self,
-        _conn: &mut Conn,
-        _prefixes: &[(String, String)],
-    ) -> anyhow::Result<Vec<crate::dependents::KeyNameHolder>> {
-        defaults::later_relation_question(self.name())
-    }
-
-    /// Whether a literal read as naming a later relation already resolves to
-    /// one on the target, searching its schemas in order as the write path
-    /// would (#1589). Refuses when the engine has no step for it, for the
-    /// reason of [`Self::key_name_holders`].
-    async fn later_name_resolves(
-        &self,
-        _conn: &mut Conn,
-        _name: &crate::dependents::LaterName,
-    ) -> anyhow::Result<bool> {
-        defaults::later_relation_question(self.name())
-    }
-
     /// What a connected plan does about its rehearsal.
     fn rehearsal_course(
         &self,
@@ -803,15 +753,6 @@ pub(crate) fn in_contract_order(mut rows: Vec<ConnectedCheck>) -> Vec<ConnectedC
 pub(crate) mod defaults {
     use super::*;
 
-    /// Only PostgreSQL names an unnamed key's index after what its schema
-    /// holds, and resolves a literal along a search path.
-    pub(crate) fn later_relation_question<T>(engine: &str) -> anyhow::Result<T> {
-        anyhow::bail!(
-            "{engine} has no step that asks what holds key names or whether a relation already \
-             resolves on the target"
-        )
-    }
-
     pub(crate) fn rebuild_hints(
         engine: &str,
         base: &Schema,
@@ -845,21 +786,6 @@ pub(crate) mod defaults {
                         )
                 )
             })
-    }
-
-    /// What the namespace check reads: a table or view it creates, an index it
-    /// names, and any other module it creates (a routine or trigger is
-    /// compared with the unreadable modules, not only the relations).
-    pub(crate) fn occupied_relation_names(engine: &str, changes: &ChangeSet) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            crate::deploy::created_relation_names(changes).is_empty()
-                && !changes.changes.iter().any(|p| matches!(
-                    p.change,
-                    pbps_model::Change::Module(pbps_model::ModuleChange::CreateModule { .. })
-                )),
-            "{engine} has no step that checks whether a name this plan creates is already in use"
-        );
-        Ok(())
     }
 
     /// What the schedule is given of the declarations and of the roles the
@@ -1026,7 +952,9 @@ pub(crate) mod defaults {
 mod tests {
     use super::sqlite::test_support::{TempDb, now};
     use super::*;
-    use crate::engine::features::{cluster_roles, database_principals, server_verdict};
+    use crate::engine::features::{
+        cluster_roles, database_principals, server_verdict, target_names,
+    };
     use pbps_sqlite::dialect::Sqlite;
 
     const THIRD: &str = "thirdsql";
@@ -1047,10 +975,12 @@ mod tests {
         // An engine that was never asked must not read as one where nothing
         // holds a key name and every literal resolves: both answers would let
         // a bootstrap script pass a check nobody ran.
-        let holders = refusal(defaults::later_relation_question::<Vec<()>>(THIRD));
+        let holders = refusal(target_names::Absent::later_relation_question::<Vec<()>>(
+            THIRD,
+        ));
         assert!(holders.contains(THIRD), "{holders}");
         assert!(holders.contains("key names"), "{holders}");
-        let resolves = refusal(defaults::later_relation_question::<bool>(THIRD));
+        let resolves = refusal(target_names::Absent::later_relation_question::<bool>(THIRD));
         assert!(resolves.contains("already resolves"), "{resolves}");
     }
 
@@ -1179,7 +1109,7 @@ mod tests {
 
     #[test]
     fn a_plan_that_creates_no_name_passes_the_occupied_names_default() {
-        defaults::occupied_relation_names(THIRD, &ChangeSet::default()).unwrap();
+        target_names::Absent::occupied_relation_names(THIRD, &ChangeSet::default()).unwrap();
         defaults::catalog_names(THIRD, &ChangeSet::default()).unwrap();
     }
 
@@ -1194,7 +1124,9 @@ mod tests {
                 moves_at_most: None,
             },
         )]);
-        let message = refusal(defaults::occupied_relation_names(THIRD, &changes));
+        let message = refusal(target_names::Absent::occupied_relation_names(
+            THIRD, &changes,
+        ));
         assert!(
             message.contains(THIRD) && message.contains("name this plan creates"),
             "{message}"
@@ -1557,7 +1489,9 @@ mod tests {
             },
         )]);
         assert!(crate::deploy::created_relation_names(&routine).is_empty());
-        let message = refusal(defaults::occupied_relation_names(THIRD, &routine));
+        let message = refusal(target_names::Absent::occupied_relation_names(
+            THIRD, &routine,
+        ));
         assert!(message.contains(THIRD), "{message}");
         // Negative: dropping a module creates no name.
         let dropped = plan(vec![pbps_model::Change::Module(
@@ -1566,7 +1500,7 @@ mod tests {
                 kind: pbps_model::ModuleKind::Function,
             },
         )]);
-        defaults::occupied_relation_names(THIRD, &dropped).unwrap();
+        target_names::Absent::occupied_relation_names(THIRD, &dropped).unwrap();
     }
 
     #[test]
