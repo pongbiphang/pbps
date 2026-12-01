@@ -670,15 +670,6 @@ impl PlanSession for Sqlite {
         })
     }
 
-    /// SQLite has no partitioned tables and no partition-maintenance tool.
-    async fn maintained_partitions(
-        &self,
-        conn: &mut Conn,
-    ) -> anyhow::Result<Vec<MaintainedParent>> {
-        let _ = sqlite_conn(conn)?;
-        Ok(Vec::new())
-    }
-
     fn rehearsal_course(
         &self,
         _scratch_available: bool,
@@ -955,9 +946,11 @@ mod tests {
                 .is_none()
         );
         assert!(
-            now(dialect.maintained_partitions(&mut conn))
-                .expect("ok")
-                .is_empty()
+            now(features::partition_maintenance::maintained_partitions(
+                &dialect, &mut conn
+            ))
+            .expect("ok")
+            .is_empty()
         );
         // `check_final_order` refuses a DropTable whose target is absent from
         // SQLite's catalog (never answering "no blockers").

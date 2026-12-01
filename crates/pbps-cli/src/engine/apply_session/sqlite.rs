@@ -107,15 +107,6 @@ impl ApplySession for Sqlite {
         )?;
         Ok(Vec::new())
     }
-    /// Does not exist on this engine: SQLite has no partitions and records no
-    /// baseline handover catalog evidence.
-    async fn handover_catalog(
-        &self,
-        conn: &mut Conn,
-    ) -> Result<Option<pbps_model::baseline_evidence::BaselineCatalog>, DbError> {
-        let _ = sqlite_conn(conn)?;
-        Ok(None)
-    }
     /// Exists in `pbps-sqlite` already: checks existing SQLite catalog drop
     /// blockers inside the caller's transaction through the same function as
     /// [`PlanSession::check_final_order`].
@@ -702,9 +693,11 @@ mod tests {
             .is_empty()
         );
         assert!(
-            now(dialect.handover_catalog(&mut conn))
-                .expect("ok")
-                .is_none()
+            now(features::handover_catalog::handover_catalog(
+                &dialect, &mut conn
+            ))
+            .expect("ok")
+            .is_none()
         );
         assert!(!now(features::data_triggers::settle(&dialect, &mut conn)).expect("ok"));
         assert!(

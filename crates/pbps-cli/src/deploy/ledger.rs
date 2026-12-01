@@ -694,7 +694,10 @@ pub fn cmd_baseline(
                 if !dropped.is_empty() && !scoped.external.is_empty() {
                     let previous = crate::engine::latest(&mut conn).await;
                     let catalog = pbps_cli::with_plan_dialect!(&selected, |session| {
-                        session.handover_catalog(&mut conn).await?
+                        crate::engine::features::handover_catalog::handover_catalog(
+                            session, &mut conn,
+                        )
+                        .await?
                     });
                     refuse_handing_over_held_partitions(
                         &dropped,

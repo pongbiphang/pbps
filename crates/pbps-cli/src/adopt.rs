@@ -23,7 +23,6 @@ use pbps_dialect::Dialect;
 use pbps_model::{ModuleId, ModuleKind, Role, Schema};
 
 use crate::declaration_file;
-use crate::engine::PlanSession as _;
 
 /// Catalog presence cannot select code packages for management (DEC-2447.3).
 /// Read declarations as well as identities: a hand-authored package is explicit
@@ -244,7 +243,7 @@ pub(crate) async fn hand_over_external_partitions(
     }
     let selected = crate::engine::apply_session::selected(conn.driver());
     let maintained = pbps_cli::with_plan_dialect!(&selected, |session| {
-        session.maintained_partitions(conn).await?
+        crate::engine::features::partition_maintenance::maintained_partitions(session, conn).await?
     });
     for m in maintained {
         if let Some(template) = &m.template

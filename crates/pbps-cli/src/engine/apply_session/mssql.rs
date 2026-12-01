@@ -8,13 +8,6 @@ impl ApplySession for pbps_mssql::Mssql {
     fn evidence<'s>(&self, state: &'s Self::State) -> &'s Transaction<Self> {
         state
     }
-    /// SQL Server records no catalog evidence for a baseline.
-    async fn handover_catalog(
-        &self,
-        _conn: &mut Conn,
-    ) -> Result<Option<pbps_model::baseline_evidence::BaselineCatalog>, DbError> {
-        Ok(None)
-    }
     async fn recording_absence(
         &self,
         conn: &mut Conn,
