@@ -394,30 +394,6 @@ pub(crate) async fn account_for_module_dependents<
     ))
 }
 
-/// [`order_after_releases`], with the live edges of every table the plan
-/// retypes or drops a column of. PostgreSQL only.
-pub(in crate::engine) async fn release_generated_inputs<S: Clone>(
-    conn: &mut Conn,
-    changes: &mut PlanningPlan<S>,
-    before: pbps_diff::Side<'_>,
-    after: pbps_diff::Side<'_>,
-    dialect: &dyn pbps_dialect::Dialect,
-    declared: &pbps_model::ModuleDeps,
-) -> anyhow::Result<usize> {
-    let names = pbps_model::plan_names::PlanNames::of(&changes.changes, after.ids)?;
-    let mut dependences = BTreeMap::new();
-    for p in &changes.changes {
-        if let Some((table, ..)) = changed_column(&names, &p.change)
-            && let std::collections::btree_map::Entry::Vacant(e) = dependences.entry(table)
-        {
-            let found = pbps_pg::generated::dependences(conn, e.key()).await?;
-            e.insert(found);
-        }
-    }
-    order_after_releases(changes, before, after, &dependences, dialect, declared)
-        .map_err(|why| anyhow::anyhow!("generation_support (PostgreSQL): {why}"))
-}
-
 /// Every dependent of every module this plan drops, read inside the caller's
 /// transaction (`modules::dependents` refuses outside one).
 pub(in crate::engine) async fn module_dependents(
@@ -890,12 +866,12 @@ impl PlanSession for pbps_pg::Postgres {
         // and before the checks that read the order. PostgreSQL has no
         // computed columns and no `sys.objects` walk, so nothing else orders
         // the plan here.
-        release_generated_inputs(
+        features::generated_columns::release_generated_inputs(
+            self,
             conn,
             changes,
             frame.recorded,
             frame.written,
-            self,
             &frame.hints.annotations.modules(frame.written.schema),
         )
         .await?;
@@ -1069,5 +1045,98 @@ impl PlanSession for pbps_pg::Postgres {
                 template: m.template,
             })
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::plan_session::sqlite::test_support::{TempDb, now};
+    use pbps_model::{
+        Change, ColumnChange, PlannedChange, StateKind, StateSnapshot, Table, TableChange, Uid,
+        UidKind,
+    };
+
+    /// What a connection that is not PostgreSQL's says to the live-edge read.
+    const FOREIGN_QUERY: &str = "returning rows is not available on a SQLite connection";
+
+    /// The position's answer for `changes`, over a name read that found a
+    /// sequence already holding the name `app.u`.
+    fn order(changes: Vec<Change>) -> anyhow::Result<Ordered> {
+        let (_tmp, mut conn) = TempDb::create();
+        let dialect = pbps_pg::Postgres::new();
+        let changes = ChangeSet {
+            changes: changes.into_iter().map(PlannedChange::new).collect(),
+        };
+        let ids = crate::plan_fixture::ids(&changes);
+        let schema = Schema::default();
+        let side = pbps_diff::Side {
+            schema: &schema,
+            ids: &ids,
+        };
+        let hints = pbps_model::Hints::default();
+        let baseline = StateSnapshot::new(
+            StateKind::Baseline,
+            pbps_dialect::Dialect::name(&dialect),
+            schema.clone(),
+            ids.clone(),
+            "test",
+        );
+        let frame = Frame {
+            label: "test.db",
+            recorded: side,
+            written: side,
+            base: side,
+            declared: side,
+            hints: &hints,
+            baseline: &baseline,
+        };
+        let mut state = PlanState {
+            name_facts: Some(NameFacts {
+                type_occupants: Vec::new(),
+                occupants: vec![pbps_pg::catalog::NameOccupant {
+                    name: TableName::new("app", "u"),
+                    kind: "sequence",
+                    owner: None,
+                    owner_column: None,
+                }],
+                relations: Vec::new(),
+                detach_releases: Default::default(),
+                detach_retained: Default::default(),
+            }),
+            ..PlanState::default()
+        };
+        let mut plan = pbps_diff::order::propose(changes);
+        now(dialect.order_by_catalog(&mut state, &mut conn, &mut plan, frame))
+    }
+
+    fn create_occupied_table() -> Change {
+        Change::Table(TableChange::CreateTable {
+            uid: Uid::derived(UidKind::Table, "app.u", 0),
+            name: TableName::new("app", "u"),
+            table: Box::new(Table::default()),
+            beside_default: None,
+            moves_at_most: None,
+        })
+    }
+
+    #[test]
+    fn postgres_releases_generated_inputs_before_it_rechecks_the_carried_names() {
+        let drop = Change::Column(ColumnChange::DropColumn {
+            uid: Uid::derived(UidKind::Column, "app.t.a", 0),
+            column: TableName::new("app", "t").column("a"),
+        });
+        // The plan drops a column and takes a held name: the live-edge read
+        // fails before the carried name read refuses.
+        let error = order(vec![create_occupied_table(), drop]).expect_err("the edges are read");
+        assert!(error.to_string().contains(FOREIGN_QUERY), "{error}");
+        // Negative: with no column to release nothing is read, and the carried
+        // names refuse; a plan that touches neither passes both.
+        let error = order(vec![create_occupied_table()]).expect_err("the name is held");
+        assert!(
+            error.to_string().contains("name(s) this plan would create"),
+            "{error}"
+        );
+        order(Vec::new()).expect("nothing to release or to name");
     }
 }

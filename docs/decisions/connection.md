@@ -2479,3 +2479,44 @@ inputs, the computed columns, then the names.
 
 The module keeps no evidence: the drop precedence is made and used inside one
 position ([DEC-2798.3](#dec-2798-3)).
+
+<a id="dec-2798-40"></a>
+
+**DEC-2798.40. The release order of generated inputs answers through
+`generated_columns` (#2798).** PostgreSQL's reader of the live edges
+(`release_generated_inputs`), the order it settles from them
+(`order_after_releases`) and the orders a held release must not cross leave the
+session and the connected seam for the module that already holds the
+generated-column check ([DEC-2798.21](#dec-2798-21)). PostgreSQL's
+catalog-order position and the provided default ask the feature where they ran
+these.
+
+- `Postgres` reads the live generated-column edges of every table the plan
+  retypes or drops a column of, orders the retype or drop after the change that
+  releases it (DEC-1316.1), and returns how many changes moved.
+- `Mssql` and `Sqlite` move nothing and read nothing: no generated column exists
+  in their models.
+- `Absent` refuses a plan that retypes or drops a column, because the columns
+  that read one are in the catalog, and moves nothing otherwise. It is the
+  provided default position's refusal, moved from it and naming the engine as
+  every `Absent` does ([DEC-2798.19](#dec-2798-19)).
+
+SQL Server and SQLite answer for themselves instead of naming `Absent`, because
+they already hold answers to the check with their own words, and `Absent`'s
+release order would refuse a valid column drop. Their catalog-order positions
+have no such step and ask for none, so an engine that gains a generated column
+must write its release in its answer and call it from its position.
+
+`PlanSession::order_by_catalog` stays a position. The carried name facts are
+checked after the release order, as before, and stay in the session for the
+module that will hold them. The default position asks, in the order it refused
+in: the generated inputs, the computed columns, then the names.
+
+The identity and expression helpers the check and the release order both stand
+on (`changed_column`, `stored_column`, `release_of`, `reused` and `unreleased`)
+stay beside the engine seam. Their production users are now all in the module;
+they stay where they are until a later change has a reason to move them. One
+`release_of` answers both, so the check and the order agree on what releases an
+input.
+
+The release order keeps no evidence: what it settles is the plan itself.
