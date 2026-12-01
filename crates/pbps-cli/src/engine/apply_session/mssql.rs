@@ -24,9 +24,6 @@ impl ApplySession for pbps_mssql::Mssql {
         prove_tables_absent(conn, missing).await?;
         absent_roles(conn, missing_roles).await
     }
-    fn rebuild_mode(&self, changes: &ChangeSet, staged: bool) -> anyhow::Result<()> {
-        plan_session::mssql::require_transactional_rebuilds(changes, staged)
-    }
     /// Every rename in a plan, as the objects they are renamed *from* — the name
     /// the catalog still knows them by. A module rename is a drop plus a create,
     /// and SQL Server asks the drop side through the rename-impact query.
@@ -94,17 +91,6 @@ impl ApplySession for pbps_mssql::Mssql {
         observed: &[TableName],
     ) -> anyhow::Result<Vec<TableName>> {
         Ok(pbps_mssql::catalog::matching_table_names(conn, wanted, observed).await?)
-    }
-    /// The lock-and-recertify window belongs to PostgreSQL's rebuild, which
-    /// reads a dependency closure from its catalog; this engine has none.
-    async fn rebuild_window(
-        &self,
-        _conn: &mut Conn,
-        _admission: &RoutineAdmission,
-        _before: pbps_diff::Side<'_>,
-        _changes: &ChangeSet,
-    ) -> anyhow::Result<()> {
-        Ok(())
     }
     async fn check_module_dependency_facts(
         &self,

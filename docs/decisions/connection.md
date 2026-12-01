@@ -2384,3 +2384,56 @@ no engine variation, and would go straight back into `pins.rs`, which is a
 framework for a single case. `pins.rs` keeps the orchestration: the order of the
 checks, the digests and the comparisons. This is the module
 [DEC-2798.36](#dec-2798-36) left the routine reads to.
+
+<a id="dec-2798-38"></a>
+
+**DEC-2798.38. Table rebuilds answer through `engine::features::Features`, and
+the staging gate stays one neutral position (#2798).**
+`ApplySession::rebuild_mode`, `ApplySession::rebuild_window` and
+`PlanSession::require_transactional_rebuilds` leave the session traits. The
+apply transaction's opening, the three schedules and the staging gate call the
+feature functions at the same positions.
+
+- `table_rebuilds` (`TableRebuilds`) has a `Postgres` implementation that
+  refuses a staged rebuild, expands a partitioned-table rebuild inside the
+  planning transaction, and locks and recertifies its source as apply's
+  transaction opens. Only PostgreSQL declares `PRESENT = true`.
+- `Mssql` refuses a staged rebuild in the same words, refuses to expand one, and
+  has no window to hold.
+- `Sqlite` refuses a rebuild staged or not, refuses to expand one, and refuses
+  one at the window, in its own words.
+- `has_partition_rebuild` is the one predicate for the gate, the window and the
+  three engines' schedules. Routing stays in each schedule, which asks for the
+  expansion only for a plan that holds a rebuild. The default schedule keeps its
+  own refusal.
+
+The module has no `Absent`: SQL Server and SQLite differ in words and in what
+they refuse. It keeps no evidence: the rebuild's verification stays in
+PostgreSQL's planning state and in the neutral `Ordered` that finishes the plan.
+
+The staging gate is one function for every engine,
+`engine::require_transactional_rebuilds`, which apply calls over the saved plan
+and planning calls twice. It was a trait method of each session, with one
+function per engine behind both. It asks, in the order a plan met the refusals
+in:
+
+1. `table_rebuilds`, whether the plan's table rebuild may run as the plan will;
+2. `module_replacement`, whether a replaced module may run staged;
+3. then, in its own body, it refuses a staged revoke of a routine's `PUBLIC`
+   execution, which would leave the routine open between two commits
+   (DECISIONS 517).
+
+It stays a neutral position because it holds three capabilities: the first two
+differ by engine and belong to features, and the revoke refusal is the same for
+every engine and no feature owns it yet.
+
+`module_replacement` ([DEC-2798.21](#dec-2798-21)) gains the second answer.
+PostgreSQL refuses a staged module rebuild, SQL Server passes it because
+`CREATE OR ALTER` keeps the module's state, and SQLite refuses a staged trigger
+replacement and then a staged view replacement. Its `Absent` refuses a staged
+module rebuild in the words of the removed trait default, naming the engine as
+every `Absent` does ([DEC-2798.19](#dec-2798-19)).
+
+`PlanSession::refuse_occupied_relation_names` stays on its trait, for the module
+that will read the target's names, because it asks whether a name the plan
+creates is in use and nothing about a rebuild.

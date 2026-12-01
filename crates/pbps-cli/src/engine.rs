@@ -1899,6 +1899,208 @@ fn rebuilt_modules(
         .collect()
 }
 
+/// Refuses a plan whose rebuilds need the transaction a staged run does not
+/// have. Planning asks once before the planning transaction opens, over the
+/// plan as given, and again after the passes, over what the dependents added (a
+/// rebuild the plan now synthesizes needs the transaction as much as one it was
+/// given); apply asks of the saved plan.
+///
+/// One gate for every engine. The order of its three refusals is the order a
+/// plan met them in: the table rebuild, the module replacement, then the revoke
+/// that closes a routine. The features answer the first two. The revoke is the
+/// same for every engine and no feature owns it, so it is here.
+pub(crate) fn require_transactional_rebuilds<E: Features>(
+    dialect: &E,
+    changes: &ChangeSet,
+    staged: bool,
+) -> anyhow::Result<()> {
+    features::table_rebuilds::require_transactional(dialect, changes, staged)?;
+    features::module_replacement::require_transactional(dialect, changes, staged)?;
+    // The `CREATE` and the revoke that closes the routine are two statements,
+    // and a staged run commits each one on its own (DECISIONS 517). Between
+    // those two commits the routine is visible to the whole cluster holding
+    // this engine's default `EXECUTE` to `PUBLIC` — and the revoke sorts with
+    // the grants, after every row the plan writes, so the window is the rest
+    // of the plan rather than an instant. A `SECURITY DEFINER` routine open
+    // for that long is the exposure this revoke exists to prevent, so the
+    // plan is refused rather than run with a gap in it.
+    let closes: Vec<String> = changes
+        .changes
+        .iter()
+        .filter_map(|p| {
+            // Only the half whose window is an over-exposure. `Kept`
+            // writes a `GRANT` of its own, but the state between its
+            // `CREATE` and that grant is a routine *less* reachable than the
+            // declaration asks for — a caller sees a permission error, not
+            // somebody else's privileges — so staging it is merely slow.
+            if let pbps_model::Change::Permission(pbps_model::GrantChange::PublicExecution {
+                routine,
+                access: pbps_model::PublicAccess::Revoked,
+                ..
+            }) = &p.change
+            {
+                Some(routine.shown().to_string())
+            } else {
+                None
+            }
+        })
+        .collect();
+    if staged && !closes.is_empty() {
+        anyhow::bail!(
+            "a staged run commits each statement on its own, so {} would stay executable by \
+             every principal in the cluster between its `CREATE` and the revoke that closes it \
+             (DECISIONS 517): {}.\nRemove --staged and plan again, or declare \
+             `public_execute: true` on the routines that are meant to stay open",
+            if closes.len() == 1 {
+                "1 routine".to_owned()
+            } else {
+                format!("{} routines", closes.len())
+            },
+            closes.join(", ")
+        );
+    }
+    Ok(())
+}
+
+/// The staging gate's order, through each engine's whole gate.
+#[cfg(test)]
+mod staging_gate_tests {
+    use super::*;
+    use pbps_model::{
+        Change, GrantChange, Module, ModuleChange, ModuleId, ModuleKind, PartitionChange,
+        PlannedChange, PublicAccess, Rebuild, RebuildIdentities, RebuildPartitionedTable,
+        RoutineOrigin, Uid, UidKind,
+    };
+
+    const REBUILD: &str = "table rebuild requires transactional mode; --staged is unsupported";
+    const SQLITE_REBUILD: &str = "SQLite does not support partitioned-table rebuilds";
+    const POSTGRES_MODULE: &str = "PostgreSQL module rebuilds require a transaction to preserve their catalog state (ADR-0009 §3); remove --staged and plan again";
+    const SQLITE_TRIGGER: &str = "SQLite replaces the trigger `main.t.g` with DROP TRIGGER and CREATE TRIGGER, so a staged run would commit with the trigger absent, and writes would run without it; SQLite runs DDL in a transaction, so apply without --staged";
+    const SQLITE_VIEW: &str = "SQLite replaces a view with DROP VIEW and CREATE VIEW, so a staged run would leave the view absent between two commits; SQLite runs DDL in a transaction, so apply without --staged";
+    const REVOKE: &str = "a staged run commits each statement on its own, so 1 routine would stay executable by every principal in the cluster between its `CREATE` and the revoke that closes it (DECISIONS 517): app.f(integer).\nRemove --staged and plan again, or declare `public_execute: true` on the routines that are meant to stay open";
+
+    fn rebuild() -> Change {
+        let identities = || RebuildIdentities {
+            tables: BTreeMap::new(),
+            columns: BTreeMap::new(),
+        };
+        Change::Partition(PartitionChange::RebuildPartitionedTable(Box::new(
+            RebuildPartitionedTable {
+                table: TableName::new("app", "p"),
+                intent: Rebuild {
+                    source: identities(),
+                    replacement: identities(),
+                    replacement_root: Uid::derived(UidKind::Table, "app.p_new", 0),
+                    continues: BTreeMap::new(),
+                    target_checksum: "0".repeat(64),
+                    max_rows: 0,
+                    allowed_at: "2026-01-01T00:00:00Z".into(),
+                    reason: pbps_model::Reason::new("test").expect("reason"),
+                    operator: "test".into(),
+                    types: BTreeMap::new(),
+                    conversions: BTreeMap::new(),
+                    exclusions: BTreeMap::new(),
+                },
+                earlier: Vec::new(),
+                before: BTreeMap::new(),
+                after: BTreeMap::new(),
+            },
+        )))
+    }
+
+    fn altered(id: ModuleId, kind: ModuleKind) -> Change {
+        Change::Module(ModuleChange::AlterModule {
+            id,
+            module: Box::new(Module {
+                kind,
+                description: None,
+                definition: "SELECT 1".into(),
+                options: Default::default(),
+            }),
+        })
+    }
+
+    fn view() -> Change {
+        let id = ModuleId::Named(TableName::new("main", "v"));
+        altered(id, ModuleKind::View)
+    }
+
+    fn trigger() -> Change {
+        let id = ModuleId::Trigger {
+            on: TableName::new("main", "t"),
+            name: "g".into(),
+        };
+        altered(id, ModuleKind::Trigger)
+    }
+
+    fn revoke() -> Change {
+        Change::Permission(GrantChange::PublicExecution {
+            routine: "app.f(integer)".parse().expect("a routine id"),
+            access: PublicAccess::Revoked,
+            origin: RoutineOrigin::Created,
+        })
+    }
+
+    /// The gate's refusal of a plan holding `changes`, if it refuses one.
+    fn gate<E: Features>(dialect: &E, changes: &[Change], staged: bool) -> Option<String> {
+        let changes = ChangeSet {
+            changes: changes.iter().cloned().map(PlannedChange::new).collect(),
+        };
+        require_transactional_rebuilds(dialect, &changes, staged)
+            .err()
+            .map(|e| e.to_string())
+    }
+
+    #[test]
+    fn postgres_refuses_the_rebuild_then_the_module_then_the_revoke() {
+        let postgres = pbps_pg::Postgres::new();
+        let all = [revoke(), view(), rebuild()];
+        assert_eq!(gate(&postgres, &all, true).as_deref(), Some(REBUILD));
+        assert_eq!(
+            gate(&postgres, &all[..2], true).as_deref(),
+            Some(POSTGRES_MODULE)
+        );
+        assert_eq!(gate(&postgres, &all[..1], true).as_deref(), Some(REVOKE));
+        // Negative: nothing is refused unstaged, or of an empty plan.
+        assert_eq!(gate(&postgres, &all, false), None);
+        assert_eq!(gate(&postgres, &[], true), None);
+    }
+
+    #[test]
+    fn sql_server_refuses_the_rebuild_then_the_revoke_and_passes_a_module() {
+        let all = [revoke(), view(), rebuild()];
+        let mssql = pbps_mssql::Mssql;
+        assert_eq!(gate(&mssql, &all, true).as_deref(), Some(REBUILD));
+        assert_eq!(gate(&mssql, &all[..2], true).as_deref(), Some(REVOKE));
+        // Negative: a replaced module alone passes, and so does an unstaged plan.
+        assert_eq!(gate(&mssql, &[view(), trigger()], true), None);
+        assert_eq!(gate(&mssql, &all, false), None);
+        assert_eq!(gate(&mssql, &[], true), None);
+    }
+
+    #[test]
+    fn sqlite_refuses_the_rebuild_then_the_trigger_the_view_and_the_revoke() {
+        let sqlite = pbps_sqlite::dialect::Sqlite::default();
+        let all = [revoke(), view(), trigger(), rebuild()];
+        for staged in [true, false] {
+            assert_eq!(
+                gate(&sqlite, &all, staged).as_deref(),
+                Some(SQLITE_REBUILD),
+                "staged={staged}"
+            );
+        }
+        assert_eq!(
+            gate(&sqlite, &all[..3], true).as_deref(),
+            Some(SQLITE_TRIGGER)
+        );
+        assert_eq!(gate(&sqlite, &all[..2], true).as_deref(), Some(SQLITE_VIEW));
+        assert_eq!(gate(&sqlite, &all[..1], true).as_deref(), Some(REVOKE));
+        // Negative: without a rebuild an unstaged plan passes.
+        assert_eq!(gate(&sqlite, &all[..3], false), None);
+        assert_eq!(gate(&sqlite, &[], true), None);
+    }
+}
+
 /// The routines a set of changes creates or replaces, with the kind each
 /// will have: what [`features::definer_safety::refuse_unsafe_definers`] reads back.
 pub fn written_routines(
@@ -3439,9 +3641,10 @@ mod tests {
             rebuilt_modules(&cs)[&id],
             (ModuleKind::View, ModuleKind::Function)
         );
-        assert!(plan_session::mssql::require_transactional_rebuilds(&cs, true).is_ok());
-        assert!(plan_session::postgres::require_transactional_rebuilds(&cs, true).is_err());
-        assert!(plan_session::postgres::require_transactional_rebuilds(&cs, false).is_ok());
+        let postgres = pbps_pg::Postgres::new();
+        assert!(require_transactional_rebuilds(&pbps_mssql::Mssql, &cs, true).is_ok());
+        assert!(require_transactional_rebuilds(&postgres, &cs, true).is_err());
+        assert!(require_transactional_rebuilds(&postgres, &cs, false).is_ok());
     }
 
     /// The `CREATE` and the revoke that closes the routine are two statements,
@@ -3462,16 +3665,18 @@ mod tests {
                 origin: pbps_model::RoutineOrigin::Created,
             },
         )));
-        for require_transactional_rebuilds in [
-            plan_session::postgres::require_transactional_rebuilds,
-            plan_session::mssql::require_transactional_rebuilds,
+        let postgres = pbps_pg::Postgres::new();
+        for [staged, unstaged] in [
+            [true, false].map(|staged| require_transactional_rebuilds(&postgres, &cs, staged)),
+            [true, false]
+                .map(|staged| require_transactional_rebuilds(&pbps_mssql::Mssql, &cs, staged)),
         ] {
-            let e = require_transactional_rebuilds(&cs, true)
+            let e = staged
                 .expect_err("a staged run leaves the routine open")
                 .to_string();
             assert!(e.contains("app.f(integer)"), "{e}");
             assert!(e.contains("public_execute: true"), "{e}");
-            assert!(require_transactional_rebuilds(&cs, false).is_ok());
+            assert!(unstaged.is_ok());
         }
 
         // The other decision's window leaves the routine closed rather than
@@ -3484,7 +3689,7 @@ mod tests {
                 origin: pbps_model::RoutineOrigin::Created,
             },
         )));
-        assert!(plan_session::postgres::require_transactional_rebuilds(&kept, true).is_ok());
+        assert!(require_transactional_rebuilds(&postgres, &kept, true).is_ok());
     }
 
     /// The routine the refusal names is the plan's, and its name may hold a
@@ -3503,7 +3708,7 @@ mod tests {
                     origin: pbps_model::RoutineOrigin::Created,
                 },
             )));
-            plan_session::postgres::require_transactional_rebuilds(&cs, true)
+            require_transactional_rebuilds(&pbps_pg::Postgres::new(), &cs, true)
                 .expect_err("a staged run leaves the routine open")
                 .to_string()
         };

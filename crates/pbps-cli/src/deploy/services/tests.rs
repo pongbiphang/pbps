@@ -310,3 +310,77 @@ fn connected_planning_and_apply_use_in_memory_inputs_without_a_plan_file() {
     }
     assert!(failures.is_empty(), "failed on {failures:?}");
 }
+
+/// Apply asks the staging gate of the saved plan before it connects (#2798):
+/// the target here is a file that does not exist, so a plan the gate passes
+/// fails on the connection instead.
+#[test]
+fn apply_refuses_a_staged_view_replacement_before_it_connects() {
+    let missing = std::env::temp_dir().join(format!(
+        "pbps-services2798-{}/missing.db",
+        std::process::id()
+    ));
+    let config =
+        pbps_config::Config::parse("dialect: sqlite\n", Path::new("pbps.yml")).expect("config");
+    let project = Project {
+        root: PathBuf::from("."),
+        config,
+    };
+    let target = crate::db::target_from_connection(
+        missing.to_str().expect("a UTF-8 path"),
+        pbps_db::Driver::Sqlite,
+    );
+    let selected = crate::dialect(&project).unwrap();
+    let view = pbps_model::Change::Module(pbps_model::ModuleChange::AlterModule {
+        id: pbps_model::ModuleId::Named(pbps_model::TableName::new("main", "v")),
+        module: Box::new(pbps_model::Module {
+            kind: pbps_model::ModuleKind::View,
+            description: None,
+            definition: "SELECT 1".into(),
+            options: Default::default(),
+        }),
+    });
+    let refusal = |mode: pbps_model::PlanMode| {
+        let mut plan = pbps_model::SavedPlan::new(
+            pbps_model::PlanOrigin::Database,
+            "sqlite",
+            "2026-01-01T00:00:00Z",
+            pbps_model::PlanBaseline {
+                description: "missing.db".into(),
+                checksum: "0".repeat(64),
+                database_collation: None,
+                time_zone: None,
+            },
+            pbps_model::ChangeSet {
+                changes: vec![pbps_model::PlannedChange::new(view.clone())],
+            },
+            IdsFile::default(),
+        );
+        plan.mode = mode;
+        let checksum = plan.wire_fingerprint();
+        let request = crate::deploy::ApplyRequest {
+            plan_path: Path::new("an in-memory artifact"),
+            approved_checksum: &checksum,
+            allow: &Default::default(),
+            staged: mode.is_staged(),
+            resume: false,
+        };
+        apply_identified(
+            &project, &target, &request, &plan, &checksum, &selected, "fixture",
+        )
+        .err()
+        .expect("nothing here can be applied")
+        .to_string()
+    };
+    assert_eq!(
+        refusal(pbps_model::PlanMode::Staged),
+        "SQLite replaces a view with DROP VIEW and CREATE VIEW, so a staged run would leave \
+         the view absent between two commits; SQLite runs DDL in a transaction, so apply \
+         without --staged"
+    );
+    // Negative: the same plan, transactional, passes the gate.
+    assert_eq!(
+        refusal(pbps_model::PlanMode::Transactional),
+        "cannot connect to the database"
+    );
+}

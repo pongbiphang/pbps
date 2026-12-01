@@ -386,24 +386,6 @@ pub(crate) trait PlanSession: Features {
         defaults::occupied_relation_names(self.name(), changes)
     }
 
-    /// Refuses a plan whose rebuilds need the transaction a staged run does
-    /// not have. Asked once before the planning transaction opens, over the
-    /// plan as given, and again after the passes, over what the dependents
-    /// added (a rebuild the plan now synthesizes needs the transaction as
-    /// much as one it was given).
-    ///
-    /// The table rebuild and the closing `PUBLIC` revoke are refused for every
-    /// engine; the default also refuses a staged module rebuild, because the
-    /// engine has no step that preserves a replaced module's catalog state
-    /// across commits.
-    fn require_transactional_rebuilds(
-        &self,
-        changes: &ChangeSet,
-        staged: bool,
-    ) -> anyhow::Result<()> {
-        defaults::transactional_rebuilds(self.name(), changes, staged)
-    }
-
     /// Reads the target's names in the planning transaction, orders the
     /// moves the plan carries after what holds their names, and refuses what
     /// is left: the names the plan creates or takes, an `UNLOGGED` partition
@@ -975,88 +957,6 @@ pub(crate) mod defaults {
         (declarations, read)
     }
 
-    /// The refusals every engine makes of a staged run, with `module_check`
-    /// between the first and the last: the order of the three is the order a
-    /// plan met them in. A table rebuild and the revoke that closes a routine
-    /// are the same for every engine; whether a replaced module keeps its
-    /// catalog state across the commits of a staged run is the engine's.
-    pub(in crate::engine) fn staged_rebuilds(
-        changes: &ChangeSet,
-        staged: bool,
-        module_check: impl FnOnce() -> anyhow::Result<()>,
-    ) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            !staged
-                || !changes.changes.iter().any(|p| matches!(
-                    p.change,
-                    pbps_model::Change::Partition(
-                        pbps_model::PartitionChange::RebuildPartitionedTable(_)
-                    )
-                )),
-            "table rebuild requires transactional mode; --staged is unsupported"
-        );
-        module_check()?;
-        // The `CREATE` and the revoke that closes the routine are two statements,
-        // and a staged run commits each one on its own (DECISIONS 517). Between
-        // those two commits the routine is visible to the whole cluster holding
-        // this engine's default `EXECUTE` to `PUBLIC` — and the revoke sorts with
-        // the grants, after every row the plan writes, so the window is the rest
-        // of the plan rather than an instant. A `SECURITY DEFINER` routine open
-        // for that long is the exposure this revoke exists to prevent, so the
-        // plan is refused rather than run with a gap in it.
-        let closes: Vec<String> = changes
-            .changes
-            .iter()
-            .filter_map(|p| {
-                // Only the half whose window is an over-exposure. `Kept`
-                // writes a `GRANT` of its own, but the state between its
-                // `CREATE` and that grant is a routine *less* reachable than the
-                // declaration asks for — a caller sees a permission error, not
-                // somebody else's privileges — so staging it is merely slow.
-                if let pbps_model::Change::Permission(pbps_model::GrantChange::PublicExecution {
-                    routine,
-                    access: pbps_model::PublicAccess::Revoked,
-                    ..
-                }) = &p.change
-                {
-                    Some(routine.shown().to_string())
-                } else {
-                    None
-                }
-            })
-            .collect();
-        if staged && !closes.is_empty() {
-            anyhow::bail!(
-                "a staged run commits each statement on its own, so {} would stay executable by \
-                 every principal in the cluster between its `CREATE` and the revoke that closes it \
-                 (DECISIONS 517): {}.\nRemove --staged and plan again, or declare \
-                 `public_execute: true` on the routines that are meant to stay open",
-                if closes.len() == 1 {
-                    "1 routine".to_owned()
-                } else {
-                    format!("{} routines", closes.len())
-                },
-                closes.join(", ")
-            );
-        }
-        Ok(())
-    }
-
-    pub(crate) fn transactional_rebuilds(
-        engine: &str,
-        changes: &ChangeSet,
-        staged: bool,
-    ) -> anyhow::Result<()> {
-        staged_rebuilds(changes, staged, || {
-            anyhow::ensure!(
-                !staged || rebuilt_modules(changes).is_empty(),
-                "{engine} has no step that keeps a replaced module's catalog state across the \
-                 commits of a staged run; remove --staged and plan again"
-            );
-            Ok(())
-        })
-    }
-
     pub(crate) fn catalog_names(engine: &str, changes: &ChangeSet) -> anyhow::Result<()> {
         anyhow::ensure!(
             !names_a_thing(changes),
@@ -1490,42 +1390,6 @@ mod tests {
             },
         )]);
         defaults::catalog_names(THIRD, &changes).unwrap();
-    }
-
-    #[test]
-    fn a_staged_run_is_refused_the_table_rebuild_by_every_engine_and_the_module_rebuild_by_the_default()
-     {
-        defaults::transactional_rebuilds(THIRD, &ChangeSet::default(), true).unwrap();
-        // Not staged: nothing is refused.
-        defaults::transactional_rebuilds(THIRD, &ChangeSet::default(), false).unwrap();
-        // The shared refusals do not depend on the engine's module check.
-        let rebuild = plan(vec![pbps_model::Change::Permission(
-            pbps_model::GrantChange::PublicExecution {
-                routine: "app.f(integer)".parse().expect("a routine id"),
-                access: pbps_model::PublicAccess::Revoked,
-                origin: pbps_model::RoutineOrigin::Created,
-            },
-        )]);
-        let message = refusal(defaults::transactional_rebuilds(THIRD, &rebuild, true));
-        assert!(message.contains("DECISIONS 517"), "{message}");
-        defaults::transactional_rebuilds(THIRD, &rebuild, false).unwrap();
-    }
-
-    #[test]
-    fn the_engines_module_check_sits_between_the_two_shared_refusals() {
-        // The table rebuild is refused before the engine's check runs, and
-        // the engine's check before the closing revoke: the order a plan
-        // met them in.
-        let mut asked = false;
-        let rebuild = plan(vec![]);
-        defaults::staged_rebuilds(&rebuild, true, || {
-            asked = true;
-            Ok(())
-        })
-        .unwrap();
-        assert!(asked);
-        let refused = defaults::staged_rebuilds(&rebuild, true, || anyhow::bail!("module check"));
-        assert_eq!(refusal(refused), "module check");
     }
 
     #[test]

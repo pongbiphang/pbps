@@ -1072,7 +1072,7 @@ pub(super) async fn plan_db_selected(
             &managed.unmanaged_relations,
             &target.label,
         )?;
-        dialect.require_transactional_rebuilds(&cs, staged)?;
+        crate::engine::require_transactional_rebuilds(&dialect, &cs, staged)?;
         // The one admission rule of every site that runs code the plan holds
         // (DEC-2563.2). Review admits routines into it as the sites vet; the plan
         // shows and pins them when it seals.
@@ -1221,7 +1221,7 @@ pub(super) async fn plan_db_selected(
         }
         // Again, over what the dependents added: a rebuild the plan now
         // synthesizes needs the transaction as much as one it was given.
-        dialect.require_transactional_rebuilds(&cs, staged)?;
+        crate::engine::require_transactional_rebuilds(&dialect, &cs, staged)?;
 
         // The keys were matched to the rows under the type the key column has
         // now (71); a plan that changes that type would carry the mapping

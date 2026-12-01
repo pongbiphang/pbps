@@ -23,15 +23,6 @@ pub(in crate::engine) fn refuse_if(cond: bool, why: &str) -> anyhow::Result<()> 
     Ok(())
 }
 
-fn has_partition_rebuild(changes: &ChangeSet) -> bool {
-    has_change(changes, |c| {
-        matches!(
-            c,
-            Change::Partition(pbps_model::PartitionChange::RebuildPartitionedTable(_))
-        )
-    })
-}
-
 impl ApplySession for Sqlite {
     type State = Transaction<Self>;
     /// Trivial state accessor: returns the neutral transaction evidence.
@@ -41,12 +32,6 @@ impl ApplySession for Sqlite {
     /// Trivial state accessor: returns the neutral transaction evidence.
     fn evidence<'s>(&self, state: &'s Self::State) -> &'s Transaction<Self> {
         state
-    }
-    /// Does not exist on this engine (partitioned-table rebuilds) plus
-    /// SQLite's staged-view-edit refusal: delegates to the helper shared with
-    /// [`PlanSession::require_transactional_rebuilds`].
-    fn rebuild_mode(&self, changes: &ChangeSet, staged: bool) -> anyhow::Result<()> {
-        plan_session::sqlite::require_transactional_rebuilds(changes, staged)
     }
     /// Exists in `pbps-db` already: builds `RenameTarget::Table` and
     /// `RenameTarget::Column` in first-occurrence order using stored names
@@ -196,20 +181,6 @@ impl ApplySession for Sqlite {
             })
             .cloned()
             .collect())
-    }
-    /// Does not exist on this engine: SQLite has no partitioned-table rebuild
-    /// window; refuses if a plan carries one.
-    async fn rebuild_window(
-        &self,
-        _conn: &mut Conn,
-        _admission: &RoutineAdmission,
-        _before: pbps_diff::Side<'_>,
-        changes: &ChangeSet,
-    ) -> anyhow::Result<()> {
-        refuse_if(
-            has_partition_rebuild(changes),
-            "SQLite does not support partitioned-table rebuilds",
-        )
     }
     /// Reads `main.sqlite_schema` inside the apply's open transaction and
     /// checks every view and trigger that may read a view dropped or replaced
@@ -850,10 +821,10 @@ mod tests {
                 },
             ))],
         };
-        dialect
-            .rebuild_mode(&alter_view, false)
+        crate::engine::require_transactional_rebuilds(&dialect, &alter_view, false)
             .expect("transactional ok");
-        let staged_err = dialect.rebuild_mode(&alter_view, true).unwrap_err();
+        let staged_err =
+            crate::engine::require_transactional_rebuilds(&dialect, &alter_view, true).unwrap_err();
         assert!(staged_err.to_string().contains("SQLite"), "{staged_err}");
     }
 
