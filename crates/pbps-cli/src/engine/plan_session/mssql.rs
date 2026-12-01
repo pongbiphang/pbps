@@ -430,19 +430,6 @@ impl PlanSession for pbps_mssql::Mssql {
         features::type_rebuilds::read_type_hints(self, conn, base, recorded_ids, hints).await
     }
 
-    /// SQL Server's namespace is asked after the passes of the connected
-    /// plan instead, with the walk that also orders it (#1077).
-    fn refuse_occupied_relation_names(
-        &self,
-        _changes: &ChangeSet,
-        _scoped: &pbps_diff::Scoped,
-        _unreadable: &[(pbps_db::catalog::LimitationTarget, String)],
-        _unmanaged_relations: &[TableName],
-        _label: &str,
-    ) -> anyhow::Result<()> {
-        Ok(())
-    }
-
     /// SQL Server has no `UNLOGGED` table and no relation namespace this
     /// position reads: its names are walked once the plan is ordered
     /// ([`Self::order_by_catalog`]).

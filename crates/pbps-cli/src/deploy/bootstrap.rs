@@ -6,7 +6,7 @@ use crate::engine::ApplySession as _;
 use crate::engine::PlanSession as _;
 use crate::engine::features::{
     cluster_roles, column_collations, definer_safety, filegroups, grant_safety, permission_support,
-    system_versioning, type_pin_replay, type_prerequisites,
+    system_versioning, target_names, type_pin_replay, type_prerequisites,
 };
 use pbps_diff::order::finish;
 
@@ -539,7 +539,8 @@ pub(super) async fn bootstrap_async(
                 {
                     Box::pin(async {
                         let mut conn = db::connect(target).await?;
-                        let holders = dialect.key_name_holders(&mut conn, &prefixes).await?;
+                        let holders =
+                            target_names::key_name_holders(&dialect, &mut conn, &prefixes).await?;
                         for name in crate::dependents::names_a_later_relation(
                             cs,
                             dialect.as_ref(),
@@ -547,7 +548,8 @@ pub(super) async fn bootstrap_async(
                             &Schema::default(),
                         ) {
                             if name.searched.is_empty()
-                                || !dialect.later_name_resolves(&mut conn, &name).await?
+                                || !target_names::later_name_resolves(&dialect, &mut conn, &name)
+                                    .await?
                             {
                                 refused.push(name);
                             }

@@ -33,6 +33,7 @@ pub(crate) mod staged_attach;
 pub(crate) mod system_versioning;
 pub(crate) mod table_expressions;
 pub(crate) mod table_rebuilds;
+pub(crate) mod target_names;
 pub(crate) mod type_pin_replay;
 pub(crate) mod type_prerequisites;
 pub(crate) mod type_rebuilds;
@@ -79,6 +80,7 @@ pub(crate) trait Features:
     type ServerVerdict: server_verdict::Feature<Self>;
     type ValueSpellings: value_spellings::Feature<Self>;
     type OperationalCost: operational_cost::Feature<Self>;
+    type TargetNames: target_names::Feature<Self>;
 }
 
 impl Features for pbps_pg::Postgres {
@@ -114,6 +116,7 @@ impl Features for pbps_pg::Postgres {
     type ServerVerdict = server_verdict::Postgres;
     type ValueSpellings = value_spellings::Postgres;
     type OperationalCost = operational_cost::Postgres;
+    type TargetNames = target_names::Postgres;
 }
 
 impl Features for pbps_mssql::Mssql {
@@ -149,6 +152,7 @@ impl Features for pbps_mssql::Mssql {
     type ServerVerdict = server_verdict::Mssql;
     type ValueSpellings = value_spellings::Mssql;
     type OperationalCost = operational_cost::Mssql;
+    type TargetNames = target_names::Mssql;
 }
 
 impl Features for pbps_sqlite::dialect::Sqlite {
@@ -184,4 +188,5 @@ impl Features for pbps_sqlite::dialect::Sqlite {
     type ServerVerdict = server_verdict::Sqlite;
     type ValueSpellings = value_spellings::Sqlite;
     type OperationalCost = operational_cost::Absent;
+    type TargetNames = target_names::Sqlite;
 }

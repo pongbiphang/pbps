@@ -29,29 +29,6 @@ pub(crate) struct PlanState {
     admission: RoutineAdmission,
 }
 
-impl From<pbps_pg::catalog::KeyNameHolder> for crate::dependents::KeyNameHolder {
-    fn from(held: pbps_pg::catalog::KeyNameHolder) -> Self {
-        let pbps_pg::catalog::KeyNameHolder {
-            name,
-            owner,
-            primary_key,
-            constraint,
-            trigger,
-            parent_trigger,
-            clones_to_partitions,
-        } = held;
-        Self {
-            name,
-            owner,
-            primary_key,
-            constraint,
-            trigger,
-            parent_trigger,
-            clones_to_partitions,
-        }
-    }
-}
-
 impl AsRef<RoutineAdmission> for PlanState {
     fn as_ref(&self) -> &RoutineAdmission {
         &self.admission
@@ -62,134 +39,6 @@ impl AsMut<RoutineAdmission> for PlanState {
     fn as_mut(&mut self) -> &mut RoutineAdmission {
         &mut self.admission
     }
-}
-
-/// Refuses a name this plan creates that a PostgreSQL relation-namespace
-/// entry outside the catalog inventory already holds (#951). SQL Server's
-/// `sys.objects` walk also orders the plan, so it runs after every pass that
-/// changes the plan: [`order_created_object_names`]. On PostgreSQL it first
-/// orders a cross-schema rename after the rename that moves a carried
-/// object's holder away (#1767, DEC-1957.2). What it read is returned, for
-/// [`NameFacts::order_and_refuse`] again once the module passes, which may
-/// plan the revision afresh in the differ's order, have run.
-/// Type occupants are retained here and refused only by that settled replay.
-#[allow(clippy::wildcard_enum_match_arm)] // Only type creators/renames add pg_type queries.
-pub(in crate::engine) async fn refuse_created_name_occupants<S: Clone>(
-    conn: &mut Conn,
-    cs: &mut PlanningPlan<S>,
-    label: &str,
-    plan: Planned<'_>,
-) -> anyhow::Result<NameFacts> {
-    // The names it creates, and those its table renames take on
-    // their way (#1785 review).
-    let mut asked = crate::deploy::created_relation_names(cs);
-    asked.extend(crate::deploy::rename_claims(cs));
-    let mut owners = crate::deploy::transferred_tables(cs);
-    let mut detach_releases = std::collections::BTreeMap::new();
-    let mut detach_retained = std::collections::BTreeMap::new();
-    for change in &cs.changes {
-        if let pbps_model::Change::Partition(pbps_model::PartitionChange::DetachPartition {
-            uid,
-            parent,
-            names,
-            ..
-        }) = &change.change
-        {
-            let Some(table) = plan.base.ids.tables.get(uid) else {
-                continue;
-            };
-            owners.push(table.clone());
-            let Some(parent) = plan
-                .desired
-                .ids
-                .tables
-                .iter()
-                .find(|(_, name)| *name == parent)
-                .and_then(|(id, _)| plan.base.ids.tables.get(id))
-            else {
-                continue;
-            };
-            // A key no rename can give its declared kind is refused here,
-            // with both constraints named, not at apply (#3142).
-            let crossed = pbps_pg::catalog::crossed_detach_keys(conn, table, parent, names).await?;
-            crate::deploy::refuse_crossed_detach(table, parent, &crossed)?;
-            let clones = pbps_pg::catalog::detach_clone_names(conn, table, parent).await?;
-            let slots = crate::deploy::detach_clone_slots(uid, names, &clones);
-            detach_releases.extend(slots.detach_releases);
-            detach_retained.extend(slots.detach_retained);
-        }
-    }
-    let mut occupants = pbps_pg::catalog::relation_name_occupants(conn, &asked, &owners).await?;
-    // What a cross-schema rename carries lands on names of its own,
-    // which something else may hold there now (#1749), a table or a
-    // view included (#1765).
-    let carried = crate::deploy::carried_names(cs, &occupants);
-    let landing: Vec<TableName> = carried
-        .iter()
-        .filter(|n| !occupants.iter().any(|o| &o.name == *n))
-        .cloned()
-        .collect();
-    for found in pbps_pg::catalog::relation_name_occupants(conn, &landing, &[]).await? {
-        if !occupants.contains(&found) {
-            occupants.push(found);
-        }
-    }
-    let mut at_names = carried;
-    at_names.extend(crate::deploy::rename_claims(cs));
-    at_names.extend(cs.changes.iter().flat_map(|p| {
-        crate::deploy::sequence_names_claimed(&p.change)
-            .into_iter()
-            .map(|(name, _)| name)
-    }));
-    at_names.extend(
-        cs.changes
-            .iter()
-            .filter(|p| {
-                matches!(
-                    p.change,
-                    pbps_model::Change::Partition(
-                        pbps_model::PartitionChange::DetachPartition { .. }
-                    )
-                )
-            })
-            .flat_map(|p| crate::deploy::relation_names_created(&p.change)),
-    );
-    let mut type_names = asked.clone();
-    type_names.extend(cs.changes.iter().flat_map(|p| match &p.change {
-        pbps_model::Change::Type(pbps_model::TypeChange::CreateType { name, .. }) => {
-            vec![TableName::new(name.schema(), name.name())]
-        }
-        pbps_model::Change::Type(pbps_model::TypeChange::RenameType { from, to, .. }) => vec![
-            TableName::new(to.schema(), to.name()),
-            TableName::new(to.schema(), from.name()),
-        ],
-        _ => Vec::new(),
-    }));
-    let type_occupants = pbps_pg::catalog::type_names_at(conn, &type_names)
-        .await?
-        .into_iter()
-        .filter(|name| {
-            !plan.base.schema.tables.contains_key(name)
-                && !plan.base.schema.modules.iter().any(|(id, m)| {
-                    m.kind == pbps_model::ModuleKind::View && id.object_name() == *name
-                })
-                && !plan
-                    .base
-                    .schema
-                    .types
-                    .keys()
-                    .any(|t| t.schema() == name.schema && t.name() == name.name)
-        })
-        .collect();
-    let facts = NameFacts {
-        type_occupants,
-        relations: pbps_pg::catalog::relations_at(conn, &at_names).await?,
-        occupants,
-        detach_releases,
-        detach_retained,
-    };
-    facts.order_relations_and_refuse(cs, label, plan)?;
-    Ok(facts)
 }
 
 /// Refuses an `UNLOGGED` partition this plan creates under a parent that a
@@ -352,7 +201,7 @@ pub(crate) async fn account_for_module_dependents<
         Some(&holders),
         sources.before.schema,
     ) {
-        if !resolves_now(conn, &name).await? {
+        if !features::target_names::Postgres::resolves_now(conn, &name).await? {
             later.push(name);
         }
     }
@@ -561,23 +410,6 @@ impl PlanSession for pbps_pg::Postgres {
         pbps_pg::resolver::facts::read(conn, needed).await.map(Some)
     }
 
-    fn refuse_occupied_relation_names(
-        &self,
-        changes: &ChangeSet,
-        scoped: &pbps_diff::Scoped,
-        unreadable: &[(pbps_db::catalog::LimitationTarget, String)],
-        unmanaged_relations: &[TableName],
-        label: &str,
-    ) -> anyhow::Result<()> {
-        crate::deploy::refuse_occupied_names(
-            changes,
-            scoped,
-            unreadable,
-            unmanaged_relations,
-            label,
-        )
-    }
-
     async fn check_names_against_catalog<S: Clone>(
         &self,
         state: &mut PlanState,
@@ -594,8 +426,15 @@ impl PlanSession for pbps_pg::Postgres {
             desired: frame.written,
             dialect: self,
         };
-        state.name_facts =
-            Some(refuse_created_name_occupants(conn, changes, frame.label, planned).await?);
+        state.name_facts = Some(
+            features::target_names::Postgres::refuse_created_name_occupants(
+                conn,
+                changes,
+                frame.label,
+                planned,
+            )
+            .await?,
+        );
         refuse_unlogged_partition_referencers(conn, changes, frame.written.ids, staged).await?;
         refuse_published_unlogged(conn, changes, frame.written.ids).await?;
         Ok(())
@@ -813,32 +652,12 @@ impl PlanSession for pbps_pg::Postgres {
             temporal: Vec::new(),
         })
     }
-
-    async fn key_name_holders(
-        &self,
-        conn: &mut Conn,
-        prefixes: &[(String, String)],
-    ) -> anyhow::Result<Vec<crate::dependents::KeyNameHolder>> {
-        Ok(pbps_pg::catalog::key_name_holders(conn, prefixes)
-            .await
-            .map_err(|e| anyhow::anyhow!("reading what holds key names: {e}"))?
-            .into_iter()
-            .map(Into::into)
-            .collect())
-    }
-    async fn later_name_resolves(
-        &self,
-        conn: &mut Conn,
-        name: &crate::dependents::LaterName,
-    ) -> anyhow::Result<bool> {
-        resolves_now(conn, name).await
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::plan_session::sqlite::test_support::{TempDb, now};
+    use crate::engine::plan_session::sqlite::test_support::{TempDb, locked_file, now};
     use pbps_model::{
         Change, ColumnChange, PlannedChange, StateKind, StateSnapshot, Table, TableChange, Uid,
         UidKind,
@@ -905,6 +724,78 @@ mod tests {
             beside_default: None,
             moves_at_most: None,
         })
+    }
+
+    /// The catalog-name position's answer for `changes` on a connection that
+    /// is not PostgreSQL's and that no read can use, with whether it kept what
+    /// a name read found.
+    fn catalog_names(changes: Vec<Change>) -> (anyhow::Result<()>, bool) {
+        let (_tmp, _locker, mut conn) = locked_file();
+        let dialect = pbps_pg::Postgres::new();
+        let changes = ChangeSet {
+            changes: changes.into_iter().map(PlannedChange::new).collect(),
+        };
+        let ids = crate::plan_fixture::ids(&changes);
+        let schema = Schema::default();
+        let side = pbps_diff::Side {
+            schema: &schema,
+            ids: &ids,
+        };
+        let hints = pbps_model::Hints::default();
+        let baseline = StateSnapshot::new(
+            StateKind::Baseline,
+            pbps_dialect::Dialect::name(&dialect),
+            schema.clone(),
+            ids.clone(),
+            "test",
+        );
+        let frame = Frame {
+            label: "test.db",
+            recorded: side,
+            written: side,
+            base: side,
+            declared: side,
+            hints: &hints,
+            baseline: &baseline,
+        };
+        let mut state = PlanState::default();
+        let mut plan = pbps_diff::order::propose(changes);
+        let answer = now(
+            dialect.check_names_against_catalog(&mut state, &mut conn, &mut plan, frame, false)
+        );
+        (answer, state.name_facts.is_some())
+    }
+
+    #[test]
+    fn postgres_reads_the_created_names_first_and_keeps_what_it_found() {
+        let unlogged_partition = Change::Table(TableChange::CreateTable {
+            uid: Uid::derived(UidKind::Table, "app.p", 0),
+            name: TableName::new("app", "p"),
+            table: Box::new(Table {
+                unlogged: true,
+                partition_of: Some(pbps_model::PartitionOf {
+                    parent: TableName::new("app", "ev"),
+                    bound: pbps_model::PartitionBound::Default,
+                    columns: Default::default(),
+                }),
+                ..Default::default()
+            }),
+            beside_default: None,
+            moves_at_most: None,
+        });
+        // The created name and the unlogged parent both need a read: the name
+        // read comes first, so its failure carries no unlogged context, and
+        // nothing is kept.
+        let (answer, kept) = catalog_names(vec![unlogged_partition]);
+        let error = format!("{:#}", answer.expect_err("the names are read"));
+        assert!(error.contains(FOREIGN_QUERY), "{error}");
+        assert!(!error.contains("foreign keys"), "{error}");
+        assert!(!kept);
+        // Negative: a plan that creates no name reads nothing, and keeps the
+        // empty answer for the later position to replay.
+        let (answer, kept) = catalog_names(Vec::new());
+        answer.expect("nothing is read");
+        assert!(kept);
     }
 
     #[test]
