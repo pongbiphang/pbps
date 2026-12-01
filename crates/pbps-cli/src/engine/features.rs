@@ -7,6 +7,7 @@
 
 pub(crate) mod cluster_roles;
 pub(crate) mod column_collations;
+pub(crate) mod computed_column_order;
 pub(crate) mod conversions;
 pub(crate) mod cross_database;
 pub(crate) mod data_triggers;
@@ -65,6 +66,7 @@ pub(crate) trait Features:
     type TypePinReplay: type_pin_replay::Feature<Self>;
     type RoutinePins: routine_pins::Feature<Self>;
     type TableRebuilds: table_rebuilds::Feature<Self>;
+    type ComputedColumnOrder: computed_column_order::Feature<Self>;
 }
 
 impl Features for pbps_pg::Postgres {
@@ -93,6 +95,7 @@ impl Features for pbps_pg::Postgres {
     type TypePinReplay = type_pin_replay::Postgres;
     type RoutinePins = routine_pins::Postgres;
     type TableRebuilds = table_rebuilds::Postgres;
+    type ComputedColumnOrder = computed_column_order::Absent;
 }
 
 impl Features for pbps_mssql::Mssql {
@@ -121,6 +124,7 @@ impl Features for pbps_mssql::Mssql {
     type TypePinReplay = type_pin_replay::Mssql;
     type RoutinePins = routine_pins::Mssql;
     type TableRebuilds = table_rebuilds::Mssql;
+    type ComputedColumnOrder = computed_column_order::Mssql;
 }
 
 impl Features for pbps_sqlite::dialect::Sqlite {
@@ -149,4 +153,5 @@ impl Features for pbps_sqlite::dialect::Sqlite {
     type TypePinReplay = type_pin_replay::Sqlite;
     type RoutinePins = routine_pins::Sqlite;
     type TableRebuilds = table_rebuilds::Sqlite;
+    type ComputedColumnOrder = computed_column_order::Absent;
 }

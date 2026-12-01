@@ -763,12 +763,6 @@ impl PlanSession for pbps_pg::Postgres {
         Ok(())
     }
 
-    /// PostgreSQL has no computed-column edges to read, so its are judged by
-    /// the text screen (#1460).
-    fn computed_column_screen(&self) -> pbps_diff::Screen {
-        pbps_diff::Screen::Text
-    }
-
     async fn dependency_facts(
         &self,
         conn: &mut Conn,

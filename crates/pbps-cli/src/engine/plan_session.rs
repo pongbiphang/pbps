@@ -42,8 +42,8 @@
 //!   the engine and the feature, when the plan asks for something the engine
 //!   has no step for; and it answers `not_applicable`, naming the engine, where
 //!   its output is a `connected_checks` row. A position with no neutral value
-//!   (the spelling probe, the schema spellings, the computed-column screen, which
-//!   every plan needs) is required, so an engine that lacks it does not compile.
+//!   (the spelling probe and the schema spellings, which every plan needs) is
+//!   required, so an engine that lacks it does not compile.
 //!   The two engines that exist override every provided method whose behaviour
 //!   or wording differs from the default, so the default texts are reachable
 //!   only by an engine that does not exist yet.
@@ -348,10 +348,6 @@ pub(crate) trait PlanSession: Features {
         features::type_rebuilds::read_type_hints(self, conn, base, recorded_ids, hints).await
     }
 
-    /// How the differ judges a computed column that stands throughout the plan
-    /// (#1460). Required: it applies to every plan, so no value is neutral.
-    fn computed_column_screen(&self) -> pbps_diff::Screen;
-
     /// Reads connected catalog dependency facts for the lightweight binding
     /// assessment (DEC-2987.1). `Ok(None)` means this engine supplies no facts,
     /// keeping the plan-level answer (DEC-1515.1) and every candidate rebuild
@@ -497,17 +493,20 @@ pub(crate) trait PlanSession: Features {
     async fn order_by_catalog<S: Clone>(
         &self,
         _state: &mut Self::State,
-        _conn: &mut Conn,
+        conn: &mut Conn,
         changes: &mut PlanningPlan<S>,
         frame: Frame<'_>,
     ) -> anyhow::Result<Ordered> {
-        defaults::ordering_by_catalog(
-            self.name(),
+        defaults::generated_input_ordering(self.name(), changes)?;
+        features::computed_column_order::order_computed_columns(
             self,
+            conn,
+            changes,
             frame.written.ids,
             frame.declared.schema,
-            changes,
-        )?;
+        )
+        .await?;
+        defaults::name_ordering(self.name(), frame.written.ids, changes)?;
         Ok(Ordered::ordinary(None, Vec::new()))
     }
 
@@ -807,62 +806,6 @@ pub(crate) fn in_contract_order(mut rows: Vec<ConnectedCheck>) -> Vec<ConnectedC
     rows
 }
 
-/// The tables and modules a plan touches that a SQL Server expression edge can
-/// name, under the names the catalog has them by: a computed column, a column
-/// it reads, its table, or a module. The first selection of
-/// `order_computed_by_edges`, shared with the default of
-/// [`PlanSession::order_by_catalog`] so the two cannot select differently; the
-/// step then narrows it to what an edge could refuse or move, which needs the
-/// catalog's answer to know, so the default takes this superset.
-// The complement is every change that touches no object an expression edge
-// can name: a computed column, a column it reads, its table, or a module.
-#[allow(clippy::wildcard_enum_match_arm)]
-pub(in crate::engine) fn computed_edge_objects(
-    names: &pbps_model::plan_names::PlanNames<'_>,
-    cs: &ChangeSet,
-) -> Vec<TableName> {
-    let catalog = |at, table: &TableName| computed_catalog_table(names, table, at);
-    let mut objects: Vec<pbps_model::TableName> = Vec::new();
-    for (at, p) in cs.changes.iter().enumerate() {
-        let touched = match &p.change {
-            pbps_model::Change::Column(pbps_model::ColumnChange::AddComputedColumn {
-                table,
-                ..
-            })
-            | pbps_model::Change::Column(pbps_model::ColumnChange::DropComputedColumn {
-                table,
-                ..
-            })
-            | pbps_model::Change::Column(pbps_model::ColumnChange::RenameColumn {
-                table, ..
-            }) => Some(catalog(at, table)),
-            pbps_model::Change::Table(pbps_model::TableChange::DropTable { name, .. }) => {
-                Some(name.clone())
-            }
-            pbps_model::Change::Column(pbps_model::ColumnChange::DropColumn { column, .. })
-            | pbps_model::Change::Column(pbps_model::ColumnChange::AlterColumnType {
-                column,
-                ..
-            })
-            | pbps_model::Change::Column(pbps_model::ColumnChange::AlterColumnNullability {
-                column,
-                ..
-            }) => Some(catalog(at, &column.table)),
-            pbps_model::Change::Module(pbps_model::ModuleChange::AlterModule { id, .. })
-            | pbps_model::Change::Module(pbps_model::ModuleChange::DropModule { id, .. }) => {
-                Some(id.object_name())
-            }
-            _ => None,
-        };
-        if let Some(object) = touched
-            && !objects.contains(&object)
-        {
-            objects.push(object);
-        }
-    }
-    objects
-}
-
 /// What a provided method answers, as functions of the engine's name.
 ///
 /// Separate from the trait so they can be tested directly (see the module
@@ -988,23 +931,13 @@ pub(crate) mod defaults {
         Ok(())
     }
 
-    /// The passes of [`PlanSession::order_by_catalog`], each refused for what
-    /// its own step selects from the plan:
-    /// - the generated-input release, any column retype or drop
-    ///   (`row_security::column_edit`), because the generated columns that
-    ///   read a column are in the catalog and not always in `declared`;
-    /// - the computed-column edges, the superset the SQL Server step reads
-    ///   edges for (`computed_edge_objects`), and the calls the collation
-    ///   comparison covers (`added_call_spellings`);
-    /// - the name walk, the objects and parents `object_reads` selects, and
-    ///   any module change, which can bind to a name the walk compares
-    ///   (`schema_bound_call_names`) — the narrowest plan-only superset,
-    ///   because what the walk then asks of the catalog decides the rest.
-    pub(crate) fn ordering_by_catalog(
+    /// The pass of [`PlanSession::order_by_catalog`] ahead of the computed
+    /// columns', the generated-input release, refused for what its step selects
+    /// from the plan: any column retype or drop (`row_security::column_edit`),
+    /// because the generated columns that read a column are in the catalog and
+    /// not always in `declared`.
+    pub(crate) fn generated_input_ordering(
         engine: &str,
-        dialect: &dyn pbps_dialect::Dialect,
-        ids: &IdsFile,
-        declared: &Schema,
         changes: &ChangeSet,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
@@ -1014,13 +947,21 @@ pub(crate) mod defaults {
                 .any(|p| crate::row_security::column_edit(&p.change).is_some()),
             "{engine} has no step that orders the retype or drop of a column a generated column reads"
         );
+        Ok(())
+    }
+
+    /// The pass of [`PlanSession::order_by_catalog`] after the computed
+    /// columns', the name walk, refused for what it selects from the plan: the
+    /// objects and parents `object_reads` selects, and any module change, which
+    /// can bind to a name the walk compares (`schema_bound_call_names`) — the
+    /// narrowest plan-only superset, because what the walk then asks of the
+    /// catalog decides the rest.
+    pub(crate) fn name_ordering(
+        engine: &str,
+        ids: &IdsFile,
+        changes: &ChangeSet,
+    ) -> anyhow::Result<()> {
         let names = pbps_model::plan_names::PlanNames::of(&changes.changes, ids)?;
-        anyhow::ensure!(
-            computed_edge_objects(&names, changes).is_empty()
-                && crate::computed_order::added_call_spellings(changes, declared, dialect)
-                    .is_empty(),
-            "{engine} has no step that orders a computed column's dependencies from the catalog"
-        );
         let (created, parents) = crate::deploy::object_reads(changes, &names);
         anyhow::ensure!(
             created.is_empty()
@@ -1529,14 +1470,8 @@ mod tests {
         assert!(message.contains("depends"), "{message}");
     }
 
-    fn ordering(changes: &ChangeSet, declared: &Schema) -> anyhow::Result<()> {
-        defaults::ordering_by_catalog(
-            THIRD,
-            &pbps_pg::Postgres::new(),
-            &crate::plan_fixture::ids(changes),
-            declared,
-            changes,
-        )
+    fn name_ordering(changes: &ChangeSet) -> anyhow::Result<()> {
+        defaults::name_ordering(THIRD, &crate::plan_fixture::ids(changes), changes)
     }
 
     fn retype_plan() -> ChangeSet {
@@ -1562,7 +1497,8 @@ mod tests {
 
     #[test]
     fn the_catalog_ordering_default_passes_an_empty_plan_and_refuses_a_column_edit() {
-        ordering(&ChangeSet::default(), &Schema::default()).unwrap();
+        defaults::generated_input_ordering(THIRD, &ChangeSet::default()).unwrap();
+        name_ordering(&ChangeSet::default()).unwrap();
         // The generated columns that read a column are in the catalog, not
         // necessarily in the declarations: any retype or drop is refused.
         let drop = plan(vec![pbps_model::Change::Column(
@@ -1571,7 +1507,7 @@ mod tests {
                 column: column_ref("a"),
             },
         )]);
-        let message = refusal(ordering(&drop, &Schema::default()));
+        let message = refusal(defaults::generated_input_ordering(THIRD, &drop));
         assert!(
             message.contains(THIRD) && message.contains("generated column"),
             "{message}"
@@ -1584,49 +1520,8 @@ mod tests {
                 unlogged: false,
             },
         )]);
-        ordering(&nullable, &Schema::default()).unwrap();
-    }
-
-    #[test]
-    fn the_catalog_ordering_default_refuses_what_the_edge_read_selects() {
-        // A computed column's function drops after it: the edge read is made
-        // for a module change, and for a rename, though no schema holds a
-        // computed column.
-        let rebuilt = plan(vec![pbps_model::Change::Module(
-            pbps_model::ModuleChange::AlterModule {
-                id: pbps_model::ModuleId::Routine("app.f(integer)".parse().unwrap()),
-                module: Box::new(pbps_model::Module {
-                    kind: pbps_model::ModuleKind::Function,
-                    description: None,
-                    definition: "SELECT 1".into(),
-                    options: Default::default(),
-                }),
-            },
-        )]);
-        let message = refusal(ordering(&rebuilt, &Schema::default()));
-        assert!(
-            message.contains(THIRD) && message.contains("computed column"),
-            "{message}"
-        );
-        let renamed = plan(vec![pbps_model::Change::Column(
-            pbps_model::ColumnChange::RenameColumn {
-                uid: uid(pbps_model::UidKind::Column, "app.t.a"),
-                table: table_name(),
-                from: "a".into(),
-                to: "b".into(),
-                table_was: None,
-            },
-        )]);
-        refusal(ordering(&renamed, &Schema::default()));
-        // Negative: a change of persistence touches no table, column or module an edge names.
-        let persistence = plan(vec![pbps_model::Change::TableProperty(
-            pbps_model::TablePropertyChange::SetTablePersistence {
-                uid: uid(pbps_model::UidKind::Table, "app.t"),
-                table: table_name(),
-                unlogged: false,
-            },
-        )]);
-        ordering(&persistence, &Schema::default()).unwrap();
+        defaults::generated_input_ordering(THIRD, &nullable).unwrap();
+        name_ordering(&nullable).unwrap();
     }
 
     #[test]
@@ -1640,7 +1535,7 @@ mod tests {
                 moves_at_most: None,
             },
         )]);
-        let message = refusal(ordering(&created, &Schema::default()));
+        let message = refusal(name_ordering(&created));
         assert!(
             message.contains("names this plan creates or moves"),
             "{message}"
@@ -1653,7 +1548,7 @@ mod tests {
                 detach_from: None,
             },
         )]);
-        refusal(ordering(&dropped, &Schema::default()));
+        refusal(name_ordering(&dropped));
     }
 
     #[test]

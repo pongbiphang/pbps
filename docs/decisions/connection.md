@@ -2437,3 +2437,45 @@ every `Absent` does ([DEC-2798.19](#dec-2798-19)).
 `PlanSession::refuse_occupied_relation_names` stays on its trait, for the module
 that will read the target's names, because it asks whether a name the plan
 creates is in use and nothing about a rebuild.
+
+<a id="dec-2798-39"></a>
+
+**DEC-2798.39. How a connected plan judges and orders computed columns answers
+through `engine::features::Features` (#2798).**
+`PlanSession::computed_column_screen` leaves the session trait, and SQL Server's
+computed-column steps leave its session: the edge ordering
+(`order_computed_by_edges`) and the refusal of an added call
+(`refuse_added_computed_calls`), with the edge selection and the catalog
+addressing they use. Planning and the catalog-order position call the feature
+functions where they called these.
+
+- `computed_column_order` (`ComputedColumnOrder`) answers two things: who judges
+  a computed column that stands throughout the plan, and the order around
+  computed columns, returned as which drop waits for which.
+- `Mssql` screens by the catalog and orders by the edges, then refuses an added
+  call. Only SQL Server declares `PRESENT = true`.
+- `Absent` screens by text. Its order refuses a plan that touches what an edge
+  could name or adds a computed column whose calls would be compared, and moves
+  nothing: it is the provided default position's refusal, moved from it and
+  naming the engine as every `Absent` does ([DEC-2798.19](#dec-2798-19)).
+
+The screen is the feature's and not a `Profile` fact because it is half of a
+pair: a catalog screen leaves the standing computed columns to the edges
+(DEC-1460.1), so an engine that gave it and ordered by none would have nobody
+judge them. One `impl` holds both answers, and a test requires `PRESENT` exactly
+where the screen is the catalog's. Its one production caller holds the concrete
+dialect, and nothing asks by driver.
+
+PostgreSQL and SQLite name `Absent`: neither holds a computed column, and the
+text screen is the one each answered. Their catalog-order positions have no
+computed step and ask for no order, so a position that starts asking must give
+its engine an answer of its own first, or `Absent` would refuse a valid plan.
+
+`PlanSession::order_by_catalog` stays a position. The name walk, which also
+places the drop precedence in the order it settles, the generated-input releases
+and the carried name facts stay in the session, for the modules that will hold
+them. The default position asks, in the order it refused in: the generated
+inputs, the computed columns, then the names.
+
+The module keeps no evidence: the drop precedence is made and used inside one
+position ([DEC-2798.3](#dec-2798-3)).

@@ -783,7 +783,8 @@ pub(super) async fn plan_db_selected(
         // SQL Server's computed columns that stand throughout are judged by
         // the catalog's edges below (`order_computed_by_edges`), under the
         // database's collation, not by the text screen (#1460).
-        let screen = dialect.computed_column_screen();
+        let screen =
+            crate::engine::features::computed_column_order::computed_column_screen(&dialect);
         // plan_base uses the declared mode to compare newly managed rows.
         // Carry the takeover separately so matching rows still reach the
         // checksum/approval gate and the ordinary ledger write (DEC-1803.1).

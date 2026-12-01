@@ -472,8 +472,12 @@ mod tests {
     fn the_two_profiles_differ_on_the_facts_that_are_meant_to_differ() {
         let (ms, pg) = (profile(Driver::Mssql), profile(Driver::Postgres));
         assert_ne!(
-            pbps_mssql::Mssql.computed_column_screen(),
-            pbps_pg::Postgres::new().computed_column_screen()
+            crate::engine::features::computed_column_order::computed_column_screen(
+                &pbps_mssql::Mssql
+            ),
+            crate::engine::features::computed_column_order::computed_column_screen(
+                &pbps_pg::Postgres::new()
+            )
         );
         assert_ne!(
             ms.scratch_compiles_base_namespace,

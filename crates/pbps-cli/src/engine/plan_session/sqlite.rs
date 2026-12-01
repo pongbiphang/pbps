@@ -382,12 +382,6 @@ impl PlanSession for Sqlite {
             .collect())
     }
 
-    /// SQLite has no SQL Server computed-column expression edges to read, so
-    /// the differ screens standing computed columns by text.
-    fn computed_column_screen(&self) -> pbps_diff::Screen {
-        pbps_diff::Screen::Text
-    }
-
     /// Asked later, of the whole file: this position exists for an engine
     /// whose catalog read can miss an object, and it answers from what the
     /// model could not read. SQLite's `sqlite_schema` is readable whole, so
@@ -969,7 +963,10 @@ mod tests {
     fn sqlite_plan_session_constants_reflect_no_routines_no_partitions_and_text_screen() {
         let (_tmp, mut conn) = TempDb::create();
         let dialect = Sqlite::default();
-        assert_eq!(dialect.computed_column_screen(), pbps_diff::Screen::Text);
+        assert_eq!(
+            features::computed_column_order::computed_column_screen(&dialect),
+            pbps_diff::Screen::Text
+        );
         assert!(
             now(features::routine_pins::pinned_routines(&dialect, &mut conn))
                 .expect("ok")
