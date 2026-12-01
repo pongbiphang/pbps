@@ -6,7 +6,6 @@
 //! through the free functions here, so each body is written once.
 
 use super::*;
-use anyhow::Context as _;
 
 /// What PostgreSQL carries from one position of a plan to a later one.
 #[derive(Default)]
@@ -920,31 +919,6 @@ impl PlanSession for pbps_pg::Postgres {
         name: &crate::dependents::LaterName,
     ) -> anyhow::Result<bool> {
         resolves_now(conn, name).await
-    }
-    async fn maintained_partitions(
-        &self,
-        conn: &mut Conn,
-    ) -> anyhow::Result<Vec<MaintainedParent>> {
-        let Some(schema) = pbps_pg::partman::schema(conn).await? else {
-            return Ok(Vec::new());
-        };
-        let maintained = pbps_pg::partman::maintained(conn, &schema)
-            .await
-            .with_context(|| {
-                format!(
-                    "pg_partman is installed in schema `{schema}`, and its `part_config` cannot \
-                     be read as this role, so pull cannot tell which parents' partitions it \
-                     makes; grant USAGE on schema `{schema}` and SELECT on \
-                     `{schema}.part_config`, then pull again"
-                )
-            })?;
-        Ok(maintained
-            .into_iter()
-            .map(|m| MaintainedParent {
-                parent: m.parent,
-                template: m.template,
-            })
-            .collect())
     }
 }
 

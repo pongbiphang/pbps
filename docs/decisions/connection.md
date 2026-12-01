@@ -2565,3 +2565,37 @@ is gone: kept, it could only have asked `Absent` by name, past the engine's own
 answer.
 
 Neither answer keeps evidence: each makes one row of the plan.
+
+<a id="dec-2798-42"></a>
+
+**DEC-2798.42. The partition tool's inventory and the baseline's handover
+catalog answer through `engine::features` (#2798).**
+`PlanSession::maintained_partitions` leaves the planning session for
+`partition_maintenance`, with its result `MaintainedParent`: the parents `pull`
+and `init --from` declare with external partitions
+([DEC-1533.1](pull.md#dec-1533-1)). `ApplySession::handover_catalog` leaves the
+apply session for `handover_catalog`: the catalog evidence `baseline` judges a
+held partition's handover by ([DEC-1852.1](pull.md#dec-1852-1)). Each method
+was wholly its capability's, so neither stays on a session as a position, and
+its caller asks the module's dispatch function.
+
+- `Postgres` reads its catalog: pg_partman's where the extension is installed,
+  with the same grant message when its `part_config` cannot be read, and the
+  database's identity and relations for the handover.
+- `Mssql` answers that no parent is maintained and that no evidence is
+  recorded, without checking the connection.
+- `Sqlite` answers the same two, after refusing a connection that is not to a
+  SQLite file.
+
+Neither module has an `Absent`. Both reads were required methods, because an
+engine that was never asked must not read as one with nothing to report: an
+`Absent` that answered an empty list or `None` would be exactly that, and SQL
+Server's and SQLite's answers differ by the connection check. An associated type
+has no default, so a new engine still does not compile until it names an answer.
+
+`MaintainedParent` is the module's because only this read returns it. The
+refusal of a handover stays with `baseline`, which keeps its parent-and-bound
+refusal where the answer is `None`.
+
+Nothing is kept for a later step: each answer goes back to the caller that
+asked.

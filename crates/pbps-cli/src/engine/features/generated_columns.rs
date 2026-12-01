@@ -809,7 +809,7 @@ impl Feature<pbps_sqlite::dialect::Sqlite> for Sqlite {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::plan_session::sqlite::test_support::{TempDb, now};
+    use crate::engine::plan_session::sqlite::test_support::{TempDb, locked_file, now};
     use pbps_config::DialectName;
     use pbps_model::{ColumnChange, PlannedChange, TableName, Uid, UidKind};
 
@@ -1035,20 +1035,6 @@ mod tests {
         moved
     }
 
-    /// A connection on which every read fails: SQLite's own because a second
-    /// connection holds the file exclusively, and a server engine's because this
-    /// is no server connection. An answer given over it read nothing.
-    fn unreadable() -> (TempDb, pbps_db::sqlite::Connection, Conn) {
-        let (tmp, mut conn) = TempDb::create();
-        now(conn.execute("PRAGMA busy_timeout = 0")).expect("busy_timeout=0");
-        let locker =
-            pbps_db::sqlite::Connection::open(tmp.path(), pbps_db::sqlite::OpenMode::ExistingOnly)
-                .expect("second connection");
-        locker.execute("BEGIN EXCLUSIVE", &[]).expect("lock file");
-        now(conn.execute("SELECT name FROM sqlite_schema")).expect_err("the file is locked");
-        (tmp, locker, conn)
-    }
-
     #[test]
     fn absent_refuses_the_release_of_a_dropped_or_retyped_column_naming_the_engine() {
         type Asked = pbps_pg::Postgres;
@@ -1085,7 +1071,7 @@ mod tests {
 
     #[test]
     fn postgres_reads_no_edge_where_no_column_is_dropped_or_retyped() {
-        let (_tmp, _locker, mut conn) = unreadable();
+        let (_tmp, _locker, mut conn) = locked_file();
         let dialect = pbps_pg::Postgres::new();
         for changes in [Vec::new(), no_input_edit()] {
             let moved = release::<_, <pbps_pg::Postgres as Features>::GeneratedColumns>(
@@ -1098,7 +1084,7 @@ mod tests {
 
     #[test]
     fn sql_server_releases_no_generated_input_and_reads_nothing() {
-        let (_tmp, _locker, mut conn) = unreadable();
+        let (_tmp, _locker, mut conn) = locked_file();
         for changes in [vec![column_drop()], vec![column_retype()], no_input_edit()] {
             let moved = release::<_, <pbps_mssql::Mssql as Features>::GeneratedColumns>(
                 &pbps_mssql::Mssql,
@@ -1112,7 +1098,7 @@ mod tests {
 
     #[test]
     fn sqlite_releases_no_generated_input_and_reads_nothing() {
-        let (_tmp, _locker, mut conn) = unreadable();
+        let (_tmp, _locker, mut conn) = locked_file();
         let dialect = pbps_sqlite::dialect::Sqlite::default();
         for changes in [vec![column_drop()], vec![column_retype()], no_input_edit()] {
             let moved = release::<_, <pbps_sqlite::dialect::Sqlite as Features>::GeneratedColumns>(

@@ -372,18 +372,6 @@ pub(crate) trait ApplySession: Features {
         missing: &[TableName],
         missing_roles: &[pbps_model::RoleName],
     ) -> anyhow::Result<Vec<pbps_model::RoleName>>;
-    /// The opaque catalog evidence `baseline` asks before it hands a held
-    /// partition over (DEC-1852.1, ADR-0018): whether the engine records one
-    /// at all, and what it read. Neutral code keeps the refusal, and keeps the
-    /// retained parent-and-bound refusal when the answer is `None`.
-    ///
-    /// Required, for the reason of
-    /// [`standing_scan_checks`](features::staged_attach::standing_scan_checks):
-    /// `None` is the engine's statement that it records no such evidence.
-    async fn handover_catalog(
-        &self,
-        conn: &mut Conn,
-    ) -> Result<Option<pbps_model::baseline_evidence::BaselineCatalog>, DbError>;
     /// Predicts existing table, column and key `DROP` dependencies in the
     /// caller's transaction. The other engine's rename reader does not answer
     /// this question (issue 254). Required, for the reason of

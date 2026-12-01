@@ -766,15 +766,6 @@ impl PlanSession for pbps_mssql::Mssql {
     ) -> crate::cost::CostReport {
         operational_cost(conn, changes, ids).await
     }
-
-    /// SQL Server has no tool that creates partitions for a parent, and no
-    /// partitioned table in this model.
-    async fn maintained_partitions(
-        &self,
-        _conn: &mut Conn,
-    ) -> anyhow::Result<Vec<MaintainedParent>> {
-        Ok(Vec::new())
-    }
 }
 
 #[cfg(test)]

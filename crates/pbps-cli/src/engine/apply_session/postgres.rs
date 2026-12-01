@@ -8,12 +8,6 @@ impl ApplySession for pbps_pg::Postgres {
     fn evidence<'s>(&self, state: &'s Self::State) -> &'s Transaction<Self> {
         state
     }
-    async fn handover_catalog(
-        &self,
-        conn: &mut Conn,
-    ) -> Result<Option<pbps_model::baseline_evidence::BaselineCatalog>, DbError> {
-        pbps_pg::catalog::baseline_catalog(conn).await
-    }
     async fn recording_absence(
         &self,
         _conn: &mut Conn,
