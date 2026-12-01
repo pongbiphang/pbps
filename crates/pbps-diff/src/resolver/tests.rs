@@ -1941,6 +1941,195 @@ mod generated_surface_coverage {
         }
     }
 
+    /// An exclusion the evidence rebinds is replaced as the differ replaces
+    /// one: its drop before the routine it lets go of is dropped, its add after
+    /// the routine it now binds is created, and no `ALTER INDEX` for storage
+    /// parameters the add already carries. Where the name held an index before,
+    /// the teardown is the index's, and the ordinary plan's own changes are not
+    /// stated twice. Negative: the same binding rebuilds nothing (DEC-3154.1).
+    #[test]
+    fn a_rebound_exclusion_is_replaced_between_what_it_lets_go_of_and_what_it_binds() {
+        let (old, module) = routine();
+        let new: pbps_model::ModuleId = "app.g(integer)".parse().unwrap();
+        let t: pbps_model::TableName = "app.t".parse().unwrap();
+        let exclusion = |fillfactor: &str| -> pbps_model::ExclusionConstraint {
+            serde_json::from_value(serde_json::json!({
+                "method": "btree",
+                "keys": [{
+                    "key": {"expression": "app.f(a)", "descending": false},
+                    "operator": "="
+                }],
+                "storage_parameters": {"fillfactor": fillfactor}
+            }))
+            .unwrap()
+        };
+        let index: pbps_model::Index = serde_json::from_value(serde_json::json!({
+            "columns": [{"expression": "app.f(a)", "descending": false}],
+            "unique": false
+        }))
+        .unwrap();
+        let with = |held: Option<&str>| {
+            let mut table = table(None);
+            match held {
+                Some(fillfactor) => {
+                    table.exclude.insert("x".into(), exclusion(fillfactor));
+                }
+                None => {
+                    table.indexes.insert("x".into(), index.clone());
+                }
+            }
+            table
+        };
+        let surface = Surface::Index {
+            table: t.clone(),
+            name: "x".into(),
+        };
+        let observed =
+            |binds: &Surface, to: &str| bound("pg_index", "app.x", std::slice::from_ref(binds), to);
+        let standing = |name: &str| Some(bound("pg_proc", name, &[], "int4in"));
+        // Only the steps the case is about are named.
+        #[allow(clippy::wildcard_enum_match_arm)]
+        let half = |c: &Change| match c {
+            Change::Constraint(ConstraintChange::SetExclusion { to: None, .. }) => Some("-x"),
+            Change::Constraint(ConstraintChange::SetExclusion { to: Some(_), .. }) => Some("+x"),
+            Change::Index(IndexChange::DropIndex { .. }) => Some("-ix"),
+            Change::Index(IndexChange::AddIndex { .. }) => Some("+ix"),
+            Change::Index(IndexChange::SetIndexStorageParameters { .. }) => Some("set"),
+            Change::Module(ModuleChange::DropModule { .. }) => Some("-f"),
+            Change::Module(ModuleChange::CreateModule { .. }) => Some("+g"),
+            _ => None,
+        };
+        for (before, after, expected) in [
+            (Some("90"), Some("80"), ["-x", "+x"]),
+            (None, Some("80"), ["-ix", "+x"]),
+        ] {
+            let mut base = Schema::default();
+            base.modules.insert(old.clone(), module.clone());
+            base.tables.insert(t.clone(), with(before));
+            let mut desired = Schema::default();
+            desired.modules.insert(new.clone(), module.clone());
+            desired.tables.insert(t.clone(), with(after));
+            let ordered = sided(
+                &base,
+                &desired,
+                &[
+                    SurfaceResolution {
+                        surface: surface.clone(),
+                        current: Some(observed(&Surface::Module(old.clone()), "f")),
+                        desired: Some(observed(&Surface::Module(new.clone()), "g")),
+                    },
+                    SurfaceResolution {
+                        surface: Surface::Module(old.clone()),
+                        current: standing("app.f"),
+                        desired: None,
+                    },
+                    SurfaceResolution {
+                        surface: Surface::Module(new.clone()),
+                        current: None,
+                        desired: standing("app.g"),
+                    },
+                ],
+            );
+            ordered.proof.validate(&ordered.changes).unwrap();
+            let steps: Vec<_> = ordered
+                .changes
+                .changes
+                .iter()
+                .filter_map(|p| half(&p.change))
+                .collect();
+            let position = |step: &str| {
+                let found: Vec<_> = (0..steps.len()).filter(|i| steps[*i] == step).collect();
+                assert_eq!(found.len(), 1, "{step} once in {steps:?}");
+                found[0]
+            };
+            let [teardown, restore] = expected;
+            assert!(position(teardown) < position("-f"), "{steps:?}");
+            assert!(position("+g") < position(restore), "{steps:?}");
+            assert_eq!(steps.len(), 4, "{steps:?}");
+        }
+        // Nothing moved: the exclusion stands.
+        let mut base = Schema::default();
+        base.modules.insert(old.clone(), module.clone());
+        base.tables.insert(t.clone(), with(Some("90")));
+        let kept = SurfaceResolution {
+            surface: surface.clone(),
+            current: Some(observed(&Surface::Module(old.clone()), "f")),
+            desired: Some(observed(&Surface::Module(old.clone()), "f")),
+        };
+        let function = SurfaceResolution {
+            surface: Surface::Module(old.clone()),
+            current: standing("app.f"),
+            desired: standing("app.f"),
+        };
+        let ordered = sided(&base, &base.clone(), &[kept, function]);
+        assert!(
+            ordered.changes.changes.is_empty(),
+            "{:?}",
+            ordered.changes.changes
+        );
+        // A renamed table whose exclusion the declarations also restate: the
+        // rebinding's drop, under the opening name, is the only one.
+        let renamed: pbps_model::TableName = "app.u".parse().unwrap();
+        let mut edited = exclusion("90");
+        edited.filter = Some("a > 0".into());
+        let mut desired = base.clone();
+        let mut moved = desired.tables.remove(&t).unwrap();
+        moved.exclude.insert("x".into(), edited);
+        desired.tables.insert(renamed.clone(), moved);
+        let before_ids = ids(&base, &IdsFile::default());
+        let mut after_ids = before_ids.clone();
+        after_ids.rename_table(&t, &renamed);
+        let side = |table: &pbps_model::TableName| Surface::Index {
+            table: table.clone(),
+            name: "x".into(),
+        };
+        let binding = |to: &str| Some(observed(&Surface::Module(old.clone()), to));
+        let ordered = super::plan(
+            crate::Side {
+                schema: &base,
+                ids: &before_ids,
+            },
+            crate::Side {
+                schema: &desired,
+                ids: &after_ids,
+            },
+            &Hints::default(),
+            &[
+                SurfaceResolution {
+                    surface: side(&t),
+                    current: binding("f"),
+                    desired: None,
+                },
+                SurfaceResolution {
+                    surface: side(&renamed),
+                    current: None,
+                    desired: binding("g"),
+                },
+                SurfaceResolution {
+                    surface: Surface::Module(old.clone()),
+                    current: standing("app.f"),
+                    desired: standing("app.f"),
+                },
+            ],
+            &pbps_dialect::MinimalDialect,
+        )
+        .unwrap();
+        ordered.proof.validate(&ordered.changes).unwrap();
+        let steps: Vec<_> = ordered
+            .changes
+            .changes
+            .iter()
+            .map(|p| match (&p.change, half(&p.change)) {
+                (Change::Constraint(ConstraintChange::SetExclusion { table, .. }), Some(half)) => {
+                    format!("{half} {}", table.shown())
+                }
+                (Change::Table(TableChange::RenameTable { .. }), _) => "rename".to_owned(),
+                _ => format!("{:?}", p.change),
+            })
+            .collect();
+        assert_eq!(steps, ["-x app.t", "rename", "+x app.u"]);
+    }
+
     /// A generated column computes its rows as it is added, so an execute
     /// grant on the routine it calls goes first.
     #[test]

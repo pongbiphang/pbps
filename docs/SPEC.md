@@ -3640,13 +3640,15 @@ DEC-1674.1).**
   accepted boundary; implementing PostgreSQL's SQL semantics in the scanner
   to eliminate them is not the design. The questions are the default,
   generated, CHECK, expression-index and module surfaces the target holds and
-  the plan keeps. One the plan recreates from its declaration is proven to
-  rebuild. The rest are proven unaffected when the plan changes nothing a
-  name lookup could reach — no relation, column, relation-namespace index
-  name, module or schema grant arrives, leaves or changes type. ADR-0013's
-  candidate rebuild of an unchanged module is such a question, not its answer
-  (DEC-1515.1). When the plan does change such a name, a surface is still
-  proven unaffected where the engine supplies the dependencies it recorded at
+  the plan keeps. An exclusion constraint's index is one of the index surfaces
+  where a key is an expression or it has a predicate (DEC-3154.1). One the plan
+  recreates from its declaration is proven to rebuild. The rest are proven
+  unaffected when the plan changes nothing a name lookup could reach — no
+  relation, column, relation-namespace index name, module or schema grant
+  arrives, leaves or changes type. ADR-0013's candidate rebuild of an unchanged
+  module is such a question, not its answer (DEC-1515.1). When the plan does
+  change such a name, a surface is still proven unaffected where the engine
+  supplies the dependencies it recorded at
   creation and they show that the surface reads nothing the plan touches and
   could not find an arriving name instead (PostgreSQL, DEC-2987.1); every
   surface not so proven requires resolution. The plan's report gives the two

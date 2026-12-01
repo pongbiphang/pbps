@@ -474,13 +474,11 @@ impl ResolverEvidence {
                             name: check.clone(),
                         });
                     }
-                    for (index, spec) in &table.indexes {
-                        if spec.holds_expression_when(filter_binds) {
-                            surfaces.push(super::Surface::Index {
-                                table: name.clone(),
-                                name: index.clone(),
-                            });
-                        }
+                    for (index, _) in table.binding_indexes(filter_binds) {
+                        surfaces.push(super::Surface::Index {
+                            table: name.clone(),
+                            name: index.clone(),
+                        });
                     }
                     surfaces
                 }
@@ -523,6 +521,19 @@ impl ResolverEvidence {
                     table: table.clone(),
                     name: name.clone(),
                 }],
+                // An exclusion is added apart from its table's CREATE, and
+                // its index is a surface as an index is (DEC-3154.1).
+                Change::Constraint(ConstraintChange::SetExclusion {
+                    table,
+                    name,
+                    to: Some(exclusion),
+                    ..
+                }) if exclusion.expression_texts().next().is_some() => {
+                    vec![super::Surface::Index {
+                        table: table.clone(),
+                        name: name.clone(),
+                    }]
+                }
                 _ => Vec::new(),
             };
             for surface in required {

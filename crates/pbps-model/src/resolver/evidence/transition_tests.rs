@@ -2084,6 +2084,105 @@ mod inline_binding_floor {
         require_each(&changes, &evidence, &compiled, &required);
     }
 
+    /// A plan that creates a table and adds one exclusion constraint to it,
+    /// with the constraint's index as the record its own transition installs.
+    /// The resolution of that surface is sealed only where `expression` says
+    /// the plan has one to seal.
+    fn added_exclusion(
+        definition: serde_json::Value,
+        resolved: bool,
+    ) -> (ChangeSet, ResolverEvidence, InputManifest, Surface) {
+        let (mut changes, mut evidence, compiled) = plain_table();
+        let table: TableName = "app.v".parse().unwrap();
+        changes.changes.push(PlannedChange::new(Change::Constraint(
+            ConstraintChange::SetExclusion {
+                table: table.clone(),
+                name: "x".into(),
+                from: None,
+                to: Some(Box::new(serde_json::from_value(definition).unwrap())),
+                rehearsal: None,
+            },
+        )));
+        let surface = Surface::Index {
+            table: table.clone(),
+            name: "x".into(),
+        };
+        let root = compiled
+            .prerequisites()
+            .iter()
+            .find(|p| p.ownership == ObjectOwnership::Surface(Surface::Table(table.clone())))
+            .unwrap()
+            .object
+            .clone();
+        let object = ObjectIdentity {
+            class: "fixture-exclusion-index".into(),
+            name: vec!["x".into()],
+            signature: vec![root],
+        };
+        let mut records = compiled.prerequisites().to_vec();
+        records.push(Prerequisite {
+            object: object.clone(),
+            ownership: ObjectOwnership::Surface(surface.clone()),
+            canonicalization: "fixture-v1".into(),
+            properties: "de".repeat(32),
+            bindings: vec![],
+        });
+        records.sort_by(|a, b| a.object.cmp(&b.object));
+        let mut compiled = serde_json::to_value(&compiled).unwrap();
+        compiled["prerequisites"] = serde_json::to_value(records).unwrap();
+        let compiled: InputManifest = serde_json::from_value(compiled).unwrap();
+        evidence.transitions.push(ObjectTransition {
+            references: BTreeSet::new(),
+            surface: surface.clone(),
+            before: BTreeSet::new(),
+            after: BTreeSet::from([object.clone()]),
+        });
+        evidence
+            .transitions
+            .sort_by(|a, b| a.surface.cmp(&b.surface));
+        if resolved {
+            evidence.surfaces.push(SurfaceResolution {
+                surface: surface.clone(),
+                current: None,
+                desired: Some(BoundSurface {
+                    object,
+                    bindings: vec![],
+                    managed_inputs: BTreeSet::new(),
+                }),
+            });
+            evidence.surfaces.sort_by(|a, b| a.surface.cmp(&b.surface));
+        }
+        evidence.after = evidence
+            .before
+            .project(&changes, &compiled, &evidence.transitions)
+            .unwrap();
+        evidence.ordering = OrderingProof::new(&changes, BTreeSet::new()).unwrap();
+        (changes, evidence, compiled, surface)
+    }
+
+    #[test]
+    fn an_added_exclusion_with_an_expression_requires_its_index_resolution() {
+        let column = serde_json::json!(
+            {"key": {"name": "n", "descending": false}, "operator": "="}
+        );
+        let expression = serde_json::json!(
+            {"key": {"expression": "n + 1", "descending": false}, "operator": "="}
+        );
+        for definition in [
+            serde_json::json!({"method": "btree", "keys": [column, expression]}),
+            serde_json::json!({"method": "btree", "keys": [column], "filter": "n > 0"}),
+        ] {
+            let (changes, evidence, compiled, surface) = added_exclusion(definition, true);
+            require_each(&changes, &evidence, &compiled, &[surface]);
+        }
+        // Over columns alone it binds nothing its declaration wrote.
+        let (changes, evidence, compiled, _) = added_exclusion(
+            serde_json::json!({"method": "btree", "keys": [column]}),
+            false,
+        );
+        roundtrip(&changes, &evidence, &compiled);
+    }
+
     #[test]
     fn nonbinding_and_ordinary_plans_do_not_acquire_inline_resolution_requirements() {
         let (changes, mut evidence, compiled) = plain_table();

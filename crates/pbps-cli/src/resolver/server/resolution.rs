@@ -26,13 +26,11 @@ fn required<D: super::PlanningDialect>(schema: &Schema) -> BTreeSet<Surface> {
                 name: name.clone(),
             });
         }
-        for (name, index) in &definition.indexes {
-            if index.holds_expression_when(<D::Resolver as ResolverEngine>::FILTER_BINDS) {
-                surfaces.insert(Surface::Index {
-                    table: table.clone(),
-                    name: name.clone(),
-                });
-            }
+        for (name, _) in definition.binding_indexes(<D::Resolver as ResolverEngine>::FILTER_BINDS) {
+            surfaces.insert(Surface::Index {
+                table: table.clone(),
+                name: name.clone(),
+            });
         }
     }
     surfaces.extend(schema.modules.keys().cloned().map(Surface::Module));

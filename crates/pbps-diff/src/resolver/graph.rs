@@ -47,7 +47,7 @@ fn provides(parts: &[PartEffect<'_>]) -> BTreeSet<Surface> {
             (
                 DependencyPart::Named {
                     table,
-                    kind: pbps_model::Part::Index,
+                    kind: pbps_model::Part::Index | pbps_model::Part::Exclusion,
                     name,
                 },
                 Effect::Created,
@@ -111,7 +111,7 @@ fn release(parts: &[PartEffect<'_>], surface: &Surface) -> bool {
             | (
                 DependencyPart::Named {
                     table,
-                    kind: pbps_model::Part::Index,
+                    kind: pbps_model::Part::Index | pbps_model::Part::Exclusion,
                     name,
                 },
                 Effect::Removed,
@@ -617,4 +617,37 @@ fn a_new_exclusion_installs_an_expression_and_a_drop_does_not() {
         Some(Box::new(exclusion.clone()))
     )));
     assert!(!installs_expression(&set(Some(Box::new(exclusion)), None)));
+}
+
+/// An exclusion's two halves release and make its index surface, as an index's
+/// drop and add do, so the evidence's ordering reaches them (DEC-3154.1).
+#[test]
+fn an_exclusions_halves_release_and_provide_its_index_surface() {
+    let exclusion = pbps_model::ExclusionConstraint {
+        method: pbps_model::IndexMethod::Btree,
+        keys: vec![],
+        include: vec![],
+        filter: Some("app.f(room) > 0".into()),
+        storage_parameters: Default::default(),
+        timing: pbps_model::ExclusionTiming::Immediate,
+    };
+    let half = |drop: bool| {
+        Change::Constraint(ConstraintChange::SetExclusion {
+            table: TableName::new("app", "t"),
+            name: "no_overlap".into(),
+            from: drop.then(|| Box::new(exclusion.clone())),
+            to: (!drop).then(|| Box::new(exclusion.clone())),
+            rehearsal: None,
+        })
+    };
+    let surface = |name: &str| Surface::Index {
+        table: TableName::new("app", "t"),
+        name: name.into(),
+    };
+    let (dropped, added) = (half(true), half(false));
+    assert!(release(&dropped.part_effects(), &surface("no_overlap")));
+    assert!(!provides(&dropped.part_effects()).contains(&surface("no_overlap")));
+    assert!(provides(&added.part_effects()).contains(&surface("no_overlap")));
+    assert!(!release(&added.part_effects(), &surface("no_overlap")));
+    assert!(!release(&dropped.part_effects(), &surface("other")));
 }

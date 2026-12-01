@@ -1581,6 +1581,239 @@ fn a_created_surface_requires_its_candidate_verdict() {
     ));
 }
 
+/// An exclusion's index is a surface where it holds an expression, as an index
+/// is: the plan requires it, seals its binding and refuses it without a sound
+/// verdict, created or kept. One over columns alone binds nothing its
+/// declaration wrote and is neither required nor sealed (DEC-3154.1).
+#[test]
+fn an_exclusions_expression_requires_and_seals_its_binding_verdict() {
+    use pbps_db::resolver::capture::ObjectIdentity;
+    use pbps_pg::resolver::capture::{Assessment, BindingRecord, Verdict};
+
+    let name: pbps_model::TableName = "app.t".parse().unwrap();
+    let column = serde_json::json!({"name": "k", "descending": false});
+    let exclusion = |key: serde_json::Value, filter: Option<&str>| {
+        let mut json = serde_json::json!(
+            {"method": "btree", "keys": [{"key": key, "operator": "="}]}
+        );
+        if let Some(filter) = filter {
+            json["filter"] = filter.into();
+        }
+        serde_json::from_value::<pbps_model::ExclusionConstraint>(json).unwrap()
+    };
+    let mut table = pbps_model::Table::default();
+    table.exclude.insert(
+        "keyed".into(),
+        exclusion(
+            serde_json::json!({"expression": "app.f(k)", "descending": false}),
+            None,
+        ),
+    );
+    table.exclude.insert(
+        "filtered".into(),
+        exclusion(column.clone(), Some("app.f(k) > 0")),
+    );
+    table
+        .exclude
+        .insert("plain".into(), exclusion(column, None));
+    let mut schema = Schema::default();
+    schema.tables.insert(name.clone(), table);
+    let surface = |index: &str| Surface::Index {
+        table: name.clone(),
+        name: index.into(),
+    };
+    let object = |index: &str| ObjectIdentity {
+        class: "pg_index".into(),
+        name: vec!["app".into(), index.into()],
+        signature: vec![],
+    };
+    let records: Vec<_> = ["filtered", "keyed", "plain"]
+        .map(|index| BindingRecord {
+            object: object(index),
+            ownership: ObjectOwnership::Surface(surface(index)),
+            bindings: vec![],
+        })
+        .into();
+    let assessment = |verdict: Verdict| Assessment {
+        surfaces: ["filtered", "keyed"]
+            .map(|index| (object(index), verdict.clone()))
+            .into(),
+        ..Assessment::default()
+    };
+    let empty = Schema::default();
+    for (base, opening, verdict) in [
+        (&empty, &[][..], Verdict::Created),
+        (&schema, &records[..], Verdict::Rebuild),
+    ] {
+        let sealed = super::resolution::from_records(
+            base,
+            &schema,
+            opening,
+            &records,
+            &assessment(verdict.clone()),
+        )
+        .unwrap();
+        assert_eq!(
+            sealed
+                .iter()
+                .map(|s| (&s.surface, &s.desired.as_ref().unwrap().object))
+                .collect::<Vec<_>>(),
+            [
+                (&surface("filtered"), &object("filtered")),
+                (&surface("keyed"), &object("keyed")),
+            ]
+        );
+        assert!(
+            sealed
+                .iter()
+                .all(|s| s.current.is_some() == (verdict == Verdict::Rebuild))
+        );
+        for index in ["filtered", "keyed"] {
+            let bound = with_binding(&records, &object(index));
+            let mut unresolved = assessment(verdict.clone());
+            unresolved.surfaces.insert(
+                object(index),
+                Verdict::Unresolved {
+                    condition: "a same-named candidate on the target was not reconstructed".into(),
+                },
+            );
+            let mut silent = assessment(verdict.clone());
+            silent.surfaces.remove(&object(index));
+            for refused in [unresolved, silent] {
+                assert!(matches!(
+                    super::resolution::from_records(
+                        base,
+                        &schema,
+                        if base.tables.is_empty() { &[] } else { &bound },
+                        &bound,
+                        &refused,
+                    ),
+                    Err(Error::Binding(_))
+                ));
+            }
+        }
+    }
+}
+
+/// A rebinding drops an exclusion before its table's rename, under the name
+/// the table opens with. The transition under that name, which closes nothing,
+/// holds the constraint's records, and the table's under the new name does not
+/// hold them too. Negative: a replacement the plan states after the rename is
+/// the renamed table's, and nothing is left under the old name (DEC-3154.1).
+#[test]
+fn an_exclusion_dropped_ahead_of_its_tables_rename_holds_what_it_drops() {
+    use pbps_db::resolver::capture::ObjectIdentity;
+    use pbps_model::{PlannedChange, Table};
+    use pbps_pg::resolver::capture::BindingRecord;
+
+    let old: pbps_model::TableName = "app.t".parse().unwrap();
+    let new: pbps_model::TableName = "app.u".parse().unwrap();
+    let exclusion: pbps_model::ExclusionConstraint = serde_json::from_value(serde_json::json!({
+        "method": "btree",
+        "keys": [{"key": {"expression": "app.f(k)", "descending": false}, "operator": "="}]
+    }))
+    .unwrap();
+    let mut table = Table::default();
+    table.exclude.insert("x".into(), exclusion.clone());
+    let mut base = Schema::default();
+    base.tables.insert(old.clone(), table.clone());
+    let base_ids = ids(&base, &IdsFile::default());
+    let mut desired = Schema::default();
+    desired.tables.insert(new.clone(), table);
+    let mut desired_ids = base_ids.clone();
+    desired_ids.rename_table(&old, &new);
+    let uid = base_ids.table_uid(&old).unwrap().clone();
+    let object = |class: &str, name: &str| ObjectIdentity {
+        class: class.into(),
+        name: vec!["app".into(), name.into()],
+        signature: vec![],
+    };
+    let record = |object: &ObjectIdentity, surface: Surface| BindingRecord {
+        object: object.clone(),
+        ownership: ObjectOwnership::Surface(surface),
+        bindings: vec![],
+    };
+    let index = |table: &pbps_model::TableName| Surface::Index {
+        table: table.clone(),
+        name: "x".into(),
+    };
+    let (opened, closed, dropped, added) = (
+        object("pg_class", "t"),
+        object("pg_class", "u"),
+        object("pg_index", "x_before"),
+        object("pg_index", "x_after"),
+    );
+    let opening = [
+        record(&opened, Surface::Table(old.clone())),
+        record(&dropped, index(&old)),
+    ];
+    let compiled = [
+        record(&closed, Surface::Table(new.clone())),
+        record(&added, index(&new)),
+    ];
+    let half = |table: &pbps_model::TableName, drop: bool| {
+        PlannedChange::new(Change::Constraint(ConstraintChange::SetExclusion {
+            table: table.clone(),
+            name: "x".into(),
+            from: drop.then(|| Box::new(exclusion.clone())),
+            to: (!drop).then(|| Box::new(exclusion.clone())),
+            rehearsal: None,
+        }))
+    };
+    let rename = || {
+        PlannedChange::new(Change::Table(TableChange::RenameTable {
+            uid: uid.clone(),
+            from: old.clone(),
+            to: new.clone(),
+            defaults: vec![],
+        }))
+    };
+    for ahead in [true, false] {
+        let changes = ChangeSet {
+            changes: if ahead {
+                vec![half(&old, true), rename(), half(&new, false)]
+            } else {
+                vec![rename(), half(&new, true), half(&new, false)]
+            },
+        };
+        let transitions = super::transitions::derive(
+            &changes,
+            pbps_diff::Side {
+                schema: &base,
+                ids: &base_ids,
+            },
+            pbps_diff::Side {
+                schema: &desired,
+                ids: &desired_ids,
+            },
+            &opening,
+            &compiled,
+        )
+        .unwrap();
+        assert!(
+            transitions
+                .iter()
+                .all(|t| !t.before.is_empty() || !t.after.is_empty())
+        );
+        let of = |surface: &Surface| transitions.iter().find(|t| &t.surface == surface);
+        let renamed = of(&Surface::Table(new.clone())).unwrap();
+        assert!(renamed.before.contains(&opened) && renamed.after.contains(&closed));
+        assert!(of(&index(&new)).unwrap().after.contains(&added));
+        match of(&Surface::Table(old.clone())) {
+            Some(drop) => {
+                assert!(ahead);
+                assert_eq!(drop.before, BTreeSet::from([dropped.clone()]));
+                assert!(drop.after.is_empty());
+                assert!(!renamed.before.contains(&dropped));
+            }
+            None => {
+                assert!(!ahead);
+                assert!(renamed.before.contains(&dropped));
+            }
+        }
+    }
+}
+
 /// A surface that binds nothing at creation, such as a routine whose string
 /// body binds only at run time, has no lookup a candidate could change, so
 /// the assessment gives it no verdict and resolution needs none: created or

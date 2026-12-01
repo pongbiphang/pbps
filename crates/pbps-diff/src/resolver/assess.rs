@@ -618,18 +618,11 @@ fn surface_texts<'a>(
             .checks
             .get(name)
             .map(|c| vec![c.expression.as_str()]),
-        Surface::Index { table, name } => {
-            let index = schema.tables.get(table)?.indexes.get(name)?;
-            let mut texts: Vec<&str> = index
-                .columns
-                .iter()
-                .filter_map(|c| c.key.expression())
-                .collect();
-            if filter_binds && let Some(filter) = index.filter.as_deref() {
-                texts.push(filter);
-            }
-            (!texts.is_empty()).then_some(texts)
-        }
+        Surface::Index { table, name } => schema
+            .tables
+            .get(table)?
+            .binding_indexes(filter_binds)
+            .find_map(|(held, texts)| (held == name).then_some(texts)),
         Surface::Namespace(_) | Surface::Table(_) | Surface::Column(_) | Surface::Type(_) => None,
     }
 }
@@ -1459,6 +1452,73 @@ mod tests {
             "view" => Surface::Module("app.v".parse().unwrap()),
             other => panic!("no fixture surface {other}"),
         }
+    }
+
+    /// An exclusion's index is a kept surface where it holds an expression, as
+    /// an index is: a routine that arrives is a question about it, and a plan
+    /// that replaces it has answered that question already. One over columns
+    /// alone is no surface, so nothing asks for the resolver (DEC-3154.1).
+    #[test]
+    fn an_exclusion_that_holds_an_expression_is_a_kept_surface() {
+        let exclusion = |key: serde_json::Value| -> pbps_model::ExclusionConstraint {
+            serde_json::from_value(serde_json::json!(
+                {"method": "btree", "keys": [{"key": key, "operator": "="}]}
+            ))
+            .unwrap()
+        };
+        let keyed = exclusion(serde_json::json!({"expression": "app.f(id)", "descending": false}));
+        let plain = exclusion(serde_json::json!({"name": "id", "descending": false}));
+        let table_name: pbps_model::TableName = "app.t".parse().unwrap();
+        let schema = |held: &[(&str, &pbps_model::ExclusionConstraint)]| {
+            let mut table = Table::default();
+            table
+                .columns
+                .insert("id".into(), Column::new("int".parse().unwrap()));
+            for (name, constraint) in held {
+                table.exclude.insert((*name).into(), (*constraint).clone());
+            }
+            let mut schema = Schema::default();
+            schema.tables.insert(table_name.clone(), table);
+            schema
+        };
+        let arrives = || {
+            Change::Module(ModuleChange::CreateModule {
+                id: "app.f(integer)".parse().unwrap(),
+                module: Box::new(Module {
+                    kind: ModuleKind::Function,
+                    description: None,
+                    definition: "(integer) RETURNS integer RETURN $1".into(),
+                    options: Default::default(),
+                }),
+            })
+        };
+        let surface = Surface::Index {
+            table: table_name.clone(),
+            name: "x".into(),
+        };
+        let base = schema(&[("x", &keyed), ("plain", &plain)]);
+        let found = with(&base, vec![arrives()]);
+        assert!(found.requires_resolution(), "{found:?}");
+        assert_eq!(
+            found.questions,
+            BTreeMap::from([(surface.clone(), Answer::Resolve)])
+        );
+        let dropped = Change::Constraint(ConstraintChange::SetExclusion {
+            table: table_name.clone(),
+            name: "x".into(),
+            from: Some(Box::new(keyed.clone())),
+            to: None,
+            rehearsal: None,
+        });
+        let replaced = with(&base, vec![arrives(), dropped]);
+        assert_eq!(
+            replaced.questions,
+            BTreeMap::from([(surface, Answer::Rebuild)])
+        );
+        let columns = schema(&[("plain", &plain)]);
+        let found = with(&columns, vec![arrives()]);
+        assert!(!found.requires_resolution(), "{found:?}");
+        assert!(found.questions.is_empty(), "{found:?}");
     }
 
     #[test]

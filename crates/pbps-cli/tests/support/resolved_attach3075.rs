@@ -126,6 +126,10 @@ impl Project {
     }
 
     pub(super) fn apply(&self, plan: &std::path::Path) -> Output {
+        self.apply_allowing(plan, "destructive,constraint")
+    }
+
+    fn apply_allowing(&self, plan: &std::path::Path, risks: &str) -> Output {
         let checksum = plan_checksum(plan);
         self.run(&[
             "apply",
@@ -136,14 +140,18 @@ impl Project {
             "--checksum",
             &checksum,
             "--allow",
-            "destructive,constraint",
+            risks,
         ])
     }
 
     /// Applied, and the database is what the declarations say, with nothing
     /// left to plan.
     pub(super) fn applies(&self, plan: &std::path::Path) {
-        succeeds(self.apply(plan));
+        self.applies_allowing(plan, "destructive,constraint");
+    }
+
+    pub(super) fn applies_allowing(&self, plan: &std::path::Path, risks: &str) {
+        succeeds(self.apply_allowing(plan, risks));
         succeeds(self.run(&["verify", "--env", "prod"]));
         let next = succeeds(self.run(&["plan", "--env", "prod"]));
         assert!(

@@ -28,13 +28,11 @@ pub(crate) fn surfaces(schema: &Schema, filter_binds: bool) -> BTreeSet<Surface>
                 name: name.clone(),
             });
         }
-        for (name, index) in &definition.indexes {
-            if index.holds_expression_when(filter_binds) {
-                result.insert(Surface::Index {
-                    table: table.clone(),
-                    name: name.clone(),
-                });
-            }
+        for (name, _) in definition.binding_indexes(filter_binds) {
+            result.insert(Surface::Index {
+                table: table.clone(),
+                name: name.clone(),
+            });
         }
     }
     result.extend(schema.modules.keys().cloned().map(Surface::Module));
@@ -187,7 +185,7 @@ pub(crate) fn invalidates(parts: &[PartEffect<'_>], surface: &Surface) -> bool {
         (DependencyPart::Default { column, change: DefaultChange::Column { from: Some(_), .. } | DefaultChange::Partition { .. } }, _, Surface::Default(target))
         | (DependencyPart::Generated(column), Effect::Rewritten, Surface::Default(target)) => column == target,
         (DependencyPart::Named { table, kind: pbps_model::Part::Check, name }, Effect::Removed, Surface::Check { table: target, name: target_name })
-        | (DependencyPart::Named { table, kind: pbps_model::Part::Index, name }, Effect::Removed, Surface::Index { table: target, name: target_name }) => *table == target && *name == target_name.raw(),
+        | (DependencyPart::Named { table, kind: pbps_model::Part::Index | pbps_model::Part::Exclusion, name }, Effect::Removed, Surface::Index { table: target, name: target_name }) => *table == target && *name == target_name.raw(),
         _ => false,
     })
 }
@@ -539,24 +537,50 @@ pub(crate) fn changes(
                     .tables
                     .get(table)
                     .ok_or_else(|| Error::Definition(surface.clone()))?;
-                let index = definition
-                    .indexes
-                    .get(name)
-                    .ok_or_else(|| Error::Definition(surface.clone()))?
-                    .clone();
-                vec![
-                    Change::Index(IndexChange::DropIndex {
+                // An exclusion's index goes and comes with its constraint, so
+                // each half is the change of whichever its side declares under
+                // the name: an exclusion's two are the replacement the differ
+                // states (DEC-3154.1).
+                let teardown = match base
+                    .tables
+                    .get(before_table)
+                    .and_then(|t| t.exclude.get(name))
+                {
+                    Some(was) => Change::Constraint(ConstraintChange::SetExclusion {
+                        table: before_table.clone(),
+                        name: name.clone(),
+                        from: Some(Box::new(was.clone())),
+                        to: None,
+                        rehearsal: None,
+                    }),
+                    None => Change::Index(IndexChange::DropIndex {
                         table: before_table.clone(),
                         name: name.clone(),
                     }),
-                    Change::Index(IndexChange::AddIndex {
+                };
+                let restore = match definition.exclude.get(name) {
+                    Some(now) => Change::Constraint(ConstraintChange::SetExclusion {
                         table: table.clone(),
                         name: name.clone(),
-                        index: Box::new(index),
+                        from: None,
+                        to: Some(Box::new(now.clone())),
+                        rehearsal: None,
+                    }),
+                    None => Change::Index(IndexChange::AddIndex {
+                        table: table.clone(),
+                        name: name.clone(),
+                        index: Box::new(
+                            definition
+                                .indexes
+                                .get(name)
+                                .ok_or_else(|| Error::Definition(surface.clone()))?
+                                .clone(),
+                        ),
                         clustered: definition.index_is_clustered(name.raw()),
                         rehearsal: None,
                     }),
-                ]
+                };
+                vec![teardown, restore]
             }
             Surface::Module(_) => continue, // Already handled with all restore obligations by diff_rebuilding.
             Surface::Namespace(_) | Surface::Table(_) | Surface::Column(_) | Surface::Type(_) => {
@@ -822,5 +846,6 @@ fn tears_down(change: &Change, surface: &Surface) -> bool {
             if *table == b.table && *column == b.name)
         || matches!((change, surface),
         (Change::Constraint(ConstraintChange::DropCheck { table: a, name: n }), Surface::Check { table: b, name: m })
-        | (Change::Index(IndexChange::DropIndex { table: a, name: n }), Surface::Index { table: b, name: m }) if a == b && n == m)
+        | (Change::Index(IndexChange::DropIndex { table: a, name: n }), Surface::Index { table: b, name: m })
+        | (Change::Constraint(ConstraintChange::SetExclusion { table: a, name: n, to: None, .. }), Surface::Index { table: b, name: m }) if a == b && n == m)
 }

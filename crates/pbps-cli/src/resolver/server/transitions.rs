@@ -211,6 +211,19 @@ fn opening_table(
         .unwrap_or_else(|| table.clone())
 }
 
+/// Whether the plan renames the table a step names after that step: the table
+/// holding this name now closes under another.
+fn renamed_later(
+    tables: &BTreeMap<pbps_model::TableName, pbps_model::Uid>,
+    final_tables: &BTreeMap<pbps_model::Uid, pbps_model::TableName>,
+    table: &pbps_model::TableName,
+) -> bool {
+    tables
+        .get(table)
+        .and_then(|uid| final_tables.get(uid))
+        .is_some_and(|closing| closing != table)
+}
+
 fn declared(schema: &Schema, surface: &Surface) -> bool {
     match surface {
         Surface::Namespace(_) => true,
@@ -521,6 +534,25 @@ Change::Partition(PartitionChange::RebuildPartitionedTable(_)) | Change::Index(I
                 true,
                 true,
                 None,
+            ),
+            // A rebinding drops an exclusion ahead of its table's rename, under
+            // the name the table opens with (DEC-1498.1). No table of that
+            // name is left at close, so the table's transition under it holds
+            // what the step drops, as an index's drop does (DEC-3154.1).
+            Change::Constraint(ConstraintChange::SetExclusion {
+                table,
+                name,
+                to: None,
+                ..
+            }) if renamed_later(&tables, &final_tables, table) => (
+                Surface::Table(table.clone()),
+                false,
+                true,
+                false,
+                Some(Surface::Index {
+                    table: opening_table(&tables, base, table),
+                    name: name.clone(),
+                }),
             ),
             Change::Constraint(ConstraintChange::SetPrimaryKey { table, .. })
             | Change::Index(IndexChange::SetIndexStorageParameters { table, .. })

@@ -7417,3 +7417,70 @@ pins that shape.
 Pinned by `an_added_exclusion_beside_a_table_change_keeps_its_own_inventory`
 (pbps-cli), `an_exclusions_constraint_trigger_belongs_to_its_index_surface`
 (pbps-pg), and on 16 and 18 by `support/resolved_flat_excl3127.rs`.
+
+<a id="dec-3154-1"></a>
+
+**DEC-3154.1. An exclusion constraint that holds an expression is an index
+surface: the resolver requires, seals and rebuilds it as it does an index
+(#3154).**
+
+**Context.** An exclusion's constraint and backing index belong to an index
+surface of the constraint's name (DEC-3127.1), and the assessment gave that
+index a verdict. What asked for the surfaces read the table's indexes only, so
+the verdict was never read.
+
+Measured on 16.15 and 18.6, alike on both, with `app.f(id)` declared in an
+exclusion's key or predicate and in a control index; "before" is the base
+commit:
+
+| Resolved plan | The index | The exclusion before |
+|---|---|---|
+| add `app.f(integer)` beside the declared `app.f(numeric)` | rebuilt, binds the new routine | applies, verifies clean and replans empty, still bound to `app.f(numeric)` |
+| the same, rebuilding an index of that table or editing the exclusion's storage parameters | rebuilt | refused after the last statement: its bindings changed |
+| drop the `app.f(integer)` it binds | rebuilt | refused at plan: the constraint depends on it and is kept |
+| add it while only the target holds `app.f(integer)` | refused at plan | planned, and refused after the last statement |
+| rename the table, no routine moving | replaced around the rename | applies, the constraint standing |
+
+**Decision.**
+
+- A table's index surfaces are every index and every exclusion constraint that
+  holds an expression key or a predicate the engine binds. One reader of the
+  model answers it, and the required surfaces, their coverage and the texts a
+  name could reach ask it. The sealed evidence's check requires the surface of
+  an exclusion a plan adds, as it does an added index's.
+- A rebinding replaces the object under the name: each half is the change of
+  whichever its side declares there, so an exclusion's is the drop and add the
+  differ states for a replacement (DEC-2448.3), with the same risk classes. It
+  needs no retirement record, because the declaration keeps the name.
+- A table rename changes what each expression surface of the table binds, so
+  it now replaces such an exclusion, as it does an expression index or a check,
+  and needs the same approval. The drop runs ahead of the rename under the name
+  the table opens with (DEC-1498.1). A drop of an exclusion is otherwise the
+  table's change, and no table of that name closes the plan, so the transition
+  under it holds the records of the constraint it drops.
+- The evidence keeps its shape and no format number moves (DEC-2412.3). A
+  resolved plan an earlier build sealed that adds such an exclusion lacks its
+  surface and is refused at admission: plan it again. One that only leaves such
+  an exclusion standing is still admitted as sealed, with no verdict for it, so
+  it too wants planning again. Both measured on 16.15 and 18.6.
+
+This reads the constraint's expressions. Its operator is no part of the
+surface: the model names it by symbol and schema (DEC-2448.3), so no search path
+picks it.
+
+**Rejected.**
+- **Relying on the closing read.** It refused the plans above that also change
+  something on the exclusion's table, which then cannot be applied at all, and
+  passed the one that changes nothing there, with the wrong binding.
+- **A surface kind of its own.** Ownership, transitions and the engine's
+  dependency facts already read an exclusion as an index surface; a second kind
+  would repeat each of them.
+
+Pinned by `an_exclusion_that_holds_an_expression_is_a_kept_surface`,
+`a_rebound_exclusion_is_replaced_between_what_it_lets_go_of_and_what_it_binds`
+and `an_exclusions_halves_release_and_provide_its_index_surface` (pbps-diff),
+`an_added_exclusion_with_an_expression_requires_its_index_resolution`
+and `binding_indexes_count_an_exclusion_that_holds_an_expression` (pbps-model),
+`an_exclusions_expression_requires_and_seals_its_binding_verdict` and
+`an_exclusion_dropped_ahead_of_its_tables_rename_holds_what_it_drops`
+(pbps-cli), and on 16 and 18 by `support/resolved_excl_binding3154.rs`.
