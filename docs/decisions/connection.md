@@ -2520,3 +2520,48 @@ they stay where they are until a later change has a reason to move them. One
 input.
 
 The release order keeps no evidence: what it settles is the plan itself.
+
+<a id="dec-2798-41"></a>
+
+**DEC-2798.41. The two logical replication rows of the final order answer
+through `engine::features::logical_replication` (#2798).** The `logical_slots`
+row (the slots that will decode the rows a new partition takes from its
+DEFAULT, [DEC-1788.1](diff.md#dec-1788-1)) and the `numbered_column_fills` row
+(the publications and slots that will miss the numbers a new identity or
+`serial` column gives the rows already there, [DEC-1890.1](diff.md#dec-1890-1))
+leave the session, the connected seam and the planning defaults for one module.
+
+The numbered-column fills are logical replication's too. The identity or serial
+column only selects the plans the row is about. What the row then reads and says
+is which publications and logical slots will not receive the numbers, so both
+rows answer one question: what the plan's data changes do to logical
+replication consumers. The publication refusals are not these rows and stay
+where they are.
+
+- `Postgres` reads its logical slots, and for the fills the publications over
+  each table too. It reads nothing for a plan a row does not select, and lists
+  what it finds without refusing.
+- `Mssql` answers `not_applicable` to both, each in its own words.
+- `Sqlite` answers `not_applicable` to both and refuses what its model does not
+  hold. Its slots answer refuses a partition made beside a DEFAULT and every
+  partition change, under the sentence about partitions and replication slots,
+  because that is where SQLite refuses them today. Its fills answer refuses a
+  new identity or sequence column. Neither answer reads the file, so neither
+  checks the connection: SQLite's position does that first.
+- `Absent` is the provided default position's two refusals, moved from it and
+  naming the engine as every `Absent` does
+  ([DEC-2798.19](#dec-2798-19)).
+
+SQL Server and SQLite answer for themselves instead of naming `Absent`: their
+words differ from it, and SQLite refuses more.
+
+`PlanSession::check_final_order` stays a position, and each body asks the two
+rows after its drop blockers, the slots first. The four bodies are not one:
+each asks its own drop blockers, and SQLite also checks its connection and its
+module kinds before them. One shared body waits until drop blockers answer
+through a feature. The provided default asks the drop blockers, the slots and
+then the fills, in the order it refused in. The helper that composed its rows
+is gone: kept, it could only have asked `Absent` by name, past the engine's own
+answer.
+
+Neither answer keeps evidence: each makes one row of the plan.

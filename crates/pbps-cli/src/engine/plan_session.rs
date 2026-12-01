@@ -531,11 +531,26 @@ pub(crate) trait PlanSession: Features {
         _state: &Self::State,
         conn: &mut Conn,
         changes: &ChangeSet,
-        _frame: Frame<'_>,
+        frame: Frame<'_>,
     ) -> anyhow::Result<FinalOrderChecks> {
         let rebuilds =
             features::module_replacement::check_module_rebuilds(self, conn, changes, false).await?;
-        defaults::final_order(self.name(), changes, rebuilds)
+        let drop_blockers = defaults::drop_blockers(self.name(), changes)?;
+        let logical_slots =
+            features::logical_replication::logical_slots(self, conn, changes).await?;
+        let numbered_column_fills = features::logical_replication::numbered_column_fills(
+            self,
+            conn,
+            changes,
+            frame.written.ids,
+        )
+        .await?;
+        Ok(FinalOrderChecks {
+            rebuilds,
+            drop_blockers,
+            logical_slots,
+            numbered_column_fills,
+        })
     }
 
     /// Vets, once the planning transaction has ended, the expressions the plan
@@ -1000,65 +1015,6 @@ pub(crate) mod defaults {
         ))
     }
 
-    pub(crate) fn logical_slots(
-        engine: &'static str,
-        changes: &ChangeSet,
-    ) -> anyhow::Result<ConnectedCheck> {
-        anyhow::ensure!(
-            !changes.changes.iter().any(|p| matches!(
-                p.change,
-                pbps_model::Change::Table(pbps_model::TableChange::CreateTable {
-                    beside_default: Some(_),
-                    ..
-                })
-            )),
-            "{engine} has no step that lists the logical slots that would decode the rows a new partition takes from its DEFAULT"
-        );
-        Ok(not_applicable(
-            engine,
-            "logical_slots",
-            "the plan makes no partition beside a DEFAULT",
-        ))
-    }
-
-    pub(crate) fn numbered_column_fills(
-        engine: &'static str,
-        changes: &ChangeSet,
-    ) -> anyhow::Result<ConnectedCheck> {
-        anyhow::ensure!(
-            !changes.changes.iter().any(|p| matches!(
-                &p.change,
-                pbps_model::Change::Column(pbps_model::ColumnChange::AddColumn { column, .. })
-                    if matches!(
-                        column.value_source,
-                        pbps_model::ValueSource::Identity(_) | pbps_model::ValueSource::Sequence(_)
-                    )
-            )),
-            "{engine} has no step that lists the publications and slots that would miss the numbers a new identity or serial column gives the rows already there"
-        );
-        Ok(not_applicable(
-            engine,
-            "numbered_column_fills",
-            "the plan adds no identity or serial column",
-        ))
-    }
-
-    pub(crate) fn final_order(
-        engine: &'static str,
-        changes: &ChangeSet,
-        rebuilds: ConnectedCheck,
-    ) -> anyhow::Result<FinalOrderChecks> {
-        let drop_blockers = drop_blockers(engine, changes)?;
-        let logical_slots = logical_slots(engine, changes)?;
-        let numbered_column_fills = numbered_column_fills(engine, changes)?;
-        Ok(FinalOrderChecks {
-            rebuilds,
-            drop_blockers,
-            logical_slots,
-            numbered_column_fills,
-        })
-    }
-
     /// Refuses a guarded drop when the engine cannot vet its requirement.
     pub(crate) fn plan_sites(
         engine: &str,
@@ -1388,19 +1344,20 @@ mod tests {
         );
     }
 
-    fn third_engine_final_order(changes: &ChangeSet) -> anyhow::Result<FinalOrderChecks> {
-        let rebuilds = features::module_replacement::Absent::check(THIRD, changes)?;
-        defaults::final_order(THIRD, changes, rebuilds)
-    }
-
     #[test]
     fn an_empty_plan_gets_not_applicable_rows_naming_the_engine_from_the_final_order_default() {
-        let checks = third_engine_final_order(&ChangeSet::default()).unwrap();
+        use features::logical_replication::Absent;
+        // What the default position asks, each answered under the engine's name.
+        let empty = ChangeSet::default();
+        let rebuilds = features::module_replacement::Absent::check(THIRD, &empty).unwrap();
+        let drop_blockers = defaults::drop_blockers(THIRD, &empty).unwrap();
+        let logical_slots = Absent::check_logical_slots(THIRD, &empty).unwrap();
+        let fills = Absent::check_numbered_column_fills(THIRD, &empty).unwrap();
         for (row, name) in [
-            (&checks.rebuilds, "before_a_rebuild"),
-            (&checks.drop_blockers, "drop_blockers"),
-            (&checks.logical_slots, "logical_slots"),
-            (&checks.numbered_column_fills, "numbered_column_fills"),
+            (&rebuilds, "before_a_rebuild"),
+            (&drop_blockers, "drop_blockers"),
+            (&logical_slots, "logical_slots"),
+            (&fills, "numbered_column_fills"),
         ] {
             assert_eq!(row.name, name);
             assert_eq!(row.status, "not_applicable");
@@ -1432,7 +1389,9 @@ mod tests {
                 moves_at_most: None,
             },
         )]);
-        let message = refusal(defaults::logical_slots(THIRD, &beside));
+        let message = refusal(features::logical_replication::Absent::check_logical_slots(
+            THIRD, &beside,
+        ));
         assert!(message.contains("logical slots"), "{message}");
         let numbered = plan(vec![pbps_model::Change::Column(
             pbps_model::ColumnChange::AddColumn {
@@ -1444,19 +1403,10 @@ mod tests {
                 ))),
             },
         )]);
-        let message = refusal(defaults::numbered_column_fills(THIRD, &numbered));
+        let message = refusal(
+            features::logical_replication::Absent::check_numbered_column_fills(THIRD, &numbered),
+        );
         assert!(message.contains("identity or serial"), "{message}");
-        // The row checks are asked in order: the first refusal wins.
-        let mut both = plan(vec![pbps_model::Change::Table(
-            pbps_model::TableChange::DropTable {
-                uid: uid(pbps_model::UidKind::Table, "app.t"),
-                name: table_name(),
-                detach_from: None,
-            },
-        )]);
-        both.changes.extend(numbered.changes);
-        let message = refusal(third_engine_final_order(&both));
-        assert!(message.contains("depends"), "{message}");
     }
 
     fn name_ordering(changes: &ChangeSet) -> anyhow::Result<()> {

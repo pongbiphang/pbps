@@ -208,26 +208,6 @@ pub(in crate::engine) async fn check_drop_blockers(
     })
 }
 
-/// SQL Server has no partition this model moves rows into.
-pub(in crate::engine) fn logical_slots() -> ConnectedCheck {
-    ConnectedCheck {
-        name: "logical_slots",
-        engine: "SQL Server",
-        status: "not_applicable",
-        message: "SQL Server has no partition this model moves rows into".to_owned(),
-    }
-}
-
-/// SQL Server has no logical decoding this model reads.
-pub(in crate::engine) fn numbered_column_fills() -> ConnectedCheck {
-    ConnectedCheck {
-        name: "numbered_column_fills",
-        engine: "SQL Server",
-        status: "not_applicable",
-        message: "SQL Server has no logical decoding this model reads".to_owned(),
-    }
-}
-
 /// Orders this plan's column and table renames on SQL Server from what the
 /// catalog holds and how its collation compares names, and refuses a name a
 /// change claims that another `sys.objects` entry holds when it runs (#1077,
@@ -699,11 +679,20 @@ impl PlanSession for pbps_mssql::Mssql {
             frame.recorded.ids,
         )
         .await?;
+        let logical_slots =
+            features::logical_replication::logical_slots(self, conn, changes).await?;
+        let numbered_column_fills = features::logical_replication::numbered_column_fills(
+            self,
+            conn,
+            changes,
+            frame.written.ids,
+        )
+        .await?;
         Ok(FinalOrderChecks {
             rebuilds,
             drop_blockers,
-            logical_slots: logical_slots(),
-            numbered_column_fills: numbered_column_fills(),
+            logical_slots,
+            numbered_column_fills,
         })
     }
 

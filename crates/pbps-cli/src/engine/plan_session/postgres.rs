@@ -428,113 +428,6 @@ pub(crate) async fn check_drop_blockers(
     })
 }
 
-/// The logical replication slots that would decode the rows this plan moves
-/// out of a DEFAULT partition (#1788), listed and never refused: a slot's
-/// consumer may take a delete and an insert in its stride, and whether it
-/// does is what the operator allowing the move answers. A publication is
-/// another matter, refused by the pre-flight, since a subscriber is known to
-/// lose the rows. Asked only of a plan that makes a partition beside a
-/// DEFAULT; whether it moves any row is the apply's to count.
-pub(in crate::engine) async fn logical_slots(
-    conn: &mut Conn,
-    changes: &ChangeSet,
-) -> anyhow::Result<ConnectedCheck> {
-    let moving: Vec<String> = changes
-        .changes
-        .iter()
-        .filter_map(|p| {
-            if let pbps_model::Change::Table(pbps_model::TableChange::CreateTable {
-                name,
-                beside_default: Some(default),
-                ..
-            }) = &p.change
-            {
-                Some(format!(
-                    "{default} into {name}",
-                    default = default.shown(),
-                    name = name.shown()
-                ))
-            } else {
-                None
-            }
-        })
-        .collect();
-    if moving.is_empty() {
-        return Ok(ConnectedCheck {
-            name: "logical_slots",
-            engine: "PostgreSQL",
-            status: "not_applicable",
-            message: "this plan makes no partition beside a DEFAULT, so it moves no rows"
-                .to_owned(),
-        });
-    }
-    let slots = pbps_pg::impact::logical_slots(conn).await?;
-    Ok(slots_listed(&moving, &slots))
-}
-
-/// What logical decoding misses of a plan's identity or `serial` column
-/// added to a table already there (#1890, DEC-1890.1), listed and never
-/// refused. The engine numbers every row already there in the table's
-/// rewrite, and measured on 18.6 that rewrite reaches no stream: a
-/// `test_decoding` slot shows an empty transaction, a `pgoutput` slot nothing,
-/// and a subscriber keeps the new column empty for those rows, while a row
-/// inserted afterwards arrives with its number. So the publications over the
-/// table and the database's logical slots are named, for whoever answers for
-/// their consumers. A table the plan creates is empty when made: it has no
-/// `AddColumn`, and its rows stream as they come.
-pub(in crate::engine) async fn numbered_column_fills(
-    conn: &mut Conn,
-    changes: &ChangeSet,
-    ids: &pbps_model::IdsFile,
-) -> anyhow::Result<ConnectedCheck> {
-    use pbps_model::plan_names::At;
-    let names = pbps_model::plan_names::PlanNames::of(&changes.changes, ids)?;
-    let mut fills: Vec<(TableName, pbps_model::ColumnName)> = Vec::new();
-    for (i, p) in changes.changes.iter().enumerate() {
-        let pbps_model::Change::Column(pbps_model::ColumnChange::AddColumn {
-            table,
-            name,
-            column,
-            ..
-        }) = &p.change
-        else {
-            continue;
-        };
-        let numbered = match column.value_source {
-            pbps_model::ValueSource::Identity(_) | pbps_model::ValueSource::Sequence(_) => true,
-            pbps_model::ValueSource::None
-            | pbps_model::ValueSource::Default(_)
-            | pbps_model::ValueSource::Generated(_) => false,
-        };
-        // The table under the name the catalog has it by now, after a
-        // rename this plan may run first; none for one the plan creates.
-        if let (true, Some(live)) = (numbered, names.stored(table, At::Before(i))) {
-            fills.push((live, name.clone()));
-        }
-    }
-    if fills.is_empty() {
-        return Ok(ConnectedCheck {
-            name: "numbered_column_fills",
-            engine: "PostgreSQL",
-            status: "not_applicable",
-            message: "this plan adds no identity or serial column to a table already there"
-                .to_owned(),
-        });
-    }
-    let mut publications = Vec::new();
-    for (table, _) in &fills {
-        if !publications
-            .iter()
-            .any(|(t, _): &(TableName, _)| t == table)
-        {
-            let found = pbps_pg::impact::publications_of(conn, table).await?;
-            publications.push((table.clone(), found));
-        }
-    }
-    let slots = pbps_pg::impact::logical_slots(conn).await?;
-    Ok(fills_listed(&fills, &publications, &slots))
-}
-
 /// Catalog estimates are advisory. Failure to measure is an unavailable
 /// answer, not a reason to refuse a valid plan (ADR-0012 §3, DECISIONS 430).
 pub(in crate::engine) async fn operational_cost(
@@ -911,8 +804,15 @@ impl PlanSession for pbps_pg::Postgres {
             frame.recorded.ids,
         )
         .await?;
-        let logical_slots = logical_slots(conn, changes).await?;
-        let numbered_column_fills = numbered_column_fills(conn, changes, frame.written.ids).await?;
+        let logical_slots =
+            features::logical_replication::logical_slots(self, conn, changes).await?;
+        let numbered_column_fills = features::logical_replication::numbered_column_fills(
+            self,
+            conn,
+            changes,
+            frame.written.ids,
+        )
+        .await?;
         Ok(FinalOrderChecks {
             rebuilds,
             drop_blockers,
