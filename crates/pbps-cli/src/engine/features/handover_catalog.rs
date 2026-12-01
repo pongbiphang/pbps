@@ -103,7 +103,7 @@ impl Feature<pbps_sqlite::dialect::Sqlite> for Sqlite {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::plan_session::sqlite::test_support::{TempDb, now};
+    use crate::engine::plan_session::sqlite::test_support::{TempDb, locked_file, now};
     use pbps_config::DialectName;
 
     /// What a connection that is not PostgreSQL's says to a catalog read.
@@ -116,16 +116,8 @@ mod tests {
     /// `dialect`'s answer on a SQLite file that another connection holds under
     /// an exclusive lock, so that any read of it fails.
     fn on_a_locked_file<E: Features>(dialect: &E) -> Result<Option<BaselineCatalog>, DbError> {
-        let (tmp, mut conn) = TempDb::create();
-        let locker =
-            pbps_db::sqlite::Connection::open(tmp.path(), pbps_db::sqlite::OpenMode::ExistingOnly)
-                .expect("second connection");
-        locker.execute("BEGIN EXCLUSIVE", &[]).expect("lock");
-        // The lock holds against this connection: a read would be seen.
-        now(conn.execute("SELECT name FROM sqlite_schema")).expect_err("the file is locked");
-        let answer = now(handover_catalog(dialect, &mut conn));
-        locker.execute("ROLLBACK", &[]).expect("unlock");
-        answer
+        let (_tmp, _locker, mut conn) = locked_file();
+        now(handover_catalog(dialect, &mut conn))
     }
 
     #[test]

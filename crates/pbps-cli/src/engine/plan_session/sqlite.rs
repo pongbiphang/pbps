@@ -826,6 +826,23 @@ pub(in crate::engine) mod test_support {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
+
+    /// A connection on which every read fails: SQLite's own because a second
+    /// connection holds the file exclusively, and a server engine's because this
+    /// is no server connection. An answer given over it read nothing. Keep the
+    /// returned locker alive while asking: dropping it releases the file.
+    pub(in crate::engine) fn locked_file() -> (TempDb, pbps_db::sqlite::Connection, Conn) {
+        let (tmp, mut conn) = TempDb::create();
+        // Fail a read at once instead of waiting out the lock.
+        now(conn.execute("PRAGMA busy_timeout = 0")).expect("busy_timeout=0");
+        let locker =
+            pbps_db::sqlite::Connection::open(tmp.path(), pbps_db::sqlite::OpenMode::ExistingOnly)
+                .expect("second connection");
+        locker.execute("BEGIN EXCLUSIVE", &[]).expect("lock file");
+        // The lock holds against this connection: a read would be seen.
+        now(conn.execute("SELECT name FROM sqlite_schema")).expect_err("the file is locked");
+        (tmp, locker, conn)
+    }
 }
 
 #[cfg(test)]
