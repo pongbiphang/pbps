@@ -2645,3 +2645,45 @@ this one, and it keeps the replaced default's `Dialect::name()` all the same.
 
 Nothing is kept for a later step: each answer goes back to the position that
 asked.
+
+<a id="dec-2798-44"></a>
+
+**DEC-2798.44. How the engine reads declared values and what a plan costs
+answer through `engine::features` (#2798).** The two modules take what the
+planning session's `misspelt` and `operational_cost` answered.
+
+`value_spellings` (`ValueSpellings`) answers how the engine reads every declared
+value ([DECISIONS 101](data/declared.md#decision-101),
+[106](data/declared.md#decision-106)). It is not named `row_spelling`, as the
+census had it: partition bounds, partitions' own defaults and ambiguous literals
+are in the same answer.
+
+- `Postgres` asks its server, and is told whether a routine on a type's input
+  path still awaits review, so that a probe that would run it is left unasked
+  ([DEC-2181.2](apply-guard.md#dec-2181-2)).
+- `Mssql` asks its server. It has no such review.
+- `Sqlite` reads nothing: it refuses declared rows and partitions by table, and
+  otherwise answers empty, without checking the connection.
+
+`PlanSession::misspelt` stays a position. PostgreSQL's passes the flag its
+session keeps from the type review, an earlier position of another capability;
+SQL Server's and SQLite's pass `false`. The feature is handed a value and never
+the session's state, and the three bodies stay three until that review's state
+has a neutral reader. The module has no `Absent`: every engine reads back what
+it stores, and there is no neutral answer to what that is.
+
+`operational_cost` (`OperationalCost`) answers what the plan costs the target.
+`PlanSession::operational_cost` was wholly this capability's, so it leaves the
+session, and `plan --db` asks the module's dispatch function where it asked the
+session.
+
+- `Postgres` and `Mssql` estimate the changes each has measured from their
+  catalogs, as they did. A failure to measure is an unavailable answer and never
+  a refusal (ADR-0012 §3).
+- `Absent` is the provided default's report that there is no measurement. SQLite
+  names it, so its answer keeps the default's spelling of the engine,
+  `Dialect::name()`, as [DEC-2798.43](#dec-2798-43) says: `plan --db` reports
+  `sqlite`.
+
+Neither module keeps anything for a later step: each answer goes back to the
+caller that asked.

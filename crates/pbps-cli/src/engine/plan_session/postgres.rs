@@ -427,73 +427,6 @@ pub(crate) async fn check_drop_blockers(
     })
 }
 
-/// Catalog estimates are advisory. Failure to measure is an unavailable
-/// answer, not a reason to refuse a valid plan (ADR-0012 §3, DECISIONS 430).
-pub(in crate::engine) async fn operational_cost(
-    conn: &mut Conn,
-    cs: &ChangeSet,
-    ids: &IdsFile,
-) -> crate::cost::CostReport {
-    use crate::cost::{ChangeCost, CostReport, Rows};
-    let names = match pbps_model::plan_names::PlanNames::of(&cs.changes, ids) {
-        Ok(names) => names,
-        Err(error) => {
-            return CostReport::Unavailable {
-                engine: profile::profile(conn.driver()).cost_report_engine,
-                reason: format!("operational_cost could not establish plan identities: {error}"),
-            };
-        }
-    };
-    use pbps_pg::estimate as pg;
-    let mut estimates = pg::planned_estimates(&names).into_iter().peekable();
-    let mut changes = Vec::with_capacity(cs.changes.len());
-    for change_index in 0..cs.changes.len() {
-        let Some((_, mut e)) = estimates.next_if(|(index, _)| *index == change_index) else {
-            changes.push(ChangeCost::Unavailable {
-                change_index,
-                reason: "operational_cost has no measurement for this PostgreSQL change".to_owned(),
-            });
-            continue;
-        };
-        if let Err(error) = pg::against(conn, &mut e).await {
-            changes.push(ChangeCost::Unavailable {
-                change_index,
-                reason: format!(
-                    "operational_cost could not read PostgreSQL catalog context: {error}"
-                ),
-            });
-            continue;
-        }
-        changes.push(ChangeCost::Available {
-            change_index,
-            about: e.about,
-            table: e.table.raw().to_string(),
-            rewrite: e.rewrite.into(),
-            reads: e.reads.into(),
-            lock: e.lock.to_string(),
-            blocks: e.lock.blocks().to_owned(),
-            also_locks: e
-                .also_locks
-                .iter()
-                .map(|name| name.raw().to_string())
-                .collect(),
-            rows: match e.rows {
-                Some(pg::Rows::Estimated(count)) => Rows::Estimated { count },
-                Some(pg::Rows::NeverAnalyzed) => Rows::NeverAnalyzed,
-                None => Rows::Unknown {
-                    reason: e
-                        .rows_unknown
-                        .unwrap_or_else(|| "no catalog row estimate is available".to_owned()),
-                },
-            },
-        });
-    }
-    CostReport::Available {
-        engine: "postgres",
-        changes,
-    }
-}
-
 /// The checks of apply's module-dependent refusal over a bare change set:
 /// the policy releases and the dependents the plan does not remove.
 ///
@@ -546,7 +479,8 @@ impl PlanSession for pbps_pg::Postgres {
         schema: &Schema,
         at: &CatalogNames,
     ) -> Result<Spellings, RowsError> {
-        pbps_pg::catalog::misspelt(conn, schema, at, state.type_routines_need_review).await
+        features::value_spellings::misspelt(self, conn, schema, at, state.type_routines_need_review)
+            .await
     }
 
     async fn schema_spellings(
@@ -874,15 +808,6 @@ impl PlanSession for pbps_pg::Postgres {
             edition: features::server_verdict::at_plan(self, conn, changes).await?,
             temporal: Vec::new(),
         })
-    }
-
-    async fn operational_cost(
-        &self,
-        conn: &mut Conn,
-        changes: &ChangeSet,
-        ids: &IdsFile,
-    ) -> crate::cost::CostReport {
-        operational_cost(conn, changes, ids).await
     }
 
     async fn key_name_holders(

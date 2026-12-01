@@ -2481,7 +2481,13 @@ mod tests {
                 columns: [("c_aaaaaa".parse().unwrap(), "public.t.v".parse().unwrap())].into(),
                 ..Default::default()
             };
-            let report = plan_session::postgres::operational_cost(&mut conn, &cs, &ids).await;
+            let report = features::operational_cost::operational_cost(
+                &pbps_pg::Postgres::new(),
+                &mut conn,
+                &cs,
+                &ids,
+            )
+            .await;
             conn.execute("ROLLBACK").await.unwrap();
             let value = serde_json::to_value(&report).unwrap();
             assert_eq!(value["status"], "available");

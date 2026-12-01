@@ -295,9 +295,10 @@ pub(crate) trait PlanSession: Features {
         .map(|_| ())
     }
 
-    /// Asks the engine how it reads every declared value (DECISIONS 101, 106).
-    /// Required: every engine reads back what it stores, and there is no
-    /// neutral answer to what that is.
+    /// Asks how the engine reads every declared value
+    /// ([`features::value_spellings`]), handing it what this session keeps of
+    /// the type review. Required: every engine reads back what it stores, and
+    /// there is no neutral answer to what that is.
     async fn misspelt(
         &self,
         state: &Self::State,
@@ -627,22 +628,6 @@ pub(crate) trait PlanSession: Features {
             edition,
             temporal: Vec::new(),
         })
-    }
-
-    /// What the plan costs the target, from the catalog's estimates, once the
-    /// last pass has ordered it (the report names changes by position).
-    /// Failure to measure is an unavailable answer, never a refusal
-    /// (ADR-0012 §3, DECISIONS 430).
-    async fn operational_cost(
-        &self,
-        _conn: &mut Conn,
-        _changes: &ChangeSet,
-        _ids: &IdsFile,
-    ) -> crate::cost::CostReport {
-        crate::cost::CostReport::Unavailable {
-            engine: self.name(),
-            reason: format!("operational_cost has no measurement for {}", self.name()),
-        }
     }
 
     /// Seals what the plan is pinned to besides its changes: the types and

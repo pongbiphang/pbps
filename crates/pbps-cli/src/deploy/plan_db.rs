@@ -4,7 +4,8 @@ use super::*;
 use crate::engine::PlanSession as _;
 use crate::engine::features::{
     cluster_roles, column_collations, cross_database, data_triggers, database_principals,
-    declared_types, extensions, filegroups, system_versioning, type_prerequisites, type_rebuilds,
+    declared_types, extensions, filegroups, operational_cost, system_versioning,
+    type_prerequisites, type_rebuilds,
 };
 use pbps_diff::order::finish;
 
@@ -1411,7 +1412,8 @@ pub(super) async fn plan_db_selected(
             &entry.snapshot.schema,
         )?;
         let baseline = pbps_model::drift_checksum(&pinned, &recorded_ids);
-        let cost = dialect.operational_cost(&mut conn, &cs, &resolved.ids).await;
+        let cost =
+            operational_cost::operational_cost(&dialect, &mut conn, &cs, &resolved.ids).await;
         let crate::engine::SealedFacts {
             type_pins,
             provider_pins,

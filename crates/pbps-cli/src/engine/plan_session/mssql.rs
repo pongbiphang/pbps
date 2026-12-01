@@ -349,74 +349,6 @@ pub(in crate::engine) async fn order_created_object_names<S: Clone>(
     Ok((facts, fences))
 }
 
-/// Catalog estimates are advisory. Failure to measure is an unavailable
-/// answer, not a reason to refuse a valid plan (ADR-0012 §3, DECISIONS 430).
-pub(in crate::engine) async fn operational_cost(
-    conn: &mut Conn,
-    cs: &ChangeSet,
-    ids: &IdsFile,
-) -> crate::cost::CostReport {
-    use crate::cost::{ChangeCost, CostReport, Rows};
-    let names = match pbps_model::plan_names::PlanNames::of(&cs.changes, ids) {
-        Ok(names) => names,
-        Err(error) => {
-            return CostReport::Unavailable {
-                engine: profile::profile(conn.driver()).cost_report_engine,
-                reason: format!("operational_cost could not establish plan identities: {error}"),
-            };
-        }
-    };
-    use pbps_mssql::estimate as ms;
-    let mut estimates = ms::planned_estimates(&names).into_iter().peekable();
-    if estimates.peek().is_none() && !cs.changes.is_empty() {
-        return CostReport::Unavailable {
-            engine: "sqlserver",
-            reason: "operational_cost currently measures SQL Server column type and nullability changes and clustered index changes; this plan contains none".to_owned(),
-        };
-    }
-    let mut changes = Vec::with_capacity(cs.changes.len());
-    for change_index in 0..cs.changes.len() {
-        let Some((_, mut e)) = estimates.next_if(|(index, _)| *index == change_index) else {
-            changes.push(ChangeCost::Unavailable {
-                change_index,
-                reason: "operational_cost has no measurement for this SQL Server change".to_owned(),
-            });
-            continue;
-        };
-        if let Err(error) = ms::against(conn, &mut e).await {
-            changes.push(ChangeCost::Unavailable {
-                change_index,
-                reason: format!(
-                    "operational_cost could not read SQL Server catalog context: {error}"
-                ),
-            });
-            continue;
-        }
-        changes.push(ChangeCost::Available {
-            change_index,
-            about: e.about,
-            table: e.table.raw().to_string(),
-            rewrite: e.rewrite.into(),
-            reads: e.reads.into(),
-            lock: e.lock.to_owned(),
-            blocks: e.blocks.to_owned(),
-            also_locks: Vec::new(),
-            rows: match e.rows {
-                Some(count) => Rows::Estimated { count },
-                None => Rows::Unknown {
-                    reason: e
-                        .rows_unknown
-                        .unwrap_or_else(|| "no catalog row estimate is available".to_owned()),
-                },
-            },
-        });
-    }
-    CostReport::Available {
-        engine: "sqlserver",
-        changes,
-    }
-}
-
 /// What SQL Server carries from one position of a plan to a later one: only the
 /// site admission every engine's state holds, which its sites never admit
 /// anything into. Its misspelling probe asks nothing of a type-routine review.
@@ -466,7 +398,7 @@ impl PlanSession for pbps_mssql::Mssql {
         schema: &Schema,
         at: &CatalogNames,
     ) -> Result<Spellings, RowsError> {
-        pbps_mssql::catalog::misspelt(conn, schema, at).await
+        features::value_spellings::misspelt(self, conn, schema, at, false).await
     }
 
     async fn schema_spellings(
@@ -720,15 +652,6 @@ impl PlanSession for pbps_mssql::Mssql {
         let temporal =
             features::system_versioning::Mssql::unsupported_temporal(conn, changes).await?;
         Ok(ServerLimits { edition, temporal })
-    }
-
-    async fn operational_cost(
-        &self,
-        conn: &mut Conn,
-        changes: &ChangeSet,
-        ids: &IdsFile,
-    ) -> crate::cost::CostReport {
-        operational_cost(conn, changes, ids).await
     }
 }
 

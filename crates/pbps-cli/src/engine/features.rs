@@ -21,6 +21,7 @@ pub(crate) mod grant_safety;
 pub(crate) mod handover_catalog;
 pub(crate) mod logical_replication;
 pub(crate) mod module_replacement;
+pub(crate) mod operational_cost;
 pub(crate) mod partition_maintenance;
 pub(crate) mod permission_support;
 pub(crate) mod rehearsal_replay;
@@ -35,6 +36,7 @@ pub(crate) mod table_rebuilds;
 pub(crate) mod type_pin_replay;
 pub(crate) mod type_prerequisites;
 pub(crate) mod type_rebuilds;
+pub(crate) mod value_spellings;
 
 /// The optional features an engine implements or declares absent.
 ///
@@ -75,6 +77,8 @@ pub(crate) trait Features:
     type PartitionMaintenance: partition_maintenance::Feature<Self>;
     type HandoverCatalog: handover_catalog::Feature<Self>;
     type ServerVerdict: server_verdict::Feature<Self>;
+    type ValueSpellings: value_spellings::Feature<Self>;
+    type OperationalCost: operational_cost::Feature<Self>;
 }
 
 impl Features for pbps_pg::Postgres {
@@ -108,6 +112,8 @@ impl Features for pbps_pg::Postgres {
     type PartitionMaintenance = partition_maintenance::Postgres;
     type HandoverCatalog = handover_catalog::Postgres;
     type ServerVerdict = server_verdict::Postgres;
+    type ValueSpellings = value_spellings::Postgres;
+    type OperationalCost = operational_cost::Postgres;
 }
 
 impl Features for pbps_mssql::Mssql {
@@ -141,6 +147,8 @@ impl Features for pbps_mssql::Mssql {
     type PartitionMaintenance = partition_maintenance::Mssql;
     type HandoverCatalog = handover_catalog::Mssql;
     type ServerVerdict = server_verdict::Mssql;
+    type ValueSpellings = value_spellings::Mssql;
+    type OperationalCost = operational_cost::Mssql;
 }
 
 impl Features for pbps_sqlite::dialect::Sqlite {
@@ -174,4 +182,6 @@ impl Features for pbps_sqlite::dialect::Sqlite {
     type PartitionMaintenance = partition_maintenance::Sqlite;
     type HandoverCatalog = handover_catalog::Sqlite;
     type ServerVerdict = server_verdict::Sqlite;
+    type ValueSpellings = value_spellings::Sqlite;
+    type OperationalCost = operational_cost::Absent;
 }
