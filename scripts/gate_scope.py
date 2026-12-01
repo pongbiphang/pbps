@@ -23,21 +23,24 @@ import argparse
 from collections import Counter
 import hashlib
 import json
+from pathlib import PurePosixPath
 import re
 import subprocess
 import sys
 
 from ci_release_scope import diff_paths
+from gate_rerun import RUNNER_INPUTS, overlaps
 
-# Inputs the live gate depends on beyond the patch's own lines.
+# Inputs the live gate depends on beyond the patch's own lines are every file in
+# `RUNNER_INPUTS` (what a live run reads under `scripts/`, DEC-3177.1) and the
+# paths below: the build, CI, this and the rerun and flake rules, and any live
+# script or fixture, read by a runner or not.
 BLOCKED = tuple(re.compile(p) for p in (
     r"(^|/)Cargo\.(toml|lock)$",
     r"^rust-toolchain(\.toml)?$",
     r"^\.cargo/",
     r"^\.github/",
     r"^scripts/live[-_]",
-    r"^scripts/check-live-fixture",
-    r"^scripts/resolver-mssql-fixtures\.sh$",
     r"^scripts/fixtures/",
     r"^scripts/(gate_scope|gate_rerun|known_flakes|known-flakes)",
 ))
@@ -93,9 +96,15 @@ def patch(repo, base, head):
     return {path: patch_lines(repo, base, head, path) for path in diff_paths(base, head, repo)}
 
 
+def blocks(path):
+    """Whether a patch that touches `path` needs a full gate after any rebase."""
+    return (any(b.search(path) for b in BLOCKED)
+            or any(overlaps(PurePosixPath(path), PurePosixPath(entry)) for entry in RUNNER_INPUTS))
+
+
 def decide(old, new):
     """Return (unchanged, reason) for two {path: Counter} patches."""
-    blocked = sorted(p for p in {*old, *new} if any(b.search(p) for b in BLOCKED))
+    blocked = sorted(p for p in {*old, *new} if blocks(p))
     if blocked:
         return False, "touches " + ", ".join(blocked)
     differing = sorted(p for p in {*old, *new} if old.get(p) != new.get(p))

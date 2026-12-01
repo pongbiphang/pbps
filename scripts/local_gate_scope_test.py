@@ -15,6 +15,7 @@ from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import gate_rerun  # noqa: E402
 import gate_scope  # noqa: E402
 import local_gate_scope as lgs  # noqa: E402
 
@@ -48,14 +49,14 @@ KEEP_FULL_SAMPLES = [
 # What the rule says about each pattern of the unchanged-patch rule's BLOCKED.
 # `gate_scope.BLOCKED` asks "could a rebase change this patch's meaning", which
 # a workflow or register edit can; this rule asks "does a live run read it".
+# The runner inputs that rule also blocks are `gate_rerun.RUNNER_INPUTS`, each
+# of which a live run reads.
 BLOCKED_SAMPLES = {
     r"(^|/)Cargo\.(toml|lock)$": ("crates/pbps-pg/Cargo.toml", "full"),
     r"^rust-toolchain(\.toml)?$": ("rust-toolchain.toml", "full"),
     r"^\.cargo/": (".cargo/config.toml", "full"),
     r"^\.github/": (".github/workflows/ci.yml", "non-live"),
     r"^scripts/live[-_]": ("scripts/live-shards.py", "full"),
-    r"^scripts/check-live-fixture": ("scripts/check-live-fixture.py", "full"),
-    r"^scripts/resolver-mssql-fixtures\.sh$": ("scripts/resolver-mssql-fixtures.sh", "full"),
     r"^scripts/fixtures/": ("scripts/fixtures/pg-history695/a.control", "full"),
     r"^scripts/(gate_scope|gate_rerun|known_flakes|known-flakes)": ("scripts/gate_rerun.py", "full"),
 }
@@ -151,6 +152,11 @@ class Decide(unittest.TestCase):
     def test_the_rule_and_its_scope_siblings_keep_the_full_gate(self):
         for path in ("scripts/local_gate_scope.py", "scripts/ci_release_scope.py", "scripts/gate_scope.py"):
             self.assertEqual(scope(path), "full", path)
+
+    def test_every_runner_input_keeps_the_full_gate(self):
+        for path in gate_rerun.RUNNER_INPUTS:
+            with self.subTest(path=path):
+                self.assertEqual(scope(path), "full")
 
     def test_every_unchanged_patch_blocked_pattern_has_a_decided_counterpart(self):
         self.assertEqual({p.pattern for p in gate_scope.BLOCKED}, set(BLOCKED_SAMPLES))

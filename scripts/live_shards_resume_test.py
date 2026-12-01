@@ -1504,25 +1504,6 @@ class FixtureProofs(Harness):
                 self.assertRegex(before, r"(?m)^\s*export PBPS_TEST_")
                 self.assertRegex(after, r"(?m)^cargo test ")
 
-    def test_every_file_a_proofs_fixtures_read_is_a_shared_gate_input(self):
-        queue = [*self.RUNNER_OF.values(), self.SCRIPT]
-        found = set()
-        while queue:
-            current = queue.pop()
-            text = (ROOT / current).read_text().partition(self.HOOK)[0]
-            code = "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("#"))
-            named = set(re.findall(r"scripts/[\w.-]+\.(?:sh|py|json)", code))
-            named |= {"scripts/" + n for n in re.findall(r'with_name\("([\w.-]+)"\)', code)}
-            named |= {"scripts/" + n for n in re.findall(r"/(fixtures/[\w-]+)", code)}
-            for path in named - found:
-                found.add(path)
-                if path.endswith((".sh", ".py")) and path != "scripts/live-shards.py":
-                    queue.append(path)
-        self.assertLessEqual({"scripts/live-sqlserver-start.sh", "scripts/live-test-status.sh",
-            "scripts/check-live-fixture.py", "scripts/compatibility-matrix.json", "scripts/install-pg-partman.sh",
-            "scripts/live-pg-nondurable.sh", "scripts/fixtures/pg-history695", self.SCRIPT}, found)
-        self.assertEqual(sorted(found - set(self.shards.RERUN.SHARED_INPUTS)), [])
-
     def test_a_pr_that_changes_what_a_proofs_fixtures_read_cannot_compare_two_servers(self):
         for name in (self.SCRIPT, "scripts/live-sqlserver-start.sh", "scripts/fixtures/pg-history695/a.sql"):
             with self.subTest(name=name):
@@ -1552,6 +1533,103 @@ class FixtureProofs(Harness):
             self.assertEqual(seen, [None])
             self.assertEqual(fixtures.processes, [])
         self.assertEqual(ran[1], 0)
+
+
+# Named by a script of the live closure, yet no live run reads the head's copy,
+# so it is not a runner input and the walk does not go on from it.
+NOT_RUNNER_INPUTS = {
+    "scripts/known-flakes.json": "read from `--flakes-ref` (default origin/master), never from the head",
+    "scripts/ignored_test_inventory.py": "imported only for the `python` and `cargo` suites and the register check",
+    "scripts/ci_release_scope.py": "imported only by known_flakes.changed_since, which only the register check calls",
+}
+
+
+LIST_DECLARATION = re.compile(r"^(RUNNER_INPUTS|SHARED_INPUTS) = \(.*?\)$", re.DOTALL | re.MULTILINE)
+
+
+def live_reads(root):
+    """Every file under `root`/scripts that the two live runners lead to.
+
+    A file counts wherever its name is written outside a comment line (after
+    `source`, `python3` or `<`, below `$(dirname ...)`, in `with_name(...)`) and
+    as a Python import. A `.sh` or `.py` file is followed. A directory under
+    `fixtures/` is one input. A name assembled from variables is invisible here."""
+    scripts = root / "scripts"
+    names = [path.relative_to(scripts).as_posix() for pattern in ("*", "fixtures/*")
+             for path in scripts.glob(pattern) if path.name not in ("fixtures", "__pycache__")]
+    queue = ["live-tests.sh", "live-tests-pg.sh"]
+    found = {"scripts/" + name for name in queue}
+    while queue:
+        lines = (scripts / queue.pop()).read_text(encoding="utf-8").splitlines()
+        code = "\n".join(line for line in lines if not line.lstrip().startswith("#"))
+        # The lists this walk checks name every input; were they read as code,
+        # each entry would vouch for itself and a lost read could never show.
+        code = LIST_DECLARATION.sub("", code)
+        for name in names:
+            written = re.search(rf"(?<![\w.-]){re.escape(name)}(?![\w-])", code)
+            imported = name.endswith(".py") and re.search(
+                rf"^\s*(import|from) {re.escape(name[:-3])}\b", code, re.MULTILINE)
+            if (written or imported) and "scripts/" + name not in found:
+                found.add("scripts/" + name)
+                if "scripts/" + name not in NOT_RUNNER_INPUTS and name.endswith((".sh", ".py")):
+                    queue.append(name)
+    return found
+
+
+class RunnerInputs(unittest.TestCase):
+    """`RUNNER_INPUTS` is what the live runners read, no less and no more (DEC-3105.1, DEC-3177.1)."""
+
+    RERUN = load_shards(ROOT / "scripts/live-shards.py").RERUN
+
+    def unlisted(self, root):
+        return sorted(live_reads(root) - set(self.RERUN.RUNNER_INPUTS) - set(NOT_RUNNER_INPUTS))
+
+    def test_every_file_a_live_run_reads_is_a_listed_runner_input(self):
+        self.assertEqual(self.unlisted(ROOT), [])
+
+    def test_no_listed_input_or_exclusion_has_lost_its_reader(self):
+        found = live_reads(ROOT)
+        self.assertEqual(sorted(set(self.RERUN.RUNNER_INPUTS) - found), [])
+        self.assertEqual(sorted(set(NOT_RUNNER_INPUTS) - found), [])
+        self.assertEqual(sorted(set(NOT_RUNNER_INPUTS) & set(self.RERUN.RUNNER_INPUTS)), [])
+
+    def test_a_read_that_is_gone_is_found_though_the_file_and_its_entry_stay(self):
+        # Negative: the file stays in the tree and in `RUNNER_INPUTS`; only its
+        # one real reader stops naming it, and the list alone must not count.
+        with tempfile.TemporaryDirectory(prefix="pbps-reads-") as directory:
+            scripts = Path(directory) / "scripts"
+            shutil.copytree(ROOT / "scripts", scripts, ignore=shutil.ignore_patterns("__pycache__"))
+            self.assertIn("scripts/compatibility-matrix.json", live_reads(Path(directory)))
+            reader = scripts / "check-live-fixture.py"
+            text = reader.read_text()
+            self.assertIn('with_name("compatibility-matrix.json")', text)
+            reader.write_text(text.replace('with_name("compatibility-matrix.json")', 'with_name("x")'))
+            self.assertIn("compatibility-matrix.json", (scripts / "gate_rerun.py").read_text())
+            self.assertNotIn("scripts/compatibility-matrix.json", live_reads(Path(directory)))
+
+    def test_every_runner_input_is_a_shared_gate_input(self):
+        self.assertLessEqual(set(self.RERUN.RUNNER_INPUTS), set(self.RERUN.SHARED_INPUTS))
+
+    def test_a_new_read_that_is_not_listed_is_found_in_every_shape(self):
+        with tempfile.TemporaryDirectory(prefix="pbps-reads-") as directory:
+            scripts = Path(directory) / "scripts"
+            shutil.copytree(ROOT / "scripts", scripts, ignore=shutil.ignore_patterns("__pycache__"))
+            self.assertEqual(self.unlisted(Path(directory)), [])
+            added = {"new-source.sh": "cat scripts/new-deeper.yaml\n", "new-deeper.yaml": "",
+                     "new_tool.py": "import new_module\n", "new_module.py": 'Path(__file__).with_name("new.toml")\n',
+                     "new.toml": "", "new-stdin.sql": "", "fixtures/new-set/a.sql": "",
+                     "new-unread.sh": "", "new-commented.sh": ""}
+            for name, text in added.items():
+                (scripts / name).parent.mkdir(parents=True, exist_ok=True)
+                (scripts / name).write_text(text)
+            runner = scripts / "live-tests-pg.sh"
+            runner.write_text(runner.read_text() + 'source scripts/new-source.sh\n'
+                'python3 scripts/new_tool.py\ndocker exec -i x psql < scripts/new-stdin.sql\n'
+                'docker cp "$(dirname -- "${BASH_SOURCE[0]}")/fixtures/new-set/." x:/tmp\n'
+                '# scripts/new-commented.sh\n')
+            self.assertEqual(self.unlisted(Path(directory)), sorted(
+                "scripts/" + name for name in ("new-source.sh", "new-deeper.yaml", "new_tool.py", "new_module.py",
+                                               "new.toml", "new-stdin.sql", "fixtures/new-set")))
 
 
 class WholeCargoChecks(Harness):

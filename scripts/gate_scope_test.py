@@ -142,7 +142,9 @@ class Blocked(Repo):
                      "scripts/live-tests.sh", "scripts/live-shards.py", "scripts/live_transport_test.py",
                      "scripts/live-pg-nondurable.sh",
                      ".cargo/config.toml", "scripts/fixtures/pg-history695/x.sql", "scripts/gate_scope.py",
-                     "scripts/gate_rerun.py"):
+                     "scripts/gate_rerun.py", "scripts/check-live-fixture.py", "scripts/resolver-mssql-fixtures.sh",
+                     "scripts/install-pg-partman.sh", "scripts/compatibility-matrix.json",
+                     "scripts/live-transport.py", "scripts/known_flakes.py"):
             with self.subTest(path=path):
                 old_head = self.branch(self.base, {path: "x\n"})
                 master = self.branch(self.base, {"docs/a.md": "doc\nmaster\n"}, "master")
@@ -151,7 +153,24 @@ class Blocked(Repo):
                 self.assertEqual(result["verdict"], "changed")
                 self.assertIn(path, result["reason"])
 
+    def test_every_runner_input_blocks_and_so_does_everything_under_a_listed_directory(self):
+        for path in gs.RUNNER_INPUTS:
+            with self.subTest(path=path):
+                self.assertTrue(gs.blocks(path))
+                self.assertTrue(gs.blocks(path + "/below"))
+
+    def test_a_rebased_documentation_only_patch_is_unchanged(self):
+        old_head = self.branch(self.base, {"docs/a.md": "doc\npr\n"})
+        master = self.branch(self.base, {"docs/b.md": "master\n"}, "master")
+        new_head = self.branch(master, {"docs/a.md": "doc\npr\n"})
+        result = self.verdict(old_head, master, new_head)
+        self.assertEqual(result["verdict"], "unchanged", result)
+
     def test_lookalike_paths_are_not_blocked(self):
+        for path in ("scripts/install-pg-partman.sh.orig", "scripts/compatibility-tests.sh",
+                     "docs/compatibility-matrix.json", "scripts/check_live_fixture_test.py"):
+            with self.subTest(path=path):
+                self.assertFalse(gs.blocks(path))
         self.assertTrue(gs.decide({"docs/Cargo.toml.md": Counter({b"+x": 1})},
                                   {"docs/Cargo.toml.md": Counter({b"+x": 1})})[0])
         self.assertTrue(gs.decide({"crates/a/src/live-notes.rs": Counter({b"+x": 1})},

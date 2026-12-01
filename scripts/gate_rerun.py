@@ -15,6 +15,17 @@ import stat
 
 
 CARGO_CHECK = "quick/cargo-test"
+# What a live run reads under `scripts/`: both runners and everything they
+# source, execute, import or copy into a fixture. This is the one list of it
+# (DEC-3177.1): `SHARED_INPUTS` below and `gate_scope.py`'s unchanged-patch rule
+# both take it whole, so neither can lack a file the other has. A test of the
+# driver derives the reads and fails when they and this list differ.
+RUNNER_INPUTS = (
+    "scripts/live-tests.sh", "scripts/live-tests-pg.sh", "scripts/resolver-mssql-fixtures.sh",
+    "scripts/live-test-status.sh", "scripts/live-sqlserver-start.sh", "scripts/check-live-fixture.py",
+    "scripts/compatibility-matrix.json", "scripts/install-pg-partman.sh", "scripts/live-pg-nondurable.sh",
+    "scripts/fixtures/pg-history695",
+    "scripts/live-shards.py", "scripts/live-transport.py", "scripts/gate_rerun.py", "scripts/known_flakes.py")
 # Gate and build inputs every check shares. `proof` runs each proved tree's
 # runners, resolver fixtures script and what they read to start fixtures
 # (DEC-3088.1, DEC-3105.1), and reads its image pins from the runners
@@ -22,11 +33,7 @@ CARGO_CHECK = "quick/cargo-test"
 # on two different servers.
 SHARED_INPUTS = (
     "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo", ".github/workflows/ci.yml",
-    "scripts/live-shards.py", "scripts/gate_rerun.py",
-    "scripts/live-tests.sh", "scripts/live-tests-pg.sh", "scripts/resolver-mssql-fixtures.sh",
-    "scripts/live-test-status.sh", "scripts/live-sqlserver-start.sh", "scripts/check-live-fixture.py",
-    "scripts/compatibility-matrix.json", "scripts/install-pg-partman.sh", "scripts/live-pg-nondurable.sh",
-    "scripts/fixtures/pg-history695")
+    *RUNNER_INPUTS)
 # 2 added `cargo_directories`, without which independence cannot be judged (#3106).
 PROOF_VERSION = 2
 
