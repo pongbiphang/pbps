@@ -2375,7 +2375,13 @@ mod tests {
                 }
             );
 
-            let verdict = plan_session::postgres::edition_verdict();
+            let verdict = features::server_verdict::at_plan(
+                &pbps_pg::Postgres::new(),
+                &mut conn,
+                &ChangeSet::default(),
+            )
+            .await
+            .expect("verdict");
             assert!(verdict.refused_online.is_empty() && verdict.warnings.is_empty());
 
             let pulled = introspect(&mut conn, Read::Snapshot).await.expect("pull");

@@ -27,6 +27,7 @@ pub(crate) mod rehearsal_replay;
 pub(crate) mod retained_expressions;
 pub(crate) mod routine_pins;
 pub(crate) mod row_security;
+pub(crate) mod server_verdict;
 pub(crate) mod staged_attach;
 pub(crate) mod system_versioning;
 pub(crate) mod table_expressions;
@@ -73,6 +74,7 @@ pub(crate) trait Features:
     type LogicalReplication: logical_replication::Feature<Self>;
     type PartitionMaintenance: partition_maintenance::Feature<Self>;
     type HandoverCatalog: handover_catalog::Feature<Self>;
+    type ServerVerdict: server_verdict::Feature<Self>;
 }
 
 impl Features for pbps_pg::Postgres {
@@ -105,6 +107,7 @@ impl Features for pbps_pg::Postgres {
     type LogicalReplication = logical_replication::Postgres;
     type PartitionMaintenance = partition_maintenance::Postgres;
     type HandoverCatalog = handover_catalog::Postgres;
+    type ServerVerdict = server_verdict::Postgres;
 }
 
 impl Features for pbps_mssql::Mssql {
@@ -137,6 +140,7 @@ impl Features for pbps_mssql::Mssql {
     type LogicalReplication = logical_replication::Mssql;
     type PartitionMaintenance = partition_maintenance::Mssql;
     type HandoverCatalog = handover_catalog::Mssql;
+    type ServerVerdict = server_verdict::Mssql;
 }
 
 impl Features for pbps_sqlite::dialect::Sqlite {
@@ -169,4 +173,5 @@ impl Features for pbps_sqlite::dialect::Sqlite {
     type LogicalReplication = logical_replication::Sqlite;
     type PartitionMaintenance = partition_maintenance::Sqlite;
     type HandoverCatalog = handover_catalog::Sqlite;
+    type ServerVerdict = server_verdict::Sqlite;
 }

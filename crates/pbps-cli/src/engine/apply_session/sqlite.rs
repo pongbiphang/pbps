@@ -126,21 +126,16 @@ impl ApplySession for Sqlite {
         )
         .map(|_| ())
     }
-    /// Exists in `pbps-sqlite` already: delegates to the helper shared with
-    /// [`PlanSession::server_limits`] at `Stage::Apply` (adding the
-    /// file-writability probe to the connection, library, ledger, floor-note
-    /// and `strategy: online` checks).
+    /// Exists in `pbps-sqlite` already: asks the apply answer of
+    /// [`features::server_verdict`], which adds the file-writability probe to
+    /// the connection, library, ledger, floor-note and `strategy: online`
+    /// checks [`PlanSession::server_limits`] makes.
     async fn preflight_limits(
         &self,
         conn: &mut Conn,
         plan: &pbps_model::SavedPlan,
     ) -> Result<EditionVerdict, anyhow::Error> {
-        plan_session::sqlite::preflight_verdict(
-            self,
-            conn,
-            &plan.changes,
-            pbps_sqlite::preflight::Stage::Apply,
-        )
+        features::server_verdict::at_apply(self, conn, &plan.changes).await
     }
     /// Exists in `pbps-sqlite` already: reads the SQLite catalog inventory and
     /// classifies every referrer of a renamed table or column as carried or
