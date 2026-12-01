@@ -285,33 +285,16 @@ fn order_name_handovers<S: Clone>(
 impl PlanSession for Sqlite {
     type State = PlanState;
 
-    /// SQLite has no partitions and no session-dependent date/time types, and
-    /// declared reference-data rows are not built on SQLite yet. An empty
-    /// [`Spellings`] is honest only when no table declares rows or partitions;
-    /// any table that does is refused by name rather than answered empty.
+    /// Asks the SQLite answer of [`features::value_spellings`], which refuses
+    /// declared rows and partitions by table and otherwise answers empty.
     async fn misspelt(
         &self,
         _state: &PlanState,
-        _conn: &mut Conn,
+        conn: &mut Conn,
         schema: &Schema,
-        _at: &CatalogNames,
+        at: &CatalogNames,
     ) -> Result<Spellings, RowsError> {
-        for (name, table) in &schema.tables {
-            if table.data.is_some() {
-                return Err(RowsError::Unreadable {
-                    table: name.clone(),
-                    why: "declared row spellings are not checked on SQLite yet".into(),
-                });
-            }
-            if table.partition_of.is_some() || table.partition_by.is_some() {
-                return Err(RowsError::Unreadable {
-                    table: name.clone(),
-                    why: "SQLite has no partitions, so partition bound spellings do not apply"
-                        .into(),
-                });
-            }
-        }
-        Ok(Spellings::default())
+        features::value_spellings::misspelt(self, conn, schema, at, false).await
     }
 
     /// SQLite's pure steps depend on the project's version floor, which `self`
