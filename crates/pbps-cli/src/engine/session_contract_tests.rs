@@ -102,6 +102,17 @@ fn required_methods(source: &str, trait_name: &str) -> Result<Vec<String>, Strin
     }
     let mut required = Vec::new();
     for item in &the_trait.items {
+        // A macro may expand to a required method this scan cannot read, and
+        // unread must not count as absent.
+        if let TraitItem::Macro(call) = item {
+            let path = &call.mac.path;
+            let called = path.segments.last().map(|s| s.ident.to_string());
+            return Err(format!(
+                "`{trait_name}` holds the macro call `{}!`, which this scan cannot expand; \
+                 write the methods out so each required one is listed",
+                called.unwrap_or_default()
+            ));
+        }
         let TraitItem::Fn(method) = item else {
             continue;
         };
@@ -109,6 +120,20 @@ fn required_methods(source: &str, trait_name: &str) -> Result<Vec<String>, Strin
             continue;
         }
         let name = method.sig.ident.to_string();
+        // `cfg_attr(unix, cfg(test))` makes the method conditional as a `cfg`
+        // does, at any nesting.
+        let conditional = method.attrs.iter().any(|a| {
+            a.path().is_ident("cfg_attr")
+                && a.meta
+                    .require_list()
+                    .is_ok_and(|list| list.tokens.to_string().contains("cfg"))
+        });
+        if conditional {
+            return Err(format!(
+                "`{trait_name}::{name}` is required under a `cfg_attr` that adds a `cfg`; \
+                 this scan cannot say whether it is required in a product build"
+            ));
+        }
         let mut test_only = false;
         for attr in method.attrs.iter().filter(|a| a.path().is_ident("cfg")) {
             match attr.parse_args::<syn::Ident>() {
@@ -239,6 +264,18 @@ fn a_required_method_under_another_cfg_is_an_error_not_a_guess() {
         let error = required_methods(&source, "Probe").unwrap_err();
         assert!(error.contains("`Probe::f`"), "{cfg}: {error}");
     }
+    // A `cfg_attr` that adds a `cfg` is one too, at any nesting; one that only
+    // decorates is not.
+    for attr in [
+        "#[cfg_attr(unix, cfg(test))]",
+        "#[cfg_attr(unix, cfg_attr(windows, cfg(test)))]",
+    ] {
+        let source = format!("trait Probe {{ {attr} fn f(&self); }}");
+        let error = required_methods(&source, "Probe").unwrap_err();
+        assert!(error.contains("`Probe::f`"), "{attr}: {error}");
+    }
+    let decorated = "trait Probe { #[cfg_attr(unix, allow(dead_code))] fn f(&self); }";
+    assert_eq!(names(required_methods(decorated, "Probe")), ["f"]);
     // A cfg on a method that has a body is not a requirement at all.
     let provided = "trait Probe { #[cfg(unix)] fn f(&self) {} }";
     assert_eq!(
@@ -290,4 +327,14 @@ fn an_unlisted_required_name_fails_the_comparison_naming_it() {
         unexplained.contains("`one_line` no reason"),
         "{unexplained}"
     );
+}
+
+#[test]
+fn a_macro_call_in_the_trait_is_unread_and_not_absent() {
+    let source = "trait Probe { fn f(&self); more_methods!(); }";
+    let error = required_methods(source, "Probe").unwrap_err();
+    assert!(error.contains("`more_methods!`"), "{error}");
+    // Negative: a macro call inside a provided body is not a trait item.
+    let inside = "trait Probe { fn f(&self); fn g(&self) { more_methods!(); } }";
+    assert_eq!(names(required_methods(inside, "Probe")), ["f"]);
 }

@@ -1675,6 +1675,9 @@ mod mssql_live_tests;
 mod session_contract_tests;
 
 #[cfg(test)]
+mod support_agreement_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

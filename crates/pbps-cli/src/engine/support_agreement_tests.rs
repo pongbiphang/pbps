@@ -10,7 +10,7 @@
 use pbps_config::DialectName;
 use pbps_dialect::support::{self, declared_tier};
 
-use super::{
+use super::features::{
     Features, cluster_roles, cross_database, database_principals, declared_types, extensions,
 };
 
