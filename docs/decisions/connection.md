@@ -2780,3 +2780,46 @@ no entry or whose target was not read, so an absent entry never reads as an
 object nothing stands on.
 
 None of the three modules keeps anything for a later step.
+
+<a id="dec-2798-47"></a>
+
+**DEC-2798.47. The proof a recording asks before it takes missing objects out of
+a state answers through `engine::features::recording_visibility` (#2798).**
+`bootstrap`, `baseline` and a forced `snapshot` record the uids of what the
+database holds, not every uid the ids file names
+([DEC-1600.1](identity.md#dec-1600-1), [DEC-1606.1](identity.md#dec-1606-1)). A
+table or role the catalog read did not return leaves the state only once the
+engine proves it is absent and not hidden from the login.
+
+`ApplySession::recording_absence` was wholly this capability's, so it leaves the
+session whole and the three recordings ask the module where they asked the
+session, at the same line and with the same `?`. Each engine's body moved as it
+was:
+
+- `Postgres` answers that nothing is hidden, without reading or checking the
+  connection: a role reads every row of `pg_class`, and a missing role is the
+  cluster's.
+- `Mssql` proves the tables visible (DEC-1192.1), then the roles absent
+  (DEC-1606.1), and reads nothing for an empty list. `absent_roles` and
+  `prove_tables_absent` are its private functions, and so is the refusal's
+  wording that `engine.rs` held, with its test.
+- `Sqlite` checks the connection first, even with nothing missing, then
+  compares the catalog, in a transaction or not, and refuses roles.
+
+The tables come before the roles in each body, so a refusal about a table is the
+one an operator reads when both are hidden.
+
+The module has no `Absent`. The method was required and had no default, and an
+answer from an engine nobody asked would read as "proven absent": a hidden table
+would be recorded as one that is gone. `PRESENT` says that the engine proves
+absence by a catalog read, so `Postgres` being false does not say PostgreSQL
+cannot record. The module has no evidence type: the roles it returns are what
+the recordings already hand to `without_roles`.
+
+The census put "the database-principal residue" here once. It is SQL Server's
+`absent_roles`, the role half of this one proof, and it is not
+`database_principals`': that module's `Postgres` refuses every question about a
+role a plan manages, where a recording asks every engine and PostgreSQL must
+answer.
+
+No position stays, and nothing is kept for a later step.

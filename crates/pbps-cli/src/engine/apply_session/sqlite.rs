@@ -66,47 +66,6 @@ impl ApplySession for Sqlite {
         };
         pbps_sqlite::drop_requirements::check(c, guard).map_err(DbError::Refused)
     }
-    /// Exists in `pbps-sqlite` already: SQLite's catalog hides no table from a
-    /// connection, so when `missing` is non-empty we verify via
-    /// `pbps_sqlite::catalog` (matching whether a transaction is open) that
-    /// none of `missing` is present in `main`. SQLite has no roles, so a
-    /// non-empty `missing_roles` is refused rather than answered empty.
-    async fn recording_absence(
-        &self,
-        conn: &mut Conn,
-        missing: &[TableName],
-        missing_roles: &[pbps_model::RoleName],
-    ) -> anyhow::Result<Vec<pbps_model::RoleName>> {
-        let c = sqlite_conn(conn)?;
-        if !missing.is_empty() {
-            let pulled = if c.in_transaction() {
-                pbps_sqlite::catalog::introspect_within_transaction(c)?
-            } else {
-                pbps_sqlite::catalog::introspect(c)?
-            };
-            let present: Vec<String> = missing
-                .iter()
-                .filter(|w| {
-                    pulled.schema.tables.keys().any(|f| {
-                        pbps_sqlite::ident::same(&w.schema, &f.schema)
-                            && pbps_sqlite::ident::same(&w.name, &f.name)
-                    })
-                })
-                .map(|t| t.shown().to_string())
-                .collect();
-            if !present.is_empty() {
-                anyhow::bail!(
-                    "cannot record table(s) {} as missing: SQLite's catalog still holds them",
-                    present.join(", ")
-                );
-            }
-        }
-        refuse_if(
-            !missing_roles.is_empty(),
-            "SQLite has no roles, so missing roles cannot be recorded",
-        )?;
-        Ok(Vec::new())
-    }
     /// Exists in `pbps-sqlite` already: checks existing SQLite catalog drop
     /// blockers inside the caller's transaction through the same function as
     /// [`PlanSession::check_final_order`].
@@ -335,42 +294,6 @@ mod tests {
             refused.to_string().contains("active = 0") && refused.to_string().contains("1"),
             "{refused}"
         );
-    }
-
-    #[test]
-    fn recording_absence_accepts_absent_tables_and_refuses_present_ones_or_roles() {
-        let (_tmp, mut conn) = TempDb::create();
-        now(conn.execute("CREATE TABLE present (id INTEGER PRIMARY KEY)")).expect("table");
-        let dialect = Sqlite::default();
-
-        let gone =
-            now(dialect.recording_absence(&mut conn, &[TableName::new("main", "gone")], &[]))
-                .expect("absent table passes");
-        assert!(gone.is_empty());
-
-        // Also works inside an open transaction (as baseline and bootstrap call it).
-        now(conn.begin(&pbps_sqlite::TRANSACTION)).expect("begin");
-        assert!(
-            now(dialect.recording_absence(&mut conn, &[TableName::new("main", "gone")], &[]))
-                .expect("absent inside tx")
-                .is_empty()
-        );
-        // Negative: a table still present in SQLite (matched ASCII case-insensitively) is refused.
-        let still_there =
-            now(dialect.recording_absence(&mut conn, &[TableName::new("main", "PRESENT")], &[]))
-                .unwrap_err();
-        assert!(
-            still_there.to_string().contains("SQLite")
-                && still_there.to_string().contains("PRESENT"),
-            "{still_there}"
-        );
-        now(conn.rollback(&pbps_sqlite::TRANSACTION)).expect("rollback");
-
-        // Negative: non-empty missing_roles is refused naming SQLite.
-        let roles_err =
-            now(dialect.recording_absence(&mut conn, &[], &[pbps_model::RoleName::new("app")]))
-                .unwrap_err();
-        assert!(roles_err.to_string().contains("SQLite"), "{roles_err}");
     }
 
     #[test]

@@ -352,26 +352,6 @@ pub(crate) trait ApplySession: Features {
         .await?;
         Ok(())
     }
-    /// What the database holds, for a recording that takes missing objects out
-    /// of the state (#1600, #1606): proves the tables the catalog read did not
-    /// return are absent and not hidden, then returns the roles it proves
-    /// absent. Neutral code narrows the held identities with the returned
-    /// roles afterwards.
-    ///
-    /// The tables come first, as the recordings asked them: a refusal about a
-    /// table is the one an operator reads when both a table and a role are
-    /// hidden from the login.
-    ///
-    /// Required, and not one shared body: the two engines share nothing but the
-    /// order. Whether a missing object can be hidden from the login is a fact
-    /// about the engine's catalog views, and an answer from an engine that was
-    /// never asked would record a hidden table as one that is gone.
-    async fn recording_absence(
-        &self,
-        conn: &mut Conn,
-        missing: &[TableName],
-        missing_roles: &[pbps_model::RoleName],
-    ) -> anyhow::Result<Vec<pbps_model::RoleName>>;
     /// Predicts existing table, column and key `DROP` dependencies in the
     /// caller's transaction. The other engine's rename reader does not answer
     /// this question (issue 254). Required, for the reason of
