@@ -353,3 +353,101 @@ fn a_resolved_routine_drop_applies_under_a_partitioned_tables_defaults() {
         }
     });
 }
+
+/// Two tables of one shape beside [`BASE`]'s.
+const PAIR: &str = "CREATE TABLE app.a (id integer NOT NULL, k integer NOT NULL); \
+    CREATE TABLE app.b (id integer NOT NULL, k integer NOT NULL)";
+
+/// A project over [`PAIR`] whose `owner` holds `object`, deployed by pbps so
+/// that the call is recorded as a person declares it.
+fn deployed(server: &str, image: &str, slug: &str, object: &str) -> Project {
+    let change = format!("{object}; {COLUMN}");
+    let p = Project::new(server, image, slug, &[BASE, PAIR], &change);
+    for table in ["a", "b"] {
+        let path = p.d.dir.join(format!("schema/app.{table}.yml"));
+        let pulled = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(
+            path,
+            pulled
+                .replace("app.f(id::numeric)", "app.f(id)")
+                .replace("app.f((id)::numeric)", "app.f(id)"),
+        )
+        .unwrap();
+    }
+    p.applies(&p.plan());
+    p
+}
+
+/// One table's declaration written under another's name.
+fn declared_as(p: &Project, table: &str, name: &str) -> String {
+    let path = p.d.dir.join(format!("schema/app.{table}.yml"));
+    let declared = std::fs::read_to_string(path).unwrap();
+    let renamed = declared.replace(
+        &format!("table: app.{table}\n"),
+        &format!("table: app.{name}\n"),
+    );
+    assert_ne!(renamed, declared);
+    renamed
+}
+
+/// A name freed and taken in one plan, its object's along with it, while an
+/// overload arrives. The old object was another table's, so nothing is torn
+/// down where the new one goes: it is only added (DEC-3154.1). A name is freed
+/// in one revision and taken in the next, as identity intents require.
+#[test]
+#[ignore = "needs PostgreSQL 18 and 16 and a Docker daemon; set PBPS_TEST_PG_DB, PBPS_TEST_PG_OLD_DB and their scratch images"]
+fn a_resolved_name_taken_by_another_table_is_added_there_and_not_torn_down() {
+    let on = |table: &str, object: &str| {
+        object
+            .replace("app.t", &format!("app.{table}"))
+            .replace("t_a", "x")
+            .replace("t_e", "x")
+    };
+    engines(|server, image| {
+        // `app.a` is dropped with its object and `app.b` takes its name.
+        for (slug, object) in [("res3154-taken", KEY), ("res3154-taken-index", INDEX)] {
+            let p = deployed(server, image, slug, &on("a", object));
+            let schema = p.d.dir.join("schema");
+            let with_object = std::fs::read_to_string(schema.join("app.a.yml")).unwrap();
+            std::fs::remove_file(schema.join("app.a.yml")).unwrap();
+            succeeds(p.d.run(&["drop-table", "app.a", "--reason", "replaced"]));
+            succeeds(p.d.run(&["plan"]));
+            p.d.commit();
+            std::fs::write(schema.join("app.a.yml"), with_object).unwrap();
+            std::fs::remove_file(schema.join("app.b.yml")).unwrap();
+            succeeds(p.d.run(&["rename-table", "app.b", "app.a"]));
+            std::fs::write(p.d.dir.join(OVERLOAD_FILE), OVERLOAD_DECLARATION).unwrap();
+            let plan = p.plan();
+            assert_eq!(replaces(&plan, "x"), (0, 1), "{slug}");
+            p.applies_allowing(&plan, "destructive,constraint,rename");
+            assert_eq!(binds(&p, "x"), "app.f(integer)", "{slug}");
+        }
+        // Both tables stay: `app.a` is renamed away and `app.b` takes its
+        // name, and the object moves from the one to the other. The plan's own
+        // drop and add are the only ones.
+        let slug = "res3154-moved";
+        let p = deployed(server, image, slug, &on("b", KEY));
+        let schema = p.d.dir.join("schema");
+        let with_object = declared_as(&p, "b", "a");
+        let (without, object) = with_object
+            .split_once("\nexclude:\n")
+            .expect("the exclusion");
+        let (bare, other) = (format!("{without}\n"), declared_as(&p, "a", "old"));
+        let held = format!("{}\nexclude:\n{object}", other.trim_end());
+        std::fs::remove_file(schema.join("app.a.yml")).unwrap();
+        std::fs::write(schema.join("app.old.yml"), other).unwrap();
+        succeeds(p.d.run(&["rename-table", "app.a", "app.old"]));
+        succeeds(p.d.run(&["plan"]));
+        p.d.commit();
+        std::fs::remove_file(schema.join("app.b.yml")).unwrap();
+        std::fs::write(schema.join("app.a.yml"), bare).unwrap();
+        std::fs::write(schema.join("app.old.yml"), held).unwrap();
+        succeeds(p.d.run(&["rename-table", "app.b", "app.a"]));
+        succeeds(p.d.run(&["drop-exclusion", "app.a", "x", "--reason", "moved"]));
+        std::fs::write(p.d.dir.join(OVERLOAD_FILE), OVERLOAD_DECLARATION).unwrap();
+        let plan = p.plan();
+        assert_eq!(replaces(&plan, "x"), (1, 1), "{slug}");
+        p.applies_allowing(&plan, "destructive,constraint,rename");
+        assert_eq!(binds(&p, "x"), "app.f(integer)", "{slug}");
+    });
+}

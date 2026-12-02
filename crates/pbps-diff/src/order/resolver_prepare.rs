@@ -10,7 +10,9 @@ use pbps_model::TablePropertyChange;
 use pbps_model::operation::{Origin, Source};
 use pbps_model::part_effects::{DefaultChange, Effect, Part as DependencyPart, PartEffect};
 use pbps_model::resolver::{Surface, SurfaceResolution};
-use pbps_model::{Change, ChangeSet, IdsFile, IdsIndex, PlannedChange, Schema, ValueSource};
+use pbps_model::{
+    Change, ChangeSet, IdsFile, IdsIndex, PlannedChange, Schema, TableName, ValueSource,
+};
 use std::collections::BTreeSet;
 
 pub(crate) fn surfaces(schema: &Schema, filter_binds: bool) -> BTreeSet<Surface> {
@@ -115,6 +117,15 @@ pub(crate) fn rebuilds(
         .collect();
     let before_names = before_ids.index();
     let desired_for = |o: &SurfaceResolution| {
+        // A dropped table has no closing name, so `forward` leaves its
+        // surface a spelling another table can take. That table's object is
+        // another one: this one goes with its table (DEC-3154.1).
+        if table_of(&o.surface)
+            .and_then(|table| before_names.table_uid(table))
+            .is_some_and(|uid| !after_ids.tables.contains_key(uid))
+        {
+            return None;
+        }
         let surface = forward(&o.surface, &before_names, after_ids);
         observations
             .iter()
@@ -173,6 +184,17 @@ pub(crate) fn forward(surface: &Surface, from: &IdsIndex<'_>, to: &IdsFile) -> S
         // Neither is renamed by a binding rebuild, and a type owns catalog
         // records but resolves no binding of its own (#2407).
         Surface::Namespace(_) | Surface::Module(_) | Surface::Type(_) => surface.clone(),
+    }
+}
+
+/// The table a surface belongs to, where it belongs to one.
+pub(crate) fn table_of(surface: &Surface) -> Option<&TableName> {
+    match surface {
+        Surface::Table(t) | Surface::Check { table: t, .. } | Surface::Index { table: t, .. } => {
+            Some(t)
+        }
+        Surface::Column(c) | Surface::Default(c) => Some(&c.table),
+        Surface::Namespace(_) | Surface::Module(_) | Surface::Type(_) => None,
     }
 }
 
@@ -387,6 +409,12 @@ pub(crate) fn changes(
     // base name and a restoration by its final one, wherever they sit, so
     // the graph reads their tables by kind, not by position (DEC-1498.1).
     let mut added: Vec<(Origin, PlannedChange)> = Vec::new();
+    // What the table now under a name was before the plan, by recorded UID: a
+    // dropped table's name can be another table's by now.
+    let before_plan = |table: &TableName| {
+        let was = before_ids.tables.get(names.table_uid(table)?)?;
+        base.tables.get(was)
+    };
     let present =
         |all: &[(Origin, PlannedChange)], more: &[(Origin, PlannedChange)], c: &Change| {
             all.iter().chain(more).any(|(_, p)| states(&p.change, c))
@@ -513,6 +541,13 @@ pub(crate) fn changes(
                     .and_then(|t| t.checks.get(name))
                     .ok_or_else(|| Error::Definition(surface.clone()))?
                     .clone();
+                // A teardown ends what this table held. Where it held no such
+                // object, one of the name on another table goes by that
+                // table's own drop, and the ordinary plan's addition is the
+                // whole change here (DEC-3154.1).
+                if !before_plan(table).is_some_and(|t| t.checks.contains_key(name)) {
+                    continue;
+                }
                 vec![
                     Change::Constraint(ConstraintChange::DropCheck {
                         table: before_table.clone(),
@@ -537,6 +572,13 @@ pub(crate) fn changes(
                     .tables
                     .get(table)
                     .ok_or_else(|| Error::Definition(surface.clone()))?;
+                // As for a check: nothing to tear down on a table that held
+                // no index or exclusion of the name (DEC-3154.1).
+                if !before_plan(table)
+                    .is_some_and(|t| t.indexes.contains_key(name) || t.exclude.contains_key(name))
+                {
+                    continue;
+                }
                 // An exclusion's index goes and comes with its constraint, so
                 // each half is the change of whichever its side declares under
                 // the name: an exclusion's two are the replacement the differ

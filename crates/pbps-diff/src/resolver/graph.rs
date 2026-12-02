@@ -1,3 +1,4 @@
+use crate::order::resolver_prepare::table_of;
 use crate::order::{Constraint, Source};
 use pbps_model::ColumnChange;
 use pbps_model::ConstraintChange;
@@ -7,10 +8,12 @@ use pbps_model::ModuleChange;
 use pbps_model::PartitionChange;
 use pbps_model::RowChange;
 use pbps_model::TableChange;
+#[cfg(test)]
+use pbps_model::TableName;
 use pbps_model::operation::{Origin, OwnerError, Owners};
 use pbps_model::part_effects::{DefaultChange, Effect, Part as DependencyPart, PartEffect};
 use pbps_model::resolver::{OrderReason, Surface, SurfaceResolution};
-use pbps_model::{Change, ChangeSet, GrantTarget, TableName, Uid, ValueSource};
+use pbps_model::{Change, ChangeSet, GrantTarget, Uid, ValueSource};
 use std::collections::{BTreeMap, BTreeSet};
 
 // Model facts classify every Change kind. This consumer selects the binding
@@ -149,16 +152,6 @@ fn writes_attrdef(c: &Change) -> bool {
         }
         Change::Column(ColumnChange::AlterColumnExpression { .. }) => true,
         _ => false,
-    }
-}
-
-fn table_of(s: &Surface) -> Option<&TableName> {
-    match s {
-        Surface::Table(t) | Surface::Check { table: t, .. } | Surface::Index { table: t, .. } => {
-            Some(t)
-        }
-        Surface::Column(c) | Surface::Default(c) => Some(&c.table),
-        Surface::Namespace(_) | Surface::Module(_) | Surface::Type(_) => None,
     }
 }
 

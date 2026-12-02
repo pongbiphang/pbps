@@ -7463,6 +7463,13 @@ commit:
   replaced index or exclusion that takes a partition's own was added twice and
   rejected. The base commit applied both exclusion shapes and rejected the
   index one.
+- A rebuild stays on one table, by recorded UID, never by name alone: where a
+  name passes from one table to another, a check's, an index's or an
+  exclusion's old object goes by its own table's changes, and a table that
+  held no object of that name gets the addition and no teardown. Paired by
+  spelling, a plan that dropped a table and renamed another onto its name was
+  refused on 18.6: as an unsupported cycle for an index or a check on the base
+  commit, and for the exclusion too once its expression was bound.
 - A table rename changes what each expression surface of the table binds, so
   it now replaces such an exclusion, as it does an expression index or a check,
   and needs the same approval. The drop runs ahead of the rename under the name
@@ -7501,6 +7508,12 @@ single statement of each half is pinned by
 (pbps-diff), and on the engines by
 `a_resolved_exclusion_over_a_renamed_column_is_replaced_once` and
 `a_resolved_parent_replacement_that_takes_a_partitions_own_adds_it_once`.
+The table identity is pinned by
+`a_dropped_tables_object_is_not_torn_down_on_the_table_that_takes_its_name`,
+`a_dropped_tables_binding_does_not_rebuild_the_survivors_own_check` and
+`a_name_that_moves_between_kept_tables_is_dropped_and_added_once`
+(pbps-diff), and on the engines by
+`a_resolved_name_taken_by_another_table_is_added_there_and_not_torn_down`.
 
 <a id="dec-3154-2"></a>
 
