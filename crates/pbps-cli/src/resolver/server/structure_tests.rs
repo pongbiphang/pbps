@@ -196,6 +196,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use proc_macro2::{Delimiter, Spacing, TokenStream, TokenTree};
 use quote::ToTokens;
+use syn::parse::Parser;
 use syn::visit_mut::{self, VisitMut};
 
 /// The crate an engine's code lives in. The `match` is exhaustive, so a fourth
@@ -314,12 +315,24 @@ fn trait_item_attrs(item: &syn::TraitItem) -> &[syn::Attribute] {
     }
 }
 
-fn stmt_attrs(stmt: &syn::Stmt) -> &[syn::Attribute] {
+/// The attributes before an expression. Each `Expr` variant keeps its own, so
+/// they are read off the tokens, where they print first.
+fn expr_attrs(expr: &syn::Expr) -> Vec<syn::Attribute> {
+    (|input: syn::parse::ParseStream| {
+        let attrs = input.call(syn::Attribute::parse_outer)?;
+        input.parse::<TokenStream>()?;
+        Ok(attrs)
+    })
+    .parse2(expr.to_token_stream())
+    .unwrap_or_default()
+}
+
+fn stmt_attrs(stmt: &syn::Stmt) -> Vec<syn::Attribute> {
     match stmt {
-        syn::Stmt::Local(s) => &s.attrs,
-        syn::Stmt::Item(i) => item_attrs(i),
-        syn::Stmt::Macro(s) => &s.attrs,
-        syn::Stmt::Expr(..) => &[],
+        syn::Stmt::Local(s) => s.attrs.clone(),
+        syn::Stmt::Item(i) => item_attrs(i).to_vec(),
+        syn::Stmt::Macro(s) => s.attrs.clone(),
+        syn::Stmt::Expr(e, _) => expr_attrs(e),
     }
 }
 
@@ -351,7 +364,7 @@ impl VisitMut for Production {
     }
 
     fn visit_block_mut(&mut self, block: &mut syn::Block) {
-        block.stmts.retain(|s| !test_only(stmt_attrs(s)));
+        block.stmts.retain(|s| !test_only(&stmt_attrs(s)));
         visit_mut::visit_block_mut(self, block);
     }
 }
@@ -492,6 +505,8 @@ struct Item {
     /// An engine's `impl` has none: it is found by its header, and what it
     /// names is what it uses.
     name: Option<String>,
+    /// The inline modules around it in its file, outermost first.
+    modpath: Vec<String>,
     /// The type an `impl` is for, which is what `Self` means inside it.
     self_ty: Option<String>,
     /// What a finding calls it.
@@ -508,6 +523,12 @@ struct Item {
 }
 
 impl Item {
+    /// What other items name it by: its inline modules, then its name.
+    fn identity(&self) -> Option<Vec<String>> {
+        let name = self.name.clone()?;
+        Some(self.modpath.iter().cloned().chain([name]).collect())
+    }
+
     fn is_use(&self) -> bool {
         !self.leaves.is_empty()
     }
@@ -609,6 +630,7 @@ fn describe(item: &syn::Item) -> Item {
     }
     Item {
         name,
+        modpath: Vec::new(),
         self_ty,
         label,
         leaves: leaves_of,
@@ -646,25 +668,38 @@ fn session<'a>(file: &'a str, text: &'a str) -> Source<'a> {
     }
 }
 
-/// A file's production items, inline modules flattened.
+/// A file's production items, each with the inline modules around it.
 struct Parsed {
     file: String,
     module: Option<String>,
     items: Vec<Item>,
-    /// The local names this file's `use` items bind, with what they import.
-    bindings: Vec<(String, Vec<String>)>,
-    /// What its glob imports import from.
-    globs: Vec<Vec<String>>,
+    /// The local names this file's `use` items bind, with what they import and
+    /// the inline module they are in.
+    bindings: Vec<(String, Vec<String>, Vec<String>)>,
+    /// What its glob imports import from, and the inline module they are in.
+    globs: Vec<(Vec<String>, Vec<String>)>,
 }
 
 #[allow(clippy::wildcard_enum_match_arm)] // syn's enums are `non_exhaustive`.
-fn flatten(items: Vec<syn::Item>, out: &mut Vec<syn::Item>) {
+fn flatten(items: Vec<syn::Item>, modpath: &[String], out: &mut Vec<Item>) {
     for item in items {
         match item {
             syn::Item::Mod(m) => {
-                flatten(m.content.map(|(_, items)| items).unwrap_or_default(), out)
+                let inner: Vec<String> = modpath
+                    .iter()
+                    .cloned()
+                    .chain([m.ident.to_string()])
+                    .collect();
+                flatten(
+                    m.content.map(|(_, items)| items).unwrap_or_default(),
+                    &inner,
+                    out,
+                );
             }
-            other => out.push(other),
+            other => out.push(Item {
+                modpath: modpath.to_vec(),
+                ..describe(&other)
+            }),
         }
     }
 }
@@ -673,15 +708,18 @@ fn parse(source: Source) -> Parsed {
     let mut file = syn::parse_file(source.text)
         .unwrap_or_else(|e| panic!("{} does not parse: {e}", source.file));
     Production.visit_file_mut(&mut file);
-    let mut flat = Vec::new();
-    flatten(file.items, &mut flat);
-    let items: Vec<Item> = flat.iter().map(describe).collect();
+    let mut items = Vec::new();
+    flatten(file.items, &[], &mut items);
     let mut bindings = Vec::new();
     let mut globs = Vec::new();
-    for leaf in items.iter().flat_map(|i| &i.leaves) {
-        match &leaf.local {
-            Some(local) => bindings.push((local.clone(), leaf.path.clone())),
-            None => globs.push(leaf.path.clone()),
+    for item in &items {
+        for leaf in &item.leaves {
+            match &leaf.local {
+                Some(local) => {
+                    bindings.push((local.clone(), leaf.path.clone(), item.modpath.clone()));
+                }
+                None => globs.push((leaf.path.clone(), item.modpath.clone())),
+            }
         }
     }
     Parsed {
@@ -693,8 +731,8 @@ fn parse(source: Source) -> Parsed {
     }
 }
 
-/// A feature item: its module and its name.
-type Target = (String, String);
+/// A feature item: its module and its identity in the file.
+type Target = (String, Vec<String>);
 
 /// The engine crate each item of each file belongs to, as far as is known; none
 /// for neutral.
@@ -703,8 +741,8 @@ type Owners = Vec<Vec<Vec<&'static str>>>;
 /// Every scanned file at once, so that who calls an item is read across files.
 struct Graph {
     files: Vec<Parsed>,
-    /// The names of each feature module's items.
-    names: BTreeMap<String, BTreeSet<String>>,
+    /// The identities of each feature module's items.
+    names: BTreeMap<String, BTreeSet<Vec<String>>>,
     /// The feature items each item mentions.
     mentions: Vec<Vec<BTreeSet<Target>>>,
 }
@@ -712,13 +750,13 @@ struct Graph {
 impl Graph {
     fn new(sources: &[Source]) -> Self {
         let files: Vec<Parsed> = sources.iter().copied().map(parse).collect();
-        let mut names: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut names: BTreeMap<String, BTreeSet<Vec<String>>> = BTreeMap::new();
         for file in &files {
             if let Some(module) = &file.module {
                 names
                     .entry(module.clone())
                     .or_default()
-                    .extend(file.items.iter().filter_map(|i| i.name.clone()));
+                    .extend(file.items.iter().filter_map(Item::identity));
             }
         }
         let mut graph = Graph {
@@ -739,20 +777,71 @@ impl Graph {
         graph
     }
 
-    /// The feature items `path` names through `<module>::<name>`, wherever the
-    /// path is written; a glob import of a module names all of its items.
+    /// The feature items `path` names through `<module>::<identity>`, wherever
+    /// the path is written; a glob import of a module names all of its items.
     fn by_module(&self, path: &[String], glob: bool, out: &mut BTreeSet<Target>) {
         for (at, segment) in path.iter().enumerate() {
             let Some(names) = self.names.get(segment) else {
                 continue;
             };
-            match path.get(at + 1) {
-                Some(next) if names.contains(next) => {
-                    out.insert((segment.clone(), next.clone()));
+            let rest = &path[at + 1..];
+            out.extend(
+                names
+                    .iter()
+                    .filter(|id| {
+                        (rest.is_empty() && glob) || (!rest.is_empty() && rest.starts_with(id))
+                    })
+                    .map(|id| (segment.clone(), id.clone())),
+            );
+        }
+    }
+
+    /// The items of the feature module `module` that `path` names, written
+    /// inside its inline module `modpath`: by name, through `self::` and
+    /// `super::`, and `Self` for `self_ty`.
+    fn local(
+        &self,
+        (module, modpath): (&str, &[String]),
+        self_ty: Option<&str>,
+        path: &[String],
+        out: &mut BTreeSet<Target>,
+    ) {
+        let Some(names) = self.names.get(module) else {
+            return;
+        };
+        let mut full = modpath.to_vec();
+        let rest = match path[0].as_str() {
+            "crate" => return,
+            "self" => &path[1..],
+            "super" => {
+                let ups = path.iter().take_while(|s| *s == "super").count();
+                if ups > full.len() {
+                    return;
                 }
-                None if glob => out.extend(names.iter().map(|n| (segment.clone(), n.clone()))),
-                _ => {}
+                full.truncate(full.len() - ups);
+                &path[ups..]
             }
+            "Self" => {
+                let Some(ty) = self_ty else { return };
+                full.push(ty.to_owned());
+                &path[1..]
+            }
+            _ => path,
+        };
+        full.extend(rest.iter().cloned());
+        out.extend(
+            names
+                .iter()
+                .filter(|id| full.starts_with(id))
+                .map(|id| (module.to_owned(), id.clone())),
+        );
+    }
+
+    /// The feature items `path`, written in `item` of `file`, names.
+    fn resolve(&self, file: &Parsed, item: &Item, path: &[String], out: &mut BTreeSet<Target>) {
+        self.by_module(path, false, out);
+        if let Some(module) = &file.module {
+            self.local((module, &item.modpath), item.self_ty.as_deref(), path, out);
         }
     }
 
@@ -771,107 +860,111 @@ impl Graph {
             return out;
         }
         for path in &item.paths {
-            self.by_module(path, false, &mut out);
-            let Some(module) = &file.module else {
-                continue;
-            };
-            let own = self.names.get(module);
-            let has = |name: &String| own.is_some_and(|names| names.contains(name));
-            match path.first().map(String::as_str) {
-                Some("Self") => {
-                    if let Some(ty) = item.self_ty.as_ref().filter(|t| has(t)) {
-                        out.insert((module.clone(), ty.clone()));
-                    }
-                }
-                Some("self") => {
-                    if let Some(next) = path.get(1).filter(|n| has(n)) {
-                        out.insert((module.clone(), next.clone()));
-                    }
-                }
-                Some(first) if has(&first.to_owned()) => {
-                    out.insert((module.clone(), first.to_owned()));
-                }
-                _ => {}
-            }
-            let first = &path[0];
-            for (local, imported) in &file.bindings {
-                if local == first {
+            self.resolve(file, item, path, &mut out);
+            // Imports expand the names they bind, in session files too.
+            for (local, imported, modpath) in &file.bindings {
+                if *modpath == item.modpath && *local == path[0] {
                     let full: Vec<String> = imported.iter().chain(&path[1..]).cloned().collect();
-                    self.by_module(&full, false, &mut out);
+                    self.resolve(file, item, &full, &mut out);
                 }
             }
-            for glob in &file.globs {
-                let full: Vec<String> = glob.iter().chain(path).cloned().collect();
-                self.by_module(&full, false, &mut out);
+            for (glob, modpath) in &file.globs {
+                if *modpath == item.modpath {
+                    let full: Vec<String> = glob.iter().chain(path).cloned().collect();
+                    self.resolve(file, item, &full, &mut out);
+                }
             }
         }
         out
     }
 
-    /// Which engine crate each feature item belongs to. An item is a crate's
-    /// when everything that mentions it is that crate's, through other such
-    /// items; a neutral user makes it neutral, and so does being mentioned by
-    /// nothing. Items only ever move from neutral to owned, so this settles.
-    /// `sessions` says whether session files count as users: they are all
-    /// neutral.
+    /// Which engine crate each item belongs to, by reachability over what
+    /// items mention. An engine's block is a root of its crate; a session item,
+    /// and an item nothing mentions, is a neutral root. An item is a crate's
+    /// when that crate's roots reach it and no other crate's root and no
+    /// neutral root does; everything else is neutral. A cycle of helpers is
+    /// judged by who reaches it from outside. `sessions` says whether session
+    /// files count: their items are all neutral roots.
     fn owners(&self, sessions: bool) -> Owners {
+        let counts = |f: usize| sessions || self.files[f].module.is_some();
+        let shape = |fill: bool| -> Vec<Vec<bool>> {
+            self.files
+                .iter()
+                .map(|file| vec![fill; file.items.len()])
+                .collect()
+        };
+        let mut mentioned = shape(false);
+        let mut edges: Vec<Vec<Vec<(usize, usize)>>> = Vec::new();
+        for (g, other) in self.files.iter().enumerate() {
+            let mut of_file = Vec::new();
+            for (j, user) in other.items.iter().enumerate() {
+                let mut to = Vec::new();
+                for (module, id) in self.mentions[g][j].iter().filter(|_| counts(g)) {
+                    for (f, file) in self.files.iter().enumerate() {
+                        for (i, item) in file.items.iter().enumerate() {
+                            // `struct X;` and `impl X { .. }` are one thing.
+                            if file.module.as_ref() == Some(module)
+                                && item.identity().as_ref() == Some(id)
+                                && !(f == g && item.identity() == user.identity())
+                            {
+                                to.push((f, i));
+                                mentioned[f][i] = true;
+                            }
+                        }
+                    }
+                }
+                of_file.push(to);
+            }
+            edges.push(of_file);
+        }
+        let reach = |roots: Vec<(usize, usize)>| {
+            let mut seen = shape(false);
+            let mut todo = roots;
+            while let Some((f, i)) = todo.pop() {
+                if !std::mem::replace(&mut seen[f][i], true) {
+                    todo.extend(&edges[f][i]);
+                }
+            }
+            seen
+        };
+        let nodes: Vec<(usize, usize)> = self
+            .files
+            .iter()
+            .enumerate()
+            .flat_map(|(f, file)| (0..file.items.len()).map(move |i| (f, i)))
+            .collect();
+        let item = |(f, i): (usize, usize)| &self.files[f].items[i];
+        let neutral = reach(
+            nodes
+                .iter()
+                .copied()
+                .filter(|&(f, i)| {
+                    counts(f)
+                        && (self.files[f].module.is_none()
+                            || (!item((f, i)).is_engine_block() && !mentioned[f][i]))
+                })
+                .collect(),
+        );
         let mut owners: Owners = self
             .files
             .iter()
-            .map(|file| {
-                file.items
-                    .iter()
-                    .map(|item| item.header_crates.clone())
-                    .collect()
-            })
+            .map(|file| file.items.iter().map(|i| i.header_crates.clone()).collect())
             .collect();
-        loop {
-            let mut changed = false;
-            for (f, file) in self.files.iter().enumerate() {
-                let Some(module) = &file.module else {
-                    continue;
-                };
-                for (i, item) in file.items.iter().enumerate() {
-                    let Some(name) = &item.name else {
-                        continue;
-                    };
-                    if item.is_engine_block() || item.is_use() || !owners[f][i].is_empty() {
-                        continue;
-                    }
-                    let target = (module.clone(), name.clone());
-                    let mut crates: Vec<&'static str> = Vec::new();
-                    let mut neutral_user = false;
-                    for (g, other) in self.files.iter().enumerate() {
-                        if !sessions && other.module.is_none() {
-                            continue;
-                        }
-                        for (j, user) in other.items.iter().enumerate() {
-                            // `struct X;` and `impl X { .. }` are one thing.
-                            if (g == f && user.name.as_ref() == Some(name))
-                                || !self.mentions[g][j].contains(&target)
-                            {
-                                continue;
-                            }
-                            if owners[g][j].is_empty() {
-                                neutral_user = true;
-                            }
-                            for owner in &owners[g][j] {
-                                if !crates.contains(owner) {
-                                    crates.push(owner);
-                                }
-                            }
-                        }
-                    }
-                    if !neutral_user && !crates.is_empty() {
-                        owners[f][i] = crates;
-                        changed = true;
-                    }
+        for krate in engine_crates() {
+            let seen = reach(
+                nodes
+                    .iter()
+                    .copied()
+                    .filter(|&n| item(n).header_crates.contains(&krate))
+                    .collect(),
+            );
+            for (f, i) in nodes.iter().copied() {
+                if seen[f][i] && !neutral[f][i] && !item((f, i)).is_engine_block() {
+                    owners[f][i].push(krate);
                 }
             }
-            if !changed {
-                return owners;
-            }
         }
+        owners
     }
 
     /// Every item of a feature file that names an engine crate and does not
@@ -893,7 +986,9 @@ impl Graph {
                     .iter()
                     .enumerate()
                     .find(|(j, other)| {
-                        item.name.is_some() && other.name == item.name && owners[f][*j].len() == 1
+                        item.name.is_some()
+                            && other.identity() == item.identity()
+                            && owners[f][*j].len() == 1
                     })
                     .map_or(&owners[f][i], |(j, _)| &owners[f][j]);
                 if item.is_use() || crates.len() != 1 {
@@ -914,11 +1009,11 @@ impl Graph {
                 continue;
             }
             for (i, item) in parsed.items.iter().enumerate() {
-                let reaches = self.mentions[f][i].iter().any(|(module, name)| {
+                let reaches = self.mentions[f][i].iter().any(|(module, id)| {
                     self.files.iter().enumerate().any(|(g, other)| {
                         other.module.as_ref() == Some(module)
                             && other.items.iter().enumerate().any(|(j, it)| {
-                                it.name.as_ref() == Some(name) && owners[g][j].len() == 1
+                                it.identity().as_ref() == Some(id) && owners[g][j].len() == 1
                             })
                     })
                 });
@@ -1406,4 +1501,122 @@ fn an_engine_path_inside_a_macro_call_is_code() {
         )])
         .is_empty()
     );
+}
+
+#[test]
+fn a_module_alias_in_a_session_file_is_resolved() {
+    let pg = "struct Postgres;\nimpl Postgres {\n    fn target() { pbps_pg::x(); }\n}\n\
+              impl Feature<pbps_pg::Postgres> for Postgres {\n    fn a() { Self::target(); }\n}\n";
+    for import in [
+        "use crate::engine::features::extensions as ext;\nfn f() { ext::Postgres::target(); }",
+        "use crate::engine::features::{extensions as ext};\nfn f() { ext::Postgres::target(); }",
+    ] {
+        let sources = [session("plan_session", import), feature("extensions", pg)];
+        assert_eq!(
+            flagged(&sources),
+            ["extensions.rs: impl Postgres"],
+            "{import}"
+        );
+        assert_eq!(
+            Graph::new(&sources).session_reaches("plan_session"),
+            ["plan_session.rs: fn f"],
+            "{import}"
+        );
+    }
+    // Negative: an alias of an unrelated module reaches nothing.
+    let other = "use crate::engine::features::other as ext;\nfn f() { ext::Postgres::target(); }";
+    let sources = [
+        session("plan_session", other),
+        feature("extensions", pg),
+        feature("other", "struct Postgres;"),
+    ];
+    assert!(flagged(&sources).is_empty());
+    assert!(
+        Graph::new(&sources)
+            .session_reaches("plan_session")
+            .is_empty()
+    );
+}
+
+#[test]
+fn an_inline_module_keeps_its_path_in_a_helpers_identity() {
+    let block = |call: &str| {
+        format!("impl Feature<pbps_pg::Postgres> for Postgres {{\n    fn a() {{ {call}; }}\n}}\n")
+    };
+    let helper = "mod helpers {\n    pub(super) fn vet() { pbps_pg::x(); }\n}\n";
+    // Only the engine's block calls it, through the module path.
+    assert!(
+        flagged(&[feature(
+            "m",
+            &format!("{helper}{}", block("helpers::vet()"))
+        )])
+        .is_empty()
+    );
+    // Negative: the same helper also called from `Absent` is neutral.
+    let absent = "impl Absent {\n    fn a() { helpers::vet(); }\n}\n";
+    assert_eq!(
+        flagged(&[feature(
+            "m",
+            &format!("{helper}{}{absent}", block("helpers::vet()"))
+        )]),
+        ["m.rs: fn vet"]
+    );
+    // `vet` and `self::vet` inside the module, `super::vet` from inside it.
+    let inside = "mod helpers {\n    fn vet() { pbps_pg::x(); }\n    pub fn go() { vet(); self::vet(); }\n}\n";
+    assert!(flagged(&[feature("m", &format!("{inside}{}", block("helpers::go()")))]).is_empty());
+    let up = "fn vet() { pbps_pg::x(); }\nmod helpers {\n    pub fn go() { super::vet(); }\n}\n";
+    assert!(flagged(&[feature("m", &format!("{up}{}", block("helpers::go()")))]).is_empty());
+    // Negative: nothing calls `go`, so what it reaches is neutral.
+    assert_eq!(flagged(&[feature("m", up)]), ["m.rs: fn vet"]);
+    // Negative: a top-level `vet` is another item than `helpers::vet`.
+    let twin = format!(
+        "{helper}fn vet() {{ pbps_pg::y(); }}\n{}",
+        block("helpers::vet()")
+    );
+    assert_eq!(flagged(&[feature("m", &twin)]), ["m.rs: fn vet"]);
+}
+
+#[test]
+fn a_test_only_expression_or_macro_statement_is_not_production() {
+    for stmt in ["pbps_pg::Postgres::new();", "vec![pbps_pg::X];"] {
+        let source = |attr: &str| format!("fn neutral() {{\n    {attr}\n    {stmt}\n}}\n");
+        assert!(
+            flagged(&[feature("m", &source("#[cfg(test)]"))]).is_empty(),
+            "{stmt}"
+        );
+        assert_eq!(
+            flagged(&[feature("m", &source(""))]),
+            ["m.rs: fn neutral"],
+            "{stmt}"
+        );
+        // Negative: `cfg(not(test))` is production.
+        assert_eq!(
+            flagged(&[feature("m", &source("#[cfg(not(test))]"))]),
+            ["m.rs: fn neutral"],
+            "{stmt}"
+        );
+    }
+}
+
+#[test]
+fn helpers_that_call_each_other_are_judged_by_who_reaches_them_from_outside() {
+    let cycle = "fn a() { b(); pbps_pg::x(); }\nfn b() { a(); pbps_pg::y(); }\n";
+    let caller = |engine: &str, ty: &str| {
+        format!("impl Feature<{engine}> for {ty} {{\n    fn f() {{ a(); }}\n}}\n")
+    };
+    let pg = caller("pbps_pg::Postgres", "Postgres");
+    assert!(flagged(&[feature("m", &format!("{cycle}{pg}"))]).is_empty());
+    // Negative: a neutral caller, a second engine's block, or no caller at all.
+    let both = ["m.rs: fn a", "m.rs: fn b"];
+    let absent = caller("E", "Absent");
+    assert_eq!(
+        flagged(&[feature("m", &format!("{cycle}{pg}{absent}"))]),
+        both
+    );
+    let mssql = caller("pbps_mssql::Mssql", "Mssql");
+    assert_eq!(
+        flagged(&[feature("m", &format!("{cycle}{pg}{mssql}"))]),
+        both
+    );
+    assert_eq!(flagged(&[feature("m", cycle)]), both);
 }
