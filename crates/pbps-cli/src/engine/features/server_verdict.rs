@@ -85,11 +85,14 @@ impl Absent {
         engine: &'static str,
         changes: &ChangeSet,
     ) -> anyhow::Result<EditionVerdict> {
+        // Any online hint is refused, as SQLite's own step refuses it: which
+        // changes would carry `ONLINE` is what SQL Server's emitter answers, so a
+        // neutral answer cannot ask it (DEC-2798.48).
         anyhow::ensure!(
-            pbps_mssql::edition::online_requests(changes).is_empty()
-                && !changes.changes.iter().any(|p| {
-                    pbps_mssql::edition::rewrites_every_row_on_standard(&p.change).is_some()
-                }),
+            !changes.changes.iter().any(|p| {
+                p.strategy.online
+                    || pbps_model::column_adds::not_null_with_default(&p.change).is_some()
+            }),
             "{engine} has no step that asks the server which of the plan's online hints and rewrites its edition changes"
         );
         Ok(EditionVerdict {
@@ -481,12 +484,12 @@ mod tests {
     }
 
     #[test]
-    fn absent_refuses_nothing_that_is_not_edition_bound_and_names_the_dialect() {
-        // A nullable addition rewrites no row, and a persistence change takes no
-        // `ONLINE`, so the hint on it asks nothing.
+    fn absent_refuses_nothing_without_an_online_hint_or_a_rewrite_and_names_the_dialect() {
+        // A nullable addition rewrites no row, and a persistence change with no
+        // hint asks nothing.
         let plain = set(vec![
             PlannedChange::new(added(true)),
-            online(persistence(false)),
+            PlannedChange::new(persistence(false)),
         ]);
         for answer in absent_on_a_locked_file(&plain) {
             // The dialect's spelling, as the provided position said it, and not
@@ -499,6 +502,9 @@ mod tests {
     fn absent_refuses_an_edition_bound_change_at_both_stages() {
         for changes in [
             set(vec![online(retype())]),
+            // Any online hint, even on a change SQL Server's emitter writes no
+            // `ONLINE` for: SQLite's own step refuses it too (DEC-2798.48).
+            set(vec![online(persistence(false))]),
             set(vec![PlannedChange::new(added(false))]),
         ] {
             for answer in absent_on_a_locked_file(&changes) {

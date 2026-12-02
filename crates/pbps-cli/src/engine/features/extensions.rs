@@ -7,7 +7,6 @@ use pbps_db::{Conn, DbError};
 use pbps_model::{
     ChangeSet, Extension, ExtensionProvider, Hints, IdsFile, ObjectLocalName, Schema,
 };
-use pbps_pg::extension_provider::Target;
 
 use super::Features;
 use crate::engine::ExtensionSeals;
@@ -346,12 +345,14 @@ impl Postgres {
         pbps_pg::extension_provider::move_problems(conn, moves, updating).await
     }
 
-    pub(crate) async fn target(conn: &mut Conn) -> Result<Target, DbError> {
+    pub(crate) async fn target(
+        conn: &mut Conn,
+    ) -> Result<pbps_pg::extension_provider::Target, DbError> {
         pbps_pg::extension_provider::target(conn).await
     }
 
     pub(crate) fn create_problems(
-        target: &Target,
+        target: &pbps_pg::extension_provider::Target,
         name: &str,
         wanted: &Extension,
         pinned: &BTreeMap<String, Extension>,

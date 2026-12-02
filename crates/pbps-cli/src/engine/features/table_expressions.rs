@@ -117,7 +117,7 @@ impl<E: crate::emission::Engine + PlanningDialect> Feature<E> for Absent {
         anyhow::ensure!(
             !changes
                 .iter()
-                .any(|p| pbps_pg::table_expressions::carries(&p.change)),
+                .any(|p| pbps_model::table_expressions::carries(&p.change)),
             "{engine} has no step that binds the expressions a table gains"
         );
         Ok(())

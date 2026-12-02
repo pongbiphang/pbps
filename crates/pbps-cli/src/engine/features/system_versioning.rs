@@ -126,7 +126,7 @@ impl<E: crate::emission::Engine + PlanningDialect> Feature<E> for Absent {
     }
 
     /// Asked of the table itself and not through SQL Server's
-    /// `temporal::needs_the_question`, which is also true of every cascading
+    /// `pbps_model::temporal::needs_the_question`, which is also true of every cascading
     /// foreign key (a SQL Server 2016 limit) and would refuse an ordinary table.
     async fn refuse_unsupported(
         _dialect: &E,
@@ -171,7 +171,7 @@ impl Mssql {
         conn: &mut Conn,
         changes: &ChangeSet,
     ) -> anyhow::Result<Vec<String>> {
-        if !pbps_mssql::temporal::needs_the_question(changes) {
+        if !pbps_model::temporal::needs_the_question(changes) {
             return Ok(Vec::new());
         }
         if pbps_mssql::temporal::has_history_retention(conn).await? {

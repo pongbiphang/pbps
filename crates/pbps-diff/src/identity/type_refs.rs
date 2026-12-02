@@ -2,7 +2,10 @@
 
 use pbps_model::TypeChange;
 use pbps_model::TypeValueChange;
-use pbps_model::{Change, ChangeSet, ColumnType, IdsFile, ManagedType, Schema, TypeRef, Uid};
+use pbps_model::{
+    Change, ChangeSet, ColumnType, DeclaredTypeBefore, DeclaredTypePin, IdsFile, ManagedType,
+    Schema, TypeRef, Uid,
+};
 
 #[derive(Clone, Copy)]
 pub enum TypeSide {
@@ -193,6 +196,40 @@ impl<'a> TypeResolver<'a> {
     }
 }
 
+/// The declared types a plan pins: each type the ids file names that the
+/// desired schema declares, with the definition it replaces when the base
+/// held that type's uid under another name (DEC-2798.48). A plan fact over the
+/// two schemas and their ids, so an engine that pins them and a neutral default
+/// that must refuse them ask the same function.
+pub fn declared_type_pins(
+    base: &Schema,
+    base_ids: &IdsFile,
+    desired: &Schema,
+    ids: &IdsFile,
+) -> Vec<DeclaredTypePin> {
+    let resolver = TypeResolver::new(base_ids, ids);
+    ids.types
+        .iter()
+        .filter_map(|(uid, name)| {
+            let definition = desired.types.get(name)?.clone();
+            let before = resolver.name(TypeSide::Base, uid).and_then(|before_name| {
+                base.types
+                    .get(before_name)
+                    .map(|definition| DeclaredTypeBefore {
+                        name: before_name.clone(),
+                        definition: definition.clone(),
+                    })
+            });
+            Some(DeclaredTypePin {
+                uid: uid.clone(),
+                name: name.clone(),
+                definition,
+                before,
+            })
+        })
+        .collect()
+}
+
 /// Reconstruct the two identity maps from admitted uid-bearing operations.
 /// This observes their endpoints; it neither schedules nor infers identity.
 #[allow(clippy::wildcard_enum_match_arm)] // Only type lifecycle operations change this map.
@@ -257,6 +294,60 @@ pub fn after_steps(base: &IdsFile, changes: &[pbps_model::PlannedChange]) -> Ids
 mod tests {
     use super::*;
     use pbps_model::TypeValueChange;
+
+    fn enumeration() -> ManagedType {
+        ManagedType::Enum {
+            values: vec!["a".into()],
+        }
+    }
+
+    fn ids_of(uid: &Uid, name: &TypeRef) -> IdsFile {
+        IdsFile {
+            types: [(uid.clone(), name.clone())].into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_declared_type_is_pinned_with_the_definition_its_uid_held_before() {
+        let uid: Uid = "y_000001".parse().unwrap();
+        let (old, new): (TypeRef, TypeRef) =
+            ("app.old".parse().unwrap(), "app.new".parse().unwrap());
+        let base = Schema {
+            types: [(old.clone(), enumeration())].into(),
+            ..Default::default()
+        };
+        let desired = Schema {
+            types: [(new.clone(), enumeration())].into(),
+            ..Default::default()
+        };
+        let pins = declared_type_pins(&base, &ids_of(&uid, &old), &desired, &ids_of(&uid, &new));
+        assert_eq!(pins.len(), 1);
+        assert_eq!((&pins[0].uid, &pins[0].name), (&uid, &new));
+        assert_eq!(pins[0].before.as_ref().unwrap().name, old);
+        // Negative: a uid the base never held has no before, a name the desired
+        // schema does not declare is not pinned, and nothing declared pins nothing.
+        let fresh = declared_type_pins(
+            &Schema::default(),
+            &IdsFile::default(),
+            &desired,
+            &ids_of(&uid, &new),
+        );
+        assert!(fresh[0].before.is_none());
+        assert!(
+            declared_type_pins(
+                &base,
+                &ids_of(&uid, &old),
+                &Schema::default(),
+                &ids_of(&uid, &new)
+            )
+            .is_empty()
+        );
+        assert!(
+            declared_type_pins(&base, &IdsFile::default(), &desired, &IdsFile::default())
+                .is_empty()
+        );
+    }
 
     #[test]
     fn label_only_operations_reconstruct_their_declared_holder_without_inventing_other_types() {

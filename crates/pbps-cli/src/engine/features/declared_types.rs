@@ -329,7 +329,7 @@ fn tightens_a_domain(changes: &ChangeSet) -> bool {
 }
 
 /// What an engine with no step for declared types holds planning to: it refuses,
-/// naming itself, the declared types `type_refs::declared::seal` would pin, and
+/// naming itself, the declared types `declared_type_pins` would pin, and
 /// a domain the plan tightens (`tightens_a_domain`).
 fn refuse_declared_types(
     engine: &str,
@@ -340,7 +340,8 @@ fn refuse_declared_types(
     changes: &ChangeSet,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
-        pbps_pg::type_refs::declared::seal(read_back, recorded_ids, declared, ids).is_empty(),
+        pbps_diff::identity::type_refs::declared_type_pins(read_back, recorded_ids, declared, ids)
+            .is_empty(),
         "{engine} has no step that pins the types a plan declares"
     );
     anyhow::ensure!(
@@ -451,7 +452,12 @@ impl Feature<pbps_pg::Postgres> for Postgres {
         ids: &IdsFile,
         changes: &ChangeSet,
     ) -> anyhow::Result<DeclaredTypes> {
-        let pins = pbps_pg::type_refs::declared::seal(read_back, recorded_ids, declared, ids);
+        let pins = pbps_diff::identity::type_refs::declared_type_pins(
+            read_back,
+            recorded_ids,
+            declared,
+            ids,
+        );
         let validation =
             Self::check_domain_alterations(dialect, conn, changes, recorded_ids).await?;
         let deferred_domain_code = pins

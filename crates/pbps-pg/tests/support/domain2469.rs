@@ -32,7 +32,7 @@ async fn apply(db: &mut TestDb, f: &Fixture, pg: &Postgres, mode: PlanMode) {
         f.ids.clone(),
     );
     wire.mode = mode;
-    wire.declared_type_pins = pbps_pg::type_refs::declared::seal(
+    wire.declared_type_pins = pbps_diff::identity::type_refs::declared_type_pins(
         &Schema::default(),
         &IdsFile::default(),
         &f.schema,
