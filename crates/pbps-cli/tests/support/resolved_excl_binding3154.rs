@@ -83,19 +83,22 @@ fn replaces(plan: &std::path::Path, name: &str) -> (usize, usize) {
 }
 
 /// Deploys the declared objects, then declares the overload their calls bind in
-/// place of the routine they bound, then takes it away again from a table with
-/// one such object. Each plan applies, leaves the database as declared, and each
-/// object is bound as a fresh creation of the declarations would bind it.
+/// place of the routine they bound, then takes it away again. Each plan applies,
+/// leaves the database as declared, and each object is bound as a fresh creation
+/// of the declarations would bind it.
 #[test]
 #[ignore = "needs PostgreSQL 18 and 16 and a Docker daemon; set PBPS_TEST_PG_DB, PBPS_TEST_PG_OLD_DB and their scratch images"]
 fn a_resolved_exclusion_is_rebound_as_an_index_is_when_its_routine_changes() {
     let deferrable = format!("{KEY} DEFERRABLE INITIALLY DEFERRED; {INDEX}");
+    let indexes = format!("{INDEX}; CREATE INDEX t_f ON app.t (k, (app.f(id)))");
     engines(|server, image| {
         for (slug, objects, names) in [
             ("res3154-key", KEY, &["t_a"][..]),
             ("res3154-where", PREDICATE, &["t_a"][..]),
-            // Beside the index the same routine decides.
+            // Beside the index the same routine decides, and two indexes
+            // alike: every one is gone before the routine, and back after it.
             ("res3154-both", deferrable.as_str(), &["t_a", "t_e"][..]),
+            ("res3154-two", indexes.as_str(), &["t_e", "t_f"][..]),
         ] {
             let p = declaring(server, image, slug, objects);
             // Nothing binds differently yet: the plan adds each object once.
@@ -119,11 +122,6 @@ fn a_resolved_exclusion_is_rebound_as_an_index_is_when_its_routine_changes() {
             p.applies(&arrived);
             bound("app.f(integer)");
 
-            // Of two objects on a dropped routine, one is recreated ahead of
-            // the drop, two indexes alike: an order this does not pin.
-            if names.len() > 1 {
-                continue;
-            }
             std::fs::remove_file(p.d.dir.join(OVERLOAD_FILE)).unwrap();
             let left = p.plan();
             for name in names {
@@ -198,6 +196,160 @@ fn a_resolved_exclusion_that_would_bind_an_unmanaged_routine_is_refused_at_plan(
             );
             assert!(said.contains(&named), "{slug}: {said}");
             assert!(!path.exists(), "{slug}");
+        }
+    });
+}
+
+/// A column renamed under an exclusion's key while its definition changes: the
+/// plan drops the constraint once, whether or not a routine arrives with it.
+#[test]
+#[ignore = "needs PostgreSQL 18 and 16 and a Docker daemon; set PBPS_TEST_PG_DB, PBPS_TEST_PG_OLD_DB and their scratch images"]
+fn a_resolved_exclusion_over_a_renamed_column_is_replaced_once() {
+    engines(|server, image| {
+        for (slug, arrives) in [("res3154-col", true), ("res3154-col-alone", false)] {
+            let p = declaring(server, image, slug, KEY);
+            p.applies(&p.plan());
+            let path = p.d.dir.join("schema/app.t.yml");
+            let declared = std::fs::read_to_string(&path).unwrap();
+            let mut renamed = declared
+                .replace("\n  k:\n", "\n  k2:\n")
+                .replace("column: k\n", "column: k2\n");
+            assert_eq!(renamed.matches("k2").count(), 2, "{declared}");
+            let last = "operator: =\n";
+            let at = renamed.rfind(last).expect("the exclusion's keys") + last.len();
+            renamed.insert_str(at, "    where: id > 0\n");
+            std::fs::write(path, renamed).unwrap();
+            // Another added column keeps the plan one the resolver settles,
+            // with a routine or without.
+            let other = p.d.dir.join("schema/app.u.yml");
+            let declared = std::fs::read_to_string(&other).unwrap();
+            let more = declared.replace(
+                "  z:\n    type: integer\n",
+                "  z:\n    type: integer\n  y:\n    type: integer\n",
+            );
+            assert_ne!(more, declared, "{declared}");
+            std::fs::write(other, more).unwrap();
+            if arrives {
+                std::fs::write(p.d.dir.join(OVERLOAD_FILE), OVERLOAD_DECLARATION).unwrap();
+            }
+            succeeds(p.d.run(&["rename", "app.t.k", "k2"]));
+            let plan = p.plan();
+            assert_eq!(replaces(&plan, "t_a"), (1, 1), "{slug}");
+            p.applies_allowing(&plan, "destructive,constraint,rename");
+            let routine = if arrives {
+                "app.f(integer)"
+            } else {
+                "app.f(numeric)"
+            };
+            assert_eq!(binds(&p, "t_a"), routine, "{slug}");
+            let defined = text_of(
+                p.connection(),
+                "SELECT pg_get_constraintdef(oid) FROM pg_constraint \
+                 WHERE conrelid = 'app.t'::regclass AND conname = 't_a'",
+            );
+            assert!(defined.contains("(k2 WITH ="), "{slug}: {defined}");
+            assert!(defined.contains("id > 0"), "{slug}: {defined}");
+        }
+    });
+}
+
+/// A parent's definition replaced by one a partition's own index or exclusion
+/// already is: the plan's rehearsal records that the engine takes it, and the
+/// rebinding states the addition once, with that record.
+#[test]
+#[ignore = "needs PostgreSQL 18 and 16 and a Docker daemon; set PBPS_TEST_PG_DB, PBPS_TEST_PG_OLD_DB and their scratch images"]
+fn a_resolved_parent_replacement_that_takes_a_partitions_own_adds_it_once() {
+    const TREE: &str = "CREATE TABLE app.p (id integer NOT NULL, k integer NOT NULL) \
+        PARTITION BY LIST (k); \
+        CREATE TABLE app.p1 PARTITION OF app.p FOR VALUES IN (1)";
+    let takes = |p: &Project, own: &str| {
+        let plan = p.plan();
+        assert_eq!(replaces(&plan, "p_a"), (1, 1), "{own}");
+        p.applies(&plan);
+        assert_eq!(p.parent_of(own), "app.p_a", "{own}");
+    };
+    engines(|server, image| {
+        let before = "CREATE INDEX p_a ON app.p (k, (app.f(id))); \
+            CREATE INDEX p1_own ON app.p1 (k, (app.f(id))) WHERE id > 0";
+        let change = "DROP INDEX app.p_a; \
+            CREATE INDEX p_a ON app.p (k, (app.f(id))) WHERE id > 0";
+        let p = Project::new(server, image, "res3154-take", &[BASE, TREE, before], change);
+        takes(&p, "p1_own");
+    });
+    // PostgreSQL 16 takes no exclusion on a partitioned table.
+    let read = |variable| std::env::var(variable).expect(variable);
+    let (server, image) = (read("PBPS_TEST_PG_DB"), read("PBPS_TEST_PG_SCRATCH_IMAGE"));
+    let excludes = |on: &str, name: &str, filter: &str| {
+        format!(
+            "ALTER TABLE app.{on} ADD CONSTRAINT {name} EXCLUDE USING btree \
+             (k WITH =, (app.f(id)) WITH =){filter}"
+        )
+    };
+    let before = format!(
+        "{}; {}",
+        excludes("p", "p_a", ""),
+        excludes("p1", "p1_own", " WHERE (id > 0)")
+    );
+    let change = format!(
+        "ALTER TABLE app.p DROP CONSTRAINT p_a; {}",
+        excludes("p", "p_a", " WHERE (id > 0)")
+    );
+    let p = Project::new(
+        &server,
+        &image,
+        "res3154-take-excl",
+        &[BASE, TREE, &before],
+        &change,
+    );
+    // The partition's own leaves the declarations, which a person records.
+    succeeds(p.d.run(&[
+        "drop-exclusion",
+        "app.p1",
+        "p1_own",
+        "--reason",
+        "the parent's takes it",
+    ]));
+    takes(&p, "p1_own");
+}
+
+/// A routine leaves a partitioned table's default and its partition's own. The
+/// new expressions go in after the drop where the plan can put them there, and
+/// a plan that states the partition's default twice, because its text changes
+/// too, keeps an order the engine takes.
+#[test]
+#[ignore = "needs PostgreSQL 18 and 16 and a Docker daemon; set PBPS_TEST_PG_DB, PBPS_TEST_PG_OLD_DB and their scratch images"]
+fn a_resolved_routine_drop_applies_under_a_partitioned_tables_defaults() {
+    const TREE: &str = "CREATE TABLE app.p (id integer NOT NULL, \
+          k integer NOT NULL DEFAULT app.f(1)) PARTITION BY LIST (id); \
+        CREATE TABLE app.p1 PARTITION OF app.p (k DEFAULT app.f(2)) FOR VALUES IN (1)";
+    const CHANGE: &str = "ALTER TABLE app.p ALTER COLUMN k DROP DEFAULT; \
+        DROP FUNCTION app.f(integer); \
+        ALTER TABLE app.p ALTER COLUMN k SET DEFAULT app.f(1); \
+        ALTER TABLE app.p1 ALTER COLUMN k SET DEFAULT app.f(2)";
+    engines(|server, image| {
+        for (slug, respelled) in [("res3154-leave", false), ("res3154-leave-text", true)] {
+            let p = Project::new(server, image, slug, &[BASE, OVERLOAD, TREE], CHANGE);
+            // The pull writes each call with the cast the engine bound. A
+            // person who keeps the call as it was leaves the text unchanged.
+            if !respelled {
+                let path = p.d.dir.join("schema/app.p.yml");
+                let pulled = std::fs::read_to_string(&path).unwrap();
+                let declared = pulled
+                    .replace("app.f((1)::numeric)", "app.f(1)")
+                    .replace("app.f((2)::numeric)", "app.f(2)");
+                assert_ne!(declared, pulled, "{pulled}");
+                std::fs::write(path, declared).unwrap();
+            }
+            p.applies(&p.plan());
+            let bound = text_of(
+                p.connection(),
+                "SELECT string_agg(DISTINCT d.refobjid::regprocedure::text, ', ') \
+                 FROM pg_depend d JOIN pg_attrdef a ON a.oid = d.objid \
+                 WHERE d.classid = 'pg_attrdef'::regclass \
+                 AND d.refclassid = 'pg_proc'::regclass \
+                 AND a.adrelid IN ('app.p'::regclass, 'app.p1'::regclass)",
+            );
+            assert_eq!(bound, "app.f(numeric)", "{slug}");
         }
     });
 }

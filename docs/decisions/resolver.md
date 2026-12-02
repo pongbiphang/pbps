@@ -7452,6 +7452,17 @@ commit:
   whichever its side declares there, so an exclusion's is the drop and add the
   differ states for a replacement (DEC-2448.3), with the same risk classes. It
   needs no retirement record, because the declaration keeps the name.
+- A half the differ already states is not stated again: an index or an
+  exclusion is dropped once and added once under its table and name. Whole
+  changes do not compare equal where the differ spells a dropped exclusion
+  after the plan's column renames, or records a rehearsal on an added index or
+  exclusion (DEC-1671.1), and the differ's is the one kept. Measured on 16.15
+  and 18.6, partitioned exclusions on 18.6 only: a column renamed under an
+  exclusion's key beside a change of its definition dropped it twice, the
+  second drop after the add, and the apply was rolled back; a parent's
+  replaced index or exclusion that takes a partition's own was added twice and
+  rejected. The base commit applied both exclusion shapes and rejected the
+  index one.
 - A table rename changes what each expression surface of the table binds, so
   it now replaces such an exclusion, as it does an expression index or a check,
   and needs the same approval. The drop runs ahead of the rename under the name
@@ -7483,4 +7494,58 @@ and `an_exclusions_halves_release_and_provide_its_index_surface` (pbps-diff),
 and `binding_indexes_count_an_exclusion_that_holds_an_expression` (pbps-model),
 `an_exclusions_expression_requires_and_seals_its_binding_verdict` and
 `an_exclusion_dropped_ahead_of_its_tables_rename_holds_what_it_drops`
-(pbps-cli), and on 16 and 18 by `support/resolved_excl_binding3154.rs`.
+(pbps-cli), and on 16 and 18 by `support/resolved_excl_binding3154.rs`. The
+single statement of each half is pinned by
+`an_exclusion_over_a_renamed_column_is_dropped_once_when_it_is_rebound` and
+`a_rebuilt_addition_that_carries_a_rehearsal_record_is_stated_once`
+(pbps-diff), and on the engines by
+`a_resolved_exclusion_over_a_renamed_column_is_replaced_once` and
+`a_resolved_parent_replacement_that_takes_a_partitions_own_adds_it_once`.
+
+<a id="dec-3154-2"></a>
+
+**DEC-3154.2. A surface torn down off a module its new binding no longer names
+is put back after that module is dropped, where the rest of the order allows
+(#3154, #3205).**
+
+**Context.** The evidence ordered a surface's teardown before the removal of
+what it was bound to, and its creation after what it binds next. Nothing
+ordered the creation after the removal of the routine it had let go of. With one
+such surface the order given happened to hold; with two, one was created again
+while the routine still stood, its text bound that routine again, and the drop
+was refused. Measured on 16.15 and 18.6: two expression indexes, or an index
+and an exclusion, on a dropped overload.
+
+**Decision.**
+
+- For each surface whose opening binding names a module the plan removes and
+  whose closing binding does not, every step that creates the surface runs after
+  that removal. The two bindings are the sealed verdicts of the same surface,
+  paired across a rename by recorded identity.
+- A surface rewritten in place takes no such edge: one step lets the old module
+  go and binds anew, and the drop must follow it.
+- The edge is a preference (`Schedule::prefer`'s kind, DEC-2389.4): where it
+  would close a cycle, the order without it stands. A plan whose text change
+  also states a partition's own default twice creates it once ahead of a
+  release that the drop waits for. Measured: that plan applies where the new
+  text pins another routine, and an unconditional edge refused it as a cycle.
+
+**Not covered.** A surface the plan creates for the first time has no opening
+binding, so it takes no edge: a new expression index naming the routine's name,
+planned beside the drop, can still be created ahead of it and the rehearsal
+refuses the drop, as on the base commit. A generated column rewritten in place
+off a dropped routine is refused the same way on 18.6; 16.15 has no in-place
+rewrite and refuses the plan for that.
+
+**Rejected.**
+- **An unconditional edge.** It refused the partitioned default above, which
+  applies without it.
+- **Ordering by the declared text.** The model does not parse expressions, so it
+  cannot tell a call that pins a routine from one that would bind the departing
+  one.
+
+Pinned by `every_surface_off_a_departing_routine_is_put_back_after_it_is_dropped`
+and `a_surface_rewritten_in_place_is_not_put_after_the_drop` (pbps-diff), and on
+16 and 18 by
+`a_resolved_exclusion_is_rebound_as_an_index_is_when_its_routine_changes` and
+`a_resolved_routine_drop_applies_under_a_partitioned_tables_defaults`.

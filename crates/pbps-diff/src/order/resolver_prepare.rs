@@ -389,7 +389,7 @@ pub(crate) fn changes(
     let mut added: Vec<(Origin, PlannedChange)> = Vec::new();
     let present =
         |all: &[(Origin, PlannedChange)], more: &[(Origin, PlannedChange)], c: &Change| {
-            all.iter().chain(more).any(|(_, p)| p.change == *c)
+            all.iter().chain(more).any(|(_, p)| states(&p.change, c))
         };
     for surface in rebuilds {
         // A rebinding is a logical change of its own: no change of the
@@ -836,6 +836,40 @@ fn partition_default(
         }),
     };
     Ok(Some(vec![release, restore]))
+}
+
+/// Whether `stated` already is this step of a rebuild. An index or an
+/// exclusion is dropped once and added once under its table and name, whatever
+/// else the change holds: the differ spells a dropped exclusion after the plan's
+/// column renames, and an added index or exclusion may carry a rehearsal's
+/// record, so comparing the whole change states that step twice (DEC-3154.1).
+#[allow(clippy::wildcard_enum_match_arm)]
+fn states(stated: &Change, step: &Change) -> bool {
+    match (stated, step) {
+        (
+            Change::Constraint(ConstraintChange::SetExclusion {
+                table: a,
+                name: n,
+                to: x,
+                ..
+            }),
+            Change::Constraint(ConstraintChange::SetExclusion {
+                table: b,
+                name: m,
+                to: y,
+                ..
+            }),
+        ) => a == b && n == m && x.is_some() == y.is_some(),
+        (
+            Change::Index(IndexChange::AddIndex {
+                table: a, name: n, ..
+            }),
+            Change::Index(IndexChange::AddIndex {
+                table: b, name: m, ..
+            }),
+        ) => a == b && n == m,
+        _ => stated == step,
+    }
 }
 
 fn tears_down(change: &Change, surface: &Surface) -> bool {

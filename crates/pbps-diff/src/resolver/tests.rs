@@ -2130,6 +2130,199 @@ mod generated_surface_coverage {
         assert_eq!(steps, ["-x app.t", "rename", "+x app.u"]);
     }
 
+    /// A column renamed under an exclusion's plain key spells the differ's
+    /// drop with the new name, which the rebinding's drop under the opening
+    /// definition does not equal: the constraint is still dropped once. Another
+    /// exclusion's own drop is the plan's (DEC-3154.1).
+    #[test]
+    #[allow(clippy::wildcard_enum_match_arm)]
+    fn an_exclusion_over_a_renamed_column_is_dropped_once_when_it_is_rebound() {
+        let (old, module) = routine();
+        let t: pbps_model::TableName = "app.t".parse().unwrap();
+        let exclusion =
+            |keys: serde_json::Value, filter: Option<&str>| -> pbps_model::ExclusionConstraint {
+                let mut value = serde_json::json!({"method": "btree", "keys": keys});
+                if let Some(filter) = filter {
+                    value["filter"] = filter.into();
+                }
+                serde_json::from_value(value).unwrap()
+            };
+        let plain = |name: &str| serde_json::json!({"key": {"name": name, "descending": false}, "operator": "="});
+        let call = serde_json::json!(
+            {"key": {"expression": "app.f(a)", "descending": false}, "operator": "="}
+        );
+        let side = |column: &str, filter: Option<&str>| {
+            let mut held = table(None);
+            held.columns
+                .insert(column.into(), Column::new("int".parse().unwrap()));
+            held.exclude.insert(
+                "x".into(),
+                exclusion(serde_json::json!([plain(column), call]), filter),
+            );
+            // Replaced by the declarations alone, and no surface: another
+            // method over a plain column.
+            let mut other = exclusion(serde_json::json!([plain("a")]), None);
+            if filter.is_some() {
+                other.method = pbps_model::IndexMethod::Gist;
+            }
+            held.exclude.insert("y".into(), other);
+            let mut schema = Schema::default();
+            schema.modules.insert(old.clone(), module.clone());
+            schema.tables.insert(t.clone(), held);
+            schema
+        };
+        let (base, desired) = (side("k", None), side("k2", Some("a > 0")));
+        let before_ids = ids(&base, &IdsFile::default());
+        let mut after_ids = before_ids.clone();
+        let uid = before_ids.column_uid(&t.column("k")).unwrap();
+        after_ids.columns.get_mut(uid).unwrap().name = "k2".into();
+        let function = Surface::Module(old.clone());
+        let observed = |to: &str| {
+            Some(bound(
+                "pg_index",
+                "app.x",
+                std::slice::from_ref(&function),
+                to,
+            ))
+        };
+        let standing = Some(bound("pg_proc", "app.f", &[], "int4in"));
+        let ordered = super::plan(
+            crate::Side {
+                schema: &base,
+                ids: &before_ids,
+            },
+            crate::Side {
+                schema: &desired,
+                ids: &after_ids,
+            },
+            &Hints::default(),
+            &[
+                SurfaceResolution {
+                    surface: Surface::Index {
+                        table: t.clone(),
+                        name: "x".into(),
+                    },
+                    current: observed("f"),
+                    desired: observed("g"),
+                },
+                SurfaceResolution {
+                    surface: function.clone(),
+                    current: standing.clone(),
+                    desired: standing,
+                },
+            ],
+            &pbps_dialect::MinimalDialect,
+        )
+        .unwrap();
+        ordered.proof.validate(&ordered.changes).unwrap();
+        let mut halves: Vec<_> = ordered
+            .changes
+            .changes
+            .iter()
+            .filter_map(|p| match &p.change {
+                Change::Constraint(ConstraintChange::SetExclusion { name, to, .. }) => {
+                    Some((name.raw().to_owned(), to.is_some()))
+                }
+                _ => None,
+            })
+            .collect();
+        halves.sort();
+        let once = |name: &str| [(name.to_owned(), false), (name.to_owned(), true)];
+        assert_eq!(halves, [once("x"), once("y")].concat());
+    }
+
+    /// The differ's addition may carry a rehearsal's record, which the
+    /// rebinding's does not: the addition is stated once and keeps it. The same
+    /// name on another table is another object, added beside it (DEC-3154.1).
+    #[test]
+    #[allow(clippy::wildcard_enum_match_arm)]
+    fn a_rebuilt_addition_that_carries_a_rehearsal_record_is_stated_once() {
+        let t: pbps_model::TableName = "app.t".parse().unwrap();
+        let other: pbps_model::TableName = "app.u".parse().unwrap();
+        let exclusion: pbps_model::ExclusionConstraint =
+            serde_json::from_value(serde_json::json!({
+                "method": "btree",
+                "keys": [{"key": {"expression": "app.f(a)", "descending": false}, "operator": "="}]
+            }))
+            .unwrap();
+        let index: pbps_model::Index = serde_json::from_value(serde_json::json!({
+            "columns": [{"expression": "app.f(a)", "descending": false}],
+            "unique": false
+        }))
+        .unwrap();
+        let mut held = table(None);
+        held.exclude.insert("x".into(), exclusion.clone());
+        held.indexes.insert("i".into(), index.clone());
+        let mut schema = Schema::default();
+        schema.tables.insert(t.clone(), held.clone());
+        schema.tables.insert(other.clone(), held);
+        let identities = ids(&schema, &IdsFile::default());
+        let record = Some(Box::new(pbps_model::adoption::AdditionRehearsal {
+            partitions: Vec::new(),
+        }));
+        let additions = |table: &pbps_model::TableName| {
+            [
+                Change::Constraint(ConstraintChange::SetExclusion {
+                    table: table.clone(),
+                    name: "x".into(),
+                    from: None,
+                    to: Some(Box::new(exclusion.clone())),
+                    rehearsal: record.clone(),
+                }),
+                Change::Index(IndexChange::AddIndex {
+                    table: table.clone(),
+                    name: "i".into(),
+                    clustered: false,
+                    index: Box::new(index.clone()),
+                    rehearsal: record.clone(),
+                }),
+            ]
+        };
+        for (stated_on, kept_record) in [(&t, true), (&other, false)] {
+            let ordinary = ChangeSet {
+                changes: additions(stated_on)
+                    .into_iter()
+                    .map(PlannedChange::new)
+                    .collect(),
+            };
+            let rebuilds = ["x", "i"]
+                .map(|name| Surface::Index {
+                    table: t.clone(),
+                    name: name.into(),
+                })
+                .into();
+            let prepared = super::super::prepare::changes(
+                &ordinary,
+                &schema,
+                &schema,
+                &identities,
+                &identities,
+                &rebuilds,
+                &Hints::default(),
+                &pbps_dialect::MinimalDialect,
+            )
+            .unwrap()
+            .changes;
+            let on_t: Vec<_> = prepared
+                .changes
+                .iter()
+                .filter_map(|p| match &p.change {
+                    Change::Constraint(ConstraintChange::SetExclusion {
+                        table,
+                        to: Some(_),
+                        rehearsal,
+                        ..
+                    })
+                    | Change::Index(IndexChange::AddIndex {
+                        table, rehearsal, ..
+                    }) if *table == t => Some(rehearsal.is_some()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(on_t, [kept_record; 2], "{:?}", prepared.changes);
+        }
+    }
+
     /// A generated column computes its rows as it is added, so an execute
     /// grant on the routine it calls goes first.
     #[test]
