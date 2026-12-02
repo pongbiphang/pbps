@@ -7,6 +7,7 @@
 //! bound when it was created, and a mention that bound nothing an arrival can
 //! move is then no reason to rebuild.
 
+use crate::engine::features::dependency_facts;
 use pbps_db::Conn;
 use pbps_model::{Change, ChangeSet, ModuleChange, ModuleId, Schema};
 use std::cell::RefCell;
@@ -73,16 +74,18 @@ where
         if !proven.is_empty() {
             proven = match pbps_diff::resolver::needed_facts(base, desired, &plan, dialect) {
                 None => BTreeSet::new(),
-                Some(needed) => match dialect.dependency_facts(conn, &needed).await {
-                    Ok(Some(facts)) => pbps_diff::resolver::proven_by_dependency(
-                        base, desired, &plan, dialect, &facts, &proven,
-                    ),
-                    Ok(None) => BTreeSet::new(),
-                    Err(error) => {
-                        note = Some(crate::resolution::rebuilds_kept_unread(&error));
-                        BTreeSet::new()
+                Some(needed) => {
+                    match dependency_facts::dependency_facts(dialect, conn, &needed).await {
+                        Ok(Some(facts)) => pbps_diff::resolver::proven_by_dependency(
+                            base, desired, &plan, dialect, &facts, &proven,
+                        ),
+                        Ok(None) => BTreeSet::new(),
+                        Err(error) => {
+                            note = Some(crate::resolution::rebuilds_kept_unread(&error));
+                            BTreeSet::new()
+                        }
                     }
-                },
+                }
             };
         }
         if proven == *exempt.borrow() {

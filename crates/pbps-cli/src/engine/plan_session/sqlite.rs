@@ -174,10 +174,7 @@ fn order_and_check_names<S: Clone>(
     changes: &mut PlanningPlan<S>,
     frame: Frame<'_>,
 ) -> anyhow::Result<(pbps_dialect::slots::CatalogFacts, Vec<super::Fence>)> {
-    anyhow::ensure!(
-        !crate::deploy::leaves_something_unlogged(changes),
-        "SQLite does not support unlogged tables"
-    );
+    features::unlogged_relations::Sqlite::refuse_declared(changes)?;
     let cols = crate::object_order::renamed_column_names(changes);
     let mut alike = Vec::new();
     if !cols.is_empty() {

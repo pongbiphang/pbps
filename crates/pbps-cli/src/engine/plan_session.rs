@@ -340,39 +340,27 @@ pub(crate) trait PlanSession: Features {
         features::type_rebuilds::read_type_hints(self, conn, base, recorded_ids, hints).await
     }
 
-    /// Reads connected catalog dependency facts for the lightweight binding
-    /// assessment (DEC-2987.1). `Ok(None)` means this engine supplies no facts,
-    /// keeping the plan-level answer (DEC-1515.1) and every candidate rebuild
-    /// (DEC-2987.5). Called only when
-    /// [`pbps_diff::resolver::needed_facts`] returns `Some`, for a plan a
-    /// selected resolver assesses or one whose candidate rebuilds are narrowed.
-    async fn dependency_facts(
-        &self,
-        _conn: &mut Conn,
-        _needed: &pbps_diff::resolver::FactsNeeded,
-    ) -> Result<Option<pbps_model::resolver::DependencyFacts>, DbError> {
-        Ok(None)
-    }
-
     /// Reads the target's names in the planning transaction, orders the
     /// moves the plan carries after what holds their names, and refuses what
     /// is left: the names the plan creates or takes, an `UNLOGGED` partition
     /// under a parent a permanent table references, a table made unlogged
-    /// while a publication names it (#951, #1595, #1489). What it read stays
-    /// in [`Self::State`] for [`Self::order_by_catalog`], which orders and
-    /// checks again once the schedule may have planned the revision afresh.
+    /// while a publication names it (#951, #1595, #1489; the last two are
+    /// [`features::unlogged_relations`]'s). What it read of the names stays in
+    /// [`Self::State`] for [`Self::order_by_catalog`], which orders and checks
+    /// again once the schedule may have planned the revision afresh.
     ///
     /// Neutral when the plan creates or renames no name and makes nothing
     /// unlogged; refuses when it does and the engine has no step for it.
     async fn check_names_against_catalog<S: Clone>(
         &self,
         _state: &mut Self::State,
-        _conn: &mut Conn,
+        conn: &mut Conn,
         changes: &mut PlanningPlan<S>,
-        _frame: Frame<'_>,
-        _staged: bool,
+        frame: Frame<'_>,
+        staged: bool,
     ) -> anyhow::Result<()> {
-        defaults::catalog_names(self.name(), changes)
+        defaults::catalog_names(self.name(), changes)?;
+        features::unlogged_relations::refuse(self, conn, changes, frame.written.ids, staged).await
     }
 
     /// Reads, inside the planning transaction and before the schedule, what
@@ -821,10 +809,6 @@ pub(crate) mod defaults {
             !names_a_thing(changes),
             "{engine} has no step that reads the target's names to order and check the ones this plan creates or renames"
         );
-        anyhow::ensure!(
-            !crate::deploy::leaves_something_unlogged(changes),
-            "{engine} has no step that checks the foreign keys and publications of a table or partition this plan creates, attaches or makes unlogged"
-        );
         Ok(())
     }
 
@@ -953,7 +937,7 @@ mod tests {
     use super::sqlite::test_support::{TempDb, now};
     use super::*;
     use crate::engine::features::{
-        cluster_roles, database_principals, server_verdict, target_names,
+        cluster_roles, database_principals, server_verdict, target_names, unlogged_relations,
     };
     use pbps_sqlite::dialect::Sqlite;
 
@@ -1144,7 +1128,7 @@ mod tests {
                 unlogged: true,
             },
         )]);
-        let message = refusal(defaults::catalog_names(THIRD, &changes));
+        let message = refusal(unlogged_relations::Absent::refuse_unlogged(THIRD, &changes));
         assert!(
             message.contains(THIRD) && message.contains("unlogged"),
             "{message}"
@@ -1157,7 +1141,7 @@ mod tests {
                 unlogged: false,
             },
         )]);
-        defaults::catalog_names(THIRD, &changes).unwrap();
+        unlogged_relations::Absent::refuse_unlogged(THIRD, &changes).unwrap();
     }
 
     #[test]
@@ -1434,16 +1418,24 @@ mod tests {
                 },
             )])
         };
-        // Only the persistence read is asked of an attach: the name read is
+        let unlogged =
+            |changes: &ChangeSet| unlogged_relations::Absent::refuse_unlogged(THIRD, changes);
+        // Only the persistence check is asked of an attach: the name check is
         // not, so the message names unlogged tables and not names.
-        let message = refusal(defaults::catalog_names(THIRD, &attached(true)));
+        defaults::catalog_names(THIRD, &attached(true)).unwrap();
+        let message = refusal(unlogged(&attached(true)));
         assert!(message.contains("unlogged"), "{message}");
-        // The created partition also names a relation; the persistence
-        // refusal is the second of the two, so either message is the engine's.
-        let message = refusal(defaults::catalog_names(THIRD, &created(true)));
-        assert!(message.contains(THIRD), "{message}");
+        // The created partition also names a relation, so each of the two
+        // refuses it in the engine's name.
+        for answer in [
+            defaults::catalog_names(THIRD, &created(true)),
+            unlogged(&created(true)),
+        ] {
+            let message = refusal(answer);
+            assert!(message.contains(THIRD), "{message}");
+        }
         // Negative: a table attached permanent leaves nothing unlogged.
-        defaults::catalog_names(THIRD, &attached(false)).unwrap();
+        unlogged(&attached(false)).unwrap();
         assert!(crate::deploy::leaves_something_unlogged(&attached(true)));
         assert!(!crate::deploy::leaves_something_unlogged(&attached(false)));
         assert!(crate::deploy::leaves_something_unlogged(&created(true)));

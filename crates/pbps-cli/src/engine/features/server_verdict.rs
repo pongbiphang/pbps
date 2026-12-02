@@ -5,8 +5,8 @@
 //! answer is an [`EditionVerdict`]: the `strategy: online` hints the server
 //! refuses, what it runs, and warnings. The positions stay where they are: the
 //! planning one also answers for system-versioned tables, which are
-//! [`super::system_versioning`]'s, and PostgreSQL's apply one checks unlogged
-//! relations first. The census called this `edition_limits`, but only SQL
+//! [`super::system_versioning`]'s, and PostgreSQL's apply one asks
+//! [`super::unlogged_relations`] first. The census called this `edition_limits`, but only SQL
 //! Server's answer is about an edition.
 //!
 //! [`Postgres`] answers that nothing is refused and reads nothing. [`Mssql`]

@@ -4,8 +4,8 @@ use super::*;
 use crate::engine::PlanSession as _;
 use crate::engine::features::{
     cluster_roles, column_collations, cross_database, data_triggers, database_principals,
-    declared_types, extensions, filegroups, operational_cost, system_versioning, target_names,
-    type_prerequisites, type_rebuilds,
+    declared_types, dependency_facts, extensions, filegroups, operational_cost, system_versioning,
+    target_names, type_prerequisites, type_rebuilds,
 };
 use pbps_diff::order::finish;
 
@@ -953,7 +953,7 @@ pub(super) async fn plan_db_selected(
                 dialect.as_ref(),
             ) {
             let (facts, note) = crate::resolution::unwrap_dependency_facts(
-                dialect.dependency_facts(&mut conn, &needed).await,
+                dependency_facts::dependency_facts(&dialect, &mut conn, &needed).await,
             );
             if let Some(note) = note {
                 if !json {

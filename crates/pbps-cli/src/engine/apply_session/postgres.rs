@@ -47,15 +47,15 @@ impl ApplySession for pbps_pg::Postgres {
         conn: &mut Conn,
         plan: &pbps_model::SavedPlan,
     ) -> Result<EditionVerdict, anyhow::Error> {
-        plan_session::postgres::refuse_unlogged_partition_referencers(
+        // A publication can list the table between the plan and this apply (#1489).
+        features::unlogged_relations::refuse(
+            self,
             conn,
             &plan.changes,
             &plan.ids,
             plan.mode.is_staged(),
         )
         .await?;
-        // A publication can list the table between the plan and this apply (#1489).
-        plan_session::postgres::refuse_published_unlogged(conn, &plan.changes, &plan.ids).await?;
         features::server_verdict::at_apply(self, conn, &plan.changes).await
     }
     async fn requirement(
