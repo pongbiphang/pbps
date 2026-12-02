@@ -2401,7 +2401,7 @@
           "type": "string"
         },
         "state": {
-          "description": "`ready`, `locked`, `mid-deployment`, `uninitialized`, `unreachable` or\n`unconfigured`.",
+          "description": "`ready`, `locked`, `mid-deployment`, `uninitialized`, `unreachable`,\n`unreadable` (connected, but the ledger could not be read) or\n`unconfigured`.",
           "type": "string"
         },
         "detail": {
@@ -2756,7 +2756,7 @@
           "type": "string"
         },
         "state": {
-          "description": "`ready`, `mid-deployment`, `uninitialized`, `locked`, `lock-unknown`,\n`unreachable` or `unconfigured`.",
+          "description": "`ready`, `mid-deployment`, `uninitialized`, `locked`, `lock-unknown`,\n`unreachable`, `unreadable` (connected, but the ledger could not be\nread) or `unconfigured`.",
           "type": "string"
         },
         "server_version": {
@@ -3198,7 +3198,7 @@
           ]
         },
         "state": {
-          "description": "`ok`, `warning`, `policy`, `failed`, `staged`, `drift`, `uninitialized`,\n`unreachable` or `unconfigured`.",
+          "description": "`ok`, `warning`, `policy`, `failed`, `staged`, `drift`, `uninitialized`,\n`unreachable`, `unreadable` (connected, but the ledger could not be\nread) or `unconfigured`.",
           "type": "string"
         },
         "detail": {

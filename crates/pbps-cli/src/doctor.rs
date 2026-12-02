@@ -100,7 +100,8 @@ pub struct Diagnosis {
 pub struct EnvDiagnosis {
     pub environment: String,
     /// `ready`, `mid-deployment`, `uninitialized`, `locked`, `lock-unknown`,
-    /// `unreachable` or `unconfigured`.
+    /// `unreachable`, `unreadable` (connected, but the ledger could not be
+    /// read) or `unconfigured`.
     pub state: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub server_version: Option<String>,
@@ -313,8 +314,10 @@ impl EnvDiagnosis {
     /// Whether `doctor` could not finish checking this environment (any of the
     /// seven unanswerable states/reads).
     fn is_unanswerable(&self) -> bool {
-        matches!(self.state, "unreachable" | "unconfigured" | "lock-unknown")
-            || self.permissions_unknown
+        matches!(
+            self.state,
+            "unreachable" | "unreadable" | "unconfigured" | "lock-unknown"
+        ) || self.permissions_unknown
             || matches!(self.ledger, LedgerCheck::Unreadable(_))
             || self.server_capabilities_unknown.is_some()
             || self.resolver_discovery_unknown.is_some()
@@ -546,6 +549,7 @@ fn is_unanswerable_finding(f: &output::Finding) -> bool {
         && matches!(
             f.id.as_str(),
             "environment.unreachable"
+                | "state.unreadable"
                 | "environment.unconfigured"
                 | "permission.unknown"
                 | "ledger.unknown"
@@ -1015,7 +1019,7 @@ async fn examine(
     let mut d = EnvDiagnosis::unknown(
         name.to_owned(),
         env_name.map(ToOwned::to_owned),
-        "unreachable",
+        crate::engine::ReadStep::Connect.failed_state(),
     );
     let mut conn = match Conn::connect(driver, connection).await {
         Ok(c) => c,
@@ -1196,14 +1200,16 @@ async fn examine(
                 }
                 Ok(Some(_)) => "ready",
                 Ok(None) => "uninitialized",
+                // The connection above succeeded, so a ledger that cannot be
+                // read is not an unreachable environment (#1817).
                 Err(e) => {
-                    d.note(e.to_string());
-                    "unreachable"
+                    d.note(format!("could not read the ledger: {e}"));
+                    crate::engine::ReadStep::Ledger.failed_state()
                 }
             },
             Err(e) => {
-                d.note(e.to_string());
-                "unreachable"
+                d.note(format!("could not read the ledger: {e}"));
+                crate::engine::ReadStep::Ledger.failed_state()
             }
         },
     };
@@ -1291,6 +1297,22 @@ fn env_findings(
                 ),
             )
             .remedy(crate::engine::unreachable_remedy(driver)),
+        ),
+        // Unanswerable like `unreachable`, but the server answered: what failed
+        // is reading its ledger, so the remedy is to look at the ledger, not at
+        // the network (#1817).
+        "unreadable" => out.push(
+            output::Finding::error(
+                "state.unreadable",
+                format!(
+                    "{}: {}",
+                    d.environment,
+                    d.detail
+                        .as_deref()
+                        .unwrap_or("the ledger could not be read")
+                ),
+            )
+            .remedy(format!("pbps state list {}", target_arg(d))),
         ),
         "unconfigured" => out.push(output::Finding::error(
             "environment.unconfigured",
@@ -2461,6 +2483,48 @@ mod tests {
                 name = name.shown()
             );
         }
+    }
+
+    /// A ledger that cannot be read after the connection was made is neither
+    /// `unreachable` nor answerable: it is its own state, with its own finding,
+    /// and it still exits 1 like every question `doctor` could not answer
+    /// (#1817). The connection failure keeps its state and finding.
+    #[test]
+    fn an_unreadable_ledger_is_unanswerable_without_being_unreachable() {
+        use crate::engine::ReadStep;
+        let sqlite = pbps_sqlite::dialect::Sqlite::default();
+        let unreadable = |step: ReadStep| {
+            let mut d =
+                EnvDiagnosis::unknown("prod".into(), Some("prod".into()), step.failed_state());
+            d.note("could not read the ledger: ledger entry #4 is unreadable: bad json".to_owned());
+            d
+        };
+
+        let d = unreadable(ReadStep::Ledger);
+        assert_eq!(d.state, "unreadable");
+        assert!(d.is_unanswerable());
+        let findings = env_findings(&d, false, &sqlite, pbps_db::Driver::Postgres);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].id, "state.unreadable");
+        assert_eq!(findings[0].severity, output::Severity::Error);
+        assert!(is_unanswerable_finding(&findings[0]));
+        assert_eq!(
+            findings[0].message,
+            "prod: could not read the ledger: ledger entry #4 is unreadable: bad json"
+        );
+        assert_eq!(
+            findings[0].remedy.as_deref(),
+            Some("pbps state list --env prod")
+        );
+
+        // Negative: a connection that failed is still `unreachable`, with the
+        // connection remedy and not the ledger one.
+        let d = unreadable(ReadStep::Connect);
+        assert_eq!(d.state, "unreachable");
+        assert!(d.is_unanswerable());
+        let findings = env_findings(&d, false, &sqlite, pbps_db::Driver::Postgres);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].id, "environment.unreachable");
     }
 
     /// The permission read and the lock read fail independently, and each

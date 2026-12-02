@@ -1377,3 +1377,37 @@ Pinned by the unit test
 live `doctor_does_not_read_partition_occupancy_through_row_level_security` on 18
 and 16: six parents, read as a superuser, a login that owns none of them, their
 owner and a `BYPASSRLS` role.
+
+<a id="dec-1817-1"></a>
+
+**DEC-1817.1. `doctor`, `status` and `explain` call an environment
+`unreachable` only when connecting failed.** After DEC-1804.1 gave `verify` the
+step-tagged IDs, the same three-command catch-all remained: an `Err` from the
+ledger read, after the connection had succeeded, set the public state to
+`unreachable`. A damaged or newer snapshot and a denied `SELECT` on the ledger
+are not a network fault, and the remedy for one sends the operator to the wrong
+place.
+
+The decision is `ReadStep` in `engine.rs`, read by all three commands:
+`Connect` names `unreachable`, and every read of a server that had already
+answered, whatever its error, names `unreadable`. The state is `unreadable`
+because its finding, `state.unreadable`, is the ID `verify` and `state list`
+already give a ledger that cannot be read; no new ID is added. `doctor` and
+`status` map it as they map their other states, and `explain` reports it in
+`target.state` beside the plan, which it still renders. Exit codes keep their
+meaning: `doctor` exits 1 as it does for `unreachable`, `status` and `explain`
+exit 0.
+
+The boundary is the step, as in DEC-1804.1, not a parse of engine text:
+malformed and future-version snapshots and a denied read are one state, and
+the cause stays in the detail. The typed cause and its remedy remain #1405.
+Absent and empty ledgers stay `uninitialized` in all three commands.
+`doctor`'s unreadable lock stays `lock-unknown`, and `status` keeps its
+`lock_unknown` field; `explain` has neither, so a lock it could not read is
+`unreadable` there, with the cause in the detail. Rejected: three per-command
+spellings, which is how the defect was copied three times.
+
+Not changed: `status` still records a failed catalog read of a reachable
+server as `unreachable` through `record_unreachable`, which several tests pin
+and which keeps the ledger facts already on the row. That is a catalog read,
+not the ledger, and is left to #1405.
