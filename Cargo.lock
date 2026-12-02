@@ -1399,6 +1399,8 @@ dependencies = [
  "pbps-policy",
  "pbps-sqlite",
  "pbps-ui",
+ "proc-macro2",
+ "quote",
  "rand 0.10.2",
  "regex-lite",
  "rustix",
@@ -1407,6 +1409,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "syn 2.0.119",
  "thiserror",
  "tokio",
 ]

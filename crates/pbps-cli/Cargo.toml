@@ -74,6 +74,11 @@ pbps-mssql = { workspace = true, features = ["test-fixtures"] }
 # tested at its real length without waiting for it (#2652).
 tokio = { workspace = true, features = ["macros", "io-util", "test-util"] }
 jsonschema.workspace = true
+# The structure tests read the engine layer's source as Rust syntax, so a
+# comment, a string or a macro argument cannot change what they conclude.
+syn = { version = "2", features = ["full", "visit-mut"] }
+quote = "1"
+proc-macro2 = "1"
 
 [target.'cfg(unix)'.dev-dependencies]
 rustix = { workspace = true, features = ["process"] }
