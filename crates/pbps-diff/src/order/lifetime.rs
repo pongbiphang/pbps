@@ -133,7 +133,12 @@ fn unread_opening(
     effects: &[Effects],
 ) -> Option<LifetimeProblem> {
     let unread = |read: &OpeningBindingRead| matches!(read, Err(_) | Ok(BindingRead::Unqueried));
-    let mut hidden = reads.iter().filter(|(_, read)| unread(read)).peekable();
+    // Only an opening version stands at the opening snapshot to hold anything
+    // there.
+    let mut hidden = reads
+        .iter()
+        .filter(|(subject, read)| subject.incarnation == Incarnation::Base && unread(read))
+        .peekable();
     hidden.peek()?;
     // A failed read can hide an input on the consumer's own table. An
     // unknown table cannot rule out any retirement.
@@ -236,13 +241,17 @@ impl Extent {
     /// `None` when the opening answer is: no check refuses on an unknown.
     fn live(self, at: usize, after: bool) -> Option<bool> {
         let opening = self.opening?;
-        Some(
-            (opening
-                || self
-                    .start
-                    .is_some_and(|start| start < at || (after && start == at)))
-                && self.end.is_none_or(|end| at < end || (!after && at == end)),
-        )
+        let passed = |boundary: usize| boundary < at || (after && boundary == at);
+        let started = self.start.is_some_and(passed);
+        let ended = self.end.is_some_and(passed);
+        // Released and then installed again: it holds until the release and
+        // from the install, and not between them.
+        let twice = opening && self.start.zip(self.end).is_some_and(|(s, e)| e < s);
+        Some(if twice {
+            started || !ended
+        } else {
+            (opening || started) && !ended
+        })
     }
 }
 
@@ -393,12 +402,28 @@ impl<'a> FactIndex<'a> {
         }
         for (&b, span) in &self.bindings {
             let consumer_end = self.version(&b.consumer).end;
-            let release = span.end.or(consumer_end);
+            // An install and a release at two steps. The opening snapshot says
+            // which is first: a standing binding is released and installed
+            // again, a new one is installed and then released, and a pass that
+            // read nothing orders neither.
+            let both = span.start.zip(span.end).filter(|(s, e)| s != e);
+            // The release that has to follow the install, and the one the end
+            // of the input has to follow.
+            let (closed_by, retired_by) = match (both, span.opening) {
+                // Installed again, only the consumer's end releases it.
+                (Some(_), Some(true)) => (consumer_end, consumer_end),
+                // Either release may turn out to be the last one.
+                (Some(_), None) => (consumer_end, span.end),
+                _ => {
+                    let release = span.end.or(consumer_end);
+                    (release, release)
+                }
+            };
             if let Some(at) = span.start {
-                if span.opening == Some(true) {
+                if span.opening == Some(true) && both.is_none() {
                     return Err(Problem::AlreadyBound(b.clone()).at(at));
                 }
-                if release == Some(at) {
+                if closed_by == Some(at) {
                     return Err(Problem::Unbound(b.clone()).at(at));
                 }
                 for v in [&b.consumer, &b.input] {
@@ -408,7 +433,20 @@ impl<'a> FactIndex<'a> {
                         Because::InstallsBinding(b.clone()),
                     );
                 }
-                leg(Some(at), release, Because::BindingBeforeRelease(b.clone()));
+                leg(
+                    Some(at),
+                    closed_by,
+                    Because::BindingBeforeRelease(b.clone()),
+                );
+            }
+            if let Some((install, release)) = both
+                && span.opening == Some(true)
+            {
+                leg(
+                    Some(release),
+                    Some(install),
+                    Because::ReleasesBeforeReinstall(b.clone()),
+                );
             }
             if let Some(at) = span.end
                 && span.start.is_none()
@@ -422,12 +460,21 @@ impl<'a> FactIndex<'a> {
                 Because::ReleasesConsumerBinding(b.clone()),
             );
             if let Some(end) = self.version(&b.input).end {
-                let release = release.ok_or_else(|| Problem::Held(b.clone()).at(end))?;
+                let release = retired_by.ok_or_else(|| Problem::Held(b.clone()).at(end))?;
                 leg(
                     Some(release),
                     Some(end),
                     Because::ReleasesBinding(b.clone()),
                 );
+                // With neither transition ordered, the release no longer
+                // carries the install ahead of the input's end.
+                if both.is_some() && span.opening.is_none() {
+                    leg(
+                        span.start,
+                        Some(end),
+                        Because::ReadsVersion(b.input.clone()),
+                    );
+                }
             }
         }
         Ok(edges)
@@ -476,7 +523,7 @@ impl<'a> FactIndex<'a> {
                         fail(at, Problem::Missing(v.clone()));
                     }
                 }
-                if span.opening == Some(true) {
+                if span.live(at, false) == Some(true) {
                     fail(at, Problem::AlreadyBound(b.clone()));
                 }
             }

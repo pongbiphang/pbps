@@ -835,7 +835,8 @@ pub fn reason(edge: &Edge, operations: &[Operation]) -> OrderReason {
             | Because::InstallsBinding(_)
             | Because::BindingBeforeRelease(_)
             | Because::ReleasesConsumerBinding(_)
-            | Because::ReleasesBinding(_) => OrderReason::Binding,
+            | Because::ReleasesBinding(_)
+            | Because::ReleasesBeforeReinstall(_) => OrderReason::Binding,
             Because::Boundary(_) => OrderReason::Structural,
             Because::Restores(_) => OrderReason::Restoration,
             Because::Creates(key)

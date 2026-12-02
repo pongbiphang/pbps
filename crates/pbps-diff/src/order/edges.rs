@@ -9,7 +9,7 @@ use pbps_model::operation::{
     baseline_bindings, baseline_keys, holds_unknown,
 };
 use pbps_model::plan_names::At;
-use pbps_model::{IdsFile, ModuleDeps, Uid};
+use pbps_model::{GrantTarget, IdsFile, ModuleDeps, TableName, Uid};
 
 use super::lifetime::{FactIndex, LifetimeProblem};
 
@@ -87,6 +87,7 @@ pub enum Because {
     BindingBeforeRelease(Binding),
     ReleasesConsumerBinding(Binding),
     ReleasesBinding(Binding),
+    ReleasesBeforeReinstall(Binding),
 }
 
 impl Because {
@@ -119,6 +120,11 @@ impl Because {
                 binding(b),
                 version(ended)
             )
+        } else if let Self::ReleasesBeforeReinstall(b) = self {
+            format!(
+                "the first releases the binding from {}, which the second installs again",
+                binding(b)
+            )
         } else {
             return None;
         };
@@ -132,7 +138,8 @@ impl Because {
         } else if let Self::InstallsBinding(b)
         | Self::BindingBeforeRelease(b)
         | Self::ReleasesConsumerBinding(b)
-        | Self::ReleasesBinding(b) = self
+        | Self::ReleasesBinding(b)
+        | Self::ReleasesBeforeReinstall(b) = self
         {
             [Some(&b.consumer), Some(&b.input)]
         } else {
@@ -241,6 +248,7 @@ pub struct Baseline {
     /// (DEC-2993.13).
     pub(super) opening: Option<OpeningBindings>,
     column_tables: BTreeMap<Uid, Uid>,
+    table_names: BTreeMap<TableName, Uid>,
 }
 
 impl Baseline {
@@ -256,11 +264,15 @@ impl Baseline {
         mut opening: OpeningBindings,
         ids: [&IdsFile; 2],
     ) -> Self {
-        // "Absent" for an object the baseline holds contradicts it. Taken at
+        // "Absent" for a version the baseline holds contradicts it. Taken at
         // its word it would hide a live consumer, so it counts as a failed read
-        // and blocks what any unread consumer blocks.
+        // and blocks what any unread consumer blocks. Only an opening version
+        // can be held: for the one the plan makes, "absent" is right even
+        // where the object's opening version stands.
         for (subject, read) in &mut opening {
-            if matches!(read, Ok(BindingRead::Absent)) && self.holds(&subject.object) == Some(true)
+            if subject.incarnation == Incarnation::Base
+                && matches!(read, Ok(BindingRead::Absent))
+                && self.holds(&subject.object) == Some(true)
             {
                 *read = Err(BindingReadError::Conflicting {
                     subject: Box::new(subject.object.clone()),
@@ -268,12 +280,22 @@ impl Baseline {
             }
         }
         self.column_tables.clear();
+        self.table_names.clear();
         if opening
             .values()
             .any(|read| matches!(read, Err(_) | Ok(BindingRead::Unqueried)))
         {
-            // Only unread bindings need this lookup. A column UID keeps its
-            // table UID even when the snapshots spell the table differently.
+            // Only unread bindings need these lookups. A permission names its
+            // table, and only an opening version is asked for one, so the name
+            // is the one the opening identity file records.
+            self.table_names.extend(
+                ids[0]
+                    .tables
+                    .iter()
+                    .map(|(uid, name)| (name.clone(), uid.clone())),
+            );
+            // A column UID keeps its table UID even when the snapshots spell
+            // the table differently.
             for ids in ids {
                 let index = ids.index();
                 self.column_tables
@@ -308,22 +330,27 @@ impl Baseline {
         match &version.object {
             ObjectKey::Table(table)
             | ObjectKey::Part { table, .. }
-            | ObjectKey::Column(ColumnKey::Partition { table, .. })
-            | ObjectKey::Default(ColumnKey::Partition { table, .. }) => Some(table.uid()),
-            ObjectKey::Column(ColumnKey::Recorded(column))
-            | ObjectKey::Default(ColumnKey::Recorded(column)) => {
-                self.column_tables.get(column.uid())
-            }
+            | ObjectKey::Row { table, .. }
+            | ObjectKey::Rows { table, .. }
+            | ObjectKey::ColumnOrder(table) => Some(table.uid()),
+            ObjectKey::Column(key) | ObjectKey::Default(key) | ObjectKey::NotNull(key) => match key
+            {
+                ColumnKey::Partition { table, .. } => Some(table.uid()),
+                ColumnKey::Recorded(column) => self.column_tables.get(column.uid()),
+            },
+            // A permission on a table, or on a column's sequence, holds nothing
+            // outside that table but its grantee, which has no table. The
+            // object namespace also names modules, which no table name finds.
+            ObjectKey::Grant { target, .. } => match target {
+                GrantTarget::Object(name) => self.table_names.get(name),
+                GrantTarget::Sequence(column) => self.table_names.get(&column.table),
+                GrantTarget::Routine(_) | GrantTarget::Schema(_) => None,
+            },
             ObjectKey::Type(_)
             | ObjectKey::Search(_)
             | ObjectKey::Role(_)
             | ObjectKey::Extension(_)
-            | ObjectKey::Module(_)
-            | ObjectKey::NotNull(_)
-            | ObjectKey::Grant { .. }
-            | ObjectKey::Row { .. }
-            | ObjectKey::Rows { .. }
-            | ObjectKey::ColumnOrder(_) => None,
+            | ObjectKey::Module(_) => None,
         }
     }
     /// What the baseline holds, by key. A name that cannot be read is the

@@ -535,7 +535,8 @@ pub(super) fn check<S>(
                 | Because::InstallsBinding(_)
                 | Because::BindingBeforeRelease(_)
                 | Because::ReleasesConsumerBinding(_)
-                | Because::ReleasesBinding(_) => {
+                | Because::ReleasesBinding(_)
+                | Because::ReleasesBeforeReinstall(_) => {
                     edge.because.explain_binding().expect("a binding reason")
                 }
             };

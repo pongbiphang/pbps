@@ -1,9 +1,11 @@
 use pbps_model::operation::{
-    ModuleEdits, Operations, OwnerError, PlanOwners, Snapshot, Spelling, base_table_named,
-    column_key,
+    Grantee, ModuleEdits, Operations, OwnerError, PlanOwners, RowSide, Snapshot, Spelling,
+    base_table_named, column_key,
 };
 use pbps_model::plan_names::PlanNames;
-use pbps_model::{Change, IdsFile, ModuleChange, PlannedChange, Schema, TableName, Uid};
+use pbps_model::{
+    Change, GrantTarget, IdsFile, ModuleChange, PlannedChange, Schema, TableName, Uid,
+};
 
 use super::super::{Checks, Schedule, graph, verify};
 use super::*;
@@ -749,15 +751,8 @@ fn a_pass_without_evidence_accepts_an_install_and_release_between_standing_endpo
         effects([Lifetime::Unbinds(binding.clone())]),
     ];
     let unread = Baseline::from_keys([consumer.object.clone(), input.object.clone()]);
-    assert_eq!(
-        legs(&plan, &unread).unwrap(),
-        BTreeSet::from([Edge {
-            before: 0,
-            after: 1,
-            source: Source::Binding,
-            because: Because::BindingBeforeRelease(binding.clone()),
-        }])
-    );
+    // Which of the two comes first is not known, so no leg orders them.
+    assert_eq!(legs(&plan, &unread).unwrap(), BTreeSet::new());
     assert!(replay(&plan, &unread).is_ok());
     let read = |bindings: BTreeSet<Binding>| {
         unread.clone().with_opening_bindings(
@@ -765,12 +760,21 @@ fn a_pass_without_evidence_accepts_an_install_and_release_between_standing_endpo
             [&IdsFile::default(); 2],
         )
     };
-    // The final replay accepts it where nothing stood, and refuses it where
-    // the binding already did.
+    // The final replay accepts it where nothing stood. Where the binding
+    // already did, the legs ask for the release first, and this order is
+    // refused.
     assert!(replay(&plan, &read(BTreeSet::new())).is_ok());
     let standing = read([binding.clone()].into());
+    assert_eq!(
+        legs(&plan, &standing).unwrap(),
+        BTreeSet::from([Edge {
+            before: 1,
+            after: 0,
+            source: Source::Binding,
+            because: Because::ReleasesBeforeReinstall(binding.clone()),
+        }])
+    );
     let expected = Problem::AlreadyBound(binding);
-    assert_eq!(*legs(&plan, &standing).unwrap_err().kind, expected);
     assert_eq!(*replay(&plan, &standing).unwrap_err().kind, expected);
     // A binding to a new version cannot have stood, so releasing one that was
     // never installed is refused even without evidence.
@@ -860,4 +864,305 @@ fn an_unread_opening_check_does_not_block_retiring_a_new_shape() {
     let expected = Problem::Read(reader, failure);
     assert_eq!(*legs(&retirement, &baseline).unwrap_err().kind, expected);
     assert_eq!(*replay(&retirement, &baseline).unwrap_err().kind, expected);
+}
+
+#[test]
+fn an_absent_read_of_a_new_version_is_not_a_conflict() {
+    let (ids, reader, input, _) = local_versions();
+    // The baseline holds the object, and only its opening version stands there.
+    let new = Version {
+        incarnation: Incarnation::Final,
+        ..reader.clone()
+    };
+    let held = Baseline::from_keys([reader.object.clone(), input.object.clone()]);
+    let answered = |subject: &Version, read: OpeningBindingRead| {
+        held.clone()
+            .with_opening_bindings([(subject.clone(), read)].into(), [&ids; 2])
+    };
+    let retirement = [effects([Lifetime::Ends(input)])];
+    let outcome = |baseline: &Baseline| {
+        [
+            legs(&retirement, baseline).map(|_| ()),
+            replay(&retirement, baseline),
+        ]
+        .map(|result| result.err().map(|problem| *problem.kind))
+    };
+    let absent = answered(&new, Ok(BindingRead::Absent));
+    assert_eq!(
+        absent.opening.as_ref().and_then(|reads| reads.get(&new)),
+        Some(&Ok(BindingRead::Absent))
+    );
+    // Nor can an unread new version hide an opening input.
+    for read in [
+        Ok(BindingRead::Absent),
+        Ok(BindingRead::Unqueried),
+        Err(incomplete(&new)),
+    ] {
+        assert_eq!(outcome(&answered(&new, read)), [None, None]);
+    }
+    // The opening version is held, so "absent" contradicts the baseline.
+    let conflict = Some(Problem::Read(
+        reader.clone(),
+        BindingReadError::Conflicting {
+            subject: Box::new(reader.object.clone()),
+        },
+    ));
+    assert_eq!(
+        outcome(&answered(&reader, Ok(BindingRead::Absent))),
+        [conflict.clone(), conflict]
+    );
+}
+
+/// The outcome of retiring `object` while one opening consumer is unread.
+fn retired_beside_unread(
+    ids: &IdsFile,
+    consumer: &Version,
+    object: ObjectKey,
+) -> [Option<Problem>; 2] {
+    let baseline = Baseline::from_keys([object.clone()]).with_opening_bindings(
+        [(consumer.clone(), Err(incomplete(consumer)))].into(),
+        [ids; 2],
+    );
+    let plan = [effects([Lifetime::Ends(Version {
+        object,
+        facet: Facet::Definition,
+        incarnation: Incarnation::Base,
+    })])];
+    [legs(&plan, &baseline).map(|_| ()), replay(&plan, &baseline)]
+        .map(|result| result.err().map(|problem| *problem.kind))
+}
+
+fn blocked_by(consumer: &Version) -> [Option<Problem>; 2] {
+    let problem = Problem::Read(consumer.clone(), incomplete(consumer));
+    [Some(problem.clone()), Some(problem)]
+}
+
+fn not_null(column: &Version) -> ObjectKey {
+    let ObjectKey::Column(key) = &column.object else {
+        unreachable!()
+    };
+    ObjectKey::NotNull(key.clone())
+}
+
+#[test]
+fn an_unread_check_on_one_table_does_not_block_a_not_null_retirement_on_another() {
+    let (ids, reader, input, other) = local_versions();
+    assert_eq!(
+        retired_beside_unread(&ids, &reader, not_null(&other)),
+        [None, None]
+    );
+    assert_eq!(
+        retired_beside_unread(&ids, &reader, not_null(&input)),
+        blocked_by(&reader)
+    );
+}
+
+#[test]
+fn every_key_that_names_a_table_is_judged_by_that_tables_reads() {
+    let (ids, reader, input, other) = local_versions();
+    let recorded = |name: &TableName| {
+        let schema = Schema {
+            tables: [(name.clone(), Default::default())].into(),
+            ..Default::default()
+        };
+        let snapshot = Snapshot {
+            schema: &schema,
+            ids: &ids,
+        };
+        let owners = PlanOwners::new(PlanNames::of(&[], &ids).unwrap(), &ids, &ids);
+        let table = base_table_named(&owners, snapshot, name).unwrap().unwrap();
+        let ObjectKey::Table(table) = table.table_key() else {
+            unreachable!()
+        };
+        table
+    };
+    let granted = |target| ObjectKey::Grant {
+        grantee: Grantee::Public,
+        target,
+    };
+    let keys = |name: &str| {
+        let name: TableName = name.parse().unwrap();
+        let table = recorded(&name);
+        [
+            ObjectKey::Row {
+                table: table.clone(),
+                key: "1".into(),
+            },
+            ObjectKey::Rows {
+                table: table.clone(),
+                side: RowSide::Held,
+            },
+            ObjectKey::ColumnOrder(table.clone()),
+            ObjectKey::NotNull(ColumnKey::Partition {
+                table,
+                column: "input".into(),
+            }),
+            granted(GrantTarget::Object(name.clone())),
+            granted(GrantTarget::Sequence(name.column("input"))),
+        ]
+    };
+    for object in keys("app.two") {
+        assert_eq!(
+            retired_beside_unread(&ids, &reader, object.clone()),
+            [None, None],
+            "{object:?}"
+        );
+    }
+    for object in keys("app.one") {
+        assert_eq!(
+            retired_beside_unread(&ids, &reader, object.clone()),
+            blocked_by(&reader),
+            "{object:?}"
+        );
+    }
+    // A permission on no table stays unknown, so any unread read blocks it.
+    for target in [
+        GrantTarget::Schema("app".into()),
+        GrantTarget::Object("app.view".parse().unwrap()),
+    ] {
+        assert_eq!(
+            retired_beside_unread(&ids, &reader, granted(target)),
+            blocked_by(&reader)
+        );
+    }
+    // The same lookup places an unread consumer.
+    let permission = Version {
+        object: granted(GrantTarget::Object("app.one".parse().unwrap())),
+        ..reader
+    };
+    assert_eq!(
+        retired_beside_unread(&ids, &permission, other.object),
+        [None, None]
+    );
+    assert_eq!(
+        retired_beside_unread(&ids, &permission, input.object),
+        blocked_by(&permission)
+    );
+}
+
+#[test]
+fn a_standing_binding_can_be_released_and_restored() {
+    let consumer = definition("app.reader", Incarnation::Base);
+    let input = definition("app.input", Incarnation::Base);
+    let b = Binding {
+        consumer: consumer.clone(),
+        input: input.clone(),
+    };
+    let unread = Baseline::from_keys([consumer.object.clone(), input.object.clone()]);
+    let read = |bindings: BTreeSet<Binding>| {
+        unread.clone().with_opening_bindings(
+            [(consumer.clone(), Ok(BindingRead::Observed(bindings)))].into(),
+            [&IdsFile::default(); 2],
+        )
+    };
+    let standing = read([b.clone()].into());
+    let never = read(BTreeSet::new());
+    let edge = |before, after, because| Edge {
+        before,
+        after,
+        source: Source::Binding,
+        because,
+    };
+    let refusal = |result: Result<(), LifetimeProblem>| {
+        let problem = result.unwrap_err();
+        (problem.at, *problem.kind)
+    };
+    let release = || effects([Lifetime::Unbinds(b.clone())]);
+    let install = || effects([Lifetime::Binds(b.clone())]);
+    let end_consumer = || effects([Lifetime::Ends(consumer.clone())]);
+    let end_input = || effects([Lifetime::Ends(input.clone())]);
+
+    let restore = [release(), install()];
+    assert_eq!(
+        legs(&restore, &standing).unwrap(),
+        BTreeSet::from([edge(0, 1, Because::ReleasesBeforeReinstall(b.clone()))])
+    );
+    assert!(replay(&restore, &standing).is_ok());
+
+    // Installed again, it holds its input again, until its consumer ends.
+    let held = [release(), install(), end_input()];
+    let expected = (2, Problem::Held(b.clone()));
+    assert_eq!(refusal(legs(&held, &standing).map(|_| ())), expected);
+    assert_eq!(refusal(replay(&held, &standing)), expected);
+    let retired = [release(), install(), end_consumer(), end_input()];
+    assert_eq!(
+        legs(&retired, &standing).unwrap(),
+        BTreeSet::from([
+            edge(0, 1, Because::ReleasesBeforeReinstall(b.clone())),
+            edge(0, 2, Because::ReleasesConsumerBinding(b.clone())),
+            edge(1, 2, Because::BindingBeforeRelease(b.clone())),
+            edge(2, 3, Because::ReleasesBinding(b.clone())),
+        ])
+    );
+    assert!(replay(&retired, &standing).is_ok());
+
+    // One step cannot do both.
+    let both = [effects([
+        Lifetime::Unbinds(b.clone()),
+        Lifetime::Binds(b.clone()),
+    ])];
+    let expected = (0, Problem::AlreadyBound(b.clone()));
+    assert_eq!(refusal(legs(&both, &standing).map(|_| ())), expected);
+    assert_eq!(refusal(replay(&both, &standing)), expected);
+
+    // A binding that never stood has to be installed before it is released.
+    assert_eq!(
+        legs(&restore, &never).unwrap(),
+        BTreeSet::from([edge(1, 0, Because::BindingBeforeRelease(b.clone()))])
+    );
+    assert_eq!(
+        refusal(replay(&restore, &never)),
+        (0, Problem::Unbound(b.clone()))
+    );
+}
+
+#[test]
+fn a_pass_without_evidence_forces_no_order_between_a_release_and_an_install() {
+    let consumer = definition("app.reader", Incarnation::Base);
+    let input = definition("app.input", Incarnation::Base);
+    let b = Binding {
+        consumer: consumer.clone(),
+        input: input.clone(),
+    };
+    let unread = Baseline::from_keys([consumer.object.clone(), input.object.clone()]);
+    let edge = |before, after, because| Edge {
+        before,
+        after,
+        source: Source::Binding,
+        because,
+    };
+    let release = || effects([Lifetime::Unbinds(b.clone())]);
+    let install = || effects([Lifetime::Binds(b.clone())]);
+    let end_consumer = effects([Lifetime::Ends(consumer.clone())]);
+    let end_input = effects([Lifetime::Ends(input.clone())]);
+
+    // Only what either opening answer implies: both come before the ends.
+    let plan = [release(), install(), end_consumer, end_input.clone()];
+    assert_eq!(
+        legs(&plan, &unread).unwrap(),
+        BTreeSet::from([
+            edge(0, 2, Because::ReleasesConsumerBinding(b.clone())),
+            edge(1, 2, Because::BindingBeforeRelease(b.clone())),
+            edge(0, 3, Because::ReleasesBinding(b.clone())),
+            edge(1, 3, Because::ReadsVersion(input)),
+        ])
+    );
+    assert!(replay(&plan, &unread).is_ok());
+    // A binding that never stood can be installed, released and its input
+    // retired while the consumer stays, so no refusal for that yet.
+    let plan = [install(), release(), end_input.clone()];
+    assert!(legs(&plan, &unread).is_ok());
+    assert!(replay(&plan, &unread).is_ok());
+    // No opening answer lets one step do both, nor an install without a
+    // release outlive its input.
+    let both = [effects([
+        Lifetime::Unbinds(b.clone()),
+        Lifetime::Binds(b.clone()),
+    ])];
+    assert_eq!(
+        *legs(&both, &unread).unwrap_err().kind,
+        Problem::Unbound(b.clone())
+    );
+    let plan = [install(), end_input];
+    assert_eq!(*legs(&plan, &unread).unwrap_err().kind, Problem::Held(b));
 }
