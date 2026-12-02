@@ -367,6 +367,34 @@ impl VisitMut for Production {
         block.stmts.retain(|s| !test_only(&stmt_attrs(s)));
         visit_mut::visit_block_mut(self, block);
     }
+
+    fn visit_fields_named_mut(&mut self, fields: &mut syn::FieldsNamed) {
+        prune(&mut fields.named, |f| &f.attrs);
+        visit_mut::visit_fields_named_mut(self, fields);
+    }
+
+    fn visit_fields_unnamed_mut(&mut self, fields: &mut syn::FieldsUnnamed) {
+        prune(&mut fields.unnamed, |f| &f.attrs);
+        visit_mut::visit_fields_unnamed_mut(self, fields);
+    }
+
+    fn visit_item_enum_mut(&mut self, item: &mut syn::ItemEnum) {
+        prune(&mut item.variants, |v| &v.attrs);
+        visit_mut::visit_item_enum_mut(self, item);
+    }
+
+    fn visit_expr_match_mut(&mut self, expr: &mut syn::ExprMatch) {
+        expr.arms.retain(|a| !test_only(&a.attrs));
+        visit_mut::visit_expr_match_mut(self, expr);
+    }
+}
+
+/// Drops the test-only entries of a punctuated list.
+fn prune<T, P>(list: &mut syn::punctuated::Punctuated<T, P>, attrs: fn(&T) -> &[syn::Attribute]) {
+    *list = std::mem::take(list)
+        .into_pairs()
+        .filter(|pair| !test_only(attrs(pair.value())))
+        .collect();
 }
 
 fn flush(path: &mut Vec<String>, out: &mut Vec<Vec<String>>) {
@@ -516,6 +544,13 @@ struct Item {
     /// The engine crates an `impl`'s header (generics, trait path, self type,
     /// where clause) names. A comment or the body cannot add one.
     header_crates: Vec<&'static str>,
+    /// The `use` items written inside its body. Their scope is approximated by
+    /// the whole top-level item that holds them, which is enough here.
+    inner: Vec<Leaf>,
+    /// A trait `impl` whose header names no engine crate (`impl<E> Feature<E>
+    /// for Absent`): other engines reach it through `engine::features`, which
+    /// is outside the scanned set, so it is neutral whatever mentions it.
+    trait_impl: bool,
     /// Every path the item names.
     paths: Vec<Vec<String>>,
     /// The engine crates the item names anywhere.
@@ -631,6 +666,9 @@ fn describe(item: &syn::Item) -> Item {
     Item {
         name,
         modpath: Vec::new(),
+        inner: Vec::new(),
+        trait_impl: matches!(item, syn::Item::Impl(i) if i.trait_.is_some())
+            && header_crates.is_empty(),
         self_ty,
         label,
         leaves: leaves_of,
@@ -668,6 +706,15 @@ fn session<'a>(file: &'a str, text: &'a str) -> Source<'a> {
     }
 }
 
+/// Collects the `use` items nested in an item's body, at any depth.
+struct Uses(Vec<Leaf>);
+
+impl VisitMut for Uses {
+    fn visit_item_use_mut(&mut self, item: &mut syn::ItemUse) {
+        leaves(&item.tree, &mut Vec::new(), &mut self.0);
+    }
+}
+
 /// A file's production items, each with the inline modules around it.
 struct Parsed {
     file: String,
@@ -696,10 +743,17 @@ fn flatten(items: Vec<syn::Item>, modpath: &[String], out: &mut Vec<Item>) {
                     out,
                 );
             }
-            other => out.push(Item {
-                modpath: modpath.to_vec(),
-                ..describe(&other)
-            }),
+            mut other => {
+                let mut uses = Uses(Vec::new());
+                if !matches!(other, syn::Item::Use(_)) {
+                    uses.visit_item_mut(&mut other);
+                }
+                out.push(Item {
+                    modpath: modpath.to_vec(),
+                    inner: uses.0,
+                    ..describe(&other)
+                });
+            }
         }
     }
 }
@@ -731,6 +785,27 @@ fn parse(source: Source) -> Parsed {
     }
 }
 
+/// The names a path can start with that are another crate's, not this one's: a
+/// dependency of `pbps-cli`, an engine crate, or the standard library. A path
+/// that starts with one never refers to a feature item (`pbps_pg::data_triggers`
+/// is the engine crate's module, not the feature module of that name).
+fn external_crates(manifest: &str) -> BTreeSet<String> {
+    let mut names: BTreeSet<String> = engine_crates().into_iter().map(str::to_owned).collect();
+    names.extend(["std", "core", "alloc"].map(str::to_owned));
+    let mut dependencies = false;
+    for line in manifest.lines().map(str::trim) {
+        if line.starts_with('[') {
+            dependencies = line.trim_end_matches(']').ends_with("dependencies");
+        } else if dependencies {
+            let key = line.split(['=', '.', ' ']).next().unwrap_or_default();
+            if !key.is_empty() && !key.starts_with('#') {
+                names.insert(key.replace('-', "_"));
+            }
+        }
+    }
+    names
+}
+
 /// A feature item: its module and its identity in the file.
 type Target = (String, Vec<String>);
 
@@ -743,6 +818,8 @@ struct Graph {
     files: Vec<Parsed>,
     /// The identities of each feature module's items.
     names: BTreeMap<String, BTreeSet<Vec<String>>>,
+    /// What a path cannot start with if it names a feature item.
+    external: BTreeSet<String>,
     /// The feature items each item mentions.
     mentions: Vec<Vec<BTreeSet<Target>>>,
 }
@@ -762,6 +839,7 @@ impl Graph {
         let mut graph = Graph {
             files: Vec::new(),
             names,
+            external: external_crates(include_str!("../../../Cargo.toml")),
             mentions: Vec::new(),
         };
         graph.mentions = files
@@ -780,6 +858,12 @@ impl Graph {
     /// The feature items `path` names through `<module>::<identity>`, wherever
     /// the path is written; a glob import of a module names all of its items.
     fn by_module(&self, path: &[String], glob: bool, out: &mut BTreeSet<Target>) {
+        if path
+            .first()
+            .is_some_and(|first| self.external.contains(first))
+        {
+            return;
+        }
         for (at, segment) in path.iter().enumerate() {
             let Some(names) = self.names.get(segment) else {
                 continue;
@@ -859,17 +943,39 @@ impl Graph {
             }
             return out;
         }
+        // What is in scope: the file's imports in the item's module, and the
+        // ones written inside the item.
+        let local_uses = || item.inner.iter().filter(|l| l.local.is_some());
+        let bound = |name: &String| {
+            let file_level = file
+                .bindings
+                .iter()
+                .filter(|(local, _, modpath)| local == name && *modpath == item.modpath)
+                .map(|(_, imported, _)| imported);
+            let inner = local_uses()
+                .filter(|l| l.local.as_ref() == Some(name))
+                .map(|l| &l.path);
+            file_level.chain(inner).collect::<Vec<_>>()
+        };
+        let globs = file
+            .globs
+            .iter()
+            .filter(|(_, modpath)| *modpath == item.modpath)
+            .map(|(glob, _)| glob)
+            .chain(item.inner.iter().filter(|l| l.glob).map(|l| &l.path))
+            .collect::<Vec<_>>();
         for path in &item.paths {
-            self.resolve(file, item, path, &mut out);
-            // Imports expand the names they bind, in session files too.
-            for (local, imported, modpath) in &file.bindings {
-                if *modpath == item.modpath && *local == path[0] {
+            let imports = bound(&path[0]);
+            if !imports.is_empty() {
+                // An imported name means what the import says; the path as
+                // written is not read on its own.
+                for imported in imports {
                     let full: Vec<String> = imported.iter().chain(&path[1..]).cloned().collect();
                     self.resolve(file, item, &full, &mut out);
                 }
-            }
-            for (glob, modpath) in &file.globs {
-                if *modpath == item.modpath {
+            } else if !self.external.contains(&path[0]) {
+                self.resolve(file, item, path, &mut out);
+                for glob in &globs {
                     let full: Vec<String> = glob.iter().chain(path).cloned().collect();
                     self.resolve(file, item, &full, &mut out);
                 }
@@ -941,6 +1047,7 @@ impl Graph {
                 .filter(|&(f, i)| {
                     counts(f)
                         && (self.files[f].module.is_none()
+                            || item((f, i)).trait_impl
                             || (!item((f, i)).is_engine_block() && !mentioned[f][i]))
                 })
                 .collect(),
@@ -981,12 +1088,14 @@ impl Graph {
                     continue;
                 }
                 // `struct X;` and `impl X { .. }` are one thing with one owner.
+                // A trait `impl` is its own thing: it is neutral by itself.
                 let crates = file
                     .items
                     .iter()
                     .enumerate()
                     .find(|(j, other)| {
                         item.name.is_some()
+                            && !item.trait_impl
                             && other.identity() == item.identity()
                             && owners[f][*j].len() == 1
                     })
@@ -1619,4 +1728,134 @@ fn helpers_that_call_each_other_are_judged_by_who_reaches_them_from_outside() {
         both
     );
     assert_eq!(flagged(&[feature("m", cycle)]), both);
+}
+
+#[test]
+fn a_use_written_inside_a_function_binds_its_alias() {
+    let pg = "struct Postgres;\nimpl Postgres {\n    fn target() { pbps_pg::x(); }\n}\n\
+              impl Feature<pbps_pg::Postgres> for Postgres {\n    fn a() { Self::target(); }\n}\n";
+    for session_source in [
+        "fn f() {\n    use crate::engine::features::extensions as ext;\n    ext::Postgres::target();\n}",
+        "use crate::engine::features::extensions as ext;\nfn f() { ext::Postgres::target(); }",
+    ] {
+        let sources = [
+            session("plan_session", session_source),
+            feature("extensions", pg),
+        ];
+        assert_eq!(
+            flagged(&sources),
+            ["extensions.rs: impl Postgres"],
+            "{session_source}"
+        );
+        assert_eq!(
+            Graph::new(&sources).session_reaches("plan_session"),
+            ["plan_session.rs: fn f"],
+            "{session_source}"
+        );
+    }
+    // Negative: an alias of an unrelated module, and a name the function
+    // never imported.
+    for session_source in [
+        "fn f() {\n    use crate::engine::features::other as ext;\n    ext::Postgres::target();\n}",
+        "fn f() {\n    use crate::engine::features::extensions as ext;\n}\nfn g() { ext::Postgres::target(); }",
+    ] {
+        let sources = [
+            session("plan_session", session_source),
+            feature("extensions", pg),
+            feature("other", "struct Postgres;"),
+        ];
+        assert!(flagged(&sources).is_empty(), "{session_source}");
+        assert!(
+            Graph::new(&sources)
+                .session_reaches("plan_session")
+                .is_empty()
+        );
+    }
+}
+
+#[test]
+fn a_path_rooted_in_another_crate_is_not_a_feature_item() {
+    let m = "fn helper() { pbps_pg::x(); }\n\
+             impl Feature<pbps_pg::Postgres> for Postgres {\n    fn a() { helper(); }\n}\n";
+    let absent =
+        |call: &str| format!("impl<E> Feature<E> for Absent {{\n    fn a() {{ {call}; }}\n}}\n");
+    // Another crate's module of the same name, called or imported, is not the
+    // feature module's: the helper stays the engine's.
+    for call in [
+        absent("pbps_model::m::helper()"),
+        format!("use pbps_model::m;\n{}", absent("m::helper()")),
+        format!("use std::m::*;\n{}", absent("pbps_model::m::helper()")),
+    ] {
+        assert!(
+            flagged(&[feature("m", m), feature("n", &call)]).is_empty(),
+            "{call}"
+        );
+    }
+    assert_eq!(
+        flagged(&[
+            feature("m", m),
+            feature("n", &absent("pbps_pg::m::helper()"))
+        ]),
+        ["n.rs: impl Feature for Absent"]
+    );
+    // Negative: the same call rooted in this crate is the feature item.
+    for call in ["super::m::helper()", "crate::engine::features::m::helper()"] {
+        assert_eq!(
+            flagged(&[feature("m", m), feature("n", &absent(call))]),
+            ["m.rs: fn helper"],
+            "{call}"
+        );
+    }
+}
+
+#[test]
+fn a_generic_default_is_neutral_even_when_an_engine_delegates_to_it() {
+    let absent = |body: &str| {
+        format!(
+            "struct Absent;\nimpl<E> Feature<E> for Absent {{\n    fn check() {{ {body} }}\n}}\n"
+        )
+    };
+    let pg =
+        "impl Feature<pbps_pg::Postgres> for Postgres {\n    fn check() { Absent::check(); }\n}\n";
+    assert_eq!(
+        flagged(&[feature("m", &format!("{}{pg}", absent("pbps_pg::x();")))]),
+        ["m.rs: impl Feature for Absent"]
+    );
+    // Negative: with no engine path in the default there is nothing to flag.
+    assert!(flagged(&[feature("m", &format!("{}{pg}", absent("")))]).is_empty());
+}
+
+#[test]
+fn test_only_fields_variants_and_arms_are_not_production() {
+    for (template, label) in [
+        (
+            "struct S {\n    ATTR\n    fixture: pbps_pg::Postgres,\n}\n",
+            "struct S",
+        ),
+        (
+            "struct S(\n    ATTR\n    pbps_pg::Postgres,\n);\n",
+            "struct S",
+        ),
+        (
+            "enum E {\n    ATTR\n    Fixture(pbps_pg::Postgres),\n}\n",
+            "enum E",
+        ),
+        (
+            "fn f(x: u8) {\n    match x {\n        ATTR\n        0 => { pbps_pg::x(); }\n        _ => {}\n    }\n}\n",
+            "fn f",
+        ),
+    ] {
+        let source = |attr: &str| template.replace("ATTR", attr);
+        assert!(
+            flagged(&[feature("m", &source("#[cfg(test)]"))]).is_empty(),
+            "{template}"
+        );
+        let found = [format!("m.rs: {label}")];
+        assert_eq!(flagged(&[feature("m", &source(""))]), found, "{template}");
+        assert_eq!(
+            flagged(&[feature("m", &source("#[cfg(not(test))]"))]),
+            found,
+            "{template}"
+        );
+    }
 }
