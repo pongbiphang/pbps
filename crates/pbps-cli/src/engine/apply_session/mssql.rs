@@ -8,15 +8,6 @@ impl ApplySession for pbps_mssql::Mssql {
     fn evidence<'s>(&self, state: &'s Self::State) -> &'s Transaction<Self> {
         state
     }
-    async fn recording_absence(
-        &self,
-        conn: &mut Conn,
-        missing: &[TableName],
-        missing_roles: &[pbps_model::RoleName],
-    ) -> anyhow::Result<Vec<pbps_model::RoleName>> {
-        prove_tables_absent(conn, missing).await?;
-        absent_roles(conn, missing_roles).await
-    }
     /// Every rename in a plan, as the objects they are renamed *from* — the name
     /// the catalog still knows them by. A module rename is a drop plus a create,
     /// and SQL Server asks the drop side through the rename-impact query.
@@ -96,51 +87,4 @@ impl ApplySession for pbps_mssql::Mssql {
         let found = plan_session::mssql::module_dependents(conn, changes).await?;
         refuse_unaccounted_dependents("SQL Server", changes, &found, names, stored, stored_ids)
     }
-}
-
-/// Proves the tables a catalog read did not return are absent, not hidden,
-/// before a state records them as missing (#1600). On SQL Server `sys.tables`
-/// is filtered by metadata visibility, so a table under an effective `DENY
-/// VIEW DEFINITION`, or in a schema this login cannot view, returns no row
-/// and reads as missing. Recorded as missing, its uid would leave the state
-/// and the table the managed set, silently. The proof is DEC-1192.1's.
-async fn prove_tables_absent(conn: &mut Conn, missing: &[TableName]) -> anyhow::Result<()> {
-    if missing.is_empty() {
-        return Ok(());
-    }
-    let mut schemas: Vec<String> = missing.iter().map(|t| t.schema.clone()).collect();
-    schemas.sort();
-    schemas.dedup();
-    pbps_mssql::catalog::prove_schemas_visible(conn, &schemas)
-        .await
-        .map_err(|e| absence_unproven(missing, e))
-}
-
-/// The roles a recording may take out of the state: those the catalog read
-/// did not return and the database proves it lacks (#1606). On SQL Server
-/// `sys.database_principals` is filtered by metadata visibility, so a role
-/// hidden from this login reads as missing; recorded as missing, its uid
-/// would leave the state and the next plan create a role that exists. A name
-/// the database still resolves refuses the command by name instead
-/// (DEC-1606.1).
-async fn absent_roles(
-    conn: &mut Conn,
-    missing: &[pbps_model::RoleName],
-) -> anyhow::Result<Vec<pbps_model::RoleName>> {
-    if missing.is_empty() {
-        return Ok(Vec::new());
-    }
-    let held = pbps_mssql::catalog::held_principals(conn, missing).await?;
-    if !held.is_empty() {
-        anyhow::bail!(
-            "cannot record role(s) {} as missing: the database holds a principal by that name \
-             this login cannot see; record the state with a login that can see it, so a role \
-             hidden from this one is not taken for one that is gone",
-            held.iter()
-                .map(|name| name.shown().to_string())
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-    }
-    Ok(missing.to_vec())
 }

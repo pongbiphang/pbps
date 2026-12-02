@@ -92,10 +92,11 @@ pbps-cli       clap, diagnostic output, the deployment commands, exec hooks.
   `type_prerequisites`, `type_pin_replay`, `routine_pins`, `table_rebuilds`,
   `computed_column_order`, `logical_replication`, `partition_maintenance`,
   `handover_catalog`, `server_verdict`, `value_spellings`, `operational_cost`,
-  `target_names`, `unlogged_relations`, `dependency_facts` and
-  `text_search_hints`) live as modules under `pbps-cli`'s `engine::features`,
+  `target_names`, `unlogged_relations`, `dependency_facts`,
+  `text_search_hints` and `recording_visibility`) live as modules under
+  `pbps-cli`'s `engine::features`,
   declared as one associated type per feature on `engine::features::Features`
-  (DEC-2798.19 to DEC-2798.46).
+  (DEC-2798.19 to DEC-2798.47).
   Each feature module owns its trait, any per-transaction guard or state, the
   per-engine implementations, and the free functions planning and apply call.
   Every engine selects its own implementation when its checks or reported

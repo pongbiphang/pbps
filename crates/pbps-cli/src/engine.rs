@@ -919,22 +919,6 @@ fn object_slots(
     }
 }
 
-/// Why the SQL Server absence proof refused. The source error is kept as one,
-/// never interpolated: a driver frame has to reach `ledger_safe_reason`
-/// intact to be redacted, and a failed bootstrap records this (DECISIONS 455,
-/// #1605 review).
-fn absence_unproven(missing: &[TableName], error: DbError) -> anyhow::Error {
-    let names: Vec<String> = missing
-        .iter()
-        .map(|name| name.shown().to_string())
-        .collect();
-    anyhow::Error::new(error).context(format!(
-        "cannot record {} as missing; record the state with a login that can see those \
-         schemas, so a table hidden from this one is not taken for one that is gone",
-        names.join(", ")
-    ))
-}
-
 // ---------------------------------------------------------------------------
 // The server: what it is and what it can do
 // ---------------------------------------------------------------------------
@@ -1898,29 +1882,6 @@ mod tests {
             assert!(!reason.contains("private-row-value"), "{reason}");
             assert!(!reason.contains("private-query-text"), "{reason}");
         }
-    }
-    /// #1605 review: the absence proof's refusal keeps a driver failure as
-    /// its source, so a failed bootstrap's ledger row is redacted still, and
-    /// the operator reads both the refusal and its cause.
-    #[test]
-    fn an_unproven_absence_keeps_its_driver_frame_redactable() {
-        let refused = absence_unproven(
-            &["other.t".parse().unwrap()],
-            DbError::Driver {
-                diagnostic: None,
-                message: "server says super-secret-abc".to_owned(),
-                code: Some("229".to_owned()),
-            },
-        );
-        let recorded = ledger_safe_reason(&refused);
-        assert!(!recorded.contains("super-secret-abc"), "{recorded}");
-        assert!(
-            recorded.contains("cannot record other.t as missing"),
-            "{recorded}"
-        );
-        assert!(recorded.contains("229"), "{recorded}");
-        // Negative: what the operator reads still names the cause.
-        assert!(format!("{refused:#}").contains("super-secret-abc"));
     }
 
     /// A driver failure with no code at all (a broken protocol, not a

@@ -2,7 +2,6 @@
 //! `snapshot`, `baseline`, `prune` and `unlock`.
 
 use super::*;
-use crate::engine::ApplySession as _;
 
 /// No `From` conversion: every fallible verify step must choose its own ID,
 /// so a successful connection cannot relabel a later read failure (DEC-1804.1).
@@ -423,9 +422,13 @@ pub fn cmd_snapshot(project: &Project, target: &Target, force: bool) -> anyhow::
             // never creates (#1600, #1606).
             let selected = crate::engine::apply_session::selected(conn.driver());
             let gone = pbps_cli::with_plan_dialect!(&selected, |session| {
-                session
-                    .recording_absence(&mut conn, &scoped.missing, &scoped.missing_roles)
-                    .await?
+                crate::engine::features::recording_visibility::recording_absence(
+                    session,
+                    &mut conn,
+                    &scoped.missing,
+                    &scoped.missing_roles,
+                )
+                .await?
             });
             let held = ids
                 .without(&scoped.missing)
@@ -711,9 +714,13 @@ pub fn cmd_baseline(
 
                 // What the database holds, as `snapshot` records it (#1600, #1606).
                 let gone = pbps_cli::with_plan_dialect!(&selected, |session| {
-                    session
-                        .recording_absence(&mut conn, &scoped.missing, &scoped.missing_roles)
-                        .await?
+                    crate::engine::features::recording_visibility::recording_absence(
+                        session,
+                        &mut conn,
+                        &scoped.missing,
+                        &scoped.missing_roles,
+                    )
+                    .await?
                 });
                 let held = ids
                     .without(&scoped.missing)

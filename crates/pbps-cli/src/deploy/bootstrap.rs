@@ -2,11 +2,10 @@
 //! refusals.
 
 use super::*;
-use crate::engine::ApplySession as _;
 use crate::engine::PlanSession as _;
 use crate::engine::features::{
     cluster_roles, column_collations, definer_safety, filegroups, grant_safety, permission_support,
-    system_versioning, target_names, type_pin_replay, type_prerequisites,
+    recording_visibility, system_versioning, target_names, type_pin_replay, type_prerequisites,
 };
 use pbps_diff::order::finish;
 
@@ -775,9 +774,13 @@ pub(super) async fn bootstrap_async(
                 // Only the uids of what this build made. The ids file may name
                 // tables, types and roles these declarations do not hold; recording
                 // those as held would make the next plan skip them (#1600, #1606).
-                let gone = dialect
-                    .recording_absence(&mut conn, &built.missing, &built.missing_roles)
-                    .await?;
+                let gone = recording_visibility::recording_absence(
+                    &dialect,
+                    &mut conn,
+                    &built.missing,
+                    &built.missing_roles,
+                )
+                .await?;
                 let mut held = ids
                     .without(&built.missing)
                     .without_roles(&gone)

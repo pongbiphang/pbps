@@ -8,17 +8,6 @@ impl ApplySession for pbps_pg::Postgres {
     fn evidence<'s>(&self, state: &'s Self::State) -> &'s Transaction<Self> {
         state
     }
-    async fn recording_absence(
-        &self,
-        _conn: &mut Conn,
-        _missing: &[TableName],
-        _missing_roles: &[pbps_model::RoleName],
-    ) -> anyhow::Result<Vec<pbps_model::RoleName>> {
-        // A role reads every row of `pg_class`, so no table is hidden from it. A
-        // missing role is the cluster's, which a plan refuses rather than
-        // creates, so taking its uid out of the state would change no plan.
-        Ok(Vec::new())
-    }
     /// Every rename in a plan, as the objects they are renamed *from* — the name
     /// the catalog still knows them by. A module rename is a drop plus a create,
     /// and only SQL Server asks the drop side through the rename-impact query.

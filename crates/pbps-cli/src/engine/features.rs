@@ -25,6 +25,7 @@ pub(crate) mod module_replacement;
 pub(crate) mod operational_cost;
 pub(crate) mod partition_maintenance;
 pub(crate) mod permission_support;
+pub(crate) mod recording_visibility;
 pub(crate) mod rehearsal_replay;
 pub(crate) mod retained_expressions;
 pub(crate) mod routine_pins;
@@ -87,6 +88,7 @@ pub(crate) trait Features:
     type UnloggedRelations: unlogged_relations::Feature<Self>;
     type DependencyFacts: dependency_facts::Feature<Self>;
     type TextSearchHints: text_search_hints::Feature<Self>;
+    type RecordingVisibility: recording_visibility::Feature<Self>;
 }
 
 impl Features for pbps_pg::Postgres {
@@ -126,6 +128,7 @@ impl Features for pbps_pg::Postgres {
     type UnloggedRelations = unlogged_relations::Postgres;
     type DependencyFacts = dependency_facts::Postgres;
     type TextSearchHints = text_search_hints::Postgres;
+    type RecordingVisibility = recording_visibility::Postgres;
 }
 
 impl Features for pbps_mssql::Mssql {
@@ -165,6 +168,7 @@ impl Features for pbps_mssql::Mssql {
     type UnloggedRelations = unlogged_relations::Absent;
     type DependencyFacts = dependency_facts::Absent;
     type TextSearchHints = text_search_hints::Absent;
+    type RecordingVisibility = recording_visibility::Mssql;
 }
 
 impl Features for pbps_sqlite::dialect::Sqlite {
@@ -204,4 +208,5 @@ impl Features for pbps_sqlite::dialect::Sqlite {
     type UnloggedRelations = unlogged_relations::Sqlite;
     type DependencyFacts = dependency_facts::Absent;
     type TextSearchHints = text_search_hints::Absent;
+    type RecordingVisibility = recording_visibility::Sqlite;
 }
