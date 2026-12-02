@@ -36,7 +36,11 @@ fn effects(facts: impl IntoIterator<Item = Lifetime>) -> Effects {
 }
 
 fn operations() -> Operations {
-    let changes = ["app.reader", "app.input"].map(|id| {
+    drops(["app.reader", "app.input"])
+}
+
+fn drops<const N: usize>(names: [&str; N]) -> Operations {
+    let changes = names.map(|id| {
         PlannedChange::new(Change::Module(ModuleChange::DropModule {
             id: id.parse().unwrap(),
             kind: pbps_model::ModuleKind::View,
@@ -483,7 +487,7 @@ fn one_version_cannot_start_at_two_distinct_steps() {
 }
 
 #[test]
-fn a_pass_without_opening_evidence_takes_an_opening_unbind_at_its_word() {
+fn a_pass_without_opening_evidence_orders_a_standing_unbind_without_judging_it() {
     let consumer = definition("app.reader", Incarnation::Base);
     let input = definition("app.input", Incarnation::Base);
     let binding = Binding {
@@ -504,6 +508,18 @@ fn a_pass_without_opening_evidence_takes_an_opening_unbind_at_its_word() {
             source: Source::Binding,
             because: Because::ReleasesBinding(binding.clone()),
         }])
+    );
+    // The replay says nothing of what may have stood. The leg alone refuses
+    // the order given.
+    assert!(replay(&plan, &unread).is_ok());
+    let operations = operations();
+    let violations = verify(operations.as_slice(), &plan, &unread, &Default::default());
+    assert!(
+        matches!(
+            violations.as_slice(),
+            [super::super::Violation::Edge { .. }]
+        ),
+        "{violations:?}"
     );
 
     // Read evidence that the binding is not there still refuses the unbind.
@@ -607,4 +623,241 @@ fn no_step_can_start_an_opening_version() {
     ];
     assert!(legs(&plan, &baseline).is_ok());
     assert!(replay(&plan, &baseline).is_ok());
+}
+
+#[test]
+fn a_failed_consumer_read_cannot_make_a_standing_binding_new() {
+    let (ids, reader, input, _) = local_versions();
+    let held = Baseline::from_keys([reader.object.clone(), input.object.clone()]);
+    let answered = |read: OpeningBindingRead| {
+        held.clone()
+            .with_opening_bindings([(reader.clone(), read)].into(), [&ids; 2])
+    };
+    let outcome = |plan: &[Effects], baseline: &Baseline| {
+        [legs(plan, baseline).map(|_| ()), replay(plan, baseline)]
+            .map(|result| result.err().map(|problem| *problem.kind))
+    };
+    let standing = Binding {
+        consumer: reader.clone(),
+        input: input.clone(),
+    };
+    let install = [effects([Lifetime::Binds(standing.clone())])];
+    let failure = incomplete(&reader);
+    for (read, expected) in [
+        (
+            Err(failure.clone()),
+            Some(Problem::Read(reader.clone(), failure.clone())),
+        ),
+        (
+            Ok(BindingRead::Unqueried),
+            Some(Problem::Unqueried(reader.clone())),
+        ),
+        (
+            Ok(BindingRead::Observed([standing.clone()].into())),
+            Some(Problem::AlreadyBound(standing.clone())),
+        ),
+        // Only a read that shows no such binding makes it new.
+        (Ok(BindingRead::Observed(BTreeSet::new())), None),
+    ] {
+        assert_eq!(
+            outcome(&install, &answered(read)),
+            [expected.clone(), expected]
+        );
+    }
+    // The plan's own version is bound to nothing at opening, so the failed
+    // read says nothing about binding it or releasing it.
+    let new = Version {
+        incarnation: Incarnation::Final,
+        ..input
+    };
+    let made = Binding {
+        consumer: reader.clone(),
+        input: new.clone(),
+    };
+    let own = [
+        effects([Lifetime::Starts(new), Lifetime::Binds(made.clone())]),
+        effects([Lifetime::Unbinds(made)]),
+    ];
+    assert_eq!(outcome(&own, &answered(Err(failure))), [None, None]);
+}
+
+#[test]
+fn three_writers_follow_their_typed_legs_not_their_ids() {
+    use pbps_model::operation::Resource;
+
+    let version = definition("app.input", Incarnation::Final);
+    let resource = Resource::Object(version.object.clone(), version.incarnation);
+    let writer = |facts: Vec<Lifetime>| {
+        let mut fx = effects(facts);
+        fx.rewrites = vec![resource.clone()];
+        fx
+    };
+    let ops = drops(["app.a", "app.b", "app.c"]);
+    // The order the graph settles, and the by-id edges it kept.
+    let settled = |steps: &[Effects]| {
+        let graph = graph(
+            ops.as_slice(),
+            steps,
+            &Baseline::empty(),
+            &Default::default(),
+            Checks::ALL,
+        );
+        let by_id: Vec<(usize, usize)> = graph
+            .edges
+            .iter()
+            .filter(|e| e.because == Because::WriteWrite(resource.clone()))
+            .map(|e| (e.before, e.after))
+            .collect();
+        let schedule = Schedule::of_graph(&graph, ops.as_slice());
+        (schedule.sequence().expect("no circle"), by_id)
+    };
+    let end = || writer(vec![Lifetime::Ends(version.clone())]);
+    let start = || writer(vec![Lifetime::Starts(version.clone())]);
+    let read = writer(vec![Lifetime::Needs(version.clone())]);
+    assert_eq!(settled(&[end(), read, start()]), (vec![2, 1, 0], vec![]));
+    // A writer the legs never name cannot close a circle through its id.
+    assert_eq!(
+        settled(&[end(), writer(vec![]), start()]),
+        (vec![1, 2, 0], vec![(1, 2)])
+    );
+    // A binding leg on the same object outranks the ids as a span does.
+    let input = definition("app.other", Incarnation::Final);
+    let install = writer(vec![Lifetime::Binds(Binding {
+        consumer: version.clone(),
+        input: input.clone(),
+    })]);
+    let other = effects([Lifetime::Starts(input)]);
+    assert_eq!(settled(&[install, start(), other]), (vec![1, 2, 0], vec![]));
+    // Independently written, the object keeps the order of its ids.
+    let plain = || writer(vec![]);
+    assert_eq!(
+        settled(&[plain(), plain(), plain()]),
+        (vec![0, 1, 2], vec![(0, 1), (1, 2)])
+    );
+}
+
+#[test]
+fn a_pass_without_evidence_accepts_an_install_and_release_between_standing_endpoints() {
+    let consumer = definition("app.reader", Incarnation::Base);
+    let input = definition("app.input", Incarnation::Base);
+    let binding = Binding {
+        consumer: consumer.clone(),
+        input: input.clone(),
+    };
+    let plan = [
+        effects([Lifetime::Binds(binding.clone())]),
+        effects([Lifetime::Unbinds(binding.clone())]),
+    ];
+    let unread = Baseline::from_keys([consumer.object.clone(), input.object.clone()]);
+    assert_eq!(
+        legs(&plan, &unread).unwrap(),
+        BTreeSet::from([Edge {
+            before: 0,
+            after: 1,
+            source: Source::Binding,
+            because: Because::BindingBeforeRelease(binding.clone()),
+        }])
+    );
+    assert!(replay(&plan, &unread).is_ok());
+    let read = |bindings: BTreeSet<Binding>| {
+        unread.clone().with_opening_bindings(
+            [(consumer.clone(), Ok(BindingRead::Observed(bindings)))].into(),
+            [&IdsFile::default(); 2],
+        )
+    };
+    // The final replay accepts it where nothing stood, and refuses it where
+    // the binding already did.
+    assert!(replay(&plan, &read(BTreeSet::new())).is_ok());
+    let standing = read([binding.clone()].into());
+    let expected = Problem::AlreadyBound(binding);
+    assert_eq!(*legs(&plan, &standing).unwrap_err().kind, expected);
+    assert_eq!(*replay(&plan, &standing).unwrap_err().kind, expected);
+    // A binding to a new version cannot have stood, so releasing one that was
+    // never installed is refused even without evidence.
+    let made = Binding {
+        consumer,
+        input: Version {
+            incarnation: Incarnation::Final,
+            ..input
+        },
+    };
+    let release = [effects([Lifetime::Unbinds(made.clone())])];
+    let expected = Problem::Unbound(made);
+    assert_eq!(*legs(&release, &unread).unwrap_err().kind, expected);
+    assert_eq!(*replay(&release, &unread).unwrap_err().kind, expected);
+}
+
+#[test]
+fn unknown_opening_presence_is_not_absence_before_evidence() {
+    let (ids, reader, ordinary, _) = local_versions();
+    let ObjectKey::Part { table, .. } = &reader.object else {
+        unreachable!()
+    };
+    // Neither the baseline nor a read can say yet that the column is there.
+    let partition = Version {
+        object: ObjectKey::Column(ColumnKey::Partition {
+            table: table.clone(),
+            column: "input".into(),
+        }),
+        ..ordinary
+    };
+    let plan = [
+        effects([Lifetime::Needs(partition.clone())]),
+        effects([Lifetime::Ends(partition.clone())]),
+    ];
+    let unread = Baseline::empty();
+    assert_eq!(
+        legs(&plan, &unread).unwrap(),
+        BTreeSet::from([Edge {
+            before: 0,
+            after: 1,
+            source: Source::Binding,
+            because: Because::ReadsVersion(partition.clone()),
+        }])
+    );
+    assert!(replay(&plan, &unread).is_ok());
+    // With the evidence read, and silent about it, the replay fails closed.
+    let read = unread
+        .clone()
+        .with_opening_bindings(Default::default(), [&ids; 2]);
+    let missing = Problem::Missing(partition.clone());
+    assert_eq!(*legs(&plan, &read).unwrap_err().kind, missing);
+    assert_eq!(*replay(&plan, &read).unwrap_err().kind, missing);
+    // A new version no step starts is missing in either mode.
+    let never = Version {
+        incarnation: Incarnation::Final,
+        ..partition
+    };
+    let plan = [effects([Lifetime::Needs(never.clone())])];
+    let missing = Problem::Missing(never);
+    assert_eq!(*legs(&plan, &unread).unwrap_err().kind, missing);
+    assert_eq!(*replay(&plan, &unread).unwrap_err().kind, missing);
+}
+
+#[test]
+fn an_unread_opening_check_does_not_block_retiring_a_new_shape() {
+    let (ids, reader, input, _) = local_versions();
+    let failure = incomplete(&reader);
+    let baseline = Baseline::from_keys([input.object.clone()])
+        .with_opening_bindings([(reader.clone(), Err(failure.clone()))].into(), [&ids; 2]);
+    // A new shape of a column on the reader's own table, and a new object
+    // with no table at all.
+    let column = Version {
+        facet: Facet::Shape,
+        incarnation: Incarnation::Final,
+        ..input.clone()
+    };
+    for new in [column, definition("app.made", Incarnation::Final)] {
+        let plan = [
+            effects([Lifetime::Starts(new.clone())]),
+            effects([Lifetime::Ends(new)]),
+        ];
+        assert!(legs(&plan, &baseline).is_ok());
+        assert!(replay(&plan, &baseline).is_ok());
+    }
+    // The opening column may be the input the unread check holds.
+    let retirement = [effects([Lifetime::Ends(input)])];
+    let expected = Problem::Read(reader, failure);
+    assert_eq!(*legs(&retirement, &baseline).unwrap_err().kind, expected);
+    assert_eq!(*replay(&retirement, &baseline).unwrap_err().kind, expected);
 }

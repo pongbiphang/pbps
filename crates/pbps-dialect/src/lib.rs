@@ -3758,13 +3758,15 @@ pub trait Dialect {
         Ok(pbps_model::operation::Effects::default())
     }
 
-    /// Project opening expression inputs for the operations' retirement scope.
-    /// Unread entries in that scope block a retirement because no reverse
-    /// index can establish which input they still hold.
+    /// Project opening expression inputs for the operations' retirement scope,
+    /// and for every consumer they bind to or unbind from an opening input. A
+    /// consumer left out is one that holds nothing. Unread entries in that
+    /// scope block a retirement because no reverse index can establish which
+    /// input they still hold, and block that consumer's bind or unbind.
     ///
     /// The default reads nothing, so it fails closed unless the caller
     /// supplied the evidence: an empty map would say no consumer holds any
-    /// input. Only a plan that states lifetimes asks.
+    /// input. Only the final check of a plan that states lifetimes asks.
     fn opening_bindings(
         &self,
         _operations: &[pbps_model::operation::Operation],

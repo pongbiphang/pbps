@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use pbps_model::operation::{
     Binding, BindingRead, BindingReadError, ColumnKey, Effects, Facet, Incarnation, Lifetime,
-    ObjectKey, OpeningBindingRead, Operation, PartKey, Version,
+    ObjectKey, OpeningBindingRead, OpeningBindings, Operation, PartKey, Version,
 };
 
 use super::{Baseline, Because, Edge, Source};
@@ -112,26 +112,34 @@ fn opening_presence(baseline: &Baseline, v: &Version) -> Option<bool> {
     if v.incarnation != Incarnation::Base {
         return Some(false);
     }
-    match baseline.opening.get(v) {
+    match baseline.opening.as_ref().and_then(|reads| reads.get(v)) {
         Some(Ok(BindingRead::Observed(_))) => Some(true),
         Some(Ok(BindingRead::Absent)) => Some(false),
         Some(Ok(BindingRead::Unqueried) | Err(_)) | None => baseline.holds(&v.object),
     }
 }
 
-fn unread_opening(baseline: &Baseline, effects: &[Effects]) -> Option<LifetimeProblem> {
-    let unread = |read: &OpeningBindingRead| matches!(read, Err(_) | Ok(BindingRead::Unqueried));
-    let mut reads = baseline
-        .opening
+/// Whether the opening snapshot could hold this binding. A version the plan
+/// makes is bound to nothing there.
+fn may_open(b: &Binding) -> bool {
+    [&b.consumer, &b.input]
         .iter()
-        .filter(|(_, read)| unread(read))
-        .peekable();
-    reads.peek()?;
+        .all(|v| v.incarnation == Incarnation::Base)
+}
+
+fn unread_opening(
+    baseline: &Baseline,
+    reads: &OpeningBindings,
+    effects: &[Effects],
+) -> Option<LifetimeProblem> {
+    let unread = |read: &OpeningBindingRead| matches!(read, Err(_) | Ok(BindingRead::Unqueried));
+    let mut hidden = reads.iter().filter(|(_, read)| unread(read)).peekable();
+    hidden.peek()?;
     // A failed read can hide an input on the consumer's own table. An
     // unknown table cannot rule out any retirement.
     let mut by_table = BTreeMap::new();
     let mut unknown_table = None;
-    for (subject, read) in reads {
+    for (subject, read) in hidden {
         if let Some(table) = baseline.version_table(subject) {
             by_table.entry(table).or_insert((subject, read));
         } else {
@@ -139,23 +147,29 @@ fn unread_opening(baseline: &Baseline, effects: &[Effects]) -> Option<LifetimePr
         }
     }
     let failed = |subject: &Version| {
-        baseline
-            .opening
+        reads
             .get_key_value(subject)
             .filter(|(_, read)| unread(read))
     };
     for (at, fx) in effects.iter().enumerate() {
         let Some((subject, read)) = fx.lifetimes.iter().find_map(|fact| match fact {
-            // A retired version with no table (a module, say) may be any
-            // unread consumer's input, so every unread read blocks it.
-            Lifetime::Ends(v) => failed(v)
+            // Only an opening version can be an unread consumer's input. One
+            // with no table (a module, say) may be any such consumer's, so
+            // every unread read blocks its retirement.
+            Lifetime::Ends(v) if v.incarnation == Incarnation::Base => failed(v)
                 .or_else(|| match baseline.version_table(v) {
                     Some(table) => by_table.get(table).copied(),
                     None => by_table.values().next().copied(),
                 })
                 .or(unknown_table),
-            Lifetime::Unbinds(b) => failed(&b.consumer),
-            Lifetime::Starts(_) | Lifetime::Needs(_) | Lifetime::Binds(_) => None,
+            // The consumer's read says whether this binding already stands:
+            // without it a bind is not new and an unbind is not justified.
+            Lifetime::Binds(b) | Lifetime::Unbinds(b) if may_open(b) => failed(&b.consumer),
+            Lifetime::Starts(_)
+            | Lifetime::Ends(_)
+            | Lifetime::Needs(_)
+            | Lifetime::Binds(_)
+            | Lifetime::Unbinds(_) => None,
         }) else {
             continue;
         };
@@ -169,14 +183,15 @@ fn unread_opening(baseline: &Baseline, effects: &[Effects]) -> Option<LifetimePr
 }
 
 fn opening<'a>(
-    baseline: &'a Baseline,
+    baseline: &Baseline,
+    reads: &'a OpeningBindings,
     effects: &[Effects],
     first: usize,
 ) -> Result<impl Iterator<Item = &'a Binding> + use<'a>, LifetimeProblem> {
-    if let Some(problem) = unread_opening(baseline, effects) {
+    if let Some(problem) = unread_opening(baseline, reads, effects) {
         return Err(problem);
     }
-    let observed = baseline.opening.iter().filter_map(|(subject, read)| {
+    let observed = reads.iter().filter_map(|(subject, read)| {
         if let Ok(BindingRead::Observed(bindings)) = read {
             Some((subject, bindings))
         } else {
@@ -210,23 +225,34 @@ fn opening<'a>(
 
 #[derive(Clone, Copy, Default)]
 struct Extent {
-    opening: bool,
+    /// Whether it stands at the opening snapshot. `None` is a pass with no
+    /// evidence asking about what that snapshot may hold. It is not "no".
+    opening: Option<bool>,
     start: Option<usize>,
     end: Option<usize>,
 }
 
 impl Extent {
-    fn live(self, at: usize, after: bool) -> bool {
-        (self.opening
-            || self
-                .start
-                .is_some_and(|start| start < at || (after && start == at)))
-            && self.end.is_none_or(|end| at < end || (!after && at == end))
+    /// `None` when the opening answer is: no check refuses on an unknown.
+    fn live(self, at: usize, after: bool) -> Option<bool> {
+        let opening = self.opening?;
+        Some(
+            (opening
+                || self
+                    .start
+                    .is_some_and(|start| start < at || (after && start == at)))
+                && self.end.is_none_or(|end| at < end || (!after && at == end)),
+        )
     }
 }
 
 /// Positions of the stated facts. Settlement and replay consume these
 /// independently, so the sequence the graph accepts still needs checking.
+///
+/// The baseline sets one of two modes. A final replay has read the opening
+/// bindings: it answers every opening question from them and fails closed.
+/// Every earlier pass has not, and answers none: it orders the plan's own
+/// facts and refuses only what no opening snapshot could satisfy.
 pub(super) struct FactIndex<'a> {
     baseline: &'a Baseline,
     versions: BTreeMap<&'a Version, Extent>,
@@ -252,31 +278,9 @@ impl<'a> FactIndex<'a> {
             reads: Vec::new(),
             invalid: None,
         };
-        for binding in opening(baseline, effects, first)? {
-            facts.bindings.entry(binding).or_default().opening = true;
-        }
-        // A pass that read no opening evidence cannot tell an absent binding
-        // from an unread one, so it takes an unbind of two opening versions at
-        // its word. The final stage reads the evidence and replays it.
-        if !baseline.opening_read {
-            for b in effects
-                .iter()
-                .flat_map(|fx| &fx.lifetimes)
-                .filter_map(|fact| match fact {
-                    Lifetime::Unbinds(b)
-                        if b.consumer.incarnation == Incarnation::Base
-                            && b.input.incarnation == Incarnation::Base =>
-                    {
-                        Some(b)
-                    }
-                    Lifetime::Starts(_)
-                    | Lifetime::Ends(_)
-                    | Lifetime::Needs(_)
-                    | Lifetime::Binds(_)
-                    | Lifetime::Unbinds(_) => None,
-                })
-            {
-                facts.bindings.entry(b).or_default().opening = true;
+        if let Some(reads) = &baseline.opening {
+            for binding in opening(baseline, reads, effects, first)? {
+                facts.bindings.entry(binding).or_default().opening = Some(true);
             }
         }
         for (at, fx) in effects.iter().enumerate().skip(first) {
@@ -315,12 +319,22 @@ impl<'a> FactIndex<'a> {
                 }
             }
         }
+        // A binding no read listed does not stand. With no read at all, one
+        // the opening snapshot could hold stays unknown.
+        for (b, extent) in &mut facts.bindings {
+            if extent.opening.is_none() && (baseline.opening.is_some() || !may_open(b)) {
+                extent.opening = Some(false);
+            }
+        }
         Ok(Some(facts))
     }
 
     fn version(&self, v: &Version) -> Extent {
+        // A new version is never at the opening snapshot. For an opening one
+        // only the evidence answers, and what it cannot place is not there.
+        let answered = v.incarnation != Incarnation::Base || self.baseline.opening.is_some();
         Extent {
-            opening: opening_presence(self.baseline, v) == Some(true),
+            opening: answered.then(|| opening_presence(self.baseline, v) == Some(true)),
             ..self.versions.get(v).copied().unwrap_or_default()
         }
     }
@@ -333,7 +347,7 @@ impl<'a> FactIndex<'a> {
     ) -> Result<Option<usize>, LifetimeProblem> {
         let extent = self.version(v);
         let start = extent.start.filter(|&start| start != at || after);
-        if start.is_none() && !extent.opening {
+        if start.is_none() && extent.opening == Some(false) {
             return Err(Problem::Missing(v.clone()).at(at));
         }
         Ok(start)
@@ -357,11 +371,6 @@ impl<'a> FactIndex<'a> {
             }
         };
         for (&v, extent) in &self.versions {
-            if let Some(at) = extent.start
-                && self.version(v).opening
-            {
-                return Err(Problem::AlreadyLive(v.clone()).at(at));
-            }
             if let Some(end) = extent.end {
                 leg(
                     self.producer(v, end, false)?,
@@ -386,7 +395,7 @@ impl<'a> FactIndex<'a> {
             let consumer_end = self.version(&b.consumer).end;
             let release = span.end.or(consumer_end);
             if let Some(at) = span.start {
-                if span.opening {
+                if span.opening == Some(true) {
                     return Err(Problem::AlreadyBound(b.clone()).at(at));
                 }
                 if release == Some(at) {
@@ -403,7 +412,7 @@ impl<'a> FactIndex<'a> {
             }
             if let Some(at) = span.end
                 && span.start.is_none()
-                && !span.opening
+                && span.opening == Some(false)
             {
                 return Err(Problem::Unbound(b.clone()).at(at));
             }
@@ -441,19 +450,14 @@ impl<'a> FactIndex<'a> {
             }
         }
         for &(at, v) in &self.reads {
-            if !self.version(v).live(at, false) {
+            if self.version(v).live(at, false) == Some(false) {
                 fail(at, Problem::Missing(v.clone()));
             }
         }
         for &v in self.versions.keys() {
             let span = self.version(v);
-            if let Some(at) = span.start
-                && span.opening
-            {
-                fail(at, Problem::AlreadyLive(v.clone()));
-            }
             if let Some(at) = span.end
-                && !span.live(at, false)
+                && span.live(at, false) == Some(false)
             {
                 fail(at, Problem::Missing(v.clone()));
             }
@@ -462,22 +466,22 @@ impl<'a> FactIndex<'a> {
             let consumer = self.version(&b.consumer);
             let input = self.version(&b.input);
             if let Some(at) = span.end
-                && (!span.live(at, false) || !consumer.live(at, false))
+                && (span.live(at, false) == Some(false) || consumer.live(at, false) == Some(false))
             {
                 fail(at, Problem::Unbound(b.clone()));
             }
             if let Some(at) = span.start {
                 for (v, interval) in [(&b.consumer, consumer), (&b.input, input)] {
-                    if !interval.live(at, true) {
+                    if interval.live(at, true) == Some(false) {
                         fail(at, Problem::Missing(v.clone()));
                     }
                 }
-                if span.opening {
+                if span.opening == Some(true) {
                     fail(at, Problem::AlreadyBound(b.clone()));
                 }
             }
             if let Some(at) = input.end
-                && span.live(at, true)
+                && span.live(at, true) == Some(true)
                 && consumer.end.is_none_or(|end| at < end)
                 && span.start != Some(at)
             {

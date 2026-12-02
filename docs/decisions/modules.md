@@ -2727,7 +2727,14 @@ Some tests that DEC-3093.5 and DEC-3093.6 name are replaced:
 
 **DEC-2993.13. Exact lifetimes and standing bindings are one effect family, checked by their own replay (#2993).** Many ordering facts the ranks still hold have one shape: a step installs, reads or retires an exact version of an object, and a consumer keeps holding an input until it is released. `pbps-model` states that shape once: `Version` (object, facet, incarnation), `Binding` (consumer, input), and `Lifetime` (`Starts`, `Ends`, `Needs`, `Binds`, `Unbinds`) carried on `Effects`. The differ indexes the facts once. The graph derives install and release legs from the index, and the final stage replays live versions and bindings as a separate check beside the slot and effect replays, so a backward order is repaired behind the route's fences or refused naming both steps and the bound versions.
 
-The opening bindings come from a dialect hook as a fallible read. Unqueried, absent, observed-empty and failed are four answers, never one: an unread consumer can hide an input, so it blocks a retirement on its own table, and every retirement when its table is unknown. An observed binding whose input the baseline cannot place is incomplete, not "bound to nothing". A plan with no lifetime facts skips the hook, the index and the replay, and keeps its order, ids and bytes.
+The opening bindings come from a dialect hook as a fallible read, and whether it was read is the mode of the lifetime checks. There are two modes and none between them.
+
+- **Final replay.** The final check and the verification that finishes a rebuild read the bindings through one helper before they judge. Every opening question is answered from that evidence and fails closed: what it cannot place is not there.
+- **Every earlier pass** (graph settlement, shadow, schedule, rebuild expansion) reads nothing and answers nothing. It derives the legs between the plan's own steps. Whether an opening version, or a binding between two opening versions, stands at the opening snapshot stays unknown, which is not "no". It refuses only what no opening snapshot could satisfy, so a plan that some snapshot allows is never refused there.
+
+Unqueried, absent, observed-empty and failed are four answers, never one. An unread consumer can hide an input, so it blocks the retirement of an opening version on its own table, and of every opening version when a table is unknown. It also blocks its own bind or unbind between two opening versions, because without its read a bind is not known to be new. What the plan itself makes is held by nothing at the opening snapshot, so no unread consumer blocks it. An observed binding whose input the baseline cannot place is incomplete, not "bound to nothing". A plan with no lifetime facts skips the hook, the index and the replay, and keeps its order, ids and bytes.
+
+Writers of one resource still take their id order from the plan, but the typed legs of the same object outrank it. The writers are put in an order those legs allow, by id where the legs say nothing, and only neighbours the legs leave unordered get a write-write edge. An id edge against a leg, direct or through another writer or reader, is a circle no plan can satisfy. Other resources the same steps write, row values among them, keep the id order.
 
 This entry lands the core alone. No shipped dialect emits a lifetime fact yet; the producers (PostgreSQL generated columns first, then SQL Server computed columns and CHECK and index readers) follow in their own pull requests, and the ranks stay until slice 4 retires them.
 
@@ -2736,5 +2743,7 @@ Rejected:
 - A negative requirement only ("this old instance must be gone"). It cannot say which consumer still holds which input, or install a new binding on a replacement.
 - Leg pairs computed by each dialect. Every producer would rebuild the lifetime logic.
 - Letting the graph alone check the order. A replay that does not read the graph catches a leg the graph forgot.
+- Inferring opening facts in a pass that read none: an unbind taken at its word, an unknown presence read as absence. Each such inference refused another valid plan.
+- Skipping only the by-id edge a version's own span reverses. Two other edges of the same chain can close the same circle.
 
-Pinned by `order::lifetime::tests` (install and release legs, same-name replacement, scoped and unscoped unread reads, absent versus empty, duplicate boundaries) and `final_stage_preserves_order_ids_and_bytes_without_lifetime_facts`.
+Pinned by `order::lifetime::tests` (install and release legs, same-name replacement, scoped and unscoped unread reads, absent versus empty, duplicate boundaries, both modes, writer order), `a_rebuild_reads_opening_bindings_before_certifying_a_retirement` and `final_stage_preserves_order_ids_and_bytes_without_lifetime_facts`.

@@ -49,6 +49,9 @@ struct Rule<'a> {
     input: &'a Input<'a>,
     dialect: &'a dyn Dialect,
     canonical: Operations,
+    /// Set for the final verification alone. The expansion's own replays are
+    /// drafts, which judge nothing that turns on the opening snapshot.
+    reads_opening: bool,
 }
 impl Rule<'_> {
     fn select(&self, plan: &[PlannedChange]) -> Result<(Operations, Vec<usize>), String> {
@@ -106,6 +109,23 @@ impl Rule<'_> {
             .collect::<Result<Vec<_>, OwnerError>>()
             .map_err(|e| e.to_string())
     }
+    /// What both checks of a sequence replay from.
+    fn facts(&self, ops: &Operations) -> Result<(Vec<Effects>, order::Baseline), String> {
+        let owners = self.prepared.owners(self.input)?;
+        let before = Snapshot {
+            schema: self.input.before.schema,
+            ids: self.input.before.ids,
+        };
+        let effects = self.effects(ops)?;
+        let mut baseline = order::Baseline::of(before, &owners).map_err(|e| e.to_string())?;
+        if self.reads_opening {
+            let (dialect, steps, after) = (self.dialect, ops.as_slice(), &self.prepared.target);
+            baseline = baseline
+                .read_opening(dialect, steps, &effects, before, &owners, after)
+                .map_err(|e| format!("cannot read the opening bindings: {e}"))?;
+        }
+        Ok((effects, baseline))
+    }
     fn slots(&self, indices: &[usize]) -> slots::Slots {
         let slots = &self.prepared.slots;
         // Preparation refused unread steps before these rows were selected.
@@ -154,10 +174,11 @@ impl Rule<'_> {
             schema: self.input.before.schema,
             ids: self.input.before.ids,
         };
+        let (effects, baseline) = self.facts(&ops)?;
         let violations = order::verify::verify(
             ops.as_slice(),
-            &self.effects(&ops)?,
-            &order::Baseline::of(before, &owners).map_err(|e| e.to_string())?,
+            &effects,
+            &baseline,
             &self
                 .input
                 .hints
@@ -254,14 +275,11 @@ impl Expansion for Rule<'_> {
     fn order(&self, plan: &[PlannedChange]) -> Result<Vec<Order>, String> {
         let (ops, indices) = self.select(plan)?;
         let owners = self.prepared.owners(self.input)?;
-        let before = Snapshot {
-            schema: self.input.before.schema,
-            ids: self.input.before.ids,
-        };
+        let (effects, baseline) = self.facts(&ops)?;
         let graph = order::graph(
             ops.as_slice(),
-            &self.effects(&ops)?,
-            &order::Baseline::of(before, &owners).map_err(|e| e.to_string())?,
+            &effects,
+            &baseline,
             &self
                 .input
                 .hints
@@ -454,6 +472,7 @@ pub fn expand(
             prepared,
             input,
             dialect,
+            reads_opening: false,
         };
         let mut logical = rule.prepared.logical.clone();
         logical[0].risks = dialect.change_risks(&logical[0].change);
@@ -479,6 +498,7 @@ pub fn expand(
 mod tests;
 
 /// Verify the final sequence using the expansion facts, without another settlement.
+/// This is the rebuild's final check, so it judges by the opening bindings it reads.
 pub fn verify_plan(
     input: &Input<'_>,
     prepared: &Prepared,
@@ -490,6 +510,7 @@ pub fn verify_plan(
         prepared: prepared.clone(),
         input,
         dialect,
+        reads_opening: true,
     };
     let (_, indices) = rule.select(&plan.changes)?;
     if indices.len() != prepared.parts.len() {

@@ -409,19 +409,13 @@ pub(super) fn check<S>(
             step: label(at(unread.id)),
             cause: unread.error.clone(),
         })?;
-    let baseline = baseline.with_symbolic(analysis.symbolic.clone());
-    let has_lifetimes = effects.iter().any(|fx| !fx.lifetimes.is_empty());
-    let baseline = if has_lifetimes {
-        let opening = dialect
-            .opening_bindings(ops, before, &owners, None)
-            .map_err(|cause| FinishError::BindingRead {
-                subject: "the opening snapshot".into(),
-                cause,
-            })?;
-        baseline.with_opening_bindings(opening, [before.ids, after.ids])
-    } else {
-        baseline
-    };
+    let baseline = baseline
+        .with_symbolic(analysis.symbolic.clone())
+        .read_opening(dialect, ops, effects, before, &owners, after.ids)
+        .map_err(|cause| FinishError::BindingRead {
+            subject: "the opening snapshot".into(),
+            cause,
+        })?;
     let lifetime_error = |problem: &super::LifetimeProblem| {
         if let lifetime::Problem::Read(subject, cause) = problem.kind.as_ref() {
             FinishError::BindingRead {
@@ -432,11 +426,7 @@ pub(super) fn check<S>(
             FinishError::Lifetime(problem.describe(label))
         }
     };
-    let facts = if has_lifetimes {
-        lifetime::FactIndex::of(effects, &baseline)
-    } else {
-        Ok(None)
-    };
+    let facts = lifetime::FactIndex::of(effects, &baseline);
     let graph =
         super::edges::graph_indexed(ops, effects, &baseline, inputs.modules, Checks::ALL, &facts);
     if let Some(problem) = graph.symbolic_unmet.first() {
