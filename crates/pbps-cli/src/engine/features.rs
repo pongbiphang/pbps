@@ -43,6 +43,9 @@ pub(crate) mod type_rebuilds;
 pub(crate) mod unlogged_relations;
 pub(crate) mod value_spellings;
 
+#[cfg(test)]
+mod support_agreement_tests;
+
 /// The optional features an engine implements or declares absent.
 ///
 /// `PlanningDialect` supplies each engine's refusal display name (`E::NAME`,

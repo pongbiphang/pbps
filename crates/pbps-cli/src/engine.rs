@@ -1672,6 +1672,9 @@ pub fn validate_plan_analysis(plan: &pbps_model::SavedPlan) -> anyhow::Result<()
 mod mssql_live_tests;
 
 #[cfg(test)]
+mod session_contract_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2822,7 +2825,7 @@ mod engine_list_tests {
         Ok(())
     }
 
-    const fn dialect_to_support_engine(dialect: DialectName) -> SupportEngine {
+    pub(super) const fn dialect_to_support_engine(dialect: DialectName) -> SupportEngine {
         match dialect {
             DialectName::Mssql => SupportEngine::SqlServer,
             DialectName::Postgres => SupportEngine::Postgres,
