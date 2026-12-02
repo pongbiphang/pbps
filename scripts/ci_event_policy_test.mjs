@@ -302,6 +302,7 @@ test('existing PR heads can bootstrap newly introduced helpers without rebasing'
 
 test('every flow share has the full-list CI entry and both servers and packages', () => {
   const block = job('live-pg');
+  assert.match(block, /^    timeout-minutes: 60$/m, 'a hung share fails by name (DEC-3226.1)');
   const suites = block.match(/^        suite: \[([^\]]+)\]$/m)[1].split(',').map(s => s.trim());
   const steps = block.split(/^      - /m).slice(1);
   const flow = steps.filter(step => /^run: python3 scripts\/live-shards\.py ci /m.test(step));
@@ -326,7 +327,7 @@ test('every flow share has the full-list CI entry and both servers and packages'
       {}, {}, { suite })), isFlow);
     for (const step of selected) {
       const command = step.match(/^run: (.+)$/m)[1];
-      const match = command.match(/^python3 scripts\/live-shards\.py ci ([0-9]+)\/4 test -p pbps-cli --test flow_pg -- --ignored$/);
+      const match = command.match(/^python3 scripts\/live-shards\.py ci ([0-9]+)\/8 test -p pbps-cli --test flow_pg -- --ignored$/);
       assert.ok(match, 'the entry enumerates the complete ignored list without name filters');
       selectors.push(Number(match[1]));
       assert.match(step, /^          PBPS_TEST_PG_CONTAINER: \$\{\{ job\.services\.postgres\.id \}\}$/m);
@@ -334,7 +335,7 @@ test('every flow share has the full-list CI entry and both servers and packages'
       assert.doesNotMatch(step, /continue-on-error/);
     }
   }
-  assert.deepEqual(selectors.sort(), [0, 1, 2, 3], 'all four distinct shares execute');
+  assert.deepEqual(selectors.sort(), [0, 1, 2, 3, 4, 5, 6, 7], 'all eight distinct shares execute');
   assert.doesNotMatch(block, /cargo test -p pbps-cli --test flow_pg/);
   assert.doesNotMatch(block, /scripts\/ui-browser\.py|pbps-ui-build/);
 });
