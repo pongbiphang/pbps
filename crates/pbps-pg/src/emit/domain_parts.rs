@@ -253,7 +253,10 @@ impl DomainParts {
                     pbps_model::EnumRebuildStep::Create {
                         definition, over, ..
                     } => {
-                        let effective = super::over_the_replacement(definition, over.as_ref());
+                        let effective = pbps_model::table_expressions::over_the_replacement(
+                            definition,
+                            over.as_ref(),
+                        );
                         copies.step(uid, tmp, Some(&effective), true);
                     }
                     pbps_model::EnumRebuildStep::Swap { definition, .. } => {

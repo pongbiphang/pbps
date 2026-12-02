@@ -2822,14 +2822,6 @@ mod engine_list_tests {
         Ok(())
     }
 
-    const fn driver_to_dialect(driver: Driver) -> DialectName {
-        match driver {
-            Driver::Mssql => DialectName::Mssql,
-            Driver::Postgres => DialectName::Postgres,
-            Driver::Sqlite => DialectName::Sqlite,
-        }
-    }
-
     const fn dialect_to_support_engine(dialect: DialectName) -> SupportEngine {
         match dialect {
             DialectName::Mssql => SupportEngine::SqlServer,
@@ -2853,7 +2845,7 @@ mod engine_list_tests {
                 "pbps_db::Driver::ALL",
                 Driver::ALL,
                 crate::db::driver_for,
-                driver_to_dialect,
+                crate::db::dialect_of,
             ),
             Ok(())
         );
@@ -2894,7 +2886,7 @@ mod engine_list_tests {
             "Driver::ALL",
             &[Driver::Mssql, Driver::Postgres],
             crate::db::driver_for,
-            driver_to_dialect,
+            crate::db::dialect_of,
         )
         .unwrap_err();
         assert!(
@@ -2906,7 +2898,7 @@ mod engine_list_tests {
             "Driver::ALL",
             &[Driver::Mssql, Driver::Mssql, Driver::Sqlite],
             crate::db::driver_for,
-            driver_to_dialect,
+            crate::db::dialect_of,
         )
         .unwrap_err();
         assert!(duplicate.contains("more than once"), "{duplicate}");

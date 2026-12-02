@@ -55,7 +55,8 @@ writing code.
   implement `sealed::Engine` and `emission::Engine`, and add the arm to
   `with_plan_dialect!`.
 - **`crates/pbps-cli/src/main.rs`**: add the arm in `dialect_for`.
-- **`crates/pbps-cli/src/db.rs`**: add the arm in `driver_for`.
+- **`crates/pbps-cli/src/db.rs`**: add the arm in `driver_for` and in its
+  inverse `dialect_of`.
 - **`crates/pbps-cli/src/engine.rs`**: add the arm in `of` and in
   `validate_plan_analysis`.
 - **`crates/pbps-cli/src/engine/profile.rs`**: add a full `Profile` value (no
@@ -65,8 +66,8 @@ writing code.
   (DEC-2798.19).
 - **`crates/pbps-cli/src/engine/plan_session.rs`** and
   **`crates/pbps-cli/src/engine/apply_session.rs`**: implement `PlanSession`
-  and `ApplySession` for the concrete dialect, and add the arm in
-  `apply_session::selected`.
+  and `ApplySession` for the concrete dialect. `apply_session::selected` needs no
+  arm: it is `dialect_for(db::dialect_of(driver))`.
 - **`pbps_cli::resolver::server::PlanningDialect`**: implement it for the
   dialect (`type Resolver = NoResolver<Self>` if it has no resolver,
   DEC-2798.5).

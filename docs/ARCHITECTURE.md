@@ -8,7 +8,9 @@ See [SPEC §11](SPEC.md#11-architecture) for the overall design and
 
 ```text
 pbps-model     Domain model. Dialect-agnostic, span-free, serializes to JSON:
-               the ids file, the state snapshot, the saved plan, the drift report
+               the ids file, the state snapshot, the saved plan, the drift report.
+               Also the pure questions over a plan that more than one crate asks,
+               stated in model terms (DEC-2798.48)
 pbps-config    Project configuration (pbps.yml): paths, environments, hooks; and the
                text-only `pbps test` manifest (no filesystem, no git)
 pbps-load      YAML -> model, from a directory or from files already in memory; the only
@@ -62,13 +64,15 @@ pbps-cli       clap, diagnostic output, the deployment commands, exec hooks.
   `doctor`, `roles`, `modules`, `data_triggers`, `staged`, `statement`, `estimate`, `resolver`, `assertions` on PostgreSQL) are async; the CLI `block_on`s
   them per command, through `engine`.
 - Two places in `pbps-cli` name an engine to *choose* it: `dialect_for` (the
-  pure `Dialect`) and `db::driver_for` (the driver). `engine` names both to
-  *route*, by what the connection turned out to be, and nothing else in the
-  crate names either. A new engine is a compile error in every `engine`
-  function until it has an answer for each; see
+  pure `Dialect`) and `db::driver_for` with its inverse `db::dialect_of` (the
+  driver). `engine` names both to *route*, by what the connection turned out to
+  be, and nothing else in the crate names either. A new engine is a compile
+  error in every `engine` function until it has an answer for each; see
   [ADDING-AN-ENGINE.md](ADDING-AN-ENGINE.md) for the full checklist, the
   cross-crate consistency tests, and `scripts/check-engine-lists.py`
-  (DEC-2798.18).
+  (DEC-2798.18). The session files and the neutral parts of the feature
+  modules (an engine's `impl` blocks and the helpers only it uses are the
+  engine's) name no engine crate, and a test pins it (DEC-2798.48).
 - `plan --db` reaches the engine's steps (the reads before the resolver, the
   ones inside the planning transaction, the site vetting, the support rows, the
   seals and the proofs after it) through `engine::plan_session::PlanSession`,
@@ -96,7 +100,7 @@ pbps-cli       clap, diagnostic output, the deployment commands, exec hooks.
   `text_search_hints` and `recording_visibility`) live as modules under
   `pbps-cli`'s `engine::features`,
   declared as one associated type per feature on `engine::features::Features`
-  (DEC-2798.19 to DEC-2798.47).
+  (DEC-2798.19 to DEC-2798.48).
   Each feature module owns its trait, any per-transaction guard or state, the
   per-engine implementations, and the free functions planning and apply call.
   Every engine selects its own implementation when its checks or reported

@@ -2823,3 +2823,80 @@ role a plan manages, where a recording asks every engine and PostgreSQL must
 answer.
 
 No position stays, and nothing is kept for a later step.
+
+<a id="dec-2798-48"></a>
+
+**DEC-2798.48. A pure predicate over a plan lives in a neutral crate, and neutral
+code names no engine crate (#2798).** A neutral default decides "does this plan
+ask for X" by the selector its engine's step uses. When that selector was written
+for the first engine that needed it, the default called that engine's crate, and
+an engine author reading "none" found something PostgreSQL- or SQL Server-shaped
+in it. The maintainer decided on 2026-12-02 (#2798 comment 7333594241, item 2)
+that a pure predicate over a plan lives in a neutral crate, not in the crate of
+the first engine that needed it. The engines' steps keep selecting with the same
+function, so [DEC-2798.4](#dec-2798-4)'s rule that a default cannot be narrower
+than its step still holds.
+
+What moved, with each new path stated in model terms (a finite retention, a
+cascading key) and not in an engine's:
+
+| Was | Is |
+|---|---|
+| `pbps_mssql::temporal::needs_the_question`, `cascades` | `pbps_model::temporal::{needs_the_question, cascades}` |
+| `pbps_mssql::edition::rewrites_every_row_on_standard` | `pbps_model::column_adds::not_null_with_default` |
+| `pbps_pg::table_expressions::carries`, with `judged`, `domain_code`, `has_value`, `exclusion_holds_expression` and `emit::over_the_replacement` | `pbps_model::table_expressions` (`has_value` and `exclusion_holds_expression` stay private to it) |
+| `pbps_pg::type_refs::declared::seal` | `pbps_diff::identity::type_refs::declared_type_pins` |
+
+`carries` cannot move alone: it asks the five helpers, which are pure over model
+types, so they move as one module. The two renames say the plan fact: "standard"
+is a SQL Server edition, and `pbps_diff::order::seal` is another function. No
+engine crate keeps a re-export, so no `pbps_pg::` or `pbps_mssql::` path remains
+for the next author to reach for. `pbps-model`'s crate doc and the crate table in
+`docs/ARCHITECTURE.md` now say that such questions are the one thing that looks
+like engine knowledge there.
+
+[DEC-2798.43](#dec-2798-43) stands: `defaults::server_temporal` keeps its position
+and its answer, and calls the model function.
+
+**`online_requests` does not move.** It asks the T-SQL emitter whether a change's
+statements carry `WITH (ONLINE = ON)` (`pbps_mssql::emit::takes_online` emits the
+change twice and compares), so it is the engine's answer and not a predicate over
+a plan, and copying the rule would be the second list that function's comment
+forbids. It stays in `pbps-mssql` for SQL Server's own step. So
+`server_verdict::Absent::check` no longer calls it: it refuses any change whose
+`strategy.online` is set, with its message unchanged, and a NOT NULL column with a
+default through the model function. The maintainer chose this on 2026-12-02,
+from an option that gave these reasons: a "none" for a check refuses only an input that exists solely for that
+check ([#2798 comment 7223205007](https://github.com/pongbiphang/pbps/issues/2798#issuecomment-7223205007)),
+the online hint is such an input, SQLite's own step already refuses every online
+hint, and no shipped engine selects this `Absent`. Two expectations changed with
+it: an online hint on a persistence change is refused (it was accepted), in
+`absent_refuses_nothing_without_an_online_hint_or_a_rewrite_and_names_the_dialect`
+(renamed, and its case moved to the refusal test) and in the `plan_session.rs`
+test `an_online_hint_a_defaulted_required_column_or_a_temporal_table_is_refused_by_the_server_default`.
+
+**`apply_session::selected` is selection, not a capability.** It turned a driver
+into a dialect with three arms that repeated `dialect_for`'s. It is now
+`dialect_for(db::dialect_of(driver))`, where `db::dialect_of` is the exhaustive
+inverse of `db::driver_for`, so a new engine is a compile error in each.
+[DEC-2798.2](#dec-2798-2) stands: the apply service never selects again, and
+`selected` is the preserved adapters' one line. The test helper
+`driver_to_dialect` in `engine.rs` gave way to the production function, and
+`dialect_of_inverts_driver_for_over_every_driver_and_dialect` keeps the explicit
+pairs so the two production functions are not only checked against each other.
+
+**A test keeps it so.** `resolver/server/structure_tests.rs` reads
+`engine/plan_session.rs`, `engine/apply_session.rs` and every
+`engine/features/*.rs` and requires that their neutral parts name none of
+`pbps_pg`, `pbps_mssql` and `pbps_sqlite`. What is neutral is read from the file,
+not listed: an `impl` whose header names an engine crate is that engine's, and so
+is every other item that only such blocks of one crate use (`PostgresEvidence`,
+`order_after_releases`, `vet_table_expressions`). A helper that two engines share,
+or that a neutral item such as an `Absent` calls, is neutral, and so is any
+`use` that names an engine crate, so a helper cannot be hidden by moving it
+behind an engine's marker type. The rule reads production code only and matches
+names as words. It does not read `features.rs`, `engine.rs` or `profile.rs`,
+which name the engines to choose or route to them.
+
+No engine's answer, message or order changes. `Absent` of `server_verdict` is
+the one answer that changed, and no shipped engine selects it.

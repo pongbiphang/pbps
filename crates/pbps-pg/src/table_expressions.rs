@@ -26,8 +26,7 @@ use pbps_model::ConstraintChange;
 use pbps_model::IndexChange;
 use pbps_model::PolicyChange;
 use pbps_model::TableChange;
-use pbps_model::TypeChange;
-use pbps_model::TypeValueChange;
+use pbps_model::table_expressions::{carries, domain_code, judged};
 use pbps_model::{Change, ManagedType, TableName, TypeRef, ValueSource};
 
 use crate::admission::Admission;
@@ -129,16 +128,6 @@ impl Keyed {
             filter: exclusion.filter.clone(),
         }
     }
-}
-
-/// Whether an exclusion constraint holds a key expression or a predicate, the only
-/// parts that can call a routine. One that is only columns carries nothing.
-fn exclusion_holds_expression(exclusion: &pbps_model::ExclusionConstraint) -> bool {
-    exclusion.filter.is_some()
-        || exclusion
-            .keys
-            .iter()
-            .any(|k| k.key.key.expression().is_some())
 }
 
 /// One CHECK of the binding table and what its tree is called in a refusal.
@@ -328,57 +317,6 @@ fn bound_table(change: &Change) -> Option<&str> {
     }
 }
 
-/// The change whose expressions are judged for `change`. A rebuild's recipe builds a parent
-/// index, key or exclusion with the ordinary statement over the copied rows, so its
-/// expressions are those of the ordinary change it stands for (`parent_change`): without
-/// this, a recipe's key or predicate would call a routine as the deployer, unjudged. The
-/// judgment holds for the binding on the parent's `search_path`, so the recipe's emit runs
-/// every statement, a leaf's too, on that path (`build_partitioned_index`); a statement on
-/// another path would call what this never judged. Every other change is its own.
-fn judged(change: &Change) -> std::borrow::Cow<'_, Change> {
-    if let Change::Index(IndexChange::BuildPartitionedIndex(recipe)) = change {
-        std::borrow::Cow::Owned(recipe.parent_change())
-    } else {
-        std::borrow::Cow::Borrowed(change)
-    }
-}
-
-/// Whether `change` introduces an expression this module judges.
-#[must_use]
-#[allow(
-    clippy::wildcard_enum_match_arm,
-    reason = "the changes that carry no expression this module judges are every other one"
-)]
-pub fn carries(change: &Change) -> bool {
-    let change = &*judged(change);
-    if domain_code(change).is_some() {
-        return true;
-    }
-    match change {
-        Change::Table(TableChange::CreateTable { table, .. }) => {
-            table.partition_of.is_none()
-                && (!table.checks.is_empty()
-                    || table.columns.values().any(|c| has_value(&c.value_source)))
-        }
-        Change::Column(ColumnChange::AddColumn { column, .. }) => has_value(&column.value_source),
-        Change::Column(ColumnChange::AlterColumnDefault { to, .. }) => to.is_some(),
-        Change::Column(ColumnChange::AlterColumnExpression { .. })
-        | Change::Constraint(ConstraintChange::AddCheck { .. }) => true,
-        // A key that is only a column, and no filter, calls nothing; such an
-        // index is also the one built concurrently, outside any transaction.
-        Change::Index(IndexChange::AddIndex { index, .. }) => index.holds_expression(),
-        // The same shape as an index: the add evaluates the keys and the predicate over the
-        // rows, whether the plan adds the constraint or restores it after a rebuild.
-        Change::Constraint(ConstraintChange::SetExclusion { to: Some(x), .. }) => {
-            exclusion_holds_expression(x)
-        }
-        Change::Policy(PolicyChange::CreatePolicy { policy, .. }) => {
-            policy.using.is_some() || policy.with_check.is_some()
-        }
-        _ => false,
-    }
-}
-
 /// Whether a pre-flight probe can evaluate the expressions `change` carries over
 /// stored rows, so that leaving them unjudged must leave the probe unrun. The
 /// only probe that evaluates an index is the duplicate count of a unique index
@@ -401,79 +339,6 @@ pub fn probed(change: &Change) -> bool {
         | Change::Constraint(ConstraintChange::SetExclusion { .. }) => false,
         _ => domain_code(change).is_none(),
     }
-}
-
-/// The code a domain gets from `change`, as a domain that holds only it, and
-/// the domain's name: its CHECKs and DEFAULT when it is created or rebuilt, and
-/// whichever half of an in-place alteration adds them. `None` when there is
-/// none (NOT NULL runs no code).
-#[allow(
-    clippy::wildcard_enum_match_arm,
-    reason = "the changes that give a domain no code are every other one"
-)]
-fn domain_code(change: &Change) -> Option<(TypeRef, ManagedType)> {
-    let (name, mut domain) = match change {
-        Change::Type(TypeChange::CreateType {
-            name, definition, ..
-        }) => (name, (**definition).clone()),
-        Change::TypeValue(TypeValueChange::EnumRebuild {
-            name,
-            step:
-                pbps_model::EnumRebuildStep::Create {
-                    definition, over, ..
-                },
-            ..
-        }) => (
-            name,
-            crate::emit::over_the_replacement(definition, over.as_ref()),
-        ),
-        Change::TypeValue(TypeValueChange::AlterDomain {
-            name,
-            from,
-            to,
-            half,
-            ..
-        }) => {
-            let delta = pbps_model::DomainDelta::of(from, to)?;
-            let mut domain = (**to).clone();
-            if let ManagedType::Domain {
-                default, checks, ..
-            } = &mut domain
-            {
-                match half {
-                    pbps_model::DomainHalf::Loosen => {
-                        *default = delta.default.flatten().map(str::to_owned);
-                        checks.clear();
-                    }
-                    pbps_model::DomainHalf::Tighten => {
-                        *default = None;
-                        *checks = delta
-                            .add_checks
-                            .iter()
-                            .map(|(n, t)| ((*n).clone(), (*t).to_owned()))
-                            .collect();
-                    }
-                }
-            }
-            (name, domain)
-        }
-        _ => return None,
-    };
-    let ManagedType::Domain {
-        not_null,
-        default,
-        checks,
-        ..
-    } = &mut domain
-    else {
-        return None;
-    };
-    *not_null = false;
-    (default.is_some() || !checks.is_empty()).then(|| (name.clone(), domain))
-}
-
-fn has_value(source: &ValueSource) -> bool {
-    matches!(source, ValueSource::Default(_) | ValueSource::Generated(_))
 }
 
 /// What judging a change's expressions came to. Two cases that must not be

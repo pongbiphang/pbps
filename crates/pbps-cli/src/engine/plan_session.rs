@@ -905,13 +905,13 @@ pub(crate) mod defaults {
     }
 
     /// Refuses a plan that asks whether the server takes its system-versioned
-    /// tables, by the selector of the SQL Server step
-    /// (`temporal::needs_the_question`). It stays beside the position and not in
+    /// tables, by the selector the SQL Server step asks too
+    /// (`pbps_model::temporal::needs_the_question`). It stays beside the position and not in
     /// `system_versioning`, whose `Absent` answers a narrower question and
     /// accepts an ordinary cascading key.
     pub(crate) fn server_temporal(engine: &'static str, changes: &ChangeSet) -> anyhow::Result<()> {
         anyhow::ensure!(
-            !pbps_mssql::temporal::needs_the_question(changes),
+            !pbps_model::temporal::needs_the_question(changes),
             "{engine} has no step that asks the server whether it takes the plan's system-versioned tables"
         );
         Ok(())
@@ -1731,7 +1731,7 @@ mod tests {
                 }),
             },
         )]);
-        assert!(pbps_mssql::temporal::needs_the_question(&cascading));
+        assert!(pbps_model::temporal::needs_the_question(&cascading));
         let message = refusal(temporal(&cascading));
         assert!(message.contains("system-versioned"), "{message}");
         edition(&cascading).unwrap();
@@ -1744,9 +1744,11 @@ mod tests {
         {
             constraint.on_delete = Default::default();
         }
-        assert!(!pbps_mssql::temporal::needs_the_question(&restricting));
+        assert!(!pbps_model::temporal::needs_the_question(&restricting));
         temporal(&restricting).unwrap();
-        // Negative: the hint on a change that takes no `ONLINE` asks nothing.
+        // The hint on a change that takes no `ONLINE` selects nothing for SQL
+        // Server's step, and the neutral default refuses every hint all the same
+        // (DEC-2798.48); without the hint it asks nothing.
         let mut inert = plan(vec![pbps_model::Change::TableProperty(
             pbps_model::TablePropertyChange::SetTablePersistence {
                 uid: uid(pbps_model::UidKind::Table, "app.t"),
@@ -1756,6 +1758,8 @@ mod tests {
         )]);
         inert.changes[0].strategy.online = true;
         assert!(pbps_mssql::edition::online_requests(&inert).is_empty());
+        refusal(edition(&inert));
+        inert.changes[0].strategy.online = false;
         edition(&inert).unwrap();
         temporal(&inert).unwrap();
     }

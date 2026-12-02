@@ -14,9 +14,7 @@
 //! promising something it cannot check.
 
 use pbps_db::{Conn, DbError};
-use pbps_model::ColumnChange;
-use pbps_model::ValueSource;
-use pbps_model::{Change, ChangeSet};
+use pbps_model::ChangeSet;
 
 use crate::catalog::get;
 
@@ -138,7 +136,7 @@ pub fn size_of_data_warnings(changes: &ChangeSet, edition: &Edition) -> Vec<Stri
     }
     let mut out = Vec::new();
     for p in &changes.changes {
-        if let Some((table, name)) = rewrites_every_row_on_standard(&p.change) {
+        if let Some((table, name)) = pbps_model::column_adds::not_null_with_default(&p.change) {
             out.push(format!(
                 "{table}.{name}: adding a NOT NULL column with a DEFAULT rewrites every row on \
                  {} (it is metadata-only on Enterprise)",
@@ -151,37 +149,10 @@ pub fn size_of_data_warnings(changes: &ChangeSet, edition: &Edition) -> Vec<Stri
     out
 }
 
-/// The column a change adds as NOT NULL with a DEFAULT: the addition that
-/// rewrites every row on an edition without online operations. The selection
-/// of [`size_of_data_warnings`], shared with an engine that has no edition to
-/// ask.
-pub fn rewrites_every_row_on_standard(
-    change: &Change,
-) -> Option<(&pbps_model::TableName, &pbps_model::ColumnName)> {
-    if let Change::Column(ColumnChange::AddColumn {
-        table,
-        name,
-        column,
-        ..
-    }) = change
-        && !column.nullable
-        && (match &column.value_source {
-            ValueSource::Default(_) => true,
-            ValueSource::None
-            | ValueSource::Identity(_)
-            | ValueSource::Sequence(_)
-            | ValueSource::Generated(_) => false,
-        })
-    {
-        Some((table, name))
-    } else {
-        None
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pbps_model::Change;
     use pbps_model::ColumnChange;
     use pbps_model::ConstraintChange;
 

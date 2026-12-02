@@ -183,34 +183,34 @@ fn a_rebuild_recipe_carries_the_expressions_its_definition_holds() {
     let call = serde_json::json!({"expression":"app.ok(k)"});
     let column = serde_json::json!({"name":"k"});
     // Positive: an exclusion's key expression, and its predicate.
-    assert!(crate::table_expressions::carries(&exclusion(
+    assert!(pbps_model::table_expressions::carries(&exclusion(
         call.clone(),
         None
     )));
-    assert!(crate::table_expressions::carries(&exclusion(
+    assert!(pbps_model::table_expressions::carries(&exclusion(
         column.clone(),
         Some("app.ok(k)")
     )));
     // Positive: a plain index recipe holds the same gap, closed in the same arm.
-    assert!(crate::table_expressions::carries(&with(
+    assert!(pbps_model::table_expressions::carries(&with(
         serde_json::json!({"index":{"columns":[call]}})
     )));
-    assert!(crate::table_expressions::carries(&with(
+    assert!(pbps_model::table_expressions::carries(&with(
         serde_json::json!({"index":{"columns":[column.clone()],"filter":"app.ok(k)"}})
     )));
     // Negative: columns only, no predicate, in each definition.
-    assert!(!crate::table_expressions::carries(&exclusion(
+    assert!(!pbps_model::table_expressions::carries(&exclusion(
         column.clone(),
         None
     )));
-    assert!(!crate::table_expressions::carries(&Change::Index(
+    assert!(!pbps_model::table_expressions::carries(&Change::Index(
         IndexChange::BuildPartitionedIndex(Box::new(recipe.clone()))
     )));
     for key in [
         serde_json::json!({"unique":{"columns":["k"]}}),
         serde_json::json!({"primary_key":{"name":"p_idx","columns":["k"]}}),
     ] {
-        assert!(!crate::table_expressions::carries(&with(key)));
+        assert!(!pbps_model::table_expressions::carries(&with(key)));
     }
     // No probe evaluates a recipe, so leaving one unjudged leaves the probes running.
     assert!(!crate::table_expressions::probed(&exclusion(call, None)));

@@ -425,13 +425,7 @@ pub(crate) trait ApplySession: Features {
 /// Preserved adapters have only a connection; the apply service already has
 /// its concrete dialect and never selects again (DEC-2798.2).
 pub(crate) fn selected(driver: Driver) -> crate::emission::SelectedDialect {
-    match driver {
-        Driver::Mssql => crate::emission::SelectedDialect::Mssql(pbps_mssql::Mssql),
-        Driver::Postgres => crate::emission::SelectedDialect::Postgres(pbps_pg::Postgres::new()),
-        Driver::Sqlite => {
-            crate::emission::SelectedDialect::Sqlite(pbps_sqlite::dialect::Sqlite::default())
-        }
-    }
+    crate::dialect_for(crate::db::dialect_of(driver))
 }
 
 // Bootstrap keeps its trusted-only admission, and staged keeps its own hooks.

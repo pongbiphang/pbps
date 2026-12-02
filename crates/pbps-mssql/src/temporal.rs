@@ -17,7 +17,8 @@ use std::collections::BTreeSet;
 use pbps_db::{Conn, DbError};
 use pbps_model::ConstraintChange;
 use pbps_model::TableChange;
-use pbps_model::{Change, ChangeSet, ReferentialAction, TableName};
+use pbps_model::temporal::cascades;
+use pbps_model::{Change, ChangeSet, TableName};
 
 use crate::catalog::get;
 
@@ -65,27 +66,6 @@ pub async fn system_versioned_tables(conn: &mut Conn) -> Result<BTreeSet<TableNa
             ))
         })
         .collect()
-}
-
-/// Whether the plan asks anything of a server without retention, so that a
-/// plan with no system-versioned table pays for no catalog read.
-pub fn needs_the_question(changes: &ChangeSet) -> bool {
-    changes.changes.iter().any(|p| {
-        if let Change::Table(TableChange::CreateTable { table, .. }) = &p.change {
-            table
-                .system_time
-                .as_ref()
-                .and_then(|st| st.versioning.as_ref())
-                .is_some_and(|v| v.retention.is_some())
-                || table.foreign_keys.values().any(cascades)
-        } else if let Change::Constraint(ConstraintChange::AddForeignKey { constraint, .. }) =
-            &p.change
-        {
-            cascades(constraint)
-        } else {
-            false
-        }
-    })
 }
 
 /// Whether the plan's statements need the cascading-key question answered
@@ -180,10 +160,6 @@ fn cascade_refusal(table: &TableName, key: &pbps_model::ObjectLocalName) -> Stri
     )
 }
 
-fn cascades(fk: &pbps_model::ForeignKey) -> bool {
-    fk.on_delete == ReferentialAction::Cascade || fk.on_update == ReferentialAction::Cascade
-}
-
 /// Each table the plan creates, by name, and whether it is system-versioned.
 fn created_tables(changes: &ChangeSet) -> std::collections::BTreeMap<&TableName, bool> {
     changes
@@ -208,7 +184,9 @@ fn created_tables(changes: &ChangeSet) -> std::collections::BTreeMap<&TableName,
 mod tests {
     use super::*;
     use pbps_model::ConstraintChange;
+    use pbps_model::ReferentialAction;
     use pbps_model::TableChange;
+    use pbps_model::temporal::needs_the_question;
     use pbps_model::{
         ForeignKey, PlannedChange, Retention, RetentionUnit, SystemTime, SystemVersioning, Table,
     };

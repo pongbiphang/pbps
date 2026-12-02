@@ -3,41 +3,12 @@
 use std::collections::BTreeSet;
 
 use pbps_db::{Conn, DbError};
-use pbps_model::{DeclaredTypeBefore, DeclaredTypePin, IdsFile, ManagedType, Schema, TypeRef};
+use pbps_model::{DeclaredTypePin, IdsFile, ManagedType, Schema, TypeRef};
 
 use super::{failed, input_routines};
 use crate::admission::Admission;
 use crate::pins::Within;
 use pbps_diff::identity::type_refs::{TypeResolver, TypeSide, after_changes, before_changes};
-
-pub fn seal(
-    base: &Schema,
-    base_ids: &IdsFile,
-    desired: &Schema,
-    ids: &IdsFile,
-) -> Vec<DeclaredTypePin> {
-    let resolver = TypeResolver::new(base_ids, ids);
-    ids.types
-        .iter()
-        .filter_map(|(uid, name)| {
-            let definition = desired.types.get(name)?.clone();
-            let before = resolver.name(TypeSide::Base, uid).and_then(|before_name| {
-                base.types
-                    .get(before_name)
-                    .map(|definition| DeclaredTypeBefore {
-                        name: before_name.clone(),
-                        definition: definition.clone(),
-                    })
-            });
-            Some(DeclaredTypePin {
-                uid: uid.clone(),
-                name: name.clone(),
-                definition,
-                before,
-            })
-        })
-        .collect()
-}
 
 /// SPEC §7.6 compares rewritten expression text by presence: the checksum-pinned
 /// statement supplied it in this uncommitted transaction. Structural fields
@@ -578,6 +549,8 @@ pub fn names(pins: &[DeclaredTypePin]) -> BTreeSet<TypeRef> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pbps_diff::identity::type_refs::declared_type_pins;
+    use pbps_model::DeclaredTypeBefore;
 
     fn enumeration(value: &str) -> ManagedType {
         ManagedType::Enum {
@@ -637,7 +610,7 @@ mod tests {
                 .into(),
             ..Default::default()
         };
-        let mut pins = seal(&Schema::default(), &IdsFile::default(), &desired, &ids);
+        let mut pins = declared_type_pins(&Schema::default(), &IdsFile::default(), &desired, &ids);
         pins.sort_by(|a, b| a.name.cmp(&b.name));
         let changes = pbps_model::ChangeSet {
             changes: pins
@@ -1283,7 +1256,7 @@ mod tests {
             types: [(new.uid.clone(), new.name.clone())].into(),
             ..Default::default()
         };
-        let pins = seal(&base, &base_ids, &desired, &ids);
+        let pins = declared_type_pins(&base, &base_ids, &desired, &ids);
         assert!(pins[0].before.is_none());
         let changes = pbps_model::ChangeSet {
             changes: vec![pbps_model::PlannedChange::new(pbps_model::Change::Type(
@@ -1479,16 +1452,16 @@ mod tests {
             types: [(uid.clone(), new.clone())].into(),
             ..Default::default()
         };
-        let pins = seal(&base, &base_ids, &desired, &ids);
+        let pins = declared_type_pins(&base, &base_ids, &desired, &ids);
         assert_eq!(pins[0].uid, uid);
         assert_eq!(pins[0].before.as_ref().unwrap().name, old);
         assert_eq!(pins[0].name, new);
         assert!(
-            seal(&Schema::default(), &IdsFile::default(), &desired, &ids)[0]
+            declared_type_pins(&Schema::default(), &IdsFile::default(), &desired, &ids)[0]
                 .before
                 .is_none()
         );
-        assert!(seal(&base, &base_ids, &Schema::default(), &ids).is_empty());
+        assert!(declared_type_pins(&base, &base_ids, &Schema::default(), &ids).is_empty());
         assert!(!matches_declaration(
             &definition,
             &ManagedType::Enum {
@@ -1502,6 +1475,7 @@ mod tests {
 #[allow(clippy::wildcard_enum_match_arm)] // Non-label fixtures are unreachable.
 mod label_tests {
     use super::*;
+    use pbps_model::DeclaredTypeBefore;
     use pbps_model::TypeValueChange;
     use pbps_model::{Change, ChangeSet, EnumPlacement, PlannedChange};
 

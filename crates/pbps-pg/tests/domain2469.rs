@@ -475,7 +475,7 @@ fn wire_round_trip_keeps_domain_statements_and_complete_definition_evidence() {
             f.ids.clone(),
         );
         wire.mode = mode;
-        wire.declared_type_pins = pbps_pg::type_refs::declared::seal(
+        wire.declared_type_pins = pbps_diff::identity::type_refs::declared_type_pins(
             &Schema::default(),
             &IdsFile::default(),
             &f.schema,

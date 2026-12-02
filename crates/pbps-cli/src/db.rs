@@ -127,6 +127,17 @@ pub const fn driver_for(dialect: DialectName) -> pbps_db::Driver {
     }
 }
 
+/// Which dialect a driver speaks: the inverse of [`driver_for`], exhaustive for
+/// the same reason, so a driver cannot be added without saying which dialect it
+/// is. Callers that hold only a connection select through it and `dialect_for`.
+pub const fn dialect_of(driver: pbps_db::Driver) -> DialectName {
+    match driver {
+        pbps_db::Driver::Mssql => DialectName::Mssql,
+        pbps_db::Driver::Postgres => DialectName::Postgres,
+        pbps_db::Driver::Sqlite => DialectName::Sqlite,
+    }
+}
+
 /// Resolves `--db` / `--env` into one target.
 ///
 /// Exactly one is required. Defaulting to a single configured environment was
@@ -315,6 +326,31 @@ pub fn git_sha(dir: &std::path::Path) -> Option<pbps_model::Text> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whether `inverse` undoes `driver_for` on every driver and dialect, and
+    /// says the pairs the product means.
+    fn inverse_holds(inverse: impl Fn(pbps_db::Driver) -> DialectName) -> bool {
+        use pbps_db::Driver;
+        DialectName::ALL
+            .iter()
+            .all(|&d| inverse(driver_for(d)) == d)
+            && Driver::ALL.iter().all(|&x| driver_for(inverse(x)) == x)
+            && inverse(Driver::Mssql) == DialectName::Mssql
+            && inverse(Driver::Postgres) == DialectName::Postgres
+            && inverse(Driver::Sqlite) == DialectName::Sqlite
+    }
+
+    #[test]
+    fn dialect_of_inverts_driver_for_over_every_driver_and_dialect() {
+        assert!(inverse_holds(dialect_of));
+        // Negative: an inverse that swaps two engines fails the same check, so
+        // it cannot pass vacuously.
+        assert!(!inverse_holds(|driver| match driver {
+            pbps_db::Driver::Mssql => DialectName::Postgres,
+            pbps_db::Driver::Postgres => DialectName::Mssql,
+            pbps_db::Driver::Sqlite => DialectName::Sqlite,
+        }));
+    }
 
     /// The one thing this function exists to prevent: a password reaching a log.
     /// Network-server drivers only; SQLite paths carry no secrets and are tested below.

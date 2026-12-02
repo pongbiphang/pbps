@@ -5,7 +5,11 @@
 //! - **Dialect-agnostic**. There is no T-SQL or PostgreSQL knowledge here. Type
 //!   strings are parsed *syntactically* only (name + arguments); "is `nvarchar` a
 //!   valid type" and "does `int → bigint` count as narrowing" belong to
-//!   `pbps-dialect`.
+//!   `pbps-dialect`. The one thing that lives here and looks like engine
+//!   knowledge is a pure question over a plan that more than one crate asks
+//!   (`temporal`, `column_adds`, `table_expressions`, DEC-2798.48): it is
+//!   stated in model terms (a finite retention, a cascading key), never in an
+//!   engine's, so the engine's step and a neutral default share one selector.
 //! - **No spans**. Source locations from load time stay in `pbps-load` and never
 //!   enter the model. The reason is that `Schema` must be comparable with `==`
 //!   directly (both diff and drift detection rely on it), and carrying spans
@@ -51,6 +55,7 @@ macro_rules! string_json_schema {
 pub mod adoption;
 pub mod baseline_evidence;
 pub mod change;
+pub mod column_adds;
 mod column_wire;
 pub mod data;
 pub mod data_work;
@@ -96,7 +101,9 @@ pub mod sequence;
 pub mod state;
 pub mod storage;
 pub mod strategy;
+pub mod table_expressions;
 pub mod target_assertion;
+pub mod temporal;
 pub mod text;
 pub mod types;
 pub mod uid;

@@ -4057,7 +4057,7 @@ pub(crate) fn emit_in(
     // The first statement of a change that introduces an expression carries the
     // change, so the executor judges the routines it calls before it runs
     // (DEC-2563.4).
-    if crate::table_expressions::carries(change)
+    if pbps_model::table_expressions::carries(change)
         && let Some(first) = statements.first_mut()
     {
         first.introduces = Some(Box::new(change.clone()));
@@ -4321,24 +4321,6 @@ pub(crate) fn domain_sql(
     Ok(sql)
 }
 
-/// A domain's definition with its base replaced by the replacement of the base
-/// it is built over, while that is rebuilt too (DEC-1635.9).
-pub(crate) fn over_the_replacement(
-    definition: &pbps_model::ManagedType,
-    over: Option<&pbps_model::TypeRef>,
-) -> pbps_model::ManagedType {
-    let mut effective = definition.clone();
-    if let (Some(over), pbps_model::ManagedType::Domain { base, .. }) = (over, &mut effective) {
-        let replacement = ColumnType::reference(over.clone());
-        *base = if base.is_array() {
-            replacement.into_array()
-        } else {
-            replacement
-        };
-    }
-    effective
-}
-
 /// The statements of one step of an enum or domain rebuild (DEC-1635.7,
 /// DEC-1635.9). Every name is qualified, so none needs a schema's path.
 ///
@@ -4396,7 +4378,8 @@ fn emit_enum_rebuild(
             pbps_model::ManagedType::Domain { .. } => {
                 // Over the base's replacement when that is rebuilt too: the
                 // old base is dropped with the swap.
-                let effective = over_the_replacement(definition, over.as_ref());
+                let effective =
+                    pbps_model::table_expressions::over_the_replacement(definition, over.as_ref());
                 let mut statement =
                     scoped(pg, name.schema(), &create_domain_sql(tmp, &effective)?)?;
                 statement.declared_type = Some(pbps_dialect::DeclaredTypeStatement {
@@ -4438,7 +4421,8 @@ fn emit_enum_rebuild(
             let kind = if domain(definition) { "DOMAIN" } else { "TYPE" };
             // Until its base is swapped, a domain stands over the base's
             // replacement, and that is what the certification reads.
-            let standing = over_the_replacement(definition, over.as_ref());
+            let standing =
+                pbps_model::table_expressions::over_the_replacement(definition, over.as_ref());
             let mut out = vec![
                 certifying(format!("DROP {kind} {};", ty(name)?), tmp, &standing),
                 certifying(
@@ -6864,7 +6848,7 @@ mod tests {
             .sql;
         assert!(sql.contains("PARTITION BY RANGE (\"lower(k)\")"), "{sql}");
         // Nothing in the table holds an expression, so the change carries none.
-        assert!(!crate::table_expressions::carries(&change));
+        assert!(!pbps_model::table_expressions::carries(&change));
     }
 
     /// A LIST or HASH parent is created with its strategy, and its
