@@ -13,6 +13,7 @@
 
 use std::collections::BTreeSet;
 
+use syn::punctuated::Punctuated;
 use syn::{Item, TraitItem};
 
 const APPLY_SESSION: &str = include_str!("apply_session.rs");
@@ -78,6 +79,45 @@ const CORE_PLAN: &[(&str, &str)] = &[
     ),
 ];
 
+/// Whether a trait item exists only in the test build: `Ok(true)` under exactly
+/// `#[cfg(test)]`, `Ok(false)` under no condition, and `Err` naming any other
+/// condition, which this scan does not evaluate.
+fn test_only(attrs: &[syn::Attribute]) -> Result<bool, &'static str> {
+    let mut only_in_tests = false;
+    for attr in attrs {
+        if attr.path().is_ident("cfg") {
+            match attr.parse_args::<syn::Ident>() {
+                Ok(only) if only == "test" => only_in_tests = true,
+                _ => return Err("a `cfg` other than `test`"),
+            }
+        } else if adds_a_cfg(&attr.meta) {
+            return Err("a `cfg_attr` that adds a `cfg`");
+        }
+    }
+    Ok(only_in_tests)
+}
+
+/// Whether a `cfg_attr` emits a `cfg`, at any nesting. The attributes it emits
+/// are read by their paths, so `cfg_attr(test, doc = "cfg")` only decorates. One
+/// that does not parse is taken to add one: unreadable is not harmless.
+fn adds_a_cfg(meta: &syn::Meta) -> bool {
+    if !meta.path().is_ident("cfg_attr") {
+        return false;
+    }
+    let Ok(list) = meta.require_list() else {
+        return true;
+    };
+    let parser = Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated;
+    let Ok(parts) = list.parse_args_with(parser) else {
+        return true;
+    };
+    // The first part is the predicate; the rest are the attributes emitted.
+    parts
+        .iter()
+        .skip(1)
+        .any(|emitted| emitted.path().is_ident("cfg") || adds_a_cfg(emitted))
+}
+
 /// The names of the methods of the top-level trait `trait_name` that have no
 /// default body.
 ///
@@ -103,8 +143,12 @@ fn required_methods(source: &str, trait_name: &str) -> Result<Vec<String>, Strin
     let mut required = Vec::new();
     for item in &the_trait.items {
         // A macro may expand to a required method this scan cannot read, and
-        // unread must not count as absent.
+        // unread must not count as absent. A test-only call is not in a product
+        // build at all.
         if let TraitItem::Macro(call) = item {
+            if test_only(&call.attrs) == Ok(true) {
+                continue;
+            }
             let path = &call.mac.path;
             let called = path.segments.last().map(|s| s.ident.to_string());
             return Err(format!(
@@ -120,33 +164,13 @@ fn required_methods(source: &str, trait_name: &str) -> Result<Vec<String>, Strin
             continue;
         }
         let name = method.sig.ident.to_string();
-        // `cfg_attr(unix, cfg(test))` makes the method conditional as a `cfg`
-        // does, at any nesting.
-        let conditional = method.attrs.iter().any(|a| {
-            a.path().is_ident("cfg_attr")
-                && a.meta
-                    .require_list()
-                    .is_ok_and(|list| list.tokens.to_string().contains("cfg"))
-        });
-        if conditional {
-            return Err(format!(
-                "`{trait_name}::{name}` is required under a `cfg_attr` that adds a `cfg`; \
-                 this scan cannot say whether it is required in a product build"
-            ));
-        }
-        let mut test_only = false;
-        for attr in method.attrs.iter().filter(|a| a.path().is_ident("cfg")) {
-            match attr.parse_args::<syn::Ident>() {
-                Ok(only) if only == "test" => test_only = true,
-                _ => {
-                    return Err(format!(
-                        "`{trait_name}::{name}` is required under a `cfg` other than `test`; \
-                         this scan cannot say whether it is required in a product build"
-                    ));
-                }
-            }
-        }
-        if !test_only {
+        let skipped = test_only(&method.attrs).map_err(|condition| {
+            format!(
+                "`{trait_name}::{name}` is required under {condition}; this scan cannot \
+                 say whether it is required in a product build"
+            )
+        })?;
+        if !skipped {
             required.push(name);
         }
     }
@@ -274,8 +298,18 @@ fn a_required_method_under_another_cfg_is_an_error_not_a_guess() {
         let error = required_methods(&source, "Probe").unwrap_err();
         assert!(error.contains("`Probe::f`"), "{attr}: {error}");
     }
-    let decorated = "trait Probe { #[cfg_attr(unix, allow(dead_code))] fn f(&self); }";
-    assert_eq!(names(required_methods(decorated, "Probe")), ["f"]);
+    for decoration in [
+        "#[cfg_attr(unix, allow(dead_code))]",
+        "#[cfg_attr(test, doc = \"under cfg(test)\")]",
+        "#[cfg_attr(unix, cfg_attr(test, doc = \"cfg\"))]",
+    ] {
+        let source = format!("trait Probe {{ {decoration} fn f(&self); }}");
+        assert_eq!(
+            names(required_methods(&source, "Probe")),
+            ["f"],
+            "{decoration}"
+        );
+    }
     // A cfg on a method that has a body is not a requirement at all.
     let provided = "trait Probe { #[cfg(unix)] fn f(&self) {} }";
     assert_eq!(
@@ -334,6 +368,12 @@ fn a_macro_call_in_the_trait_is_unread_and_not_absent() {
     let source = "trait Probe { fn f(&self); more_methods!(); }";
     let error = required_methods(source, "Probe").unwrap_err();
     assert!(error.contains("`more_methods!`"), "{error}");
+    // A test-only call is not in a product build; under another cfg it may be.
+    let hooks = "trait Probe { fn f(&self); #[cfg(test)] test_hooks!(); }";
+    assert_eq!(names(required_methods(hooks, "Probe")), ["f"]);
+    let elsewhere = "trait Probe { fn f(&self); #[cfg(unix)] unix_methods!(); }";
+    let error = required_methods(elsewhere, "Probe").unwrap_err();
+    assert!(error.contains("`unix_methods!`"), "{error}");
     // Negative: a macro call inside a provided body is not a trait item.
     let inside = "trait Probe { fn f(&self); fn g(&self) { more_methods!(); } }";
     assert_eq!(names(required_methods(inside, "Probe")), ["f"]);
