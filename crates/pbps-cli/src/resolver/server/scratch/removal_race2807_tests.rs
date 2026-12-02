@@ -4,6 +4,10 @@
 //! that vanished cannot give the volumes it owned. So a live test that kills a
 //! container and sweeps may see either outcome, and what it must still demand
 //! is that the container and every volume it owned are confirmed absent.
+//!
+//! The same remover can win before a test's own read of a container that is
+//! already a dead run's (#3087, #3139, #3156). Both engines' Docker tests
+//! excuse such a read here, and only by that confirmation.
 
 use super::container::{no_such_container, no_such_volume};
 use std::process::Command;
@@ -81,6 +85,58 @@ pub(super) async fn confirmed_absent(name: &str, volumes: &[String]) -> Result<(
     confirmed_absent_within(name, volumes, Duration::from_secs(20)).await
 }
 
+/// Runs `docker`: its standard output, or what it answered when it failed.
+pub(super) fn try_docker(args: &[&str]) -> Result<String, String> {
+    let output = Command::new("docker")
+        .args(args)
+        .output()
+        .expect("docker runs");
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    } else {
+        Err(format!("docker {args:?}: {output:?}"))
+    }
+}
+
+/// Runs `docker`, and returns its standard output.
+pub(super) fn docker(args: &[&str]) -> String {
+    try_docker(args).unwrap_or_else(|why| panic!("{why}"))
+}
+
+// A container without its keeper, or one that has exited, is a dead run's, so
+// any other process's sweep on this Docker host may remove it before the next
+// read of its server or its runtime state, and no retry brings it back (#3087,
+// #3139, #2807). Only the runtime's own answer that it is absent excuses a
+// failed read.
+pub(super) async fn unless_removed<T>(
+    read: Result<T, String>,
+    absent: impl std::future::Future<Output = Result<(), String>>,
+) -> Result<Option<T>, String> {
+    match read {
+        Ok(read) => Ok(Some(read)),
+        Err(why) => match absent.await {
+            Ok(()) => Ok(None),
+            Err(left) => Err(format!("{why}; {left}")),
+        },
+    }
+}
+
+// Docker answers `removing` while it deletes a container: another remover is at
+// work, which says nothing until the runtime confirms the container absent.
+pub(super) fn unless_removing(status: Result<String, String>) -> Result<String, String> {
+    match status {
+        Ok(status) if status == "removing" => Err(format!("the container is {status}")),
+        other => other,
+    }
+}
+
+// A paused sweep gives its keeper probe fifteen seconds (`PROBE`), then goes
+// on by itself and removes the exited container. Absence is asked for within
+// less, so that sweep can never be the remover which excuses the inspect. The
+// PostgreSQL test holds its sweep before classification, with no probe
+// running, and takes the same bound.
+pub(super) const WHILE_PAUSED: Duration = Duration::from_secs(10);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -141,5 +197,55 @@ mod tests {
         ));
         let other = "its server could not be read: reset".to_owned();
         assert!(accept_kept(&[lost, other], NAME).is_err());
+    }
+}
+
+mod removed_read_tests {
+    use super::*;
+
+    const REFUSED: &str = "connection refused";
+
+    #[tokio::test]
+    async fn a_failed_read_of_an_absent_container_observes_nothing() {
+        let read = unless_removed::<()>(Err(REFUSED.into()), std::future::ready(Ok(()))).await;
+        assert_eq!(read, Ok(None));
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_of_a_container_that_stays_is_still_an_error() {
+        let left = std::future::ready(Err("still there".to_owned()));
+        let read = unless_removed::<()>(Err(REFUSED.into()), left).await;
+        assert_eq!(read, Err(format!("{REFUSED}; still there")));
+    }
+
+    #[tokio::test]
+    async fn an_answered_read_is_kept_without_asking_for_absence() {
+        let unasked = async { panic!("an answered read asks nothing of the runtime") };
+        assert_eq!(unless_removed(Ok(false), unasked).await, Ok(Some(false)));
+    }
+
+    #[tokio::test]
+    async fn a_container_being_removed_counts_only_once_it_is_absent() {
+        let removing = || unless_removing(Ok("removing".into()));
+        let absent = unless_removed(removing(), std::future::ready(Ok(()))).await;
+        assert_eq!(absent, Ok(None));
+        let left = std::future::ready(Err("still there".to_owned()));
+        let stays = unless_removed(removing(), left).await;
+        assert_eq!(
+            stays,
+            Err("the container is removing; still there".to_owned())
+        );
+    }
+
+    #[test]
+    fn every_other_answer_of_the_inspect_stands_as_it_is() {
+        for answer in [
+            Ok("exited".to_owned()),
+            Ok("running".to_owned()),
+            Ok("dead".to_owned()),
+            Err(REFUSED.to_owned()),
+        ] {
+            assert_eq!(unless_removing(answer.clone()), answer);
+        }
     }
 }

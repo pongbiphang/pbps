@@ -11,7 +11,8 @@ use super::super::container::{
     swept_with_observation_within,
 };
 use super::super::removal_race2807_tests::{
-    accept_kept, confirmed_absent, confirmed_absent_within,
+    WHILE_PAUSED, accept_kept, confirmed_absent, confirmed_absent_within, docker, try_docker,
+    unless_removed, unless_removing,
 };
 use super::setting;
 use crate::resolver::server::engine::{self, container::owned};
@@ -30,16 +31,6 @@ fn token() -> String {
 
 fn image() -> String {
     setting("PBPS_TEST_PG_SCRATCH_IMAGE")
-}
-
-/// Runs `docker`, and returns its standard output.
-fn docker(args: &[&str]) -> String {
-    let output = Command::new("docker")
-        .args(args)
-        .output()
-        .expect("docker runs");
-    assert!(output.status.success(), "docker {args:?}: {output:?}");
-    String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
 
 fn exists(name: &str) -> bool {
@@ -357,22 +348,38 @@ async fn a_remover_that_leaves_a_volume_behind_fails_the_absence_check() {
     assert!(!why.contains(&format!("the container {name}")), "{why}");
 }
 
-#[tokio::test]
-#[ignore = "requires the pinned PostgreSQL servers and a container runtime"]
-async fn a_container_stopped_after_a_running_observation_is_removed_at_once() {
+/// A sweep that saw the container running, whose engine is killed before the
+/// sweep classifies it, with `between` run right after the kill. Returns whether
+/// the stopped container was then inspected; `false` says another remover had
+/// taken it first.
+async fn stop_after_a_running_observation(between: impl AsyncFnOnce(&str, &str)) -> bool {
     let mut made = Made(Vec::new());
     let dead = token();
     let (name, _) = start(&mut made, &dead).await;
+    // Read while it runs: a remover erases these names.
     let volumes = volumes_of(&name);
+    let mut inspected = false;
     let report = swept_with_observation(&token(), &dead, "running", async |id| {
         let running = docker(&["container", "inspect", "--format", "{{json .}}", id]);
         // The keeper probe loses its server after observing a running runtime.
         // Re-reading an exited runtime proves death without a grace period.
         docker(&["kill", id]);
-        assert_eq!(
-            docker(&["container", "inspect", "--format", "{{.State.Status}}", id]),
-            "exited"
-        );
+        between(&name, &dead).await;
+        let status = unless_removing(try_docker(&[
+            "container",
+            "inspect",
+            "--format",
+            "{{.State.Status}}",
+            id,
+        ]));
+        let absent = confirmed_absent_within(&name, &volumes, WHILE_PAUSED);
+        let status = unless_removed(status, absent)
+            .await
+            .unwrap_or_else(|why| panic!("{why}"));
+        if let Some(status) = &status {
+            assert_eq!(status, "exited");
+        }
+        inspected = status.is_some();
         running
     })
     .await;
@@ -380,6 +387,30 @@ async fn a_container_stopped_after_a_running_observation_is_removed_at_once() {
     assert!(volumes.iter().all(|v| !volume_exists(v)), "{volumes:?}");
     assert!(removed(&report, &name), "{report:?}");
     assert!(kept_why(&report, &name).is_empty(), "{report:?}");
+    inspected
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL servers and a container runtime"]
+async fn a_container_stopped_after_a_running_observation_is_removed_at_once() {
+    stop_after_a_running_observation(async |_, _| ()).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL servers and a container runtime"]
+async fn a_container_another_sweep_removes_before_its_inspect_passes_as_absent() {
+    let inspected = stop_after_a_running_observation(async |name, dead| {
+        let report = swept_alone(&token(), dead, Duration::from_secs(300)).await;
+        assert!(!exists(name), "the other run's sweep left it: {report:?}");
+        // Absence alone does not say who removed it. Only the other sweep's own
+        // report of the removal shows that the race this test forces happened.
+        assert!(
+            removed(&report, name),
+            "the other run's sweep did not remove it: {report:?}"
+        );
+    })
+    .await;
+    assert!(!inspected, "the container was gone before its inspect");
 }
 
 #[tokio::test]
