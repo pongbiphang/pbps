@@ -86,8 +86,10 @@ fn test_only(attrs: &[syn::Attribute]) -> Result<bool, &'static str> {
     let mut only_in_tests = false;
     for attr in attrs {
         if attr.path().is_ident("cfg") {
-            match attr.parse_args::<syn::Ident>() {
-                Ok(only) if only == "test" => only_in_tests = true,
+            // `cfg(test,)` is the same single condition as `cfg(test)`.
+            let idents = Punctuated::<syn::Ident, syn::Token![,]>::parse_terminated;
+            match attr.parse_args_with(idents) {
+                Ok(only) if only.len() == 1 && only[0] == "test" => only_in_tests = true,
                 _ => return Err("a `cfg` other than `test`"),
             }
         } else if adds_a_cfg(&attr.meta) {
@@ -107,15 +109,21 @@ fn adds_a_cfg(meta: &syn::Meta) -> bool {
     let Ok(list) = meta.require_list() else {
         return true;
     };
-    let parser = Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated;
-    let Ok(parts) = list.parse_args_with(parser) else {
+    // The predicate is skipped as tokens, not read as an attribute: `true` and
+    // `false` are predicates and not attribute paths.
+    let emitted = |input: syn::parse::ParseStream<'_>| {
+        while !input.is_empty() && !input.peek(syn::Token![,]) {
+            input.parse::<proc_macro2::TokenTree>()?;
+        }
+        input.parse::<syn::Token![,]>()?;
+        Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated(input)
+    };
+    let Ok(emitted) = list.parse_args_with(emitted) else {
         return true;
     };
-    // The first part is the predicate; the rest are the attributes emitted.
-    parts
+    emitted
         .iter()
-        .skip(1)
-        .any(|emitted| emitted.path().is_ident("cfg") || adds_a_cfg(emitted))
+        .any(|attr| attr.path().is_ident("cfg") || adds_a_cfg(attr))
 }
 
 /// The names of the methods of the top-level trait `trait_name` that have no
@@ -293,6 +301,9 @@ fn a_required_method_under_another_cfg_is_an_error_not_a_guess() {
     for attr in [
         "#[cfg_attr(unix, cfg(test))]",
         "#[cfg_attr(unix, cfg_attr(windows, cfg(test)))]",
+        "#[cfg_attr(true, cfg(test))]",
+        "#[cfg_attr(unix, allow(dead_code), cfg(test))]",
+        "#[cfg(test, unix)]",
     ] {
         let source = format!("trait Probe {{ {attr} fn f(&self); }}");
         let error = required_methods(&source, "Probe").unwrap_err();
@@ -302,6 +313,8 @@ fn a_required_method_under_another_cfg_is_an_error_not_a_guess() {
         "#[cfg_attr(unix, allow(dead_code))]",
         "#[cfg_attr(test, doc = \"under cfg(test)\")]",
         "#[cfg_attr(unix, cfg_attr(test, doc = \"cfg\"))]",
+        "#[cfg_attr(true, doc = \"required on every engine\")]",
+        "#[cfg_attr(all(unix, test), allow(dead_code), doc = \"x\")]",
     ] {
         let source = format!("trait Probe {{ {decoration} fn f(&self); }}");
         assert_eq!(
@@ -371,6 +384,9 @@ fn a_macro_call_in_the_trait_is_unread_and_not_absent() {
     // A test-only call is not in a product build; under another cfg it may be.
     let hooks = "trait Probe { fn f(&self); #[cfg(test)] test_hooks!(); }";
     assert_eq!(names(required_methods(hooks, "Probe")), ["f"]);
+    // A trailing comma leaves it the same single condition.
+    let comma = "trait Probe { fn f(&self); #[cfg(test,)] fn hook(&self); }";
+    assert_eq!(names(required_methods(comma, "Probe")), ["f"]);
     let elsewhere = "trait Probe { fn f(&self); #[cfg(unix)] unix_methods!(); }";
     let error = required_methods(elsewhere, "Probe").unwrap_err();
     assert!(error.contains("`unix_methods!`"), "{error}");
