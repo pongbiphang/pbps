@@ -235,13 +235,10 @@ class MidnightGuard(unittest.TestCase):
         self.assertEqual(self.at(0, 0, 0), 0)
         self.assertEqual(self.at(12, 0, 0), 0)
 
-    def test_every_harness_case_waits_before_it_starts(self):
+    def test_every_case_waits_before_it_starts(self):
         events = []
 
-        class Case(Harness):
-            def tearDown(self):
-                pass
-
+        class Case(ClearOfMidnight):
             def test(self):
                 events.append("ran")
 
@@ -252,14 +249,25 @@ class MidnightGuard(unittest.TestCase):
             Case("test").run(unittest.TestResult())
         self.assertEqual(events, [31, "ran"])
 
+    def test_no_case_in_this_script_is_outside_the_guard(self):
+        # A class added straight on unittest.TestCase would read the digest unguarded.
+        bare = [name for name, value in globals().items()
+                if isinstance(value, type) and issubclass(value, unittest.TestCase)
+                and value.__module__ == __name__ and not issubclass(value, ClearOfMidnight)]
+        self.assertEqual(bare, ["MidnightGuard"])
 
-class Harness(unittest.TestCase):
-    """A repository whose scripts/ is a copy of this one's, plus stubs on PATH."""
+
+class ClearOfMidnight(unittest.TestCase):
+    """The base of every case here that reads the inputs digest, in a driver or in process."""
 
     def run(self, result=None):
         # Here and not in setUp: several subclasses define their own.
         time.sleep(wait_before_utc_midnight(datetime.datetime.now(datetime.timezone.utc)))
         return super().run(result)
+
+
+class Harness(ClearOfMidnight):
+    """A repository whose scripts/ is a copy of this one's, plus stubs on PATH."""
 
     @classmethod
     def setUpClass(cls):
@@ -1630,7 +1638,7 @@ def live_reads(root):
     return found
 
 
-class RunnerInputs(unittest.TestCase):
+class RunnerInputs(ClearOfMidnight):
     """`RUNNER_INPUTS` is what the live runners read, no less and no more (DEC-3105.1, DEC-3177.1)."""
 
     RERUN = load_shards(ROOT / "scripts/live-shards.py").RERUN
@@ -2673,7 +2681,7 @@ class Flakes(Harness):
         self.assertIn("FAILED outside", result.stderr)
 
 
-class Audit(unittest.TestCase):
+class Audit(ClearOfMidnight):
     """The union audit over combined receipts, without running anything."""
 
     shards = load_shards(ROOT / "scripts/live-shards.py")
@@ -2742,7 +2750,7 @@ class Audit(unittest.TestCase):
             self.audit(plain)
 
 
-class Identity(unittest.TestCase):
+class Identity(ClearOfMidnight):
     shards = Audit.shards
 
     def setUp(self):
