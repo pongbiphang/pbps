@@ -7,6 +7,10 @@ use pbps_model::{
     Change, ChangeSet, GrantTarget, IdsFile, ModuleChange, PlannedChange, Schema, TableName, Uid,
 };
 
+use super::super::finish::{
+    FinishError,
+    tests::{Stated, views},
+};
 use super::super::shadow::{Shadowed, Stage, judge};
 use super::super::{Checks, Graph, Schedule, graph, verify};
 use super::*;
@@ -510,7 +514,7 @@ fn an_unread_reader_without_a_known_table_blocks_retirement() {
 }
 
 #[test]
-fn an_exact_span_replaces_only_its_own_by_id_writer_leg() {
+fn a_span_hint_leaves_every_by_id_writer_leg() {
     let version = definition("app.input", Incarnation::Final);
     let resource = Resource::Object(version.object.clone(), version.incarnation);
     let values = Resource::Column(version.object.clone());
@@ -533,18 +537,23 @@ fn an_exact_span_replaces_only_its_own_by_id_writer_leg() {
         source: Source::Binding,
         because: Because::VersionSpan(version),
     }));
-    assert!(
-        !graph
-            .edges
-            .iter()
-            .any(|e| e.because == Because::WriteWrite(resource.clone()))
+    for written in [resource, values] {
+        assert!(graph.edges.contains(&Edge {
+            before: 0,
+            after: 1,
+            source: Source::Effect,
+            because: Because::WriteWrite(written),
+        }));
+    }
+    // The span is no edge: the schedule that meets the circle drops it and
+    // keeps the ids.
+    assert!(graph.edges.iter().all(|e| e.source != Source::Binding));
+    assert_eq!(
+        Schedule::of_graph(&graph, ops.as_slice())
+            .sequence()
+            .unwrap(),
+        [0, 1]
     );
-    assert!(graph.edges.contains(&Edge {
-        before: 0,
-        after: 1,
-        source: Source::Effect,
-        because: Because::WriteWrite(values),
-    }));
 }
 
 #[test]
@@ -755,20 +764,84 @@ fn a_failed_consumer_read_cannot_make_a_standing_binding_new() {
 }
 
 #[test]
-fn three_writers_follow_their_typed_legs_not_their_ids() {
-    let version = definition("app.input", Incarnation::Final);
+fn a_lifetime_leg_against_the_writer_order_is_refused_by_name() {
+    let version = definition("app.provider", Incarnation::Final);
+    let input = definition("app.other", Incarnation::Final);
     let resource = Resource::Object(version.object.clone(), version.incarnation);
     let writer = |facts: Vec<Lifetime>| {
         let mut fx = effects(facts);
         fx.rewrites = vec![resource.clone()];
         fx
     };
+    let start = writer(vec![Lifetime::Starts(version.clone())]);
+    let read = writer(vec![Lifetime::Needs(version.clone())]);
+    let end = writer(vec![Lifetime::Ends(version.clone())]);
+    let plain = writer(vec![]);
+    let install = writer(vec![Lifetime::Binds(Binding {
+        consumer: version.clone(),
+        input: input.clone(),
+    })]);
+    // States a fact and writes nothing of the object.
+    let other = effects([Lifetime::Starts(input)]);
+    let dialect = Stated {
+        steps: vec![
+            ("start", start.clone()),
+            ("read", read.clone()),
+            ("end", end.clone()),
+            ("plain", plain.clone()),
+            ("install", install.clone()),
+            ("other", other.clone()),
+        ],
+        ..Default::default()
+    };
+    let finish = |names: [&str; 3]| dialect.finish(&names, Some(&Default::default()));
+
+    // Legs that agree with the ids, or that move only a step which does not
+    // write the object, are still ordered.
+    for (given, settled) in [
+        (["start", "read", "end"], ["start", "read", "end"]),
+        (["start", "plain", "end"], ["start", "plain", "end"]),
+        (["start", "install", "other"], ["start", "other", "install"]),
+    ] {
+        assert_eq!(finish(given).unwrap(), views(&settled), "{given:?}");
+    }
+    // A leg against the ids is refused with its two steps and its reason.
+    let refusals: [([&str; 3], &[&str]); 3] = [
+        (
+            ["end", "read", "start"],
+            &[
+                "step 2.0 (app.start) must run before step 0.0 (app.end) because the first starts",
+                "step 2.0 (app.start) must run before step 1.0 (app.read) because the first starts",
+                "step 1.0 (app.read) must run before step 0.0 (app.end) because the first reads",
+            ],
+        ),
+        (
+            ["end", "plain", "start"],
+            &["step 2.0 (app.start) must run before step 0.0 (app.end) because the first starts"],
+        ),
+        (
+            ["install", "start", "other"],
+            &[
+                "step 1.0 (app.start) must run before step 0.0 (app.install) because the second installs",
+            ],
+        ),
+    ];
+    for (given, named) in refusals {
+        let error = finish(given).unwrap_err();
+        assert!(matches!(error, FinishError::Cycle(_)), "{error}");
+        let message = error.to_string();
+        for leg in named {
+            assert!(message.contains(leg), "{message}");
+        }
+    }
+
+    // No earlier pass refuses: the graph keeps every by-id edge, and a
+    // schedule drops each leg that closes a circle with them.
     let ops = drops(["app.a", "app.b", "app.c"]);
-    // The order the graph settles, and the by-id edges it kept.
-    let settled = |steps: &[Effects]| {
+    let settled = |steps: [&Effects; 3]| {
         let graph = graph(
             ops.as_slice(),
-            steps,
+            &steps.map(Clone::clone),
             &Baseline::empty(),
             &Default::default(),
             Checks::ALL,
@@ -782,30 +855,21 @@ fn three_writers_follow_their_typed_legs_not_their_ids() {
         let schedule = Schedule::of_graph(&graph, ops.as_slice());
         (schedule.sequence().expect("no circle"), by_id)
     };
-    let end = || writer(vec![Lifetime::Ends(version.clone())]);
-    let start = || writer(vec![Lifetime::Starts(version.clone())]);
-    let read = writer(vec![Lifetime::Needs(version.clone())]);
-    assert_eq!(settled(&[end(), read, start()]), (vec![2, 1, 0], vec![]));
-    // A writer the legs never name cannot close a circle through its id: every
-    // by-id edge on that circle gives way.
+    let kept = vec![(0, 1), (1, 2)];
     assert_eq!(
-        settled(&[end(), writer(vec![]), start()]),
-        (vec![1, 2, 0], vec![])
+        settled([&end, &read, &start]),
+        (vec![0, 1, 2], kept.clone())
     );
-    // A binding leg on the same object outranks the ids as a span does.
-    let input = definition("app.other", Incarnation::Final);
-    let install = writer(vec![Lifetime::Binds(Binding {
-        consumer: version.clone(),
-        input: input.clone(),
-    })]);
-    let other = effects([Lifetime::Starts(input)]);
-    assert_eq!(settled(&[install, start(), other]), (vec![1, 2, 0], vec![]));
-    // Independently written, the object keeps the order of its ids.
-    let plain = || writer(vec![]);
     assert_eq!(
-        settled(&[plain(), plain(), plain()]),
-        (vec![0, 1, 2], vec![(0, 1), (1, 2)])
+        settled([&end, &plain, &start]),
+        (vec![0, 1, 2], kept.clone())
     );
+    // The leg from the third step closes no circle, so it is still followed.
+    assert_eq!(
+        settled([&install, &start, &other]),
+        (vec![2, 0, 1], vec![(0, 1)])
+    );
+    assert_eq!(settled([&plain, &plain, &plain]), (vec![0, 1, 2], kept));
 }
 
 #[test]
@@ -1337,7 +1401,7 @@ fn a_conflicting_presence_read_cannot_prove_a_point_read() {
 }
 
 #[test]
-fn the_writer_fallback_yields_to_an_unordered_release_and_install() {
+fn a_release_and_install_read_against_the_writer_order_are_refused_by_name() {
     let consumer = definition("app.reader", Incarnation::Base);
     let input = definition("app.input", Incarnation::Base);
     let b = Binding {
@@ -1369,14 +1433,54 @@ fn the_writer_fallback_yields_to_an_unordered_release_and_install() {
                 .any(|e| e.because == Because::WriteWrite(resource.clone()))
         })
     };
-    // No read says which runs first, so the ids may not say it either. The
-    // order of two value writes decides the data, and stays.
+    // No read says which runs first, and the ids still order the two.
     let transitions = [
         vec![Lifetime::Binds(b.clone())],
         vec![Lifetime::Unbinds(b.clone())],
     ];
-    assert_eq!(kept(transitions), [false, true]);
+    assert_eq!(kept(transitions), [true, true]);
     assert_eq!(kept([vec![], vec![]]), [true, true]);
+
+    let writer = |fact: Lifetime| {
+        let mut fx = effects([fact]);
+        fx.rewrites = vec![object.clone()];
+        fx
+    };
+    let dialect = Stated {
+        steps: vec![
+            ("install", writer(Lifetime::Binds(b.clone()))),
+            ("release", writer(Lifetime::Unbinds(b.clone()))),
+        ],
+        ..Default::default()
+    };
+    let finish = |names: [&str; 2], stands: bool| {
+        let read = BindingRead::Observed(stands.then(|| b.clone()).into_iter().collect());
+        dialect.finish(&names, Some(&[(consumer.clone(), Ok(read))].into()))
+    };
+    // The read orders the two. A standing binding is released first, and a new
+    // one installed first.
+    for (given, stands) in [
+        (["release", "install"], true),
+        (["install", "release"], false),
+    ] {
+        assert_eq!(finish(given, stands).unwrap(), views(&given));
+    }
+    for (given, stands, named) in [
+        (
+            ["install", "release"],
+            true,
+            "step 1.0 (app.release) must run before step 0.0 (app.install) because the first releases the binding",
+        ),
+        (
+            ["release", "install"],
+            false,
+            "step 1.0 (app.install) must run before step 0.0 (app.release) because the first installs the binding",
+        ),
+    ] {
+        let error = finish(given, stands).unwrap_err();
+        assert!(matches!(error, FinishError::Cycle(_)), "{error}");
+        assert!(error.to_string().contains(named), "{error}");
+    }
 }
 
 #[test]

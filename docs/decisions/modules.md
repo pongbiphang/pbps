@@ -2737,7 +2737,7 @@ Without the read, whether an opening version, or a binding between two opening v
 
 Unqueried, absent, observed-empty and failed are four answers, never one. The producer states how far a partial read reaches: `Incomplete` names the tables the consumer's inputs may lie on. Without that scope the consumer blocks the retirement of every opening version, because a foreign key or a view holds inputs far from its own table. With it, the consumer still blocks the retirement of an input on a named table or on no table. It also blocks its own end, and its own bind or unbind between two opening versions. The table a retired input lies on comes from its key, a permission's from the table name in the opening identity file; types, searches, roles, extensions, modules and permissions that name no table have none. What the plan itself makes is held by nothing at the opening snapshot, so no unread consumer blocks it. A version two reads disagree about proves no point read and no binding. Absence is judged per incarnation: "absent" for the version a plan makes is true even where the object's opening version stands. An observed binding whose input the baseline cannot place is incomplete, not "bound to nothing". A plan with no lifetime facts skips the index and the replay too, and keeps its order, ids and bytes.
 
-Writers of one resource still take their id order from the plan. Where a hint, or a release and install no read has ordered yet, would close a circle with an id edge between two writers of an object, that edge gives way. The order of two writes of values, rows included, decides the data and never gives way.
+The by-id writer order stays mandatory. A lifetime leg against it is refused by name. Relaxing it is designed in #3250.
 
 Three limits stand:
 
@@ -2753,7 +2753,7 @@ Rejected:
 - Leg pairs computed by each dialect. Every producer would rebuild the lifetime logic.
 - Judging in every pass, or in two modes with and without evidence. Each pass then needed its own rule for what it could not know, and each rule refused another valid plan.
 - Legs as edges before the judge. A closure over the edges would pull steps into a stage for a guess.
-- Reordering an object's writers by their typed legs. The final stage already orders them.
+- Reordering an object's writers by their typed legs in this change. #3250 designs it for the final stage.
 - Scoping an unread consumer by the table its own key names. A foreign key's inputs lie on another table.
 
-Pinned by `order::lifetime::tests` (legs as hints, no refusal before the replay, same-name replacement, producer scope, conflicting reads, absent versus empty, absence per incarnation, release and restore, duplicate boundaries, writer fallback), the `order::finish` tests of the observer, the single read, supplied evidence and repaired chains, `a_rebuild_reads_opening_bindings_before_certifying_a_retirement` and `final_stage_preserves_order_ids_and_bytes_without_lifetime_facts`.
+Pinned by `order::lifetime::tests` (legs as hints, no refusal before the replay, same-name replacement, producer scope, conflicting reads, absent versus empty, absence per incarnation, release and restore, duplicate boundaries, writer order against a leg), the `order::finish` tests of the observer, the single read, supplied evidence and repaired chains, `a_rebuild_reads_opening_bindings_before_certifying_a_retirement` and `final_stage_preserves_order_ids_and_bytes_without_lifetime_facts`.

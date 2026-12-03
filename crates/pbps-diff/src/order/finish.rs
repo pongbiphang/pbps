@@ -9,6 +9,7 @@ use pbps_model::operation::{
 use pbps_model::plan_names::{PlanNames, PlanNamesError};
 use pbps_model::resolver::{OrderReason, OrderingProof};
 use pbps_model::{Change, ChangeSet, Finding, ModuleDeps, PlanMode, Text};
+use std::collections::BTreeSet;
 
 pub use super::plan::{Standalone, StandaloneScheduled};
 #[path = "finish/repair.rs"]
@@ -17,7 +18,7 @@ use super::schedule::{Constraint, Schedule};
 use super::shadow::{self, Stage};
 use super::slots;
 use super::{
-    Baseline, Because, CanonicalPlan, Checks, DiffPlan, OrderedPlan, PlanningPlan, Source,
+    Baseline, Because, CanonicalPlan, Checks, DiffPlan, Edge, OrderedPlan, PlanningPlan, Source,
 };
 use super::{lifetime, rebuild};
 
@@ -317,7 +318,7 @@ fn settle<S: Clone>(
     }
     // One value for both checks: the second must not read again.
     let mut evidence = lifetime::OpeningEvidence::new(catalog.opening);
-    let Some(schedule) = check(
+    let Some((schedule, legs)) = check(
         &plan,
         inputs,
         dialect,
@@ -330,7 +331,7 @@ fn settle<S: Clone>(
     else {
         return Ok(plan);
     };
-    let mut plan = repair::apply(schedule, plan, fences)?;
+    let mut plan = repair::apply(schedule, plan, fences, &legs)?;
     check(
         &plan,
         inputs,
@@ -363,7 +364,7 @@ pub(super) fn check<S>(
     fences: &[Fence],
     allow_repair: bool,
     evidence: &mut lifetime::OpeningEvidence<'_>,
-) -> Result<Option<Schedule>, FinishError> {
+) -> Result<Option<(Schedule, BTreeSet<Edge>)>, FinishError> {
     super::plan::reject_pending_rebuild(plan.changes(), false)
         .map_err(FinishError::PendingExpansion)?;
     let owners = PlanOwners::new(
@@ -532,7 +533,7 @@ pub(super) fn check<S>(
             &mut schedule,
             &slots::edges(&slots, catalog.slots, &carried),
         );
-        return Ok(Some(schedule));
+        return Ok(Some((schedule, graph.hints)));
     }
     for edge in stated_edges {
         if edge.before >= edge.after {
@@ -643,7 +644,7 @@ pub fn finish_fixture<D: Dialect + ?Sized>(plan: CanonicalPlan<D>) -> FinishedPl
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::order::{Schedule, Source, propose};
     use pbps_dialect::MinimalDialect;
@@ -759,7 +760,7 @@ mod tests {
         (views(&["consumer", "provider"]), modules)
     }
 
-    fn views(names: &[&str]) -> ChangeSet {
+    pub(in crate::order) fn views(names: &[&str]) -> ChangeSet {
         use pbps_model::{Module, ModuleChange, ModuleId, ModuleKind};
         ChangeSet {
             changes: names
@@ -1210,9 +1211,9 @@ mod tests {
     /// the opening reads. Its bindings come from the default hook, so only
     /// supplied evidence answers.
     #[derive(Default)]
-    struct Stated {
-        steps: Vec<(&'static str, Effects)>,
-        reads: AtomicUsize,
+    pub(in crate::order) struct Stated {
+        pub(in crate::order) steps: Vec<(&'static str, Effects)>,
+        pub(in crate::order) reads: AtomicUsize,
     }
 
     impl Dialect for Stated {
@@ -1257,7 +1258,7 @@ mod tests {
 
         /// Finishes the plan that creates `views`, over a baseline holding the
         /// standing views `app.reader` and `app.input`.
-        fn finish(
+        pub(in crate::order) fn finish(
             &self,
             names: &[&str],
             opening: Option<&OpeningBindings>,
@@ -1388,8 +1389,9 @@ mod tests {
         assert!(matches!(held, FinishError::Lifetime(_)), "{held}");
         assert!(held.to_string().contains("cannot retire"), "{held}");
 
-        // Three writers of one new version: the one with no lifetime fact
-        // cannot hold the other two to their ids.
+        // Three writers of one new version keep their by-id order, which is
+        // mandatory. The legs that reverse it are refused by name, and #3250
+        // redesigns relaxing it.
         let version = view_version("app.provider", Incarnation::Final);
         let writes = |facts: Vec<Lifetime>| Effects {
             lifetimes: facts,
@@ -1407,8 +1409,13 @@ mod tests {
             ],
             ..Default::default()
         };
-        let done = writers.finish(&["end", "plain", "start"], Some(&Default::default()));
-        assert_eq!(done.unwrap(), views(&["plain", "start", "end"]));
+        let error = writers
+            .finish(&["end", "plain", "start"], Some(&Default::default()))
+            .unwrap_err();
+        assert!(matches!(error, FinishError::Cycle(_)), "{error}");
+        let leg =
+            "step 2.0 (app.start) must run before step 0.0 (app.end) because the first starts";
+        assert!(error.to_string().contains(leg), "{error}");
     }
 
     struct UnreadMembership;

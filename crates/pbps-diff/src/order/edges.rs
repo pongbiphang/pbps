@@ -870,51 +870,7 @@ pub(super) fn graph_indexed(
         binding_problem,
     };
     super::membership::extend(&mut result, operations, &effects, &baseline.symbolic);
-    let unordered: Vec<(usize, usize)> = facts
-        .as_ref()
-        .ok()
-        .and_then(Option::as_ref)
-        .map_or_else(Vec::new, |facts| facts.unordered().collect());
-    yield_to_lifetimes(&mut result, operations.len(), &unordered);
     result
-}
-
-/// Drops each by-id write-write edge that would meet a lifetime leg in a
-/// circle. The ids are only a fallback, and a stated lifetime outranks it,
-/// through any number of other steps. A pair no read has ordered yet counts
-/// both ways. By-id edges alone cannot form a circle, so without a lifetime
-/// fact nothing is dropped.
-fn yield_to_lifetimes(graph: &mut Graph, n: usize, unordered: &[(usize, usize)]) {
-    let pairs = || graph.hints.iter().map(|e| (e.before, e.after));
-    if graph.hints.is_empty() && unordered.is_empty() {
-        return;
-    }
-    let both_ways = unordered.iter().flat_map(|&(a, b)| [(a, b), (b, a)]);
-    let arcs = graph.edges.iter().map(|e| (e.before, e.after));
-    let mut component = vec![usize::MAX; n];
-    let groups = super::schedule::components(n, arcs.chain(pairs()).chain(both_ways));
-    for (id, members) in groups.iter().enumerate() {
-        for &member in members {
-            component[member] = id;
-        }
-    }
-    let contested: BTreeSet<usize> = pairs()
-        .chain(unordered.iter().copied())
-        .filter(|&(a, b)| component[a] == component[b])
-        .map(|(a, _)| component[a])
-        .collect();
-    graph.edges.retain(|e| {
-        // Two writes of values or rows decide which data stays. No lifetime
-        // fact speaks for that, so their order never gives way.
-        let object = matches!(
-            &e.because,
-            Because::WriteWrite(Resource::Object(key, _))
-                if !matches!(key, ObjectKey::Row { .. } | ObjectKey::Rows { .. })
-        );
-        !(object
-            && component[e.before] == component[e.after]
-            && contested.contains(&component[e.before]))
-    });
 }
 
 fn out_edge(

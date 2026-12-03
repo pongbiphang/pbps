@@ -573,7 +573,7 @@ impl Schedule {
             let mut declared_only: BTreeSet<(usize, usize)> = BTreeSet::new();
             // For each member of such a component: its first and last member.
             let mut ends: Vec<Option<(usize, usize)>> = vec![None; n];
-            for members in components(n, pairs(&kept)) {
+            for members in components(n, &kept) {
                 if members.len() < 2 {
                     continue;
                 }
@@ -640,7 +640,7 @@ impl Schedule {
                 .copied()
                 .filter(|c| !placed.contains(&c.before) && !placed.contains(&c.after))
                 .collect();
-            let members = components(n, pairs(&left))
+            let members = components(n, &left)
                 .into_iter()
                 .filter(|members| members.len() > 1)
                 .min()
@@ -691,10 +691,6 @@ impl Schedule {
     }
 }
 
-fn pairs<'a>(constraints: &'a [&Constraint]) -> impl Iterator<Item = (usize, usize)> + 'a {
-    constraints.iter().map(|c| (c.before, c.after))
-}
-
 /// Drops from `kept` the guesses between two members of one strongly
 /// connected component, and says whether any was: those that run against the
 /// order given (`after` earlier than `before`) when `backward_only`, else all
@@ -711,7 +707,7 @@ fn drop_guesses(
     dropped: &mut Vec<super::scratch::DroppedGuess>,
 ) -> bool {
     let mut component = vec![usize::MAX; n];
-    let groups = components(n, pairs(kept));
+    let groups = components(n, kept);
     for (id, members) in groups.iter().enumerate() {
         if members.len() > 1 {
             for member in members {
@@ -775,16 +771,13 @@ fn kahn(n: usize, constraints: &[&Constraint], tie: Tie) -> Vec<usize> {
     out
 }
 
-/// The strongly connected components of the (before, after) pairs, each
-/// ascending, in ascending order of their least member (Tarjan's algorithm,
-/// iterative, so a long chain cannot overflow the stack).
-pub(super) fn components(
-    n: usize,
-    pairs: impl IntoIterator<Item = (usize, usize)>,
-) -> Vec<Vec<usize>> {
+/// The strongly connected components of the edges, each ascending, in
+/// ascending order of their least member (Tarjan's algorithm, iterative, so a
+/// long chain cannot overflow the stack).
+fn components(n: usize, constraints: &[&Constraint]) -> Vec<Vec<usize>> {
     let mut outgoing: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for (before, after) in pairs {
-        outgoing[before].push(after);
+    for c in constraints {
+        outgoing[c.before].push(c.after);
     }
     for next in &mut outgoing {
         next.sort_unstable();
