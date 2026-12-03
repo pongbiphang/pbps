@@ -1242,6 +1242,24 @@ pub(crate) fn view(object: &str, sql: &str) -> Result<ViewText, Unread> {
     })
 }
 
+/// Whether the code of `expression` writes `table` as a qualifier, as in
+/// `table.column` or `main.table.column`: a name in any of SQLite's spellings,
+/// `'..'` included, followed by `.`. An expression that cannot be tokenised
+/// counts as qualified, never as clean.
+pub(crate) fn qualifies(expression: &str, table: &str) -> bool {
+    let Ok(toks) = lex(expression, false) else {
+        return true;
+    };
+    toks.windows(2).any(|pair| {
+        let name = match pair[0].class {
+            Class::Word => Some(pair[0].text.to_owned()),
+            Class::Name | Class::Str => lexis::unquote(pair[0].text),
+            Class::Number | Class::Punct => None,
+        };
+        name.is_some_and(|name| ident::same(&name, table)) && Parser::punct_is(Some(pair[1]), '.')
+    })
+}
+
 /// The table the `ON` clause of a trigger's definition names, which is where
 /// SQLite creates it: the rule PostgreSQL's emitter has, read with SQLite's
 /// lexis. It is the first bare `ON` outside every parenthesis: the head is

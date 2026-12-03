@@ -7,15 +7,15 @@
 
 use std::time::{Duration, Instant};
 
-use pbps_db::DbError;
 use pbps_db::catalog::Pulled;
 use pbps_db::sqlite::Connection;
+use pbps_db::{Conn, DbError, Driver};
 use pbps_dialect::Statement;
-use pbps_model::{CheckConstraint, IdsFile, Schema};
+use pbps_model::{ChangeSet, CheckConstraint, IdsFile, Schema};
 
 use super::{
-    About, Detail, Renamed, Resolution, SCRATCH_LIMIT, Unresolved, explain_copy, resolution,
-    scratch, scratch_within,
+    About, Compared, Detail, Renamed, Resolution, SCRATCH_LIMIT, Unresolved, compare, explain_copy,
+    resolution, scratch, scratch_within,
 };
 use crate::TRANSACTION;
 use crate::catalog::introspect;
@@ -1350,4 +1350,232 @@ fn the_resolution_reports_a_trigger_made_again_with_a_stale_name_but_not_in_upda
             None => assert!(new.is_empty(), "{made_again}: {new:?}"),
         }
     }
+}
+
+/// What [`compare`] says of `body`, run on a file made by `setup` as a rebuild
+/// runs it: foreign keys off, "before" and the verdict inside the transaction.
+fn judged(setup: &str, body: &str) -> Compared {
+    let db = file(setup);
+    let mut conn =
+        Conn::create(Driver::Sqlite, db.path().to_str().expect("UTF-8")).expect("the file opens");
+    let mut guard = conn
+        .begin_without_foreign_keys(&TRANSACTION)
+        .expect("begins");
+    let c = guard.conn().sqlite().expect("SQLite");
+    let before = resolution(c).expect("before");
+    c.execute_batch(body)
+        .unwrap_or_else(|e| panic!("{body}: {e}"));
+    let compared = compare(
+        c,
+        &before,
+        &ChangeSet {
+            changes: Vec::new(),
+        },
+    )
+    .expect("after");
+    guard.rollback().expect("rolls back");
+    compared
+}
+
+/// Documented limits of [`compare`], pinned: a change that closes one changes
+/// this test.
+#[test]
+fn documented_limits_of_compare_what_each_setting_of_enforcement_leaves_unsaid() {
+    const KEY_ON_U: &str = "CREATE TABLE p(id integer PRIMARY KEY, u integer, n integer);
+        CREATE UNIQUE INDEX pu ON p(u)";
+    let gone = format!(
+        "{KEY_ON_U}; CREATE TABLE c(a integer REFERENCES gone(id), b integer REFERENCES p(u))"
+    );
+    let mismatched =
+        format!("{KEY_ON_U}; CREATE TABLE c(a integer REFERENCES p(n), b integer REFERENCES p(u))");
+    for (setup, body, said_off, said_on) in [
+        // A parent gone from under a child with no rows.
+        (
+            "CREATE TABLE p(id integer PRIMARY KEY); CREATE TABLE c(p REFERENCES p)",
+            "DROP TABLE p",
+            None,
+            Some("foreign keys of `c`"),
+        ),
+        // A write that reaches such a child through a trigger.
+        (
+            "CREATE TABLE c(p integer REFERENCES gone(id)); CREATE TABLE t(x)",
+            "CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO c(p) VALUES (NULL); END",
+            None,
+            Some("`t (insert)`"),
+        ),
+        // A key broken beside one that had already failed: findings are
+        // compared by table. A parent already gone is such a failure only with
+        // enforcement on, and a mismatch with either setting.
+        (
+            gone.as_str(),
+            "DROP INDEX pu",
+            Some("foreign key mismatch"),
+            None,
+        ),
+        (mismatched.as_str(), "DROP INDEX pu", None, None),
+    ] {
+        let said = |compared: &Compared, expected: Option<&str>| match expected {
+            Some(expected) => compared.broken.len() == 1 && compared.broken[0].contains(expected),
+            None => compared.broken.is_empty(),
+        };
+        let off = judged(setup, body);
+        assert!(said(&off, said_off), "{setup}; {body}: {off:?}");
+
+        let mut db = file(setup);
+        let c = db.connection();
+        let before = resolution(c).expect("before");
+        c.execute_batch(body)
+            .unwrap_or_else(|e| panic!("{body}: {e}"));
+        let nothing = ChangeSet {
+            changes: Vec::new(),
+        };
+        let on = compare(c, &before, &nothing).expect("after");
+        assert!(said(&on, said_on), "{setup}; {body}: {on:?}");
+    }
+}
+
+#[test]
+fn an_orphaned_child_is_reported_though_its_parent_checks_clean() {
+    const SETUP: &str = "CREATE TABLE p(id integer PRIMARY KEY);
+        CREATE TABLE c(p integer REFERENCES p(id));
+        INSERT INTO p VALUES (1), (2); INSERT INTO c VALUES (1), (2)";
+    const LOSE: &str = "DELETE FROM p WHERE id = 2";
+    let broken = judged(SETUP, LOSE).broken;
+    assert_eq!(broken.len(), 1, "{broken:?}");
+    assert!(broken[0].starts_with("1 more row(s)"), "{broken:?}");
+    assert!(broken[0].contains("c(p)"), "{broken:?}");
+
+    // The parent's own check is empty with that row orphaned: it says nothing
+    // about the keys that name it.
+    let mut db = file(SETUP);
+    let c = db.connection();
+    c.execute_batch(&format!("PRAGMA foreign_keys = OFF; {LOSE}"))
+        .expect("orphaned");
+    let check = |table: &str| {
+        c.query(&format!("PRAGMA main.foreign_key_check({table})"), &[])
+            .expect("checked")
+            .len()
+    };
+    assert_eq!((check("p"), check("c")), (0, 1));
+
+    // Negative: unchanged data reports nothing, and an orphan from before is
+    // named as already there and not charged.
+    assert_eq!(judged(SETUP, "SELECT 1"), Compared::default());
+    let older = format!("{SETUP}; PRAGMA foreign_keys = OFF; INSERT INTO c VALUES (9)");
+    let compared = judged(&older, "SELECT 1");
+    assert!(compared.broken.is_empty(), "{compared:?}");
+    assert_eq!(compared.already.len(), 1, "{compared:?}");
+}
+
+#[test]
+fn a_child_key_that_stops_being_a_key_is_reported() {
+    // Enforcement off, so that a key which is already a mismatch can be given
+    // rows.
+    let setup = |references: &str| {
+        format!(
+            "PRAGMA foreign_keys = OFF;
+             CREATE TABLE p(id integer PRIMARY KEY, code integer NOT NULL);
+             CREATE TABLE c(p integer REFERENCES {references});
+             INSERT INTO p VALUES (1, 10); INSERT INTO c VALUES (1)"
+        )
+    };
+    let rebuilt = |columns: &str| {
+        format!(
+            "CREATE TABLE n({columns}); INSERT INTO n SELECT id, code FROM p; DROP TABLE p;
+             ALTER TABLE n RENAME TO p"
+        )
+    };
+    const SAME: &str = "id integer PRIMARY KEY, code integer NOT NULL";
+    const MOVED: &str = "id integer, code integer PRIMARY KEY";
+
+    // A finding, not an error that ends the check.
+    let broken = judged(&setup("p(id)"), &rebuilt(MOVED)).broken;
+    assert_eq!(broken.len(), 1, "{broken:?}");
+    assert!(broken[0].contains("foreign keys of `c`"), "{broken:?}");
+    assert!(broken[0].contains("foreign key mismatch"), "{broken:?}");
+    // A key that names no column follows the primary key to its new column, so
+    // only the rows speak.
+    let broken = judged(&setup("p"), &rebuilt(MOVED)).broken;
+    assert_eq!(broken.len(), 1, "{broken:?}");
+    assert!(broken[0].starts_with("1 more row(s)"), "{broken:?}");
+    // Negative: the key stays, and the untouched child with it.
+    assert_eq!(judged(&setup("p(id)"), &rebuilt(SAME)), Compared::default());
+    // A key that could not be checked before: what shows once it can is noted
+    // and not charged.
+    let compared = judged(&setup("p(code)"), &rebuilt(MOVED));
+    assert!(compared.broken.is_empty(), "{compared:?}");
+    assert_eq!(compared.not_compared.len(), 1, "{compared:?}");
+
+    // Why keys are asked table by table (DEC-2950.23): one such key makes the
+    // unqualified pragma raise instead of answering.
+    let mut db = file(&setup("p(code)"));
+    let error = db
+        .connection()
+        .query("PRAGMA main.foreign_key_check", &[])
+        .expect_err("raises");
+    assert!(
+        error.to_string().contains("foreign key mismatch"),
+        "{error}"
+    );
+}
+
+#[test]
+fn only_what_broke_after_the_snapshot_is_charged() {
+    let mut db = file(
+        "CREATE TABLE t(a integer, b integer); CREATE TABLE gone(a);
+         CREATE VIEW old AS SELECT a FROM gone; DROP TABLE gone;
+         CREATE VIEW kept AS SELECT b FROM t",
+    );
+    let c = db.connection();
+    let before = resolution(c).expect("before");
+    let nothing = ChangeSet {
+        changes: Vec::new(),
+    };
+    let same = compare(c, &before, &nothing).expect("asked");
+    assert!(same.broken.is_empty(), "{same:?}");
+    assert!(same.not_compared.is_empty(), "{same:?}");
+    assert_eq!(same.already.len(), 1, "{same:?}");
+    assert!(same.already[0].contains("`old`"), "{same:?}");
+
+    c.execute_batch("DROP TABLE t; CREATE TABLE t(a integer)")
+        .expect("without b");
+    let after = compare(c, &before, &nothing).expect("asked");
+    assert_eq!(after.already, same.already);
+    assert_eq!(after.broken.len(), 1, "{after:?}");
+    assert!(after.broken[0].contains("`kept`"), "{after:?}");
+}
+
+#[test]
+fn what_failed_under_a_name_the_plan_changed_is_not_charged() {
+    let from = declared_from("CREATE TABLE t(a integer)");
+    let to = declared_from("CREATE TABLE u(b integer)");
+    let plan = pbps_diff::diff(
+        pbps_diff::Side {
+            schema: &from,
+            ids: &ids(&from, &[]),
+        },
+        pbps_diff::Side {
+            schema: &to,
+            ids: &ids(&to, &[("u", "t"), ("u.b", "t.a")]),
+        },
+        &Sqlite::default(),
+        &pbps_model::Hints::default(),
+    )
+    .expect("plans");
+    let mut db = file(
+        "CREATE TABLE p(id integer PRIMARY KEY); CREATE TABLE t(a integer REFERENCES p(id));
+         PRAGMA foreign_keys = OFF; INSERT INTO t VALUES (7)",
+    );
+    let c = db.connection();
+    let before = resolution(c).expect("before");
+    c.execute_batch("ALTER TABLE t RENAME TO u; ALTER TABLE u RENAME COLUMN a TO b")
+        .expect("renamed");
+    let compared = compare(c, &before, &plan).expect("asked");
+    assert!(compared.broken.is_empty(), "{compared:?}");
+    // Negative: a plan that made no rename excuses nothing.
+    let nothing = ChangeSet {
+        changes: Vec::new(),
+    };
+    let unexplained = compare(c, &before, &nothing).expect("asked");
+    assert_eq!(unexplained.broken.len(), 1, "{unexplained:?}");
 }

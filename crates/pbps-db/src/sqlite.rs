@@ -35,13 +35,19 @@
 //!   query of some later step.
 //! - A write-protected file opened for writing silently becomes a read-only
 //!   connection. That is refused: this module opens a database to change it.
+//!
+//! The one transaction that runs with foreign keys off is
+//! [`ForeignKeysOff`] (DEC-2950.22).
 
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use pbps_dialect::TransactionFraming;
 use rusqlite::OpenFlags;
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::types::{Value as DriverValue, ValueRef};
 
 use crate::DbError;
@@ -254,16 +260,20 @@ struct PrepareGuard<'a> {
     conn: &'a mut rusqlite::Connection,
     active: bool,
     restore_dqs: Option<bool>,
+    /// A held connection gets its own authorizer back, not none.
+    held: Option<Arc<AtomicBool>>,
 }
 
 impl PrepareGuard<'_> {
     fn restore(&mut self) -> Result<(), DbError> {
-        let auth = if std::mem::take(&mut self.active) {
+        let auth = if !std::mem::take(&mut self.active) {
+            Ok(())
+        } else if let Some(own) = self.held.take() {
+            hold(self.conn, own)
+        } else {
             self.conn
                 .authorizer(None::<ClearAuth>)
                 .map_err(|e| driver_error(e).context("removing the SQLite authorizer"))
-        } else {
-            Ok(())
         };
         let dqs = self.restore_dqs.take().map_or(Ok(()), |prev| {
             self.conn
@@ -286,10 +296,89 @@ impl Drop for PrepareGuard<'_> {
 ///
 /// `Send` and not `Sync`, as the library's own connection is.
 pub struct Connection {
-    inner: rusqlite::Connection,
+    /// `None` once the connection was closed because the switches of a
+    /// [`ForeignKeysOff`] transaction could not be confirmed restored. Reached
+    /// only through [`Connection::inner`] and [`Connection::inner_mut`], so no
+    /// call can run on a connection left in that state, or on one whose
+    /// guarded transaction has ended.
+    inner: Option<rusqlite::Connection>,
     /// Declared after `inner`, so the database is closed before what is
     /// parked here is dropped.
     parked: Option<Box<dyn std::any::Any + Send>>,
+    /// Set while a [`ForeignKeysOff`] holds the transaction.
+    held: bool,
+    /// Set while the connection runs a statement of its own that a held
+    /// connection's authorizer would refuse ([`Connection::own`]).
+    own: Arc<AtomicBool>,
+}
+
+/// The pragmas that take an argument naming what to read, and set nothing: the
+/// catalog is asked through them inside a guard's transaction, and SQLite
+/// itself asks `quick_check` about a table it adds a checked column to.
+const ASKED_WITH_AN_ARGUMENT: [&str; 7] = [
+    "foreign_key_check",
+    "foreign_key_list",
+    "index_list",
+    "index_xinfo",
+    "quick_check",
+    "table_list",
+    "table_xinfo",
+];
+
+/// Whether SQL on a held connection may not do `action` (DEC-2950.22).
+fn refused_while_held(action: &AuthAction<'_>) -> bool {
+    // `BEGIN`, `COMMIT`, `END` and `ROLLBACK`. A savepoint is not one: none
+    // ends a transaction that `BEGIN` opened, and the ledger is written under
+    // one.
+    matches!(action, AuthAction::Transaction { .. })
+        // A value sets something, some of it while the statement is only
+        // prepared. With none a pragma reads (measured), and the engine's own
+        // modules ask that way.
+        || matches!(
+            action,
+            AuthAction::Pragma {
+                pragma_name,
+                pragma_value: Some(_),
+            } if !ASKED_WITH_AN_ARGUMENT
+                .iter()
+                .any(|asked| pragma_name.eq_ignore_ascii_case(asked))
+        )
+}
+
+/// Installs the authorizer a held connection carries, which SQLite asks while
+/// it prepares a statement, before the statement has done anything.
+fn hold(inner: &mut rusqlite::Connection, own: Arc<AtomicBool>) -> Result<(), DbError> {
+    inner
+        .authorizer(Some(move |context: AuthContext<'_>| {
+            if !own.load(Ordering::Relaxed) && refused_while_held(&context.action) {
+                Authorization::Deny
+            } else {
+                Authorization::Allow
+            }
+        }))
+        .map_err(|e| driver_error(e).context("installing the SQLite authorizer"))
+}
+
+fn closed() -> DbError {
+    DbError::Refused(
+        "this SQLite connection was closed: `foreign_keys` and `legacy_alter_table` could not be \
+         confirmed restored after a transaction that ran with foreign keys off"
+            .into(),
+    )
+}
+
+/// A guard's transaction can end under it: by a rollback, or by a statement
+/// that rolls the whole of it back. Foreign keys are still off then, and a
+/// statement would be committed by itself.
+fn refuse_ended(held: bool, inner: &rusqlite::Connection) -> Result<(), DbError> {
+    if held && inner.is_autocommit() {
+        return Err(DbError::Refused(
+            "the transaction that ran with foreign keys off has already ended; nothing more runs \
+             on this connection until its guard is gone"
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 impl std::fmt::Debug for Connection {
@@ -393,15 +482,29 @@ impl Connection {
             })
             .map_err(|e| driver_error(e).context(format!("reading the schema of {shown}")))?;
         Ok(Self {
-            inner,
+            inner: Some(inner),
             parked: None,
+            held: false,
+            own: Arc::default(),
         })
+    }
+
+    fn inner(&self) -> Result<&rusqlite::Connection, DbError> {
+        let inner = self.inner.as_ref().ok_or_else(closed)?;
+        refuse_ended(self.held, inner)?;
+        Ok(inner)
+    }
+
+    fn inner_mut(&mut self) -> Result<&mut rusqlite::Connection, DbError> {
+        let inner = self.inner.as_mut().ok_or_else(closed)?;
+        refuse_ended(self.held, inner)?;
+        Ok(inner)
     }
 
     /// How long a statement waits for another connection's lock before it
     /// fails with a busy error (extended code 5). Zero means not at all.
     pub fn set_busy_timeout(&self, timeout: Duration) -> Result<(), DbError> {
-        self.inner
+        self.inner()?
             .busy_timeout(timeout)
             .map_err(|e| driver_error(e).context("setting the SQLite busy timeout"))
     }
@@ -409,7 +512,10 @@ impl Connection {
     /// Whether a transaction is open on this connection.
     #[must_use]
     pub fn in_transaction(&self) -> bool {
-        !self.inner.is_autocommit()
+        // A closed connection holds nothing: closing it rolled back.
+        self.inner
+            .as_ref()
+            .is_some_and(|inner| !inner.is_autocommit())
     }
 
     /// The linked library's version, from `sqlite_version()`.
@@ -504,7 +610,7 @@ impl Connection {
     ) -> Result<T, DbError> {
         let own = !self.in_transaction();
         if own {
-            self.inner.execute_batch("BEGIN").map_err(driver_error)?;
+            self.execute_batch("BEGIN")?;
         }
         // The read that takes the lock; a `BEGIN` alone takes none.
         let done = retry_busy(
@@ -516,7 +622,7 @@ impl Connection {
         if own {
             // A read transaction: there is nothing to undo, and a failure to end
             // it cannot replace the answer.
-            let _ = self.inner.execute_batch("ROLLBACK");
+            let _ = self.execute_batch("ROLLBACK");
         }
         done
     }
@@ -531,11 +637,9 @@ impl Connection {
         let mut copy = Self::open_in_memory()?;
         // The copy takes the source's page size by itself (measured, 512 to 65536),
         // and its `max_page_count` counts those pages.
-        copy.inner
-            .execute_batch(&format!("PRAGMA max_page_count = {max_pages}"))
-            .map_err(driver_error)?;
+        copy.execute_batch(&format!("PRAGMA max_page_count = {max_pages}"))?;
         {
-            let backup = Backup::new(&self.inner, &mut copy.inner).map_err(driver_error)?;
+            let backup = Backup::new(self.inner()?, copy.inner_mut()?).map_err(driver_error)?;
             loop {
                 match backup.step(-1) {
                     Ok(StepResult::Done) => break,
@@ -574,9 +678,7 @@ impl Connection {
             )));
         }
         // The bound was for the copy; what a run does to the copy is its own.
-        copy.inner
-            .execute_batch("PRAGMA max_page_count = 4294967294")
-            .map_err(driver_error)?;
+        copy.execute_batch("PRAGMA max_page_count = 4294967294")?;
         Ok(copy)
     }
 
@@ -589,23 +691,25 @@ impl Connection {
         mut authorize: impl FnMut(&AuthEvent) -> Result<(), String> + Send + 'static,
     ) -> Result<PreparedAudit, DbError> {
         use rusqlite::config::DbConfig::SQLITE_DBCONFIG_DQS_DML;
-        use rusqlite::hooks::{AuthAction, Authorization};
+        let held = self.held.then(|| Arc::clone(&self.own));
+        let holding = held.is_some();
         let prev = self
-            .inner
+            .inner()?
             .db_config(SQLITE_DBCONFIG_DQS_DML)
             .map_err(|e| driver_error(e).context("reading SQLite double-quoted string mode"))?;
         let restore_dqs = prev.then_some(prev);
         if prev {
-            self.inner
+            self.inner()?
                 .set_db_config(SQLITE_DBCONFIG_DQS_DML, false)
                 .map_err(|e| {
                     driver_error(e).context("disabling SQLite double-quoted string mode")
                 })?;
         }
         let mut guard = PrepareGuard {
-            conn: &mut self.inner,
+            conn: self.inner_mut()?,
             active: false,
             restore_dqs,
+            held,
         };
         let state = std::sync::Arc::new(std::sync::Mutex::new((Vec::new(), None::<String>)));
         let sink = std::sync::Arc::clone(&state);
@@ -632,7 +736,15 @@ impl Connection {
                 } else {
                     AuthEvent::Other(format!("{:?}", ctx.action))
                 };
-                let decision = authorize(&event);
+                // The one authorizer a connection has: the hold's rule goes on
+                // under this one.
+                let decision =
+                    if holding && refused_while_held(&ctx.action) {
+                        Err("refused while this connection's transaction runs with foreign keys off"
+                        .to_owned())
+                    } else {
+                        authorize(&event)
+                    };
                 let mut lock = sink
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -667,7 +779,7 @@ impl Connection {
 
     /// Runs one or more statements that return no rows.
     pub fn execute_batch(&self, sql: &str) -> Result<(), DbError> {
-        self.inner.execute_batch(sql).map_err(driver_error)
+        self.inner()?.execute_batch(sql).map_err(driver_error)
     }
 
     /// Runs one statement with bound parameters and returns the rows it
@@ -675,7 +787,7 @@ impl Connection {
     /// [`Connection::query`].
     pub fn execute(&self, sql: &str, params: &[Value]) -> Result<u64, DbError> {
         let changed = self
-            .inner
+            .inner()?
             .execute(
                 sql,
                 rusqlite::params_from_iter(params.iter().map(Value::to_driver)),
@@ -686,7 +798,7 @@ impl Connection {
 
     /// Runs one statement with bound parameters and returns every row.
     pub fn query(&self, sql: &str, params: &[Value]) -> Result<Vec<Record>, DbError> {
-        let mut statement = self.inner.prepare(sql).map_err(driver_error)?;
+        let mut statement = self.inner()?.prepare(sql).map_err(driver_error)?;
         let width = statement.column_count();
         let mut rows = statement
             .query(rusqlite::params_from_iter(
@@ -717,7 +829,7 @@ impl Connection {
     /// [`Connection::query`] refuses in a text value.
     pub fn main_database_file(&self) -> Result<Vec<u8>, DbError> {
         let mut statement = self
-            .inner
+            .inner()?
             .prepare("PRAGMA database_list")
             .map_err(driver_error)?;
         let mut rows = statement.query([]).map_err(driver_error)?;
@@ -781,6 +893,27 @@ impl Connection {
     /// into a transaction that silently does not enforce it. A transaction
     /// already open is refused for the same reason.
     pub fn begin(&mut self, framing: &TransactionFraming) -> Result<(), DbError> {
+        self.refuse_held()?;
+        self.begin_with(framing, true)
+    }
+
+    /// The one way a transaction of [`Connection::begin`] or
+    /// [`ForeignKeysOff`] is opened, with foreign key enforcement set as asked
+    /// and read back first.
+    fn begin_with(&self, framing: &TransactionFraming, foreign_keys: bool) -> Result<(), DbError> {
+        self.refuse_open_transaction()?;
+        let inner = self.inner()?;
+        if foreign_keys {
+            enable_foreign_keys(inner)?;
+        } else {
+            set_switch(inner, "foreign_keys", false)?;
+        }
+        inner
+            .execute_batch(&framing.begin)
+            .map_err(|e| driver_error(e).context("opening a SQLite transaction"))
+    }
+
+    fn refuse_open_transaction(&self) -> Result<(), DbError> {
         if self.in_transaction() {
             return Err(DbError::Refused(
                 "a SQLite transaction is already open on this connection; \
@@ -788,16 +921,58 @@ impl Connection {
                     .into(),
             ));
         }
-        enable_foreign_keys(&self.inner)?;
-        self.inner
-            .execute_batch(&framing.begin)
-            .map_err(|e| driver_error(e).context("opening a SQLite transaction"))
+        Ok(())
+    }
+
+    /// A commit or a begin that went around the guard would leave it reporting
+    /// on a transaction that is not the one it opened. A rollback is let
+    /// through: it records nothing, and the guard restores either way.
+    fn refuse_held(&self) -> Result<(), DbError> {
+        if self.held {
+            return Err(DbError::Refused(
+                "this connection's transaction runs with foreign keys off; it is ended \
+                 through its guard"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Runs `work`, the connection's own transaction statements, past a hold.
+    fn own<T>(&self, work: impl FnOnce() -> T) -> T {
+        let was = self.own.swap(true, Ordering::Relaxed);
+        let done = work();
+        self.own.store(was, Ordering::Relaxed);
+        done
+    }
+
+    /// Puts both switches back and reads them. A connection on which that
+    /// cannot be confirmed is closed, which also rolls back whatever is open:
+    /// inside a transaction the foreign key pragma is ignored without an error.
+    fn restore(&mut self) -> Result<(), DbError> {
+        self.held = false;
+        let switched = self.own(|| {
+            self.inner().and_then(|inner| {
+                set_switch(inner, "legacy_alter_table", false)?;
+                set_switch(inner, "foreign_keys", true)
+            })
+        });
+        let restored = switched.and_then(|()| {
+            self.inner_mut()?
+                .authorizer(None::<ClearAuth>)
+                .map_err(|e| driver_error(e).context("removing the SQLite authorizer"))
+        });
+        if restored.is_err() {
+            self.inner = None;
+        }
+        restored
     }
 
     /// Commits, retrying BUSY briefly while the transaction stays open. If
     /// commit fails, the transaction is rolled back here. If rollback leaves
     /// the connection inside the transaction, the error says so.
     pub fn commit(&self, framing: &TransactionFraming) -> Result<(), DbError> {
+        self.refuse_held()?;
         self.commit_within(framing, COMMIT_BUSY_RETRY)
     }
 
@@ -805,12 +980,16 @@ impl Connection {
     /// runner slow to schedule the test's own threads cannot close the window
     /// before the test releases the reader.
     fn commit_within(&self, framing: &TransactionFraming, window: Duration) -> Result<(), DbError> {
-        retry_busy(
-            std::time::Instant::now() + window,
-            || self.in_transaction(),
-            || self.execute_batch(&framing.commit),
-        )
-        .map_err(|error| self.abandon(framing, error.context("committing the SQLite transaction")))
+        self.own(|| {
+            retry_busy(
+                std::time::Instant::now() + window,
+                || self.in_transaction(),
+                || self.execute_batch(&framing.commit),
+            )
+            .map_err(|error| {
+                self.abandon(framing, error.context("committing the SQLite transaction"))
+            })
+        })
     }
 
     /// Rolls back. A rollback that fails because the engine already ended the
@@ -818,9 +997,10 @@ impl Connection {
     /// message must not replace the failure that led here. One that leaves
     /// the connection inside the transaction is.
     pub fn rollback(&mut self, framing: &TransactionFraming) -> Result<(), DbError> {
-        match self.inner.execute_batch(&framing.rollback) {
-            Err(e) if self.in_transaction() => Err(driver_error(e)
-                .context("the rollback failed and the connection is still inside the transaction")),
+        match self.own(|| self.execute_batch(&framing.rollback)) {
+            Err(e) if self.in_transaction() => Err(
+                e.context("the rollback failed and the connection is still inside the transaction")
+            ),
             Ok(()) | Err(_) => Ok(()),
         }
     }
@@ -846,12 +1026,141 @@ impl Connection {
     /// Rolls back after `failure` and returns it. If the rollback leaves the
     /// connection inside the transaction, the failure says so.
     fn abandon(&self, framing: &TransactionFraming, failure: DbError) -> DbError {
-        match self.inner.execute_batch(&framing.rollback) {
+        match self.execute_batch(&framing.rollback) {
             Err(_) if self.in_transaction() => failure
                 .context("the rollback failed and the connection is still inside the transaction"),
             Ok(()) | Err(_) => failure,
         }
     }
+}
+
+/// A transaction with foreign key enforcement off, so that a table can be
+/// dropped and made again (DEC-2950.22). Every way out of it, drop and unwinding
+/// included, restores both switches or closes the connection. Nothing checks
+/// foreign keys on the way out: whoever commits has checked.
+#[must_use = "dropping this rolls the transaction back"]
+pub struct ForeignKeysOff<'a> {
+    conn: &'a mut crate::Conn,
+    framing: TransactionFraming,
+    ended: bool,
+}
+
+/// How a committed [`ForeignKeysOff`] transaction left its connection. Not an
+/// error: the changes are in the database.
+#[derive(Debug)]
+#[must_use]
+pub enum Committed {
+    /// Both switches read back restored.
+    Restored,
+    /// They could not be confirmed, so the connection was closed; why.
+    ConnectionClosed(DbError),
+}
+
+impl<'a> ForeignKeysOff<'a> {
+    pub(crate) fn begin(
+        conn: &'a mut crate::Conn,
+        framing: &TransactionFraming,
+    ) -> Result<Self, DbError> {
+        let sqlite = sqlite_of(conn)?;
+        // Before there is a guard: its drop rolls back and clears `held`, and a
+        // transaction or a guard that is there already is the caller's. A
+        // guard's transaction may have ended while the guard is still held.
+        sqlite.refuse_held()?;
+        sqlite.refuse_open_transaction()?;
+        // From here every failure restores, by the guard's drop.
+        let guard = Self {
+            conn,
+            framing: framing.clone(),
+            ended: false,
+        };
+        let sqlite = sqlite_of(guard.conn)?;
+        set_switch(sqlite.inner()?, "legacy_alter_table", false)?;
+        sqlite.begin_with(framing, false)?;
+        // Only now: the authorizer refuses `BEGIN`, and held with no
+        // transaction open, nothing would run.
+        let own = Arc::clone(&sqlite.own);
+        hold(sqlite.inner_mut()?, own)?;
+        sqlite.held = true;
+        Ok(guard)
+    }
+
+    /// The connection, inside the transaction. SQL on it neither begins nor
+    /// ends a transaction and sets no pragma; and once the transaction has
+    /// ended every statement on it is refused, until the guard is gone.
+    pub fn conn(&mut self) -> &mut crate::Conn {
+        self.conn
+    }
+
+    /// Switches `legacy_alter_table` and reads it back. On, a table rename
+    /// leaves every other object's text alone; it must be off again before any
+    /// rename that is meant to be followed.
+    pub fn set_legacy_alter_table(&mut self, on: bool) -> Result<(), DbError> {
+        let sqlite = sqlite_of(self.conn)?;
+        // Refused, as every statement is, once the transaction has ended.
+        sqlite.own(|| set_switch(sqlite.inner()?, "legacy_alter_table", on))
+    }
+
+    /// Commits as [`Connection::commit`] does, then restores. `Err` means the
+    /// commit failed.
+    pub fn commit(mut self) -> Result<Committed, DbError> {
+        self.ended = true;
+        let sqlite = sqlite_of(self.conn)?;
+        let committed = sqlite.commit_within(&self.framing, COMMIT_BUSY_RETRY);
+        match (committed, sqlite.restore()) {
+            (Ok(()), Ok(())) => Ok(Committed::Restored),
+            (Ok(()), Err(why)) => Ok(Committed::ConnectionClosed(why)),
+            (Err(failure), Ok(())) => Err(failure),
+            (Err(failure), Err(_)) => Err(failure.context(
+                "the connection was closed as well: foreign keys could not be confirmed restored",
+            )),
+        }
+    }
+
+    /// Rolls back, then restores.
+    pub fn rollback(mut self) -> Result<(), DbError> {
+        self.undo()
+    }
+
+    fn undo(&mut self) -> Result<(), DbError> {
+        self.ended = true;
+        let sqlite = sqlite_of(self.conn)?;
+        let rolled_back = sqlite.rollback(&self.framing);
+        let restored = sqlite.restore();
+        rolled_back.and(restored)
+    }
+}
+
+impl Drop for ForeignKeysOff<'_> {
+    fn drop(&mut self) {
+        if !self.ended {
+            // A failure has closed the connection or left nothing open.
+            let _ = self.undo();
+        }
+    }
+}
+
+fn sqlite_of(conn: &mut crate::Conn) -> Result<&mut Connection, DbError> {
+    conn.sqlite().ok_or_else(|| {
+        DbError::Refused("foreign keys are turned off for a transaction on SQLite only".into())
+    })
+}
+
+/// Sets one of the connection's on/off pragmas and reads it back; any other
+/// answer, none included, is an error.
+fn set_switch(inner: &rusqlite::Connection, pragma: &str, on: bool) -> Result<(), DbError> {
+    let value = if on { "ON" } else { "OFF" };
+    let state = inner
+        .execute_batch(&format!("PRAGMA {pragma} = {value}"))
+        .and_then(|()| inner.query_row(&format!("PRAGMA {pragma}"), [], |row| row.get::<_, i64>(0)))
+        .map_err(|e| {
+            driver_error(e).context(format!("setting SQLite `PRAGMA {pragma}` to {value}"))
+        })?;
+    if state != i64::from(on) {
+        return Err(DbError::Refused(format!(
+            "SQLite `PRAGMA {pragma}` reads {state} after being set to {value}"
+        )));
+    }
+    Ok(())
 }
 
 /// Sets `PRAGMA foreign_keys` and reads it back; refuses if it reads anything
@@ -927,6 +1236,8 @@ fn driver_error(error: rusqlite::Error) -> DbError {
 
 #[cfg(test)]
 mod copy_tests;
+#[cfg(test)]
+mod foreign_keys_off_tests;
 
 /// Whether the operating system would let this process write `path`: for a
 /// file, change it; for a directory, create a file in it.
@@ -1411,7 +1722,8 @@ mod tests {
         let statements = Arc::new(AtomicUsize::new(0));
         let observed = Arc::clone(&statements);
         writer
-            .inner
+            .inner_mut()
+            .expect("open")
             .authorizer(Some(move |context: AuthContext<'_>| {
                 if matches!(context.action, AuthAction::Transaction { .. }) {
                     observed.fetch_add(1, Ordering::Relaxed);
@@ -1574,7 +1886,8 @@ mod tests {
         // Negative: double-quoted unknown names fail with SQLite's code rather than
         // falling back to string literals, and the connection's DQS_DML setting is restored.
         let before_dqs = c
-            .inner
+            .inner()
+            .expect("open")
             .db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DQS_DML)
             .expect("dqs before");
         let typo = c
@@ -1585,7 +1898,8 @@ mod tests {
             .expect_err("double-quoted typo refused");
         assert_eq!(typo.server_error_code().as_deref(), Some("1"), "{typo:?}");
         assert_eq!(
-            c.inner
+            c.inner()
+                .expect("open")
                 .db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DQS_DML)
                 .expect("dqs after"),
             before_dqs

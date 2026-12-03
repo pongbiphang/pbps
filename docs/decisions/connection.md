@@ -2900,3 +2900,88 @@ which name the engines to choose or route to them.
 
 No engine's answer, message or order changes. `Absent` of `server_verdict` is
 the one answer that changed, and no shipped engine selects it.
+
+<a id="dec-2950-22"></a>
+
+**DEC-2950.22. A SQLite transaction with foreign keys off is held by a guard
+that restores both switches and reads them back (#2950).** A table rebuild
+drops the old table. With enforcement on, that drop deletes a `CASCADE` child's
+rows, rewrites a `SET NULL` child's and is refused for a child with no action.
+`Conn::begin_without_foreign_keys` turns enforcement off before `BEGIN
+IMMEDIATE`, because inside a transaction the pragma succeeds and changes
+nothing, and returns `ForeignKeysOff`, which borrows the connection until the
+transaction ends. The rebuild also turns `legacy_alter_table` on for its
+rename.
+
+Measured on the bundled library: neither `COMMIT` nor `ROLLBACK`, a rollback to
+a savepoint or an automatic rollback resets either pragma. Left on,
+`legacy_alter_table` makes a later in-place rename leave child keys and views
+naming the old table. So every way out of the guard, drop and unwinding
+included, sets `legacy_alter_table` off and `foreign_keys` on and reads both
+back. The read-back is not ceremony: where a rollback has failed, setting
+`foreign_keys` succeeds and is ignored.
+
+- **A restore that cannot be confirmed closes the connection.** No later call
+  can run with foreign keys off, and closing rolls back what is open. The
+  connection is an `Option` behind one accessor, so a new call site cannot miss
+  the state. A flag beside it would have cost about as many lines and would have
+  left the failed transaction open.
+- **Committed and closed is not an error.** The changes are in the database, and
+  an error would be reported as "nothing was applied".
+- **While the guard holds the transaction, `commit` and `begin` on the
+  connection refuse.** Otherwise a caller that committed around the guard would
+  be told by it that the commit failed.
+- **SQL on a held connection may neither control the transaction nor set a
+  pragma.** The same `COMMIT` or `ROLLBACK` written as SQL, and a pragma that
+  outlives the guard (`query_only`, measured), came back in one review round
+  after another. SQLite's authorizer is asked while a statement is prepared, so
+  a denial leaves nothing in effect and stops a batch there. It denies `BEGIN`,
+  `COMMIT`, `END`, `ROLLBACK` and every pragma given a value, except those whose
+  value names what to read in the catalog. Denying every pragma was rejected:
+  the catalog is asked through them inside the transaction, and full-text and
+  R-tree tables stop working (measured). A pragma with no value changed no
+  setting (measured over `pragma_list`). **Savepoints are allowed:** none ends a
+  transaction that `BEGIN` opened (measured), and the ledger is written under
+  one. The connection's own statements pass by a flag, and `prepare_authorized`,
+  which needs the one authorizer a connection has, applies the rule under its
+  own and puts it back. `ATTACH` is not denied.
+- **Once that transaction has ended, nothing runs until the guard is gone.** A
+  rollback on the connection, or a statement that rolls the whole of it back,
+  leaves the connection committing each statement by itself with foreign keys
+  still off. The refusal is in the one accessor above; a statement that ends the
+  transaction fails, which stops its batch. Leaving this to the caller, to stop
+  at the first failed statement, was rejected: one forgetful caller writes
+  orphans that stay.
+- The guard borrows `Conn` and not the SQLite connection inside it, because
+  apply and the rehearsal run statements and session checks on `Conn`.
+
+<a id="dec-2950-23"></a>
+
+**DEC-2950.23. Foreign keys around a rebuild are asked table by table, by the
+rehearsal's `resolution`, before and after (#2950).** Measured on the bundled
+library: `PRAGMA foreign_key_check` of a parent returns nothing while a child's
+rows are orphaned, because it checks the keys of the table named and not the
+keys that name it. The unqualified pragma raises "foreign key mismatch" on one
+key whose parent columns are not a key, and answers for no table at all.
+`resolution` already asks every table that has a key, one at a time, and
+records a mismatch as that table's finding. `rehearsal::compare` holds the
+rehearsal's sequence around it: only what failed after and not before is the
+plan's. **That is a verdict taken with enforcement on.**
+
+Taken with enforcement off, as it is around a rebuild, it is not reliable.
+Measured on the bundled library, a statement compiled so carries no foreign key
+check and no foreign key action: a parent gone from under a child with no rows,
+and a write that reaches such a child through a trigger, go unsaid. And with
+either setting `new_since` compares a table's findings, not each key's, so a key
+broken beside one that had already failed goes unsaid; with enforcement on a
+parent already gone is such a failure, with it off it is none. Asking the
+catalog for a missing parent beside the compiled write was tried and taken out:
+it made that same failure with enforcement off and hid the next key. Where the
+verdict for a rebuild is taken is #3265.
+
+A verdict over only the rebuilt tables and those whose keys name them was
+rejected: it would be a second implementation of the same question, and
+`resolution` covers its tables.
+
+A limit of `new_since`: orphaned rows are compared by their count for each key,
+not by which rows they are.
