@@ -319,6 +319,18 @@ impl Schedule {
         self.edge(before, after, Source::Guess, reason);
     }
 
+    /// A lifetime leg no pass before the final check has judged: settling
+    /// follows it where that costs nothing, and the proof never records it
+    /// (DEC-2993.13).
+    pub fn hint(&mut self, before: usize, after: usize, reason: OrderReason) {
+        self.hints.insert(Constraint {
+            before,
+            after,
+            source: Source::Guess,
+            reason,
+        });
+    }
+
     /// See [`Keep`].
     pub fn keep(&mut self, before: usize, after: usize, refusal: String) {
         self.keeps.push(Keep {

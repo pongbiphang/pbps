@@ -470,7 +470,13 @@ impl State {
             let (Step::Plan(before), Step::Plan(after)) = (e.before, e.after) else {
                 return Err("an edge to settle names an added step".to_owned());
             };
-            schedule.edge(before, after, e.source, e.reason);
+            // A rule states its lifetime legs as guesses. They stay hints
+            // here too, so the proof records none of them.
+            if e.source == Source::Guess {
+                schedule.hint(before, after, e.reason);
+            } else {
+                schedule.edge(before, after, e.source, e.reason);
+            }
         }
         let changes = ChangeSet {
             changes: std::mem::take(&mut self.changes),
