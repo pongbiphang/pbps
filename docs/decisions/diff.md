@@ -11189,3 +11189,37 @@ Alternative not taken: a connected check against the catalog's dependencies. The
 everything the rule reads, and refuses in the revision a human is editing.
 
 Formats: none. The refusal adds no change kind and no plan field.
+
+<a id="dec-2448-8"></a>
+
+**DEC-2448.8. An expression key under an engine default that stores another type reads as the default (#2448 PR F).**
+
+DEC-1169.2 takes an expression key's type from the index relation's own attribute, on the premise that
+it is the expression's result type. That premise is false for a class with an `opckeytype`: the
+attribute holds the **storage** type, and the catalog keeps the result type nowhere else. Measured on
+16.15 and 18.6, for keys that name no class:
+
+| Expression result | Class the engine chose | Index attribute |
+|---|---|---|
+| `tsvector` | `tsvector_ops` | `gtsvector` |
+| `tsquery` | `tsquery_ops` | `bigint` |
+| `point`, `circle`, `polygon` | `point_ops`, `circle_ops`, `poly_ops` | `box` |
+| a multirange | `multirange_ops` | `anyrange` |
+
+Resolving a default for the storage type then finds none, or another class, so every such index and
+exclusion was left out of a pull, and a declared one never converged.
+
+**Rule.** An expression key also reads as the default when its class is the engine's own
+(`pg_catalog`), is flagged `opcdefault`, and its `opckeytype` is the attribute's type. Every other key
+keeps DEC-1169.2's resolution. The several defaults that store a `box` are told apart by the class the
+index holds, not by the stored type, and `box_ops`, which stores no other type, stays under the old
+rule. No built-in binary cast leads into any of these input types (`pg_cast`), so a key written back
+without a class is built on the class it was read from.
+
+A class of a schema's own stays named even when it stores the same type. A package's default class is
+outside this rule whatever it stores: how such a class is spelled is not settled here (#2765).
+
+Alternative not taken: reading the result type out of `pg_index.indexprs`. The node tree is the
+engine's internal form, and no released function answers "what type does this key return".
+
+Formats: none. The query's answer changes, not its shape.

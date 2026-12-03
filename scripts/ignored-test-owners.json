@@ -1006,6 +1006,8 @@
         "index_brin2449_classes::an_own_brin_index_under_other_class_options_than_its_parents_survives_the_attach",
         "index_gist2448::a_gist_index_and_a_key_collation_round_trip_change_and_replace_through_the_tool",
         "index_gist2448::a_declaration_the_engine_would_refuse_is_refused_by_name_before_it_reaches_it",
+        "index_gist2448::an_expression_key_under_a_default_class_storing_another_type_round_trips",
+        "index_gist2448::a_class_that_is_not_the_engines_default_is_not_read_as_omitted",
         "extensions2447_classes::a_provider_class_is_read_when_its_package_is_managed_and_left_out_by_name_when_not",
         "extensions2447_classes::a_new_index_on_a_provider_class_is_pinned_applied_and_refused_when_the_class_changes::pg16",
         "extensions2447_classes::a_new_index_on_a_provider_class_is_pinned_applied_and_refused_when_the_class_changes::pg18",

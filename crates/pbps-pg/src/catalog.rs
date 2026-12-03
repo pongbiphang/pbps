@@ -1032,9 +1032,14 @@ fn constraints_query() -> String {
 /// rather than passing it as the default — not being able to tell is not the
 /// same as there being nothing to tell.
 ///
-/// An expression key has no column to take a type from; its type is the index
-/// relation's own attribute at that position, which is the expression's result
-/// type, so its default class is resolved the same way (DEC-1169.2).
+/// An expression key has no column to take a type from; the only type the
+/// catalog keeps is the index relation's own attribute at that position. That is
+/// the expression's result type, so its default class is resolved the same way
+/// (DEC-1169.2), **unless the class stores another type** (`opckeytype`): then
+/// the attribute holds the storage type and the result type is gone. There the
+/// class answers for itself: an engine (`pg_catalog`) class that is a default
+/// and whose storage type is the attribute's reads as the default (DEC-2448.8).
+/// A package's class is left to the named route, whatever it stores.
 /// `key_texts` holds each expression key's text as the engine renders it, and
 /// `''` for a column key. An expression's own collation is not in the
 /// catalog, so an expression key under anything but the database default
@@ -1097,6 +1102,8 @@ fn indexes_query() -> String {
                                    OR (oc.opcintype = 'pg_catalog.anyarray'::pg_catalog.regtype
                                        AND EXISTS (SELECT 1 FROM pg_catalog.pg_type el
                                                     WHERE el.oid = st.typelem AND el.typarray = st.oid)))))
+                             OR (i.indkey[k.n - 1] = 0 AND occ.opcdefault
+                                 AND ocn.nspname = 'pg_catalog' AND occ.opckeytype = col.coltype)
                            THEN ''
                            ELSE ocn.nspname || '.' || occ.opcname END
                       ORDER BY k.n), '[]'::pg_catalog.json)
