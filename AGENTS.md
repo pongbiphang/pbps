@@ -100,7 +100,7 @@ Read before changing things:
   - the tests that pin the change or the round's fixes, live ones included
     when it is engine-facing.
   - A change that breaks something it did not touch is found by the PR run
-    or the merge group.
+    or, for the jobs the PR run omits, only by the merge group.
 - A docs-only push runs only the two decision checks.
 - **Sweep before a format version moves.** A PR that moves a format version
   finds every test that derives a version from the current one, the live
@@ -116,7 +116,8 @@ Read before changing things:
     or through the sharded driver (DEC-2357.1).
 - **A local full gate is optional.** Run one to reproduce a merge-group
   failure, or when the change is wide enough that you expect an ejection.
-  The rules from here to the flake register apply only to such a run.
+  The scoping, resume and rerun rules below are for such a run. The flake
+  register's own rules (an open issue, the expiry) hold for every PR.
 - **Scope the full gate by path** (DEC-2859.1). Run
   `python3 scripts/local_gate_scope.py --base origin/master --head HEAD` before
   a full gate.
@@ -255,6 +256,10 @@ Read before changing things:
 - Enqueue with `gh pr merge --merge`. Never pass `--delete-branch`: deleting
   the head before the merge closes the PR and drops it from the queue.
 - A queued PR is not a merged one. Wait for the merge before cleanup.
+- When a merge-group run that tested our head fails and the entry is still
+  queued, read the failing job at once. If the failure is our PR's own
+  defect, take the PR out of the queue yourself, so that it does not hold the
+  entries behind it.
 - If the queue ejects the PR, first identify the failing group ref/SHA and
   queue level/entry, whether that entry was ours, and whether its tested tree
   included our head (DEC-2700.1). **Read the failing job before re-queueing**;
@@ -262,8 +267,6 @@ Read before changing things:
   case it was:
   - Once attributed to our PR, a reproducing failure or a test failing on
     its merits is a real interaction. Rebase and fix it (below); do not re-queue.
-    Take the entry out of the queue yourself when it is still there, so that
-    it does not hold the entries behind it.
   - An infrastructure fault (the engine startup crashes `ci.yml` and
     docs/PITFALLS.md record) is transient. Re-queue.
   - A conflict is a rebase case.

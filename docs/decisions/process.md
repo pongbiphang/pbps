@@ -2537,9 +2537,12 @@ suite, or with `fsync` off as CI runs PostgreSQL. The figures are in
 **DEC-2861.1. The merge group is the gate; a local full gate is optional
 (#2861).** Every push runs the round gate: the two decision checks, the two
 raw-in-messages checks, `fmt`, warning-free `clippy`, and the tests that pin
-the change, live ones included when it is engine-facing. The complete suites
-run in the pull request's run and in the merge group. A local full gate is no
-longer required before ready, before a ready-phase push or before a rebase.
+the change, live ones included when it is engine-facing. The merge group runs
+the complete suites. The pull request's run is a subset: it omits `live`,
+`live-pg`, `resolver` and `release-windows` ([DEC-1835.1](#dec-1835-1)), so for
+an engine-facing change those results are still outstanding when the pull
+request is queued. A local full gate is no longer required before ready, before
+a ready-phase push or before a rebase.
 
 *What it replaces.* DEC-1838.1 and DEC-2415.1 ran the full gate on every head
 that could be queued. A full gate took one to three hours and waited three to
@@ -2560,12 +2563,17 @@ from the merge-group runs created from 2026-11-15 to 2026-12-03:
 | Green on the first entry | 121 (92%) | 82 (93%) |
 | Failed merge-group runs | 12 of 146 | 5 of 97 |
 
-Of the 12: nine merged later with the head unchanged, so they were
-infrastructure or flaky tests that a local gate does not stop (three were
-`test (windows-latest)`, which a Linux gate never runs). Three changed before
-they merged. One was broken by a pull request merged just ahead of it (#3061),
-which no local gate sees. **Two (#2837, #3103) failed live flow tests on their
-own defect, and a local full gate would have caught them: about one and a half
+The 12, by the failed job and step of each run:
+
+| Failures | What failed | A local full gate |
+|---:|---|---|
+| 5 | A service container did not start (`Initialize containers`, `wait for SQL Server`); no test ran (#2916, #3006, #3007, #3029, #3033) | does not stop it |
+| 3 | `test (windows-latest)` (#2960, #3174, #3167); merged later with the head unchanged | runs on Linux and never runs that job |
+| 1 | Compile errors against a pull request merged just ahead (#3061) | sees the branch alone |
+| 1 | A test step of `resolver-mssql` (#3012); merged on the next entry with the head unchanged; its cause was not read | unknown |
+| 2 | Live flow tests failing on the pull request's own defect (#2837, #3103) | **would have caught it** |
+
+**Two confirmed catches, three at most: about one and a half to two and a half
 per hundred pull requests.** Each cost one failed merge-group run of about an
 hour, the rebuild of the entry behind it, and a fix round.
 
