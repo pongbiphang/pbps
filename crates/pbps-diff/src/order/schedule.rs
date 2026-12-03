@@ -478,8 +478,11 @@ impl Schedule {
                 .map(|&i| taken[i].take().expect("a sequence is a permutation"))
                 .collect(),
         };
+        // A fallback the order followed is still no requirement: sealed, it
+        // would become a fence a later stage cannot give up (DEC-2993.13).
         let edges: BTreeSet<OrderEdge> = kept
             .iter()
+            .filter(|c| c.source != Source::Fallback)
             .map(|c| OrderEdge {
                 before: position[c.before],
                 after: position[c.after],
@@ -551,10 +554,14 @@ impl Schedule {
         }
         let mut emitted = kahn(n, &kept, self.tie);
         // Steps wait on one another: give up the guesses that run against the
-        // order given first, and the others only if that is not enough.
-        for backward_only in [true, false] {
-            if emitted.len() < n && drop_guesses(n, &mut kept, backward_only, dropped) {
-                emitted = kahn(n, &kept, self.tie);
+        // order given first, and the others only if that is not enough. A
+        // by-id fallback goes before any other guess, so that it never costs
+        // a lifetime hint (DEC-2993.13).
+        for rank in [Source::Fallback, Source::Guess] {
+            for backward_only in [true, false] {
+                if emitted.len() < n && drop_guesses(n, &mut kept, rank, backward_only, dropped) {
+                    emitted = kahn(n, &kept, self.tie);
+                }
             }
         }
         if emitted.len() < n && !self.strict_declared {
@@ -573,7 +580,7 @@ impl Schedule {
             let mut declared_only: BTreeSet<(usize, usize)> = BTreeSet::new();
             // For each member of such a component: its first and last member.
             let mut ends: Vec<Option<(usize, usize)>> = vec![None; n];
-            for members in components(n, pairs(&kept)) {
+            for members in components(n, &kept) {
                 if members.len() < 2 {
                     continue;
                 }
@@ -640,7 +647,7 @@ impl Schedule {
                 .copied()
                 .filter(|c| !placed.contains(&c.before) && !placed.contains(&c.after))
                 .collect();
-            let members = components(n, pairs(&left))
+            let members = components(n, &left)
                 .into_iter()
                 .filter(|members| members.len() > 1)
                 .min()
@@ -691,27 +698,24 @@ impl Schedule {
     }
 }
 
-fn pairs<'a>(constraints: &'a [&Constraint]) -> impl Iterator<Item = (usize, usize)> + 'a {
-    constraints.iter().map(|c| (c.before, c.after))
-}
-
-/// Drops from `kept` the guesses between two members of one strongly
-/// connected component, and says whether any was: those that run against the
-/// order given (`after` earlier than `before`) when `backward_only`, else all
-/// of them. The order given is one the ordinary route proved valid, and each
-/// cycle has an edge against it, so the first step is the least that can
-/// break a cycle that holds a guess against it and keeps the guesses that
-/// run with it. Each cycle lies inside one component, so after the second
-/// step what is left of them holds no guess (DEC-2389.4). A guess between
-/// components, and one in no cycle, is kept.
+/// Drops from `kept` the guesses of one `rank` between two members of one
+/// strongly connected component, and says whether any was: those that run
+/// against the order given (`after` earlier than `before`) when
+/// `backward_only`, else all of them. The order given is one the ordinary route
+/// proved valid, and each cycle has an edge against it, so the first step is
+/// the least that can break a cycle that holds a guess against it and keeps the
+/// guesses that run with it. Each cycle lies inside one component, so after the
+/// second step of every rank what is left of them holds no guess (DEC-2389.4).
+/// A guess between components, and one in no cycle, is kept.
 fn drop_guesses(
     n: usize,
     kept: &mut Vec<&Constraint>,
+    rank: Source,
     backward_only: bool,
     dropped: &mut Vec<super::scratch::DroppedGuess>,
 ) -> bool {
     let mut component = vec![usize::MAX; n];
-    let groups = components(n, pairs(kept));
+    let groups = components(n, kept);
     for (id, members) in groups.iter().enumerate() {
         if members.len() > 1 {
             for member in members {
@@ -721,7 +725,7 @@ fn drop_guesses(
     }
     let before = kept.len();
     kept.retain(|c| {
-        let keep = c.source != Source::Guess
+        let keep = c.source != rank
             || component[c.before] == usize::MAX
             || component[c.before] != component[c.after]
             || (backward_only && c.after > c.before);
@@ -775,16 +779,13 @@ fn kahn(n: usize, constraints: &[&Constraint], tie: Tie) -> Vec<usize> {
     out
 }
 
-/// The strongly connected components of the (before, after) pairs, each
-/// ascending, in ascending order of their least member (Tarjan's algorithm,
-/// iterative, so a long chain cannot overflow the stack).
-pub(super) fn components(
-    n: usize,
-    pairs: impl IntoIterator<Item = (usize, usize)>,
-) -> Vec<Vec<usize>> {
+/// The strongly connected components of the edges, each ascending, in
+/// ascending order of their least member (Tarjan's algorithm, iterative, so a
+/// long chain cannot overflow the stack).
+fn components(n: usize, constraints: &[&Constraint]) -> Vec<Vec<usize>> {
     let mut outgoing: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for (before, after) in pairs {
-        outgoing[before].push(after);
+    for c in constraints {
+        outgoing[c.before].push(c.after);
     }
     for next in &mut outgoing {
         next.sort_unstable();
@@ -855,7 +856,7 @@ pub fn reason(edge: &Edge, operations: &[Operation]) -> OrderReason {
         Source::Declared | Source::Annotation => OrderReason::Structural,
         // A proposed edge orders a slot's handover (#1957).
         Source::Search => OrderReason::Identity,
-        Source::Inferred => reason(
+        Source::Inferred | Source::Fallback => reason(
             &Edge {
                 source: Source::Lexical,
                 ..edge.clone()
@@ -964,7 +965,11 @@ pub(crate) fn unsettled(graph: &Graph, operations: &[Operation]) -> Vec<Edge> {
         Ok(_) | Err(_) => graph
             .edges
             .iter()
-            .filter(|e| e.source != Source::Declared && e.before >= e.after)
+            // A by-id fallback requires nothing; the replay judges what it
+            // gave way to.
+            .filter(|e| {
+                !matches!(e.source, Source::Declared | Source::Fallback) && e.before >= e.after
+            })
             .cloned()
             .collect(),
     }

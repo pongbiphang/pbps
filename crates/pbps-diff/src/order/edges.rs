@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use pbps_model::operation::{
-    Binding, BindingRead, BindingReadError, ColumnKey, Effects, Incarnation, ObjectKey,
+    Binding, BindingRead, BindingReadError, ColumnKey, Effects, Incarnation, Lifetime, ObjectKey,
     OpeningBindings, Operation, OperationId, Recorded, Requirement, Resource, Snapshot, Version,
     baseline_bindings, baseline_keys, holds_unknown,
 };
@@ -45,6 +45,11 @@ pub enum Source {
     ///
     /// [`Schedule::prefer`]: super::Schedule::prefer
     Guess,
+    /// The id order of two writers of an object some lifetime fact speaks of.
+    /// It is dropped as a guess is, and before any guess: a lifetime leg is
+    /// itself one until the final check. It is no requirement, so the ordering
+    /// proof does not hold it (DEC-2993.13).
+    Fallback,
 }
 
 /// Why an effect edge exists, so a report can say it and a reviewer can check
@@ -554,6 +559,18 @@ pub(super) fn graph_indexed(
         Ok(None) => (BTreeSet::new(), None),
         Err(problem) => (BTreeSet::new(), Some(problem.clone())),
     };
+    // Read before `normalised`, which drops the facts.
+    let named = lifetime_objects(effects);
+    // Whether the id order of two writes of a key may give way. The order of
+    // values and rows decides the data, and the order of columns the table's
+    // shape: no lifetime fact speaks for either.
+    let yields = |key: &ObjectKey| {
+        named.contains(key)
+            && !matches!(
+                key,
+                ObjectKey::Row { .. } | ObjectKey::Rows { .. } | ObjectKey::ColumnOrder(_)
+            )
+    };
     let effects: Vec<Effects> = effects
         .iter()
         .map(|fx| normalised(fx, checks.incarnations))
@@ -594,6 +611,13 @@ pub(super) fn graph_indexed(
                 })
                 .unwrap_or_default();
             let removers = &removers;
+            // A reader of the instance runs before whichever remover runs
+            // first. Where the ids may give way, that can be any of them.
+            let after_reader = if checks.write_write && yields(key) {
+                index.removers.get(key).unwrap_or(&none)
+            } else {
+                removers
+            };
             let rewriters = index.rewriters.get(key).unwrap_or(&none);
             let own_rewrite = rewriters.contains(&b);
             let rewrite_edges = |edge: &mut dyn FnMut(usize, usize, Source, Because)| {
@@ -639,12 +663,11 @@ pub(super) fn graph_indexed(
                                 }
                             }
                         }
-                        (false, true) => {
-                            for &a in removers {
+                        (false, _) => {
+                            for &a in after_reader {
                                 edge(b, a, Source::Effect, Because::Removes(key.clone()));
                             }
                         }
-                        (false, false) => {}
                     }
                     if held(key) == Some(false) && creators.is_empty() {
                         unmet.push(Unmet {
@@ -685,7 +708,7 @@ pub(super) fn graph_indexed(
                             }
                         }
                     }
-                    for &a in removers {
+                    for &a in after_reader {
                         edge(b, a, Source::Effect, Because::Removes(key.clone()));
                     }
                     if held(key) == Some(false) {
@@ -845,11 +868,17 @@ pub(super) fn graph_indexed(
             // The ids a plan's logical order assigned, which is the base order.
             let mut ordered: Vec<usize> = writers.iter().copied().collect();
             ordered.sort_by_key(|&i| operations[i].id());
+            // Marked here and decided by the scheduler, which holds the
+            // constraints a circle would be made of (DEC-2993.13).
+            let source = match resource {
+                Resource::Object(key, _) if yields(key) => Source::Fallback,
+                Resource::Object(..) | Resource::Column(_) => Source::Effect,
+            };
             for pair in ordered.windows(2) {
                 edge(
                     pair[0],
                     pair[1],
-                    Source::Effect,
+                    source,
                     Because::WriteWrite(resource.clone()),
                 );
             }
@@ -870,51 +899,21 @@ pub(super) fn graph_indexed(
         binding_problem,
     };
     super::membership::extend(&mut result, operations, &effects, &baseline.symbolic);
-    let unordered: Vec<(usize, usize)> = facts
-        .as_ref()
-        .ok()
-        .and_then(Option::as_ref)
-        .map_or_else(Vec::new, |facts| facts.unordered().collect());
-    yield_to_lifetimes(&mut result, operations.len(), &unordered);
     result
 }
 
-/// Drops each by-id write-write edge that would meet a lifetime leg in a
-/// circle. The ids are only a fallback, and a stated lifetime outranks it,
-/// through any number of other steps. A pair no read has ordered yet counts
-/// both ways. By-id edges alone cannot form a circle, so without a lifetime
-/// fact nothing is dropped.
-fn yield_to_lifetimes(graph: &mut Graph, n: usize, unordered: &[(usize, usize)]) {
-    let pairs = || graph.hints.iter().map(|e| (e.before, e.after));
-    if graph.hints.is_empty() && unordered.is_empty() {
-        return;
-    }
-    let both_ways = unordered.iter().flat_map(|&(a, b)| [(a, b), (b, a)]);
-    let arcs = graph.edges.iter().map(|e| (e.before, e.after));
-    let mut component = vec![usize::MAX; n];
-    let groups = super::schedule::components(n, arcs.chain(pairs()).chain(both_ways));
-    for (id, members) in groups.iter().enumerate() {
-        for &member in members {
-            component[member] = id;
-        }
-    }
-    let contested: BTreeSet<usize> = pairs()
-        .chain(unordered.iter().copied())
-        .filter(|&(a, b)| component[a] == component[b])
-        .map(|(a, _)| component[a])
-        .collect();
-    graph.edges.retain(|e| {
-        // Two writes of values or rows decide which data stays. No lifetime
-        // fact speaks for that, so their order never gives way.
-        let object = matches!(
-            &e.because,
-            Because::WriteWrite(Resource::Object(key, _))
-                if !matches!(key, ObjectKey::Row { .. } | ObjectKey::Rows { .. })
-        );
-        !(object
-            && component[e.before] == component[e.after]
-            && contested.contains(&component[e.before]))
-    });
+/// Every object a lifetime fact names, a binding's two ends included.
+fn lifetime_objects(effects: &[Effects]) -> BTreeSet<&ObjectKey> {
+    effects
+        .iter()
+        .flat_map(|fx| &fx.lifetimes)
+        .flat_map(|fact| match fact {
+            Lifetime::Starts(v) | Lifetime::Ends(v) | Lifetime::Needs(v) => [Some(v), None],
+            Lifetime::Binds(b) | Lifetime::Unbinds(b) => [Some(&b.consumer), Some(&b.input)],
+        })
+        .flatten()
+        .map(|v| &v.object)
+        .collect()
 }
 
 fn out_edge(

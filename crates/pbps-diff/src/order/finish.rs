@@ -292,7 +292,7 @@ fn stated(source: Source) -> bool {
         | Source::Catalog
         | Source::Execution
         | Source::Search => true,
-        Source::Guess | Source::Inferred | Source::Lexical => false,
+        Source::Guess | Source::Fallback | Source::Inferred | Source::Lexical => false,
     }
 }
 
@@ -509,7 +509,15 @@ pub(super) fn check<S>(
         };
         let mut schedule = Schedule::new(ops.len());
         schedule.final_order(lines);
-        for edge in stated_edges {
+        // The by-id fallbacks hold here unless they close a circle with what
+        // the repair keeps. One the incoming order already runs backward was
+        // given up before, and the region check would refuse it as a leg
+        // (DEC-2993.13).
+        let fallbacks = graph
+            .edges
+            .iter()
+            .filter(|edge| edge.source == Source::Fallback && edge.before < edge.after);
+        for edge in stated_edges.chain(fallbacks) {
             // The effect graph groups module declarations with annotations.
             // The strict final schedule can name them separately in a cycle.
             let source = if matches!(edge.because, Because::Declared) {
@@ -649,7 +657,8 @@ mod tests {
     use pbps_dialect::MinimalDialect;
     use pbps_model::finding::Severity;
     use pbps_model::operation::{
-        Binding, BindingRead, Effects, Facet, Incarnation, Lifetime, ObjectKey, Resource, Version,
+        Binding, BindingRead, Effects, Facet, Incarnation, Lifetime, ObjectKey, Requirement,
+        Resource, Version,
     };
     use pbps_model::resolver::OrderReason;
     use pbps_model::{PlannedChange, RoleChange};
@@ -1262,6 +1271,15 @@ mod tests {
             names: &[&str],
             opening: Option<&OpeningBindings>,
         ) -> Result<ChangeSet, FinishError> {
+            self.finish_behind(names, opening, &[])
+        }
+
+        fn finish_behind(
+            &self,
+            names: &[&str],
+            opening: Option<&OpeningBindings>,
+            fences: &[Fence],
+        ) -> Result<ChangeSet, FinishError> {
             let mut schema = pbps_model::Schema::default();
             for name in ["app.reader", "app.input"] {
                 let standing = views(&["standing"]).changes.remove(0).change;
@@ -1287,7 +1305,7 @@ mod tests {
                 opening,
             };
             let plan = super::super::plan::canonical(propose(views(names)), self).unwrap();
-            connected(plan, inputs, self, catalog, &[]).map(|done| done.changes().clone())
+            connected(plan, inputs, self, catalog, fences).map(|done| done.changes().clone())
         }
     }
 
@@ -1409,6 +1427,158 @@ mod tests {
         };
         let done = writers.finish(&["end", "plain", "start"], Some(&Default::default()));
         assert_eq!(done.unwrap(), views(&["plain", "start", "end"]));
+    }
+
+    fn recorded_table() -> pbps_model::operation::Recorded {
+        let mut ids = pbps_model::IdsFile::default();
+        let name: pbps_model::TableName = "app.one".parse().unwrap();
+        ids.tables.insert("t_aaaaaa".parse().unwrap(), name.clone());
+        let schema = pbps_model::Schema {
+            tables: [(name.clone(), Default::default())].into(),
+            ..Default::default()
+        };
+        let snapshot = Snapshot {
+            schema: &schema,
+            ids: &ids,
+        };
+        let owners = PlanOwners::new(PlanNames::of(&[], &ids).unwrap(), &ids, &ids);
+        let table = pbps_model::operation::base_table_named(&owners, snapshot, &name)
+            .unwrap()
+            .unwrap();
+        let ObjectKey::Table(table) = table.table_key() else {
+            unreachable!()
+        };
+        table
+    }
+
+    #[test]
+    fn column_order_never_yields_to_a_lifetime_leg() {
+        // Both steps write `key`, and a lifetime leg asks for them backwards.
+        let finish = |key: ObjectKey| {
+            let version = Version {
+                object: key.clone(),
+                facet: Facet::Shape,
+                incarnation: Incarnation::Final,
+            };
+            let writes = |fact| Effects {
+                rewrites: vec![Resource::Object(key.clone(), Incarnation::Final)],
+                ..stating(fact)
+            };
+            let dialect = Stated {
+                steps: vec![
+                    ("first", writes(Lifetime::Needs(version.clone()))),
+                    ("second", writes(Lifetime::Starts(version.clone()))),
+                ],
+                ..Default::default()
+            };
+            dialect.finish(&["first", "second"], Some(&Default::default()))
+        };
+        // Reversed, the table's columns would stand in another order.
+        let error = finish(ObjectKey::ColumnOrder(recorded_table())).unwrap_err();
+        assert!(matches!(error, FinishError::Cycle(_)), "{error}");
+        let yielded = finish(ObjectKey::Table(recorded_table())).unwrap();
+        assert_eq!(yielded, views(&["second", "first"]));
+    }
+
+    #[test]
+    fn a_writer_edge_yields_against_the_final_constraints() {
+        let version = view_version("app.provider", Incarnation::Final);
+        let writes = |facts: Vec<Lifetime>| Effects {
+            lifetimes: facts,
+            rewrites: vec![Resource::Object(
+                version.object.clone(),
+                version.incarnation,
+            )],
+            ..Default::default()
+        };
+        let fences = [Fence::Leg {
+            name: "the resolver's retained order",
+            before: 2,
+            after: 0,
+            reason: OrderReason::Binding,
+        }];
+        let a = writes(vec![]);
+        let b = writes(vec![Lifetime::Starts(version.clone())]);
+        let finish = |c: Effects| {
+            let dialect = Stated {
+                steps: vec![("a", a.clone()), ("b", b.clone()), ("c", c)],
+                ..Default::default()
+            };
+            dialect.finish_behind(&["a", "b", "c"], Some(&Default::default()), &fences)
+        };
+        // The by-id edge `a -> b`, the leg `b -> c` and the fence `c -> a`
+        // are a circle only the repair holds whole.
+        let reads = stating(Lifetime::Needs(version.clone()));
+        assert_eq!(finish(reads.clone()).unwrap(), views(&["b", "c", "a"]));
+        // Without that leg there is no circle, and the ids still order the two.
+        assert_eq!(finish(Effects::default()).unwrap(), views(&["c", "a", "b"]));
+
+        // The repaired order, with the ids the steps came with: what gave way
+        // is no finding, while the same edge with no lifetime fact is one.
+        let operations =
+            Operations::of_plan(&views(&["a", "b", "c"]).changes, ModuleEdits::InPlace);
+        let reordered = crate::order::reordered_operations(&operations, &[1, 2, 0]);
+        let verify = |effects: [Effects; 3]| {
+            crate::order::verify::verify(
+                reordered.as_slice(),
+                &effects,
+                &crate::order::Baseline::empty(),
+                &Default::default(),
+            )
+        };
+        assert_eq!(verify([b.clone(), reads, a.clone()]), []);
+        let silent = writes(vec![]);
+        assert!(!verify([silent.clone(), Effects::default(), silent]).is_empty());
+    }
+
+    #[test]
+    fn a_baseline_reader_precedes_every_remover_whose_order_can_yield() {
+        let key = ObjectKey::Module("app.input".parse().unwrap());
+        let version = view_version("app.input", Incarnation::Final);
+        let removes = |facts: Vec<Lifetime>| Effects {
+            lifetimes: facts,
+            removes: vec![Resource::Object(key.clone(), Incarnation::Base)],
+            ..Default::default()
+        };
+        let reader = Effects {
+            requires: vec![Requirement::Is(key.clone(), Incarnation::Base)],
+            ..Default::default()
+        };
+        // The removers the reader is ordered before, by position.
+        let before = |facts: [Vec<Lifetime>; 2]| {
+            let [a, b] = facts.map(&removes);
+            let operations =
+                Operations::of_plan(&views(&["a", "b", "r"]).changes, ModuleEdits::InPlace);
+            crate::order::graph(
+                operations.as_slice(),
+                &[a, b, reader.clone()],
+                &crate::order::Baseline::from_keys([key.clone()]),
+                &Default::default(),
+                crate::order::Checks::ALL,
+            )
+            .edges
+            .iter()
+            .filter(|edge| edge.before == 2)
+            .map(|edge| edge.after)
+            .collect::<Vec<_>>()
+        };
+        let facts = [
+            vec![Lifetime::Needs(version.clone())],
+            vec![Lifetime::Starts(version.clone())],
+        ];
+        assert_eq!(before(facts.clone()), [0, 1]);
+        // With no lifetime fact the lowest id still runs first.
+        assert_eq!(before([vec![], vec![]]), [0]);
+
+        // The leg puts the second remover first, so the reader must not wait
+        // for the first one alone.
+        let [a, b] = facts.map(&removes);
+        let dialect = Stated {
+            steps: vec![("a", a), ("b", b), ("r", reader.clone())],
+            ..Default::default()
+        };
+        let done = dialect.finish(&["a", "b", "r"], Some(&Default::default()));
+        assert_eq!(done.unwrap(), views(&["r", "b", "a"]));
     }
 
     struct UnreadMembership;
