@@ -2596,13 +2596,19 @@ owner takes such an entry out of the queue at once.
 *When a local full gate is still run.* Two cases, each read from the queue and
 none from a forecast:
 
-1. To reproduce a merge-group failure. The run includes the command of the job
-   that failed, whatever the path scope says, since a workflow-only edit can
-   break a live job and scope as `non-live`; where the job cannot be run
-   locally, its CI run on the fixed head is the evidence.
+1. To reproduce a merge-group failure.
 2. On the fixed head, before re-queueing a pull request that left the queue for
    its own defect, ejected or taken out by its owner. The round gate has by
    then been shown not to cover it, and a second failure holds the queue again.
+
+Both runs include the command of the job that failed, whatever the path scope
+says: a workflow-only edit can break a live job and scope as `non-live`, and
+the fixed head has to run the corrected command, not only the reproduction.
+A job that cannot run on the local platform (`release-windows`) has no result
+before re-entry, since the pull request's run omits it; the pull request
+records the failed run and the local checks that did run, and the new merge
+group verifies the fix. The same holds in the round gate for a changed file
+only such a job runs.
 
 A third case was tried and withdrawn: a full gate when the diff touches a "live
 input", defined through `KEEP_FULL` in `scripts/local_gate_scope.py`. Four
