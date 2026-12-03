@@ -206,6 +206,16 @@ fn rebuilt(change: &Change) -> Option<&TableName> {
     }
 }
 
+/// Whether a change's table is `table` to SQLite, which compares identifiers
+/// with ASCII case ignored. Under another spelling it is still that table: such
+/// a change is a part of its rebuild where it follows it, and may not stand
+/// apart from it.
+fn is_of(found: Option<&TableName>, table: &TableName) -> bool {
+    found.is_some_and(|found| {
+        ident::same(&found.schema, &table.schema) && ident::same(&found.name, &table.name)
+    })
+}
+
 /// The position of the rebuild the change at `position` is a part of.
 ///
 /// The walk back is bounded by the run of foldable changes on one table: it
@@ -214,9 +224,9 @@ pub(crate) fn head_of(changes: &[PlannedChange], position: usize) -> Option<usiz
     let table = foldable(&changes[position].change)?;
     for (at, before) in changes[..position].iter().enumerate().rev() {
         if let Some(name) = rebuilt(&before.change) {
-            return (name == table).then_some(at);
+            return is_of(Some(name), table).then_some(at);
         }
-        if foldable(&before.change) != Some(table) {
+        if !is_of(foldable(&before.change), table) {
             return None;
         }
     }
@@ -231,7 +241,7 @@ fn parts<'a>(
 ) -> impl Iterator<Item = &'a PlannedChange> {
     changes[head + 1..]
         .iter()
-        .take_while(move |planned| foldable(&planned.change) == Some(table))
+        .take_while(move |planned| is_of(foldable(&planned.change), table))
 }
 
 /// The one row requirement of a rebuild: those of its parts, checked before its
@@ -246,7 +256,10 @@ pub(crate) fn guard(
     let mut merged: Option<DropGuard> = None;
     let own = std::iter::once(&changes[head]).chain(parts(changes, head, name));
     for guard in own.filter_map(|planned| planned.drop_guard.as_ref()) {
-        if guard.table_uid != *uid || guard.table != *name || guard.detach_from.is_some() {
+        if guard.table_uid != *uid
+            || !is_of(Some(&guard.table), name)
+            || guard.detach_from.is_some()
+        {
             return Err(invalid(format!(
                 "a row requirement among the changes of the rebuild of `{}` names another table",
                 name.shown()
@@ -274,7 +287,7 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
     let shown = name.shown();
     if changes
         .iter()
-        .filter(|planned| rebuilt(&planned.change) == Some(name))
+        .filter(|planned| is_of(rebuilt(&planned.change), name))
         .count()
         > 1
     {
@@ -287,7 +300,7 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
     if changes
         .iter()
         .enumerate()
-        .any(|(at, planned)| !(head..end).contains(&at) && foldable(&planned.change) == Some(name))
+        .any(|(at, planned)| !(head..end).contains(&at) && is_of(foldable(&planned.change), name))
     {
         return Err(invalid(format!(
             "a change of `{shown}` stands apart from the rebuild of that table; the changes a \

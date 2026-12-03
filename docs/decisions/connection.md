@@ -2999,7 +2999,9 @@ their own risk classes stand. A change of a rebuilt table a rebuild can perform
 that stands anywhere else is refused by the emitter, as is a table rebuilt twice
 in one plan; the rebuild reads the plan for both, so no other change does. A
 rename is no part: it runs before, and the copy finds the values under the new
-name.
+name. A table is the same table here as to SQLite, ASCII case ignored: a change
+under another spelling is a part where it follows its rebuild, and is refused
+where it stands apart, as is a second rebuild.
 
 Folding the changes into the rebuild's own payload was rejected. Every consumer
 that matches a change would stop seeing them, and one that misses does so

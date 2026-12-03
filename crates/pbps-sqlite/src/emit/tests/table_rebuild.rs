@@ -812,3 +812,69 @@ fn only_unflagged(before: &Table, after: &Table, plain: PlannedChange, flagged: 
     let words = refused(&[rebuild(before, after), flagged.clone()]);
     assert!(words.contains("does not fit"), "{words}: {flagged:?}");
 }
+
+/// SQLite compares table names with ASCII case ignored, so a change under
+/// another spelling is a change of the same table.
+#[test]
+fn a_table_under_another_spelling_is_the_same_table() {
+    let before = table(&[("a", col("text")), ("b", col("text"))]);
+    let mut after = before.clone();
+    after.columns["a"] = col("integer");
+    after.columns.shift_remove("b");
+    let head = rebuild(&before, &after);
+    let part = retype("a", "text", "integer");
+
+    let mut again = head.clone();
+    if let Change::Table(TableChange::RebuildTable { name, .. }) = &mut again.change {
+        *name = tn("T");
+    }
+    let sound = [head.clone(), part.clone(), drop_column("b")];
+    let why = counted(
+        &[&sound[..], &[rebuild_other(), again]].concat(),
+        PlanMode::Transactional,
+    )
+    .expect_err("twice");
+    assert!(why.to_string().contains("twice"), "{why}");
+
+    let apart = add_check("T", "k", "a > 0");
+    for changes in [
+        [&[apart.clone()][..], &sound].concat(),
+        [&sound[..], &[rebuild_other(), apart]].concat(),
+    ] {
+        let why = counted(&changes, PlanMode::Transactional).expect_err("apart");
+        assert!(why.to_string().contains("stands apart"), "{why}");
+    }
+
+    // Directly behind its rebuild it is a part, and its row requirement is the
+    // rebuild's.
+    let requirement = DropRequirement {
+        table_uid: uid(UidKind::Table, "t"),
+        predicate: "b IS NULL".into(),
+        required_at: "2026-12-04".into(),
+        operator: "reviewer".into(),
+    };
+    let mut spelled = drop_column("b");
+    if let Change::Column(ColumnChange::DropColumn { column, .. }) = &mut spelled.change {
+        column.table = tn("T");
+    }
+    spelled.drop_guard = Some(DropGuard {
+        table_uid: uid(UidKind::Table, "t"),
+        table: tn("T"),
+        detach_from: None,
+        requirements: [(uid(UidKind::Column, "b"), requirement)].into(),
+    });
+    let changes = [head, part, spelled];
+    let d = Sqlite::default();
+    let counts: Vec<usize> = (0..changes.len())
+        .map(|position| {
+            d.statement_count_in(&changes, position, PlanMode::Transactional)
+                .expect("counted")
+        })
+        .collect();
+    assert_eq!(counts, [6, 0, 0]);
+    let out = emitted(&changes).expect("emits");
+    assert_eq!(
+        out[0].drop_guard.as_ref().map(|g| g.requirements.len()),
+        Some(1)
+    );
+}
