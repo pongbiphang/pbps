@@ -2930,15 +2930,28 @@ back. The read-back is not ceremony: where a rollback has failed, setting
   an error would be reported as "nothing was applied".
 - **While the guard holds the transaction, `commit` and `begin` on the
   connection refuse.** Otherwise a caller that committed around the guard would
-  be told by it that the commit failed. A `COMMIT` written as SQL is not
-  stopped.
+  be told by it that the commit failed.
+- **SQL on a held connection may neither control the transaction nor set a
+  pragma.** The same `COMMIT` or `ROLLBACK` written as SQL, and a pragma that
+  outlives the guard (`query_only`, measured), came back in one review round
+  after another. SQLite's authorizer is asked while a statement is prepared, so
+  a denial leaves nothing in effect and stops a batch there. It denies `BEGIN`,
+  `COMMIT`, `END`, `ROLLBACK` and every pragma given a value, except those whose
+  value names what to read in the catalog. Denying every pragma was rejected:
+  the catalog is asked through them inside the transaction, and full-text and
+  R-tree tables stop working (measured). A pragma with no value changed no
+  setting (measured over `pragma_list`). **Savepoints are allowed:** none ends a
+  transaction that `BEGIN` opened (measured), and the ledger is written under
+  one. The connection's own statements pass by a flag, and `prepare_authorized`,
+  which needs the one authorizer a connection has, applies the rule under its
+  own and puts it back. `ATTACH` is not denied.
 - **Once that transaction has ended, nothing runs until the guard is gone.** A
-  rollback, a statement that rolls the whole of it back or a `COMMIT` written as
-  SQL leaves the connection committing each statement by itself with foreign
-  keys still off. The refusal is in the one accessor above, and a batch is run
-  statement by statement so that it stops at the one that ended it. Leaving this
-  to the caller, to stop at the first failed statement, was rejected: one
-  forgetful caller writes orphans that stay.
+  rollback on the connection, or a statement that rolls the whole of it back,
+  leaves the connection committing each statement by itself with foreign keys
+  still off. The refusal is in the one accessor above; a statement that ends the
+  transaction fails, which stops its batch. Leaving this to the caller, to stop
+  at the first failed statement, was rejected: one forgetful caller writes
+  orphans that stay.
 - The guard borrows `Conn` and not the SQLite connection inside it, because
   apply and the rehearsal run statements and session checks on `Conn`.
 
@@ -2952,18 +2965,19 @@ keys that name it. The unqualified pragma raises "foreign key mismatch" on one
 key whose parent columns are not a key, and answers for no table at all.
 `resolution` already asks every table that has a key, one at a time, and
 records a mismatch as that table's finding. `rehearsal::compare` holds the
-sequence around it for the rehearsal and for an apply: only what failed after
-and not before is the plan's.
+rehearsal's sequence around it: only what failed after and not before is the
+plan's. **That is a verdict taken with enforcement on.**
 
-The same sequence does not give the same verdict with enforcement off, as it is
-around a rebuild. Measured on the bundled library, a statement compiled so
-carries no foreign key check and no foreign key action. So such a verdict does
-not see what the engine refuses only when it compiles a write with enforcement
-on. A key whose parent table is gone is asked of the catalog, and a key the
-engine cannot check fails `foreign_key_check` either way; a write that reaches
-such a child, or its parent, through a trigger is not seen, and neither is one a
-foreign key action would make. The rehearsal judges its copy with enforcement
-on today.
+Taken with enforcement off, as it is around a rebuild, it is not reliable.
+Measured on the bundled library, a statement compiled so carries no foreign key
+check and no foreign key action: a parent gone from under a child with no rows,
+and a write that reaches such a child through a trigger, go unsaid. And with
+either setting `new_since` compares a table's findings, not each key's, so a key
+broken beside one that had already failed goes unsaid; with enforcement on a
+parent already gone is such a failure, with it off it is none. Asking the
+catalog for a missing parent beside the compiled write was tried and taken out:
+it made that same failure with enforcement off and hid the next key. Where the
+verdict for a rebuild is taken is #3265.
 
 A verdict over only the rebuilt tables and those whose keys name them was
 rejected: it would be a second implementation of the same question, and

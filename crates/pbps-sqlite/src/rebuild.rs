@@ -4,6 +4,11 @@
 //! A rebuild writes the table again from the model, so whatever the stored text
 //! holds that the model does not would be gone, with no error. [`unrestatable`]
 //! names it, so that a caller can refuse the rebuild by name instead.
+//!
+//! **The list holds the reasons known by name. It is not a proof that the
+//! stored text can be written back**: an empty list says that none of them was
+//! found. The proof, comparing what the rebuild would write with the stored
+//! text, belongs with the code that writes it.
 
 use pbps_db::DbError;
 use pbps_db::sqlite::Connection;
@@ -12,7 +17,8 @@ use pbps_model::{Table, TableName};
 use crate::catalog::facts::Facts;
 use crate::catalog::text::{self, Kind, Marker, Place, TableText, Target};
 use crate::catalog::{assemble_with_left_out, joined, read_raw};
-use crate::{ident, types};
+use crate::pragma::{self, table_list};
+use crate::{ident, names, types};
 
 /// Something of a table that a rebuild could not write again, and why. Names
 /// are as the file has them, unescaped.
@@ -77,9 +83,10 @@ pub enum Reason {
 
 /// What of the table `table` of `main` a rebuild could not restate, from the
 /// stored text, the engine's indexes and the reader's own decisions. Three answers: an error where
-/// the database cannot be read, `None` where it holds no such table (the
-/// ledger's tables and views are not tables here), and a list, empty for a
-/// table that can be written again whole.
+/// the database cannot be read, `None` where `main` lists no such table (the
+/// ledger's tables, views, indexes and triggers are not tables here, and
+/// neither is `sqlite_master`, the other name of `sqlite_schema`), and a list,
+/// empty where none of the reasons applies.
 ///
 /// The list is what the rebuild cannot write back as stored. Which reasons
 /// refuse is the caller's to decide: [`Reason::ImplicitReference`] is a loss
@@ -99,7 +106,7 @@ pub fn unrestatable(c: &Connection, table: &str) -> Result<Option<Vec<Unrestatab
             .map(String::as_str)
             .find(|name| ident::same(name, table))
     }) else {
-        return Ok(None);
+        return unread(c, table);
     };
     let (pulled, left_out) = assemble_with_left_out(&raw);
     let mut found = Vec::new();
@@ -125,6 +132,31 @@ pub fn unrestatable(c: &Connection, table: &str) -> Result<Option<Vec<Unrestatab
         found.extend(rowid_moved(&stored.facts, read));
     }
     Ok(Some(found))
+}
+
+/// The answer for a name the reader does not so much as list. SQLite's own
+/// tables and a virtual table's shadow tables are there, which is not absent.
+fn unread(c: &Connection, table: &str) -> Result<Option<Vec<Unrestatable>>, DbError> {
+    for relation in pragma::tables(c)? {
+        let name = relation.text(table_list::NAME)?;
+        let kind = relation.text(table_list::KIND)?;
+        if !ident::same(name, table)
+            || kind == "view"
+            || (kind == "table" && names::is_ledger(name))
+        {
+            continue;
+        }
+        let why = if kind == "shadow" {
+            "a shadow table of a virtual table"
+        } else {
+            "one of SQLite's own tables"
+        };
+        return Ok(Some(vec![Unrestatable {
+            object: Object::Table(name.to_owned()),
+            reason: Reason::NotRead(why.to_owned()),
+        }]));
+    }
+    Ok(None)
 }
 
 /// The key of `read`, what the reader holds, where it would be the rowid and

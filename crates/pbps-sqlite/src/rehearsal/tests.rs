@@ -1377,55 +1377,60 @@ fn judged(setup: &str, body: &str) -> Compared {
     compared
 }
 
-/// A limit, pinned: a change that closes it changes this test.
+/// Documented limits of [`compare`], pinned: a change that closes one changes
+/// this test.
 #[test]
-fn a_write_the_engine_refuses_only_with_enforcement_on_is_not_seen_with_it_off() {
-    const ADD: &str = "CREATE TRIGGER g AFTER INSERT ON t BEGIN";
-    for (setup, body, lines_off) in [
+fn documented_limits_of_compare_what_each_setting_of_enforcement_leaves_unsaid() {
+    const KEY_ON_U: &str = "CREATE TABLE p(id integer PRIMARY KEY, u integer, n integer);
+        CREATE UNIQUE INDEX pu ON p(u)";
+    let gone = format!(
+        "{KEY_ON_U}; CREATE TABLE c(a integer REFERENCES gone(id), b integer REFERENCES p(u))"
+    );
+    let mismatched =
+        format!("{KEY_ON_U}; CREATE TABLE c(a integer REFERENCES p(n), b integer REFERENCES p(u))");
+    for (setup, body, said_off, said_on) in [
+        // A parent gone from under a child with no rows.
+        (
+            "CREATE TABLE p(id integer PRIMARY KEY); CREATE TABLE c(p REFERENCES p)",
+            "DROP TABLE p",
+            None,
+            Some("foreign keys of `c`"),
+        ),
+        // A write that reaches such a child through a trigger.
         (
             "CREATE TABLE c(p integer REFERENCES gone(id)); CREATE TABLE t(x)",
-            "INSERT INTO c(p) VALUES (NULL); END",
-            0,
+            "CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO c(p) VALUES (NULL); END",
+            None,
+            Some("`t (insert)`"),
         ),
+        // A key broken beside one that had already failed: findings are
+        // compared by table. A parent already gone is such a failure only with
+        // enforcement on, and a mismatch with either setting.
         (
-            "CREATE TABLE p(id integer); CREATE TABLE c(p integer REFERENCES p(id));
-             CREATE TABLE t(x)",
-            "DELETE FROM p; END",
-            0,
+            gone.as_str(),
+            "DROP INDEX pu",
+            Some("foreign key mismatch"),
+            None,
         ),
-        // The cascade's own trigger is asked directly either way.
-        (
-            "CREATE TABLE p(id integer PRIMARY KEY);
-             CREATE TABLE c(p integer REFERENCES p(id) ON DELETE CASCADE);
-             CREATE TABLE log(x); CREATE TABLE t(x);
-             CREATE TRIGGER h AFTER DELETE ON c BEGIN INSERT INTO log VALUES (1); END",
-            "DELETE FROM p; END; DROP TABLE log",
-            1,
-        ),
+        (mismatched.as_str(), "DROP INDEX pu", None, None),
     ] {
-        let body = format!("{ADD} {body}");
-        let through_t = |compared: &Compared| {
-            let broken = &compared.broken;
-            broken
-                .iter()
-                .filter(|line| line.contains("`t (insert)`"))
-                .count()
+        let said = |compared: &Compared, expected: Option<&str>| match expected {
+            Some(expected) => compared.broken.len() == 1 && compared.broken[0].contains(expected),
+            None => compared.broken.is_empty(),
         };
-        let off = judged(setup, &body);
-        assert_eq!(through_t(&off), 0, "{body}: {off:?}");
-        assert_eq!(off.broken.len(), lines_off, "{body}: {off:?}");
+        let off = judged(setup, body);
+        assert!(said(&off, said_off), "{setup}; {body}: {off:?}");
 
         let mut db = file(setup);
         let c = db.connection();
         let before = resolution(c).expect("before");
-        c.execute_batch(&body)
+        c.execute_batch(body)
             .unwrap_or_else(|e| panic!("{body}: {e}"));
         let nothing = ChangeSet {
             changes: Vec::new(),
         };
         let on = compare(c, &before, &nothing).expect("after");
-        assert_eq!(through_t(&on), 1, "{body}: {on:?}");
-        assert_eq!(on.broken.len(), lines_off + 1, "{body}: {on:?}");
+        assert!(said(&on, said_on), "{setup}; {body}: {on:?}");
     }
 }
 
@@ -1477,8 +1482,7 @@ fn a_child_key_that_stops_being_a_key_is_reported() {
     let rebuilt = |columns: &str| {
         format!(
             "CREATE TABLE n({columns}); INSERT INTO n SELECT id, code FROM p; DROP TABLE p;
-             PRAGMA legacy_alter_table = ON; ALTER TABLE n RENAME TO p;
-             PRAGMA legacy_alter_table = OFF"
+             ALTER TABLE n RENAME TO p"
         )
     };
     const SAME: &str = "id integer PRIMARY KEY, code integer NOT NULL";
@@ -1513,36 +1517,6 @@ fn a_child_key_that_stops_being_a_key_is_reported() {
         error.to_string().contains("foreign key mismatch"),
         "{error}"
     );
-}
-
-#[test]
-fn a_parent_that_is_gone_is_reported_with_enforcement_off_though_no_row_says_so() {
-    const SETUP: &str = "CREATE TABLE p(id integer PRIMARY KEY); CREATE TABLE c(p REFERENCES p)";
-    let broken = judged(SETUP, "DROP TABLE p").broken;
-    assert_eq!(broken.len(), 1, "{broken:?}");
-    assert!(
-        broken[0].contains("`c`") && broken[0].contains("no such table: main.p"),
-        "{broken:?}"
-    );
-
-    // With enforcement on the engine says it, once, and the two are the same.
-    let mut db = file(SETUP);
-    let c = db.connection();
-    c.execute_batch("PRAGMA foreign_keys = OFF; DROP TABLE p")
-        .expect("dropped");
-    let off = resolution(c).expect("off").failing();
-    c.execute_batch("PRAGMA foreign_keys = ON").expect("on");
-    assert_eq!(resolution(c).expect("on").failing(), off);
-    assert_eq!(off.len(), 1, "{off:?}");
-
-    // Negative: one gone before the plan is not charged to it, and a parent
-    // spelled in another case is there.
-    let older = format!("{SETUP}; PRAGMA foreign_keys = OFF; DROP TABLE p");
-    let compared = judged(&older, "SELECT 1");
-    assert!(compared.broken.is_empty(), "{compared:?}");
-    assert_eq!(compared.already, off);
-    let cased = "CREATE TABLE P(id integer PRIMARY KEY); CREATE TABLE c(p REFERENCES p)";
-    assert_eq!(judged(cased, "SELECT 1"), Compared::default());
 }
 
 #[test]

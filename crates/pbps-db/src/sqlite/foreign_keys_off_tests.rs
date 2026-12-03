@@ -107,7 +107,13 @@ fn nothing_runs_once_the_guarded_transaction_has_ended() {
                     .expect_err("a duplicate");
                 db(guard.conn()).execute_batch(write)
             }
-            _ => db(guard.conn()).execute_batch(&format!("ROLLBACK; {write}")),
+            _ => {
+                // The failing statement stops its batch: nothing after it runs.
+                db(guard.conn())
+                    .execute_batch(&format!("INSERT OR ROLLBACK INTO t VALUES (1); {write}"))
+                    .expect_err("a duplicate");
+                db(guard.conn()).execute_batch(write)
+            }
         };
         assert!(refused(refusal).contains("already ended"), "{end}");
         let c = db(guard.conn());
@@ -129,6 +135,68 @@ fn nothing_runs_once_the_guarded_transaction_has_ended() {
         assert_eq!(number(&mut conn, "SELECT count(*) FROM t"), 1, "{end}");
         run(&mut conn, write);
     }
+}
+
+#[test]
+fn sql_on_a_held_connection_neither_ends_a_transaction_nor_sets_a_pragma() {
+    let (_dir, mut conn) = created("CREATE TABLE t(a)");
+    let mut guard = conn.begin_without_foreign_keys(&IMMEDIATE).expect("begins");
+    for sql in [
+        "COMMIT",
+        "END",
+        "ROLLBACK",
+        "BEGIN",
+        "ROLLBACK; INSERT INTO t VALUES (9)",
+        "PRAGMA query_only = ON",
+        "PRAGMA main.Query_Only(1)",
+        "PRAGMA foreign_keys = ON",
+        "PRAGMA legacy_alter_table = ON",
+        "PRAGMA writable_schema = ON",
+    ] {
+        let c = db(guard.conn());
+        for error in [
+            c.execute_batch(sql).expect_err(sql),
+            c.query(sql, &[]).map(drop).expect_err(sql),
+        ] {
+            assert_eq!(
+                error.server_error_code().as_deref(),
+                Some("23"),
+                "{sql}: {error}"
+            );
+        }
+        // Refused while prepared: nothing of it is in effect.
+        assert!(c.in_transaction(), "{sql}");
+        assert_eq!(switches(guard.conn()), (0, 0), "{sql}");
+        assert_eq!(number(guard.conn(), "PRAGMA query_only"), 0, "{sql}");
+        assert_eq!(number(guard.conn(), "SELECT count(*) FROM t"), 0, "{sql}");
+    }
+    // Under another authorizer the rule still holds, and it is there after.
+    let c = db(guard.conn());
+    let asked = c.prepare_authorized("PRAGMA query_only = ON", |_| Ok(()));
+    assert!(refused(asked).contains("foreign keys off"));
+    assert_eq!(number(guard.conn(), "PRAGMA query_only"), 0);
+    db(guard.conn())
+        .execute_batch("COMMIT")
+        .expect_err("still held");
+
+    // Negative: DDL and DML run, savepoints too, and so does what only reads,
+    // the engine's own modules' questions included.
+    run(
+        guard.conn(),
+        "SAVEPOINT s; CREATE TABLE u(x); CREATE INDEX i ON u(x);
+         ALTER TABLE u RENAME TO v; INSERT INTO t VALUES (1); RELEASE s;
+         SAVEPOINT s; INSERT INTO t VALUES (2); ROLLBACK TO s; RELEASE s;
+         CREATE VIRTUAL TABLE f USING fts5(body); CREATE VIRTUAL TABLE r USING rtree(id, a, b);
+         SELECT * FROM f WHERE f MATCH 'x'; SELECT * FROM pragma_table_xinfo('t');
+         PRAGMA main.table_xinfo(t); PRAGMA main.index_list(v); PRAGMA main.foreign_key_check(t)",
+    );
+    assert!(matches!(guard.commit(), Ok(Committed::Restored)));
+    assert_eq!(number(&mut conn, "SELECT count(*) FROM t"), 1);
+    // And once the guard is gone the connection is as it was.
+    run(
+        &mut conn,
+        "BEGIN; PRAGMA query_only = ON; COMMIT; PRAGMA query_only = OFF",
+    );
 }
 
 #[test]
@@ -174,11 +242,9 @@ fn a_parent_can_be_dropped_without_touching_its_children() {
 #[test]
 fn the_foreign_key_pragma_is_ignored_inside_the_transaction() {
     let (_dir, mut conn) = created("CREATE TABLE t(a)");
-    let mut guard = conn.begin_without_foreign_keys(&IMMEDIATE).expect("begins");
-    assert_eq!(switches(guard.conn()), (0, 0));
-    run(guard.conn(), "PRAGMA foreign_keys = ON");
-    assert_eq!(switches(guard.conn()), (0, 0));
-    guard.rollback().expect("rolls back");
+    run(&mut conn, "BEGIN; PRAGMA foreign_keys = OFF");
+    assert_eq!(switches(&mut conn), (1, 0));
+    run(&mut conn, "ROLLBACK");
 
     // Negative: outside one it takes.
     run(&mut conn, "PRAGMA foreign_keys = OFF");

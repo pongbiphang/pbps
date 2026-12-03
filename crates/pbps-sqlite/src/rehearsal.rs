@@ -274,13 +274,6 @@ pub fn resolution(scratch: &Connection) -> Result<Resolution, DbError> {
         }
     }
     triggers(scratch, &broken_views, &mut found)?;
-    // Every kind of relation: a parent that is a view or a virtual table is
-    // there, and the engine has its own words for it.
-    // Folded once, as SQLite compares names: every key's parent is looked up.
-    let relations = pragma::tables(scratch)?
-        .iter()
-        .map(|relation| Ok(relation.text(table_list::NAME)?.to_ascii_lowercase()))
-        .collect::<Result<std::collections::BTreeSet<_>, DbError>>()?;
     // Asked table by table: a key the engine cannot check (a parent column that
     // is no key) fails the whole pragma, and one answer for the database would
     // hide a second such table behind the first.
@@ -292,10 +285,7 @@ pub fn resolution(scratch: &Connection) -> Result<Resolution, DbError> {
         // One answer for a table with a key: its check, and a write compiled
         // for it, on that condition alone. A check with no child row has
         // nothing to look a parent up for, so a parent that is gone goes unsaid
-        // by it (measured) until the next insert fails. The compiled write says
-        // it only with enforcement on, and an apply that rebuilds runs with it
-        // off, so the catalog is asked where neither said anything. And the
-        // questions are **one**
+        // (measured) until the next insert fails. And the two are **one**
         // finding, the check's words first: asked apart, or the write only when
         // the check passed, what never compiled (a default the library cannot
         // evaluate) reads as new once a plan takes an orphaned or uncheckable
@@ -306,17 +296,13 @@ pub fn resolution(scratch: &Connection) -> Result<Resolution, DbError> {
             &format!("PRAGMA main.foreign_key_check({})", quote(table)),
             &[],
         );
-        let said = match checked.as_ref().err().or(written.as_ref()) {
-            Some(error) => Some(error.to_string()),
-            None => missing_parent(&keys, &relations)?,
-        };
-        if let Some(words) = said {
-            found.push(Unresolved {
-                what: "foreign keys",
-                name: table.to_owned(),
-                about: vec![About::Table(table.to_owned())],
-                detail: Detail::Failed(words),
-            });
+        if let Some(error) = checked.as_ref().err().or(written.as_ref()) {
+            found.push(failed(
+                "foreign keys",
+                table.to_owned(),
+                vec![About::Table(table.to_owned())],
+                error,
+            ));
         }
         match checked {
             // Not "no orphan row": none could be counted, for any key.
@@ -368,21 +354,6 @@ pub fn resolution(scratch: &Connection) -> Result<Resolution, DbError> {
         }
     }
     Ok(Resolution(found))
-}
-
-/// The first of a table's `keys` whose parent is none of `relations`, in the
-/// words the engine has for it when it compiles a write with enforcement on.
-fn missing_parent(
-    keys: &[Record],
-    relations: &std::collections::BTreeSet<String>,
-) -> Result<Option<String>, DbError> {
-    for key in keys {
-        let parent = key.text(foreign_key_list::TABLE)?;
-        if !relations.contains(&parent.to_ascii_lowercase()) {
-            return Ok(Some(format!("no such table: main.{parent}")));
-        }
-    }
-    Ok(None)
 }
 
 /// Compiles, and does not run, a write of each kind to every table and view
@@ -716,15 +687,16 @@ pub struct Compared {
 
 /// The verdict on a database a plan has run on, against `before`, which the
 /// caller took with [`resolution`] on the same database ahead of the plan's
-/// first statement. The one sequence for the rehearsal's copy and for an apply.
+/// first statement. It is the rehearsal's sequence, and **the rehearsal's
+/// verdict is taken with enforcement on**.
 ///
-/// **A verdict taken with enforcement off sees less.** A statement compiled so
-/// carries no foreign key check and no foreign key action, so what the engine
-/// refuses only when it compiles a write with enforcement on goes unsaid. A key
-/// whose parent table is gone is asked of the catalog, and a key the engine
-/// cannot check fails `foreign_key_check` either way, so the child's own key is
-/// reported. A write that reaches such a child, or its parent, through a
-/// trigger is not seen, and neither is one a foreign key action would make.
+/// **Taken with enforcement off it is not reliable.** No foreign key check or
+/// action is compiled into a statement then (measured). So a parent gone from
+/// under a child with no rows goes unsaid, and so does a write that reaches
+/// such a child through a trigger. And with either setting
+/// [`Resolution::new_since`] compares a table's findings, not each key's: where
+/// one key of a table had already failed, another that the plan breaks is not
+/// reported. Where the verdict for a table rebuild is taken is #3265.
 pub fn compare(
     database: &Connection,
     before: &Resolution,

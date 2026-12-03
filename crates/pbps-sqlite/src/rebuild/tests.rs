@@ -228,6 +228,33 @@ fn a_table_under_a_rename_s_intermediate_name_is_there_and_not_read() {
 }
 
 #[test]
+fn a_table_the_reader_does_not_list_is_there_and_not_read() {
+    let mut db = database(
+        "CREATE VIRTUAL TABLE docs USING fts5(body);
+         CREATE TABLE s(id integer PRIMARY KEY AUTOINCREMENT); INSERT INTO s DEFAULT VALUES;
+         CREATE INDEX ix ON s(id); ANALYZE; CREATE VIEW v AS SELECT 1 AS a;
+         CREATE TRIGGER trg AFTER INSERT ON s BEGIN SELECT 1; END;
+         CREATE TABLE __pbps_state(a)",
+    );
+    for (asked_for, name) in [
+        ("DOCS_data", "docs_data"),
+        ("sqlite_sequence", "sqlite_sequence"),
+        ("sqlite_stat1", "sqlite_stat1"),
+        ("sqlite_schema", "sqlite_schema"),
+    ] {
+        let found = asked(&mut db, asked_for);
+        assert_eq!(found.len(), 1, "{asked_for}: {found:?}");
+        assert_eq!(found[0].object, Object::Table(name.to_owned()));
+        assert!(matches!(found[0].reason, Reason::NotRead(_)), "{found:?}");
+    }
+    // Negative: what is no table, or the ledger's, is no table here.
+    for none in ["v", "ix", "trg", "__pbps_state", "docs_dat"] {
+        let found = unrestatable(db.connection(), none).expect("reads");
+        assert_eq!(found, None, "{none}");
+    }
+}
+
+#[test]
 fn a_key_that_is_the_rowid_or_never_was_is_not_reported() {
     for sql in [
         "CREATE TABLE t(a \"integer\" PRIMARY KEY)",
