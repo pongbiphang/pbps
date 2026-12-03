@@ -277,18 +277,6 @@ impl<'a> IntoIterator for &'a LoweredPlan {
     }
 }
 
-/// Why these statements cannot run, if they rebuild a table: no executor opens
-/// the transaction with foreign keys off that a rebuild needs, and in any other
-/// its `DROP TABLE` deletes the rows that cascade from the table (DEC-2950.24).
-pub fn unrunnable_rebuild(statements: &[pbps_dialect::Statement]) -> Option<String> {
-    let rebuild = statements.iter().find_map(|s| s.rebuild.as_ref())?;
-    Some(format!(
-        "the table rebuild of `{}` cannot run yet: nothing here opens the transaction with \
-         foreign keys off that it needs. Nothing was changed.",
-        rebuild.table.shown()
-    ))
-}
-
 /// Counts the same private emission for review, without creating a lowered
 /// collection from an untrusted preview or pretending that it was admitted.
 pub fn statement_count(

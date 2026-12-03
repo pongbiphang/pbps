@@ -1,13 +1,13 @@
 //! The table rebuild (item 8 of #2950, DEC-2950.24): the table is created under
 //! another name, filled, dropped and renamed. The statements need a
-//! transaction with foreign keys off; no executor opens one yet, so each
-//! refuses them.
+//! transaction with foreign keys off, which apply and the rehearsal open from
+//! the first statement's mark (DEC-2950.25).
 //!
 //! The changes a rebuild performs stay changes. They are its **parts**: the
 //! foldable changes of its table that follow it with nothing between. A part
 //! writes no statement, and its rebuild writes them all.
 
-use pbps_dialect::{Created, DialectError, NewKey, RebuildCheck};
+use pbps_dialect::{Created, DialectError, NewKey, RebuildCheck, UniqueRule};
 use pbps_model::{
     Change, ColumnChange, ColumnName, ConstraintChange, DropGuard, IndexChange, PlannedChange,
     Table, TableChange, TableName, ValueSource,
@@ -380,6 +380,9 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
         columns: before.columns.keys().cloned().collect(),
         indexes: before.indexes.keys().cloned().collect(),
         key_changes: key_columns(before) != key_columns(after),
+        // As `table::body` walks them.
+        foreign_keys: written.foreign_keys.clone().into_iter().collect(),
+        unique_rules: unique_rules(before, &written),
         new_key,
     });
 
@@ -449,6 +452,34 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
         out.push(index::create(name, index_name, def)?);
     }
     Ok(out)
+}
+
+/// The uniqueness rules in the order the statements make them: the keys of the
+/// `CREATE TABLE`, then the indexes after it.
+fn unique_rules(before: &Table, written: &Table) -> Vec<UniqueRule> {
+    let keys = table::keys(written).filter_map(|key| match key {
+        // The rowid has no index of its own.
+        table::Key::Primary(_) if alias(written).is_some() => None,
+        table::Key::Primary(key) => Some(UniqueRule::Constraint {
+            name: None,
+            columns: key.columns.clone(),
+        }),
+        table::Key::Unique(name, unique) => Some(UniqueRule::Constraint {
+            name: Some(name.clone()),
+            columns: unique.columns.clone(),
+        }),
+    });
+    let indexes = written.indexes.iter().filter(|(_, index)| index.unique);
+    let indexes = indexes.map(|(name, index)| UniqueRule::Index {
+        name: name.clone(),
+        stands_as: before
+            .indexes
+            .iter()
+            .filter(|(_, stood)| *stood == index)
+            .map(|(stood, _)| stood.clone())
+            .collect(),
+    });
+    keys.chain(indexes).collect()
 }
 
 /// The column that is the table's rowid, if its key is.

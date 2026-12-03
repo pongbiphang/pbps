@@ -1424,111 +1424,424 @@ primary_key: [id]
     assert!(!plan_file.exists(), "refused plan must not be written");
 }
 
-/// Nothing plans a rebuild yet, so the plan is written by hand: the one that
-/// adds a column, with a rebuild put before it, which makes the addition its
-/// part.
-#[test]
-fn a_saved_plan_that_rebuilds_a_table_is_refused_by_name_before_anything_runs() {
-    use pbps_model::{Change, ColumnChange, PlannedChange, Table, TableChange};
-    let p = SqliteProject::new("rebuild-unrunnable");
-    p.bootstrap_starter();
-    p.write_schema(
-        "main.items.yml",
-        &ITEMS_TABLE.replace(
-            "primary_key: [id]\n",
-            "  note:\n    type: text\nprimary_key: [id]\n",
-        ),
-    );
-    assert_eq!(code(&p.pbps(&["plan"])), 0);
-    let (plan_file, _) = planned(&p, "note.plan.json", &[]);
-    let saved: pbps_model::SavedPlan =
-        serde_json::from_str(&std::fs::read_to_string(&plan_file).unwrap()).unwrap();
-    let [added] = &saved.changes.changes[..] else {
-        panic!("one change: {:?}", saved.changes);
-    };
-    let Change::Column(ColumnChange::AddColumn {
-        table,
-        name,
-        column,
-        ..
-    }) = &added.change
-    else {
-        panic!("an added column: {added:?}");
-    };
-    let uid = saved
-        .ids
-        .tables
-        .iter()
-        .find_map(|(uid, held)| (held == table).then(|| uid.clone()))
-        .expect("the table's identity");
-    let mut before = Table::default();
-    before.columns.insert("id".into(), (**column).clone());
-    let rebuild = |after: &Table| {
-        PlannedChange::new(Change::Table(TableChange::RebuildTable {
-            uid: uid.clone(),
-            name: table.clone(),
-            before: Box::new(before.clone()),
-            after: Box::new(after.clone()),
-        }))
-    };
-    let mut after = before.clone();
-    after.columns.insert(name.clone(), (**column).clone());
-    let apply = |plan: &pbps_model::SavedPlan, extra: &[&str]| {
-        let path = p.dir.join("edited.plan.json");
-        std::fs::write(&path, serde_json::to_string_pretty(plan).unwrap()).unwrap();
-        let checksum = plan_checksum(&path);
-        let mut args = vec![
-            "apply",
-            "--db",
-            p.db_str(),
-            "--plan",
-            path.to_str().unwrap(),
-            "--checksum",
-            &checksum,
-        ];
-        args.extend_from_slice(extra);
-        p.pbps(&args)
-    };
-    let untouched = |said: &Output| {
-        assert_ne!(code(said), 0, "{}", stdout(said));
-        assert_eq!(
-            names(&p.db, "SELECT name FROM pragma_table_info('items')"),
-            ["id", "name"]
-        );
-    };
+/// A file holding `main.items`, keyed by text so that its rowids are its own,
+/// and `main.tags`, whose key deletes with its item; and a saved plan that
+/// rebuilds `main.items`. Nothing plans a rebuild yet (item 8 of #2950), so the
+/// plan is the one that adds a column, with a rebuild written before it by hand,
+/// which makes the addition its part.
+struct HandRebuild {
+    p: SqliteProject,
+    plan: pbps_model::SavedPlan,
+    uid: pbps_model::Uid,
+    name: pbps_model::TableName,
+    before: pbps_model::Table,
+    after: pbps_model::Table,
+}
 
-    let mut transactional = saved.clone();
-    transactional.changes.changes.insert(0, rebuild(&after));
+const REBUILT: &str = "\
+table: main.items
+columns:
+  code:
+    type: text
+    nullable: false
+  name:
+    type: text
+    nullable: false
+primary_key: [code]
+unique:
+  items_name: [name]
+indexes:
+  items_by_name:
+    columns: [name]
+";
+
+const TAGS: &str = "\
+table: main.tags
+columns:
+  id:
+    type: integer
+    nullable: false
+  item:
+    type: text
+primary_key: [id]
+foreign_keys:
+  tags_item:
+    columns: [item]
+    references: main.items(code)
+    on_delete: cascade
+";
+
+const SEEDED: [&str; 3] = [
+    "INSERT INTO items (rowid, code, name) VALUES (17, 'a', 'a')",
+    "INSERT INTO items (rowid, code, name) VALUES (40, 'b', 'b')",
+    "INSERT INTO tags (id, item) VALUES (1, 'a'), (2, 'b')",
+];
+
+impl HandRebuild {
+    fn new(tag: &str, tags: &str) -> Self {
+        Self::holding(tag, tags, "text", SEEDED)
+    }
+
+    /// With `name` of another type, and rows of its own.
+    fn holding(tag: &str, tags: &str, name_type: &str, rows: [&str; 3]) -> Self {
+        let items = REBUILT.replace(
+            "  name:\n    type: text",
+            &["  name:\n    type: ", name_type].concat(),
+        );
+        let p = SqliteProject::new(tag);
+        p.write_schema("main.items.yml", &items);
+        p.write_schema("main.tags.yml", tags);
+        let first = p.pbps(&["plan"]);
+        assert_eq!(code(&first), 0, "{}", stderr(&first));
+        let boot = p.pbps(&["bootstrap", "--db", p.db_str(), "--create"]);
+        assert_eq!(code(&boot), 0, "{}", stderr(&boot));
+        for row in rows {
+            exec_sqlite(&p.db, row);
+        }
+        p.write_schema(
+            "main.items.yml",
+            &items.replace(
+                "primary_key: [code]\n",
+                "  note:\n    type: text\nprimary_key: [code]\n",
+            ),
+        );
+        let added = p.pbps(&["plan"]);
+        assert_eq!(code(&added), 0, "{}", stderr(&added));
+        let (file, _) = planned(&p, "note.plan.json", &[]);
+        let plan: pbps_model::SavedPlan =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        let [added] = &plan.changes.changes[..] else {
+            panic!("one change: {:?}", plan.changes);
+        };
+        let pbps_model::Change::Column(pbps_model::ColumnChange::AddColumn {
+            table,
+            name,
+            column,
+            ..
+        }) = &added.change
+        else {
+            panic!("an added column: {added:?}");
+        };
+        let name_of_table = table.clone();
+        let uid = plan
+            .ids
+            .tables
+            .iter()
+            .find_map(|(uid, held)| (held == table).then(|| uid.clone()))
+            .expect("the table's identity");
+        let required = |ty: &str| {
+            let mut column = pbps_model::Column::new(ty.parse().unwrap());
+            column.nullable = false;
+            column
+        };
+        let mut before = pbps_model::Table::default();
+        before.columns.insert("code".into(), required("text"));
+        before.columns.insert("name".into(), required(name_type));
+        before.primary_key = Some(pbps_model::PrimaryKey {
+            name: None,
+            columns: vec!["code".into()],
+            filegroup: None,
+            storage_parameters: Default::default(),
+        });
+        before.unique.insert(
+            "items_name".into(),
+            pbps_model::UniqueConstraint {
+                columns: vec!["name".into()],
+                storage_parameters: Default::default(),
+                filegroup: None,
+            },
+        );
+        before.indexes.insert("items_by_name".into(), by("name"));
+        let mut after = before.clone();
+        after.columns.insert(name.clone(), (**column).clone());
+        Self {
+            p,
+            plan,
+            uid,
+            name: name_of_table,
+            before,
+            after,
+        }
+    }
+
+    /// The change that lets `name` hold NULL, which SQLite writes only by
+    /// rebuilding.
+    fn loosen(&mut self) {
+        let column = self.name.column("name");
+        let uid = self
+            .plan
+            .ids
+            .columns
+            .iter()
+            .find_map(|(uid, held)| (*held == column).then(|| uid.clone()))
+            .expect("the column's identity");
+        self.after.columns["name"].nullable = true;
+        self.part(pbps_model::Change::Column(
+            pbps_model::ColumnChange::AlterColumnNullability {
+                uid,
+                column,
+                ty: "text".parse().unwrap(),
+                to_nullable: true,
+                collation: None,
+                through_external_partitions: false,
+            },
+        ));
+    }
+
+    /// Adds a part; the caller has made the same difference in `after`.
+    fn part(&mut self, change: pbps_model::Change) {
+        self.plan
+            .changes
+            .changes
+            .push(pbps_model::PlannedChange::new(change));
+    }
+
+    fn apply(&self) -> Output {
+        self.apply_allowing("table-rebuild,destructive,constraint,narrowing")
+    }
+
+    fn apply_allowing(&self, allow: &str) -> Output {
+        let mut plan = self.plan.clone();
+        plan.changes.changes.insert(
+            0,
+            pbps_model::PlannedChange::new(pbps_model::Change::Table(
+                pbps_model::TableChange::RebuildTable {
+                    uid: self.uid.clone(),
+                    name: self.name.clone(),
+                    before: Box::new(self.before.clone()),
+                    after: Box::new(self.after.clone()),
+                },
+            )),
+        );
+        let path = self.p.dir.join("rebuild.plan.json");
+        std::fs::write(&path, serde_json::to_string_pretty(&plan).unwrap()).unwrap();
+        apply_saved(&self.p, &path, allow)
+    }
+
+    /// What the file holds: its schema's text and both tables' rows.
+    fn held(&self) -> Vec<String> {
+        let mut held = schema_text(&self.p.db);
+        for sql in [
+            "SELECT rowid || ':' || code || ':' || ifnull(name, '-') FROM items ORDER BY rowid",
+            "SELECT id || ':' || item FROM tags ORDER BY id",
+        ] {
+            held.extend(names(&self.p.db, sql));
+        }
+        held
+    }
+
+    fn refused(&self, words: &[&str]) {
+        let held = self.held();
+        let said = self.apply();
+        assert_ne!(code(&said), 0, "{}", stdout(&said));
+        for word in words {
+            assert!(stderr(&said).contains(word), "{word}: {}", stderr(&said));
+        }
+        assert_eq!(self.held(), held, "the file is as it was");
+    }
+}
+
+fn by(column: &str) -> pbps_model::Index {
+    pbps_model::Index {
+        columns: vec![pbps_model::IndexColumn {
+            key: pbps_model::IndexKey::Column(column.into()),
+            descending: false,
+            opclass: None,
+            collation: None,
+            opclass_parameters: Default::default(),
+        }],
+        include: Vec::new(),
+        unique: false,
+        filter: None,
+        method: Default::default(),
+        storage_parameters: Default::default(),
+        filegroup: None,
+    }
+}
+
+#[test]
+fn a_rebuild_keeps_the_rows_their_rowids_the_indexes_and_a_cascading_childs_rows() {
+    let mut r = HandRebuild::new("rebuild-runs", TAGS);
+    r.loosen();
     // The gate comes first: a rebuild is a risk of its own.
-    let unapproved = apply(&transactional, &[]);
-    untouched(&unapproved);
+    let held = r.held();
+    let unapproved = r.apply_allowing("destructive,constraint,narrowing");
+    assert_ne!(code(&unapproved), 0, "{}", stdout(&unapproved));
     assert!(
         stderr(&unapproved).contains("table-rebuild"),
         "{}",
         stderr(&unapproved)
     );
-    let refused = apply(&transactional, &["--allow", "table-rebuild"]);
-    untouched(&refused);
-    assert!(
-        stderr(&refused).contains("the table rebuild of `main.items` cannot run yet"),
-        "{}",
-        stderr(&refused)
-    );
-
-    let mut staged = saved.clone();
-    staged.mode = pbps_model::PlanMode::Staged;
-    staged.changes.changes = vec![rebuild(&before)];
-    let refused = apply(&staged, &["--allow", "table-rebuild", "--staged"]);
-    untouched(&refused);
-    assert!(
-        stderr(&refused).contains("a table rebuild requires a transactional plan"),
-        "{}",
-        stderr(&refused)
-    );
-
-    // Without the rebuild the plan is the one that was written, and applies.
-    let applied = apply(&saved, &[]);
+    assert_eq!(r.held(), held, "the file is as it was");
+    let applied = r.apply();
     assert_eq!(code(&applied), 0, "{}", stderr(&applied));
+    assert_eq!(
+        names(
+            &r.p.db,
+            "SELECT rowid || ':' || code || ':' || name FROM items ORDER BY rowid"
+        ),
+        ["17:a:a", "40:b:b"]
+    );
+    // Dropping the parent with enforcement on would have deleted these.
+    assert_eq!(
+        names(&r.p.db, "SELECT id || ':' || item FROM tags ORDER BY id"),
+        ["1:a", "2:b"]
+    );
+    assert_eq!(
+        names(
+            &r.p.db,
+            "SELECT name FROM sqlite_schema WHERE type = 'index' AND sql IS NOT NULL"
+        ),
+        ["items_by_name"]
+    );
+    assert_eq!(
+        names(
+            &r.p.db,
+            "SELECT name || ':' || \"notnull\" FROM pragma_table_info('items')"
+        ),
+        ["code:1", "name:0", "note:0"]
+    );
+    r.p.write_schema(
+        "main.items.yml",
+        &REBUILT.replace(
+            "    type: text\n    nullable: false\nprimary_key",
+            "    type: text\n  note:\n    type: text\nprimary_key",
+        ),
+    );
+    let verified = r.p.pbps(&["verify", "--db", r.p.db_str()]);
+    assert_eq!(code(&verified), 0, "{}", stdout(&verified));
+}
+
+/// The index is created after the copy, the drop and the rename, so its failure
+/// is as late as a statement's gets.
+#[test]
+fn a_statement_that_fails_inside_a_rebuild_leaves_the_file_as_it_was() {
+    let mut r = HandRebuild::new("rebuild-fails", TAGS);
+    let mut index = by("name");
+    index.filter = Some("nope = 1".into());
+    r.after.indexes.insert("items_bad".into(), index.clone());
+    r.part(pbps_model::Change::Index(
+        pbps_model::IndexChange::AddIndex {
+            table: r.name.clone(),
+            name: "items_bad".into(),
+            index: Box::new(index),
+            clustered: false,
+            rehearsal: None,
+        },
+    ));
+    r.refused(&["no such column: nope"]);
+}
+
+/// The text `'1'` matches the number `1.0` and not the text `'1.0'`, so the
+/// retype orphans the child's rows. Nothing refuses them on the way: the keys
+/// are off, and the declarations still hold. The verdict does.
+#[test]
+fn a_rebuild_that_breaks_another_tables_key_is_refused_by_name() {
+    let tags = TAGS.replace("main.items(code)", "main.items(name)");
+    let mut r = HandRebuild::holding(
+        "rebuild-orphans",
+        &tags,
+        "real",
+        [
+            "INSERT INTO items (rowid, code, name) VALUES (17, 'a', 1)",
+            "INSERT INTO items (rowid, code, name) VALUES (40, 'b', 2)",
+            "INSERT INTO tags (id, item) VALUES (1, '1'), (2, '2')",
+        ],
+    );
+    let column = r.name.column("name");
+    let uid = r
+        .plan
+        .ids
+        .columns
+        .iter()
+        .find_map(|(uid, held)| (*held == column).then(|| uid.clone()))
+        .expect("the column's identity");
+    r.after.columns["name"].ty = "text".parse().unwrap();
+    r.part(pbps_model::Change::Column(
+        pbps_model::ColumnChange::AlterColumnType {
+            uid,
+            column,
+            from: "real".parse().unwrap(),
+            to: "text".parse().unwrap(),
+            from_nullable: false,
+            to_nullable: false,
+            from_collation: None,
+            to_collation: None,
+            through_external_partitions: false,
+            using: None,
+        },
+    ));
+    let retyped = r.plan.changes.changes.last_mut().expect("the part");
+    retyped.risks.insert(pbps_model::RiskClass::Narrowing);
+    r.refused(&["no longer resolve", "tags(item) -> items(name)"]);
+}
+
+/// A part drops nothing in place, so what refuses a dropped unique constraint
+/// in place says nothing here; the database read back still refuses the key
+/// that is left over nothing unique.
+#[test]
+fn a_rebuild_that_leaves_out_the_constraint_another_tables_key_needs_is_refused() {
+    let tags = TAGS.replace("main.items(code)", "main.items(name)");
+    let mut r = HandRebuild::new("rebuild-unkeyed", &tags);
+    r.after.unique.remove("items_name");
+    r.part(pbps_model::Change::Constraint(
+        pbps_model::ConstraintChange::DropUnique {
+            table: r.name.clone(),
+            name: "items_name".into(),
+        },
+    ));
+    r.refused(&["tags_item", "foreign key mismatch"]);
+}
+
+#[test]
+fn a_rebuild_that_would_lose_a_trigger_is_refused_before_it_starts() {
+    let mut r = HandRebuild::new("rebuild-trigger", TAGS);
+    r.loosen();
+    exec_sqlite(
+        &r.p.db,
+        "CREATE TRIGGER kept AFTER INSERT ON items BEGIN SELECT 1; END",
+    );
+    r.refused(&["kept"]);
+}
+
+/// Without the rebuild's mark a plan is staged or exported as any other, so
+/// both still refuse it.
+#[test]
+fn a_staged_rebuild_is_refused_before_anything_runs() {
+    let r = HandRebuild::new("rebuild-staged", TAGS);
+    let mut staged = r.plan.clone();
+    staged.mode = pbps_model::PlanMode::Staged;
+    staged.changes.changes = vec![pbps_model::PlannedChange::new(pbps_model::Change::Table(
+        pbps_model::TableChange::RebuildTable {
+            uid: r.uid.clone(),
+            name: r.name.clone(),
+            before: Box::new(r.before.clone()),
+            after: Box::new(r.before.clone()),
+        },
+    ))];
+    let path = r.p.dir.join("staged.plan.json");
+    std::fs::write(&path, serde_json::to_string_pretty(&staged).unwrap()).unwrap();
+    let held = r.held();
+    let checksum = plan_checksum(&path);
+    let said = r.p.pbps(&[
+        "apply",
+        "--db",
+        r.p.db_str(),
+        "--plan",
+        path.to_str().unwrap(),
+        "--checksum",
+        &checksum,
+        "--allow",
+        "table-rebuild",
+        "--staged",
+    ]);
+    assert_ne!(code(&said), 0, "{}", stdout(&said));
+    assert!(
+        stderr(&said).contains("a table rebuild requires a transactional plan"),
+        "{}",
+        stderr(&said)
+    );
+    assert_eq!(r.held(), held);
 }
 
 #[test]

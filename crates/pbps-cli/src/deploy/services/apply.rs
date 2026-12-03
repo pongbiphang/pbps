@@ -111,10 +111,6 @@ pub(in crate::deploy) async fn apply_async(
         }
 
         let statements = crate::statements(plan, dialect)?;
-        // Before either mode connects.
-        if let Some(why) = crate::emission::unrunnable_rebuild(statements.statements()) {
-            bail!(why);
-        }
         crate::engine::require_transactional_rebuilds(dialect, &plan.changes, staged)?;
         // Only for a transactional plan. A staged one exists *because* its
         // statement cannot run inside a transaction (ADR-0003): `plan --db

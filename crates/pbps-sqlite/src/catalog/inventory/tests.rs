@@ -2042,6 +2042,190 @@ fn drop_blockers_refuses_rebuild_changes_absent_targets_and_unreadable_or_missin
     locker.execute_batch("ROLLBACK").expect("unlock");
 }
 
+/// A rebuild of `table`, to be followed by its parts. The blockers read no
+/// shape from it.
+fn rebuild_of(table: &str) -> Change {
+    Change::Table(TableChange::RebuildTable {
+        uid: uid(UidKind::Table, &format!("main.{table}")),
+        name: TableName::new("main", table),
+        before: Box::default(),
+        after: Box::default(),
+    })
+}
+
+/// A rebuild writes the table without the column or index, and a view that
+/// still resolves says nothing about it, so the drop is asked about as in place.
+#[test]
+fn a_column_or_index_a_rebuild_leaves_out_is_blocked_as_in_place() {
+    let mut db = Fresh::file();
+    let c = db.connection();
+    c.execute_batch(
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, a INTEGER, k INTEGER); \
+         CREATE UNIQUE INDEX uq_k ON items(k); \
+         CREATE TABLE child (id INTEGER PRIMARY KEY, \
+           pk INTEGER, CONSTRAINT fk_k FOREIGN KEY (pk) REFERENCES items(k)); \
+         CREATE VIEW v_star AS SELECT * FROM items",
+    )
+    .expect("setup");
+    let (stored, stored_ids) =
+        seed_stored(&[("items", &["id", "a", "k"]), ("child", &["id", "pk"])]);
+    let blocked = |changes: Vec<Change>| {
+        drop_eval(c, &stored, &stored_ids, changes)
+            .expect("reports")
+            .into_iter()
+            .map(|r| (r.target, r.blocking))
+            .collect::<Vec<_>>()
+    };
+    for drop in [
+        drop_col("items", "a"),
+        drop_col("items", "id"),
+        drop_idx("items", "uq_k"),
+    ] {
+        let in_place = blocked(vec![drop.clone()]);
+        assert!(!in_place[0].1.is_empty(), "{in_place:?}");
+        assert_eq!(blocked(vec![rebuild_of("items"), drop]), in_place);
+    }
+    let view = blocked(vec![rebuild_of("items"), drop_col("items", "a")]);
+    assert!(
+        view[0].1.join("\n").contains("view `main.v_star`"),
+        "{view:?}"
+    );
+    let key = blocked(vec![rebuild_of("items"), drop_idx("items", "uq_k")]);
+    assert!(key[0].1.join("\n").contains("mismatch"), "{key:?}");
+    // Negative: with nothing reading or referencing it, a part's drop passes.
+    let free = blocked(vec![rebuild_of("child"), drop_col("child", "id")]);
+    assert!(free[0].1.iter().all(|b| !b.contains("view")), "{free:?}");
+}
+
+/// What no statement can do is what a rebuild is for: its part is not refused,
+/// and the same change alone, or apart from its rebuild, still is.
+#[test]
+fn a_part_that_needs_a_rebuild_is_not_refused_and_the_same_change_alone_is() {
+    use pbps_model::ConstraintChange;
+
+    let mut db = Fresh::file();
+    let c = db.connection();
+    c.execute_batch(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER); CREATE TABLE u (id INTEGER)",
+    )
+    .expect("setup");
+    let (stored, stored_ids) = seed_stored(&[("t", &["id", "a"]), ("u", &["id"])]);
+    let t = TableName::new("main", "t");
+    let a_uid = uid(UidKind::Column, "main.t.a");
+    let retype = Change::Column(ColumnChange::AlterColumnType {
+        uid: a_uid.clone(),
+        column: t.column("a"),
+        from: "integer".parse().expect("ty"),
+        to: "text".parse().expect("ty"),
+        from_nullable: true,
+        to_nullable: true,
+        from_collation: None,
+        to_collation: None,
+        through_external_partitions: false,
+        using: None,
+    });
+    let unique = Change::Constraint(ConstraintChange::DropUnique {
+        table: t.clone(),
+        name: "uq_a".into(),
+    });
+    let key = Change::Constraint(ConstraintChange::SetPrimaryKey {
+        table: t.clone(),
+        from: Some(PrimaryKey {
+            name: None,
+            columns: vec!["id".into()],
+            storage_parameters: Default::default(),
+            filegroup: None,
+        }),
+        to: None,
+        nonclustered: false,
+    });
+    let parts = vec![rebuild_of("t"), retype.clone(), unique.clone(), key.clone()];
+    // The plan still reaches the check.
+    assert!(has_drop_blocker_target(&ChangeSet {
+        changes: parts.iter().cloned().map(PlannedChange::new).collect(),
+    }));
+    let reports = drop_eval(c, &stored, &stored_ids, parts).expect("not refused");
+    assert!(reports.is_empty(), "{reports:#?}");
+    for change in [retype.clone(), unique, key] {
+        for changes in [vec![change.clone()], vec![rebuild_of("u"), change.clone()]] {
+            let refused = drop_eval(c, &stored, &stored_ids, changes).expect_err("refused");
+            assert!(refused.to_string().contains("table rebuild"), "{refused}");
+        }
+    }
+    // A rebuild does not write numbering, so it is no part and stays refused.
+    let numbering = Change::Column(ColumnChange::AlterColumnNumbering {
+        uid: a_uid,
+        column: t.column("a"),
+        ty: "integer".parse().expect("ty"),
+        from: pbps_model::ValueSource::None,
+        to: pbps_model::ValueSource::None,
+    });
+    let refused =
+        drop_eval(c, &stored, &stored_ids, vec![rebuild_of("t"), numbering]).expect_err("refused");
+    assert!(refused.to_string().contains("numbering"), "{refused}");
+}
+
+/// What the column and index checks still refuse inside a rebuild that also
+/// removes or replaces the thing they name. Nothing plans a rebuild yet.
+#[test]
+fn a_rebuild_does_not_yet_free_its_own_key_column_or_replaced_unique_index() {
+    use pbps_model::ConstraintChange;
+
+    let mut db = Fresh::file();
+    let c = db.connection();
+    c.execute_batch(
+        "CREATE TABLE t (id INTEGER, k INTEGER, CONSTRAINT pk_t PRIMARY KEY (id)); \
+         CREATE UNIQUE INDEX uq_k ON t(k); \
+         CREATE TABLE child (pk INTEGER REFERENCES t(k))",
+    )
+    .expect("setup");
+    let (stored, stored_ids) = seed_stored(&[("t", &["id", "k"]), ("child", &["pk"])]);
+    let t = TableName::new("main", "t");
+    let key = Change::Constraint(ConstraintChange::SetPrimaryKey {
+        table: t.clone(),
+        from: Some(PrimaryKey {
+            name: Some("pk_t".into()),
+            columns: vec!["id".into()],
+            storage_parameters: Default::default(),
+            filegroup: None,
+        }),
+        to: None,
+        nonclustered: false,
+    });
+    let reports = drop_eval(
+        c,
+        &stored,
+        &stored_ids,
+        vec![rebuild_of("t"), key, drop_col("t", "id")],
+    )
+    .expect("reports");
+    assert!(
+        reports[0].blocking.join("\n").contains("primary key"),
+        "{reports:#?}"
+    );
+    let replaced = Change::Constraint(ConstraintChange::AddUnique {
+        table: t.clone(),
+        name: "uq_new".into(),
+        constraint: UniqueConstraint {
+            columns: vec!["k".into()],
+            storage_parameters: Default::default(),
+            filegroup: None,
+        },
+        clustered: false,
+    });
+    let reports = drop_eval(
+        c,
+        &stored,
+        &stored_ids,
+        vec![rebuild_of("t"), drop_idx("t", "uq_k"), replaced],
+    )
+    .expect("reports");
+    assert!(
+        reports[0].blocking.join("\n").contains("mismatch"),
+        "{reports:#?}"
+    );
+}
+
 #[test]
 fn a_sibling_unique_index_covers_whatever_the_case_of_its_collation_name() {
     let mut db = Fresh::file();
@@ -2697,6 +2881,8 @@ fn a_carried_foreign_key_is_labelled_as_the_catalog_spells_it() {
         parent: "p".to_owned(),
         from: vec!["a\nb".to_owned()],
         to: vec![None],
+        on_delete: "NO ACTION".to_owned(),
+        on_update: "NO ACTION".to_owned(),
     };
     assert_eq!(
         super::drops::fk_label("ch\nild", &key(Some("fk\n1"))),

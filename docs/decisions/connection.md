@@ -2988,7 +2988,7 @@ not by which rows they are.
 
 <a id="dec-2950-24"></a>
 
-**DEC-2950.24. A SQLite table rebuild is one change that writes every statement, followed by the changes it performs, which write none; nothing runs it yet (#2950).**
+**DEC-2950.24. A SQLite table rebuild is one change that writes every statement, followed by the changes it performs, which write none (#2950).**
 `TableChange::RebuildTable` carries the table as it stands and as it is declared,
 under its own risk class `table-rebuild`. The column, constraint and index
 changes it performs stay changes: they are its parts, the changes of that table
@@ -3031,12 +3031,13 @@ staged plan and in a standalone SQL export.
 
 The statements need a transaction with foreign keys off: with them on, the
 `DROP TABLE` deletes the rows that cascade from the table. The first statement is
-marked for that, with what the database has to be asked beforehand. No executor
-opens such a transaction yet, so apply and both rehearsals refuse a marked plan
-by name, before anything runs. The differ makes no such change yet. The mark does
-not hold all that has to be asked: whoever runs a marked statement must also
-refuse a table that has a trigger, or anything `rebuild::unrestatable` names,
-since the statements restore only the declared indexes.
+marked for that, with what the database has to be asked beforehand. Apply and the
+connected rehearsal open that transaction from the mark (DEC-2950.25) and ask the
+database before the statement (DEC-2950.27); a rehearsal that opens no
+transaction refuses it. The differ makes no such change yet. The mark does not
+hold all that is asked: the precheck also refuses a table that has a trigger, or
+anything `rebuild::unrestatable` names, since the statements restore only the
+declared indexes.
 
 <a id="dec-2950-28"></a>
 
@@ -3066,3 +3067,141 @@ column hold no NULL.
 
 Where every column gives way and an added `integer` key is the rowid, there is
 nothing to list and no copy is written: the mark says the table must hold no row.
+
+<a id="dec-2950-25"></a>
+
+**DEC-2950.25. A rebuild's verdict is taken inside its transaction, with foreign key enforcement switched on by the library's own setting (#2950, #3265).**
+One function, `PlanTransaction::open`, picks the transaction from the statements:
+the guard of DEC-2950.22 where one is marked, the dialect's own otherwise. Apply
+and the rehearsal both use it. Committing a guarded one takes the verdict first
+and rolls back on a finding, so there is no commit of a rebuild without it:
+`rehearsal::compare`, which holds the foreign key check and `resolution`, with
+the state before taken as the transaction opens. Only what failed after and not
+before is the plan's (maintainer decision of 2026-12-03, #2950). What could not
+be asked before is reported and not refused.
+
+DEC-2950.23 found the verdict unreliable with enforcement off, which the whole
+transaction is. SQLite's documentation says `PRAGMA foreign_keys` has no effect
+inside a transaction, and measured it changes nothing there.
+`sqlite3_db_config(SQLITE_DBCONFIG_ENABLE_FKEY)` is not bound by that: measured on
+the bundled library, switched on inside `BEGIN IMMEDIATE` it enforces (an orphan
+insert is refused) and reports what only a compiled key shows; switched off again
+nothing has cascaded, the rows stand and the transaction commits. The
+documentation of the pragma promises nothing about this, so one test pins the
+behaviour: a bundled library that changes it fails that test and not an apply.
+
+`ForeignKeysOff::enforcing` holds the switch. While it is on, only questions run:
+the connection is `query_only`, which its SQL cannot set back, since with
+enforcement on a write would cascade in a transaction whose statements were
+reviewed with it off. The question is handed the connection itself, which every
+catalog question takes, so the engine refuses a write where the type cannot.
+Both settings are restored on every exit, unwinding included, and read back; a
+connection on which that cannot be confirmed is closed.
+
+Apply and the rehearsal ask no schema test (a rename of a column to its own name,
+which reads the whole schema again): maintainer decision 2 of 2026-12-03, #2950
+comment 7371551282. It reports breakage that predates the plan, and misses a
+trigger on another table that writes into the changed one (measured).
+
+The verdict does not stand in for the drop blockers. A column or an index that a
+rebuild leaves out is asked about as one dropped in place, since a `SELECT *`
+view loses the column and still resolves. What a part is not refused for is only
+that SQLite has no statement for it (a retype, a primary key replaced, a unique
+constraint dropped), which the rebuild writes. The checks read the catalog as it
+is, so they still refuse a key column dropped with its key, and a unique index a
+foreign key needs replaced in the same rebuild; narrowing that is for the change
+that first plans a rebuild.
+
+Rejected: leaving the verdict to the rehearsal, which `--no-rehearse` turns off,
+and committing first, which cannot be undone. Not covered, and left to #3265:
+`new_since` compares a table's findings and not each key's.
+
+<a id="dec-2950-26"></a>
+
+**DEC-2950.26. SQL on a held connection may set `legacy_alter_table`, and no other pragma (#2950).**
+This narrows DEC-2950.22, which denied every pragma given a value. A rebuild's
+statements switch `legacy_alter_table` on around its rename and off after it, and
+they are the plan's own reviewed statements, so they run as written rather than
+through a method of the guard that the executor would have to know to call. The
+setting touches no row, and every exit from the guard sets it off and reads it
+back. The guard's method that set it is gone.
+
+<a id="dec-2950-27"></a>
+
+**DEC-2950.27. Before a rebuild's first statement the database is asked what the statements would otherwise lose or change in silence (#2950).**
+The mark of DEC-2950.24 carries what the plan assumed. Asked inside the rebuild's
+transaction by apply and by the rehearsal, each answer that is not the expected
+one, or cannot be read, refuses by name with nothing written:
+
+- `foreign_keys` reads 0, so the statement is not running on a plain transaction;
+- the table is there, and `rebuild::unrestatable` names nothing of it;
+- the table has no trigger. One an earlier statement of the plan dropped is gone
+  and passes;
+- every index made by `CREATE INDEX` is one the mark lists, so none is lost with
+  the old table;
+- the physical column names, in order, are the mark's: schema equality ignores
+  order, so drift cannot see a reorder, and the copy lists columns;
+- where the primary key changes, no foreign key references the table without
+  naming a column, which would move with the key;
+- a column that becomes the rowid holds no NULL, and where an added column does,
+  the table holds no row (DEC-2950.28).
+
+Apply also asks its baseline question again inside a rebuild's transaction,
+before the first statement, and refuses a database whose drift checksum is no
+longer the plan's. SPEC §7.6 promises that a change another session makes between
+the baseline read and the read-back is detected. The read-back does that by
+comparing what the plan does not touch, which a rebuild breaks: it writes the
+table again from the plan, so an index replaced under its name in that time is
+overwritten and reads back as expected. The transaction holds the write lock from
+`BEGIN IMMEDIATE`, so nothing moves after the answer. Rejected: carrying the
+definitions in the mark for the precheck to compare, a second statement of what
+the checksum already covers. A transaction that rebuilds nothing asks once.
+
+The precheck also refuses a rebuild that would change the order SQLite acts on
+two foreign keys to one parent in, where that order can decide a delete or an
+update. Measured on the bundled library: it takes the child tables of a parent
+last made first, and one child's keys in the order of its text. A rebuild writes
+the keys in the model's order, by name, and its table becomes the newest. Both
+keys still resolve and read back the same.
+
+- Of one child, whatever sees the state between two actions can show their
+  order: the child's own `CHECK` or partial unique index, a table that follows
+  it, a key of the child to itself. It did so for two keys that act differently,
+  and for the same action twice: `SET NULL`, `SET DEFAULT`, and `CASCADE`, whose
+  two `ON DELETE` need only a second row and a `RESTRICT` key to the table.
+- Of two children, a delete's outcome changed with their order where a key linked
+  them, where a third table followed both, even under two `CASCADE`, and where a
+  trigger carried one's change to the other. With nothing between them it did
+  not.
+- A key with `NO ACTION`, two `RESTRICT`, two keys of one definition, and keys
+  to different parents showed no difference.
+
+So a pair is refused where both act on one event and not both `RESTRICT`, and,
+of two children, following keys or a trigger connect them. For one child what can
+see between the two is not enumerated, though a `NOT NULL` showed nothing. A
+`CHECK`, `UNIQUE` or `NOT NULL` of either of two unconnected children showed no
+order. This is wider than what was measured: it does not ask which action or
+column the connection runs through. A key the plan changes or adds has no
+standing order and is not asked about. Not done: keeping the order, which for one
+child means writing the keys in the stored order, which the model does not hold,
+and for two means restoring which table is newer.
+
+It refuses likewise a rebuild that would change the order SQLite checks two
+standing uniqueness rules in: unique indexes, partial ones too, unique
+constraints, and a primary key that is not the rowid. Measured: a rule made
+later is checked first, which is the order of `PRAGMA index_list`, across all
+three, and after `VACUUM` and reopening; an `INSERT ... ON CONFLICT DO UPDATE`
+with no target updates the row of the rule checked first. A repeated constraint
+over the same columns takes no second index. A rebuild makes the primary key,
+then the unique constraints by name, then the indexes by name. So renaming keeps
+the order among indexes or among unique constraints, and nothing keeps it where
+a unique constraint was made before the primary key. A rule the plan adds,
+changes or drops is not asked about, nor is an index that is not unique, which
+only the planner chooses by. Writing back the stored order is #3291.
+
+A standing key or rule is told to be the same one first by its name and
+definition together, then by definition alone (a rename, or one the file holds
+no name for, as no constraint's index has). Both passes start from the one made
+last, which SQLite takes first, so of several of one definition the place that
+shows is the one kept; two of one definition are not compared with each other.
+A rule the plan drops takes its place with it, as dropping it in place would.

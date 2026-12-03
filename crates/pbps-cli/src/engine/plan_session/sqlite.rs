@@ -148,6 +148,15 @@ pub(in crate::engine) fn check_drop_blockers(
     })
 }
 
+/// What the rehearsal says of a plan that breaks something, whether its own
+/// comparison found it or a rebuild's transaction did.
+fn unresolved_on_copy(broken: &[String]) -> String {
+    format!(
+        "the plan leaves objects that no longer resolve on the scratch copy:\n  {}",
+        broken.join("\n  ")
+    )
+}
+
 fn ensure_inventory<'a>(
     state: &'a mut PlanState,
     conn: &mut Conn,
@@ -630,6 +639,7 @@ impl PlanSession for Sqlite {
             execution: Execution {
                 zone: &zone,
                 transactional: !plan.staged,
+                changes: plan.ordered.changes(),
             },
             roles: None,
         };
@@ -647,14 +657,18 @@ impl PlanSession for Sqlite {
         .await
         {
             Ok(findings) => findings,
-            Err(error) => match error.downcast_ref::<Rejected>() {
-                Some(r) => {
-                    return Ok(Some(Verdict::Refused(
-                        Finding::error("rehearsal.statement", r.to_string()).remedy(opt_out),
-                    )));
-                }
-                None => return Err(error.context("the rehearsal could not be completed")),
-            },
+            Err(error) => {
+                // A rebuild's transaction takes the verdict as it commits.
+                let finding = if let Some(r) = error.downcast_ref::<Rejected>() {
+                    Finding::error("rehearsal.statement", r.to_string())
+                } else if let Some(u) = error.downcast_ref::<crate::plan_transaction::Unresolved>()
+                {
+                    Finding::error("rehearsal.resolution", unresolved_on_copy(&u.0))
+                } else {
+                    return Err(error.context("the rehearsal could not be completed"));
+                };
+                return Ok(Some(Verdict::Refused(finding.remedy(opt_out))));
+            }
         };
         if !findings.converged() {
             let msg = format!(
@@ -677,12 +691,8 @@ impl PlanSession for Sqlite {
                 "unresolved object on scratch copy (could not be asked before the plan): {line}"
             ));
         }
-        let broken = compared.broken;
-        if !broken.is_empty() {
-            let msg = format!(
-                "the plan leaves objects that no longer resolve on the scratch copy:\n  {}",
-                broken.join("\n  ")
-            );
+        if !compared.broken.is_empty() {
+            let msg = unresolved_on_copy(&compared.broken);
             return Ok(Some(Verdict::Refused(
                 Finding::error("rehearsal.resolution", msg).remedy(opt_out),
             )));
@@ -785,6 +795,158 @@ mod tests {
         let mut schema = Schema::default();
         schema.tables.insert(TableName::new("main", "items"), table);
         schema
+    }
+
+    /// A rebuild's transaction takes the verdict as it commits, so the
+    /// rehearsal gets it from where apply does and says it as its own finding.
+    #[test]
+    fn the_rehearsal_reaches_a_rebuilds_verdict_as_apply_does() {
+        use pbps_model::{
+            ChangeSet, ColumnChange, IdsFile, PlanBaseline, PlanOrigin, PlannedChange, SavedPlan,
+            TableChange, UidKind,
+        };
+        let (tmp, mut conn) = TempDb::create();
+        now(conn.execute("CREATE TABLE t (a text, b text)")).expect("table");
+        now(conn.execute("CREATE VIEW v AS SELECT b FROM t")).expect("view");
+
+        let name = TableName::new("main", "t");
+        let uid = |kind, n| pbps_model::Uid::derived(kind, "main.t", n);
+        let column = pbps_model::Column::new("text".parse().expect("type"));
+        let mut before = pbps_model::Table::default();
+        before.columns.insert("a".into(), column.clone());
+        before.columns.insert("b".into(), column);
+        let mut after = before.clone();
+        after.columns.shift_remove("b");
+        let mut ids = IdsFile::default();
+        ids.tables.insert(uid(UidKind::Table, 0), name.clone());
+        ids.columns
+            .insert(uid(UidKind::Column, 1), name.column("a"));
+        let changes = ChangeSet {
+            changes: vec![
+                PlannedChange::new(pbps_model::Change::Table(TableChange::RebuildTable {
+                    uid: uid(UidKind::Table, 0),
+                    name: name.clone(),
+                    before: Box::new(before),
+                    after: Box::new(after.clone()),
+                })),
+                PlannedChange::new(pbps_model::Change::Column(ColumnChange::DropColumn {
+                    uid: uid(UidKind::Column, 2),
+                    column: name.column("b"),
+                })),
+            ],
+        };
+        let wire = SavedPlan::new(
+            PlanOrigin::Database,
+            "sqlite",
+            "2026-12-04T00:00:00Z",
+            PlanBaseline {
+                description: "fixture".into(),
+                checksum: "baseline".into(),
+                database_collation: None,
+                time_zone: None,
+            },
+            changes,
+            ids.clone(),
+        );
+        let dialect = Sqlite::default();
+        let checksum = wire.wire_fingerprint();
+        let ordered = pbps_diff::order::admit(
+            wire,
+            &dialect,
+            std::path::Path::new("rebuild.plan.json"),
+            &checksum,
+        )
+        .expect("admitted");
+        let statements = crate::statements(&ordered, &dialect).expect("lowered");
+        let operations = pbps_dialect::PlanPayload::operations(&ordered);
+        // Only the names a plan moves are read of the ordered changes here, and
+        // this one moves none.
+        let moves = pbps_diff::order::singleton(
+            ordered.changes.changes[0].clone(),
+            pbps_model::PlanMode::Transactional,
+            &dialect,
+        );
+        let mut declared = Schema::default();
+        declared.tables.insert(name, after);
+        let empty = Schema::default();
+        let hints = pbps_model::Hints::default();
+        let side = pbps_diff::Side {
+            schema: &empty,
+            ids: &ids,
+        };
+        let plan = crate::rehearsal::connected::Plan {
+            dialect: &dialect,
+            base: side,
+            desired: pbps_diff::Side {
+                schema: &declared,
+                ids: &ids,
+            },
+            declared: &declared,
+            hints: &hints,
+            base_hints: &hints,
+            dependencies: &Default::default(),
+            ordered: &moves,
+            operations: &operations,
+            statements: &statements,
+            staged: false,
+        };
+        let target = crate::db::Target::test_owned_with_driver(
+            pbps_db::Driver::Sqlite,
+            tmp.path().display().to_string(),
+            Vec::new(),
+        );
+        let mut notes = Vec::new();
+        let verdict = crate::db::runtime()
+            .expect("a runtime")
+            .block_on(
+                dialect.rehearse_connected(None, &mut conn, &target, &plan, &mut |note| {
+                    notes.push(note)
+                }),
+            )
+            .expect("rehearsed");
+        let Some(crate::rehearsal::connected::Verdict::Refused(finding)) = verdict else {
+            panic!("refused");
+        };
+        assert_eq!(finding.id, "rehearsal.resolution", "{}", finding.message);
+        assert!(finding.message.contains("view `v`"), "{}", finding.message);
+        // The rehearsal ran on a copy.
+        now(conn.execute("SELECT b FROM v")).expect("untouched");
+
+        // The same statements in the transaction apply opens for them.
+        let framing =
+            pbps_dialect::Dialect::transaction_framing(&dialect, &pbps_model::SessionZone::utc());
+        let broken = crate::db::runtime().expect("a runtime").block_on(async {
+            let mut transaction = crate::plan_transaction::PlanTransaction::open(
+                &mut conn,
+                framing,
+                statements.statements(),
+            )
+            .await
+            .expect("opens");
+            for statement in statements.statements() {
+                transaction
+                    .conn()
+                    .execute(&statement.sql)
+                    .await
+                    .expect("runs");
+            }
+            let refused = transaction.commit(&ordered.changes).await.err();
+            let refused = refused.expect("apply refuses it too");
+            refused
+                .downcast_ref::<crate::plan_transaction::Unresolved>()
+                .expect("by the verdict")
+                .0
+                .clone()
+        });
+        assert!(!broken.is_empty());
+        for line in broken {
+            assert!(
+                finding.message.contains(&line),
+                "{line}: {}",
+                finding.message
+            );
+        }
+        now(conn.execute("SELECT b FROM v")).expect("rolled back");
     }
 
     #[test]

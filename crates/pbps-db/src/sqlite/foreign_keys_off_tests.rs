@@ -150,7 +150,6 @@ fn sql_on_a_held_connection_neither_ends_a_transaction_nor_sets_a_pragma() {
         "PRAGMA query_only = ON",
         "PRAGMA main.Query_Only(1)",
         "PRAGMA foreign_keys = ON",
-        "PRAGMA legacy_alter_table = ON",
         "PRAGMA writable_schema = ON",
     ] {
         let c = db(guard.conn());
@@ -276,7 +275,7 @@ fn neither_a_commit_nor_a_rollback_resets_either_switch() {
 /// A guard that has also turned `legacy_alter_table` on.
 fn legacy(conn: &mut Conn) -> super::ForeignKeysOff<'_> {
     let mut guard = conn.begin_without_foreign_keys(&IMMEDIATE).expect("begins");
-    guard.set_legacy_alter_table(true).expect("on");
+    run(guard.conn(), "PRAGMA legacy_alter_table = ON");
     assert_eq!(switches(guard.conn()), (0, 1));
     guard
 }
@@ -325,7 +324,8 @@ fn both_settings_are_restored_after_every_exit() {
         .execute_batch("INSERT OR ROLLBACK INTO t VALUES (1)")
         .expect_err("a duplicate");
     assert!(!db(guard.conn()).in_transaction());
-    assert!(refused(guard.set_legacy_alter_table(false)).contains("already ended"));
+    let ended = db(guard.conn()).execute_batch("PRAGMA legacy_alter_table = OFF");
+    assert!(refused(ended).contains("already ended"));
     guard.commit().expect_err("there is nothing to commit");
     assert_restored(&mut conn, "an automatic rollback");
 
@@ -484,4 +484,98 @@ async fn a_held_transaction_ends_only_through_its_guard() {
     assert_eq!(switches(&mut conn), (1, 0));
     conn.commit(&IMMEDIATE).await.expect("commits");
     assert_eq!(number(&mut conn, "SELECT count(*) FROM t"), 1);
+}
+
+/// The one setting a rebuild's statements change, however it is spelled.
+/// Negative: every other pragma given a value is still refused, which
+/// `sql_on_a_held_connection_neither_ends_a_transaction_nor_sets_a_pragma` pins.
+#[test]
+fn sql_on_a_held_connection_sets_legacy_alter_table() {
+    let (_dir, mut conn) = created("CREATE TABLE t(a)");
+    let mut guard = conn.begin_without_foreign_keys(&IMMEDIATE).expect("begins");
+    for (sql, on) in [
+        ("PRAGMA legacy_alter_table = ON", 1),
+        ("PRAGMA legacy_alter_table = OFF", 0),
+        ("PRAGMA main.Legacy_Alter_Table(1)", 1),
+    ] {
+        run(guard.conn(), sql);
+        assert_eq!(switches(guard.conn()), (0, on), "{sql}");
+    }
+    guard.rollback().expect("rolls back");
+    assert_restored(&mut conn, "a rollback with the setting left on");
+}
+
+/// What `ForeignKeysOff::enforcing` rests on: inside a transaction the
+/// library's setting switches enforcement where the pragma does not. A bundled
+/// SQLite that stops doing so fails here and not in an apply.
+#[test]
+fn the_library_setting_switches_enforcement_inside_a_transaction() {
+    use rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_FKEY;
+    let (_dir, mut conn) =
+        created("CREATE TABLE p(id INTEGER PRIMARY KEY); CREATE TABLE c(p REFERENCES p)");
+    run(&mut conn, "BEGIN; PRAGMA foreign_keys = OFF");
+    assert_eq!(number(&mut conn, "PRAGMA foreign_keys"), 1);
+    let orphan = "INSERT INTO c VALUES (7)";
+    for on in [false, true, false] {
+        db(&mut conn)
+            .inner_mut()
+            .expect("open")
+            .set_db_config(SQLITE_DBCONFIG_ENABLE_FKEY, on)
+            .expect("set");
+        assert_eq!(number(&mut conn, "PRAGMA foreign_keys"), i64::from(on));
+        assert_eq!(db(&mut conn).execute_batch(orphan).is_err(), on, "{on}");
+    }
+    run(&mut conn, "ROLLBACK");
+}
+
+#[test]
+fn a_question_with_enforcement_on_writes_nothing_and_leaves_it_off() {
+    let (_dir, mut conn) = created(FAMILY);
+    let mut guard = conn.begin_without_foreign_keys(&IMMEDIATE).expect("begins");
+    guard
+        .enforcing(|c| {
+            assert_eq!(c.query("PRAGMA foreign_keys", &[])?[0].integer(0)?, 1);
+            // Compiling a write is a question; running one is not.
+            c.query("EXPLAIN DELETE FROM p", &[])?;
+            for write in [
+                "DELETE FROM p",
+                "INSERT INTO p VALUES (2)",
+                "UPDATE p SET id = 3",
+                "CREATE TABLE u(x)",
+                "DROP TABLE nulls",
+                "CREATE TEMP TABLE u(x)",
+                "PRAGMA query_only = OFF",
+                "COMMIT",
+            ] {
+                assert!(c.execute_batch(write).is_err(), "{write}");
+            }
+            Ok(())
+        })
+        .expect("asked");
+    assert_eq!(switches(guard.conn()), (0, 0));
+    assert_eq!(number(guard.conn(), "PRAGMA query_only"), 0);
+    run(guard.conn(), "DELETE FROM p");
+
+    // A question that fails, and one that unwinds, leave it off as well.
+    let failed: Result<(), DbError> =
+        guard.enforcing(|c| c.query("SELECT * FROM missing", &[]).map(drop));
+    assert!(failed.is_err());
+    assert_eq!(number(guard.conn(), "PRAGMA foreign_keys"), 0);
+    let unwound = catch_unwind(AssertUnwindSafe(|| {
+        let _: Result<(), DbError> = guard.enforcing(|_| panic!("while asking"));
+    }));
+    assert!(unwound.is_err());
+    assert_eq!(number(guard.conn(), "PRAGMA foreign_keys"), 0);
+    assert_eq!(number(guard.conn(), "PRAGMA query_only"), 0);
+    run(guard.conn(), "INSERT INTO p VALUES (5)");
+
+    // Negative: on a transaction that has ended, nothing is asked.
+    db(guard.conn()).rollback(&IMMEDIATE).expect("rolls back");
+    let ended = guard.enforcing(|_| -> Result<(), DbError> { panic!("asked") });
+    assert!(refused(ended).contains("already ended"));
+    drop(guard);
+    assert_restored(&mut conn, "an ended transaction");
+    for kept in KEPT {
+        assert_eq!(number(&mut conn, kept), 1, "{kept}");
+    }
 }

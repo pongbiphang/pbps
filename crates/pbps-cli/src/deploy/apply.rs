@@ -6,6 +6,7 @@ use crate::engine::features::{
     cluster_roles, data_triggers, database_principals, declared_types, grant_safety,
     retained_expressions,
 };
+use crate::plan_transaction::PlanTransaction;
 
 /// What the operator asked `apply` to do, as typed.
 pub struct ApplyRequest<'a> {
@@ -254,6 +255,62 @@ pub(super) fn missing_ledger_refusal(label: &str, baseline: &pbps_model::Text) -
     )
 }
 
+/// What the baseline is asked with, and the plan's answer to hold it to.
+struct Baseline<'a> {
+    ids: &'a IdsFile,
+    modules: &'a BTreeSet<ModuleId>,
+    external: &'a BTreeSet<TableName>,
+    policy: db::CatalogPolicy<'a>,
+    scopes: &'a DataScopes,
+    recorded: &'a Schema,
+    held: &'a DataScopes,
+    checksum: &'a str,
+    label: &'a str,
+}
+
+/// Reads the baseline and refuses a database that is no longer the one the plan
+/// was computed against. Returns what [`baseline_state`] does.
+async fn checked_baseline(
+    conn: &mut Conn,
+    asked: &Baseline<'_>,
+    read: crate::engine::Read,
+    warnings: CatalogWarnings<'_>,
+) -> anyhow::Result<(
+    pbps_diff::Scoped,
+    Schema,
+    Vec<pbps_db::catalog::Unrevocable>,
+)> {
+    let answer = baseline_state(
+        conn,
+        asked.ids,
+        asked.modules,
+        asked.external,
+        asked.policy,
+        asked.scopes,
+        asked.recorded,
+        asked.held,
+        read,
+        warnings,
+    )
+    .await?;
+    // The drift check, and the whole reason a coarse `--allow` is safe: this
+    // plan is only valid against the environment it was computed against, down
+    // to the identity mapping.
+    let live = pbps_model::drift_checksum(&answer.0.schema, asked.ids);
+    if live != asked.checksum {
+        bail!(
+            "`{}` is no longer the database this plan was computed against.\n\
+             plan baseline: {}\n\
+             database now:  {live}\n\
+             Something changed since the plan was approved. `pbps verify` shows what; \
+             then recompute the plan with `pbps plan --db`.",
+            pbps_model::escape::Escaped(asked.label),
+            asked.checksum
+        );
+    }
+    Ok(answer)
+}
+
 /// Everything between taking the lock and releasing it. Returns the ledger id.
 /// `resolved` holds a resolved plan's checks, its key and cluster already
 /// passed (#616).
@@ -347,44 +404,37 @@ pub(super) async fn apply_under_lock<D: crate::engine::ApplySession>(
         &entry.snapshot.ids,
         &planned_scopes,
     );
-    let (scoped, mut before, unrevocable) = baseline_state(
-        conn,
-        &recorded_ids,
-        &recorded_modules,
-        &externals_under(&externals, &recorded_ids),
-        target
+    let baseline_external = externals_under(&externals, &recorded_ids);
+    let baseline_scopes = pinned_baseline_scopes(
+        &entry.snapshot.schema.data_scopes(),
+        &planned_scopes,
+        &plan.changes,
+        &plan.ids,
+        (&entry.snapshot.schema, &entry.snapshot.ids),
+    );
+    let asked = Baseline {
+        ids: &recorded_ids,
+        modules: &recorded_modules,
+        external: &baseline_external,
+        policy: target
             .catalog_policy(project.config.unmanaged)
             .applying(&plan.ids),
-        &pinned_baseline_scopes(
-            &entry.snapshot.schema.data_scopes(),
-            &planned_scopes,
-            &plan.changes,
-            &plan.ids,
-            (&entry.snapshot.schema, &entry.snapshot.ids),
-        ),
-        &entry.snapshot.schema,
-        &held_scopes,
+        scopes: &baseline_scopes,
+        recorded: &entry.snapshot.schema,
+        held: &held_scopes,
+        checksum: &plan.baseline.checksum,
+        label: &target.label,
+    };
+    let (scoped, mut before, unrevocable) = checked_baseline(
+        conn,
+        &asked,
+        crate::engine::Read::Snapshot,
         CatalogWarnings::for_progress(d.progress),
     )
     .await?;
     retain_managed_roles(&mut before, &plan.ids, dialect);
     trim_to_the_planned_scope(plan, &entry.snapshot.ids, &planned_scopes, &mut before);
 
-    // The drift check, and the whole reason a coarse `--allow` is safe: this
-    // plan is only valid against the environment it was computed against, down
-    // to the identity mapping.
-    let live = pbps_model::drift_checksum(&scoped.schema, &recorded_ids);
-    if live != plan.baseline.checksum {
-        bail!(
-            "`{}` is no longer the database this plan was computed against.\n\
-             plan baseline: {}\n\
-             database now:  {live}\n\
-             Something changed since the plan was approved. `pbps verify` shows what; \
-             then recompute the plan with `pbps plan --db`.",
-            pbps_model::escape::Escaped(&target.label),
-            plan.baseline.checksum
-        );
-    }
     refuse_moved_database_collation_with_session(dialect, conn, plan, &target.label).await?;
     crate::row_security::check_dropped_policies(&plan.changes, &plan.ids, &scoped.schema)?;
 
@@ -452,9 +502,30 @@ pub(super) async fn apply_under_lock<D: crate::engine::ApplySession>(
         "apply.progress",
         format!("Applying {} statement(s)...", statements.len()),
     );
+    let framing = dialect.transaction_framing(&pin_zone(conn));
+    #[cfg(test)]
+    super::sqlite_commands_tests::before_the_plan_transaction();
+    let mut transaction = PlanTransaction::open(conn, framing, statements.statements()).await?;
+    let rebuilds = transaction.rebuilds();
     let result = async {
-        conn.begin(&dialect.transaction_framing(&pin_zone(conn)))
+        let conn = transaction.conn();
+        // What another session did since the baseline was read, the closing
+        // read-back finds: what the plan does not touch has to equal `before`.
+        // A rebuild writes its table again from the plan, so an index another
+        // session replaced there is overwritten and reads back as expected
+        // (SPEC §7.6). Its transaction holds the write lock from its start, so
+        // the question is asked again here and nothing moves after the answer.
+        if rebuilds {
+            // The warnings of this read were already given by the first.
+            let repeated = std::cell::RefCell::default();
+            checked_baseline(
+                conn,
+                &asked,
+                crate::engine::Read::InsideOwnTransaction,
+                CatalogWarnings::Findings(&repeated),
+            )
             .await?;
+        }
         dialect
             .transaction_opened(
                 session,
@@ -671,7 +742,29 @@ pub(super) async fn apply_under_lock<D: crate::engine::ApplySession>(
         Ok::<_, anyhow::Error>(id)
     }
     .await;
-    finish_transaction(conn, dialect, result).await.map(Some)
+    let id = match result {
+        Ok(id) => id,
+        Err(error) => {
+            transaction.rollback().await;
+            return Err(error);
+        }
+    };
+    let closed = transaction.commit(&plan.changes).await?;
+    for line in closed.not_compared {
+        services::notice(
+            progress,
+            "apply.progress",
+            format!("Not compared, as it could not be asked before the plan: {line}"),
+        );
+    }
+    if let Some(why) = closed.connection {
+        services::notice(
+            progress,
+            "apply.progress",
+            format!("The plan is applied. The connection was closed after it: {why}"),
+        );
+    }
+    Ok(Some(id))
 }
 
 /// Every module the plan holds at some point of its run: what the ledger

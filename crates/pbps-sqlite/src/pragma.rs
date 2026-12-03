@@ -59,6 +59,7 @@ pub(crate) mod table_xinfo {
 
 /// `seq, name, unique, origin, partial`.
 pub(crate) mod index_list {
+    pub(crate) const SEQ: usize = 0;
     pub(crate) const NAME: usize = 1;
     pub(crate) const UNIQUE: usize = 2;
     pub(crate) const ORIGIN: usize = 3;

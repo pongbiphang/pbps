@@ -227,6 +227,7 @@ pub async fn run<D: crate::emission::Engine + pbps_cli::resolver::server::Planni
                     Execution {
                         zone: &zone,
                         transactional: !plan.staged,
+                        changes: plan.ordered.changes(),
                     },
                 ),
                 &lowered.plan,
@@ -634,9 +635,13 @@ mod tests {
     #[test]
     fn roles_are_compared_exactly_when_the_statements_carry_the_runs_names() {
         let zone = pbps_model::SessionZone::utc();
+        let changes = pbps_model::ChangeSet {
+            changes: Vec::new(),
+        };
         let execution = Execution {
             zone: &zone,
             transactional: true,
+            changes: &changes,
         };
         let ids = IdsFile::default();
         let lowered = |mapping| Lowered {

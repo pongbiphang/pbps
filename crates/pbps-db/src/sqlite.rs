@@ -325,6 +325,11 @@ const ASKED_WITH_AN_ARGUMENT: [&str; 7] = [
     "table_xinfo",
 ];
 
+/// The one setting a held connection's SQL may change: a rebuild's rename
+/// needs it, it touches no row, and every exit from the guard sets it off and
+/// reads it back (DEC-2950.26).
+const SET_WHILE_HELD: &str = "legacy_alter_table";
+
 /// Whether SQL on a held connection may not do `action` (DEC-2950.22).
 fn refused_while_held(action: &AuthAction<'_>) -> bool {
     // `BEGIN`, `COMMIT`, `END` and `ROLLBACK`. A savepoint is not one: none
@@ -341,7 +346,8 @@ fn refused_while_held(action: &AuthAction<'_>) -> bool {
                 pragma_value: Some(_),
             } if !ASKED_WITH_AN_ARGUMENT
                 .iter()
-                .any(|asked| pragma_name.eq_ignore_ascii_case(asked))
+                .chain([&SET_WHILE_HELD])
+                .any(|allowed| pragma_name.eq_ignore_ascii_case(allowed))
         )
 }
 
@@ -1085,19 +1091,52 @@ impl<'a> ForeignKeysOff<'a> {
     }
 
     /// The connection, inside the transaction. SQL on it neither begins nor
-    /// ends a transaction and sets no pragma; and once the transaction has
+    /// ends a transaction and sets no pragma but `legacy_alter_table`; and once
+    /// the transaction has
     /// ended every statement on it is refused, until the guard is gone.
     pub fn conn(&mut self) -> &mut crate::Conn {
         self.conn
     }
 
-    /// Switches `legacy_alter_table` and reads it back. On, a table rename
-    /// leaves every other object's text alone; it must be off again before any
-    /// rename that is meant to be followed.
-    pub fn set_legacy_alter_table(&mut self, on: bool) -> Result<(), DbError> {
+    /// Asks the database something with foreign key enforcement on, inside
+    /// this transaction, and turns it off again (DEC-2950.25).
+    ///
+    /// SQLite compiles some of what it refuses only with enforcement on: a
+    /// write into a table whose parent is gone, and what a cascade reaches.
+    /// `ask` only asks: the connection is `query_only` while it runs, and its
+    /// SQL cannot set that back. With enforcement on a write would cascade, in
+    /// a transaction whose statements were reviewed with it off.
+    ///
+    /// Enforcement and `query_only` are restored on every exit, unwinding
+    /// included, or the connection is closed.
+    pub fn enforcing<T>(
+        &mut self,
+        ask: impl FnOnce(&Connection) -> Result<T, DbError>,
+    ) -> Result<T, DbError> {
         let sqlite = sqlite_of(self.conn)?;
-        // Refused, as every statement is, once the transaction has ended.
-        sqlite.own(|| set_switch(sqlite.inner()?, "legacy_alter_table", on))
+        let query_only = sqlite.own(|| {
+            let inner = sqlite.inner()?;
+            inner
+                .query_row("PRAGMA query_only", [], |row| row.get::<_, i64>(0))
+                .map_err(|e| driver_error(e).context("reading SQLite `PRAGMA query_only`"))
+        })?;
+        let mut asking = Asking {
+            sqlite,
+            query_only: query_only != 0,
+            done: false,
+        };
+        asking
+            .sqlite
+            .own(|| set_switch(asking.sqlite.inner()?, "query_only", true))?;
+        set_enforcement(asking.sqlite.inner()?, true)?;
+        let answer = ask(asking.sqlite);
+        match (answer, asking.end()) {
+            (answer, Ok(())) => answer,
+            (Ok(_), Err(why)) => Err(why),
+            (Err(failure), Err(_)) => Err(failure.context(
+                "the connection was closed as well: foreign keys could not be confirmed off again",
+            )),
+        }
     }
 
     /// Commits as [`Connection::commit`] does, then restores. `Err` means the
@@ -1137,6 +1176,61 @@ impl Drop for ForeignKeysOff<'_> {
             let _ = self.undo();
         }
     }
+}
+
+/// A [`ForeignKeysOff::enforcing`] under way.
+struct Asking<'a> {
+    sqlite: &'a mut Connection,
+    query_only: bool,
+    done: bool,
+}
+
+impl Asking<'_> {
+    /// Enforcement off again and `query_only` as it was, both read back. A
+    /// connection on which that cannot be confirmed is closed: the statements
+    /// that follow would run under a setting nobody reviewed.
+    fn end(&mut self) -> Result<(), DbError> {
+        self.done = true;
+        let query_only = self.query_only;
+        let restored = self.sqlite.own(|| {
+            let inner = self.sqlite.inner()?;
+            set_enforcement(inner, false)?;
+            set_switch(inner, "query_only", query_only)
+        });
+        if restored.is_err() {
+            self.sqlite.inner = None;
+        }
+        restored
+    }
+}
+
+impl Drop for Asking<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            // A failure has closed the connection.
+            let _ = self.end();
+        }
+    }
+}
+
+/// Switches foreign key enforcement and reads it back, by the library's own
+/// setting: inside a transaction `PRAGMA foreign_keys` is ignored without an
+/// error, as its documentation says, and `sqlite3_db_config` is not (measured,
+/// DEC-2950.25).
+fn set_enforcement(inner: &rusqlite::Connection, on: bool) -> Result<(), DbError> {
+    use rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_FKEY;
+    inner
+        .set_db_config(SQLITE_DBCONFIG_ENABLE_FKEY, on)
+        .map_err(|e| driver_error(e).context("switching SQLite foreign key enforcement"))?;
+    let state = inner
+        .query_row("PRAGMA foreign_keys", [], |row| row.get::<_, i64>(0))
+        .map_err(|e| driver_error(e).context("reading SQLite `PRAGMA foreign_keys`"))?;
+    if state != i64::from(on) {
+        return Err(DbError::Refused(format!(
+            "SQLite `PRAGMA foreign_keys` reads {state} after enforcement was switched to {on}"
+        )));
+    }
+    Ok(())
 }
 
 fn sqlite_of(conn: &mut crate::Conn) -> Result<&mut Connection, DbError> {
