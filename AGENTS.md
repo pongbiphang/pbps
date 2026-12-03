@@ -120,8 +120,8 @@ Read before changing things:
     or through the sharded driver (DEC-2357.1).
 - **A local full gate is run in three cases, and in no other:**
   - to reproduce a merge-group failure;
-  - on the fixed head, before re-queueing a PR the queue ejected for its own
-    defect;
+  - on the fixed head, before re-queueing a PR that left the queue for its
+    own defect, whether the queue ejected it or its owner took it out;
   - when the diff touches a file under `scripts/` or `schemas/` that
     `scripts/local_gate_scope.py` names as read by a live run (a live runner,
     its driver, a fixture): the PR run omits the live jobs, so nothing else
@@ -262,6 +262,8 @@ Read before changing things:
 - Before enqueueing, the primary agent independently verifies:
   - the issue-to-diff match and the architecture;
   - the round gate's evidence in the PR body: what ran, on which head;
+  - where a local full gate is required, its scope and result on that head
+    (for a resumed gate, both `summary.json` files and the head tree);
   - review counts and heads, and thread dispositions;
   - dependency order and required CI checks.
 - Subagents never enqueue and never merge.
