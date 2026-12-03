@@ -34,8 +34,9 @@ name: CI
 # missing environment creates it with no protection at all.
 #
 # The approved pull-request run is a reduced set; the merge group runs every
-# job (DEC-1835.1). `live` and `live-pg` repeat the suites the local full gate
-# already ran on that head, and `release-windows` is the long job left. They
+# job (DEC-1835.1). `live`, `live-pg` and `release-windows` are the long jobs.
+# Nothing has run the live suites on that head before: the merge group is their
+# first complete run (DEC-2861.1). They
 # carry `if: ${{ github.event_name != 'pull_request' }}` and are named in the
 # gate's PR_OMITTED. That cannot qualify an untested merge:
 # the merge queue is required and cannot be bypassed, so every change reaches
