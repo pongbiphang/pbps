@@ -822,3 +822,308 @@ fn an_index_made_again_around_a_rebuilt_function_keeps_its_declared_comment() {
         no_changes(&d, connection);
     });
 }
+
+/// A partitioned parent with an index, and an ordinary table of its shape: `t_id` matches the
+/// parent's index, which an attach takes as its clone, and `t_v` stays the table's own. `app.w`
+/// is not of the parent's shape.
+const MOVABLE: &str = "CREATE SCHEMA app; \
+    CREATE TABLE app.p (id integer NOT NULL, v integer) PARTITION BY RANGE (id); \
+    CREATE INDEX p_id ON app.p (id); \
+    CREATE TABLE app.p1 PARTITION OF app.p FOR VALUES FROM (0) TO (10); \
+    CREATE TABLE app.t (id integer NOT NULL, v integer); \
+    CREATE INDEX t_id ON app.t (id); \
+    CREATE INDEX t_v ON app.t (v); \
+    CREATE TABLE app.w (id integer NOT NULL, v text); \
+    CREATE INDEX w_v ON app.w (v); \
+    COMMENT ON INDEX app.w_v IS 'not movable'";
+
+const MOVE: [&str; 2] = ["--allow", "destructive,rename,constraint"];
+
+/// `app.t`'s own file and the parent's, as pulled, to come back to after a detach.
+struct Ordinary {
+    parent: String,
+    table: String,
+}
+
+impl Ordinary {
+    fn of(d: &Demo) -> Self {
+        Self {
+            parent: read(d, "app.p.yml"),
+            table: read(d, "app.t.yml"),
+        }
+    }
+
+    fn write(&self, d: &Demo) {
+        std::fs::write(schema_file(d, "app.p.yml"), &self.parent).unwrap();
+        std::fs::write(schema_file(d, "app.t.yml"), &self.table).unwrap();
+    }
+
+    /// `app.t` declared a partition of `app.p` that keeps its own `t_v`, with `own` lines
+    /// added to that index.
+    fn write_attached(&self, d: &Demo, own: &str) {
+        std::fs::remove_file(schema_file(d, "app.t.yml")).unwrap();
+        let parent = format!(
+            "{}\n  t:\n    from: [10]\n    to: [20]\n    indexes:\n      t_v:\n        \
+             columns: [v]\n{own}",
+            self.parent.trim_end()
+        );
+        std::fs::write(schema_file(d, "app.p.yml"), parent).unwrap();
+    }
+}
+
+fn is_inherited(connection: &str, relation: &str) -> bool {
+    scalar(
+        connection,
+        &format!("SELECT count(*) FROM pg_inherits WHERE inhrelid = '{relation}'::regclass"),
+    ) == 1
+}
+
+fn refused_saying(d: &Demo, what: &str) {
+    let out = d.run(&["plan"]);
+    assert_ne!(code(&out), 0, "{}", said(&out));
+    assert!(said(&out).contains(what), "{}", said(&out));
+}
+
+/// A comment on a table's own index never decides whether the table attaches or the partition
+/// detaches (DEC-2729.2), whether the declarations manage it or not, and the index keeps it
+/// through both. Negatives: a shape that is not the parent's is refused beside the same comment.
+#[test]
+#[ignore = "needs PostgreSQL 18 and 16; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
+fn a_commented_own_index_does_not_refuse_an_attach_or_a_detach() {
+    let _ = server();
+    servers(|url| {
+        for managed in [true, false] {
+            let own = OwnDatabase::new(url, "comments-move");
+            let connection = own.connection();
+            on_server(connection, MOVABLE);
+            on_server(connection, "COMMENT ON INDEX app.t_v IS 'own index'");
+            let d = adopted(connection, "comments-move");
+            let mut files = Ordinary::of(&d);
+            assert!(
+                files.table.contains("description: own index"),
+                "{}",
+                files.table
+            );
+            if !managed {
+                files.table = files
+                    .table
+                    .lines()
+                    .filter(|line| !line.contains("description:"))
+                    .map(|line| [line, "\n"].concat())
+                    .collect();
+                files.write(&d);
+                d.commit();
+            }
+            let comment = if managed {
+                "        description: own index\n"
+            } else {
+                ""
+            };
+
+            // Negative: a table whose columns are not the parent's, its index commented.
+            let wide = read(&d, "app.w.yml");
+            std::fs::remove_file(schema_file(&d, "app.w.yml")).unwrap();
+            let parent = format!(
+                "{}\n  w:\n    from: [20]\n    to: [30]\n",
+                files.parent.trim_end()
+            );
+            std::fs::write(schema_file(&d, "app.p.yml"), parent).unwrap();
+            refused_saying(&d, "its column `v` is not its parent's");
+            std::fs::write(schema_file(&d, "app.w.yml"), wide).unwrap();
+            files.write(&d);
+
+            files.write_attached(&d, comment);
+            let path = connected_artifact(&d, connection, false);
+            succeeds(approved_apply(&d, connection, &path, &MOVE));
+            assert!(is_inherited(connection, "app.t"));
+            assert!(is_inherited(connection, "app.t_id"), "adopted as the clone");
+            assert!(!is_inherited(connection, "app.t_v"), "its own");
+            assert!(has_comment(connection, "app.t_v", 0, "own index"));
+            no_changes(&d, connection);
+
+            // Negative: detached into a setting that is neither its parent's nor its own.
+            let attached = read(&d, "app.p.yml");
+            files.write(&d);
+            std::fs::write(
+                schema_file(&d, "app.t.yml"),
+                files.table.clone() + "unlogged: true\n",
+            )
+            .unwrap();
+            refused_saying(&d, "declares a setting or `data:`");
+            std::fs::write(schema_file(&d, "app.p.yml"), attached).unwrap();
+
+            files.write(&d);
+            let path = connected_artifact(&d, connection, false);
+            succeeds(approved_apply(&d, connection, &path, &MOVE));
+            assert!(!is_inherited(connection, "app.t"));
+            assert!(has_comment(connection, "app.t_v", 0, "own index"));
+            no_changes(&d, connection);
+            succeeds(d.run(&["verify", "--db", connection]));
+        }
+    });
+}
+
+/// Attaches `app.t` and detaches it again, each time first with an event trigger standing in for
+/// a session that runs `writer` (quoted for a literal) during the apply, which must be refused
+/// saying `refusal` and roll back, then with no other writer. `commented` is what `writer`
+/// comments on.
+fn refused_through_a_move(
+    d: &Demo,
+    connection: &str,
+    writer: &str,
+    refusal: &str,
+    commented: &str,
+) {
+    let files = Ordinary::of(d);
+    for attaching in [true, false] {
+        if attaching {
+            files.write_attached(d, "");
+        } else {
+            files.write(d);
+        }
+        let path = connected_artifact(d, connection, false);
+        on_server(
+            connection,
+            &format!(
+                "CREATE FUNCTION public.pbps_concurrent_move() RETURNS event_trigger \
+                 LANGUAGE plpgsql AS $$ BEGIN EXECUTE '{writer}'; END $$; \
+                 CREATE EVENT TRIGGER pbps_concurrent_move ON ddl_command_end \
+                 WHEN TAG IN ('ALTER TABLE') EXECUTE FUNCTION public.pbps_concurrent_move()"
+            ),
+        );
+        let refused = approved_apply(d, connection, &path, &MOVE);
+        on_server(
+            connection,
+            "DROP EVENT TRIGGER pbps_concurrent_move; DROP FUNCTION public.pbps_concurrent_move()",
+        );
+        assert_ne!(code(&refused), 0, "{}", said(&refused));
+        assert!(said(&refused).contains(refusal), "{}", said(&refused));
+        assert_eq!(is_inherited(connection, "app.t"), !attaching, "rolled back");
+        assert_eq!(comments_on(connection, commented), 0, "rolled back");
+        succeeds(approved_apply(d, connection, &path, &MOVE));
+        assert_eq!(is_inherited(connection, "app.t"), attaching);
+        no_changes(d, connection);
+    }
+}
+
+/// Another session's comment on an own index that an attach or a detach leaves alone is refused
+/// at the close, and the apply rolls back (DEC-2729.2); an event trigger stands in for that
+/// session. Negative: the same plan with no other writer applies.
+#[test]
+#[ignore = "needs PostgreSQL 18 and 16; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
+fn another_sessions_comment_on_an_own_index_refuses_an_attach_and_a_detach() {
+    let _ = server();
+    servers(|url| {
+        let own = OwnDatabase::new(url, "comments-move-guard");
+        let connection = own.connection();
+        on_server(connection, MOVABLE);
+        let d = adopted(connection, "comments-move-guard");
+        refused_through_a_move(
+            &d,
+            connection,
+            "COMMENT ON INDEX app.t_v IS ''someone else''",
+            "index `t_v` has a comment other than the one this plan leaves",
+            "app.t_v",
+        );
+    });
+}
+
+/// Another session's comment on the table an attach or a detach moves is refused at the close,
+/// and the apply rolls back (DEC-2729.2): both reads hold it, as the table's shape is not what
+/// holds a comment. Negative: the same plan with no other writer applies.
+#[test]
+#[ignore = "needs PostgreSQL 18 and 16; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
+fn another_sessions_comment_on_the_table_refuses_an_attach_and_a_detach() {
+    let _ = server();
+    servers(|url| {
+        let own = OwnDatabase::new(url, "comments-move-table");
+        let connection = own.connection();
+        on_server(connection, MOVABLE);
+        let d = adopted(connection, "comments-move-table");
+        refused_through_a_move(
+            &d,
+            connection,
+            "COMMENT ON TABLE app.t IS ''someone else''",
+            "app.t has a comment other than the one this plan sets",
+            "app.t",
+        );
+    });
+}
+
+/// A comment on a table outside the rebuilt tree that the declarations do not hold is no
+/// "unrelated schema edit" (DEC-2729.2), and the database keeps it. Negatives: one the revision
+/// edits still is one, since the rebuild's plan writes nothing outside the tree, and so is a
+/// column added to that table.
+#[test]
+#[ignore = "needs PostgreSQL 18 and 16; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
+fn a_comment_outside_the_tree_does_not_refuse_an_approved_rebuild() {
+    let _ = server();
+    servers(|url| {
+        let own = OwnDatabase::new(url, "comments-beside-rebuild");
+        let connection = own.connection();
+        on_server(
+            connection,
+            "CREATE SCHEMA app; \
+             CREATE TABLE app.p (k integer NOT NULL, label text) PARTITION BY RANGE (k); \
+             CREATE TABLE app.p1 PARTITION OF app.p FOR VALUES FROM (0) TO (10); \
+             CREATE TABLE app.o (id integer, v integer); \
+             CREATE INDEX o_v ON app.o (v); \
+             COMMENT ON TABLE app.o IS 'ops table'; \
+             COMMENT ON INDEX app.o_v IS 'ops index'; \
+             COMMENT ON COLUMN app.o.v IS 'ops column'",
+        );
+        let d = adopted(connection, "comments-beside-rebuild");
+        let pulled = read(&d, "app.o.yml");
+        assert!(
+            pulled.contains("ops index") && pulled.contains("ops column"),
+            "{pulled}"
+        );
+        // All three leave the declarations in the revision that asks for the rebuild.
+        let beside: String = pulled
+            .lines()
+            .filter(|line| !line.contains("ops "))
+            .map(|line| [line, "\n"].concat())
+            .collect();
+        let p = read(&d, "app.p.yml");
+        std::fs::write(
+            schema_file(&d, "app.p.yml"),
+            p.replace("  k:\n    type: integer", "  k:\n    type: bigint"),
+        )
+        .unwrap();
+        let rebuild = [
+            "rebuild-table",
+            "app.p",
+            "--max-rows",
+            "10",
+            "--reason",
+            "maintenance",
+        ];
+        let wider = beside.replacen("columns:\n", "columns:\n  extra:\n    type: text\n", 1);
+        let edited = pulled.replace("ops table", "edited table");
+        for unrelated in [wider, edited] {
+            std::fs::write(schema_file(&d, "app.o.yml"), unrelated).unwrap();
+            let refused = d.run(&rebuild);
+            assert_ne!(code(&refused), 0, "{}", said(&refused));
+            assert!(
+                said(&refused).contains("unrelated schema edits"),
+                "{}",
+                said(&refused)
+            );
+        }
+        std::fs::write(schema_file(&d, "app.o.yml"), beside).unwrap();
+        succeeds(d.run(&rebuild));
+        d.commit();
+        let (plan, sql) = plan_sql(&d, connection);
+        assert!(!sql.contains("\"app\".\"o\""), "{sql}");
+        succeeds(approved_apply(
+            &d,
+            connection,
+            &plan,
+            &["--allow", "destructive,rename,constraint,narrowing,revoke"],
+        ));
+        assert!(has_comment(connection, "app.o", 0, "ops table"));
+        assert!(has_comment(connection, "app.o", 2, "ops column"));
+        assert!(has_comment(connection, "app.o_v", 0, "ops index"));
+        no_changes(&d, connection);
+    });
+}

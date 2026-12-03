@@ -8,8 +8,8 @@ mod read;
 mod tables;
 
 pub(super) use check::{
-    Fields, columns, columns_after, created_place, declared_column, implied, own, system_time,
-    table,
+    Fields, columns, columns_after, comments, created_place, declared_column, implied, own,
+    system_time, table,
 };
 pub(super) use created::CreatedChanges;
 pub(super) use expect::{ColumnChanges, OwnNames, TableChanges};

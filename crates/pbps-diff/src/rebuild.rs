@@ -201,7 +201,16 @@ fn shape(
     for name in tree(desired, table).keys() {
         outside_after.tables.remove(name);
     }
-    if outside_before != outside_after {
+    // A comment nothing declares is no edit, and the database holds such ones.
+    // One the declarations ask for is: a rebuild's plan writes nothing outside
+    // the tree (DEC-2729.2).
+    let unwritten = outside_after.tables.iter().any(|(name, declared)| {
+        let held = outside_before.tables.get(name);
+        held.is_some_and(|held| crate::comments::pending(held, declared))
+    });
+    outside_before.clear_descriptions();
+    outside_after.clear_descriptions();
+    if unwritten || outside_before != outside_after {
         return Err(refused(
             table,
             "unrelated schema edits must be planned separately",

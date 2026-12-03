@@ -1897,6 +1897,10 @@ partition's own.
 - **Closing guard:** as DEC-2729.1. A part's comment is kept between the reads
   unless the plan sets it; a part the plan makes again is not compared with the
   comment its predecessor had.
+- **Never decides admissibility.** No comment makes an attach, a detach or a
+  rebuild approval inadmissible (except one the declarations ask for outside a
+  rebuilt tree, which that plan cannot write), and the close still holds the
+  table's and each own index's comment across an attach or a detach.
 
 No format number moves: no release exists (DEC-2412.3), and a state or plan with
 no index comment serialises as before. The published declaration schema gains

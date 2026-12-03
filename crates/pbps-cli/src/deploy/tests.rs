@@ -2416,6 +2416,311 @@ fn an_attached_table_is_held_to_its_shape_once_it_is_a_partition() {
     held(&schema(&moved), Settled::SoFar).expect_err("an index before the attach");
 }
 
+/// A comment on an index that is the table's own on both sides of an attach or a detach is kept
+/// like any other observed field (DEC-2729.2): another session's edit is refused, at the close and
+/// at a checkpoint after the move. Negatives: no writer; an index adopted as a clone, a clone a
+/// detach turns into the table's own, one this plan makes again and a comment this plan sets.
+#[test]
+fn an_own_index_comment_is_kept_through_an_attach_and_a_detach() {
+    use pbps_model::{
+        Change, ChangeSet, Column, CommentTarget, DetachedKind, DetachedName, Index, IndexChange,
+        IndexColumn, PartitionBound, PartitionBy, PartitionChange, PartitionOf, PlannedChange,
+        Table, TablePropertyChange,
+    };
+    let name = TableName::new("app", "t");
+    let parent_name = TableName::new("app", "ev");
+    let column = || Column::new("integer".parse().unwrap());
+    let index = || Index {
+        columns: vec![IndexColumn::column("id")],
+        include: Vec::new(),
+        unique: false,
+        filter: None,
+        method: Default::default(),
+        storage_parameters: Default::default(),
+        filegroup: None,
+    };
+    let parent = Table {
+        columns: [("id".into(), column())].into_iter().collect(),
+        indexes: [("ev_id".into(), index())].into(),
+        partition_by: Some(PartitionBy {
+            external: false,
+            columns: vec!["id".into()],
+            strategy: Default::default(),
+        }),
+        ..Table::default()
+    };
+    // A table with `indexes`, each with the comment given beside it.
+    let with = |mut t: Table, indexes: &[(&str, Option<&str>)]| {
+        for (n, comment) in indexes {
+            t.indexes.insert((*n).into(), index());
+            if let Some(text) = comment {
+                t.part_descriptions
+                    .indexes
+                    .insert((*n).into(), (*text).into());
+            }
+        }
+        t
+    };
+    let ordinary = Table {
+        columns: [("id".into(), column())].into_iter().collect(),
+        ..Table::default()
+    };
+    let partition = Table {
+        partition_of: Some(PartitionOf {
+            parent: parent_name.clone(),
+            bound: PartitionBound::Default,
+            columns: Default::default(),
+        }),
+        ..Table::default()
+    };
+    let schema = |t: Table| {
+        let mut s = Schema::default();
+        s.tables.insert(parent_name.clone(), parent.clone());
+        s.tables.insert(name.clone(), t);
+        s
+    };
+    let uid = || "t_aaaaaa".parse().unwrap();
+    let attach = PlannedChange::new(Change::Partition(PartitionChange::AttachPartition {
+        uid: uid(),
+        table: name.clone(),
+        parent: parent_name.clone(),
+        bound: PartitionBound::Default,
+        key: Vec::new(),
+        shape: Box::new(with(partition.clone(), &[("own", None)])),
+        rehearsal: None,
+    }));
+    let detach = PlannedChange::new(Change::Partition(PartitionChange::DetachPartition {
+        uid: uid(),
+        table: name.clone(),
+        parent: parent_name.clone(),
+        names: vec![DetachedName {
+            kind: DetachedKind::Index,
+            parent: "ev_id".into(),
+            name: Some("was_clone".into()),
+        }],
+        shape: Box::new(with(
+            ordinary.clone(),
+            &[("own", None), ("was_clone", None)],
+        )),
+    }));
+    let held = |changes: &[PlannedChange], before: &Schema, after: &Schema, settled: Settled| {
+        refuse_unplanned_movement(
+            &pbps_pg::Postgres::new(),
+            &ChangeSet {
+                changes: changes.to_vec(),
+            },
+            before,
+            after,
+            "prod",
+            settled,
+        )
+        .map_err(|e| format!("{e:#}"))
+    };
+    const MOVED: &str = "index `own` has a comment other than the one this plan leaves";
+    // `adopted` is on the ordinary side alone, and `was_clone` on the detached side alone: a
+    // partition's read holds no clone.
+    for comment in [None, Some("kept")] {
+        let attached_before = schema(with(
+            ordinary.clone(),
+            &[("own", comment), ("adopted", Some("goes with the clone"))],
+        ));
+        let attached_after = |comment| schema(with(partition.clone(), &[("own", comment)]));
+        let detached_before = schema(with(partition.clone(), &[("own", comment)]));
+        let detached_after = |own| {
+            schema(with(
+                ordinary.clone(),
+                &[("own", own), ("was_clone", Some("was the clone's"))],
+            ))
+        };
+        for settled in [Settled::SoFar, Settled::Whole, Settled::Closing] {
+            let attach = std::slice::from_ref(&attach);
+            let detach = std::slice::from_ref(&detach);
+            held(attach, &attached_before, &attached_after(comment), settled).expect("no writer");
+            held(detach, &detached_before, &detached_after(comment), settled).expect("no writer");
+            let e = held(
+                attach,
+                &attached_before,
+                &attached_after(Some("someone else")),
+                settled,
+            )
+            .expect_err("another session's comment through the attach");
+            assert!(e.contains(MOVED), "{e}");
+            let e = held(
+                detach,
+                &detached_before,
+                &detached_after(Some("someone else")),
+                settled,
+            )
+            .expect_err("another session's comment through the detach");
+            assert!(e.contains(MOVED), "{e}");
+        }
+    }
+    // The plan sets one: its own text passes, and no other.
+    let set = PlannedChange::new(Change::TableProperty(TablePropertyChange::SetComment {
+        target: CommentTarget::Index {
+            uid: uid(),
+            table: name.clone(),
+            name: "own".into(),
+        },
+        text: Some("planned".into()),
+    }));
+    let before = schema(with(ordinary.clone(), &[("own", Some("old"))]));
+    let after = |text| schema(with(partition.clone(), &[("own", text)]));
+    let changes = [attach.clone(), set];
+    held(&changes, &before, &after(Some("planned")), Settled::Whole).expect("the plan's text");
+    held(
+        &changes,
+        &before,
+        &after(Some("someone else")),
+        Settled::Whole,
+    )
+    .expect_err("not the plan's text");
+    // Made again around the attach: the old comment went with the drop.
+    let drop = PlannedChange::new(Change::Index(IndexChange::DropIndex {
+        table: name.clone(),
+        name: "own".into(),
+    }));
+    let add = PlannedChange::new(Change::Index(IndexChange::AddIndex {
+        table: name.clone(),
+        name: "own".into(),
+        index: Box::new(index()),
+        clustered: false,
+        rehearsal: None,
+    }));
+    held(
+        &[drop, attach.clone(), add],
+        &before,
+        &after(None),
+        Settled::Whole,
+    )
+    .expect("a new index has no comment");
+}
+
+/// A table's comment, which both reads of an attach or a detach hold, is kept through it like
+/// any other observed field (DEC-2729.2), and so are a column's between two reads that both hold
+/// the column: a detached table's, at a staged checkpoint after the move. Negatives: no writer,
+/// the plan's own text, and a partition's read, which holds no columns to compare.
+#[test]
+fn a_table_and_column_comment_is_kept_through_an_attach_and_a_detach() {
+    use pbps_model::{
+        Change, ChangeSet, Column, CommentTarget, PartitionBound, PartitionBy, PartitionChange,
+        PartitionOf, PlannedChange, Table, TablePropertyChange,
+    };
+    let name = TableName::new("app", "t");
+    let parent_name = TableName::new("app", "ev");
+    let column = || Column::new("integer".parse().unwrap());
+    let parent = Table {
+        columns: [("id".into(), column())].into_iter().collect(),
+        partition_by: Some(PartitionBy {
+            external: false,
+            columns: vec!["id".into()],
+            strategy: Default::default(),
+        }),
+        ..Table::default()
+    };
+    let ordinary = |table: Option<&str>, of_column: Option<&str>| {
+        let mut id = column();
+        id.description = of_column.map(Into::into);
+        Table {
+            description: table.map(Into::into),
+            columns: [("id".into(), id)].into_iter().collect(),
+            ..Table::default()
+        }
+    };
+    let partition = |table: Option<&str>| Table {
+        description: table.map(Into::into),
+        partition_of: Some(PartitionOf {
+            parent: parent_name.clone(),
+            bound: PartitionBound::Default,
+            columns: Default::default(),
+        }),
+        ..Table::default()
+    };
+    let schema = |t: Table| {
+        let mut s = Schema::default();
+        s.tables.insert(parent_name.clone(), parent.clone());
+        s.tables.insert(name.clone(), t);
+        s
+    };
+    let uid = || "t_aaaaaa".parse().unwrap();
+    let attach = PlannedChange::new(Change::Partition(PartitionChange::AttachPartition {
+        uid: uid(),
+        table: name.clone(),
+        parent: parent_name.clone(),
+        bound: PartitionBound::Default,
+        key: Vec::new(),
+        shape: Box::new(partition(None)),
+        rehearsal: None,
+    }));
+    let detach = PlannedChange::new(Change::Partition(PartitionChange::DetachPartition {
+        uid: uid(),
+        table: name.clone(),
+        parent: parent_name.clone(),
+        names: Vec::new(),
+        shape: Box::new(ordinary(None, None)),
+    }));
+    let held = |changes: &[PlannedChange], before: Table, after: Table, settled: Settled| {
+        refuse_unplanned_movement(
+            &pbps_pg::Postgres::new(),
+            &ChangeSet {
+                changes: changes.to_vec(),
+            },
+            &schema(before),
+            &schema(after),
+            "prod",
+            settled,
+        )
+        .map_err(|e| format!("{e:#}"))
+    };
+    const TABLE: &str = "app.t has a comment other than the one this plan sets";
+    const COLUMN: &str = "app.t column `id` has a comment other than the one this plan leaves";
+    let attaching = std::slice::from_ref(&attach);
+    let detaching = std::slice::from_ref(&detach);
+    for settled in [Settled::SoFar, Settled::Whole, Settled::Closing] {
+        for comment in [None, Some("kept")] {
+            let of_column = Some("of the column");
+            let was = ordinary(comment, of_column);
+            held(attaching, was, partition(comment), settled).expect("no writer");
+            let now = ordinary(comment, of_column);
+            held(detaching, partition(comment), now, settled).expect("no writer");
+            let was = ordinary(comment, None);
+            let e = held(attaching, was, partition(Some("someone else")), settled)
+                .expect_err("the table's comment through the attach");
+            assert!(e.contains(TABLE), "{e}");
+            let now = ordinary(Some("someone else"), None);
+            let e = held(detaching, partition(comment), now, settled)
+                .expect_err("the table's comment through the detach");
+            assert!(e.contains(TABLE), "{e}");
+        }
+        // Between two reads of the detached table both hold the column.
+        let kept = || ordinary(None, Some("kept"));
+        held(detaching, kept(), kept(), settled).expect("no writer");
+        let now = ordinary(None, Some("someone else"));
+        let e = held(detaching, kept(), now, settled)
+            .expect_err("the column's comment after the detach");
+        assert!(e.contains(COLUMN), "{e}");
+    }
+    // The plan sets the table's: its own text passes, and no other.
+    let set = PlannedChange::new(Change::TableProperty(TablePropertyChange::SetComment {
+        target: CommentTarget::Table {
+            uid: uid(),
+            table: name.clone(),
+        },
+        text: Some("planned".into()),
+    }));
+    let changes = [attach.clone(), set];
+    let before = || ordinary(Some("old"), None);
+    held(
+        &changes,
+        before(),
+        partition(Some("planned")),
+        Settled::Whole,
+    )
+    .expect("the plan's text");
+    let other = partition(Some("someone else"));
+    held(&changes, before(), other, Settled::Whole).expect_err("not the plan's text");
+}
+
 /// An unlogged partition this plan creates under a parent a permanent
 /// table's key references is refused, naming the table and the key
 /// (#1595, DEC-1595.1). Not refused: a permanent partition, a key under

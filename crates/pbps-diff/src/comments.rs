@@ -19,13 +19,32 @@ use pbps_model::IndexChange;
 use pbps_model::IndexPart;
 use pbps_model::TableChange;
 use pbps_model::TablePropertyChange;
-use pbps_model::{Change, CommentTarget, ObjectLocalName, Part, TableName, Text};
+use pbps_model::{Change, CommentTarget, ObjectLocalName, Part, Table, TableName, Text};
 use std::collections::BTreeSet;
 
 /// What a description says about the comment, once the engine's reading is applied: an
 /// empty text is no comment at all.
 fn comment(description: Option<&Text>) -> Option<&Text> {
     description.filter(|text| !text.is_empty())
+}
+
+/// Whether `declared` asks for a comment `held` does not have, on a table whose
+/// shape is the same on both sides: what a plan would write on it. One nothing
+/// declares asks for nothing.
+pub(crate) fn pending(held: &Table, declared: &Table) -> bool {
+    let differs =
+        |want: Option<&Text>, have: Option<&Text>| want.is_some() && comment(want) != comment(have);
+    differs(declared.description.as_ref(), held.description.as_ref())
+        || declared.commented_parts().any(|(part, name)| {
+            differs(
+                declared.part_descriptions.get(part, name),
+                held.part_descriptions.get(part, name),
+            )
+        })
+        || declared.columns.iter().any(|(name, column)| {
+            let have = held.columns.get(name).and_then(|c| c.description.as_ref());
+            differs(column.description.as_ref(), have)
+        })
 }
 
 /// The part a change creates that can hold a comment, as its table and the kind
@@ -186,7 +205,7 @@ mod tests {
     use pbps_model::ColumnChange;
     use pbps_model::TableChange;
     use pbps_model::TablePropertyChange;
-    use pbps_model::{Column, Hints, IdsFile, Intent, Schema, Table};
+    use pbps_model::{Column, Hints, IdsFile, Intent, Schema};
 
     fn ctx() -> Context {
         Context {
@@ -650,5 +669,138 @@ mod tests {
         assert_eq!(undeclared(&live, &schema("app.other", None, None)), 0);
         let quiet = schema("app.t", Some(""), Some(""));
         assert_eq!(undeclared(&quiet, &schema("app.t", None, None)), 0);
+    }
+
+    /// An index's comment never decides whether a table's shape is admissible (DEC-2729.2): a
+    /// table with a commented index of its own attaches, and a partition whose own index keeps its
+    /// comment detaches, managed or not. A comment held as declared is not written again; an edited
+    /// one is written once. Negative: a shape that is not admissible is refused beside the same
+    /// comment.
+    #[test]
+    fn an_index_comment_never_refuses_an_attach_or_a_detach() {
+        use pbps_model::{
+            Clustered, Index, IndexColumn, PartitionBound, PartitionBy, PartitionChange,
+        };
+        let name: TableName = "app.t".parse().unwrap();
+        let parent_name: TableName = "app.p".parse().unwrap();
+        let columns: IndexMap<_, _> = [("a".into(), column(None))].into_iter().collect();
+        let parent = Table {
+            columns: columns.clone(),
+            partition_by: Some(PartitionBy {
+                external: false,
+                columns: vec!["a".into()],
+                strategy: Default::default(),
+            }),
+            ..Default::default()
+        };
+        let tree = |mut t: Table, comment: Option<&str>| {
+            t.indexes.insert(
+                "ix".into(),
+                Index {
+                    columns: vec![IndexColumn::column("a")],
+                    include: Vec::new(),
+                    unique: false,
+                    filter: None,
+                    method: Default::default(),
+                    storage_parameters: Default::default(),
+                    filegroup: None,
+                },
+            );
+            if let Some(text) = comment {
+                t.part_descriptions.indexes.insert("ix".into(), text.into());
+            }
+            let mut s = Schema::default();
+            s.tables.insert(parent_name.clone(), parent.clone());
+            s.tables.insert(name.clone(), t);
+            s
+        };
+        let ordinary = Table {
+            columns: columns.clone(),
+            ..Default::default()
+        };
+        let partition = Table {
+            partition_of: Some(pbps_model::PartitionOf {
+                parent: parent_name.clone(),
+                bound: PartitionBound::Default,
+                columns: Default::default(),
+            }),
+            ..Default::default()
+        };
+        let moves = |changes: &[Change]| {
+            changes
+                .iter()
+                .filter(|c| {
+                    matches!(
+                        c,
+                        Change::Partition(
+                            PartitionChange::AttachPartition { .. }
+                                | PartitionChange::DetachPartition { .. }
+                        )
+                    )
+                })
+                .count()
+        };
+        for (held, declared, written) in [
+            (Some("own"), Some("own"), None),
+            (Some("own"), None, None),
+            (None, Some("new"), Some("new")),
+            (Some("own"), Some("new"), Some("new")),
+        ] {
+            for (from, to) in [(&ordinary, &partition), (&partition, &ordinary)] {
+                let changes = plan(
+                    &DescribingDialect,
+                    &tree(from.clone(), held),
+                    &tree(to.clone(), declared),
+                    &[],
+                );
+                assert_eq!(moves(&changes), 1, "{held:?} {declared:?}");
+                let expected: Vec<_> = written
+                    .into_iter()
+                    .map(|text: &str| ("app.t#Index ix".to_owned(), Some(text.to_owned())))
+                    .collect();
+                assert_eq!(comments(&changes), expected, "{held:?} {declared:?}");
+            }
+        }
+        // Negative: a setting neither shape takes, beside the same comment.
+        for (from, to, said) in [
+            (
+                &ordinary,
+                &partition,
+                "holds a setting a partition does not",
+            ),
+            (&partition, &ordinary, "declares a setting or `data:`"),
+        ] {
+            let (mut from, mut to) = (from.clone(), to.clone());
+            let heap = if from.partition_of.is_none() {
+                &mut from
+            } else {
+                &mut to
+            };
+            heap.clustered = Some(Clustered::Heap);
+            let (base, declared) = (tree(from, Some("own")), tree(to, Some("own")));
+            let base_ids = crate::resolve(&base, &IdsFile::default(), &[], &ctx())
+                .unwrap()
+                .ids;
+            let declared_ids = crate::resolve(&declared, &base_ids, &[], &ctx())
+                .unwrap()
+                .ids;
+            let errors = diff(
+                Side {
+                    schema: &base,
+                    ids: &base_ids,
+                },
+                Side {
+                    schema: &declared,
+                    ids: &declared_ids,
+                },
+                &DescribingDialect,
+                &Hints::default(),
+            )
+            .expect_err("the shape is not admissible")
+            .iter()
+            .map(ToString::to_string)
+            .collect::<String>();
+            assert!(errors.contains(said), "{errors}");
+        }
     }
 }
