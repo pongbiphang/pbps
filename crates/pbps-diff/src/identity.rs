@@ -334,31 +334,43 @@ pub fn resolve_with_annotations_against(
     .map_err(|blocked| blocked.0)
 }
 
-/// Whether `resolved` gives every declared object a uid that `read`, the
-/// identity files as read from disk, already holds: nothing was minted.
-/// `baseline` rereads those files and records no object they lack, so only then
+/// Whether `read`, the identity files as read from disk, already maps every
+/// declared name to the uid `resolved` gives it: nothing was minted, and no
+/// pending rename moved a uid to a name the files do not hold yet. `baseline`
+/// rereads those files and scopes each object by its name there, so only then
 /// may a remedy offer it (DEC-1818.1).
 ///
 /// It asks about every declared object, never about a removal list: that one
 /// reports a replaced table in place of its columns, and says nothing of an
-/// object the target never recorded. A name `resolved` gives no uid, as a
-/// blocked resolution may leave one, is not persisted either.
+/// object the target never recorded. Holding the uid under another name is not
+/// enough: `baseline` would record the object under the files' name. A name
+/// `resolved` gives no uid, as a blocked resolution may leave one, is not
+/// persisted either.
 pub fn persisted(read: &IdsFile, resolved: &IdsFile, declared: &Schema) -> bool {
-    let index = resolved.index();
-    let held = |uid: Option<&Uid>| uid.is_some_and(|uid| read.contains_uid(uid));
+    let (on_disk, now) = (read.index(), resolved.index());
+    let same = |disk: Option<&Uid>, resolved: Option<&Uid>| resolved.is_some() && disk == resolved;
     declared.tables.iter().all(|(table, shape)| {
-        held(index.table_uid(table))
-            && shape
-                .columns
-                .keys()
-                .all(|column| held(index.column_uid(&table.column(column))))
-    }) && declared.roles.keys().all(|n| held(index.role_uid(n)))
-        && declared.types.keys().all(|n| held(index.type_uid(n)))
+        same(on_disk.table_uid(table), now.table_uid(table))
+            && shape.columns.keys().all(|column| {
+                let column = table.column(column);
+                same(on_disk.column_uid(&column), now.column_uid(&column))
+            })
+    }) && declared
+        .roles
+        .keys()
+        .all(|n| same(on_disk.role_uid(n), now.role_uid(n)))
+        && declared
+            .types
+            .keys()
+            .all(|n| same(on_disk.type_uid(n), now.type_uid(n)))
         && declared
             .extensions
             .keys()
-            .all(|n| held(index.extension_uid(n)))
-        && declared.search.keys().all(|n| held(index.search_uid(n)))
+            .all(|n| same(on_disk.extension_uid(n), now.extension_uid(n)))
+        && declared
+            .search
+            .keys()
+            .all(|n| same(on_disk.search_uid(n), now.search_uid(n)))
 }
 
 /// Resolve against both the reviewed checkout and what the baseline holds.
@@ -3310,6 +3322,26 @@ mod identity_replaced1818_tests {
         grown.roles.insert("writer".into(), Default::default());
         let blockers = judged(&grown, &local, &schema, &recorded).unwrap_err();
         assert_eq!(persistence(blockers), [("table app.t".to_owned(), false)]);
+    }
+
+    #[test]
+    fn a_uid_the_files_hold_under_another_name_is_not_persisted() {
+        let (schema, full) = every_kind();
+        // A pending rename: resolution moves the role's uid to the declared
+        // name, while the files on disk still hold it under the old one.
+        let mut renamed = schema.clone();
+        let role = renamed.roles.remove("reader").unwrap();
+        renamed.roles.insert("reader2".into(), role);
+        let mut resolved = full.clone();
+        for name in resolved.roles.values_mut() {
+            if *name == "reader".into() {
+                *name = "reader2".into();
+            }
+        }
+        assert_ne!(resolved, full, "the fixture holds the role");
+        assert!(!persisted(&full, &resolved, &renamed));
+        // Negative: once the files hold the new name, it is persisted.
+        assert!(persisted(&resolved, &resolved, &renamed));
     }
 
     #[test]

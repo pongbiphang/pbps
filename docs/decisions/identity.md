@@ -1805,7 +1805,9 @@ The remedy names only existing commands: restore the recorded identity files
 own with `pbps baseline --reason`. No intent answers it, so it joins no intent
 batch and the prompt offers no choice. `baseline` is offered only when the
 resolution minted no uid for any declared object: the identity files as read
-hold each one. It is asked of every declared object, not of the removal list,
+map each declared name to the uid the resolution gives it. Holding the uid
+under another name is not enough, as with a rename not yet written to the
+files, because `baseline` scopes each object by its name there. It is asked of every declared object, not of the removal list,
 which reports a replaced table in place of its columns. `baseline` never sees a
 minted uid, so it records the target without it: "0 table(s)" with the files
 absent, and no identity for a column the list had hidden (both PostgreSQL 18.6).
