@@ -743,6 +743,7 @@ fn a_repaired_membership_plan_requires_a_new_boundary_receipt() {
     let catalog = Catalog {
         slots: None,
         membership: None,
+        opening: None,
     };
     assert!(finish::connected(plan.clone(), inputs, &MinimalDialect, catalog, &[]).is_ok());
     let error = finish::connected(

@@ -110,6 +110,46 @@ impl Expansion for Toy {
     }
 }
 
+/// The toy rule, whose final order keeps each drop ahead of its create and
+/// hints that `b` is created before `a` is dropped.
+struct Hinted;
+
+impl Expansion for Hinted {
+    type Obligation = String;
+
+    fn rule(&self) -> &'static str {
+        "hinted"
+    }
+
+    fn unmet(&self, plan: &[PlannedChange]) -> Result<Vec<String>, String> {
+        Toy(Mode::Meets).unmet(plan)
+    }
+
+    fn expand(&self, plan: &[PlannedChange], obligation: &String) -> Result<Rewrite, String> {
+        Toy(Mode::Meets).expand(plan, obligation)
+    }
+
+    fn order(&self, plan: &[PlannedChange]) -> Result<Vec<Order>, String> {
+        let at = |n: &str, creates: bool| plan.iter().position(|p| name(p) == Some((n, creates)));
+        let order = |before, after, source, reason| Order {
+            before: Step::Plan(before),
+            after: Step::Plan(after),
+            source,
+            reason,
+        };
+        let mut out = Vec::new();
+        for n in ["a", "b"] {
+            if let (Some(d), Some(c)) = (at(n, false), at(n, true)) {
+                out.push(order(d, c, Source::Catalog, OrderReason::Structural));
+            }
+        }
+        if let (Some(c), Some(d)) = (at("b", true), at("a", false)) {
+            out.push(order(c, d, Source::Guess, OrderReason::Binding));
+        }
+        Ok(out)
+    }
+}
+
 fn plan(names: &[&str]) -> ChangeSet {
     ChangeSet {
         changes: names.iter().map(|n| create(n)).collect(),
@@ -134,6 +174,57 @@ fn an_added_step_goes_where_its_edges_put_it_and_reports_its_origin() {
         done.changes.changes[1].provenance.is_none(),
         "the plan's own step has no added origin"
     );
+}
+
+/// A rule's lifetime leg orders the expansion where that costs nothing, but
+/// it is no constraint: the proof records only the rule's other orders.
+#[test]
+fn a_rules_lifetime_hint_orders_the_expansion_but_stays_out_of_its_proof() {
+    let done = current_expand(super::propose(plan(&["a", "b"])), &Hinted, FACTOR).unwrap();
+    let order: Vec<_> = done.changes.changes.iter().filter_map(name).collect();
+    assert_eq!(
+        order,
+        [("b", false), ("b", true), ("a", false), ("a", true)],
+        "the hint puts b's create ahead of a's drop"
+    );
+    let edges = done.changes.proof.edges();
+    assert_eq!(edges.len(), 2, "{edges:?}");
+    // Negative: the hint's own reason is in no edge of the proof.
+    assert!(
+        edges.iter().all(|e| e.reason == OrderReason::Structural),
+        "{edges:?}"
+    );
+}
+
+/// A rule's guess naming a step the plan lacks is refused like any other
+/// order naming one, not dropped and not a panic.
+#[test]
+fn a_rules_guess_naming_a_missing_step_is_refused_like_any_order() {
+    struct Outside(Source);
+    impl Expansion for Outside {
+        type Obligation = String;
+        fn rule(&self) -> &'static str {
+            "outside"
+        }
+        fn unmet(&self, _: &[PlannedChange]) -> Result<Vec<String>, String> {
+            Ok(Vec::new())
+        }
+        fn expand(&self, _: &[PlannedChange], _: &String) -> Result<Rewrite, String> {
+            unreachable!("nothing is unmet")
+        }
+        fn order(&self, _: &[PlannedChange]) -> Result<Vec<Order>, String> {
+            Ok(vec![Order {
+                before: Step::Plan(0),
+                after: Step::Plan(9),
+                source: self.0,
+                reason: OrderReason::Binding,
+            }])
+        }
+    }
+    let run = |source| current_expand(super::propose(plan(&["a"])), &Outside(source), FACTOR);
+    let guess = run(Source::Guess).unwrap_err();
+    // Negative: the same order stated as a constraint is the reference.
+    assert_eq!(guess, run(Source::Catalog).unwrap_err());
 }
 
 #[test]

@@ -242,6 +242,8 @@ pub struct Schedule {
     steps: usize,
     tie: Tie,
     constraints: BTreeSet<Constraint>,
+    /// A graph's lifetime legs, followed only while they cost no refusal.
+    hints: BTreeSet<Constraint>,
     keeps: Vec<Keep>,
     obligations: Vec<Obligation>,
     symbolic_constraints: BTreeSet<Constraint>,
@@ -282,6 +284,18 @@ impl Schedule {
             let obligation = symbolic_obligation(issue, operations);
             schedule.obligation(obligation.operation, obligation.refusal);
         }
+        // Neither a lifetime leg nor `binding_problem` may refuse here: only
+        // the final check judges lifetime facts (DEC-2993.13).
+        schedule.hints = graph
+            .hints
+            .iter()
+            .map(|e| Constraint {
+                before: e.before,
+                after: e.after,
+                source: Source::Guess,
+                reason: reason(e, operations),
+            })
+            .collect();
         schedule
     }
 
@@ -303,6 +317,18 @@ impl Schedule {
     /// holds only edges stated with [`Schedule::edge`] is still the refusal.
     pub fn prefer(&mut self, before: usize, after: usize, reason: OrderReason) {
         self.edge(before, after, Source::Guess, reason);
+    }
+
+    /// A lifetime leg no pass before the final check has judged: settling
+    /// follows it where that costs nothing, and the proof never records it
+    /// (DEC-2993.13).
+    pub fn hint(&mut self, before: usize, after: usize, reason: OrderReason) {
+        self.hints.insert(Constraint {
+            before,
+            after,
+            source: Source::Guess,
+            reason,
+        });
     }
 
     /// See [`Keep`].
@@ -489,10 +515,45 @@ impl Schedule {
     fn settled(&self) -> Result<(Vec<usize>, Vec<&Constraint>), Refusal> {
         self.settled_trace(&mut Vec::new())
     }
+    /// Settles with the hints, and where that is refused for any reason,
+    /// without them: so a refusal is always one the constraints give alone. A
+    /// hint that closes a circle is dropped as any guess is, but one can also
+    /// push a step past a kept order.
     fn settled_trace(
         &self,
         dropped: &mut Vec<super::scratch::DroppedGuess>,
     ) -> Result<(Vec<usize>, Vec<&Constraint>), Refusal> {
+        // A hint is no constraint, but a step it names must exist: the sort
+        // indexes by it, and a caller's bad index is its error, not a hint
+        // to drop.
+        let n = self.steps;
+        if let Some(h) = self.hints.iter().find(|h| h.before >= n || h.after >= n) {
+            return Err(Refusal::Outside {
+                before: h.before,
+                after: h.after,
+                steps: n,
+            });
+        }
+        if !self.hints.is_empty() {
+            let mark = dropped.len();
+            let hinted = self.constraints.iter().chain(&self.hints).collect();
+            if let Ok((sequence, mut kept)) = self.settled_over(hinted, dropped) {
+                // The hints chose the order; they are no obligation. The proof
+                // records only constraints, or a later stage would hold a
+                // draft's guess as a fence.
+                kept.retain(|edge| !self.hints.iter().any(|hint| std::ptr::eq(hint, *edge)));
+                return Ok((sequence, kept));
+            }
+            dropped.truncate(mark);
+        }
+        self.settled_over(self.constraints.iter().collect(), dropped)
+    }
+
+    fn settled_over<'a>(
+        &'a self,
+        mut kept: Vec<&'a Constraint>,
+        dropped: &mut Vec<super::scratch::DroppedGuess>,
+    ) -> Result<(Vec<usize>, Vec<&'a Constraint>), Refusal> {
         let n = self.steps;
         if let Some(c) = self
             .constraints
@@ -515,7 +576,6 @@ impl Schedule {
         if !self.obligations.is_empty() {
             return Err(Refusal::Unmet(self.obligations.clone()));
         }
-        let mut kept: Vec<&Constraint> = self.constraints.iter().collect();
         let mut emitted = kahn(n, &kept, self.tie);
         // Steps wait on one another: give up the guesses that run against the
         // order given first, and the others only if that is not enough.
@@ -823,6 +883,14 @@ pub fn reason(edge: &Edge, operations: &[Operation]) -> OrderReason {
             operations,
         ),
         Source::Effect | Source::Lexical | Source::Catalog | Source::Guess => match &edge.because {
+            Because::VersionSpan(_)
+            | Because::NeedsVersion(_)
+            | Because::ReadsVersion(_)
+            | Because::InstallsBinding(_)
+            | Because::BindingBeforeRelease(_)
+            | Because::ReleasesConsumerBinding(_)
+            | Because::ReleasesBinding(_)
+            | Because::ReleasesBeforeReinstall(_) => OrderReason::Binding,
             Because::Boundary(_) => OrderReason::Structural,
             Because::Restores(_) => OrderReason::Restoration,
             Because::Creates(key)

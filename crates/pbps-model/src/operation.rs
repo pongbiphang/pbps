@@ -1335,7 +1335,7 @@ pub enum ReplayError {
 }
 
 #[derive(Debug, Clone, Default)]
-struct Lifetime {
+struct KeySpan {
     ends: Option<(usize, OperationId)>,
     produces: Option<(usize, OperationId)>,
 }
@@ -1344,14 +1344,14 @@ struct Lifetime {
 /// each operation's own payload.
 #[derive(Debug, Clone, Default)]
 pub struct Incarnations {
-    keys: BTreeMap<ObjectKey, Lifetime>,
+    keys: BTreeMap<ObjectKey, KeySpan>,
 }
 
 impl Incarnations {
     /// Replays `operations` in the order given, which has to be one the plan
     /// runs in: a position here is a boundary of execution.
     pub fn replay(operations: &[Operation], owners: &dyn Owners) -> Result<Self, ReplayError> {
-        let mut keys: BTreeMap<ObjectKey, Lifetime> = BTreeMap::new();
+        let mut keys: BTreeMap<ObjectKey, KeySpan> = BTreeMap::new();
         for (position, operation) in operations.iter().enumerate() {
             let defined = operation
                 .defines(owners)
@@ -1409,7 +1409,12 @@ pub use slots::{
 };
 
 mod effects;
+mod lifetime;
 mod lineage;
+pub use lifetime::{
+    Binding, BindingRead, BindingReadError, Facet, Lifetime, OpeningBindingRead, OpeningBindings,
+    Version,
+};
 pub use lineage::{End, Family, Lineage, Physical, Standing};
 mod stored;
 pub use stored::{MembershipCatalog, StoredColumn};

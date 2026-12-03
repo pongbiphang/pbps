@@ -1,5 +1,6 @@
 use super::{Constraint, Fence, FinishError, OrderReason, PlanningPlan, Schedule, Source, label};
-use crate::order::Refusal;
+use crate::order::{Edge, Refusal};
+use std::collections::BTreeSet;
 
 impl Fence {
     pub(super) fn backward(&self) -> bool {
@@ -68,6 +69,7 @@ pub(super) fn apply<S: Clone>(
     base: Schedule,
     plan: PlanningPlan<S>,
     fences: &[Fence],
+    legs: &BTreeSet<Edge>,
 ) -> Result<PlanningPlan<S>, FinishError> {
     let mut schedule = base.clone();
     for fence in fences {
@@ -87,7 +89,7 @@ pub(super) fn apply<S: Clone>(
             earlier: label(&plan, before),
             later: label(&plan, after),
         },
-        Err(error) => cycle(&plan, error),
+        Err(error) => cycle(&plan, error, legs),
     };
     for edge in schedule.constraints().iter().filter(|e| e.before > e.after) {
         if let Some(fence) = fences.iter().find_map(|fence| fence.crossed_by(edge)) {
@@ -114,11 +116,14 @@ pub(super) fn apply<S: Clone>(
                     }
                 }
             }
-            cycle(&plan, error)
+            cycle(&plan, error, legs)
         })
 }
 
-fn cycle<S>(plan: &PlanningPlan<S>, error: Refusal) -> FinishError {
+/// `legs` are the lifetime legs. A refused circle says why each of its legs
+/// holds, or nothing shows what stands against the order of the writers' ids
+/// (DEC-2993.13).
+fn cycle<S>(plan: &PlanningPlan<S>, error: Refusal, legs: &BTreeSet<Edge>) -> FinishError {
     let Refusal::Cycle { edges, remedy, .. } = error else {
         return FinishError::Cycle(error.describe(plan.changes()));
     };
@@ -127,10 +132,20 @@ fn cycle<S>(plan: &PlanningPlan<S>, error: Refusal) -> FinishError {
         .map(|edge| {
             let before = label(plan, edge.before);
             let after = label(plan, edge.after);
+            let lifetime: Vec<_> = legs
+                .iter()
+                .filter(|leg| {
+                    (leg.before, leg.after, leg.source) == (edge.before, edge.after, edge.source)
+                })
+                .filter_map(|leg| leg.because.explain_binding())
+                .collect();
             if edge.source == Source::Declared {
                 format!("{before} must run before {after} because the plan declares a dependency")
-            } else {
+            } else if lifetime.is_empty() {
                 format!("{before} must run before {after}")
+            } else {
+                let reasons = lifetime.join(", and ");
+                format!("{before} must run before {after} because {reasons}")
             }
         })
         .chain(remedy)

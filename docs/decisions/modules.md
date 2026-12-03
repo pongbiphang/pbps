@@ -2722,3 +2722,38 @@ Some tests that DEC-3093.5 and DEC-3093.6 name are replaced:
 | `a_stale_name_the_differ_cannot_judge_is_refused_by_the_rehearsal` | `a_trigger_the_differ_cannot_judge_is_refused_by_the_rehearsal` |
 | `a_double_quoted_name_that_goes_becomes_a_string_nothing_reports` | `a_double_quoted_name_that_goes_is_refused_though_the_engine_reads_it_as_a_string` |
 | `a_kept_trigger_that_may_mean_what_is_removed_is_left_for_the_engine_to_refuse` | `a_stale_name_behind_what_the_model_lacks_is_left_for_the_engine_to_refuse` |
+
+<a id="dec-2993-13"></a>
+
+**DEC-2993.13. Exact lifetimes and standing bindings are one effect family, and the final check is their only judge (#2993, #3227).** Many ordering facts the ranks still hold have one shape: a step installs, reads or retires an exact version of an object, and a consumer keeps holding an input until it is released. `pbps-model` states that shape once: `Version` (object, facet, incarnation), `Binding` (consumer, input), and `Lifetime` (`Starts`, `Ends`, `Needs`, `Binds`, `Unbinds`) carried on `Effects`. The differ indexes the facts once, derives install and release legs from the index, and replays live versions and bindings.
+
+Only the checks that certify an order judge those facts: the final stage and the verification that finishes a rebuild. A backward order is repaired behind the route's fences, or refused naming the steps and the bound versions.
+
+- **Legs are hints before the judge.** The graph keeps them apart from its edges. A schedule follows them only where that costs nothing: a hint in a circle is dropped, and a run the hints make fail is settled again without them. The proof a settlement publishes records only constraints, never a hint, so no later stage holds a draft's guess as a fence. A rebuild rule states its legs as guesses, and the expansion settles them as hints too. So no earlier pass (draft settlement, shadow, schedule, rebuild expansion) refuses or fails for a lifetime fact, and none reads the opening bindings.
+- **The final check takes the legs as stated constraints** (DEC-2993.11), then replays. The replay does not read the graph, so it also catches a leg the graph forgot.
+- **One read of one evidence.** A finishing run reads the opening bindings from the dialect hook at most once and judges every check by that answer. A caller may supply evidence it already holds. A plan with no lifetime facts never asks.
+
+Without the read, whether an opening version, or a binding between two opening versions, stands stays unknown, which is not "no". With it, every opening question is answered from the evidence and fails closed. A binding the plan both releases and installs is ordered by it: release first where the binding stands at the opening snapshot, install first where it does not.
+
+Unqueried, absent, observed-empty and failed are four answers, never one. The producer states how far a partial read reaches: `Incomplete` names the tables the consumer's inputs may lie on. Without that scope the consumer blocks the retirement of every opening version, because a foreign key or a view holds inputs far from its own table. With it, the consumer still blocks the retirement of an input on a named table or on no table. It also blocks its own end, and its own bind or unbind between two opening versions. The table a retired input lies on comes from its key, a permission's from the table name in the opening identity file; types, searches, roles, extensions, modules and permissions that name no table have none. What the plan itself makes is held by nothing at the opening snapshot, so no unread consumer blocks it. A version two reads disagree about proves no point read and no binding. Absence is judged per incarnation: "absent" for the version a plan makes is true even where the object's opening version stands. An observed binding whose input the baseline cannot place still stands: the read is complete, and only that input's existence is unknown. The replay treats such an input as not there, so a step that retires or needs it is refused as missing, and no other step depends on it. A plan with no lifetime facts skips the index and the replay too, and keeps its order, ids and bytes.
+
+The by-id writer order stays mandatory. A lifetime leg against it is refused by name. Relaxing it is designed in #3250.
+
+Three limits stand:
+
+- A pass that copies only some of a schedule's constraints does not carry the hints, so the final check must repair that order or refuse it by name.
+- A rebuild expansion has no repair stage, so an order only the evidence can give is refused by name there.
+- A hinted run that fails drops every hint at once, not only the one at fault.
+
+This entry lands the core alone. No shipped dialect emits a lifetime fact yet; the producers (PostgreSQL generated columns first, then SQL Server computed columns and CHECK and index readers) follow in their own pull requests, check their own routes against these limits, and the ranks stay until slice 4 retires them.
+
+Rejected:
+
+- A negative requirement only ("this old instance must be gone"). It cannot say which consumer still holds which input, or install a new binding on a replacement.
+- Leg pairs computed by each dialect. Every producer would rebuild the lifetime logic.
+- Judging in every pass, or in two modes with and without evidence. Each pass then needed its own rule for what it could not know, and each rule refused another valid plan.
+- Legs as edges before the judge. A closure over the edges would pull steps into a stage for a guess.
+- Reordering an object's writers by their typed legs in this change. #3250 designs it for the final stage.
+- Scoping an unread consumer by the table its own key names. A foreign key's inputs lie on another table.
+
+Pinned by `order::lifetime::tests` (legs as hints, no refusal before the replay, same-name replacement, producer scope, conflicting reads, absent versus empty, absence per incarnation, release and restore, duplicate boundaries, writer order against a leg), the `order::finish` tests of the observer, the single read, supplied evidence and repaired chains, `a_rebuild_reads_opening_bindings_before_certifying_a_retirement` and `final_stage_preserves_order_ids_and_bytes_without_lifetime_facts`.

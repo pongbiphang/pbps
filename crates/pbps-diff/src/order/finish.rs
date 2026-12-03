@@ -3,22 +3,24 @@
 use crate::Side;
 use pbps_dialect::{Dialect, slots::CatalogFacts};
 use pbps_model::operation::{
-    MembershipCatalog, ModuleEdits, OperationId, Operations, OwnerError, PlanOwners, Snapshot,
+    BindingReadError, MembershipCatalog, ModuleEdits, OpeningBindings, OperationId, Operations,
+    OwnerError, PlanOwners, Snapshot,
 };
 use pbps_model::plan_names::{PlanNames, PlanNamesError};
 use pbps_model::resolver::{OrderReason, OrderingProof};
 use pbps_model::{Change, ChangeSet, Finding, ModuleDeps, PlanMode, Text};
+use std::collections::BTreeSet;
 
 pub use super::plan::{Standalone, StandaloneScheduled};
 #[path = "finish/repair.rs"]
 mod repair;
-use super::rebuild;
 use super::schedule::{Constraint, Schedule};
 use super::shadow::{self, Stage};
 use super::slots;
 use super::{
-    Baseline, Because, CanonicalPlan, Checks, DiffPlan, OrderedPlan, PlanningPlan, Source,
+    Baseline, Because, CanonicalPlan, Checks, DiffPlan, Edge, OrderedPlan, PlanningPlan, Source,
 };
+use super::{lifetime, rebuild};
 
 /// Select the standalone route before running the shared scheduler.
 pub fn standalone(plan: DiffPlan) -> PlanningPlan<Standalone> {
@@ -38,6 +40,8 @@ pub struct Inputs<'a> {
 pub struct Catalog<'a> {
     pub slots: Option<&'a CatalogFacts>,
     pub membership: Option<&'a MembershipCatalog>,
+    /// Opening bindings the caller has already read, for the dialect's hook.
+    pub opening: Option<&'a OpeningBindings>,
 }
 
 /// Positional facts established by the route before it hands off a fresh plan.
@@ -91,6 +95,14 @@ pub enum FinishError {
     Symbolic { step: String, reason: String },
     #[error("final order cannot replay: {0}")]
     Replay(String),
+    #[error("final order cannot check opening bindings for {subject}: {cause}")]
+    BindingRead {
+        subject: String,
+        #[source]
+        cause: BindingReadError,
+    },
+    #[error("final order cannot satisfy a binding: {0}")]
+    Lifetime(String),
     #[error("{0}")]
     PendingExpansion(String),
     #[error("{0}")]
@@ -196,6 +208,7 @@ pub fn offline<D: Dialect + ?Sized>(
         Catalog {
             slots: None,
             membership: None,
+            opening: None,
         },
         &[],
     )?;
@@ -303,11 +316,32 @@ fn settle<S: Clone>(
     for fence in fences {
         fence.validate(plan.changes.len())?;
     }
-    let Some(schedule) = check(&plan, inputs, dialect, stage, catalog, fences, true)? else {
+    // One value for both checks: the second must not read again.
+    let mut evidence = lifetime::OpeningEvidence::new(catalog.opening);
+    let Some((schedule, legs)) = check(
+        &plan,
+        inputs,
+        dialect,
+        stage,
+        catalog,
+        fences,
+        true,
+        &mut evidence,
+    )?
+    else {
         return Ok(plan);
     };
-    let mut plan = repair::apply(schedule, plan, fences)?;
-    check(&plan, inputs, dialect, stage, catalog, &[], false)?;
+    let mut plan = repair::apply(schedule, plan, fences, &legs)?;
+    check(
+        &plan,
+        inputs,
+        dialect,
+        stage,
+        catalog,
+        &[],
+        false,
+        &mut evidence,
+    )?;
     super::boundaries::replay(
         &mut plan,
         inputs.before,
@@ -320,6 +354,7 @@ fn settle<S: Clone>(
     Ok(plan)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn check<S>(
     plan: &PlanningPlan<S>,
     inputs: Inputs<'_>,
@@ -328,7 +363,8 @@ pub(super) fn check<S>(
     catalog: Catalog<'_>,
     fences: &[Fence],
     allow_repair: bool,
-) -> Result<Option<Schedule>, FinishError> {
+    evidence: &mut lifetime::OpeningEvidence<'_>,
+) -> Result<Option<(Schedule, BTreeSet<Edge>)>, FinishError> {
     super::plan::reject_pending_rebuild(plan.changes(), false)
         .map_err(FinishError::PendingExpansion)?;
     let owners = PlanOwners::new(
@@ -400,8 +436,29 @@ pub(super) fn check<S>(
             step: label(at(unread.id)),
             cause: unread.error.clone(),
         })?;
-    let baseline = baseline.with_symbolic(analysis.symbolic.clone());
-    let graph = super::graph(ops, effects, &baseline, inputs.modules, Checks::ALL);
+    let mut baseline = baseline.with_symbolic(analysis.symbolic.clone());
+    if let Some(opening) = evidence
+        .read(dialect, ops, effects, before, &owners)
+        .map_err(|cause| FinishError::BindingRead {
+            subject: "the opening snapshot".into(),
+            cause,
+        })?
+    {
+        baseline = baseline.with_opening_bindings(opening, [before.ids, after.ids]);
+    }
+    let lifetime_error = |problem: &super::LifetimeProblem| {
+        if let lifetime::Problem::Read(subject, cause) = problem.kind.as_ref() {
+            FinishError::BindingRead {
+                subject: format!("{} at {}", lifetime::version(subject), label(problem.at)),
+                cause: cause.clone(),
+            }
+        } else {
+            FinishError::Lifetime(problem.describe(label))
+        }
+    };
+    let facts = lifetime::FactIndex::of(effects, &baseline);
+    let graph =
+        super::edges::graph_indexed(ops, effects, &baseline, inputs.modules, Checks::ALL, &facts);
     if let Some(problem) = graph.symbolic_unmet.first() {
         let obligation = super::schedule::symbolic_obligation(problem, ops);
         return Err(FinishError::Symbolic {
@@ -409,9 +466,14 @@ pub(super) fn check<S>(
             reason: obligation.refusal,
         });
     }
+    if let Some(problem) = &graph.binding_problem {
+        return Err(lifetime_error(problem));
+    }
+    // This check alone takes the lifetime legs as constraints (DEC-2993.13).
     let stated_edges = graph
         .edges
         .iter()
+        .chain(&graph.hints)
         .filter(|edge| stated(edge.source) && !shadow::catalog_release_waits(ops, edge, stage));
     let slots = slots::analyse(ops, &owners, before, dialect);
     let handovers = allow_repair.then(|| slots::stated_handovers(&slots, catalog.slots));
@@ -471,7 +533,7 @@ pub(super) fn check<S>(
             &mut schedule,
             &slots::edges(&slots, catalog.slots, &carried),
         );
-        return Ok(Some(schedule));
+        return Ok(Some((schedule, graph.hints)));
     }
     for edge in stated_edges {
         if edge.before >= edge.after {
@@ -499,6 +561,16 @@ pub(super) fn check<S>(
                     "both write the same thing and keep their base order".into()
                 }
                 Because::Replaces(_) => "the first ends what the second replaces".into(),
+                Because::VersionSpan(_)
+                | Because::NeedsVersion(_)
+                | Because::ReadsVersion(_)
+                | Because::InstallsBinding(_)
+                | Because::BindingBeforeRelease(_)
+                | Because::ReleasesConsumerBinding(_)
+                | Because::ReleasesBinding(_)
+                | Because::ReleasesBeforeReinstall(_) => {
+                    edge.because.explain_binding().expect("a binding reason")
+                }
             };
             return Err(backward(edge.before, edge.after, reason));
         }
@@ -522,6 +594,9 @@ pub(super) fn check<S>(
     let replay = super::verify::replay(ops, effects, &baseline, Checks::ALL);
     if let Some(reason) = shadow::judge_effects(ops, &graph, &replay, stage, name).first_failure() {
         return Err(FinishError::Replay(reason));
+    }
+    if let Some(facts) = facts.map_err(|problem| lifetime_error(&problem))? {
+        facts.replay().map_err(|problem| lifetime_error(&problem))?;
     }
     slot_owner()?;
     let names = shadow::judge_slot_rows(
@@ -569,13 +644,17 @@ pub fn finish_fixture<D: Dialect + ?Sized>(plan: CanonicalPlan<D>) -> FinishedPl
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::order::{Schedule, Source, propose};
     use pbps_dialect::MinimalDialect;
     use pbps_model::finding::Severity;
+    use pbps_model::operation::{
+        Binding, BindingRead, Effects, Facet, Incarnation, Lifetime, ObjectKey, Resource, Version,
+    };
     use pbps_model::resolver::OrderReason;
     use pbps_model::{PlannedChange, RoleChange};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn changes() -> ChangeSet {
         ChangeSet {
@@ -592,7 +671,7 @@ mod tests {
     }
 
     #[test]
-    fn final_stage_preserves_the_complete_change_sequence() {
+    fn final_stage_preserves_order_ids_and_bytes_without_lifetime_facts() {
         let captured = pbps_model::operation::Captured {
             before: [("app.retained".parse().unwrap(), Default::default())].into(),
             ..Default::default()
@@ -620,6 +699,7 @@ mod tests {
         ids.roles
             .insert("r_aaaaab".parse().unwrap(), "writer".into());
         let after = Side { ids: &ids, ..side };
+        let dialect = ExpressionFacts { emits: false };
         let finished = offline(
             intermediate,
             Inputs {
@@ -627,13 +707,13 @@ mod tests {
                 after,
                 modules: &Default::default(),
             },
-            &MinimalDialect,
+            &dialect,
         )
         .unwrap();
         assert_eq!(finished.changes(), &before);
         assert_eq!(finished.plan.captured(), &captured);
         assert_eq!(finished.plan.identities.as_ref(), Some(&operations));
-        let ordered = finished.ordered(PlanMode::Transactional, &MinimalDialect);
+        let ordered = finished.ordered(PlanMode::Transactional, &dialect);
         assert_eq!(ordered.changes(), &before);
         assert_eq!(ordered.proof(), &proof);
         assert_eq!(ordered.origins(), origins);
@@ -680,7 +760,7 @@ mod tests {
         (views(&["consumer", "provider"]), modules)
     }
 
-    fn views(names: &[&str]) -> ChangeSet {
+    pub(in crate::order) fn views(names: &[&str]) -> ChangeSet {
         use pbps_model::{Module, ModuleChange, ModuleId, ModuleKind};
         ChangeSet {
             changes: names
@@ -743,9 +823,14 @@ mod tests {
                     },
                     &MinimalDialect,
                     Stage::Final,
-                    Catalog { slots, membership },
+                    Catalog {
+                        slots,
+                        membership,
+                        opening: None,
+                    },
                     &[],
                     false,
+                    &mut Default::default(),
                 )
                 .expect_err("the catalog evidence cannot bypass the final check");
                 assert!(matches!(error, FinishError::Backward { .. }));
@@ -783,6 +868,7 @@ mod tests {
             Catalog {
                 slots: None,
                 membership: None,
+                opening: None,
             },
             fences,
         )
@@ -873,10 +959,12 @@ mod tests {
                 Stage::Final,
                 Catalog {
                     slots: None,
-                    membership: None
+                    membership: None,
+                    opening: None
                 },
                 &[],
-                false
+                false,
+                &mut Default::default()
             )
             .unwrap()
             .is_none()
@@ -959,6 +1047,375 @@ mod tests {
         assert!(matches!(error, FinishError::FenceBlocked { .. }));
         assert!(error.to_string().contains("the resolver's retained order"));
         assert!(connected_views(changes, &modules, &[]).is_ok());
+    }
+
+    /// The methods a dialect fixture has to have, answered as `MinimalDialect`
+    /// does.
+    macro_rules! as_minimal {
+        () => {
+            fn lexicon(&self) -> pbps_dialect::Lexicon {
+                MinimalDialect.lexicon()
+            }
+            fn quote_ident(&self, ident: &str) -> Result<String, pbps_dialect::DialectError> {
+                MinimalDialect.quote_ident(ident)
+            }
+            fn normalize_type(
+                &self,
+                ty: &pbps_model::ColumnType,
+            ) -> Result<pbps_model::ColumnType, pbps_dialect::DialectError> {
+                MinimalDialect.normalize_type(ty)
+            }
+            fn type_change_risk(
+                &self,
+                from: &pbps_model::ColumnType,
+                to: &pbps_model::ColumnType,
+            ) -> pbps_dialect::TypeChangeRisk {
+                MinimalDialect.type_change_risk(from, to)
+            }
+            fn validate_table(
+                &self,
+                name: &pbps_model::TableName,
+                table: &pbps_model::Table,
+            ) -> Vec<pbps_dialect::DialectError> {
+                MinimalDialect.validate_table(name, table)
+            }
+            fn transaction_framing(
+                &self,
+                zone: &pbps_model::SessionZone,
+            ) -> pbps_dialect::TransactionFraming {
+                MinimalDialect.transaction_framing(zone)
+            }
+            fn probe_framing(&self) -> Option<pbps_dialect::TransactionFraming> {
+                MinimalDialect.probe_framing()
+            }
+            fn fold_ident<'a>(&self, ident: &'a str) -> std::borrow::Cow<'a, str> {
+                MinimalDialect.fold_ident(ident)
+            }
+            fn intermediate_tables(
+                &self,
+                change: &Change,
+                strategy: pbps_model::Strategy,
+            ) -> Result<Vec<pbps_model::TableName>, pbps_dialect::DialectError> {
+                MinimalDialect.intermediate_tables(change, strategy)
+            }
+        };
+    }
+
+    struct ExpressionFacts {
+        emits: bool,
+    }
+
+    impl Dialect for ExpressionFacts {
+        fn name(&self) -> &'static str {
+            "expression facts fixture"
+        }
+        as_minimal!();
+        fn engine_effects(
+            &self,
+            op: &pbps_model::operation::Operation,
+            _owners: &dyn pbps_model::operation::Owners,
+            _before: Snapshot<'_>,
+            _after: Snapshot<'_>,
+            _catalog: Option<&CatalogFacts>,
+            _captured: &pbps_model::operation::Captured,
+        ) -> Result<pbps_model::operation::Effects, OwnerError> {
+            if !self.emits {
+                return Ok(Default::default());
+            }
+            let shape = Version {
+                object: ObjectKey::Module("app.provider".parse().unwrap()),
+                facet: Facet::Shape,
+                incarnation: Incarnation::Final,
+            };
+            let fact = if matches!(op.change(), Change::Module(pbps_model::ModuleChange::CreateModule { id, .. }) if id == &"app.provider".parse().unwrap())
+            {
+                Lifetime::Starts(shape)
+            } else {
+                Lifetime::Needs(shape)
+            };
+            Ok(pbps_model::operation::Effects {
+                lifetimes: vec![fact],
+                ..Default::default()
+            })
+        }
+        fn opening_bindings(
+            &self,
+            _operations: &[pbps_model::operation::Operation],
+            _before: Snapshot<'_>,
+            _owners: &dyn pbps_model::operation::Owners,
+            evidence: Option<&pbps_model::operation::OpeningBindings>,
+        ) -> Result<pbps_model::operation::OpeningBindings, BindingReadError> {
+            assert!(self.emits, "opening bindings require a lifetime fact");
+            Ok(evidence.cloned().unwrap_or_default())
+        }
+    }
+
+    #[test]
+    fn final_order_repairs_a_stated_lifetime_leg_only_inside_the_fence() {
+        let changes = views(&["consumer", "provider"]);
+        let side = Side {
+            schema: &Default::default(),
+            ids: &Default::default(),
+        };
+        let inputs = Inputs {
+            before: side,
+            after: side,
+            modules: &Default::default(),
+        };
+        let catalog = Catalog {
+            slots: None,
+            membership: None,
+            opening: None,
+        };
+        let dialect = ExpressionFacts { emits: true };
+        let plan = super::super::plan::canonical(propose(changes.clone()), &dialect).unwrap();
+        let fence = Fence::Region {
+            name: "the PostgreSQL catalog passes",
+            positions: vec![0, 1],
+        };
+        let error = connected(plan.clone(), inputs, &dialect, catalog, &[fence])
+            .err()
+            .unwrap();
+        assert!(matches!(error, FinishError::FenceBlocked { .. }));
+        let message = error.to_string();
+        assert!(
+            message.contains("app.consumer") && message.contains("app.provider"),
+            "{message}"
+        );
+        let repaired = connected(plan, inputs, &dialect, catalog, &[]).unwrap();
+        assert_eq!(
+            repaired.changes().changes,
+            [changes.changes[1].clone(), changes.changes[0].clone()]
+        );
+    }
+
+    #[test]
+    fn the_debug_observer_accepts_a_backward_lifetime_fact() {
+        let changes = views(&["consumer", "provider"]);
+        let side = Side {
+            schema: &Default::default(),
+            ids: &Default::default(),
+        };
+        // It panics in a debug build if a pass before the final one fails the
+        // order. Only the final stage may, and this order it can repair.
+        super::super::shadow::observe_plan(
+            side,
+            side,
+            &ExpressionFacts { emits: true },
+            &Default::default(),
+            &changes,
+        );
+    }
+
+    /// States the effects of the step that creates each named view, and counts
+    /// the opening reads. Its bindings come from the default hook, so only
+    /// supplied evidence answers.
+    #[derive(Default)]
+    pub(in crate::order) struct Stated {
+        pub(in crate::order) steps: Vec<(&'static str, Effects)>,
+        pub(in crate::order) reads: AtomicUsize,
+    }
+
+    impl Dialect for Stated {
+        fn name(&self) -> &'static str {
+            "stated lifetimes fixture"
+        }
+        as_minimal!();
+        fn engine_effects(
+            &self,
+            op: &pbps_model::operation::Operation,
+            _owners: &dyn pbps_model::operation::Owners,
+            _before: Snapshot<'_>,
+            _after: Snapshot<'_>,
+            _catalog: Option<&CatalogFacts>,
+            _captured: &pbps_model::operation::Captured,
+        ) -> Result<Effects, OwnerError> {
+            let found = self.steps.iter().find(|(name, _)| {
+                matches!(
+                    op.change(),
+                    Change::Module(pbps_model::ModuleChange::CreateModule { id, .. })
+                        if *id == format!("app.{name}").parse().unwrap()
+                )
+            });
+            Ok(found.map(|(_, fx)| fx.clone()).unwrap_or_default())
+        }
+        fn opening_bindings(
+            &self,
+            operations: &[pbps_model::operation::Operation],
+            before: Snapshot<'_>,
+            owners: &dyn pbps_model::operation::Owners,
+            evidence: Option<&OpeningBindings>,
+        ) -> Result<OpeningBindings, BindingReadError> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            MinimalDialect.opening_bindings(operations, before, owners, evidence)
+        }
+    }
+
+    impl Stated {
+        fn reads(&self) -> usize {
+            self.reads.swap(0, Ordering::Relaxed)
+        }
+
+        /// Finishes the plan that creates `views`, over a baseline holding the
+        /// standing views `app.reader` and `app.input`.
+        pub(in crate::order) fn finish(
+            &self,
+            names: &[&str],
+            opening: Option<&OpeningBindings>,
+        ) -> Result<ChangeSet, FinishError> {
+            let mut schema = pbps_model::Schema::default();
+            for name in ["app.reader", "app.input"] {
+                let standing = views(&["standing"]).changes.remove(0).change;
+                let Change::Module(pbps_model::ModuleChange::CreateModule { module, .. }) =
+                    standing
+                else {
+                    unreachable!()
+                };
+                schema.modules.insert(name.parse().unwrap(), *module);
+            }
+            let side = Side {
+                schema: &schema,
+                ids: &Default::default(),
+            };
+            let inputs = Inputs {
+                before: side,
+                after: side,
+                modules: &Default::default(),
+            };
+            let catalog = Catalog {
+                slots: None,
+                membership: None,
+                opening,
+            };
+            let plan = super::super::plan::canonical(propose(views(names)), self).unwrap();
+            connected(plan, inputs, self, catalog, &[]).map(|done| done.changes().clone())
+        }
+    }
+
+    fn view_version(name: &str, incarnation: Incarnation) -> Version {
+        Version {
+            object: ObjectKey::Module(name.parse().unwrap()),
+            facet: Facet::Definition,
+            incarnation,
+        }
+    }
+
+    fn stating(fact: Lifetime) -> Effects {
+        Effects {
+            lifetimes: vec![fact],
+            ..Default::default()
+        }
+    }
+
+    /// The binding the standing views can hold, and a plan that releases and
+    /// installs it.
+    fn standing_binding() -> (Binding, Stated) {
+        let binding = Binding {
+            consumer: view_version("app.reader", Incarnation::Base),
+            input: view_version("app.input", Incarnation::Base),
+        };
+        let dialect = Stated {
+            steps: vec![
+                ("install", stating(Lifetime::Binds(binding.clone()))),
+                ("release", stating(Lifetime::Unbinds(binding.clone()))),
+                ("retire", stating(Lifetime::Ends(binding.input.clone()))),
+            ],
+            ..Default::default()
+        };
+        (binding, dialect)
+    }
+
+    fn read_as(binding: &Binding, stands: bool) -> OpeningBindings {
+        let read = BindingRead::Observed(stands.then(|| binding.clone()).into_iter().collect());
+        [(binding.consumer.clone(), Ok(read))].into()
+    }
+
+    #[test]
+    fn the_final_check_reads_opening_evidence_once() {
+        let (binding, dialect) = standing_binding();
+        let standing = read_as(&binding, true);
+        // Given backwards, so the check repairs and then checks again.
+        let repaired = dialect
+            .finish(&["install", "release"], Some(&standing))
+            .unwrap();
+        assert_eq!(repaired, views(&["release", "install"]));
+        assert_eq!(dialect.reads(), 1);
+        // A failed read surfaces, and nothing reads again.
+        let error = dialect.finish(&["install", "release"], None).unwrap_err();
+        assert!(matches!(error, FinishError::BindingRead { .. }), "{error}");
+        assert_eq!(dialect.reads(), 1);
+        // A plan with no lifetime facts never asks.
+        let silent = Stated::default();
+        silent.finish(&["install", "release"], None).unwrap();
+        assert_eq!(silent.reads(), 0);
+    }
+
+    #[test]
+    fn supplied_opening_evidence_reaches_the_final_check() {
+        let (binding, dialect) = standing_binding();
+        let standing = read_as(&binding, true);
+        dialect
+            .finish(&["release", "install"], Some(&standing))
+            .unwrap();
+        let error = dialect.finish(&["release", "install"], None).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                FinishError::BindingRead {
+                    cause: BindingReadError::NotRead,
+                    ..
+                }
+            ),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn the_final_stage_orders_lifetime_chains_by_the_evidence() {
+        let (binding, dialect) = standing_binding();
+        // Where the binding stands it is released and then restored. Where it
+        // does not, it is installed and then released.
+        let restored = dialect.finish(&["install", "release"], Some(&read_as(&binding, true)));
+        assert_eq!(restored.unwrap(), views(&["release", "install"]));
+        let installed = dialect.finish(&["release", "install"], Some(&read_as(&binding, false)));
+        assert_eq!(installed.unwrap(), views(&["install", "release"]));
+        // Restored, it holds its input again, and nothing releases it.
+        let held = dialect
+            .finish(
+                &["release", "install", "retire"],
+                Some(&read_as(&binding, true)),
+            )
+            .unwrap_err();
+        assert!(matches!(held, FinishError::Lifetime(_)), "{held}");
+        assert!(held.to_string().contains("cannot retire"), "{held}");
+
+        // Three writers of one new version keep their by-id order, which is
+        // mandatory. The legs that reverse it are refused by name, and #3250
+        // redesigns relaxing it.
+        let version = view_version("app.provider", Incarnation::Final);
+        let writes = |facts: Vec<Lifetime>| Effects {
+            lifetimes: facts,
+            rewrites: vec![Resource::Object(
+                version.object.clone(),
+                version.incarnation,
+            )],
+            ..Default::default()
+        };
+        let writers = Stated {
+            steps: vec![
+                ("end", writes(vec![Lifetime::Ends(version.clone())])),
+                ("plain", writes(vec![])),
+                ("start", writes(vec![Lifetime::Starts(version.clone())])),
+            ],
+            ..Default::default()
+        };
+        let error = writers
+            .finish(&["end", "plain", "start"], Some(&Default::default()))
+            .unwrap_err();
+        assert!(matches!(error, FinishError::Cycle(_)), "{error}");
+        let leg =
+            "step 2.0 (app.start) must run before step 0.0 (app.end) because the first starts";
+        assert!(error.to_string().contains(leg), "{error}");
     }
 
     struct UnreadMembership;

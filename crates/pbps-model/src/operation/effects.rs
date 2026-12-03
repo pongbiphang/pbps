@@ -163,6 +163,7 @@ pub struct ForeignKeyBinding {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Effects {
     pub bindings: Vec<ForeignKeyBinding>,
+    pub lifetimes: Vec<super::Lifetime>,
     pub creates: Vec<Resource>,
     pub removes: Vec<Resource>,
     pub rewrites: Vec<Resource>,
@@ -194,6 +195,7 @@ impl Effects {
 
     pub fn is_empty(&self) -> bool {
         self.bindings.is_empty()
+            && self.lifetimes.is_empty()
             && self.creates.is_empty()
             && self.removes.is_empty()
             && self.rewrites.is_empty()
@@ -230,6 +232,11 @@ impl Effects {
         for binding in other.bindings {
             if !self.bindings.contains(&binding) {
                 self.bindings.push(binding);
+            }
+        }
+        for lifetime in other.lifetimes {
+            if !self.lifetimes.contains(&lifetime) {
+                self.lifetimes.push(lifetime);
             }
         }
         for r in other.requires {

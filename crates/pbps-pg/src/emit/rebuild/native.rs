@@ -417,6 +417,7 @@ async fn exercise(
         naming: &naming,
         hints: &hints,
         mode: PlanMode::Transactional,
+        opening: None,
     };
     let prepared = prepare(&input, &pg, &mut |slots, target, released| {
         let mut allocation = crate::partition_index::Allocation::new(

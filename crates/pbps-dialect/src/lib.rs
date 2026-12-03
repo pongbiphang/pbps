@@ -3758,6 +3758,34 @@ pub trait Dialect {
         Ok(pbps_model::operation::Effects::default())
     }
 
+    /// Project opening expression inputs for the operations' retirement scope,
+    /// and for every consumer they bind to or unbind from an opening input. A
+    /// consumer left out is one that holds nothing. An unread entry blocks a
+    /// retirement because no reverse index can establish which input it still
+    /// holds, and blocks that consumer's own bind, unbind and end.
+    ///
+    /// Only the producer knows where a consumer's inputs can lie: a foreign
+    /// key holds a key on another table. Return `Incomplete` with `within` to
+    /// scope an unread consumer to those tables. Without a scope it blocks
+    /// every retirement, and a scoped one still blocks the retirement of
+    /// anything that lies on no table.
+    ///
+    /// The default reads nothing, so it fails closed unless the caller
+    /// supplied the evidence: an empty map would say no consumer holds any
+    /// input. Only the final check of a plan that states lifetimes asks.
+    fn opening_bindings(
+        &self,
+        _operations: &[pbps_model::operation::Operation],
+        _before: pbps_model::operation::Snapshot<'_>,
+        _owners: &dyn pbps_model::operation::Owners,
+        evidence: Option<&pbps_model::operation::OpeningBindings>,
+    ) -> Result<pbps_model::operation::OpeningBindings, pbps_model::operation::BindingReadError>
+    {
+        evidence
+            .cloned()
+            .ok_or(pbps_model::operation::BindingReadError::NotRead)
+    }
+
     /// Operation-local membership clauses over the analysis's shared lineage.
     #[allow(clippy::too_many_arguments)]
     fn symbolic_effects(

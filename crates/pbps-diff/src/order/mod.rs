@@ -55,6 +55,7 @@ pub mod expand;
 pub mod finish;
 pub mod generated;
 pub(crate) mod last_column;
+mod lifetime;
 pub mod membership;
 pub mod new_tables;
 pub(crate) mod normalization;
@@ -79,6 +80,7 @@ pub mod writebacks;
 
 pub use boundaries::catalog_tables as boundary_catalog_tables;
 pub use edges::{Baseline, Because, Checks, Edge, Graph, Source, Unmet, graph};
+pub use lifetime::LifetimeProblem;
 #[cfg(any(test, feature = "test-fixtures"))]
 pub use plan::singleton;
 pub use plan::{
