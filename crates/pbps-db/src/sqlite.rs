@@ -313,12 +313,14 @@ pub struct Connection {
 }
 
 /// The pragmas that take an argument naming what to read, and set nothing: the
-/// catalog is asked through them inside a guard's transaction.
-const ASKED_WITH_AN_ARGUMENT: [&str; 6] = [
+/// catalog is asked through them inside a guard's transaction, and SQLite
+/// itself asks `quick_check` about a table it adds a checked column to.
+const ASKED_WITH_AN_ARGUMENT: [&str; 7] = [
     "foreign_key_check",
     "foreign_key_list",
     "index_list",
     "index_xinfo",
+    "quick_check",
     "table_list",
     "table_xinfo",
 ];

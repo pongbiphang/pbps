@@ -190,6 +190,13 @@ fn sql_on_a_held_connection_neither_ends_a_transaction_nor_sets_a_pragma() {
          SELECT * FROM f WHERE f MATCH 'x'; SELECT * FROM pragma_table_xinfo('t');
          PRAGMA main.table_xinfo(t); PRAGMA main.index_list(v); PRAGMA main.foreign_key_check(t)",
     );
+    // SQLite checks a column added with a `CHECK`, or to a `STRICT` table, by
+    // asking `pragma_quick_check` about the table itself.
+    run(
+        guard.conn(),
+        "ALTER TABLE v ADD COLUMN y integer CHECK (y > 0);
+         CREATE TABLE w(a integer) STRICT; ALTER TABLE w ADD COLUMN b integer",
+    );
     assert!(matches!(guard.commit(), Ok(Committed::Restored)));
     assert_eq!(number(&mut conn, "SELECT count(*) FROM t"), 1);
     // And once the guard is gone the connection is as it was.
