@@ -258,7 +258,8 @@ cargo check --profile test -p pbps-cli --bin pbps --message-format json
 ```
 
 Optimizing every dependency (`profile.dev.package."*"`, `opt-level = 1`) was
-measured as a comparison and is not adopted (DEC-2113.1).
+measured as a comparison here and left to its own decision (DEC-2113.1). It
+was adopted later: see [Dependencies at opt-level 1](#dependencies-at-opt-level-1).
 
 ## Resolver scratch profile comparison
 
@@ -679,3 +680,65 @@ PostgreSQL 18. The 67 targeted unit tests and 26 live capture regressions passed
 Independently removing the unrelated-duplicate guard and skipping unrelated
 identity validation each made its new negative test fail; restoring the guards
 returned the suite to green.
+
+## Dependencies at opt-level 1
+
+Measured for #3235 on `bed45e03d`, on an idle Intel i7-8850H (6 cores),
+PostgreSQL 18 and 16 in containers with `fsync` on. CI turns `fsync` off, and
+nothing here was measured on a hosted runner.
+
+Configurations, set through Cargo's `--config` in separate target directories:
+`dev` as it was; B, every dependency at `opt-level = 1`; B2, every dependency at
+3; C, the `live-test` profile; H, eight hot dependencies at 1 (`serde_json`,
+`serde_core`, `serde-saphyr`, `granit-parser`, `indexmap`, `hashbrown`,
+`schemars`, `sha2 0.10`); BM, B plus `pbps-model` at 1. The two SCRAM crates
+stayed at 3 throughout.
+
+A sample of every 16th name of `flow_pg --ignored --list`, 71 tests, each run
+under `dev`, B and C back to back in rotating order. 57 passed under all three,
+14 failed under all three for missing fixtures, and none differed:
+
+| Build | Wall | Against `dev` | CPU in `pbps` children |
+| --- | ---: | ---: | ---: |
+| `dev` | 654.0 s | | 218.4 s |
+| B | 483.7 s | -26.0% | 97.6 s |
+| C | 424.0 s | -35.2% | 69.9 s |
+
+Six `flow_pg` tests, two rounds each in opposite orders (three for B), summed
+wall time, mean of the rounds:
+
+| Build | Wall | Against `dev` | CPU in `pbps` children |
+| --- | ---: | ---: | ---: |
+| `dev` | 62.1 s | | 27.1 s |
+| B | 47.3 s | -24% | 12.2 s |
+| B2 | 53.0 s | -15% | 17.6 s |
+| C | 43.1 s | -31% | 8.5 s |
+| BM | 45.1 s | -27% | 10.3 s |
+| H | 51.7 s | -17% | 16.2 s |
+
+Build cost of `cargo test -p pbps-cli --test flow_pg --no-run`, four jobs
+pinned to four CPUs, no incremental compilation. Cold is an empty target
+directory. Warm is the dependencies present and the 13 workspace crates
+compiled, which is what a merge-group share does:
+
+| Build | Cold, wall / CPU | Warm, wall / CPU | Dependency artifacts, zstd |
+| --- | ---: | ---: | ---: |
+| `dev` | 178 / 600 s | 100 / 333 s | 219 MB |
+| B | 312 / 1,175 s | 100 / 331 s | 233 MB |
+| B2 | 411 / 1,562 s | 101 / 335 s | 266 MB |
+| C | 646 / 2,474 s | 474 / 1,820 s | 238 MB |
+| H | 182 / 630 s | 101 / 331 s | 219 MB |
+| BM | not measured | 155 / 542 s | |
+
+A rebuild after editing one file of the binary took about 4 s under each.
+
+Where the `dev` build's CPU went, from a debugger interrupting one
+`pbps plan --db` (30 tables, one column added) about every 15 ms over 30 runs,
+2,875 on-CPU samples, with `std` and libc frames charged to their caller:
+`pbps-model` 28%, `indexmap` and `hashbrown` 24%, `serde_json` 10%, the YAML
+parser 8%, `pbps-diff`, `pbps-pg` and `pbps-cli` 8% together, `schemars` and
+`sha2` 6% together. `apply --db` was not sampled.
+
+B is adopted (DEC-3235.1). Not measured: the SQL Server `flow` suite, the
+effect on the `lint`, `test` and Windows jobs, and the 14 sampled tests that
+need fixtures.

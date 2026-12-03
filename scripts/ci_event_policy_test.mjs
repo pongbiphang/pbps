@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { test } from 'node:test';
@@ -217,6 +218,35 @@ test('master runs nightly rather than on push, and only master saves caches', ()
   for (const [ref, saves] of [['refs/heads/master', true], ['refs/pull/1457/merge', false], ['refs/heads/gh-readonly-queue/master/pr-1457-abc', false]]) {
     assert.equal(!falsy(evaluate(saveIf, { ref })), saves, `${ref} saves caches: ${saves}`);
   }
+});
+
+// The cache action's key covers the member manifests and `Cargo.lock`, not the
+// root manifest, where the profiles are. A profile changed with the key left
+// alone restores dependencies compiled the old way in every job, and nothing
+// fails: the jobs only get slower (DEC-3235.1).
+function profileDigest(manifest) {
+  const start = manifest.search(/^\[profile\./m);
+  assert.ok(start >= 0, 'the root manifest declares profiles');
+  const tables = manifest.slice(start);
+  assert.doesNotMatch(tables, /^\[(?!profile\.)/m, 'the profile tables end the root manifest');
+  const settings = tables.split('\n').map(line => line.trim()).filter(line => line && !line.startsWith('#'));
+  return createHash('sha256').update(settings.join('\n')).digest('hex').slice(0, 8);
+}
+
+test('every Rust cache is keyed by the profiles its dependencies were compiled with', () => {
+  const manifest = readFileSync(join(dirname(process.argv[2]), '..', '..', 'Cargo.toml'), 'utf8');
+  const expected = `v0-rust-profiles-${profileDigest(manifest)}`;
+  const caches = [...workflow.matchAll(/^      - uses: Swatinem\/rust-cache@v2\n((?:        .*\n)*)/gm)];
+  assert.ok(caches.length > 0, 'the workflow restores Rust caches');
+  for (const [, inputs] of caches) {
+    const declared = [...inputs.matchAll(/^          prefix-key: (.+)$/gm)].map(match => match[1]);
+    assert.deepEqual(declared, [expected], 'change the prefix with the profiles, in every cache step');
+  }
+  const base = '[profile.dev]\ndebug = 1\n';
+  assert.equal(profileDigest(`[workspace]\n${base}`), profileDigest(`${base}\n# a comment\n`),
+    'comments and what precedes the profiles do not move the key');
+  assert.notEqual(profileDigest(base), profileDigest(`${base}[profile.dev.package."*"]\nopt-level = 1\n`),
+    'a profile setting does');
 });
 
 test('release-windows starts on every non-PR event and conditions everything after its scope decision', () => {

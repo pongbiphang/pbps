@@ -1350,6 +1350,9 @@ it recompiles the whole tree for a benefit past this one, and that choice
 belongs to its own decision. The numbers are in
 [CI performance](../CI-PERFORMANCE.md#scram-in-test-builds).
 
+Amended by [DEC-3235.1](#dec-3235-1), which makes that decision and adopts it
+at level 1.
+
 <a id="dec-2117-1"></a>
 
 **DEC-2117.1. Development and test builds retain line tables instead of full
@@ -2479,3 +2482,47 @@ Rejected:
 *Limit.* The runs are still bounded by the 20 jobs. The expected times with
 eight shares are simulated, not measured, and the simulation leaves out pull
 request and nightly jobs. The flow list keeps growing, so the margin shrinks.
+
+<a id="dec-3235-1"></a>
+
+**DEC-3235.1. Development and test builds compile every dependency at
+`opt-level = 1`, and CI's Rust cache is keyed by the profiles (#3235).**
+`[profile.dev.package."*"] opt-level = 1` in the root `Cargo.toml`. `test` and
+`live-test` inherit it; `release` is untouched. Workspace crates stay at level
+0 (1 under `live-test`), with debug assertions and overflow checks. The two
+SCRAM crates keep level 3 ([DEC-2113.1](#dec-2113-1)): a named package wins
+over `"*"`. This is the decision DEC-2113.1 left open.
+
+- *Why.* A `flow_pg` test spends a third to a half of its time as CPU in the
+  `pbps` processes it starts. Sampled in one `plan --db`, about half of that
+  CPU is in dependencies (maps, JSON, YAML, schema generation, hashing) and in
+  their generic code. On a sample of every 16th `flow_pg` test this setting
+  took 26% off the wall time; `live-test` took 35%.
+- *Why not `live-test` for the flow shares.* A merge-group share restores its
+  dependencies from the cache and compiles the workspace. Optimizing the
+  workspace too added 374 s to that build on four pinned CPUs, most of what it
+  gains. This setting adds nothing to it.
+- *Why level 1.* Level 3 for every dependency was measured slower than level 1
+  (15% off, against 24%, on the same six tests) and costs more to build.
+- *Why not a list of hot crates.* Eight of them at level 1 gave 17%. A list
+  also has to be kept.
+- *The cache key.* The cache action hashes the member manifests, `Cargo.lock`,
+  `.cargo/config.toml`, the toolchain file and the Rust environment variables.
+  It does not hash the root manifest, and it never saves again over a full
+  match. A profile changed with the key left alone would restore dependencies
+  compiled the old way in every job and rebuild them on every run, with no
+  failure to show for it. So every cache step's `prefix-key` carries a digest
+  of the profile settings, and the CI event policy test computes it from the
+  manifest and refuses a stale or missing value. Comments do not move it.
+- *The price.* A cold dependency build takes about twice the CPU (600 to 1,175
+  CPU-seconds measured for the `flow_pg` test binary). Every cache is cold
+  after a profile change until a `master` run saves it: merge groups and pull
+  requests never save ([DEC-1836.1](#dec-1836-1)).
+
+Rejected: `.cargo/config.toml` for the setting, which the cache action does
+hash. It would split the profiles over two files, and a later profile edit in
+`Cargo.toml` would meet the same trap unguarded.
+
+*Limit.* Nothing was measured on a hosted runner, on the SQL Server `flow`
+suite, or with `fsync` off as CI runs PostgreSQL. The figures are in
+[CI performance](../CI-PERFORMANCE.md#dependencies-at-opt-level-1).
