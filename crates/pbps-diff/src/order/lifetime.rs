@@ -249,9 +249,6 @@ fn opening<'a>(
     effects: &[Effects],
     first: usize,
 ) -> Result<impl Iterator<Item = &'a Binding> + use<'a>, LifetimeProblem> {
-    if let Some(problem) = unread_opening(baseline, reads, effects) {
-        return Err(problem);
-    }
     let observed = reads.iter().filter_map(|(subject, read)| {
         if let Ok(BindingRead::Observed(bindings)) = read {
             Some((subject, bindings))
@@ -259,30 +256,55 @@ fn opening<'a>(
             None
         }
     });
-    for (subject, bindings) in observed.clone() {
-        if subject.incarnation != Incarnation::Base
+    // A read that contradicts the baseline or names another consumer.
+    let conflicts = |subject: &Version, bindings: &BTreeSet<Binding>| {
+        subject.incarnation != Incarnation::Base
             || bindings.iter().any(|b| {
                 &b.consumer != subject || opening_presence(baseline, &b.input) == Some(false)
             })
-        {
-            let cause = BindingReadError::Conflicting {
-                subject: Box::new(subject.object.clone()),
-            };
-            return Err(Problem::Read(subject.clone(), cause).at(first));
-        }
-        if let Some(binding) = bindings
-            .iter()
-            .find(|b| opening_presence(baseline, &b.input).is_none())
-        {
+    };
+    // An observed binding to an input the baseline cannot establish leaves
+    // its consumer's read incomplete. Classify it exactly as if the producer
+    // had reported it so, before the scope rules run: only a step that
+    // depends on that read refuses, never the first fact of the plan.
+    let undetermined: BTreeMap<_, _> = observed
+        .clone()
+        .filter(|(subject, bindings)| !conflicts(subject, bindings))
+        .filter_map(|(subject, bindings)| {
+            let binding = bindings
+                .iter()
+                .find(|b| opening_presence(baseline, &b.input).is_none())?;
             let cause = BindingReadError::Incomplete {
                 subject: Box::new(subject.object.clone()),
                 detail: format!("cannot establish that {} is live", version(&binding.input)),
                 within: None,
             };
+            Some((subject.clone(), Err(cause)))
+        })
+        .collect();
+    let classified;
+    let scoped = if undetermined.is_empty() {
+        reads
+    } else {
+        let mut all = reads.clone();
+        all.extend(undetermined.clone());
+        classified = all;
+        &classified
+    };
+    if let Some(problem) = unread_opening(baseline, scoped, effects) {
+        return Err(problem);
+    }
+    for (subject, bindings) in observed.clone() {
+        if conflicts(subject, bindings) {
+            let cause = BindingReadError::Conflicting {
+                subject: Box::new(subject.object.clone()),
+            };
             return Err(Problem::Read(subject.clone(), cause).at(first));
         }
     }
-    Ok(observed.flat_map(|(_, bindings)| bindings))
+    Ok(observed
+        .filter(move |(subject, _)| !undetermined.contains_key(*subject))
+        .flat_map(|(_, bindings)| bindings))
 }
 
 #[derive(Clone, Copy, Default)]

@@ -496,6 +496,50 @@ fn an_unknown_opening_input_is_incomplete_and_a_known_absence_conflicts() {
     }
 }
 
+/// An observed binding whose input the baseline cannot establish reads the
+/// same as the producer reporting that read incomplete: a step that does not
+/// depend on it is accepted either way, and one that does is refused either
+/// way.
+#[test]
+fn an_undetermined_observed_input_refuses_only_the_steps_that_depend_on_it() {
+    let (ids, reader, _, _) = local_versions();
+    let ObjectKey::Part { table, .. } = &reader.object else {
+        unreachable!()
+    };
+    let partition = Version {
+        object: ObjectKey::Column(ColumnKey::Partition {
+            table: table.clone(),
+            column: "input".into(),
+        }),
+        ..reader.clone()
+    };
+    let observed = Ok(BindingRead::Observed(
+        [Binding {
+            consumer: reader.clone(),
+            input: partition,
+        }]
+        .into(),
+    ));
+    let reported = Err(partial(&reader, None));
+    let unrelated = [effects([Lifetime::Starts(definition(
+        "app.fresh",
+        Incarnation::Final,
+    ))])];
+    let drop_reader = [effects([Lifetime::Ends(reader.clone())])];
+    for read in [observed, reported] {
+        let baseline =
+            Baseline::empty().with_opening_bindings([(reader.clone(), read)].into(), [&ids; 2]);
+        assert!(legs(&unrelated, &baseline).is_ok());
+        assert!(replay(&unrelated, &baseline).is_ok());
+        // Negative: the reader's own retirement depends on the read.
+        let problem = replay(&drop_reader, &baseline).unwrap_err();
+        assert!(matches!(
+            problem.kind.as_ref(),
+            Problem::Read(subject, BindingReadError::Incomplete { .. }) if *subject == reader
+        ));
+    }
+}
+
 #[test]
 fn an_unread_reader_without_a_known_table_blocks_retirement() {
     let (ids, _, input, _) = local_versions();
