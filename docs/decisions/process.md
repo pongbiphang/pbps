@@ -2513,11 +2513,16 @@ over `"*"`. This is the decision DEC-2113.1 left open.
   compiled the old way in every job and rebuild them on every run, with no
   failure to show for it. So every cache step's `prefix-key` carries a digest
   of the profile settings, and the CI event policy test computes it from the
-  manifest and refuses a stale or missing value. Comments do not move it.
+  manifest and refuses a stale or missing value. Comments and spacing do not
+  move it.
 - *The price.* A cold dependency build takes about twice the CPU (600 to 1,175
   CPU-seconds measured for the `flow_pg` test binary). Every cache is cold
   after a profile change until a `master` run saves it: merge groups and pull
   requests never save ([DEC-1836.1](#dec-1836-1)).
+  `resolver-localdb` and `resolver-pg-windows` restore no compiled
+  dependencies at all, so they pay the cold build on every run. What it adds
+  to them, and what the optimized dependencies give back in their tests, is
+  not measured.
 
 Rejected: `.cargo/config.toml` for the setting, which the cache action does
 hash. It would split the profiles over two files, and a later profile edit in

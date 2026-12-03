@@ -224,29 +224,64 @@ test('master runs nightly rather than on push, and only master saves caches', ()
 // root manifest, where the profiles are. A profile changed with the key left
 // alone restores dependencies compiled the old way in every job, and nothing
 // fails: the jobs only get slower (DEC-3235.1).
+function withoutComment(line) {
+  let quote = null;
+  for (let at = 0; at < line.length; at += 1) {
+    const c = line[at];
+    if (quote) {
+      if (c === '\\' && quote === '"') at += 1;
+      else if (c === quote) quote = null;
+    } else if (c === '"' || c === "'") quote = c;
+    else if (c === '#') return line.slice(0, at);
+  }
+  return line;
+}
+// The settings and their tables, as written: comments and spacing are not
+// settings. Two spellings of one value still differ, which costs a cold cache
+// and no more.
 function profileDigest(manifest) {
   const start = manifest.search(/^\[profile\./m);
   assert.ok(start >= 0, 'the root manifest declares profiles');
   const tables = manifest.slice(start);
   assert.doesNotMatch(tables, /^\[(?!profile\.)/m, 'the profile tables end the root manifest');
-  const settings = tables.split('\n').map(line => line.trim()).filter(line => line && !line.startsWith('#'));
+  const settings = tables.split('\n')
+    .map(line => withoutComment(line).trim().replace(/\s*=\s*/, ' = '))
+    .filter(Boolean);
   return createHash('sha256').update(settings.join('\n')).digest('hex').slice(0, 8);
+}
+// Every step that uses the cache action, wherever `uses` stands in the step.
+function cachePrefixes(text) {
+  return text.split(/^ {6}- /m).slice(1)
+    .filter(step => /^(?: {8})?uses: Swatinem\/rust-cache@/m.test(step))
+    .map(step => [...step.matchAll(/^ {10}prefix-key: (.+)$/gm)].map(match => match[1]));
 }
 
 test('every Rust cache is keyed by the profiles its dependencies were compiled with', () => {
   const manifest = readFileSync(join(dirname(process.argv[2]), '..', '..', 'Cargo.toml'), 'utf8');
   const expected = `v0-rust-profiles-${profileDigest(manifest)}`;
-  const caches = [...workflow.matchAll(/^      - uses: Swatinem\/rust-cache@v2\n((?:        .*\n)*)/gm)];
-  assert.ok(caches.length > 0, 'the workflow restores Rust caches');
-  for (const [, inputs] of caches) {
-    const declared = [...inputs.matchAll(/^          prefix-key: (.+)$/gm)].map(match => match[1]);
+  const prefixes = cachePrefixes(workflow);
+  assert.equal(prefixes.length, [...workflow.matchAll(/Swatinem\/rust-cache@/g)].length,
+    'every mention of the cache action is a step this test reads');
+  assert.ok(prefixes.length > 0, 'the workflow restores Rust caches');
+  for (const declared of prefixes) {
     assert.deepEqual(declared, [expected], 'change the prefix with the profiles, in every cache step');
   }
+  const named = '      - name: cache\n        uses: Swatinem/rust-cache@v2\n        with:\n          save-if: never\n';
+  assert.deepEqual(cachePrefixes(`${named}      - uses: Swatinem/rust-cache@v2\n        with:\n          prefix-key: p\n`),
+    [[], ['p']], 'a named step with no prefix is read, and found without one');
+
   const base = '[profile.dev]\ndebug = 1\n';
-  assert.equal(profileDigest(`[workspace]\n${base}`), profileDigest(`${base}\n# a comment\n`),
-    'comments and what precedes the profiles do not move the key');
+  for (const [same, why] of [
+    [`[workspace]\n${base}`, 'what precedes the profiles'],
+    [`${base}\n# a comment\n`, 'a comment line'],
+    ['[profile.dev]  # why\ndebug=1 # why\n', 'a comment after a setting, and spacing'],
+  ]) {
+    assert.equal(profileDigest(same), profileDigest(base), `${why} does not move the key`);
+  }
   assert.notEqual(profileDigest(base), profileDigest(`${base}[profile.dev.package."*"]\nopt-level = 1\n`),
     'a profile setting does');
+  assert.notEqual(profileDigest('[profile.dev]\ndebug = "a#b"\n'), profileDigest('[profile.dev]\ndebug = "a"\n'),
+    'a `#` inside a string is part of the value');
 });
 
 test('release-windows starts on every non-PR event and conditions everything after its scope decision', () => {
