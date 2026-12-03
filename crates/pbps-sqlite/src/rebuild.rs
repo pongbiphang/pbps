@@ -326,20 +326,13 @@ fn followers<'a>(keys: &'a Keys, table: &'a str) -> Vec<&'a str> {
     reached
 }
 
-/// Whether the order of two keys to one parent can decide what a delete or an
-/// update of it does (measured, DEC-2950.27). Both have to act on the same
-/// event, and not both only refuse. Then either one child's keys act
-/// differently, or `carried`: something else sees what one has done before the
-/// other acts.
-fn order_decides(a: &ForeignKeyEntry, b: &ForeignKeyEntry, one_child: bool, carried: bool) -> bool {
+/// Whether two keys to one parent both act on one event, and not both only
+/// refuse it. Of one child, such a pair can show its order to whatever sees the
+/// state between them, which is not enumerated (DEC-2950.27).
+fn both_act(a: &ForeignKeyEntry, b: &ForeignKeyEntry) -> bool {
     [(&a.on_delete, &b.on_delete), (&a.on_update, &b.on_update)]
         .into_iter()
-        .any(|(x, y)| {
-            x != "NO ACTION"
-                && y != "NO ACTION"
-                && !(x == "RESTRICT" && y == "RESTRICT")
-                && (carried || (one_child && x != y))
-        })
+        .any(|(x, y)| x != "NO ACTION" && y != "NO ACTION" && !(x == "RESTRICT" && y == "RESTRICT"))
 }
 
 /// Why the rebuild would change the order SQLite acts on two keys in, where
@@ -371,17 +364,13 @@ fn reordered(
             Some((key, at))
         })
         .collect();
+    if kept.is_empty() {
+        return Ok(None);
+    }
 
-    let followed = keys
-        .values()
-        .flatten()
-        .any(|key| ident::same(&key.parent, table));
     for (stood, (first, at)) in kept.iter().enumerate() {
         for (second, then) in &kept[stood + 1..] {
-            if at > then
-                && ident::same(&first.parent, &second.parent)
-                && order_decides(first, second, true, followed)
-            {
+            if at > then && ident::same(&first.parent, &second.parent) && both_act(first, second) {
                 let (a, b) = (&check.foreign_keys[*at].0, &check.foreign_keys[*then].0);
                 return Ok(Some(format!(
                     "the foreign keys `{}` and `{}` reference `{}`, and the rebuild would declare \
@@ -403,31 +392,37 @@ fn reordered(
          (SELECT rowid FROM main.sqlite_schema WHERE type = 'table' AND name = ?1 COLLATE NOCASE)",
         &[Value::Text(table.to_owned())],
     )?;
-    let mine = followers(&keys, table);
+    // Of two children, one's order shows to the other only through following
+    // keys or a trigger. Asked only of a table that shares a parent.
+    let mut mine = None;
     for other in newer {
         let other = other.text(0)?;
-        let theirs = followers(&keys, other);
-        let carried = theirs
-            .iter()
-            .any(|t| mine.iter().any(|m| ident::same(m, t)))
-            || has_trigger(&mine)
-            || has_trigger(&theirs);
-        for key in keys
+        let Some(shared) = keys
             .iter()
             .filter(|(child, _)| ident::same(child, other))
             .flat_map(|(_, of_other)| of_other)
+            .find(|key| {
+                kept.iter()
+                    .any(|(own, _)| ident::same(&own.parent, &key.parent) && both_act(own, key))
+            })
+        else {
+            continue;
+        };
+        let mine = mine.get_or_insert_with(|| followers(&keys, table));
+        let theirs = followers(&keys, other);
+        if theirs
+            .iter()
+            .any(|t| mine.iter().any(|m| ident::same(m, t)))
+            || has_trigger(mine)
+            || has_trigger(&theirs)
         {
-            if kept.iter().any(|(own, _)| {
-                ident::same(&own.parent, &key.parent) && order_decides(own, key, false, carried)
-            }) {
-                return Ok(Some(format!(
-                    "`{}` was made after this table and both have foreign keys to `{}`; the \
-                     rebuild would make this table the newer one, which can change what a delete \
-                     or an update there does, and it cannot keep that order yet",
-                    Escaped(other),
-                    Escaped(&key.parent)
-                )));
-            }
+            return Ok(Some(format!(
+                "`{}` was made after this table and both have foreign keys to `{}`; the \
+                 rebuild would make this table the newer one, which can change what a delete \
+                 or an update there does, and it cannot keep that order yet",
+                Escaped(other),
+                Escaped(&shared.parent)
+            )));
         }
     }
     Ok(None)

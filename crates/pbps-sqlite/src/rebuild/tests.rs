@@ -560,6 +560,18 @@ fn sqlite_lets_the_order_of_keys_and_of_their_tables_decide_a_delete() {
     };
     assert!(!two_tables(cascades, restricts));
     assert!(two_tables(restricts, cascades));
+    // The same action twice, seen by the child's own `CHECK` between them.
+    let nulls = |first: &str, second: &str| {
+        let key = |on: &str| format!("FOREIGN KEY ({on}) REFERENCES p(id) ON DELETE SET NULL");
+        allowed(&format!(
+            "CREATE TABLE p(id INTEGER PRIMARY KEY); CREATE TABLE t(a, b, {}, {}, \
+             CHECK (b IS NOT NULL OR a IS NULL)); \
+             INSERT INTO p VALUES (1); INSERT INTO t VALUES (1, 1)",
+            key(first),
+            key(second)
+        ))
+    };
+    assert_ne!(nulls("a", "b"), nulls("b", "a"));
 }
 
 #[test]
@@ -590,12 +602,13 @@ fn two_keys_of_the_table_that_would_be_declared_the_other_way_round_are_refused(
         &swapped((NoAction, Cascade), (NoAction, SetNull)),
         named,
     );
-    // The same action twice is seen only by something that follows the table.
+    // The same action twice, with nothing following the table: its own
+    // constraints and rows can see the state between the two.
     let nulls = "ON DELETE SET NULL";
     let same = swapped((SetNull, NoAction), (SetNull, NoAction));
-    assert_eq!(checked(&stored(nulls, nulls, ""), &same), Ok(()));
-    let follower = "; CREATE TABLE z(a REFERENCES t(a))";
-    lost(&stored(nulls, nulls, follower), &same, named);
+    lost(&stored(nulls, nulls, ""), &same, named);
+    let cascades = swapped((Cascade, NoAction), (Cascade, NoAction));
+    lost(&stored(cascade, cascade, ""), &cascades, named);
     // The order the file already has.
     let kept = keyed(vec![
         written("on_a", &["a"], "p", &["id"], Cascade, NoAction),
@@ -608,6 +621,7 @@ fn two_keys_of_the_table_that_would_be_declared_the_other_way_round_are_refused(
     let idle_first = swapped((NoAction, NoAction), (Cascade, NoAction));
     assert_eq!(checked(&stored("", cascade, ""), &idle_first), Ok(()));
     let both = swapped((Restrict, NoAction), (Restrict, NoAction));
+    let follower = "; CREATE TABLE z(a REFERENCES t(a))";
     let stored_both = stored(restrict, restrict, follower);
     assert_eq!(checked(&stored_both, &both), Ok(()));
     // A key the plan changes is not one it keeps.

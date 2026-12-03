@@ -3164,9 +3164,11 @@ last made first, and one child's keys in the order of its text. A rebuild writes
 the keys in the model's order, by name, and its table becomes the newest. Both
 keys still resolve and read back the same.
 
-- Of one child, two keys that act differently decide the outcome (`CASCADE` or
-  `RESTRICT` first refuses or allows the same delete), and two `SET NULL` do
-  where a third table follows the child.
+- Of one child, whatever sees the state between two actions can show their
+  order: the child's own `CHECK` or partial unique index, a table that follows
+  it, a key of the child to itself. It did so for two keys that act differently,
+  and for the same action twice: `SET NULL`, `SET DEFAULT`, and `CASCADE`, whose
+  two `ON DELETE` need only a second row and a `RESTRICT` key to the table.
 - Of two children, a delete's outcome changed with their order where a key linked
   them, where a third table followed both, even under two `CASCADE`, and where a
   trigger carried one's change to the other. With nothing between them it did
@@ -3174,11 +3176,12 @@ keys still resolve and read back the same.
 - A key with `NO ACTION`, two `RESTRICT`, and keys to different parents showed no
   difference.
 
-So a pair is refused where both act on one event, not both `RESTRICT`, and the
-two keys of one child act differently or are followed, or the two children are
-connected by following keys or a trigger. This is wider than what was measured:
-it does not ask which action or column the connection runs through. A key the
-plan changes or adds has no standing order and is not asked about. Not done:
-keeping the order, which for one child means writing the keys in the stored
-order, which the model does not hold, and for two means restoring which table is
-newer.
+So a pair is refused where both act on one event and not both `RESTRICT`, and,
+of two children, following keys or a trigger connect them. For one child what can
+see between the two is not enumerated, though a `NOT NULL` showed nothing. A
+`CHECK`, `UNIQUE` or `NOT NULL` of either of two unconnected children showed no
+order. This is wider than what was measured: it does not ask which action or
+column the connection runs through. A key the plan changes or adds has no
+standing order and is not asked about. Not done: keeping the order, which for one
+child means writing the keys in the stored order, which the model does not hold,
+and for two means restoring which table is newer.
