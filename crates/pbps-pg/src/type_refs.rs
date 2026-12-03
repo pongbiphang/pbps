@@ -76,7 +76,8 @@ fn reference_uses<'a>(
             Change::Index(IndexChange::BuildPartitionedIndex(_))
             | Change::Partition(PartitionChange::AnalyzeTableTree(_))
             | Change::Search(_)
-            | Change::Extension(_) => {}
+            | Change::Extension(_)
+            | Change::Table(TableChange::RebuildTable { .. }) => {}
             Change::Table(TableChange::CreateTable { table, .. })
             | Change::Partition(PartitionChange::AttachPartition { shape: table, .. })
             | Change::Partition(PartitionChange::DetachPartition { shape: table, .. }) => {

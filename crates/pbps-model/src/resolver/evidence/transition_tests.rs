@@ -1383,6 +1383,7 @@ fn aggregate_renames_require_owned_records_at_both_endpoints() {
             | Change::Search(_)
             | Change::Partition(PartitionChange::AttachPartition { .. })
             | Change::Table(TableChange::DropTable { .. })
+            | Change::Table(TableChange::RebuildTable { .. })
             | Change::Column(ColumnChange::AddColumn { .. })
             | Change::Column(ColumnChange::AddComputedColumn { .. })
             | Change::Policy(_)

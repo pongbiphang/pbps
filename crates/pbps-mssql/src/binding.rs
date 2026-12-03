@@ -102,6 +102,7 @@ pub(crate) fn blocked_by(dialect: &Mssql, base: &Schema, change: &Change) -> BTr
         | Change::Partition(PartitionChange::CopyTableRows(_))
         | Change::Partition(PartitionChange::AnalyzeTableTree(_))
         | Change::Table(TableChange::CreateTable { .. })
+        | Change::Table(TableChange::RebuildTable { .. })
         | Change::Module(ModuleChange::CreateModule { .. })
         | Change::Partition(PartitionChange::DetachPartition { .. })
         | Change::Partition(PartitionChange::AttachPartition { .. })

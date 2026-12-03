@@ -166,7 +166,9 @@ pub(super) fn rebind_modules(
                 Some(ModuleId::Named(name.clone()))
             }
             Change::Table(TableChange::RenameTable { to, .. }) => Some(ModuleId::Named(to.clone())),
+            // A rebuilt table keeps its name: nothing arrives.
             Change::Table(TableChange::DropTable { .. })
+            | Change::Table(TableChange::RebuildTable { .. })
             | Change::Partition(PartitionChange::DetachPartition { .. })
             | Change::Partition(PartitionChange::AttachPartition { .. })
             | Change::Column(_)

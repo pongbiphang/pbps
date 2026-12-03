@@ -326,7 +326,7 @@ The differ sorts every planned change by, in order:
    | 2 | `DropIndex`, `DropUnique`, `DropForeignKey`, `DropCheck`, `SetPrimaryKey { to: None }`, `SetExclusion { to: None }`; a domain's `Loosen` (`AlterDomain`); `DropComputedColumn` at the class's end (2, 4) |
    | 3 | `RenameColumn` |
    | 4 | `Revoke` |
-   | 5 | `DropColumn` |
+   | 5 | `DropColumn`, then `RebuildTable` |
    | 6 | `DropTable`; an `AlterColumnNumbering` giving up, renaming, or (on a column neither tightened nor retyped) turning into an identity an owned sequence, at (6, 1 + its depth in the chain of names they free) |
    | 7 | `CreateExtension`, `UpdateExtension`, `SetExtensionSchema`, `CreateType`, `AddEnumValue`, `RenameEnumValue` before `CreateTable`; one package after the packages it requires, by an edge; a domain's `Loosen` that sets a default, after every label change (7, last) |
    | 8 | `AddColumn` |
@@ -562,6 +562,7 @@ requirement is common to all of them, so it is listed once,
 | `RenameColumn` | 3 | The target name free. P: no retained managed policy bound to the column. S: no check and no filtered index naming the column (DECISIONS 474) | The column's new name. P: other dependents' text follows the rename | Exists, rewrites |
 | `Revoke` | 4 | The target exists (a revoke on an object the plan drops is not emitted) | Removes a permission | Exists, rewrites |
 | `DropColumn` | 5; the last ordinary column of a table that keeps none of its baseline columns, S and SQLite, right after the add that replaces it (DEC-2963.1) | Its indexes, constraints, inbound foreign keys and modules gone; planned policy drops first. P: generated columns reading it gone. S, SQLite: for that last column, the replacing add exists (the engine refuses the table's last ordinary column: SQLite `no other columns exist`, SQL Server Msg 4923); that add is never an IDENTITY one when the column is (Msg 2744) | Removes the column, frees its name | Absent, Exists, removes |
+| `RebuildTable` | 5, after the column drops (SQLite, DEC-2950.24) | The table, under the name the plan's renames leave it; its columns. The column, constraint and index changes it performs follow it with nothing between (its parts); the emitter refuses a plan that separates them. No plan is made with one yet | Writes the table again under its own name: creates another, copies the rows, drops, renames | Exists, rewrites |
 | `DropTable` | 6 | No inbound foreign key bound to this UID; dependent modules gone | Removes the table, frees its name | NotBoundTo, Exists, removes |
 | `DetachPartition` | 6 | P: no row referencing the partition through a foreign key to its parent (pre-flight) | The partition leaves its parent with its rows, as an ordinary table under the declared names; frees its range (DEC-1544.1) | Exists, removes |
 | `RebuildPartitionedTable` | order expansion only | Recorded source and replacement lineage (DEC-2298.12); complete connected expansion (DEC-2298.13) | Named unexpanded-root refusal, no fictitious schema resource | refuses |

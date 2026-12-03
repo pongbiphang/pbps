@@ -241,6 +241,7 @@ pub async fn drop_blockers(
                 format!("numbering source of {column}", column = column.shown()),
             )),
             Change::Table(TableChange::CreateTable { .. })
+            | Change::Table(TableChange::RebuildTable { .. })
             | Change::Partition(PartitionChange::DetachPartition { .. })
             | Change::Partition(PartitionChange::AttachPartition { .. })
             | Change::Table(TableChange::RenameTable { .. })

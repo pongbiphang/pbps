@@ -288,6 +288,11 @@ impl Dialect for Sqlite {
         change: &Change,
         _strategy: Strategy,
     ) -> Result<Vec<TableName>, DialectError> {
+        // A rebuild is not emitted on its own, and the name it takes is its
+        // table's identity's.
+        if let Change::Table(pbps_model::TableChange::RebuildTable { uid, name, .. }) = change {
+            return Ok(vec![emit::table::intermediate(uid, &name.schema)]);
+        }
         Ok(pbps_dialect::lower::intermediate_tables(&emit::emit(
             self, change,
         )?))
@@ -309,6 +314,16 @@ impl Dialect for Sqlite {
         }
         emit::emit(self, change).map(|statements| statements.len())
     }
+
+    fn statement_count_in(
+        &self,
+        changes: &[pbps_model::PlannedChange],
+        position: usize,
+        mode: pbps_model::PlanMode,
+    ) -> Result<usize, DialectError> {
+        self.emitted_at(changes, position, mode)
+            .map(|statements| statements.len())
+    }
 }
 
 /// The emitter, behind the differ's sealed plan: a plan reaches `emit` only as a
@@ -318,7 +333,8 @@ impl PlanDialect for Sqlite {
     type Plan = dyn pbps_diff::order::PlanView<Self>;
 
     fn emit(&self, plan: &Self::Plan, position: usize) -> Result<Vec<Statement>, DialectError> {
-        self.emit_in(plan, position, pbps_model::PlanMode::Transactional)
+        let changes = &pbps_dialect::PlanPayload::changes(plan).changes;
+        self.emitted_at(changes, position, pbps_model::PlanMode::Transactional)
     }
 
     fn emit_staged(
@@ -326,25 +342,45 @@ impl PlanDialect for Sqlite {
         plan: &Self::Plan,
         position: usize,
     ) -> Result<Vec<Statement>, DialectError> {
-        self.emit_in(plan, position, pbps_model::PlanMode::Staged)
+        let changes = &pbps_dialect::PlanPayload::changes(plan).changes;
+        self.emitted_at(changes, position, pbps_model::PlanMode::Staged)
     }
 }
 
 impl Sqlite {
-    fn emit_in(
+    /// What the change at `position` of a plan emits in `mode`, refusals
+    /// included. The lowering and the count a review shows both come from here,
+    /// so a count is given only for statements that could be emitted.
+    pub(crate) fn emitted_at(
         &self,
-        plan: &<Self as PlanDialect>::Plan,
+        changes: &[pbps_model::PlannedChange],
         position: usize,
         mode: pbps_model::PlanMode,
     ) -> Result<Vec<Statement>, DialectError> {
-        let changes = &pbps_dialect::PlanPayload::changes(plan).changes;
         let planned = &changes[position];
-        pbps_dialect::drop_requirements::emit(
-            planned.drop_guard.as_ref(),
-            mode,
-            types::DIALECT,
-            || emit::emit_at(self, changes, position),
-        )
+        let rebuild = matches!(
+            planned.change,
+            Change::Table(pbps_model::TableChange::RebuildTable { .. })
+        );
+        if rebuild && mode == pbps_model::PlanMode::Staged {
+            return Err(crate::validate::invalid(
+                "a table rebuild requires a transactional plan; --staged is unsupported".to_owned(),
+            ));
+        }
+        // A rebuild and its parts are one set of statements, which the rebuild
+        // writes (DEC-2950.24). So a part writes none, and its row requirement
+        // is checked before the rebuild's first.
+        if emit::table_rebuild::head_of(changes, position).is_some() {
+            return Ok(Vec::new());
+        }
+        let guard = if rebuild {
+            emit::table_rebuild::guard(changes, position)?
+        } else {
+            planned.drop_guard.clone()
+        };
+        pbps_dialect::drop_requirements::emit(guard.as_ref(), mode, types::DIALECT, || {
+            emit::emit_at(self, changes, position)
+        })
     }
 }
 

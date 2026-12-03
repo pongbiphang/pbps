@@ -78,6 +78,8 @@ pub(in super::super) fn dependency_rank(
             *type_rank.get(name).unwrap_or(&0)
         }
         Change::Type(TypeChange::DropType { name, .. }) => -drop_type_rank.get(name).copied().unwrap_or(0),
+        // Behind the column drops, which share its class.
+        Change::Table(TableChange::RebuildTable { .. }) => 1,
         Change::Table(TableChange::CreateTable { .. })
         // Ranked by their depth where the sort key is built (`search_rank`).
         | Change::Search(SearchChange::CreateSearch { .. })
@@ -418,7 +420,11 @@ pub(in super::super) fn order_key(c: &Change) -> u8 {
         // and took a class of its own. A revoke on an object this plan drops
         // is never emitted (see `diff_roles`).
         Change::Permission(GrantChange::Revoke { .. }) => 4,
-        Change::Column(ColumnChange::DropColumn { .. }) => 5,
+        // A rebuild runs once the renames have given its table and columns
+        // their names, and before a table is dropped, which may be the parent
+        // of a foreign key it takes away (DEC-2950.24).
+        Change::Column(ColumnChange::DropColumn { .. })
+        | Change::Table(TableChange::RebuildTable { .. }) => 5,
         // A detach frees its range, as a drop does, before a partition is
         // created over it in class 7 (#1544).
         Change::Table(TableChange::DropTable { .. }) | Change::Partition(PartitionChange::DetachPartition { .. }) => 6,

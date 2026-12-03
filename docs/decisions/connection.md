@@ -2985,3 +2985,84 @@ rejected: it would be a second implementation of the same question, and
 
 A limit of `new_since`: orphaned rows are compared by their count for each key,
 not by which rows they are.
+
+<a id="dec-2950-24"></a>
+
+**DEC-2950.24. A SQLite table rebuild is one change that writes every statement, followed by the changes it performs, which write none; nothing runs it yet (#2950).**
+`TableChange::RebuildTable` carries the table as it stands and as it is declared,
+under its own risk class `table-rebuild`. The column, constraint and index
+changes it performs stay changes: they are its parts, the changes of that table
+a rebuild can perform that follow it with nothing between. Membership is
+positional, with no marker on the wire. Policy, reports, probes, declared forms,
+the read-back guard, plan names and drop requirements keep matching them, and
+their own risk classes stand. A change of a rebuilt table a rebuild can perform
+that stands anywhere else is refused by the emitter, as is a table rebuilt twice
+in one plan; the rebuild reads the plan for both, so no other change does. A
+rename is no part: it runs before, and the copy finds the values under the new
+name. A table is the same table here as to SQLite, ASCII case ignored: a change
+under another spelling is a part where it follows its rebuild, and is refused
+where it stands apart, as is a second rebuild.
+
+Folding the changes into the rebuild's own payload was rejected. Every consumer
+that matches a change would stop seeing them, and one that misses does so
+silently; a miss here is a refusal.
+
+The parts must make the whole difference: applied to `before` they must give
+`after`, descriptions aside, or the emitter refuses. Otherwise the statements
+could do what no risk class named. One function says both whether a change is a
+part and what it does to the table, so the two cannot disagree. A part that asks
+for what a rebuild does not write fits no table: external partitions, a
+conversion, a clustered unique or index, a nonclustered primary key, a parent's
+rehearsal. Each foldable variant names every field there, so a new one has to be
+decided.
+
+A declared `CHECK` that qualifies a column by its table's own name is refused by
+name: the table is created under another one, where SQLite answers `no such
+column`. An index is created after the rename, so a filter may qualify.
+
+The statements are: create under the intermediate name, copy, drop, rename,
+create the declared indexes (no copy in the one case of DEC-2950.28). `legacy_alter_table` is on around the rename:
+without it SQLite reads the schema's views and triggers again at the rename, and
+one that names the dropped table fails it. A part counts no statement and its
+rebuild counts them all, and the parts' drop requirements are checked before the
+rebuild's first statement. The count and the lowering are one function, so a
+review counts no statement that could not be emitted. A rebuild is refused on a
+staged plan and in a standalone SQL export.
+
+The statements need a transaction with foreign keys off: with them on, the
+`DROP TABLE` deletes the rows that cascade from the table. The first statement is
+marked for that, with what the database has to be asked beforehand. No executor
+opens such a transaction yet, so apply and both rehearsals refuse a marked plan
+by name, before anything runs. The differ makes no such change yet. The mark does
+not hold all that has to be asked: whoever runs a marked statement must also
+refuse a table that has a trigger, or anything `rebuild::unrestatable` names,
+since the statements restore only the declared indexes.
+
+<a id="dec-2950-28"></a>
+
+**DEC-2950.28. A rebuilt table keeps its columns in the database's order, and a row its rowid unless a column becomes the key that is the rowid (#2950).**
+The columns that stay are written in the order the database holds them, and the
+added ones follow in the declaration's, whatever order the declaration gives the
+rest (maintainer decision 1 of 2026-12-03, #2950 comment 7371551282): column
+order is no part of the model's equality, so a rebuild does not move what no one
+asked to move.
+
+Each row keeps its rowid where the table has no rowid-alias key (an `integer`
+primary key of one column) before or after, or keeps the same one. The copy lists
+the alias column, which carries the rowid, since naming both would give one value
+twice. With no alias key it lists the first of `rowid`, `_rowid_` and `oid` that
+no column of either table takes, written bare, and is refused where all three are
+taken: the rows would be numbered anew without a word.
+
+Where a column that stands becomes the alias key, the declaration says that
+column is the rowid from now on, so each row's rowid becomes its value: measured
+on the bundled library, a row of rowid 17 and `id` 42 has rowid 42 afterwards.
+Requiring the two to be equal beforehand was rejected: it would refuse nearly
+every such change. Also measured: a duplicate value fails the copy (`UNIQUE
+constraint failed`), as does one that is no integer (`datatype mismatch`; text
+that reads as an integer is converted), but NULL is given a number without a
+word, even where the column is declared `NOT NULL`. So the mark requires that the
+column hold no NULL.
+
+Where every column gives way and an added `integer` key is the rowid, there is
+nothing to list and no copy is written: the mark says the table must hold no row.

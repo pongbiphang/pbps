@@ -261,6 +261,13 @@ impl Reconstruction {
                         change.table().unwrap().shown()
                     )));
                 }
+                // SQLite's, which has no resolver.
+                Change::Table(TableChange::RebuildTable { name, .. }) => {
+                    return Err(ReconstructError::Unsupported(format!(
+                        "a table rebuild, which is SQLite's, for `{}`",
+                        name.shown()
+                    )));
+                }
                 Change::Column(ColumnChange::AddColumn {
                     table,
                     name,

@@ -42,6 +42,7 @@ fn chain(column: bool, intermediate: bool, rename_table: bool) -> (ChangeSet, Re
         | Change::Search(_)
         | Change::Partition(PartitionChange::AttachPartition { .. })
         | Change::Table(TableChange::DropTable { .. })
+        | Change::Table(TableChange::RebuildTable { .. })
         | Change::Column(ColumnChange::AddColumn { .. })
         | Change::Column(ColumnChange::AddComputedColumn { .. })
         | Change::Policy(_)

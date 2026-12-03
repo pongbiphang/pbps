@@ -3636,6 +3636,7 @@ pub(crate) fn probes(
                 .map(|(key, constraint)| (name, key, constraint))
                 .collect(),
             Change::Table(TableChange::DropTable { .. })
+            | Change::Table(TableChange::RebuildTable { .. })
             | Change::Table(TableChange::RenameTable { .. })
             | Change::Column(_)
             | Change::TableProperty(_)

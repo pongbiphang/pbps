@@ -1,0 +1,497 @@
+//! The table rebuild (item 8 of #2950, DEC-2950.24): the table is created under
+//! another name, filled, dropped and renamed. The statements need a
+//! transaction with foreign keys off; no executor opens one yet, so each
+//! refuses them.
+//!
+//! The changes a rebuild performs stay changes. They are its **parts**: the
+//! foldable changes of its table that follow it with nothing between. A part
+//! writes no statement, and its rebuild writes them all.
+
+use pbps_dialect::{Created, DialectError, NewKey, RebuildCheck};
+use pbps_model::{
+    Change, ColumnChange, ColumnName, ConstraintChange, DropGuard, IndexChange, PlannedChange,
+    Table, TableChange, TableName, ValueSource,
+};
+
+use super::{Sql, index, local, qualified, statement, table};
+use crate::catalog::text;
+use crate::validate::{self, invalid};
+use crate::{ident, types};
+
+/// The one list of what a rebuild performs. `None` for a change it cannot
+/// perform; otherwise the change's table, and whether it fits `to`, the table
+/// its rebuild writes, where it is done. With no table nothing is built and
+/// nothing is asked: that is the question of membership. A rename is not one: it
+/// keeps the column's values where the copy finds them by name, so it runs
+/// before.
+///
+/// A rebuild writes none of what a flag asks for (partitions, a conversion, a
+/// clustered or nonclustered layout, a parent's rehearsal), so a change with one
+/// set fits no table, as the emitter would not write it on its own either. Each
+/// foldable variant names every field, so that a new one is decided here.
+fn performed<'a>(change: &'a Change, to: Option<&mut Table>) -> Option<(&'a TableName, bool)> {
+    // What belongs to the rebuild and cannot be written by it.
+    let unfit = to.is_none();
+    let fits = match change {
+        Change::Column(change) => match change {
+            ColumnChange::AddColumn {
+                uid: _,
+                table: _,
+                name,
+                column,
+            } => to.is_none_or(|t| t.columns.insert(name.clone(), (**column).clone()).is_none()),
+            ColumnChange::DropColumn { uid: _, column } => {
+                to.is_none_or(|t| t.columns.shift_remove(&column.name).is_some())
+            }
+            ColumnChange::AlterColumnType {
+                uid: _,
+                column,
+                from,
+                to: ty,
+                from_nullable,
+                to_nullable,
+                from_collation,
+                to_collation,
+                through_external_partitions: false,
+                using: None,
+            } => to.is_none_or(|t| {
+                t.columns.get_mut(&column.name).is_some_and(|found| {
+                    let was = found.ty == *from
+                        && found.nullable == *from_nullable
+                        && found.collation == *from_collation;
+                    found.ty = ty.clone();
+                    found.nullable = *to_nullable;
+                    found.collation = to_collation.clone();
+                    was
+                })
+            }),
+            // The copy takes each value as it stands, with no expression.
+            ColumnChange::AlterColumnType { .. } => unfit,
+            ColumnChange::AlterColumnNullability {
+                uid: _,
+                column,
+                ty: _,
+                to_nullable,
+                collation: _,
+                through_external_partitions: false,
+            } => to.is_none_or(|t| {
+                t.columns.get_mut(&column.name).is_some_and(|found| {
+                    let was = found.nullable != *to_nullable;
+                    found.nullable = *to_nullable;
+                    was
+                })
+            }),
+            ColumnChange::AlterColumnNullability { .. } => unfit,
+            ColumnChange::AlterColumnDefault {
+                uid: _,
+                column,
+                from,
+                to: default,
+            } => to.is_none_or(|t| {
+                t.columns.get_mut(&column.name).is_some_and(|found| {
+                    let was = match &found.value_source {
+                        ValueSource::None => from.is_none(),
+                        ValueSource::Default(text) => from.as_ref() == Some(text),
+                        ValueSource::Identity(_)
+                        | ValueSource::Sequence(_)
+                        | ValueSource::Generated(_) => false,
+                    };
+                    found.value_source = default
+                        .clone()
+                        .map_or(ValueSource::None, ValueSource::Default);
+                    was
+                })
+            }),
+            ColumnChange::SetColumnDeprecated {
+                uid: _,
+                column,
+                reason,
+            } => to.is_none_or(|t| {
+                t.columns
+                    .get_mut(&column.name)
+                    .map(|found| found.deprecated = reason.clone())
+                    .is_some()
+            }),
+            ColumnChange::RenameColumn { .. }
+            | ColumnChange::AlterColumnExpression { .. }
+            | ColumnChange::AddComputedColumn { .. }
+            | ColumnChange::DropComputedColumn { .. }
+            | ColumnChange::AlterColumnNumbering { .. } => return None,
+        },
+        Change::Constraint(change) => match change {
+            ConstraintChange::SetPrimaryKey {
+                table: _,
+                from,
+                to: key,
+                nonclustered: false,
+            } => to.is_none_or(|t| {
+                let was = t.primary_key == *from;
+                t.primary_key.clone_from(key);
+                was
+            }),
+            ConstraintChange::SetPrimaryKey { .. } => unfit,
+            ConstraintChange::AddUnique {
+                table: _,
+                name,
+                constraint,
+                clustered: false,
+            } => to.is_none_or(|t| t.unique.insert(name.clone(), constraint.clone()).is_none()),
+            ConstraintChange::AddUnique { .. } => unfit,
+            ConstraintChange::DropUnique { table: _, name } => {
+                to.is_none_or(|t| t.unique.remove(name).is_some())
+            }
+            ConstraintChange::AddForeignKey {
+                table: _,
+                name,
+                constraint,
+            } => to.is_none_or(|t| {
+                let key = (**constraint).clone();
+                t.foreign_keys.insert(name.clone(), key).is_none()
+            }),
+            ConstraintChange::DropForeignKey { table: _, name } => {
+                to.is_none_or(|t| t.foreign_keys.remove(name).is_some())
+            }
+            ConstraintChange::AddCheck {
+                table: _,
+                name,
+                constraint,
+            } => to.is_none_or(|t| t.checks.insert(name.clone(), constraint.clone()).is_none()),
+            ConstraintChange::DropCheck { table: _, name } => {
+                to.is_none_or(|t| t.checks.remove(name).is_some())
+            }
+            ConstraintChange::SetExclusion { .. } => return None,
+        },
+        Change::Index(change) => match change {
+            IndexChange::AddIndex {
+                table: _,
+                name,
+                index,
+                clustered: false,
+                rehearsal: None,
+            } => to.is_none_or(|t| t.indexes.insert(name.clone(), (**index).clone()).is_none()),
+            IndexChange::AddIndex { .. } => unfit,
+            IndexChange::DropIndex { table: _, name } => {
+                to.is_none_or(|t| t.indexes.remove(name).is_some())
+            }
+            IndexChange::BuildPartitionedIndex(_)
+            | IndexChange::SetIndexStorageParameters { .. } => return None,
+        },
+        Change::Table(_)
+        | Change::TableProperty(_)
+        | Change::Partition(_)
+        | Change::Policy(_)
+        | Change::Row(_)
+        | Change::Module(_)
+        | Change::Permission(_)
+        | Change::TypeValue(_)
+        | Change::Role(_)
+        | Change::Type(_)
+        | Change::Extension(_)
+        | Change::Search(_) => return None,
+    };
+    Some((change.table()?, fits))
+}
+
+/// The table of a change a rebuild can perform.
+fn foldable(change: &Change) -> Option<&TableName> {
+    performed(change, None).map(|(table, _)| table)
+}
+
+/// The table a change rebuilds, if it is a rebuild.
+fn rebuilt(change: &Change) -> Option<&TableName> {
+    if let Change::Table(TableChange::RebuildTable { name, .. }) = change {
+        Some(name)
+    } else {
+        None
+    }
+}
+
+/// Whether a change's table is `table` to SQLite, which compares identifiers
+/// with ASCII case ignored. Under another spelling it is still that table: such
+/// a change is a part of its rebuild where it follows it, and may not stand
+/// apart from it.
+fn is_of(found: Option<&TableName>, table: &TableName) -> bool {
+    found.is_some_and(|found| {
+        ident::same(&found.schema, &table.schema) && ident::same(&found.name, &table.name)
+    })
+}
+
+/// The position of the rebuild the change at `position` is a part of.
+///
+/// The walk back is bounded by the run of foldable changes on one table: it
+/// stops at the first change that is not one of them.
+pub(crate) fn head_of(changes: &[PlannedChange], position: usize) -> Option<usize> {
+    let table = foldable(&changes[position].change)?;
+    for (at, before) in changes[..position].iter().enumerate().rev() {
+        if let Some(name) = rebuilt(&before.change) {
+            return is_of(Some(name), table).then_some(at);
+        }
+        if !is_of(foldable(&before.change), table) {
+            return None;
+        }
+    }
+    None
+}
+
+/// The parts of the rebuild of `table` at `head`.
+fn parts<'a>(
+    changes: &'a [PlannedChange],
+    head: usize,
+    table: &'a TableName,
+) -> impl Iterator<Item = &'a PlannedChange> {
+    changes[head + 1..]
+        .iter()
+        .take_while(move |planned| is_of(foldable(&planned.change), table))
+}
+
+/// The one row requirement of a rebuild: those of its parts, checked before its
+/// first statement. The parts run no statement of their own to carry them.
+pub(crate) fn guard(
+    changes: &[PlannedChange],
+    head: usize,
+) -> Result<Option<DropGuard>, DialectError> {
+    let Change::Table(TableChange::RebuildTable { uid, name, .. }) = &changes[head].change else {
+        return Err(invalid("this change is not a table rebuild".to_owned()));
+    };
+    let mut merged: Option<DropGuard> = None;
+    let own = std::iter::once(&changes[head]).chain(parts(changes, head, name));
+    for guard in own.filter_map(|planned| planned.drop_guard.as_ref()) {
+        if guard.table_uid != *uid
+            || !is_of(Some(&guard.table), name)
+            || guard.detach_from.is_some()
+        {
+            return Err(invalid(format!(
+                "a row requirement among the changes of the rebuild of `{}` names another table",
+                name.shown()
+            )));
+        }
+        match &mut merged {
+            None => merged = Some(guard.clone()),
+            Some(merged) => merged.requirements.extend(guard.requirements.clone()),
+        }
+    }
+    Ok(merged)
+}
+
+/// The statements of the rebuild at `head`.
+pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
+    let Change::Table(TableChange::RebuildTable {
+        uid,
+        name,
+        before,
+        after,
+    }) = &changes[head].change
+    else {
+        return Err(invalid("this change is not a table rebuild".to_owned()));
+    };
+    let shown = name.shown();
+    if changes
+        .iter()
+        .filter(|planned| is_of(rebuilt(&planned.change), name))
+        .count()
+        > 1
+    {
+        return Err(invalid(format!("`{shown}` is rebuilt twice in one plan")));
+    }
+    // Written on its own, a change the rebuild performs would act on the table
+    // before the copy or after, which is not the plan that was reviewed. Asked
+    // here, once for each rebuild, so no other change reads the plan for it.
+    let end = head + 1 + parts(changes, head, name).count();
+    if changes
+        .iter()
+        .enumerate()
+        .any(|(at, planned)| !(head..end).contains(&at) && is_of(foldable(&planned.change), name))
+    {
+        return Err(invalid(format!(
+            "a change of `{shown}` stands apart from the rebuild of that table; the changes a \
+             rebuild performs follow it with nothing between"
+        )));
+    }
+    let made = replayed(before, parts(changes, head, name))
+        .map_err(|why| invalid(format!("the rebuild of `{shown}`: {why}")))?;
+    if undescribed(&made) != undescribed(after) {
+        return Err(invalid(format!(
+            "the rebuild of `{shown}`: the changes that follow it do not make the whole difference \
+             between the table as it stands and as it is declared"
+        )));
+    }
+
+    let added: Vec<&ColumnName> = parts(changes, head, name)
+        .filter_map(|planned| {
+            if let Change::Column(ColumnChange::AddColumn { name, .. }) = &planned.change {
+                Some(name)
+            } else {
+                None
+            }
+        })
+        .collect();
+    // The columns that stay keep the database's order, and new ones follow in
+    // the declaration's (DEC-2950.28).
+    let kept: Vec<&ColumnName> = before
+        .columns
+        .keys()
+        .filter(|column| after.columns.contains_key(*column) && !added.contains(column))
+        .collect();
+    let mut written = (**after).clone();
+    written.columns = kept
+        .iter()
+        .copied()
+        .chain(after.columns.keys().filter(|column| !kept.contains(column)))
+        .map(|column| (column.clone(), after.columns[column].clone()))
+        .collect();
+
+    // The name is validated as declared: validation keeps the intermediate
+    // one's prefix from every table.
+    if let Some(error) = validate::table(name, &written).into_iter().next() {
+        return Err(error);
+    }
+    // Created under another name, where an expression that qualifies a column by
+    // the table's own is "no such column". An index is created after the rename.
+    if let Some((check, _)) = written
+        .checks
+        .iter()
+        .find(|(_, check)| text::qualifies(&check.expression, &name.name))
+    {
+        return Err(invalid(format!(
+            "the rebuild of `{shown}`: check `{}` names its table, which the rebuild creates under \
+             another name; write its columns bare",
+            check.shown()
+        )));
+    }
+    let from = qualified(name)?;
+    let between = table::intermediate(uid, &name.schema);
+    let to = qualified(&between)?;
+
+    let new_key = alias(after)
+        .filter(|column| alias(before) != Some(*column) || added.contains(column))
+        .map(|column| {
+            if added.contains(&column) {
+                NewKey::Unfilled(column.clone())
+            } else {
+                NewKey::From(column.clone())
+            }
+        });
+    // The database holds no row where the new key is a column nothing fills.
+    let unfilled = matches!(new_key, Some(NewKey::Unfilled(_)));
+    let mut create = table::body(&between, &written)?;
+    create.creates.push(Created::Table(between.clone()));
+    create.rebuild = Some(RebuildCheck {
+        table: name.clone(),
+        columns: before.columns.keys().cloned().collect(),
+        indexes: before.indexes.keys().cloned().collect(),
+        key_changes: key_columns(before) != key_columns(after),
+        new_key,
+    });
+
+    // Where the new table has a key that *is* the rowid, the key's column
+    // carries it, and naming both would be two values for one. A column that was
+    // not that key before gives each row its value as the rowid, which is what
+    // the declaration asks (`NewKey::From`). With no such key the rows keep
+    // their rowids, listed by whichever of its names is free (DEC-2950.28).
+    let mut columns = Vec::new();
+    if alias(after).is_none() {
+        let free = ["rowid", "_rowid_", "oid"].into_iter().find(|candidate| {
+            before
+                .columns
+                .keys()
+                .chain(after.columns.keys())
+                .all(|column| !ident::same(column.raw(), candidate))
+        });
+        let Some(free) = free else {
+            return Err(invalid(format!(
+                "the rebuild of `{shown}`: columns take every name of the rowid, so the rows could \
+                 not keep theirs"
+            )));
+        };
+        // Bare: the three are names SQLite gives the rowid, not columns.
+        columns.push(free.to_owned());
+    }
+    for column in &kept {
+        columns.push(local(column.raw())?);
+    }
+    // Nothing to list: no column stays and an added column is the rowid. The
+    // table then holds no row, so there is no copy to write.
+    if columns.is_empty() && !unfilled {
+        return Err(invalid(format!(
+            "the rebuild of `{shown}`: no column of the table stays, so there is nothing to copy \
+             its rows by"
+        )));
+    }
+    let copy = (!columns.is_empty()).then(|| {
+        let columns = columns.join(", ");
+        statement(
+            [
+                "INSERT INTO ",
+                &to,
+                " (",
+                &columns,
+                ") SELECT ",
+                &columns,
+                " FROM ",
+                &from,
+            ]
+            .concat(),
+        )
+    });
+
+    let mut out = vec![create];
+    out.extend(copy);
+    out.extend([
+        statement(["DROP TABLE ", &from].concat()),
+        // Without it the rename reads every view and trigger of the schema
+        // again while one of them names the table that is gone.
+        statement("PRAGMA legacy_alter_table = ON".to_owned()),
+        statement(["ALTER TABLE ", &to, " RENAME TO ", &local(&name.name)?].concat())
+            .renaming(between, name.clone()),
+        statement("PRAGMA legacy_alter_table = OFF".to_owned()),
+    ]);
+    for (index_name, def) in &written.indexes {
+        out.push(index::create(name, index_name, def)?);
+    }
+    Ok(out)
+}
+
+/// The column that is the table's rowid, if its key is.
+fn alias(table: &Table) -> Option<&ColumnName> {
+    let [only] = &table.primary_key.as_ref()?.columns[..] else {
+        return None;
+    };
+    table
+        .columns
+        .get(only)
+        .is_some_and(|column| types::rowid_alias(&column.ty))
+        .then_some(only)
+}
+
+fn key_columns(table: &Table) -> Option<&[ColumnName]> {
+    table.primary_key.as_ref().map(|key| &key.columns[..])
+}
+
+fn undescribed(table: &Table) -> Table {
+    let mut table = table.clone();
+    table.description = None;
+    for column in table.columns.values_mut() {
+        column.description = None;
+    }
+    table
+}
+
+/// `before` with each part applied. A part that takes away what is not there,
+/// or adds what is, is refused: the plan and the table it was made from
+/// disagree.
+fn replayed<'a>(
+    before: &Table,
+    parts: impl Iterator<Item = &'a PlannedChange>,
+) -> Result<Table, String> {
+    let mut table = before.clone();
+    for planned in parts {
+        if !performed(&planned.change, Some(&mut table)).is_some_and(|(_, fits)| fits) {
+            return Err(format!(
+                "a change that follows it does not fit the table it was made from, or asks for \
+                 what a rebuild does not write: {}",
+                planned.change.subject()
+            ));
+        }
+    }
+    Ok(table)
+}

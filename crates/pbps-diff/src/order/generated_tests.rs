@@ -299,6 +299,17 @@ fn every_change_kind_has_its_complete_shape_and_row_write_classification_pinned(
         None,
     );
     pin(
+        Change::Table(TableChange::RebuildTable {
+            uid: uid.clone(),
+            name: table.clone(),
+            before: Box::default(),
+            after: Box::default(),
+        }),
+        vec![],
+        vec![],
+        None,
+    );
+    pin(
         Change::Column(ColumnChange::AddColumn {
             uid: column_uid.clone(),
             table: table.clone(),

@@ -160,6 +160,30 @@
     }
   },
   {
+    "name": "RebuildTable",
+    "change": {
+      "op": "rebuild_table",
+      "uid": "t_aaaaaa",
+      "name": "app.t",
+      "before": {
+        "columns": {
+          "id": {
+            "type": "integer",
+            "nullable": false
+          }
+        }
+      },
+      "after": {
+        "columns": {
+          "id": {
+            "type": "integer",
+            "nullable": true
+          }
+        }
+      }
+    }
+  },
+  {
     "name": "AddColumn",
     "change": {
       "op": "add_column",

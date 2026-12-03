@@ -995,6 +995,16 @@ impl Cx<'_> {
                     self.leaves_parents_columns(&owner);
                 }
             }
+            // The table is written again: it and every column it holds. What
+            // the rewrite changes is stated by the parts that follow.
+            Change::Table(TableChange::RebuildTable {
+                uid, name, before, ..
+            }) => {
+                let owner = Recorded(uid.clone());
+                self.exists(ObjectKey::Table(owner.clone()));
+                let columns: Vec<&str> = before.columns.keys().map(ColumnName::raw).collect();
+                self.row_writes(name, &owner, &columns)?;
+            }
             Change::Table(TableChange::RenameTable { uid, .. }) => {
                 let owner = Recorded(uid.clone());
                 self.exists(ObjectKey::Table(owner.clone()));

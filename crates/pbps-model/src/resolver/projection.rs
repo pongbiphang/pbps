@@ -654,6 +654,8 @@ fn changed_owners(change: &Change) -> Option<(Vec<OwnerScope>, bool, bool)> {
     use OwnerScope::{Exact, WithChildren};
     let (owner, opening, closing) = match change {
 Change::Partition(PartitionChange::RebuildPartitionedTable(_)) | Change::Index(IndexChange::BuildPartitionedIndex(_)) | Change::Partition(PartitionChange::CopyTableRows(_)) | Change::Partition(PartitionChange::AnalyzeTableTree(_)) => return None,
+        // The surfaces a rebuild changes are those its parts change.
+        Change::Table(TableChange::RebuildTable { .. }) => return None,
         Change::Table(TableChange::CreateTable { name, .. }) => {
             (WithChildren(Surface::Table(name.clone())), false, true)
         }

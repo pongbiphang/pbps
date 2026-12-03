@@ -30,6 +30,10 @@ pub(super) fn emit(pg: &Postgres, table: &TableChange) -> Sql {
         // (`other objects depend on it`), and the detach refuses while rows
         // still reference it. One statement, so that no apply, staged or
         // not, can stop with the partition detached and not dropped (#1171).
+        TableChange::RebuildTable { .. } => Err(DialectError::Unsupported {
+            dialect: DIALECT,
+            feature: "a table rebuild, which is SQLite's".to_owned(),
+        }),
         TableChange::DropTable {
             name,
             detach_from: Some(parent),

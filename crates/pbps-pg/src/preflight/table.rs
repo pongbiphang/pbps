@@ -8,6 +8,8 @@ pub(super) fn preflight(table: &TableChange) -> Result<Vec<Probe>, DialectError>
         // Everything else either cannot fail on the data or cannot be counted.
         TableChange::CreateTable { .. }
         | TableChange::DropTable { .. }
-        | TableChange::RenameTable { .. } => Ok(Vec::new()),
+        | TableChange::RenameTable { .. }
+        // SQLite's, and refused by this engine's emitter.
+        | TableChange::RebuildTable { .. } => Ok(Vec::new()),
     }
 }

@@ -125,7 +125,10 @@ impl<'p> PlanFacts<'p> {
                 Change::Partition(PartitionChange::RebuildPartitionedTable(_))
                 | Change::Index(IndexChange::BuildPartitionedIndex(_))
                 | Change::Partition(PartitionChange::CopyTableRows(_))
-                | Change::Partition(PartitionChange::AnalyzeTableTree(_)) => continue,
+                | Change::Partition(PartitionChange::AnalyzeTableTree(_))
+                // No row event: a rebuild copies every row as it stands, and
+                // its parts say what becomes of columns and constraints.
+                | Change::Table(TableChange::RebuildTable { .. }) => continue,
                 Change::Table(TableChange::CreateTable { name, table, .. }) => {
                     Event::CreateTable { name, table }
                 }

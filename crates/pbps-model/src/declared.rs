@@ -459,6 +459,8 @@ impl Declared {
                 | Change::Index(IndexChange::BuildPartitionedIndex(_))
                 | Change::Partition(PartitionChange::CopyTableRows(_))
                 | Change::Partition(PartitionChange::AnalyzeTableTree(_))
+                // The parts of a rebuild advance what they change.
+                | Change::Table(TableChange::RebuildTable { .. })
                 // A text search object holds no expression text either (DEC-2728.2).
                 | Change::Search(SearchChange::CreateSearch { .. })
                 | Change::Search(SearchChange::AlterSearchMapping { .. })

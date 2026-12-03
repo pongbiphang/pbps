@@ -445,6 +445,45 @@ pub struct Statement {
     /// with the record just before the statement, in its transaction
     /// (DEC-1671.2, DEC-1671.3).
     pub rehearsal_pin: Option<Box<pbps_model::Change>>,
+
+    /// On the first statement of a table rebuild. The statements need a
+    /// transaction with foreign keys off, in which the database has first been
+    /// asked what this holds. No executor does either yet, so each refuses a
+    /// plan that carries it (DEC-2950.24).
+    pub rebuild: Option<RebuildCheck>,
+}
+
+/// What a table rebuild assumes of the database, which its statements cannot
+/// find out for themselves: each of these they would pass over in silence.
+///
+/// The fields are not all of it. The statements restore only the declared
+/// indexes, so whoever runs a marked statement must also refuse a table that has
+/// a trigger, or anything `pbps_sqlite::rebuild::unrestatable` names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RebuildCheck {
+    pub table: TableName,
+    /// The columns as the statements find them, in the order the database
+    /// holds them.
+    pub columns: Vec<pbps_model::ColumnName>,
+    /// The declared indexes the table has. An index the plan does not know is
+    /// gone with the table.
+    pub indexes: Vec<pbps_model::ObjectLocalName>,
+    /// The columns of the primary key are not what they were.
+    pub key_changes: bool,
+    /// The column that becomes the table's rowid.
+    pub new_key: Option<NewKey>,
+}
+
+/// A rowid takes a number of its own wherever it is given no value, with no
+/// error: what the rows have to give it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NewKey {
+    /// Filled from the column that stood, so each row's rowid becomes its value.
+    /// It must hold no NULL, which would be numbered without a word; a
+    /// duplicate or a value that is no integer fails the copy.
+    From(pbps_model::ColumnName),
+    /// A column the rebuild adds, so the table must hold no row.
+    Unfilled(pbps_model::ColumnName),
 }
 
 /// A staged attach's temporary CHECK, as the statement that adds or
@@ -587,6 +626,7 @@ impl Statement {
             releases: Vec::new(),
             scan_check: None,
             rehearsal_pin: None,
+            rebuild: None,
         }
     }
 
@@ -4014,6 +4054,18 @@ pub trait Dialect {
         })
     }
 
+    /// The count of the change at `position`, for an engine whose statements
+    /// for a change depend on the changes around it. By default they do not.
+    fn statement_count_in(
+        &self,
+        changes: &[pbps_model::PlannedChange],
+        position: usize,
+        mode: pbps_model::PlanMode,
+    ) -> Result<usize, DialectError> {
+        let planned = &changes[position];
+        self.statement_count(&planned.change, planned.strategy, mode)
+    }
+
     /// Planning-time metadata only. Concrete engines answer through a private
     /// probe at the old refusal point; no executable statement group escapes.
     fn intermediate_tables(
@@ -5507,6 +5559,16 @@ fn render_statements(
             message:
                 "standalone SQL export cannot execute a vetted row requirement; use plan/apply"
                     .into(),
+        });
+    }
+    // Run by hand with foreign keys on, dropping the table deletes the rows
+    // that cascade from it, and nothing asks afterwards.
+    if statements.iter().any(|s| s.rebuild.is_some()) {
+        return Err(DialectError::Invalid {
+            dialect: dialect.name(),
+            message: "standalone SQL export cannot open the transaction a table rebuild needs; \
+                      use plan/apply"
+                .into(),
         });
     }
     let Some(pins) = dialect

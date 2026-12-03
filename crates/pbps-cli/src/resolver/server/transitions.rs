@@ -336,6 +336,13 @@ pub(super) fn derive_for<D: super::PlanningDialect>(
         }
         let (surface, children, opening, closing, dropped) = match &step.change {
 Change::Partition(PartitionChange::RebuildPartitionedTable(_)) | Change::Index(IndexChange::BuildPartitionedIndex(_)) | Change::Partition(PartitionChange::CopyTableRows(_)) | Change::Partition(PartitionChange::AnalyzeTableTree(_)) => return Err(Error::Binding(format!("blocking rewrite for `{}` is unavailable", step.change.table().unwrap().shown()))),
+            // SQLite's, which has no resolver to follow transitions for.
+            Change::Table(TableChange::RebuildTable { name, .. }) => {
+                return Err(Error::Binding(format!(
+                    "a table rebuild of `{}` has no binding transitions",
+                    name.shown()
+                )));
+            }
             Change::Table(TableChange::CreateTable { uid, name, .. }) => {
                 if tables.values().any(|known| known == uid)
                     || tables.insert(name.clone(), uid.clone()).is_some()

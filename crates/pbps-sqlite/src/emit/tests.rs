@@ -37,6 +37,7 @@ mod names;
 mod plan_dialect;
 mod refusals;
 mod rename_order;
+mod table_rebuild;
 mod triggers;
 mod untyped;
 pub(crate) mod versions;

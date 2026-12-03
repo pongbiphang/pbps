@@ -47,6 +47,7 @@ mod index;
 pub(crate) mod module;
 mod refused;
 pub(crate) mod table;
+pub(crate) mod table_rebuild;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -204,8 +205,16 @@ pub(crate) fn emit(dialect: &Sqlite, change: &Change) -> Sql {
 /// the keys the plan adds to a table it creates are written inside that
 /// table's `CREATE`, and each such `AddForeignKey` writes nothing of its own.
 /// One on a table the plan does not create is still the rebuild's.
+///
+/// Not for a part of a rebuild, which writes nothing of its own: the caller has
+/// asked ([`table_rebuild::head_of`]).
 pub(crate) fn emit_at(dialect: &Sqlite, changes: &[PlannedChange], position: usize) -> Sql {
     let change = &changes[position].change;
+    if let Change::Table(TableChange::RebuildTable { .. }) = change {
+        let statements = table_rebuild::emit(changes, position)?;
+        kept_text(dialect, &statements)?;
+        return Ok(statements);
+    }
     if let Change::Constraint(ConstraintChange::AddForeignKey { table, .. }) = change
         && changes.iter().any(|planned| {
             matches!(&planned.change,

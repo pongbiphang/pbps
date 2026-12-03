@@ -135,6 +135,8 @@ Change::Partition(PartitionChange::RebuildPartitionedTable(_)) | Change::Index(I
             // moves a name must be considered here, and a catch-all would
             // let it through silently.
             Change::Table(TableChange::CreateTable { .. })
+            // The table keeps its name.
+            | Change::Table(TableChange::RebuildTable { .. })
             | Change::Table(TableChange::DropTable { .. })
             | Change::Column(ColumnChange::AddColumn { .. })
             | Change::Column(ColumnChange::DropColumn { .. })

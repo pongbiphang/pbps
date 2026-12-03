@@ -107,6 +107,8 @@ pub enum RiskClass {
     /// dictionary the catalog cannot see into. The plan lists each; approving it says the
     /// operator read the list, not that nothing is stale.
     StaleResults,
+    /// A table is written again, every row copied (item 8 of #2950).
+    TableRebuild,
 }
 
 impl RiskClass {
@@ -127,6 +129,7 @@ impl RiskClass {
             RiskClass::TypeRebuild => "type-rebuild",
             RiskClass::ExtensionCode => "extension-code",
             RiskClass::StaleResults => "stale-results",
+            RiskClass::TableRebuild => "table-rebuild",
         }
     }
 
@@ -186,13 +189,16 @@ impl RiskClass {
             RiskClass::StaleResults => {
                 "a stored result (an index, a generated column, a check or a materialized view) may keep answering with the old text search behaviour: it reaches a function body or a dictionary the catalog cannot see into, and the plan lists each one"
             }
+            RiskClass::TableRebuild => {
+                "the whole table is rewritten: writers wait until the plan commits, the file needs room for a second copy, and the table's planner statistics are lost"
+            }
             RiskClass::Numbering => {
                 "how the column is numbered changes: an insert that supplies its own value, calls the old sequence by name, or leaves the column to a source now gone fails, or one fails sooner because the numbers now end earlier"
             }
         }
     }
 
-    pub const ALL: [RiskClass; 14] = [
+    pub const ALL: [RiskClass; 15] = [
         RiskClass::Rename,
         RiskClass::Destructive,
         RiskClass::Narrowing,
@@ -207,6 +213,7 @@ impl RiskClass {
         RiskClass::TypeRebuild,
         RiskClass::ExtensionCode,
         RiskClass::StaleResults,
+        RiskClass::TableRebuild,
     ];
 }
 
@@ -1365,6 +1372,26 @@ pub enum TableChange {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         defaults: Vec<ColumnName>,
     },
+    /// Write a table again, for what the engine cannot change in place: create
+    /// it under another name, copy the rows, drop it and rename (SQLite, item
+    /// 8 of #2950, DEC-2950.24).
+    ///
+    /// The column, constraint and index changes it performs are **its parts**:
+    /// ordinary changes of the same table that follow it with nothing else
+    /// between, and write no statement of their own. They stay changes, so that
+    /// every reader of a plan sees what happens to the table; this one writes
+    /// the SQL. The emitter refuses it unless the parts account for the whole
+    /// difference between `before` and `after`.
+    RebuildTable {
+        uid: Uid,
+        /// The name the table has when the rebuild runs, after any rename.
+        name: TableName,
+        /// The table as the statements find it: names as the plan's renames
+        /// leave them, columns in the order the database holds them.
+        before: Box<Table>,
+        /// The table as declared.
+        after: Box<Table>,
+    },
 }
 
 /// What a [`GrantChange::PublicExecution`] settles.
@@ -2108,6 +2135,7 @@ impl Change {
             Change::Partition(PartitionChange::AnalyzeTableTree(a)) => &a.parent.name,
             Change::Index(IndexChange::BuildPartitionedIndex(r)) => &r.parent.name,
             Change::Table(TableChange::CreateTable { name, .. })
+            | Change::Table(TableChange::RebuildTable { name, .. })
             | Change::Table(TableChange::DropTable { name, .. }) => name,
             Change::Table(TableChange::RenameTable { from, .. }) => from,
             Change::Column(ColumnChange::AddColumn { table, .. })
@@ -2216,6 +2244,7 @@ impl Change {
             // The parent's rows change, not its shape, and a partitioned
             // table holds no declared rows (#1544).
             Change::Table(TableChange::CreateTable { .. })
+            | Change::Table(TableChange::RebuildTable { .. })
             | Change::Partition(PartitionChange::DetachPartition { .. })
             | Change::Partition(PartitionChange::AttachPartition { .. })
             | Change::Table(TableChange::DropTable { .. })
@@ -2566,6 +2595,9 @@ impl Change {
                 Some(Dropped::Module(id.clone()))
             }
             Change::Table(TableChange::CreateTable { .. })
+            // The statements drop a table and the plan does not: it stands
+            // under its name when they are done.
+            | Change::Table(TableChange::RebuildTable { .. })
             | Change::Partition(PartitionChange::DetachPartition { .. })
             | Change::Partition(PartitionChange::AttachPartition { .. })
             | Change::Table(TableChange::RenameTable { .. })
@@ -2711,7 +2743,10 @@ impl Change {
             | Change::Index(IndexChange::BuildPartitionedIndex(_))
             | Change::Partition(PartitionChange::CopyTableRows(_))
             | Change::Partition(PartitionChange::AnalyzeTableTree(_)) => Vec::new(),
-            Change::Table(TableChange::CreateTable { name, .. }) => vec![(name, Presence::Present)],
+            Change::Table(TableChange::CreateTable { name, .. })
+            | Change::Table(TableChange::RebuildTable { name, .. }) => {
+                vec![(name, Presence::Present)]
+            }
             // The table stays, as an ordinary one (#1544).
             Change::Partition(PartitionChange::DetachPartition { table, .. }) => {
                 vec![(table, Presence::Present)]
@@ -3291,6 +3326,11 @@ Change::Partition(PartitionChange::CopyTableRows(_)) | Change::Partition(Partiti
             }
             Change::TypeValue(TypeValueChange::EnumRebuild { .. }) => {
                 r.insert(RiskClass::TypeRebuild);
+            }
+            // The rewrite alone. What the rewrite does to columns and
+            // constraints is classed on the parts that follow it.
+            Change::Table(TableChange::RebuildTable { .. }) => {
+                r.insert(RiskClass::TableRebuild);
             }
             // An alteration carries the class only when the catalog could not show what stands
             // behind a function body or a dictionary it cannot read (DEC-2728.3); what the
@@ -4759,6 +4799,47 @@ mod tests {
                 [RiskClass::GrantWiden].into_iter().collect()
             );
         }
+    }
+
+    /// A rebuild is classed for the rewrite alone, and the class is gated, named
+    /// for `--allow` and explained to the reviewer. Negative: what the rewrite
+    /// does to a column is classed on the part, which stays gated by its own
+    /// class after `table-rebuild` is allowed.
+    #[test]
+    fn a_table_rebuild_is_gated_and_leaves_its_parts_their_own_classes() {
+        let table = TableName::new("main", "t");
+        let rebuild = Change::Table(TableChange::RebuildTable {
+            uid: "t_aaaaaa".parse().unwrap(),
+            name: table.clone(),
+            before: Box::default(),
+            after: Box::default(),
+        });
+        assert_eq!(rebuild.intrinsic_risks(), [RiskClass::TableRebuild].into());
+        assert!(RiskClass::TableRebuild.is_gated());
+        assert_eq!("table-rebuild".parse(), Ok(RiskClass::TableRebuild));
+        assert!(RiskClass::ALL.contains(&RiskClass::TableRebuild));
+        assert!(RiskClass::TableRebuild.why().contains("rewritten"));
+
+        let drop = Change::Column(ColumnChange::DropColumn {
+            uid: "c_aaaaaa".parse().unwrap(),
+            column: table.column("c"),
+        });
+        let parts = ChangeSet {
+            changes: [rebuild, drop]
+                .into_iter()
+                .map(|change| {
+                    let mut planned = PlannedChange::new(change);
+                    planned.risks = planned.change.intrinsic_risks();
+                    planned
+                })
+                .collect(),
+        };
+        assert_eq!(
+            parts
+                .unapproved_risks(&[RiskClass::TableRebuild].into())
+                .len(),
+            1
+        );
     }
 
     /// An in-place text search alteration carries `stale-results` exactly when the catalog could
