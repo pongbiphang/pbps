@@ -2608,8 +2608,10 @@ A job that cannot run on the local platform takes its fixed-head result from
 the pull request's run where it runs there (`test (windows-latest)`). One the
 pull request's run omits (`release-windows`) has no result before re-entry;
 the pull request records the failed run and the local checks that did run, and
-the new merge group verifies the fix. The same holds in the round gate for a
-changed file only such a job runs.
+the new merge group verifies the fix. The same holds in the round gate for
+whatever changed that cannot be run locally at all, a job of another platform
+or a step that needs the Actions context: the pull request names it, with what
+was checked locally, as first run by the merge group.
 
 A third case was tried and withdrawn: a full gate when the diff touches a "live
 input", defined through `KEEP_FULL` in `scripts/local_gate_scope.py`. Four

@@ -107,9 +107,10 @@ Read before changing things:
     a workflow whose other jobs do run), whatever does execute it, run
     locally: the command of the omitted job or step, or the script itself
     where only a local run uses it (`scripts/live-tests-pg.sh`). Nothing
-    else runs it before the queue. An omitted job that cannot
-    run on the local platform (`release-windows`) is named in the PR body as
-    first run by the merge group.
+    else runs it before the queue. What cannot be run locally at all (a job of
+    another platform such as `release-windows`, a step that needs the
+    Actions context) is named in the PR body, with what was checked locally,
+    as first run by the merge group.
   - A change that breaks something it did not touch is found by the PR run
     or, for the jobs the PR run omits, only by the merge group.
 - A docs-only push runs only the two decision checks.
