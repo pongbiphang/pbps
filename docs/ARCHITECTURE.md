@@ -107,7 +107,8 @@ pbps-cli       clap, diagnostic output, the deployment commands, exec hooks.
   answers are distinct, and selects a zero-sized `Absent` marker when the
   shared answer fits. The compiler requires an explicit selection for
   every feature. The next optional capability goes in a new module under
-  `engine::features/` with a new associated type on `Features`.
+  `engine::features/` with a new associated type on `Features`; see
+  [ADDING-A-FEATURE.md](ADDING-A-FEATURE.md) for the checklist.
 - `pbps-sqlite` depends on `pbps-db`, `pbps-dialect` and `pbps-diff` (the
   sealed plan its emitter reads, as `pbps-pg` does). `DialectName`, `Driver`,
   `Conn`, `PlanSession`, `ApplySession` and `Profile` all carry SQLite, so

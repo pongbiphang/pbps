@@ -34,6 +34,8 @@ Read before changing things:
 - [docs/ADDING-AN-ENGINE.md](docs/ADDING-AN-ENGINE.md): step-by-step checklist
   for wiring a new engine, what checks each step, and what must be audited by
   hand.
+- [docs/ADDING-A-FEATURE.md](docs/ADDING-A-FEATURE.md): step-by-step checklist
+  for adding an optional engine capability, and what checks each step.
 - `docs/ADR-*.md`: standalone decision records.
 
 ## Working here
