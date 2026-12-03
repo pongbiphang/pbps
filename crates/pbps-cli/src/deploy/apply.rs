@@ -256,21 +256,21 @@ pub(super) fn missing_ledger_refusal(label: &str, baseline: &pbps_model::Text) -
 }
 
 /// What the baseline is asked with, and the plan's answer to hold it to.
-pub(super) struct Baseline<'a> {
-    pub(super) ids: &'a IdsFile,
-    pub(super) modules: &'a BTreeSet<ModuleId>,
-    pub(super) external: &'a BTreeSet<TableName>,
-    pub(super) policy: db::CatalogPolicy<'a>,
-    pub(super) scopes: &'a DataScopes,
-    pub(super) recorded: &'a Schema,
-    pub(super) held: &'a DataScopes,
-    pub(super) checksum: &'a str,
-    pub(super) label: &'a str,
+struct Baseline<'a> {
+    ids: &'a IdsFile,
+    modules: &'a BTreeSet<ModuleId>,
+    external: &'a BTreeSet<TableName>,
+    policy: db::CatalogPolicy<'a>,
+    scopes: &'a DataScopes,
+    recorded: &'a Schema,
+    held: &'a DataScopes,
+    checksum: &'a str,
+    label: &'a str,
 }
 
 /// Reads the baseline and refuses a database that is no longer the one the plan
 /// was computed against. Returns what [`baseline_state`] does.
-pub(super) async fn checked_baseline(
+async fn checked_baseline(
     conn: &mut Conn,
     asked: &Baseline<'_>,
     read: crate::engine::Read,
@@ -503,6 +503,8 @@ pub(super) async fn apply_under_lock<D: crate::engine::ApplySession>(
         format!("Applying {} statement(s)...", statements.len()),
     );
     let framing = dialect.transaction_framing(&pin_zone(conn));
+    #[cfg(test)]
+    super::sqlite_commands_tests::before_the_plan_transaction();
     let mut transaction = PlanTransaction::open(conn, framing, statements.statements()).await?;
     let rebuilds = transaction.rebuilds();
     let result = async {

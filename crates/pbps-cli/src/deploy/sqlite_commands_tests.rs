@@ -891,11 +891,28 @@ fn bootstrap_create_creates_missing_file_accepts_existing_and_refuses_without_fl
     }
 }
 
-/// Inside a rebuild's transaction the baseline question is asked as outside it,
-/// of a database another session may have changed since the first answer: the
-/// rebuild would write the declared index back and the read-back would match.
+fn session(path: &Path) -> pbps_db::sqlite::Connection {
+    pbps_db::sqlite::Connection::open(path, pbps_db::sqlite::OpenMode::ExistingOnly).unwrap()
+}
+
+thread_local! {
+    static BEFORE_TRANSACTION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs, once, what this test thread set to happen between apply's checks and
+/// its transaction. Apply's runtime is of the calling thread.
+pub(super) fn before_the_plan_transaction() {
+    if let Some(other_session) = BEFORE_TRANSACTION.with(|hook| hook.borrow_mut().take()) {
+        other_session();
+    }
+}
+
+/// A rebuild writes its table's indexes again from the plan, so the read-back
+/// would match over what another session did to one before the transaction:
+/// apply asks for its baseline again inside it.
 #[test]
-fn a_rebuilds_transaction_refuses_a_database_that_is_no_longer_the_baseline() {
+fn apply_refuses_a_rebuild_over_what_another_session_did_before_its_transaction() {
     const INDEXED: &str = "\
 table: main.items
 columns:
@@ -935,79 +952,103 @@ indexes:
     else {
         panic!("expected plan to succeed");
     };
-    let plan = planned.artifact.wire().clone();
 
-    // Another session, with the connection apply would hold.
-    let other = |sql: &str| {
-        run_async(async {
-            let mut conn = db::connect(&target).await.unwrap();
-            conn.execute(sql).await.expect(sql);
+    // The differ plans no rebuild: this one is put around its added column.
+    let mut plan = planned.artifact.wire().clone();
+    let [added] = &plan.changes.changes[..] else {
+        panic!("one change: {:?}", plan.changes);
+    };
+    let pbps_model::Change::Column(pbps_model::ColumnChange::AddColumn {
+        table,
+        name,
+        column,
+        ..
+    }) = &added.change
+    else {
+        panic!("an added column: {added:?}");
+    };
+    let before = run_async(async {
+        let mut conn = db::connect(&target).await.unwrap();
+        let entry = crate::engine::latest(&mut conn).await.unwrap().unwrap();
+        entry.snapshot.schema.tables[table].clone()
+    });
+    let mut after = before.clone();
+    after.columns.insert(name.clone(), (**column).clone());
+    let uid = plan
+        .ids
+        .tables
+        .iter()
+        .find_map(|(uid, held)| (held == table).then(|| uid.clone()))
+        .expect("the table's identity");
+    let rebuild = pbps_model::Change::Table(pbps_model::TableChange::RebuildTable {
+        uid,
+        name: table.clone(),
+        before: Box::new(before),
+        after: Box::new(after),
+    });
+    plan.changes
+        .changes
+        .insert(0, pbps_model::PlannedChange::new(rebuild));
+
+    let checksum = plan.wire_fingerprint();
+    let allow = plan.changes.gated_risks();
+    let apply = || {
+        let request = ApplyRequest {
+            plan_path: Path::new("plan.json"),
+            approved_checksum: &checksum,
+            allow: &allow,
+            staged: false,
+            resume: false,
+        };
+        run_async(services::apply_async(
+            &project,
+            &target,
+            &request,
+            &plan,
+            &checksum,
+            &sqlite_dialect(),
+            "tester",
+            None,
+        ))
+        .unwrap()
+    };
+    let index = || {
+        let sql = "SELECT sql FROM sqlite_schema WHERE name = 'ix_name'";
+        let rows = session(&db_path).query(sql, &[]).expect(sql);
+        rows.iter()
+            .map(|row| row.text(0).unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+
+    // The other session replaces the index under its name, or drops it.
+    const REPLACED: &str = "CREATE INDEX ix_name ON items (code)";
+    for (other, stands) in [
+        (["DROP INDEX ix_name; ", REPLACED].concat(), vec![REPLACED]),
+        ("DROP INDEX ix_name".to_owned(), Vec::new()),
+    ] {
+        let (path, sql) = (db_path.clone(), other.clone());
+        BEFORE_TRANSACTION.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                session(&path).execute_batch(&sql).expect(&sql);
+            }));
         });
-    };
-    let asked_in_the_transaction = || {
-        run_async(async {
-            let mut conn = db::connect(&target).await.unwrap();
-            let entry = crate::engine::latest(&mut conn).await.unwrap().unwrap();
-            let recorded = &entry.snapshot.schema;
-            let scopes = recorded.data_scopes();
-            let modules = managed_modules(Some(&entry.snapshot), None);
-            let external = BTreeSet::new();
-            let asked = apply::Baseline {
-                ids: &entry.snapshot.ids,
-                modules: &modules,
-                external: &external,
-                policy: target
-                    .catalog_policy(project.config.unmanaged)
-                    .applying(&plan.ids),
-                scopes: &scopes,
-                recorded,
-                held: &scopes,
-                checksum: &plan.baseline.checksum,
-                label: &target.label,
-            };
-            let mut marked = pbps_dialect::Statement::new("SELECT 1");
-            marked.rebuild = Some(pbps_dialect::RebuildCheck {
-                table: "main.items".parse().unwrap(),
-                columns: Vec::new(),
-                indexes: Vec::new(),
-                key_changes: false,
-                new_key: None,
-            });
-            let framing = pbps_dialect::Dialect::transaction_framing(
-                &pbps_sqlite::dialect::Sqlite::default(),
-                &SessionZone::utc(),
-            );
-            let mut transaction =
-                crate::plan_transaction::PlanTransaction::open(&mut conn, framing, &[marked])
-                    .await
-                    .unwrap();
-            assert!(transaction.rebuilds());
-            let answer = apply::checked_baseline(
-                transaction.conn(),
-                &asked,
-                crate::engine::Read::InsideOwnTransaction,
-                CatalogWarnings::Human,
-            )
-            .await;
-            transaction.rollback().await;
-            answer.map(|_| ()).map_err(|e| format!("{e:#}"))
-        })
-    };
-    let refused = || {
-        let said = asked_in_the_transaction().expect_err("refused");
+        let services::Attempt::Failed { error, .. } = apply() else {
+            panic!("{other}: expected a refusal");
+        };
+        let said = format!("{error:#}");
         assert!(
             said.contains("no longer the database this plan was computed against"),
             "{said}"
         );
-    };
+        assert_eq!(index(), stands, "{other}");
+        let restored = "DROP INDEX IF EXISTS ix_name; CREATE INDEX ix_name ON items (name)";
+        session(&db_path).execute_batch(restored).expect(restored);
+    }
 
-    // Negative: nothing moved, and the read runs under the held connection.
-    asked_in_the_transaction().expect("the baseline");
-    other("DROP INDEX ix_name");
-    other("CREATE INDEX ix_name ON items (code)");
-    refused();
-    other("DROP INDEX ix_name");
-    refused();
-    other("CREATE INDEX ix_name ON items (name)");
-    asked_in_the_transaction().expect("the baseline again");
+    // Negative: with no other session the same plan applies, its second read
+    // running inside the rebuild's transaction.
+    let services::Attempt::Applied { released, .. } = apply() else {
+        panic!("expected the rebuild to apply");
+    };
+    released.unwrap();
 }
