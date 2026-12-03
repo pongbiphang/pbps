@@ -523,6 +523,17 @@ impl Schedule {
         &self,
         dropped: &mut Vec<super::scratch::DroppedGuess>,
     ) -> Result<(Vec<usize>, Vec<&Constraint>), Refusal> {
+        // A hint is no constraint, but a step it names must exist: the sort
+        // indexes by it, and a caller's bad index is its error, not a hint
+        // to drop.
+        let n = self.steps;
+        if let Some(h) = self.hints.iter().find(|h| h.before >= n || h.after >= n) {
+            return Err(Refusal::Outside {
+                before: h.before,
+                after: h.after,
+                steps: n,
+            });
+        }
         if !self.hints.is_empty() {
             let mark = dropped.len();
             let hinted = self.constraints.iter().chain(&self.hints).collect();

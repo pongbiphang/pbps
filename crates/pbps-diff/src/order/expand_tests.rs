@@ -196,6 +196,37 @@ fn a_rules_lifetime_hint_orders_the_expansion_but_stays_out_of_its_proof() {
     );
 }
 
+/// A rule's guess naming a step the plan lacks is refused like any other
+/// order naming one, not dropped and not a panic.
+#[test]
+fn a_rules_guess_naming_a_missing_step_is_refused_like_any_order() {
+    struct Outside(Source);
+    impl Expansion for Outside {
+        type Obligation = String;
+        fn rule(&self) -> &'static str {
+            "outside"
+        }
+        fn unmet(&self, _: &[PlannedChange]) -> Result<Vec<String>, String> {
+            Ok(Vec::new())
+        }
+        fn expand(&self, _: &[PlannedChange], _: &String) -> Result<Rewrite, String> {
+            unreachable!("nothing is unmet")
+        }
+        fn order(&self, _: &[PlannedChange]) -> Result<Vec<Order>, String> {
+            Ok(vec![Order {
+                before: Step::Plan(0),
+                after: Step::Plan(9),
+                source: self.0,
+                reason: OrderReason::Binding,
+            }])
+        }
+    }
+    let run = |source| current_expand(super::propose(plan(&["a"])), &Outside(source), FACTOR);
+    let guess = run(Source::Guess).unwrap_err();
+    // Negative: the same order stated as a constraint is the reference.
+    assert_eq!(guess, run(Source::Catalog).unwrap_err());
+}
+
 #[test]
 fn a_plan_with_nothing_unmet_is_returned_as_it_was() {
     let given = ChangeSet {
