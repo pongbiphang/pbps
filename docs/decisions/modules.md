@@ -2764,7 +2764,7 @@ Pinned by `order::lifetime::tests` (legs as hints, no refusal before the replay,
 
 **DEC-3250.1. Only the final repair relaxes a by-id order, and the unchanged final check judges the result (#3250).** A lifetime leg can need two writers of one object to run against their ids, or a requirement to be answered by another remover than the lowest. This amends DEC-2993.13's sentence "The by-id writer order stays mandatory. A lifetime leg against it is refused by name.": every pass still keeps that order, and so does the final stage unless it would refuse.
 
-When the repair stops at a circle that holds a lifetime leg, it may change two kinds of item among the circle's edges, only on an object a lifetime fact names:
+When the repair stops at a circle that holds a leg, it may change two kinds of item, only on an object a lifetime fact names and only on one simple cycle through that leg: the leg, then the shortest path back. A leg is order the evidence asks for: a lifetime leg, or an order the resolver kept from the catalog. A declared dependency is not one. A refusal reports a whole strongly connected component, so two cycles that share a step arrive together; only the one through the leg is searched, and each later refusal is narrowed the same way. Branching on one such cycle loses no order, since every accepted order breaks it. The items are:
 
 - the order of two writers of one instance. Every other pair of writers stays, so the neighbours are bridged;
 - which remover answers one requirement (`Absent`, `ReleaseGap`, `NotBoundTo`). It is replaced by one that states the same incarnation and passes the same target filter. It is never just dropped.

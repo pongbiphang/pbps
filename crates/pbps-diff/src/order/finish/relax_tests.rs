@@ -533,7 +533,9 @@ fn a_relaxed_pair_is_not_sealed_into_the_proof() {
 
 /// `app.a` to `app.j` write the object, a leg asks for the last before the
 /// first, and both of those write a value, which keeps them in id order.
-fn chain_of_writers(writers: &[&'static str]) -> Stated {
+/// Writers of one object whose last must run before its first. With `value`
+/// the two ends also write a value, which never relaxes.
+fn chain_of_writers(writers: &[&'static str], value: bool) -> Stated {
     let object = module("app.provider");
     let made = version(&object, Incarnation::Final);
     let mut steps: Vec<_> = writers
@@ -543,25 +545,29 @@ fn chain_of_writers(writers: &[&'static str]) -> Stated {
     let last = steps.len() - 1;
     steps[0].1.lifetimes.push(Lifetime::Needs(made.clone()));
     steps[last].1.lifetimes.push(Lifetime::Starts(made));
-    for at in [0, last] {
-        steps[at].1.rewrites.push(Resource::Column(object.clone()));
+    if value {
+        for at in [0, last] {
+            steps[at].1.rewrites.push(Resource::Column(object.clone()));
+        }
     }
     stated(steps)
 }
 
 #[test]
 fn the_search_budget_names_itself() {
+    // Moving `j` before `a` gives up at least nine writer pairs, deeper than
+    // 256 settlements reach.
     let many = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"];
     let error =
-        finish(&chain_of_writers(&many), &many).expect_err("a value write stands against the leg");
+        finish(&chain_of_writers(&many, false), &many).expect_err("no order within the budget");
     assert!(matches!(error, FinishError::Search(..)), "{error}");
     let message = error.to_string();
     for text in ["wait on one another", "stopped after 256 candidates"] {
         assert!(message.contains(text), "{message}");
     }
-    // A space the search can finish ends in the first refusal alone.
-    let few = ["a", "b", "c"];
-    let message = refused_circle(finish(&chain_of_writers(&few), &few));
+    // A space the search can finish ends in the first refusal alone: the value
+    // write closes a cycle with the leg that holds nothing to relax.
+    let message = refused_circle(finish(&chain_of_writers(&many, true), &many));
     assert!(!message.contains("candidates"), "{message}");
 }
 
@@ -629,6 +635,45 @@ fn a_later_circle_without_a_lifetime_leg_is_never_relaxed() {
     // search reverses it.
     let accepted = finish(&dialect(Default::default()), &["a", "b", "c", "d"]).unwrap();
     assert_eq!(accepted, views(&["b", "a", "c", "d"]));
+}
+
+#[test]
+fn a_circle_sharing_a_step_with_a_leg_keeps_its_writer_order() {
+    // `a, b` write `x`, and a declared dependency puts `b` first. `b, c` write
+    // `y`, and a leg puts `c` before `b`. The two circles share `b`, so they
+    // are one refused component, but only the `b, c` pair is on a circle with
+    // the leg: the `a, b` order has no lifetime reason to give way.
+    let x = module("app.x");
+    let y = module("app.y");
+    let made = version(&y, Incarnation::Final);
+    let both = Effects {
+        rewrites: vec![
+            Resource::Object(x.clone(), Incarnation::Final),
+            Resource::Object(y.clone(), Incarnation::Final),
+        ],
+        ..stating([Lifetime::Needs(made.clone())])
+    };
+    let dialect = |declared: ModuleDeps| Stated {
+        steps: vec![
+            ("a", writes(&x, [names(&x)])),
+            ("b", both.clone()),
+            ("c", writes(&y, [Lifetime::Starts(made.clone())])),
+        ],
+        declared,
+        ..Default::default()
+    };
+    let b_before_a = ModuleDeps::from([(
+        "app.a".parse().unwrap(),
+        ["app.b".parse().unwrap()].into_iter().collect(),
+    )]);
+    let result = finish(&dialect(b_before_a), &["a", "b", "c"]);
+    assert!(matches!(result, Err(FinishError::Cycle(_))), "{result:?}");
+    // Without the declaration only the leg's circle is left, and its writer
+    // pair gives way.
+    assert_eq!(
+        finish(&dialect(Default::default()), &["a", "b", "c"]).unwrap(),
+        views(&["a", "c", "b"])
+    );
 }
 
 #[test]

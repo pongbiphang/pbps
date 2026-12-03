@@ -126,9 +126,9 @@ the existing settlements or change their order (DEC-1959.5, DEC-1959.6).
    trigger one settlement behind the route's fences. The final stage checks
    the repaired sequence again, or returns the incoming sequence intact when
    all its legs already run forward and replay succeeds. Where that settlement
-   stops at a circle holding a lifetime leg, and only there, the stage may
-   retry with a by-id writer pair or a lowest-id remover of a named object
-   changed. Each such order passes the same check, within a bounded search
+   stops at a circle holding a lifetime or resolver leg, and only there, the
+   stage may retry with a by-id writer pair or a lowest-id remover of a named
+   object changed, on one simple cycle through that leg. Each such order passes the same check, within a bounded search
    (DEC-3250.1). Standalone plans omit the computed-column releases that
    need connected ordering. Finishing a PostgreSQL rebuild runs the exact
    verifier on that sequence and its prepared catalog context. Early debug

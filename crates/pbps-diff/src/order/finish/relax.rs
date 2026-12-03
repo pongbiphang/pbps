@@ -5,7 +5,7 @@
 //! some items changed; it is settled by the ordinary repair behind the same
 //! fences, and the unchanged final check judges what settles.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use pbps_model::operation::{Effects, ObjectKey, Operation, OperationId, Resource};
 
@@ -300,19 +300,9 @@ pub(super) fn search<S: Clone>(
     let (Some(relaxation), Some(circle)) = (relaxation, circle) else {
         return Err(error);
     };
-    // Every circle the search opens must hold a leg, the first and each one a
-    // candidate stops at: a circle without one is not about what the legs ask
-    // of the order, and relaxing it would make a writer order optional only
-    // because an unrelated circle was reported first.
-    let holds_a_leg = |circle: &[Constraint]| {
-        circle.iter().any(|c| {
-            legs.iter()
-                .any(|leg| (leg.before, leg.after, leg.source) == (c.before, c.after, c.source))
-        })
-    };
-    if !holds_a_leg(&circle) {
+    let Some(circle) = leg_cycle(&circle, legs, fences) else {
         return Err(error);
-    }
+    };
     let mut queue = Queue::default();
     queue.seen.insert(Candidate::default());
     queue.extend(relaxation.children(&Candidate::default(), &circle));
@@ -332,13 +322,69 @@ pub(super) fn search<S: Clone>(
                 }
             }
             Err(refused) => {
-                if let Some(circle) = refused.circle.filter(|circle| holds_a_leg(circle)) {
+                if let Some(circle) = refused
+                    .circle
+                    .and_then(|circle| leg_cycle(&circle, legs, fences))
+                {
                     queue.extend(relaxation.children(&candidate, &circle));
                 }
             }
         }
     }
     Err(error)
+}
+
+/// One simple cycle through a leg inside a refused component: the first leg in
+/// the component's order, and the shortest path back from its end to its
+/// start. `None` where the component holds no leg.
+///
+/// A leg is order the evidence asks for: a lifetime leg, or an order the
+/// resolver kept from the catalog (`Fence::Leg`). A declared dependency is not
+/// one (DEC-3250.1).
+///
+/// A refusal reports a whole strongly connected component, and two cycles that
+/// share one step make one component. Only an item on a cycle with a leg is
+/// about what the evidence asks of the order, so the search changes nothing
+/// else. Branching on one such cycle loses no order: every accepted one breaks
+/// it, and the next refusal brings the cycles that are left.
+fn leg_cycle(
+    component: &[Constraint],
+    legs: &BTreeSet<Edge>,
+    fences: &[Fence],
+) -> Option<Vec<Constraint>> {
+    let is_leg = |c: &Constraint| {
+        legs.iter()
+            .any(|leg| (leg.before, leg.after, leg.source) == (c.before, c.after, c.source))
+            || c.source == Source::Catalog
+                && fences.iter().any(|fence| {
+                    matches!(*fence, Fence::Leg { before, after, .. }
+                        if (before, after) == (c.before, c.after))
+                })
+    };
+    let leg = component.iter().find(|c| is_leg(c))?;
+    // Breadth-first from the leg's end; `reached[step]` is the constraint it
+    // was first reached by, so the path back is the shortest, in a fixed order.
+    let mut reached: BTreeMap<usize, &Constraint> = BTreeMap::new();
+    let mut frontier = VecDeque::from([leg.after]);
+    while let Some(at) = frontier.pop_front() {
+        if at == leg.before {
+            let mut cycle = vec![leg.clone()];
+            let mut step = at;
+            while step != leg.after {
+                let by = reached[&step];
+                cycle.push(by.clone());
+                step = by.before;
+            }
+            return Some(cycle);
+        }
+        for next in component.iter().filter(|c| c.before == at) {
+            if next.after != leg.after && !reached.contains_key(&next.after) {
+                reached.insert(next.after, next);
+                frontier.push_back(next.after);
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
