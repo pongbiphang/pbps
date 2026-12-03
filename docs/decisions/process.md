@@ -2597,9 +2597,10 @@ owner takes such an entry out of the queue at once.
 or the queue and none from a forecast: to reproduce a merge-group failure; on
 the fixed head before re-queueing a pull request that left the queue for its
 own defect, ejected or taken out by its owner, since the round gate has by then been shown not to cover it and a
-second failure holds the queue again; and when the diff touches a file under
-`scripts/` or `schemas/` that `scripts/local_gate_scope.py` names as read by a
-live run, since the pull request's run omits the live jobs and nothing else
+second failure holds the queue again; and when the diff touches a path that `scripts/local_gate_scope.py` keeps the
+full gate for, other than crate source and manifests (a live runner, a fixture,
+the envelope schema, a measurement appendix a live test compiles in), a
+docs-only push included, since the pull request's run omits the live jobs and nothing else
 runs that file before the queue. The round gate adds one engine's whole live
 suite when the diff touches that engine's crate or a golden file of its
 emitted SQL: one suite, not the full gate. An earlier wording let an agent run

@@ -122,10 +122,11 @@ Read before changing things:
   - to reproduce a merge-group failure;
   - on the fixed head, before re-queueing a PR that left the queue for its
     own defect, whether the queue ejected it or its owner took it out;
-  - when the diff touches a file under `scripts/` or `schemas/` that
-    `scripts/local_gate_scope.py` names as read by a live run (a live runner,
-    its driver, a fixture): the PR run omits the live jobs, so nothing else
-    runs that file before the queue.
+  - when the diff touches a path that `scripts/local_gate_scope.py` keeps the
+    full gate for, other than crate source and manifests (a live runner, its
+    driver, a fixture, the envelope schema, a measurement appendix a live
+    test compiles in): the PR run omits the live jobs, so nothing else reads
+    that file before the queue. This holds for a docs-only push too.
   - The size of a change and an expected ejection are not cases.
   - The scoping, resume and rerun rules below are for such a run. The flake
     register's own rules (an open issue, the expiry) hold for every PR.
@@ -138,7 +139,8 @@ Read before changing things:
   - `full` (exit 1) is everything else: crates, manifests, live runners and
     their inputs, a path in no named class, and any ref the script cannot
     read. Run the full gate.
-  - The merge group still runs every job.
+  - Put the JSON line in the PR body. The primary agent reruns it before
+    enqueueing. The merge group still runs every job.
 - **Complete a stopped gate; do not repeat it** (DEC-2553.1). When a sharded
   run stops on an infrastructure fault, or fails only on tests registered in
   `scripts/known-flakes.json` (DEC-2553.2), finish it on the same head with
@@ -262,8 +264,9 @@ Read before changing things:
 - Before enqueueing, the primary agent independently verifies:
   - the issue-to-diff match and the architecture;
   - the round gate's evidence in the PR body: what ran, on which head;
-  - where a local full gate is required, its scope and result on that head
-    (for a resumed gate, both `summary.json` files and the head tree);
+  - where a local full gate is required, its scope (the
+    `local_gate_scope.py` line, rerun) and its result on that head (for a
+    resumed gate, both `summary.json` files and the head tree);
   - review counts and heads, and thread dispositions;
   - dependency order and required CI checks.
 - Subagents never enqueue and never merge.
