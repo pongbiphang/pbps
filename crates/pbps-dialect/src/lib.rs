@@ -448,8 +448,8 @@ pub struct Statement {
 
     /// On the first statement of a table rebuild. The statements need a
     /// transaction with foreign keys off, in which the database has first been
-    /// asked what this holds. No executor does either yet, so each refuses a
-    /// plan that carries it (DEC-2950.24).
+    /// asked what this holds (DEC-2950.25, DEC-2950.27). An executor that opens
+    /// no such transaction refuses the statement.
     pub rebuild: Option<RebuildCheck>,
 }
 

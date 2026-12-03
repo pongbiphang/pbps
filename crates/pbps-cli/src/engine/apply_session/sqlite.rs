@@ -52,8 +52,9 @@ impl ApplySession for Sqlite {
         let c = sqlite_conn(conn)?;
         pbps_sqlite::drop_requirements::vet(c, table, predicate).map_err(anyhow::Error::msg)
     }
-    /// Exists in `pbps-sqlite` already: evaluates the statement's drop guard
-    /// in place via `pbps_sqlite::drop_requirements::check`.
+    /// Exists in `pbps-sqlite` already: asks a table rebuild's precheck of its
+    /// first statement, and evaluates the statement's drop guard in place via
+    /// `pbps_sqlite::drop_requirements::check`.
     async fn check_drop_requirement(
         &self,
         conn: &mut Conn,
@@ -61,6 +62,9 @@ impl ApplySession for Sqlite {
         statement: &pbps_dialect::Statement,
     ) -> Result<(), DbError> {
         let c = sqlite_conn(conn)?;
+        if let Some(check) = &statement.rebuild {
+            pbps_sqlite::rebuild::precheck(c, check)?;
+        }
         let Some(guard) = &statement.drop_guard else {
             return Ok(());
         };
@@ -253,6 +257,39 @@ mod tests {
         let view_names =
             pbps_model::plan_names::PlanNames::of(&drop_view, &empty_ids).expect("names");
         assert!(Sqlite::default().rename_targets(&view_names).is_empty());
+    }
+
+    /// Apply and the rehearsal ask this before every statement, and it is where
+    /// a rebuild's mark is held to its transaction.
+    #[test]
+    fn a_marked_statement_on_a_plain_transaction_is_refused() {
+        let (_tmp, mut conn) = TempDb::create();
+        now(conn.execute("CREATE TABLE t (a)")).expect("table");
+        let mut statement = pbps_dialect::Statement::new("DROP TABLE main.t");
+        statement.rebuild = Some(pbps_dialect::RebuildCheck {
+            table: TableName::new("main", "t"),
+            columns: vec!["a".into()],
+            indexes: Vec::new(),
+            key_changes: false,
+            new_key: None,
+        });
+        let framing = pbps_dialect::Dialect::transaction_framing(
+            &Sqlite::default(),
+            &pbps_model::SessionZone::utc(),
+        );
+        let admission = RoutineAdmission::default();
+        let ask = |conn: &mut Conn| {
+            now(Sqlite::default().check_drop_requirement(conn, &admission, &statement))
+        };
+        now(conn.begin(&framing)).expect("begins");
+        let refused = ask(&mut conn).expect_err("enforced").to_string();
+        assert!(refused.contains("foreign keys off"), "{refused}");
+        now(conn.rollback(&framing)).expect("rolls back");
+
+        // Negative: the rebuild's own transaction passes.
+        let mut guard = conn.begin_without_foreign_keys(&framing).expect("begins");
+        ask(guard.conn()).expect("passes");
+        guard.rollback().expect("rolls back");
     }
 
     #[test]

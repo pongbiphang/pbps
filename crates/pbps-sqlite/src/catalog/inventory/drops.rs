@@ -21,6 +21,7 @@ use super::{
     require_stored_sql, sql_may_read,
 };
 use crate::catalog::text;
+use crate::emit::table_rebuild;
 use crate::{ident, lexis};
 
 enum DropOp<'a> {
@@ -191,9 +192,14 @@ pub fn drop_blockers(
     recorded: &Schema,
 ) -> Result<Vec<DropReport>, DbError> {
     let changes = sources.names().changes();
+    // A change a table rebuild performs drops nothing in place: the rebuild
+    // writes the table again, and its verdict says what no longer resolves
+    // (DEC-2950.25).
+    let part = |index| table_rebuild::head_of(changes, index).is_some();
+    let in_place = |index, change| drop_op(change).filter(|_| !part(index));
     let mut has_inspect = false;
-    for p in changes {
-        match drop_op(&p.change) {
+    for (index, p) in changes.iter().enumerate() {
+        match in_place(index, &p.change) {
             Some(DropOp::Refuse(why)) => return Err(DbError::Refused(why)),
             Some(DropOp::Table(_) | DropOp::Column(_) | DropOp::Index(_, _)) => has_inspect = true,
             None => {}
@@ -236,7 +242,7 @@ pub fn drop_blockers(
     };
     let mut reports = Vec::new();
     for (index, p) in changes.iter().enumerate() {
-        if let Some(op) = drop_op(&p.change) {
+        if let Some(op) = in_place(index, &p.change) {
             let (target, blocking) = state.check(index, op)?;
             reports.push(DropReport {
                 change_index: index,

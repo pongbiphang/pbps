@@ -1,7 +1,7 @@
 //! The table rebuild (item 8 of #2950, DEC-2950.24): the table is created under
 //! another name, filled, dropped and renamed. The statements need a
-//! transaction with foreign keys off; no executor opens one yet, so each
-//! refuses them.
+//! transaction with foreign keys off, which apply and the rehearsal open from
+//! the first statement's mark (DEC-2950.25).
 //!
 //! The changes a rebuild performs stay changes. They are its **parts**: the
 //! foldable changes of its table that follow it with nothing between. A part

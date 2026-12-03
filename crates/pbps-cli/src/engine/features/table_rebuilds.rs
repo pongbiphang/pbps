@@ -258,12 +258,22 @@ pub(crate) struct Sqlite;
 impl Feature<pbps_sqlite::dialect::Sqlite> for Sqlite {
     const PRESENT: bool = false;
 
-    /// Refuses the rebuild staged or not: the engine has no partitions.
+    /// Refuses a partitioned-table rebuild staged or not, as the engine has no
+    /// partitions, and a staged table rebuild: its statements are one
+    /// transaction (DEC-2950.24).
     fn require_transactional(
         _dialect: &pbps_sqlite::dialect::Sqlite,
         changes: &ChangeSet,
-        _staged: bool,
+        staged: bool,
     ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !staged
+                || !changes.changes.iter().any(|planned| matches!(
+                    planned.change,
+                    Change::Table(pbps_model::TableChange::RebuildTable { .. })
+                )),
+            "a table rebuild requires a transactional plan; --staged is unsupported"
+        );
         anyhow::ensure!(
             !has_partition_rebuild(changes),
             "SQLite does not support partitioned-table rebuilds"
@@ -503,6 +513,28 @@ mod tests {
                 DialectName::Sqlite => assert!(!present, "SQLite rebuilds no table"),
             }
         }
+    }
+
+    /// A table rebuild's statements are one transaction (DEC-2950.24).
+    #[test]
+    fn sqlite_refuses_a_table_rebuild_staged_and_takes_it_transactional() {
+        let rebuilt = change_set([Change::Table(pbps_model::TableChange::RebuildTable {
+            uid: "t_000001".parse().expect("a uid"),
+            name: pbps_model::TableName::new("main", "t"),
+            before: Box::default(),
+            after: Box::default(),
+        })]);
+        let dialect = pbps_sqlite::dialect::Sqlite::default();
+        require_transactional(&dialect, &rebuilt, false).expect("transactional");
+        let refused = require_transactional(&dialect, &rebuilt, true)
+            .expect_err("staged")
+            .to_string();
+        assert!(
+            refused.contains("requires a transactional plan"),
+            "{refused}"
+        );
+        // Negative: a staged plan without one passes.
+        require_transactional(&dialect, &change_set([create_table()]), true).expect("passes");
     }
 
     #[test]

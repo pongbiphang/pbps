@@ -1,6 +1,8 @@
 //! What the table rebuild asks of a database (item 8 of #2950). Nothing plans a
 //! rebuild yet.
 //!
+//! [`precheck`] is what runs before a rebuild's first statement.
+//!
 //! A rebuild writes the table again from the model, so whatever the stored text
 //! holds that the model does not would be gone, with no error. [`unrestatable`]
 //! names it, so that a caller can refuse the rebuild by name instead.
@@ -12,12 +14,14 @@
 
 use pbps_db::DbError;
 use pbps_db::sqlite::Connection;
-use pbps_model::{Table, TableName};
+use pbps_dialect::{NewKey, RebuildCheck};
+use pbps_model::escape::Escaped;
+use pbps_model::{ColumnName, Table, TableName};
 
 use crate::catalog::facts::Facts;
 use crate::catalog::text::{self, Kind, Marker, Place, TableText, Target};
 use crate::catalog::{assemble_with_left_out, joined, read_raw};
-use crate::pragma::{self, table_list};
+use crate::pragma::{self, foreign_key_list, index_list, table_list, table_xinfo};
 use crate::{ident, names, types};
 
 /// Something of a table that a rebuild could not write again, and why. Names
@@ -136,6 +140,181 @@ pub fn unrestatable(c: &Connection, table: &str) -> Result<Option<Vec<Unrestatab
         found.extend(rowid_moved(&stored.facts, read));
     }
     Ok(Some(found))
+}
+
+/// Refuses a rebuild that would lose something in silence, or that is not on
+/// the table it was planned for (DEC-2950.27). Asked inside the rebuild's
+/// transaction, before its first statement, so that nothing has been written.
+///
+/// Every answer that cannot be read is a refusal.
+pub fn precheck(c: &Connection, check: &RebuildCheck) -> Result<(), DbError> {
+    let table = &check.table.name;
+    let shown = check.table.shown();
+    let refuse = |why: String| {
+        Err(DbError::Refused(format!(
+            "the rebuild of `{shown}`: {why}; nothing was changed"
+        )))
+    };
+    // Dropping a table with enforcement on deletes the rows that cascade.
+    let enforced = c.query("PRAGMA foreign_keys", &[])?;
+    if enforced.first().map(|row| row.integer(0)).transpose()? != Some(0) {
+        return refuse(
+            "its statements run with foreign keys off, and this transaction does not".to_owned(),
+        );
+    }
+    let Some(lost) = unrestatable(c, table)? else {
+        return refuse("the database has no such table".to_owned());
+    };
+    if !lost.is_empty() {
+        let lost: Vec<String> = lost.iter().map(described).collect();
+        return refuse(format!(
+            "the rebuild cannot write back what the table's own text holds: {}",
+            lost.join("; ")
+        ));
+    }
+
+    let columns = pragma::sorted(pragma::columns(c, table)?, |column| {
+        column.integer(table_xinfo::CID)
+    })?;
+    let columns = columns
+        .iter()
+        .map(|column| column.text(table_xinfo::NAME))
+        .collect::<Result<Vec<_>, _>>()?;
+    let planned: Vec<&str> = check.columns.iter().map(ColumnName::raw).collect();
+    if columns != planned {
+        return refuse(format!(
+            "its columns, in order, are ({}) and the plan was made for ({}); plan again",
+            escaped(columns.iter().copied()),
+            escaped(planned.iter().copied()),
+        ));
+    }
+
+    // `DROP TABLE` takes the indexes and triggers with it.
+    for index in pragma::indexes(c, table)? {
+        let name = index.text(index_list::NAME)?;
+        if index.text(index_list::ORIGIN)? == "c"
+            && !check
+                .indexes
+                .iter()
+                .any(|known| ident::same(known.raw(), name))
+        {
+            return refuse(format!(
+                "the index `{}` is not one the declarations hold, and would be gone",
+                Escaped(name)
+            ));
+        }
+    }
+    let triggers = c.query(
+        "SELECT name, tbl_name FROM main.sqlite_schema WHERE type = 'trigger'",
+        &[],
+    )?;
+    for trigger in triggers {
+        if ident::same(trigger.text(1)?, table) {
+            return refuse(format!(
+                "the table has the trigger `{}`, which a rebuild does not restore yet",
+                Escaped(trigger.text(0)?)
+            ));
+        }
+    }
+
+    // A key that names no column of its parent binds to whatever the primary
+    // key is: rewriting the parent with another moves it, without a word.
+    if check.key_changes {
+        for relation in pragma::tables(c)? {
+            let child = relation.text(table_list::NAME)?;
+            if relation.text(table_list::KIND)? != "table" {
+                continue;
+            }
+            for key in pragma::foreign_keys(c, child)? {
+                if ident::same(key.text(foreign_key_list::TABLE)?, table)
+                    && key.optional_text(foreign_key_list::TO)?.is_none()
+                {
+                    return refuse(format!(
+                        "its primary key changes, and a foreign key of `{}` references the table \
+                         without naming a column, so it would move with the key",
+                        Escaped(child)
+                    ));
+                }
+            }
+        }
+    }
+
+    // A rowid given no value takes a number of its own, without an error.
+    let from = ["main.", &quoted(table)?].concat();
+    match &check.new_key {
+        None => {}
+        Some(NewKey::From(column)) => {
+            let sql = [
+                "SELECT 1 FROM ",
+                &from,
+                " WHERE ",
+                &quoted(column.raw())?,
+                " IS NULL LIMIT 1",
+            ]
+            .concat();
+            if !c.query(&sql, &[])?.is_empty() {
+                return refuse(format!(
+                    "`{}` becomes the rowid and holds NULL, which SQLite would replace by a number",
+                    column.shown()
+                ));
+            }
+        }
+        Some(NewKey::Unfilled(column)) => {
+            let sql = ["SELECT 1 FROM ", &from, " LIMIT 1"].concat();
+            if !c.query(&sql, &[])?.is_empty() {
+                return refuse(format!(
+                    "`{}` becomes the rowid and the rows have no value for it, which SQLite would \
+                     number by itself",
+                    column.shown()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn quoted(name: &str) -> Result<String, DbError> {
+    ident::quote(name).map_err(|error| DbError::Refused(error.to_string()))
+}
+
+fn escaped<'a>(names: impl Iterator<Item = &'a str>) -> String {
+    let names: Vec<String> = names.map(|name| Escaped(name).to_string()).collect();
+    names.join(", ")
+}
+
+/// One thing a rebuild would lose, in the words of a refusal.
+fn described(lost: &Unrestatable) -> String {
+    let object = match &lost.object {
+        Object::Table(name) => format!("table `{}`", Escaped(name)),
+        Object::Column(name) => format!("column `{}`", Escaped(name)),
+        Object::Constraint { kind, name, on } => match name {
+            Some(name) => format!("{kind} `{}`", Escaped(name)),
+            None => format!("{kind} on `{}`", Escaped(on)),
+        },
+    };
+    let reason = match &lost.reason {
+        Reason::Strict => "STRICT".to_owned(),
+        Reason::WithoutRowid => "WITHOUT ROWID".to_owned(),
+        Reason::Autoincrement => "AUTOINCREMENT".to_owned(),
+        Reason::Collation => "COLLATE".to_owned(),
+        Reason::Generated => "a generated column".to_owned(),
+        Reason::KeyCollation => "a collation on a key column".to_owned(),
+        Reason::KeyDirection => "a direction on a key column".to_owned(),
+        Reason::ConflictClause => "an ON CONFLICT clause".to_owned(),
+        Reason::Deferrable => "DEFERRABLE".to_owned(),
+        Reason::Initially => "INITIALLY".to_owned(),
+        Reason::Match => "MATCH".to_owned(),
+        Reason::QualifiedCheck => "a check that names its own table".to_owned(),
+        Reason::ImplicitReference { parent } => {
+            format!("a reference to `{}` that names no column", Escaped(parent))
+        }
+        Reason::ColumnConstraintName => "a name on a column constraint".to_owned(),
+        Reason::SupersededDefault => "a default another one replaces".to_owned(),
+        Reason::RowidAlias => "a primary key that would change what the rowid is".to_owned(),
+        Reason::LeftOut(why) => format!("left out of the model: {}", Escaped(why)),
+        Reason::NotRead(why) => format!("not read: {}", Escaped(why)),
+    };
+    format!("{object}: {reason}")
 }
 
 /// The answer for a name the reader does not so much as list. SQLite's own

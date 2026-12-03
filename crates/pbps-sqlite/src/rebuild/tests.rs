@@ -1,8 +1,10 @@
 //! What a rebuild could not restate, asked of real SQLite databases.
 
 use pbps_db::sqlite::{Connection, OpenMode};
+use pbps_dialect::{NewKey, RebuildCheck};
+use pbps_model::TableName;
 
-use super::{Object, Reason, Unrestatable, unrestatable};
+use super::{Object, Reason, Unrestatable, precheck, unrestatable};
 use crate::catalog::text::qualifies;
 use crate::tests::{Fresh, refusal};
 
@@ -369,4 +371,127 @@ fn a_qualifier_is_a_name_before_a_dot_in_any_spelling() {
     ] {
         assert!(!qualifies(other, "t"), "{other}");
     }
+}
+
+/// A mark for the table `t` of columns `a` and `b`, with nothing else asked.
+fn mark() -> RebuildCheck {
+    RebuildCheck {
+        table: TableName::new("main", "t"),
+        columns: vec!["a".into(), "b".into()],
+        indexes: Vec::new(),
+        key_changes: false,
+        new_key: None,
+    }
+}
+
+/// What the precheck says of a database made by `sql`, inside a rebuild's
+/// setting of foreign keys.
+fn checked(sql: &str, check: &RebuildCheck) -> Result<(), String> {
+    let mut db = database(&["PRAGMA foreign_keys = OFF; ", sql].concat());
+    precheck(db.connection(), check).map_err(|error| error.to_string())
+}
+
+fn lost(sql: &str, check: &RebuildCheck, words: &str) {
+    let said = checked(sql, check).expect_err(sql);
+    assert!(
+        said.contains("the rebuild of `main.t`") && said.contains(words),
+        "{sql}: {said}"
+    );
+}
+
+const PLAIN: &str = "CREATE TABLE t(a integer, b text)";
+
+#[test]
+fn a_table_that_holds_nothing_a_rebuild_would_lose_passes() {
+    assert_eq!(checked(PLAIN, &mark()), Ok(()));
+}
+
+/// With enforcement on, dropping the table deletes the rows that cascade.
+#[test]
+fn a_connection_that_enforces_foreign_keys_is_refused() {
+    let mut db = database(&["PRAGMA foreign_keys = ON; ", PLAIN].concat());
+    let said = precheck(db.connection(), &mark())
+        .expect_err("enforced")
+        .to_string();
+    assert!(said.contains("foreign keys off"), "{said}");
+}
+
+#[test]
+fn a_table_that_is_not_there_or_holds_what_the_model_cannot_is_refused() {
+    lost("CREATE TABLE u(a, b)", &mark(), "no such table");
+    lost(
+        "CREATE TABLE t(a integer, b text COLLATE NOCASE)",
+        &mark(),
+        "COLLATE",
+    );
+}
+
+#[test]
+fn columns_other_than_the_plans_or_in_another_order_are_refused() {
+    for sql in [
+        "CREATE TABLE t(b text, a integer)",
+        "CREATE TABLE t(a integer, b text, c text)",
+        "CREATE TABLE t(a integer)",
+    ] {
+        lost(sql, &mark(), "plan again");
+    }
+}
+
+#[test]
+fn a_trigger_of_the_table_is_refused_by_name() {
+    let trigger = "CREATE TRIGGER kept AFTER INSERT ON t BEGIN SELECT 1; END";
+    lost(&[PLAIN, "; ", trigger].concat(), &mark(), "`kept`");
+    // Negative: one the plan dropped earlier is gone, and one of another table
+    // is not the rebuild's to lose.
+    let dropped = [PLAIN, "; ", trigger, "; DROP TRIGGER kept"].concat();
+    assert_eq!(checked(&dropped, &mark()), Ok(()));
+    let other = [
+        PLAIN,
+        "; CREATE TABLE u(a); ",
+        "CREATE TRIGGER theirs AFTER INSERT ON u BEGIN SELECT * FROM t; END",
+    ]
+    .concat();
+    assert_eq!(checked(&other, &mark()), Ok(()));
+}
+
+#[test]
+fn an_index_the_declarations_do_not_hold_is_refused_by_name() {
+    let sql = [PLAIN, "; CREATE INDEX extra ON t(a)"].concat();
+    lost(&sql, &mark(), "`extra`");
+    // Negative: a listed one is written again, and a constraint's own index is
+    // part of the table's text.
+    let mut listed = mark();
+    listed.indexes = vec!["Extra".into()];
+    assert_eq!(checked(&sql, &listed), Ok(()));
+    let own = "CREATE TABLE t(a integer, b text, UNIQUE (b))";
+    assert_eq!(checked(own, &mark()), Ok(()));
+}
+
+#[test]
+fn a_changing_key_that_another_table_references_without_a_column_is_refused() {
+    let table = "CREATE TABLE t(a integer PRIMARY KEY, b text)";
+    let implicit = [table, "; CREATE TABLE c(p REFERENCES T)"].concat();
+    let named = [table, "; CREATE TABLE c(p REFERENCES t(a))"].concat();
+    let mut changes = mark();
+    changes.key_changes = true;
+    lost(&implicit, &changes, "`c`");
+    // Negative: a named column stays what it is, and a key that stays moves
+    // nothing.
+    assert_eq!(checked(&named, &changes), Ok(()));
+    assert_eq!(checked(&implicit, &mark()), Ok(()));
+}
+
+#[test]
+fn a_row_that_would_be_given_a_rowid_by_itself_is_refused() {
+    let mut promoted = mark();
+    promoted.new_key = Some(NewKey::From("a".into()));
+    let null = [PLAIN, "; INSERT INTO t VALUES (NULL, 'x')"].concat();
+    let held = [PLAIN, "; INSERT INTO t VALUES (7, 'x')"].concat();
+    lost(&null, &promoted, "NULL");
+    assert_eq!(checked(&held, &promoted), Ok(()));
+
+    let mut unfilled = mark();
+    unfilled.new_key = Some(NewKey::Unfilled("id".into()));
+    lost(&held, &unfilled, "no value");
+    assert_eq!(checked(PLAIN, &unfilled), Ok(()));
 }

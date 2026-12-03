@@ -37,6 +37,7 @@ mod plan_assert;
     expect(dead_code, reason = "#1165 PR D wires the `test` command")
 )]
 mod plan_test;
+mod plan_transaction;
 mod prompt;
 mod publication;
 mod reason_input;

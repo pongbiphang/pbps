@@ -15,6 +15,7 @@ pub mod connected;
 
 use crate::engine::ApplySession as _;
 use crate::engine::features::extensions;
+use crate::plan_transaction::PlanTransaction;
 use anyhow::Context as _;
 
 use pbps_db::Conn;
@@ -66,6 +67,9 @@ pub struct Execution<'a> {
     /// Whether the plan's statements run in one transaction, as a staged
     /// plan's do not. The base always does: it is a bootstrap.
     pub transactional: bool,
+    /// The plan's changes. A table rebuild's transaction takes its verdict as
+    /// it commits, as apply's does, and these say which names the plan moved.
+    pub changes: &'a ChangeSet,
 }
 
 impl<'a> Base<'a> {
@@ -449,7 +453,7 @@ pub async fn rehearse_in<D: pbps_cli::resolver::server::PlanningDialect>(
     run_statements(
         conn,
         build,
-        base.execution().map(|e| (dialect, e.zone, true)),
+        base.execution().map(|e| (dialect, e.zone, true, e.changes)),
         |i, sql, e| {
             Rejected::of(format!(
                 "{} rejected statement {} of the {}:\n{}\n\n{e}\n\n{}",
@@ -465,7 +469,8 @@ pub async fn rehearse_in<D: pbps_cli::resolver::server::PlanningDialect>(
     run_statements(
         conn,
         plan,
-        base.execution().map(|e| (dialect, e.zone, e.transactional)),
+        base.execution()
+            .map(|e| (dialect, e.zone, e.transactional, e.changes)),
         |i, sql, e| {
             Rejected::of(format!(
                 "{} rejected statement {} of the plan:\n{}\n\n{e}\n\n\
@@ -655,40 +660,49 @@ impl std::error::Error for Rejected {}
 async fn run_statements(
     conn: &mut Conn,
     statements: &[Statement],
-    framed: Option<(&dyn Dialect, &SessionZone, bool)>,
+    framed: Option<(&dyn Dialect, &SessionZone, bool, &ChangeSet)>,
     failed: impl Fn(usize, &str, &pbps_db::DbError) -> anyhow::Error,
 ) -> anyhow::Result<()> {
     if statements.is_empty() {
         return Ok(());
     }
-    // Framed or not: a scratch run with foreign keys on is not what the plan's
-    // transaction would be.
-    if let Some(why) = crate::emission::unrunnable_rebuild(statements) {
-        return Err(Rejected::of(why));
-    }
-    let framing = framed.and_then(|(dialect, zone, transactional)| {
-        transactional.then(|| dialect.transaction_framing(zone))
+    let framing = framed.and_then(|(dialect, zone, transactional, changes)| {
+        transactional.then(|| (dialect.transaction_framing(zone), changes))
     });
     if framing.is_none() && statements.iter().any(|s| s.drop_guard.is_some()) {
         return Err(Rejected::of("guarded drops require a transactional rehearsal; this unframed consumer cannot skip the guard".into()));
     }
-    if let Some((dialect, zone, _)) = framed
+    if framing.is_none() && statements.iter().any(|s| s.rebuild.is_some()) {
+        return Err(Rejected::of(
+            "a table rebuild requires a transactional rehearsal; this unframed consumer cannot \
+             open the transaction it needs"
+                .into(),
+        ));
+    }
+    if let Some((dialect, zone, ..)) = framed
         && let Some(pins) = dialect.session_pins(zone)
     {
         conn.execute(&pins)
             .await
             .context("cannot pin the rehearsal session")?;
     }
-    if let Some(framing) = &framing {
-        conn.begin(framing)
-            .await
-            .context("cannot open the rehearsal's transaction")?;
-    }
+    let (mut transaction, changes) = match framing {
+        Some((framing, changes)) => (
+            Opened::In(
+                PlanTransaction::open(conn, framing, statements)
+                    .await
+                    .context("cannot open the rehearsal's transaction")?,
+            ),
+            Some(changes),
+        ),
+        None => (Opened::Unframed(conn), None),
+    };
     // A scratch holds no declared role and reviews nothing: what runs there is
     // judged as the target's apply will judge it.
     let admission = pbps_dialect::routines::RoutineAdmission::default();
-    let selected = crate::engine::apply_session::selected(conn.driver());
+    let selected = crate::engine::apply_session::selected(transaction.conn().driver());
     for (i, statement) in statements.iter().enumerate() {
+        let conn = transaction.conn();
         let checked = pbps_cli::with_plan_dialect!(&selected, |session| {
             session
                 .check_drop_requirement(conn, &admission, statement)
@@ -699,19 +713,37 @@ async fn run_statements(
             Err(error) => Err(error),
         };
         if let Err(e) = executed {
-            if let Some(framing) = &framing {
-                // Its own error must not replace the statement's.
-                let _ = conn.rollback(framing).await;
+            if let Opened::In(transaction) = transaction {
+                transaction.rollback().await;
             }
             return Err(failed(i, &statement.sql, &e));
         }
     }
-    if let Some(framing) = &framing {
-        conn.commit(framing)
+    if let (Opened::In(transaction), Some(changes)) = (transaction, changes) {
+        // A connection closed by the commit says so at the next question, and
+        // what a rebuild's verdict could not compare the rehearsal reports from
+        // its own.
+        transaction
+            .commit(changes)
             .await
             .context("the rehearsal's transaction could not be committed")?;
     }
     Ok(())
+}
+
+/// How [`run_statements`] holds the connection.
+enum Opened<'a> {
+    In(PlanTransaction<'a>),
+    Unframed(&'a mut Conn),
+}
+
+impl Opened<'_> {
+    fn conn(&mut self) -> &mut Conn {
+        match self {
+            Self::In(transaction) => transaction.conn(),
+            Self::Unframed(conn) => conn,
+        }
+    }
 }
 
 /// A schema without the row security its tables declare: see
@@ -727,8 +759,10 @@ fn clear_row_security(schema: &mut Schema) {
 mod table_rebuild_tests {
     use super::*;
 
+    /// A rebuild's statements run only where a rehearsal opens the plan's
+    /// transaction for them.
     #[test]
-    fn a_rehearsal_refuses_a_table_rebuild_framed_or_not() {
+    fn an_unframed_rehearsal_refuses_a_table_rebuild_and_a_framed_one_runs_it() {
         let dir = std::env::temp_dir().join(format!(
             "pbps-rehearsal-rebuild-{}-{:032x}",
             std::process::id(),
@@ -740,7 +774,7 @@ mod table_rebuild_tests {
             .expect("the file is created");
         crate::db::runtime().unwrap().block_on(async {
             conn.execute("CREATE TABLE t (a)").await.expect("a table");
-            let mut statement = Statement::new("DROP TABLE main.t");
+            let mut statement = Statement::new("CREATE TABLE u (b)");
             statement.rebuild = Some(pbps_dialect::RebuildCheck {
                 table: pbps_model::TableName::new("main", "t"),
                 columns: vec!["a".into()],
@@ -748,33 +782,32 @@ mod table_rebuild_tests {
                 key_changes: false,
                 new_key: None,
             });
-            let mut statements = [statement];
+            let statements = [statement];
             let failed =
                 |_: usize, _: &str, error: &pbps_db::DbError| anyhow::anyhow!(error.to_string());
+            let refused = run_statements(&mut conn, &statements, None, failed)
+                .await
+                .expect_err("unframed")
+                .to_string();
+            assert!(
+                refused.contains("a table rebuild requires a transactional rehearsal"),
+                "{refused}"
+            );
+            conn.execute("SELECT b FROM u").await.expect_err("not run");
+
             let dialect = pbps_sqlite::dialect::Sqlite::default();
             let zone = SessionZone::utc();
-            let framed = Some((&dialect as &dyn Dialect, &zone, true));
-            for framed in [None, framed] {
-                let refused = run_statements(&mut conn, &statements, framed, failed)
-                    .await
-                    .expect_err("refused");
-                assert!(
-                    refused
-                        .to_string()
-                        .contains("the table rebuild of `main.t` cannot run yet"),
-                    "{refused}"
-                );
-                conn.execute("SELECT a FROM t").await.expect("untouched");
-            }
-            // The same statement with no mark is the rehearsal's to run.
-            statements[0].rebuild = None;
+            let changes = ChangeSet {
+                changes: Vec::new(),
+            };
+            let framed = Some((&dialect as &dyn Dialect, &zone, true, &changes));
             run_statements(&mut conn, &statements, framed, failed)
                 .await
-                .expect("runs");
-            conn.execute("SELECT a FROM t").await.expect_err("dropped");
+                .expect("framed");
+            conn.execute("SELECT b FROM u").await.expect("run");
         });
         drop(conn);
-        std::fs::remove_dir_all(&dir).expect("removed");
+        std::fs::remove_dir_all(dir).expect("temporary files removed");
     }
 }
 
@@ -805,10 +838,12 @@ mod drop_requirement_tests {
                 assert!(unframed.to_string().contains("unframed consumer cannot skip the guard"));
                 let dialect = pbps_pg::Postgres::new();
                 let zone = SessionZone::utc();
-                let refused = run_statements(&mut conn, &statements, Some((&dialect, &zone, true)), failed).await.unwrap_err();
+                let changes = ChangeSet { changes: Vec::new() };
+                let framed = Some((&dialect as &dyn Dialect, &zone, true, &changes));
+                let refused = run_statements(&mut conn, &statements, framed, failed).await.unwrap_err();
                 assert!(refused.to_string().contains("1 row(s) of app.t violate"), "{refused}");
                 conn.execute("UPDATE app.t SET amount=1").await.unwrap();
-                run_statements(&mut conn, &statements, Some((&dialect, &zone, true)), failed).await.unwrap();
+                run_statements(&mut conn, &statements, framed, failed).await.unwrap();
                 let rows = conn.query("SELECT count(*)::bigint AS n FROM pg_attribute WHERE attrelid='app.t'::regclass AND attname='amount' AND NOT attisdropped").await.unwrap();
                 assert_eq!(rows[0].try_get::<i64>("n").unwrap(), Some(0));
                 drop(conn);
@@ -1321,6 +1356,9 @@ mod tests {
             execution: Execution {
                 zone: Box::leak(Box::new(SessionZone::utc())),
                 transactional: true,
+                changes: Box::leak(Box::new(ChangeSet {
+                    changes: Vec::new(),
+                })),
             },
             roles,
         }

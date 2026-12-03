@@ -6,6 +6,7 @@ use crate::engine::features::{
     cluster_roles, data_triggers, database_principals, declared_types, grant_safety,
     retained_expressions,
 };
+use crate::plan_transaction::PlanTransaction;
 
 /// What the operator asked `apply` to do, as typed.
 pub struct ApplyRequest<'a> {
@@ -452,9 +453,10 @@ pub(super) async fn apply_under_lock<D: crate::engine::ApplySession>(
         "apply.progress",
         format!("Applying {} statement(s)...", statements.len()),
     );
+    let framing = dialect.transaction_framing(&pin_zone(conn));
+    let mut transaction = PlanTransaction::open(conn, framing, statements.statements()).await?;
     let result = async {
-        conn.begin(&dialect.transaction_framing(&pin_zone(conn)))
-            .await?;
+        let conn = transaction.conn();
         dialect
             .transaction_opened(
                 session,
@@ -671,7 +673,29 @@ pub(super) async fn apply_under_lock<D: crate::engine::ApplySession>(
         Ok::<_, anyhow::Error>(id)
     }
     .await;
-    finish_transaction(conn, dialect, result).await.map(Some)
+    let id = match result {
+        Ok(id) => id,
+        Err(error) => {
+            transaction.rollback().await;
+            return Err(error);
+        }
+    };
+    let closed = transaction.commit(&plan.changes).await?;
+    for line in closed.not_compared {
+        services::notice(
+            progress,
+            "apply.progress",
+            format!("Not compared, as it could not be asked before the plan: {line}"),
+        );
+    }
+    if let Some(why) = closed.connection {
+        services::notice(
+            progress,
+            "apply.progress",
+            format!("The plan is applied. The connection was closed after it: {why}"),
+        );
+    }
+    Ok(Some(id))
 }
 
 /// Every module the plan holds at some point of its run: what the ledger
