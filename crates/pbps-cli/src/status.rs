@@ -20,6 +20,7 @@
 use pbps_config::Project;
 use pbps_db::Conn;
 
+use crate::engine::ReadStep;
 use crate::{db, output};
 
 /// One environment's line. Serialized as-is for `--format json`, so anyone who
@@ -32,7 +33,8 @@ pub struct EnvStatus {
     pub description: Option<pbps_model::Text>,
 
     /// `ok`, `warning`, `policy`, `failed`, `staged`, `drift`, `uninitialized`,
-    /// `unreachable` or `unconfigured`.
+    /// `unreachable`, `unreadable` (connected, but the ledger could not be
+    /// read) or `unconfigured`.
     pub state: &'static str,
 
     /// What went wrong, when something did. Never a connection string.
@@ -82,6 +84,22 @@ struct StatusIssue {
 }
 
 impl EnvStatus {
+    /// A row for an environment whose read failed at `step`, in the state that
+    /// step names (#1817).
+    fn unread(
+        environment: &str,
+        step: crate::engine::ReadStep,
+        error: impl std::error::Error + Send + Sync + 'static,
+        checked_at: &str,
+    ) -> Self {
+        Self::failed(
+            environment,
+            step.failed_state(),
+            operator_detail(error),
+            checked_at,
+        )
+    }
+
     fn failed(environment: &str, state: &'static str, detail: String, checked_at: &str) -> Self {
         Self {
             environment: environment.to_owned(),
@@ -223,7 +241,7 @@ async fn one(
     let unmanaged = project.config.unmanaged;
     let mut conn = match Conn::connect(driver, connection).await {
         Ok(c) => c,
-        Err(e) => return EnvStatus::failed(name, "unreachable", operator_detail(e), checked_at),
+        Err(e) => return EnvStatus::unread(name, ReadStep::Connect, e, checked_at),
     };
 
     let entry = match crate::engine::latest(&mut conn).await {
@@ -271,7 +289,9 @@ async fn one(
             (row.locked_by, row.lock_unknown) = read_lock(&mut conn).await;
             return row;
         }
-        Err(e) => return EnvStatus::failed(name, "unreachable", operator_detail(e), checked_at),
+        // The server answered, so this is a ledger that cannot be read, not a
+        // connection that failed.
+        Err(e) => return EnvStatus::unread(name, ReadStep::Ledger, e, checked_at),
     };
 
     let (locked_by, lock_unknown) = read_lock(&mut conn).await;
@@ -794,6 +814,7 @@ fn status_finding(environment: &str, state: &'static str, detail: Option<&str>) 
             "staged" => "state.mid-deployment",
             "uninitialized" => "state.uninitialized",
             "unreachable" => "environment.unreachable",
+            "unreadable" => "state.unreadable",
             _ => "environment.unconfigured",
         },
         match detail {
@@ -818,6 +839,38 @@ fn status_finding(environment: &str, state: &'static str, detail: Option<&str>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The server answering and the ledger not being readable is a different
+    /// row from the server not answering, in the state and in the finding
+    /// (#1817). `status` still exits 0, so both stay warnings.
+    #[test]
+    fn a_ledger_that_cannot_be_read_is_not_an_unreachable_environment() {
+        let error = || pbps_db::LedgerError::BadEntry {
+            id: 4,
+            message: "expected value at line 1".to_owned(),
+        };
+        let unreadable = EnvStatus::unread("prod", ReadStep::Ledger, error(), "t");
+        assert_eq!(unreadable.state, "unreadable");
+        assert_eq!(
+            unreadable.detail.as_deref(),
+            Some("ledger entry #4 is unreadable: expected value at line 1")
+        );
+        let said = findings(std::slice::from_ref(&unreadable));
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!(said[0].id, "state.unreadable");
+        assert_eq!(said[0].severity, output::Severity::Warning);
+        assert!(
+            said[0]
+                .message
+                .starts_with("prod: unreadable — ledger entry #4")
+        );
+
+        // Negative: the connection step keeps `unreachable`.
+        let unreachable = EnvStatus::unread("prod", ReadStep::Connect, error(), "t");
+        assert_eq!(unreachable.state, "unreachable");
+        let said = findings(std::slice::from_ref(&unreachable));
+        assert_eq!(said[0].id, "environment.unreachable");
+    }
 
     /// Ready-phase review of PR #464 found this operator-facing path relying
     /// on `RowsError::Read`'s own `Display` to repeat the driver's sentence —

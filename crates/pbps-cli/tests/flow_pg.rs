@@ -1079,6 +1079,9 @@ mod alias_batches;
 #[path = "support/verify_failures.rs"]
 mod verify_failures;
 
+#[path = "support/ledger_read_states.rs"]
+mod ledger_read_states;
+
 #[test]
 #[ignore = "needs live pg"]
 fn verify_distinguishes_missing_empty_and_unreadable_recorded_state() {
@@ -1089,6 +1092,18 @@ fn verify_distinguishes_missing_empty_and_unreadable_recorded_state() {
 #[ignore = "needs live pg"]
 fn verify_distinguishes_permission_denials_from_failed_connections() {
     verify_failures::permission_and_connection_failures(&server(), true);
+}
+
+#[test]
+#[ignore = "needs live pg"]
+fn ledger_read_failures_are_not_unreachable_environments() {
+    ledger_read_states::ledger_states(&server(), true);
+}
+
+#[test]
+#[ignore = "needs live pg"]
+fn connection_failures_stay_unreachable_environments() {
+    ledger_read_states::connection_failures(&server(), true);
 }
 
 #[path = "support/unexpressible.rs"]

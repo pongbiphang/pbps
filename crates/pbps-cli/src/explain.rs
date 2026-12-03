@@ -25,6 +25,7 @@ use anyhow::Context as _;
 use pbps_model::escape::Escaped;
 use pbps_model::{PlanMode, PlanOrigin, RiskClass, SavedPlan};
 
+use crate::engine::ReadStep;
 use crate::report::{placeholder, shell_arg};
 
 mod rehearsal;
@@ -134,7 +135,8 @@ pub struct UncheckedDetail {
 #[derive(serde::Serialize, schemars::JsonSchema)]
 pub struct TargetState {
     pub environment: String,
-    /// `ready`, `locked`, `mid-deployment`, `uninitialized`, `unreachable` or
+    /// `ready`, `locked`, `mid-deployment`, `uninitialized`, `unreachable`,
+    /// `unreadable` (connected, but the ledger could not be read) or
     /// `unconfigured`.
     pub state: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -527,13 +529,18 @@ fn target_state(target: &db::Target) -> anyhow::Result<TargetState> {
         Err(e) => {
             return Ok(TargetState {
                 environment: target.label.clone(),
-                state: "unreachable",
+                state: ReadStep::Connect.failed_state(),
                 detail: Some(format!("{e:#}")),
             });
         }
     };
     let checked = rt.block_on(async {
-        let mut conn = pbps_db::Conn::connect(target.driver(), target.connection()).await?;
+        // Its own step, so that nothing asked of a server that answered can be
+        // reported as the connection having failed (#1817).
+        let mut conn = pbps_db::Conn::connect(target.driver(), target.connection())
+            .await
+            .map_err(|e| (ReadStep::Connect, e.into()))?;
+        let at_ledger = |e: pbps_db::LedgerError| (ReadStep::Ledger, e);
         // The lock first. This used to ask about initialization first, because
         // `lock_holder` selected from `__pbps_lock` unconditionally and a
         // never-initialized database has neither table — so asking it first
@@ -543,34 +550,57 @@ fn target_state(target: &db::Target) -> anyhow::Result<TargetState> {
         // hiding a real case: `dbo.__pbps_state` dropped by hand while a live
         // lock survives. `explain` labelled that target "uninitialized" and went
         // on printing the approval command, while an apply was in fact running.
-        if let Some(lock) = crate::engine::lock_holder(&mut conn).await? {
+        if let Some(lock) = crate::engine::lock_holder(&mut conn)
+            .await
+            .map_err(|e| at_ledger(e.into()))?
+        {
             return Ok(Err(lock));
         }
-        if !crate::engine::is_initialized(&mut conn).await? {
-            return Err(pbps_db::LedgerError::NotInitialized);
+        if !crate::engine::is_initialized(&mut conn)
+            .await
+            .map_err(|e| at_ledger(e.into()))?
+        {
+            return Err(at_ledger(pbps_db::LedgerError::NotInitialized));
         }
-        crate::engine::latest(&mut conn).await.map(Ok)
+        crate::engine::latest(&mut conn)
+            .await
+            .map(Ok)
+            .map_err(at_ledger)
     });
-    let checked = match checked {
+    Ok(target_from_read(&target.label, checked))
+}
+
+/// What the read of a target says, as the report words it.
+///
+/// Separate from the read so that a test can hand it a failure at either step.
+fn target_from_read(
+    label: &str,
+    checked: Result<
+        Result<Option<pbps_db::LedgerEntry>, pbps_db::LockInfo>,
+        (ReadStep, pbps_db::LedgerError),
+    >,
+) -> TargetState {
+    let label = label.to_owned();
+    let (step, checked) = match checked {
         Ok(Err(lock)) => {
-            return Ok(TargetState {
-                environment: target.label.clone(),
+            return TargetState {
+                environment: label,
                 state: "locked",
                 detail: Some(format!(
                     "an apply is running (held by {} since {}), so this environment is \
                      changing right now",
                     lock.locked_by, lock.locked_at
                 )),
-            });
+            };
         }
-        Ok(Ok(entry)) => Ok(entry),
-        Err(e) => Err(e),
+        Ok(Ok(entry)) => (ReadStep::Ledger, Ok(entry)),
+        Err((step, e)) => (step, Err(e)),
     };
-    Ok(match checked {
+    match checked {
         Ok(Some(entry)) if entry.snapshot.staged.is_some() => {
             let progress = entry.snapshot.staged.as_ref().expect("just matched");
             TargetState {
-                environment: target.label.clone(),
+                environment: label,
                 state: "mid-deployment",
                 detail: Some(format!(
                     "a staged apply stopped after {} of {} statement(s); finish it with \
@@ -580,12 +610,12 @@ fn target_state(target: &db::Target) -> anyhow::Result<TargetState> {
             }
         }
         Ok(Some(_)) => TargetState {
-            environment: target.label.clone(),
+            environment: label,
             state: "ready",
             detail: None,
         },
         Ok(None) => TargetState {
-            environment: target.label.clone(),
+            environment: label,
             state: "uninitialized",
             detail: Some("this environment has a ledger but no entries".to_owned()),
         },
@@ -595,19 +625,20 @@ fn target_state(target: &db::Target) -> anyhow::Result<TargetState> {
         // ledger with no entries" precisely so callers can, and this one has to
         // — `uninitialized` is one of the states this report advertises.
         Err(pbps_db::LedgerError::NotInitialized) => TargetState {
-            environment: target.label.clone(),
+            environment: label,
             state: "uninitialized",
             detail: Some("pbps has recorded no state in this database yet".to_owned()),
         },
-        // Unreachable is reported, not fatal: the file half of the explanation
-        // is the whole point of the command and must survive a reviewer who has
-        // read access to nothing.
+        // Reported, not fatal: the file half of the explanation is the whole
+        // point of the command and must survive a reviewer who has read access
+        // to nothing. The step names the state, so a ledger that cannot be read
+        // after the server answered is not called a connection failure (#1817).
         Err(e) => TargetState {
-            environment: target.label.clone(),
-            state: "unreachable",
+            environment: label,
+            state: step.failed_state(),
             detail: Some(format!("{e}")),
         },
-    })
+    }
 }
 
 fn findings(plan: &SavedPlan, e: &Explanation) -> Vec<output::Finding> {
@@ -848,6 +879,50 @@ fn render(plan: &SavedPlan, e: &Explanation) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only the connection step is `unreachable`: a ledger read that fails
+    /// after the server answered is `unreadable`, and an absent ledger is still
+    /// the ordinary `uninitialized` (#1817). The detail carries the cause.
+    #[test]
+    fn a_target_whose_ledger_cannot_be_read_is_not_unreachable() {
+        let state = |step, e: pbps_db::LedgerError| {
+            let t = target_from_read("prod", Err((step, e)));
+            (t.state, t.detail.unwrap_or_default())
+        };
+        let bad = || pbps_db::LedgerError::BadEntry {
+            id: 4,
+            message: "expected value at line 1".to_owned(),
+        };
+        let (s, detail) = state(ReadStep::Ledger, bad());
+        assert_eq!(s, "unreadable");
+        assert_eq!(
+            detail,
+            "ledger entry #4 is unreadable: expected value at line 1"
+        );
+
+        let denied = pbps_db::DbError::Driver {
+            diagnostic: None,
+            message: "permission denied for table __pbps_state".to_owned(),
+            code: Some("42501".to_owned()),
+        };
+        let (s, detail) = state(ReadStep::Ledger, denied.into());
+        assert_eq!(s, "unreadable");
+        assert!(
+            detail.contains("permission denied for table __pbps_state"),
+            "{detail}"
+        );
+
+        // Negatives: a connection failure stays `unreachable`, and a missing
+        // ledger stays `uninitialized` whichever step reported it.
+        let (s, _) = state(ReadStep::Connect, bad());
+        assert_eq!(s, "unreachable");
+        let (s, _) = state(ReadStep::Ledger, pbps_db::LedgerError::NotInitialized);
+        assert_eq!(s, "uninitialized");
+        assert_eq!(
+            target_from_read("prod", Ok(Ok(None))).state,
+            "uninitialized"
+        );
+    }
 
     #[test]
     fn only_a_value_a_shell_would_reinterpret_is_quoted() {

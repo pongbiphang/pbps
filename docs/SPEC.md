@@ -4790,6 +4790,12 @@ not be labelled `environment.unreachable`. This classification does not parse
 engine error text or distinguish malformed from future-version snapshots;
 their detailed causes remain in the message (DEC-1804.1).
 
+`doctor`, `status` and `explain` make the same split in an environment's
+`state`: `unreachable` is only a connection that failed, and a ledger that
+cannot be read after the server answered is `unreadable`, reported as
+`state.unreadable`. `doctor` exits 1 for it as for `unreachable`; `status` and
+`explain` still exit 0 (DEC-1817.1).
+
 `fmt` reads and parses every declaration before writing any. If an input
 cannot be read or parsed, it reports all input errors alongside gathered
 warnings, leaves every source file unchanged, and returns `unanswerable`

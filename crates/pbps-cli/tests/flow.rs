@@ -191,6 +191,9 @@ fn raised_guard_messages_are_shown_once_on_every_apply_path() {
 #[path = "support/verify_failures.rs"]
 mod verify_failures;
 
+#[path = "support/ledger_read_states.rs"]
+mod ledger_read_states;
+
 #[test]
 #[ignore = "needs live mssql"]
 fn doctor_accepts_future_table_and_view_grants_before_a_db_owner_bootstrap() {
@@ -289,6 +292,18 @@ fn verify_distinguishes_permission_denials_from_failed_connections() {
         &std::env::var("PBPS_TEST_DB").unwrap(),
         false,
     );
+}
+
+#[test]
+#[ignore = "needs live mssql"]
+fn ledger_read_failures_are_not_unreachable_environments() {
+    ledger_read_states::ledger_states(&std::env::var("PBPS_TEST_DB").unwrap(), false);
+}
+
+#[test]
+#[ignore = "needs live mssql"]
+fn connection_failures_stay_unreachable_environments() {
+    ledger_read_states::connection_failures(&std::env::var("PBPS_TEST_DB").unwrap(), false);
 }
 
 #[path = "support/plan_outputs.rs"]

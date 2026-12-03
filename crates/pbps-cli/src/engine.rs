@@ -1238,6 +1238,33 @@ pub const fn permission_subject(driver: Driver) -> &'static str {
     profile::profile(driver).permission_subject
 }
 
+/// The step of reading an environment that failed (#1817, DEC-1817.1).
+///
+/// A report of one environment's state is two reads: a connection, then the
+/// ledger. A connection that was made and then answered with an unreadable
+/// ledger is not an unreachable environment, and `doctor`, `status` and
+/// `explain` each used to say so with a catch-all arm. Every one of them names
+/// the state through this, so the split is decided once and a fourth reader of
+/// the ledger has nothing to copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReadStep {
+    /// Resolving the target or connecting to it, including bad credentials.
+    Connect,
+    /// Anything asked of a server that had already answered: the ledger, its
+    /// catalog check and its lock.
+    Ledger,
+}
+
+impl ReadStep {
+    /// The public `state` of an environment whose read failed at this step.
+    pub(crate) const fn failed_state(self) -> &'static str {
+        match self {
+            Self::Connect => "unreachable",
+            Self::Ledger => "unreadable",
+        }
+    }
+}
+
 /// What `doctor` advises checking when an environment cannot be reached.
 pub const fn unreachable_remedy(driver: Driver) -> &'static str {
     profile::profile(driver).unreachable_remedy
