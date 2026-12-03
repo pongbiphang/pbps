@@ -2608,7 +2608,8 @@ A job that cannot run on the local platform takes its fixed-head result from
 the pull request's run where it runs there (`test (windows-latest)`). One the
 pull request's run omits (`release-windows`) has no result before re-entry;
 the pull request records the failed run and the local checks that did run, and
-the new merge group verifies the fix. The same holds in the round gate for
+the new merge group verifies the fix, by the step that failed having run
+there and not by the job's colour, which a skipped step leaves green. The same holds in the round gate for
 whatever changed that cannot be run locally at all, a job of another platform
 or a step that needs the Actions context: the pull request names it, with what
 was checked locally, as first run by the merge group.

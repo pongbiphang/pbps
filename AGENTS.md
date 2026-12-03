@@ -134,7 +134,9 @@ Read before changing things:
     scope says. Where that job cannot run on the local platform, its result
     on the fixed head comes from the PR run if the job runs there; if the PR
     run omits it, the PR records the failed run and the local checks that
-    did run, and the new merge group is what verifies the fix.
+    did run, and the new merge group is what verifies the fix: read that the
+    step that failed ran there, since a green job can have skipped it, and
+    record the fix as unverified if it did not.
   - The size of a change and an expected ejection are not cases.
   - The scoping, resume and rerun rules below are for such a run. The flake
     register's own rules (an open issue, the expiry) hold for every PR.
