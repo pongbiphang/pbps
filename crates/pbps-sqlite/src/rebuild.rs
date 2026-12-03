@@ -20,7 +20,7 @@ use pbps_dialect::{NewKey, RebuildCheck, UniqueRule};
 use pbps_model::escape::Escaped;
 use pbps_model::{ColumnName, ForeignKey, Table, TableName};
 
-use crate::catalog::facts::{self, Facts};
+use crate::catalog::facts::{self, Facts, IndexRow};
 use crate::catalog::inventory::{self, ForeignKeyEntry};
 use crate::catalog::text::{self, Kind, Marker, Place, TableText, Target};
 use crate::catalog::{assemble_with_left_out, joined, read_raw};
@@ -338,6 +338,36 @@ fn both_act(a: &ForeignKeyEntry, b: &ForeignKeyEntry) -> bool {
         .any(|(x, y)| x != "NO ACTION" && y != "NO ACTION" && !(x == "RESTRICT" && y == "RESTRICT"))
 }
 
+/// For each of `stored`, the position in `written` of the one it stays, if any;
+/// both in the order made. First each takes the one of its own name and
+/// definition, a survivor; then one left over takes a free one of its
+/// definition: a rename, or one with no name to go by. The rest are dropped,
+/// changed or added. Both passes start from the one made last, which SQLite
+/// takes first, so of several of one definition the place that shows is kept.
+fn matched<S, W>(
+    stored: &[S],
+    written: &[W],
+    named: impl Fn(&S, &W) -> bool,
+    same: impl Fn(&S, &W) -> bool,
+) -> Vec<Option<usize>> {
+    let mut at = vec![None; stored.len()];
+    let mut free = vec![true; written.len()];
+    for by_name in [true, false] {
+        for (s, item) in stored.iter().enumerate().rev() {
+            if at[s].is_some() {
+                continue;
+            }
+            at[s] = (0..written.len()).rev().find(|&w| {
+                free[w] && same(item, &written[w]) && (!by_name || named(item, &written[w]))
+            });
+            if let Some(w) = at[s] {
+                free[w] = false;
+            }
+        }
+    }
+    at
+}
+
 /// Why the rebuild would change the order SQLite acts on two keys in, where
 /// that order can decide an outcome. It takes the child tables of a parent last
 /// made first, and one child's keys in the order of its text: a rebuild writes
@@ -354,23 +384,27 @@ fn reordered(
             .iter()
             .any(|t| triggered.iter().any(|on| ident::same(on, t)))
     };
-    // Those the rebuild writes again as they are, with where it writes each:
-    // the first of its definition that no earlier one has taken. Not by name: a
-    // renamed key does what it did, and the model names an unnamed one by a
-    // digest of its definition (`_2` and on for a further copy, so each copy is
-    // an entry), which the stored text does not hold. Keys of one definition
-    // show no order among themselves (measured, DEC-2950.27).
-    let mut taken = vec![false; check.foreign_keys.len()];
-    let kept: Vec<(&ForeignKeyEntry, usize)> = keys
+    // Those the rebuild writes again as they are, with where it writes each. A
+    // key the file holds no name for (the model's is a digest of its
+    // definition) goes by its definition alone.
+    let stored: Vec<&ForeignKeyEntry> = keys
         .iter()
         .filter(|(child, _)| ident::same(child, table))
         .flat_map(|(_, of_table)| of_table)
-        .filter_map(|key| {
-            let at = (0..taken.len())
-                .find(|&at| !taken[at] && declares(&check.foreign_keys[at].1, key))?;
-            taken[at] = true;
-            Some((key, at))
-        })
+        .collect();
+    let at = matched(
+        &stored,
+        &check.foreign_keys,
+        |key, (name, _)| {
+            let stored = key.name.as_deref();
+            stored.is_some_and(|stored| ident::same(stored, name.raw()))
+        },
+        |key, (_, written)| declares(written, key),
+    );
+    let kept: Vec<(&ForeignKeyEntry, usize)> = stored
+        .into_iter()
+        .zip(at)
+        .filter_map(|(key, at)| Some((key, at?)))
         .collect();
     if kept.is_empty() {
         return Ok(None);
@@ -378,7 +412,12 @@ fn reordered(
 
     for (stood, (first, at)) in kept.iter().enumerate() {
         for (second, then) in &kept[stood + 1..] {
-            if at > then && ident::same(&first.parent, &second.parent) && both_act(first, second) {
+            // Two of one definition show no order between themselves.
+            if at > then
+                && !declares(&check.foreign_keys[*then].1, first)
+                && ident::same(&first.parent, &second.parent)
+                && both_act(first, second)
+            {
                 let (a, b) = (&check.foreign_keys[*at].0, &check.foreign_keys[*then].0);
                 return Ok(Some(format!(
                     "the foreign keys `{}` and `{}` reference `{}`, and the rebuild would declare \
@@ -436,6 +475,36 @@ fn reordered(
     Ok(None)
 }
 
+/// Whether the standing `index` is what `rule` makes.
+fn makes(index: &IndexRow, rule: &UniqueRule) -> bool {
+    match rule {
+        UniqueRule::Constraint { columns, .. } => {
+            index.origin != "c"
+                && columns.len() == index.keys.len()
+                && columns
+                    .iter()
+                    .zip(&index.keys)
+                    .all(|(a, (b, ..))| b.as_deref().is_some_and(|b| ident::same(a.raw(), b)))
+        }
+        UniqueRule::Index { stands_as, .. } => {
+            index.origin == "c"
+                && stands_as
+                    .iter()
+                    .any(|stood| ident::same(stood.raw(), &index.name))
+        }
+    }
+}
+
+/// A constraint over the columns of an earlier one takes no second index.
+fn repeats(earlier: &UniqueRule, rule: &UniqueRule) -> bool {
+    match (earlier, rule) {
+        (UniqueRule::Constraint { columns: a, .. }, UniqueRule::Constraint { columns: b, .. }) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| ident::same(a.raw(), b.raw()))
+        }
+        (UniqueRule::Constraint { .. } | UniqueRule::Index { .. }, _) => false,
+    }
+}
+
 /// Why the rebuild would have two standing uniqueness rules checked in the other
 /// order. SQLite checks the one made last first, `PRAGMA index_list` lists them
 /// in that order, and which is first can decide the row an upsert updates
@@ -446,47 +515,49 @@ fn rechecked(c: &Connection, check: &RebuildCheck) -> Result<Option<String>, DbE
     let listed = pragma::sorted(pragma::indexes(c, table)?, |index| {
         index.integer(index_list::SEQ)
     })?;
-    let mut taken = vec![false; check.unique_rules.len()];
-    // The standing rule made just before, with where the rebuild makes it.
-    let mut last: Option<(usize, String)> = None;
-    // Oldest first, each to the first rule of its definition not yet taken, so
-    // that two of one definition are never reversed.
+    // Both in the order made.
+    let mut stored = Vec::new();
     for index in listed.iter().rev() {
         let name = index.text(index_list::NAME)?;
-        let Some(index) = rows.iter().find(|row| row.unique && row.name == name) else {
-            continue;
-        };
-        let created = index.origin == "c";
-        let columns = index.keys.iter().map(|(column, ..)| column.as_deref());
-        let is_it = |rule: &UniqueRule| match rule {
-            UniqueRule::Constraint { columns: over, .. } => {
-                !created
-                    && over.len() == index.keys.len()
-                    && over
-                        .iter()
-                        .zip(columns.clone())
-                        .all(|(a, b)| b.is_some_and(|b| ident::same(a.raw(), b)))
-            }
-            UniqueRule::Index { stands_as, .. } => {
-                created && stands_as.iter().any(|stood| ident::same(stood.raw(), name))
-            }
-        };
-        let Some(at) = (0..taken.len()).find(|&at| !taken[at] && is_it(&check.unique_rules[at]))
-        else {
-            continue;
-        };
-        taken[at] = true;
-        let shown = if created {
-            format!("the index `{}`", Escaped(name))
+        stored.extend(rows.iter().find(|row| row.unique && row.name == name));
+    }
+    let mut made: Vec<&UniqueRule> = Vec::new();
+    for rule in &check.unique_rules {
+        if !made.iter().any(|earlier| repeats(earlier, rule)) {
+            made.push(rule);
+        }
+    }
+    // A constraint's index is named by SQLite, so it goes by definition alone.
+    let at = matched(
+        &stored,
+        &made,
+        |index, rule| matches!(rule, UniqueRule::Index { name, .. } if ident::same(name.raw(), &index.name)),
+        |index, rule| makes(index, rule),
+    );
+    let standing: Vec<(&IndexRow, usize)> = stored
+        .into_iter()
+        .zip(at)
+        .filter_map(|(index, at)| Some((index, at?)))
+        .collect();
+    let shown = |index: &IndexRow| {
+        if index.origin == "c" {
+            format!("the index `{}`", Escaped(&index.name))
         } else {
-            let over = escaped(columns.flatten());
-            format!("the key over ({over})")
-        };
-        if let Some((earlier, older)) = &last
-            && at < *earlier
-        {
+            let columns = index
+                .keys
+                .iter()
+                .filter_map(|(column, ..)| column.as_deref());
+            format!("the key over ({})", escaped(columns))
+        }
+    };
+    for (stood, (older, at)) in standing.iter().enumerate() {
+        for (newer, then) in &standing[stood + 1..] {
+            // Two of one definition show no order between themselves.
+            if at < then || makes(older, made[*then]) {
+                continue;
+            }
             // Constraints stand before indexes in both, so the two are alike.
-            let remedy = match (&check.unique_rules[*earlier], &check.unique_rules[at]) {
+            let remedy = match (made[*at], made[*then]) {
                 (UniqueRule::Index { name: first, .. }, UniqueRule::Index { name: then, .. })
                 | (
                     UniqueRule::Constraint {
@@ -505,12 +576,13 @@ fn rechecked(c: &Connection, check: &RebuildCheck) -> Result<Option<String>, DbE
                 }
             };
             return Ok(Some(format!(
-                "{older} was made before {shown}, and the rebuild would make them the other way \
-                 round; SQLite checks the one made last first, so an upsert could update another \
-                 row; {remedy}"
+                "{} was made before {}, and the rebuild would make them the other way round; \
+                 SQLite checks the one made last first, so an upsert could update another row; \
+                 {remedy}",
+                shown(older),
+                shown(newer)
             )));
         }
-        last = Some((at, shown));
     }
     Ok(None)
 }

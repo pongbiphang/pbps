@@ -3182,8 +3182,7 @@ see between the two is not enumerated, though a `NOT NULL` showed nothing. A
 `CHECK`, `UNIQUE` or `NOT NULL` of either of two unconnected children showed no
 order. This is wider than what was measured: it does not ask which action or
 column the connection runs through. A key the plan changes or adds has no
-standing order and is not asked about; a key is the same one where its
-definition is, whatever it is called. Not done: keeping the order, which for one
+standing order and is not asked about. Not done: keeping the order, which for one
 child means writing the keys in the stored order, which the model does not hold,
 and for two means restoring which table is newer.
 
@@ -3199,3 +3198,10 @@ the order among indexes or among unique constraints, and nothing keeps it where
 a unique constraint was made before the primary key. A rule the plan adds,
 changes or drops is not asked about, nor is an index that is not unique, which
 only the planner chooses by. Writing back the stored order is #3291.
+
+A standing key or rule is told to be the same one first by its name and
+definition together, then by definition alone (a rename, or one the file holds
+no name for, as no constraint's index has). Both passes start from the one made
+last, which SQLite takes first, so of several of one definition the place that
+shows is the one kept; two of one definition are not compared with each other.
+A rule the plan drops takes its place with it, as dropping it in place would.

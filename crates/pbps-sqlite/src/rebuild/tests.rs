@@ -549,6 +549,14 @@ fn sqlite_lets_the_order_of_keys_and_of_their_tables_decide_a_delete() {
     };
     assert!(!one_child("CASCADE", "RESTRICT"));
     assert!(one_child("RESTRICT", "CASCADE"));
+    // Of two keys of one definition the one declared last takes its place.
+    assert!(allowed(
+        "CREATE TABLE p(id INTEGER PRIMARY KEY); CREATE TABLE t(a, b, \
+         FOREIGN KEY (a) REFERENCES p(id) ON DELETE CASCADE, \
+         FOREIGN KEY (b) REFERENCES p(id) ON DELETE RESTRICT, \
+         FOREIGN KEY (a) REFERENCES p(id) ON DELETE CASCADE); \
+         INSERT INTO p VALUES (1); INSERT INTO t VALUES (1, 1)"
+    ));
     let cascades = "CREATE TABLE x(id INTEGER PRIMARY KEY REFERENCES p(id) ON DELETE CASCADE)";
     let restricts = "CREATE TABLE y(p REFERENCES p(id) ON DELETE RESTRICT, \
                      x REFERENCES x(id) ON DELETE CASCADE)";
@@ -601,6 +609,11 @@ fn sqlite_lets_the_order_of_keys_and_of_their_tables_decide_a_delete() {
         (t(", UNIQUE(b), PRIMARY KEY(a)"), "1"),
         (format!("{}; {ib}", t(", UNIQUE(a)")), "2"),
         (format!("{}; {ia}", t(", UNIQUE(b)")), "1"),
+        // Of two of one definition, the one made last takes its place.
+        (
+            format!("{}; {ia}; {ib}; CREATE UNIQUE INDEX ia2 ON t(a)", t("")),
+            "1",
+        ),
     ] {
         assert_eq!(hit(&schema), row, "{schema}");
     }
@@ -884,4 +897,111 @@ fn constraints_that_would_be_made_the_other_way_round_are_refused() {
         ],
     );
     assert_eq!(checked(&beside, &added), Ok(()));
+}
+
+#[test]
+fn a_standing_item_goes_by_name_and_definition_then_by_definition_from_the_last_made() {
+    let at = |stored: &[(Option<&str>, char)], written: &[(&str, char)]| {
+        super::matched(stored, written, |s, w| s.0 == Some(w.0), |s, w| s.1 == w.1)
+    };
+    let (z, a, b) = ((Some("z"), 'x'), (Some("a"), 'y'), (Some("b"), 'x'));
+    let written = [("a", 'y'), ("b", 'x')];
+    // A survivor keeps its own, whether the dropped twin is older or newer.
+    assert_eq!(at(&[z, a, b], &written), [None, Some(0), Some(1)]);
+    assert_eq!(at(&[b, a, z], &written), [Some(1), Some(0), None]);
+    // Of twins both renamed, the one made last keeps the place.
+    assert_eq!(at(&[z, b], &[("w", 'x')]), [None, Some(0)]);
+    let unnamed = (None, 'x');
+    assert_eq!(
+        at(&[unnamed, unnamed], &[("u", 'x'), ("v", 'x')]),
+        [Some(0), Some(1)]
+    );
+    // A survivor is taken before a rename of its definition.
+    assert_eq!(at(&[b, z], &[("b", 'x'), ("n", 'x')]), [Some(0), Some(1)]);
+    // The same name over another definition is another thing.
+    assert_eq!(at(&[a], &[("a", 'x')]), [None]);
+    assert_eq!(at(&[b, a], &[("b", 'y'), ("a", 'x')]), [Some(1), Some(0)]);
+    assert_eq!(at(&[a], &[]), [None]);
+}
+
+/// On a database file, as the commands ask it.
+fn on_file(sql: &str, check: &RebuildCheck) -> Result<(), String> {
+    let mut db = Fresh::file();
+    db.connection()
+        .execute_batch(&["PRAGMA foreign_keys = OFF; ", sql].concat())
+        .expect(sql);
+    precheck(db.connection(), check).map_err(|error| error.to_string())
+}
+
+#[test]
+fn a_dropped_index_does_not_take_the_place_of_a_surviving_twin() {
+    // `z` and `b` are over one column, `c` over another.
+    let made = |names: [&str; 3]| {
+        let index = |name: &str| {
+            let column = if name == "c" { "b" } else { "a" };
+            format!("CREATE UNIQUE INDEX {name} ON t({column})")
+        };
+        let [first, second, third] = names.map(index);
+        format!("{PLAIN}; {first}; {second}; {third}")
+    };
+    // `z` is dropped.
+    let without_z = ruled(
+        &["z", "c", "b"],
+        vec![unique_index("b", &["z", "b"]), unique_index("c", &["c"])],
+    );
+    let said = on_file(&made(["z", "c", "b"]), &without_z).expect_err("reordered");
+    assert!(
+        said.contains("the index `c` was made before the index `b`"),
+        "{said}"
+    );
+    // With the dropped one the newer, the two that stay keep their order.
+    assert_eq!(on_file(&made(["b", "c", "z"]), &without_z), Ok(()));
+
+    // Both of one definition renamed: the one made last holds the place.
+    let one = |name: &str| unique_index(name, &["z", "b"]);
+    let c = || unique_index("c", &["c"]);
+    let after = ruled(&["z", "c", "b"], vec![c(), one("w")]);
+    assert_eq!(on_file(&made(["z", "c", "b"]), &after), Ok(()));
+    let before = ruled(&["z", "c", "b"], vec![one("a_w"), c()]);
+    let said = on_file(&made(["z", "c", "b"]), &before).expect_err("reordered");
+    assert!(said.contains("was made before"), "{said}");
+
+    // Two of one definition whose names change places show no order.
+    let twins = format!("{PLAIN}; CREATE UNIQUE INDEX b ON t(a); CREATE UNIQUE INDEX a ON t(a)");
+    let both = |name: &str| unique_index(name, &["a", "b"]);
+    let as_named = ruled(&["a", "b"], vec![both("a"), both("b")]);
+    assert_eq!(on_file(&twins, &as_named), Ok(()));
+}
+
+#[test]
+fn a_dropped_key_does_not_take_the_place_of_a_surviving_twin() {
+    use ReferentialAction::{Cascade, NoAction, Restrict};
+    // `z` and `b` are one definition, `a` another to the same parent.
+    let made = |names: [&str; 3]| {
+        let key = |name: &str| {
+            let (column, action) = match name {
+                "a" => ("b", "RESTRICT"),
+                _ => ("a", "CASCADE"),
+            };
+            format!("CONSTRAINT {name} FOREIGN KEY ({column}) REFERENCES p(id) ON DELETE {action}")
+        };
+        let [first, second, third] = names.map(key);
+        format!(
+            "CREATE TABLE p(id INTEGER PRIMARY KEY); \
+             CREATE TABLE t(a integer, b text, {first}, {second}, {third})"
+        )
+    };
+    // `z` is dropped, and the two that stay are written by name.
+    let without_z = keyed(vec![
+        written("a", &["b"], "p", &["id"], Restrict, NoAction),
+        written("b", &["a"], "p", &["id"], Cascade, NoAction),
+    ]);
+    assert_eq!(on_file(&made(["z", "a", "b"]), &without_z), Ok(()));
+    // The dropped one declared last, and the two that stay in the written order.
+    assert_eq!(on_file(&made(["a", "b", "z"]), &without_z), Ok(()));
+    lost(
+        &made(["b", "a", "z"]),
+        &without_z,
+        "the foreign keys `b` and `a`",
+    );
 }
