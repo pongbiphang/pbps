@@ -540,6 +540,48 @@ fn an_undetermined_observed_input_refuses_only_the_steps_that_depend_on_it() {
     }
 }
 
+/// A complete read whose named input cannot be established is uncertain only
+/// about that input: its scope is the tables its inputs lie on, so a
+/// retirement on another table stands, and one on that table does not.
+#[test]
+fn an_undetermined_observed_read_is_scoped_to_its_inputs_tables() {
+    let (ids, reader, _, other) = local_versions();
+    let ObjectKey::Part { table, .. } = &reader.object else {
+        unreachable!()
+    };
+    let partition = Version {
+        object: ObjectKey::Column(ColumnKey::Partition {
+            table: table.clone(),
+            column: "input".into(),
+        }),
+        ..reader.clone()
+    };
+    let observed = Ok(BindingRead::Observed(
+        [Binding {
+            consumer: reader.clone(),
+            input: partition.clone(),
+        }]
+        .into(),
+    ));
+    let baseline = Baseline::from_keys([other.object.clone()])
+        .with_opening_bindings([(reader.clone(), observed)].into(), [&ids; 2]);
+    let elsewhere = [effects([Lifetime::Ends(other.clone())])];
+    assert!(legs(&elsewhere, &baseline).is_ok());
+    assert!(replay(&elsewhere, &baseline).is_ok());
+    // Negative: the possible input itself.
+    let here = [effects([Lifetime::Ends(partition)])];
+    assert!(matches!(
+        replay(&here, &baseline).unwrap_err().kind.as_ref(),
+        Problem::Read(subject, BindingReadError::Incomplete { .. }) if *subject == reader
+    ));
+    // Negative: the same read reported with no scope blocks the other table.
+    let unscoped = Baseline::from_keys([other.object.clone()]).with_opening_bindings(
+        [(reader.clone(), Err(partial(&reader, None)))].into(),
+        [&ids; 2],
+    );
+    assert!(replay(&elsewhere, &unscoped).is_err());
+}
+
 #[test]
 fn an_unread_reader_without_a_known_table_blocks_retirement() {
     let (ids, _, input, _) = local_versions();
