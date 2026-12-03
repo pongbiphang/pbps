@@ -25,13 +25,16 @@ impl Drop for Role {
     }
 }
 
-/// Restore, or `pull --force`, then commit, then `baseline`, whatever state the
-/// identity files are in (DEC-1818.1).
+/// Restore, or `pull --force` until it exits 0, then commit, then `baseline`,
+/// whatever state the identity files are in (DEC-1818.1).
 fn procedure(text: &str) {
     let places: Vec<_> = [
         "Restore the recorded identity files",
         "pbps state show \"<id>\" --env \"<name>\"",
         "pbps pull --env \"<name>\" --force",
+        "If `pull` exits 2, it left the identity files unchanged",
+        "record the rename or drop it asks for and run it again",
+        "Commit only after a pull that exits 0",
         "review and commit the result",
         "pbps baseline --env \"<name>\" --reason \"\"",
     ]
@@ -222,8 +225,9 @@ impl Adopted {
         }
     }
 
-    /// The printed adoption steps, in their order, then what they must leave:
-    /// no change to plan, and the table still managed by the new entry.
+    /// The printed adoption steps from a pull that exits 0, in their order,
+    /// then what they must leave: no change to plan, and the table still
+    /// managed by the new entry.
     fn adopt(&self) -> String {
         ok(self.d.run(&["pull", "--db", self.connection(), "--force"]));
         // Pull may have found nothing to write.
@@ -309,6 +313,54 @@ pub fn column_hidden_by_replaced_table(server: &str, pg: bool) {
     let written = crate::idtree::model(&a.d.dir);
     let uid = written.column_uid(&column).unwrap().to_string();
     assert!(shown.contains(&uid), "{uid}: {shown}");
+}
+
+/// A table rename written to the declarations and identity files but not
+/// deployed, beside a replaced role uid. `pull --force` then exits 2 and keeps
+/// the identity files; a `baseline` over them recorded "0 table(s)" (measured
+/// on PostgreSQL 18.6). Recording the rename `pull` asks for and pulling again
+/// keeps the table managed.
+pub fn undeployed_table_rename(server: &str, pg: bool) {
+    let a = Adopted::new(server, pg, "rename");
+    let old = a.table();
+    let new = old.replace(".t", ".u");
+    let schema = a.d.dir.join("schema");
+    let role = schema.join(format!("roles/{}.yml", a.role.name));
+    // The table's declaration moves with its name, and the role's grant too.
+    for (from, to) in [
+        (
+            schema.join(format!("{old}.yml")),
+            schema.join(format!("{new}.yml")),
+        ),
+        (role.clone(), role),
+    ] {
+        let yaml = std::fs::read_to_string(&from).unwrap();
+        assert!(yaml.contains(old), "{yaml}");
+        std::fs::remove_file(&from).unwrap();
+        std::fs::write(to, yaml.replace(old, &new)).unwrap();
+    }
+    ok(a.d.run(&["rename-table", old, &new]));
+    let mut ids = crate::idtree::model(&a.d.dir);
+    let name: pbps_model::RoleName = a.role.name.as_str().into();
+    let recorded = ids.role_uid(&name).unwrap().clone();
+    ids.roles.remove(&recorded);
+    ids.roles.insert("r_zzzzzz".parse().unwrap(), name);
+    crate::idtree::write(&a.d.dir, &ids);
+    a.d.commit();
+    a.replaced(&a.refused(&a.d), &[format!("role {}", a.role.name)]);
+
+    let pulled = a.d.run(&["pull", "--db", a.connection(), "--force"]);
+    assert_eq!(code(&pulled), 2, "{}{}", stdout(&pulled), stderr(&pulled));
+    assert!(
+        stderr(&pulled).contains(&format!("pbps rename-table {new} {old}"))
+            && stderr(&pulled).contains("is unchanged"),
+        "{}",
+        stderr(&pulled)
+    );
+    assert_eq!(crate::idtree::model(&a.d.dir), ids);
+    // The rename it asks for; `adopt` runs the pull again.
+    ok(a.d.run(&["rename-table", &new, old]));
+    a.adopt();
 }
 
 pub fn second_checkout(server: &str, pg: bool) {

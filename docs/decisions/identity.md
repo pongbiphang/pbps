@@ -1805,13 +1805,20 @@ The remedy names only existing commands, and is one fixed procedure:
 1. restore the recorded identity files from git or from the repository that
    holds them (`pbps state show` names the commit and the identities), and plan
    again; or
-2. to adopt the database as it stands, run `pbps pull --force`, review and
-   commit the result, and then run `pbps baseline --reason`.
+2. to adopt the database as it stands, run `pbps pull --force`; if it exits 2,
+   it left the identity files unchanged, so record the rename or drop it asks
+   for and run it again. Only after a pull that exits 0, review and commit the
+   result, and then run `pbps baseline --reason`.
 
-The order of the second is required. After the pull the declarations equal the
-database. After the commit, the commit `baseline` records holds the identity
-files it records. No intent answers the refusal, so it joins no intent batch and
-the prompt offers no choice.
+The order of the second is required. After a pull that exits 0 the declarations
+and the identity files agree with the database. After the commit, the commit
+`baseline` records holds the identity files it records. Exit 0 matters: with a
+table rename written but not deployed, `pull` rewrites the declarations, keeps
+the identity files and exits 2, and a `baseline` over them is accepted and
+records "0 table(s)" (PostgreSQL 18.6).
+
+No intent answers the refusal, so it joins no intent batch and the prompt offers
+no choice.
 
 The remedy does not judge whether `baseline` alone would be safe. An earlier
 form did, and offered it when the identity files seemed to hold every declared
@@ -1820,6 +1827,11 @@ absent files (`baseline` recorded "0 table(s)", PostgreSQL 18.6), a column the
 removal list hid behind its replaced table, a rename not yet written to the
 files, and a rename written but not deployed. The procedure costs a user whose
 files were already right one `pull --force` and its review.
+
+Not chosen for the exit 2 case: removing the identity files before the pull,
+which discards tombstones and rename history; or making `baseline` refuse
+identity files that name what the database lacks, a new refusal wider than this
+issue.
 
 The classification relabels an existing refusal and refuses nothing new. A
 recorded retirement followed by a new identity, and a rename away followed by a

@@ -112,9 +112,11 @@ pub fn intent(i: &Intent) -> String {
 
 /// The remedy for `identity.replaced`, also appended to checkout ancestry
 /// (DEC-1818.1). It is one fixed procedure and judges nothing about the
-/// identity files: after `pull --force` the declarations equal the database,
-/// and after the commit the commit `baseline` records holds the files it
-/// records. Every unknown argument is a quoted placeholder and the reason is
+/// identity files. A `pull --force` that exits 2 has rewritten the declarations
+/// only, and a `baseline` over the older identity files leaves a renamed table
+/// out of management, so the text says to commit only after exit 0. After the
+/// commit, the commit `baseline` records holds the files it records. Every
+/// unknown argument is a quoted placeholder and the reason is
 /// empty: a command pasted unfinished is refused and writes nothing (SPEC §6.4).
 pub(crate) fn identity_remedy() -> String {
     let (id, env) = (placeholder("id"), placeholder("name"));
@@ -122,10 +124,12 @@ pub(crate) fn identity_remedy() -> String {
         "Restore the recorded identity files from git history or from the repository that holds \
          them, then plan again; `pbps state show {id} --env {env}` names the recorded identities \
          and commit. Or, to adopt the database as it stands: run `pbps pull --env {env} --force`, \
-         which rewrites the identity files and the declarations from the database; review and \
-         commit the result; then run `pbps baseline --env {env} --reason \"\"`. Keep that order: \
-         after the pull the declarations equal the database, and after the commit the baseline's \
-         recorded commit holds the identity files it records."
+         which rewrites the declarations from the database. If `pull` exits 2, it left the \
+         identity files unchanged: record the rename or drop it asks for and run it again. \
+         Commit only after a pull that exits 0: review and commit the result; then run \
+         `pbps baseline --env {env} --reason \"\"`. Keep that order: after that pull the \
+         declarations and the identity files agree with the database, and after the commit the \
+         baseline's recorded commit holds the identity files it records."
     )
 }
 
@@ -3989,9 +3993,9 @@ mod tests {
         }
     }
 
-    /// One procedure, in the only safe order: restore, or `pull --force`, then
-    /// review and commit, then `baseline`. Every printed command is refused as
-    /// it stands when pasted unfinished (SPEC §6.4).
+    /// One procedure, in the only safe order: restore, or `pull --force` until
+    /// it exits 0, then review and commit, then `baseline`. Every printed command
+    /// is refused as it stands when pasted unfinished (SPEC §6.4).
     #[test]
     fn the_identity_remedy_restores_or_pulls_commits_then_baselines() {
         let remedy = identity_remedy();
@@ -3999,6 +4003,9 @@ mod tests {
             "Restore the recorded identity files",
             "`pbps state show \"<id>\" --env \"<name>\"`",
             "`pbps pull --env \"<name>\" --force`",
+            "If `pull` exits 2, it left the identity files unchanged",
+            "record the rename or drop it asks for and run it again",
+            "Commit only after a pull that exits 0",
             "review and commit the result",
             "`pbps baseline --env \"<name>\" --reason \"\"`",
         ];

@@ -24917,6 +24917,12 @@ fn adopting_after_a_replaced_table_records_the_column_it_hid() {
 
 #[test]
 #[ignore = "needs live SQL Server"]
+fn adopting_with_an_undeployed_table_rename_records_the_intent_pull_asks_for() {
+    fresh_identity::undeployed_table_rename(&std::env::var("PBPS_TEST_DB").unwrap(), false);
+}
+
+#[test]
+#[ignore = "needs live SQL Server"]
 fn a_second_checkout_is_told_the_identity_remedy_with_its_ancestry_refusal() {
     fresh_identity::second_checkout(&std::env::var("PBPS_TEST_DB").unwrap(), false);
 }
