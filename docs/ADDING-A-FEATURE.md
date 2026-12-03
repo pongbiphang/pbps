@@ -119,8 +119,11 @@ If a command refuses an engine for lacking the feature, check that
 **Who tells you if you forget:**
 - `is_present` is allowed to be dead code only outside tests, so a helper with
   no test that calls it fails CI's clippy run on the test targets.
-- **Nobody** notices a module with neither the helper nor the test, or a test
-  that calls the helper and asserts nothing about each engine.
+- A `PRESENT` that nothing reads is dead code too, so a module with neither the
+  helper nor any other reader of the constant fails the same run.
+- **Nobody** notices a missing parity test when something else already reads
+  `PRESENT`, or a test that calls the helper and asserts nothing about each
+  engine.
 - **Nobody** checks the profile.
   [#3213](https://github.com/pongbiphang/pbps/issues/3213) is open for a test
   of it against `Features`.
@@ -132,6 +135,10 @@ If the feature switches a declaration kind (a leading key of a schema file):
 - add the key to the "a declaration file starts with ..." message of
   `load_file_str` in `crates/pbps-load/src/lib.rs`, below the branch that
   accepts it;
+- add the variant to `pbps_load::dto::DeclarationFile`, which the editor
+  schema is generated from (the loader does not read it), and regenerate
+  `schemas/declaration.schema.json` with
+  `pbps schema --kind declaration --out schemas/declaration.schema.json`;
 - add the key to `support::DECLARATIONS` and a record for each engine that
   holds it to `support::RECORDS` (`crates/pbps-dialect/src/support.rs`);
 - regenerate `docs/STATUS.md` with
@@ -140,7 +147,10 @@ If the feature switches a declaration kind (a leading key of a schema file):
   `crates/pbps-cli/src/engine/support_agreement_tests.rs`;
 - write a test that runs the product: a valid declaration of the new kind
   loads and plans on an engine that holds it, and each engine the table calls
-  "refused" refuses it.
+  "refused" refuses it. Check the same valid example against the published
+  schema, as
+  `dependency_schema_and_loader_agree_on_shapes_and_named_refusals` in
+  `crates/pbps-cli/src/integration.rs` does.
 
 **Who tells you if you forget:**
 - `crates/pbps-pg/tests/support_table.rs` fails if the keys named in that
@@ -151,6 +161,12 @@ If the feature switches a declaration kind (a leading key of a schema file):
 - `engine::support_agreement_tests::the_support_table_and_the_declaration_agree_for_the_four_groups_they_share`
   covers four groups only: declared types (`enum`, `domain`), extensions
   (`extension`), cross-database dependencies (`dependency`) and roles (`role`).
+- `the_checked_in_schemas_are_what_this_binary_produces`
+  (`crates/pbps-cli/src/integration.rs`) fails if the checked-in schema differs
+  from the one the binary generates. It does not compare either with the
+  loader.
+- **Nobody** notices a key the loader accepts and `DeclarationFile` lacks: the
+  editor schema then rejects files that load.
 - **Nobody** makes you add a fifth group.
 - **Nobody** checks that a "refused" engine refuses the declaration. The
   agreement test compares `support::declared_tier` with `PRESENT`, two lists;
