@@ -237,7 +237,7 @@ function profileDigest(manifest) {
 // under its `with`, wherever `uses` stands in the step.
 function cachePrefixes(text) {
   return text.split(/^ {6}- /m).slice(1)
-    .filter(step => /^(?: {8})?uses: Swatinem\/rust-cache@/m.test(step))
+    .filter(step => /^(?: {8})?uses: Swatinem\/rust-cache@/im.test(step))
     .map((step) => {
       const inputs = step.match(/^(?: {8})?with:\n((?: {10}.*\n| *(?:#.*)?\n)*)/m)?.[1] ?? '';
       return [...inputs.matchAll(/^ {10}prefix-key: (.+)$/gm)].map(match => match[1]);
@@ -248,7 +248,7 @@ test('every Rust cache is keyed by the profiles its dependencies were compiled w
   const manifest = readFileSync(join(dirname(process.argv[2]), '..', '..', 'Cargo.toml'), 'utf8');
   const expected = `v0-rust-profiles-${profileDigest(manifest)}`;
   const prefixes = cachePrefixes(workflow);
-  assert.equal(prefixes.length, [...workflow.matchAll(/Swatinem\/rust-cache@/g)].length,
+  assert.equal(prefixes.length, [...workflow.matchAll(/Swatinem\/rust-cache@/gi)].length,
     'every mention of the cache action is a step this test reads');
   assert.ok(prefixes.length > 0, 'the workflow restores Rust caches');
   for (const declared of prefixes) {
@@ -259,7 +259,9 @@ test('every Rust cache is keyed by the profiles its dependencies were compiled w
     step('name: cache\n        ', '        with:\n          save-if: never\n'),
     step('', '        with:\n          save-if: never\n        env:\n          prefix-key: p\n'),
     step('', '        with:\n          save-if: never\n          # why\n          prefix-key: p\n'),
-  ].join('')), [[], [], ['p']], 'a named step is read, and a prefix outside `with` is not one');
+    // GitHub resolves the action's owner and name without regard to case.
+    step('', '        with:\n          prefix-key: q\n').replace('Swatinem', 'swatinem'),
+  ].join('')), [[], [], ['p'], ['q']], 'a named step is read, and a prefix outside `with` is not one');
 
   const base = '[profile.dev]\ndebug = 1\n';
   for (const [same, why] of [
