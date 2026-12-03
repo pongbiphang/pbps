@@ -2084,6 +2084,334 @@ mod inline_binding_floor {
         require_each(&changes, &evidence, &compiled, &required);
     }
 
+    /// The addition of an exclusion constraint `x` to the table `app.v`.
+    fn exclusion(definition: serde_json::Value) -> Change {
+        Change::Constraint(ConstraintChange::SetExclusion {
+            table: "app.v".parse().unwrap(),
+            name: "x".into(),
+            from: None,
+            to: Some(Box::new(serde_json::from_value(definition).unwrap())),
+            rehearsal: None,
+        })
+    }
+
+    fn index_x() -> Surface {
+        Surface::Index {
+            table: "app.v".parse().unwrap(),
+            name: "x".into(),
+        }
+    }
+
+    /// A plan that creates a table and makes one addition under `surface`,
+    /// with a record its own transition installs. The resolution of that
+    /// surface is sealed only where `resolved` says the plan has one to seal.
+    fn added(
+        addition: Change,
+        surface: &Surface,
+        resolved: bool,
+    ) -> (ChangeSet, ResolverEvidence, InputManifest) {
+        let (mut changes, mut evidence, compiled) = plain_table();
+        let table: TableName = "app.v".parse().unwrap();
+        changes.changes.push(PlannedChange::new(addition));
+        let root = compiled
+            .prerequisites()
+            .iter()
+            .find(|p| p.ownership == ObjectOwnership::Surface(Surface::Table(table.clone())))
+            .unwrap()
+            .object
+            .clone();
+        let object = ObjectIdentity {
+            class: "fixture-added".into(),
+            name: vec!["x".into()],
+            signature: vec![root],
+        };
+        let mut records = compiled.prerequisites().to_vec();
+        records.push(Prerequisite {
+            object: object.clone(),
+            ownership: ObjectOwnership::Surface(surface.clone()),
+            canonicalization: "fixture-v1".into(),
+            properties: "de".repeat(32),
+            bindings: vec![],
+        });
+        records.sort_by(|a, b| a.object.cmp(&b.object));
+        let mut compiled = serde_json::to_value(&compiled).unwrap();
+        compiled["prerequisites"] = serde_json::to_value(records).unwrap();
+        let compiled: InputManifest = serde_json::from_value(compiled).unwrap();
+        evidence.transitions.push(ObjectTransition {
+            references: BTreeSet::new(),
+            surface: surface.clone(),
+            before: BTreeSet::new(),
+            after: BTreeSet::from([object.clone()]),
+        });
+        evidence
+            .transitions
+            .sort_by(|a, b| a.surface.cmp(&b.surface));
+        if resolved {
+            evidence.surfaces.push(SurfaceResolution {
+                surface: surface.clone(),
+                current: None,
+                desired: Some(BoundSurface {
+                    object,
+                    bindings: vec![],
+                    managed_inputs: BTreeSet::new(),
+                }),
+            });
+            evidence.surfaces.sort_by(|a, b| a.surface.cmp(&b.surface));
+        }
+        evidence.after = evidence
+            .before
+            .project(&changes, &compiled, &evidence.transitions)
+            .unwrap();
+        evidence.ordering = OrderingProof::new(&changes, BTreeSet::new()).unwrap();
+        (changes, evidence, compiled)
+    }
+
+    /// [`added`] where the target already holds an object under the name and
+    /// `removal` takes it away first: the surface has an opening observation,
+    /// and the desired one of what it adds.
+    fn replaced(
+        removal: Change,
+        addition: Change,
+        surface: &Surface,
+    ) -> (ChangeSet, ResolverEvidence, InputManifest) {
+        let (mut changes, mut evidence, compiled) = added(addition, surface, true);
+        changes.changes.insert(1, PlannedChange::new(removal));
+        let at = evidence
+            .surfaces
+            .iter()
+            .position(|s| &s.surface == surface)
+            .unwrap();
+        let mut old = evidence.surfaces[at].desired.clone().unwrap();
+        old.object.class = "fixture-replaced".into();
+        let mut records = evidence.before.prerequisites().to_vec();
+        records.push(Prerequisite {
+            object: old.object.clone(),
+            ownership: ObjectOwnership::Surface(surface.clone()),
+            canonicalization: "fixture-v1".into(),
+            properties: "ab".repeat(32),
+            bindings: vec![],
+        });
+        records.sort_by(|a, b| a.object.cmp(&b.object));
+        let mut before = serde_json::to_value(&evidence.before).unwrap();
+        before["prerequisites"] = serde_json::to_value(records).unwrap();
+        evidence.before = serde_json::from_value(before).unwrap();
+        evidence
+            .transitions
+            .iter_mut()
+            .find(|t| &t.surface == surface)
+            .unwrap()
+            .before
+            .insert(old.object.clone());
+        evidence.surfaces[at].current = Some(old);
+        evidence.after = evidence
+            .before
+            .project(&changes, &compiled, &evidence.transitions)
+            .unwrap();
+        evidence.ordering = OrderingProof::new(&changes, BTreeSet::new()).unwrap();
+        (changes, evidence, compiled)
+    }
+
+    /// An earlier build named a surface it had only a removal to observe
+    /// under, so the name alone is no verdict for what the plan adds there.
+    /// A verdict that binds nothing is still one.
+    #[test]
+    fn an_addition_is_not_admitted_on_the_observation_of_what_it_replaces() {
+        let table: TableName = "app.v".parse().unwrap();
+        let expression = || {
+            let keys = serde_json::json!(
+                [{"key": {"expression": "n + 1", "descending": false}, "operator": "="}]
+            );
+            serde_json::json!({"method": "btree", "keys": keys})
+        };
+        let drop_index = || {
+            Change::Index(IndexChange::DropIndex {
+                table: table.clone(),
+                name: "x".into(),
+            })
+        };
+        let index: crate::Index = serde_json::from_value(serde_json::json!(
+            {"columns": [{"expression": "n + 1", "descending": false}], "unique": false}
+        ))
+        .unwrap();
+        let cases = [
+            (drop_index(), exclusion(expression()), index_x()),
+            (
+                drop_index(),
+                Change::Index(IndexChange::AddIndex {
+                    table: table.clone(),
+                    name: "x".into(),
+                    index: Box::new(index),
+                    clustered: false,
+                    rehearsal: None,
+                }),
+                index_x(),
+            ),
+            (
+                Change::Constraint(ConstraintChange::DropCheck {
+                    table: table.clone(),
+                    name: "x".into(),
+                }),
+                Change::Constraint(ConstraintChange::AddCheck {
+                    table: table.clone(),
+                    name: "x".into(),
+                    constraint: serde_json::from_value(serde_json::json!({"expression": "n > 0"}))
+                        .unwrap(),
+                }),
+                Surface::Check {
+                    table: table.clone(),
+                    name: "x".into(),
+                },
+            ),
+        ];
+        for (removal, addition, surface) in cases {
+            let (changes, evidence, compiled) = replaced(removal, addition, &surface);
+            let plan = roundtrip(&changes, &evidence, &compiled);
+            let at = evidence
+                .surfaces
+                .iter()
+                .position(|s| s.surface == surface)
+                .unwrap();
+            assert_eq!(
+                evidence.surfaces[at].desired.as_ref().unwrap().bindings,
+                vec![]
+            );
+            let mut bound = evidence.clone();
+            let desired = bound.surfaces[at].desired.as_mut().unwrap();
+            let target = desired.object.signature[0].clone();
+            desired.bindings.push(crate::resolver::Binding {
+                node: "fixture".into(),
+                path: vec![],
+                target,
+            });
+            roundtrip(&changes, &bound, &compiled);
+
+            let mut opening = evidence.clone();
+            opening.surfaces[at].desired = None;
+            // The new record stays installed by its transition, so only the
+            // missing verdict is wrong.
+            assert_eq!(
+                construct(&changes, &opening, &compiled),
+                Err(EvidenceError::Incomplete),
+                "constructor accepted {surface:?} on its opening observation"
+            );
+            let mut unread = plan;
+            unread.analysis = PlanAnalysis::Resolved(Box::new(opening));
+            let decoded: SavedPlan =
+                serde_json::from_str(&serde_json::to_string(&unread).unwrap()).unwrap();
+            assert_eq!(
+                decoded.validate_analysis(),
+                Err(EvidenceError::Incomplete),
+                "reader accepted {surface:?} on its opening observation"
+            );
+        }
+    }
+
+    /// A renamed column whose default changes and binds what it did is not
+    /// rebuilt, so its release is spelled at the final name while the opening
+    /// observation stays under the old one. A removal is held to the name
+    /// alone, or this plan would be refused.
+    #[test]
+    fn a_removal_spelled_at_the_final_name_is_admitted_with_its_opening_name_observed() {
+        let table: TableName = "app.v".parse().unwrap();
+        let (mut changes, mut evidence, mut compiled) = rename_endpoints(true);
+        let rename = evidence.transitions[0].clone();
+        let mut defaults = Vec::new();
+        for (manifest, owner, column) in [
+            (&mut evidence.before, &rename.before, "n"),
+            (&mut compiled, &rename.after, "m"),
+        ] {
+            let object = ObjectIdentity {
+                class: "fixture-default".into(),
+                name: vec![column.into()],
+                signature: vec![owner.iter().next().unwrap().clone()],
+            };
+            let mut records = manifest.prerequisites().to_vec();
+            records.push(Prerequisite {
+                object: object.clone(),
+                ownership: ObjectOwnership::Surface(Surface::Default(table.column(column))),
+                canonicalization: "fixture-v1".into(),
+                properties: "ab".repeat(32),
+                bindings: vec![],
+            });
+            records.sort_by(|a, b| a.object.cmp(&b.object));
+            let mut json = serde_json::to_value(&*manifest).unwrap();
+            json["prerequisites"] = serde_json::to_value(records).unwrap();
+            *manifest = serde_json::from_value(json).unwrap();
+            defaults.push(BoundSurface {
+                object,
+                bindings: vec![],
+                managed_inputs: BTreeSet::new(),
+            });
+        }
+        evidence.transitions[0]
+            .before
+            .insert(defaults[0].object.clone());
+        evidence.transitions[0]
+            .after
+            .insert(defaults[1].object.clone());
+        for (from, to) in [(Some("1"), None), (None, Some("2"))] {
+            changes.changes.push(PlannedChange::new(Change::Column(
+                ColumnChange::AlterColumnDefault {
+                    uid: "c_000000".parse().unwrap(),
+                    column: table.column("m"),
+                    from: from.map(String::from),
+                    to: to.map(String::from),
+                },
+            )));
+        }
+        evidence.surfaces = vec![
+            SurfaceResolution {
+                surface: Surface::Default(table.column("m")),
+                current: None,
+                desired: Some(defaults[1].clone()),
+            },
+            SurfaceResolution {
+                surface: Surface::Default(table.column("n")),
+                current: Some(defaults[0].clone()),
+                desired: None,
+            },
+        ];
+        evidence.after = evidence
+            .before
+            .project(&changes, &compiled, &evidence.transitions)
+            .unwrap();
+        evidence.ordering = OrderingProof::new(&changes, BTreeSet::new()).unwrap();
+        roundtrip(&changes, &evidence, &compiled);
+
+        // The removal is still held to the name: unnamed, it is refused.
+        let release = ChangeSet {
+            changes: changes.changes[..2].to_vec(),
+        };
+        let mut unnamed = evidence;
+        unnamed.surfaces.remove(0);
+        unnamed.ordering = OrderingProof::new(&release, BTreeSet::new()).unwrap();
+        assert_eq!(unnamed.validate(&release), Err(EvidenceError::Incomplete));
+    }
+
+    #[test]
+    fn an_added_exclusion_with_an_expression_requires_its_index_resolution() {
+        let column = serde_json::json!(
+            {"key": {"name": "n", "descending": false}, "operator": "="}
+        );
+        let expression = serde_json::json!(
+            {"key": {"expression": "n + 1", "descending": false}, "operator": "="}
+        );
+        for definition in [
+            serde_json::json!({"method": "btree", "keys": [column, expression]}),
+            serde_json::json!({"method": "btree", "keys": [column], "filter": "n > 0"}),
+        ] {
+            let (changes, evidence, compiled) = added(exclusion(definition), &index_x(), true);
+            require_each(&changes, &evidence, &compiled, &[index_x()]);
+        }
+        // Over columns alone it binds nothing its declaration wrote.
+        let (changes, evidence, compiled) = added(
+            exclusion(serde_json::json!({"method": "btree", "keys": [column]})),
+            &index_x(),
+            false,
+        );
+        roundtrip(&changes, &evidence, &compiled);
+    }
+
     #[test]
     fn nonbinding_and_ordinary_plans_do_not_acquire_inline_resolution_requirements() {
         let (changes, mut evidence, compiled) = plain_table();

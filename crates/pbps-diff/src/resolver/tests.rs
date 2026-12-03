@@ -1941,6 +1941,921 @@ mod generated_surface_coverage {
         }
     }
 
+    /// An exclusion the evidence rebinds is replaced as the differ replaces
+    /// one: its drop before the routine it lets go of is dropped, its add after
+    /// the routine it now binds is created, and no `ALTER INDEX` for storage
+    /// parameters the add already carries. Where the name held an index before,
+    /// the teardown is the index's, and the ordinary plan's own changes are not
+    /// stated twice. Negative: the same binding rebuilds nothing (DEC-3154.1).
+    #[test]
+    fn a_rebound_exclusion_is_replaced_between_what_it_lets_go_of_and_what_it_binds() {
+        let (old, module) = routine();
+        let new: pbps_model::ModuleId = "app.g(integer)".parse().unwrap();
+        let t: pbps_model::TableName = "app.t".parse().unwrap();
+        let exclusion = |fillfactor: &str| -> pbps_model::ExclusionConstraint {
+            serde_json::from_value(serde_json::json!({
+                "method": "btree",
+                "keys": [{
+                    "key": {"expression": "app.f(a)", "descending": false},
+                    "operator": "="
+                }],
+                "storage_parameters": {"fillfactor": fillfactor}
+            }))
+            .unwrap()
+        };
+        let index: pbps_model::Index = serde_json::from_value(serde_json::json!({
+            "columns": [{"expression": "app.f(a)", "descending": false}],
+            "unique": false
+        }))
+        .unwrap();
+        let with = |held: Option<&str>| {
+            let mut table = table(None);
+            match held {
+                Some(fillfactor) => {
+                    table.exclude.insert("x".into(), exclusion(fillfactor));
+                }
+                None => {
+                    table.indexes.insert("x".into(), index.clone());
+                }
+            }
+            table
+        };
+        let surface = Surface::Index {
+            table: t.clone(),
+            name: "x".into(),
+        };
+        let observed =
+            |binds: &Surface, to: &str| bound("pg_index", "app.x", std::slice::from_ref(binds), to);
+        let standing = |name: &str| Some(bound("pg_proc", name, &[], "int4in"));
+        // Only the steps the case is about are named.
+        #[allow(clippy::wildcard_enum_match_arm)]
+        let half = |c: &Change| match c {
+            Change::Constraint(ConstraintChange::SetExclusion { to: None, .. }) => Some("-x"),
+            Change::Constraint(ConstraintChange::SetExclusion { to: Some(_), .. }) => Some("+x"),
+            Change::Index(IndexChange::DropIndex { .. }) => Some("-ix"),
+            Change::Index(IndexChange::AddIndex { .. }) => Some("+ix"),
+            Change::Index(IndexChange::SetIndexStorageParameters { .. }) => Some("set"),
+            Change::Module(ModuleChange::DropModule { .. }) => Some("-f"),
+            Change::Module(ModuleChange::CreateModule { .. }) => Some("+g"),
+            _ => None,
+        };
+        for (before, after, expected) in [
+            (Some("90"), Some("80"), ["-x", "+x"]),
+            (None, Some("80"), ["-ix", "+x"]),
+        ] {
+            let mut base = Schema::default();
+            base.modules.insert(old.clone(), module.clone());
+            base.tables.insert(t.clone(), with(before));
+            let mut desired = Schema::default();
+            desired.modules.insert(new.clone(), module.clone());
+            desired.tables.insert(t.clone(), with(after));
+            let ordered = sided(
+                &base,
+                &desired,
+                &[
+                    SurfaceResolution {
+                        surface: surface.clone(),
+                        current: Some(observed(&Surface::Module(old.clone()), "f")),
+                        desired: Some(observed(&Surface::Module(new.clone()), "g")),
+                    },
+                    SurfaceResolution {
+                        surface: Surface::Module(old.clone()),
+                        current: standing("app.f"),
+                        desired: None,
+                    },
+                    SurfaceResolution {
+                        surface: Surface::Module(new.clone()),
+                        current: None,
+                        desired: standing("app.g"),
+                    },
+                ],
+            );
+            ordered.proof.validate(&ordered.changes).unwrap();
+            let steps: Vec<_> = ordered
+                .changes
+                .changes
+                .iter()
+                .filter_map(|p| half(&p.change))
+                .collect();
+            let position = |step: &str| {
+                let found: Vec<_> = (0..steps.len()).filter(|i| steps[*i] == step).collect();
+                assert_eq!(found.len(), 1, "{step} once in {steps:?}");
+                found[0]
+            };
+            let [teardown, restore] = expected;
+            assert!(position(teardown) < position("-f"), "{steps:?}");
+            assert!(position("+g") < position(restore), "{steps:?}");
+            assert_eq!(steps.len(), 4, "{steps:?}");
+        }
+        // Nothing moved: the exclusion stands.
+        let mut base = Schema::default();
+        base.modules.insert(old.clone(), module.clone());
+        base.tables.insert(t.clone(), with(Some("90")));
+        let kept = SurfaceResolution {
+            surface: surface.clone(),
+            current: Some(observed(&Surface::Module(old.clone()), "f")),
+            desired: Some(observed(&Surface::Module(old.clone()), "f")),
+        };
+        let function = SurfaceResolution {
+            surface: Surface::Module(old.clone()),
+            current: standing("app.f"),
+            desired: standing("app.f"),
+        };
+        let ordered = sided(&base, &base.clone(), &[kept, function]);
+        assert!(
+            ordered.changes.changes.is_empty(),
+            "{:?}",
+            ordered.changes.changes
+        );
+        // A renamed table whose exclusion the declarations also restate: the
+        // rebinding's drop, under the opening name, is the only one.
+        let renamed: pbps_model::TableName = "app.u".parse().unwrap();
+        let mut edited = exclusion("90");
+        edited.filter = Some("a > 0".into());
+        let mut desired = base.clone();
+        let mut moved = desired.tables.remove(&t).unwrap();
+        moved.exclude.insert("x".into(), edited);
+        desired.tables.insert(renamed.clone(), moved);
+        let before_ids = ids(&base, &IdsFile::default());
+        let mut after_ids = before_ids.clone();
+        after_ids.rename_table(&t, &renamed);
+        let side = |table: &pbps_model::TableName| Surface::Index {
+            table: table.clone(),
+            name: "x".into(),
+        };
+        let binding = |to: &str| Some(observed(&Surface::Module(old.clone()), to));
+        let ordered = super::plan(
+            crate::Side {
+                schema: &base,
+                ids: &before_ids,
+            },
+            crate::Side {
+                schema: &desired,
+                ids: &after_ids,
+            },
+            &Hints::default(),
+            &[
+                SurfaceResolution {
+                    surface: side(&t),
+                    current: binding("f"),
+                    desired: None,
+                },
+                SurfaceResolution {
+                    surface: side(&renamed),
+                    current: None,
+                    desired: binding("g"),
+                },
+                SurfaceResolution {
+                    surface: Surface::Module(old.clone()),
+                    current: standing("app.f"),
+                    desired: standing("app.f"),
+                },
+            ],
+            &pbps_dialect::MinimalDialect,
+        )
+        .unwrap();
+        ordered.proof.validate(&ordered.changes).unwrap();
+        let steps: Vec<_> = ordered
+            .changes
+            .changes
+            .iter()
+            .map(|p| match (&p.change, half(&p.change)) {
+                (Change::Constraint(ConstraintChange::SetExclusion { table, .. }), Some(half)) => {
+                    format!("{half} {}", table.shown())
+                }
+                (Change::Table(TableChange::RenameTable { .. }), _) => "rename".to_owned(),
+                _ => format!("{:?}", p.change),
+            })
+            .collect();
+        assert_eq!(steps, ["-x app.t", "rename", "+x app.u"]);
+    }
+
+    /// A column renamed under an exclusion's plain key spells the differ's
+    /// drop with the new name, which the rebinding's drop under the opening
+    /// definition does not equal: the constraint is still dropped once. Another
+    /// exclusion's own drop is the plan's (DEC-3154.1).
+    #[test]
+    #[allow(clippy::wildcard_enum_match_arm)]
+    fn an_exclusion_over_a_renamed_column_is_dropped_once_when_it_is_rebound() {
+        let (old, module) = routine();
+        let t: pbps_model::TableName = "app.t".parse().unwrap();
+        let exclusion =
+            |keys: serde_json::Value, filter: Option<&str>| -> pbps_model::ExclusionConstraint {
+                let mut value = serde_json::json!({"method": "btree", "keys": keys});
+                if let Some(filter) = filter {
+                    value["filter"] = filter.into();
+                }
+                serde_json::from_value(value).unwrap()
+            };
+        let plain = |name: &str| serde_json::json!({"key": {"name": name, "descending": false}, "operator": "="});
+        let call = serde_json::json!(
+            {"key": {"expression": "app.f(a)", "descending": false}, "operator": "="}
+        );
+        let side = |column: &str, filter: Option<&str>| {
+            let mut held = table(None);
+            held.columns
+                .insert(column.into(), Column::new("int".parse().unwrap()));
+            held.exclude.insert(
+                "x".into(),
+                exclusion(serde_json::json!([plain(column), call]), filter),
+            );
+            // Replaced by the declarations alone, and no surface: another
+            // method over a plain column.
+            let mut other = exclusion(serde_json::json!([plain("a")]), None);
+            if filter.is_some() {
+                other.method = pbps_model::IndexMethod::Gist;
+            }
+            held.exclude.insert("y".into(), other);
+            let mut schema = Schema::default();
+            schema.modules.insert(old.clone(), module.clone());
+            schema.tables.insert(t.clone(), held);
+            schema
+        };
+        let (base, desired) = (side("k", None), side("k2", Some("a > 0")));
+        let before_ids = ids(&base, &IdsFile::default());
+        let mut after_ids = before_ids.clone();
+        let uid = before_ids.column_uid(&t.column("k")).unwrap();
+        after_ids.columns.get_mut(uid).unwrap().name = "k2".into();
+        let function = Surface::Module(old.clone());
+        let observed = |to: &str| {
+            Some(bound(
+                "pg_index",
+                "app.x",
+                std::slice::from_ref(&function),
+                to,
+            ))
+        };
+        let standing = Some(bound("pg_proc", "app.f", &[], "int4in"));
+        let ordered = super::plan(
+            crate::Side {
+                schema: &base,
+                ids: &before_ids,
+            },
+            crate::Side {
+                schema: &desired,
+                ids: &after_ids,
+            },
+            &Hints::default(),
+            &[
+                SurfaceResolution {
+                    surface: Surface::Index {
+                        table: t.clone(),
+                        name: "x".into(),
+                    },
+                    current: observed("f"),
+                    desired: observed("g"),
+                },
+                SurfaceResolution {
+                    surface: function.clone(),
+                    current: standing.clone(),
+                    desired: standing,
+                },
+            ],
+            &pbps_dialect::MinimalDialect,
+        )
+        .unwrap();
+        ordered.proof.validate(&ordered.changes).unwrap();
+        let mut halves: Vec<_> = ordered
+            .changes
+            .changes
+            .iter()
+            .filter_map(|p| match &p.change {
+                Change::Constraint(ConstraintChange::SetExclusion { name, to, .. }) => {
+                    Some((name.raw().to_owned(), to.is_some()))
+                }
+                _ => None,
+            })
+            .collect();
+        halves.sort();
+        let once = |name: &str| [(name.to_owned(), false), (name.to_owned(), true)];
+        assert_eq!(halves, [once("x"), once("y")].concat());
+    }
+
+    /// The differ's addition may carry a rehearsal's record, which the
+    /// rebinding's does not: the addition is stated once and keeps it. The same
+    /// name on another table is another object, added beside it (DEC-3154.1).
+    #[test]
+    #[allow(clippy::wildcard_enum_match_arm)]
+    fn a_rebuilt_addition_that_carries_a_rehearsal_record_is_stated_once() {
+        let t: pbps_model::TableName = "app.t".parse().unwrap();
+        let other: pbps_model::TableName = "app.u".parse().unwrap();
+        let exclusion: pbps_model::ExclusionConstraint =
+            serde_json::from_value(serde_json::json!({
+                "method": "btree",
+                "keys": [{"key": {"expression": "app.f(a)", "descending": false}, "operator": "="}]
+            }))
+            .unwrap();
+        let index: pbps_model::Index = serde_json::from_value(serde_json::json!({
+            "columns": [{"expression": "app.f(a)", "descending": false}],
+            "unique": false
+        }))
+        .unwrap();
+        let mut held = table(None);
+        held.exclude.insert("x".into(), exclusion.clone());
+        held.indexes.insert("i".into(), index.clone());
+        let mut schema = Schema::default();
+        schema.tables.insert(t.clone(), held.clone());
+        schema.tables.insert(other.clone(), held);
+        let identities = ids(&schema, &IdsFile::default());
+        let record = Some(Box::new(pbps_model::adoption::AdditionRehearsal {
+            partitions: Vec::new(),
+        }));
+        let additions = |table: &pbps_model::TableName| {
+            [
+                Change::Constraint(ConstraintChange::SetExclusion {
+                    table: table.clone(),
+                    name: "x".into(),
+                    from: None,
+                    to: Some(Box::new(exclusion.clone())),
+                    rehearsal: record.clone(),
+                }),
+                Change::Index(IndexChange::AddIndex {
+                    table: table.clone(),
+                    name: "i".into(),
+                    clustered: false,
+                    index: Box::new(index.clone()),
+                    rehearsal: record.clone(),
+                }),
+            ]
+        };
+        for (stated_on, kept_record) in [(&t, true), (&other, false)] {
+            let ordinary = ChangeSet {
+                changes: additions(stated_on)
+                    .into_iter()
+                    .map(PlannedChange::new)
+                    .collect(),
+            };
+            let rebuilds = ["x", "i"]
+                .map(|name| Surface::Index {
+                    table: t.clone(),
+                    name: name.into(),
+                })
+                .into();
+            let prepared = super::super::prepare::changes(
+                &ordinary,
+                &schema,
+                &schema,
+                &identities,
+                &identities,
+                &rebuilds,
+                &Hints::default(),
+                &pbps_dialect::MinimalDialect,
+            )
+            .unwrap()
+            .changes;
+            let on_t: Vec<_> = prepared
+                .changes
+                .iter()
+                .filter_map(|p| match &p.change {
+                    Change::Constraint(ConstraintChange::SetExclusion {
+                        table,
+                        to: Some(_),
+                        rehearsal,
+                        ..
+                    })
+                    | Change::Index(IndexChange::AddIndex {
+                        table, rehearsal, ..
+                    }) if *table == t => Some(rehearsal.is_some()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(on_t, [kept_record; 2], "{:?}", prepared.changes);
+        }
+    }
+
+    /// The three objects of a table whose rebuild is a drop and an add under a
+    /// table's name and their own.
+    #[derive(Debug, Clone, Copy)]
+    enum Held {
+        Exclusion,
+        Index,
+        Check,
+    }
+
+    impl Held {
+        const ALL: [Self; 3] = [Self::Exclusion, Self::Index, Self::Check];
+
+        fn table(self, holds: bool) -> Table {
+            let mut held = table(None);
+            if !holds {
+                return held;
+            }
+            match self {
+                Self::Exclusion => {
+                    held.exclude.insert(
+                        "x".into(),
+                        serde_json::from_value(serde_json::json!({
+                            "method": "btree",
+                            "keys": [{
+                                "key": {"expression": "app.f(a)", "descending": false},
+                                "operator": "="
+                            }]
+                        }))
+                        .unwrap(),
+                    );
+                }
+                Self::Index => {
+                    held.indexes.insert(
+                        "x".into(),
+                        serde_json::from_value(serde_json::json!({
+                            "columns": [{"expression": "app.f(a)", "descending": false}],
+                            "unique": false
+                        }))
+                        .unwrap(),
+                    );
+                }
+                Self::Check => {
+                    held.checks.insert(
+                        "x".into(),
+                        pbps_model::CheckConstraint {
+                            expression: "app.f(a) > 0".into(),
+                        },
+                    );
+                }
+            }
+            held
+        }
+
+        fn surface(self, table: &str) -> Surface {
+            let table: pbps_model::TableName = table.parse().unwrap();
+            match self {
+                Self::Exclusion | Self::Index => Surface::Index {
+                    table,
+                    name: "x".into(),
+                },
+                Self::Check => Surface::Check {
+                    table,
+                    name: "x".into(),
+                },
+            }
+        }
+    }
+
+    /// The teardowns and the additions of `x`, each named by the table it is
+    /// spelled on. A new table's own `CREATE` may hold the addition.
+    #[allow(clippy::wildcard_enum_match_arm)]
+    fn teardowns_and_additions(changes: &ChangeSet) -> (Vec<String>, Vec<String>) {
+        let (mut down, mut up) = (Vec::new(), Vec::new());
+        for planned in &changes.changes {
+            match &planned.change {
+                Change::Constraint(
+                    ConstraintChange::SetExclusion {
+                        table, to: None, ..
+                    }
+                    | ConstraintChange::DropCheck { table, .. },
+                )
+                | Change::Index(IndexChange::DropIndex { table, .. }) => {
+                    down.push(table.shown().to_string())
+                }
+                Change::Constraint(
+                    ConstraintChange::SetExclusion {
+                        table, to: Some(_), ..
+                    }
+                    | ConstraintChange::AddCheck { table, .. },
+                )
+                | Change::Index(IndexChange::AddIndex { table, .. }) => {
+                    up.push(table.shown().to_string())
+                }
+                Change::Table(TableChange::CreateTable { name, table, .. })
+                    if table.exclude.contains_key("x") =>
+                {
+                    up.push(name.shown().to_string())
+                }
+                _ => {}
+            }
+        }
+        (down, up)
+    }
+
+    /// Plans `x` over a base of `app.a` and `app.b`, with an overload arriving
+    /// that every desired `x` may bind. `observed` names each `x` surface with
+    /// what it binds before and after: the old routine or the new one.
+    fn plan_over_moves(
+        kind: Held,
+        holds: [bool; 2],
+        desired_tables: &[(&str, bool)],
+        identities: impl Fn(&Schema, &IdsFile) -> IdsFile,
+        observed: &[(&str, Option<&str>, Option<&str>)],
+    ) -> ChangeSet {
+        let (old, module) = routine();
+        let new: pbps_model::ModuleId = "app.g(integer)".parse().unwrap();
+        let mut base = Schema::default();
+        base.modules.insert(old.clone(), module.clone());
+        for (name, holds) in ["app.a", "app.b"].into_iter().zip(holds) {
+            base.tables.insert(name.parse().unwrap(), kind.table(holds));
+        }
+        let mut desired = Schema::default();
+        desired.modules.insert(old.clone(), module.clone());
+        desired.modules.insert(new.clone(), module);
+        for (name, holds) in desired_tables {
+            desired
+                .tables
+                .insert(name.parse().unwrap(), kind.table(*holds));
+        }
+        let before_ids = ids(&base, &IdsFile::default());
+        let after_ids = identities(&desired, &before_ids);
+        let binding = |to: &str| {
+            let input = if to == "f" { &old } else { &new };
+            bound("pg_index", "app.x", &[Surface::Module(input.clone())], to)
+        };
+        let standing = |name: &str| Some(bound("pg_proc", name, &[], "int4in"));
+        let mut observations: Vec<_> = observed
+            .iter()
+            .map(|(table, current, desired)| SurfaceResolution {
+                surface: kind.surface(table),
+                current: current.map(binding),
+                desired: desired.map(binding),
+            })
+            .collect();
+        observations.push(SurfaceResolution {
+            surface: Surface::Module(old.clone()),
+            current: standing("app.f"),
+            desired: standing("app.f"),
+        });
+        observations.push(SurfaceResolution {
+            surface: Surface::Module(new.clone()),
+            current: None,
+            desired: standing("app.g"),
+        });
+        let ordered = super::plan(
+            crate::Side {
+                schema: &base,
+                ids: &before_ids,
+            },
+            crate::Side {
+                schema: &desired,
+                ids: &after_ids,
+            },
+            &Hints::default(),
+            &observations,
+            &pbps_dialect::MinimalDialect,
+        )
+        .unwrap();
+        ordered.proof.validate(&ordered.changes).unwrap();
+        ChangeSet {
+            changes: ordered.changes.changes.clone(),
+        }
+    }
+
+    /// `app.a` is dropped with its `x`.
+    fn without_a(before: &IdsFile) -> IdsFile {
+        let a: pbps_model::TableName = "app.a".parse().unwrap();
+        let mut after = before.clone();
+        after.tables.retain(|_, table| *table != a);
+        after.columns.retain(|_, column| column.table != a);
+        after
+    }
+
+    /// A dropped table's name that another table takes, renamed or new, pairs
+    /// the two `x` observations by spelling. That table never held the old
+    /// object, which goes with its table: nothing is torn down, and the new one
+    /// is added once. Negative: one table kept under its identity, renamed or
+    /// not, has its rebound `x` torn down and put back (DEC-3154.1).
+    #[test]
+    fn a_dropped_tables_object_is_not_torn_down_on_the_table_that_takes_its_name() {
+        let a: pbps_model::TableName = "app.a".parse().unwrap();
+        let b: pbps_model::TableName = "app.b".parse().unwrap();
+        let rebound = [("app.a", Some("f"), Some("g"))];
+        for kind in Held::ALL {
+            let renamed = plan_over_moves(
+                kind,
+                [true, false],
+                &[("app.a", true)],
+                |_, before| {
+                    let mut after = without_a(before);
+                    after.rename_table(&b, &a);
+                    after
+                },
+                &rebound,
+            );
+            let new = plan_over_moves(
+                kind,
+                [true, false],
+                &[("app.a", true), ("app.b", false)],
+                |desired, before| ids(desired, &without_a(before)),
+                &rebound,
+            );
+            for changes in [renamed, new] {
+                let (down, up) = teardowns_and_additions(&changes);
+                assert!(down.is_empty(), "{kind:?}: {:?}", changes.changes);
+                assert_eq!(up, ["app.a"], "{kind:?}: {:?}", changes.changes);
+            }
+            let kept = plan_over_moves(
+                kind,
+                [true, false],
+                &[("app.a", true), ("app.b", false)],
+                |_, before| before.clone(),
+                &rebound,
+            );
+            let (down, up) = teardowns_and_additions(&kept);
+            assert_eq!((down, up), (vec!["app.a".into()], vec!["app.a".into()]));
+            let moved = plan_over_moves(
+                kind,
+                [true, false],
+                &[("app.c", true), ("app.b", false)],
+                |_, before| {
+                    let mut after = before.clone();
+                    after.rename_table(&a, &"app.c".parse().unwrap());
+                    after
+                },
+                // The base spelling is the removal's, and the final one the
+                // creation's.
+                &[("app.a", Some("f"), None), ("app.c", None, Some("g"))],
+            );
+            let (down, up) = teardowns_and_additions(&moved);
+            assert_eq!(
+                (down, up),
+                (vec!["app.a".into()], vec!["app.c".into()]),
+                "{kind:?}: {:?}",
+                moved.changes
+            );
+        }
+    }
+
+    /// The surviving table's own check of the same name is not rebuilt because
+    /// the dropped table's bound something else. Negative: its own binding
+    /// moving still rebuilds it, off its opening name (DEC-3154.1).
+    #[test]
+    fn a_dropped_tables_binding_does_not_rebuild_the_survivors_own_check() {
+        let a: pbps_model::TableName = "app.a".parse().unwrap();
+        let b: pbps_model::TableName = "app.b".parse().unwrap();
+        for (own, expected) in [
+            ("f", (Vec::<String>::new(), Vec::<String>::new())),
+            ("g", (vec!["app.b".into()], vec!["app.a".into()])),
+        ] {
+            let changes = plan_over_moves(
+                Held::Check,
+                [true, true],
+                &[("app.a", true)],
+                |_, before| {
+                    let mut after = without_a(before);
+                    after.rename_table(&b, &a);
+                    after
+                },
+                &[
+                    // The dropped table's binding before, the survivor's after.
+                    ("app.a", Some("g"), Some(own)),
+                    ("app.b", Some("f"), None),
+                ],
+            );
+            assert_eq!(
+                teardowns_and_additions(&changes),
+                expected,
+                "{:?}",
+                changes.changes
+            );
+        }
+    }
+
+    /// A name that leaves one kept table for another, while the first takes a
+    /// third name, relocates the removal onto a table that never held it. The
+    /// plan's own drop and add are the only ones (DEC-3154.1).
+    #[test]
+    fn a_name_that_moves_between_kept_tables_is_dropped_and_added_once() {
+        let a: pbps_model::TableName = "app.a".parse().unwrap();
+        let b: pbps_model::TableName = "app.b".parse().unwrap();
+        let old: pbps_model::TableName = "app.old".parse().unwrap();
+        for kind in Held::ALL {
+            let changes = plan_over_moves(
+                kind,
+                [false, true],
+                &[("app.a", false), ("app.old", true)],
+                |_, before| {
+                    let mut after = before.clone();
+                    after.rename_table(&a, &old);
+                    after.rename_table(&b, &a);
+                    // A dropped exclusion needs a human's record of it.
+                    if let Some(was) = kind.table(true).exclude.get("x") {
+                        let uid = before.table_uid(&b).unwrap().clone();
+                        after.exclusions.entry(uid).or_default().insert(
+                            "x".into(),
+                            pbps_model::ExclusionRetirement {
+                                was: was.canonical_text(),
+                                reason: "moved".into(),
+                                operator: "614".into(),
+                                dropped_at: "2026-09-28".into(),
+                            },
+                        );
+                    }
+                    after
+                },
+                // `b`'s removal, spelled where the renames leave it, and the
+                // new object on the table that was `a`.
+                &[("app.a", Some("f"), None), ("app.old", None, Some("g"))],
+            );
+            let (down, up) = teardowns_and_additions(&changes);
+            assert_eq!(down.len(), 1, "{kind:?}: {:?}", changes.changes);
+            assert_eq!(up, ["app.old"], "{kind:?}: {:?}", changes.changes);
+        }
+    }
+
+    /// `app.a` takes the name `app.c`, and `app.b` the name `app.a`.
+    fn names_handed_on(before: &IdsFile) -> IdsFile {
+        let a: pbps_model::TableName = "app.a".parse().unwrap();
+        let mut after = before.clone();
+        after.rename_table(&a, &"app.c".parse().unwrap());
+        after.rename_table(&"app.b".parse().unwrap(), &a);
+        after
+    }
+
+    /// A human's record that `app.b`'s exclusion `x` is dropped.
+    fn retiring_bs_exclusion(kind: Held, before: &IdsFile, mut after: IdsFile) -> IdsFile {
+        if let Some(was) = kind.table(true).exclude.get("x") {
+            let b: pbps_model::TableName = "app.b".parse().unwrap();
+            let uid = before.table_uid(&b).unwrap().clone();
+            after.exclusions.entry(uid).or_default().insert(
+                "x".into(),
+                pbps_model::ExclusionRetirement {
+                    was: was.canonical_text(),
+                    reason: "moved".into(),
+                    operator: "614".into(),
+                    dropped_at: "2026-09-28".into(),
+                },
+            );
+        }
+        after
+    }
+
+    /// Both tables drop their `x`, and the two drops can be spelled alike: the
+    /// moving table's before the renames, the other's after them. Each is
+    /// stated, for its own table. Negative: one table kept under one UID,
+    /// renamed and its own `x` redefined and rebound, has one drop and one add
+    /// (DEC-3154.1).
+    #[test]
+    fn a_teardown_spelled_as_another_tables_drop_is_still_stated() {
+        let a: pbps_model::TableName = "app.a".parse().unwrap();
+        let c: pbps_model::TableName = "app.c".parse().unwrap();
+        for kind in Held::ALL {
+            let changes = plan_over_moves(
+                kind,
+                [true, true],
+                &[("app.c", true), ("app.a", false)],
+                |_, before| retiring_bs_exclusion(kind, before, names_handed_on(before)),
+                &[
+                    ("app.a", Some("f"), None),
+                    ("app.b", Some("f"), None),
+                    ("app.c", None, Some("g")),
+                ],
+            );
+            let (down, up) = teardowns_and_additions(&changes);
+            assert_eq!(down.len(), 2, "{kind:?}: {:?}", changes.changes);
+            assert_eq!(up, ["app.c"], "{kind:?}: {:?}", changes.changes);
+
+            let alone = plan_over_moves(
+                kind,
+                [true, false],
+                &[("app.c", true), ("app.b", false)],
+                |_, before| {
+                    let mut after = before.clone();
+                    after.rename_table(&a, &c);
+                    after
+                },
+                &[("app.a", Some("f"), None), ("app.c", None, Some("g"))],
+            );
+            let (down, up) = teardowns_and_additions(&alone);
+            assert_eq!(
+                (down.len(), up.len()),
+                (1, 1),
+                "{kind:?}: {:?}",
+                alone.changes
+            );
+        }
+    }
+
+    /// A rebuild replaces the differ's own teardown of the object, spelled by
+    /// its final name, with one ahead of the rename. A drop spelled by that
+    /// name before the renames is another table's, and stays. Negative: the
+    /// object's own drop after the renames is replaced (DEC-3154.1).
+    #[test]
+    fn a_rebuild_removes_only_its_own_tables_drop_under_its_name() {
+        let a: pbps_model::TableName = "app.a".parse().unwrap();
+        let b: pbps_model::TableName = "app.b".parse().unwrap();
+        let c: pbps_model::TableName = "app.c".parse().unwrap();
+        let mut base = Schema::default();
+        base.tables.insert(a.clone(), Held::Index.table(true));
+        base.tables.insert(b.clone(), Held::Index.table(true));
+        let mut desired = Schema::default();
+        desired.tables.insert(c.clone(), Held::Index.table(false));
+        desired.tables.insert(a.clone(), Held::Index.table(true));
+        let before = ids(&base, &IdsFile::default());
+        let after = names_handed_on(&before);
+        let rename = |from: &pbps_model::TableName, to: &pbps_model::TableName| {
+            Change::Table(TableChange::RenameTable {
+                uid: before.table_uid(from).unwrap().clone(),
+                from: from.clone(),
+                to: to.clone(),
+                defaults: Default::default(),
+            })
+        };
+        let drop = |table: &pbps_model::TableName| {
+            Change::Index(IndexChange::DropIndex {
+                table: table.clone(),
+                name: "x".into(),
+            })
+        };
+        let dropped = |ordinary: Vec<Change>| {
+            let prepared = super::super::prepare::changes(
+                &ChangeSet {
+                    changes: ordinary.into_iter().map(PlannedChange::new).collect(),
+                },
+                &base,
+                &desired,
+                &after,
+                &before,
+                &[Held::Index.surface("app.a")].into(),
+                &Hints::default(),
+                &pbps_dialect::MinimalDialect,
+            )
+            .unwrap()
+            .changes;
+            // Only the drops are named.
+            #[allow(clippy::wildcard_enum_match_arm)]
+            prepared
+                .changes
+                .iter()
+                .filter_map(|p| match &p.change {
+                    Change::Index(IndexChange::DropIndex { table, .. }) => {
+                        Some(table.shown().to_string())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            dropped(vec![drop(&a), rename(&a, &c), rename(&b, &a)]),
+            ["app.a", "app.b"]
+        );
+        assert_eq!(
+            dropped(vec![rename(&a, &c), rename(&b, &a), drop(&a)]),
+            ["app.b"]
+        );
+    }
+
+    /// A step on a column spelled as a surface's input is, by a table that has
+    /// since taken the input's table's name, ends nothing the surface bound.
+    /// Negative: the same step on the input's own table, under the name the
+    /// rename gives it, rebuilds the surface (DEC-3154.1).
+    #[test]
+    fn a_column_retyped_on_the_table_that_took_the_name_rebuilds_nothing() {
+        let a: pbps_model::TableName = "app.a".parse().unwrap();
+        let b: pbps_model::TableName = "app.b".parse().unwrap();
+        let c: pbps_model::TableName = "app.c".parse().unwrap();
+        let mut base = Schema::default();
+        base.tables.insert(a.clone(), table(None));
+        base.tables.insert(b.clone(), table(None));
+        let before = ids(&base, &IdsFile::default());
+        let after = names_handed_on(&before);
+        let view = Surface::Module("app.v".parse().unwrap());
+        let seen = bound(
+            "pg_rewrite",
+            "app.v",
+            &[Surface::Column(a.column("a"))],
+            "int4in",
+        );
+        let observations = [SurfaceResolution {
+            surface: view.clone(),
+            current: Some(seen.clone()),
+            desired: Some(seen),
+        }];
+        let rename = |from: &pbps_model::TableName, to: &pbps_model::TableName| {
+            Change::Table(TableChange::RenameTable {
+                uid: before.table_uid(from).unwrap().clone(),
+                from: from.clone(),
+                to: to.clone(),
+                defaults: Default::default(),
+            })
+        };
+        let rebuilt = |table: &pbps_model::TableName| {
+            let retype = Change::Column(ColumnChange::AlterColumnType {
+                uid: after.column_uid(&table.column("a")).unwrap().clone(),
+                column: table.column("a"),
+                from: "int".parse().unwrap(),
+                to: "bigint".parse().unwrap(),
+                from_nullable: true,
+                to_nullable: true,
+                from_collation: None,
+                to_collation: None,
+                through_external_partitions: false,
+                using: None,
+            });
+            super::super::prepare::rebuilds(
+                &ChangeSet {
+                    changes: [rename(&a, &c), rename(&b, &a), retype]
+                        .into_iter()
+                        .map(PlannedChange::new)
+                        .collect(),
+                },
+                &observations,
+                false,
+                &before,
+                &after,
+            )
+            .unwrap()
+        };
+        assert!(rebuilt(&a).is_empty());
+        assert_eq!(rebuilt(&c), [view].into());
+    }
+
     /// A generated column computes its rows as it is added, so an execute
     /// grant on the routine it calls goes first.
     #[test]
@@ -4497,6 +5412,324 @@ mod generated_surface_coverage {
                 "{table}: {:?}",
                 changes.changes
             );
+        }
+    }
+
+    /// What the parent `app.t` holds in the tests below: one object of each
+    /// kind a binding rebuild puts back.
+    #[derive(Debug, Clone, Copy)]
+    enum Object {
+        Index,
+        Exclusion,
+        Check,
+        Generated,
+    }
+
+    const OBJECTS: [Object; 4] = [
+        Object::Index,
+        Object::Exclusion,
+        Object::Check,
+        Object::Generated,
+    ];
+
+    fn hold(table: &mut Table, held: Object) {
+        use pbps_model::{ExclusionConstraint, ExclusionKey, Index, IndexColumn, IndexKey};
+        let column = |key| IndexColumn {
+            key,
+            descending: false,
+            opclass: None,
+            collation: None,
+            opclass_parameters: Default::default(),
+        };
+        let exclusion_key = |key| ExclusionKey {
+            key: column(key),
+            operator: "=".parse().unwrap(),
+        };
+        match held {
+            Object::Index => {
+                table.indexes.insert(
+                    "x".into(),
+                    Index {
+                        columns: vec![column(IndexKey::Expression("app.f(d)".into()))],
+                        include: vec![],
+                        unique: false,
+                        filter: None,
+                        method: Default::default(),
+                        storage_parameters: Default::default(),
+                        filegroup: None,
+                    },
+                );
+            }
+            Object::Exclusion => {
+                table.exclude.insert(
+                    "x".into(),
+                    ExclusionConstraint {
+                        method: Default::default(),
+                        keys: vec![
+                            exclusion_key(IndexKey::Column("d".into())),
+                            exclusion_key(IndexKey::Expression("app.f(d)".into())),
+                        ],
+                        filter: None,
+                        include: vec![],
+                        storage_parameters: Default::default(),
+                        timing: Default::default(),
+                    },
+                );
+            }
+            Object::Check => {
+                table.checks.insert(
+                    "x".into(),
+                    pbps_model::CheckConstraint {
+                        expression: "app.f(d) > 0".into(),
+                    },
+                );
+            }
+            Object::Generated => {
+                table.columns.insert("g".into(), generated("app.f(d)"));
+            }
+        }
+    }
+
+    /// The object `held` on `table` binds `app.f` before the plan and `app.g`
+    /// after it, or the same function on both sides.
+    fn holding(table: &str, held: Object, rebinds: bool) -> SurfaceResolution {
+        let owner: pbps_model::TableName = table.parse().unwrap();
+        let (surface, class, name) = match held {
+            Object::Index | Object::Exclusion => (
+                Surface::Index {
+                    table: owner,
+                    name: "x".into(),
+                },
+                "pg_class",
+                "x",
+            ),
+            Object::Check => (
+                Surface::Check {
+                    table: owner,
+                    name: "x".into(),
+                },
+                "pg_constraint",
+                "x",
+            ),
+            Object::Generated => (Surface::Default(owner.column("g")), "pg_attrdef", "g"),
+        };
+        let name = format!("{table}.{name}");
+        SurfaceResolution {
+            surface,
+            current: Some(bound(class, &name, &[], "f")),
+            desired: Some(bound(class, &name, &[], if rebinds { "g" } else { "f" })),
+        }
+    }
+
+    /// A parent `app.t` holding `held`, and its partition `app.p`.
+    fn holding_parent(held: Object) -> Schema {
+        let mut schema = partitioned(None, None);
+        hold(
+            schema.tables.get_mut(&"app.t".parse().unwrap()).unwrap(),
+            held,
+        );
+        schema
+    }
+
+    /// `app.p` as an ordinary table holding its own copy of the parent's
+    /// columns and of `held`.
+    fn standalone(parent: &Schema) -> Table {
+        let mut copy = parent.tables[&"app.t".parse().unwrap()].clone();
+        copy.partition_by = None;
+        copy
+    }
+
+    /// What is observed of `app.p`'s own copy of the object: only on the side
+    /// where it is an ordinary table does the model hold one, and a dropped
+    /// partition holds none on either.
+    fn own_copy(held: Object, how: Move) -> Option<SurfaceResolution> {
+        let mut copy = holding("app.p", held, false);
+        match how {
+            Move::Detach => copy.current = None,
+            Move::Attach => copy.desired = None,
+            Move::Drop => return None,
+        }
+        Some(copy)
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum Move {
+        Detach,
+        Drop,
+        Attach,
+    }
+
+    /// The two sides and their identities where `app.p` leaves or joins
+    /// `app.t`, which holds `held` on both.
+    fn moved(held: Object, how: Move) -> (Schema, IdsFile, Schema, IdsFile) {
+        let p: pbps_model::TableName = "app.p".parse().unwrap();
+        let joined = holding_parent(held);
+        let mut apart = joined.clone();
+        apart.tables.insert(p.clone(), standalone(&joined));
+        let mut gone = joined.clone();
+        gone.tables.remove(&p);
+        let (base, desired) = match how {
+            Move::Detach => (joined, apart),
+            Move::Drop => (joined, gone),
+            Move::Attach => (apart, joined),
+        };
+        let before_ids = ids(&base, &IdsFile::default());
+        let after_ids = match how {
+            Move::Detach | Move::Attach => {
+                // An attach gives up the table's own exclusion for the
+                // parent's, which is recorded as any drop of one is.
+                let retired = match (held, how) {
+                    (Object::Exclusion, Move::Attach) => vec![pbps_model::Intent::DropExclusion {
+                        table: p.clone(),
+                        name: "x".into(),
+                        reason: "the parent's holds it".parse().unwrap(),
+                    }],
+                    _ => Vec::new(),
+                };
+                let context = crate::Context {
+                    operator: "3154".into(),
+                    today: "2026-12-03".into(),
+                };
+                let baseline = crate::Side {
+                    schema: &base,
+                    ids: &before_ids,
+                };
+                let mut after = crate::resolve_with_annotations_against(
+                    &desired,
+                    &before_ids,
+                    &retired,
+                    0,
+                    baseline,
+                    &context,
+                )
+                .unwrap()
+                .ids;
+                after.tables = before_ids.tables.clone();
+                after
+            }
+            Move::Drop => {
+                let mut after = before_ids.clone();
+                after.tables.retain(|_, name| *name != p);
+                after
+            }
+        };
+        (base, before_ids, desired, after_ids)
+    }
+
+    /// Plans a move of `app.p` while `app.t`'s object is observed to rebind,
+    /// or to keep its binding.
+    fn planned_move(
+        held: Object,
+        how: Move,
+        rebinds: bool,
+    ) -> Result<Ordered<crate::order::Canonical<pbps_dialect::MinimalDialect>>, super::super::Error>
+    {
+        let (base, before_ids, desired, after_ids) = moved(held, how);
+        let mut observed = vec![holding("app.t", held, rebinds)];
+        observed.extend(own_copy(held, how));
+        planned(&base, &before_ids, &desired, &after_ids, &observed)
+    }
+
+    /// DEC-3154.1: a rebinding on a parent is put back by a step no declaration
+    /// asks for, so the differ's rules about a moving partition never saw it.
+    /// The step reaches the partitions the parent has when it runs: a copy
+    /// detached before it keeps the old binding, and apply fails on it. It is
+    /// refused, for every kind of object.
+    #[test]
+    fn a_parents_rebinding_beside_a_detach_is_refused() {
+        for held in OBJECTS {
+            let refused = planned_move(held, Move::Detach, true);
+            let Err(super::super::Error::Diff(why)) = refused else {
+                panic!("{held:?}: {:?}", refused.map(|o| o.changes));
+            };
+            assert!(
+                why.len() == 1
+                    && why[0].starts_with("app.t ")
+                    && why[0].contains(
+                        "to rebind it while this plan detaches app.p; make the detach and the \
+                         rebinding in separate plans"
+                    ),
+                "{held:?}: {why:?}"
+            );
+            // Negative: the same detach with the binding kept is planned.
+            planned_move(held, Move::Detach, false)
+                .unwrap_or_else(|error| panic!("{held:?} kept: {error:?}"));
+        }
+    }
+
+    /// Negative: an attached partition is the parent's before the step runs and
+    /// a dropped one is gone, so neither is left with the old binding.
+    #[test]
+    fn a_parents_rebinding_beside_an_attach_or_a_drop_is_planned() {
+        for held in OBJECTS {
+            for how in [Move::Attach, Move::Drop] {
+                let ordered = planned_move(held, how, true)
+                    .unwrap_or_else(|error| panic!("{held:?} {how:?}: {error:?}"));
+                let kept = planned_move(held, how, false)
+                    .unwrap_or_else(|error| panic!("{held:?} {how:?} kept: {error:?}"));
+                // The rebinding is planned, not skipped.
+                assert!(
+                    ordered.changes.changes.len() > kept.changes.changes.len(),
+                    "{held:?} {how:?}: {:?}",
+                    ordered.changes.changes
+                );
+            }
+        }
+    }
+
+    /// Negative: the rule is about this parent's partitions. A rebinding on a
+    /// parent none of whose partitions moves is planned, also while another
+    /// parent loses one.
+    #[test]
+    fn a_rebinding_on_a_parent_with_no_membership_change_is_planned() {
+        for held in OBJECTS {
+            let quiet = holding_parent(held);
+            let ordered = sided(&quiet, &quiet, &[holding("app.t", held, true)]);
+            assert!(!ordered.changes.changes.is_empty(), "{held:?}");
+
+            let (mut base, _, mut desired, _) = moved(held, Move::Detach);
+            for side in [&mut base, &mut desired] {
+                let mut other = holding_parent(held);
+                let parent = other.tables.remove(&"app.t".parse().unwrap()).unwrap();
+                side.tables.insert("app.u".parse().unwrap(), parent);
+            }
+            // `app.p` leaves `app.t`; the rebinding is on `app.u`.
+            let before_ids = ids(&base, &IdsFile::default());
+            let mut after_ids = ids(&desired, &before_ids);
+            after_ids.tables = before_ids.tables.clone();
+            let mut observed = vec![holding("app.t", held, false), holding("app.u", held, true)];
+            observed.extend(own_copy(held, Move::Detach));
+            planned(&base, &before_ids, &desired, &after_ids, &observed)
+                .unwrap_or_else(|error| panic!("{held:?} on the other parent: {error:?}"));
+        }
+    }
+
+    /// Negative: a detached partition's own object, which the parent holds
+    /// nothing of, rebinds by its own teardown and restoration.
+    #[test]
+    fn a_detached_partitions_own_rebinding_is_planned() {
+        for held in [Object::Index, Object::Check] {
+            let (mut base, _, desired, _) = moved(held, Move::Detach);
+            let p: pbps_model::TableName = "app.p".parse().unwrap();
+            let t: pbps_model::TableName = "app.t".parse().unwrap();
+            hold(base.tables.get_mut(&p).unwrap(), held);
+            let mut desired = desired;
+            for schema in [&mut base, &mut desired] {
+                let parent = schema.tables.get_mut(&t).unwrap();
+                parent.indexes.clear();
+                parent.checks.clear();
+            }
+            let before_ids = ids(&base, &IdsFile::default());
+            let mut after_ids = ids(&desired, &before_ids);
+            after_ids.tables = before_ids.tables.clone();
+            planned(
+                &base,
+                &before_ids,
+                &desired,
+                &after_ids,
+                &[holding("app.p", held, true)],
+            )
+            .unwrap_or_else(|error| panic!("{held:?}: {error:?}"));
         }
     }
 }

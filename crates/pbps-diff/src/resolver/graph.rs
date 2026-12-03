@@ -1,3 +1,4 @@
+use crate::order::resolver_prepare::{names_object, same_table, step_owner, table_of};
 use crate::order::{Constraint, Source};
 use pbps_model::ColumnChange;
 use pbps_model::ConstraintChange;
@@ -7,11 +8,13 @@ use pbps_model::ModuleChange;
 use pbps_model::PartitionChange;
 use pbps_model::RowChange;
 use pbps_model::TableChange;
-use pbps_model::operation::{Origin, OwnerError, Owners};
+#[cfg(test)]
+use pbps_model::TableName;
+use pbps_model::operation::{Origin, Owners};
 use pbps_model::part_effects::{DefaultChange, Effect, Part as DependencyPart, PartEffect};
 use pbps_model::resolver::{OrderReason, Surface, SurfaceResolution};
-use pbps_model::{Change, ChangeSet, GrantTarget, TableName, Uid, ValueSource};
-use std::collections::BTreeSet;
+use pbps_model::{Change, ChangeSet, GrantTarget, Uid, ValueSource};
+use std::collections::{BTreeMap, BTreeSet};
 
 // Model facts classify every Change kind. This consumer selects the binding
 // surfaces it provides; scheduling and containment remain graph policy.
@@ -47,7 +50,7 @@ fn provides(parts: &[PartEffect<'_>]) -> BTreeSet<Surface> {
             (
                 DependencyPart::Named {
                     table,
-                    kind: pbps_model::Part::Index,
+                    kind: pbps_model::Part::Index | pbps_model::Part::Exclusion,
                     name,
                 },
                 Effect::Created,
@@ -111,7 +114,7 @@ fn release(parts: &[PartEffect<'_>], surface: &Surface) -> bool {
             | (
                 DependencyPart::Named {
                     table,
-                    kind: pbps_model::Part::Index,
+                    kind: pbps_model::Part::Index | pbps_model::Part::Exclusion,
                     name,
                 },
                 Effect::Removed,
@@ -149,16 +152,6 @@ fn writes_attrdef(c: &Change) -> bool {
         }
         Change::Column(ColumnChange::AlterColumnExpression { .. }) => true,
         _ => false,
-    }
-}
-
-fn table_of(s: &Surface) -> Option<&TableName> {
-    match s {
-        Surface::Table(t) | Surface::Check { table: t, .. } | Surface::Index { table: t, .. } => {
-            Some(t)
-        }
-        Surface::Column(c) | Surface::Default(c) => Some(&c.table),
-        Surface::Namespace(_) | Surface::Module(_) | Surface::Type(_) => None,
     }
 }
 
@@ -268,27 +261,7 @@ pub(super) fn constraints(
     let owners: Vec<Option<Uid>> = steps
         .iter()
         .zip(origins)
-        .map(|(c, origin)| match c {
-            Change::Table(TableChange::CreateTable { uid, .. })
-            | Change::Table(TableChange::DropTable { uid, .. })
-            | Change::Table(TableChange::RenameTable { uid, .. }) => Some(uid.clone()),
-            other => other
-                .table()
-                .and_then(|t| match table_owners.table(t, origin.spelling()) {
-                    Ok(uid) => Some(uid),
-                    Err(
-                        OwnerError::Unmanaged { .. }
-                        | OwnerError::Vacant { .. }
-                        | OwnerError::Rebuild { .. },
-                    ) => None,
-                    Err(e @ OwnerError::Outside { .. }) => {
-                        unreachable!("a prepared step outside its logical plan: {e}")
-                    }
-                    Err(e @ OwnerError::Names { .. }) => {
-                        unreachable!("a prepared step has invalid name history: {e}")
-                    }
-                }),
-        })
+        .map(|(c, origin)| step_owner(c, origin.spelling(), table_owners))
         .collect();
     let mut edges = BTreeSet::new();
     let mut state = |before, after, source, reason| {
@@ -358,10 +331,11 @@ pub(super) fn constraints(
     // and the renamed table's removal is spelled by its final name
     // (DEC-1498.1).
     let opening = super::prepare::surfaces(base.schema, filter_binds);
-    let owned = |i: usize, owner: Option<&Uid>| match (&owners[i], owner) {
-        (Some(a), Some(b)) => a == b,
-        _ => true,
-    };
+    let owned = |i: usize, owner: Option<&Uid>| same_table(owners[i].as_ref(), owner);
+    let bound_after: BTreeMap<_, _> = observations
+        .iter()
+        .filter_map(|o| Some((&o.surface, o.desired.as_ref()?)))
+        .collect();
     for observation in observations {
         let surface = &observation.surface;
         let table = table_of(surface);
@@ -377,12 +351,13 @@ pub(super) fn constraints(
             .iter()
             .enumerate()
             .filter(|&(i, _)| {
-                owned(i, base_owner)
-                    && (release(&parts[i], surface)
-                        || (&final_spelling != surface
-                            && owners[i].is_some()
-                            && base_owner.is_some()
-                            && release(&parts[i], &final_spelling)))
+                names_object(
+                    owners[i].as_ref(),
+                    base_owner,
+                    surface,
+                    &final_spelling,
+                    |s| release(&parts[i], s),
+                )
             })
             .map(|(i, _)| i)
             .collect();
@@ -394,12 +369,44 @@ pub(super) fn constraints(
             .map(|(i, _)| i)
             .collect();
         if let Some(current) = &observation.current {
+            // The same surface under the name the plan leaves it, which a
+            // rename spells as an observation of its own.
+            let wanted = bound_after.get(&final_spelling);
             for input in &current.managed_inputs {
+                let later = super::prepare::forward(input, &base_names, desired.ids);
+                let input_owner = table_of(input).and_then(|t| base_names.table_uid(t));
                 for (i, facts) in parts.iter().enumerate() {
-                    if super::prepare::invalidates(facts, input) {
+                    if names_object(owners[i].as_ref(), input_owner, input, &later, |s| {
+                        super::prepare::invalidates(facts, s)
+                    }) {
                         for &drop in &removes {
                             if drop != i {
                                 state(drop, i, Source::Binding, OrderReason::Binding);
+                            }
+                        }
+                        // A module the old binding named and the new one does
+                        // not is there for the expression to bind again until
+                        // it is dropped, and then it cannot be dropped: every
+                        // surface torn down off it is put back after the drop
+                        // (DEC-3154.2). Not one rewritten in place, whose one
+                        // step lets the module go and binds anew.
+                        //
+                        // Preferred, not required: a plan can state a surface
+                        // twice, a partition's own default after its parent's,
+                        // and then the first creation runs before a release
+                        // that the drop waits for. Its text bound elsewhere or
+                        // the engine refuses the plan, as without this edge.
+                        let departs = matches!(input, Surface::Module(_))
+                            && wanted.is_some_and(|w| !w.managed_inputs.contains(input));
+                        if !departs || removes.is_empty() {
+                            continue;
+                        }
+                        for (create, surfaces) in made.iter().enumerate() {
+                            if surfaces.contains(&final_spelling)
+                                && owned(create, base_owner)
+                                && !removes.contains(&create)
+                            {
+                                state(i, create, Source::Guess, OrderReason::Binding);
                             }
                         }
                     }
@@ -617,4 +624,312 @@ fn a_new_exclusion_installs_an_expression_and_a_drop_does_not() {
         Some(Box::new(exclusion.clone()))
     )));
     assert!(!installs_expression(&set(Some(Box::new(exclusion)), None)));
+}
+
+/// An exclusion's two halves release and make its index surface, as an index's
+/// drop and add do, so the evidence's ordering reaches them (DEC-3154.1).
+#[test]
+fn an_exclusions_halves_release_and_provide_its_index_surface() {
+    let exclusion = pbps_model::ExclusionConstraint {
+        method: pbps_model::IndexMethod::Btree,
+        keys: vec![],
+        include: vec![],
+        filter: Some("app.f(room) > 0".into()),
+        storage_parameters: Default::default(),
+        timing: pbps_model::ExclusionTiming::Immediate,
+    };
+    let half = |drop: bool| {
+        Change::Constraint(ConstraintChange::SetExclusion {
+            table: TableName::new("app", "t"),
+            name: "no_overlap".into(),
+            from: drop.then(|| Box::new(exclusion.clone())),
+            to: (!drop).then(|| Box::new(exclusion.clone())),
+            rehearsal: None,
+        })
+    };
+    let surface = |name: &str| Surface::Index {
+        table: TableName::new("app", "t"),
+        name: name.into(),
+    };
+    let (dropped, added) = (half(true), half(false));
+    assert!(release(&dropped.part_effects(), &surface("no_overlap")));
+    assert!(!provides(&dropped.part_effects()).contains(&surface("no_overlap")));
+    assert!(provides(&added.part_effects()).contains(&surface("no_overlap")));
+    assert!(!release(&added.part_effects(), &surface("no_overlap")));
+    assert!(!release(&dropped.part_effects(), &surface("other")));
+}
+
+/// A surface a plan tears down off a module its new binding no longer names is
+/// put back after that module is gone, whichever of the surfaces it is
+/// (DEC-3154.2).
+#[cfg(test)]
+mod departure {
+    use super::*;
+    use pbps_model::operation::PlanOwners;
+    use pbps_model::resolver::{BoundSurface, ObjectIdentity};
+    use pbps_model::{IdsFile, Index, IndexColumn, IndexKey, ModuleId, Schema, Table};
+
+    fn routine(signature: &str) -> Surface {
+        Surface::Module(signature.parse().unwrap())
+    }
+
+    fn bound(input: &str) -> Option<BoundSurface> {
+        Some(BoundSurface {
+            object: ObjectIdentity {
+                class: "pg_index".into(),
+                name: vec!["app".into(), "x".into()],
+                signature: Vec::new(),
+            },
+            bindings: Vec::new(),
+            managed_inputs: [routine(input)].into(),
+        })
+    }
+
+    /// The edges over `steps`, as (before, after, source), for one table
+    /// `app.t` the plan keeps.
+    fn edges(
+        steps: Vec<Change>,
+        observations: &[SurfaceResolution],
+    ) -> Vec<(usize, usize, Source)> {
+        let table = TableName::new("app", "t");
+        let schema = Schema {
+            tables: [(table.clone(), Table::default())].into(),
+            ..Default::default()
+        };
+        let mut ids = IdsFile::default();
+        ids.columns
+            .insert("c_aaaaaa".parse().unwrap(), table.column("g"));
+        ids.tables.insert("t_aaaaaa".parse().unwrap(), table);
+        let changes = ChangeSet {
+            changes: steps
+                .into_iter()
+                .map(pbps_model::PlannedChange::new)
+                .collect(),
+        };
+        let owners = PlanOwners::new(
+            pbps_model::plan_names::PlanNames::of(&changes.changes, &ids).unwrap(),
+            &ids,
+            &ids,
+        );
+        let origins: Vec<_> = (0..changes.changes.len()).map(Origin::Whole).collect();
+        let side = || crate::Side {
+            schema: &schema,
+            ids: &ids,
+        };
+        constraints(
+            &changes,
+            &origins,
+            &owners,
+            observations,
+            side(),
+            side(),
+            true,
+        )
+        .into_iter()
+        .map(|c| (c.before, c.after, c.source))
+        .collect()
+    }
+
+    fn drop_routine() -> Change {
+        let id: ModuleId = "app.f(integer)".parse().unwrap();
+        Change::Module(ModuleChange::DropModule {
+            id,
+            kind: pbps_model::ModuleKind::Function,
+        })
+    }
+
+    /// A view's teardown precedes a retype of the column it read, on that
+    /// column's own table whatever name it has by then. A retype spelled by
+    /// the column's old name, on the table that took the name, is another
+    /// column's (DEC-3154.1).
+    #[test]
+    fn a_retype_is_ordered_after_a_teardown_only_on_the_inputs_own_table() {
+        let name = |table: &str| TableName::new("app", table);
+        let table = |ids: &mut IdsFile, at: &str, key: &str| {
+            ids.tables
+                .insert(format!("t_{key}").parse().unwrap(), name(at));
+            ids.columns
+                .insert(format!("c_{key}").parse().unwrap(), name(at).column("g"));
+        };
+        let (mut before, mut after) = (IdsFile::default(), IdsFile::default());
+        table(&mut before, "a", "aaaaaa");
+        table(&mut before, "b", "bbbbbb");
+        table(&mut after, "c", "aaaaaa");
+        table(&mut after, "a", "bbbbbb");
+        let view: ModuleId = "app.v".parse().unwrap();
+        let seen = Some(BoundSurface {
+            managed_inputs: [Surface::Column(name("a").column("g"))].into(),
+            ..bound("app.f(integer)").unwrap()
+        });
+        let observations = [SurfaceResolution {
+            surface: Surface::Module(view.clone()),
+            current: seen,
+            desired: None,
+        }];
+        let rename = |from: &str, to: &str, key: &str| {
+            Change::Table(TableChange::RenameTable {
+                uid: format!("t_{key}").parse().unwrap(),
+                from: name(from),
+                to: name(to),
+                defaults: Default::default(),
+            })
+        };
+        let retype = |at: &str, key: &str| {
+            Change::Column(ColumnChange::AlterColumnType {
+                uid: format!("c_{key}").parse().unwrap(),
+                column: name(at).column("g"),
+                from: "int".parse().unwrap(),
+                to: "bigint".parse().unwrap(),
+                from_nullable: true,
+                to_nullable: true,
+                from_collation: None,
+                to_collation: None,
+                through_external_partitions: false,
+                using: None,
+            })
+        };
+        let changes = ChangeSet {
+            changes: [
+                Change::Module(ModuleChange::DropModule {
+                    id: view,
+                    kind: pbps_model::ModuleKind::View,
+                }),
+                rename("a", "c", "aaaaaa"),
+                rename("b", "a", "bbbbbb"),
+                retype("c", "aaaaaa"),
+                retype("a", "bbbbbb"),
+            ]
+            .into_iter()
+            .map(pbps_model::PlannedChange::new)
+            .collect(),
+        };
+        let owners = PlanOwners::new(
+            pbps_model::plan_names::PlanNames::of(&changes.changes, &after).unwrap(),
+            &before,
+            &after,
+        );
+        let origins: Vec<_> = (0..changes.changes.len()).map(Origin::Whole).collect();
+        let schema = Schema::default();
+        let after_the_drop: Vec<_> = constraints(
+            &changes,
+            &origins,
+            &owners,
+            &observations,
+            crate::Side {
+                schema: &schema,
+                ids: &before,
+            },
+            crate::Side {
+                schema: &schema,
+                ids: &after,
+            },
+            true,
+        )
+        .into_iter()
+        .filter(|c| c.before == 0 && c.source == Source::Binding)
+        .map(|c| c.after)
+        .collect();
+        // Step 3 retypes the column the view read; step 4 another table's.
+        assert_eq!(after_the_drop, [3]);
+    }
+
+    #[test]
+    fn every_surface_off_a_departing_routine_is_put_back_after_it_is_dropped() {
+        let table = TableName::new("app", "t");
+        let drop = |name: &str| {
+            Change::Index(IndexChange::DropIndex {
+                table: table.clone(),
+                name: name.into(),
+            })
+        };
+        let add = |name: &str| {
+            Change::Index(IndexChange::AddIndex {
+                table: table.clone(),
+                name: name.into(),
+                clustered: false,
+                index: Box::new(Index {
+                    columns: vec![IndexColumn {
+                        key: IndexKey::Expression("app.f(id)".into()),
+                        descending: false,
+                        opclass: None,
+                        collation: None,
+                        opclass_parameters: Default::default(),
+                    }],
+                    include: vec![],
+                    unique: false,
+                    filter: None,
+                    method: Default::default(),
+                    storage_parameters: Default::default(),
+                    filegroup: None,
+                }),
+                rehearsal: None,
+            })
+        };
+        let observed = |name: &str, desired: &str| SurfaceResolution {
+            surface: Surface::Index {
+                table: table.clone(),
+                name: name.into(),
+            },
+            current: bound("app.f(integer)"),
+            desired: bound(desired),
+        };
+        // `b` and `a` move to the other overload; `c` still names the one
+        // dropped, as a routine rebuilt under its own signature is named.
+        let found = edges(
+            vec![
+                drop("a"),
+                drop("b"),
+                drop("c"),
+                drop_routine(),
+                add("a"),
+                add("b"),
+                add("c"),
+            ],
+            &[
+                observed("a", "app.f(numeric)"),
+                observed("b", "app.f(numeric)"),
+                observed("c", "app.f(integer)"),
+            ],
+        );
+        for create in [4, 5] {
+            assert!(found.contains(&(3, create, Source::Guess)), "{found:?}");
+        }
+        assert!(
+            !found
+                .iter()
+                .any(|&(before, after, _)| (before, after) == (3, 6)),
+            "{found:?}"
+        );
+        for teardown in [0, 1, 2] {
+            assert!(found.contains(&(teardown, 3, Source::Binding)), "{found:?}");
+        }
+    }
+
+    /// One step lets the old routine go and binds anew, so the drop follows it
+    /// and nothing puts it after the drop.
+    #[test]
+    fn a_surface_rewritten_in_place_is_not_put_after_the_drop() {
+        let column = TableName::new("app", "t").column("g");
+        let rewrite = Change::Column(ColumnChange::AlterColumnExpression {
+            uid: "c_aaaaaa".parse().unwrap(),
+            column: column.clone(),
+            from: "app.f(1)".into(),
+            to: "app.f(1.0)".into(),
+        });
+        let found = edges(
+            vec![rewrite, drop_routine()],
+            &[SurfaceResolution {
+                surface: Surface::Default(column),
+                current: bound("app.f(integer)"),
+                desired: bound("app.f(numeric)"),
+            }],
+        );
+        assert!(found.contains(&(0, 1, Source::Binding)), "{found:?}");
+        assert!(
+            !found
+                .iter()
+                .any(|&(before, after, _)| (before, after) == (1, 0)),
+            "{found:?}"
+        );
+    }
 }

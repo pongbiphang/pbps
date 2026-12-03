@@ -4,9 +4,8 @@
 //! engine recorded where the caller read them (DEC-2987.1). No SQL is parsed
 //! and no catalog is asked here: the facts arrive as data.
 
-use super::prepare::{forward, invalidates, surfaces};
+use super::prepare::{forward, invalidates, names_object, step_owners, surfaces, table_of};
 use pbps_model::module::Lexis;
-use pbps_model::part_effects::PartEffect;
 use pbps_model::resolver::{
     Ancestor, CandidateName, CatalogName, DependencyEdge, DependencyFacts, EngineNamedRelation,
     NameAvailability, NameSlotKind, ReadFact, Surface, SurfaceDependencies,
@@ -373,22 +372,47 @@ fn classify(
     // Asked once per base surface: indexed once (#1870).
     let base_names = base.ids.index();
     let desired_names = desired.ids.index();
+    // A plan whose names cannot be read proves no table's step, so none of
+    // its changes shows a surface recreated and the engine is asked.
+    let steps = step_owners(ordinary, base.ids, desired.ids).ok();
     let mut kept_list = Vec::new();
+    let mut carried = BTreeSet::new();
     for surface in surfaces(base.schema, engine.filter_binds) {
         let kept = forward(&surface, &base_names, desired.ids);
         if !after.contains(&kept) {
             continue;
         }
-        let rebuilt = replaced(&surface, &kept, &base_names, &desired_names)
-            || ordinary.changes.iter().zip(&parts).any(|(p, facts)| {
-                recreates(&p.change, facts, &surface, &kept, base, desired, engine)
-            });
-        kept_list.push((surface, kept, rebuilt));
+        let table = table_of(&surface).and_then(|t| base_names.table_uid(t));
+        let gone = replaced(&surface, &kept, &base_names, &desired_names);
+        let rebuilt = gone
+            || ordinary
+                .changes
+                .iter()
+                .zip(&parts)
+                .enumerate()
+                .any(|(i, (p, facts))| {
+                    // A change names a surface by whichever spelling it acts
+                    // under; a kept surface has one of each only across a rename.
+                    let invalidated = steps.as_ref().is_some_and(|steps| {
+                        names_object(steps[i].as_ref(), table, &surface, &kept, |s| {
+                            invalidates(facts, s)
+                        })
+                    });
+                    invalidated || redeclares(&p.change, &kept, base, desired, engine)
+                });
+        if !gone {
+            carried.insert(kept.clone());
+        }
+        kept_list.push((surface, kept, rebuilt, gone));
     }
-    Classified {
-        effects,
-        kept: kept_list,
-    }
+    // A dropped table's object and the one a survivor brings to its name are
+    // two, under one kept name. The survivor's is the question (DEC-3154.1).
+    let kept = kept_list
+        .into_iter()
+        .filter(|(_, kept, _, gone)| !(*gone && carried.contains(kept)))
+        .map(|(surface, kept, rebuilt, _)| (surface, kept, rebuilt))
+        .collect();
+    Classified { effects, kept }
 }
 
 fn assessed_with_facts(
@@ -618,18 +642,11 @@ fn surface_texts<'a>(
             .checks
             .get(name)
             .map(|c| vec![c.expression.as_str()]),
-        Surface::Index { table, name } => {
-            let index = schema.tables.get(table)?.indexes.get(name)?;
-            let mut texts: Vec<&str> = index
-                .columns
-                .iter()
-                .filter_map(|c| c.key.expression())
-                .collect();
-            if filter_binds && let Some(filter) = index.filter.as_deref() {
-                texts.push(filter);
-            }
-            (!texts.is_empty()).then_some(texts)
-        }
+        Surface::Index { table, name } => schema
+            .tables
+            .get(table)?
+            .binding_indexes(filter_binds)
+            .find_map(|(held, texts)| (held == name).then_some(texts)),
         Surface::Namespace(_) | Surface::Table(_) | Surface::Column(_) | Surface::Type(_) => None,
     }
 }
@@ -654,26 +671,23 @@ fn replaced(surface: &Surface, kept: &Surface, from: &IdsIndex<'_>, to: &IdsInde
     }
 }
 
-/// Whether this change recreates the surface because its declaration says
-/// so. A module rebuilt with an unchanged declaration is ADR-0013's candidate
+/// Whether this change rebuilds a module because its declaration says so. A
+/// module rebuilt with an unchanged declaration is ADR-0013's candidate
 /// rebuild, which is the question itself, not its answer.
-fn recreates(
+#[allow(clippy::wildcard_enum_match_arm)]
+fn redeclares(
     change: &Change,
-    parts: &[PartEffect<'_>],
-    surface: &Surface,
     kept: &Surface,
     base: crate::Side<'_>,
     desired: crate::Side<'_>,
     engine: &Engine<'_>,
 ) -> bool {
-    if let (Change::Module(ModuleChange::AlterModule { id, .. }), Surface::Module(m)) =
-        (change, kept)
-    {
-        return id == m && declared_differently(id, base, desired, engine);
+    match (change, kept) {
+        (Change::Module(ModuleChange::AlterModule { id, .. }), Surface::Module(m)) => {
+            id == m && declared_differently(id, base, desired, engine)
+        }
+        _ => false,
     }
-    // A change names a surface by whichever spelling it acts under; a kept
-    // surface has one of each only across a rename.
-    invalidates(parts, surface) || invalidates(parts, kept)
 }
 
 /// Whether the declaration of a module differs, as the differ decides it:
@@ -1461,6 +1475,73 @@ mod tests {
         }
     }
 
+    /// An exclusion's index is a kept surface where it holds an expression, as
+    /// an index is: a routine that arrives is a question about it, and a plan
+    /// that replaces it has answered that question already. One over columns
+    /// alone is no surface, so nothing asks for the resolver (DEC-3154.1).
+    #[test]
+    fn an_exclusion_that_holds_an_expression_is_a_kept_surface() {
+        let exclusion = |key: serde_json::Value| -> pbps_model::ExclusionConstraint {
+            serde_json::from_value(serde_json::json!(
+                {"method": "btree", "keys": [{"key": key, "operator": "="}]}
+            ))
+            .unwrap()
+        };
+        let keyed = exclusion(serde_json::json!({"expression": "app.f(id)", "descending": false}));
+        let plain = exclusion(serde_json::json!({"name": "id", "descending": false}));
+        let table_name: pbps_model::TableName = "app.t".parse().unwrap();
+        let schema = |held: &[(&str, &pbps_model::ExclusionConstraint)]| {
+            let mut table = Table::default();
+            table
+                .columns
+                .insert("id".into(), Column::new("int".parse().unwrap()));
+            for (name, constraint) in held {
+                table.exclude.insert((*name).into(), (*constraint).clone());
+            }
+            let mut schema = Schema::default();
+            schema.tables.insert(table_name.clone(), table);
+            schema
+        };
+        let arrives = || {
+            Change::Module(ModuleChange::CreateModule {
+                id: "app.f(integer)".parse().unwrap(),
+                module: Box::new(Module {
+                    kind: ModuleKind::Function,
+                    description: None,
+                    definition: "(integer) RETURNS integer RETURN $1".into(),
+                    options: Default::default(),
+                }),
+            })
+        };
+        let surface = Surface::Index {
+            table: table_name.clone(),
+            name: "x".into(),
+        };
+        let base = schema(&[("x", &keyed), ("plain", &plain)]);
+        let found = with(&base, vec![arrives()]);
+        assert!(found.requires_resolution(), "{found:?}");
+        assert_eq!(
+            found.questions,
+            BTreeMap::from([(surface.clone(), Answer::Resolve)])
+        );
+        let dropped = Change::Constraint(ConstraintChange::SetExclusion {
+            table: table_name.clone(),
+            name: "x".into(),
+            from: Some(Box::new(keyed.clone())),
+            to: None,
+            rehearsal: None,
+        });
+        let replaced = with(&base, vec![arrives(), dropped]);
+        assert_eq!(
+            replaced.questions,
+            BTreeMap::from([(surface, Answer::Rebuild)])
+        );
+        let columns = schema(&[("plain", &plain)]);
+        let found = with(&columns, vec![arrives()]);
+        assert!(!found.requires_resolution(), "{found:?}");
+        assert!(found.questions.is_empty(), "{found:?}");
+    }
+
     #[test]
     fn a_plan_that_moves_no_name_answers_every_question_without_an_engine() {
         let base = bound();
@@ -2001,6 +2082,138 @@ mod tests {
             )
             .requires_resolution()
         );
+    }
+}
+
+#[cfg(test)]
+mod handed_on_names {
+    use super::*;
+    use pbps_dialect::MinimalDialect;
+    use pbps_model::{CheckConstraint, Column, IdsFile, PlannedChange};
+
+    fn name(table: &str) -> TableName {
+        table.parse().unwrap()
+    }
+
+    /// A schema of `tables`, each with the check `x` where it is marked.
+    fn schema(tables: &[(&str, bool)]) -> Schema {
+        let mut schema = Schema::default();
+        for (table, holds) in tables {
+            let mut held = Table::default();
+            held.columns
+                .insert("id".into(), Column::new("int".parse().unwrap()));
+            if *holds {
+                held.checks.insert(
+                    "x".into(),
+                    CheckConstraint {
+                        expression: "app.f(id) > 0".into(),
+                    },
+                );
+            }
+            schema.tables.insert(name(table), held);
+        }
+        schema
+    }
+
+    fn ids(tables: &[(&str, &str)]) -> IdsFile {
+        let mut ids = IdsFile::default();
+        for (table, key) in tables {
+            ids.tables
+                .insert(format!("t_{key}").parse().unwrap(), name(table));
+            ids.columns.insert(
+                format!("c_{key}").parse().unwrap(),
+                name(table).column("id"),
+            );
+        }
+        ids
+    }
+
+    fn rename(from: &str, to: &str, key: &str) -> Change {
+        Change::Table(TableChange::RenameTable {
+            uid: format!("t_{key}").parse().unwrap(),
+            from: name(from),
+            to: name(to),
+            defaults: Default::default(),
+        })
+    }
+
+    fn dropped_check(table: &str) -> Change {
+        Change::Constraint(ConstraintChange::DropCheck {
+            table: name(table),
+            name: "x".into(),
+        })
+    }
+
+    fn answer(
+        base: (&Schema, &IdsFile),
+        desired: (&Schema, &IdsFile),
+        changes: Vec<Change>,
+        of: &str,
+    ) -> Option<Answer> {
+        let side = |(schema, ids)| crate::Side { schema, ids };
+        let changes = ChangeSet {
+            changes: changes.into_iter().map(PlannedChange::new).collect(),
+        };
+        assess(side(base), side(desired), &changes, &MinimalDialect)
+            .questions
+            .get(&Surface::Check {
+                table: name(of),
+                name: "x".into(),
+            })
+            .copied()
+    }
+
+    /// `app.a` takes the name `app.c`, `app.b` the name `app.a`, and `app.b`'s
+    /// check is dropped, spelled `app.a`: the survivor on `app.c` is not
+    /// recreated by it. Negative: its own drop, under the name the rename gives
+    /// it, does recreate it (DEC-3154.1).
+    #[test]
+    fn another_tables_drop_does_not_show_a_survivor_recreated() {
+        let base = schema(&[("app.a", true), ("app.b", true)]);
+        let before = ids(&[("app.a", "aaaaaa"), ("app.b", "bbbbbb")]);
+        let desired = schema(&[("app.c", true), ("app.a", false)]);
+        let after = ids(&[("app.c", "aaaaaa"), ("app.a", "bbbbbb")]);
+        for (dropped, expected) in [("app.a", Answer::Resolve), ("app.c", Answer::Rebuild)] {
+            let changes = vec![
+                rename("app.a", "app.c", "aaaaaa"),
+                rename("app.b", "app.a", "bbbbbb"),
+                dropped_check(dropped),
+            ];
+            assert_eq!(
+                answer((&base, &before), (&desired, &after), changes, "app.c"),
+                Some(expected),
+                "{dropped}"
+            );
+        }
+    }
+
+    /// A dropped table's check and the survivor's that takes its name are
+    /// answered under one name: the survivor's question stands, whichever
+    /// opening name sorts first. Negative: a survivor that brings no check
+    /// leaves the new one a rebuild (DEC-3154.1).
+    #[test]
+    fn a_dropped_tables_surface_does_not_answer_for_the_survivors() {
+        for (survivor, dropped) in [("app.a", "app.b"), ("app.b", "app.a")] {
+            for (brings, expected) in [(true, Answer::Resolve), (false, Answer::Rebuild)] {
+                let base = schema(&[(survivor, brings), (dropped, true)]);
+                let before = ids(&[(survivor, "aaaaaa"), (dropped, "bbbbbb")]);
+                let desired = schema(&[(dropped, true)]);
+                let after = ids(&[(dropped, "aaaaaa")]);
+                let changes = vec![
+                    Change::Table(TableChange::DropTable {
+                        uid: "t_bbbbbb".parse().unwrap(),
+                        name: name(dropped),
+                        detach_from: None,
+                    }),
+                    rename(survivor, dropped, "aaaaaa"),
+                ];
+                assert_eq!(
+                    answer((&base, &before), (&desired, &after), changes, dropped),
+                    Some(expected),
+                    "{survivor} takes {dropped}, brings a check: {brings}"
+                );
+            }
+        }
     }
 }
 

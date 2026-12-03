@@ -30,7 +30,7 @@ use crate::order::{Baseline, Checks, Schedule, graph};
 use crate::order::{Source, analyse};
 use pbps_dialect::Dialect;
 use pbps_model::escape::Escaped;
-use pbps_model::operation::{ModuleEdits, Operations, OwnerError, PlanOwners, Snapshot};
+use pbps_model::operation::{ModuleEdits, Operations, Origin, OwnerError, PlanOwners, Snapshot};
 #[cfg(test)]
 use pbps_model::resolver::OrderReason;
 use pbps_model::resolver::{Surface, SurfaceResolution};
@@ -405,7 +405,7 @@ fn prepare(
         dialect.rebuilds_modules(),
         base.ids,
         desired.ids,
-    );
+    )?;
     let modules = rebuilds
         .iter()
         .filter_map(|s| match s {
@@ -434,6 +434,31 @@ fn prepare(
         hints,
         dialect,
     )?;
+    let rebound: Vec<_> = prepared
+        .origins
+        .iter()
+        .zip(&prepared.changes.changes)
+        .filter(|(origin, _)| {
+            matches!(
+                origin,
+                Origin::Restoration(pbps_model::operation::Source::Rebinding(_))
+            )
+        })
+        .map(|(_, planned)| planned.change.clone())
+        .collect();
+    let refused = crate::schema_diff::refuse_rebound_partition_changes(
+        base,
+        desired,
+        dialect,
+        hints,
+        &ordinary.changes,
+        &rebound,
+    );
+    if !refused.is_empty() {
+        return Err(Error::Diff(
+            refused.into_iter().map(|e| e.to_string()).collect(),
+        ));
+    }
     Ok((ordinary, prepared))
 }
 

@@ -474,13 +474,11 @@ impl ResolverEvidence {
                             name: check.clone(),
                         });
                     }
-                    for (index, spec) in &table.indexes {
-                        if spec.holds_expression_when(filter_binds) {
-                            surfaces.push(super::Surface::Index {
-                                table: name.clone(),
-                                name: index.clone(),
-                            });
-                        }
+                    for (index, _) in table.binding_indexes(filter_binds) {
+                        surfaces.push(super::Surface::Index {
+                            table: name.clone(),
+                            name: index.clone(),
+                        });
                     }
                     surfaces
                 }
@@ -523,10 +521,31 @@ impl ResolverEvidence {
                     table: table.clone(),
                     name: name.clone(),
                 }],
+                // An exclusion is added apart from its table's CREATE, and
+                // its index is a surface as an index is (DEC-3154.1).
+                Change::Constraint(ConstraintChange::SetExclusion {
+                    table,
+                    name,
+                    to: Some(exclusion),
+                    ..
+                }) if exclusion.expression_texts().next().is_some() => {
+                    vec![super::Surface::Index {
+                        table: table.clone(),
+                        name: name.clone(),
+                    }]
+                }
                 _ => Vec::new(),
             };
+            let adds = adds_surface(&step.change);
             for surface in required {
-                if !self.surfaces.iter().any(|s| s.surface == surface) {
+                // An earlier build can name a surface for what it removes
+                // under it alone, such as an index an exclusion of the same
+                // name replaces: no verdict for the addition (DEC-3154.1).
+                if !self
+                    .surfaces
+                    .iter()
+                    .any(|s| s.surface == surface && (!adds || s.desired.is_some()))
+                {
                     return Err(EvidenceError::Incomplete);
                 }
             }
@@ -616,6 +635,23 @@ impl ResolverEvidence {
         }
         Ok(())
     }
+}
+
+/// Whether a step that requires a surface puts something under its name, and
+/// so needs the surface's desired observation. A removal is not held to its
+/// current one: the step can spell the final name while that observation is
+/// recorded under the opening one, as when a renamed column's default changes
+/// and binds what it did (DEC-3154.1).
+#[allow(clippy::wildcard_enum_match_arm)]
+fn adds_surface(change: &Change) -> bool {
+    // Any other step with a required surface adds: a new one is held to the
+    // stricter side until it says otherwise.
+    !matches!(
+        change,
+        Change::Module(ModuleChange::DropModule { .. })
+            | Change::Constraint(ConstraintChange::DropCheck { .. })
+            | Change::Column(ColumnChange::AlterColumnDefault { to: None, .. })
+    )
 }
 
 #[cfg(test)]

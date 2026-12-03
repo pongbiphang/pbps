@@ -222,6 +222,32 @@ impl Table {
         self.expression_columns().chain(self.computed.keys())
     }
 
+    /// The table's index surfaces, each with the texts the engine resolves
+    /// names in: every index, and every exclusion constraint, whose index is a
+    /// surface of the constraint's name (DEC-3127.1), that holds an expression
+    /// key or a filter the engine binds. One that holds neither binds nothing
+    /// its declaration wrote and is no surface.
+    ///
+    /// What the resolver requires, covers, seals and reads texts from asks
+    /// here, so none of them can count the indexes alone (DEC-3154.1).
+    pub fn binding_indexes(
+        &self,
+        filter_binds: bool,
+    ) -> impl Iterator<Item = (&ObjectLocalName, Vec<&str>)> {
+        let indexes = self.indexes.iter().map(move |(name, index)| {
+            let texts = index.expression_texts_when(filter_binds);
+            (name, texts.collect::<Vec<_>>())
+        });
+        // An engine with exclusion constraints binds their predicates.
+        let exclusions = self
+            .exclude
+            .iter()
+            .map(|(name, exclusion)| (name, exclusion.expression_texts().collect()));
+        indexes
+            .chain(exclusions)
+            .filter(|(_, texts)| !texts.is_empty())
+    }
+
     /// Reused declared names across this table's constraint kinds.
     ///
     /// Separate maps cannot enforce this shared rule. Indexes are excluded:
@@ -1623,8 +1649,16 @@ impl Index {
     /// table's columns, so a filter alone binds nothing at creation and the
     /// index is no resolver surface there (DEC-2143.2).
     pub fn holds_expression_when(&self, filter_binds: bool) -> bool {
-        (filter_binds && self.filter.is_some())
-            || self.columns.iter().any(|c| c.key.expression().is_some())
+        self.expression_texts_when(filter_binds).next().is_some()
+    }
+
+    /// The texts [`Self::holds_expression_when`] counts: the expression keys,
+    /// and the filter where the engine binds one.
+    pub fn expression_texts_when(&self, filter_binds: bool) -> impl Iterator<Item = &str> {
+        self.columns
+            .iter()
+            .filter_map(|c| c.key.expression())
+            .chain(self.filter.as_deref().filter(move |_| filter_binds))
     }
 
     pub fn column_keys(&self) -> Option<Vec<ColumnName>> {
@@ -2718,6 +2752,76 @@ mod tests {
             partition.expression_columns().cloned().collect::<Vec<_>>(),
             [crate::ColumnName::from("d")]
         );
+    }
+
+    /// An exclusion's index is a resolver surface wherever an index would be:
+    /// an expression key, or a predicate. One over columns alone binds nothing
+    /// its declaration wrote, as a plain index does not (DEC-3154.1).
+    #[test]
+    fn binding_indexes_count_an_exclusion_that_holds_an_expression() {
+        let index = |json: &str| -> Index { serde_json::from_str(json).unwrap() };
+        let exclusion = |keys: &str, filter: &str| -> ExclusionConstraint {
+            serde_json::from_str(&format!(
+                r#"{{"method": "btree", "keys": [{keys}]{filter}}}"#
+            ))
+            .unwrap()
+        };
+        let column = r#"{"key": {"name": "id", "descending": false}, "operator": "="}"#;
+        let expression =
+            r#"{"key": {"expression": "app.f(id)", "descending": false}, "operator": "="}"#;
+        let mut table = Table::default();
+        table.indexes.insert(
+            "ix_expression".into(),
+            index(r#"{"columns": [{"expression": "lower(n)", "descending": false}], "unique": false}"#),
+        );
+        table.indexes.insert(
+            "ix_filtered".into(),
+            index(r#"{"columns": [{"name": "id", "descending": false}], "unique": false, "filter": "id > 0"}"#),
+        );
+        table.indexes.insert(
+            "ix_plain".into(),
+            index(r#"{"columns": [{"name": "id", "descending": false}], "unique": false}"#),
+        );
+        table.exclude.insert(
+            "x_expression".into(),
+            exclusion(&format!("{column}, {expression}"), ""),
+        );
+        table.exclude.insert(
+            "x_filtered".into(),
+            exclusion(column, r#", "filter": "app.f(id) > 0""#),
+        );
+        table
+            .exclude
+            .insert("x_plain".into(), exclusion(column, ""));
+        let held = |filter_binds| -> Vec<(String, Vec<String>)> {
+            table
+                .binding_indexes(filter_binds)
+                .map(|(name, texts)| {
+                    let texts = texts.into_iter().map(str::to_owned).collect();
+                    (name.raw().to_owned(), texts)
+                })
+                .collect()
+        };
+        let named = |name: &str, text: &str| (name.to_owned(), vec![text.to_owned()]);
+        assert_eq!(
+            held(true),
+            [
+                named("ix_expression", "lower(n)"),
+                named("ix_filtered", "id > 0"),
+                named("x_expression", "app.f(id)"),
+                named("x_filtered", "app.f(id) > 0"),
+            ]
+        );
+        // A filter that cannot call a module is no surface of an index's; no
+        // engine without that binding has an exclusion constraint.
+        assert_eq!(
+            held(false)
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect::<Vec<_>>(),
+            ["ix_expression", "x_expression", "x_filtered"]
+        );
+        assert_eq!(Table::default().binding_indexes(true).count(), 0);
     }
 
     /// Computed columns count for an inventory of resolver surfaces, apart

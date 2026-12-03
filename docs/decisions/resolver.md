@@ -7417,3 +7417,203 @@ pins that shape.
 Pinned by `an_added_exclusion_beside_a_table_change_keeps_its_own_inventory`
 (pbps-cli), `an_exclusions_constraint_trigger_belongs_to_its_index_surface`
 (pbps-pg), and on 16 and 18 by `support/resolved_flat_excl3127.rs`.
+
+<a id="dec-3154-1"></a>
+
+**DEC-3154.1. An exclusion constraint that holds an expression is an index
+surface: the resolver requires, seals and rebuilds it as it does an index
+(#3154).**
+
+**Context.** An exclusion's constraint and backing index belong to an index
+surface of the constraint's name (DEC-3127.1), and the assessment gave that
+index a verdict. What asked for the surfaces read the table's indexes only, so
+the verdict was never read.
+
+Measured on 16.15 and 18.6, alike on both, with `app.f(id)` declared in an
+exclusion's key or predicate and in a control index; "before" is the base
+commit:
+
+| Resolved plan | The index | The exclusion before |
+|---|---|---|
+| add `app.f(integer)` beside the declared `app.f(numeric)` | rebuilt, binds the new routine | applies, verifies clean and replans empty, still bound to `app.f(numeric)` |
+| the same, rebuilding an index of that table or editing the exclusion's storage parameters | rebuilt | refused after the last statement: its bindings changed |
+| drop the `app.f(integer)` it binds | rebuilt | refused at plan: the constraint depends on it and is kept |
+| add it while only the target holds `app.f(integer)` | refused at plan | planned, and refused after the last statement |
+| rename the table, no routine moving | replaced around the rename | applies, the constraint standing |
+
+**Decision.**
+
+- A table's index surfaces are every index and every exclusion constraint that
+  holds an expression key or a predicate the engine binds. One reader of the
+  model answers it, and the required surfaces, their coverage and the texts a
+  name could reach ask it. The sealed evidence's check requires the surface of
+  an exclusion a plan adds, as it does an added index's.
+- A rebinding replaces the object under the name: each half is the change of
+  whichever its side declares there, so an exclusion's is the drop and add the
+  differ states for a replacement (DEC-2448.3), with the same risk classes. It
+  needs no retirement record, because the declaration keeps the name.
+- A half the differ already states is not stated again: an index or an
+  exclusion is dropped once and added once under its table and name. Whole
+  changes do not compare equal where the differ spells a dropped exclusion
+  after the plan's column renames, or records a rehearsal on an added index or
+  exclusion (DEC-1671.1), and the differ's is the one kept. Measured on 16.15
+  and 18.6, partitioned exclusions on 18.6 only: a column renamed under an
+  exclusion's key beside a change of its definition dropped it twice, the
+  second drop after the add, and the apply was rolled back; a parent's
+  replaced index or exclusion that takes a partition's own was added twice and
+  rejected. The base commit applied both exclusion shapes and rejected the
+  index one.
+- A rebuild stays on one table, by recorded UID, never by name alone: where a
+  name passes from one table to another, a check's, an index's or an
+  exclusion's old object goes by its own table's changes, and a table that
+  held no object of that name gets the addition and no teardown. Paired by
+  spelling, a plan that dropped a table and renamed another onto its name was
+  refused on 18.6: as an unsupported cycle for an index or a check on the base
+  commit, and for the exclusion too once its expression was bound.
+- The same holds for every question the rebuild path asks of a step and a
+  surface: whether the step is about this table is answered by UID, never by
+  the spelling alone. A step's table is read through the plan's names where the
+  step came from: the ordinary plan's at its position, a teardown's opening
+  names, a restoration's final ones (DEC-1498.1). `same_table` is false only
+  where both UIDs are recorded and differ. `names_object` adds that a step is
+  about a surface's object under its opening or its final name only on that
+  table, and under the opening name alone where either UID is unknown. It
+  decides what a step invalidates, what proves a surface recreated, what is
+  already stated, which teardown a rebuild replaces and what a step releases.
+  Two kept entries under one name are one question: a dropped table's does not
+  answer for the survivor that takes its name. By spelling, measured on 18.6:
+  another table's dropped exclusion proved a surviving index recreated, so the
+  resolver did not run and the index kept the old routine through apply, verify
+  and replan; the same happened to a survivor's check under a dropped table's
+  name; and two tables' drops of an exclusion or a check, spelled alike, were
+  stated once, so apply found the name taken.
+- A rebuild's restoration on a partitioned parent is refused where the same plan
+  detaches one of that parent's partitions, to be made in two, and this rule
+  passes one beside an attach or a drop: measured on 16.15 and 18.6 (exclusions
+  and generated columns on 18.6 only) for an index, exclusion, check and
+  generated column, beside a detach the detached copy kept the old binding and
+  apply was rolled back, while beside an attach or a drop the plan applied and
+  every table bound the new routine.
+- A table rename changes what each expression surface of the table binds, so
+  it now replaces such an exclusion, as it does an expression index or a check,
+  and needs the same approval. The drop runs ahead of the rename under the name
+  the table opens with (DEC-1498.1). A drop of an exclusion is otherwise the
+  table's change, and no table of that name closes the plan, so the transition
+  under it holds the records of the constraint it drops.
+- The evidence keeps its shape and no format number moves (DEC-2412.3). A
+  resolved plan an earlier build sealed that adds such an exclusion lacks its
+  surface and is refused at admission: plan it again. One that only leaves such
+  an exclusion standing is still admitted as sealed, with no verdict for it, so
+  it too wants planning again. Both measured on 16.15 and 18.6. Admission
+  requires the desired observation of each surface a change adds, since an
+  earlier build can have named it for the removal alone, as where an index gives
+  way to an exclusion of its name, but not a removal's current one, which can be
+  recorded under the opening name while the removal is spelled at the final one,
+  as where a renamed column's default changes and binds what it did (measured on
+  16.15 and 18.6).
+
+This reads the constraint's expressions. Its operator is no part of the
+surface: the model names it by symbol and schema (DEC-2448.3), so no search path
+picks it.
+
+**Rejected.**
+- **Relying on the closing read.** It refused the plans above that also change
+  something on the exclusion's table, which then cannot be applied at all, and
+  passed the one that changes nothing there, with the wrong binding.
+- **A surface kind of its own.** Ownership, transitions and the engine's
+  dependency facts already read an exclusion as an index surface; a second kind
+  would repeat each of them.
+
+Pinned by `an_exclusion_that_holds_an_expression_is_a_kept_surface`,
+`a_rebound_exclusion_is_replaced_between_what_it_lets_go_of_and_what_it_binds`
+and `an_exclusions_halves_release_and_provide_its_index_surface` (pbps-diff),
+`an_added_exclusion_with_an_expression_requires_its_index_resolution`,
+`binding_indexes_count_an_exclusion_that_holds_an_expression`,
+`an_addition_is_not_admitted_on_the_observation_of_what_it_replaces` and
+`a_removal_spelled_at_the_final_name_is_admitted_with_its_opening_name_observed`
+(pbps-model),
+`an_exclusions_expression_requires_and_seals_its_binding_verdict` and
+`an_exclusion_dropped_ahead_of_its_tables_rename_holds_what_it_drops`
+(pbps-cli), and on 16 and 18 by `support/resolved_excl_binding3154.rs`. The
+single statement of each half is pinned by
+`an_exclusion_over_a_renamed_column_is_dropped_once_when_it_is_rebound` and
+`a_rebuilt_addition_that_carries_a_rehearsal_record_is_stated_once`
+(pbps-diff), and on the engines by
+`a_resolved_exclusion_over_a_renamed_column_is_replaced_once` and
+`a_resolved_parent_replacement_that_takes_a_partitions_own_adds_it_once`.
+The refusal beside a detach is pinned by
+`a_parents_rebinding_beside_a_detach_is_refused`,
+`a_parents_rebinding_beside_an_attach_or_a_drop_is_planned`,
+`a_rebinding_on_a_parent_with_no_membership_change_is_planned`,
+`a_detached_partitions_own_rebinding_is_planned` and
+`a_rebound_step_is_refused_under_a_renamed_parent_beside_a_detach_only`
+(pbps-diff), and on 18 and 16 by
+`a_resolved_rebinding_beside_a_detach_is_refused_on_postgres_18`,
+`a_resolved_rebinding_beside_a_detach_is_refused_on_postgres_16`,
+`a_resolved_rebinding_beside_an_attach_or_a_drop_applies_on_postgres_18` and
+`a_resolved_rebinding_beside_an_attach_or_a_drop_applies_on_postgres_16`.
+The table identity is pinned by
+`a_dropped_tables_object_is_not_torn_down_on_the_table_that_takes_its_name`,
+`a_dropped_tables_binding_does_not_rebuild_the_survivors_own_check` and
+`a_name_that_moves_between_kept_tables_is_dropped_and_added_once`
+(pbps-diff), and on the engines by
+`a_resolved_name_taken_by_another_table_is_added_there_and_not_torn_down`.
+The general question is pinned by
+`a_teardown_spelled_as_another_tables_drop_is_still_stated`,
+`a_rebuild_removes_only_its_own_tables_drop_under_its_name`,
+`a_column_retyped_on_the_table_that_took_the_name_rebuilds_nothing`,
+`another_tables_drop_does_not_show_a_survivor_recreated`,
+`a_dropped_tables_surface_does_not_answer_for_the_survivors`,
+`a_retype_is_ordered_after_a_teardown_only_on_the_inputs_own_table` and
+`a_reused_name_releases_each_tables_own_bindings` (pbps-diff), and on 16 and 18
+by `a_resolved_index_is_rebound_though_another_tables_drop_is_spelled_like_it`,
+`a_resolved_rebinding_drops_both_tables_exclusions_spelled_alike` and
+`a_resolved_check_is_rebound_when_it_takes_a_dropped_tables_name`.
+
+<a id="dec-3154-2"></a>
+
+**DEC-3154.2. A surface torn down off a module its new binding no longer names
+is put back after that module is dropped, where the rest of the order allows
+(#3154, #3205).**
+
+**Context.** The evidence ordered a surface's teardown before the removal of
+what it was bound to, and its creation after what it binds next. Nothing
+ordered the creation after the removal of the routine it had let go of. With one
+such surface the order given happened to hold; with two, one was created again
+while the routine still stood, its text bound that routine again, and the drop
+was refused. Measured on 16.15 and 18.6: two expression indexes, or an index
+and an exclusion, on a dropped overload.
+
+**Decision.**
+
+- For each surface whose opening binding names a module the plan removes and
+  whose closing binding does not, every step that creates the surface runs after
+  that removal. The two bindings are the sealed verdicts of the same surface,
+  paired across a rename by recorded identity.
+- A surface rewritten in place takes no such edge: one step lets the old module
+  go and binds anew, and the drop must follow it.
+- The edge is a preference (`Schedule::prefer`'s kind, DEC-2389.4): where it
+  would close a cycle, the order without it stands. A plan whose text change
+  also states a partition's own default twice creates it once ahead of a
+  release that the drop waits for. Measured: that plan applies where the new
+  text pins another routine, and an unconditional edge refused it as a cycle.
+
+**Not covered.** A surface the plan creates for the first time has no opening
+binding, so it takes no edge: a new expression index naming the routine's name,
+planned beside the drop, can still be created ahead of it and the rehearsal
+refuses the drop, as on the base commit. A generated column rewritten in place
+off a dropped routine is refused the same way on 18.6; 16.15 has no in-place
+rewrite and refuses the plan for that.
+
+**Rejected.**
+- **An unconditional edge.** It refused the partitioned default above, which
+  applies without it.
+- **Ordering by the declared text.** The model does not parse expressions, so it
+  cannot tell a call that pins a routine from one that would bind the departing
+  one.
+
+Pinned by `every_surface_off_a_departing_routine_is_put_back_after_it_is_dropped`
+and `a_surface_rewritten_in_place_is_not_put_after_the_drop` (pbps-diff), and on
+16 and 18 by
+`a_resolved_exclusion_is_rebound_as_an_index_is_when_its_routine_changes` and
+`a_resolved_routine_drop_applies_under_a_partitioned_tables_defaults`.
