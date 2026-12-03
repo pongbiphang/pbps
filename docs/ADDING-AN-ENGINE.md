@@ -9,7 +9,8 @@ The single source of truth for selectable engines is
 `pbps_config::DialectName::ALL` (DEC-2798.18). Read
 [ARCHITECTURE.md](ARCHITECTURE.md) for crate boundaries and
 [ORDERING.md](ORDERING.md#adding-an-engine) for the ordering contract before
-writing code.
+writing code. To add an optional capability rather than an engine, see
+[ADDING-A-FEATURE.md](ADDING-A-FEATURE.md).
 
 ## 1. Add the driver module and engine crate
 
@@ -53,7 +54,10 @@ writing code.
 
 - **`crates/pbps-cli/src/emission.rs`**: add the variant to `SelectedDialect`,
   implement `sealed::Engine` and `emission::Engine`, and add the arm to
-  `with_plan_dialect!`.
+  `with_plan_dialect!`. `emission::Engine` requires the private marker
+  `sealed::Engine`, so a new engine is one more `impl` in that file, and a type
+  outside the library cannot be an engine. This is deliberate: no caller-defined
+  emitter may construct an executable collection (DEC-1959.5, DEC-2798.2).
 - **`crates/pbps-cli/src/main.rs`**: add the arm in `dialect_for`.
 - **`crates/pbps-cli/src/db.rs`**: add the arm in `driver_for` and in its
   inverse `dialect_of`.
@@ -62,12 +66,13 @@ writing code.
 - **`crates/pbps-cli/src/engine/profile.rs`**: add a full `Profile` value (no
   `..Default`) and wire it into `profile(driver)`.
 - **`crates/pbps-cli/src/engine/features.rs`**: implement `Features` for the
-  concrete dialect, choosing each feature's implementation or `Absent`
-  (DEC-2798.19).
+  concrete dialect, naming an answer for every feature (DEC-2798.19; see
+  [Optional features](#optional-features) below).
 - **`crates/pbps-cli/src/engine/plan_session.rs`** and
   **`crates/pbps-cli/src/engine/apply_session.rs`**: implement `PlanSession`
-  and `ApplySession` for the concrete dialect. `apply_session::selected` needs no
-  arm: it is `dialect_for(db::dialect_of(driver))`.
+  and `ApplySession` for the concrete dialect (see
+  [The core contract](#the-core-contract) below). `apply_session::selected`
+  needs no arm: it is `dialect_for(db::dialect_of(driver))`.
 - **`pbps_cli::resolver::server::PlanningDialect`**: implement it for the
   dialect (`type Resolver = NoResolver<Self>` if it has no resolver,
   DEC-2798.5).
@@ -84,6 +89,49 @@ writing code.
   `DialectName::ALL` and fail if `of(driver).driver()`, `of(driver).dialect()`,
   `of(driver).name()`, `dialect_for(d).name()`, or `PlanningDialect::NAME`
   disagree or collide.
+
+### The core contract
+
+Ten methods of `ApplySession` and three of `PlanSession` are required, and each
+trait needs its `State` type. Their names, with the reason every engine answers
+each, are `CORE_APPLY` and `CORE_PLAN` in
+`crates/pbps-cli/src/engine/session_contract_tests.rs`.
+`apply_session_requires_exactly_the_core_methods` and
+`plan_session_requires_exactly_the_core_methods` pin them.
+
+The other methods have bodies. Read each one: the compiler does not ask whether
+it is right for your engine.
+
+### Optional features
+
+Not every feature has an `Absent`. A module has none where no shared answer would
+be honest ([ADDING-A-FEATURE.md](ADDING-A-FEATURE.md#1-write-the-module)). A new
+engine writes its own implementation for each of those. As of 2026-12-03 they
+are 14 of the 37 modules:
+
+- `cluster_roles`, `database_principals`, `declared_types`, `handover_catalog`,
+  `partition_maintenance`, `recording_visibility`, `retained_expressions`,
+  `routine_pins`, `staged_attach`, `table_rebuilds`, `type_pin_replay`,
+  `type_prerequisites`, `type_rebuilds`, `value_spellings`.
+
+Between them they require 48 methods, and `declared_types` and
+`retained_expressions` each an `Evidence` type too. For scale, SQLite's `impl`
+blocks in these 14 modules are about 740 lines. To list them again:
+`grep -L 'struct Absent' crates/pbps-cli/src/engine/features/*.rs`.
+
+For the other modules, `Absent` is available, not automatically right. Read it
+before you select it: some `Absent` answers refuse plans that an engine with
+its own answer accepts (DEC-2798.40), and some are selected by no shipped
+engine.
+
+**Who tells you if you forget:**
+- The **compiler** fails on a missing associated type in `impl Features`, and on
+  `Absent` named in a module that has none.
+- `engine::support_agreement_tests::the_support_table_and_the_declaration_agree_for_the_four_groups_they_share`
+  fails if the support table of step 4 disagrees with the declaration about
+  declared types, extensions, cross-database dependencies or roles.
+- **Nobody** tells you that a selected `Absent` is the wrong answer for your
+  engine.
 
 ## 4. Record object support and regenerate `docs/STATUS.md`
 
@@ -184,3 +232,23 @@ these areas have no mechanical check and must be audited explicitly:
    `pg` and `mssql`. You will only hear from it once the new engine's SQL
    builder formats a `.raw()` identifier; add the new crate's SQL builders
    deliberately when needed.
+8. **A refusal that names no engine.** The three refusals of
+   `rehearsal_replay::Absent` say "this engine": "this plan records a rehearsal,
+   which this engine cannot check; plan again against the database", and twice
+   "this statement runs under a rehearsal, which this engine cannot check; plan
+   again against the database". SQL Server and SQLite select it today; an
+   engine that selects it shows the operator those words.
+
+## 7. Two checks the next engine owes
+
+No test-only stand-in engine exists. These two acceptance checks of #2798 wait
+for a real fourth engine, and whoever adds it writes them
+([#2798 comment](https://github.com/pongbiphang/pbps/issues/2798#issuecomment-7361678081)):
+
+- one declaration compiles for an engine with every optional feature absent
+  (where a module has no `Absent`, with the engine's own answer);
+- a table-driven test shows that every `Absent` refusal names the engine that is
+  asking. The refusals of item 8 above do not yet.
+
+**Who tells you if you forget:**
+- **Nobody.**
