@@ -3665,6 +3665,89 @@ fn a_partition_that_leaves_before_the_column_drop_is_not_asked() {
     assert!(errs.is_empty(), "{errs:?}");
 }
 
+/// A dropped partition's own exclusion that holds a column its parent drops
+/// would block the column drop (2BP01), so the partition goes first, ahead of a
+/// drop that frees a renamed column's name too (DEC-2990.1). Negatives: an own
+/// exclusion that does not hold the column, and an own index, which the engine
+/// drops with the column, leave the class order, column first.
+#[test]
+fn a_dropped_partition_whose_exclusion_holds_a_dropped_column_goes_before_the_column_drop() {
+    let parent: TableName = "app.booking".parse().unwrap();
+    let leaf: TableName = "app.booking_1".parse().unwrap();
+    let order = |base: &Schema, renamed: bool| {
+        let mut declared = without_parent_column(base, "c");
+        declared.tables.remove(&leaf);
+        let mut intents = vec![
+            Intent::DropColumn {
+                column: parent.column("c"),
+                reason: "not needed".parse().unwrap(),
+            },
+            Intent::DropTable {
+                table: leaf.clone(),
+                reason: "retired".parse().unwrap(),
+            },
+        ];
+        if renamed {
+            let columns = &mut declared.tables.get_mut(&parent).unwrap().columns;
+            let at = columns
+                .get_index_of(&pbps_model::ColumnName::from("id"))
+                .unwrap();
+            let (_, column) = columns.shift_remove_index(at).unwrap();
+            columns.shift_insert(at, "ident".into(), column);
+            intents.push(Intent::RenameColumn {
+                table: parent.clone(),
+                from: "id".into(),
+                to: "ident".into(),
+            });
+        }
+        let ids = crate::resolve(base, &IdsFile::default(), &[], &ctx())
+            .unwrap()
+            .ids;
+        let declared_ids = crate::resolve(&declared, &ids, &intents, &ctx())
+            .unwrap()
+            .ids;
+        let cs = diff(
+            Side {
+                schema: base,
+                ids: &ids,
+            },
+            Side {
+                schema: &declared,
+                ids: &declared_ids,
+            },
+            // Only an engine with partition meetings plans both in one plan.
+            &super::meeting_shape_tests::Engine {
+                enabled: true,
+                label: "postgres",
+            },
+            &Hints::default(),
+        )
+        .unwrap()
+        .changes()
+        .clone();
+        kinds(&cs)
+    };
+    let mut filtered = exclusion("int4range(a, b)", "&&");
+    filtered.filter = Some("c > 0".into());
+    for x in [exclusion("int4range(b, c)", "&&"), filtered] {
+        let held = partition_with_own_parts(&[("mine", x)], &[]);
+        assert_eq!(order(&held, false), ["DropTable", "DropColumn"]);
+        assert_eq!(
+            order(&held, true),
+            ["DropTable", "DropColumn", "RenameColumn"]
+        );
+    }
+    for held in [
+        partition_with_own_parts(&[("mine", exclusion("int4range(a, b)", "&&"))], &[]),
+        partition_with_own_parts(
+            &[],
+            &[("own", own_index(pbps_model::IndexKey::Column("c".into())))],
+        ),
+    ] {
+        assert_eq!(order(&held, false), ["DropColumn", "DropTable"]);
+    }
+}
+
 /// A parent's new exclusion is refused over an own it would adopt that the plan
 /// adds, on a standing partition or on one it creates, as the declaration rule
 /// refuses the same pair (DEC-2448.7; the same-plan order the engine allows is

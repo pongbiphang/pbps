@@ -11165,12 +11165,25 @@ replace the object in the same plan, or to keep the column. What "holds" means i
 predicate, now shared with indexes (`holds_column`): column keys, `INCLUDE`, and the dialect's column
 scan over expression keys and the predicate, which over-approximates.
 
-**Which partitions.** The ones the base holds, found after every pass that drops a partition's
-object, so a drop made to rebuild around a parent's new index counts. An attach runs after the column
-drops and is not asked. A partition the plan drops loses nothing. A partition detached and kept is
-asked unless its declaration still holds the column, which puts the detach ahead of the drop
-(measured: that plan applies and the index stays); where the plan gives the name to another column,
-it is asked, since the declared name then does not say which column is meant.
+**Which tables.** The partitions the base holds, found by the differ after every pass that drops a
+partition's object, so a drop made to rebuild around a parent's new index counts. A partition detached
+and kept is asked unless its declaration still holds the column, which puts the detach ahead of the
+drop (measured: that plan applies and the index stays); where the plan gives the name to another
+column, it is asked, since the declared name then does not say which column is meant.
+
+**A table attached in the same plan.** One that holds the parent's columns as they stood is attached
+*ahead* of the column drop, since the two shapes agree only then (DEC-2296.10), and is a partition
+when the column goes. Measured on 16.15 and 18.6: an ordinary apply of such a plan failed at the
+read-back over the lost index. Only the settled order says which attaches come first, so the
+membership replay asks it: for each `DropColumn`, every table attached before it that is still a
+member of the parent at that statement, and only for the objects no earlier change drops. A table
+attached after the drop does not hold the column and is not asked.
+
+**A partition the plan drops** loses nothing by the column drop, but its exclusion with the column in
+an expression or `WHERE` makes the engine refuse that drop (`2BP01`) while the partition stands, and
+the class order put columns first. The sort drops such a partition among the constraint drops, ahead
+of every column drop (`dropped_ahead_of_columns`). It asks the same "holds" predicate, so an exclusion
+the engine would only have dropped silently moves its partition too, which costs nothing.
 
 Alternative not taken: a connected check against the catalog's dependencies. The offline plan holds
 everything the rule reads, and refuses in the revision a human is editing.

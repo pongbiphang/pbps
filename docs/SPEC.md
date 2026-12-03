@@ -659,7 +659,9 @@ depends_on:
   (DEC-2448.7). Dropping a column of the parent that a partition's own index or
   exclusion constraint holds (as a key, in `include:`, or named in an expression
   or `where:`) is refused by name unless the same plan drops or replaces that
-  object, or detaches the partition with the column still declared
+  object, or detaches the partition with the column still declared; the same
+  holds for a table the plan attaches ahead of the column drop. A partition the
+  plan drops, whose own exclusion holds the column, is dropped before it
   (DEC-2990.1). SQL Server has no such constraint.
 - **A stored generated column is `generated: {expression: "a * 2", stored:
   true}`** (PostgreSQL): computed on every write, never a default, and its

@@ -125,6 +125,7 @@ use partitions::attach::partition_default;
 use partitions::detach::detached_names;
 use partitions::detach::parent_shape_changes;
 use partitions::refusals::parent_column;
+pub(crate) use partitions::refusals::refuse_own_parts;
 use partitions::refusals::refuse_own_parts_of_dropped_columns;
 use partitions::refusals::refuse_partition_changes;
 pub use partitions::rehearsal::{AdditionQuestion, Question, Questions, candidates, questions};

@@ -766,5 +766,154 @@ fn a_repaired_membership_plan_requires_a_new_boundary_receipt() {
     );
 }
 
+/// A table attached ahead of its parent's column drop is a partition when the
+/// column goes, so its own index or exclusion goes with it: refused by name
+/// (DEC-2990.1). Negatives: the same table attached after the drop, an own
+/// object that does not hold the column, one an earlier change drops, and a
+/// table attached to another parent.
+#[test]
+fn a_table_attached_before_its_parents_column_drop_keeps_no_own_object_over_the_column() {
+    use pbps_model::physical_sources::PhysicalSources;
+    use pbps_model::plan_names::PlanNames;
+    use pbps_model::{Column, ConstraintChange, IndexChange, Table};
+    let parent: TableName = "app.p".parse().unwrap();
+    let other: TableName = "app.q".parse().unwrap();
+    let child: TableName = "app.a".parse().unwrap();
+    let table = |partitioned: bool| {
+        let mut t = Table::default();
+        for name in ["k", "d"] {
+            t.columns
+                .insert(name.into(), Column::new("integer".parse().unwrap()));
+        }
+        t.partition_by = partitioned.then(|| pbps_model::PartitionBy {
+            strategy: Default::default(),
+            columns: vec!["k".into()],
+            external: false,
+        });
+        t
+    };
+    let index = |text: &str| pbps_model::Index {
+        columns: vec![pbps_model::IndexColumn {
+            key: pbps_model::IndexKey::Expression(text.into()),
+            ..pbps_model::IndexColumn::column("k")
+        }],
+        include: Vec::new(),
+        unique: false,
+        filter: None,
+        method: Default::default(),
+        storage_parameters: Default::default(),
+        filegroup: None,
+    };
+    let exclusion = pbps_model::ExclusionConstraint {
+        method: Default::default(),
+        keys: vec![pbps_model::ExclusionKey {
+            key: pbps_model::IndexColumn::column("k"),
+            operator: pbps_model::OperatorRef::symbol("=").unwrap(),
+        }],
+        include: Vec::new(),
+        filter: Some("d > 0".into()),
+        storage_parameters: Default::default(),
+        timing: Default::default(),
+    };
+    let schema = |own: Table| {
+        let mut s = pbps_model::Schema::default();
+        s.tables.insert(parent.clone(), table(true));
+        s.tables.insert(other.clone(), table(true));
+        s.tables.insert(child.clone(), own);
+        s
+    };
+    let mut ids = pbps_model::IdsFile::default();
+    for (at, (name, uid)) in [
+        (&parent, "t_aaaaaa"),
+        (&other, "t_cccccc"),
+        (&child, "t_bbbbbb"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        ids.tables.insert(uid.parse().unwrap(), name.clone());
+        for column in ["k", "d"] {
+            ids.columns.insert(
+                format!("c_{}{column}aaaa", ['a', 'c', 'b'][at])
+                    .parse()
+                    .unwrap(),
+                name.column(column),
+            );
+        }
+    }
+    let attach = |to: &TableName| {
+        Change::Partition(PartitionChange::AttachPartition {
+            uid: "t_bbbbbb".parse().unwrap(),
+            table: child.clone(),
+            parent: to.clone(),
+            bound: pbps_model::PartitionBound::Default,
+            key: Vec::new(),
+            shape: Box::new(Table::default()),
+            rehearsal: None,
+        })
+    };
+    let drop = Change::Column(ColumnChange::DropColumn {
+        uid: "c_adaaaa".parse().unwrap(),
+        column: parent.column("d"),
+    });
+    let asked = |own: &Table, changes: Vec<Change>| {
+        let before = schema(own.clone());
+        // An attached table's columns are its parent's from there on.
+        let attached = changes.iter().any(|c| {
+            matches!(
+                c,
+                Change::Partition(PartitionChange::AttachPartition { .. })
+            )
+        });
+        let mut after = ids.clone();
+        after
+            .columns
+            .retain(|_, at| *at != parent.column("d") && !(attached && at.table == child));
+        let changes: Vec<PlannedChange> = changes.into_iter().map(PlannedChange::new).collect();
+        let physical =
+            PhysicalSources::of(PlanNames::of(&changes, &after).unwrap(), &before, &ids).unwrap();
+        let side = crate::Side {
+            schema: &before,
+            ids: &ids,
+        };
+        own_parts_of_attached(&changes, &physical, side, &pbps_dialect::MinimalDialect).unwrap()
+    };
+    let mut indexed = table(false);
+    indexed.indexes.insert("own".into(), index("(d + 1)"));
+    let said = asked(&indexed, vec![attach(&parent), drop.clone()]);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(
+        said[0].contains("index `own` on `app.a`")
+            && said[0].contains("column `d` of its parent app.p is dropped"),
+        "{said:?}"
+    );
+    let mut excluded = table(false);
+    excluded.exclude.insert("mine".into(), exclusion);
+    let said = asked(&excluded, vec![attach(&parent), drop.clone()]);
+    assert!(
+        said.len() == 1 && said[0].contains("exclusion constraint `mine` on `app.a`"),
+        "{said:?}"
+    );
+
+    assert!(asked(&indexed, vec![drop.clone(), attach(&parent)]).is_empty());
+    assert!(asked(&indexed, vec![attach(&other), drop.clone()]).is_empty());
+    let mut unrelated = table(false);
+    unrelated.indexes.insert("own".into(), index("(k + 1)"));
+    assert!(asked(&unrelated, vec![attach(&parent), drop.clone()]).is_empty());
+    let released = Change::Index(IndexChange::DropIndex {
+        table: child.clone(),
+        name: "own".into(),
+    });
+    assert!(asked(&indexed, vec![released, attach(&parent), drop.clone()]).is_empty());
+    let released = Change::Constraint(ConstraintChange::SetExclusion {
+        table: child.clone(),
+        name: "mine".into(),
+        from: None,
+        to: None,
+        rehearsal: None,
+    });
+    assert!(asked(&excluded, vec![released, attach(&parent), drop.clone()]).is_empty());
+}
+
 #[path = "annotations_tests.rs"]
 mod annotations;

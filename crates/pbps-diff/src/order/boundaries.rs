@@ -1,6 +1,7 @@
 //! Pending boundary comparisons remain attached to the immutable proposal.
 //! A settled permutation alone does not discharge a membership contract (DEC-2296.10).
 use super::membership;
+use pbps_model::ColumnChange;
 use pbps_model::PartitionChange;
 use pbps_model::TableChange;
 use pbps_model::operation::{
@@ -396,6 +397,67 @@ pub(super) fn transfers(
     }
 }
 
+/// A table attached ahead of its parent's `DROP COLUMN` is a partition when the
+/// column goes, so its own index or exclusion goes with it as a standing
+/// partition's does (DEC-2990.1). The differ asks the partitions the base holds;
+/// which attaches come before the drop is the settled order's to say.
+fn own_parts_of_attached(
+    changes: &[pbps_model::PlannedChange],
+    physical: &pbps_model::physical_sources::PhysicalSources<'_>,
+    before: crate::Side<'_>,
+    dialect: &(impl pbps_dialect::Dialect + ?Sized),
+) -> Result<Vec<String>, String> {
+    use pbps_model::physical_sources::Located;
+    use pbps_model::plan_names::At;
+    let mut errs = Vec::new();
+    for (at, planned) in changes.iter().enumerate() {
+        let Change::Column(ColumnChange::DropColumn { column, .. }) = &planned.change else {
+            continue;
+        };
+        let earlier = &changes[..at];
+        for attach in earlier {
+            let Change::Partition(PartitionChange::AttachPartition {
+                uid, table, parent, ..
+            }) = &attach.change
+            else {
+                continue;
+            };
+            if *parent != column.table {
+                continue;
+            }
+            // Unknown is not "not a partition": both refuse.
+            let (Located::Present(members), Some(definition)) = (
+                physical.members_at(parent, At::Before(at)),
+                before
+                    .ids
+                    .tables
+                    .get(uid)
+                    .and_then(|name| before.schema.tables.get(name)),
+            ) else {
+                return Err(format!(
+                    "{} has no known membership or definition at the drop of {}; {}",
+                    table.shown(),
+                    column.name.shown(),
+                    membership::REMEDY
+                ));
+            };
+            if members.contains(table) {
+                let mut found = Vec::new();
+                crate::schema_diff::refuse_own_parts(
+                    table,
+                    definition,
+                    column,
+                    earlier.iter().map(|p| &p.change),
+                    dialect,
+                    &mut found,
+                );
+                errs.extend(found.iter().map(ToString::to_string));
+            }
+        }
+    }
+    Ok(errs)
+}
+
 /// Revalidate the actual continuation without adding a step, edge, proof
 /// union or settlement. Only this immutable receipt can cross certification.
 pub(super) fn replay<S>(
@@ -513,6 +575,10 @@ pub(super) fn replay<S>(
                 ));
             }
         }
+    }
+    let held = own_parts_of_attached(&plan.changes, &physical, before, dialect)?;
+    if !held.is_empty() {
+        return Err(held.join("; "));
     }
     plan.boundaries.discharge(
         operations.as_slice(),

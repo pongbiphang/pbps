@@ -1,8 +1,9 @@
 //! A partitioned parent's `DROP COLUMN` takes a partition's own index or exclusion
 //! constraint that holds the column with it, in no statement of the plan, or the
 //! engine refuses it (#2990, DEC-2990.1). Planning refuses it by name instead, on
-//! both pinned engines, before any statement. The plans that drop the object, or
-//! detach the partition with the column first, apply.
+//! both pinned engines, before any statement, for a standing partition and for a
+//! table attached ahead of the drop. The plans that drop the object, drop the
+//! partition ahead of the column, or detach it with the column first, apply.
 use super::{
     Demo, OwnDatabase, approved_apply, code, json_output, on_server, scalar, server, stderr,
     stdout, succeeds,
@@ -250,6 +251,170 @@ fn a_parents_column_drop_applies_where_no_own_object_is_lost() {
                 "SELECT count(*) FROM pg_index WHERE indrelid = 'app.ev_1'::regclass"
             ),
             1
+        );
+    });
+}
+
+/// A table the plan attaches holds the parent's columns as they stood, so the
+/// attach runs ahead of the column drop and its own expression index or
+/// exclusion would go with the column. Refused by name; the same attach applies
+/// where the declarations give the object up, or it does not hold the column.
+#[test]
+#[ignore = "needs PostgreSQL 18 and 16; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
+fn a_table_attached_ahead_of_the_parents_column_drop_is_asked_for_its_own_keys() {
+    let _ = server();
+    servers(|url| {
+        let table = "CREATE TABLE app.t (k integer NOT NULL, v integer NOT NULL, note text)";
+        // The table's declaration moves under the parent, with `own` as its own.
+        let attach = |d: &Demo, own: &str| {
+            std::fs::remove_file(d.dir.join("schema/app.t.yml")).unwrap();
+            edit(d, |held| {
+                held.replacen(
+                    "  ev_rest: default",
+                    &format!("  t:\n    from: [\"20\"]\n    to: [\"30\"]\n{own}  ev_rest: default"),
+                    1,
+                )
+            });
+            without_v(d);
+            d.commit();
+        };
+        let plans = |d: &Demo, connection: &str| {
+            let plan = d.dir.join("plan.json");
+            d.run(&["plan", "--db", connection, "--out", plan.to_str().unwrap()])
+        };
+
+        let own = OwnDatabase::new(url, "own-keys-attach");
+        let connection = own.connection();
+        on_server(
+            connection,
+            &format!(
+                "{TREE}; {table}; CREATE INDEX t_own ON app.t ((v + 1)); \
+                 ALTER TABLE app.t ADD CONSTRAINT t_excl \
+                 EXCLUDE USING btree (k WITH =) WHERE (v > 0)"
+            ),
+        );
+        let d = adopt("own-keys-attach", connection);
+        let before = entries(&d, connection);
+        attach(
+            &d,
+            "    indexes:\n      t_own:\n        keys:\n          - expression: (v + 1)\n\
+             \x20   exclude:\n      t_excl:\n        method: btree\n        keys:\n          \
+             - column: k\n            operator: \"=\"\n        where: (v > 0)\n",
+        );
+        let output = plans(&d, connection);
+        let message = said(&output);
+        assert_ne!(code(&output), 0, "{message}");
+        for part in [
+            "index `t_own` on `app.t`",
+            "exclusion constraint `t_excl` on `app.t`",
+            "column `v` of its parent app.ev is dropped",
+        ] {
+            assert!(message.contains(part), "{part}: {message}");
+        }
+        assert!(!d.dir.join("plan.json").exists());
+        assert_eq!(
+            scalar(
+                connection,
+                "SELECT count(*) FROM pg_inherits WHERE inhrelid = 'app.t'::regclass"
+            ),
+            0
+        );
+        assert_eq!(entries(&d, connection), before);
+
+        // Negative: an own index that does not hold the column stays; one that
+        // does, given up by the declarations, is dropped ahead of the attach.
+        for (name, index, declared, held_after) in [
+            (
+                "own-keys-attach-k",
+                "(k)",
+                "    indexes:\n      t_own:\n        columns: [k]\n",
+                1,
+            ),
+            ("own-keys-attach-gone", "((v + 1))", "", 0),
+        ] {
+            let own = OwnDatabase::new(url, name);
+            let connection = own.connection();
+            on_server(
+                connection,
+                &format!("{TREE}; {table}; CREATE INDEX t_own ON app.t {index}"),
+            );
+            let d = adopt(name, connection);
+            attach(&d, declared);
+            succeeds(plans(&d, connection));
+            succeeds(approved_apply(
+                &d,
+                connection,
+                &d.dir.join("plan.json"),
+                &["--allow", "destructive,constraint"],
+            ));
+            succeeds(d.run(&["verify", "--db", connection]));
+            assert_eq!(
+                scalar(
+                    connection,
+                    "SELECT count(*) FROM pg_inherits WHERE inhrelid = 'app.t'::regclass"
+                ),
+                1
+            );
+            assert_eq!(
+                scalar(
+                    connection,
+                    "SELECT count(*) FROM pg_index WHERE indrelid = 'app.t'::regclass"
+                ),
+                held_after
+            );
+        }
+    });
+}
+
+/// A partition the plan drops, whose own exclusion holds the column in its
+/// predicate or an expression key, would block the parent's column drop (2BP01),
+/// so the partition goes first and the plan applies.
+#[test]
+#[ignore = "needs PostgreSQL 18 and 16; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
+fn a_dropped_partition_whose_exclusion_holds_the_column_goes_ahead_of_the_column_drop() {
+    let _ = server();
+    servers(|url| {
+        let own = OwnDatabase::new(url, "own-keys-leaf-drop");
+        let connection = own.connection();
+        on_server(
+            connection,
+            &format!(
+                "{TREE}; ALTER TABLE app.ev_1 \
+                 ADD CONSTRAINT ev_1_pred EXCLUDE USING btree (k WITH =) WHERE (v > 0), \
+                 ADD CONSTRAINT ev_1_expr EXCLUDE USING btree (((v + 1)) WITH =)"
+            ),
+        );
+        let d = adopt("own-keys-leaf-drop", connection);
+        edit(&d, |held| {
+            let from = held.find("  ev_1:").unwrap();
+            let to = held.find("  ev_rest:").unwrap();
+            format!("{}{}", &held[..from], &held[to..]).replacen(V, "", 1)
+        });
+        succeeds(d.run(&[
+            "intent",
+            "--drop-table",
+            "app.ev_1",
+            "retired",
+            "--drop",
+            "app.ev.v",
+            "not needed",
+        ]));
+        d.commit();
+        let plan = d.dir.join("plan.json");
+        succeeds(d.run(&["plan", "--db", connection, "--out", plan.to_str().unwrap()]));
+        succeeds(approved_apply(
+            &d,
+            connection,
+            &plan,
+            &["--allow", "destructive"],
+        ));
+        succeeds(d.run(&["verify", "--db", connection]));
+        assert_eq!(
+            scalar(
+                connection,
+                "SELECT count(*) FROM pg_class WHERE relname = 'ev_1' AND relkind = 'r'"
+            ),
+            0
         );
     });
 }
