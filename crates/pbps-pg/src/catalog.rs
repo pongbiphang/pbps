@@ -66,8 +66,8 @@ use pbps_model::adoption::Relations;
 use crate::introspect::{
     GrantedKind, Limitation, LimitationTarget, Pulled, RawCatalog, RawColumn, RawConstraint,
     RawDefaultAcl, RawDescription, RawEmptyRoutineAcl, RawGrant, RawIdentity, RawIndex, RawModule,
-    RawModuleArg, RawOtherGrant, RawOwner, RawPolicy, RawRole, RawSerial, RawSharedDependency,
-    RawTable, assemble,
+    RawModuleArg, RawObjectDescription, RawOtherGrant, RawOwner, RawPolicy, RawRole, RawSerial,
+    RawSharedDependency, RawTable, assemble,
 };
 
 /// Complete catalog evidence for one baseline refusal, never schema identity.
@@ -1440,6 +1440,11 @@ fn batch_query(identity: &str) -> String {
         ("policies", policies_query().to_owned(), "table_oid, policy_name"),
         ("columns", columns_query(), "table_oid, attnum"),
         ("descriptions", DESCRIPTIONS.to_owned(), "table_oid, attnum"),
+        (
+            "object_descriptions",
+            OBJECT_DESCRIPTIONS.to_owned(),
+            "kind, table_oid, name",
+        ),
         ("constraints", constraints_query(), "table_oid, name"),
         ("indexes", indexes_query(), "table_oid, name"),
         ("modules", modules_query(), "schema_name, name, oid"),
@@ -1482,6 +1487,17 @@ const DESCRIPTIONS: &str = "SELECT d.objoid::int8 AS table_oid, d.objsubid::int4
             d.description::text AS description
        FROM pg_catalog.pg_description d JOIN pbps_read_tables t ON t.oid = d.objoid::int8
       WHERE d.classoid = 'pg_catalog.pg_class'::regclass";
+
+/// The comments of the held tables' parts (#2729), one arm per kind of part, tagged by
+/// `kind`: `i` is an index. The index behind a key or exclusion constraint is not a declared
+/// index, and the assembly gives its comment to nothing.
+const OBJECT_DESCRIPTIONS: &str = "SELECT 'i'::text AS kind, i.indrelid::int8 AS table_oid,
+            c.relname::text AS name, d.description::text AS description
+       FROM pg_catalog.pg_description d
+       JOIN pg_catalog.pg_index i ON i.indexrelid = d.objoid
+       JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid
+       JOIN pbps_read_tables t ON t.oid = i.indrelid::int8
+      WHERE d.classoid = 'pg_catalog.pg_class'::regclass AND d.objsubid = 0";
 
 /// Direct catalog access is deliberate: pg_policies can still answer after
 /// pg_policy SELECT was revoked. An unreadable part must fail the whole batch.
@@ -1749,6 +1765,18 @@ fn decode_batch(batch: &CatalogBatch) -> Result<CatalogRead, DbError> {
             oid: number(row, "table_oid")?,
             subid: i32::try_from(number(row, "attnum")?)
                 .map_err(|_| DbError::BadRow("a comment on a column number out of range".into()))?,
+            text: text(row, "description")?,
+        });
+    }
+    for row in batch
+        .get("object_descriptions")
+        .ok_or_else(|| missing("object_descriptions"))?
+    {
+        raw.object_descriptions.push(RawObjectDescription {
+            kind: first_char(&text(row, "kind")?)
+                .ok_or_else(|| DbError::BadRow("a comment on an object of no kind".into()))?,
+            table_oid: number(row, "table_oid")?,
+            name: text(row, "name")?,
             text: text(row, "description")?,
         });
     }
@@ -5571,6 +5599,7 @@ mod tests {
             "census",
             "unheld_properties",
             "descriptions",
+            "object_descriptions",
         ] {
             batch.insert(part.to_owned(), Vec::new());
         }
@@ -5631,6 +5660,36 @@ mod tests {
         }
         let mut batch = empty_catalog_batch();
         batch.remove("descriptions");
+        assert!(decode_batch(&batch).is_err());
+
+        // A table part's, by the same rule.
+        let row = serde_json::json!({
+            "kind": "i", "table_oid": 7, "name": "ix", "description": "an index"
+        });
+        let mut batch = empty_catalog_batch();
+        batch.insert("object_descriptions".into(), vec![row.clone()]);
+        let raw = decode_batch(&batch).unwrap().0;
+        let [found] = &raw.object_descriptions[..] else {
+            panic!("{:?}", raw.object_descriptions);
+        };
+        assert_eq!(
+            (
+                found.kind,
+                found.table_oid,
+                found.name.as_str(),
+                found.text.as_str()
+            ),
+            ('i', 7, "ix", "an index")
+        );
+        for column in ["kind", "table_oid", "name", "description"] {
+            let mut broken = row.clone();
+            broken.as_object_mut().unwrap().remove(column);
+            let mut batch = empty_catalog_batch();
+            batch.insert("object_descriptions".into(), vec![broken]);
+            assert!(decode_batch(&batch).is_err(), "{column}");
+        }
+        let mut batch = empty_catalog_batch();
+        batch.remove("object_descriptions");
         assert!(decode_batch(&batch).is_err());
     }
 

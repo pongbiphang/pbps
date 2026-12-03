@@ -59,6 +59,7 @@ pub mod membership;
 pub mod new_tables;
 pub(crate) mod normalization;
 pub mod parent_defaults;
+pub(crate) mod part_comments;
 mod plan;
 pub mod rebuild;
 pub mod release_inputs;

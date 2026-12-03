@@ -593,6 +593,17 @@ pub fn prepare(
             );
         }
     }
+    // The comments of the parts the expansion makes (#2729, DEC-2729.2): a new one takes
+    // none.
+    let remade: Vec<_> = rule
+        .out
+        .parts
+        .iter()
+        .filter_map(|p| part_comment(&rule.out, input, &p.change.change, p.purpose))
+        .collect();
+    for (change, purpose) in remade {
+        rule.add(change, purpose);
+    }
     // Declare implicit content removals last for the existing write-write contract.
     for uid in r.source().tables.keys() {
         let relation = rule.address(uid);
@@ -688,6 +699,42 @@ pub fn recertify(
     Ok(())
 }
 
+/// The comment of the part `made` creates, if its declaration has one: on a
+/// replacement relation under its intermediate address, as that relation's other comments are,
+/// and otherwise on a table that stands under its own name.
+fn part_comment(
+    out: &Prepared,
+    input: &Input<'_>,
+    made: &Change,
+    purpose: Purpose,
+) -> Option<(Change, Purpose)> {
+    let (on, part, name) = crate::comments::added_part(made)?;
+    let (uid, table) = match out.addresses.iter().find(|a| &a.address == on) {
+        Some(a) => (&a.uid, out.target.tables.get(&a.uid)?),
+        None => (out.target.table_uid(on)?, on),
+    };
+    let spec = input
+        .root
+        .after
+        .get(table)
+        .or_else(|| input.desired.schema.tables.get(table))?;
+    let text = spec
+        .part_descriptions
+        .get(part, name)
+        .filter(|t| !t.is_empty())?;
+    let target = pbps_model::CommentTarget::part(uid.clone(), on.clone(), part, name)?;
+    let change = Change::TableProperty(TablePropertyChange::SetComment {
+        target,
+        text: Some(text.clone()),
+    });
+    let purpose = if purpose == Purpose::Own {
+        Purpose::Describe
+    } else {
+        Purpose::Restoration
+    };
+    Some((change, purpose))
+}
+
 /// The comments a replacement relation is declared with, as the changes that write them on it
 /// under its intermediate address: its own, then each column's. A column without a recorded
 /// identity cannot be named, and the rebuild is refused rather than made without its comment.
@@ -748,6 +795,15 @@ pub(super) fn lost_comment(
         )
     {
         return Some("a replacement table lost its declared comment");
+    }
+    // Its parts, which the create leaves out and later steps add.
+    for (part, name, text) in declared.part_descriptions.iter() {
+        let on_part = |t: &pbps_model::CommentTarget| {
+            t.uid() == &relation.uid && t.table_part() == Some((part, name))
+        };
+        if !text.is_empty() && !written(&on_part, text) {
+            return Some("a replacement table's part lost its declared comment");
+        }
     }
     for (name, column) in &declared.columns {
         if let Some(text) = column.description.as_ref().filter(|t| !t.is_empty())
@@ -914,4 +970,54 @@ pub(super) fn validate_saved(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A saved rebuild is admitted only with every part's declared comment written on the
+    /// replacement: on this relation, on this part, with this text. Negatives: `""` and no
+    /// declaration ask for nothing (#2729, DEC-2729.2).
+    #[test]
+    fn a_rebuild_without_a_parts_declared_comment_is_refused() {
+        let relation = RebuildRelation {
+            uid: "t_aaaaaa".parse().unwrap(),
+            name: TableName::new("app", "t_new"),
+        };
+        let declared = |text: &str| {
+            let mut table = Table::default();
+            table
+                .part_descriptions
+                .indexes
+                .insert("ix".into(), text.into());
+            table
+        };
+        let written = |uid: &str, index: &str, text: &str| {
+            vec![PlannedChange::new(Change::TableProperty(
+                TablePropertyChange::SetComment {
+                    target: CommentTarget::Index {
+                        uid: uid.parse().unwrap(),
+                        table: relation.name.clone(),
+                        name: index.into(),
+                    },
+                    text: Some(text.into()),
+                },
+            ))]
+        };
+        let lost =
+            |plan: &[PlannedChange], table: &Table| lost_comment(plan, &relation, table).is_some();
+        let held = declared("held");
+        assert!(!lost(&written("t_aaaaaa", "ix", "held"), &held));
+        for plan in [
+            Vec::new(),
+            written("t_bbbbbb", "ix", "held"),
+            written("t_aaaaaa", "other", "held"),
+            written("t_aaaaaa", "ix", "someone else's"),
+        ] {
+            assert!(lost(&plan, &held), "{plan:?}");
+        }
+        assert!(!lost(&[], &declared("")));
+        assert!(!lost(&[], &Table::default()));
+    }
 }

@@ -230,7 +230,8 @@ pub struct Scheduled<
 > {
     pub changes: PlanningPlan<S::Output>,
     /// Changes the passes added: a dependent put back around a module, a
-    /// partition's own default set again.
+    /// partition's own default set again, the comment of a table part one of
+    /// them made again.
     pub added: usize,
     /// Parts split out of a table the plan creates.
     pub split: usize,
@@ -647,6 +648,20 @@ fn scheduled<S: crate::order::RouteState<D>, D: Dialect + ?Sized>(
             crate::order::row_security::settle(cs.clone(), schedule, &releases).map_err(Refusal)
         })();
         cs = done?;
+    }
+    // Last of the passes that add: a table part made again by one of them, or
+    // by a resolver before it, gets its declared comment (#2729).
+    if dialect.holds_descriptions() {
+        let ids = [declared.sources.after, declared.sources.before.ids];
+        let rule = crate::order::part_comments::PartComments {
+            declared: declared.schema,
+            ids: &ids,
+        };
+        let held = cs.changes.len();
+        cs = crate::order::expand::expand(cs.clone(), &rule, crate::order::expand::FACTOR)
+            .map_err(Refusal::module_passes)?
+            .changes;
+        added += cs.changes.len() - held;
     }
     // The complete typed plan proves which additions finish a newly
     // generated table, even if an older lowering added them separately.

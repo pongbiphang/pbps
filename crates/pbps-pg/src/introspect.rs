@@ -422,12 +422,24 @@ pub struct RawDescription {
     pub text: String,
 }
 
+/// One comment on a part of a table (#2729). `kind` says which sort of part, as the
+/// catalog query tags it: `i` is an index. A row for a part the pull does not hold is not
+/// used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawObjectDescription {
+    pub kind: char,
+    pub table_oid: i64,
+    pub name: String,
+    pub text: String,
+}
+
 /// Everything one pull read, before any of it is interpreted.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RawCatalog {
     pub catalog_notices: Vec<String>,
     /// The comments of the tables the pull reads, and of their columns (#2729).
     pub descriptions: Vec<RawDescription>,
+    pub object_descriptions: Vec<RawObjectDescription>,
     /// Extension census objects, classified against managed ids by the caller.
     pub extension_notices: BTreeMap<pbps_model::ObjectLocalName, String>,
     pub types: BTreeMap<pbps_model::TypeRef, pbps_model::ManagedType>,
@@ -1243,6 +1255,9 @@ pub fn assemble(raw: &RawCatalog) -> Pulled {
         add_constraint(constraint, &parts, &lookups, &mut table, &mut pulled);
         pulled.schema.tables.insert(parts.name.clone(), table);
     }
+    // Once every part that can be held has been: a comment follows the part into
+    // the pull, and one on a part left out goes with the part.
+    add_object_descriptions(raw, &mut pulled.schema);
 
     let args_by_routine = group(&raw.module_args, |a| a.routine_oid);
     for raw_module in &raw.modules {
@@ -1252,6 +1267,33 @@ pub fn assemble(raw: &RawCatalog) -> Pulled {
     add_roles(raw, &mut pulled);
 
     pulled
+}
+
+/// Each comment of [`RawCatalog::object_descriptions`] on the part of `schema` it is on.
+fn add_object_descriptions(raw: &RawCatalog, schema: &mut pbps_model::Schema) {
+    use pbps_model::{ObjectLocalName, Part};
+    let tables: BTreeMap<i64, TableName> = raw
+        .tables
+        .iter()
+        .map(|t| (t.oid, TableName::new(&t.schema, &t.name)))
+        .collect();
+    for found in &raw.object_descriptions {
+        let name: ObjectLocalName = found.name.as_str().into();
+        let Some(table) = tables
+            .get(&found.table_oid)
+            .and_then(|t| schema.tables.get_mut(t))
+        else {
+            continue;
+        };
+        let (part, held) = match found.kind {
+            'i' => (Part::Index, table.indexes.contains_key(&name)),
+            _ => continue,
+        };
+        if held {
+            let text = pbps_model::Text::from(found.text.as_str());
+            table.part_descriptions.set(part, Some(&name), text);
+        }
+    }
 }
 
 fn serial_sequence_targets(
@@ -7238,6 +7280,44 @@ mod tests {
             text(&get("plain").columns["k"].description).as_deref(),
             Some("plain k")
         );
+    }
+
+    /// A comment on an index lands on the index of that name on that table (#2729).
+    /// Negatives: a row of another kind, another table, and an index the pull does not
+    /// hold (the one behind a key is one of these) give no description.
+    #[test]
+    fn a_comment_lands_on_the_held_part_of_its_own_kind_and_name() {
+        use pbps_model::Part;
+        let found = |kind, table_oid, name: &str, text: &str| RawObjectDescription {
+            kind,
+            table_oid,
+            name: name.into(),
+            text: text.into(),
+        };
+        let mut key = constraint(1, "t_pk", 'p');
+        key.definition = "PRIMARY KEY (k)".into();
+        key.columns = vec![1];
+        let raw = RawCatalog {
+            tables: vec![table(1, "t")],
+            columns: vec![col(1, 1, "k", "integer")],
+            constraints: vec![key],
+            indexes: vec![index(10, 1, "ix")],
+            object_descriptions: vec![
+                found('i', 1, "ix", "the index"),
+                found('?', 1, "ix", "no such kind"),
+                found('i', 9, "ix", "another table's"),
+                found('i', 1, "gone", "no such index"),
+                found('i', 1, "t_pk", "the index behind the key"),
+            ],
+            ..RawCatalog::default()
+        };
+        let schema = assemble(&raw).schema;
+        let held = &schema.tables[&TableName::new("app", "t")].part_descriptions;
+        let parts: Vec<_> = held
+            .iter()
+            .map(|(part, name, text)| (part, name.map(|n| n.raw()), text.raw()))
+            .collect();
+        assert_eq!(parts, vec![(Part::Index, Some("ix"), "the index")]);
     }
 
     /// A partition's own default that uses a sequence names the sequence, as

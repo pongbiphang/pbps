@@ -377,7 +377,9 @@ fn identity_change(step: usize, change: &Change) -> IdentityChange {
             ..
         }) => Column(Transition::new(step, uid, kept(column), kept(column))),
         Change::TableProperty(TablePropertyChange::SetComment {
-            target: crate::CommentTarget::Table { uid, table },
+            target:
+                crate::CommentTarget::Table { uid, table }
+                | crate::CommentTarget::Index { uid, table, .. },
             ..
         }) => Table(
             Transition::new(step, uid, Some(table.clone()), Some(table.clone())),

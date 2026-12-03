@@ -68,6 +68,15 @@ pub(crate) fn table_structure(table: &Table) -> Vec<DialectError> {
             )));
         }
     }
+    for (part, name, text) in table.part_descriptions.iter() {
+        if text.raw().contains('\0') {
+            let kind = format!("{part:?}").to_lowercase();
+            let what = name.map_or_else(|| kind.clone(), |n| format!("{kind} `{}`", n.shown()));
+            found.push(invalid(format!(
+                "{what}'s `description` holds a NUL character, which a PostgreSQL comment cannot"
+            )));
+        }
+    }
     // Refused whatever it names, so its structural problems are not asked
     // on top: the whole line is the mistake. `CLUSTER` is not the same
     // thing under another name — the engine's documentation calls it "a
@@ -2718,12 +2727,12 @@ mod tests {
         );
     }
 
-    /// A comment cannot hold a NUL (#2729): refused where the file is open, for the table's and
-    /// a column's, rather than as a statement the server rejects. Negative: the same text
+    /// A comment cannot hold a NUL (#2729): refused where the file is open, for the table's, a
+    /// column's and an index's, rather than as a statement the server rejects. Negative: the same text
     /// without it, and `""`, are accepted.
     #[test]
     fn a_description_with_a_nul_is_refused_and_other_text_is_not() {
-        let with = |table: &str, column: &str| {
+        let with_index = |table: &str, column: &str, index: &str| {
             let mut t = Table {
                 description: Some(table.into()),
                 ..Table::default()
@@ -2731,12 +2740,19 @@ mod tests {
             let mut c = pbps_model::Column::new("integer".parse().unwrap());
             c.description = Some(column.into());
             t.columns.insert("a".into(), c);
+            t.part_descriptions
+                .indexes
+                .insert("ix".into(), index.into());
             table_structure(&t)
                 .iter()
                 .map(ToString::to_string)
                 .filter(|m| m.contains("NUL"))
                 .collect::<Vec<_>>()
         };
+        let with = |table: &str, column: &str| with_index(table, column, "fine");
+        let index = with_index("fine", "fine", "a\0b");
+        assert_eq!(index.len(), 1);
+        assert!(index[0].contains("index `ix`'s `description`"), "{index:?}");
         assert_eq!(with("a\0b", "fine").len(), 1);
         assert_eq!(with("fine", "a\0b").len(), 1);
         assert_eq!(with("a\0", "\0b").len(), 2);

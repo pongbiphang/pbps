@@ -1749,6 +1749,16 @@ fn server_files_note(definition: &pbps_model::SearchObject) -> String {
     )
 }
 
+/// What a comment change is on, under the table the line is listed for.
+fn comment_subject(target: &pbps_model::CommentTarget) -> String {
+    use pbps_model::CommentTarget;
+    match target {
+        CommentTarget::Table { .. } => "comment".to_owned(),
+        CommentTarget::Column { column, .. } => format!("{} comment", column.name.shown()),
+        CommentTarget::Index { name, .. } => format!("index {} comment", name.shown()),
+    }
+}
+
 /// What an in-place change of a text search object touches: the token types a configuration
 /// adds, changes or gives up, or the options a dictionary writes or removes.
 fn changed_parts(before: &pbps_model::SearchObject, after: &pbps_model::SearchObject) -> String {
@@ -2227,10 +2237,7 @@ pub fn describe(c: &Change) -> String {
             format!("- drop computed column {name}", name = name.shown(),)
         }
         Change::TableProperty(TablePropertyChange::SetComment { target, text }) => {
-            let what = match target.column() {
-                Some(column) => format!("{} comment", column.name.shown()),
-                None => "comment".to_owned(),
-            };
+            let what = comment_subject(target);
             match text {
                 Some(t) => format!("~ {what} -> {}", comment_preview(t)),
                 None => format!("- {what} removed"),

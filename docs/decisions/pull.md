@@ -1857,3 +1857,47 @@ Rejected:
 
 Formats: none moves. `rename_search` is a new `op` of the `search` family and `renamed_from` a new
 declaration key; under #2412 a change before the first release writes no number (DEC-2412.2).
+
+<a id="dec-2729-2"></a>
+
+**DEC-2729.2. An index's `description` is held beside its definition, and
+written again whenever the index is made again.** DEC-2729.1's rules apply to a
+table's indexes on PostgreSQL: an ordinary table's, a partitioned parent's and a
+partition's own.
+
+- **Beside the definition, not in it.** The text is in
+  `Table::part_descriptions`, keyed by the part's kind and name. Definition
+  equality decides a rebuild, and the guard, the probes and an attach rehearsal
+  compare definitions: a comment inside `Index` would make a comment edit a
+  rebuild. A kind of part that holds no comment has no map, so a later kind adds
+  a map, a `CommentTarget` arm and a catalog query arm.
+- **Not held.** A partition's clone of its parent's index (the engine's own: a
+  clone re-created by the parent's `ALTER COLUMN TYPE` takes the parent's
+  comment on 16 and none on 18); the index behind a primary key, unique or
+  exclusion constraint, whose comment is separate from the constraint's; a
+  view's or materialized view's index, where the loader refuses `description`
+  rather than drop it.
+- **Made again means written again.** Measured on 16.15 and 18.6, a drop and a
+  create lose an index's comment. A rename, a schema move, `REINDEX`, an
+  in-place `ALTER COLUMN TYPE` (a rewriting one too, on a partitioned parent and
+  on a partition's own index), `ALTER INDEX … SET`, detach and attach keep it.
+  The differ writes the declared text for each index it adds, and a table
+  rebuild writes it on the replacements. A later pass that drops and adds an
+  index the differ never changed (a module's rebuild, a resolver's rebinding)
+  is covered by one expansion rule, `order::part_comments`, rather than by each
+  of those passes.
+- **Ordering:** class 13, after that class's additions, and the operation
+  requires its index in its last incarnation.
+- **Statement:** `COMMENT ON INDEX "schema"."name"`, an index living in its
+  table's schema. `CommentTarget::Index` carries the table's uid, an index
+  having none.
+- **Pull:** an `object_descriptions` batch part, each row tagged with the sort
+  of part it is on. A row for a part the pull does not hold (a clone, a key's
+  index) is given to nothing, and the S11 notice names it.
+- **Closing guard:** as DEC-2729.1. A part's comment is kept between the reads
+  unless the plan sets it; a part the plan makes again is not compared with the
+  comment its predecessor had.
+
+No format number moves: no release exists (DEC-2412.3), and a state or plan with
+no index comment serialises as before. The published declaration schema gains
+`description` on an index.

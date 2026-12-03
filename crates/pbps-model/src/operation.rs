@@ -305,6 +305,21 @@ pub enum PartKey {
     Computed(ColumnName),
 }
 
+/// The part a comment is on, where it is on a part of a table (#2729).
+pub(crate) fn comment_part(target: &crate::CommentTarget) -> Option<PartKey> {
+    let (part, name) = target.table_part()?;
+    let named = || name.cloned();
+    Some(match part {
+        crate::Part::PrimaryKey => PartKey::PrimaryKey,
+        crate::Part::Unique => PartKey::Unique(named()?),
+        crate::Part::ForeignKey => PartKey::ForeignKey(named()?),
+        crate::Part::Check => PartKey::Check(named()?),
+        crate::Part::Exclusion => PartKey::Exclusion(named()?),
+        crate::Part::Index => PartKey::Index(named()?),
+        crate::Part::Computed | crate::Part::Policy => return None,
+    })
+}
+
 impl From<&IndexPart> for PartKey {
     fn from(part: &IndexPart) -> Self {
         match part {
@@ -766,6 +781,13 @@ impl Operation {
                 target: crate::CommentTarget::Table { uid, .. },
                 ..
             }) => ObjectKey::Table(recorded(uid)),
+            Change::TableProperty(TablePropertyChange::SetComment {
+                target: target @ crate::CommentTarget::Index { uid, .. },
+                ..
+            }) => ObjectKey::Part {
+                table: recorded(uid),
+                part: comment_part(target).expect("an index is a table part"),
+            },
             Change::Column(ColumnChange::AlterColumnDefault { uid, .. })
             | Change::Column(ColumnChange::AlterColumnExpression { uid, .. }) => {
                 ObjectKey::Default(ColumnKey::Recorded(recorded(uid)))

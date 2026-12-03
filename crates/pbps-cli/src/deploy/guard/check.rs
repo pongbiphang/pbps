@@ -33,6 +33,8 @@ pub(crate) struct Fields<'a> {
     pub(crate) unlogged: bool,
     /// The comment, an empty one being none (#2729).
     pub(crate) description: Option<&'a str>,
+    /// The comments of the parts, compared by `PartChanges` (#2729).
+    pub(crate) part_descriptions: &'a pbps_model::PartDescriptions,
     pub(crate) row_security: &'a pbps_model::RowSecurity,
     pub(crate) row_policies: &'a BTreeMap<String, pbps_model::RowPolicy>,
     pub(crate) system_time: &'a Option<SystemTime>,
@@ -64,8 +66,10 @@ impl<'a> Fields<'a> {
             partition_by,
             partition_of,
             data,
+            part_descriptions,
         } = table;
         Self {
+            part_descriptions,
             columns,
             computed,
             primary_key,

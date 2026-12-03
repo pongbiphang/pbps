@@ -538,3 +538,287 @@ fn an_approved_rebuild_keeps_the_declared_comments_of_the_table_its_partitions_a
         no_changes(&d, connection);
     });
 }
+
+/// An index whose name needs quoting, as SQL and as a `regclass` text inside a literal.
+const ODD_SQL: &str = r#"app."Odd ""name"" 'ix'""#;
+const ODD: &str = r#"app."Odd ""name"" ''ix''""#;
+
+/// Indexes with comments: a table's, one with a name and a text that need quoting, one with
+/// none; a partitioned parent's, a partition's own and a clone; and the index behind a key,
+/// whose comment is not an index's.
+fn index_setup(connection: &str) {
+    on_server(
+        connection,
+        &format!(
+            "CREATE SCHEMA app; \
+             CREATE TABLE app.docs (id integer PRIMARY KEY, body text, tag text); \
+             CREATE INDEX docs_body ON app.docs (body); \
+             CREATE INDEX docs_bare ON app.docs (tag); \
+             CREATE INDEX \"Odd \"\"name\"\" 'ix'\" ON app.docs (id, tag); \
+             COMMENT ON INDEX app.docs_body IS 'by body'; \
+             COMMENT ON INDEX {ODD_SQL} IS E'it''s \"odd\" \\\\ here'; \
+             COMMENT ON INDEX app.docs_pkey IS 'behind the key'; \
+             CREATE TABLE app.ev (id integer, at integer) PARTITION BY RANGE (at); \
+             CREATE TABLE app.ev_1 PARTITION OF app.ev FOR VALUES FROM (0) TO (10); \
+             CREATE INDEX ev_id ON app.ev (id); \
+             CREATE INDEX ev_1_own ON app.ev_1 (at); \
+             COMMENT ON INDEX app.ev_id IS 'parent index'; \
+             COMMENT ON INDEX app.ev_1_own IS 'own index'; \
+             COMMENT ON INDEX app.ev_1_id_idx IS 'a clone'"
+        ),
+    );
+}
+
+const ODD_TEXT: &str = r#"it''s "odd" \ here"#;
+
+/// Pulled, a database with index comments plans nothing and rebuilds the same comments: a
+/// table's, a partitioned parent's and a partition's own. Negatives: a clone's and the one on
+/// the index behind a key are not written, only named by the pull, and an index with no
+/// comment has no `description`.
+#[test]
+#[ignore = "needs PostgreSQL 18 and 16; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
+fn a_pulled_projects_index_comments_are_in_sync_and_rebuild_the_same() {
+    let _ = server();
+    servers(|url| {
+        let own = OwnDatabase::new(url, "comments-index-trip");
+        let connection = own.connection();
+        index_setup(connection);
+        let d = Demo::new("comments-index-trip");
+        let pulled = said(&succeeds(d.run(&["pull", "--db", connection])));
+        for unheld in ["app.docs_pkey", "app.ev_1_id_idx"] {
+            assert!(pulled.contains(unheld), "{unheld} is named:\n{pulled}");
+        }
+        for held in ["app.docs_body", "app.ev_id", "app.ev_1_own"] {
+            assert!(!pulled.contains(held), "{held} is held:\n{pulled}");
+        }
+        d.commit();
+        succeeds(d.run(&["baseline", "--db", connection, "--reason", "adopt"]));
+        let docs = read(&d, "app.docs.yml");
+        assert_eq!(
+            docs.matches("description:").count(),
+            2,
+            "two indexes:\n{docs}"
+        );
+        assert!(docs.contains("description: by body"), "{docs}");
+        let ev = read(&d, "app.ev.yml");
+        assert_eq!(ev.matches("description:").count(), 2, "{ev}");
+        assert!(
+            ev.contains("parent index") && ev.contains("own index"),
+            "{ev}"
+        );
+        let plan = no_changes(&d, connection);
+        assert!(!plan.contains("not declared"), "{plan}");
+        succeeds(d.run(&["verify", "--db", connection]));
+
+        let target = OwnDatabase::new(url, "comments-index-rebuilt");
+        let db = target.connection();
+        on_server(db, "CREATE SCHEMA app");
+        succeeds(d.run(&["baseline", "--db", db, "--reason", "empty database"]));
+        let plan_file = artifact(&d, db);
+        succeeds(approved_apply(&d, db, &plan_file, &[]));
+        assert!(has_comment(db, "app.docs_body", 0, "by body"));
+        assert!(has_comment(db, ODD, 0, ODD_TEXT));
+        assert!(has_comment(db, "app.ev_id", 0, "parent index"));
+        assert!(has_comment(db, "app.ev_1_own", 0, "own index"));
+        for none in ["app.docs_bare", "app.docs_pkey", "app.ev_1_id_idx"] {
+            assert_eq!(comments_on(db, none), 0, "{none}");
+        }
+        no_changes(&d, db);
+        let again = Demo::new("comments-index-trip-again");
+        succeeds(again.run(&["pull", "--db", db]));
+        for file in ["app.docs.yml", "app.ev.yml"] {
+            assert_eq!(read(&again, file), read(&d, file), "{file}");
+        }
+    });
+}
+
+/// An index's comment is set, changed and cleared by one statement each; one nothing declares
+/// survives an apply and is counted; an index whose definition changes gets its declared
+/// comment back after it is built again.
+#[test]
+#[ignore = "needs PostgreSQL 18 and 16; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
+fn index_comments_are_set_changed_cleared_and_written_again_after_a_rebuild() {
+    let _ = server();
+    servers(|url| {
+        let own = OwnDatabase::new(url, "comments-index-edits");
+        let connection = own.connection();
+        index_setup(connection);
+        let d = adopted(connection, "comments-index-edits");
+        let file = schema_file(&d, "app.docs.yml");
+        // Applies one edit of `app.docs.yml` and returns the plan's SQL; the next plan is empty.
+        let edit = |from: &str, to: &str| {
+            let text = read(&d, "app.docs.yml");
+            assert!(text.contains(from), "`{from}` is not in:\n{text}");
+            std::fs::write(&file, text.replacen(from, to, 1)).unwrap();
+            d.commit();
+            let (plan, sql) = plan_sql(&d, connection);
+            succeeds(approved_apply(
+                &d,
+                connection,
+                &plan,
+                &["--allow", "destructive,constraint"],
+            ));
+            no_changes(&d, connection);
+            sql
+        };
+
+        // Change, and set where there was none.
+        let sql = edit("description: by body", "description: by the body");
+        assert_eq!(sql.matches("COMMENT ON").count(), 1, "{sql}");
+        assert!(
+            sql.contains("COMMENT ON INDEX \"app\".\"docs_body\" IS E'by the body';"),
+            "{sql}"
+        );
+        assert!(has_comment(connection, "app.docs_body", 0, "by the body"));
+        let sql = edit(
+            "  docs_bare:\n",
+            "  docs_bare:\n    description: \"was bare: 'q'\"\n",
+        );
+        assert_eq!(sql.matches("COMMENT ON").count(), 1, "{sql}");
+        assert!(has_comment(
+            connection,
+            "app.docs_bare",
+            0,
+            "was bare: ''q''"
+        ));
+
+        // Clear.
+        let sql = edit("description: \"was bare: 'q'\"", "description: \"\"");
+        assert!(
+            sql.contains("COMMENT ON INDEX \"app\".\"docs_bare\" IS NULL;"),
+            "{sql}"
+        );
+        assert_eq!(comments_on(connection, "app.docs_bare"), 0);
+
+        // Undeclared: left as it is, counted, and still there after an apply of another edit.
+        std::fs::write(
+            &file,
+            read(&d, "app.docs.yml").replace("    description: \"\"\n", ""),
+        )
+        .unwrap();
+        d.commit();
+        on_server(connection, "COMMENT ON INDEX app.docs_bare IS 'ops note'");
+        let said_plan = no_changes(&d, connection);
+        assert!(
+            said_plan.contains("1 comment in the database is not declared"),
+            "{said_plan}"
+        );
+        let sql = edit("description: by the body", "description: by body again");
+        assert_eq!(sql.matches("COMMENT ON").count(), 1, "{sql}");
+        assert!(has_comment(connection, "app.docs_bare", 0, "ops note"));
+
+        // A changed definition drops and creates the index: the comment is written after.
+        let sql = edit("columns: [body]", "columns: [body, tag]");
+        let create = sql.find("CREATE INDEX \"docs_body\"").expect("built again");
+        let comment = sql.find("COMMENT ON INDEX \"app\".\"docs_body\"").unwrap();
+        assert!(create < comment, "{sql}");
+        assert_eq!(sql.matches("COMMENT ON").count(), 1, "{sql}");
+        assert!(has_comment(connection, "app.docs_body", 0, "by body again"));
+        assert!(has_comment(connection, ODD, 0, ODD_TEXT));
+    });
+}
+
+/// An approved `rebuild-table` builds a partitioned table's indexes again: the parent's and a
+/// partition's own carry their declared comments on the replacements (#2729, DEC-2729.2).
+/// Negative: an index with no comment gets none.
+#[test]
+#[ignore = "needs PostgreSQL 18 and 16; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
+fn an_approved_rebuild_keeps_the_declared_comments_of_its_indexes() {
+    let _ = server();
+    servers(|url| {
+        let own = OwnDatabase::new(url, "comments-index-rebuild");
+        let connection = own.connection();
+        on_server(
+            connection,
+            "CREATE SCHEMA app; \
+             CREATE TABLE app.p (k integer NOT NULL, label text) PARTITION BY RANGE (k); \
+             CREATE TABLE app.p1 PARTITION OF app.p FOR VALUES FROM (0) TO (10); \
+             INSERT INTO app.p VALUES (1, 'a'); \
+             CREATE INDEX p_label ON app.p (label); \
+             CREATE INDEX p_k ON app.p (k); \
+             CREATE INDEX p1_own ON app.p1 (label, k); \
+             COMMENT ON INDEX app.p_label IS 'parent index'; \
+             COMMENT ON INDEX app.p1_own IS 'own index'",
+        );
+        let d = adopted(connection, "comments-index-rebuild");
+        let file = schema_file(&d, "app.p.yml");
+        let text = read(&d, "app.p.yml");
+        std::fs::write(
+            &file,
+            text.replace("  k:\n    type: integer", "  k:\n    type: bigint"),
+        )
+        .unwrap();
+        succeeds(d.run(&[
+            "rebuild-table",
+            "app.p",
+            "--max-rows",
+            "10",
+            "--reason",
+            "maintenance",
+        ]));
+        d.commit();
+        let (plan, sql) = plan_sql(&d, connection);
+        assert_eq!(sql.matches("COMMENT ON INDEX").count(), 2, "{sql}");
+        succeeds(approved_apply(
+            &d,
+            connection,
+            &plan,
+            &["--allow", "destructive,rename,constraint,narrowing,revoke"],
+        ));
+        assert!(has_comment(connection, "app.p_label", 0, "parent index"));
+        assert!(has_comment(connection, "app.p1_own", 0, "own index"));
+        assert_eq!(comments_on(connection, "app.p_k"), 0);
+        assert_eq!(scalar(connection, "SELECT count(*) FROM app.p"), 1);
+        no_changes(&d, connection);
+    });
+}
+
+/// A pass after the differ can drop and create an index its declaration never changed: a
+/// function an expression index calls is made again with another return type, and the index
+/// goes with it. The declared comment is written on the new index (#2729, DEC-2729.2).
+#[test]
+#[ignore = "needs PostgreSQL 18 and 16; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
+fn an_index_made_again_around_a_rebuilt_function_keeps_its_declared_comment() {
+    let _ = server();
+    servers(|url| {
+        let own = OwnDatabase::new(url, "comments-index-woven");
+        let connection = own.connection();
+        on_server(
+            connection,
+            "CREATE SCHEMA app; \
+             CREATE FUNCTION app.f(i integer) RETURNS integer LANGUAGE sql IMMUTABLE \
+                 SET search_path = pg_catalog AS 'SELECT i'; \
+             CREATE TABLE app.t (a integer); \
+             INSERT INTO app.t VALUES (1); \
+             CREATE INDEX t_f ON app.t (app.f(a)); \
+             COMMENT ON INDEX app.t_f IS 'by f'",
+        );
+        let d = adopted(connection, "comments-index-woven");
+        let routine = std::fs::read_dir(d.dir.join("schema"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                std::fs::read_to_string(path).is_ok_and(|text| text.starts_with("function: app.f("))
+            })
+            .expect("the pulled function");
+        let text = std::fs::read_to_string(&routine).unwrap();
+        let wider = text.replace("RETURNS integer", "RETURNS bigint");
+        assert_ne!(wider, text, "{text}");
+        std::fs::write(&routine, wider).unwrap();
+        d.commit();
+        let (plan, sql) = plan_sql(&d, connection);
+        let create = sql.find("CREATE INDEX \"t_f\"").expect("made again");
+        let comment = sql
+            .find("COMMENT ON INDEX \"app\".\"t_f\" IS E'by f';")
+            .unwrap_or_else(|| panic!("no comment:\n{sql}"));
+        assert!(create < comment, "{sql}");
+        succeeds(approved_apply(
+            &d,
+            connection,
+            &plan,
+            &["--allow", "destructive,constraint,revoke"],
+        ));
+        assert!(has_comment(connection, "app.t_f", 0, "by f"));
+        no_changes(&d, connection);
+    });
+}

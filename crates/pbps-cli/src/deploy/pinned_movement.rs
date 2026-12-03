@@ -926,6 +926,7 @@ pub(super) fn refuse_pinned_movement(
                 .then(|| created.get(now_name).map(|created| created.table()))
                 .flatten();
             part_changes.kept(now_name, &was_fields, &now_fields, pending, &mut moved);
+            part_changes.comments(now_name, &was_fields, &now_fields, &mut moved);
             let key_handoff = partition_hands.get(now_name);
             let scalar_expected =
                 table_changes.expect(name, now_name, was, settled.whole(), key_handoff);

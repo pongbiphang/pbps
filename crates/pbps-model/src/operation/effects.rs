@@ -1196,6 +1196,10 @@ impl Cx<'_> {
                     crate::CommentTarget::Column { uid, .. } => {
                         ObjectKey::Column(ColumnKey::Recorded(Recorded(uid.clone())))
                     }
+                    crate::CommentTarget::Index { uid, .. } => Self::part(
+                        &Recorded(uid.clone()),
+                        super::comment_part(target).expect("an index is a table part"),
+                    ),
                 };
                 self.requires(Requirement::Is(key, Incarnation::Final));
             }

@@ -555,7 +555,7 @@ pub fn render_module(
     if let Some(clustered) = &module.options.clustered {
         let _ = writeln!(s, "clustered: {}", scalar(clustered.raw()));
     }
-    render_indexes(&mut s, &module.options.indexes, "", "");
+    render_indexes(&mut s, &module.options.indexes, &Default::default(), "", "");
 
     // Quotes and backslashes need no escaping in a literal block, and tabs
     // and LF keep their meaning there. Every other escape follows the shared
@@ -880,7 +880,13 @@ fn render_checks_and_indexes(s: &mut String, table: &Table, pad: &str, lead: &st
         }
     }
 
-    render_indexes(s, &table.indexes, pad, lead);
+    render_indexes(
+        s,
+        &table.indexes,
+        &table.part_descriptions.indexes,
+        pad,
+        lead,
+    );
     render_exclusions(s, &table.exclude, pad, lead);
 }
 
@@ -889,6 +895,7 @@ fn render_checks_and_indexes(s: &mut String, table: &Table, pad: &str, lead: &st
 fn render_indexes(
     s: &mut String,
     indexes: &std::collections::BTreeMap<pbps_model::ObjectLocalName, pbps_model::Index>,
+    descriptions: &std::collections::BTreeMap<pbps_model::ObjectLocalName, pbps_model::Text>,
     pad: &str,
     lead: &str,
 ) {
@@ -978,6 +985,9 @@ fn render_indexes(
             }
             if let Some(f) = &ix.filter {
                 let _ = writeln!(s, "{pad}    where: {}", scalar(f));
+            }
+            if let Some(d) = descriptions.get(n) {
+                let _ = writeln!(s, "{pad}    description: {}", scalar(d.raw()));
             }
         }
     }
@@ -2574,6 +2584,60 @@ indexes:
                 "{block} should not load"
             );
         }
+    }
+
+    /// An index's `description` is kept beside its definition, a table's and a
+    /// partition's own, and survives `fmt` with its bytes; `""` stays `""` (managed
+    /// as no comment). Negative: an index without the key records nothing, and the
+    /// parent's text is not the partition's (#2729).
+    #[test]
+    fn an_index_description_round_trips_on_a_table_and_on_a_partitions_own_index() {
+        let yaml = "table: app.ev\ncolumns:\n  ts: {type: date, nullable: false}\n  v: {type: int}\n\nindexes:\n  ev_v:\n    columns: [v]\n    description: \"the parent's: 'quoted' \\\\ text\\nsecond line\"\n  ev_none:\n    columns: [v]\n    description: \"\"\n  ev_bare:\n    columns: [v]\n\npartition_by: [ts]\n\npartitions:\n  ev_old:\n    from: [MINVALUE]\n    to: [MAXVALUE]\n    indexes:\n      old_v:\n        columns: [v]\n        description: its own\n";
+        round_trip(yaml);
+        let t = crate::load_table_str(Path::new("t.yml"), yaml).unwrap();
+        let held = |table: &pbps_model::Table| {
+            table
+                .part_descriptions
+                .indexes
+                .iter()
+                .map(|(n, text)| (n.raw().to_owned(), text.raw().to_owned()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            held(&t.table),
+            [
+                ("ev_none".to_owned(), String::new()),
+                (
+                    "ev_v".to_owned(),
+                    "the parent's: 'quoted' \\ text\nsecond line".to_owned()
+                ),
+            ]
+        );
+        assert_eq!(
+            held(&t.partitions[0].1),
+            [("old_v".to_owned(), "its own".to_owned())]
+        );
+        // The definition is the same with and without the text: a comment never
+        // reads as a change of the index.
+        assert_eq!(t.table.indexes["ev_v"], t.table.indexes["ev_bare"]);
+    }
+
+    /// A view's index holds no comment, so its `description` is refused and never
+    /// dropped (#2729). Negative: the same view without the key loads.
+    #[test]
+    fn a_description_on_a_views_index_is_refused() {
+        let view = |description: &str| {
+            format!(
+                "view: dbo.v\nschemabinding: true\nclustered: ix\nindexes:\n  ix:\n    columns: [a]\n    unique: true\n{description}definition: |-\n  SELECT 1 AS a\n"
+            )
+        };
+        crate::load_module_str(Path::new("dbo.v.yml"), &view("")).expect("the view alone");
+        let errors = crate::load_module_str(Path::new("dbo.v.yml"), &view("    description: no\n"))
+            .expect_err("a description on a view's index");
+        assert!(
+            format!("{errors:?}").contains("`description:` on a view's index is not held"),
+            "{errors:?}"
+        );
     }
 
     /// A partition's own checks and indexes are written under its entry, which

@@ -468,6 +468,9 @@ fn a_rebuilt_trees_declared_comments_are_written_on_its_replacements_before_the_
                         CommentTarget::Column { column, .. } => {
                             [column.table.name.as_str(), column.name.raw()].join(".")
                         }
+                        CommentTarget::Index { table, name, .. } => {
+                            [table.name.as_str(), "#index ", name.raw()].concat()
+                        }
                     },
                     text.as_ref().map(|t| t.raw().to_owned()),
                 )
@@ -480,11 +483,23 @@ fn a_rebuilt_trees_declared_comments_are_written_on_its_replacements_before_the_
         "no description declared, no comment"
     );
     let parent = f.root.table.clone();
+    // An index declared as no comment is no statement on the one the build makes.
+    let empty = Fixture::declared(|desired| {
+        let table = desired.tables.get_mut(&parent).unwrap();
+        table
+            .part_descriptions
+            .indexes
+            .insert("p_idx".into(), "".into());
+    });
+    assert!(describe(&empty.prepare().unwrap()).is_empty());
     let f = Fixture::declared(|desired| {
         let table = desired.tables.get_mut(&parent).unwrap();
         table.description = Some("the parent".into());
         table.columns.get_mut("k").unwrap().description = Some("the key".into());
         table.columns.get_mut("added").unwrap().description = Some(String::new().into());
+        // An index the build makes.
+        let described = &mut table.part_descriptions.indexes;
+        described.insert("p_idx".into(), "the index".into());
         desired
             .tables
             .get_mut(&TableName::new("app", "p1"))
@@ -508,6 +523,10 @@ fn a_rebuilt_trees_declared_comments_are_written_on_its_replacements_before_the_
         (parent_address.clone(), Some("the parent".to_owned())),
         (format!("{parent_address}.k"), Some("the key".to_owned())),
         (leaf_address, Some("the first partition".to_owned())),
+        (
+            format!("{parent_address}#index p_idx"),
+            Some("the index".to_owned()),
+        ),
     ];
     expected.sort();
     let mut said = said;

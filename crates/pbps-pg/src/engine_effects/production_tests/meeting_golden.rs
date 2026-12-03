@@ -156,7 +156,9 @@ fn dependent_meetings_keep_the_complete_canonical_changes_order_and_spellings() 
                                     // And this one, SQL Server's `filegroup` (#2813).
                                     .replace(", filegroup: None", "")
                                     // And an attach's absent rehearsal (#1671).
-                                    .replace(", rehearsal: None", ""))
+                                    .replace(", rehearsal: None", "")
+                                    // And a table's empty part comments (#2729).
+                                    .replace(" part_descriptions: PartDescriptions { indexes: {} },", ""))
                                 .collect();
                             let spellings: Vec<String> = ordered
                                 .operations()

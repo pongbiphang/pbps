@@ -1583,6 +1583,11 @@ pub struct IndexDto {
     /// pbps never creates or drops one. Absent is where the table sits.
     #[serde(default)]
     pub filegroup: Option<String>,
+
+    /// The object's comment in the database (#2729): absent is unmanaged, `""` is
+    /// managed as no comment.
+    #[serde(default)]
+    pub description: Option<String>,
 }
 
 /// One index key under `keys:`: a column or an expression, and which of the

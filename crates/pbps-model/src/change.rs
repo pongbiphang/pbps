@@ -1959,30 +1959,76 @@ impl Change {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CommentTarget {
-    Table { uid: Uid, table: TableName },
-    Column { uid: Uid, column: ColumnRef },
+    Table {
+        uid: Uid,
+        table: TableName,
+    },
+    Column {
+        uid: Uid,
+        column: ColumnRef,
+    },
+    /// An index, by its table's uid: it has none of its own.
+    Index {
+        uid: Uid,
+        table: TableName,
+        name: crate::ObjectLocalName,
+    },
 }
 
 impl CommentTarget {
-    /// The table the object is, or is a column of.
+    /// The target of a table's part of kind `part`; `None` for a kind that holds
+    /// no comment, or one of many that is given no name.
+    pub fn part(
+        uid: Uid,
+        table: TableName,
+        part: Part,
+        name: Option<&crate::ObjectLocalName>,
+    ) -> Option<Self> {
+        match part {
+            Part::Index => Some(Self::Index {
+                uid,
+                table,
+                name: name?.clone(),
+            }),
+            Part::PrimaryKey
+            | Part::Unique
+            | Part::ForeignKey
+            | Part::Check
+            | Part::Exclusion
+            | Part::Computed
+            | Part::Policy => None,
+        }
+    }
+
+    /// The table the object is, or is on.
     pub fn table(&self) -> &TableName {
         match self {
-            Self::Table { table, .. } => table,
+            Self::Table { table, .. } | Self::Index { table, .. } => table,
             Self::Column { column, .. } => &column.table,
         }
     }
 
+    /// The uid the object is named by: its own, or its table's.
     pub fn uid(&self) -> &Uid {
         match self {
-            Self::Table { uid, .. } | Self::Column { uid, .. } => uid,
+            Self::Table { uid, .. } | Self::Column { uid, .. } | Self::Index { uid, .. } => uid,
         }
     }
 
     /// The column, for a column's comment.
     pub fn column(&self) -> Option<&ColumnRef> {
         match self {
-            Self::Table { .. } => None,
             Self::Column { column, .. } => Some(column),
+            Self::Table { .. } | Self::Index { .. } => None,
+        }
+    }
+
+    /// The part of a table this is, as the kind and name
+    /// [`crate::PartDescriptions`] keys it by.
+    pub fn table_part(&self) -> Option<(Part, Option<&crate::ObjectLocalName>)> {
+        match self {
+            Self::Index { name, .. } => Some((Part::Index, Some(name))),
+            Self::Table { .. } | Self::Column { .. } => None,
         }
     }
 }
@@ -2827,10 +2873,7 @@ impl Change {
             Change::Column(ColumnChange::RenameColumn { .. })
             | Change::Column(ColumnChange::DropColumn { .. })
             | Change::Column(ColumnChange::SetColumnDeprecated { .. })
-            | Change::TableProperty(TablePropertyChange::SetComment {
-                target: CommentTarget::Table { .. },
-                ..
-            })
+            | Change::TableProperty(TablePropertyChange::SetComment { .. })
             | Change::Table(_)
             | Change::Partition(PartitionChange::DetachPartition { .. })
             | Change::Partition(PartitionChange::AttachPartition { .. })
@@ -2911,10 +2954,7 @@ impl Change {
             | Change::Partition(PartitionChange::SetPartitionNotNull { .. })
             | Change::Policy(_)
             | Change::TableProperty(TablePropertyChange::SetReplicaIdentity { .. })
-            | Change::TableProperty(TablePropertyChange::SetComment {
-                target: CommentTarget::Table { .. },
-                ..
-            })
+            | Change::TableProperty(TablePropertyChange::SetComment { .. })
             | Change::Index(IndexChange::AddIndex { .. })
             | Change::Column(ColumnChange::AddComputedColumn { .. })
             | Change::Column(ColumnChange::DropComputedColumn { .. })

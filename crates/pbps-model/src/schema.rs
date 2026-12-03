@@ -89,13 +89,14 @@ pub struct Extension {
 }
 
 impl Schema {
-    /// This schema without the comments of its tables and columns (#2729). A comment is
+    /// This schema without the comments of its objects (#2729). A comment is
     /// reconciled when a plan is made and held for the ones the plan writes; it is not
     /// part of the state a drift check compares, because an object with none declared has
     /// a comment nothing here manages, and one pbps did not set must not read as drift.
     pub fn clear_descriptions(&mut self) {
         for table in self.tables.values_mut() {
             table.description = None;
+            table.part_descriptions = PartDescriptions::default();
             for column in table.columns.values_mut() {
                 column.description = None;
             }
@@ -182,6 +183,13 @@ impl Schema {
 }
 
 impl Table {
+    /// Every part of this table a `description` can be written on, as the kind
+    /// and name [`PartDescriptions`] keys it by (#2729). A kind that holds no
+    /// comment yet is not listed.
+    pub fn commented_parts(&self) -> impl Iterator<Item = (crate::Part, Option<&ObjectLocalName>)> {
+        self.indexes.keys().map(|n| (crate::Part::Index, Some(n)))
+    }
+
     /// Disabled policies and FORCE without ENABLE are state too (DEC-1172.1).
     pub fn has_row_security(&self) -> bool {
         !self.row_security.is_default() || !self.row_policies.is_empty()
@@ -503,6 +511,11 @@ pub struct Table {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<crate::Text>,
 
+    /// The `description` of the table's parts that can hold a comment
+    /// (#2729, DEC-2729.2).
+    #[serde(default, skip_serializing_if = "PartDescriptions::is_empty")]
+    pub part_descriptions: PartDescriptions,
+
     /// An `IndexMap` preserves declaration order, which decides the column
     /// layout of `CREATE TABLE`. Equality ignores order, so reordering is never
     /// mistaken for a schema change — and neither is it by
@@ -639,6 +652,68 @@ pub struct Table {
     /// existed describes a table that declares no rows, not a broken file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<TableData>,
+}
+
+/// The `description` of a table's parts (#2729, DEC-2729.2), beside their
+/// definitions and not in them: whether a definition changed is what decides a
+/// rebuild, and a comment never must. `""` is managed as no comment, and an
+/// absent entry is a comment nothing here manages, as for a table's own.
+///
+/// A part is named by its [`crate::Part`] and, where the kind has many to a
+/// table, its name. A kind with no map here holds no comment yet.
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, JsonSchema,
+)]
+#[serde(deny_unknown_fields)]
+pub struct PartDescriptions {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub indexes: BTreeMap<ObjectLocalName, crate::Text>,
+}
+
+impl PartDescriptions {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The description of the part of kind `part` named `name`.
+    pub fn get(&self, part: crate::Part, name: Option<&ObjectLocalName>) -> Option<&crate::Text> {
+        match part {
+            crate::Part::Index => self.indexes.get(name?),
+            crate::Part::PrimaryKey
+            | crate::Part::Unique
+            | crate::Part::ForeignKey
+            | crate::Part::Check
+            | crate::Part::Exclusion
+            | crate::Part::Computed
+            | crate::Part::Policy => None,
+        }
+    }
+
+    /// Records `text` for a part; nothing for a kind that holds no comment.
+    pub fn set(&mut self, part: crate::Part, name: Option<&ObjectLocalName>, text: crate::Text) {
+        let map = match part {
+            crate::Part::Index => &mut self.indexes,
+            crate::Part::PrimaryKey
+            | crate::Part::Unique
+            | crate::Part::ForeignKey
+            | crate::Part::Check
+            | crate::Part::Exclusion
+            | crate::Part::Computed
+            | crate::Part::Policy => return,
+        };
+        if let Some(name) = name {
+            map.insert(name.clone(), text);
+        }
+    }
+
+    /// Every description held, as the part it is on.
+    pub fn iter(
+        &self,
+    ) -> impl Iterator<Item = (crate::Part, Option<&ObjectLocalName>, &crate::Text)> {
+        self.indexes
+            .iter()
+            .map(|(n, t)| (crate::Part::Index, Some(n), t))
+    }
 }
 
 /// FORCE is meaningful state even while row security is disabled.
