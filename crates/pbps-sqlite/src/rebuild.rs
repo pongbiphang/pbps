@@ -12,15 +12,19 @@
 //! found. The proof, comparing what the rebuild would write with the stored
 //! text, belongs with the code that writes it.
 
+use std::collections::BTreeMap;
+
 use pbps_db::DbError;
-use pbps_db::sqlite::Connection;
+use pbps_db::sqlite::{Connection, Value};
 use pbps_dialect::{NewKey, RebuildCheck};
 use pbps_model::escape::Escaped;
-use pbps_model::{ColumnName, Table, TableName};
+use pbps_model::{ColumnName, ForeignKey, Table, TableName};
 
 use crate::catalog::facts::Facts;
+use crate::catalog::inventory::{self, ForeignKeyEntry};
 use crate::catalog::text::{self, Kind, Marker, Place, TableText, Target};
 use crate::catalog::{assemble_with_left_out, joined, read_raw};
+use crate::emit::table::action;
 use crate::pragma::{self, foreign_key_list, index_list, table_list, table_xinfo};
 use crate::{ident, names, types};
 
@@ -208,7 +212,7 @@ pub fn precheck(c: &Connection, check: &RebuildCheck) -> Result<(), DbError> {
         "SELECT name, tbl_name FROM main.sqlite_schema WHERE type = 'trigger'",
         &[],
     )?;
-    for trigger in triggers {
+    for trigger in &triggers {
         if ident::same(trigger.text(1)?, table) {
             return refuse(format!(
                 "the table has the trigger `{}`, which a rebuild does not restore yet",
@@ -237,6 +241,14 @@ pub fn precheck(c: &Connection, check: &RebuildCheck) -> Result<(), DbError> {
                 }
             }
         }
+    }
+
+    let triggered = triggers
+        .iter()
+        .map(|trigger| trigger.text(1))
+        .collect::<Result<Vec<_>, _>>()?;
+    if let Some(why) = reordered(c, check, &triggered)? {
+        return refuse(why);
     }
 
     // A rowid given no value takes a number of its own, without an error.
@@ -271,6 +283,154 @@ pub fn precheck(c: &Connection, check: &RebuildCheck) -> Result<(), DbError> {
         }
     }
     Ok(())
+}
+
+/// The foreign keys of each table of `main`, in the order its text declares
+/// them.
+type Keys = BTreeMap<String, Vec<ForeignKeyEntry>>;
+
+fn declares(written: &ForeignKey, stored: &ForeignKeyEntry) -> bool {
+    let same = |a: &[ColumnName], b: &mut dyn Iterator<Item = Option<&String>>| {
+        let b: Vec<_> = b.collect();
+        a.len() == b.len()
+            && a.iter()
+                .zip(b)
+                .all(|(a, b)| b.is_some_and(|b| ident::same(a.raw(), b)))
+    };
+    ident::same(&stored.parent, &written.references_table.name)
+        && same(&written.columns, &mut stored.from.iter().map(Some))
+        && same(
+            &written.references_columns,
+            &mut stored.to.iter().map(Option::as_ref),
+        )
+        && stored.on_delete == action(written.on_delete)
+        && stored.on_update == action(written.on_update)
+}
+
+/// `table` and every table a change to its rows can reach through a key.
+fn followers<'a>(keys: &'a Keys, table: &'a str) -> Vec<&'a str> {
+    let mut reached = vec![table];
+    let mut at = 0;
+    while at < reached.len() {
+        for (child, of_child) in keys {
+            if of_child
+                .iter()
+                .any(|key| ident::same(&key.parent, reached[at]))
+                && !reached.iter().any(|known| ident::same(known, child))
+            {
+                reached.push(child);
+            }
+        }
+        at += 1;
+    }
+    reached
+}
+
+/// Whether the order of two keys to one parent can decide what a delete or an
+/// update of it does (measured, DEC-2950.27). Both have to act on the same
+/// event, and not both only refuse. Then either one child's keys act
+/// differently, or `carried`: something else sees what one has done before the
+/// other acts.
+fn order_decides(a: &ForeignKeyEntry, b: &ForeignKeyEntry, one_child: bool, carried: bool) -> bool {
+    [(&a.on_delete, &b.on_delete), (&a.on_update, &b.on_update)]
+        .into_iter()
+        .any(|(x, y)| {
+            x != "NO ACTION"
+                && y != "NO ACTION"
+                && !(x == "RESTRICT" && y == "RESTRICT")
+                && (carried || (one_child && x != y))
+        })
+}
+
+/// Why the rebuild would change the order SQLite acts on two keys in, where
+/// that order can decide an outcome. It takes the child tables of a parent last
+/// made first, and one child's keys in the order of its text: a rebuild writes
+/// that text in the model's order and makes its table the newest.
+fn reordered(
+    c: &Connection,
+    check: &RebuildCheck,
+    triggered: &[&str],
+) -> Result<Option<String>, DbError> {
+    let table = check.table.name.as_str();
+    let keys = inventory::read_all_foreign_keys(c, &inventory::read(c, &[])?.entries)?;
+    let has_trigger = |tables: &[&str]| {
+        tables
+            .iter()
+            .any(|t| triggered.iter().any(|on| ident::same(on, t)))
+    };
+    // Those the rebuild writes again as they are, with where it writes each.
+    let kept: Vec<(&ForeignKeyEntry, usize)> = keys
+        .iter()
+        .filter(|(child, _)| ident::same(child, table))
+        .flat_map(|(_, of_table)| of_table)
+        .filter_map(|key| {
+            let at = check
+                .foreign_keys
+                .iter()
+                .position(|(_, written)| declares(written, key))?;
+            Some((key, at))
+        })
+        .collect();
+
+    let followed = keys
+        .values()
+        .flatten()
+        .any(|key| ident::same(&key.parent, table));
+    for (stood, (first, at)) in kept.iter().enumerate() {
+        for (second, then) in &kept[stood + 1..] {
+            if at > then
+                && ident::same(&first.parent, &second.parent)
+                && order_decides(first, second, true, followed)
+            {
+                let (a, b) = (&check.foreign_keys[*at].0, &check.foreign_keys[*then].0);
+                return Ok(Some(format!(
+                    "the foreign keys `{}` and `{}` reference `{}`, and the rebuild would declare \
+                     them in the other order than the table holds them, which can change what a \
+                     delete or an update there does; name them so that `{}` sorts before `{}`",
+                    a.shown(),
+                    b.shown(),
+                    Escaped(&first.parent),
+                    a.shown(),
+                    b.shown()
+                )));
+            }
+        }
+    }
+
+    // A table made after this one stops being the newer of the two.
+    let newer = c.query(
+        "SELECT name FROM main.sqlite_schema WHERE type = 'table' AND rowid > \
+         (SELECT rowid FROM main.sqlite_schema WHERE type = 'table' AND name = ?1 COLLATE NOCASE)",
+        &[Value::Text(table.to_owned())],
+    )?;
+    let mine = followers(&keys, table);
+    for other in newer {
+        let other = other.text(0)?;
+        let theirs = followers(&keys, other);
+        let carried = theirs
+            .iter()
+            .any(|t| mine.iter().any(|m| ident::same(m, t)))
+            || has_trigger(&mine)
+            || has_trigger(&theirs);
+        for key in keys
+            .iter()
+            .filter(|(child, _)| ident::same(child, other))
+            .flat_map(|(_, of_other)| of_other)
+        {
+            if kept.iter().any(|(own, _)| {
+                ident::same(&own.parent, &key.parent) && order_decides(own, key, false, carried)
+            }) {
+                return Ok(Some(format!(
+                    "`{}` was made after this table and both have foreign keys to `{}`; the \
+                     rebuild would make this table the newer one, which can change what a delete \
+                     or an update there does, and it cannot keep that order yet",
+                    Escaped(other),
+                    Escaped(&key.parent)
+                )));
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn quoted(name: &str) -> Result<String, DbError> {

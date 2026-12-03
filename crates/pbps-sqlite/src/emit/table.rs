@@ -144,7 +144,7 @@ fn check_clause(
     .concat())
 }
 
-fn action(action: ReferentialAction) -> &'static str {
+pub(crate) fn action(action: ReferentialAction) -> &'static str {
     match action {
         ReferentialAction::NoAction => "NO ACTION",
         ReferentialAction::Restrict => "RESTRICT",

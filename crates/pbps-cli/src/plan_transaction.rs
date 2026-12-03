@@ -183,6 +183,7 @@ mod tests {
             columns: Vec::new(),
             indexes: Vec::new(),
             key_changes: false,
+            foreign_keys: Vec::new(),
             new_key: None,
         });
         statement

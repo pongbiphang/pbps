@@ -2,7 +2,7 @@
 
 use pbps_db::sqlite::{Connection, OpenMode};
 use pbps_dialect::{NewKey, RebuildCheck};
-use pbps_model::TableName;
+use pbps_model::{ForeignKey, ObjectLocalName, ReferentialAction, TableName};
 
 use super::{Object, Reason, Unrestatable, precheck, unrestatable};
 use crate::catalog::text::qualifies;
@@ -380,6 +380,7 @@ fn mark() -> RebuildCheck {
         columns: vec!["a".into(), "b".into()],
         indexes: Vec::new(),
         key_changes: false,
+        foreign_keys: Vec::new(),
         new_key: None,
     }
 }
@@ -494,4 +495,173 @@ fn a_row_that_would_be_given_a_rowid_by_itself_is_refused() {
     unfilled.new_key = Some(NewKey::Unfilled("id".into()));
     lost(&held, &unfilled, "no value");
     assert_eq!(checked(PLAIN, &unfilled), Ok(()));
+}
+
+/// `FOREIGN KEY (from) REFERENCES parent (to)`, as a plan declares it.
+fn written(
+    name: &str,
+    from: &[&str],
+    parent: &str,
+    to: &[&str],
+    on_delete: ReferentialAction,
+    on_update: ReferentialAction,
+) -> (ObjectLocalName, ForeignKey) {
+    let columns = |names: &[&str]| names.iter().map(|name| (*name).into()).collect();
+    let key = ForeignKey {
+        columns: columns(from),
+        references_table: TableName::new("main", parent),
+        references_columns: columns(to),
+        on_delete,
+        on_update,
+    };
+    (name.into(), key)
+}
+
+/// A mark for `t(a, b)` whose statements declare `keys`, in that order.
+fn keyed(keys: Vec<(ObjectLocalName, ForeignKey)>) -> RebuildCheck {
+    RebuildCheck {
+        foreign_keys: keys,
+        ..mark()
+    }
+}
+
+/// What the precheck of `t` relies on: SQLite takes the keys to one parent in
+/// the order of a child's text, and the child tables last made first. A library
+/// that changes either fails here.
+#[test]
+fn sqlite_lets_the_order_of_keys_and_of_their_tables_decide_a_delete() {
+    let allowed = |sql: &str| {
+        let mut db = database(sql);
+        db.connection().execute_batch("DELETE FROM p").is_ok()
+    };
+    let one_child = |first: &str, second: &str| {
+        let key = |on: &str| match on {
+            "CASCADE" => "FOREIGN KEY (a) REFERENCES p(id) ON DELETE CASCADE",
+            _ => "FOREIGN KEY (b) REFERENCES p(id) ON DELETE RESTRICT",
+        };
+        allowed(&format!(
+            "CREATE TABLE p(id INTEGER PRIMARY KEY); CREATE TABLE t(a, b, {}, {}); \
+             INSERT INTO p VALUES (1); INSERT INTO t VALUES (1, 1)",
+            key(first),
+            key(second)
+        ))
+    };
+    assert!(!one_child("CASCADE", "RESTRICT"));
+    assert!(one_child("RESTRICT", "CASCADE"));
+    let cascades = "CREATE TABLE x(id INTEGER PRIMARY KEY REFERENCES p(id) ON DELETE CASCADE)";
+    let restricts = "CREATE TABLE y(p REFERENCES p(id) ON DELETE RESTRICT, \
+                     x REFERENCES x(id) ON DELETE CASCADE)";
+    let two_tables = |first: &str, second: &str| {
+        allowed(&format!(
+            "PRAGMA foreign_keys = OFF; CREATE TABLE p(id INTEGER PRIMARY KEY); {first}; {second}; \
+             PRAGMA foreign_keys = ON; INSERT INTO p VALUES (1); INSERT INTO x VALUES (1); \
+             INSERT INTO y VALUES (1, 1)"
+        ))
+    };
+    assert!(!two_tables(cascades, restricts));
+    assert!(two_tables(restricts, cascades));
+}
+
+#[test]
+fn two_keys_of_the_table_that_would_be_declared_the_other_way_round_are_refused() {
+    use ReferentialAction::{Cascade, NoAction, Restrict, SetNull};
+    // The file declares the key on `a` first; the plan the key on `b`.
+    let stored = |first: &str, second: &str, rest: &str| {
+        format!(
+            "CREATE TABLE p(id INTEGER PRIMARY KEY); CREATE TABLE t(a integer, b text, \
+             FOREIGN KEY (a) REFERENCES p(id) {first}, \
+             FOREIGN KEY (b) REFERENCES p(id) {second}){rest}"
+        )
+    };
+    let swapped = |first: (ReferentialAction, ReferentialAction),
+                   second: (ReferentialAction, ReferentialAction)| {
+        keyed(vec![
+            written("by_b", &["b"], "p", &["id"], second.0, second.1),
+            written("on_a", &["a"], "p", &["id"], first.0, first.1),
+        ])
+    };
+    let named = "name them so that `on_a` sorts before `by_b`";
+    let cascade = "ON DELETE CASCADE";
+    let restrict = "ON DELETE RESTRICT";
+    let refused = swapped((Cascade, NoAction), (Restrict, NoAction));
+    lost(&stored(cascade, restrict, ""), &refused, named);
+    lost(
+        &stored("ON UPDATE CASCADE", "ON UPDATE SET NULL", ""),
+        &swapped((NoAction, Cascade), (NoAction, SetNull)),
+        named,
+    );
+    // The same action twice is seen only by something that follows the table.
+    let nulls = "ON DELETE SET NULL";
+    let same = swapped((SetNull, NoAction), (SetNull, NoAction));
+    assert_eq!(checked(&stored(nulls, nulls, ""), &same), Ok(()));
+    let follower = "; CREATE TABLE z(a REFERENCES t(a))";
+    lost(&stored(nulls, nulls, follower), &same, named);
+    // The order the file already has.
+    let kept = keyed(vec![
+        written("on_a", &["a"], "p", &["id"], Cascade, NoAction),
+        written("by_b", &["b"], "p", &["id"], Restrict, NoAction),
+    ]);
+    assert_eq!(checked(&stored(cascade, restrict, ""), &kept), Ok(()));
+    // A key that acts on nothing, and two that only refuse.
+    let idle = swapped((Cascade, NoAction), (NoAction, NoAction));
+    assert_eq!(checked(&stored(cascade, "", ""), &idle), Ok(()));
+    let idle_first = swapped((NoAction, NoAction), (Cascade, NoAction));
+    assert_eq!(checked(&stored("", cascade, ""), &idle_first), Ok(()));
+    let both = swapped((Restrict, NoAction), (Restrict, NoAction));
+    let stored_both = stored(restrict, restrict, follower);
+    assert_eq!(checked(&stored_both, &both), Ok(()));
+    // A key the plan changes is not one it keeps.
+    let changed = swapped((SetNull, NoAction), (Restrict, NoAction));
+    assert_eq!(checked(&stored(cascade, restrict, ""), &changed), Ok(()));
+}
+
+#[test]
+fn a_composite_pair_is_refused_and_keys_to_different_parents_pass_in_any_order() {
+    use ReferentialAction::{Cascade, NoAction, Restrict};
+    let composite = "CREATE TABLE p(x, y, PRIMARY KEY (x, y)); CREATE TABLE t(a integer, b text, \
+                     FOREIGN KEY (a, b) REFERENCES p(x, y) ON DELETE CASCADE, \
+                     FOREIGN KEY (b, a) REFERENCES p(x, y) ON DELETE RESTRICT)";
+    let other_way = keyed(vec![
+        written("k1", &["b", "a"], "p", &["x", "y"], Restrict, NoAction),
+        written("k2", &["a", "b"], "P", &["X", "y"], Cascade, NoAction),
+    ]);
+    lost(composite, &other_way, "the other order");
+    let apart = "CREATE TABLE p(id INTEGER PRIMARY KEY); CREATE TABLE q(id INTEGER PRIMARY KEY); \
+                 CREATE TABLE t(a integer, b text, \
+                 FOREIGN KEY (a) REFERENCES p(id) ON DELETE CASCADE, \
+                 FOREIGN KEY (b) REFERENCES q(id) ON DELETE RESTRICT)";
+    let swapped = keyed(vec![
+        written("k1", &["b"], "q", &["id"], Restrict, NoAction),
+        written("k2", &["a"], "p", &["id"], Cascade, NoAction),
+    ]);
+    assert_eq!(checked(apart, &swapped), Ok(()));
+}
+
+#[test]
+fn a_newer_table_with_a_key_to_the_same_parent_is_refused_where_the_order_shows() {
+    use ReferentialAction::{Cascade, NoAction};
+    let parent = "CREATE TABLE p(id INTEGER PRIMARY KEY); ";
+    let mine = "CREATE TABLE t(a integer REFERENCES p(id) ON DELETE CASCADE, b text, UNIQUE (a)); ";
+    let check = keyed(vec![written("k", &["a"], "p", &["id"], Cascade, NoAction)]);
+    let linked = "CREATE TABLE y(p REFERENCES p(id) ON DELETE RESTRICT, \
+                  t REFERENCES t(a) ON DELETE CASCADE); ";
+    let newer = "`y` was made after this table";
+    lost(&[parent, mine, linked].concat(), &check, newer);
+    // Two that act the same, with a table that follows both.
+    let cascades = "CREATE TABLE y(p INTEGER PRIMARY KEY REFERENCES p(id) ON DELETE CASCADE); ";
+    let follows = "CREATE TABLE z(t REFERENCES t(a), y REFERENCES y(p))";
+    lost(&[parent, mine, cascades, follows].concat(), &check, newer);
+    let trigger = "CREATE TRIGGER carries AFTER DELETE ON y BEGIN SELECT 1; END";
+    lost(&[parent, mine, cascades, trigger].concat(), &check, newer);
+    // With nothing between the two tables their order does not show.
+    let apart = "CREATE TABLE y(p REFERENCES p(id) ON DELETE RESTRICT)";
+    assert_eq!(checked(&[parent, mine, apart].concat(), &check), Ok(()));
+    // The other made before stays before.
+    let older = [parent, linked, mine].concat();
+    let older = ["PRAGMA foreign_keys = OFF; ", &older].concat();
+    assert_eq!(checked(&older, &check), Ok(()));
+    // A key to another parent.
+    let elsewhere = "CREATE TABLE q(id INTEGER PRIMARY KEY); \
+                     CREATE TABLE y(q REFERENCES q(id) ON DELETE RESTRICT, t REFERENCES t(a))";
+    assert_eq!(checked(&[parent, mine, elsewhere].concat(), &check), Ok(()));
 }

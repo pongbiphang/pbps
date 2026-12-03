@@ -3156,3 +3156,29 @@ overwritten and reads back as expected. The transaction holds the write lock fro
 `BEGIN IMMEDIATE`, so nothing moves after the answer. Rejected: carrying the
 definitions in the mark for the precheck to compare, a second statement of what
 the checksum already covers. A transaction that rebuilds nothing asks once.
+
+The precheck also refuses a rebuild that would change the order SQLite acts on
+two foreign keys to one parent in, where that order can decide a delete or an
+update. Measured on the bundled library: it takes the child tables of a parent
+last made first, and one child's keys in the order of its text. A rebuild writes
+the keys in the model's order, by name, and its table becomes the newest. Both
+keys still resolve and read back the same.
+
+- Of one child, two keys that act differently decide the outcome (`CASCADE` or
+  `RESTRICT` first refuses or allows the same delete), and two `SET NULL` do
+  where a third table follows the child.
+- Of two children, a delete's outcome changed with their order where a key linked
+  them, where a third table followed both, even under two `CASCADE`, and where a
+  trigger carried one's change to the other. With nothing between them it did
+  not.
+- A key with `NO ACTION`, two `RESTRICT`, and keys to different parents showed no
+  difference.
+
+So a pair is refused where both act on one event, not both `RESTRICT`, and the
+two keys of one child act differently or are followed, or the two children are
+connected by following keys or a trigger. This is wider than what was measured:
+it does not ask which action or column the connection runs through. A key the
+plan changes or adds has no standing order and is not asked about. Not done:
+keeping the order, which for one child means writing the keys in the stored
+order, which the model does not hold, and for two means restoring which table is
+newer.

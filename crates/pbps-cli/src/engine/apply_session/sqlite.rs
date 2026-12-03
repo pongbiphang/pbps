@@ -271,6 +271,7 @@ mod tests {
             columns: vec!["a".into()],
             indexes: Vec::new(),
             key_changes: false,
+            foreign_keys: Vec::new(),
             new_key: None,
         });
         let framing = pbps_dialect::Dialect::transaction_framing(

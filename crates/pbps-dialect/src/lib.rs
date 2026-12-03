@@ -470,6 +470,9 @@ pub struct RebuildCheck {
     pub indexes: Vec<pbps_model::ObjectLocalName>,
     /// The columns of the primary key are not what they were.
     pub key_changes: bool,
+    /// The foreign keys the statements declare, in that order. The model holds
+    /// none, and an engine can act on the keys to one parent by it.
+    pub foreign_keys: Vec<(pbps_model::ObjectLocalName, pbps_model::ForeignKey)>,
     /// The column that becomes the table's rowid.
     pub new_key: Option<NewKey>,
 }

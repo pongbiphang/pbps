@@ -380,6 +380,8 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
         columns: before.columns.keys().cloned().collect(),
         indexes: before.indexes.keys().cloned().collect(),
         key_changes: key_columns(before) != key_columns(after),
+        // As `table::body` walks them.
+        foreign_keys: written.foreign_keys.clone().into_iter().collect(),
         new_key,
     });
 

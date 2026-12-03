@@ -129,6 +129,8 @@ pub struct ForeignKeyEntry {
     pub parent: String,
     pub from: Vec<String>,
     pub to: Vec<Option<String>>,
+    pub on_delete: String,
+    pub on_update: String,
 }
 
 /// What `PRAGMA main.table_list` / `table_xinfo` answered for a requested name.
@@ -277,7 +279,7 @@ fn read_indexes(c: &Connection, table: &str) -> Result<Vec<IndexEntry>, DbError>
         .collect())
 }
 
-fn read_all_foreign_keys(
+pub(crate) fn read_all_foreign_keys(
     c: &Connection,
     entries: &[SchemaEntry],
 ) -> Result<BTreeMap<String, Vec<ForeignKeyEntry>>, DbError> {
@@ -298,6 +300,8 @@ fn read_all_foreign_keys(
                         parent: r.table,
                         from: vec![r.from],
                         to: vec![r.to],
+                        on_delete: r.on_delete,
+                        on_update: r.on_update,
                     },
                 ));
             }

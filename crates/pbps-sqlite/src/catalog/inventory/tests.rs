@@ -2881,6 +2881,8 @@ fn a_carried_foreign_key_is_labelled_as_the_catalog_spells_it() {
         parent: "p".to_owned(),
         from: vec!["a\nb".to_owned()],
         to: vec![None],
+        on_delete: "NO ACTION".to_owned(),
+        on_update: "NO ACTION".to_owned(),
     };
     assert_eq!(
         super::drops::fk_label("ch\nild", &key(Some("fk\n1"))),
