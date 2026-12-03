@@ -451,3 +451,197 @@ fn a_resolved_name_taken_by_another_table_is_added_there_and_not_torn_down() {
         assert_eq!(binds(&p, "x"), "app.f(integer)", "{slug}");
     });
 }
+
+/// The schemas whose tables hand a name on below.
+const HOMES: &str = "CREATE SCHEMA app; CREATE SCHEMA a; CREATE SCHEMA b; CREATE SCHEMA c; \
+    CREATE TABLE app.ref (id integer)";
+
+const OLD_ROUTINE: &str = "CREATE FUNCTION app.f(numeric) RETURNS integer LANGUAGE sql \
+    IMMUTABLE RETURN $1::integer";
+
+const OLD_ROUTINE_FILE: &str = "schema/app.f%28numeric%29.function.yml";
+
+/// `a.t` and `b.t`, each with an `x`; `b.t`'s binds no routine.
+const TWO_HOMES: &str = "CREATE TABLE a.t (id integer NOT NULL, k integer NOT NULL); \
+    CREATE TABLE b.t (id integer NOT NULL, k integer NOT NULL); \
+    ALTER TABLE b.t ADD CONSTRAINT x EXCLUDE USING btree (k WITH =)";
+
+/// A pull's calls respelled as a person declares them.
+fn undeclare_casts(p: &Project, files: &[&str]) {
+    for file in files {
+        let path = p.d.dir.join(file);
+        let pulled = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(
+            path,
+            pulled
+                .replace("app.f(id::numeric)", "app.f(id)")
+                .replace("app.f((id)::numeric)", "app.f(id)"),
+        )
+        .unwrap();
+    }
+}
+
+/// Deploys the declarations, resolved or not: new objects can raise no question.
+fn deploys(p: &Project) {
+    succeeds(p.d.run(&["plan"]));
+    p.d.commit();
+    let path = p.d.dir.join("plan.json");
+    succeeds(p.run(&["plan", "--env", "prod", "--out", path.to_str().unwrap()]));
+    p.applies(&path);
+}
+
+/// A project over `objects`, deployed by pbps so each call is recorded as a
+/// person declares it, whose old routine the target holds and the project does
+/// not: the objects calling it are then all there is to resolve.
+fn beside_an_external(
+    server: &str,
+    image: &str,
+    slug: &str,
+    objects: &str,
+    files: &[&str],
+) -> Project {
+    let change = format!("{OLD_ROUTINE}; {objects}");
+    let p = Project::new(server, image, slug, &[HOMES], &change);
+    std::fs::remove_file(p.d.dir.join(OLD_ROUTINE_FILE)).unwrap();
+    on_server(p.connection(), OLD_ROUTINE);
+    undeclare_casts(&p, files);
+    let config = p.d.dir.join("pbps.yml");
+    let resolved = std::fs::read_to_string(&config).unwrap();
+    let ordinary = resolved.replace("    resolve_with: scratch\n", "");
+    assert_ne!(ordinary, resolved);
+    std::fs::write(&config, ordinary).unwrap();
+    deploys(&p);
+    let external = resolved.replace(
+        "    pull: never\n",
+        "    pull: never\n    externals: externals.sql\n",
+    );
+    assert_ne!(external, resolved);
+    std::fs::write(&config, external).unwrap();
+    std::fs::write(p.d.dir.join("externals.sql"), format!("{OLD_ROUTINE};\n")).unwrap();
+    p
+}
+
+/// A declared table moved from one name to another, with its rename recorded.
+fn handed_on(p: &Project, from: &str, to: &str, declared: &str) {
+    let schema = p.d.dir.join("schema");
+    let renamed = declared.replace(&format!("table: {from}\n"), &format!("table: {to}\n"));
+    assert_ne!(renamed, declared);
+    std::fs::remove_file(schema.join(format!("{from}.yml"))).unwrap();
+    std::fs::write(schema.join(format!("{to}.yml")), renamed).unwrap();
+    succeeds(p.d.run(&["rename-table", from, to]));
+}
+
+/// `a.t` moves to `c.t`, and in a second revision `b.t` takes the name `a.t`
+/// and drops its own exclusion, while the overload arrives. Identity intents
+/// hand one name on in each revision.
+fn moves_two_names(p: &Project) {
+    let schema = p.d.dir.join("schema");
+    let read = |table: &str| std::fs::read_to_string(schema.join(format!("{table}.yml"))).unwrap();
+    handed_on(p, "a.t", "c.t", &read("a.t"));
+    succeeds(p.d.run(&["plan"]));
+    p.d.commit();
+    let declared = read("b.t");
+    let (bare, _) = declared.split_once("\nexclude:\n").expect("the exclusion");
+    handed_on(p, "b.t", "a.t", &format!("{bare}\n"));
+    succeeds(p.d.run(&["drop-exclusion", "a.t", "x", "--reason", "retired"]));
+    std::fs::write(p.d.dir.join(OVERLOAD_FILE), OVERLOAD_DECLARATION).unwrap();
+}
+
+/// The routine the engine recorded that this index or check calls.
+fn calls(p: &Project, catalog: &str, object: &str) -> String {
+    text_of(
+        p.connection(),
+        &format!(
+            "SELECT coalesce(string_agg(refobjid::regprocedure::text, ', '), '') \
+             FROM pg_depend WHERE classid = '{catalog}'::regclass AND objid = {object} \
+             AND refclassid = 'pg_proc'::regclass"
+        ),
+    )
+}
+
+/// The other table's dropped exclusion is spelled as the surviving index is.
+/// That drop shows nothing recreated: the index is still the resolver's to
+/// answer, and is rebound (DEC-3154.1).
+#[test]
+#[ignore = "needs PostgreSQL 18 and 16 and a Docker daemon; set PBPS_TEST_PG_DB, PBPS_TEST_PG_OLD_DB and their scratch images"]
+fn a_resolved_index_is_rebound_though_another_tables_drop_is_spelled_like_it() {
+    engines(|server, image| {
+        let objects = format!("{TWO_HOMES}; CREATE INDEX x ON a.t ((app.f(id)))");
+        let p = beside_an_external(
+            server,
+            image,
+            "res3154-spelled",
+            &objects,
+            &["schema/a.t.yml"],
+        );
+        let index = |at: &str| calls(&p, "pg_class", &format!("'{at}.x'::regclass"));
+        assert_eq!(index("a"), "app.f(numeric)");
+        moves_two_names(&p);
+        let plan = p.plan();
+        p.applies_allowing(&plan, "destructive,constraint,rename");
+        assert_eq!(index("c"), "app.f(integer)");
+    });
+}
+
+/// Two tables' exclusions are dropped under one spelling, the moving table's
+/// before the renames and the other's after them. Both drops are stated
+/// (DEC-3154.1).
+#[test]
+#[ignore = "needs PostgreSQL 18 and 16 and a Docker daemon; set PBPS_TEST_PG_DB, PBPS_TEST_PG_OLD_DB and their scratch images"]
+fn a_resolved_rebinding_drops_both_tables_exclusions_spelled_alike() {
+    engines(|server, image| {
+        let change = format!(
+            "{TWO_HOMES}; ALTER TABLE a.t ADD CONSTRAINT x EXCLUDE USING btree \
+             (k WITH =, (app.f(id)) WITH =)"
+        );
+        let p = Project::new(
+            server,
+            image,
+            "res3154-alike",
+            &[HOMES, OLD_ROUTINE],
+            &change,
+        );
+        undeclare_casts(&p, &["schema/a.t.yml"]);
+        deploys(&p);
+        let index = |at: &str| calls(&p, "pg_class", &format!("'{at}.x'::regclass"));
+        assert_eq!(index("a"), "app.f(numeric)");
+        moves_two_names(&p);
+        let plan = p.plan();
+        assert_eq!(replaces(&plan, "x"), (2, 1));
+        p.applies_allowing(&plan, "destructive,constraint,rename");
+        assert_eq!(index("c"), "app.f(integer)");
+    });
+}
+
+/// A table is dropped and the other takes its name, each with a check `x`. The
+/// dropped one's is not the survivor's answer, which the resolver still gives
+/// (DEC-3154.1).
+#[test]
+#[ignore = "needs PostgreSQL 18 and 16 and a Docker daemon; set PBPS_TEST_PG_DB, PBPS_TEST_PG_OLD_DB and their scratch images"]
+fn a_resolved_check_is_rebound_when_it_takes_a_dropped_tables_name() {
+    engines(|server, image| {
+        let objects = "CREATE TABLE a.t (id integer NOT NULL, \
+              CONSTRAINT x CHECK (app.f(id) > 0)); \
+            CREATE TABLE a.u (id integer NOT NULL, CONSTRAINT x CHECK (id > 0))";
+        let p = beside_an_external(server, image, "res3154-heir", objects, &["schema/a.t.yml"]);
+        let check = |table: &str| {
+            let object = format!(
+                "(SELECT oid FROM pg_constraint WHERE conrelid = 'a.{table}'::regclass \
+                 AND conname = 'x')"
+            );
+            calls(&p, "pg_constraint", &object)
+        };
+        assert_eq!(check("t"), "app.f(numeric)");
+        let schema = p.d.dir.join("schema");
+        let declared = std::fs::read_to_string(schema.join("a.t.yml")).unwrap();
+        std::fs::remove_file(schema.join("a.u.yml")).unwrap();
+        succeeds(p.d.run(&["drop-table", "a.u", "--reason", "replaced"]));
+        succeeds(p.d.run(&["plan"]));
+        p.d.commit();
+        handed_on(&p, "a.t", "a.u", &declared);
+        std::fs::write(p.d.dir.join(OVERLOAD_FILE), OVERLOAD_DECLARATION).unwrap();
+        let plan = p.plan();
+        p.applies_allowing(&plan, "destructive,constraint,rename");
+        assert_eq!(check("u"), "app.f(integer)");
+    });
+}

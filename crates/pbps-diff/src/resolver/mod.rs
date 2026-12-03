@@ -405,7 +405,7 @@ fn prepare(
         dialect.rebuilds_modules(),
         base.ids,
         desired.ids,
-    );
+    )?;
     let modules = rebuilds
         .iter()
         .filter_map(|s| match s {

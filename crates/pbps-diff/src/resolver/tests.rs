@@ -2649,6 +2649,213 @@ mod generated_surface_coverage {
         }
     }
 
+    /// `app.a` takes the name `app.c`, and `app.b` the name `app.a`.
+    fn names_handed_on(before: &IdsFile) -> IdsFile {
+        let a: pbps_model::TableName = "app.a".parse().unwrap();
+        let mut after = before.clone();
+        after.rename_table(&a, &"app.c".parse().unwrap());
+        after.rename_table(&"app.b".parse().unwrap(), &a);
+        after
+    }
+
+    /// A human's record that `app.b`'s exclusion `x` is dropped.
+    fn retiring_bs_exclusion(kind: Held, before: &IdsFile, mut after: IdsFile) -> IdsFile {
+        if let Some(was) = kind.table(true).exclude.get("x") {
+            let b: pbps_model::TableName = "app.b".parse().unwrap();
+            let uid = before.table_uid(&b).unwrap().clone();
+            after.exclusions.entry(uid).or_default().insert(
+                "x".into(),
+                pbps_model::ExclusionRetirement {
+                    was: was.canonical_text(),
+                    reason: "moved".into(),
+                    operator: "614".into(),
+                    dropped_at: "2026-09-28".into(),
+                },
+            );
+        }
+        after
+    }
+
+    /// Both tables drop their `x`, and the two drops can be spelled alike: the
+    /// moving table's before the renames, the other's after them. Each is
+    /// stated, for its own table. Negative: one table kept under one UID,
+    /// renamed and its own `x` redefined and rebound, has one drop and one add
+    /// (DEC-3154.1).
+    #[test]
+    fn a_teardown_spelled_as_another_tables_drop_is_still_stated() {
+        let a: pbps_model::TableName = "app.a".parse().unwrap();
+        let c: pbps_model::TableName = "app.c".parse().unwrap();
+        for kind in Held::ALL {
+            let changes = plan_over_moves(
+                kind,
+                [true, true],
+                &[("app.c", true), ("app.a", false)],
+                |_, before| retiring_bs_exclusion(kind, before, names_handed_on(before)),
+                &[
+                    ("app.a", Some("f"), None),
+                    ("app.b", Some("f"), None),
+                    ("app.c", None, Some("g")),
+                ],
+            );
+            let (down, up) = teardowns_and_additions(&changes);
+            assert_eq!(down.len(), 2, "{kind:?}: {:?}", changes.changes);
+            assert_eq!(up, ["app.c"], "{kind:?}: {:?}", changes.changes);
+
+            let alone = plan_over_moves(
+                kind,
+                [true, false],
+                &[("app.c", true), ("app.b", false)],
+                |_, before| {
+                    let mut after = before.clone();
+                    after.rename_table(&a, &c);
+                    after
+                },
+                &[("app.a", Some("f"), None), ("app.c", None, Some("g"))],
+            );
+            let (down, up) = teardowns_and_additions(&alone);
+            assert_eq!(
+                (down.len(), up.len()),
+                (1, 1),
+                "{kind:?}: {:?}",
+                alone.changes
+            );
+        }
+    }
+
+    /// A rebuild replaces the differ's own teardown of the object, spelled by
+    /// its final name, with one ahead of the rename. A drop spelled by that
+    /// name before the renames is another table's, and stays. Negative: the
+    /// object's own drop after the renames is replaced (DEC-3154.1).
+    #[test]
+    fn a_rebuild_removes_only_its_own_tables_drop_under_its_name() {
+        let a: pbps_model::TableName = "app.a".parse().unwrap();
+        let b: pbps_model::TableName = "app.b".parse().unwrap();
+        let c: pbps_model::TableName = "app.c".parse().unwrap();
+        let mut base = Schema::default();
+        base.tables.insert(a.clone(), Held::Index.table(true));
+        base.tables.insert(b.clone(), Held::Index.table(true));
+        let mut desired = Schema::default();
+        desired.tables.insert(c.clone(), Held::Index.table(false));
+        desired.tables.insert(a.clone(), Held::Index.table(true));
+        let before = ids(&base, &IdsFile::default());
+        let after = names_handed_on(&before);
+        let rename = |from: &pbps_model::TableName, to: &pbps_model::TableName| {
+            Change::Table(TableChange::RenameTable {
+                uid: before.table_uid(from).unwrap().clone(),
+                from: from.clone(),
+                to: to.clone(),
+                defaults: Default::default(),
+            })
+        };
+        let drop = |table: &pbps_model::TableName| {
+            Change::Index(IndexChange::DropIndex {
+                table: table.clone(),
+                name: "x".into(),
+            })
+        };
+        let dropped = |ordinary: Vec<Change>| {
+            let prepared = super::super::prepare::changes(
+                &ChangeSet {
+                    changes: ordinary.into_iter().map(PlannedChange::new).collect(),
+                },
+                &base,
+                &desired,
+                &after,
+                &before,
+                &[Held::Index.surface("app.a")].into(),
+                &Hints::default(),
+                &pbps_dialect::MinimalDialect,
+            )
+            .unwrap()
+            .changes;
+            // Only the drops are named.
+            #[allow(clippy::wildcard_enum_match_arm)]
+            prepared
+                .changes
+                .iter()
+                .filter_map(|p| match &p.change {
+                    Change::Index(IndexChange::DropIndex { table, .. }) => {
+                        Some(table.shown().to_string())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            dropped(vec![drop(&a), rename(&a, &c), rename(&b, &a)]),
+            ["app.a", "app.b"]
+        );
+        assert_eq!(
+            dropped(vec![rename(&a, &c), rename(&b, &a), drop(&a)]),
+            ["app.b"]
+        );
+    }
+
+    /// A step on a column spelled as a surface's input is, by a table that has
+    /// since taken the input's table's name, ends nothing the surface bound.
+    /// Negative: the same step on the input's own table, under the name the
+    /// rename gives it, rebuilds the surface (DEC-3154.1).
+    #[test]
+    fn a_column_retyped_on_the_table_that_took_the_name_rebuilds_nothing() {
+        let a: pbps_model::TableName = "app.a".parse().unwrap();
+        let b: pbps_model::TableName = "app.b".parse().unwrap();
+        let c: pbps_model::TableName = "app.c".parse().unwrap();
+        let mut base = Schema::default();
+        base.tables.insert(a.clone(), table(None));
+        base.tables.insert(b.clone(), table(None));
+        let before = ids(&base, &IdsFile::default());
+        let after = names_handed_on(&before);
+        let view = Surface::Module("app.v".parse().unwrap());
+        let seen = bound(
+            "pg_rewrite",
+            "app.v",
+            &[Surface::Column(a.column("a"))],
+            "int4in",
+        );
+        let observations = [SurfaceResolution {
+            surface: view.clone(),
+            current: Some(seen.clone()),
+            desired: Some(seen),
+        }];
+        let rename = |from: &pbps_model::TableName, to: &pbps_model::TableName| {
+            Change::Table(TableChange::RenameTable {
+                uid: before.table_uid(from).unwrap().clone(),
+                from: from.clone(),
+                to: to.clone(),
+                defaults: Default::default(),
+            })
+        };
+        let rebuilt = |table: &pbps_model::TableName| {
+            let retype = Change::Column(ColumnChange::AlterColumnType {
+                uid: after.column_uid(&table.column("a")).unwrap().clone(),
+                column: table.column("a"),
+                from: "int".parse().unwrap(),
+                to: "bigint".parse().unwrap(),
+                from_nullable: true,
+                to_nullable: true,
+                from_collation: None,
+                to_collation: None,
+                through_external_partitions: false,
+                using: None,
+            });
+            super::super::prepare::rebuilds(
+                &ChangeSet {
+                    changes: [rename(&a, &c), rename(&b, &a), retype]
+                        .into_iter()
+                        .map(PlannedChange::new)
+                        .collect(),
+                },
+                &observations,
+                false,
+                &before,
+                &after,
+            )
+            .unwrap()
+        };
+        assert!(rebuilt(&a).is_empty());
+        assert_eq!(rebuilt(&c), [view].into());
+    }
+
     /// A generated column computes its rows as it is added, so an execute
     /// grant on the routine it calls goes first.
     #[test]

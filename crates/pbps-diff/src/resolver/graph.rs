@@ -1,4 +1,4 @@
-use crate::order::resolver_prepare::table_of;
+use crate::order::resolver_prepare::{names_object, same_table, step_owner, table_of};
 use crate::order::{Constraint, Source};
 use pbps_model::ColumnChange;
 use pbps_model::ConstraintChange;
@@ -10,7 +10,7 @@ use pbps_model::RowChange;
 use pbps_model::TableChange;
 #[cfg(test)]
 use pbps_model::TableName;
-use pbps_model::operation::{Origin, OwnerError, Owners};
+use pbps_model::operation::{Origin, Owners};
 use pbps_model::part_effects::{DefaultChange, Effect, Part as DependencyPart, PartEffect};
 use pbps_model::resolver::{OrderReason, Surface, SurfaceResolution};
 use pbps_model::{Change, ChangeSet, GrantTarget, Uid, ValueSource};
@@ -261,27 +261,7 @@ pub(super) fn constraints(
     let owners: Vec<Option<Uid>> = steps
         .iter()
         .zip(origins)
-        .map(|(c, origin)| match c {
-            Change::Table(TableChange::CreateTable { uid, .. })
-            | Change::Table(TableChange::DropTable { uid, .. })
-            | Change::Table(TableChange::RenameTable { uid, .. }) => Some(uid.clone()),
-            other => other
-                .table()
-                .and_then(|t| match table_owners.table(t, origin.spelling()) {
-                    Ok(uid) => Some(uid),
-                    Err(
-                        OwnerError::Unmanaged { .. }
-                        | OwnerError::Vacant { .. }
-                        | OwnerError::Rebuild { .. },
-                    ) => None,
-                    Err(e @ OwnerError::Outside { .. }) => {
-                        unreachable!("a prepared step outside its logical plan: {e}")
-                    }
-                    Err(e @ OwnerError::Names { .. }) => {
-                        unreachable!("a prepared step has invalid name history: {e}")
-                    }
-                }),
-        })
+        .map(|(c, origin)| step_owner(c, origin.spelling(), table_owners))
         .collect();
     let mut edges = BTreeSet::new();
     let mut state = |before, after, source, reason| {
@@ -351,10 +331,7 @@ pub(super) fn constraints(
     // and the renamed table's removal is spelled by its final name
     // (DEC-1498.1).
     let opening = super::prepare::surfaces(base.schema, filter_binds);
-    let owned = |i: usize, owner: Option<&Uid>| match (&owners[i], owner) {
-        (Some(a), Some(b)) => a == b,
-        _ => true,
-    };
+    let owned = |i: usize, owner: Option<&Uid>| same_table(owners[i].as_ref(), owner);
     let bound_after: BTreeMap<_, _> = observations
         .iter()
         .filter_map(|o| Some((&o.surface, o.desired.as_ref()?)))
@@ -374,12 +351,13 @@ pub(super) fn constraints(
             .iter()
             .enumerate()
             .filter(|&(i, _)| {
-                owned(i, base_owner)
-                    && (release(&parts[i], surface)
-                        || (&final_spelling != surface
-                            && owners[i].is_some()
-                            && base_owner.is_some()
-                            && release(&parts[i], &final_spelling)))
+                names_object(
+                    owners[i].as_ref(),
+                    base_owner,
+                    surface,
+                    &final_spelling,
+                    |s| release(&parts[i], s),
+                )
             })
             .map(|(i, _)| i)
             .collect();
@@ -395,8 +373,12 @@ pub(super) fn constraints(
             // rename spells as an observation of its own.
             let wanted = bound_after.get(&final_spelling);
             for input in &current.managed_inputs {
+                let later = super::prepare::forward(input, &base_names, desired.ids);
+                let input_owner = table_of(input).and_then(|t| base_names.table_uid(t));
                 for (i, facts) in parts.iter().enumerate() {
-                    if super::prepare::invalidates(facts, input) {
+                    if names_object(owners[i].as_ref(), input_owner, input, &later, |s| {
+                        super::prepare::invalidates(facts, s)
+                    }) {
                         for &drop in &removes {
                             if drop != i {
                                 state(drop, i, Source::Binding, OrderReason::Binding);
@@ -754,6 +736,101 @@ mod departure {
             id,
             kind: pbps_model::ModuleKind::Function,
         })
+    }
+
+    /// A view's teardown precedes a retype of the column it read, on that
+    /// column's own table whatever name it has by then. A retype spelled by
+    /// the column's old name, on the table that took the name, is another
+    /// column's (DEC-3154.1).
+    #[test]
+    fn a_retype_is_ordered_after_a_teardown_only_on_the_inputs_own_table() {
+        let name = |table: &str| TableName::new("app", table);
+        let table = |ids: &mut IdsFile, at: &str, key: &str| {
+            ids.tables
+                .insert(format!("t_{key}").parse().unwrap(), name(at));
+            ids.columns
+                .insert(format!("c_{key}").parse().unwrap(), name(at).column("g"));
+        };
+        let (mut before, mut after) = (IdsFile::default(), IdsFile::default());
+        table(&mut before, "a", "aaaaaa");
+        table(&mut before, "b", "bbbbbb");
+        table(&mut after, "c", "aaaaaa");
+        table(&mut after, "a", "bbbbbb");
+        let view: ModuleId = "app.v".parse().unwrap();
+        let seen = Some(BoundSurface {
+            managed_inputs: [Surface::Column(name("a").column("g"))].into(),
+            ..bound("app.f(integer)").unwrap()
+        });
+        let observations = [SurfaceResolution {
+            surface: Surface::Module(view.clone()),
+            current: seen,
+            desired: None,
+        }];
+        let rename = |from: &str, to: &str, key: &str| {
+            Change::Table(TableChange::RenameTable {
+                uid: format!("t_{key}").parse().unwrap(),
+                from: name(from),
+                to: name(to),
+                defaults: Default::default(),
+            })
+        };
+        let retype = |at: &str, key: &str| {
+            Change::Column(ColumnChange::AlterColumnType {
+                uid: format!("c_{key}").parse().unwrap(),
+                column: name(at).column("g"),
+                from: "int".parse().unwrap(),
+                to: "bigint".parse().unwrap(),
+                from_nullable: true,
+                to_nullable: true,
+                from_collation: None,
+                to_collation: None,
+                through_external_partitions: false,
+                using: None,
+            })
+        };
+        let changes = ChangeSet {
+            changes: [
+                Change::Module(ModuleChange::DropModule {
+                    id: view,
+                    kind: pbps_model::ModuleKind::View,
+                }),
+                rename("a", "c", "aaaaaa"),
+                rename("b", "a", "bbbbbb"),
+                retype("c", "aaaaaa"),
+                retype("a", "bbbbbb"),
+            ]
+            .into_iter()
+            .map(pbps_model::PlannedChange::new)
+            .collect(),
+        };
+        let owners = PlanOwners::new(
+            pbps_model::plan_names::PlanNames::of(&changes.changes, &after).unwrap(),
+            &before,
+            &after,
+        );
+        let origins: Vec<_> = (0..changes.changes.len()).map(Origin::Whole).collect();
+        let schema = Schema::default();
+        let after_the_drop: Vec<_> = constraints(
+            &changes,
+            &origins,
+            &owners,
+            &observations,
+            crate::Side {
+                schema: &schema,
+                ids: &before,
+            },
+            crate::Side {
+                schema: &schema,
+                ids: &after,
+            },
+            true,
+        )
+        .into_iter()
+        .filter(|c| c.before == 0 && c.source == Source::Binding)
+        .map(|c| c.after)
+        .collect();
+        // Step 3 retypes the column the view read; step 4 another table's.
+        assert_eq!(after_the_drop, [3]);
     }
 
     #[test]

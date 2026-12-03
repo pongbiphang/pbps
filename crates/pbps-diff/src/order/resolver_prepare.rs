@@ -7,11 +7,12 @@ use pbps_model::ModuleChange;
 use pbps_model::PartitionChange;
 use pbps_model::TableChange;
 use pbps_model::TablePropertyChange;
-use pbps_model::operation::{Origin, Source};
+use pbps_model::operation::{Origin, OwnerError, Owners, PlanOwners, Source, Spelling};
 use pbps_model::part_effects::{DefaultChange, Effect, Part as DependencyPart, PartEffect};
+use pbps_model::plan_names::PlanNames;
 use pbps_model::resolver::{Surface, SurfaceResolution};
 use pbps_model::{
-    Change, ChangeSet, IdsFile, IdsIndex, PlannedChange, Schema, TableName, ValueSource,
+    Change, ChangeSet, IdsFile, IdsIndex, PlannedChange, Schema, TableName, Uid, ValueSource,
 };
 use std::collections::BTreeSet;
 
@@ -97,6 +98,74 @@ pub(crate) fn removal_spelling(
     }
 }
 
+/// The table a step changes, by recorded UID, read through the plan's names
+/// where the step came from: the logical plan's at its position, a teardown's
+/// base names, a restoration's final ones (DEC-1498.1). `None` where no
+/// managed table holds the name there.
+#[allow(clippy::wildcard_enum_match_arm)]
+pub(crate) fn step_owner(change: &Change, spelling: Spelling, owners: &dyn Owners) -> Option<Uid> {
+    match change {
+        Change::Table(TableChange::CreateTable { uid, .. })
+        | Change::Table(TableChange::DropTable { uid, .. })
+        | Change::Table(TableChange::RenameTable { uid, .. }) => Some(uid.clone()),
+        other => other.table().and_then(|t| match owners.table(t, spelling) {
+            Ok(uid) => Some(uid),
+            Err(
+                OwnerError::Unmanaged { .. }
+                | OwnerError::Vacant { .. }
+                | OwnerError::Rebuild { .. },
+            ) => None,
+            Err(e @ OwnerError::Outside { .. }) => {
+                unreachable!("a prepared step outside its logical plan: {e}")
+            }
+            Err(e @ OwnerError::Names { .. }) => {
+                unreachable!("a prepared step has invalid name history: {e}")
+            }
+        }),
+    }
+}
+
+/// [`step_owner`] of every change of an ordinary plan, each whole.
+pub(crate) fn step_owners(
+    ordinary: &ChangeSet,
+    base: &IdsFile,
+    desired: &IdsFile,
+) -> Result<Vec<Option<Uid>>, Error> {
+    let names =
+        PlanNames::of(&ordinary.changes, desired).map_err(|e| Error::Names(e.to_string()))?;
+    let owners = PlanOwners::new(names, base, desired);
+    Ok(ordinary
+        .changes
+        .iter()
+        .enumerate()
+        .map(|(i, p)| step_owner(&p.change, Origin::Whole(i).spelling(), &owners))
+        .collect())
+}
+
+/// Whether two names are one table's: `false` only where both UIDs are
+/// recorded and differ. A name alone is not: it can be another table's by the
+/// time a step uses it (DEC-3154.1).
+pub(crate) fn same_table(a: Option<&Uid>, b: Option<&Uid>) -> bool {
+    !matches!((a, b), (Some(a), Some(b)) if a != b)
+}
+
+/// Whether a step on the table `step` is about the object of `surface`, on the
+/// table `table`: what `says` finds under `surface`, its name before the plan,
+/// or `closing`, its name after the plan's renames, on that same table. With
+/// either owner unknown, only the name before the plan counts.
+pub(crate) fn names_object(
+    step: Option<&Uid>,
+    table: Option<&Uid>,
+    surface: &Surface,
+    closing: &Surface,
+    says: impl Fn(&Surface) -> bool,
+) -> bool {
+    match (step, table) {
+        (Some(step), Some(table)) => step == table && (says(surface) || says(closing)),
+        _ => says(surface),
+    }
+}
+
 /// Replacing an input requires tearing down existing dependents even when
 /// recreating them will bind the same logical name. Propagate that requirement
 /// through managed surfaces before invoking the ordinary module restore pass.
@@ -106,7 +175,7 @@ pub(crate) fn rebuilds(
     rebuilds_modules: bool,
     before_ids: &IdsFile,
     after_ids: &IdsFile,
-) -> BTreeSet<Surface> {
+) -> Result<BTreeSet<Surface>, Error> {
     // The ordinary slice does not change during fixed-point propagation.
     // Reclassifying it for each input repeats the same owned-address work
     // (DEC-1981.1).
@@ -115,6 +184,7 @@ pub(crate) fn rebuilds(
         .iter()
         .map(|p| crate::resolver::part_effects(&p.change))
         .collect();
+    let steps = step_owners(ordinary, before_ids, after_ids)?;
     let before_names = before_ids.index();
     let desired_for = |o: &SurfaceResolution| {
         // A dropped table has no closing name, so `forward` leaves its
@@ -140,9 +210,11 @@ pub(crate) fn rebuilds(
         for o in observations {
             if let (Some(current), Some(_)) = (&o.current, desired_for(o))
                 && current.managed_inputs.iter().any(|input| {
-                    result.contains(&forward(input, &before_names, after_ids))
-                        || ordinary.changes.iter().zip(&parts).any(|(p, facts)| {
-                            invalidates(facts, input)
+                    let closing = forward(input, &before_names, after_ids);
+                    let table = table_of(input).and_then(|t| before_names.table_uid(t));
+                    result.contains(&closing)
+                        || ordinary.changes.iter().zip(&parts).zip(&steps).any(|((p, facts), step)| {
+                            names_object(step.as_ref(), table, input, &closing, |s| invalidates(facts, s))
                                 || (rebuilds_modules && matches!((&p.change, input),
                                     (Change::Module(ModuleChange::AlterModule { id, .. }), Surface::Module(m)) if id == m))
                         })
@@ -151,7 +223,7 @@ pub(crate) fn rebuilds(
             }
         }
         if result.len() == before {
-            return result;
+            return Ok(result);
         }
     }
 }
@@ -415,10 +487,20 @@ pub(crate) fn changes(
         let was = before_ids.tables.get(names.table_uid(table)?)?;
         base.tables.get(was)
     };
-    let present =
-        |all: &[(Origin, PlannedChange)], more: &[(Origin, PlannedChange)], c: &Change| {
-            all.iter().chain(more).any(|(_, p)| states(&p.change, c))
-        };
+    let history = PlanNames::of(&ordinary.changes, ids).map_err(|e| Error::Names(e.to_string()))?;
+    let owners = PlanOwners::new(history, before_ids, ids);
+    let owner = |origin: &Origin, c: &Change| step_owner(c, origin.spelling(), &owners);
+    // A step is already stated only by one on the same table: two tables can
+    // each spell a step the same way, one before the renames and one after.
+    let present = |all: &[(Origin, PlannedChange)],
+                   more: &[(Origin, PlannedChange)],
+                   origin: &Origin,
+                   c: &Change| {
+        all.iter().chain(more).any(|(o, p)| {
+            states(&p.change, c)
+                && same_table(owner(o, &p.change).as_ref(), owner(origin, c).as_ref())
+        })
+    };
     for surface in rebuilds {
         // A rebinding is a logical change of its own: no change of the
         // ordinary plan asks for it, the evidence does (DEC-1498.1).
@@ -474,7 +556,8 @@ pub(crate) fn changes(
                         from: old.expression,
                         to: new.expression,
                     });
-                    if !present(&changes, &added, &rewrite) {
+                    let origin = Origin::Restoration(rebinding());
+                    if !present(&changes, &added, &origin, &rewrite) {
                         let mut planned = PlannedChange::new(rewrite);
                         planned.risks = dialect.change_risks(&planned.change);
                         planned.strategy = hints
@@ -485,7 +568,7 @@ pub(crate) fn changes(
                         // One step that ends the old expression and produces
                         // the new one, spelled at its final column, as a
                         // restoration is.
-                        added.push((Origin::Restoration(rebinding()), planned));
+                        added.push((origin, planned));
                     }
                     continue;
                 }
@@ -633,11 +716,19 @@ pub(crate) fn changes(
             // The ordinary differ names a changed expression after the rename.
             // A binding rebuild needs its old input gone before that rename;
             // replace that teardown instead of retaining both spellings.
-            changes.retain(|(_, p)| !tears_down(&p.change, surface));
+            let table = table_of(surface).and_then(|t| names.table_uid(t));
+            changes.retain(|(o, p)| {
+                !(tears_down(&p.change, surface) && same_table(owner(o, &p.change).as_ref(), table))
+            });
         }
         // Every pair is the removal, then the putting back.
         for (half, change) in pair.into_iter().enumerate() {
-            if !present(&changes, &added, &change) {
+            let origin = if half == 0 {
+                Origin::Teardown(rebinding())
+            } else {
+                Origin::Restoration(rebinding())
+            };
+            if !present(&changes, &added, &origin, &change) {
                 let mut planned = PlannedChange::new(change);
                 planned.risks = dialect.change_risks(&planned.change);
                 if let Some(table) = planned.change.table() {
@@ -650,11 +741,6 @@ pub(crate) fn changes(
                     };
                     planned.strategy = hints.strategies.get(owner).copied().unwrap_or_default();
                 }
-                let origin = if half == 0 {
-                    Origin::Teardown(rebinding())
-                } else {
-                    Origin::Restoration(rebinding())
-                };
                 added.push((origin, planned));
             }
         }
@@ -880,7 +966,8 @@ fn partition_default(
     Ok(Some(vec![release, restore]))
 }
 
-/// Whether `stated` already is this step of a rebuild. An index or an
+/// Whether `stated` spells this step of a rebuild; the caller asks whose table
+/// each is on. An index or an
 /// exclusion is dropped once and added once under its table and name, whatever
 /// else the change holds: the differ spells a dropped exclusion after the plan's
 /// column renames, and an added index or exclusion may carry a rehearsal's

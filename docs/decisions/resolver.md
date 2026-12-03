@@ -7470,6 +7470,23 @@ commit:
   spelling, a plan that dropped a table and renamed another onto its name was
   refused on 18.6: as an unsupported cycle for an index or a check on the base
   commit, and for the exclusion too once its expression was bound.
+- The same holds for every question the rebuild path asks of a step and a
+  surface: whether the step is about this table is answered by UID, never by
+  the spelling alone. A step's table is read through the plan's names where the
+  step came from: the ordinary plan's at its position, a teardown's opening
+  names, a restoration's final ones (DEC-1498.1). `same_table` is false only
+  where both UIDs are recorded and differ. `names_object` adds that a step is
+  about a surface's object under its opening or its final name only on that
+  table, and under the opening name alone where either UID is unknown. It
+  decides what a step invalidates, what proves a surface recreated, what is
+  already stated, which teardown a rebuild replaces and what a step releases.
+  Two kept entries under one name are one question: a dropped table's does not
+  answer for the survivor that takes its name. By spelling, measured on 18.6:
+  another table's dropped exclusion proved a surviving index recreated, so the
+  resolver did not run and the index kept the old routine through apply, verify
+  and replan; the same happened to a survivor's check under a dropped table's
+  name; and two tables' drops of an exclusion or a check, spelled alike, were
+  stated once, so apply found the name taken.
 - A table rename changes what each expression surface of the table binds, so
   it now replaces such an exclusion, as it does an expression index or a check,
   and needs the same approval. The drop runs ahead of the rename under the name
@@ -7514,6 +7531,17 @@ The table identity is pinned by
 `a_name_that_moves_between_kept_tables_is_dropped_and_added_once`
 (pbps-diff), and on the engines by
 `a_resolved_name_taken_by_another_table_is_added_there_and_not_torn_down`.
+The general question is pinned by
+`a_teardown_spelled_as_another_tables_drop_is_still_stated`,
+`a_rebuild_removes_only_its_own_tables_drop_under_its_name`,
+`a_column_retyped_on_the_table_that_took_the_name_rebuilds_nothing`,
+`another_tables_drop_does_not_show_a_survivor_recreated`,
+`a_dropped_tables_surface_does_not_answer_for_the_survivors`,
+`a_retype_is_ordered_after_a_teardown_only_on_the_inputs_own_table` and
+`a_reused_name_releases_each_tables_own_bindings` (pbps-diff), and on 16 and 18
+by `a_resolved_index_is_rebound_though_another_tables_drop_is_spelled_like_it`,
+`a_resolved_rebinding_drops_both_tables_exclusions_spelled_alike` and
+`a_resolved_check_is_rebound_when_it_takes_a_dropped_tables_name`.
 
 <a id="dec-3154-2"></a>
 
