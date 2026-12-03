@@ -117,8 +117,13 @@ If a command refuses an engine for lacking the feature, check that
 `Profile::unsupported_command` agrees with the declaration.
 
 **Who tells you if you forget:**
-- **Nobody.** [#3213](https://github.com/pongbiphang/pbps/issues/3213) is open
-  for a test of the profile against `Features`.
+- `is_present` is allowed to be dead code only outside tests, so a helper with
+  no test that calls it fails CI's clippy run on the test targets.
+- **Nobody** notices a module with neither the helper nor the test, or a test
+  that calls the helper and asserts nothing about each engine.
+- **Nobody** checks the profile.
+  [#3213](https://github.com/pongbiphang/pbps/issues/3213) is open for a test
+  of it against `Features`.
 
 ## 6. If the support table records it
 
@@ -132,7 +137,10 @@ If the feature switches a declaration kind (a leading key of a schema file):
 - regenerate `docs/STATUS.md` with
   `PBPS_REGENERATE_STATUS=1 cargo test -p pbps-pg --test support_table`;
 - add the key and the module to
-  `crates/pbps-cli/src/engine/support_agreement_tests.rs`.
+  `crates/pbps-cli/src/engine/support_agreement_tests.rs`;
+- write a test that runs the product: a valid declaration of the new kind
+  loads and plans on an engine that holds it, and each engine the table calls
+  "refused" refuses it.
 
 **Who tells you if you forget:**
 - `crates/pbps-pg/tests/support_table.rs` fails if the keys named in that
@@ -144,6 +152,9 @@ If the feature switches a declaration kind (a leading key of a schema file):
   covers four groups only: declared types (`enum`, `domain`), extensions
   (`extension`), cross-database dependencies (`dependency`) and roles (`role`).
 - **Nobody** makes you add a fifth group.
+- **Nobody** checks that a "refused" engine refuses the declaration. The
+  agreement test compares `support::declared_tier` with `PRESENT`, two lists;
+  it validates nothing.
 
 ## 7. If it must be a required session method instead
 
