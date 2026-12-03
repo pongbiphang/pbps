@@ -225,8 +225,9 @@ Read before changing things:
     -X POST -F 'environment_ids[]=<id>' -f state=approved -f comment='review
     qualified'`, taking the id from `GET .../pending_deployments` on that run.
   - Merge-group, `master` and dispatched runs start by themselves.
-- The PR run omits `live`, `live-pg`, `resolver` and `release-windows`; the
-  merge group runs them with every other job (DEC-1835.1). `master` runs
+- The PR run omits the jobs named in `PR_OMITTED` in
+  `.github/workflows/ci.yml` (the live suites among them); the merge group
+  runs them with every other job (DEC-1835.1). `master` runs
   nightly, not per merge (DEC-1836.1).
 - The [ci-before-merge ruleset](https://github.com/pongbiphang/pbps/rules/22340053)
   uses `HEADGREEN`: required checks must pass on the combined merge-group head;

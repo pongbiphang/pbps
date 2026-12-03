@@ -2535,13 +2535,14 @@ suite, or with `fsync` off as CI runs PostgreSQL. The figures are in
 <a id="dec-2861-1"></a>
 
 **DEC-2861.1. The merge group is the gate; a local full gate is optional
-(#2861).** Every push runs the round gate: the two decision checks, the two
+(#2861).** Every push but a docs-only one, which runs the two decision checks,
+runs the round gate: the two decision checks, the two
 raw-in-messages checks, `fmt`, warning-free `clippy`, and the tests that pin
 the change, live ones included when it is engine-facing. The merge group runs
-the complete suites. The pull request's run is a subset: it omits `live`,
-`live-pg`, `resolver` and `release-windows` ([DEC-1835.1](#dec-1835-1)), so for
-an engine-facing change those results are still outstanding when the pull
-request is queued. A local full gate is no longer required before ready, before
+the complete suites. The pull request's run is a subset: it omits the jobs
+named in `PR_OMITTED` in `.github/workflows/ci.yml`, the live suites among them
+([DEC-1835.1](#dec-1835-1)), so for an engine-facing change those results are
+still outstanding when the pull request is queued. A local full gate is no longer required before ready, before
 a ready-phase push or before a rebase.
 
 *What it replaces.* DEC-1838.1 and DEC-2415.1 ran the full gate on every head
