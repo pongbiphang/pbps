@@ -64,12 +64,8 @@ fn retain_other_steps(schedule: &mut Schedule, steps: usize) {
     }
 }
 
-pub(super) fn apply<S: Clone>(
-    base: Schedule,
-    plan: PlanningPlan<S>,
-    fences: &[Fence],
-) -> Result<PlanningPlan<S>, FinishError> {
-    let mut schedule = base.clone();
+/// The accepted legs, which every repair keeps.
+pub(super) fn legs(schedule: &mut Schedule, fences: &[Fence]) {
     for fence in fences {
         if let Fence::Leg {
             before,
@@ -81,6 +77,15 @@ pub(super) fn apply<S: Clone>(
             schedule.edge(before, after, Source::Catalog, reason);
         }
     }
+}
+
+pub(super) fn apply<S: Clone>(
+    base: Schedule,
+    plan: PlanningPlan<S>,
+    fences: &[Fence],
+) -> Result<PlanningPlan<S>, FinishError> {
+    let mut schedule = base.clone();
+    legs(&mut schedule, fences);
     let blocked = |before, after, fence| match base.sequence() {
         Ok(_) => FinishError::FenceBlocked {
             fence,

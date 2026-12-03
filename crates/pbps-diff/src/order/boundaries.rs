@@ -249,12 +249,34 @@ mod tests;
 
 /// Bind prototype inputs only where the ordinary effect contract already
 /// determines a unique writer chain. This does not add ordering preferences:
-/// incomparable writers remain the symbolic compiler's named fork.
+/// incomparable writers remain the symbolic compiler's named fork. Writers
+/// that only soft edges connect (lifetime legs, pins and by-id fallbacks) run
+/// as the draft settlement of this graph orders them (DEC-2993.13).
 pub(super) fn bind(
     ops: &Operations,
     effects: &mut [Effects],
     baseline: &super::Baseline,
     annotations: &[super::Constraint],
+) {
+    bind_by(ops, effects, baseline, annotations, None)
+}
+
+/// Whether the draft binding of `effects` can differ from what the order that
+/// is judged gives, so that [`bind_by`] has to name that order.
+pub(super) fn rebinds(effects: &[Effects]) -> bool {
+    effects.iter().any(|fx| !fx.lifetimes.is_empty())
+        && effects.iter().any(|fx| !fx.symbolic.is_empty())
+}
+
+/// [`bind`], where `settled` lists the steps as the order being judged runs
+/// them. The final check and the replay of a boundary pass it: their order
+/// holds the evidence, the handovers and the fences this graph does not.
+pub(super) fn bind_by(
+    ops: &Operations,
+    effects: &mut [Effects],
+    baseline: &super::Baseline,
+    annotations: &[super::Constraint],
+    settled: Option<&[usize]>,
 ) {
     use pbps_model::operation::symbolic::{Key, Version};
     use std::collections::BTreeMap;
@@ -294,44 +316,74 @@ pub(super) fn bind(
             source: edge.source,
             because: super::edges::Because::Declared,
         }));
-    // A lifetime leg, and then an edge that may give way, still names a
-    // predecessor where nothing taken before it orders the pair the other way,
-    // as the scheduler will find. The order is the reverse of what a scheduler
-    // gives up: legs, pins, then the writers' id order, so that a leg `B → A`
-    // keeps `A → B` out and names `B` first.
-    let mut soft: Vec<_> = graph
+    // The same graph with what may give way, and the legs, taken as joining.
+    let mut joined = graph.clone();
+    joined.edges = graph
         .edges
         .iter()
-        .filter(|edge| !edge.source.mandatory())
-        .cloned()
+        .chain(&graph.hints)
+        .map(|edge| super::Edge {
+            source: super::Source::Effect,
+            ..edge.clone()
+        })
         .collect();
-    soft.sort_by_key(|edge| std::cmp::Reverse(edge.source));
-    let legs: Vec<_> = graph.hints.iter().cloned().collect();
-    for mut edge in legs.into_iter().chain(soft) {
-        let forward = super::commute::Direction::Forward;
-        if !super::commute::reaches(&graph, ops.len(), edge.after, forward).contains(&edge.before) {
-            edge.source = super::Source::Effect;
-            graph.edges.insert(edge);
-        }
-    }
+    let forward = super::commute::Direction::Forward;
+    // Where each step runs. A draft that is refused names no order, and the
+    // pass that holds the whole plan then refuses it.
+    let rank = std::cell::OnceCell::new();
+    let position = || {
+        rank.get_or_init(|| {
+            let sequence = settled.map(<[usize]>::to_vec).unwrap_or_else(|| {
+                super::Schedule::of_graph(&graph, ops.as_slice())
+                    .sequence()
+                    .unwrap_or_else(|_| (0..ops.len()).collect())
+            });
+            let mut position = vec![0; ops.len()];
+            for (at, step) in sequence.into_iter().enumerate() {
+                position[step] = at;
+            }
+            position
+        })
+    };
     let mut reach = BTreeMap::new();
+    let mut joins = BTreeMap::new();
     for (key, group) in groups.into_iter().filter(|(_, g)| g.len() > 1) {
         for &(at, _) in &group {
-            reach.entry(at).or_insert_with(|| {
-                super::commute::reaches(&graph, ops.len(), at, super::commute::Direction::Forward)
-            });
+            reach
+                .entry(at)
+                .or_insert_with(|| super::commute::reaches(&graph, ops.len(), at, forward));
+            joins
+                .entry(at)
+                .or_insert_with(|| super::commute::reaches(&joined, ops.len(), at, forward));
         }
-        // A strict total reach relation is precisely one existing chain.
-        // A fork or cycle supplies no unique predecessor and stays unbound.
+        // Each pair is ordered one way by what must hold, or by nothing that
+        // must and joined by what may give way. A fork or a cycle supplies no
+        // unique predecessor and stays unbound.
+        let mut soft = false;
         if !group.iter().enumerate().all(|(i, a)| {
-            group[i + 1..]
-                .iter()
-                .all(|b| reach[&a.0].contains(&b.0) ^ reach[&b.0].contains(&a.0))
+            group[i + 1..].iter().all(|b| {
+                let (ab, ba) = (reach[&a.0].contains(&b.0), reach[&b.0].contains(&a.0));
+                let open = !ab && !ba && (joins[&a.0].contains(&b.0) || joins[&b.0].contains(&a.0));
+                soft |= open;
+                (ab ^ ba) || open
+            })
         }) {
             continue;
         }
-        let mut ordered = group;
-        ordered.sort_by(|a, b| reach[&b.0].contains(&a.0).cmp(&reach[&a.0].contains(&b.0)));
+        // The writers in the order of what must hold, and otherwise as they
+        // run.
+        let mut left = group;
+        if soft {
+            left.sort_by_key(|writer| position()[writer.0]);
+        }
+        let mut ordered = Vec::with_capacity(left.len());
+        while !left.is_empty() {
+            let next = left
+                .iter()
+                .position(|w| !left.iter().any(|other| reach[&other.0].contains(&w.0)))
+                .expect("pairs ordered one way only hold no cycle");
+            ordered.push(left.remove(next));
+        }
         let Some(base) = baseline
             .symbolic
             .cells
@@ -534,6 +586,31 @@ pub(super) fn replay<S>(
             }
         }
     }
+    let bound;
+    let step_effects = if rebinds(step_effects) {
+        let baseline = super::Baseline::of(
+            Snapshot {
+                schema: before.schema,
+                ids: before.ids,
+            },
+            &owners,
+        )
+        .map_err(|e| e.to_string())?
+        .with_symbolic(effects.symbolic.clone());
+        let given: Vec<_> = (0..operations.len()).collect();
+        let mut again = step_effects.to_vec();
+        bind_by(
+            &operations,
+            &mut again,
+            &baseline,
+            &annotations,
+            Some(&given),
+        );
+        bound = again;
+        &bound[..]
+    } else {
+        step_effects
+    };
     plan.boundaries.discharge(
         operations.as_slice(),
         step_effects,

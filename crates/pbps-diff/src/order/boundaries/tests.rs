@@ -617,6 +617,110 @@ fn a_symbolic_predecessor_follows_a_lifetime_leg() {
     assert_eq!(read(writers(false, silent())), [None, None]);
 }
 
+/// `c` needs `app.input` gone and precedes `a`; `a` and `b` end it. `b` needs
+/// `app.reader` gone; `a` and `x` end that. Only `x, b, c, a` runs, so `a`,
+/// which writes the symbolic value `b` writes, reads from `b`. Taking `a`'s pin
+/// into `b` on its own would leave `c` no remover.
+#[test]
+fn a_symbolic_predecessor_follows_the_settled_pins() {
+    use pbps_model::operation::{
+        Facet, Incarnation, Lifetime as Fact_, Requirement, Resource, Version as Exact, symbolic::*,
+    };
+    let (_, _, fx, mut state) = fixture();
+    let Clause::Move(m) = &fx[0].symbolic[0] else {
+        panic!()
+    };
+    let key = Key {
+        parent: m.parent.clone(),
+        property: Property::Address,
+    };
+    let value = |text: &str| {
+        Fact::Known(Value {
+            datum: Datum::Definition(text.into()),
+            bindings: Default::default(),
+            ownership: Ownership::Own,
+        })
+    };
+    state.cells.insert(
+        (key.parent.clone(), Property::Address),
+        Cell {
+            value: value("base"),
+            version: Version::Base,
+            origin: None,
+        },
+    );
+    let [input, reader, gate] = ["app.input", "app.reader", "app.gate"]
+        .map(|name| ObjectKey::Module(name.parse().unwrap()));
+    let baseline =
+        crate::order::Baseline::from_keys([input.clone(), reader.clone()]).with_symbolic(state);
+    let changes = ["a", "b", "c", "x"].map(|name| {
+        PlannedChange::new(Change::Role(RoleChange::CreateRole {
+            uid: "r_aaaaaa".parse().unwrap(),
+            name: name.into(),
+        }))
+    });
+    let ops = Operations::of_plan(&changes, ModuleEdits::InPlace);
+    let ends = |keys: &[&ObjectKey]| Effects {
+        removes: keys
+            .iter()
+            .map(|&key| Resource::Object(key.clone(), Incarnation::Base))
+            .collect(),
+        ..Default::default()
+    };
+    // Naming an object is what lets its writers' ids give way.
+    let names = |object: &ObjectKey| {
+        Fact_::Starts(Exact {
+            object: object.clone(),
+            facet: Facet::Shape,
+            incarnation: Incarnation::Final,
+        })
+    };
+    let steps = |facts: bool| {
+        let mut a = ends(&[&input, &reader]);
+        a.requires.push(Requirement::Exists(gate.clone()));
+        let mut b = ends(&[&input]);
+        b.requires.push(Requirement::Absent(reader.clone()));
+        let mut c = Effects {
+            requires: vec![Requirement::Absent(input.clone())],
+            creates: vec![Resource::Object(gate.clone(), Incarnation::Final)],
+            ..Default::default()
+        };
+        if facts {
+            c.lifetimes.push(names(&input));
+            b.lifetimes.push(names(&reader));
+        }
+        let mut effects = vec![a, b, c, ends(&[&reader])];
+        for (effect, to) in effects.iter_mut().zip(["a", "b"]) {
+            effect.symbolic = vec![Clause::Recurse(RecursiveWrite {
+                key: key.clone(),
+                input: Version::Base,
+                from: value("base"),
+                to: value(to),
+                scope: Scope::ParentOnly,
+                policy: WritePolicy::PreserveOwnership,
+                lifetime: Lifetime::Retain,
+            })];
+        }
+        effects
+    };
+    // The writer each of `a` and `b` reads from, by position.
+    let read = |facts: bool, settled: Option<&[usize]>| {
+        let mut effects = steps(facts);
+        bind_by(&ops, &mut effects, &baseline, &[], settled);
+        [0, 1].map(|at| {
+            let [Clause::Recurse(w)] = &effects[at].symbolic[..] else {
+                panic!()
+            };
+            (0..2).find(|&from| w.input == Version::After(ops.as_slice()[from].id()))
+        })
+    };
+    assert_eq!(read(true, None), [Some(1), None]);
+    // A caller that holds the settled order names it.
+    assert_eq!(read(true, Some(&[0, 1, 2, 3])), [None, Some(0)]);
+    // With no lifetime fact the lowest id is a remover `b` must wait for.
+    assert_eq!(read(false, None), [None, Some(0)]);
+}
+
 #[test]
 fn logical_name_positions_survive_permutation_and_appended_input() {
     use pbps_model::operation::{Owners, Spelling};

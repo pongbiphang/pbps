@@ -17,7 +17,7 @@ use super::schedule::{Constraint, Schedule};
 use super::shadow::{self, Stage};
 use super::slots;
 use super::{
-    Baseline, Because, CanonicalPlan, Checks, DiffPlan, OrderedPlan, PlanningPlan, Source,
+    Baseline, Because, CanonicalPlan, Checks, DiffPlan, Edge, OrderedPlan, PlanningPlan, Source,
 };
 use super::{lifetime, rebuild};
 
@@ -459,6 +459,28 @@ pub(super) fn check<S>(
             FinishError::Lifetime(problem.describe(label))
         }
     };
+    // The analysis bound the symbolic chains with a draft settlement and no
+    // evidence. This check judges the order given (DEC-2993.13).
+    let rebinds = super::boundaries::rebinds(effects);
+    let bound_by = |effects: &[_], baseline: &Baseline, settled: &[usize]| {
+        let mut bound = effects.to_vec();
+        super::boundaries::bind_by(
+            &operations,
+            &mut bound,
+            baseline,
+            &annotations,
+            Some(settled),
+        );
+        bound
+    };
+    let given;
+    let effects = if rebinds {
+        let order: Vec<_> = (0..ops.len()).collect();
+        given = bound_by(effects, &baseline, &order);
+        &given[..]
+    } else {
+        effects
+    };
     let facts = lifetime::FactIndex::of(effects, &baseline);
     let graph =
         super::edges::graph_indexed(ops, effects, &baseline, inputs.modules, Checks::ALL, &facts);
@@ -533,7 +555,14 @@ pub(super) fn check<S>(
             .edges
             .iter()
             .filter(|edge| edge.source == Source::Fallback && edge.before < edge.after);
-        for edge in stated_edges.chain(fallbacks) {
+        // The boundaries of a rebinding plan are added below, from the chain
+        // of the order everything else settles.
+        let boundary =
+            |edge: &&Edge| matches!(edge.because, Because::Boundary(_) | Because::Restores(_));
+        for edge in stated_edges
+            .filter(|edge| !(rebinds && boundary(edge)))
+            .chain(fallbacks)
+        {
             // The effect graph groups module declarations with annotations.
             // The strict final schedule can name them separately in a cycle.
             let source = if matches!(edge.because, Because::Declared) {
@@ -570,6 +599,46 @@ pub(super) fn check<S>(
             &mut schedule,
             &slots::edges(&slots, catalog.slots, &carried),
         );
+        if rebinds {
+            let mut draft = schedule.clone();
+            repair::legs(&mut draft, fences);
+            // Where even this is refused, the boundaries of the order given
+            // stand: more constraints cannot make a schedule settle.
+            let again = draft
+                .sequence()
+                .ok()
+                .map(|order| bound_by(effects, &baseline, &order));
+            let rebound = again.map(|again| {
+                super::edges::graph_indexed(
+                    ops,
+                    &again,
+                    &baseline,
+                    inputs.modules,
+                    Checks::ALL,
+                    &facts,
+                )
+            });
+            let rebound = rebound.as_ref().unwrap_or(&graph);
+            if let Some(problem) = rebound.symbolic_unmet.first() {
+                let obligation = super::schedule::symbolic_obligation(problem, ops);
+                return Err(FinishError::Symbolic {
+                    step: label(obligation.operation),
+                    reason: obligation.refusal,
+                });
+            }
+            for edge in rebound.edges.iter().filter(|edge| {
+                boundary(edge)
+                    && stated(edge.source)
+                    && !shadow::catalog_release_waits(ops, edge, stage)
+            }) {
+                schedule.edge(
+                    edge.before,
+                    edge.after,
+                    edge.source,
+                    super::schedule::reason(edge, ops),
+                );
+            }
+        }
         return Ok(Some(schedule));
     }
     for edge in stated_edges {
@@ -1890,6 +1959,281 @@ pub(crate) mod tests {
         assert_eq!(order(stated), views(&["x", "r", "w"]));
         // With no lifetime fact `x` waits for `w`, and moves with it.
         assert_eq!(order(vec![]), views(&["r", "w", "x"]));
+    }
+
+    /// Reads membership facts for the attach beside the writers it states.
+    struct Meeting {
+        writers: Stated,
+        facts: pbps_model::operation::symbolic::Facts,
+        child: pbps_model::operation::Recorded,
+        standing: OpeningBindings,
+    }
+
+    impl Dialect for Meeting {
+        fn name(&self) -> &'static str {
+            "stated lifetimes beside a membership meeting"
+        }
+        as_minimal!();
+        fn engine_effects(
+            &self,
+            op: &pbps_model::operation::Operation,
+            owners: &dyn pbps_model::operation::Owners,
+            before: Snapshot<'_>,
+            after: Snapshot<'_>,
+            catalog: Option<&CatalogFacts>,
+            captured: &pbps_model::operation::Captured,
+        ) -> Result<Effects, OwnerError> {
+            self.writers
+                .engine_effects(op, owners, before, after, catalog, captured)
+        }
+        fn symbolic_facts(
+            &self,
+            _before: Snapshot<'_>,
+            _after: Snapshot<'_>,
+            _stored: &MembershipCatalog,
+        ) -> pbps_model::operation::symbolic::Facts {
+            self.facts.clone()
+        }
+        fn symbolic_effects(
+            &self,
+            op: &pbps_model::operation::Operation,
+            _owners: &dyn pbps_model::operation::Owners,
+            _before: Snapshot<'_>,
+            _after: Snapshot<'_>,
+            _facts: &pbps_model::operation::symbolic::Facts,
+            _lineage: &pbps_model::operation::Lineage,
+        ) -> Result<Effects, OwnerError> {
+            use pbps_model::operation::symbolic::{Boundary, Clause, Move, MoveKind};
+            if !matches!(op.change(), Change::Partition(_)) {
+                return Ok(Default::default());
+            }
+            Ok(Effects {
+                symbolic: vec![Clause::Move(Move {
+                    parent: self.facts.parents.first().unwrap().clone(),
+                    child: self.child.clone(),
+                    kind: MoveKind::Attach,
+                    consumes: None,
+                    boundary: Boundary::All(vec![]),
+                })],
+                ..Default::default()
+            })
+        }
+        fn opening_bindings(
+            &self,
+            _operations: &[pbps_model::operation::Operation],
+            _before: Snapshot<'_>,
+            _owners: &dyn pbps_model::operation::Owners,
+            _evidence: Option<&OpeningBindings>,
+        ) -> Result<OpeningBindings, BindingReadError> {
+            Ok(self.standing.clone())
+        }
+    }
+
+    /// `install`, the lower id, binds a standing pair that `release` unbinds,
+    /// and both write one object and one symbolic value of `app.p`. The opening
+    /// read says the pair stands, so it is released first, and the chain of
+    /// that value has to run the same way.
+    #[test]
+    fn the_final_chain_follows_the_opening_evidence() {
+        use pbps_model::operation::symbolic::{
+            Cell, Clause, Datum, Fact, Facts, Key, Lifetime as Physical, Ownership, PhysicalOrigin,
+            Property, RecursiveWrite, Scope, State, Value, Version as Held, WritePolicy,
+        };
+        use pbps_model::{
+            ColumnChange, ColumnRef, PartitionBound, PartitionChange, PartitionOf, Schema,
+            TableName, Uid,
+        };
+        let parent_uid: Uid = "t_aaaaaa".parse().unwrap();
+        let child_uid: Uid = "t_bbbbbb".parse().unwrap();
+        let column_uid: Uid = "c_aaaaaa".parse().unwrap();
+        let parent_name: TableName = "app.p".parse().unwrap();
+        let child_name: TableName = "app.a".parse().unwrap();
+        let bound = PartitionBound::Range {
+            from: vec![pbps_model::BoundDatum::MinValue],
+            to: vec![pbps_model::BoundDatum::MaxValue],
+        };
+        let table = pbps_model::Table {
+            columns: [(
+                "c".into(),
+                pbps_model::Column::new("integer".parse().unwrap()),
+            )]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        let mut ids = pbps_model::IdsFile::default();
+        let mut schema = Schema::default();
+        for (uid, name) in [(&parent_uid, &parent_name), (&child_uid, &child_name)] {
+            ids.tables.insert(uid.clone(), name.clone());
+            schema.tables.insert(name.clone(), table.clone());
+        }
+        ids.columns
+            .insert(column_uid.clone(), ColumnRef::new(parent_name.clone(), "c"));
+        ids.columns.insert(
+            "c_bbbbbb".parse().unwrap(),
+            ColumnRef::new(child_name.clone(), "c"),
+        );
+        for name in ["app.reader", "app.input"] {
+            let Change::Module(pbps_model::ModuleChange::CreateModule { module, .. }) =
+                views(&["standing"]).changes.remove(0).change
+            else {
+                unreachable!()
+            };
+            schema.modules.insert(name.parse().unwrap(), *module);
+        }
+        let mut attached = schema.clone();
+        let child_table = attached.tables.get_mut(&child_name).unwrap();
+        child_table.columns = Default::default();
+        child_table.partition_of = Some(PartitionOf {
+            parent: parent_name.clone(),
+            bound: bound.clone(),
+            columns: Default::default(),
+        });
+        // A partition holds no column identity of its own.
+        let mut attached_ids = ids.clone();
+        attached_ids
+            .columns
+            .retain(|_, column| column.table != child_name);
+
+        let recorded = |name: &TableName| {
+            let snapshot = Snapshot {
+                schema: &schema,
+                ids: &ids,
+            };
+            let owners = PlanOwners::new(PlanNames::of(&[], &ids).unwrap(), &ids, &ids);
+            let found = pbps_model::operation::base_table_named(&owners, snapshot, name)
+                .unwrap()
+                .unwrap();
+            let ObjectKey::Table(table) = found.table_key() else {
+                unreachable!()
+            };
+            table
+        };
+        let (parent, child) = (recorded(&parent_name), recorded(&child_name));
+        let value = |text: &str| {
+            Fact::Known(Value {
+                datum: Datum::Definition(text.into()),
+                bindings: Default::default(),
+                ownership: Ownership::Own,
+            })
+        };
+        let opening = Cell {
+            value: value("base"),
+            version: Held::Base,
+            origin: Some(PhysicalOrigin {
+                table: parent.clone(),
+                object: ObjectKey::Table(parent.clone()),
+                birth: Held::Base,
+            }),
+        };
+        let facts = Facts {
+            parents: [parent.clone()].into(),
+            base: State {
+                tables: [parent.clone(), child.clone()].into(),
+                cells: [((parent.clone(), Property::Address), opening)].into(),
+                members: Default::default(),
+            },
+            goal: Default::default(),
+        };
+
+        let (binding, _) = standing_binding();
+        let write = |to: &str, fact: Option<Lifetime>| Effects {
+            lifetimes: fact.into_iter().collect(),
+            rewrites: vec![Resource::Object(
+                binding.input.object.clone(),
+                binding.input.incarnation,
+            )],
+            symbolic: vec![Clause::Recurse(RecursiveWrite {
+                key: Key {
+                    parent: parent.clone(),
+                    property: Property::Address,
+                },
+                input: Held::Base,
+                from: value("base"),
+                to: value(to),
+                scope: Scope::ParentOnly,
+                policy: WritePolicy::PreserveOwnership,
+                lifetime: Physical::Retain,
+            })],
+            ..Default::default()
+        };
+
+        let mut given = views(&["install", "release"]).changes;
+        given.push(PlannedChange::new(Change::Column(
+            ColumnChange::AlterColumnDefault {
+                uid: column_uid,
+                column: ColumnRef::new(parent_name.clone(), "c"),
+                from: None,
+                to: Some("1".into()),
+            },
+        )));
+        given.push(PlannedChange::new(Change::Partition(
+            PartitionChange::AttachPartition {
+                uid: child_uid.clone(),
+                table: child_name.clone(),
+                parent: parent_name.clone(),
+                bound,
+                key: Default::default(),
+                shape: Box::default(),
+                rehearsal: None,
+            },
+        )));
+
+        let finished = |lifetimes: bool| {
+            let dialect = Meeting {
+                writers: Stated {
+                    steps: vec![
+                        (
+                            "install",
+                            write(
+                                "install",
+                                lifetimes.then(|| Lifetime::Binds(binding.clone())),
+                            ),
+                        ),
+                        (
+                            "release",
+                            write(
+                                "release",
+                                lifetimes.then(|| Lifetime::Unbinds(binding.clone())),
+                            ),
+                        ),
+                    ],
+                    ..Default::default()
+                },
+                facts: facts.clone(),
+                child: child.clone(),
+                standing: read_as(&binding, true),
+            };
+            let mut plan = propose(ChangeSet {
+                changes: given.clone(),
+            });
+            plan.pending_boundaries(
+                [crate::order::boundaries::Boundary {
+                    parent: parent_uid.clone(),
+                    child: child_uid.clone(),
+                }],
+                ModuleEdits::InPlace,
+            );
+            let inputs = Inputs {
+                before: Side {
+                    schema: &schema,
+                    ids: &ids,
+                },
+                after: Side {
+                    schema: &attached,
+                    ids: &attached_ids,
+                },
+                modules: &Default::default(),
+            };
+            let done = offline(super::super::plan::state(plan), inputs, &dialect)
+                .unwrap_or_else(|error| panic!("{lifetimes}: {error}"));
+            let steps = done.changes().changes.iter();
+            steps.map(|step| step.change.clone()).collect::<Vec<_>>()
+        };
+        let ordered = |positions: [usize; 4]| positions.map(|at| given[at].change.clone());
+        assert_eq!(finished(true), ordered([1, 0, 2, 3]));
+        // With no lifetime fact the ids chain the writers.
+        assert_eq!(finished(false), ordered([0, 1, 2, 3]));
     }
 
     struct UnreadMembership;

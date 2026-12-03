@@ -829,3 +829,32 @@ fn a_remover_behind_a_depends_on_circle_still_counts() {
     let refused = schedule(5, &required).settle_raw(plan(&given)).unwrap_err();
     assert!(matches!(refused, Refusal::Cycle { .. }), "{refused:?}");
 }
+
+/// `d` and `u` are a circle of `depends_on:` lines and `d` precedes `x`. `u`
+/// waits for `x` or for `y`, and a guess puts `u` before `y`. The circle is
+/// ordered as one span, so `x` cannot run before it: `y`, not `x`, is held.
+#[test]
+fn a_held_remover_respects_a_depends_on_span() {
+    let any = Source::AnyRemover(0);
+    let given = ["d", "x", "u", "y"];
+    let edges = [
+        (0, 2, Source::Declared),
+        (2, 0, Source::Declared),
+        (0, 1, Source::Effect),
+        (1, 2, any),
+        (3, 2, any),
+        (2, 3, Source::Guess),
+    ];
+    let settled = schedule(4, &edges).settle_raw(plan(&given)).unwrap();
+    assert_eq!(names(&settled.changes), ["y", "d", "u", "x"]);
+    // With no lifetime fact `x` is required first, which closes the span.
+    let required = [
+        edges[0],
+        edges[1],
+        edges[2],
+        (1, 2, Source::Effect),
+        edges[5],
+    ];
+    let refused = schedule(4, &required).settle_raw(plan(&given)).unwrap_err();
+    assert!(matches!(refused, Refusal::Cycle { .. }), "{refused:?}");
+}
