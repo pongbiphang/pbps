@@ -679,3 +679,33 @@ fn a_newer_table_with_a_key_to_the_same_parent_is_refused_where_the_order_shows(
                      CREATE TABLE y(q REFERENCES q(id) ON DELETE RESTRICT, t REFERENCES t(a))";
     assert_eq!(checked(&[parent, mine, elsewhere].concat(), &check), Ok(()));
 }
+
+#[test]
+fn keys_of_one_definition_are_each_matched_to_their_own_and_a_rename_is_still_kept() {
+    use ReferentialAction::{Cascade, NoAction, Restrict};
+    // `a` and `c` are one definition; named or not, the file holds three keys.
+    let stored = |a: &str, b: &str, c: &str| {
+        format!(
+            "CREATE TABLE p(id INTEGER PRIMARY KEY); CREATE TABLE t(a integer, b text, \
+             {a} FOREIGN KEY (a) REFERENCES p(id) ON DELETE CASCADE, \
+             {b} FOREIGN KEY (b) REFERENCES p(id) ON DELETE RESTRICT, \
+             {c} FOREIGN KEY (a) REFERENCES p(id) ON DELETE CASCADE)"
+        )
+    };
+    let named = stored("CONSTRAINT a", "CONSTRAINT b", "CONSTRAINT c");
+    let on_a = |name| written(name, &["a"], "p", &["id"], Cascade, NoAction);
+    let on_b = |name| written(name, &["b"], "p", &["id"], Restrict, NoAction);
+    let as_they_stand = keyed(vec![on_a("a"), on_b("b"), on_a("c")]);
+    assert_eq!(checked(&named, &as_they_stand), Ok(()));
+    assert_eq!(checked(&stored("", "", ""), &as_they_stand), Ok(()));
+    let swapped = keyed(vec![on_a("a"), on_a("c"), on_b("b")]);
+    lost(&named, &swapped, "the other order");
+    // New names, in the other order: the keys are the ones that stood.
+    let renamed = keyed(vec![on_b("x"), on_a("y"), on_a("z")]);
+    lost(&named, &renamed, "the other order");
+    // Two of one definition exchanged do what they did.
+    let two = "CREATE TABLE p(id INTEGER PRIMARY KEY); CREATE TABLE t(a integer, b text, \
+               CONSTRAINT y FOREIGN KEY (a) REFERENCES p(id) ON DELETE CASCADE, \
+               CONSTRAINT x FOREIGN KEY (a) REFERENCES p(id) ON DELETE CASCADE)";
+    assert_eq!(checked(two, &keyed(vec![on_a("x"), on_a("y")])), Ok(()));
+}

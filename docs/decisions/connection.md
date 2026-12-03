@@ -3173,8 +3173,8 @@ keys still resolve and read back the same.
   them, where a third table followed both, even under two `CASCADE`, and where a
   trigger carried one's change to the other. With nothing between them it did
   not.
-- A key with `NO ACTION`, two `RESTRICT`, and keys to different parents showed no
-  difference.
+- A key with `NO ACTION`, two `RESTRICT`, two keys of one definition, and keys
+  to different parents showed no difference.
 
 So a pair is refused where both act on one event and not both `RESTRICT`, and,
 of two children, following keys or a trigger connect them. For one child what can
@@ -3182,6 +3182,7 @@ see between the two is not enumerated, though a `NOT NULL` showed nothing. A
 `CHECK`, `UNIQUE` or `NOT NULL` of either of two unconnected children showed no
 order. This is wider than what was measured: it does not ask which action or
 column the connection runs through. A key the plan changes or adds has no
-standing order and is not asked about. Not done: keeping the order, which for one
+standing order and is not asked about; a key is the same one where its
+definition is, whatever it is called. Not done: keeping the order, which for one
 child means writing the keys in the stored order, which the model does not hold,
 and for two means restoring which table is newer.

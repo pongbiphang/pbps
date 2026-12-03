@@ -351,16 +351,21 @@ fn reordered(
             .iter()
             .any(|t| triggered.iter().any(|on| ident::same(on, t)))
     };
-    // Those the rebuild writes again as they are, with where it writes each.
+    // Those the rebuild writes again as they are, with where it writes each:
+    // the first of its definition that no earlier one has taken. Not by name: a
+    // renamed key does what it did, and the model names an unnamed one by a
+    // digest of its definition (`_2` and on for a further copy, so each copy is
+    // an entry), which the stored text does not hold. Keys of one definition
+    // show no order among themselves (measured, DEC-2950.27).
+    let mut taken = vec![false; check.foreign_keys.len()];
     let kept: Vec<(&ForeignKeyEntry, usize)> = keys
         .iter()
         .filter(|(child, _)| ident::same(child, table))
         .flat_map(|(_, of_table)| of_table)
         .filter_map(|key| {
-            let at = check
-                .foreign_keys
-                .iter()
-                .position(|(_, written)| declares(written, key))?;
+            let at = (0..taken.len())
+                .find(|&at| !taken[at] && declares(&check.foreign_keys[at].1, key))?;
+            taken[at] = true;
             Some((key, at))
         })
         .collect();
