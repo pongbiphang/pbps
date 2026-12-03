@@ -540,7 +540,7 @@ mod tests {
         );
         assert_eq!(named.id, "plan.checkout-ancestry");
         assert!(
-            !plain.message.contains("pbps baseline"),
+            !plain.message.contains("pbps state show"),
             "{}",
             plain.message
         );

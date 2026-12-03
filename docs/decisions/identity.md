@@ -1800,44 +1800,36 @@ one case. A removal whose recorded uid has no tombstone, while the declarations
 still hold the name and the resolved identities hold it under another uid, is
 `identity.replaced`. It covers every kind with a uid of its own that the removal
 inventory lists: table, column, role, type, extension and text search object.
-The remedy names only existing commands, and is one fixed procedure:
-
-1. restore the recorded identity files from git or from the repository that
-   holds them (`pbps state show` names the commit and the identities), and plan
-   again; or
-2. to adopt the database as it stands, run `pbps pull --force`; if it exits 2,
-   it left the identity files unchanged, so record the rename or drop it asks
-   for and run it again. Only after a pull that exits 0, review and commit the
-   result, keeping every `data:` block the declarations held and with no
-   `rebuilds` record still waiting for its deploy, and then run
-   `pbps baseline --reason`.
-
-The order of the second is required. After a pull that exits 0 the declarations
-and the identity files agree with the database. After the commit, the commit
-`baseline` records holds the identity files it records. Exit 0 matters: with a
-table rename written but not deployed, `pull` rewrites the declarations, keeps
-the identity files and exits 2, and a `baseline` over them is accepted and
-records "0 table(s)" (PostgreSQL 18.6). The review keeps two things exit 0
-does not: `pull` reads rows only for tables named with `--data`, so it drops a
-`data:` block, and `baseline` takes its row scopes from the declarations; and
-`baseline` records a rebuild's source uids while its approval waits, which the
-committed files do not hold.
+The remedy prints one step, the one that is safe whatever the project holds:
+restore the recorded identity files from git or from the repository that holds
+them (`pbps state show` names the commit and the identities), and plan again. It
+says that adopting the database's identities instead is not a single safe step,
+points here and to SPEC 7.1, and prints no command that writes.
 
 No intent answers the refusal, so it joins no intent batch and the prompt offers
 no choice.
 
-The remedy does not judge whether `baseline` alone would be safe. An earlier
-form did, and offered it when the identity files seemed to hold every declared
-identity. Each review round found another input where that judgement was wrong:
-absent files (`baseline` recorded "0 table(s)", PostgreSQL 18.6), a column the
-removal list hid behind its replaced table, a rename not yet written to the
-files, and a rename written but not deployed. The procedure costs a user whose
-files were already right one `pull --force` and its review.
+There is no printed adoption procedure, because each form the draft review of
+#3242 tried was unsafe:
 
-Not chosen for the exit 2 case: removing the identity files before the pull,
-which discards tombstones and rename history; or making `baseline` refuse
-identity files that name what the database lacks, a new refusal wider than this
-issue.
+- Offering `baseline` alone when the identity files seemed complete: each round
+  found another input where that judgement was wrong. With the files absent,
+  `baseline` recorded "0 table(s)" (PostgreSQL 18.6).
+- A fixed `pull --force`, commit, `baseline`: with a table rename written but
+  not deployed, `pull` exits 2 and keeps the identity files, and a `baseline`
+  over them records "0 table(s)" (PostgreSQL 18.6).
+- The same, committing only after exit 0: `pull --force` rewrites the whole
+  declaration set, not only the identity files. One run that exited 0 overwrote
+  an uncommitted declaration edit, dropped a `data:` block (rows are read only
+  for tables named with `--data`), removed the declaration of a role with no
+  grant (#3249), and replaced `partitions: external` with the children it found
+  (PostgreSQL 18.6). Review also found that `baseline` records a pending
+  rebuild's source uids, which the committed files do not hold.
+
+Each caveat added to the text left the next one. A safe adoption rewrites the
+identity files and nothing else. That operation does not exist; design issue
+#3261 is its follow-up. The cost until then: a project that cannot restore its
+identity files is given no adoption procedure.
 
 The classification relabels an existing refusal and refuses nothing new. A
 recorded retirement followed by a new identity, and a rename away followed by a

@@ -24905,20 +24905,14 @@ fn fresh_identities_after_a_forced_pull_are_named_as_replaced() {
 
 #[test]
 #[ignore = "needs live SQL Server"]
-fn adopting_after_the_identity_files_are_removed_keeps_the_table_managed() {
+fn removed_identity_files_are_refused_as_replaced_identities() {
     fresh_identity::unwritten_identities(&std::env::var("PBPS_TEST_DB").unwrap(), false);
 }
 
 #[test]
 #[ignore = "needs live SQL Server"]
-fn adopting_after_a_replaced_table_records_the_column_it_hid() {
+fn a_replaced_table_is_named_in_place_of_its_hidden_column() {
     fresh_identity::column_hidden_by_replaced_table(&std::env::var("PBPS_TEST_DB").unwrap(), false);
-}
-
-#[test]
-#[ignore = "needs live SQL Server"]
-fn adopting_with_an_undeployed_table_rename_records_the_intent_pull_asks_for() {
-    fresh_identity::undeployed_table_rename(&std::env::var("PBPS_TEST_DB").unwrap(), false);
 }
 
 #[test]
@@ -24943,12 +24937,6 @@ fn one_replaced_column_identity_is_named_alone() {
 #[ignore = "needs live SQL Server"]
 fn restored_identity_files_plan_no_changes() {
     fresh_identity::restored(&std::env::var("PBPS_TEST_DB").unwrap(), false);
-}
-
-#[test]
-#[ignore = "needs live SQL Server"]
-fn adopting_fresh_identities_with_baseline_plans_no_changes() {
-    fresh_identity::adopted_by_baseline(&std::env::var("PBPS_TEST_DB").unwrap(), false);
 }
 
 #[test]

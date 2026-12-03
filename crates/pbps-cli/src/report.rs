@@ -111,27 +111,17 @@ pub fn intent(i: &Intent) -> String {
 }
 
 /// The remedy for `identity.replaced`, also appended to checkout ancestry
-/// (DEC-1818.1). It is one fixed procedure and judges nothing about the
-/// identity files. A `pull --force` that exits 2 has rewritten the declarations
-/// only, and a `baseline` over the older identity files leaves a renamed table
-/// out of management, so the text says to commit only after exit 0. After the
-/// commit, the commit `baseline` records holds the files it records. Every
-/// unknown argument is a quoted placeholder and the reason is
-/// empty: a command pasted unfinished is refused and writes nothing (SPEC §6.4).
+/// (DEC-1818.1). It prints only the step that is safe whatever the project
+/// holds. Adopting the database's identities has no safe single step (#3261),
+/// so no command that writes is offered for it. Every unknown argument is a
+/// quoted placeholder: a command pasted unfinished is refused (SPEC §6.4).
 pub(crate) fn identity_remedy() -> String {
     let (id, env) = (placeholder("id"), placeholder("name"));
     format!(
         "Restore the recorded identity files from git history or from the repository that holds \
          them, then plan again; `pbps state show {id} --env {env}` names the recorded identities \
-         and commit. Or, to adopt the database as it stands: run `pbps pull --env {env} --force`, \
-         which rewrites the declarations from the database. If `pull` exits 2, it left the \
-         identity files unchanged: record the rename or drop it asks for and run it again. \
-         Commit only after a pull that exits 0: review and commit the result, keeping every \
-         `data:` block the declarations held, and with no `rebuilds` record still waiting for \
-         its deploy (deploy or withdraw it first); then run \
-         `pbps baseline --env {env} --reason \"\"`. Keep that order: after that pull the \
-         declarations and the identity files agree with the database, and after the commit the \
-         baseline's recorded commit holds the identity files it records."
+         and commit. Adopting the database's identities instead is not a single safe step: read \
+         SPEC 7.1 and DEC-1818.1 first."
     )
 }
 
@@ -3995,39 +3985,28 @@ mod tests {
         }
     }
 
-    /// One procedure, in the only safe order: restore, or `pull --force` until
-    /// it exits 0, then review and commit, then `baseline`. Every printed command
-    /// is refused as it stands when pasted unfinished (SPEC §6.4).
+    /// Only the restore step is printed: adopting the database's identities
+    /// instead is pointed at the documentation, with no command to run. The
+    /// printed command is refused as it stands when pasted unfinished (SPEC
+    /// §6.4).
     #[test]
-    fn the_identity_remedy_restores_or_pulls_commits_then_baselines() {
+    fn the_identity_remedy_prints_only_the_restore_step() {
         let remedy = identity_remedy();
-        let steps = [
-            "Restore the recorded identity files",
+        for part in [
+            "Restore the recorded identity files from git history",
+            "then plan again",
             "`pbps state show \"<id>\" --env \"<name>\"`",
-            "`pbps pull --env \"<name>\" --force`",
-            "If `pull` exits 2, it left the identity files unchanged",
-            "record the rename or drop it asks for and run it again",
-            "Commit only after a pull that exits 0",
-            "review and commit the result",
-            "keeping every `data:` block the declarations held",
-            "no `rebuilds` record still waiting for its deploy",
-            "`pbps baseline --env \"<name>\" --reason \"\"`",
-        ];
-        let places: Vec<_> = steps
-            .iter()
-            .map(|step| {
-                assert_eq!(remedy.matches(step).count(), 1, "{step}: {remedy}");
-                remedy.find(step).unwrap()
-            })
-            .collect();
-        assert!(places.is_sorted(), "{places:?}: {remedy}");
+            "Adopting the database's identities instead is not a single safe step",
+            "SPEC 7.1 and DEC-1818.1",
+        ] {
+            assert_eq!(remedy.matches(part).count(), 1, "{part}: {remedy}");
+        }
+        // No command that writes, and no intent: none answers this refusal.
+        for command in ["pbps pull", "pbps baseline", "pbps drop", "pbps rename"] {
+            assert!(!remedy.contains(command), "{command}: {remedy}");
+        }
         assert!(!has_bare_placeholder(&remedy), "{remedy}");
         assert!(!remedy.contains("..."), "{remedy}");
-        // No intent answers a replaced identity.
-        assert!(
-            !remedy.contains("pbps drop") && !remedy.contains("pbps rename"),
-            "{remedy}"
-        );
     }
 
     /// A replaced identity has its own finding and the identity remedy; it
