@@ -62,6 +62,9 @@ pub enum Reason {
     /// A name on a `NOT NULL`, `NULL` or `DEFAULT`, which the model holds none
     /// of.
     ColumnConstraintName,
+    /// A column with more than one `DEFAULT`: SQLite uses the last, and the
+    /// others are in the stored text only.
+    SupersededDefault,
     /// A primary key that is not the table's rowid in the file and would be
     /// once written again: the reader trims white space that SQLite keeps in
     /// a type name (`" integer "`), and writes no `WITHOUT ROWID`.
@@ -166,6 +169,18 @@ fn marked(table: &str, text: &TableText, found: &mut Vec<Unrestatable>) {
             Marker::Match { .. } => Reason::Match,
         };
         found.push(Unrestatable { object, reason });
+    }
+    for (at, column) in text.columns.iter().enumerate() {
+        let defaults = text
+            .constraints
+            .iter()
+            .filter(|c| c.place == Place::Column(at) && matches!(c.kind, Kind::Default { .. }));
+        if defaults.count() > 1 {
+            found.push(Unrestatable {
+                object: Object::Column(column.clone()),
+                reason: Reason::SupersededDefault,
+            });
+        }
     }
     for (at, c) in text.constraints.iter().enumerate() {
         let reason = match &c.kind {

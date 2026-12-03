@@ -1377,6 +1377,58 @@ fn judged(setup: &str, body: &str) -> Compared {
     compared
 }
 
+/// A limit, pinned: a change that closes it changes this test.
+#[test]
+fn a_write_the_engine_refuses_only_with_enforcement_on_is_not_seen_with_it_off() {
+    const ADD: &str = "CREATE TRIGGER g AFTER INSERT ON t BEGIN";
+    for (setup, body, lines_off) in [
+        (
+            "CREATE TABLE c(p integer REFERENCES gone(id)); CREATE TABLE t(x)",
+            "INSERT INTO c(p) VALUES (NULL); END",
+            0,
+        ),
+        (
+            "CREATE TABLE p(id integer); CREATE TABLE c(p integer REFERENCES p(id));
+             CREATE TABLE t(x)",
+            "DELETE FROM p; END",
+            0,
+        ),
+        // The cascade's own trigger is asked directly either way.
+        (
+            "CREATE TABLE p(id integer PRIMARY KEY);
+             CREATE TABLE c(p integer REFERENCES p(id) ON DELETE CASCADE);
+             CREATE TABLE log(x); CREATE TABLE t(x);
+             CREATE TRIGGER h AFTER DELETE ON c BEGIN INSERT INTO log VALUES (1); END",
+            "DELETE FROM p; END; DROP TABLE log",
+            1,
+        ),
+    ] {
+        let body = format!("{ADD} {body}");
+        let through_t = |compared: &Compared| {
+            let broken = &compared.broken;
+            broken
+                .iter()
+                .filter(|line| line.contains("`t (insert)`"))
+                .count()
+        };
+        let off = judged(setup, &body);
+        assert_eq!(through_t(&off), 0, "{body}: {off:?}");
+        assert_eq!(off.broken.len(), lines_off, "{body}: {off:?}");
+
+        let mut db = file(setup);
+        let c = db.connection();
+        let before = resolution(c).expect("before");
+        c.execute_batch(&body)
+            .unwrap_or_else(|e| panic!("{body}: {e}"));
+        let nothing = ChangeSet {
+            changes: Vec::new(),
+        };
+        let on = compare(c, &before, &nothing).expect("after");
+        assert_eq!(through_t(&on), 1, "{body}: {on:?}");
+        assert_eq!(on.broken.len(), lines_off + 1, "{body}: {on:?}");
+    }
+}
+
 #[test]
 fn an_orphaned_child_is_reported_though_its_parent_checks_clean() {
     const SETUP: &str = "CREATE TABLE p(id integer PRIMARY KEY);

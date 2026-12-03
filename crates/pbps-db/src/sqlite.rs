@@ -45,6 +45,7 @@ use std::time::Duration;
 
 use pbps_dialect::TransactionFraming;
 use rusqlite::OpenFlags;
+use rusqlite::fallible_iterator::FallibleIterator;
 use rusqlite::types::{Value as DriverValue, ValueRef};
 
 use crate::DbError;
@@ -292,7 +293,8 @@ pub struct Connection {
     /// `None` once the connection was closed because the switches of a
     /// [`ForeignKeysOff`] transaction could not be confirmed restored. Reached
     /// only through [`Connection::inner`] and [`Connection::inner_mut`], so no
-    /// call can run on a connection left in that state.
+    /// call can run on a connection left in that state, or on one whose
+    /// guarded transaction has ended.
     inner: Option<rusqlite::Connection>,
     /// Declared after `inner`, so the database is closed before what is
     /// parked here is dropped.
@@ -307,6 +309,20 @@ fn closed() -> DbError {
          confirmed restored after a transaction that ran with foreign keys off"
             .into(),
     )
+}
+
+/// A guard's transaction can end under it: by a rollback, or by a statement
+/// that rolls the whole of it back. Foreign keys are still off then, and a
+/// statement would be committed by itself.
+fn refuse_ended(held: bool, inner: &rusqlite::Connection) -> Result<(), DbError> {
+    if held && inner.is_autocommit() {
+        return Err(DbError::Refused(
+            "the transaction that ran with foreign keys off has already ended; nothing more runs \
+             on this connection until its guard is gone"
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 impl std::fmt::Debug for Connection {
@@ -417,11 +433,15 @@ impl Connection {
     }
 
     fn inner(&self) -> Result<&rusqlite::Connection, DbError> {
-        self.inner.as_ref().ok_or_else(closed)
+        let inner = self.inner.as_ref().ok_or_else(closed)?;
+        refuse_ended(self.held, inner)?;
+        Ok(inner)
     }
 
     fn inner_mut(&mut self) -> Result<&mut rusqlite::Connection, DbError> {
-        self.inner.as_mut().ok_or_else(closed)
+        let inner = self.inner.as_mut().ok_or_else(closed)?;
+        refuse_ended(self.held, inner)?;
+        Ok(inner)
     }
 
     /// How long a statement waits for another connection's lock before it
@@ -692,7 +712,18 @@ impl Connection {
 
     /// Runs one or more statements that return no rows.
     pub fn execute_batch(&self, sql: &str) -> Result<(), DbError> {
-        self.inner()?.execute_batch(sql).map_err(driver_error)
+        let inner = self.inner()?;
+        if !self.held {
+            return inner.execute_batch(sql).map_err(driver_error);
+        }
+        // One statement at a time: any of them can end the guard's transaction,
+        // and the rest of the batch is then not run.
+        let mut batch = rusqlite::Batch::new(inner, sql);
+        while let Some(mut statement) = batch.next().map_err(driver_error)? {
+            self.inner()?;
+            statement.raw_query().next().map_err(driver_error)?;
+        }
+        Ok(())
     }
 
     /// Runs one statement with bound parameters and returns the rows it
@@ -961,7 +992,6 @@ impl<'a> ForeignKeysOff<'a> {
         // guard's transaction may have ended while the guard is still held.
         sqlite.refuse_held()?;
         sqlite.refuse_open_transaction()?;
-        sqlite.held = true;
         // From here every failure restores, by the guard's drop.
         let guard = Self {
             conn,
@@ -971,10 +1001,13 @@ impl<'a> ForeignKeysOff<'a> {
         let sqlite = sqlite_of(guard.conn)?;
         set_switch(sqlite.inner()?, "legacy_alter_table", false)?;
         sqlite.begin_with(framing, false)?;
+        // Only now: held with no transaction open, nothing would run.
+        sqlite.held = true;
         Ok(guard)
     }
 
-    /// The connection, inside the transaction.
+    /// The connection, inside the transaction. Once the transaction has ended
+    /// every statement on it is refused, until the guard is gone.
     pub fn conn(&mut self) -> &mut crate::Conn {
         self.conn
     }
@@ -984,13 +1017,7 @@ impl<'a> ForeignKeysOff<'a> {
     /// rename that is meant to be followed.
     pub fn set_legacy_alter_table(&mut self, on: bool) -> Result<(), DbError> {
         let sqlite = sqlite_of(self.conn)?;
-        // A statement that rolled the whole transaction back left the
-        // connection committing each statement by itself.
-        if !sqlite.in_transaction() {
-            return Err(DbError::Refused(
-                "the transaction that ran with foreign keys off has already ended".into(),
-            ));
-        }
+        // Refused, as every statement is, once the transaction has ended.
         set_switch(sqlite.inner()?, "legacy_alter_table", on)
     }
 

@@ -126,6 +126,11 @@ fn each_feature_the_model_cannot_hold_is_named_with_its_object() {
             own("CREATE TABLE t(a integer\u{a0}, PRIMARY KEY (a))"),
             vec![(constraint("primary key", None, "a"), RowidAlias)],
         ),
+        // One entry for the column, however many are superseded.
+        (
+            own("CREATE TABLE t(a int DEFAULT 1 NOT NULL DEFAULT 2 DEFAULT 3)"),
+            vec![(column("a"), SupersededDefault)],
+        ),
     ];
     for (sql, expected) in cases {
         let expected: Vec<Unrestatable> = expected
@@ -244,7 +249,8 @@ fn a_plain_table_has_nothing_unrestatable() {
          CREATE TABLE t(
              t integer,
              a text NOT NULL DEFAULT 'x' CONSTRAINT u UNIQUE,
-             p integer CONSTRAINT f REFERENCES p(id),
+             b int DEFAULT 1 NOT NULL NOT NULL,
+             p integer NULL NULL CONSTRAINT f REFERENCES p(id),
              CONSTRAINT positive CHECK (t > 0),
              CHECK (a <> 't.a'),
              CHECK (length(a) > 0 /* t.a */));

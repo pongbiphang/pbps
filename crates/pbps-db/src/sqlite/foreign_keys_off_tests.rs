@@ -89,6 +89,49 @@ const KEPT: [&str; 2] = [
 ];
 
 #[test]
+fn nothing_runs_once_the_guarded_transaction_has_ended() {
+    let write = "INSERT INTO t VALUES (3)";
+    for end in ["a rollback", "an automatic rollback", "within one batch"] {
+        let (_dir, mut conn) = created("CREATE TABLE t(a UNIQUE); INSERT INTO t VALUES (1)");
+        let mut guard = conn.begin_without_foreign_keys(&IMMEDIATE).expect("begins");
+        // Negative: while the transaction is open, one statement or several run.
+        run(guard.conn(), "INSERT INTO t VALUES (2); SELECT a FROM t");
+        let refusal = match end {
+            "a rollback" => {
+                db(guard.conn()).rollback(&IMMEDIATE).expect("rolls back");
+                db(guard.conn()).execute_batch(write)
+            }
+            "an automatic rollback" => {
+                db(guard.conn())
+                    .execute_batch("INSERT OR ROLLBACK INTO t VALUES (1)")
+                    .expect_err("a duplicate");
+                db(guard.conn()).execute_batch(write)
+            }
+            _ => db(guard.conn()).execute_batch(&format!("ROLLBACK; {write}")),
+        };
+        assert!(refused(refusal).contains("already ended"), "{end}");
+        let c = db(guard.conn());
+        // The other accessor to the library's connection, asked directly.
+        assert!(
+            refused(c.inner_mut().map(drop)).contains("already ended"),
+            "{end}"
+        );
+        for refusal in [
+            c.execute(write, &[]).map(drop),
+            c.query("SELECT a FROM t", &[]).map(drop),
+            c.prepare_authorized(write, |_| Ok(())).map(drop),
+            c.execute_batch("BEGIN"),
+        ] {
+            assert!(refused(refusal).contains("already ended"), "{end}");
+        }
+        drop(guard);
+        assert_restored(&mut conn, end);
+        assert_eq!(number(&mut conn, "SELECT count(*) FROM t"), 1, "{end}");
+        run(&mut conn, write);
+    }
+}
+
+#[test]
 fn a_parent_can_be_dropped_without_touching_its_children() {
     let (_dir, mut conn) = created(FAMILY);
     let mut guard = conn.begin_without_foreign_keys(&IMMEDIATE).expect("begins");

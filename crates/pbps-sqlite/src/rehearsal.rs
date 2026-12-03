@@ -717,6 +717,14 @@ pub struct Compared {
 /// The verdict on a database a plan has run on, against `before`, which the
 /// caller took with [`resolution`] on the same database ahead of the plan's
 /// first statement. The one sequence for the rehearsal's copy and for an apply.
+///
+/// **A verdict taken with enforcement off sees less.** A statement compiled so
+/// carries no foreign key check and no foreign key action, so what the engine
+/// refuses only when it compiles a write with enforcement on goes unsaid. A key
+/// whose parent table is gone is asked of the catalog, and a key the engine
+/// cannot check fails `foreign_key_check` either way, so the child's own key is
+/// reported. A write that reaches such a child, or its parent, through a
+/// trigger is not seen, and neither is one a foreign key action would make.
 pub fn compare(
     database: &Connection,
     before: &Resolution,

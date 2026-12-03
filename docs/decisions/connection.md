@@ -2932,6 +2932,13 @@ back. The read-back is not ceremony: where a rollback has failed, setting
   connection refuse.** Otherwise a caller that committed around the guard would
   be told by it that the commit failed. A `COMMIT` written as SQL is not
   stopped.
+- **Once that transaction has ended, nothing runs until the guard is gone.** A
+  rollback, a statement that rolls the whole of it back or a `COMMIT` written as
+  SQL leaves the connection committing each statement by itself with foreign
+  keys still off. The refusal is in the one accessor above, and a batch is run
+  statement by statement so that it stops at the one that ended it. Leaving this
+  to the caller, to stop at the first failed statement, was rejected: one
+  forgetful caller writes orphans that stay.
 - The guard borrows `Conn` and not the SQLite connection inside it, because
   apply and the rehearsal run statements and session checks on `Conn`.
 
@@ -2945,8 +2952,18 @@ keys that name it. The unqualified pragma raises "foreign key mismatch" on one
 key whose parent columns are not a key, and answers for no table at all.
 `resolution` already asks every table that has a key, one at a time, and
 records a mismatch as that table's finding. `rehearsal::compare` holds the
-sequence around it, so an apply charges a plan with the same things the
-rehearsal does: only what failed after and not before.
+sequence around it for the rehearsal and for an apply: only what failed after
+and not before is the plan's.
+
+The same sequence does not give the same verdict with enforcement off, as it is
+around a rebuild. Measured on the bundled library, a statement compiled so
+carries no foreign key check and no foreign key action. So such a verdict does
+not see what the engine refuses only when it compiles a write with enforcement
+on. A key whose parent table is gone is asked of the catalog, and a key the
+engine cannot check fails `foreign_key_check` either way; a write that reaches
+such a child, or its parent, through a trigger is not seen, and neither is one a
+foreign key action would make. The rehearsal judges its copy with enforcement
+on today.
 
 A verdict over only the rebuilt tables and those whose keys name them was
 rejected: it would be a second implementation of the same question, and
