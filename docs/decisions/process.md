@@ -2594,22 +2594,33 @@ in the merge group. With `HEADGREEN` the entries behind it are rebuilt, so the
 owner takes such an entry out of the queue at once.
 
 *When a local full gate is still run.* Three cases, each read from the diff
-or the queue and none from a forecast: to reproduce a merge-group failure; on
-the fixed head before re-queueing a pull request that left the queue for its
-own defect, ejected or taken out by its owner, since the round gate has by then been shown not to cover it and a
-second failure holds the queue again; and when the diff touches a live input, a path `KEEP_FULL` in
-`scripts/local_gate_scope.py` lists by name other than crate source and
-manifests (a live runner, a fixture,
-the envelope schema, a measurement appendix a live test compiles in), a
-docs-only push included, since the pull request's run omits the live jobs and nothing else
-runs that file before the queue. The round gate adds, for each engine whose crate the diff touches or a golden
+or the queue and none from a forecast:
+
+1. To reproduce a merge-group failure.
+2. On the fixed head, before re-queueing a pull request that left the queue for
+   its own defect, ejected or taken out by its owner. The round gate has by
+   then been shown not to cover it, and a second failure holds the queue again.
+3. When the diff touches a live input, a file only a live run reads: the
+   entries of `KEEP_FULL` in `scripts/local_gate_scope.py` whose reason names a
+   live run (a live runner, its driver and what it imports, a fixture, a
+   compatibility cell, the envelope schema, a measurement appendix a live test
+   compiles in). The pull request's run omits the live jobs, so nothing else
+   reads that file before the queue; a docs-only push is included.
+
+Not live inputs, though the script answers `full` for them: crate source and
+build inputs, which the pull request's run builds and tests; the scope rules,
+which their own tests cover; and a path in no class. That verdict keeps a gate
+already being run from narrowing and does not start one.
+
+The round gate adds, for each engine whose crate the diff touches or a golden
 file of whose emitted SQL it changes, that engine's whole live suite: the
-suites of the engines touched, not the full gate. An earlier wording let an agent run
-a full gate "when the change is wide enough that you expect an ejection"; the
-maintainer asked for a criterion two sessions would apply alike, and the size
-of a change is not one: a wide change inside the crates the pull request's run
-tests is covered there. Rejected for the same reason: a threshold of changed
-lines or crates.
+suites of the engines touched, not the full gate.
+
+An earlier wording let an agent run a full gate "when the change is wide
+enough that you expect an ejection". The maintainer asked for a criterion two
+sessions would apply alike, and the size of a change is not one: a wide change
+inside the crates the pull request's run tests is covered there. Rejected for
+the same reason: a threshold of changed lines or crates.
 
 Rejected: dropping the full gate only for changes confined to one engine
 crate. Neither of the two catches would have been spared by it, and it keeps

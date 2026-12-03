@@ -122,14 +122,18 @@ Read before changing things:
   - to reproduce a merge-group failure;
   - on the fixed head, before re-queueing a PR that left the queue for its
     own defect, whether the queue ejected it or its owner took it out;
-  - when the diff touches a live input: a path `KEEP_FULL` in
-    `scripts/local_gate_scope.py` lists by name, other than crate source and
-    manifests (a live runner, its driver, a fixture, the envelope schema, a
-    measurement appendix a live test compiles in). The PR run omits the live
-    jobs, so nothing else reads that file before the queue. This holds for a
-    docs-only push too. A path the script puts in no class is not a live
-    input: its `full` verdict there is a fallback for a gate already being
-    run.
+  - when the diff touches a live input: a file only a live run reads. They
+    are the entries of `KEEP_FULL` in `scripts/local_gate_scope.py` whose
+    reason names a live run (a live runner, its driver and what it imports, a
+    fixture, a compatibility cell, the envelope schema, a measurement
+    appendix a live test compiles in). The PR run omits the live jobs, so
+    nothing else reads that file before the queue. This holds for a
+    docs-only push too.
+  - Not live inputs, though the script answers `full` for them: crate source
+    and build inputs (manifests, toolchain, Cargo configuration), which the
+    PR run builds and tests; the scope rules, which their own tests cover;
+    and a path in no class. That verdict keeps a gate already being run from
+    narrowing; it does not start one.
   - The size of a change and an expected ejection are not cases.
   - The scoping, resume and rerun rules below are for such a run. The flake
     register's own rules (an open issue, the expiry) hold for every PR.
