@@ -27,11 +27,17 @@ of change or of declaration also needs [SPEC.md](SPEC.md) and
   as `data_triggers`' `Guard`. For apply it is a field of
   `apply_session::Transaction`.
 
-Do not add `Absent` when:
+Do not add `Absent` when no shared answer would be valid:
 
-- no two engines give the same whole answer (DEC-2798.29);
+- no two engines give the same whole answer, and no refusal is the right
+  default for an engine without the feature (DEC-2798.29);
 - an empty answer would read as "nothing there" (DEC-2798.42, DEC-2798.47);
 - there is no neutral answer (DEC-2798.44).
+
+That the shipped engines all answer differently does not by itself rule it out.
+`generated_columns` has three implementations and keeps an `Absent` no shipped
+engine selects, because the refusal it gives is the right default for an engine
+without the feature (DEC-2798.21, DEC-2798.40).
 
 `PRESENT` is true for an implementation that does the check, not for one that
 only says why there is nothing to check or refuses the input (DEC-2798.21). A
@@ -53,13 +59,17 @@ Add `pub(crate) mod <feature>;`, written that way: the test below reads those
 lines.
 
 Every `.rs` file directly in `engine/features/` must therefore be a feature
-module. A helper or test file goes in a subdirectory, as
-`generated_columns/release_tests.rs` does.
+module. A test file goes in a subdirectory, as
+`generated_columns/release_tests.rs` does. Keep production helpers in the
+module's own file: the scans of step 1 read only the files directly in the
+directory, so code in a subdirectory is outside them.
 
 **Who tells you if you forget:**
 - `resolver::server::structure_tests::the_feature_scan_reads_every_feature_module`
   fails if the files in the directory and the declared modules differ.
 - The **compiler** fails on a declared module with no file (E0583).
+- **Nobody** checks production code in a subdirectory of `engine/features/`
+  for engine crate names.
 
 ## 3. Add the associated type
 
@@ -114,6 +124,9 @@ If a command refuses an engine for lacking the feature, check that
 
 If the feature switches a declaration kind (a leading key of a schema file):
 
+- add the key to the "a declaration file starts with ..." message of
+  `load_file_str` in `crates/pbps-load/src/lib.rs`, below the branch that
+  accepts it;
 - add the key to `support::DECLARATIONS` and a record for each engine that
   holds it to `support::RECORDS` (`crates/pbps-dialect/src/support.rs`);
 - regenerate `docs/STATUS.md` with
@@ -122,9 +135,11 @@ If the feature switches a declaration kind (a leading key of a schema file):
   `crates/pbps-cli/src/engine/support_agreement_tests.rs`.
 
 **Who tells you if you forget:**
-- `crates/pbps-pg/tests/support_table.rs` fails if the loader's leading keys
-  differ from `DECLARATIONS`, if a key has no record, or if `docs/STATUS.md`
-  differs from the records.
+- `crates/pbps-pg/tests/support_table.rs` fails if the keys named in that
+  loader message differ from `DECLARATIONS`, if a key has no record, or if
+  `docs/STATUS.md` differs from the records. It reads the message, not the
+  branches: a key the loader accepts but the message omits passes unseen.
+- **Nobody** checks that the message lists every key the loader accepts.
 - `engine::support_agreement_tests::the_support_table_and_the_declaration_agree_for_the_four_groups_they_share`
   covers four groups only: declared types (`enum`, `domain`), extensions
   (`extension`), cross-database dependencies (`dependency`) and roles (`role`).

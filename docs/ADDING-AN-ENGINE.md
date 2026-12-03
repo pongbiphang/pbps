@@ -58,6 +58,10 @@ writing code. To add an optional capability rather than an engine, see
   `sealed::Engine`, so a new engine is one more `impl` in that file, and a type
   outside the library cannot be an engine. This is deliberate: no caller-defined
   emitter may construct an executable collection (DEC-1959.5, DEC-2798.2).
+  Do not take the `compile_fail` example on `emission::Script` as proof of its
+  seal: the example's `render` returns `String` where the trait requires
+  `Result<String, DialectError>`, so it fails to compile with or without the
+  seal.
 - **`crates/pbps-cli/src/main.rs`**: add the arm in `dialect_for`.
 - **`crates/pbps-cli/src/db.rs`**: add the arm in `driver_for` and in its
   inverse `dialect_of`.
