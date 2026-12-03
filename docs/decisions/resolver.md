@@ -7497,7 +7497,13 @@ commit:
   resolved plan an earlier build sealed that adds such an exclusion lacks its
   surface and is refused at admission: plan it again. One that only leaves such
   an exclusion standing is still admitted as sealed, with no verdict for it, so
-  it too wants planning again. Both measured on 16.15 and 18.6.
+  it too wants planning again. Both measured on 16.15 and 18.6. Admission
+  requires the desired observation of each surface a change adds, since an
+  earlier build can have named it for the removal alone, as where an index gives
+  way to an exclusion of its name, but not a removal's current one, which can be
+  recorded under the opening name while the removal is spelled at the final one,
+  as where a renamed column's default changes and binds what it did (measured on
+  16.15 and 18.6).
 
 This reads the constraint's expressions. Its operator is no part of the
 surface: the model names it by symbol and schema (DEC-2448.3), so no search path
@@ -7514,8 +7520,11 @@ picks it.
 Pinned by `an_exclusion_that_holds_an_expression_is_a_kept_surface`,
 `a_rebound_exclusion_is_replaced_between_what_it_lets_go_of_and_what_it_binds`
 and `an_exclusions_halves_release_and_provide_its_index_surface` (pbps-diff),
-`an_added_exclusion_with_an_expression_requires_its_index_resolution`
-and `binding_indexes_count_an_exclusion_that_holds_an_expression` (pbps-model),
+`an_added_exclusion_with_an_expression_requires_its_index_resolution`,
+`binding_indexes_count_an_exclusion_that_holds_an_expression`,
+`an_addition_is_not_admitted_on_the_observation_of_what_it_replaces` and
+`a_removal_spelled_at_the_final_name_is_admitted_with_its_opening_name_observed`
+(pbps-model),
 `an_exclusions_expression_requires_and_seals_its_binding_verdict` and
 `an_exclusion_dropped_ahead_of_its_tables_rename_holds_what_it_drops`
 (pbps-cli), and on 16 and 18 by `support/resolved_excl_binding3154.rs`. The
