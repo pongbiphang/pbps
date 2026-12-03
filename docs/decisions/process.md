@@ -2531,3 +2531,59 @@ hash. It would split the profiles over two files, and a later profile edit in
 *Limit.* Nothing was measured on a hosted runner, on the SQL Server `flow`
 suite, or with `fsync` off as CI runs PostgreSQL. The figures are in
 [CI performance](../CI-PERFORMANCE.md#dependencies-at-opt-level-1).
+
+<a id="dec-2861-1"></a>
+
+**DEC-2861.1. The merge group is the gate; a local full gate is optional
+(#2861).** Every push runs the round gate: the two decision checks, the two
+raw-in-messages checks, `fmt`, warning-free `clippy`, and the tests that pin
+the change, live ones included when it is engine-facing. The complete suites
+run in the pull request's run and in the merge group. A local full gate is no
+longer required before ready, before a ready-phase push or before a rebase.
+
+*What it replaces.* DEC-1838.1 and DEC-2415.1 ran the full gate on every head
+that could be queued. A full gate took one to three hours and waited three to
+six hours for the single slot on the shared machine, to repeat what the merge
+group runs in about fifty minutes on the head that actually merges. This
+supersedes that requirement in both entries, and with it the reason for
+DEC-2553.3: a rebase with an unchanged patch has no full gate left to skip.
+DEC-2357.1, DEC-2553.1, DEC-2553.2, DEC-2651.1 and DEC-2859.1 keep describing
+a full gate when someone chooses to run one.
+
+*Measured before deciding.* One session worked this way from 2026-11-15, at
+the maintainer's word, while every other session kept the full gate. Counted
+from the merge-group runs created from 2026-11-15 to 2026-12-03:
+
+| | Without a local full gate | With it |
+|---|---:|---:|
+| Pull requests that entered the queue | 131 | 88 |
+| Green on the first entry | 121 (92%) | 82 (93%) |
+| Failed merge-group runs | 12 of 146 | 5 of 97 |
+
+Of the 12: nine merged later with the head unchanged, so they were
+infrastructure or flaky tests that a local gate does not stop (three were
+`test (windows-latest)`, which a Linux gate never runs). Three changed before
+they merged. One was broken by a pull request merged just ahead of it (#3061),
+which no local gate sees. **Two (#2837, #3103) failed live flow tests on their
+own defect, and a local full gate would have caught them: about one and a half
+per hundred pull requests.** Each cost one failed merge-group run of about an
+hour, the rebuild of the entry behind it, and a fix round.
+
+*Limits of the count.* A few of the 131, from 2026-11-30 on, did run a local
+full gate and are not marked. The five failures of the other group were not
+classified. An earlier count of 270 local gates estimated four to six catches
+per hundred pull requests as an upper bound; the trial came in under it.
+
+*The sweep.* #2837 moved a format version, and a live test forged a row as
+`CURRENT_VERSION - 1`. The same assumption had been fixed in two offline tests
+one commit earlier and the live copy was not searched for. So a pull request
+that moves a format version finds every test that derives a version from the
+current one and runs those; that is a search, not a gate.
+
+*The price.* A change that breaks something its own tests do not run is found
+in the merge group. With `HEADGREEN` the entries behind it are rebuilt, so the
+owner takes such an entry out of the queue at once.
+
+Rejected: dropping the full gate only for changes confined to one engine
+crate. Neither of the two catches would have been spared by it, and it keeps
+the slot and its wait for every shared-crate change.
