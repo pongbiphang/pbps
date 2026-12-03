@@ -7,7 +7,9 @@
 //! cluster; the move runs on the server scratch as E's does.
 
 use super::rehearsal2379::{Fixture, Kind, Options};
-use super::{Pg, code, on_each_server, on_server, scalar, stderr, stdout, succeeds, text_of};
+use super::{
+    Pg, code, on_each_server, on_server, scalar, stderr, stdout, succeeds, text_of, try_on_server,
+};
 use std::process::Output;
 
 fn said(output: &Output) -> String {
@@ -282,9 +284,9 @@ fn a_new_index_on_a_provider_class_is_pinned_applied_and_refused_when_the_class_
                 "is for `text`",
             ),
             (
-                "the default class spelled out",
-                "  docs_x:\n    method: gin\n    keys:\n      - {column: h, opclass: ext.gin_hstore_ops}\n",
-                "leave the class out",
+                "a bare key on a package's default class",
+                "  docs_x:\n    method: gin\n    keys:\n      - {column: h}\n",
+                "`opclass: ext.gin_hstore_ops`",
             ),
             (
                 "a class under a method it is not for",
@@ -541,9 +543,7 @@ fn dropping_a_package_lists_the_index_on_its_class_and_removes_it_first() {
 fn an_index_on_the_classes_of_two_packages_is_left_out_unless_both_are_managed() {
     const TWO: &str = "CREATE SCHEMA IF NOT EXISTS ext; \
         CREATE EXTENSION pg_trgm SCHEMA ext; CREATE EXTENSION intarray SCHEMA ext";
-    // intarray's class, not btree_gin's: a package's DEFAULT class for a key type reads back as
-    // the default (the catalog query reports '' for it), so only a non-default class shows its
-    // package. `DOCS` has an hstore column; this fixture installs no hstore, so it has its own table.
+    // `DOCS` has an hstore column; this fixture installs no hstore, so it has its own table.
     const TABLE: &str = "CREATE TABLE app.docs (id integer PRIMARY KEY, body text, arr integer[])";
     const INDEX: &str = "CREATE INDEX docs_two ON app.docs USING gin \
         (body ext.gin_trgm_ops, arr ext.gin__int_ops)";
@@ -774,5 +774,286 @@ fn a_package_is_dropped_with_a_partitioned_parents_index_on_it() {
         );
         std::fs::write(table_path(&f), without_section(&declared, "indexes")).unwrap();
         removed_in_one_plan(&f, ("DropIndex", "docs_trgm"), &["pg_trgm"]);
+    });
+}
+
+/// `btree_gist`, whose classes are the types' defaults under GiST.
+const SCALARS: &str = "CREATE SCHEMA IF NOT EXISTS ext; CREATE EXTENSION btree_gist SCHEMA ext";
+
+const BOOKING: &str = "CREATE TABLE app.booking (id integer PRIMARY KEY, room integer NOT NULL, \
+    starts integer NOT NULL, ends integer NOT NULL)";
+
+/// One room, no overlapping stays: a scalar `=` that only `btree_gist` gives GiST.
+const NO_OVERLAP: &str = "ALTER TABLE app.booking ADD CONSTRAINT no_overlap \
+    EXCLUDE USING gist (room WITH =, int4range(starts, ends) WITH &&)";
+
+/// A tree partitioned by the day, one partition under it.
+const STAYS: &str = "CREATE TABLE app.stay (room integer NOT NULL, day integer NOT NULL) \
+        PARTITION BY RANGE (day); \
+    CREATE TABLE app.stay_a PARTITION OF app.stay FOR VALUES FROM (0) TO (100)";
+
+/// A partition's own exclusion, and an index on the parent, both over `room`.
+const OWN: &str = "ALTER TABLE app.stay_a ADD CONSTRAINT own_ex \
+        EXCLUDE USING gist (room WITH =, int4range(day, day, '[]') WITH &&); \
+    CREATE INDEX stay_room ON app.stay USING gist (room)";
+
+/// A parent's exclusion, which PostgreSQL 18 holds and 16 refuses (DEC-2448.6).
+const PARENT: &str = "ALTER TABLE app.stay ADD CONSTRAINT stay_ex \
+    EXCLUDE USING gist (room WITH =, day WITH =)";
+
+fn declared_file(f: &Fixture, table: &str) -> String {
+    std::fs::read_to_string(f.d.dir.join(format!("schema/{table}.yml"))).unwrap()
+}
+
+fn rewrite(f: &Fixture, table: &str, text: &str) {
+    std::fs::write(f.d.dir.join(format!("schema/{table}.yml")), text).unwrap();
+}
+
+/// The pulled state holds `written`, plans nothing and verifies.
+fn reads_back(f: &Fixture, table: &str, written: &[&str]) {
+    let text = declared_file(f, table);
+    for word in written {
+        assert!(text.contains(word), "no `{word}` in:\n{text}");
+    }
+    no_changes(&succeeds(f.d.run(&["plan", "--db", f.target()])));
+    succeeds(f.d.run(&["verify", "--db", f.target()]));
+}
+
+/// Plans and applies the declarations, then reads them back as no change.
+fn applies_and_converges(f: &Fixture) {
+    f.d.commit();
+    let out = f.plan(&[]);
+    assert_eq!(code(&out), 0, "{}", said(&out));
+    succeeds(f.apply("constraint,destructive"));
+    no_changes(&succeeds(f.d.run(&["plan", "--db", f.target()])));
+    succeeds(f.d.run(&["verify", "--db", f.target()]));
+}
+
+fn overlap_is_refused(f: &Fixture, first: &str, second: &str) {
+    on_server(f.target(), first);
+    let why = try_on_server(f.target(), second).unwrap_err();
+    assert!(why.contains("exclusion constraint"), "{why}");
+}
+
+/// A package's default class is read back by name, and what is pulled is what
+/// can be declared: both routes end in no change, and the constraint that was
+/// built refuses an overlap (DEC-2448.10).
+#[test]
+#[ignore = "needs live PostgreSQL 16 and 18"]
+fn a_packages_default_class_round_trips_by_name_on_an_exclusion() {
+    on_each_server(|server, slug| {
+        let pulled_from = fixture_on(server, &format!("g1-pull-{slug}"), Kind::Supplied, SCALARS);
+        adopted(
+            &pulled_from,
+            &format!("{BOOKING}; {NO_OVERLAP}"),
+            &["btree_gist"],
+        );
+        reads_back(&pulled_from, "app.booking", &["opclass: ext.gist_int4_ops"]);
+
+        let f = fixture_on(server, &format!("g1-decl-{slug}"), Kind::Supplied, SCALARS);
+        adopted(&f, BOOKING, &["btree_gist"]);
+        rewrite(
+            &f,
+            "app.booking",
+            &declared_file(&pulled_from, "app.booking"),
+        );
+        applies_and_converges(&f);
+        overlap_is_refused(
+            &f,
+            "INSERT INTO app.booking VALUES (1, 7, 10, 20)",
+            "INSERT INTO app.booking VALUES (2, 7, 15, 25)",
+        );
+    });
+}
+
+/// The same on a partition's own exclusion and a parent's index on both majors,
+/// and on a parent's exclusion where the engine holds one.
+#[test]
+#[ignore = "needs live PostgreSQL 16 and 18"]
+fn a_packages_default_class_round_trips_by_name_on_a_partition_tree() {
+    on_each_server(|server, slug| {
+        let parent = slug == "PBPS_TEST_PG_DB";
+        let constraints = if parent {
+            format!("{OWN}; {PARENT}")
+        } else {
+            OWN.to_owned()
+        };
+        let pulled_from = fixture_on(server, &format!("g1-tpull-{slug}"), Kind::Supplied, SCALARS);
+        adopted(
+            &pulled_from,
+            &format!("{STAYS}; {constraints}"),
+            &["btree_gist"],
+        );
+        // A partition is written inside its parent's file.
+        let mut written = vec![
+            "own_ex",
+            "room ext.gist_int4_ops",
+            "opclass: ext.gist_int4_ops",
+        ];
+        if parent {
+            written.push("stay_ex");
+        }
+        reads_back(&pulled_from, "app.stay", &written);
+
+        let f = fixture_on(server, &format!("g1-tdecl-{slug}"), Kind::Supplied, SCALARS);
+        adopted(&f, STAYS, &["btree_gist"]);
+        rewrite(&f, "app.stay", &declared_file(&pulled_from, "app.stay"));
+        applies_and_converges(&f);
+        overlap_is_refused(
+            &f,
+            "INSERT INTO app.stay VALUES (7, 10)",
+            "INSERT INTO app.stay VALUES (7, 10)",
+        );
+    });
+}
+
+/// `hstore`'s own classes are the defaults of its type under GIN and GiST (#2765).
+#[test]
+#[ignore = "needs live PostgreSQL 16 and 18"]
+fn hstore_indexes_under_their_default_classes_round_trip_by_name() {
+    const INDEXES: &str = "CREATE INDEX docs_gin ON app.docs USING gin (h); \
+        CREATE INDEX docs_gist ON app.docs USING gist (h)";
+    let written = ["h ext.gin_hstore_ops", "h ext.gist_hstore_ops"];
+    on_each_server(|server, slug| {
+        let pulled_from = fixture(server, &format!("g1-hpull-{slug}"));
+        adopted(
+            &pulled_from,
+            &format!("{DOCS}; {INDEXES}"),
+            &["pg_trgm", "hstore"],
+        );
+        reads_back(&pulled_from, "app.docs", &written);
+
+        let f = fixture(server, &format!("g1-hdecl-{slug}"));
+        adopted(&f, DOCS, &["pg_trgm", "hstore"]);
+        rewrite(&f, "app.docs", &declared_file(&pulled_from, "app.docs"));
+        applies_and_converges(&f);
+        assert_eq!(
+            scalar(
+                f.target(),
+                "SELECT count(*) FROM pg_class WHERE relname IN ('docs_gin', 'docs_gist')"
+            ),
+            2
+        );
+    });
+}
+
+/// A move of the package respells the class and carries the constraint without
+/// rebuilding it, as for any other class of a package.
+#[test]
+#[ignore = "needs live PostgreSQL 16 and 18"]
+fn a_move_of_the_package_carries_a_default_class_without_rebuilding() {
+    on_each_server(|server, slug| {
+        // As the other moves: the rehearsal needs the server scratch.
+        if slug != "PBPS_TEST_PG_DB" {
+            return;
+        }
+        let f = fixture_on(server, &format!("g1-move-{slug}"), Kind::Server, SCALARS);
+        adopted(&f, &format!("{BOOKING}; {NO_OVERLAP}"), &["btree_gist"]);
+        let index = "SELECT pg_relation_filenode('app.no_overlap')::int8";
+        let before = scalar(f.target(), index);
+        on_server(f.target(), "CREATE SCHEMA moved");
+        let text =
+            declared_file(&f, "app.booking").replace("ext.gist_int4_ops", "moved.gist_int4_ops");
+        rewrite(&f, "app.booking", &text);
+        let declaration = f.d.dir.join("schema/extensions/btree_gist.yml");
+        let text = std::fs::read_to_string(&declaration).unwrap();
+        std::fs::write(&declaration, text.replace("schema: ext", "schema: moved")).unwrap();
+        f.d.commit();
+        let out = f.plan(&[]);
+        assert_eq!(code(&out), 0, "{}", said(&out));
+        let kinds: Vec<String> = saved(&f)
+            .changes
+            .changes
+            .iter()
+            .map(|c| format!("{:?}", c.change))
+            .collect();
+        assert!(
+            kinds.iter().any(|k| k.starts_with("SetExtensionSchema"))
+                && !kinds.iter().any(|k| k.contains("no_overlap")),
+            "{kinds:#?}"
+        );
+        succeeds(f.apply("rename,extension-code,destructive"));
+        assert_eq!(scalar(f.target(), index), before);
+        reads_back(&f, "app.booking", &["opclass: moved.gist_int4_ops"]);
+    });
+}
+
+/// With the package not managed, the objects on its default classes are left out
+/// by name and their table stays.
+#[test]
+#[ignore = "needs live PostgreSQL 16 and 18"]
+fn an_unmanaged_packages_default_class_leaves_out_the_object_and_keeps_the_table() {
+    on_each_server(|server, slug| {
+        let f = fixture_on(server, &format!("g1-unm-{slug}"), Kind::Supplied, SCALARS);
+        on_server(
+            f.target(),
+            &format!(
+                "{BOOKING}; {NO_OVERLAP}; CREATE INDEX ix_room ON app.booking USING gist (room)"
+            ),
+        );
+        let out = pulled(&f, &[]);
+        for word in ["ix_room", "no_overlap", "pull --extension btree_gist"] {
+            assert!(said(&out).contains(word), "{word}: {}", said(&out));
+        }
+        let text = declared_file(&f, "app.booking");
+        assert!(
+            text.contains("room") && !text.contains("ix_room") && !text.contains("no_overlap"),
+            "{text}"
+        );
+    });
+}
+
+/// Negatives: a bare key on a package's default is refused with the class to
+/// write, an engine default spelled by name is still refused, and a B-tree on a
+/// package's type keeps its bare spelling.
+#[test]
+#[ignore = "needs live PostgreSQL 16 and 18"]
+fn only_a_packages_default_under_gist_or_gin_is_written_by_name() {
+    const CITEXT: &str = "CREATE SCHEMA IF NOT EXISTS ext; CREATE EXTENSION citext SCHEMA ext";
+    on_each_server(|server, slug| {
+        let f = fixture_on(server, &format!("g1-neg-{slug}"), Kind::Supplied, SCALARS);
+        adopted(&f, BOOKING, &["btree_gist"]);
+        let base = declared_file(&f, "app.booking");
+        let declare = |first: &str, second: &str| {
+            let text = format!(
+                "{}\nexclude:\n  no_overlap:\n    method: gist\n    keys:\n      - {first}\n      \
+                 - {second}\n",
+                base.trim_end()
+            );
+            rewrite(&f, "app.booking", &text);
+            f.d.commit();
+            let out = f.plan(&[]);
+            assert_ne!(code(&out), 0, "{}", said(&out));
+            said(&out)
+        };
+        let range = "{expression: \"int4range(starts, ends)\", operator: \"&&\"}";
+        let bare = declare("{column: room, operator: \"=\"}", range);
+        assert!(bare.contains("`opclass: ext.gist_int4_ops`"), "{bare}");
+        for class in ["range_ops", "pg_catalog.range_ops"] {
+            let spelled = declare(
+                "{column: room, opclass: ext.gist_int4_ops, operator: \"=\"}",
+                &format!(
+                    "{{expression: \"int4range(starts, ends)\", opclass: {class}, operator: \"&&\"}}"
+                ),
+            );
+            assert!(
+                spelled.contains("range_ops`") && spelled.contains("by leaving it out"),
+                "{class}: {spelled}"
+            );
+        }
+
+        let c = fixture_on(server, &format!("g1-btree-{slug}"), Kind::Supplied, CITEXT);
+        adopted(
+            &c,
+            "CREATE TABLE app.names (id integer PRIMARY KEY, name ext.citext); \
+             CREATE INDEX names_name ON app.names (name)",
+            &["citext"],
+        );
+        reads_back(&c, "app.names", &["names_name"]);
+        assert!(
+            !declared_file(&c, "app.names").contains("opclass"),
+            "{}",
+            declared_file(&c, "app.names")
+        );
     });
 }

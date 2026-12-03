@@ -150,7 +150,7 @@ fn a_declaration_the_engine_would_refuse_is_refused_by_name_before_it_reaches_it
     for (indexes, expected) in [
         (
             "  ix:\n    method: gist\n    columns: [n]\n",
-            "index an expression",
+            "`opclass: SCHEMA.gist_int4_ops`",
         ),
         (
             "  ix:\n    method: gist\n    columns: [ip]\n",

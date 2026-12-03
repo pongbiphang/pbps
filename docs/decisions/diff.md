@@ -11217,7 +11217,7 @@ rule. No built-in binary cast leads into any of these input types (`pg_cast`), s
 without a class is built on the class it was read from.
 
 A class of a schema's own stays named even when it stores the same type. A package's default class is
-outside this rule whatever it stores: how such a class is spelled is not settled here (#2765).
+outside this rule whatever it stores: under GiST and GIN it is written by name (DEC-2448.10).
 
 Alternative not taken: reading the result type out of `pg_index.indexprs`. The node tree is the
 engine's internal form, and no released function answers "what type does this key return".
@@ -11256,3 +11256,42 @@ table stays, are still refused; two plans remove them.
 
 Formats: none. `index_releases` holds an exclusion constraint's name in the field it already has,
 and no plan number moves (DEC-2412.2).
+
+<a id="dec-2448-10"></a>
+
+**DEC-2448.10. A package's default class is written by name under GiST and GIN (#2448 PR F).**
+
+Maintainer decision, 2026-12-04:
+<https://github.com/pongbiphang/pbps/issues/2448#issuecomment-7393880279>. A built-in default is
+omitted (DEC-1984.1), and anything a package provides is named, as a package's operators already are.
+
+**Rule.**
+
+- The catalog read reports a GiST or GIN key's class by name, `ext.gist_int4_ops`, when the class is
+  a member of an extension, whether or not it is the type's default. Everything past the read is the
+  named-class route of DEC-2447.14: the gate, the pin, the move, the drop closure, and leaving out
+  the object whose package the project does not manage.
+- A declaration may therefore name such a default. This replaces, for these two methods only,
+  DEC-2447.14's refusal of a spelled-out default: the spelling now reads back as written. An engine
+  default spelled out is refused as before, and so is a package's default under any other method.
+- `validate` refuses a column key without a class whose only default is a package's, and names the
+  class to write. The list of such defaults is a table in `index_policy.rs`, measured on 16.15 and
+  18.6 with `btree_gist`, `btree_gin`, `intarray`, `hstore`, `ltree`, `cube` and `seg`. A package's
+  own type counts as the package's only when the project declares the package in the type's schema.
+  `inet` and `cidr` under GiST keep their advice to name the engine's `inet_ops`.
+- A B-tree key keeps its bare spelling, whoever provides the default (`citext`).
+
+One catalog state has one spelling, and the declaration shows that it depends on the package. A bare
+spelling would mean whatever class happened to be installed on the target.
+
+**Limits.**
+
+- An expression key without a class whose only default is a package's is not named by `validate`,
+  which cannot type an expression offline. With a resolver the plan is refused because it does not
+  converge; without one the apply rolls back. Nothing is written either way, but neither message
+  names the class.
+- A partition's own check sees no declared schema, so its message names the class as `SCHEMA.class`.
+- A package installed in `pg_catalog` reads as an engine class and is left out by name.
+
+Formats: none. A key already carries a schema-qualified class.
+

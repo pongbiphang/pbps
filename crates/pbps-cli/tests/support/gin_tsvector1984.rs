@@ -101,14 +101,15 @@ fn a_declared_gin_index_over_a_tsvector_is_created_and_a_named_default_or_anothe
             std::fs::write(&path, text).unwrap();
         };
         // Refused by name, before any engine is asked: the default class spelled out,
-        // another type's class, and types GIN has no class for.
+        // another type's class, and a type whose only GIN class is a package's, which is
+        // written by name (DEC-2448.10).
         for (keys, expected) in [
             ("tsv tsvector_ops", "leave the class out"),
             (
                 "tsv jsonb_path_ops",
                 "takes only its default `tsvector_ops`",
             ),
-            ("title", "only over `jsonb` or `tsvector` columns"),
+            ("title", "`opclass: SCHEMA.text_ops`"),
         ] {
             declare(keys);
             let out = d.run(&["validate"]);

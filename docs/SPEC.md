@@ -620,12 +620,15 @@ depends_on:
   qualified by its schema; a qualified class is held when the project manages
   the package that provides it, declares that package in the class's schema, and
   the plan pins the class against the package (DEC-2447.14); BRIN holds none.
+  Under GiST and GIN a package's default class is written that way too and is
+  never left out; only an engine default is (DEC-2448.10).
   What each method may do and what
   changing one of its parameters costs is one table per method, not a rule per
   dialect (DEC-2448.1). `method: gist` is held over `tsvector`/`tsquery`
-  columns, over `inet`/`cidr` with `opclass: inet_ops`, and over any expression
-  (`int4range(a, b)`); a column key may carry `collation:`, the name of a
-  `pg_catalog` collation, for a column the engine can collate (DEC-2448.2).
+  columns, over `inet`/`cidr` with `opclass: inet_ops`, over a column of another
+  type under a package's class, and over any expression (`int4range(a, b)`); a
+  column key may carry `collation:`, the name of a `pg_catalog` collation, for a
+  column the engine can collate (DEC-2448.2).
   `method: brin` is held over a column of a type with a default class (the
   numeric, string, date and time types, `uuid`, `macaddr`, `inet`, `cidr`) or an
   expression, with `pages_per_range` (a change rebuilds the index) and

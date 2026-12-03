@@ -41,7 +41,7 @@ fn invalid(message: impl Into<String>) -> DialectError {
 /// duplicates. Index width depends on the server build and key-type eligibility
 /// on installed operator classes. Both stay with the server, not guessed from
 /// the stock catalogue by an offline validator (DECISIONS 452).
-pub(crate) fn table_structure(table: &Table) -> Vec<DialectError> {
+pub(crate) fn table_structure(table: &Table, declared: &pbps_model::Schema) -> Vec<DialectError> {
     let mut found = Vec::new();
     found.extend(table.constraint_name_conflicts().into_iter().map(invalid));
     // A comment is text, and the engine stores text without a NUL: refused where the file is
@@ -211,25 +211,30 @@ pub(crate) fn table_structure(table: &Table) -> Vec<DialectError> {
     }
     for (name, index) in &table.indexes {
         let what = format!("index `{name}`", name = name.shown(),);
-        found.extend(index_shape(&what, index, table));
+        found.extend(index_shape(&what, index, table, declared));
     }
     found
 }
 
 /// The checks of a table's exclusion constraints, apart from [`table_structure`] since
 /// a partition's own (DEC-2448.7) are checked with its parent's columns lent.
-pub(crate) fn table_exclusions(table: &Table) -> Vec<DialectError> {
+pub(crate) fn table_exclusions(table: &Table, declared: &pbps_model::Schema) -> Vec<DialectError> {
     table
         .exclude
         .iter()
-        .flat_map(|(name, x)| exclusion(name, x, table))
+        .flat_map(|(name, x)| exclusion(name, x, table, declared))
         .collect()
 }
 
 /// What an index and an exclusion constraint's backing index have in common:
 /// the keys held to the table, an expression to being one, the payload and
 /// the predicate, then the method's rules (DEC-1169.2, DEC-2448.1).
-fn index_shape(what: &str, index: &Index, table: &Table) -> Vec<DialectError> {
+fn index_shape(
+    what: &str,
+    index: &Index,
+    table: &Table,
+    declared: &pbps_model::Schema,
+) -> Vec<DialectError> {
     let mut found = Vec::new();
     // Column keys are held to the table; an expression key to being an
     // expression at all, as a filter is (DEC-1169.2). An index of
@@ -267,7 +272,7 @@ fn index_shape(what: &str, index: &Index, table: &Table) -> Vec<DialectError> {
     {
         found.push(invalid(format!("{what} has an empty filter expression")));
     }
-    found.extend(index_method(what, index, table));
+    found.extend(index_method(what, index, table, declared));
     found
 }
 
@@ -335,6 +340,7 @@ fn exclusion(
     name: &pbps_model::ObjectLocalName,
     x: &pbps_model::ExclusionConstraint,
     table: &Table,
+    declared: &pbps_model::Schema,
 ) -> Vec<DialectError> {
     let what = format!("exclusion constraint `{name}`", name = name.shown());
     let mut found = Vec::new();
@@ -372,7 +378,7 @@ fn exclusion(
         storage_parameters: x.storage_parameters.clone(),
         filegroup: None,
     };
-    found.extend(index_shape(&what, &as_index, table));
+    found.extend(index_shape(&what, &as_index, table, declared));
     found
 }
 
@@ -387,7 +393,12 @@ fn exclusion(
 /// Measured on 18.6: `gin` refuses `UNIQUE` ("access method \"gin\" does not
 /// support unique indexes"), `INCLUDE` and `ASC`/`DESC`, and an `int` column
 /// has no default GIN class at all.
-fn index_method(what: &str, index: &Index, table: &Table) -> Vec<DialectError> {
+fn index_method(
+    what: &str,
+    index: &Index,
+    table: &Table,
+    declared: &pbps_model::Schema,
+) -> Vec<DialectError> {
     use crate::index_policy::{
         ClassProblem, class_problem, expression_class_problem, holds_expression_key,
         holds_key_type, key_scope, key_type_of, offered, provider_key,
@@ -436,7 +447,7 @@ fn index_method(what: &str, index: &Index, table: &Table) -> Vec<DialectError> {
                     .get(column)
                     .is_some_and(|c| !holds_key_type(policy, c))
             {
-                found.push(invalid(format!(
+                found.push(unnamed_package_default(what, &method, policy, key, table, declared).unwrap_or_else(|| invalid(format!(
                     "{what} is a {method} index over `{column}`, and this model holds {method} \
                      only over {}{}",
                     key_scope(policy),
@@ -448,13 +459,16 @@ fn index_method(what: &str, index: &Index, table: &Table) -> Vec<DialectError> {
                         ""
                     },
                     column = column.shown(),
-                )));
+                ))));
             }
         }
         found.extend(key_collation(what, policy, &method, key, table));
         let mut spoke = false;
         if let (Some(column), false, false) = (column, policy.typed_columns.is_empty(), provided) {
-            let typed = typed_column(what, policy, &method, key, column, table);
+            let typed = typed_column(what, policy, &method, key, column, table).map(|refused| {
+                unnamed_package_default(what, &method, policy, key, table, declared)
+                    .unwrap_or(refused)
+            });
             spoke = typed.is_some();
             found.extend(typed);
         }
@@ -541,6 +555,44 @@ fn index_method(what: &str, index: &Index, table: &Table) -> Vec<DialectError> {
         found.push(invalid(said));
     }
     found
+}
+
+/// The refusal of a column key without a class whose default is a package's:
+/// pbps writes and reads such a class by name, so the message gives the one thing
+/// to write (DEC-2448.10). `None` for every other key.
+fn unnamed_package_default(
+    what: &str,
+    method: &str,
+    policy: &MethodPolicy,
+    key: &pbps_model::IndexColumn,
+    table: &Table,
+    declared: &pbps_model::Schema,
+) -> Option<DialectError> {
+    if key.opclass.is_some() {
+        return None;
+    }
+    let column = key.key.column()?;
+    let crate::index_policy::PackageDefault {
+        package,
+        class,
+        schema,
+    } = crate::index_policy::package_default(policy.method, table.columns.get(column)?, declared)?;
+    let to_write = match schema {
+        Some(schema) => format!(
+            "name it with `opclass: {}.{class}`",
+            pbps_model::escape::Escaped(schema)
+        ),
+        None => format!(
+            "name it with `opclass: SCHEMA.{class}`, SCHEMA being the one the package is \
+             installed in (a project that does not declare the package yet opts it in with \
+             `pbps pull --extension {package}`)"
+        ),
+    };
+    Some(invalid(format!(
+        "{what} gives `{}` no operator class under {method}, where its default class comes from \
+         the extension `{package}` and is written by name: {to_write}",
+        column.shown()
+    )))
 }
 
 /// A key's operator class parameters (DEC-2449.2): each is an option of the key's
@@ -1305,11 +1357,13 @@ mod tests {
                     },
                 );
             }
-            table_structure(&table).iter().any(|e| {
-                let said = e.to_string();
-                said.contains(&format!("{kind} `{name}`"))
-                    && said.contains("keeps for the temporary CHECK")
-            })
+            table_structure(&table, &Default::default())
+                .iter()
+                .any(|e| {
+                    let said = e.to_string();
+                    said.contains(&format!("{kind} `{name}`"))
+                        && said.contains("keeps for the temporary CHECK")
+                })
         };
         for kind in [
             "primary key",
@@ -1385,7 +1439,7 @@ mod tests {
     }
 
     fn structure(table: &Table) -> Vec<String> {
-        table_structure(table)
+        table_structure(table, &Default::default())
             .into_iter()
             .map(|e| e.to_string())
             .collect()
@@ -1470,7 +1524,7 @@ mod tests {
         };
         let int = said(&[("n", None, None)]);
         assert!(
-            int.contains("`integer`") && int.contains("index an expression"),
+            int.contains("`opclass: SCHEMA.gist_int4_ops`") && !int.contains("index an expression"),
             "{int}"
         );
         assert!(said(&[("tags", None, None)]).contains("index an expression"));
@@ -1795,7 +1849,7 @@ mod tests {
                 "expected `{expected}` in {found:?}"
             );
         };
-        refused(indexed(Gin, &[("n", None, false)]), "only over `jsonb`");
+        refused(indexed(Gin, &[("q", None, false)]), "only over `jsonb`");
         refused(indexed(Gin, &[("body", None, true)]), "has no order");
         refused(
             indexed(Gin, &[("body", Some("jsonb_ops"), false)]),
@@ -1924,9 +1978,114 @@ mod tests {
             &["takes only its type's default class"],
         );
         refused(
-            indexed(IndexMethod::Gin, &[("n", None, false)]),
+            indexed(IndexMethod::Gin, &[("q", None, false)]),
             &["only over `jsonb` or `tsvector` columns"],
         );
+    }
+
+    /// A bare key whose default class is a package's is told the class to write,
+    /// qualified where the project declares the package, and a package's own type
+    /// is the package's only in the package's schema (DEC-2448.10). Negatives: the
+    /// class written is accepted; a type with an engine default, a bare B-tree key
+    /// and a key naming some other class are judged as they were.
+    #[test]
+    fn a_bare_key_on_a_packages_default_is_told_the_class_to_write() {
+        use IndexMethod::{Btree, Gin, Gist};
+        let package = |schema: &str| pbps_model::Extension {
+            schema: schema.into(),
+            version: "1".into(),
+        };
+        let mut declared = pbps_model::Schema::default();
+        for name in ["btree_gist", "btree_gin", "intarray"] {
+            declared.extensions.insert(name.into(), package("ext"));
+        }
+        for name in ["hstore", "ltree", "cube", "seg"] {
+            declared.extensions.insert(name.into(), package("pkg"));
+        }
+        declared.types.insert(
+            "app.mood".parse().unwrap(),
+            pbps_model::ManagedType::Enum {
+                values: vec!["ok".into()],
+            },
+        );
+        let said = |method, ty: &str, class: Option<&str>, declared: &pbps_model::Schema| {
+            let mut table = Table::default();
+            table
+                .columns
+                .insert("k".into(), pbps_model::Column::new(ty.parse().unwrap()));
+            table.indexes.insert(
+                "ix".into(),
+                Index {
+                    columns: vec![pbps_model::IndexColumn {
+                        key: pbps_model::IndexKey::Column("k".into()),
+                        descending: false,
+                        opclass: class.map(|c| c.parse().unwrap()),
+                        collation: None,
+                        opclass_parameters: Default::default(),
+                    }],
+                    include: Vec::new(),
+                    unique: false,
+                    filter: None,
+                    method,
+                    storage_parameters: Default::default(),
+                    filegroup: None,
+                },
+            );
+            table_structure(&table, declared)
+                .into_iter()
+                .map(|e| e.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        for (method, ty, written) in [
+            (Gist, "integer", "ext.gist_int4_ops"),
+            (Gist, "varchar(5)", "ext.gist_text_ops"),
+            (Gist, "timestamptz", "ext.gist_timestamptz_ops"),
+            (Gist, "app.mood", "ext.gist_enum_ops"),
+            (Gist, "integer[]", "ext.gist__int_ops"),
+            (Gin, "integer", "ext.int4_ops"),
+            (Gin, "text", "ext.text_ops"),
+            (Gist, "pkg.hstore", "pkg.gist_hstore_ops"),
+            (Gin, "pkg.hstore", "pkg.gin_hstore_ops"),
+            (Gist, "pkg.ltree", "pkg.gist_ltree_ops"),
+            (Gist, "pkg.ltree[]", "pkg.gist__ltree_ops"),
+            (Gist, "pkg.cube", "pkg.gist_cube_ops"),
+            (Gist, "pkg.seg", "pkg.gist_seg_ops"),
+        ] {
+            let bare = said(method, ty, None, &declared);
+            assert!(
+                bare.contains(&format!("`opclass: {written}`")),
+                "{method:?} {ty}: {bare}"
+            );
+            assert_eq!(
+                said(method, ty, Some(written), &declared),
+                "",
+                "{method:?} {ty}"
+            );
+        }
+        let undeclared = said(Gist, "integer", None, &Default::default());
+        assert!(
+            undeclared.contains("pull --extension btree_gist")
+                && undeclared.contains("`opclass: SCHEMA.gist_int4_ops`"),
+            "{undeclared}"
+        );
+        // A user's type that shares a package type's name is not the package's.
+        for ty in ["app.hstore", "app.cube"] {
+            let other = said(Gist, ty, None, &declared);
+            assert!(
+                !other.contains("_ops`") && other.contains("index an expression"),
+                "{ty}: {other}"
+            );
+        }
+        // An engine default is left out, and a type nothing has a default for is
+        // refused as it was: `array_ops` is the engine's, which this model does not
+        // hold.
+        assert_eq!(said(Gin, "jsonb", None, &declared), "");
+        let array = said(Gin, "integer[]", None, &declared);
+        assert!(array.contains("only over"), "{array}");
+        assert_eq!(said(Btree, "integer", None, &declared), "");
+        let wrong = said(Gist, "integer", Some("gist_int4_ops"), &declared);
+        assert!(wrong.contains("index an expression"), "{wrong}");
     }
 
     /// GIN over `tsvector` is the ordinary full-text index: held under its default
@@ -1985,12 +2144,14 @@ mod tests {
         let mut include = indexed(Gin, &[("tsv", None, false)]);
         include.indexes.get_mut("ix").unwrap().include = vec!["n".into()];
         refused(include, &["cannot include"]);
-        // Types GIN has no class for here, and the names of the held ones.
-        for column in ["t", "n", "q"] {
-            refused(
-                indexed(Gin, &[(column, None, false)]),
-                &["only over `jsonb` or `tsvector` columns"],
-            );
+        // A type GIN has no class for, and the names of the held ones. One a package
+        // has a default for is told that class instead (DEC-2448.10).
+        refused(
+            indexed(Gin, &[("q", None, false)]),
+            &["only over `jsonb` or `tsvector` columns"],
+        );
+        for (column, class) in [("t", "text_ops"), ("n", "int4_ops")] {
+            refused(indexed(Gin, &[(column, None, false)]), &[class]);
         }
         // A btree over a tsvector is unchanged: held, under its default class.
         assert!(structure(&indexed(Btree, &[("tsv", None, false)])).is_empty());
@@ -2605,9 +2766,10 @@ mod tests {
             );
         }
         let said = |table: &Table| entry(table).join("\n");
-        // The index rules apply to its keys: no GiST class for `integer`.
+        // The index rules apply to its keys: no GiST class of the engine's for
+        // `integer`, and the package's is written by name (DEC-2448.10).
         assert!(
-            said(&exclusion_table(Gist, &[("n", "")])).contains("index an expression"),
+            said(&exclusion_table(Gist, &[("n", "")])).contains("gist_int4_ops"),
             "{}",
             said(&exclusion_table(Gist, &[("n", "")]))
         );
@@ -2701,11 +2863,11 @@ mod tests {
             pbps_model::Column::new("integer".parse().unwrap()),
         );
         assert!(
-            table_exclusions(&lent)
+            table_exclusions(&lent, &Default::default())
                 .iter()
                 .any(|e| e.to_string().contains("`n`")),
             "{:?}",
-            table_exclusions(&lent)
+            table_exclusions(&lent, &Default::default())
         );
         let ordinary_partition = Table {
             partition_of: partition.partition_of.clone(),
@@ -2743,7 +2905,7 @@ mod tests {
             t.part_descriptions
                 .indexes
                 .insert("ix".into(), index.into());
-            table_structure(&t)
+            table_structure(&t, &Default::default())
                 .iter()
                 .map(ToString::to_string)
                 .filter(|m| m.contains("NUL"))

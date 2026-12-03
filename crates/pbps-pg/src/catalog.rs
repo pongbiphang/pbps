@@ -1045,6 +1045,10 @@ fn constraints_query() -> String {
 /// catalog, so an expression key under anything but the database default
 /// (`100`) is reported rather than guessed at.
 ///
+/// Under GiST and GIN a default class that belongs to an extension is not
+/// reported as the default: it is written by name, as every other class of a
+/// package is (DEC-2448.10). A B-tree's stays unnamed, whoever provides it.
+///
 /// `key_classes` holds one entry per key, `''` for the default and
 /// `schema.name` otherwise, so the reader can accept exactly the classes the
 /// model holds and name every other one (DEC-1169.1). `key_collations` holds
@@ -1076,7 +1080,14 @@ fn indexes_query() -> String {
             am.amname AS method,
             COALESCE(ic.reloptions, '{{}}'::text[]) AS reloptions,
             (SELECT COALESCE(pg_catalog.json_agg(
-                      CASE WHEN i.indclass[k.n - 1] IS NOT DISTINCT FROM COALESCE(
+                      CASE WHEN am.amname IN ('gist', 'gin') AND EXISTS (
+                             SELECT 1 FROM pg_catalog.pg_depend d
+                              WHERE d.classid = 'pg_catalog.pg_opclass'::pg_catalog.regclass
+                                AND d.objid = i.indclass[k.n - 1]
+                                AND d.refclassid = 'pg_catalog.pg_extension'::pg_catalog.regclass
+                                AND d.deptype = 'e')
+                           THEN ocn.nspname || '.' || occ.opcname
+                           WHEN i.indclass[k.n - 1] IS NOT DISTINCT FROM COALESCE(
                              (SELECT oc.oid FROM pg_catalog.pg_opclass oc
                                WHERE oc.opcmethod = ic.relam AND oc.opcdefault
                                  AND oc.opcintype = col.coltype),
