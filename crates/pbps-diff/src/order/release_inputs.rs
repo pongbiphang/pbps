@@ -265,7 +265,7 @@ mod tests {
             consumers(&graph, 2, &[0].into())
         };
         assert_eq!(taken(Source::Fallback), [true, false]);
-        assert_eq!(taken(Source::AnyRemover), [true, false]);
+        assert_eq!(taken(Source::AnyRemover(0)), [true, false]);
         assert_eq!(taken(Source::Effect), [true, true]);
     }
 

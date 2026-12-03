@@ -54,7 +54,12 @@ pub enum Source {
     /// Which runs first is not known, so none of them is a requirement: a
     /// scheduler prefers all of them, gives up those that close a circle, and
     /// the replay judges that one ran (DEC-2993.13).
-    AnyRemover,
+    ///
+    /// The number is the requirement's place among its step's. The pins into
+    /// one step that carry it are one need: a scheduler gives up some of them,
+    /// never all. It travels in the source so that no pass which copies a
+    /// constraint can lose it.
+    AnyRemover(usize),
 }
 
 impl Source {
@@ -63,7 +68,7 @@ impl Source {
     /// only it can give them up. A [`Source::Guess`] stays as its caller
     /// weighs it.
     pub fn mandatory(self) -> bool {
-        !matches!(self, Self::Fallback | Self::AnyRemover)
+        !matches!(self, Self::Fallback | Self::AnyRemover(_))
     }
 
     /// Whether a stage that moves only some steps hands its scheduler an edge
@@ -620,7 +625,7 @@ pub(super) fn graph_indexed(
     };
     let none: Vec<usize> = Vec::new();
     for (b, fx) in effects.iter().enumerate() {
-        for requirement in &fx.requires {
+        for (need, requirement) in fx.requires.iter().enumerate() {
             let key = requirement.key();
             let creators = index.creators.get(key).unwrap_or(&none);
             // Once the first remover has run the object is gone, and any
@@ -658,7 +663,7 @@ pub(super) fn graph_indexed(
                         })
                         .collect();
                     if any.len() > 1 {
-                        return (any, Source::AnyRemover);
+                        return (any, Source::AnyRemover(need));
                     }
                 }
                 let first = all().min_by_key(|&i| operations[i].id());

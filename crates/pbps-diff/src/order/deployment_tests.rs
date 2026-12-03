@@ -644,7 +644,7 @@ fn a_partition_a_soft_edge_delays_takes_its_dependents() {
         };
         (at(&partition), at(&key))
     };
-    for source in [Source::Search, Source::AnyRemover] {
+    for source in [Source::Search, Source::AnyRemover(0)] {
         let (created, keyed) = ordered(source);
         assert!(created < keyed, "{source:?}: {created} {keyed}");
     }

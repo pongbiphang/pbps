@@ -176,7 +176,7 @@ mod tests {
             });
             g
         };
-        for soft in [Source::Fallback, Source::AnyRemover] {
+        for soft in [Source::Fallback, Source::AnyRemover(0)] {
             assert!(!joined(&with(soft), 2, 0, 1), "{soft:?}");
             // Against an edge that must hold, it makes no circle either.
             let mut g = with(soft);

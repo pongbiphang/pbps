@@ -294,9 +294,11 @@ pub(super) fn bind(
             source: edge.source,
             because: super::edges::Because::Declared,
         }));
-    // An edge that may give way still names a predecessor where nothing that
-    // must hold orders the pair the other way, as the scheduler will find.
-    // Pins first: the scheduler gives them up after the writers' id order.
+    // A lifetime leg, and then an edge that may give way, still names a
+    // predecessor where nothing taken before it orders the pair the other way,
+    // as the scheduler will find. The order is the reverse of what a scheduler
+    // gives up: legs, pins, then the writers' id order, so that a leg `B → A`
+    // keeps `A → B` out and names `B` first.
     let mut soft: Vec<_> = graph
         .edges
         .iter()
@@ -304,7 +306,8 @@ pub(super) fn bind(
         .cloned()
         .collect();
     soft.sort_by_key(|edge| std::cmp::Reverse(edge.source));
-    for mut edge in soft {
+    let legs: Vec<_> = graph.hints.iter().cloned().collect();
+    for mut edge in legs.into_iter().chain(soft) {
         let forward = super::commute::Direction::Forward;
         if !super::commute::reaches(&graph, ops.len(), edge.after, forward).contains(&edge.before) {
             edge.source = super::Source::Effect;

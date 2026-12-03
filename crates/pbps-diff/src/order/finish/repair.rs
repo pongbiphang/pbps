@@ -129,6 +129,8 @@ fn cycle<S>(plan: &PlanningPlan<S>, error: Refusal) -> FinishError {
             let after = label(plan, edge.after);
             if edge.source == Source::Declared {
                 format!("{before} must run before {after} because the plan declares a dependency")
+            } else if matches!(edge.source, Source::AnyRemover(_)) {
+                format!("{before} (or another remover) must run before {after}")
             } else {
                 format!("{before} must run before {after}")
             }

@@ -512,6 +512,112 @@ fn a_fallback_is_no_symbolic_predecessor() {
 }
 
 #[test]
+fn a_symbolic_predecessor_follows_a_lifetime_leg() {
+    use pbps_model::operation::{
+        Facet, Incarnation, Lifetime as Fact_, Resource, Version as Exact, symbolic::*,
+    };
+    let (_, _, fx, mut state) = fixture();
+    let Clause::Move(m) = &fx[0].symbolic[0] else {
+        panic!()
+    };
+    let parent = m.parent.clone();
+    let key = Key {
+        parent: parent.clone(),
+        property: Property::Address,
+    };
+    let value = |text: &str| {
+        Fact::Known(Value {
+            datum: Datum::Definition(text.into()),
+            bindings: Default::default(),
+            ownership: Ownership::Own,
+        })
+    };
+    state.cells.insert(
+        (parent.clone(), Property::Address),
+        Cell {
+            value: value("base"),
+            version: Version::Base,
+            origin: None,
+        },
+    );
+    let baseline = crate::order::Baseline::empty().with_symbolic(state);
+    let changes = ["a", "b", "c"].map(|name| {
+        PlannedChange::new(Change::Role(RoleChange::CreateRole {
+            uid: "r_aaaaaa".parse().unwrap(),
+            name: name.into(),
+        }))
+    });
+    let ops = Operations::of_plan(&changes, ModuleEdits::InPlace);
+    let object = ObjectKey::Table(parent);
+    let exact = |facet| Exact {
+        object: object.clone(),
+        facet,
+        incarnation: Incarnation::Final,
+    };
+    let (first, second) = (exact(Facet::Shape), exact(Facet::Definition));
+    // `a` and `b` write the same symbolic value, and with `shared` the same
+    // table too; `c` writes nothing.
+    let writers = |shared: bool, facts: [Vec<Fact_>; 3]| {
+        let mut effects: Vec<Effects> = facts
+            .into_iter()
+            .map(|lifetimes| Effects {
+                lifetimes,
+                ..Default::default()
+            })
+            .collect();
+        for (at, effect) in effects.iter_mut().take(2).enumerate() {
+            effect.symbolic = vec![Clause::Recurse(RecursiveWrite {
+                key: key.clone(),
+                input: Version::Base,
+                from: value("base"),
+                to: value(if at == 0 { "a" } else { "b" }),
+                scope: Scope::ParentOnly,
+                policy: WritePolicy::PreserveOwnership,
+                lifetime: Lifetime::Retain,
+            })];
+            if shared {
+                let table = Resource::Object(object.clone(), Incarnation::Base);
+                effect.rewrites.push(table);
+            }
+        }
+        effects
+    };
+    // The writer each of `a` and `b` reads from, by position.
+    let read = |mut effects: Vec<Effects>| {
+        bind(&ops, &mut effects, &baseline, &[]);
+        [0, 1].map(|at| {
+            let [Clause::Recurse(w)] = &effects[at].symbolic[..] else {
+                panic!()
+            };
+            (0..2).find(|&from| w.input == Version::After(ops.as_slice()[from].id()))
+        })
+    };
+    // `b` starts what `a` reads.
+    let direct = || {
+        [
+            vec![Fact_::Needs(first.clone())],
+            vec![Fact_::Starts(first.clone())],
+            vec![],
+        ]
+    };
+    // The same through `c`.
+    let through = [
+        vec![Fact_::Needs(second.clone())],
+        vec![Fact_::Starts(first.clone())],
+        vec![Fact_::Needs(first.clone()), Fact_::Starts(second.clone())],
+    ];
+    assert_eq!(read(writers(true, direct())), [Some(1), None]);
+    assert_eq!(read(writers(true, through)), [Some(1), None]);
+    // A leg names the predecessor where no edge between the two does.
+    assert_eq!(read(writers(false, direct())), [Some(1), None]);
+    // With no lifetime fact the ids chain them, and without a shared write
+    // nothing does.
+    let silent = || [vec![], vec![], vec![]];
+    assert_eq!(read(writers(true, silent())), [None, Some(0)]);
+    assert_eq!(read(writers(false, silent())), [None, None]);
+}
+
+#[test]
 fn logical_name_positions_survive_permutation_and_appended_input() {
     use pbps_model::operation::{Owners, Spelling};
     use pbps_model::plan_names::{At, PlanNames};

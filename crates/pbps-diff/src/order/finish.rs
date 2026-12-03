@@ -294,7 +294,7 @@ fn stated(source: Source) -> bool {
         | Source::Search => true,
         Source::Guess
         | Source::Fallback
-        | Source::AnyRemover
+        | Source::AnyRemover(_)
         | Source::Inferred
         | Source::Lexical => false,
     }
@@ -496,7 +496,8 @@ pub(super) fn check<S>(
     // No pin is a requirement, but a step ahead of every pin of one need has
     // none of the removers before it (DEC-2993.13).
     let pins = graph.edges.iter().filter(|edge| {
-        edge.source == Source::AnyRemover && !shadow::catalog_release_waits(ops, edge, stage)
+        matches!(edge.source, Source::AnyRemover(_))
+            && !shadow::catalog_release_waits(ops, edge, stage)
     });
     let unpinned = pins.clone().any(|pin| {
         pins.clone()
@@ -1724,10 +1725,126 @@ pub(crate) mod tests {
                     .count();
                 (pins, sealed)
             };
-            let soft = vec![(0, Source::AnyRemover), (1, Source::AnyRemover)];
+            let soft = vec![(0, Source::AnyRemover(0)), (1, Source::AnyRemover(0))];
             assert_eq!(sealed(true), (soft, 0), "{needs:?}");
             assert_eq!(sealed(false), (vec![(0, Source::Effect)], 1), "{needs:?}");
         }
+    }
+
+    /// `c` needs `app.input` gone and precedes `a`; `a` and `b` end it. `b`
+    /// needs `app.reader` gone; `a` and `x` end that. Only `x, b, c, a` runs.
+    #[test]
+    fn every_need_keeps_one_of_its_removers() {
+        let input = ObjectKey::Module("app.input".parse().unwrap());
+        let reader = ObjectKey::Module("app.reader".parse().unwrap());
+        let gate = ObjectKey::Module("app.gate".parse().unwrap());
+        let ends = |keys: &[&ObjectKey]| Effects {
+            removes: keys
+                .iter()
+                .map(|&key| Resource::Object(key.clone(), Incarnation::Base))
+                .collect(),
+            ..Default::default()
+        };
+        // Naming an object is what lets its writers' ids give way.
+        let names = |name: &str| {
+            Lifetime::Starts(Version {
+                facet: Facet::Shape,
+                ..view_version(name, Incarnation::Final)
+            })
+        };
+        let given = ["c", "b", "a", "x"];
+        let steps = |facts: bool| {
+            let mut c = Effects {
+                requires: vec![Requirement::Absent(input.clone())],
+                creates: vec![Resource::Object(gate.clone(), Incarnation::Final)],
+                ..Default::default()
+            };
+            let mut b = ends(&[&input]);
+            b.requires.push(Requirement::Absent(reader.clone()));
+            let mut a = ends(&[&input, &reader]);
+            a.requires.push(Requirement::Exists(gate.clone()));
+            if facts {
+                c.lifetimes.push(names("app.input"));
+                b.lifetimes.push(names("app.reader"));
+            }
+            vec![("c", c), ("b", b), ("a", a), ("x", ends(&[&reader]))]
+        };
+        let settled = |facts: bool| {
+            let effects: Vec<Effects> = steps(facts).into_iter().map(|step| step.1).collect();
+            let changes = views(&given);
+            let operations = Operations::of_plan(&changes.changes, ModuleEdits::InPlace);
+            let graph = crate::order::graph(
+                operations.as_slice(),
+                &effects,
+                &crate::order::Baseline::from_keys([input.clone(), reader.clone()]),
+                &Default::default(),
+                crate::order::Checks::ALL,
+            );
+            let schedule = Schedule::of_graph(&graph, operations.as_slice());
+            schedule.settle_raw(changes).map(|settled| settled.changes)
+        };
+        let finished = |facts: bool| {
+            let dialect = Stated {
+                steps: steps(facts),
+                ..Default::default()
+            };
+            dialect.finish(&given, Some(&Default::default()))
+        };
+        let valid = views(&["x", "b", "c", "a"]);
+        assert_eq!(settled(true).unwrap(), valid);
+        assert_eq!(finished(true).unwrap(), valid);
+        // With no lifetime fact the lowest ids are requirements: a circle.
+        let refused = settled(false).unwrap_err();
+        assert!(
+            matches!(refused, crate::order::Refusal::Cycle { .. }),
+            "{refused:?}"
+        );
+        let refused = finished(false).unwrap_err();
+        assert!(matches!(refused, FinishError::Cycle(_)), "{refused}");
+    }
+
+    #[test]
+    fn the_repair_names_a_need_no_order_meets() {
+        let key = ObjectKey::Module("app.input".parse().unwrap());
+        let gate = ObjectKey::Module("app.gate".parse().unwrap());
+        // Both removers of `app.input` follow the step that needs it gone.
+        let refusal = |facts: bool| {
+            let removes = Effects {
+                removes: vec![Resource::Object(key.clone(), Incarnation::Base)],
+                requires: vec![Requirement::Exists(gate.clone())],
+                ..Default::default()
+            };
+            let mut c = Effects {
+                requires: vec![Requirement::Absent(key.clone())],
+                creates: vec![Resource::Object(gate.clone(), Incarnation::Final)],
+                ..Default::default()
+            };
+            if facts {
+                c.lifetimes.push(Lifetime::Starts(Version {
+                    facet: Facet::Shape,
+                    ..view_version("app.input", Incarnation::Final)
+                }));
+            }
+            let dialect = Stated {
+                steps: vec![("a", removes.clone()), ("b", removes), ("c", c)],
+                ..Default::default()
+            };
+            let error = dialect.finish(&["c", "a", "b"], Some(&Default::default()));
+            let error = error.unwrap_err();
+            assert!(matches!(error, FinishError::Cycle(_)), "{error}");
+            error.to_string()
+        };
+        let told = refusal(true);
+        for name in ["app.a", "app.b"] {
+            assert!(told.contains(name), "{told}");
+        }
+        assert!(
+            told.contains("(or another remover) must run before"),
+            "{told}"
+        );
+        // With no lifetime fact the lowest id is simply required.
+        let told = refusal(false);
+        assert!(!told.contains("another remover"), "{told}");
     }
 
     #[test]
