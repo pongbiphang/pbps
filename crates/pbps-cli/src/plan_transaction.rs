@@ -133,15 +133,18 @@ mod tests {
     use super::*;
     use pbps_dialect::Dialect as _;
 
+    /// Fields drop in this order: the connection closes before its directory
+    /// is removed.
     struct File {
-        dir: std::path::PathBuf,
         conn: Conn,
+        _dir: Directory,
     }
 
-    impl Drop for File {
+    struct Directory(std::path::PathBuf);
+
+    impl Drop for Directory {
         fn drop(&mut self) {
-            // Best effort: the connection is still open on some platforms.
-            let _ = std::fs::remove_dir_all(&self.dir);
+            let _ = std::fs::remove_dir_all(&self.0);
         }
     }
 
@@ -152,7 +155,8 @@ mod tests {
             rand::random::<u128>()
         ));
         std::fs::create_dir_all(&dir).expect("a temporary directory");
-        let path = dir.join("test.db");
+        let dir = Directory(dir);
+        let path = dir.0.join("test.db");
         let mut conn = Conn::create(pbps_db::Driver::Sqlite, path.to_str().expect("UTF-8 path"))
             .expect("the file is created");
         run(async {
@@ -160,7 +164,7 @@ mod tests {
                 conn.execute(sql).await.expect(sql);
             }
         });
-        File { dir, conn }
+        File { conn, _dir: dir }
     }
 
     fn run<T>(future: impl std::future::Future<Output = T>) -> T {

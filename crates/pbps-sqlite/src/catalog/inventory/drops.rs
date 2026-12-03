@@ -28,11 +28,13 @@ enum DropOp<'a> {
     Table(&'a TableName),
     Column(&'a ColumnRef),
     Index(&'a TableName, &'a ObjectLocalName),
+    /// No statement does it in place; a table rebuild writes it.
+    NeedsRebuild(String),
     Refuse(String),
 }
 
 fn no_rebuild(what: impl Display) -> DropOp<'static> {
-    DropOp::Refuse(format!(
+    DropOp::NeedsRebuild(format!(
         "SQLite does not support {what} yet (needs table rebuild)"
     ))
 }
@@ -109,7 +111,7 @@ pub(super) fn inspected_tables(sources: &PhysicalSources<'_>) -> Vec<String> {
                 Source::Stored(s) => Some(s),
                 Source::Created { .. } | Source::Retired | Source::Unavailable => None,
             },
-            Some(DropOp::Table(_) | DropOp::Refuse(_)) | None => None,
+            Some(DropOp::Table(_) | DropOp::NeedsRebuild(_) | DropOp::Refuse(_)) | None => None,
         })
         .filter(|t| ident::same(&t.schema, crate::validate::SCHEMA))
         .map(|t| t.name)
@@ -192,15 +194,22 @@ pub fn drop_blockers(
     recorded: &Schema,
 ) -> Result<Vec<DropReport>, DbError> {
     let changes = sources.names().changes();
-    // A change a table rebuild performs drops nothing in place: the rebuild
-    // writes the table again, and its verdict says what no longer resolves
-    // (DEC-2950.25).
-    let part = |index| table_rebuild::head_of(changes, index).is_some();
-    let in_place = |index, change| drop_op(change).filter(|_| !part(index));
+    // A table rebuild writes what no statement can, so its part is not refused
+    // for that. A column or an index it leaves out is asked about as in place:
+    // a `SELECT *` view loses the column and still resolves, so the rebuild's
+    // verdict would pass it (DEC-2950.25).
+    let asked = |index, change| {
+        drop_op(change).filter(|op| {
+            !matches!(op, DropOp::NeedsRebuild(_))
+                || table_rebuild::head_of(changes, index).is_none()
+        })
+    };
     let mut has_inspect = false;
     for (index, p) in changes.iter().enumerate() {
-        match in_place(index, &p.change) {
-            Some(DropOp::Refuse(why)) => return Err(DbError::Refused(why)),
+        match asked(index, &p.change) {
+            Some(DropOp::Refuse(why) | DropOp::NeedsRebuild(why)) => {
+                return Err(DbError::Refused(why));
+            }
             Some(DropOp::Table(_) | DropOp::Column(_) | DropOp::Index(_, _)) => has_inspect = true,
             None => {}
         }
@@ -242,7 +251,7 @@ pub fn drop_blockers(
     };
     let mut reports = Vec::new();
     for (index, p) in changes.iter().enumerate() {
-        if let Some(op) = in_place(index, &p.change) {
+        if let Some(op) = asked(index, &p.change) {
             let (target, blocking) = state.check(index, op)?;
             reports.push(DropReport {
                 change_index: index,
@@ -298,7 +307,7 @@ impl<'a> State<'a> {
 
     fn check(&self, index: usize, op: DropOp<'_>) -> Result<(String, BTreeSet<String>), DbError> {
         match op {
-            DropOp::Refuse(why) => Err(DbError::Refused(why)),
+            DropOp::Refuse(why) | DropOp::NeedsRebuild(why) => Err(DbError::Refused(why)),
             DropOp::Table(name) => {
                 let label = format!("table {}", name.shown());
                 let blocking = match stored(

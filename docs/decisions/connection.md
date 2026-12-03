@@ -3103,6 +3103,15 @@ which reads the whole schema again): maintainer decision 2 of 2026-12-03, #2950
 comment 7371551282. It reports breakage that predates the plan, and misses a
 trigger on another table that writes into the changed one (measured).
 
+The verdict does not stand in for the drop blockers. A column or an index that a
+rebuild leaves out is asked about as one dropped in place, since a `SELECT *`
+view loses the column and still resolves. What a part is not refused for is only
+that SQLite has no statement for it (a retype, a primary key replaced, a unique
+constraint dropped), which the rebuild writes. The checks read the catalog as it
+is, so they still refuse a key column dropped with its key, and a unique index a
+foreign key needs replaced in the same rebuild; narrowing that is for the change
+that first plans a rebuild.
+
 Rejected: leaving the verdict to the rehearsal, which `--no-rehearse` turns off,
 and committing first, which cannot be undone. Not covered, and left to #3265:
 `new_since` compares a table's findings and not each key's.
