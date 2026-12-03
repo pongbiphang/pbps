@@ -47,6 +47,7 @@ mod index;
 pub(crate) mod module;
 mod refused;
 pub(crate) mod table;
+pub(crate) mod table_rebuild;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -206,6 +207,16 @@ pub(crate) fn emit(dialect: &Sqlite, change: &Change) -> Sql {
 /// One on a table the plan does not create is still the rebuild's.
 pub(crate) fn emit_at(dialect: &Sqlite, changes: &[PlannedChange], position: usize) -> Sql {
     let change = &changes[position].change;
+    // A rebuild and its parts are one set of statements (DEC-2950.24).
+    if table_rebuild::head_of(changes, position).is_some() {
+        return Ok(Vec::new());
+    }
+    if let Change::Table(TableChange::RebuildTable { .. }) = change {
+        let statements = table_rebuild::emit(changes, position)?;
+        kept_text(dialect, &statements)?;
+        return Ok(statements);
+    }
+    table_rebuild::outside(changes, position)?;
     if let Change::Constraint(ConstraintChange::AddForeignKey { table, .. }) = change
         && changes.iter().any(|planned| {
             matches!(&planned.change,

@@ -7,7 +7,7 @@ use pbps_model::{
 };
 
 use super::{Sql, closed, column, index, local, qualified, statement};
-use crate::validate::{self, SCHEMA, unsupported};
+use crate::validate::{self, SCHEMA, invalid, unsupported};
 use crate::{ident, names};
 
 pub(super) fn emit(change: &TableChange) -> Sql {
@@ -39,6 +39,10 @@ pub(super) fn emit(change: &TableChange) -> Sql {
             to,
             defaults,
         } => rename(uid, from, to, defaults),
+        // Its statements are those of the changes that follow it too.
+        TableChange::RebuildTable { .. } => Err(invalid(
+            "a table rebuild is emitted with its plan, not on its own".to_owned(),
+        )),
     }
 }
 
@@ -53,6 +57,20 @@ pub(crate) fn create(name: &TableName, table: &Table) -> Sql {
     if let Some(error) = validate::table(name, table).into_iter().next() {
         return Err(error);
     }
+    let mut first = body(name, table)?;
+    first.creates.push(Created::Table(name.clone()));
+    let mut out = vec![first];
+    for (index_name, def) in &table.indexes {
+        out.push(index::create(name, index_name, def)?);
+    }
+    Ok(out)
+}
+
+/// The `CREATE TABLE` statement under `name`, of a table already validated.
+pub(super) fn body(
+    name: &TableName,
+    table: &Table,
+) -> Result<pbps_dialect::Statement, pbps_dialect::DialectError> {
     let mut parts = Vec::new();
     for (column_name, def) in &table.columns {
         parts.push(column::definition(column_name, def)?);
@@ -77,13 +95,7 @@ pub(crate) fn create(name: &TableName, table: &Table) -> Sql {
         "\n)",
     ]
     .concat();
-    let mut first = statement(sql);
-    first.creates.push(Created::Table(name.clone()));
-    let mut out = vec![first];
-    for (index_name, def) in &table.indexes {
-        out.push(index::create(name, index_name, def)?);
-    }
-    Ok(out)
+    Ok(statement(sql))
 }
 
 fn names_list(columns: &[pbps_model::ColumnName]) -> Result<String, pbps_dialect::DialectError> {
@@ -174,7 +186,7 @@ fn foreign_key_clause(
 /// may start with the prefix (`validate`), so nothing this tool manages holds
 /// it. An object the declarations do not know of still can: SQLite then
 /// refuses the first statement, atomically.
-pub(super) fn intermediate(uid: &Uid, schema: &str) -> TableName {
+pub(crate) fn intermediate(uid: &Uid, schema: &str) -> TableName {
     TableName::new(schema, [names::RENAME_PREFIX, uid.as_str()].concat())
 }
 

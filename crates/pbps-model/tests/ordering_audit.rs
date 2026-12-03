@@ -691,6 +691,15 @@ mod effects_of_each_kind {
                 }),
             ),
             (
+                "RebuildTable",
+                Change::Table(TableChange::RebuildTable {
+                    uid: t.clone(),
+                    name: tn("t"),
+                    before: Box::new(w.schema.tables[&tn("t")].clone()),
+                    after: Box::new(w.after.tables[&tn("t")].clone()),
+                }),
+            ),
+            (
                 "AddColumn",
                 Change::Column(ColumnChange::AddColumn {
                     uid: uid(UidKind::Column, "t.z"),

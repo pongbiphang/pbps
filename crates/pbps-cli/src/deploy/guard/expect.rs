@@ -297,6 +297,8 @@ impl<'a> TableChanges<'a> {
                 // These families retain their legacy comparisons. Listing
                 // them makes a new change require an explicit table policy.
                 Change::Table(TableChange::CreateTable { .. })
+                // What a rebuild leaves is what its parts promise.
+                | Change::Table(TableChange::RebuildTable { .. })
                 | Change::Table(TableChange::DropTable { .. })
                 | Change::Partition(PartitionChange::DetachPartition { .. })
                 | Change::Partition(PartitionChange::AttachPartition { .. })

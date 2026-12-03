@@ -661,6 +661,11 @@ async fn run_statements(
     if statements.is_empty() {
         return Ok(());
     }
+    // Framed or not: a scratch run with foreign keys on is not what the plan's
+    // transaction would be.
+    if let Some(why) = crate::emission::unrunnable_rebuild(statements) {
+        return Err(Rejected::of(why));
+    }
     let framing = framed.and_then(|(dialect, zone, transactional)| {
         transactional.then(|| dialect.transaction_framing(zone))
     });
@@ -715,6 +720,61 @@ fn clear_row_security(schema: &mut Schema) {
     for table in schema.tables.values_mut() {
         table.row_security = Default::default();
         table.row_policies.clear();
+    }
+}
+
+#[cfg(test)]
+mod table_rebuild_tests {
+    use super::*;
+
+    #[test]
+    fn a_rehearsal_refuses_a_table_rebuild_framed_or_not() {
+        let dir = std::env::temp_dir().join(format!(
+            "pbps-rehearsal-rebuild-{}-{:032x}",
+            std::process::id(),
+            rand::random::<u128>()
+        ));
+        std::fs::create_dir_all(&dir).expect("a temporary directory");
+        let path = dir.join("test.db");
+        let mut conn = Conn::create(pbps_db::Driver::Sqlite, path.to_str().expect("UTF-8 path"))
+            .expect("the file is created");
+        crate::db::runtime().unwrap().block_on(async {
+            conn.execute("CREATE TABLE t (a)").await.expect("a table");
+            let mut statement = Statement::new("DROP TABLE main.t");
+            statement.rebuild = Some(pbps_dialect::RebuildCheck {
+                table: pbps_model::TableName::new("main", "t"),
+                columns: vec!["a".into()],
+                indexes: Vec::new(),
+                key_changes: false,
+                new_key: None,
+            });
+            let mut statements = [statement];
+            let failed =
+                |_: usize, _: &str, error: &pbps_db::DbError| anyhow::anyhow!(error.to_string());
+            let dialect = pbps_sqlite::dialect::Sqlite::default();
+            let zone = SessionZone::utc();
+            let framed = Some((&dialect as &dyn Dialect, &zone, true));
+            for framed in [None, framed] {
+                let refused = run_statements(&mut conn, &statements, framed, failed)
+                    .await
+                    .expect_err("refused");
+                assert!(
+                    refused
+                        .to_string()
+                        .contains("the table rebuild of `main.t` cannot run yet"),
+                    "{refused}"
+                );
+                conn.execute("SELECT a FROM t").await.expect("untouched");
+            }
+            // The same statement with no mark is the rehearsal's to run.
+            statements[0].rebuild = None;
+            run_statements(&mut conn, &statements, framed, failed)
+                .await
+                .expect("runs");
+            conn.execute("SELECT a FROM t").await.expect_err("dropped");
+        });
+        drop(conn);
+        std::fs::remove_dir_all(&dir).expect("removed");
     }
 }
 

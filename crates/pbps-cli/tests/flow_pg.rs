@@ -2831,7 +2831,8 @@ fn connected_cost_distinguishes_rewrites_scans_unknowns_and_risk() {
             | pbps_model::Change::Type(_)
             | pbps_model::Change::Search(_)
             | pbps_model::Change::Extension(_)
-            | pbps_model::Change::Table(pbps_model::TableChange::CreateTable { .. }) => {
+            | pbps_model::Change::Table(pbps_model::TableChange::CreateTable { .. })
+            | pbps_model::Change::Table(pbps_model::TableChange::RebuildTable { .. }) => {
                 assert_eq!(c["status"], "unavailable");
                 assert!(c["reason"].as_str().unwrap().contains("no measurement"));
                 checked += 1;

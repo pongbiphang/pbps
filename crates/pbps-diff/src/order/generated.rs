@@ -139,6 +139,9 @@ Change::Partition(PartitionChange::AnalyzeTableTree(a)) => TableUse { complete: 
         },
         // These need only an existing name or change recorded metadata.
         Change::Table(TableChange::RenameTable { .. })
+        // SQLite's alone, which has no function of a project's own to wait
+        // for; the parts state what the new shape brings.
+        | Change::Table(TableChange::RebuildTable { .. })
         | Change::TableProperty(TablePropertyChange::SetComment { .. })
         | Change::TableProperty(TablePropertyChange::SetReplicaIdentity { .. })
         | Change::TableProperty(TablePropertyChange::SetStorageParameters { .. })
@@ -1193,6 +1196,8 @@ fn gather(change: &Change, types: Types) -> Vec<&str> {
         | Change::Partition(PartitionChange::DetachPartition { .. })
         | Change::Partition(PartitionChange::AttachPartition { .. })
         | Change::Table(TableChange::RenameTable { .. })
+        // The texts of its new shape are those of its parts.
+        | Change::Table(TableChange::RebuildTable { .. })
         | Change::Column(ColumnChange::DropColumn { .. })
         | Change::Column(ColumnChange::RenameColumn { .. })
         | Change::Column(ColumnChange::AlterColumnNullability { .. })

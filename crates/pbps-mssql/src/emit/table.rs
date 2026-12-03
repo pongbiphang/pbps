@@ -37,5 +37,9 @@ pub(super) fn emit(table: &TableChange) -> Sql {
         TableChange::RenameTable {
             from, to, defaults, ..
         } => rename_table(from, to, defaults),
+        TableChange::RebuildTable { .. } => Err(DialectError::Unsupported {
+            dialect: crate::types::DIALECT,
+            feature: "a table rebuild, which is SQLite's".to_owned(),
+        }),
     }
 }

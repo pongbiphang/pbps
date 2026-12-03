@@ -241,6 +241,7 @@ pub async fn key_drop_blockers(
             }
             Change::Table(TableChange::DropTable { name, .. }) => (name, None),
             Change::Table(TableChange::CreateTable { .. })
+            | Change::Table(TableChange::RebuildTable { .. })
             | Change::Table(TableChange::RenameTable { .. })
             | Change::Column(_)
             | Change::TableProperty(_)

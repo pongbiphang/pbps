@@ -1026,6 +1026,9 @@ impl PlanEffects {
                 | PartitionChange::DetachPartition { .. }
                 | PartitionChange::AttachPartition { .. },
             )
+            // A table rebuild drops a relation and brings it back through a
+            // name of its own (item 8 of #2950).
+            | Change::Table(TableChange::RebuildTable { .. })
             // A computed column is SQL Server's, which supplies no facts. A
             // numbering change creates, renames or drops a sequence, a
             // relation in its schema's namespace that an unqualified relation

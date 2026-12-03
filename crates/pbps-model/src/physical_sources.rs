@@ -546,6 +546,7 @@ impl Build<'_, '_> {
         let excluded = match change {
             Change::Table(TableChange::CreateTable { uid, .. })
             | Change::Table(TableChange::DropTable { uid, .. })
+            | Change::Table(TableChange::RebuildTable { uid, .. })
             | Change::Partition(PartitionChange::AttachPartition { uid, .. })
             | Change::Partition(PartitionChange::DetachPartition { uid, .. }) => {
                 self.view.excluded.contains(uid)
@@ -568,7 +569,10 @@ impl Build<'_, '_> {
             Change::Partition(PartitionChange::RebuildPartitionedTable(_))
             | Change::Index(IndexChange::BuildPartitionedIndex(_))
             | Change::Partition(PartitionChange::CopyTableRows(_))
-            | Change::Partition(PartitionChange::AnalyzeTableTree(_)) => {}
+            | Change::Partition(PartitionChange::AnalyzeTableTree(_))
+            // Every row and column value is copied across: a read after the
+            // rebuild still finds what the column held before it.
+            | Change::Table(TableChange::RebuildTable { .. }) => {}
             Change::Table(TableChange::CreateTable { uid, table, .. }) => {
                 self.view
                     .table_births

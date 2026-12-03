@@ -277,6 +277,18 @@ impl<'a> IntoIterator for &'a LoweredPlan {
     }
 }
 
+/// Why these statements cannot run, if they rebuild a table: no executor opens
+/// the transaction with foreign keys off that a rebuild needs, and in any other
+/// its `DROP TABLE` deletes the rows that cascade from the table (DEC-2950.24).
+pub fn unrunnable_rebuild(statements: &[pbps_dialect::Statement]) -> Option<String> {
+    let rebuild = statements.iter().find_map(|s| s.rebuild.as_ref())?;
+    Some(format!(
+        "the table rebuild of `{}` cannot run yet: nothing here opens the transaction with \
+         foreign keys off that it needs. Nothing was changed.",
+        rebuild.table.shown()
+    ))
+}
+
 /// Counts the same private emission for review, without creating a lowered
 /// collection from an untrusted preview or pretending that it was admitted.
 pub fn statement_count(
@@ -284,9 +296,9 @@ pub fn statement_count(
     dialect: &dyn Dialect,
     mode: PlanMode,
 ) -> anyhow::Result<usize> {
-    changes.changes.iter().try_fold(0, |count, planned| {
+    (0..changes.changes.len()).try_fold(0, |count, position| {
         dialect
-            .statement_count(&planned.change, planned.strategy, mode)
+            .statement_count_in(&changes.changes, position, mode)
             .map(|next| count + next)
             .map_err(|error| anyhow::anyhow!("cannot render a change as SQL: {error}"))
     })
@@ -326,6 +338,34 @@ impl LoweredPlan {
         trusted: &std::collections::BTreeSet<pbps_model::RoleName>,
     ) -> anyhow::Result<BootstrapScript> {
         self.inner.bootstrap_script(schema, trusted)
+    }
+}
+
+#[cfg(test)]
+mod table_rebuild_tests {
+    use super::*;
+
+    #[test]
+    fn a_rebuilds_statements_are_counted_with_the_plan_it_stands_in() {
+        let mut table = pbps_model::Table::default();
+        table.columns.insert(
+            "a".into(),
+            pbps_model::Column::new("text".parse().expect("a type")),
+        );
+        let rebuild = pbps_model::PlannedChange::new(pbps_model::Change::Table(
+            pbps_model::TableChange::RebuildTable {
+                uid: "t_000001".parse().expect("a uid"),
+                name: pbps_model::TableName::new("main", "t"),
+                before: Box::new(table.clone()),
+                after: Box::new(table),
+            },
+        ));
+        let changes = pbps_model::ChangeSet {
+            changes: vec![rebuild],
+        };
+        let dialect = pbps_sqlite::dialect::Sqlite::default();
+        let counted = statement_count(&changes, &dialect, PlanMode::Transactional);
+        assert_eq!(counted.expect("counted"), 6);
     }
 }
 

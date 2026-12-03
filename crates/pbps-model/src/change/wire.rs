@@ -20,7 +20,7 @@ use std::borrow::Cow;
 /// it. One table for both: the names to list and the enum to ask. A kind added to
 /// a family enum needs its row here, and `the_ops_are_the_kinds_of_the_family_enums`
 /// fails until it has one.
-const OPS: [(&str, ChangeFamily); 70] = [
+const OPS: [(&str, ChangeFamily); 71] = [
     ("rebuild_partitioned_table", ChangeFamily::Partitions),
     ("copy_table_rows", ChangeFamily::Partitions),
     ("analyze_table_tree", ChangeFamily::Partitions),
@@ -46,6 +46,7 @@ const OPS: [(&str, ChangeFamily); 70] = [
     ("detach_partition", ChangeFamily::Partitions),
     ("attach_partition", ChangeFamily::Partitions),
     ("rename_table", ChangeFamily::Tables),
+    ("rebuild_table", ChangeFamily::Tables),
     ("add_column", ChangeFamily::Columns),
     ("drop_column", ChangeFamily::Columns),
     ("rename_column", ChangeFamily::Columns),

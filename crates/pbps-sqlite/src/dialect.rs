@@ -288,6 +288,11 @@ impl Dialect for Sqlite {
         change: &Change,
         _strategy: Strategy,
     ) -> Result<Vec<TableName>, DialectError> {
+        // A rebuild is not emitted on its own, and the name it takes is its
+        // table's identity's.
+        if let Change::Table(pbps_model::TableChange::RebuildTable { uid, name, .. }) = change {
+            return Ok(vec![emit::table::intermediate(uid, &name.schema)]);
+        }
         Ok(pbps_dialect::lower::intermediate_tables(&emit::emit(
             self, change,
         )?))
@@ -308,6 +313,25 @@ impl Dialect for Sqlite {
             return Ok(0);
         }
         emit::emit(self, change).map(|statements| statements.len())
+    }
+
+    fn statement_count_in(
+        &self,
+        changes: &[pbps_model::PlannedChange],
+        position: usize,
+        mode: pbps_model::PlanMode,
+    ) -> Result<usize, DialectError> {
+        if emit::table_rebuild::head_of(changes, position).is_some() {
+            return Ok(0);
+        }
+        if matches!(
+            changes[position].change,
+            Change::Table(pbps_model::TableChange::RebuildTable { .. })
+        ) {
+            return emit::emit_at(self, changes, position).map(|statements| statements.len());
+        }
+        let planned = &changes[position];
+        self.statement_count(&planned.change, planned.strategy, mode)
     }
 }
 
@@ -339,12 +363,27 @@ impl Sqlite {
     ) -> Result<Vec<Statement>, DialectError> {
         let changes = &pbps_dialect::PlanPayload::changes(plan).changes;
         let planned = &changes[position];
-        pbps_dialect::drop_requirements::emit(
-            planned.drop_guard.as_ref(),
-            mode,
-            types::DIALECT,
-            || emit::emit_at(self, changes, position),
-        )
+        let rebuild = matches!(
+            planned.change,
+            Change::Table(pbps_model::TableChange::RebuildTable { .. })
+        );
+        if rebuild && mode == pbps_model::PlanMode::Staged {
+            return Err(crate::validate::invalid(
+                "a table rebuild requires a transactional plan; --staged is unsupported".to_owned(),
+            ));
+        }
+        // A part of a rebuild runs no statement, so its row requirement is
+        // checked before the rebuild's first.
+        let guard = if emit::table_rebuild::head_of(changes, position).is_some() {
+            None
+        } else if rebuild {
+            emit::table_rebuild::guard(changes, position)?
+        } else {
+            planned.drop_guard.clone()
+        };
+        pbps_dialect::drop_requirements::emit(guard.as_ref(), mode, types::DIALECT, || {
+            emit::emit_at(self, changes, position)
+        })
     }
 }
 

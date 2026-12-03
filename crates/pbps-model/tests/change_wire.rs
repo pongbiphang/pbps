@@ -40,6 +40,7 @@ const OPS: &[&str] = &[
     "detach_partition",
     "attach_partition",
     "rename_table",
+    "rebuild_table",
     "add_column",
     "drop_column",
     "rename_column",
@@ -97,6 +98,11 @@ fn ops_listed() -> String {
 /// (what it is, input, what `PlannedChange` and `Change` write back, which is the
 /// same flat object). A change that has no extras is written without them.
 const ACCEPTED: &[(&str, &str, &str)] = &[
+    (
+        r"a table rebuild",
+        r#"{"op":"rebuild_table","uid":"t_aaaaaa","name":"main.t","before":{"columns":{"id":{"type":"integer","nullable":false}}},"after":{"columns":{"id":{"type":"integer","nullable":true}}}}"#,
+        r#"{"op":"rebuild_table","uid":"t_aaaaaa","name":"main.t","before":{"columns":{"id":{"type":"integer","nullable":false}}},"after":{"columns":{"id":{"type":"integer","nullable":true}}}}"#,
+    ),
     (
         r"ext create",
         r#"{"op":"create_extension","uid":"e_aaaaaa","name":"citext","definition":{"schema":"public","version":"1.6"}}"#,
@@ -205,7 +211,7 @@ const REFUSED: &[(&str, &str, &str, &str)] = &[
     (
         r"planned ext create bad risk",
         r#"{"op":"create_extension","uid":"e_aaaaaa","name":"citext","definition":{"schema":"public","version":"1.6"},"risks":["nope"]}"#,
-        r"unknown variant `nope`, expected one of `rename`, `destructive`, `narrowing`, `not-null`, `constraint`, `data-update`, `data-delete`, `revoke`, `grant-widen`, `numbering`, `row-security`, `type-rebuild`, `extension-code`, `stale-results` at line 1 column 122",
+        r"unknown variant `nope`, expected one of `rename`, `destructive`, `narrowing`, `not-null`, `constraint`, `data-update`, `data-delete`, `revoke`, `grant-widen`, `numbering`, `row-security`, `type-rebuild`, `extension-code`, `stale-results`, `table-rebuild` at line 1 column 122",
         r"unknown field `risks`, expected one of `uid`, `name`, `definition`, `requires`",
     ),
     (

@@ -710,6 +710,40 @@ fn a_loosening_that_sets_a_default_waits_for_the_label_changes() {
 }
 
 #[test]
+fn a_table_rebuild_runs_after_the_renames_and_before_a_table_is_dropped() {
+    let name: pbps_model::TableName = "main.t".parse().unwrap();
+    let uid: pbps_model::Uid = "t_000001".parse().unwrap();
+    let rebuild = Change::Table(TableChange::RebuildTable {
+        uid: uid.clone(),
+        name: name.clone(),
+        before: Box::default(),
+        after: Box::default(),
+    });
+    let renamed = Change::Table(TableChange::RenameTable {
+        uid: uid.clone(),
+        from: "main.was".parse().unwrap(),
+        to: name.clone(),
+        defaults: vec![],
+    });
+    let renamed_column = Change::Column(ColumnChange::RenameColumn {
+        uid: "c_000001".parse().unwrap(),
+        table: name.clone(),
+        from: "was".into(),
+        to: "a".into(),
+        table_was: None,
+    });
+    let dropped = Change::Table(TableChange::DropTable {
+        uid,
+        name: "main.parent".parse().unwrap(),
+        detach_from: None,
+    });
+    assert!(order_key(&renamed) < order_key(&rebuild));
+    assert!(order_key(&renamed_column) < order_key(&rebuild));
+    // The rebuild may be what takes away a key that names the dropped table.
+    assert!(order_key(&rebuild) < order_key(&dropped));
+}
+
+#[test]
 fn row_security_creation_is_explicit_and_unchanged_standing_policies_are_noops() {
     let plain = schema_of("app.t", table(&[("id", Column::new(ty("integer")))]));
     for enabled in [false, true] {

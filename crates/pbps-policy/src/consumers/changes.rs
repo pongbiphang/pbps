@@ -189,6 +189,8 @@ pub(super) fn classify(
         }
         Change::Table(TableChange::DropTable { .. })
         | Change::Table(TableChange::RenameTable { .. }) => hit.then_some(B),
+        // The table keeps its name and its parts answer for its shape.
+        Change::Table(TableChange::RebuildTable { .. }) => None,
         Change::Partition(PartitionChange::DetachPartition { parent, .. })
         | Change::Partition(PartitionChange::AttachPartition { parent, .. }) => write(
             hit || sides

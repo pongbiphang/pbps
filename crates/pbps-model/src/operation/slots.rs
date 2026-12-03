@@ -365,7 +365,9 @@ pub fn names(
         }
         Change::Partition(PartitionChange::RebuildPartitionedTable(_))
         | Change::Partition(PartitionChange::CopyTableRows(_))
-        | Change::Partition(PartitionChange::AnalyzeTableTree(_)) => {}
+        | Change::Partition(PartitionChange::AnalyzeTableTree(_))
+        // The names a rebuilt table ends up with are claimed by its parts.
+        | Change::Table(TableChange::RebuildTable { .. }) => {}
         Change::Type(TypeChange::CreateType { uid, name, .. }) => {
             nx.claim(type_address(name), ObjectKey::Type(Recorded(uid.clone())))
         }

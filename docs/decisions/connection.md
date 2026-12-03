@@ -2985,3 +2985,55 @@ rejected: it would be a second implementation of the same question, and
 
 A limit of `new_since`: orphaned rows are compared by their count for each key,
 not by which rows they are.
+
+<a id="dec-2950-24"></a>
+
+**DEC-2950.24. A SQLite table rebuild is one change that writes every statement, followed by the changes it performs, which write none; nothing runs it yet (#2950).**
+`TableChange::RebuildTable` carries the table as it stands and as it is declared,
+under its own risk class `table-rebuild`. The column, constraint and index
+changes it performs stay changes: they are its parts, the changes of that table
+a rebuild can perform that follow it with nothing between. Membership is
+positional, with no marker on the wire. Policy, reports, probes, declared forms,
+the read-back guard, plan names and drop requirements keep matching them, and
+their own risk classes stand. A change of a rebuilt table a rebuild can perform
+that stands anywhere else is refused by the emitter, as is a table rebuilt twice
+in one plan. A rename is no part: it runs before, and the copy finds the values
+under the new name.
+
+Folding the changes into the rebuild's own payload was rejected. Every consumer
+that matches a change would stop seeing them, and one that misses does so
+silently; a miss here is a refusal.
+
+The parts must make the whole difference: applied to `before` they must give
+`after`, descriptions aside, or the emitter refuses. Otherwise the statements
+could do what no risk class named. One function says both whether a change is a
+part and what it does to the table, so the two cannot disagree.
+
+The statements are: create under the intermediate name, copy, drop, rename,
+create the declared indexes. `legacy_alter_table` is on around the rename:
+without it SQLite reads the schema's views and triggers again at the rename, and
+one that names the dropped table fails it. A part counts no statement and its
+rebuild counts them all, and the parts' drop requirements are checked before the
+rebuild's first statement. A rebuild is refused on a staged plan and in a
+standalone SQL export.
+
+The statements need a transaction with foreign keys off: with them on, the
+`DROP TABLE` deletes the rows that cascade from the table. The first statement is
+marked for that, with what the database has to be asked beforehand. No executor
+opens such a transaction yet, so apply and both rehearsals refuse a marked plan
+by name, before anything runs. The differ makes no such change yet.
+
+<a id="dec-2950-28"></a>
+
+**DEC-2950.28. A rebuilt table keeps its columns in the database's order and each row its rowid (#2950).**
+The columns that stay are written in the order the database holds them, and the
+added ones follow in the declaration's, whatever order the declaration gives the
+rest (maintainer decision 1 of 2026-12-03, #2950 comment 7371551282): column
+order is no part of the model's equality, so a rebuild does not move what no one
+asked to move.
+
+Each row keeps its rowid. Where the new primary key is the rowid (an
+`integer` key of one column), the copy lists that column and not the rowid, which
+would give one value twice. Otherwise it lists the first of `rowid`, `_rowid_`
+and `oid` that no column of either table takes, written bare, and is refused
+where all three are taken: the rows would be numbered anew without a word.

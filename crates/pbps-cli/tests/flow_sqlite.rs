@@ -1424,6 +1424,113 @@ primary_key: [id]
     assert!(!plan_file.exists(), "refused plan must not be written");
 }
 
+/// Nothing plans a rebuild yet, so the plan is written by hand: the one that
+/// adds a column, with a rebuild put before it, which makes the addition its
+/// part.
+#[test]
+fn a_saved_plan_that_rebuilds_a_table_is_refused_by_name_before_anything_runs() {
+    use pbps_model::{Change, ColumnChange, PlannedChange, Table, TableChange};
+    let p = SqliteProject::new("rebuild-unrunnable");
+    p.bootstrap_starter();
+    p.write_schema(
+        "main.items.yml",
+        &ITEMS_TABLE.replace(
+            "primary_key: [id]\n",
+            "  note:\n    type: text\nprimary_key: [id]\n",
+        ),
+    );
+    assert_eq!(code(&p.pbps(&["plan"])), 0);
+    let (plan_file, _) = planned(&p, "note.plan.json", &[]);
+    let saved: pbps_model::SavedPlan =
+        serde_json::from_str(&std::fs::read_to_string(&plan_file).unwrap()).unwrap();
+    let [added] = &saved.changes.changes[..] else {
+        panic!("one change: {:?}", saved.changes);
+    };
+    let Change::Column(ColumnChange::AddColumn {
+        table,
+        name,
+        column,
+        ..
+    }) = &added.change
+    else {
+        panic!("an added column: {added:?}");
+    };
+    let uid = saved
+        .ids
+        .tables
+        .iter()
+        .find_map(|(uid, held)| (held == table).then(|| uid.clone()))
+        .expect("the table's identity");
+    let mut before = Table::default();
+    before.columns.insert("id".into(), (**column).clone());
+    let rebuild = |after: &Table| {
+        PlannedChange::new(Change::Table(TableChange::RebuildTable {
+            uid: uid.clone(),
+            name: table.clone(),
+            before: Box::new(before.clone()),
+            after: Box::new(after.clone()),
+        }))
+    };
+    let mut after = before.clone();
+    after.columns.insert(name.clone(), (**column).clone());
+    let apply = |plan: &pbps_model::SavedPlan, extra: &[&str]| {
+        let path = p.dir.join("edited.plan.json");
+        std::fs::write(&path, serde_json::to_string_pretty(plan).unwrap()).unwrap();
+        let checksum = plan_checksum(&path);
+        let mut args = vec![
+            "apply",
+            "--db",
+            p.db_str(),
+            "--plan",
+            path.to_str().unwrap(),
+            "--checksum",
+            &checksum,
+        ];
+        args.extend_from_slice(extra);
+        p.pbps(&args)
+    };
+    let untouched = |said: &Output| {
+        assert_ne!(code(said), 0, "{}", stdout(said));
+        assert_eq!(
+            names(&p.db, "SELECT name FROM pragma_table_info('items')"),
+            ["id", "name"]
+        );
+    };
+
+    let mut transactional = saved.clone();
+    transactional.changes.changes.insert(0, rebuild(&after));
+    // The gate comes first: a rebuild is a risk of its own.
+    let unapproved = apply(&transactional, &[]);
+    untouched(&unapproved);
+    assert!(
+        stderr(&unapproved).contains("table-rebuild"),
+        "{}",
+        stderr(&unapproved)
+    );
+    let refused = apply(&transactional, &["--allow", "table-rebuild"]);
+    untouched(&refused);
+    assert!(
+        stderr(&refused).contains("the table rebuild of `main.items` cannot run yet"),
+        "{}",
+        stderr(&refused)
+    );
+
+    let mut staged = saved.clone();
+    staged.mode = pbps_model::PlanMode::Staged;
+    staged.changes.changes = vec![rebuild(&before)];
+    let refused = apply(&staged, &["--allow", "table-rebuild", "--staged"]);
+    untouched(&refused);
+    assert!(
+        stderr(&refused).contains("a table rebuild requires a transactional plan"),
+        "{}",
+        stderr(&refused)
+    );
+
+    // Without the rebuild the plan is the one that was written, and applies.
+    let applied = apply(&saved, &[]);
+    assert_eq!(code(&applied), 0, "{}", stderr(&applied));
+}
+
 #[test]
 fn server_only_commands_and_flags_refuse_by_name_on_sqlite() {
     let p = SqliteProject::new("server-only");
