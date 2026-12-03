@@ -46,6 +46,7 @@ use super::facts::{Col, Facts, agree, agree_index};
 use super::text::{self, Constraint, Kind, Marker, Place, Reaction, TableText, Target};
 use super::{RawCatalog, RawTable, RawTrigger};
 use crate::emit::closed;
+use crate::rebuild::{Object, Reason, Unrestatable};
 use crate::{ident, lexis, names, types, validate};
 
 /// A table that can be read: its text, its facts and its column types.
@@ -374,6 +375,7 @@ fn build(
     p: &Parsed<'_>,
     by_name: &BTreeMap<&str, &Parsed<'_>>,
     raw: &RawCatalog,
+    dropped: &mut Dropped,
 ) -> Vec<String> {
     let (name, facts, text) = (&p.raw.name, &p.raw.facts, &p.text);
     let mut table = Table::default();
@@ -511,7 +513,10 @@ fn build(
                 Ok(fk) => {
                     table.foreign_keys.insert(local, fk);
                 }
-                Err(why) => note(pulled, name, format!("{} is left out: {why}", label(c))),
+                Err(why) => {
+                    note(pulled, name, format!("{} is left out: {why}", label(c)));
+                    dropped.push(lost_constraint(name, "foreign key", c.name.as_deref(), why));
+                }
             },
             _ => {}
         }
@@ -568,8 +573,11 @@ fn asked_as(local: &ObjectLocalName) -> ObjectLocalName {
 /// names a column twice, a foreign key whose two sides differ in length or
 /// whose parent columns are not a key that is read. SQLite takes all of these;
 /// a declaration may say none, and a schema read is one a plan starts from.
-/// Returns the names left out.
-fn declarable(pulled: &mut Pulled) -> BTreeSet<(TableName, ObjectLocalName)> {
+/// Returns the names left out, and adds each constraint among them to `dropped`.
+fn declarable(
+    pulled: &mut Pulled,
+    dropped: &mut Dropped,
+) -> BTreeSet<(TableName, ObjectLocalName)> {
     let mut gone = BTreeSet::new();
     let mut notes: Vec<(TableName, String)> = Vec::new();
     let first = |found: Vec<pbps_dialect::DialectError>| found.first().map(ToString::to_string);
@@ -587,6 +595,7 @@ fn declarable(pulled: &mut Pulled) -> BTreeSet<(TableName, ObjectLocalName)> {
         {
             table.primary_key = None;
             notes.push((name.clone(), format!("the primary key is left out: {why}")));
+            dropped.push(lost_constraint(&name.name, "primary key", None, why));
         }
         let mut out: Vec<(&'static str, ObjectLocalName, String)> = Vec::new();
         for (local, unique) in &table.unique {
@@ -620,6 +629,10 @@ fn declarable(pulled: &mut Pulled) -> BTreeSet<(TableName, ObjectLocalName)> {
                 name.clone(),
                 format!("the {kind} `{}` is left out: {why}", local.shown()),
             ));
+            // An index is not the table's text: it is made again from its own.
+            if kind != "index" {
+                dropped.push(lost_constraint(&name.name, kind, Some(local.raw()), why));
+            }
             gone.insert((name.clone(), local));
         }
     }
@@ -652,12 +665,42 @@ fn declarable(pulled: &mut Pulled) -> BTreeSet<(TableName, ObjectLocalName)> {
             name.clone(),
             format!("the foreign key `{}` is left out: {why}", local.shown()),
         ));
+        dropped.push(lost_constraint(
+            &name.name,
+            "foreign key",
+            Some(local.raw()),
+            why,
+        ));
         gone.insert((name, local));
     }
     for (name, detail) in notes {
         note(pulled, &name.name, detail);
     }
     gone
+}
+
+/// A constraint the read leaves out for a reason no [`Marker`] says, under the
+/// table's name. A name this tool gave is not one the file has.
+fn lost_constraint(
+    table: &str,
+    kind: &'static str,
+    name: Option<&str>,
+    why: String,
+) -> (String, Unrestatable) {
+    let object = Object::Constraint {
+        kind,
+        name: name.filter(|n| !names::is_synthetic(n)).map(str::to_owned),
+        on: String::new(),
+    };
+    let reason = Reason::LeftOut(why);
+    (table.to_owned(), Unrestatable { object, reason })
+}
+
+/// A table that is not read at all.
+fn unread(table: &str, why: &str) -> (String, Unrestatable) {
+    let object = Object::Table(table.to_owned());
+    let reason = Reason::NotRead(why.to_owned());
+    (table.to_owned(), Unrestatable { object, reason })
 }
 
 /// Why an index or a view cannot be declared under `name`, if it cannot: the
@@ -728,7 +771,17 @@ fn unmanaged(pulled: &mut Pulled, kind: &'static str, target: LimitationTarget, 
 
 /// Turns one read into a [`Pulled`].
 pub(crate) fn assemble(raw: &RawCatalog) -> Pulled {
+    assemble_with_left_out(raw).0
+}
+
+/// What a read leaves out of the table named, beside the warning, for a caller
+/// that must name what it would lose ([`crate::rebuild`]).
+pub(crate) type Dropped = Vec<(String, Unrestatable)>;
+
+/// [`assemble`], and the tables and constraints it left out.
+pub(crate) fn assemble_with_left_out(raw: &RawCatalog) -> (Pulled, Dropped) {
     let mut pulled = Pulled::default();
+    let mut dropped = Vec::new();
     for name in &raw.attached {
         pulled.warnings.push(format!(
             "the connection has a database attached as `{}`; only `main` is read",
@@ -759,22 +812,24 @@ pub(crate) fn assemble(raw: &RawCatalog) -> Pulled {
             Ok(p) => {
                 readable.insert(t.name.as_str(), p);
             }
-            Err(why) => refuse(&mut pulled, &t.name, &why),
+            Err(why) => {
+                refuse(&mut pulled, &t.name, &why);
+                dropped.push(unread(&t.name, &why));
+            }
         }
     }
     for name in &raw.virtuals {
-        refuse(
-            &mut pulled,
-            name,
-            "it is a virtual table, which the model has no kind for",
-        );
+        let why = "it is a virtual table, which the model has no kind for";
+        refuse(&mut pulled, name, why);
+        dropped.push(unread(name, why));
     }
     let by_name: BTreeMap<&str, &Parsed<'_>> = readable.iter().map(|(k, v)| (*k, v)).collect();
     let mut given: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     for p in readable.values() {
-        given.insert(p.raw.name.as_str(), build(&mut pulled, p, &by_name, raw));
+        let unnamed = build(&mut pulled, p, &by_name, raw, &mut dropped);
+        given.insert(p.raw.name.as_str(), unnamed);
     }
-    let gone = declarable(&mut pulled);
+    let gone = declarable(&mut pulled, &mut dropped);
     for (name, mut list) in given {
         list.retain(|n| !gone.contains(&(name_of(name), ObjectLocalName::new(n))));
         if list.is_empty() {
@@ -844,7 +899,7 @@ pub(crate) fn assemble(raw: &RawCatalog) -> Pulled {
     for t in &raw.triggers {
         trigger(&mut pulled, t);
     }
-    pulled
+    (pulled, dropped)
 }
 
 /// The table or view read under the name `name` (ASCII case folded), spelt as

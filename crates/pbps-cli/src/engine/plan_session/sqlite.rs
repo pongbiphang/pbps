@@ -666,19 +666,18 @@ impl PlanSession for Sqlite {
                     .remedy("fix the declarations or the plan; nothing was written"),
             )));
         }
-        let after = sq::resolution(sqlite_conn(&mut scratch)?)?;
-        let renamed = sq::Renamed::of(plan.ordered.changes());
-        for line in before.failing() {
+        let compared = sq::compare(sqlite_conn(&mut scratch)?, &before, plan.ordered.changes())?;
+        for line in compared.already {
             on_note(format!(
                 "pre-existing unresolved object on scratch copy: {line}"
             ));
         }
-        for line in after.not_compared(&before, &renamed) {
+        for line in compared.not_compared {
             on_note(format!(
                 "unresolved object on scratch copy (could not be asked before the plan): {line}"
             ));
         }
-        let broken = after.new_since(&before, &renamed);
+        let broken = compared.broken;
         if !broken.is_empty() {
             let msg = format!(
                 "the plan leaves objects that no longer resolve on the scratch copy:\n  {}",

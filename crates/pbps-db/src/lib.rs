@@ -952,6 +952,16 @@ impl Conn {
         }
     }
 
+    /// Opens a SQLite transaction with foreign key enforcement off, held by a
+    /// guard that restores it on every way out (DEC-2950.22). Refused on a
+    /// server engine.
+    pub fn begin_without_foreign_keys(
+        &mut self,
+        framing: &TransactionFraming,
+    ) -> Result<sqlite::ForeignKeysOff<'_>, DbError> {
+        sqlite::ForeignKeysOff::begin(self, framing)
+    }
+
     pub async fn commit(&mut self, framing: &TransactionFraming) -> Result<(), DbError> {
         match self {
             Conn::Sqlite(c) => c.commit(framing),

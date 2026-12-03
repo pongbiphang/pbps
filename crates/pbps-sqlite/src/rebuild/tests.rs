@@ -1,0 +1,231 @@
+//! What a rebuild could not restate, asked of real SQLite databases.
+
+use pbps_db::sqlite::{Connection, OpenMode};
+
+use super::{Object, Reason, Unrestatable, unrestatable};
+use crate::catalog::text::qualifies;
+use crate::tests::{Fresh, refusal};
+
+fn database(sql: &str) -> Fresh {
+    let mut db = Fresh::memory();
+    db.connection()
+        .execute_batch(sql)
+        .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    db
+}
+
+fn asked(db: &mut Fresh, table: &str) -> Vec<Unrestatable> {
+    unrestatable(db.connection(), table)
+        .expect("reads")
+        .expect("the table is there")
+}
+
+fn column(name: &str) -> Object {
+    Object::Column(name.to_owned())
+}
+
+fn constraint(kind: &'static str, name: Option<&str>, on: &str) -> Object {
+    Object::Constraint {
+        kind,
+        name: name.map(str::to_owned),
+        on: on.to_owned(),
+    }
+}
+
+#[test]
+fn each_feature_the_model_cannot_hold_is_named_with_its_object() {
+    use Reason::*;
+    let table = || Object::Table("t".to_owned());
+    let key = |on| constraint("unique constraint", None, on);
+    let foreign = || constraint("foreign key", None, "p");
+    let child = |clause: &str| {
+        format!(
+            "CREATE TABLE p(id integer PRIMARY KEY); \
+             CREATE TABLE t(p integer REFERENCES p(id) {clause})"
+        )
+    };
+    let own = str::to_owned;
+    let cases: Vec<(String, Vec<(Object, Reason)>)> = vec![
+        (
+            own("CREATE TABLE t(a integer) STRICT"),
+            vec![(table(), Strict)],
+        ),
+        (
+            own("CREATE TABLE t(a integer PRIMARY KEY, b text) WITHOUT ROWID"),
+            vec![(table(), WithoutRowid)],
+        ),
+        (
+            own("CREATE TABLE t(id integer PRIMARY KEY AUTOINCREMENT)"),
+            vec![(constraint("primary key", None, "id"), Autoincrement)],
+        ),
+        (
+            own("CREATE TABLE t(a text COLLATE NOCASE)"),
+            vec![(column("a"), Collation)],
+        ),
+        (
+            own("CREATE TABLE t(a integer, b integer GENERATED ALWAYS AS (a + 1) VIRTUAL)"),
+            vec![(column("b"), Generated)],
+        ),
+        (
+            own("CREATE TABLE t(a text, UNIQUE (a COLLATE NOCASE))"),
+            vec![(key("a"), KeyCollation)],
+        ),
+        (
+            own("CREATE TABLE t(a text, UNIQUE (a DESC))"),
+            vec![(key("a"), KeyDirection)],
+        ),
+        (
+            own("CREATE TABLE t(a text UNIQUE ON CONFLICT REPLACE)"),
+            vec![(key("a"), ConflictClause)],
+        ),
+        (
+            own("CREATE TABLE t(a text NOT NULL ON CONFLICT IGNORE)"),
+            vec![(constraint("column constraint", None, "a"), ConflictClause)],
+        ),
+        (child("DEFERRABLE"), vec![(foreign(), Deferrable)]),
+        (
+            child("DEFERRABLE INITIALLY DEFERRED"),
+            vec![(foreign(), Deferrable), (foreign(), Initially)],
+        ),
+        (child("MATCH FULL"), vec![(foreign(), Match)]),
+        (
+            own("CREATE TABLE t(a integer CONSTRAINT positive CHECK (t.a > 0))"),
+            vec![(
+                constraint("check", Some("positive"), "t.a > 0"),
+                QualifiedCheck,
+            )],
+        ),
+    ];
+    for (sql, expected) in cases {
+        let expected: Vec<Unrestatable> = expected
+            .into_iter()
+            .map(|(object, reason)| Unrestatable { object, reason })
+            .collect();
+        // Asked in another case, as SQLite compares names.
+        assert_eq!(asked(&mut database(&sql), "T"), expected, "{sql}");
+    }
+}
+
+#[test]
+fn a_constraint_the_reader_leaves_out_is_named() {
+    for (sql, kind, name) in [
+        (
+            "CREATE TABLE p(a integer); \
+             CREATE TABLE t(x integer, CONSTRAINT f FOREIGN KEY (x) REFERENCES p)",
+            "foreign key",
+            Some("f"),
+        ),
+        // Unnamed in the file: the name the reader gave it is not reported.
+        (
+            "CREATE TABLE p(a integer); CREATE TABLE t(x integer REFERENCES p(a))",
+            "foreign key",
+            None,
+        ),
+        (
+            "CREATE TABLE t(a integer, CONSTRAINT u UNIQUE (a, a))",
+            "unique constraint",
+            Some("u"),
+        ),
+    ] {
+        let found = asked(&mut database(sql), "t");
+        assert_eq!(found.len(), 1, "{sql}: {found:?}");
+        assert_eq!(found[0].object, constraint(kind, name, ""), "{sql}");
+        assert!(matches!(found[0].reason, Reason::LeftOut(_)), "{sql}");
+    }
+}
+
+#[test]
+fn a_table_the_reader_does_not_read_is_named_whole() {
+    for sql in [
+        "CREATE TABLE t(a integer, CONSTRAINT c CHECK (a > 0), CONSTRAINT c CHECK (a < 9))",
+        "CREATE VIRTUAL TABLE t USING fts5(a)",
+    ] {
+        let mut db = database(&format!("{sql}; CREATE TABLE plain(a integer)"));
+        let found = asked(&mut db, "t");
+        assert_eq!(found.len(), 1, "{sql}: {found:?}");
+        assert_eq!(found[0].object, Object::Table("t".to_owned()), "{sql}");
+        assert!(matches!(found[0].reason, Reason::NotRead(_)), "{sql}");
+        // Another table's trouble is not this one's.
+        assert_eq!(asked(&mut db, "plain"), [], "{sql}");
+    }
+}
+
+#[test]
+fn a_plain_table_has_nothing_unrestatable() {
+    let mut db = database(
+        "CREATE TABLE p(id integer PRIMARY KEY);
+         CREATE TABLE t(
+             t integer,
+             a text NOT NULL DEFAULT 'x' UNIQUE,
+             p integer REFERENCES p(id),
+             CHECK (t > 0),
+             CHECK (a <> 't.a'),
+             CHECK (length(a) > 0 /* t.a */));
+         CREATE INDEX i ON t(a COLLATE NOCASE);
+         CREATE TRIGGER g AFTER INSERT ON t BEGIN SELECT 1; END;
+         CREATE VIEW v AS SELECT a FROM t",
+    );
+    // The index with a collation is the reader's to leave out, and has its own
+    // text to be made again from.
+    assert_eq!(asked(&mut db, "t"), []);
+    // Not there is not "nothing to lose".
+    for absent in ["missing", "v", "__pbps_state"] {
+        assert_eq!(
+            unrestatable(db.connection(), absent).expect("reads"),
+            None,
+            "{absent}"
+        );
+    }
+}
+
+#[test]
+fn a_database_that_cannot_be_read_is_an_error_and_not_an_absent_table() {
+    let mut db = Fresh::file();
+    db.connection()
+        .execute_batch("CREATE TABLE t(a integer)")
+        .expect("ddl");
+    let other = Connection::open(db.path(), OpenMode::ExistingOnly).expect("opens");
+    other.execute_batch("BEGIN EXCLUSIVE").expect("locks");
+    for table in ["t", "missing"] {
+        assert!(unrestatable(db.connection(), table).is_err(), "{table}");
+    }
+}
+
+#[test]
+fn a_check_that_names_its_table_cannot_be_created_under_another_name() {
+    for check in ["t.a > 0", "\"T\".\"a\" > 0"] {
+        let under = |name: &str| format!("CREATE TABLE {name}(a integer, CHECK ({check}))");
+        assert_eq!(refusal(&under("t")), "", "{check}");
+        let said = refusal(&under("__pbps_rename_u1"));
+        assert!(said.contains("no such column"), "{check}: {said}");
+        let found = asked(&mut database(&under("t")), "t");
+        assert_eq!(found.len(), 1, "{check}: {found:?}");
+        assert_eq!(found[0].reason, Reason::QualifiedCheck, "{check}");
+    }
+}
+
+#[test]
+fn a_qualifier_is_a_name_before_a_dot_in_any_spelling() {
+    for qualified in [
+        "t.a > 0",
+        "T . a > 0",
+        "main.t.a > 0",
+        "[t].a > 0",
+        "`t`.a > 0",
+        "'t'.a > 0",
+        "1 + t./* c */a",
+    ] {
+        assert!(qualifies(qualified, "t"), "{qualified}");
+    }
+    for other in [
+        "t > 0",
+        "u.t > 0",
+        "tt.a > 0",
+        "a <> 't.a'",
+        "a > 0 /* t.a */",
+        "a > 1.5",
+        "t(a) > 0",
+    ] {
+        assert!(!qualifies(other, "t"), "{other}");
+    }
+}

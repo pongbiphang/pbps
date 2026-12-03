@@ -672,5 +672,35 @@ impl Resolution {
     }
 }
 
+/// What [`compare`] found, one line for each thing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Compared {
+    /// What did not resolve before the plan ([`Resolution::failing`]).
+    pub already: Vec<String>,
+    /// What fails now and could not be asked before
+    /// ([`Resolution::not_compared`]).
+    pub not_compared: Vec<String>,
+    /// What the plan broke ([`Resolution::new_since`]); empty for a plan that
+    /// broke nothing.
+    pub broken: Vec<String>,
+}
+
+/// The verdict on a database a plan has run on, against `before`, which the
+/// caller took with [`resolution`] on the same database ahead of the plan's
+/// first statement. The one sequence for the rehearsal's copy and for an apply.
+pub fn compare(
+    database: &Connection,
+    before: &Resolution,
+    plan: &ChangeSet,
+) -> Result<Compared, DbError> {
+    let after = resolution(database)?;
+    let renamed = Renamed::of(plan);
+    Ok(Compared {
+        already: before.failing(),
+        not_compared: after.not_compared(before, &renamed),
+        broken: after.new_since(before, &renamed),
+    })
+}
+
 #[cfg(test)]
 mod tests;
