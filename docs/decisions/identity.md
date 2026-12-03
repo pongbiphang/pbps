@@ -1808,14 +1808,20 @@ The remedy names only existing commands, and is one fixed procedure:
 2. to adopt the database as it stands, run `pbps pull --force`; if it exits 2,
    it left the identity files unchanged, so record the rename or drop it asks
    for and run it again. Only after a pull that exits 0, review and commit the
-   result, and then run `pbps baseline --reason`.
+   result, keeping every `data:` block the declarations held and with no
+   `rebuilds` record still waiting for its deploy, and then run
+   `pbps baseline --reason`.
 
 The order of the second is required. After a pull that exits 0 the declarations
 and the identity files agree with the database. After the commit, the commit
 `baseline` records holds the identity files it records. Exit 0 matters: with a
 table rename written but not deployed, `pull` rewrites the declarations, keeps
 the identity files and exits 2, and a `baseline` over them is accepted and
-records "0 table(s)" (PostgreSQL 18.6).
+records "0 table(s)" (PostgreSQL 18.6). The review keeps two things exit 0
+does not: `pull` reads rows only for tables named with `--data`, so it drops a
+`data:` block, and `baseline` takes its row scopes from the declarations; and
+`baseline` records a rebuild's source uids while its approval waits, which the
+committed files do not hold.
 
 No intent answers the refusal, so it joins no intent batch and the prompt offers
 no choice.

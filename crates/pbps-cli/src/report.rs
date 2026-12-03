@@ -126,7 +126,9 @@ pub(crate) fn identity_remedy() -> String {
          and commit. Or, to adopt the database as it stands: run `pbps pull --env {env} --force`, \
          which rewrites the declarations from the database. If `pull` exits 2, it left the \
          identity files unchanged: record the rename or drop it asks for and run it again. \
-         Commit only after a pull that exits 0: review and commit the result; then run \
+         Commit only after a pull that exits 0: review and commit the result, keeping every \
+         `data:` block the declarations held, and with no `rebuilds` record still waiting for \
+         its deploy (deploy or withdraw it first); then run \
          `pbps baseline --env {env} --reason \"\"`. Keep that order: after that pull the \
          declarations and the identity files agree with the database, and after the commit the \
          baseline's recorded commit holds the identity files it records."
@@ -4007,6 +4009,8 @@ mod tests {
             "record the rename or drop it asks for and run it again",
             "Commit only after a pull that exits 0",
             "review and commit the result",
+            "keeping every `data:` block the declarations held",
+            "no `rebuilds` record still waiting for its deploy",
             "`pbps baseline --env \"<name>\" --reason \"\"`",
         ];
         let places: Vec<_> = steps

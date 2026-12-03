@@ -2251,8 +2251,9 @@ intent. The remedy is one fixed procedure, whatever state the identity files
 are in: restore the recorded identity files and plan again, or, to adopt the
 database as it stands, run `pbps pull --force`; if it exits 2, it left the
 identity files unchanged, so record the rename or drop it asks for and run it
-again. Only after a pull that exits 0, review and commit the result, and then run
-`pbps baseline --reason`. The order is required: after that pull the
+again. Only after a pull that exits 0, review and commit the result, keeping
+every `data:` block the declarations held and with no `rebuilds` record still
+waiting for its deploy, and then run `pbps baseline --reason`. The order is required: after that pull the
 declarations and the identity files agree with the database, and after the commit
 the commit `baseline` records holds the identity files it records. pbps does not
 judge whether `baseline` alone would be safe. The checkout-ancestry refusal
