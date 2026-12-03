@@ -869,7 +869,6 @@ mod tests {
         let replaced = Blocker::IdentityReplaced {
             kind: pbps_model::UidKind::Table,
             name: "table dbo.customer".into(),
-            persisted: true,
         };
         assert!(choices(&replaced).is_empty());
         assert_eq!(

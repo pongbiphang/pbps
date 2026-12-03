@@ -37101,13 +37101,13 @@ fn fresh_identities_after_a_forced_pull_are_named_as_replaced() {
 
 #[test]
 #[ignore = "needs live PostgreSQL"]
-fn identity_files_removed_without_a_pull_are_not_offered_a_baseline() {
+fn adopting_after_the_identity_files_are_removed_keeps_the_table_managed() {
     fresh_identity::unwritten_identities(&server(), true);
 }
 
 #[test]
 #[ignore = "needs live PostgreSQL"]
-fn a_column_hidden_by_a_replaced_table_is_not_offered_a_baseline() {
+fn adopting_after_a_replaced_table_records_the_column_it_hid() {
     fresh_identity::column_hidden_by_replaced_table(&server(), true);
 }
 

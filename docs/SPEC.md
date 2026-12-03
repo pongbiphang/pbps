@@ -2247,12 +2247,15 @@ replaced, as by identity files that were lost and minted again or by a second
 project over an already recorded target. When the recorded identity has no
 tombstone, identity resolution refuses it as `identity.replaced`, for every kind
 with an identity of its own, and asks for no drop reason, rename or other
-intent. The remedy is to restore the recorded identity files, or to adopt the
-project's own with `pbps baseline --reason`; while the identity files lack a
-uid for any declared object, it is to write and commit them first
-(`pbps pull --force`), because `baseline` records none they lack. The
-checkout-ancestry refusal says the same when its list holds such a name. pbps
-copies no identity out of the ledger and pairs none by name (DEC-1818.1).
+intent. The remedy is one fixed procedure, whatever state the identity files
+are in: restore the recorded identity files and plan again, or, to adopt the
+database as it stands, run `pbps pull --force`, review and commit the result,
+and then run `pbps baseline --reason`. The order is required: after the pull the
+declarations equal the database, and after the commit the commit `baseline`
+records holds the identity files it records. pbps does not judge whether
+`baseline` alone would be safe. The checkout-ancestry refusal appends the same
+procedure when its list holds such a name. pbps copies no identity out of the
+ledger and pairs none by name (DEC-1818.1).
 
 ### 7.2 Risk classes
 

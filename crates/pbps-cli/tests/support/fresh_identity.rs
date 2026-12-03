@@ -25,6 +25,22 @@ impl Drop for Role {
     }
 }
 
+/// Restore, or `pull --force`, then commit, then `baseline`, whatever state the
+/// identity files are in (DEC-1818.1).
+fn procedure(text: &str) {
+    let places: Vec<_> = [
+        "Restore the recorded identity files",
+        "pbps state show \"<id>\" --env \"<name>\"",
+        "pbps pull --env \"<name>\" --force",
+        "review and commit the result",
+        "pbps baseline --env \"<name>\" --reason \"\"",
+    ]
+    .iter()
+    .map(|step| text.find(step).unwrap_or_else(|| panic!("{step}: {text}")))
+    .collect();
+    assert!(places.is_sorted(), "{text}");
+}
+
 /// A populated table and a granted role, adopted by one project whose
 /// identities the ledger records.
 struct Adopted {
@@ -175,30 +191,8 @@ impl Adopted {
     }
 
     /// The refusal names exactly these objects as replaced, asks for no drop,
-    /// and offers a `baseline` of the identity files.
+    /// and prints the one procedure.
     fn replaced(&self, findings: &[Value], names: &[String]) {
-        for remedy in self.remedies(findings, names) {
-            assert!(
-                remedy.contains("pbps baseline --env \"<name>\" --reason \"\"")
-                    && !remedy.contains("pbps pull"),
-                "{remedy}"
-            );
-        }
-    }
-
-    /// The same refusal while the identity files lack the names: it says to
-    /// write them first and offers no `baseline` command.
-    fn provisionally_replaced(&self, findings: &[Value], names: &[String]) {
-        for remedy in self.remedies(findings, names) {
-            assert!(
-                remedy.contains("pbps pull --env \"<name>\" --force")
-                    && !remedy.contains("pbps baseline"),
-                "{remedy}"
-            );
-        }
-    }
-
-    fn remedies(&self, findings: &[Value], names: &[String]) -> Vec<String> {
         assert!(
             findings.iter().all(|f| {
                 let id = f["id"].as_str().unwrap();
@@ -211,7 +205,7 @@ impl Adopted {
             .filter(|f| f["id"] == "identity.replaced")
             .collect();
         assert_eq!(replaced.len(), names.len(), "{findings:?}");
-        let remedy_of = |name: &String| {
+        for name in names {
             let finding = replaced
                 .iter()
                 .find(|f| {
@@ -224,14 +218,42 @@ impl Adopted {
             // The other uid may exist in this run alone.
             let message = finding["message"].as_str().unwrap();
             assert!(!message.contains("identity files"), "{message}");
-            let remedy = finding["remedy"].as_str().unwrap();
-            assert!(
-                remedy.contains("pbps state show \"<id>\" --env \"<name>\""),
-                "{remedy}"
-            );
-            remedy.to_owned()
-        };
-        names.iter().map(remedy_of).collect()
+            procedure(finding["remedy"].as_str().unwrap());
+        }
+    }
+
+    /// The printed adoption steps, in their order, then what they must leave:
+    /// no change to plan, and the table still managed by the new entry.
+    fn adopt(&self) -> String {
+        ok(self.d.run(&["pull", "--db", self.connection(), "--force"]));
+        // Pull may have found nothing to write.
+        self.d.git(&["add", "-A"]);
+        self.d
+            .git(&["commit", "--allow-empty", "-qm", "adopt the database"]);
+        ok(self.d.run(&[
+            "baseline",
+            "--db",
+            self.connection(),
+            "--reason",
+            "the recorded identity files are lost",
+        ]));
+        self.no_changes(&self.d);
+        assert_eq!(self.history().len(), 2);
+        assert_eq!(self.rows(), 3);
+        let shown = stdout(&ok(self.d.run(&[
+            "state",
+            "show",
+            "2",
+            "--db",
+            self.connection(),
+        ])));
+        let recorded = shown.split_once("\n    schema:\n").unwrap().1;
+        let recorded = recorded.split_once("\n    ids:\n").unwrap().0;
+        assert!(
+            recorded.contains(&format!("\n        {}:\n", self.table())),
+            "{shown}"
+        );
+        shown
     }
 
     fn table_and_role(&self) -> [String; 2] {
@@ -256,39 +278,14 @@ pub fn forced_pull(server: &str, pg: bool) {
 }
 
 /// Identity files removed with no `pull`: the refusal's uids exist only in that
-/// run, so a `baseline` then would record the target without the table
-/// (measured on PostgreSQL 18.6: "0 table(s)"). Following the printed steps
-/// instead keeps it managed.
+/// run, and a `baseline` then recorded the target without the table (measured
+/// on PostgreSQL 18.6: "0 table(s)"). Following the printed steps keeps it
+/// managed.
 pub fn unwritten_identities(server: &str, pg: bool) {
     let a = Adopted::new(server, pg, "unwritten");
     std::fs::remove_dir_all(a.d.dir.join(".pbps/ids")).unwrap();
-    a.provisionally_replaced(&a.refused(&a.d), &a.table_and_role());
-    ok(a.d.run(&["pull", "--db", a.connection(), "--force"]));
-    a.d.commit();
     a.replaced(&a.refused(&a.d), &a.table_and_role());
-    ok(a.d.run(&[
-        "baseline",
-        "--db",
-        a.connection(),
-        "--reason",
-        "the recorded identity files are lost",
-    ]));
-    a.no_changes(&a.d);
-    let shown = stdout(&ok(a.d.run(&[
-        "state",
-        "show",
-        "2",
-        "--db",
-        a.connection(),
-    ])));
-    let recorded = shown.split_once("\n    schema:\n").unwrap().1;
-    let recorded = recorded.split_once("\n    ids:\n").unwrap().0;
-    assert!(
-        recorded.contains(&format!("\n        {}:\n", a.table())),
-        "{shown}"
-    );
-    assert_eq!(a.history().len(), 2);
-    assert_eq!(a.rows(), 3);
+    a.adopt();
 }
 
 /// A replaced table uid on disk and no uid for one of its columns: the refusal
@@ -307,31 +304,11 @@ pub fn column_hidden_by_replaced_table(server: &str, pg: bool) {
     ids.columns.remove(&recorded);
     crate::idtree::write(&a.d.dir, &ids);
     a.d.commit();
-    let names = [format!("table {}", a.table())];
-    a.provisionally_replaced(&a.refused(&a.d), &names);
-    ok(a.d.run(&["pull", "--db", a.connection(), "--force"]));
-    a.d.commit();
-    a.replaced(&a.refused(&a.d), &names);
-    ok(a.d.run(&[
-        "baseline",
-        "--db",
-        a.connection(),
-        "--reason",
-        "the recorded identity files are lost",
-    ]));
-    a.no_changes(&a.d);
+    a.replaced(&a.refused(&a.d), &[format!("table {}", a.table())]);
+    let shown = a.adopt();
     let written = crate::idtree::model(&a.d.dir);
     let uid = written.column_uid(&column).unwrap().to_string();
-    let shown = stdout(&ok(a.d.run(&[
-        "state",
-        "show",
-        "2",
-        "--db",
-        a.connection(),
-    ])));
     assert!(shown.contains(&uid), "{uid}: {shown}");
-    assert_eq!(a.history().len(), 2);
-    assert_eq!(a.rows(), 3);
 }
 
 pub fn second_checkout(server: &str, pg: bool) {
@@ -346,10 +323,10 @@ pub fn second_checkout(server: &str, pg: bool) {
     let message = ancestry[0]["message"].as_str().unwrap();
     assert!(
         message.contains("is not a commit this repository has")
-            && message.contains("still declared, under another identity")
-            && message.contains("pbps baseline --env \"<name>\" --reason \"\""),
+            && message.contains("still declared, without their recorded identity"),
         "{message}"
     );
+    procedure(message);
 }
 
 pub fn second_project_without_git(server: &str, pg: bool) {
@@ -387,16 +364,7 @@ pub fn adopted_by_baseline(server: &str, pg: bool) {
     let a = Adopted::new(server, pg, "adopt");
     a.lose_identities();
     a.replaced(&a.refused(&a.d), &a.table_and_role());
-    ok(a.d.run(&[
-        "baseline",
-        "--db",
-        a.connection(),
-        "--reason",
-        "the recorded identity files are lost",
-    ]));
-    assert_eq!(a.history().len(), 2);
-    a.no_changes(&a.d);
-    assert_eq!(a.rows(), 3);
+    a.adopt();
 }
 
 pub fn retired_and_recreated(server: &str, pg: bool) {

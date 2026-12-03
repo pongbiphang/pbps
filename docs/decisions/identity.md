@@ -1800,19 +1800,26 @@ one case. A removal whose recorded uid has no tombstone, while the declarations
 still hold the name and the resolved identities hold it under another uid, is
 `identity.replaced`. It covers every kind with a uid of its own that the removal
 inventory lists: table, column, role, type, extension and text search object.
-The remedy names only existing commands: restore the recorded identity files
-(`pbps state show` names the commit and the identities), or adopt the project's
-own with `pbps baseline --reason`. No intent answers it, so it joins no intent
-batch and the prompt offers no choice. `baseline` is offered only when the
-resolution minted no uid for any declared object: the identity files as read
-map each declared name to the uid the resolution gives it. Holding the uid
-under another name is not enough, as with a rename not yet written to the
-files, because `baseline` scopes each object by its name there. It is asked of every declared object, not of the removal list,
-which reports a replaced table in place of its columns. `baseline` never sees a
-minted uid, so it records the target without it: "0 table(s)" with the files
-absent, and no identity for a column the list had hidden (both PostgreSQL 18.6).
-The remedy is then to write the files with `pbps pull --force`, review and
-commit, and only then adopt.
+The remedy names only existing commands, and is one fixed procedure:
+
+1. restore the recorded identity files from git or from the repository that
+   holds them (`pbps state show` names the commit and the identities), and plan
+   again; or
+2. to adopt the database as it stands, run `pbps pull --force`, review and
+   commit the result, and then run `pbps baseline --reason`.
+
+The order of the second is required. After the pull the declarations equal the
+database. After the commit, the commit `baseline` records holds the identity
+files it records. No intent answers the refusal, so it joins no intent batch and
+the prompt offers no choice.
+
+The remedy does not judge whether `baseline` alone would be safe. An earlier
+form did, and offered it when the identity files seemed to hold every declared
+identity. Each review round found another input where that judgement was wrong:
+absent files (`baseline` recorded "0 table(s)", PostgreSQL 18.6), a column the
+removal list hid behind its replaced table, a rename not yet written to the
+files, and a rename written but not deployed. The procedure costs a user whose
+files were already right one `pull --force` and its review.
 
 The classification relabels an existing refusal and refuses nothing new. A
 recorded retirement followed by a new identity, and a rename away followed by a
