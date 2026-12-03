@@ -455,6 +455,10 @@ pub struct Statement {
 
 /// What a table rebuild assumes of the database, which its statements cannot
 /// find out for themselves: each of these they would pass over in silence.
+///
+/// The fields are not all of it. The statements restore only the declared
+/// indexes, so whoever runs a marked statement must also refuse a table that has
+/// a trigger, or anything `pbps_sqlite::rebuild::unrestatable` names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RebuildCheck {
     pub table: TableName,
@@ -474,7 +478,9 @@ pub struct RebuildCheck {
 /// error: what the rows have to give it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NewKey {
-    /// Filled from the column that stood, which must hold no NULL.
+    /// Filled from the column that stood, so each row's rowid becomes its value.
+    /// It must hold no NULL, which would be numbered without a word; a
+    /// duplicate or a value that is no integer fails the copy.
     From(pbps_model::ColumnName),
     /// A column the rebuild adds, so the table must hold no row.
     Unfilled(pbps_model::ColumnName),

@@ -3031,21 +3031,36 @@ The statements need a transaction with foreign keys off: with them on, the
 `DROP TABLE` deletes the rows that cascade from the table. The first statement is
 marked for that, with what the database has to be asked beforehand. No executor
 opens such a transaction yet, so apply and both rehearsals refuse a marked plan
-by name, before anything runs. The differ makes no such change yet.
+by name, before anything runs. The differ makes no such change yet. The mark does
+not hold all that has to be asked: whoever runs a marked statement must also
+refuse a table that has a trigger, or anything `rebuild::unrestatable` names,
+since the statements restore only the declared indexes.
 
 <a id="dec-2950-28"></a>
 
-**DEC-2950.28. A rebuilt table keeps its columns in the database's order and each row its rowid (#2950).**
+**DEC-2950.28. A rebuilt table keeps its columns in the database's order, and a row its rowid unless a column becomes the key that is the rowid (#2950).**
 The columns that stay are written in the order the database holds them, and the
 added ones follow in the declaration's, whatever order the declaration gives the
 rest (maintainer decision 1 of 2026-12-03, #2950 comment 7371551282): column
 order is no part of the model's equality, so a rebuild does not move what no one
 asked to move.
 
-Each row keeps its rowid. Where the new primary key is the rowid (an
-`integer` key of one column), the copy lists that column and not the rowid, which
-would give one value twice. Otherwise it lists the first of `rowid`, `_rowid_`
-and `oid` that no column of either table takes, written bare, and is refused
-where all three are taken: the rows would be numbered anew without a word. Where
-every column gives way and an added `integer` key is the rowid, there is nothing
-to list and no copy is written: the mark says the table must hold no row.
+Each row keeps its rowid where the table has no rowid-alias key (an `integer`
+primary key of one column) before or after, or keeps the same one. The copy lists
+the alias column, which carries the rowid, since naming both would give one value
+twice. With no alias key it lists the first of `rowid`, `_rowid_` and `oid` that
+no column of either table takes, written bare, and is refused where all three are
+taken: the rows would be numbered anew without a word.
+
+Where a column that stands becomes the alias key, the declaration says that
+column is the rowid from now on, so each row's rowid becomes its value: measured
+on the bundled library, a row of rowid 17 and `id` 42 has rowid 42 afterwards.
+Requiring the two to be equal beforehand was rejected: it would refuse nearly
+every such change. Also measured: a duplicate value fails the copy (`UNIQUE
+constraint failed`), as does one that is no integer (`datatype mismatch`; text
+that reads as an integer is converted), but NULL is given a number without a
+word, even where the column is declared `NOT NULL`. So the mark requires that the
+column hold no NULL.
+
+Where every column gives way and an added `integer` key is the rowid, there is
+nothing to list and no copy is written: the mark says the table must hold no row.

@@ -11,7 +11,7 @@ use pbps_model::{
 
 use super::golden::uid;
 use super::*;
-use crate::emit::{emit_at, table_rebuild};
+use crate::emit::table_rebuild;
 
 fn index(column: &str) -> Index {
     Index {
@@ -109,7 +109,7 @@ fn emitted(changes: &[PlannedChange]) -> Result<Vec<Statement>, DialectError> {
     let d = Sqlite::default();
     let mut out = Vec::new();
     for position in 0..changes.len() {
-        out.extend(emit_at(&d, changes, position)?);
+        out.extend(d.emitted_at(changes, position, PlanMode::Transactional)?);
     }
     Ok(out)
 }
@@ -275,6 +275,53 @@ fn the_copy_list_names_the_alias_key_or_a_free_rowid_never_both() {
     );
 }
 
+/// The declaration says the column is the rowid from now on. Without such a key
+/// each row keeps its own, which
+/// `a_rebuild_keeps_rows_rowids_and_indexes_and_orders_columns_as_the_database_does`
+/// holds.
+#[test]
+fn a_column_that_becomes_the_key_gives_each_row_its_rowid() {
+    let before = table(&[("id", required("integer")), ("a", col("text"))]);
+    let mut after = before.clone();
+    after.primary_key = Some(key("id"));
+    let out = emitted(&[rebuild(&before, &after), set_key(None, Some(key("id")))]).expect("emits");
+    let check = out[0].rebuild.as_ref().expect("marked");
+    assert_eq!(check.new_key, Some(NewKey::From("id".into())));
+
+    let copied = |held: &str| {
+        let mut fresh = crate::tests::Fresh::memory();
+        let c = fresh.connection();
+        c.execute_batch(
+            &[
+                "CREATE TABLE t(id integer, a text); INSERT INTO t(rowid, id, a) VALUES ",
+                held,
+            ]
+            .concat(),
+        )
+        .unwrap();
+        let ran = run(c, &out);
+        (
+            ran,
+            rows(c, "SELECT rowid, id, a FROM main.t ORDER BY a", &[]),
+        )
+    };
+    let (ran, held) = copied("(17, 42, 'x'), (3, 7, 'y')");
+    ran.expect("runs");
+    assert_eq!(held, vec![vec!["42", "42", "x"], vec!["7", "7", "y"]]);
+
+    // Two rows cannot share a rowid: the copy fails and the table stands.
+    let (ran, held) = copied("(1, 5, 'x'), (2, 5, 'y')");
+    let why = ran.expect_err("a duplicate");
+    assert!(why.contains("UNIQUE constraint failed"), "{why}");
+    assert_eq!(held, vec![vec!["1", "5", "x"], vec!["2", "5", "y"]]);
+
+    // A NULL is numbered without a word, even in a column declared NOT NULL:
+    // that is what the mark requires the column to hold none of.
+    let (ran, held) = copied("(17, NULL, 'x')");
+    ran.expect("runs");
+    assert_eq!(held, vec![vec!["1", "1", "x"]]);
+}
+
 #[test]
 fn a_column_that_takes_a_rowid_name_leaves_the_copy_another_or_none() {
     let before = table(&[("rowid", col("text")), ("a", col("text"))]);
@@ -414,7 +461,8 @@ fn a_part_writes_and_counts_no_statement_and_the_rebuild_counts_them_all() {
     };
     assert_eq!((count(0), count(1), count(2)), (7, 0, 0));
     for position in [1, 2] {
-        assert!(emit_at(&d, &changes, position).expect("emits").is_empty());
+        let emitted = d.emitted_at(&changes, position, PlanMode::Transactional);
+        assert!(emitted.expect("emits").is_empty());
         assert_eq!(table_rebuild::head_of(&changes, position), Some(0));
     }
     // Without its plan neither is a statement: the retype is refused as in

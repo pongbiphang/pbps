@@ -351,7 +351,7 @@ impl Sqlite {
     /// What the change at `position` of a plan emits in `mode`, refusals
     /// included. The lowering and the count a review shows both come from here,
     /// so a count is given only for statements that could be emitted.
-    fn emitted_at(
+    pub(crate) fn emitted_at(
         &self,
         changes: &[pbps_model::PlannedChange],
         position: usize,
@@ -367,11 +367,13 @@ impl Sqlite {
                 "a table rebuild requires a transactional plan; --staged is unsupported".to_owned(),
             ));
         }
-        // A part of a rebuild runs no statement, so its row requirement is
-        // checked before the rebuild's first.
-        let guard = if emit::table_rebuild::head_of(changes, position).is_some() {
-            None
-        } else if rebuild {
+        // A rebuild and its parts are one set of statements, which the rebuild
+        // writes (DEC-2950.24). So a part writes none, and its row requirement
+        // is checked before the rebuild's first.
+        if emit::table_rebuild::head_of(changes, position).is_some() {
+            return Ok(Vec::new());
+        }
+        let guard = if rebuild {
             emit::table_rebuild::guard(changes, position)?
         } else {
             planned.drop_guard.clone()

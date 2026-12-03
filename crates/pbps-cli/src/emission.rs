@@ -366,6 +366,12 @@ mod table_rebuild_tests {
         let dialect = pbps_sqlite::dialect::Sqlite::default();
         let counted = statement_count(&changes, &dialect, PlanMode::Transactional);
         assert_eq!(counted.expect("counted"), 6);
+        let staged = statement_count(&changes, &dialect, PlanMode::Staged)
+            .expect_err("no statements to count");
+        assert!(
+            staged.to_string().contains("requires a transactional plan"),
+            "{staged}"
+        );
     }
 }
 

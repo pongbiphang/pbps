@@ -207,6 +207,9 @@ fn rebuilt(change: &Change) -> Option<&TableName> {
 }
 
 /// The position of the rebuild the change at `position` is a part of.
+///
+/// The walk back is bounded by the run of foldable changes on one table: it
+/// stops at the first change that is not one of them.
 pub(crate) fn head_of(changes: &[PlannedChange], position: usize) -> Option<usize> {
     let table = foldable(&changes[position].change)?;
     for (at, before) in changes[..position].iter().enumerate().rev() {
@@ -367,9 +370,11 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
         new_key,
     });
 
-    // Each row keeps its rowid. Where the new table has a key that *is* the
-    // rowid, the key's column carries it and naming both would be two values
-    // for one (DEC-2950.28).
+    // Where the new table has a key that *is* the rowid, the key's column
+    // carries it, and naming both would be two values for one. A column that was
+    // not that key before gives each row its value as the rowid, which is what
+    // the declaration asks (`NewKey::From`). With no such key the rows keep
+    // their rowids, listed by whichever of its names is free (DEC-2950.28).
     let mut columns = Vec::new();
     if alias(after).is_none() {
         let free = ["rowid", "_rowid_", "oid"].into_iter().find(|candidate| {
