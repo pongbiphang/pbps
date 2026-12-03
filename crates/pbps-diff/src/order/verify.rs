@@ -8,13 +8,11 @@ use pbps_model::operation::{
     Effects, Incarnation, ObjectKey, Operation, OperationId, Recorded, Requirement, Resource,
 };
 
-use super::edges::{Baseline, Checks, Edge, Source, graph_indexed};
-use super::lifetime::FactIndex;
+use super::edges::{Baseline, Checks, Edge, Source, graph};
 
 /// Why the replay refused an order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Violation {
-    Lifetime(super::LifetimeProblem),
     /// Symbolic recursion/transfer failed independent concrete replay.
     Symbolic(super::membership::Problem),
     /// A requirement no earlier operation and no baseline instance satisfies
@@ -81,15 +79,7 @@ pub(crate) fn verify_with(
     // give it back (DEC-1956.3). Where they would not, each edge the order
     // runs the other way is named. A `depends_on:` edge run the other way is
     // the replay's own finding, whatever settle makes of it (#2083).
-    let facts = FactIndex::of(effects, baseline);
-    let g = graph_indexed(operations, effects, baseline, declared, checks, &facts);
-    if let Some(problem) = g
-        .binding_problem
-        .clone()
-        .or_else(|| facts.ok().flatten()?.replay().err())
-    {
-        out.push(Violation::Lifetime(problem));
-    }
+    let g = graph(operations, effects, baseline, declared, checks);
     let unsettled: BTreeSet<Edge> = super::schedule::unsettled(&g, operations)
         .into_iter()
         .collect();

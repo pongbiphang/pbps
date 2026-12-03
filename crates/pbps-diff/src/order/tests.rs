@@ -3314,9 +3314,11 @@ fn the_final_stage_states_a_backward_effect_leg_in_plain_words() {
             finish::Catalog {
                 slots: None,
                 membership: None,
+                opening: None,
             },
             &[],
             false,
+            &mut Default::default(),
         )
         .map(|repair| assert!(repair.is_none()))
     };

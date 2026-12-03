@@ -97,7 +97,8 @@ the existing settlements or change their order (DEC-1959.5, DEC-1959.6).
    unconditional all-operation-pairs scan. Name claims/releases compete in
    engine-defined slots, using observed holders and name equality. Declared,
    lexical, catalog, binding and bounded-search evidence supplies the other
-   constraints. Two writes to a resource retain their base relative order.
+   constraints. Two writes to a resource retain their base relative order,
+   except where lifetime facts would close a circle (DEC-2993.13).
 4. **Settlement.** `Schedule::settle` orders operations by their constraints
    and names cycle or unmet-obligation refusals. The expansion driver also
    checks its own obligations. The existing `Sink` ready-set choice uses the
@@ -456,7 +457,7 @@ only the engine's lexer or catalog knows (DEC-1954.3). From those,
 `pbps_diff::order` draws the edges (a creation before what requires it, a
 requirement before the removal, a removal before what needs it gone, a
 rewrite before its readers, and two writes of one resource in their base
-order), replays the operations from the baseline and refuses an order they
+order, except where lifetime facts would close a circle (DEC-2993.13)), replays the operations from the baseline and refuses an order they
 contradict (DEC-1954.6). Early observations run beside ordering in tests and
 debug builds. `order::schedule::Schedule::settle` applies the constraints supplied
 by the existing canonical stages. It uses Kahn's algorithm, the lowest

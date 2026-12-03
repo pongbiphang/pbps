@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{Incarnation, ObjectKey, OwnerError};
+use super::{Incarnation, ObjectKey, OwnerError, Recorded};
 
 /// The property of an object that an input requires. Its shape can change
 /// while its definition keeps the same identity.
@@ -58,6 +58,9 @@ pub enum BindingReadError {
     Incomplete {
         subject: Box<ObjectKey>,
         detail: String,
+        /// The tables the subject's inputs may lie on. `None` claims nothing,
+        /// so the subject may hold any input.
+        within: Option<BTreeSet<Recorded>>,
     },
     #[error("the opening binding facts disagree")]
     Conflicting { subject: Box<ObjectKey> },

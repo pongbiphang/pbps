@@ -2,9 +2,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use pbps_dialect::Dialect;
 use pbps_model::operation::{
     Binding, BindingRead, BindingReadError, ColumnKey, Effects, Facet, Incarnation, Lifetime,
-    ObjectKey, OpeningBindingRead, OpeningBindings, Operation, PartKey, Version,
+    ObjectKey, OpeningBindingRead, OpeningBindings, Operation, Owners, PartKey, Snapshot, Version,
 };
 
 use super::{Baseline, Because, Edge, Source};
@@ -127,6 +128,44 @@ fn may_open(b: &Binding) -> bool {
         .all(|v| v.incarnation == Incarnation::Base)
 }
 
+/// The opening bindings one finishing run is judged by. They are read at most
+/// once, so a repair and the check after it speak of the same facts.
+#[derive(Default)]
+pub(super) struct OpeningEvidence<'a> {
+    supplied: Option<&'a OpeningBindings>,
+    read: Option<OpeningBindings>,
+}
+
+impl<'a> OpeningEvidence<'a> {
+    /// `supplied` is what a connected caller has already read.
+    pub(super) fn new(supplied: Option<&'a OpeningBindings>) -> Self {
+        Self {
+            supplied,
+            read: None,
+        }
+    }
+
+    /// `None` for a plan with no lifetime facts: it has nothing to judge, and
+    /// the hook is not called. A failed read ends the run with its error.
+    pub(super) fn read(
+        &mut self,
+        dialect: &(impl Dialect + ?Sized),
+        operations: &[Operation],
+        effects: &[Effects],
+        before: Snapshot<'_>,
+        owners: &dyn Owners,
+    ) -> Result<Option<OpeningBindings>, BindingReadError> {
+        if effects.iter().all(|fx| fx.lifetimes.is_empty()) {
+            return Ok(None);
+        }
+        if self.read.is_none() {
+            self.read =
+                Some(dialect.opening_bindings(operations, before, owners, self.supplied)?);
+        }
+        Ok(self.read.clone())
+    }
+}
+
 fn unread_opening(
     baseline: &Baseline,
     reads: &OpeningBindings,
@@ -139,16 +178,24 @@ fn unread_opening(
         .iter()
         .filter(|(subject, read)| subject.incarnation == Incarnation::Base && unread(read))
         .peekable();
-    hidden.peek()?;
-    // A failed read can hide an input on the consumer's own table. An
-    // unknown table cannot rule out any retirement.
+    // The first unread consumer of all, the first with no scope, and the
+    // first on each table a scope names.
+    let any = *hidden.peek()?;
+    let mut unscoped = None;
     let mut by_table = BTreeMap::new();
-    let mut unknown_table = None;
     for (subject, read) in hidden {
-        if let Some(table) = baseline.version_table(subject) {
-            by_table.entry(table).or_insert((subject, read));
+        // Only the producer knows where a consumer's inputs lie. Its own table
+        // does not bound them.
+        if let Err(BindingReadError::Incomplete {
+            within: Some(tables),
+            ..
+        }) = read
+        {
+            for table in tables {
+                by_table.entry(table.uid()).or_insert((subject, read));
+            }
         } else {
-            unknown_table.get_or_insert((subject, read));
+            unscoped.get_or_insert((subject, read));
         }
     }
     let failed = |subject: &Version| {
@@ -156,25 +203,34 @@ fn unread_opening(
             .get_key_value(subject)
             .filter(|(_, read)| unread(read))
     };
+    // A read that contradicts the baseline establishes nothing about its
+    // subject, so no fact may rest on it: not even a point read.
+    let conflicting = |subject: &Version| {
+        failed(subject).filter(|(subject, read)| {
+            subject.incarnation == Incarnation::Base
+                && matches!(read, Err(BindingReadError::Conflicting { .. }))
+        })
+    };
     for (at, fx) in effects.iter().enumerate() {
         let Some((subject, read)) = fx.lifetimes.iter().find_map(|fact| match fact {
-            // Only an opening version can be an unread consumer's input. One
-            // with no table (a module, say) may be any such consumer's, so
-            // every unread read blocks its retirement.
+            // Only an opening version can be an unread consumer's input. A
+            // scope names tables, so it says nothing about a version that lies
+            // on none (a module, say): every unread read blocks that one.
             Lifetime::Ends(v) if v.incarnation == Incarnation::Base => failed(v)
                 .or_else(|| match baseline.version_table(v) {
                     Some(table) => by_table.get(table).copied(),
-                    None => by_table.values().next().copied(),
+                    None => Some(any),
                 })
-                .or(unknown_table),
+                .or(unscoped),
+            Lifetime::Needs(v) => conflicting(v),
             // The consumer's read says whether this binding already stands:
             // without it a bind is not new and an unbind is not justified.
-            Lifetime::Binds(b) | Lifetime::Unbinds(b) if may_open(b) => failed(&b.consumer),
-            Lifetime::Starts(_)
-            | Lifetime::Ends(_)
-            | Lifetime::Needs(_)
-            | Lifetime::Binds(_)
-            | Lifetime::Unbinds(_) => None,
+            Lifetime::Binds(b) | Lifetime::Unbinds(b) => may_open(b)
+                .then(|| failed(&b.consumer))
+                .flatten()
+                .or_else(|| conflicting(&b.consumer))
+                .or_else(|| conflicting(&b.input)),
+            Lifetime::Starts(_) | Lifetime::Ends(_) => None,
         }) else {
             continue;
         };
@@ -221,6 +277,7 @@ fn opening<'a>(
             let cause = BindingReadError::Incomplete {
                 subject: Box::new(subject.object.clone()),
                 detail: format!("cannot establish that {} is live", version(&binding.input)),
+                within: None,
             };
             return Err(Problem::Read(subject.clone(), cause).at(first));
         }
@@ -255,13 +312,12 @@ impl Extent {
     }
 }
 
-/// Positions of the stated facts. Settlement and replay consume these
+/// Positions of the stated facts. Ordering and replay consume these
 /// independently, so the sequence the graph accepts still needs checking.
 ///
-/// The baseline sets one of two modes. A final replay has read the opening
-/// bindings: it answers every opening question from them and fails closed.
-/// Every earlier pass has not, and answers none: it orders the plan's own
-/// facts and refuses only what no opening snapshot could satisfy.
+/// Only the final replay judges. It has read the opening bindings: it answers
+/// every opening question from them and fails closed. Every earlier pass has
+/// not, and only takes the legs as hints.
 pub(super) struct FactIndex<'a> {
     baseline: &'a Baseline,
     versions: BTreeMap<&'a Version, Extent>,
@@ -360,6 +416,16 @@ impl<'a> FactIndex<'a> {
             return Err(Problem::Missing(v.clone()).at(at));
         }
         Ok(start)
+    }
+
+    /// A release and an install of one binding at two steps, which no read has
+    /// put in order.
+    pub(super) fn unordered(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.bindings
+            .values()
+            .filter(|span| span.opening.is_none())
+            .filter_map(|span| span.start.zip(span.end))
+            .filter(|(start, end)| start != end)
     }
 
     pub(super) fn legs(&self) -> Result<BTreeSet<Edge>, LifetimeProblem> {

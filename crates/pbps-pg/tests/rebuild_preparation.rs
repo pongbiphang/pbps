@@ -171,6 +171,7 @@ impl Fixture {
             naming: &self.naming,
             hints: &self.hints,
             mode: PlanMode::Transactional,
+            opening: None,
         }
     }
     fn recipes(

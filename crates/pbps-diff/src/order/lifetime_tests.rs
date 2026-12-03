@@ -1,20 +1,58 @@
 use pbps_model::operation::{
-    Grantee, ModuleEdits, Operations, OwnerError, PlanOwners, RowSide, Snapshot, Spelling,
-    base_table_named, column_key,
+    Grantee, ModuleEdits, Operations, OwnerError, PlanOwners, Recorded, Resource, RowSide,
+    Snapshot, Spelling, base_table_named, column_key,
 };
 use pbps_model::plan_names::PlanNames;
 use pbps_model::{
-    Change, GrantTarget, IdsFile, ModuleChange, PlannedChange, Schema, TableName, Uid,
+    Change, ChangeSet, GrantTarget, IdsFile, ModuleChange, PlannedChange, Schema, TableName, Uid,
 };
 
-use super::super::{Checks, Schedule, graph, verify};
+use super::super::shadow::{Shadowed, Stage, judge};
+use super::super::{Checks, Graph, Schedule, graph, verify};
 use super::*;
 
+/// Every pass before the final one, over a plan these tests state: the draft
+/// settlement, the schedule and the shadow observer at each stage. None of
+/// them may refuse or fail for a lifetime fact.
+fn assert_soft(effects: &[Effects], baseline: &Baseline) {
+    let changes: Vec<_> = (0..effects.len())
+        .map(|i| {
+            PlannedChange::new(Change::Module(ModuleChange::DropModule {
+                id: format!("app.s{i}").parse().unwrap(),
+                kind: pbps_model::ModuleKind::View,
+            }))
+        })
+        .collect();
+    let ops = Operations::of_plan(&changes, ModuleEdits::InPlace);
+    let graph = graph(
+        ops.as_slice(),
+        effects,
+        baseline,
+        &Default::default(),
+        Checks::ALL,
+    );
+    Schedule::of_graph(&graph, ops.as_slice())
+        .settle_raw(ChangeSet { changes })
+        .expect("no lifetime fact refuses an earlier order");
+    let report =
+        Shadowed::from_read_effects(effects.to_vec()).report(&ops, baseline, &Default::default());
+    for stage in [
+        Stage::BeforeSchedule,
+        Stage::Differ,
+        Stage::Final,
+        Stage::Offline,
+    ] {
+        assert!(!judge(ops.as_slice(), &report, stage).fails(), "{stage:?}");
+    }
+}
+
 fn legs(effects: &[Effects], baseline: &Baseline) -> Result<BTreeSet<Edge>, LifetimeProblem> {
+    assert_soft(effects, baseline);
     FactIndex::of(effects, baseline)?.map_or_else(|| Ok(BTreeSet::new()), |facts| facts.legs())
 }
 
 fn replay(effects: &[Effects], baseline: &Baseline) -> Result<(), LifetimeProblem> {
+    assert_soft(effects, baseline);
     FactIndex::of(effects, baseline)?.map_or(Ok(()), |facts| facts.replay())
 }
 
@@ -87,13 +125,13 @@ fn installation_requires_the_exact_live_version() {
             ..Checks::ALL
         },
     );
-    assert!(graph.edges.contains(&Edge {
+    assert!(graph.hints.contains(&Edge {
         before: 1,
         after: 0,
         source: Source::Binding,
         because: Because::NeedsVersion(input),
     }));
-    assert!(graph.edges.contains(&Edge {
+    assert!(graph.hints.contains(&Edge {
         before: 1,
         after: 0,
         source: Source::Binding,
@@ -215,14 +253,17 @@ fn a_binding_born_in_the_plan_needs_a_real_release() {
         *graph.binding_problem.as_ref().unwrap().kind,
         Problem::Held(binding.clone())
     );
-    assert!(matches!(
-        Schedule::of_graph(&graph, ops.as_slice()).sequence(),
-        Err(super::super::Refusal::Unmet(_))
-    ));
-    assert!(matches!(
-        verify(ops.as_slice(), &broken, &baseline, &Default::default()).as_slice(),
-        [super::super::Violation::Lifetime(_)]
-    ));
+    // Only the final replay refuses it.
+    assert!(
+        Schedule::of_graph(&graph, ops.as_slice())
+            .sequence()
+            .is_ok()
+    );
+    assert!(verify(ops.as_slice(), &broken, &baseline, &Default::default()).is_empty());
+    assert_eq!(
+        *replay(&broken, &baseline).unwrap_err().kind,
+        Problem::Held(binding.clone())
+    );
     let reverse = [
         effects([
             Lifetime::Ends(input.clone()),
@@ -294,11 +335,40 @@ fn local_versions() -> (IdsFile, Version, Version, Version) {
     (ids, reader, input, other)
 }
 
+/// A partial read by a producer that says a table part's inputs lie on its own
+/// table. For any other subject it states no scope.
 fn incomplete(subject: &Version) -> BindingReadError {
+    let within = if let ObjectKey::Part { table, .. } = &subject.object {
+        Some([table.clone()].into())
+    } else {
+        None
+    };
+    partial(subject, within)
+}
+
+fn partial(subject: &Version, within: Option<BTreeSet<Recorded>>) -> BindingReadError {
     BindingReadError::Incomplete {
         subject: Box::new(subject.object.clone()),
         detail: "the catalog only read part of the definition".into(),
+        within,
     }
+}
+
+fn recorded_table(ids: &IdsFile, name: &TableName) -> Recorded {
+    let schema = Schema {
+        tables: [(name.clone(), Default::default())].into(),
+        ..Default::default()
+    };
+    let snapshot = Snapshot {
+        schema: &schema,
+        ids,
+    };
+    let owners = PlanOwners::new(PlanNames::of(&[], ids).unwrap(), ids, ids);
+    let table = base_table_named(&owners, snapshot, name).unwrap().unwrap();
+    let ObjectKey::Table(table) = table.table_key() else {
+        unreachable!()
+    };
+    table
 }
 
 #[test]
@@ -326,12 +396,19 @@ fn a_same_table_failed_reader_blocks_input_retirement_and_names_the_reader() {
 fn an_unread_reader_does_not_block_retirement_on_another_table() {
     let (ids, reader, _, other) = local_versions();
     let retirement = [effects([Lifetime::Ends(other.clone())])];
-    for read in [Err(incomplete(&reader)), Ok(BindingRead::Unqueried)] {
-        let baseline = Baseline::from_keys([other.object.clone()])
-            .with_opening_bindings([(reader.clone(), read)].into(), [&ids; 2]);
-        assert!(legs(&retirement, &baseline).unwrap().is_empty());
-        assert!(replay(&retirement, &baseline).is_ok());
-    }
+    let answered = |read: OpeningBindingRead| {
+        Baseline::from_keys([other.object.clone()])
+            .with_opening_bindings([(reader.clone(), read)].into(), [&ids; 2])
+    };
+    let scoped = answered(Err(incomplete(&reader)));
+    assert!(legs(&retirement, &scoped).unwrap().is_empty());
+    assert!(replay(&retirement, &scoped).is_ok());
+    // An entry that states no scope may hold anything.
+    let unscoped = answered(Ok(BindingRead::Unqueried));
+    assert_eq!(
+        *replay(&retirement, &unscoped).unwrap_err().kind,
+        Problem::Unqueried(reader.clone())
+    );
 }
 
 #[test]
@@ -434,8 +511,6 @@ fn an_unread_reader_without_a_known_table_blocks_retirement() {
 
 #[test]
 fn an_exact_span_replaces_only_its_own_by_id_writer_leg() {
-    use pbps_model::operation::Resource;
-
     let version = definition("app.input", Incarnation::Final);
     let resource = Resource::Object(version.object.clone(), version.incarnation);
     let values = Resource::Column(version.object.clone());
@@ -452,7 +527,7 @@ fn an_exact_span_replaces_only_its_own_by_id_writer_leg() {
         &Default::default(),
         Checks::ALL,
     );
-    assert!(graph.edges.contains(&Edge {
+    assert!(graph.hints.contains(&Edge {
         before: 1,
         after: 0,
         source: Source::Binding,
@@ -511,18 +586,14 @@ fn a_pass_without_opening_evidence_orders_a_standing_unbind_without_judging_it()
             because: Because::ReleasesBinding(binding.clone()),
         }])
     );
-    // The replay says nothing of what may have stood. The leg alone refuses
-    // the order given.
+    // The replay says nothing of what may have stood. The leg only orders: no
+    // earlier pass refuses the order given.
     assert!(replay(&plan, &unread).is_ok());
     let operations = operations();
-    let violations = verify(operations.as_slice(), &plan, &unread, &Default::default());
-    assert!(
-        matches!(
-            violations.as_slice(),
-            [super::super::Violation::Edge { .. }]
-        ),
-        "{violations:?}"
-    );
+    let ops = operations.as_slice();
+    assert!(verify(ops, &plan, &unread, &Default::default()).is_empty());
+    let graph = graph(ops, &plan, &unread, &Default::default(), Checks::ALL);
+    assert_eq!(Schedule::of_graph(&graph, ops).sequence().unwrap(), [1, 0]);
 
     // Read evidence that the binding is not there still refuses the unbind.
     let read = Baseline::from_keys([consumer.object.clone(), input.object.clone()])
@@ -685,8 +756,6 @@ fn a_failed_consumer_read_cannot_make_a_standing_binding_new() {
 
 #[test]
 fn three_writers_follow_their_typed_legs_not_their_ids() {
-    use pbps_model::operation::Resource;
-
     let version = definition("app.input", Incarnation::Final);
     let resource = Resource::Object(version.object.clone(), version.incarnation);
     let writer = |facts: Vec<Lifetime>| {
@@ -717,10 +786,11 @@ fn three_writers_follow_their_typed_legs_not_their_ids() {
     let start = || writer(vec![Lifetime::Starts(version.clone())]);
     let read = writer(vec![Lifetime::Needs(version.clone())]);
     assert_eq!(settled(&[end(), read, start()]), (vec![2, 1, 0], vec![]));
-    // A writer the legs never name cannot close a circle through its id.
+    // A writer the legs never name cannot close a circle through its id: every
+    // by-id edge on that circle gives way.
     assert_eq!(
         settled(&[end(), writer(vec![]), start()]),
-        (vec![1, 2, 0], vec![(1, 2)])
+        (vec![1, 2, 0], vec![])
     );
     // A binding leg on the same object outranks the ids as a span does.
     let input = definition("app.other", Incarnation::Final);
@@ -959,30 +1029,14 @@ fn an_unread_check_on_one_table_does_not_block_a_not_null_retirement_on_another(
 
 #[test]
 fn every_key_that_names_a_table_is_judged_by_that_tables_reads() {
-    let (ids, reader, input, other) = local_versions();
-    let recorded = |name: &TableName| {
-        let schema = Schema {
-            tables: [(name.clone(), Default::default())].into(),
-            ..Default::default()
-        };
-        let snapshot = Snapshot {
-            schema: &schema,
-            ids: &ids,
-        };
-        let owners = PlanOwners::new(PlanNames::of(&[], &ids).unwrap(), &ids, &ids);
-        let table = base_table_named(&owners, snapshot, name).unwrap().unwrap();
-        let ObjectKey::Table(table) = table.table_key() else {
-            unreachable!()
-        };
-        table
-    };
+    let (ids, reader, _, _) = local_versions();
     let granted = |target| ObjectKey::Grant {
         grantee: Grantee::Public,
         target,
     };
     let keys = |name: &str| {
         let name: TableName = name.parse().unwrap();
-        let table = recorded(&name);
+        let table = recorded_table(&ids, &name);
         [
             ObjectKey::Row {
                 table: table.clone(),
@@ -1025,19 +1079,6 @@ fn every_key_that_names_a_table_is_judged_by_that_tables_reads() {
             blocked_by(&reader)
         );
     }
-    // The same lookup places an unread consumer.
-    let permission = Version {
-        object: granted(GrantTarget::Object("app.one".parse().unwrap())),
-        ..reader
-    };
-    assert_eq!(
-        retired_beside_unread(&ids, &permission, other.object),
-        [None, None]
-    );
-    assert_eq!(
-        retired_beside_unread(&ids, &permission, input.object),
-        blocked_by(&permission)
-    );
 }
 
 #[test]
@@ -1165,4 +1206,207 @@ fn a_pass_without_evidence_forces_no_order_between_a_release_and_an_install() {
     );
     let plan = [install(), end_input];
     assert_eq!(*legs(&plan, &unread).unwrap_err().kind, Problem::Held(b));
+}
+
+#[test]
+fn no_pass_before_the_final_replay_refuses_a_lifetime_fact() {
+    let (ids, reader, input, _) = local_versions();
+    let made = |name| definition(name, Incarnation::Final);
+    let (consumer, provider) = (made("app.reader"), made("app.input"));
+    let binding = Binding {
+        consumer: consumer.clone(),
+        input: provider.clone(),
+    };
+    let standing = Binding {
+        consumer: reader.clone(),
+        input: input.clone(),
+    };
+    let held = Baseline::from_keys([reader.object.clone(), input.object.clone()]);
+    let answered = |read: OpeningBindingRead| {
+        held.clone()
+            .with_opening_bindings([(reader.clone(), read)].into(), [&ids; 2])
+    };
+    let start = |v: &Version| effects([Lifetime::Starts(v.clone())]);
+    // Each plan is one the final replay refuses.
+    let refused = [
+        (
+            vec![
+                effects([
+                    Lifetime::Starts(consumer.clone()),
+                    Lifetime::Starts(provider.clone()),
+                    Lifetime::Binds(binding.clone()),
+                ]),
+                effects([Lifetime::Ends(provider.clone())]),
+            ],
+            Baseline::empty(),
+        ),
+        (vec![start(&provider), start(&provider)], Baseline::empty()),
+        (vec![start(&input)], Baseline::empty()),
+        (
+            vec![
+                effects([Lifetime::Needs(provider.clone())]),
+                start(&provider),
+            ],
+            Baseline::empty(),
+        ),
+        (
+            vec![effects([Lifetime::Unbinds(binding.clone())])],
+            Baseline::empty(),
+        ),
+        (
+            vec![
+                effects([Lifetime::Binds(standing.clone())]),
+                effects([Lifetime::Unbinds(standing.clone())]),
+            ],
+            answered(Ok(BindingRead::Observed([standing.clone()].into()))),
+        ),
+        (
+            vec![effects([Lifetime::Ends(input.clone())])],
+            answered(Ok(BindingRead::Unqueried)),
+        ),
+        (
+            vec![effects([Lifetime::Needs(reader.clone())])],
+            answered(Ok(BindingRead::Absent)),
+        ),
+    ];
+    for (plan, baseline) in refused {
+        assert_soft(&plan, &baseline);
+        assert!(replay(&plan, &baseline).is_err(), "{plan:?}");
+    }
+}
+
+#[test]
+fn an_unread_consumer_blocks_only_the_tables_its_scope_names() {
+    let (ids, check, _, _) = local_versions();
+    let [child, parent] =
+        ["app.one", "app.two"].map(|name| recorded_table(&ids, &name.parse().unwrap()));
+    let part = |table: &Recorded, part| Version {
+        object: ObjectKey::Part {
+            table: table.clone(),
+            part,
+        },
+        ..check.clone()
+    };
+    let key = part(&parent, PartKey::PrimaryKey);
+    let foreign = part(&child, PartKey::ForeignKey("fk".into()));
+    let module = definition("app.input", Incarnation::Base);
+    let retired = |input: &Version, within: Option<BTreeSet<Recorded>>| {
+        let baseline = Baseline::from_keys([input.object.clone()]).with_opening_bindings(
+            [(foreign.clone(), Err(partial(&foreign, within)))].into(),
+            [&ids; 2],
+        );
+        replay(&[effects([Lifetime::Ends(input.clone())])], &baseline).is_ok()
+    };
+    // A foreign key holds a key on another table, so its own table says
+    // nothing: with no scope it blocks, and so it does with the parent named.
+    assert!(!retired(&key, None));
+    assert!(!retired(&key, Some([parent.clone()].into())));
+    assert!(retired(&key, Some([child.clone()].into())));
+    // A scope names tables, so it cannot clear a version that lies on none.
+    assert!(!retired(&module, Some([child].into())));
+}
+
+#[test]
+fn a_conflicting_presence_read_cannot_prove_a_point_read() {
+    let input = definition("app.input", Incarnation::Base);
+    let held = Baseline::from_keys([input.object.clone()]);
+    let answered = |read| {
+        held.clone()
+            .with_opening_bindings([(input.clone(), Ok(read))].into(), [&IdsFile::default(); 2])
+    };
+    let conflict = Problem::Read(
+        input.clone(),
+        BindingReadError::Conflicting {
+            subject: Box::new(input.object.clone()),
+        },
+    );
+    let consumer = definition("app.reader", Incarnation::Final);
+    let needs = [effects([Lifetime::Needs(input.clone())])];
+    let binds = [effects([
+        Lifetime::Starts(consumer.clone()),
+        Lifetime::Binds(Binding {
+            consumer,
+            input: input.clone(),
+        }),
+    ])];
+    for plan in [&needs[..], &binds[..]] {
+        let refused = replay(plan, &answered(BindingRead::Absent)).unwrap_err();
+        assert_eq!(*refused.kind, conflict);
+        assert!(replay(plan, &answered(BindingRead::Observed(BTreeSet::new()))).is_ok());
+    }
+}
+
+#[test]
+fn the_writer_fallback_yields_to_an_unordered_release_and_install() {
+    let consumer = definition("app.reader", Incarnation::Base);
+    let input = definition("app.input", Incarnation::Base);
+    let b = Binding {
+        consumer: consumer.clone(),
+        input: input.clone(),
+    };
+    let baseline = Baseline::from_keys([consumer.object.clone(), input.object.clone()]);
+    let object = Resource::Object(consumer.object.clone(), Incarnation::Base);
+    let values = Resource::Column(consumer.object.clone());
+    let ops = operations();
+    // The by-id edges kept between two writers of the object and of values.
+    let kept = |facts: [Vec<Lifetime>; 2]| {
+        let steps = facts.map(|facts| {
+            let mut fx = effects(facts);
+            fx.rewrites = vec![object.clone(), values.clone()];
+            fx
+        });
+        let graph = graph(
+            ops.as_slice(),
+            &steps,
+            &baseline,
+            &Default::default(),
+            Checks::ALL,
+        );
+        [&object, &values].map(|resource| {
+            graph
+                .edges
+                .iter()
+                .any(|e| e.because == Because::WriteWrite(resource.clone()))
+        })
+    };
+    // No read says which runs first, so the ids may not say it either. The
+    // order of two value writes decides the data, and stays.
+    let transitions = [
+        vec![Lifetime::Binds(b.clone())],
+        vec![Lifetime::Unbinds(b.clone())],
+    ];
+    assert_eq!(kept(transitions), [false, true]);
+    assert_eq!(kept([vec![], vec![]]), [true, true]);
+}
+
+#[test]
+fn a_hint_never_turns_a_kept_order_into_a_refusal() {
+    let ops = operations();
+    let version = definition("app.input", Incarnation::Final);
+    let graph = Graph {
+        hints: [Edge {
+            before: 1,
+            after: 0,
+            source: Source::Binding,
+            because: Because::VersionSpan(version),
+        }]
+        .into(),
+        ..Default::default()
+    };
+    let schedule = Schedule::of_graph(&graph, ops.as_slice());
+    assert_eq!(schedule.sequence().unwrap(), [1, 0]);
+    let mut kept = schedule.clone();
+    kept.keep(0, 1, "the stage keeps these two".into());
+    assert_eq!(kept.sequence().unwrap(), [0, 1]);
+    // A constraint is not a hint: against the kept order it still refuses.
+    kept.edge(
+        1,
+        0,
+        Source::Effect,
+        pbps_model::resolver::OrderReason::Structural,
+    );
+    assert!(matches!(
+        kept.sequence(),
+        Err(super::super::Refusal::Kept(_))
+    ));
 }

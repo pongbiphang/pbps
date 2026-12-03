@@ -2,7 +2,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use pbps_dialect::Dialect;
 use pbps_model::operation::{
     Binding, BindingRead, BindingReadError, ColumnKey, Effects, Incarnation, ObjectKey,
     OpeningBindings, Operation, OperationId, Recorded, Requirement, Resource, Snapshot, Version,
@@ -130,22 +129,6 @@ impl Because {
         };
         Some(reason)
     }
-
-    /// The versions a lifetime leg is about. No other reason has any.
-    fn versions(&self) -> [Option<&Version>; 2] {
-        if let Self::VersionSpan(v) | Self::NeedsVersion(v) | Self::ReadsVersion(v) = self {
-            [Some(v), None]
-        } else if let Self::InstallsBinding(b)
-        | Self::BindingBeforeRelease(b)
-        | Self::ReleasesConsumerBinding(b)
-        | Self::ReleasesBinding(b)
-        | Self::ReleasesBeforeReinstall(b) = self
-        {
-            [Some(&b.consumer), Some(&b.input)]
-        } else {
-            [None, None]
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -179,6 +162,11 @@ pub struct Graph {
     pub unmet: Vec<Unmet>,
     pub ambiguous: Vec<Ambiguous>,
     pub symbolic_unmet: Vec<super::membership::Problem>,
+    /// The lifetime legs. They are kept out of `edges` because only the final
+    /// check may refuse for them: it takes them as constraints, and every
+    /// earlier pass follows them only where that costs nothing (DEC-2993.13).
+    pub hints: BTreeSet<Edge>,
+    /// A lifetime fact no order can satisfy. Only the final check reads it.
     pub binding_problem: Option<super::LifetimeProblem>,
 }
 
@@ -306,24 +294,6 @@ impl Baseline {
         }
         self.opening = Some(opening);
         self
-    }
-
-    /// The read every final replay makes before it judges. A plan with no
-    /// lifetime facts has nothing to judge, and the hook is not called.
-    pub(super) fn read_opening(
-        self,
-        dialect: &(impl Dialect + ?Sized),
-        operations: &[Operation],
-        effects: &[Effects],
-        before: Snapshot<'_>,
-        owners: &dyn pbps_model::operation::Owners,
-        after: &IdsFile,
-    ) -> Result<Self, BindingReadError> {
-        if effects.iter().all(|fx| fx.lifetimes.is_empty()) {
-            return Ok(self);
-        }
-        let opening = dialect.opening_bindings(operations, before, owners, None)?;
-        Ok(self.with_opening_bindings(opening, [before.ids, after]))
     }
 
     pub(super) fn version_table<'a>(&'a self, version: &'a Version) -> Option<&'a Uid> {
@@ -576,7 +546,7 @@ pub(super) fn graph_indexed(
     facts: &Result<Option<FactIndex<'_>>, LifetimeProblem>,
 ) -> Graph {
     assert_eq!(operations.len(), effects.len());
-    let (lifetime_edges, binding_problem) = match facts {
+    let (hints, binding_problem) = match facts {
         Ok(Some(facts)) => match facts.legs() {
             Ok(edges) => (edges, None),
             Err(problem) => (BTreeSet::new(), Some(problem)),
@@ -868,14 +838,6 @@ pub(super) fn graph_indexed(
         }
     }
     if checks.write_write {
-        // The typed lifetime legs, by the object each is about.
-        let mut typed: BTreeMap<(&ObjectKey, Incarnation), Successors> = BTreeMap::new();
-        for leg in &lifetime_edges {
-            for v in leg.because.versions().into_iter().flatten() {
-                let successors = typed.entry((&v.object, v.incarnation)).or_default();
-                successors.entry(leg.before).or_default().push(leg.after);
-            }
-        }
         for (resource, writers) in &index.writers {
             if writers.len() < 2 {
                 continue;
@@ -883,16 +845,10 @@ pub(super) fn graph_indexed(
             // The ids a plan's logical order assigned, which is the base order.
             let mut ordered: Vec<usize> = writers.iter().copied().collect();
             ordered.sort_by_key(|&i| operations[i].id());
-            // Only the legs of this very object outrank its ids. The same
-            // steps can also write row values, which keep the id order.
-            let legs = match resource {
-                Resource::Object(object, incarnation) => typed.get(&(object, *incarnation)),
-                Resource::Column(_) => None,
-            };
-            for (before, after) in fallback_pairs(ordered, legs) {
+            for pair in ordered.windows(2) {
                 edge(
-                    before,
-                    after,
+                    pair[0],
+                    pair[1],
                     Source::Effect,
                     Because::WriteWrite(resource.clone()),
                 );
@@ -905,64 +861,60 @@ pub(super) fn graph_indexed(
     declared_edges(operations, declared, &mut |a, b| {
         edge(a, b, Source::Annotation, Because::Declared)
     });
-    edges.extend(lifetime_edges);
     let mut result = Graph {
         edges,
         unmet,
         ambiguous,
         symbolic_unmet: Vec::new(),
+        hints,
         binding_problem,
     };
     super::membership::extend(&mut result, operations, &effects, &baseline.symbolic);
+    let unordered: Vec<(usize, usize)> = facts
+        .as_ref()
+        .ok()
+        .and_then(Option::as_ref)
+        .map_or_else(Vec::new, |facts| facts.unordered().collect());
+    yield_to_lifetimes(&mut result, operations.len(), &unordered);
     result
 }
 
-/// The steps each step has to precede.
-type Successors = BTreeMap<usize, Vec<usize>>;
-
-/// The pairs of one resource's writers that the by-id fallback has to order.
-/// `writers` come in id order.
-///
-/// A typed leg of the same object outranks the ids. An id edge against it
-/// closes a cycle no plan can satisfy, and it can do so through a third
-/// writer or a reader that the pair's own legs never name. So the writers are
-/// first put in an order the legs allow, by id wherever the legs say nothing,
-/// and only the neighbours the legs leave unordered get an edge.
-fn fallback_pairs(mut writers: Vec<usize>, legs: Option<&Successors>) -> Vec<(usize, usize)> {
-    let neighbours = |ordered: &[usize]| -> Vec<(usize, usize)> {
-        ordered.windows(2).map(|p| (p[0], p[1])).collect()
-    };
-    let Some(legs) = legs else {
-        return neighbours(&writers);
-    };
-    let later: BTreeMap<usize, BTreeSet<usize>> = writers
-        .iter()
-        .map(|&writer| {
-            let mut reached = BTreeSet::new();
-            let mut open = vec![writer];
-            while let Some(at) = open.pop() {
-                for &to in legs.get(&at).into_iter().flatten() {
-                    if reached.insert(to) {
-                        open.push(to);
-                    }
-                }
-            }
-            (writer, reached)
-        })
-        .collect();
-    let mut ordered = Vec::with_capacity(writers.len());
-    while !writers.is_empty() {
-        // The lowest id that no waiting writer has to precede. Legs that run
-        // in a circle are already a cycle in the graph, so any writer will do.
-        let free = writers
-            .iter()
-            .position(|w| !writers.iter().any(|o| o != w && later[o].contains(w)))
-            .unwrap_or(0);
-        ordered.push(writers.remove(free));
+/// Drops each by-id write-write edge that would meet a lifetime leg in a
+/// circle. The ids are only a fallback, and a stated lifetime outranks it,
+/// through any number of other steps. A pair no read has ordered yet counts
+/// both ways. By-id edges alone cannot form a circle, so without a lifetime
+/// fact nothing is dropped.
+fn yield_to_lifetimes(graph: &mut Graph, n: usize, unordered: &[(usize, usize)]) {
+    let pairs = || graph.hints.iter().map(|e| (e.before, e.after));
+    if graph.hints.is_empty() && unordered.is_empty() {
+        return;
     }
-    let mut unordered = neighbours(&ordered);
-    unordered.retain(|(before, after)| !later[before].contains(after));
-    unordered
+    let both_ways = unordered.iter().flat_map(|&(a, b)| [(a, b), (b, a)]);
+    let arcs = graph.edges.iter().map(|e| (e.before, e.after));
+    let mut component = vec![usize::MAX; n];
+    let groups = super::schedule::components(n, arcs.chain(pairs()).chain(both_ways));
+    for (id, members) in groups.iter().enumerate() {
+        for &member in members {
+            component[member] = id;
+        }
+    }
+    let contested: BTreeSet<usize> = pairs()
+        .chain(unordered.iter().copied())
+        .filter(|&(a, b)| component[a] == component[b])
+        .map(|(a, _)| component[a])
+        .collect();
+    graph.edges.retain(|e| {
+        // Two writes of values or rows decide which data stays. No lifetime
+        // fact speaks for that, so their order never gives way.
+        let object = matches!(
+            &e.because,
+            Because::WriteWrite(Resource::Object(key, _))
+                if !matches!(key, ObjectKey::Row { .. } | ObjectKey::Rows { .. })
+        );
+        !(object
+            && component[e.before] == component[e.after]
+            && contested.contains(&component[e.before]))
+    });
 }
 
 fn out_edge(

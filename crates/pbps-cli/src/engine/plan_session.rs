@@ -165,6 +165,7 @@ impl Ordered {
         let catalog = Catalog {
             slots: self.facts.as_ref(),
             membership: membership.and_then(|read| read.catalog.as_ref()),
+            opening: None,
         };
         finish::connected(
             plan,

@@ -256,6 +256,7 @@ pub fn finish_with_read(
         finish::Catalog {
             slots: None,
             membership: None,
+            opening: None,
         },
         &[],
     )
@@ -277,6 +278,7 @@ pub fn finish_with_read(
         finish::Catalog {
             slots: None,
             membership: Some(catalog),
+            opening: None,
         },
         &[],
     )

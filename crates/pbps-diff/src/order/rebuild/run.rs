@@ -49,9 +49,6 @@ struct Rule<'a> {
     input: &'a Input<'a>,
     dialect: &'a dyn Dialect,
     canonical: Operations,
-    /// Set for the final verification alone. The expansion's own replays are
-    /// drafts, which judge nothing that turns on the opening snapshot.
-    reads_opening: bool,
 }
 impl Rule<'_> {
     fn select(&self, plan: &[PlannedChange]) -> Result<(Operations, Vec<usize>), String> {
@@ -109,7 +106,8 @@ impl Rule<'_> {
             .collect::<Result<Vec<_>, OwnerError>>()
             .map_err(|e| e.to_string())
     }
-    /// What both checks of a sequence replay from.
+    /// What every check of a sequence replays from. No opening bindings: only
+    /// [`Rule::judge`] reads them.
     fn facts(&self, ops: &Operations) -> Result<(Vec<Effects>, order::Baseline), String> {
         let owners = self.prepared.owners(self.input)?;
         let before = Snapshot {
@@ -117,14 +115,31 @@ impl Rule<'_> {
             ids: self.input.before.ids,
         };
         let effects = self.effects(ops)?;
-        let mut baseline = order::Baseline::of(before, &owners).map_err(|e| e.to_string())?;
-        if self.reads_opening {
-            let (dialect, steps, after) = (self.dialect, ops.as_slice(), &self.prepared.target);
-            baseline = baseline
-                .read_opening(dialect, steps, &effects, before, &owners, after)
-                .map_err(|e| format!("cannot read the opening bindings: {e}"))?;
-        }
+        let baseline = order::Baseline::of(before, &owners).map_err(|e| e.to_string())?;
         Ok((effects, baseline))
+    }
+    /// The one judgement of the sequence's lifetime facts, on one read of the
+    /// opening bindings. The expansion's drafts are not judged.
+    fn judge(&self, ops: &Operations) -> Result<(), String> {
+        let owners = self.prepared.owners(self.input)?;
+        let before = Snapshot {
+            schema: self.input.before.schema,
+            ids: self.input.before.ids,
+        };
+        let (effects, mut baseline) = self.facts(ops)?;
+        if let Some(opening) = order::lifetime::OpeningEvidence::new(self.input.opening)
+            .read(self.dialect, ops.as_slice(), &effects, before, &owners)
+            .map_err(|e| format!("cannot read the opening bindings: {e}"))?
+        {
+            let ids = [before.ids, &self.prepared.target];
+            baseline = baseline.with_opening_bindings(opening, ids);
+        }
+        order::lifetime::FactIndex::of(&effects, &baseline)
+            .and_then(|facts| facts.map_or(Ok(()), |facts| facts.replay()))
+            .map_err(|problem| {
+                let step = |at| order::lifetime::step(ops.as_slice(), at);
+                format!("rebuild replay refused: {}", problem.describe(step))
+            })
     }
     fn slots(&self, indices: &[usize]) -> slots::Slots {
         let slots = &self.prepared.slots;
@@ -293,16 +308,15 @@ impl Expansion for Rule<'_> {
                 graph.unmet, graph.ambiguous
             ));
         }
-        let mut out: Vec<_> = graph
-            .edges
-            .iter()
-            .map(|e| Order {
-                before: Step::Plan(e.before),
-                after: Step::Plan(e.after),
-                source: e.source,
-                reason: order::schedule::reason(e, ops.as_slice()),
-            })
-            .collect();
+        let stated = |e: &order::Edge, source| Order {
+            before: Step::Plan(e.before),
+            after: Step::Plan(e.after),
+            source,
+            reason: order::schedule::reason(e, ops.as_slice()),
+        };
+        let mut out: Vec<_> = graph.edges.iter().map(|e| stated(e, e.source)).collect();
+        // A lifetime leg only hints here: [`Rule::judge`] alone refuses for it.
+        out.extend(graph.hints.iter().map(|e| stated(e, Source::Guess)));
         out.extend(
             slots::edges(&self.slots(&indices), Some(&self.prepared.names), &[])
                 .iter()
@@ -472,7 +486,6 @@ pub fn expand(
             prepared,
             input,
             dialect,
-            reads_opening: false,
         };
         let mut logical = rule.prepared.logical.clone();
         logical[0].risks = dialect.change_risks(&logical[0].change);
@@ -498,7 +511,7 @@ pub fn expand(
 mod tests;
 
 /// Verify the final sequence using the expansion facts, without another settlement.
-/// This is the rebuild's final check, so it judges by the opening bindings it reads.
+/// This is the rebuild's final check, so it is the one that judges lifetime facts.
 pub fn verify_plan(
     input: &Input<'_>,
     prepared: &Prepared,
@@ -510,13 +523,13 @@ pub fn verify_plan(
         prepared: prepared.clone(),
         input,
         dialect,
-        reads_opening: true,
     };
     let (_, indices) = rule.select(&plan.changes)?;
     if indices.len() != prepared.parts.len() {
         return Err("the final rebuild lost an approved part".into());
     }
-    rule.replay(&plan.changes)?;
+    let operations = rule.replay(&plan.changes)?;
+    rule.judge(&operations)?;
     for edge in rule.order(&plan.changes)? {
         if !matches!((edge.before, edge.after), (Step::Plan(a), Step::Plan(b)) if a < b) {
             return Err("the final rebuild violates its expansion obligations".into());

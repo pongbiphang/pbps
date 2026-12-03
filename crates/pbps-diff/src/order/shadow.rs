@@ -758,9 +758,6 @@ pub(super) fn judge_effects(
     let findings = violations
         .iter()
         .map(|v| match v {
-            Violation::Lifetime(problem) => {
-                Finding::fail(problem.describe(|at| name(ops[at].id())))
-            }
             Violation::Symbolic(problem) => {
                 let scope = if matches!(stage, Stage::Final | Stage::Offline) {
                     format!("{}: ", name(problem.operation))
@@ -804,14 +801,11 @@ pub(super) fn judge_effects(
                 after,
                 edge,
             } => {
-                let reason = edge
-                    .because
-                    .explain_binding()
-                    .unwrap_or_else(|| format!("{:?}", edge.because));
                 let detail = format!(
-                    "{} must precede {} because {reason}",
+                    "{} must precede {} because {:?}",
                     name(*before),
-                    name(*after)
+                    name(*after),
+                    edge.because
                 );
                 if catalog_release_waits(ops, edge, stage)
                     || pending_release[edge.before]

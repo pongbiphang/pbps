@@ -544,6 +544,7 @@ fn finish_connected<D: Dialect>(
         Catalog {
             slots: Some(facts),
             membership: None,
+            opening: None,
         },
         &[],
     )

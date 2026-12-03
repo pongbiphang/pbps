@@ -55,6 +55,7 @@ impl Verification {
             catalog: &self.catalog,
             naming: &self.naming,
             mode: PlanMode::Transactional,
+            opening: None,
         };
         finish::rebuild(plan, &input, &self.prepared, dialect)
     }
@@ -109,6 +110,7 @@ pub async fn plan<S: pbps_diff::order::RouteState<D>, D: pbps_dialect::Dialect>(
         naming: &naming,
         hints,
         mode: PlanMode::Transactional,
+        opening: None,
     };
     let prepared =
         pbps_diff::order::rebuild::prepare(&input, dialect, &mut |slots, target, released| {

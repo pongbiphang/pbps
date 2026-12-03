@@ -29,6 +29,8 @@ pub struct Input<'a> {
     pub naming: &'a Naming,
     pub hints: &'a Hints,
     pub mode: PlanMode,
+    /// Opening bindings the caller has already read, for the dialect's hook.
+    pub opening: Option<&'a pbps_model::operation::OpeningBindings>,
 }
 /// Purposes name completion obligations, never scheduling ranks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

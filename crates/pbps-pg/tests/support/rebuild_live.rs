@@ -121,6 +121,7 @@ async fn expansion_replays_own_parts_external_bindings_and_member_lifetimes() {
             naming: &naming,
             hints: &hints,
             mode: PlanMode::Transactional,
+            opening: None,
         };
         let prepared = prepare(&input, &pg, &mut |slots, target, released| {
             let mut allocation = pbps_pg::partition_index::Allocation::new(

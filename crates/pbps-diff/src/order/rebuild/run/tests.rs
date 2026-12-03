@@ -26,6 +26,7 @@ fn inventory_checks_risk_strategy_scope_progress_and_budget() {
         naming: &Fact::Absent,
         hints: &Hints::default(),
         mode: PlanMode::Transactional,
+        opening: None,
     };
     let planned = |change| PlannedChange {
         risks: MinimalDialect.change_risks(&change),
@@ -55,7 +56,6 @@ fn inventory_checks_risk_strategy_scope_progress_and_budget() {
         prepared,
         input: &input,
         dialect: &MinimalDialect,
-        reads_opening: false,
     };
     let plan = || {
         order::propose(ChangeSet {
@@ -138,6 +138,7 @@ fn a_composed_rebuild_obeys_the_same_engine_and_mode_gate() {
                 naming: &Fact::Absent,
                 hints: &Hints::default(),
                 mode: PlanMode::Transactional,
+                opening: None,
             },
             &MinimalDialect,
             &mut |_, _, _| Ok(vec![]),
@@ -183,6 +184,7 @@ fn a_surface_without_an_expected_key_does_not_consider_steps() {
 struct Retirement {
     stated: bool,
     bound: bool,
+    fails: bool,
     reads: AtomicUsize,
 }
 
@@ -267,12 +269,18 @@ impl Dialect for Retirement {
     }
     fn opening_bindings(
         &self,
-        _operations: &[Operation],
-        _before: Snapshot<'_>,
-        _owners: &dyn Owners,
-        _evidence: Option<&OpeningBindings>,
+        operations: &[Operation],
+        before: Snapshot<'_>,
+        owners: &dyn Owners,
+        evidence: Option<&OpeningBindings>,
     ) -> Result<OpeningBindings, BindingReadError> {
         self.reads.fetch_add(1, Ordering::Relaxed);
+        if self.fails {
+            return Err(BindingReadError::NotRead);
+        }
+        if evidence.is_some() {
+            return MinimalDialect.opening_bindings(operations, before, owners, evidence);
+        }
         let view = Version {
             object: ObjectKey::Module("app.reader".parse().unwrap()),
             facet: Facet::Definition,
@@ -320,6 +328,7 @@ fn a_rebuild_reads_opening_bindings_before_certifying_a_retirement() {
         naming: &Fact::Absent,
         hints: &hints,
         mode: PlanMode::Transactional,
+        opening: None,
     };
     // The smallest inventory the final verification accepts: the new tree,
     // its copy and analysis, then the old tree's retirement.
@@ -354,7 +363,7 @@ fn a_rebuild_reads_opening_bindings_before_certifying_a_retirement() {
         (retire("t_aaaaba", "app.p1"), Purpose::Retire),
         (retire("t_aaaaaa", "app.p"), Purpose::Retire),
     ];
-    let certify = |dialect: &Retirement| {
+    let certify = |dialect: &Retirement, opening: Option<&OpeningBindings>| {
         let prepared = Prepared {
             logical: vec![PlannedChange::new(Change::Partition(
                 PartitionChange::RebuildPartitionedTable(Box::new(root.clone())),
@@ -379,22 +388,45 @@ fn a_rebuild_reads_opening_bindings_before_certifying_a_retirement() {
             changes: prepared.parts.iter().map(|p| p.change.clone()).collect(),
         };
         // What `finish::rebuild` runs before it certifies the sequence.
+        let input = Input { opening, ..input };
         verify_plan(&input, &prepared, &changes, dialect)
     };
     let dialect = |stated, bound| Retirement {
         stated,
         bound,
+        fails: false,
         reads: AtomicUsize::new(0),
     };
     // A plan without lifetime facts never asks for opening bindings.
     let silent = dialect(false, true);
-    assert_eq!(certify(&silent), Ok(()));
+    assert_eq!(certify(&silent, None), Ok(()));
     assert_eq!(silent.reads.load(Ordering::Relaxed), 0);
-    // With them it asks, and an input nothing holds may be retired.
+    // With them it asks once, and an input nothing holds may be retired.
     let free = dialect(true, false);
-    assert_eq!(certify(&free), Ok(()));
-    assert_ne!(free.reads.load(Ordering::Relaxed), 0);
+    assert_eq!(certify(&free, None), Ok(()));
+    assert_eq!(free.reads.load(Ordering::Relaxed), 1);
     // A view still bound to the retired column refuses the rebuild.
-    let why = certify(&dialect(true, true)).unwrap_err();
-    assert!(why.contains("Held"), "{why}");
+    let why = certify(&dialect(true, true), None).unwrap_err();
+    assert!(why.contains("cannot retire"), "{why}");
+    // So does that binding when the caller supplies the evidence.
+    let view = Version {
+        object: ObjectKey::Module("app.reader".parse().unwrap()),
+        facet: Facet::Definition,
+        incarnation: Incarnation::Base,
+    };
+    let bound = Binding {
+        consumer: view.clone(),
+        input: opening_column(),
+    };
+    let supplied: OpeningBindings = [(view, Ok(BindingRead::Observed([bound].into())))].into();
+    let why = certify(&free, Some(&supplied)).unwrap_err();
+    assert!(why.contains("cannot retire"), "{why}");
+    // A failed read refuses the rebuild with that failure.
+    let denied = Retirement {
+        fails: true,
+        ..dialect(true, false)
+    };
+    let why = certify(&denied, None).unwrap_err();
+    assert!(why.contains("cannot read the opening bindings"), "{why}");
+    assert_eq!(denied.reads.load(Ordering::Relaxed), 1);
 }

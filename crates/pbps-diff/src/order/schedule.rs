@@ -242,6 +242,8 @@ pub struct Schedule {
     steps: usize,
     tie: Tie,
     constraints: BTreeSet<Constraint>,
+    /// A graph's lifetime legs, followed only while they cost no refusal.
+    hints: BTreeSet<Constraint>,
     keeps: Vec<Keep>,
     obligations: Vec<Obligation>,
     symbolic_constraints: BTreeSet<Constraint>,
@@ -282,12 +284,18 @@ impl Schedule {
             let obligation = symbolic_obligation(issue, operations);
             schedule.obligation(obligation.operation, obligation.refusal);
         }
-        if let Some(problem) = &graph.binding_problem {
-            schedule.obligation(
-                problem.at,
-                problem.describe(|at| super::lifetime::step(operations, at)),
-            );
-        }
+        // Neither a lifetime leg nor `binding_problem` may refuse here: only
+        // the final check judges lifetime facts (DEC-2993.13).
+        schedule.hints = graph
+            .hints
+            .iter()
+            .map(|e| Constraint {
+                before: e.before,
+                after: e.after,
+                source: Source::Guess,
+                reason: reason(e, operations),
+            })
+            .collect();
         schedule
     }
 
@@ -495,10 +503,30 @@ impl Schedule {
     fn settled(&self) -> Result<(Vec<usize>, Vec<&Constraint>), Refusal> {
         self.settled_trace(&mut Vec::new())
     }
+    /// Settles with the hints, and where that is refused for any reason,
+    /// without them: so a refusal is always one the constraints give alone. A
+    /// hint that closes a circle is dropped as any guess is, but one can also
+    /// push a step past a kept order.
     fn settled_trace(
         &self,
         dropped: &mut Vec<super::scratch::DroppedGuess>,
     ) -> Result<(Vec<usize>, Vec<&Constraint>), Refusal> {
+        if !self.hints.is_empty() {
+            let mark = dropped.len();
+            let hinted = self.constraints.iter().chain(&self.hints).collect();
+            if let Ok(settled) = self.settled_over(hinted, dropped) {
+                return Ok(settled);
+            }
+            dropped.truncate(mark);
+        }
+        self.settled_over(self.constraints.iter().collect(), dropped)
+    }
+
+    fn settled_over<'a>(
+        &'a self,
+        mut kept: Vec<&'a Constraint>,
+        dropped: &mut Vec<super::scratch::DroppedGuess>,
+    ) -> Result<(Vec<usize>, Vec<&'a Constraint>), Refusal> {
         let n = self.steps;
         if let Some(c) = self
             .constraints
@@ -521,7 +549,6 @@ impl Schedule {
         if !self.obligations.is_empty() {
             return Err(Refusal::Unmet(self.obligations.clone()));
         }
-        let mut kept: Vec<&Constraint> = self.constraints.iter().collect();
         let mut emitted = kahn(n, &kept, self.tie);
         // Steps wait on one another: give up the guesses that run against the
         // order given first, and the others only if that is not enough.
@@ -546,7 +573,7 @@ impl Schedule {
             let mut declared_only: BTreeSet<(usize, usize)> = BTreeSet::new();
             // For each member of such a component: its first and last member.
             let mut ends: Vec<Option<(usize, usize)>> = vec![None; n];
-            for members in components(n, &kept) {
+            for members in components(n, pairs(&kept)) {
                 if members.len() < 2 {
                     continue;
                 }
@@ -613,7 +640,7 @@ impl Schedule {
                 .copied()
                 .filter(|c| !placed.contains(&c.before) && !placed.contains(&c.after))
                 .collect();
-            let members = components(n, &left)
+            let members = components(n, pairs(&left))
                 .into_iter()
                 .filter(|members| members.len() > 1)
                 .min()
@@ -664,6 +691,10 @@ impl Schedule {
     }
 }
 
+fn pairs<'a>(constraints: &'a [&Constraint]) -> impl Iterator<Item = (usize, usize)> + 'a {
+    constraints.iter().map(|c| (c.before, c.after))
+}
+
 /// Drops from `kept` the guesses between two members of one strongly
 /// connected component, and says whether any was: those that run against the
 /// order given (`after` earlier than `before`) when `backward_only`, else all
@@ -680,7 +711,7 @@ fn drop_guesses(
     dropped: &mut Vec<super::scratch::DroppedGuess>,
 ) -> bool {
     let mut component = vec![usize::MAX; n];
-    let groups = components(n, kept);
+    let groups = components(n, pairs(kept));
     for (id, members) in groups.iter().enumerate() {
         if members.len() > 1 {
             for member in members {
@@ -744,13 +775,16 @@ fn kahn(n: usize, constraints: &[&Constraint], tie: Tie) -> Vec<usize> {
     out
 }
 
-/// The strongly connected components of the edges, each ascending, in
-/// ascending order of their least member (Tarjan's algorithm, iterative, so a
-/// long chain cannot overflow the stack).
-fn components(n: usize, constraints: &[&Constraint]) -> Vec<Vec<usize>> {
+/// The strongly connected components of the (before, after) pairs, each
+/// ascending, in ascending order of their least member (Tarjan's algorithm,
+/// iterative, so a long chain cannot overflow the stack).
+pub(super) fn components(
+    n: usize,
+    pairs: impl IntoIterator<Item = (usize, usize)>,
+) -> Vec<Vec<usize>> {
     let mut outgoing: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for c in constraints {
-        outgoing[c.before].push(c.after);
+    for (before, after) in pairs {
+        outgoing[before].push(after);
     }
     for next in &mut outgoing {
         next.sort_unstable();

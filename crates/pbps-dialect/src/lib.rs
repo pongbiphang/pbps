@@ -3760,9 +3760,15 @@ pub trait Dialect {
 
     /// Project opening expression inputs for the operations' retirement scope,
     /// and for every consumer they bind to or unbind from an opening input. A
-    /// consumer left out is one that holds nothing. Unread entries in that
-    /// scope block a retirement because no reverse index can establish which
-    /// input they still hold, and block that consumer's bind or unbind.
+    /// consumer left out is one that holds nothing. An unread entry blocks a
+    /// retirement because no reverse index can establish which input it still
+    /// holds, and blocks that consumer's own bind, unbind and end.
+    ///
+    /// Only the producer knows where a consumer's inputs can lie: a foreign
+    /// key holds a key on another table. Return `Incomplete` with `within` to
+    /// scope an unread consumer to those tables. Without a scope it blocks
+    /// every retirement, and a scoped one still blocks the retirement of
+    /// anything that lies on no table.
     ///
     /// The default reads nothing, so it fails closed unless the caller
     /// supplied the evidence: an empty map would say no consumer holds any
