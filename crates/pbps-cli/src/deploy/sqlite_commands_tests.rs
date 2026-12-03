@@ -890,3 +890,124 @@ fn bootstrap_create_creates_missing_file_accepts_existing_and_refuses_without_fl
         );
     }
 }
+
+/// Inside a rebuild's transaction the baseline question is asked as outside it,
+/// of a database another session may have changed since the first answer: the
+/// rebuild would write the declared index back and the read-back would match.
+#[test]
+fn a_rebuilds_transaction_refuses_a_database_that_is_no_longer_the_baseline() {
+    const INDEXED: &str = "\
+table: main.items
+columns:
+  id:
+    type: integer
+    nullable: false
+  name:
+    type: text
+    nullable: false
+  code:
+    type: text
+    nullable: false
+primary_key:
+  name: pk_items
+  columns: [id]
+indexes:
+  ix_name:
+    columns: [name]
+";
+    let ws = Workspace::new("rebuild-baseline");
+    let db_path = ws.path("app.db");
+    ws.write(
+        "schema/main.v_items.yml",
+        "view: main.v_items\ndefinition: SELECT id, name FROM main.items\n",
+    );
+    let project = bootstrap_table(&ws, &db_path, INDEXED);
+    ws.write(
+        "schema/items.yml",
+        &INDEXED.replace(
+            "primary_key:",
+            "  note:\n    type: text\n    nullable: true\nprimary_key:",
+        ),
+    );
+    let target = sqlite_target(&db_path);
+    let services::PlanResult::Planned(planned) =
+        plan_sqlite(&ws, &project, &target, None, false).unwrap()
+    else {
+        panic!("expected plan to succeed");
+    };
+    let plan = planned.artifact.wire().clone();
+
+    // Another session, with the connection apply would hold.
+    let other = |sql: &str| {
+        run_async(async {
+            let mut conn = db::connect(&target).await.unwrap();
+            conn.execute(sql).await.expect(sql);
+        });
+    };
+    let asked_in_the_transaction = || {
+        run_async(async {
+            let mut conn = db::connect(&target).await.unwrap();
+            let entry = crate::engine::latest(&mut conn).await.unwrap().unwrap();
+            let recorded = &entry.snapshot.schema;
+            let scopes = recorded.data_scopes();
+            let modules = managed_modules(Some(&entry.snapshot), None);
+            let external = BTreeSet::new();
+            let asked = apply::Baseline {
+                ids: &entry.snapshot.ids,
+                modules: &modules,
+                external: &external,
+                policy: target
+                    .catalog_policy(project.config.unmanaged)
+                    .applying(&plan.ids),
+                scopes: &scopes,
+                recorded,
+                held: &scopes,
+                checksum: &plan.baseline.checksum,
+                label: &target.label,
+            };
+            let mut marked = pbps_dialect::Statement::new("SELECT 1");
+            marked.rebuild = Some(pbps_dialect::RebuildCheck {
+                table: "main.items".parse().unwrap(),
+                columns: Vec::new(),
+                indexes: Vec::new(),
+                key_changes: false,
+                new_key: None,
+            });
+            let framing = pbps_dialect::Dialect::transaction_framing(
+                &pbps_sqlite::dialect::Sqlite::default(),
+                &SessionZone::utc(),
+            );
+            let mut transaction =
+                crate::plan_transaction::PlanTransaction::open(&mut conn, framing, &[marked])
+                    .await
+                    .unwrap();
+            assert!(transaction.rebuilds());
+            let answer = apply::checked_baseline(
+                transaction.conn(),
+                &asked,
+                crate::engine::Read::InsideOwnTransaction,
+                CatalogWarnings::Human,
+            )
+            .await;
+            transaction.rollback().await;
+            answer.map(|_| ()).map_err(|e| format!("{e:#}"))
+        })
+    };
+    let refused = || {
+        let said = asked_in_the_transaction().expect_err("refused");
+        assert!(
+            said.contains("no longer the database this plan was computed against"),
+            "{said}"
+        );
+    };
+
+    // Negative: nothing moved, and the read runs under the held connection.
+    asked_in_the_transaction().expect("the baseline");
+    other("DROP INDEX ix_name");
+    other("CREATE INDEX ix_name ON items (code)");
+    refused();
+    other("DROP INDEX ix_name");
+    refused();
+    other("CREATE INDEX ix_name ON items (name)");
+    asked_in_the_transaction().expect("the baseline again");
+}

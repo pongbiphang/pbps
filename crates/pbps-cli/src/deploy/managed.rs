@@ -288,14 +288,15 @@ pub(super) async fn baseline_state(
     scopes: &DataScopes,
     recorded: &Schema,
     as_the_apply_reads_it: &DataScopes,
+    read: crate::engine::Read,
     warnings: CatalogWarnings<'_>,
 ) -> anyhow::Result<(
     pbps_diff::Scoped,
     Schema,
     Vec<pbps_db::catalog::Unrevocable>,
 )> {
-    // Before the plan's transaction opens: the baseline is the database as
-    // it stands, not as this apply is about to leave it.
+    // Before the plan's first statement: the baseline is the database as it
+    // stands, not as this apply is about to leave it.
     // One read for both projections: the rows either one keeps.
     let managed = managed_state_full(
         conn,
@@ -304,7 +305,7 @@ pub(super) async fn baseline_state(
         external,
         unmanaged,
         &rows_to_read(&pinned_scopes(scopes, as_the_apply_reads_it)),
-        crate::engine::Read::Snapshot,
+        read,
         warnings,
         &BTreeSet::new(),
     )

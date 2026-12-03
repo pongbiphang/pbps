@@ -67,6 +67,11 @@ impl<'a> PlanTransaction<'a> {
         Ok(Self::Rebuilding { guard, before })
     }
 
+    /// Whether this is a rebuild's transaction.
+    pub(crate) fn rebuilds(&self) -> bool {
+        matches!(self, Self::Rebuilding { .. })
+    }
+
     pub(crate) fn conn(&mut self) -> &mut Conn {
         match self {
             Self::Plain { conn, .. } => conn,

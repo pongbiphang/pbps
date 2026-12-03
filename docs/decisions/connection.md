@@ -3145,3 +3145,14 @@ one, or cannot be read, refuses by name with nothing written:
   naming a column, which would move with the key;
 - a column that becomes the rowid holds no NULL, and where an added column does,
   the table holds no row (DEC-2950.28).
+
+Apply also asks its baseline question again inside a rebuild's transaction,
+before the first statement, and refuses a database whose drift checksum is no
+longer the plan's. SPEC §7.6 promises that a change another session makes between
+the baseline read and the read-back is detected. The read-back does that by
+comparing what the plan does not touch, which a rebuild breaks: it writes the
+table again from the plan, so an index replaced under its name in that time is
+overwritten and reads back as expected. The transaction holds the write lock from
+`BEGIN IMMEDIATE`, so nothing moves after the answer. Rejected: carrying the
+definitions in the mark for the precheck to compare, a second statement of what
+the checksum already covers. A transaction that rebuilds nothing asks once.
