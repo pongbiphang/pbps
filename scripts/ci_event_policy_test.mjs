@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { test } from 'node:test';
@@ -216,6 +217,65 @@ test('master runs nightly rather than on push, and only master saves caches', ()
   }
   for (const [ref, saves] of [['refs/heads/master', true], ['refs/pull/1457/merge', false], ['refs/heads/gh-readonly-queue/master/pr-1457-abc', false]]) {
     assert.equal(!falsy(evaluate(saveIf, { ref })), saves, `${ref} saves caches: ${saves}`);
+  }
+});
+
+// The cache action's key covers the member manifests and `Cargo.lock`, not the
+// root manifest, where the profiles are. A profile changed with the key left
+// alone restores dependencies compiled the old way in every job, and nothing
+// fails: the jobs only get slower (DEC-3235.1).
+// The profiles as Cargo reads them, so that no spelling or placement of a table
+// hides a setting, and no comment moves the key. Python is what the repository
+// already has a TOML parser in.
+function profileDigest(manifest) {
+  const read = 'import json, sys, tomllib\n'
+    + 'print(json.dumps(tomllib.loads(sys.stdin.read())["profile"], sort_keys=True, separators=(",", ":")))';
+  const profiles = execFileSync('python3', ['-I', '-c', read], { input: manifest, encoding: 'utf8' });
+  return createHash('sha256').update(profiles.trim()).digest('hex').slice(0, 8);
+}
+// What each step that uses the cache action passes it as `prefix-key`: the key
+// under its `with`, wherever `uses` stands in the step.
+function cachePrefixes(text) {
+  return text.split(/^ {6}- /m).slice(1)
+    .filter(step => /^(?: {8})?uses: Swatinem\/rust-cache@/im.test(step))
+    .map((step) => {
+      const inputs = step.match(/^(?: {8})?with:\n((?: {10}.*\n| *(?:#.*)?\n)*)/m)?.[1] ?? '';
+      return [...inputs.matchAll(/^ {10}prefix-key: (.+)$/gm)].map(match => match[1]);
+    });
+}
+
+test('every Rust cache is keyed by the profiles its dependencies were compiled with', () => {
+  const manifest = readFileSync(join(dirname(process.argv[2]), '..', '..', 'Cargo.toml'), 'utf8');
+  const expected = `v0-rust-profiles-${profileDigest(manifest)}`;
+  const prefixes = cachePrefixes(workflow);
+  assert.equal(prefixes.length, [...workflow.matchAll(/Swatinem\/rust-cache@/gi)].length,
+    'every mention of the cache action is a step this test reads');
+  assert.ok(prefixes.length > 0, 'the workflow restores Rust caches');
+  for (const declared of prefixes) {
+    assert.deepEqual(declared, [expected], 'change the prefix with the profiles, in every cache step');
+  }
+  const step = (name, body) => `      - ${name}uses: Swatinem/rust-cache@v2\n${body}`;
+  assert.deepEqual(cachePrefixes([
+    step('name: cache\n        ', '        with:\n          save-if: never\n'),
+    step('', '        with:\n          save-if: never\n        env:\n          prefix-key: p\n'),
+    step('', '        with:\n          save-if: never\n          # why\n          prefix-key: p\n'),
+    // GitHub resolves the action's owner and name without regard to case.
+    step('', '        with:\n          prefix-key: q\n').replace('Swatinem', 'swatinem'),
+  ].join('')), [[], [], ['p'], ['q']], 'a named step is read, and a prefix outside `with` is not one');
+
+  const base = '[profile.dev]\ndebug = 1\n';
+  for (const [same, why] of [
+    [`[workspace]\nresolver = "3"\n${base}`, 'what is not a profile'],
+    ['# why\n[ profile . dev ]  # why\ndebug=1 # why\n', 'a comment, or spacing'],
+  ]) {
+    assert.equal(profileDigest(same), profileDigest(base), `${why} does not move the key`);
+  }
+  for (const [other, why] of [
+    [`${base}[profile.dev.package."*"]\nopt-level = 1\n`, 'a setting'],
+    [`  [profile.dev.package.serde]\n  opt-level = 2\n${base}`, 'an indented table ahead of the others'],
+    [`profile.test.debug = 0\n${base}`, 'a dotted key at the top'],
+  ]) {
+    assert.notEqual(profileDigest(other), profileDigest(base), `${why} moves the key`);
   }
 });
 

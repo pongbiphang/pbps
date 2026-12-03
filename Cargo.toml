@@ -198,3 +198,19 @@ overflow-checks = true
 opt-level = 3
 [profile.dev.package."sha2@0.11"]
 opt-level = 3
+
+# Every other dependency gets basic optimization (#3235, DEC-3235.1). A
+# `flow_pg` test spends a third to a half of its time as CPU in the `pbps`
+# processes it starts, much of it in the maps, JSON and YAML crates; this takes
+# about a quarter off those tests. It costs nothing when the dependencies come
+# from a cache, which is where CI gets them, and about twice the CPU on a cold
+# dependency build. Level 3 was measured slower than level 1 here. The two
+# crates above keep their own level: a named package wins over `"*"`.
+# Workspace crates stay unoptimized, with debug assertions and overflow checks.
+#
+# CI's Rust cache does not hash this file. A change to any profile here needs
+# the cache prefix in `.github/workflows/ci.yml` changed with it, or every job
+# restores dependencies built for the old profile and rebuilds them all on
+# every run. `scripts/ci_event_policy_test.mjs` refuses a mismatch.
+[profile.dev.package."*"]
+opt-level = 1

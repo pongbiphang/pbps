@@ -159,9 +159,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      # The cache holds the compiled dependencies and its key does not hash the
+      # root `Cargo.toml`, so the profiles that decide how they are compiled are
+      # named in the prefix (DEC-3235.1). Every cache step carries the same one;
+      # `scripts/ci_event_policy_test.mjs` computes it and refuses a stale value.
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
+          prefix-key: v0-rust-profiles-37359bfe
       - run: python3 scripts/live_transport_test.py
       - run: python3 scripts/release_qualification_test.py
       - run: python3 scripts/findings_to_github_test.py
@@ -191,6 +196,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
+          prefix-key: v0-rust-profiles-37359bfe
       # Terminal integration tests must fail when their fixture is unavailable.
       - name: Required Linux PTY fixtures (util-linux and coreutils)
         run: |
@@ -247,6 +253,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
+          prefix-key: v0-rust-profiles-37359bfe
       - run: cargo test --workspace --all-targets
         env:
           INSTA_UPDATE: "no"
@@ -302,6 +309,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
+          prefix-key: v0-rust-profiles-37359bfe
           key: ${{ matrix.suite }}
       # The service has no health check hook here; the loop stands in for one.
       #
@@ -397,6 +405,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
+          prefix-key: v0-rust-profiles-37359bfe
       - name: the SQL Server resolver fixtures and live regressions
         run: |
           source scripts/resolver-mssql-fixtures.sh
@@ -490,6 +499,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
+          prefix-key: v0-rust-profiles-37359bfe
       # Built before the fixture runs: it points `SSL_CERT_FILE` at its own
       # disposable CA for every `cargo test` it starts, so a cargo that still
       # had to download a crate would fail to verify crates.io instead of
@@ -536,6 +546,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
+          prefix-key: v0-rust-profiles-37359bfe
       - name: start the two SQL Servers, one after the other
         run: |
           await() {
@@ -706,6 +717,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
+          prefix-key: v0-rust-profiles-37359bfe
           key: ${{ startsWith(matrix.suite, 'flow-') && 'flow-rest' || matrix.suite }}
       # Thirty seconds of this is one test waiting out `CONNECT_TIMEOUT` on
       # purpose: a firewall that drops rather than refuses is a category of its
@@ -889,6 +901,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
+          prefix-key: v0-rust-profiles-37359bfe
       - name: plan --dev docker://
         run: |
           # Record the server, not just the client: Docker CLI can also use Podman.
@@ -1072,6 +1085,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
+          prefix-key: v0-rust-profiles-37359bfe
       - run: cargo check --workspace
 
   # The whole point of the run, as far as the merge box is concerned: one
@@ -1124,6 +1138,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
+          prefix-key: v0-rust-profiles-37359bfe
       - name: Qualify the pinned engine and core CLI contract
         env:
           CELL: ${{ matrix.cell }}
