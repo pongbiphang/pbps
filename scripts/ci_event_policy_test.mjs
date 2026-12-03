@@ -224,36 +224,24 @@ test('master runs nightly rather than on push, and only master saves caches', ()
 // root manifest, where the profiles are. A profile changed with the key left
 // alone restores dependencies compiled the old way in every job, and nothing
 // fails: the jobs only get slower (DEC-3235.1).
-function withoutComment(line) {
-  let quote = null;
-  for (let at = 0; at < line.length; at += 1) {
-    const c = line[at];
-    if (quote) {
-      if (c === '\\' && quote === '"') at += 1;
-      else if (c === quote) quote = null;
-    } else if (c === '"' || c === "'") quote = c;
-    else if (c === '#') return line.slice(0, at);
-  }
-  return line;
-}
-// The settings and their tables, as written: comments and spacing are not
-// settings. Two spellings of one value still differ, which costs a cold cache
-// and no more.
+// The profiles as Cargo reads them, so that no spelling or placement of a table
+// hides a setting, and no comment moves the key. Python is what the repository
+// already has a TOML parser in.
 function profileDigest(manifest) {
-  const start = manifest.search(/^\[profile\./m);
-  assert.ok(start >= 0, 'the root manifest declares profiles');
-  const tables = manifest.slice(start);
-  assert.doesNotMatch(tables, /^\[(?!profile\.)/m, 'the profile tables end the root manifest');
-  const settings = tables.split('\n')
-    .map(line => withoutComment(line).trim().replace(/\s*=\s*/, ' = '))
-    .filter(Boolean);
-  return createHash('sha256').update(settings.join('\n')).digest('hex').slice(0, 8);
+  const read = 'import json, sys, tomllib\n'
+    + 'print(json.dumps(tomllib.loads(sys.stdin.read())["profile"], sort_keys=True, separators=(",", ":")))';
+  const profiles = execFileSync('python3', ['-I', '-c', read], { input: manifest, encoding: 'utf8' });
+  return createHash('sha256').update(profiles.trim()).digest('hex').slice(0, 8);
 }
-// Every step that uses the cache action, wherever `uses` stands in the step.
+// What each step that uses the cache action passes it as `prefix-key`: the key
+// under its `with`, wherever `uses` stands in the step.
 function cachePrefixes(text) {
   return text.split(/^ {6}- /m).slice(1)
     .filter(step => /^(?: {8})?uses: Swatinem\/rust-cache@/m.test(step))
-    .map(step => [...step.matchAll(/^ {10}prefix-key: (.+)$/gm)].map(match => match[1]));
+    .map((step) => {
+      const inputs = step.match(/^(?: {8})?with:\n((?: {10}.*\n| *(?:#.*)?\n)*)/m)?.[1] ?? '';
+      return [...inputs.matchAll(/^ {10}prefix-key: (.+)$/gm)].map(match => match[1]);
+    });
 }
 
 test('every Rust cache is keyed by the profiles its dependencies were compiled with', () => {
@@ -266,22 +254,27 @@ test('every Rust cache is keyed by the profiles its dependencies were compiled w
   for (const declared of prefixes) {
     assert.deepEqual(declared, [expected], 'change the prefix with the profiles, in every cache step');
   }
-  const named = '      - name: cache\n        uses: Swatinem/rust-cache@v2\n        with:\n          save-if: never\n';
-  assert.deepEqual(cachePrefixes(`${named}      - uses: Swatinem/rust-cache@v2\n        with:\n          prefix-key: p\n`),
-    [[], ['p']], 'a named step with no prefix is read, and found without one');
+  const step = (name, body) => `      - ${name}uses: Swatinem/rust-cache@v2\n${body}`;
+  assert.deepEqual(cachePrefixes([
+    step('name: cache\n        ', '        with:\n          save-if: never\n'),
+    step('', '        with:\n          save-if: never\n        env:\n          prefix-key: p\n'),
+    step('', '        with:\n          save-if: never\n          # why\n          prefix-key: p\n'),
+  ].join('')), [[], [], ['p']], 'a named step is read, and a prefix outside `with` is not one');
 
   const base = '[profile.dev]\ndebug = 1\n';
   for (const [same, why] of [
-    [`[workspace]\n${base}`, 'what precedes the profiles'],
-    [`${base}\n# a comment\n`, 'a comment line'],
-    ['[profile.dev]  # why\ndebug=1 # why\n', 'a comment after a setting, and spacing'],
+    [`[workspace]\nresolver = "3"\n${base}`, 'what is not a profile'],
+    ['# why\n[ profile . dev ]  # why\ndebug=1 # why\n', 'a comment, or spacing'],
   ]) {
     assert.equal(profileDigest(same), profileDigest(base), `${why} does not move the key`);
   }
-  assert.notEqual(profileDigest(base), profileDigest(`${base}[profile.dev.package."*"]\nopt-level = 1\n`),
-    'a profile setting does');
-  assert.notEqual(profileDigest('[profile.dev]\ndebug = "a#b"\n'), profileDigest('[profile.dev]\ndebug = "a"\n'),
-    'a `#` inside a string is part of the value');
+  for (const [other, why] of [
+    [`${base}[profile.dev.package."*"]\nopt-level = 1\n`, 'a setting'],
+    [`  [profile.dev.package.serde]\n  opt-level = 2\n${base}`, 'an indented table ahead of the others'],
+    [`profile.test.debug = 0\n${base}`, 'a dotted key at the top'],
+  ]) {
+    assert.notEqual(profileDigest(other), profileDigest(base), `${why} moves the key`);
+  }
 });
 
 test('release-windows starts on every non-PR event and conditions everything after its scope decision', () => {
