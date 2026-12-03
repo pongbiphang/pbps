@@ -221,6 +221,9 @@ impl Adopted {
                         .starts_with(&format!("{name}:"))
                 })
                 .unwrap_or_else(|| panic!("{name}: {findings:?}"));
+            // The other uid may exist in this run alone.
+            let message = finding["message"].as_str().unwrap();
+            assert!(!message.contains("identity files"), "{message}");
             let remedy = finding["remedy"].as_str().unwrap();
             assert!(
                 remedy.contains("pbps state show \"<id>\" --env \"<name>\""),
@@ -284,6 +287,49 @@ pub fn unwritten_identities(server: &str, pg: bool) {
         recorded.contains(&format!("\n        {}:\n", a.table())),
         "{shown}"
     );
+    assert_eq!(a.history().len(), 2);
+    assert_eq!(a.rows(), 3);
+}
+
+/// A replaced table uid on disk and no uid for one of its columns: the refusal
+/// names the table in the column's place, and a `baseline` then recorded the
+/// target with no identity for the column (measured on PostgreSQL 18.6).
+pub fn column_hidden_by_replaced_table(server: &str, pg: bool) {
+    let a = Adopted::new(server, pg, "hidden");
+    let table: pbps_model::TableName = a.table().parse().unwrap();
+    let column: pbps_model::ColumnRef = format!("{}.note", a.table()).parse().unwrap();
+    let mut ids = crate::idtree::model(&a.d.dir);
+    let recorded = ids.table_uid(&table).unwrap().clone();
+    ids.tables.remove(&recorded);
+    ids.tables
+        .insert("t_zzzzzz".parse().unwrap(), table.clone());
+    let recorded = ids.column_uid(&column).unwrap().clone();
+    ids.columns.remove(&recorded);
+    crate::idtree::write(&a.d.dir, &ids);
+    a.d.commit();
+    let names = [format!("table {}", a.table())];
+    a.provisionally_replaced(&a.refused(&a.d), &names);
+    ok(a.d.run(&["pull", "--db", a.connection(), "--force"]));
+    a.d.commit();
+    a.replaced(&a.refused(&a.d), &names);
+    ok(a.d.run(&[
+        "baseline",
+        "--db",
+        a.connection(),
+        "--reason",
+        "the recorded identity files are lost",
+    ]));
+    a.no_changes(&a.d);
+    let written = crate::idtree::model(&a.d.dir);
+    let uid = written.column_uid(&column).unwrap().to_string();
+    let shown = stdout(&ok(a.d.run(&[
+        "state",
+        "show",
+        "2",
+        "--db",
+        a.connection(),
+    ])));
+    assert!(shown.contains(&uid), "{uid}: {shown}");
     assert_eq!(a.history().len(), 2);
     assert_eq!(a.rows(), 3);
 }

@@ -41,7 +41,7 @@ pub(super) fn inventory(
 /// recorded identity, as identity resolution would classify it. Such a
 /// "deletion" has nothing to merge when the histories are unrelated, so the
 /// refusal has to name the identity remedy as well (DEC-1818.1). `Some(false)`
-/// when the identity files lack one of those names, so that remedy must not
+/// when the identity files lack a declared object, so that remedy must not
 /// offer `baseline` yet.
 pub(super) fn replaces_identities(
     snapshot: &StateSnapshot,
@@ -68,8 +68,12 @@ fn replaces(
         schema,
         intents,
     );
-    let persisted = !removals.iter().any(|r| r.unwritten(local, schema));
-    (!persisted || removals.iter().any(|r| r.replaced(local, schema))).then_some(persisted)
+    // Nothing is resolved before this refusal, so the files stand for the
+    // resolution too: any declared name they lack counts.
+    removals
+        .iter()
+        .any(|r| r.still_declared(local, schema))
+        .then(|| pbps_diff::identity::persisted(local, local, schema))
 }
 
 pub(super) fn assess(
@@ -159,8 +163,8 @@ pub(super) fn assess(
             "\nSome of these names are still declared, under another identity than the recorded \
              one. "
         } else {
-            "\nSome of these names are still declared, and the identity files do not hold them \
-             all. "
+            "\nSome of these names are still declared, and the identity files do not hold \
+             every declared name. "
         });
         message.push_str(&crate::report::identity_remedy(persisted));
     }
@@ -478,6 +482,15 @@ mod tests {
         let mut partial = fresh.clone();
         partial.roles.clear();
         assert_eq!(replaces(&ids, &schema, &partial, &schema, &[]), Some(false));
+        // A column the replaced table hides from the list, and a declared
+        // object the target never recorded.
+        let mut hidden = fresh.clone();
+        hidden.columns.clear();
+        assert_eq!(replaces(&ids, &schema, &hidden, &schema, &[]), Some(false));
+        let mut grown = schema.clone();
+        grown.roles.insert("writer".into(), Default::default());
+        assert_eq!(replaces(&ids, &schema, &fresh, &grown, &[]), Some(false));
+        assert_eq!(replaces(&ids, &schema, &ids, &grown, &[]), None);
         // A real removal, and one the identity files list but no declaration does.
         let nothing = Schema::default();
         assert_eq!(replaces(&ids, &schema, &none, &nothing, &[]), None);
@@ -542,7 +555,7 @@ mod tests {
             unwritten.message,
             format!(
                 "{}\nSome of these names are still declared, and the identity files do not hold \
-                 them all. {}",
+                 every declared name. {}",
                 plain.message,
                 crate::report::identity_remedy(false)
             )

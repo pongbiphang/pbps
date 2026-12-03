@@ -59,10 +59,8 @@ pub enum Blocker {
         /// The object as [`removals::Removal`] shows it: its kind and its
         /// qualified name, already escaped for a message.
         name: String,
-        /// Whether the identity files as read hold a uid for every recorded
-        /// name the declarations still hold. When they do not, because uids
-        /// were only minted by this resolution, `baseline` would record the
-        /// target without those names, so no remedy may offer it yet.
+        /// [`persisted`] for this resolution: when false, no remedy may offer
+        /// `baseline` yet.
         persisted: bool,
     },
     /// A package vanished from the declarations with no reason for dropping it
@@ -336,6 +334,33 @@ pub fn resolve_with_annotations_against(
     .map_err(|blocked| blocked.0)
 }
 
+/// Whether `resolved` gives every declared object a uid that `read`, the
+/// identity files as read from disk, already holds: nothing was minted.
+/// `baseline` rereads those files and records no object they lack, so only then
+/// may a remedy offer it (DEC-1818.1).
+///
+/// It asks about every declared object, never about a removal list: that one
+/// reports a replaced table in place of its columns, and says nothing of an
+/// object the target never recorded. A name `resolved` gives no uid, as a
+/// blocked resolution may leave one, is not persisted either.
+pub fn persisted(read: &IdsFile, resolved: &IdsFile, declared: &Schema) -> bool {
+    let index = resolved.index();
+    let held = |uid: Option<&Uid>| uid.is_some_and(|uid| read.contains_uid(uid));
+    declared.tables.iter().all(|(table, shape)| {
+        held(index.table_uid(table))
+            && shape
+                .columns
+                .keys()
+                .all(|column| held(index.column_uid(&table.column(column))))
+    }) && declared.roles.keys().all(|n| held(index.role_uid(n)))
+        && declared.types.keys().all(|n| held(index.type_uid(n)))
+        && declared
+            .extensions
+            .keys()
+            .all(|n| held(index.extension_uid(n)))
+        && declared.search.keys().all(|n| held(index.search_uid(n)))
+}
+
 /// Resolve against both the reviewed checkout and what the baseline holds.
 /// A checkout may never have recorded a deployed UID; its absence is not a
 /// drop decision. Keep that diagnosis in identity resolution (DEC-2414.1).
@@ -368,12 +393,9 @@ pub fn resolve_with_baseline(
     };
     let local = resolved.as_ref().map(|r| &r.ids).or(partial.as_ref());
     let local = local.expect("a resolution or a blocked one");
-    // Judged on the identity files as read, over every recorded name and not
-    // only the one a blocker names: `baseline` reads those files, so one name
-    // they lack leaves management however the others stand (DEC-1818.1).
-    let persisted = !removals::inventory(baseline, ids, declared, &[])
-        .iter()
-        .any(|removal| removal.unwritten(ids, declared));
+    // Once for the whole resolution, not per blocker: one declared object the
+    // files lack leaves management however the others stand.
+    let persisted = persisted(ids, local, declared);
     let baseline_blockers = removals::inventory(baseline, local, declared, &[])
         .into_iter()
         .filter_map(|removal| {
@@ -3258,16 +3280,64 @@ mod identity_replaced1818_tests {
                 ("role reader".to_owned(), false)
             ]
         );
-        // A name no declaration holds, and a recorded retirement, are not
-        // missing from the files: neither is a name `baseline` should keep.
+        // A name no declaration holds is not missing from the files: it is no
+        // name `baseline` should keep.
         let mut declared = schema.clone();
         declared.roles.clear();
         let mut retired = local.clone();
         let role = recorded.role_uid(&"reader".into()).unwrap().clone();
         retired.tombstones.insert(role, tombstone("reader"));
-        for (declared, local) in [(&declared, &retired), (&schema, &retired)] {
-            let blockers = judged(declared, local, &schema, &recorded).unwrap_err();
-            assert_eq!(persistence(blockers), [("table app.t".to_owned(), true)]);
+        let blockers = judged(&declared, &retired, &schema, &recorded).unwrap_err();
+        assert_eq!(persistence(blockers), [("table app.t".to_owned(), true)]);
+        // Declared again after its retirement, the role is minted a uid.
+        let blockers = judged(&schema, &retired, &schema, &recorded).unwrap_err();
+        assert_eq!(persistence(blockers), [("table app.t".to_owned(), false)]);
+    }
+
+    #[test]
+    fn a_column_a_replaced_table_hides_still_withholds_adoption() {
+        let (schema, recorded) = every_kind();
+        // The removal list reports the table in place of its columns.
+        let mut local = recorded.clone();
+        remint(&mut local, UidKind::Table);
+        local.columns.clear();
+        let blockers = judged(&schema, &local, &schema, &recorded).unwrap_err();
+        assert_eq!(persistence(blockers), [("table app.t".to_owned(), false)]);
+        // So does a declared object the target never recorded.
+        let mut local = recorded.clone();
+        remint(&mut local, UidKind::Table);
+        let mut grown = schema.clone();
+        grown.roles.insert("writer".into(), Default::default());
+        let blockers = judged(&grown, &local, &schema, &recorded).unwrap_err();
+        assert_eq!(persistence(blockers), [("table app.t".to_owned(), false)]);
+    }
+
+    #[test]
+    fn every_kind_the_identity_files_lack_is_minted_and_not_persisted() {
+        let (schema, full) = every_kind();
+        assert!(persisted(&full, &full, &schema));
+        assert!(persisted(
+            &IdsFile::default(),
+            &IdsFile::default(),
+            &Schema::default()
+        ));
+        for (kind, name) in KINDS {
+            let mut reminted = full.clone();
+            remint(&mut reminted, kind);
+            // The resolved uid is not one the files hold: it was minted.
+            assert!(!persisted(&reminted, &full, &schema), "{name}");
+            // The resolution gave the name no uid at all.
+            let mut lacking = full.clone();
+            match kind {
+                UidKind::Table => lacking.tables.clear(),
+                UidKind::Column => lacking.columns.clear(),
+                UidKind::Role => lacking.roles.clear(),
+                UidKind::Type => lacking.types.clear(),
+                UidKind::Extension => lacking.extensions.clear(),
+                UidKind::Search => lacking.search.clear(),
+                UidKind::Sequence => unreachable!("not in this fixture"),
+            }
+            assert!(!persisted(&lacking, &lacking, &schema), "{name}");
         }
     }
 

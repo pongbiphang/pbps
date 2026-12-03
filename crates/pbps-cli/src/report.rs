@@ -914,9 +914,9 @@ fn one_blocker(b: &Blocker) -> String {
         Blocker::IdentityReplaced {
             name, persisted, ..
         } => format!(
-            "  {name}: the baseline records it under an identity the identity files do not \
-             hold, and they hold the same name under another one. Nothing was dropped, and no \
-             recorded drop answers this.\n\n    {}\n",
+            "  {name}: the baseline records it under one identity, and identity resolution \
+             gives this declared name another. Nothing was dropped, and no recorded drop \
+             answers this.\n\n    {}\n",
             identity_remedy(*persisted)
         ),
         Blocker::DropTypeNeedsReason { name } => {
@@ -4007,16 +4007,25 @@ mod tests {
     /// when pasted unfinished (SPEC §6.4).
     #[test]
     fn only_persisted_identities_are_offered_a_baseline_and_no_command_is_pasteable_as_is() {
-        let remedy = |persisted| {
+        let finding = |persisted| {
             blocker_finding(&Blocker::IdentityReplaced {
                 kind: pbps_model::UidKind::Table,
                 name: "table app.t".into(),
                 persisted,
             })
-            .remedy
-            .unwrap()
         };
-        let (persisted, provisional) = (remedy(true), remedy(false));
+        // With no identity files, the other uid exists only in this run: the
+        // finding says nothing of what the files hold.
+        assert_eq!(
+            finding(false).message,
+            "table app.t: the baseline records it under one identity, and identity resolution \
+             gives this declared name another. Nothing was dropped, and no recorded drop \
+             answers this."
+        );
+        let (persisted, provisional) = (
+            finding(true).remedy.unwrap(),
+            finding(false).remedy.unwrap(),
+        );
         let show = "`pbps state show \"<id>\" --env \"<name>\"`";
         let baseline = "`pbps baseline --env \"<name>\" --reason \"\"`";
         let pull = "`pbps pull --env \"<name>\" --force`";
@@ -4050,7 +4059,7 @@ mod tests {
         assert!(
             finding
                 .message
-                .starts_with("table app.t: the baseline records it under an identity"),
+                .starts_with("table app.t: the baseline records it under one identity"),
             "{}",
             finding.message
         );

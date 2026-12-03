@@ -63,12 +63,10 @@ impl Removal {
             .is_some_and(|(recorded, held)| held.is_some_and(|held| held != recorded))
     }
 
-    /// Whether the declarations still hold the name and `ids`, the identity
-    /// files as read, hold no uid for it. `baseline` records only what those
-    /// files hold, so it would leave such an object out of management.
-    pub fn unwritten(&self, ids: &IdsFile, declared: &Schema) -> bool {
-        self.still_named(ids, declared)
-            .is_some_and(|(_, held)| held.is_none())
+    /// Whether the declarations still hold the name and the recorded uid was
+    /// never retired: [`Self::replaced`], or `ids` holds no uid for the name.
+    pub fn still_declared(&self, ids: &IdsFile, declared: &Schema) -> bool {
+        self.still_named(ids, declared).is_some()
     }
 
     /// The recorded uid and what `ids` holds under its name, for a name the

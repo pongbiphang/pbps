@@ -1804,10 +1804,13 @@ The remedy names only existing commands: restore the recorded identity files
 (`pbps state show` names the commit and the identities), or adopt the project's
 own with `pbps baseline --reason`. No intent answers it, so it joins no intent
 batch and the prompt offers no choice. `baseline` is offered only when the
-identity files as read hold a uid for every recorded name still declared;
-otherwise (uids minted by this run alone, which `baseline` never sees, so it
-records the target without those names: "0 table(s)", PostgreSQL 18.6) the
-remedy is to write them with `pbps pull --force`, review and commit, then adopt.
+resolution minted no uid for any declared object: the identity files as read
+hold each one. It is asked of every declared object, not of the removal list,
+which reports a replaced table in place of its columns. `baseline` never sees a
+minted uid, so it records the target without it: "0 table(s)" with the files
+absent, and no identity for a column the list had hidden (both PostgreSQL 18.6).
+The remedy is then to write the files with `pbps pull --force`, review and
+commit, and only then adopt.
 
 The classification relabels an existing refusal and refuses nothing new. A
 recorded retirement followed by a new identity, and a rename away followed by a
