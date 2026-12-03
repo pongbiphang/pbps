@@ -3425,6 +3425,329 @@ fn a_standing_partitions_own_exclusion_is_added_edited_replaced_and_dropped_as_i
     assert!(cs.risks().contains(&RiskClass::Destructive));
 }
 
+/// `app.booking` partitioned by `a`, whose standing partition holds `exclusions`
+/// and `indexes` of its own.
+fn partition_with_own_parts(
+    exclusions: &[(&str, pbps_model::ExclusionConstraint)],
+    indexes: &[(&str, pbps_model::Index)],
+) -> Schema {
+    let mut s = partitioned_booking(&[], exclusions);
+    let leaf = s
+        .tables
+        .get_mut(&"app.booking_1".parse::<TableName>().unwrap())
+        .unwrap();
+    for (name, index) in indexes {
+        leaf.indexes.insert((*name).into(), index.clone());
+    }
+    s
+}
+
+fn without_parent_column(schema: &Schema, column: &str) -> Schema {
+    let mut s = schema.clone();
+    s.tables
+        .get_mut(&"app.booking".parse::<TableName>().unwrap())
+        .unwrap()
+        .columns
+        .shift_remove(&pbps_model::ColumnName::from(column));
+    s
+}
+
+fn own_index(key: pbps_model::IndexKey) -> pbps_model::Index {
+    pbps_model::Index {
+        columns: vec![IndexColumn {
+            key,
+            ..IndexColumn::column("a")
+        }],
+        include: Vec::new(),
+        unique: false,
+        filter: None,
+        method: Default::default(),
+        storage_parameters: Default::default(),
+        filegroup: None,
+    }
+}
+
+/// Every way an own index holds `column`: a key, an expression key, `INCLUDE`
+/// and the predicate.
+fn indexes_holding(column: &str) -> Vec<pbps_model::Index> {
+    let a = || own_index(pbps_model::IndexKey::Column("a".into()));
+    vec![
+        own_index(pbps_model::IndexKey::Column(column.into())),
+        own_index(pbps_model::IndexKey::Expression(format!("({column} + 1)"))),
+        pbps_model::Index {
+            include: vec![column.into()],
+            ..a()
+        },
+        pbps_model::Index {
+            filter: Some(format!("{column} > 0")),
+            ..a()
+        },
+    ]
+}
+
+/// A parent's `DROP COLUMN` takes a partition's own index or exclusion that holds
+/// the column with it, or is refused by the engine, so the plan is refused naming
+/// the partition, the object and the column (DEC-2990.1). Negatives: a column no
+/// own object holds is dropped, and a literal spelling its name is no use of it.
+#[test]
+fn a_parents_column_drop_is_refused_by_name_under_a_partitions_own_index_or_exclusion() {
+    let refusal = |base: &Schema, column: &str| {
+        exclusion_plan_with(base, &without_parent_column(base, column), |_, _| {})
+            .unwrap_err()
+            .join("\n")
+    };
+    let mut plain = parent_exclusion();
+    plain.keys[1].key = IndexColumn::column("c");
+    let mut including = parent_exclusion();
+    including.keys.truncate(1);
+    including.include = vec!["c".into()];
+    let mut filtered = parent_exclusion();
+    filtered.keys.truncate(1);
+    filtered.filter = Some("c > 0".into());
+    for x in [
+        exclusion("int4range(b, c)", "&&"),
+        plain,
+        including,
+        filtered,
+    ] {
+        let said = refusal(&partition_with_own_parts(&[("mine", x)], &[]), "c");
+        assert!(
+            said.contains("exclusion constraint `mine` on `app.booking_1`")
+                && said.contains("column `c` of its parent app.booking is dropped")
+                && said.contains("pbps drop-exclusion")
+                && said.contains("or keep the column"),
+            "{said}"
+        );
+    }
+    for index in indexes_holding("c") {
+        let said = refusal(&partition_with_own_parts(&[], &[("own", index)]), "c");
+        assert!(
+            said.contains("index `own` on `app.booking_1`")
+                && said.contains("column `c` of its parent app.booking is dropped")
+                && said.contains("drop or replace it in the same plan, or keep the column"),
+            "{said}"
+        );
+    }
+    // Negative: nothing of the partition's own holds `id`.
+    let mut literal = own_index(pbps_model::IndexKey::Column("b".into()));
+    literal.filter = Some("b::text <> 'id'".into());
+    let held = partition_with_own_parts(
+        &[("mine", exclusion("int4range(b, c)", "&&"))],
+        &[("own", literal)],
+    );
+    let cs = exclusion_plan_with(&held, &without_parent_column(&held, "id"), |_, _| {}).unwrap();
+    assert_eq!(kinds(&cs), ["DropColumn"]);
+}
+
+/// The same drop is accepted where the plan drops or replaces the own object,
+/// which is ordered ahead of the column's (DEC-2990.1).
+#[test]
+fn a_parents_column_drop_is_planned_after_the_own_object_it_would_take_is_dropped_or_replaced() {
+    let leaf: TableName = "app.booking_1".parse().unwrap();
+    let own = || exclusion("int4range(b, c)", "&&");
+    let index = || own_index(pbps_model::IndexKey::Column("c".into()));
+    let held = partition_with_own_parts(&[("mine", own())], &[("own", index())]);
+    let retire = |ids: &mut IdsFile| {
+        let uid = ids.table_uid(&leaf).unwrap().clone();
+        ids.exclusions
+            .entry(uid)
+            .or_default()
+            .insert("mine".into(), retirement(own().canonical_text()));
+    };
+    // Dropped.
+    let gone = without_parent_column(&partition_with_own_parts(&[], &[]), "c");
+    let cs = exclusion_plan_with(&held, &gone, |ids, _| retire(ids)).unwrap();
+    assert_eq!(kinds(&cs).last().map(String::as_str), Some("DropColumn"));
+    assert_eq!(cs.changes.len(), 3, "{:?}", kinds(&cs));
+    // Replaced by definitions that no longer hold the column.
+    let replaced = without_parent_column(
+        &partition_with_own_parts(
+            &[("mine", exclusion("int4range(a, b)", "&&"))],
+            &[("own", own_index(pbps_model::IndexKey::Column("b".into())))],
+        ),
+        "c",
+    );
+    let cs = exclusion_plan_with(&held, &replaced, |_, _| {}).unwrap();
+    assert_eq!(cs.changes.len(), 5, "{:?}", kinds(&cs));
+    let position = |kind: &str| kinds(&cs).iter().position(|k| k == kind).unwrap();
+    assert!(position("DropIndex") < position("DropColumn"));
+    assert!(position("SetExclusion") < position("DropColumn"));
+}
+
+/// The refusal asks the partitions that are still the parent's when the column is
+/// dropped (DEC-2990.1). One the plan drops loses nothing. One it detaches and
+/// declares with the column is detached first; one declared without it, or whose
+/// column's name the plan gives away, is asked as a standing one is.
+#[test]
+fn a_partition_that_leaves_before_the_column_drop_is_not_asked() {
+    let parent: TableName = "app.booking".parse().unwrap();
+    let leaf: TableName = "app.booking_1".parse().unwrap();
+    let held = partition_with_own_parts(
+        &[],
+        &[("own", own_index(pbps_model::IndexKey::Column("c".into())))],
+    );
+    let ids = crate::resolve(&held, &IdsFile::default(), &[], &ctx())
+        .unwrap()
+        .ids;
+    let side = Side {
+        schema: &held,
+        ids: &ids,
+    };
+    let drop = Change::Column(ColumnChange::DropColumn {
+        uid: "c_aaaaaa".parse().unwrap(),
+        column: parent.column("c"),
+    });
+    let refused = |also: Vec<Change>| {
+        let mut errs = Vec::new();
+        let changes: Vec<Change> = std::iter::once(drop.clone()).chain(also).collect();
+        refuse_own_parts_of_dropped_columns(side, side, &MinimalDialect, &changes, &mut errs);
+        errs.len()
+    };
+    assert_eq!(refused(Vec::new()), 1);
+    let dropped = Change::Table(TableChange::DropTable {
+        uid: ids.table_uid(&leaf).unwrap().clone(),
+        name: leaf.clone(),
+        detach_from: Some(parent.clone()),
+    });
+    let mut gone = ids.clone();
+    gone.tables.retain(|_, name| *name != leaf);
+    let mut errs = Vec::new();
+    refuse_own_parts_of_dropped_columns(
+        side,
+        Side {
+            schema: &held,
+            ids: &gone,
+        },
+        &MinimalDialect,
+        &[drop.clone(), dropped],
+        &mut errs,
+    );
+    assert!(errs.is_empty(), "{errs:?}");
+    let detach = |columns: &[&str]| {
+        Change::Partition(PartitionChange::DetachPartition {
+            uid: ids.table_uid(&leaf).unwrap().clone(),
+            table: leaf.clone(),
+            parent: parent.clone(),
+            names: Default::default(),
+            shape: Box::new(table(
+                &columns
+                    .iter()
+                    .map(|c| (*c, Column::new(ty("integer"))))
+                    .collect::<Vec<_>>(),
+            )),
+        })
+    };
+    assert_eq!(refused(vec![detach(&["a", "c"])]), 0);
+    assert_eq!(refused(vec![detach(&["a"])]), 1);
+    let renamed = Change::Column(ColumnChange::RenameColumn {
+        uid: "c_bbbbbb".parse().unwrap(),
+        table: parent.clone(),
+        from: "b".into(),
+        to: "c".into(),
+        table_was: None,
+    });
+    assert_eq!(refused(vec![detach(&["a", "c"]), renamed]), 1);
+    // Negative: the same drop on a table that is not partitioned is not asked.
+    let mut plain = held.clone();
+    plain.tables.get_mut(&parent).unwrap().partition_by = None;
+    let side = Side {
+        schema: &plain,
+        ids: &ids,
+    };
+    let mut errs = Vec::new();
+    refuse_own_parts_of_dropped_columns(
+        side,
+        side,
+        &MinimalDialect,
+        std::slice::from_ref(&drop),
+        &mut errs,
+    );
+    assert!(errs.is_empty(), "{errs:?}");
+}
+
+/// A dropped partition's own exclusion that holds a column its parent drops
+/// would block the column drop (2BP01), so the partition goes first, ahead of a
+/// drop that frees a renamed column's name too (DEC-2990.1). Negatives: an own
+/// exclusion that does not hold the column, and an own index, which the engine
+/// drops with the column, leave the class order, column first.
+#[test]
+fn a_dropped_partition_whose_exclusion_holds_a_dropped_column_goes_before_the_column_drop() {
+    let parent: TableName = "app.booking".parse().unwrap();
+    let leaf: TableName = "app.booking_1".parse().unwrap();
+    let order = |base: &Schema, renamed: bool| {
+        let mut declared = without_parent_column(base, "c");
+        declared.tables.remove(&leaf);
+        let mut intents = vec![
+            Intent::DropColumn {
+                column: parent.column("c"),
+                reason: "not needed".parse().unwrap(),
+            },
+            Intent::DropTable {
+                table: leaf.clone(),
+                reason: "retired".parse().unwrap(),
+            },
+        ];
+        if renamed {
+            let columns = &mut declared.tables.get_mut(&parent).unwrap().columns;
+            let at = columns
+                .get_index_of(&pbps_model::ColumnName::from("id"))
+                .unwrap();
+            let (_, column) = columns.shift_remove_index(at).unwrap();
+            columns.shift_insert(at, "ident".into(), column);
+            intents.push(Intent::RenameColumn {
+                table: parent.clone(),
+                from: "id".into(),
+                to: "ident".into(),
+            });
+        }
+        let ids = crate::resolve(base, &IdsFile::default(), &[], &ctx())
+            .unwrap()
+            .ids;
+        let declared_ids = crate::resolve(&declared, &ids, &intents, &ctx())
+            .unwrap()
+            .ids;
+        let cs = diff(
+            Side {
+                schema: base,
+                ids: &ids,
+            },
+            Side {
+                schema: &declared,
+                ids: &declared_ids,
+            },
+            // Only an engine with partition meetings plans both in one plan.
+            &super::meeting_shape_tests::Engine {
+                enabled: true,
+                label: "postgres",
+            },
+            &Hints::default(),
+        )
+        .unwrap()
+        .changes()
+        .clone();
+        kinds(&cs)
+    };
+    let mut filtered = exclusion("int4range(a, b)", "&&");
+    filtered.filter = Some("c > 0".into());
+    for x in [exclusion("int4range(b, c)", "&&"), filtered] {
+        let held = partition_with_own_parts(&[("mine", x)], &[]);
+        assert_eq!(order(&held, false), ["DropTable", "DropColumn"]);
+        assert_eq!(
+            order(&held, true),
+            ["DropTable", "DropColumn", "RenameColumn"]
+        );
+    }
+    for held in [
+        partition_with_own_parts(&[("mine", exclusion("int4range(a, b)", "&&"))], &[]),
+        partition_with_own_parts(
+            &[],
+            &[("own", own_index(pbps_model::IndexKey::Column("c".into())))],
+        ),
+    ] {
+        assert_eq!(order(&held, false), ["DropColumn", "DropTable"]);
+    }
+}
+
 /// A parent's new exclusion is refused over an own it would adopt that the plan
 /// adds, on a standing partition or on one it creates, as the declaration rule
 /// refuses the same pair (DEC-2448.7; the same-plan order the engine allows is

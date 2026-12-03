@@ -1,5 +1,6 @@
 //! The facts the sort reads, each computed once from the plan, and the sort key and class built on them.
 
+use super::super::exclusions::exclusion_names;
 use super::super::*;
 
 /// The parents this plan attaches partitions to, and the rank of the tables that
@@ -502,6 +503,40 @@ fn parents_with_column_changes(
     parent_columns_change
 }
 
+/// The partitions this plan drops whose own exclusion holds a column their
+/// parent drops in it. The engine refuses the column drop while a constraint
+/// holds the column in an expression or predicate (2BP01, measured on 16.15 and
+/// 18.6), so `class` drops these first (DEC-2990.1).
+fn dropped_ahead_of_columns(
+    planned: &[PlannedChange],
+    base: Side<'_>,
+    dialect: &(impl Dialect + ?Sized),
+) -> BTreeSet<TableName> {
+    planned
+        .iter()
+        .filter_map(|p| {
+            let Change::Table(TableChange::DropTable {
+                name,
+                detach_from: Some(parent),
+                ..
+            }) = &p.change
+            else {
+                return None;
+            };
+            let table = base.schema.tables.get(name)?;
+            let blocks = planned.iter().any(|p| {
+                matches!(&p.change, Change::Column(ColumnChange::DropColumn { column, .. })
+                    if column.table == *parent
+                        && table
+                            .exclude
+                            .values()
+                            .any(|x| exclusion_names(x, &column.name, dialect)))
+            });
+            blocks.then(|| name.clone())
+        })
+        .collect()
+}
+
 /// The DEFAULT partitions a create of this plan moves rows out of: `sort_class`
 /// orders their NOT NULL after those creates.
 fn defaults_moved_out_of(planned: &[PlannedChange]) -> BTreeSet<TableName> {
@@ -801,6 +836,8 @@ pub(in super::super) struct SortFacts<'a> {
     parent_columns_change: BTreeSet<TableName>,
     /// The DEFAULT partitions a create of this plan moves rows out of: `class` orders their NOT NULL after those creates.
     moved_out_of: BTreeSet<TableName>,
+    /// The partitions dropped ahead of the column drops: `class` reads it.
+    dropped_ahead: BTreeSet<TableName>,
     /// The replica identities whose target stands before the plan: `class` sets them first.
     early_identity: BTreeSet<(Uid, Option<ReplicaIdentity>)>,
     /// How many renames each `RenameColumn` waits on: `class` ranks it by that.
@@ -932,6 +969,7 @@ impl SortFacts<'_> {
             deepest,
             parent_columns_change,
             moved_out_of,
+            dropped_ahead,
             early_identity,
             chain_depth,
             declared,
@@ -1153,6 +1191,14 @@ impl SortFacts<'_> {
         if matches!(c, Change::Column(ColumnChange::AddComputedColumn { .. })) {
             return (COLUMN_ALTERATIONS, 3);
         }
+        // With the constraint drops of class 2, after the partition's own
+        // foreign-key drops there and before every column drop, one freeing a
+        // renamed column's name at (2, 3) included (DEC-2990.1).
+        if let Change::Table(TableChange::DropTable { name, .. }) = c
+            && dropped_ahead.contains(name)
+        {
+            return (2, 1);
+        }
         // A detach comes after every table drop of its class: it claims the
         // declared names of what it keeps, and a dropped table's index or
         // key may be what holds one now. A drop claims no name, so nothing
@@ -1333,6 +1379,7 @@ pub(in super::super) fn sort_facts<'a>(
     let parent_moved = parent_columns_moved(&planned);
     let parent_columns_change = parents_with_column_changes(&planned, declared);
     let moved_out_of = defaults_moved_out_of(&planned);
+    let dropped_ahead = dropped_ahead_of_columns(&planned, base, dialect);
     let (type_rank, drop_type_rank) = domain_type_ranks(base, declared, &mut errs);
     let extension_rank = crate::extensions::depths(planned.iter().map(|p| &p.change));
     let package_floor = package_floor_of(&planned, &extension_rank);
@@ -1364,6 +1411,7 @@ pub(in super::super) fn sort_facts<'a>(
             parent_moved,
             parent_columns_change,
             moved_out_of,
+            dropped_ahead,
             early_identity,
             chain_depth,
             declared,

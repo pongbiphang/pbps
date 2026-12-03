@@ -1,5 +1,6 @@
 //! Changes to a partitioned table the engine does not carry through its partitions, and why they are refused.
 
+use super::super::exclusions::{exclusion_names, holds_column};
 use super::super::*;
 use super::adoption::referencing_key;
 
@@ -565,6 +566,143 @@ pub(in super::super) fn refuse_partition_changes(
             .into_iter()
             .map(|(table, what)| DiffError::PartitionedTableChange { table, what }),
     );
+}
+
+/// A parent's `DROP COLUMN` under a partition's own index or exclusion
+/// constraint that holds the column (DEC-2990.1). The engine drops either with
+/// the column, in every partition and without a word, where it holds it as a
+/// column or in an index expression or predicate; an exclusion's expression or
+/// predicate makes it refuse the statement instead (measured on 16.15 and
+/// 18.6). `exclusion_hazards` reads one table's changes, so it sees neither.
+/// Refused by name unless the plan drops that object, which a replacement does
+/// too; its drop is ordered ahead of the column's.
+///
+/// Asked here of the partitions the base holds; a table the plan attaches ahead
+/// of the column drop is asked by the membership replay, which has the settled
+/// order. One the plan drops loses nothing, and the sort drops it first where
+/// its exclusion would block the column (`dropped_ahead_of_columns`). One it
+/// detaches and keeps is asked unless it is declared with the column still,
+/// which puts the detach first.
+pub(in super::super) fn refuse_own_parts_of_dropped_columns(
+    base: Side<'_>,
+    declared: Side<'_>,
+    dialect: &(impl Dialect + ?Sized),
+    changes: &[Change],
+    errs: &mut Vec<DiffError>,
+) {
+    for change in changes {
+        let Change::Column(ColumnChange::DropColumn { column, .. }) = change else {
+            continue;
+        };
+        let Some(parent) = declared
+            .ids
+            .table_uid(&column.table)
+            .and_then(|uid| base.ids.tables.get(uid))
+            .filter(|name| {
+                base.schema
+                    .tables
+                    .get(*name)
+                    .is_some_and(|t| t.partition_by.is_some() && t.partition_of.is_none())
+            })
+        else {
+            continue;
+        };
+        // Whether the parent's name goes to another column in this plan, which
+        // a detached table declaring it would then mean.
+        let reused = changes.iter().any(|c| {
+            matches!(c, Change::Column(ColumnChange::AddColumn { table, name, .. })
+                if *table == column.table && *name == column.name)
+                || matches!(c, Change::Column(ColumnChange::RenameColumn { table, to, .. })
+                    if *table == column.table && *to == column.name)
+        });
+        for (base_name, partition) in &base.schema.tables {
+            if partition
+                .partition_of
+                .as_ref()
+                .is_none_or(|of| of.parent != *parent)
+            {
+                continue;
+            }
+            // The name the plan's changes to the partition carry; none for a
+            // partition it drops.
+            let Some(name) = base
+                .ids
+                .table_uid(base_name)
+                .and_then(|uid| declared.ids.tables.get(uid))
+            else {
+                continue;
+            };
+            let detaches_first = !reused && changes.iter().any(|c| {
+                matches!(c, Change::Partition(PartitionChange::DetachPartition { table, shape, .. })
+                        if table == name && shape.columns.contains_key(&column.name))
+            });
+            if detaches_first {
+                continue;
+            }
+            refuse_own_parts(name, partition, column, changes.iter(), dialect, errs);
+        }
+    }
+}
+
+/// Every index and exclusion constraint of `table`'s own that holds the parent's
+/// `column`, refused by name unless one of `released` drops it. `table` is the
+/// definition before the plan of one that is a partition when the column drops,
+/// and `name` is what the plan's changes to it call it.
+pub(crate) fn refuse_own_parts<'a>(
+    name: &TableName,
+    table: &Table,
+    column: &ColumnRef,
+    released: impl Iterator<Item = &'a Change> + Clone,
+    dialect: &(impl Dialect + ?Sized),
+    errs: &mut Vec<DiffError>,
+) {
+    let why = |object: &str, remedy: &str| {
+        format!(
+            "column `{column}` of its parent {parent} is dropped while this partition's own \
+             {object} holds it: PostgreSQL would drop the {object} with the column in no \
+             statement of the plan, or refuse the column drop; {remedy} in the same plan, or \
+             keep the column",
+            column = column.name.shown(),
+            parent = column.table.shown(),
+        )
+    };
+    for (key, x) in &table.exclude {
+        let released = released.clone().any(|c| {
+            matches!(c, Change::Constraint(ConstraintChange::SetExclusion {
+                table, name: n, to: None, ..
+            }) if table == name && n == key)
+        });
+        if !released && exclusion_names(x, &column.name, dialect) {
+            errs.push(DiffError::ExclusionRefused {
+                table: name.clone(),
+                name: key.clone(),
+                reason: why(
+                    "constraint",
+                    "drop it (`pbps drop-exclusion`) or replace it",
+                ),
+            });
+        }
+    }
+    for (key, index) in &table.indexes {
+        let released = released.clone().any(|c| {
+            matches!(c, Change::Index(IndexChange::DropIndex { table, name: n })
+                if table == name && n == key)
+        });
+        let holds = holds_column(
+            index.columns.iter().map(|c| &c.key),
+            &index.include,
+            index.filter.as_deref(),
+            &column.name,
+            dialect,
+        );
+        if !released && holds {
+            errs.push(DiffError::IndexRefused {
+                table: name.clone(),
+                name: key.clone(),
+                reason: why("index", "drop or replace it"),
+            });
+        }
+    }
 }
 
 /// Why a standing parent's index (#1688), key or check change (#1689) cannot

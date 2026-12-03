@@ -278,6 +278,8 @@ mod index_gist2448;
 mod loose_drop1671;
 #[path = "support/mixed_keys3100.rs"]
 mod mixed_keys3100;
+#[path = "support/partition_own_keys2990.rs"]
+mod partition_own_keys2990;
 #[path = "support/partition_trigger1811.rs"]
 mod partition_trigger1811;
 #[path = "support/rehearsal1671.rs"]

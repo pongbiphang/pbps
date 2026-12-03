@@ -10273,6 +10273,8 @@ gains a section and keeps its numbers. No plan or state number, as DEC-2448.6 sa
 around a parent's new one, and one an attach might make a clone is dropped
 before it.*
 
+*The open item is closed by [DEC-2990.1](#dec-2990-1).*
+
 <a id="dec-2961-1"></a>
 
 **DEC-2961.1. An expression key's operator class decides adoption, as a column key's does (#2961).**
@@ -11135,3 +11137,55 @@ Pinned by `a_detach_finds_every_constraint_clone_through_its_parents_constraint`
 and `a_detach_a_rename_cannot_uncross_is_refused_naming_each_pair`, on 16 by
 `a_detach_reads_crossed_key_clones_as_its_renames_pair_them`, and on 16 and 18
 by `support/crossed_detach3142.rs`.
+
+<a id="dec-2990-1"></a>
+
+**DEC-2990.1. A parent's `DROP COLUMN` is refused while a partition's own index or exclusion
+constraint holds the column (#2990).**
+
+DEC-2448.5's hazard check reads one table's changes, so it never met a partitioned parent's
+`DropColumn` and a partition's own objects (the open item DEC-2448.7 names). Measured on 16.15 and 18.6,
+for `ALTER TABLE parent DROP COLUMN v` and a leaf's own object over `v`:
+
+| Own object of the leaf | The engine |
+|---|---|
+| Any index: a key (alone or beside others), unique, an expression key, `INCLUDE`, `WHERE` | dropped with the column, no word |
+| An exclusion with `v` as a plain key (alone or beside others) or in `INCLUDE` | dropped with the column, no word |
+| An exclusion with `v` in an expression key or in `WHERE` | refuses the drop, `2BP01` |
+
+The declarations can keep such an object: an expression or a predicate is not parsed, and a column
+dropped and added again under its name keeps a plain key valid. The plan then states one dropped
+column. An ordinary apply fails at the read-back (or at the statement) and rolls back; a staged apply
+(SPEC §7.6) has committed the drop and records the database without the object.
+
+**Rule.** For each `DropColumn` on a partitioned parent, the plan is refused naming the partition,
+the object and the column (`ExclusionRefused`, `IndexRefused`) unless the plan drops that object,
+which a replacement does too; the drop's class is ahead of the column's. The remedy is to drop or
+replace the object in the same plan, or to keep the column. What "holds" means is DEC-2448.5's one
+predicate, now shared with indexes (`holds_column`): column keys, `INCLUDE`, and the dialect's column
+scan over expression keys and the predicate, which over-approximates.
+
+**Which tables.** The partitions the base holds, found by the differ after every pass that drops a
+partition's object, so a drop made to rebuild around a parent's new index counts. A partition detached
+and kept is asked unless its declaration still holds the column, which puts the detach ahead of the
+drop (measured: that plan applies and the index stays); where the plan gives the name to another
+column, it is asked, since the declared name then does not say which column is meant.
+
+**A table attached in the same plan.** One that holds the parent's columns as they stood is attached
+*ahead* of the column drop, since the two shapes agree only then (DEC-2296.10), and is a partition
+when the column goes. Measured on 16.15 and 18.6: an ordinary apply of such a plan failed at the
+read-back over the lost index. Only the settled order says which attaches come first, so the
+membership replay asks it: for each `DropColumn`, every table attached before it that is still a
+member of the parent at that statement, and only for the objects no earlier change drops. A table
+attached after the drop does not hold the column and is not asked.
+
+**A partition the plan drops** loses nothing by the column drop, but its exclusion with the column in
+an expression or `WHERE` makes the engine refuse that drop (`2BP01`) while the partition stands, and
+the class order put columns first. The sort drops such a partition among the constraint drops, ahead
+of every column drop (`dropped_ahead_of_columns`). It asks the same "holds" predicate, so an exclusion
+the engine would only have dropped silently moves its partition too, which costs nothing.
+
+Alternative not taken: a connected check against the catalog's dependencies. The offline plan holds
+everything the rule reads, and refuses in the revision a human is editing.
+
+Formats: none. The refusal adds no change kind and no plan field.

@@ -1035,6 +1035,11 @@ fn every_refusal() -> Vec<DiffError> {
             name: local("x"),
             reason: "reason".into(),
         },
+        DiffError::IndexRefused {
+            table: t(),
+            name: local("ix"),
+            reason: "reason".into(),
+        },
         DiffError::SearchRefused {
             name: "config app.docs".parse().unwrap(),
             reason: "reason".into(),
@@ -1406,11 +1411,12 @@ fn pinned(error: &DiffError) -> (usize, &'static str) {
             47,
             r#"whether a kept trigger would still name something this plan removes could not be asked: out of memory (DEC-3171.1)"#,
         ),
+        DiffError::IndexRefused { .. } => (48, r#"index `ix` on `app.t`: reason (DEC-2990.1)"#),
     }
 }
 
 /// The count of variants of [`DiffError`]: the arms of [`pinned`] number them from zero.
-const REFUSALS: usize = 48;
+const REFUSALS: usize = 49;
 
 #[test]
 fn every_refusal_says_exactly_what_it_said_and_every_variant_is_built() {
