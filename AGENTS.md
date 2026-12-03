@@ -99,10 +99,10 @@ Read before changing things:
   - `fmt` and warning-free `clippy`;
   - the tests that pin the change or the round's fixes, live ones included
     when it is engine-facing.
-  - one engine's whole live suite (`scripts/live-tests.sh` for SQL Server,
-    `scripts/live-tests-pg.sh` for PostgreSQL) when the diff touches that
-    engine's crate (`pbps-mssql`, `pbps-pg`) or changes a golden file of its
-    emitted SQL.
+  - for each engine whose crate (`pbps-mssql`, `pbps-pg`) the diff touches,
+    or a golden file of whose emitted SQL it changes, that engine's whole
+    live suite (`scripts/live-tests.sh` for SQL Server,
+    `scripts/live-tests-pg.sh` for PostgreSQL), one after the other.
   - A change that breaks something it did not touch is found by the PR run
     or, for the jobs the PR run omits, only by the merge group.
 - A docs-only push runs only the two decision checks.

@@ -2601,9 +2601,9 @@ second failure holds the queue again; and when the diff touches a path that `scr
 full gate for, other than crate source and manifests (a live runner, a fixture,
 the envelope schema, a measurement appendix a live test compiles in), a
 docs-only push included, since the pull request's run omits the live jobs and nothing else
-runs that file before the queue. The round gate adds one engine's whole live
-suite when the diff touches that engine's crate or a golden file of its
-emitted SQL: one suite, not the full gate. An earlier wording let an agent run
+runs that file before the queue. The round gate adds, for each engine whose crate the diff touches or a golden
+file of whose emitted SQL it changes, that engine's whole live suite: the
+suites of the engines touched, not the full gate. An earlier wording let an agent run
 a full gate "when the change is wide enough that you expect an ejection"; the
 maintainer asked for a criterion two sessions would apply alike, and the size
 of a change is not one: a wide change inside the crates the pull request's run
