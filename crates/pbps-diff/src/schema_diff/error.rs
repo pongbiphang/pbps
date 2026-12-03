@@ -44,6 +44,12 @@ pub enum DiffError {
         name: pbps_model::ObjectLocalName,
         reason: String,
     },
+    #[error("index `{}` on `{}`: {reason} (DEC-2990.1)", .name.shown(), .table.shown())]
+    IndexRefused {
+        table: TableName,
+        name: pbps_model::ObjectLocalName,
+        reason: String,
+    },
     #[error("{}: {reason} (DEC-2728.1)", .name.shown())]
     SearchRefused {
         name: pbps_model::SearchRef,

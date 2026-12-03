@@ -290,6 +290,22 @@ fn exclusion_change_of(
 }
 
 /// Whether an exclusion constraint's keys, payload or predicate hold `column`.
+pub(super) fn exclusion_names(
+    x: &pbps_model::ExclusionConstraint,
+    column: &ColumnName,
+    dialect: &(impl Dialect + ?Sized),
+) -> bool {
+    holds_column(
+        x.keys.iter().map(|k| &k.key.key),
+        &x.include,
+        x.filter.as_deref(),
+        column,
+        dialect,
+    )
+}
+
+/// Whether an index's keys, payload or predicate, an exclusion's backing index
+/// among them, hold `column`.
 ///
 /// A key's expression and the predicate are asked of the dialect's own column
 /// scan, the one an index key's input columns are asked of
@@ -298,15 +314,17 @@ fn exclusion_change_of(
 /// leaves string literals and comments out, so the name inside a literal is not
 /// a reference. It over-approximates (a function or a field of the same name
 /// counts), which is the safe side of a guard.
-fn exclusion_names(
-    x: &pbps_model::ExclusionConstraint,
+pub(super) fn holds_column<'a>(
+    keys: impl IntoIterator<Item = &'a pbps_model::IndexKey>,
+    include: &[ColumnName],
+    filter: Option<&str>,
     column: &ColumnName,
     dialect: &(impl Dialect + ?Sized),
 ) -> bool {
     let reads = |text: &str| dialect.generation_may_read_column(text, column);
-    x.keys.iter().any(|k| match &k.key.key {
+    keys.into_iter().any(|key| match key {
         pbps_model::IndexKey::Column(c) => c == column,
         pbps_model::IndexKey::Expression(text) => reads(text),
-    }) || x.include.contains(column)
-        || x.filter.as_deref().is_some_and(reads)
+    }) || include.contains(column)
+        || filter.is_some_and(reads)
 }
