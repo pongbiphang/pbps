@@ -95,7 +95,28 @@ fn each_feature_the_model_cannot_hold_is_named_with_its_object() {
         (child("MATCH FULL"), vec![(foreign(), Match)]),
         (
             own("CREATE TABLE p(id integer PRIMARY KEY); CREATE TABLE t(p integer REFERENCES p)"),
-            vec![(foreign(), ImplicitReference)],
+            vec![(foreign(), ImplicitReference { parent: "p".into() })],
+        ),
+        // Two clauses on one column: the finding says whose key is meant.
+        (
+            own(
+                "CREATE TABLE p(id integer PRIMARY KEY); CREATE TABLE q(id integer PRIMARY KEY); \
+                 CREATE TABLE t(x integer REFERENCES p REFERENCES q(id))",
+            ),
+            vec![(
+                constraint("foreign key", None, "x"),
+                ImplicitReference { parent: "p".into() },
+            )],
+        ),
+        (
+            own(
+                "CREATE TABLE p(id integer PRIMARY KEY); CREATE TABLE q(id integer PRIMARY KEY); \
+                 CREATE TABLE t(x integer REFERENCES p(id) REFERENCES q)",
+            ),
+            vec![(
+                constraint("foreign key", None, "x"),
+                ImplicitReference { parent: "q".into() },
+            )],
         ),
         (
             own("CREATE TABLE t(a text CONSTRAINT required NOT NULL)"),

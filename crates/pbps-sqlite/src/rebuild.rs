@@ -63,8 +63,12 @@ pub enum Reason {
     QualifiedCheck,
     /// A foreign key that names no parent column. The engine binds it to the
     /// parent's primary key, whatever that comes to be; written again it names
-    /// the columns that are the key now.
-    ImplicitReference,
+    /// the columns that are the key now. `parent` is the table as the clause
+    /// names it: one column can carry two such clauses, and whose key moves
+    /// is what the caller asks.
+    ImplicitReference {
+        parent: String,
+    },
     /// A name on a `NOT NULL`, `NULL` or `DEFAULT`, which the model holds none
     /// of.
     ColumnConstraintName,
@@ -219,9 +223,13 @@ fn marked(table: &str, text: &TableText, found: &mut Vec<Unrestatable>) {
             Kind::Check { expression } if text::qualifies(expression, table) => {
                 Reason::QualifiedCheck
             }
-            Kind::ForeignKey { parent_columns, .. } if parent_columns.is_empty() => {
-                Reason::ImplicitReference
-            }
+            Kind::ForeignKey {
+                parent,
+                parent_columns,
+                ..
+            } if parent_columns.is_empty() => Reason::ImplicitReference {
+                parent: parent.clone(),
+            },
             Kind::NotNull | Kind::Null | Kind::Default { .. } if c.name.is_some() => {
                 Reason::ColumnConstraintName
             }
