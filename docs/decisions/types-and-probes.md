@@ -5560,6 +5560,8 @@ malformed rather than as a newer plan), and the state moves (a snapshot may hold
 qualified operator an older build cannot parse). A plan with no provider class
 serialises as before.
 
+*Partly replaced by [DEC-2448.10](diff.md#dec-2448-10): under GiST and GIN a package's default class is written by name.*
+
 <a id="dec-2563-9"></a>
 
 **DEC-2563.9. The expressions already on a table the plan writes rows to or rewrites are judged by the one predicate, per statement (PostgreSQL).**

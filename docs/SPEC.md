@@ -626,9 +626,10 @@ depends_on:
   changing one of its parameters costs is one table per method, not a rule per
   dialect (DEC-2448.1). `method: gist` is held over `tsvector`/`tsquery`
   columns, over `inet`/`cidr` with `opclass: inet_ops`, over a column of another
-  type under a package's class, and over any expression (`int4range(a, b)`); a
-  column key may carry `collation:`, the name of a `pg_catalog` collation, for a
-  column the engine can collate (DEC-2448.2).
+  type under a package's class, and over an expression (`int4range(a, b)`),
+  which names its class where the default is a package's; a column key may carry
+  `collation:`, the name of a `pg_catalog` collation, for a column the engine can
+  collate (DEC-2448.2).
   `method: brin` is held over a column of a type with a default class (the
   numeric, string, date and time types, `uuid`, `macaddr`, `inet`, `cidr`) or an
   expression, with `pages_per_range` (a change rebuilds the index) and
@@ -642,7 +643,8 @@ depends_on:
   the old index (DEC-2449.2).
 - **A PostgreSQL exclusion constraint is an `exclude:` entry** with a required
   `method:` (`btree` or `gist`), `keys:` that each name a column or an expression and
-  the `operator:` (a `pg_catalog` symbol such as `&&` or `=`) it is excluded with,
+  the `operator:` (a `pg_catalog` symbol such as `&&` or `=`, or a managed
+  package's, written `ext.%`; DEC-2447.14) it is excluded with,
   and the optional `include:`, `where:`, `storage_parameters:`, `deferrable:` and
   `initially:`. It is added by its own change after the table's rows, behind the
   `constraint` risk, and takes an exclusive lock while it checks every row. There
