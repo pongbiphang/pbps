@@ -37092,6 +37092,57 @@ fn failed_attempts_do_not_replace_deployed_commit_evidence() {
     }
 }
 
+#[path = "support/fresh_identity.rs"]
+mod fresh_identity;
+
+#[test]
+#[ignore = "needs live PostgreSQL"]
+fn fresh_identities_after_a_forced_pull_are_named_as_replaced() {
+    fresh_identity::forced_pull(&server(), true);
+}
+
+#[test]
+#[ignore = "needs live PostgreSQL"]
+fn removed_identity_files_are_refused_as_replaced_identities() {
+    fresh_identity::unwritten_identities(&server(), true);
+}
+
+#[test]
+#[ignore = "needs live PostgreSQL"]
+fn a_replaced_table_is_named_in_place_of_its_hidden_column() {
+    fresh_identity::column_hidden_by_replaced_table(&server(), true);
+}
+
+#[test]
+#[ignore = "needs live PostgreSQL"]
+fn a_second_checkout_is_told_the_identity_remedy_with_its_ancestry_refusal() {
+    fresh_identity::second_checkout(&server(), true);
+}
+
+#[test]
+#[ignore = "needs live PostgreSQL"]
+fn a_second_project_without_git_is_refused_for_replaced_identities() {
+    fresh_identity::second_project_without_git(&server(), true);
+}
+
+#[test]
+#[ignore = "needs live PostgreSQL"]
+fn one_replaced_column_identity_is_named_alone() {
+    fresh_identity::one_column(&server(), true);
+}
+
+#[test]
+#[ignore = "needs live PostgreSQL"]
+fn restored_identity_files_plan_no_changes() {
+    fresh_identity::restored(&server(), true);
+}
+
+#[test]
+#[ignore = "needs live PostgreSQL"]
+fn a_retired_and_recreated_table_stays_a_gated_destructive_change() {
+    fresh_identity::retired_and_recreated(&server(), true);
+}
+
 #[path = "support/data_work.rs"]
 mod data_work;
 

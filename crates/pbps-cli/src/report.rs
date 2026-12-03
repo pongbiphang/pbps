@@ -110,6 +110,21 @@ pub fn intent(i: &Intent) -> String {
     }
 }
 
+/// The remedy for `identity.replaced`, also appended to checkout ancestry
+/// (DEC-1818.1). It prints only the step that is safe whatever the project
+/// holds. Adopting the database's identities has no safe single step (#3261),
+/// so no command that writes is offered for it. Every unknown argument is a
+/// quoted placeholder: a command pasted unfinished is refused (SPEC §6.4).
+pub(crate) fn identity_remedy() -> String {
+    let (id, env) = (placeholder("id"), placeholder("name"));
+    format!(
+        "Restore the recorded identity files from git history or from the repository that holds \
+         them, then plan again; `pbps state show {id} --env {env}` names the recorded identities \
+         and commit. Adopting the database's identities instead is not a single safe step: read \
+         SPEC 7.1 and DEC-1818.1 first."
+    )
+}
+
 pub fn blockers(list: &[Blocker]) -> String {
     blockers_with_intents(list, &[])
 }
@@ -160,9 +175,9 @@ fn decision_count(blocker: &Blocker) -> Option<usize> {
         | Blocker::DropExtensionNeedsReason { .. }
         | Blocker::DropSearchNeedsReason { .. }
         | Blocker::DropRoleNeedsReason { .. } => Some(1),
-        // Answered by its own command only: counted as no decision, so it
-        // neither forms nor prevents a batch of the others.
-        Blocker::DropExclusionNeedsReason { .. } => Some(0),
+        // Answered by its own command only, or by no intent at all: counted as
+        // no decision, so it neither forms nor prevents a batch of the others.
+        Blocker::DropExclusionNeedsReason { .. } | Blocker::IdentityReplaced { .. } => Some(0),
         Blocker::ProvisionalTableIdentity { blocker, .. } => decision_count(blocker),
         Blocker::UnusedIntent { .. }
         | Blocker::ConflictingRenameIntents { .. }
@@ -406,6 +421,7 @@ fn batch_flags(blocker: &Blocker, fixed: &mut Vec<String>, choices: &mut Vec<Str
             choices.extend(conditional.into_iter().map(|flag| format!("      {flag}")));
         }
         Blocker::DropExclusionNeedsReason { .. }
+        | Blocker::IdentityReplaced { .. }
         | Blocker::UnusedIntent { .. }
         | Blocker::ConflictingRenameIntents { .. }
         | Blocker::RenameTargetExists { .. }
@@ -826,6 +842,7 @@ pub fn blocker_finding(b: &Blocker) -> crate::output::Finding {
     fn id(b: &Blocker) -> &'static str {
         match b {
             Blocker::AmbiguousTypes { .. } => "identity.ambiguous-types",
+            Blocker::IdentityReplaced { .. } => "identity.replaced",
             Blocker::DropTypeNeedsReason { .. } => "identity.drop-type-needs-reason",
             Blocker::ProvisionalTableIdentity { blocker, .. } => id(blocker),
             Blocker::AmbiguousColumns { .. } => "identity.ambiguous-columns",
@@ -878,6 +895,12 @@ fn one_blocker(b: &Blocker) -> String {
                 .collect::<Vec<_>>()
                 .join(", "),
             type_arg = placeholder("type"),
+        ),
+        Blocker::IdentityReplaced { name, .. } => format!(
+            "  {name}: the baseline records it under one identity, and identity resolution \
+             gives this declared name another. Nothing was dropped, and no recorded drop \
+             answers this.\n\n    {}\n",
+            identity_remedy()
         ),
         Blocker::DropTypeNeedsReason { name } => {
             let argument =
@@ -3960,6 +3983,72 @@ mod tests {
             assert!(!remedy.is_empty());
             assert!(!remedy.contains("already exists in the declarations"));
         }
+    }
+
+    /// Only the restore step is printed: adopting the database's identities
+    /// instead is pointed at the documentation, with no command to run. The
+    /// printed command is refused as it stands when pasted unfinished (SPEC
+    /// §6.4).
+    #[test]
+    fn the_identity_remedy_prints_only_the_restore_step() {
+        let remedy = identity_remedy();
+        for part in [
+            "Restore the recorded identity files from git history",
+            "then plan again",
+            "`pbps state show \"<id>\" --env \"<name>\"`",
+            "Adopting the database's identities instead is not a single safe step",
+            "SPEC 7.1 and DEC-1818.1",
+        ] {
+            assert_eq!(remedy.matches(part).count(), 1, "{part}: {remedy}");
+        }
+        // No command that writes, and no intent: none answers this refusal.
+        for command in ["pbps pull", "pbps baseline", "pbps drop", "pbps rename"] {
+            assert!(!remedy.contains(command), "{command}: {remedy}");
+        }
+        assert!(!has_bare_placeholder(&remedy), "{remedy}");
+        assert!(!remedy.contains("..."), "{remedy}");
+    }
+
+    /// A replaced identity has its own finding and the identity remedy; it
+    /// asks for no drop and no intent batch (DEC-1818.1).
+    #[test]
+    fn a_replaced_identity_offers_the_identity_remedy_and_no_intent() {
+        let replaced = Blocker::IdentityReplaced {
+            kind: pbps_model::UidKind::Table,
+            name: "table app.t".into(),
+        };
+        let finding = blocker_finding(&replaced);
+        assert_eq!(finding.id, "identity.replaced");
+        assert!(
+            finding
+                .message
+                .starts_with("table app.t: the baseline records it under one identity"),
+            "{}",
+            finding.message
+        );
+        assert_eq!(finding.remedy, Some(identity_remedy()));
+        let json =
+            serde_json::to_value(blocker_findings(&[replaced.clone(), replaced.clone()])).unwrap();
+        let ids: Vec<_> = json
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["identity.replaced", "identity.replaced"]);
+        let human = blockers(std::slice::from_ref(&replaced));
+        assert!(
+            !human.contains("pbps drop") && !human.contains("pbps intent"),
+            "{human}"
+        );
+
+        // Beside other decisions it neither joins their batch nor prevents it.
+        let drop = |role: &str| Blocker::DropRoleNeedsReason { role: role.into() };
+        let batch = batch_remedy(&[replaced, drop("one"), drop("two")], &[]).unwrap();
+        assert!(
+            batch.contains("--drop-role one") && !batch.contains("app.t"),
+            "{batch}"
+        );
     }
 
     /// A column pbps cannot mint an identity for (issue #108) must name the

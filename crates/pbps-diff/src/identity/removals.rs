@@ -50,6 +50,67 @@ pub enum Removal {
     },
 }
 
+impl Removal {
+    /// Whether the identities were replaced rather than the object removed: the
+    /// declarations still hold the name, `local` holds it live under another
+    /// uid, and the recorded uid was never retired (DEC-1818.1). A drop recorded
+    /// for such a name retires the other uid, so it can never answer.
+    ///
+    /// One classification for identity resolution and checkout ancestry, so
+    /// the two refusals cannot disagree about which this is.
+    pub fn replaced(&self, local: &IdsFile, declared: &Schema) -> bool {
+        self.still_named(local, declared)
+            .is_some_and(|(recorded, held)| held.is_some_and(|held| held != recorded))
+    }
+
+    /// Whether the declarations still hold the name and the recorded uid was
+    /// never retired: [`Self::replaced`], or `ids` holds no uid for the name.
+    pub fn still_declared(&self, ids: &IdsFile, declared: &Schema) -> bool {
+        self.still_named(ids, declared).is_some()
+    }
+
+    /// The recorded uid and what `ids` holds under its name, for a name the
+    /// declarations still hold and a uid that was never retired.
+    fn still_named<'a>(
+        &'a self,
+        ids: &'a IdsFile,
+        declared: &Schema,
+    ) -> Option<(&'a Uid, Option<&'a Uid>)> {
+        let (recorded, held, named) = match self {
+            Self::Table { uid, name } => {
+                (uid, ids.table_uid(name), declared.tables.contains_key(name))
+            }
+            Self::Column { uid, name } => (
+                uid,
+                ids.column_uid(name),
+                declared
+                    .tables
+                    .get(&name.table)
+                    .is_some_and(|table| table.columns.contains_key(&name.name)),
+            ),
+            Self::Role { uid, name } => {
+                (uid, ids.role_uid(name), declared.roles.contains_key(name))
+            }
+            Self::Type { uid, name } => {
+                (uid, ids.type_uid(name), declared.types.contains_key(name))
+            }
+            Self::Extension { uid, name } => (
+                uid,
+                ids.extension_uid(name),
+                declared.extensions.contains_key(name),
+            ),
+            Self::Search { uid, name } => (
+                uid,
+                ids.search_uid(name),
+                declared.search.contains_key(name),
+            ),
+            // Neither has a uid of its own to replace.
+            Self::ComputedColumn { .. } | Self::Exclusion { .. } => return None,
+        };
+        (named && !ids.tombstones.contains_key(recorded)).then_some((recorded, held))
+    }
+}
+
 impl std::fmt::Display for Removal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

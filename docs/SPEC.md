@@ -2241,6 +2241,22 @@ planning behavior with an explicit human/JSON note. It does not search older
 rows for a non-NULL SHA and does not infer per-object provenance. Connected
 planning still changes neither declarations nor identities on disk.
 
+A name the baseline records under one identity, that the declarations still hold
+and the identity files hold under another, was not dropped: the identities were
+replaced, as by identity files that were lost and minted again or by a second
+project over an already recorded target. When the recorded identity has no
+tombstone, identity resolution refuses it as `identity.replaced`, for every kind
+with an identity of its own, and asks for no drop reason, rename or other
+intent. The remedy prints one step, whatever state the identity files are in:
+restore the recorded identity files and plan again. Adopting the database's
+identities instead is not a single safe step, and neither the remedy nor this
+document gives a procedure for it: `pull --force` rewrites the whole declaration
+set, not only the identity files, and `baseline` records the identity files as
+they are. An adoption that rewrites the identity files alone is not designed yet
+(#3261). The checkout-ancestry refusal appends the same remedy when its list
+holds such a name. pbps copies no identity out of the ledger and pairs none by
+name (DEC-1818.1).
+
 ### 7.2 Risk classes
 
 | Class | Trigger | Risk |
@@ -3116,7 +3132,9 @@ rename or drop needs human intent, pull publishes the validated declarations,
 keeps the identity file unchanged, reports the blockers and exits 2. Damaged
 identity files are refused before connecting. Pull never updates the database
 ledger or accepts drift; explicit identity intent does not waive the connected
-planning drift check (DEC-1790.1).
+planning drift check (DEC-1790.1). A pull that finds no identity files mints new
+ones; against a target whose ledger records others, the next plan refuses them
+as replaced (7.1).
 
 ### 9.3 The dev database (optional)
 

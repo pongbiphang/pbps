@@ -50,6 +50,17 @@ pub enum Blocker {
     DropTypeNeedsReason {
         name: pbps_model::TypeRef,
     },
+    /// The baseline records a name under one identity and the identity files
+    /// hold it under another (DEC-1818.1). Nothing was dropped and no intent
+    /// answers it: only the recorded identities, or adopting the database as
+    /// it stands, do.
+    IdentityReplaced {
+        /// The kind of the recorded identity.
+        kind: UidKind,
+        /// The object as [`removals::Removal`] shows it: its kind and its
+        /// qualified name, already escaped for a message.
+        name: String,
+    },
     /// A package vanished from the declarations with no reason for dropping it
     /// (DEC-2447.8).
     DropExtensionNeedsReason {
@@ -357,6 +368,9 @@ pub fn resolve_with_baseline(
         .into_iter()
         .filter_map(|removal| {
             use removals::Removal;
+            let replaced = removal
+                .replaced(local, declared)
+                .then(|| removal.to_string());
             let (uid, blocker) = match removal {
                 // Retired by a record of its own, not a tombstone: a table's
                 // uid with the name and the definition it had.
@@ -390,6 +404,15 @@ pub fn resolve_with_baseline(
                     Blocker::DropExtensionNeedsReason { .. }
                         | Blocker::DropSearchNeedsReason { .. }
                 );
+            // The same refusal under its own name: asking for a drop's reason
+            // would name a command that cannot record one (DEC-1818.1).
+            let blocker = match replaced {
+                Some(name) => Blocker::IdentityReplaced {
+                    kind: uid.kind(),
+                    name,
+                },
+                None => blocker,
+            };
             (!kept_by_resolver && !local.tombstones.contains_key(&uid)).then_some(blocker)
         });
     blockers.extend(baseline_blockers);
@@ -775,6 +798,8 @@ fn resolve_with_provenance(
                 | Blocker::DropExtensionNeedsReason { .. }
                 | Blocker::DropSearchNeedsReason { .. }
                 | Blocker::DropExclusionNeedsReason { .. }
+                // Appended by `resolve_with_baseline`, never by this resolver.
+                | Blocker::IdentityReplaced { .. }
                 | Blocker::RenameTargetExists { .. }
                 | Blocker::UnrepresentableName { .. }
                 | Blocker::MissingType { .. }
@@ -3020,6 +3045,304 @@ mod drop_intent2414_tests {
         );
         assert_eq!(result.added_columns.len(), 1);
         assert!(result.ids.tombstones.is_empty());
+    }
+}
+
+/// A name the baseline records under one identity and the identity files hold
+/// under another is its own refusal, never a drop to record (DEC-1818.1).
+#[cfg(test)]
+mod identity_replaced1818_tests {
+    use super::*;
+    use pbps_model::{Column, Extension, ManagedType, SearchObject, Table};
+
+    fn context() -> Context {
+        Context {
+            operator: "operator".into(),
+            today: "2026-12-03".into(),
+        }
+    }
+
+    /// One object of every kind that has a uid of its own, and its identities.
+    fn every_kind() -> (Schema, IdsFile) {
+        let mut schema = Schema::default();
+        let mut table = Table::default();
+        table
+            .columns
+            .insert("c".into(), Column::new("bigint".parse().unwrap()));
+        schema.tables.insert("app.t".parse().unwrap(), table);
+        schema.roles.insert("reader".into(), Default::default());
+        schema.types.insert(
+            "app.mood".parse().unwrap(),
+            ManagedType::Enum {
+                values: vec!["one".into()],
+            },
+        );
+        schema.extensions.insert(
+            "citext".into(),
+            Extension {
+                schema: "app".into(),
+                version: "1.0".into(),
+            },
+        );
+        schema.search.insert(
+            "dictionary app.words".parse().unwrap(),
+            SearchObject::Dictionary {
+                template: "pg_catalog.simple".parse().unwrap(),
+                options: Default::default(),
+            },
+        );
+        let ids = resolve(&schema, &IdsFile::default(), &[], &context())
+            .unwrap()
+            .ids;
+        (schema, ids)
+    }
+
+    const KINDS: [(UidKind, &str); 6] = [
+        (UidKind::Table, "table app.t"),
+        (UidKind::Column, "column app.t.c"),
+        (UidKind::Role, "role reader"),
+        (UidKind::Type, "type app.mood"),
+        (UidKind::Extension, "extension citext"),
+        (UidKind::Search, "text search dictionary `app.words`"),
+    ];
+
+    /// Mints the one identity of `kind` again under the same name, as a project
+    /// that never held the recorded one would, and returns the recorded uid.
+    fn remint(ids: &mut IdsFile, kind: UidKind) -> Uid {
+        fn swap<N>(map: &mut BTreeMap<Uid, N>, kind: UidKind) -> Uid {
+            let (recorded, name) = map.pop_first().unwrap();
+            map.insert(Uid::generate(kind), name);
+            recorded
+        }
+        match kind {
+            UidKind::Table => swap(&mut ids.tables, kind),
+            UidKind::Column => swap(&mut ids.columns, kind),
+            UidKind::Role => swap(&mut ids.roles, kind),
+            UidKind::Type => swap(&mut ids.types, kind),
+            UidKind::Extension => swap(&mut ids.extensions, kind),
+            UidKind::Search => swap(&mut ids.search, kind),
+            UidKind::Sequence => unreachable!("not in this fixture"),
+        }
+    }
+
+    fn tombstone(was: &str) -> Tombstone {
+        Tombstone {
+            require: None,
+            was: was.into(),
+            dropped_at: "2026-12-03".into(),
+            reason: "replaced on purpose".into(),
+            operator: "operator".into(),
+        }
+    }
+
+    fn judged(
+        declared: &Schema,
+        local: &IdsFile,
+        base: &Schema,
+        recorded: &IdsFile,
+    ) -> Result<Resolution, Vec<Blocker>> {
+        resolve_with_baseline(
+            declared,
+            local,
+            &[],
+            0,
+            crate::Side {
+                schema: base,
+                ids: recorded,
+            },
+            &context(),
+        )
+    }
+
+    #[test]
+    fn every_kind_of_replaced_identity_is_named_as_a_replacement() {
+        let (schema, recorded) = every_kind();
+        for (kind, name) in KINDS {
+            let mut local = recorded.clone();
+            remint(&mut local, kind);
+            assert_eq!(
+                judged(&schema, &local, &schema, &recorded).unwrap_err(),
+                vec![Blocker::IdentityReplaced {
+                    kind,
+                    name: name.into(),
+                }],
+                "{kind:?}"
+            );
+        }
+        // A project that minted everything again: the table answers for its
+        // columns, and every other object is named.
+        let fresh = resolve(&schema, &IdsFile::default(), &[], &context())
+            .unwrap()
+            .ids;
+        let blockers = judged(&schema, &fresh, &schema, &recorded).unwrap_err();
+        assert_eq!(blockers.len(), 5, "{blockers:?}");
+        for (kind, name) in KINDS.into_iter().filter(|(k, _)| *k != UidKind::Column) {
+            assert!(
+                blockers.contains(&Blocker::IdentityReplaced {
+                    kind,
+                    name: name.into(),
+                }),
+                "{blockers:?}"
+            );
+        }
+        // Identity files that were never read are minted during resolution, so
+        // the same names are refused without a `pbps plan` or `pull` before it.
+        assert_eq!(
+            judged(&schema, &IdsFile::default(), &schema, &recorded)
+                .unwrap_err()
+                .len(),
+            5
+        );
+    }
+
+    #[test]
+    fn correct_identities_and_a_recorded_retirement_are_not_replacements() {
+        let (schema, recorded) = every_kind();
+        assert_eq!(
+            judged(&schema, &recorded, &schema, &recorded).unwrap().ids,
+            recorded
+        );
+        for (kind, name) in KINDS {
+            let mut local = recorded.clone();
+            let uid = remint(&mut local, kind);
+            local.tombstones.insert(uid, tombstone(name));
+            judged(&schema, &local, &schema, &recorded)
+                .unwrap_or_else(|b| panic!("{kind:?}: {b:?}"));
+        }
+    }
+
+    #[test]
+    fn an_identity_renamed_away_leaves_its_old_name_free_for_a_new_one() {
+        let (base, recorded) = every_kind();
+        // The recorded uid stays live under another name, and the old name is a
+        // new object. An extension's name is immutable, so it has no such case.
+        let mut declared = base.clone();
+        let mut local = recorded.clone();
+
+        let old: TableName = "app.t".parse().unwrap();
+        let kept: TableName = "app.t_old".parse().unwrap();
+        let table = base.tables[&old].clone();
+        declared.tables.insert(kept.clone(), table);
+        let uid = local.table_uid(&old).unwrap().clone();
+        local.tables.insert(uid, kept.clone());
+        local
+            .tables
+            .insert(Uid::generate(UidKind::Table), old.clone());
+        for column in local.columns.values_mut() {
+            column.table = kept.clone();
+        }
+        local
+            .columns
+            .insert(Uid::generate(UidKind::Column), old.column("c"));
+
+        declared
+            .roles
+            .insert("reader_old".into(), Default::default());
+        let uid = local.role_uid(&"reader".into()).unwrap().clone();
+        local.roles.insert(uid, "reader_old".into());
+        local
+            .roles
+            .insert(Uid::generate(UidKind::Role), "reader".into());
+
+        let mood: pbps_model::TypeRef = "app.mood".parse().unwrap();
+        let feeling: pbps_model::TypeRef = "app.feeling".parse().unwrap();
+        declared
+            .types
+            .insert(feeling.clone(), base.types[&mood].clone());
+        let uid = local.type_uid(&mood).unwrap().clone();
+        local.types.insert(uid, feeling);
+        local.types.insert(Uid::generate(UidKind::Type), mood);
+
+        let words: pbps_model::SearchRef = "dictionary app.words".parse().unwrap();
+        let terms: pbps_model::SearchRef = "dictionary app.terms".parse().unwrap();
+        declared
+            .search
+            .insert(terms.clone(), base.search[&words].clone());
+        let uid = local.search_uid(&words).unwrap().clone();
+        local.search.insert(uid, terms);
+        local.search.insert(Uid::generate(UidKind::Search), words);
+
+        judged(&declared, &local, &base, &recorded).unwrap_or_else(|b| panic!("{b:?}"));
+    }
+
+    #[test]
+    fn a_name_the_declarations_no_longer_hold_still_asks_why_it_was_dropped() {
+        let (base, recorded) = every_kind();
+        let table: TableName = "app.t".parse().unwrap();
+        let mut declared = base.clone();
+        declared.tables.get_mut(&table).unwrap().columns.clear();
+        declared
+            .tables
+            .get_mut(&table)
+            .unwrap()
+            .columns
+            .insert("d".into(), Column::new("bigint".parse().unwrap()));
+        declared.roles.clear();
+        declared.types.clear();
+        // The identity files never held the recorded uids and the names are gone.
+        let mut local = recorded.clone();
+        local.columns.clear();
+        local.roles.clear();
+        local.types.clear();
+        let blockers = judged(&declared, &local, &base, &recorded).unwrap_err();
+        assert_eq!(
+            blockers,
+            vec![
+                Blocker::DropColumnNeedsReason {
+                    column: table.column("c")
+                },
+                Blocker::DropRoleNeedsReason {
+                    role: "reader".into()
+                },
+                Blocker::DropTypeNeedsReason {
+                    name: "app.mood".parse().unwrap()
+                },
+            ]
+        );
+        // The classification asks the declarations too: an identity file may
+        // still list a name that was removed by hand, which replaces nothing.
+        let mut stale = recorded.clone();
+        for kind in [UidKind::Table, UidKind::Role] {
+            remint(&mut stale, kind);
+        }
+        let removed = removals::inventory(
+            crate::Side {
+                schema: &base,
+                ids: &recorded,
+            },
+            &stale,
+            &Schema::default(),
+            &[],
+        );
+        assert!(
+            removed
+                .iter()
+                .all(|r| !r.replaced(&stale, &Schema::default())),
+            "{removed:?}"
+        );
+    }
+
+    #[test]
+    fn a_replaced_column_is_named_where_its_table_was_renamed_to() {
+        let (base, recorded) = every_kind();
+        let old: TableName = "app.t".parse().unwrap();
+        let new: TableName = "app.u".parse().unwrap();
+        let mut declared = base.clone();
+        let table = declared.tables.remove(&old).unwrap();
+        declared.tables.insert(new.clone(), table);
+        let mut local = recorded.clone();
+        *local.tables.values_mut().next().unwrap() = new.clone();
+        local.columns.clear();
+        local
+            .columns
+            .insert(Uid::generate(UidKind::Column), new.column("c"));
+        assert_eq!(
+            judged(&declared, &local, &base, &recorded).unwrap_err(),
+            vec![Blocker::IdentityReplaced {
+                kind: UidKind::Column,
+                name: "column app.u.c".into(),
+            }]
+        );
     }
 }
 
