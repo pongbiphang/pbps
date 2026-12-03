@@ -5414,6 +5414,324 @@ mod generated_surface_coverage {
             );
         }
     }
+
+    /// What the parent `app.t` holds in the tests below: one object of each
+    /// kind a binding rebuild puts back.
+    #[derive(Debug, Clone, Copy)]
+    enum Object {
+        Index,
+        Exclusion,
+        Check,
+        Generated,
+    }
+
+    const OBJECTS: [Object; 4] = [
+        Object::Index,
+        Object::Exclusion,
+        Object::Check,
+        Object::Generated,
+    ];
+
+    fn hold(table: &mut Table, held: Object) {
+        use pbps_model::{ExclusionConstraint, ExclusionKey, Index, IndexColumn, IndexKey};
+        let column = |key| IndexColumn {
+            key,
+            descending: false,
+            opclass: None,
+            collation: None,
+            opclass_parameters: Default::default(),
+        };
+        let exclusion_key = |key| ExclusionKey {
+            key: column(key),
+            operator: "=".parse().unwrap(),
+        };
+        match held {
+            Object::Index => {
+                table.indexes.insert(
+                    "x".into(),
+                    Index {
+                        columns: vec![column(IndexKey::Expression("app.f(d)".into()))],
+                        include: vec![],
+                        unique: false,
+                        filter: None,
+                        method: Default::default(),
+                        storage_parameters: Default::default(),
+                        filegroup: None,
+                    },
+                );
+            }
+            Object::Exclusion => {
+                table.exclude.insert(
+                    "x".into(),
+                    ExclusionConstraint {
+                        method: Default::default(),
+                        keys: vec![
+                            exclusion_key(IndexKey::Column("d".into())),
+                            exclusion_key(IndexKey::Expression("app.f(d)".into())),
+                        ],
+                        filter: None,
+                        include: vec![],
+                        storage_parameters: Default::default(),
+                        timing: Default::default(),
+                    },
+                );
+            }
+            Object::Check => {
+                table.checks.insert(
+                    "x".into(),
+                    pbps_model::CheckConstraint {
+                        expression: "app.f(d) > 0".into(),
+                    },
+                );
+            }
+            Object::Generated => {
+                table.columns.insert("g".into(), generated("app.f(d)"));
+            }
+        }
+    }
+
+    /// The object `held` on `table` binds `app.f` before the plan and `app.g`
+    /// after it, or the same function on both sides.
+    fn holding(table: &str, held: Object, rebinds: bool) -> SurfaceResolution {
+        let owner: pbps_model::TableName = table.parse().unwrap();
+        let (surface, class, name) = match held {
+            Object::Index | Object::Exclusion => (
+                Surface::Index {
+                    table: owner,
+                    name: "x".into(),
+                },
+                "pg_class",
+                "x",
+            ),
+            Object::Check => (
+                Surface::Check {
+                    table: owner,
+                    name: "x".into(),
+                },
+                "pg_constraint",
+                "x",
+            ),
+            Object::Generated => (Surface::Default(owner.column("g")), "pg_attrdef", "g"),
+        };
+        let name = format!("{table}.{name}");
+        SurfaceResolution {
+            surface,
+            current: Some(bound(class, &name, &[], "f")),
+            desired: Some(bound(class, &name, &[], if rebinds { "g" } else { "f" })),
+        }
+    }
+
+    /// A parent `app.t` holding `held`, and its partition `app.p`.
+    fn holding_parent(held: Object) -> Schema {
+        let mut schema = partitioned(None, None);
+        hold(
+            schema.tables.get_mut(&"app.t".parse().unwrap()).unwrap(),
+            held,
+        );
+        schema
+    }
+
+    /// `app.p` as an ordinary table holding its own copy of the parent's
+    /// columns and of `held`.
+    fn standalone(parent: &Schema) -> Table {
+        let mut copy = parent.tables[&"app.t".parse().unwrap()].clone();
+        copy.partition_by = None;
+        copy
+    }
+
+    /// What is observed of `app.p`'s own copy of the object: only on the side
+    /// where it is an ordinary table does the model hold one, and a dropped
+    /// partition holds none on either.
+    fn own_copy(held: Object, how: Move) -> Option<SurfaceResolution> {
+        let mut copy = holding("app.p", held, false);
+        match how {
+            Move::Detach => copy.current = None,
+            Move::Attach => copy.desired = None,
+            Move::Drop => return None,
+        }
+        Some(copy)
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum Move {
+        Detach,
+        Drop,
+        Attach,
+    }
+
+    /// The two sides and their identities where `app.p` leaves or joins
+    /// `app.t`, which holds `held` on both.
+    fn moved(held: Object, how: Move) -> (Schema, IdsFile, Schema, IdsFile) {
+        let p: pbps_model::TableName = "app.p".parse().unwrap();
+        let joined = holding_parent(held);
+        let mut apart = joined.clone();
+        apart.tables.insert(p.clone(), standalone(&joined));
+        let mut gone = joined.clone();
+        gone.tables.remove(&p);
+        let (base, desired) = match how {
+            Move::Detach => (joined, apart),
+            Move::Drop => (joined, gone),
+            Move::Attach => (apart, joined),
+        };
+        let before_ids = ids(&base, &IdsFile::default());
+        let after_ids = match how {
+            Move::Detach | Move::Attach => {
+                // An attach gives up the table's own exclusion for the
+                // parent's, which is recorded as any drop of one is.
+                let retired = match (held, how) {
+                    (Object::Exclusion, Move::Attach) => vec![pbps_model::Intent::DropExclusion {
+                        table: p.clone(),
+                        name: "x".into(),
+                        reason: "the parent's holds it".parse().unwrap(),
+                    }],
+                    _ => Vec::new(),
+                };
+                let context = crate::Context {
+                    operator: "3154".into(),
+                    today: "2026-12-03".into(),
+                };
+                let baseline = crate::Side {
+                    schema: &base,
+                    ids: &before_ids,
+                };
+                let mut after = crate::resolve_with_annotations_against(
+                    &desired,
+                    &before_ids,
+                    &retired,
+                    0,
+                    baseline,
+                    &context,
+                )
+                .unwrap()
+                .ids;
+                after.tables = before_ids.tables.clone();
+                after
+            }
+            Move::Drop => {
+                let mut after = before_ids.clone();
+                after.tables.retain(|_, name| *name != p);
+                after
+            }
+        };
+        (base, before_ids, desired, after_ids)
+    }
+
+    /// Plans a move of `app.p` while `app.t`'s object is observed to rebind,
+    /// or to keep its binding.
+    fn planned_move(
+        held: Object,
+        how: Move,
+        rebinds: bool,
+    ) -> Result<Ordered<crate::order::Canonical<pbps_dialect::MinimalDialect>>, super::super::Error>
+    {
+        let (base, before_ids, desired, after_ids) = moved(held, how);
+        let mut observed = vec![holding("app.t", held, rebinds)];
+        observed.extend(own_copy(held, how));
+        planned(&base, &before_ids, &desired, &after_ids, &observed)
+    }
+
+    /// DEC-3154.1: a rebinding on a parent is put back by a step no declaration
+    /// asks for, so the differ's rules about a moving partition never saw it.
+    /// The step reaches the partitions the parent has when it runs: a copy
+    /// detached before it keeps the old binding, and apply fails on it. It is
+    /// refused, for every kind of object.
+    #[test]
+    fn a_parents_rebinding_beside_a_detach_is_refused() {
+        for held in OBJECTS {
+            let refused = planned_move(held, Move::Detach, true);
+            let Err(super::super::Error::Diff(why)) = refused else {
+                panic!("{held:?}: {:?}", refused.map(|o| o.changes));
+            };
+            assert!(
+                why.len() == 1
+                    && why[0].starts_with("app.t ")
+                    && why[0].contains(
+                        "to rebind it while this plan detaches app.p; make the detach and the \
+                         rebinding in separate plans"
+                    ),
+                "{held:?}: {why:?}"
+            );
+            // Negative: the same detach with the binding kept is planned.
+            planned_move(held, Move::Detach, false)
+                .unwrap_or_else(|error| panic!("{held:?} kept: {error:?}"));
+        }
+    }
+
+    /// Negative: an attached partition is the parent's before the step runs and
+    /// a dropped one is gone, so neither is left with the old binding.
+    #[test]
+    fn a_parents_rebinding_beside_an_attach_or_a_drop_is_planned() {
+        for held in OBJECTS {
+            for how in [Move::Attach, Move::Drop] {
+                let ordered = planned_move(held, how, true)
+                    .unwrap_or_else(|error| panic!("{held:?} {how:?}: {error:?}"));
+                let kept = planned_move(held, how, false)
+                    .unwrap_or_else(|error| panic!("{held:?} {how:?} kept: {error:?}"));
+                // The rebinding is planned, not skipped.
+                assert!(
+                    ordered.changes.changes.len() > kept.changes.changes.len(),
+                    "{held:?} {how:?}: {:?}",
+                    ordered.changes.changes
+                );
+            }
+        }
+    }
+
+    /// Negative: the rule is about this parent's partitions. A rebinding on a
+    /// parent none of whose partitions moves is planned, also while another
+    /// parent loses one.
+    #[test]
+    fn a_rebinding_on_a_parent_with_no_membership_change_is_planned() {
+        for held in OBJECTS {
+            let quiet = holding_parent(held);
+            let ordered = sided(&quiet, &quiet, &[holding("app.t", held, true)]);
+            assert!(!ordered.changes.changes.is_empty(), "{held:?}");
+
+            let (mut base, _, mut desired, _) = moved(held, Move::Detach);
+            for side in [&mut base, &mut desired] {
+                let mut other = holding_parent(held);
+                let parent = other.tables.remove(&"app.t".parse().unwrap()).unwrap();
+                side.tables.insert("app.u".parse().unwrap(), parent);
+            }
+            // `app.p` leaves `app.t`; the rebinding is on `app.u`.
+            let before_ids = ids(&base, &IdsFile::default());
+            let mut after_ids = ids(&desired, &before_ids);
+            after_ids.tables = before_ids.tables.clone();
+            let mut observed = vec![holding("app.t", held, false), holding("app.u", held, true)];
+            observed.extend(own_copy(held, Move::Detach));
+            planned(&base, &before_ids, &desired, &after_ids, &observed)
+                .unwrap_or_else(|error| panic!("{held:?} on the other parent: {error:?}"));
+        }
+    }
+
+    /// Negative: a detached partition's own object, which the parent holds
+    /// nothing of, rebinds by its own teardown and restoration.
+    #[test]
+    fn a_detached_partitions_own_rebinding_is_planned() {
+        for held in [Object::Index, Object::Check] {
+            let (mut base, _, desired, _) = moved(held, Move::Detach);
+            let p: pbps_model::TableName = "app.p".parse().unwrap();
+            let t: pbps_model::TableName = "app.t".parse().unwrap();
+            hold(base.tables.get_mut(&p).unwrap(), held);
+            let mut desired = desired;
+            for schema in [&mut base, &mut desired] {
+                let parent = schema.tables.get_mut(&t).unwrap();
+                parent.indexes.clear();
+                parent.checks.clear();
+            }
+            let before_ids = ids(&base, &IdsFile::default());
+            let mut after_ids = ids(&desired, &before_ids);
+            after_ids.tables = before_ids.tables.clone();
+            planned(
+                &base,
+                &before_ids,
+                &desired,
+                &after_ids,
+                &[holding("app.p", held, true)],
+            )
+            .unwrap_or_else(|error| panic!("{held:?}: {error:?}"));
+        }
+    }
 }
 
 /// A dialect whose candidate test rebuilds every unchanged module whenever

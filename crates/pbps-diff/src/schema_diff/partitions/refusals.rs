@@ -3,6 +3,7 @@
 use super::super::*;
 use super::adoption::referencing_key;
 
+#[allow(clippy::too_many_arguments)]
 pub(in super::super) fn refuse_partition_changes(
     base: Side<'_>,
     declared: Side<'_>,
@@ -10,6 +11,7 @@ pub(in super::super) fn refuse_partition_changes(
     hints: &Hints,
     dialect: &(impl Dialect + ?Sized),
     changes: &[Change],
+    rebound: &[Change],
     errs: &mut Vec<DiffError>,
 ) {
     let partitioned = |schema: &Schema, name: &TableName| {
@@ -22,6 +24,8 @@ pub(in super::super) fn refuse_partition_changes(
     let mut refused: BTreeMap<TableName, Vec<String>> = BTreeMap::new();
     // The tables this plan attaches under each parent or detaches from it.
     let mut moving: BTreeMap<TableName, Vec<TableName>> = BTreeMap::new();
+    // Of those, the ones it detaches and keeps.
+    let mut detaching: BTreeMap<TableName, Vec<String>> = BTreeMap::new();
     let mut changes_meet_moves: BTreeSet<TableName> = BTreeSet::new();
     let mut refuse = |table: &TableName, what: String| {
         let list = refused.entry(table.clone()).or_default();
@@ -92,6 +96,10 @@ pub(in super::super) fn refuse_partition_changes(
                 } else {
                     of.parent.clone()
                 };
+                if detached {
+                    let left = detaching.entry(parent.clone()).or_default();
+                    left.push(declared_name.shown().to_string());
+                }
                 moving
                     .entry(parent)
                     .or_default()
@@ -525,6 +533,25 @@ pub(in super::super) fn refuse_partition_changes(
             };
         for table in asked {
             refuse(table, change_in_words(change));
+        }
+    }
+    // The steps a resolver's evidence puts back on top of the differ's plan
+    // (DEC-3154.1). One on a parent reaches the partitions it has when it runs,
+    // so a partition detached by then keeps the old binding. One attached, or
+    // dropped, in the same plan leaves no such copy.
+    for change in rebound {
+        if let Some(table) = change.table()
+            && let Some(left) = detaching.get(table)
+        {
+            refuse(
+                table,
+                format!(
+                    "{} to rebind it while this plan detaches {}; make the detach and the \
+                     rebinding in separate plans (support in one plan: issue #2296)",
+                    change_in_words(change),
+                    left.join(", ")
+                ),
+            );
         }
     }
     // A detach refused above for its parent's column changes is not also a

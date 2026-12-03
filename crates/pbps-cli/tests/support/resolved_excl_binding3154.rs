@@ -645,3 +645,239 @@ fn a_resolved_check_is_rebound_when_it_takes_a_dropped_tables_name() {
         assert_eq!(check("u"), "app.f(integer)");
     });
 }
+
+/// A parent with the partition a test detaches or drops and one that stays.
+const LEAVING: &str = "CREATE TABLE app.p (id integer NOT NULL, k integer NOT NULL) \
+    PARTITION BY LIST (k); \
+    CREATE TABLE app.p1 PARTITION OF app.p FOR VALUES IN (1); \
+    CREATE TABLE app.p2 PARTITION OF app.p FOR VALUES IN (2)";
+
+/// The detach, as the database that the detached declaration is pulled from
+/// runs it.
+const DETACH: &str = "ALTER TABLE app.p DETACH PARTITION app.p1";
+
+/// What a parent holds while its partitions move.
+struct Held {
+    slug: &'static str,
+    object: &'static str,
+    /// The catalog holding what the object binds.
+    class: &'static str,
+    /// The object's row there, on the table given.
+    row: fn(&str) -> String,
+}
+
+const HELD_INDEX: Held = Held {
+    slug: "index",
+    object: "CREATE INDEX p_e ON app.p ((app.f(id)))",
+    class: "pg_class",
+    row: |table| {
+        format!("(SELECT indexrelid FROM pg_index WHERE indrelid = 'app.{table}'::regclass)")
+    },
+};
+
+const HELD_CHECK: Held = Held {
+    slug: "check",
+    object: "ALTER TABLE app.p ADD CONSTRAINT p_c CHECK (app.f(id) > -1000)",
+    class: "pg_constraint",
+    row: |table| {
+        format!(
+            "(SELECT oid FROM pg_constraint WHERE conrelid = 'app.{table}'::regclass \
+             AND conname = 'p_c')"
+        )
+    },
+};
+
+const HELD_EXCLUSION: Held = Held {
+    slug: "excl",
+    object: "ALTER TABLE app.p ADD CONSTRAINT p_x EXCLUDE USING btree \
+        (k WITH =, (app.f(id)) WITH =)",
+    class: "pg_class",
+    row: HELD_INDEX.row,
+};
+
+/// Declares one table as `from` has it. A person declares the call, not the
+/// cast a pull writes.
+fn declare_call(p: &Project, from: &std::path::Path, table: &str) {
+    let pulled = std::fs::read_to_string(from.join(format!("app.{table}.yml"))).unwrap();
+    let declared = pulled
+        .replace("app.f(id::numeric)", "app.f(id)")
+        .replace("app.f((id)::numeric)", "app.f(id)");
+    assert_ne!(declared, pulled, "{pulled}");
+    std::fs::write(p.d.dir.join(format!("schema/app.{table}.yml")), declared).unwrap();
+}
+
+/// The declarations pulled from a database that ran `statements`.
+fn shape(server: &str, slug: &str, statements: &[&str]) -> super::Demo {
+    let own = super::OwnDatabase::new(server, slug);
+    for statement in statements {
+        on_server(own.connection(), statement);
+    }
+    let pulled = super::Demo::new(slug);
+    succeeds(pulled.run(&["pull", "--db", own.connection()]));
+    pulled
+}
+
+/// A project over `tree` whose `app.p` holds `held`, deployed by pbps so that
+/// the call is recorded as a person declares it.
+fn parent_holding(server: &str, image: &str, slug: &str, tree: &str, held: &Held) -> Project {
+    let change = format!("{}; {COLUMN}", held.object);
+    let p = Project::new(server, image, slug, &[BASE, tree], &change);
+    declare_call(&p, &p.d.dir.join("schema"), "p");
+    p.applies(&p.plan());
+    p
+}
+
+/// A parent's rebinding in the plan that detaches a partition is refused: the
+/// parent's replacement would not reach the detached table, whose copy keeps the
+/// old routine, and apply would fail on it. In two plans, the detach first, the
+/// same declarations apply and all three tables bind the new routine
+/// (DEC-3154.1).
+fn a_parents_rebinding_waits_for_the_detach(server: &str, image: &str, major: u8, held: &Held) {
+    let slug = format!("res3154-leaves-{}{major}", held.slug);
+    let p = parent_holding(server, image, &slug, LEAVING, held);
+    let bound = |table: &str| calls(&p, held.class, &(held.row)(table));
+    for table in ["p", "p1", "p2"] {
+        assert_eq!(bound(table), "app.f(numeric)", "{slug} {table}");
+    }
+
+    // The detached table holds its copy as its own, under the name it has.
+    let statements = [BASE, LEAVING, held.object, DETACH];
+    let apart = shape(server, &format!("{slug}-apart"), &statements);
+    // The parent's file lists its partitions, so both are the detached shape's.
+    for table in ["p", "p1"] {
+        declare_call(&p, &apart.dir.join("schema"), table);
+    }
+
+    let overload = p.d.dir.join(OVERLOAD_FILE);
+    std::fs::write(&overload, OVERLOAD_DECLARATION).unwrap();
+    p.d.run(&["plan"]);
+    p.d.commit();
+    let path = p.d.dir.join("refused.json");
+    let refused = p.run(&["plan", "--env", "prod", "--out", path.to_str().unwrap()]);
+    let said = stderr(&refused);
+    assert!(
+        !refused.status.success()
+            && !path.exists()
+            && said.contains(
+                "to rebind it while this plan detaches app.p1; make the detach and the \
+                 rebinding in separate plans"
+            ),
+        "{slug}: {}{said}",
+        stdout(&refused)
+    );
+
+    // The detach alone: nothing binds differently, and the plan is ordinary.
+    std::fs::remove_file(&overload).unwrap();
+    p.d.run(&["plan"]);
+    p.d.commit();
+    let path = p.d.dir.join("detach.json");
+    succeeds(p.run(&["plan", "--env", "prod", "--out", path.to_str().unwrap()]));
+    p.applies(&path);
+
+    std::fs::write(&overload, OVERLOAD_DECLARATION).unwrap();
+    p.applies(&p.plan());
+    for table in ["p", "p1", "p2"] {
+        assert_eq!(bound(table), "app.f(integer)", "{slug} {table}");
+    }
+}
+
+#[test]
+#[ignore = "needs PostgreSQL 18 and a Docker daemon; set PBPS_TEST_PG_DB and its scratch image"]
+fn a_resolved_rebinding_beside_a_detach_is_refused_on_postgres_18() {
+    let read = |variable| std::env::var(variable).expect(variable);
+    let (server, image) = (read("PBPS_TEST_PG_DB"), read("PBPS_TEST_PG_SCRATCH_IMAGE"));
+    for held in [HELD_EXCLUSION, HELD_INDEX, HELD_CHECK] {
+        a_parents_rebinding_waits_for_the_detach(&server, &image, 18, &held);
+    }
+}
+
+#[test]
+#[ignore = "needs PostgreSQL 16 and a Docker daemon; set PBPS_TEST_PG_OLD_DB and its scratch image"]
+fn a_resolved_rebinding_beside_a_detach_is_refused_on_postgres_16() {
+    let read = |variable| std::env::var(variable).expect(variable);
+    let (server, image) = (
+        read("PBPS_TEST_PG_OLD_DB"),
+        read("PBPS_TEST_PG_OLD_SCRATCH_IMAGE"),
+    );
+    // PostgreSQL 16 takes no exclusion on a partitioned table.
+    for held in [HELD_INDEX, HELD_CHECK] {
+        a_parents_rebinding_waits_for_the_detach(&server, &image, 16, &held);
+    }
+}
+
+/// The parent's tree before `app.p1` joins it: a table of its own shape.
+const JOINING: &str = "CREATE TABLE app.p (id integer NOT NULL, k integer NOT NULL) \
+    PARTITION BY LIST (k); \
+    CREATE TABLE app.p1 (id integer NOT NULL, k integer NOT NULL); \
+    CREATE TABLE app.p2 PARTITION OF app.p FOR VALUES IN (2)";
+
+/// A partition attached or dropped in the plan that rebinds its parent leaves
+/// no copy with the old routine: the plan applies, and every table the parent
+/// then has binds the new one (DEC-3154.1).
+fn a_parents_rebinding_applies_beside_an_attach_and_a_drop(
+    server: &str,
+    image: &str,
+    major: u8,
+    held: &Held,
+) {
+    for attach in [true, false] {
+        let how = if attach { "joins" } else { "goes" };
+        let slug = format!("res3154-{how}-{}{major}", held.slug);
+        let tree = if attach { JOINING } else { LEAVING };
+        let p = parent_holding(server, image, &slug, tree, held);
+        let mut statements = vec![BASE, LEAVING, held.object];
+        if !attach {
+            statements.push("DROP TABLE app.p1");
+        }
+        let after = shape(server, &format!("{slug}-after"), &statements);
+        declare_call(&p, &after.dir.join("schema"), "p");
+        if attach {
+            std::fs::remove_file(p.d.dir.join("schema/app.p1.yml")).unwrap();
+        } else {
+            succeeds(p.d.run(&["drop-table", "app.p1", "--reason", "gone"]));
+        }
+        std::fs::write(p.d.dir.join(OVERLOAD_FILE), OVERLOAD_DECLARATION).unwrap();
+        p.applies(&p.plan());
+        let tables: &[&str] = if attach {
+            &["p", "p1", "p2"]
+        } else {
+            &["p", "p2"]
+        };
+        for table in tables {
+            assert_eq!(
+                calls(&p, held.class, &(held.row)(table)),
+                "app.f(integer)",
+                "{slug} {table}"
+            );
+        }
+        let partitions = text_of(
+            p.connection(),
+            "SELECT string_agg(inhrelid::regclass::text, ', ' ORDER BY inhrelid::regclass::text) \
+             FROM pg_inherits WHERE inhparent = 'app.p'::regclass",
+        );
+        let expected = if attach { "app.p1, app.p2" } else { "app.p2" };
+        assert_eq!(partitions, expected, "{slug}");
+    }
+}
+
+#[test]
+#[ignore = "needs PostgreSQL 18 and a Docker daemon; set PBPS_TEST_PG_DB and its scratch image"]
+fn a_resolved_rebinding_beside_an_attach_or_a_drop_applies_on_postgres_18() {
+    let read = |variable| std::env::var(variable).expect(variable);
+    let (server, image) = (read("PBPS_TEST_PG_DB"), read("PBPS_TEST_PG_SCRATCH_IMAGE"));
+    for held in [HELD_EXCLUSION, HELD_INDEX] {
+        a_parents_rebinding_applies_beside_an_attach_and_a_drop(&server, &image, 18, &held);
+    }
+}
+
+#[test]
+#[ignore = "needs PostgreSQL 16 and a Docker daemon; set PBPS_TEST_PG_OLD_DB and its scratch image"]
+fn a_resolved_rebinding_beside_an_attach_or_a_drop_applies_on_postgres_16() {
+    let read = |variable| std::env::var(variable).expect(variable);
+    let (server, image) = (
+        read("PBPS_TEST_PG_OLD_DB"),
+        read("PBPS_TEST_PG_OLD_SCRATCH_IMAGE"),
+    );
+    // PostgreSQL 16 takes no exclusion on a partitioned table.
+    a_parents_rebinding_applies_beside_an_attach_and_a_drop(&server, &image, 16, &HELD_INDEX);
+}

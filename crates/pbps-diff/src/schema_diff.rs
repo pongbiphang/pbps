@@ -400,6 +400,41 @@ pub(crate) fn rebuilding_by(
     }
 }
 
+/// What the partition rules say to the steps a resolver's evidence puts back
+/// on a plan the differ already passed (DEC-3154.1).
+pub(crate) fn refuse_rebound_partition_changes(
+    base: Side<'_>,
+    declared: Side<'_>,
+    dialect: &(impl Dialect + ?Sized),
+    hints: &Hints,
+    plan: &[PlannedChange],
+    rebound: &[Change],
+) -> Vec<DiffError> {
+    // The rules read the plan's renames and moves from these. It already
+    // passed them, and the passes after them add index and constraint changes
+    // they never judged, which are not to be judged here either.
+    let names: Vec<Change> = plan
+        .iter()
+        .map(|planned| &planned.change)
+        .filter(|c| {
+            matches!(
+                c,
+                Change::Table(_) | Change::Partition(_) | Change::TypeValue(_)
+            )
+        })
+        .cloned()
+        .collect();
+    let index = Indexes {
+        base: base.ids.index(),
+        declared: declared.ids.index(),
+    };
+    let mut errs = Vec::new();
+    refuse_partition_changes(
+        base, declared, &index, hints, dialect, &names, rebound, &mut errs,
+    );
+    errs
+}
+
 // The annotation entry point admits the same complete differ result, with
 // class-order refusals checked against its final hard order before returning.
 pub(crate) fn finish_diff(
@@ -682,7 +717,16 @@ pub(crate) fn diff_partial_rebuilding(
     refuse_temporal_changes(base, declared, &changes, &mut errs);
     refuse_unjoinable_foreign_keys(declared.schema, dialect, &changes, &mut errs);
     refuse_rows_referencing_late_inserts(declared, &changes, &mut errs);
-    refuse_partition_changes(base, declared, &index, hints, dialect, &changes, &mut errs);
+    refuse_partition_changes(
+        base,
+        declared,
+        &index,
+        hints,
+        dialect,
+        &changes,
+        &[],
+        &mut errs,
+    );
     changes = rebind_modules(base, declared, dialect, hints, also, rebinding, changes);
     diff_roles(base, declared, dialect, &mut changes);
     revoke_public_execution(base.schema, dialect, hints, &mut changes);

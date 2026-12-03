@@ -795,3 +795,114 @@ fn every_difference_in_a_standalone_sequence_is_refused_by_name_and_an_undeclare
     // Negative: nothing about the counter can differ, because no field holds it.
     assert!(said.iter().all(|m| !m.contains("last_value")), "{said:?}");
 }
+
+/// `app.<name>` partitioned by `d`, with its partition `app.p` still attached
+/// or standing on its own, under the identity every spelling of it keeps.
+fn rebinding_side(name: &str, attached: bool) -> (Schema, pbps_model::IdsFile) {
+    let parent = TableName::new("app", name);
+    let p: TableName = "app.p".parse().unwrap();
+    let columns: pbps_model::Table = Table {
+        columns: [(
+            "d".into(),
+            pbps_model::Column::new("integer".parse().unwrap()),
+        )]
+        .into(),
+        ..Default::default()
+    };
+    let mut schema = Schema::default();
+    schema.tables.insert(
+        parent.clone(),
+        Table {
+            partition_by: Some(pbps_model::PartitionBy {
+                external: false,
+                columns: vec!["d".into()],
+                strategy: Default::default(),
+            }),
+            ..columns.clone()
+        },
+    );
+    schema.tables.insert(
+        p.clone(),
+        if attached {
+            Table {
+                partition_of: Some(pbps_model::PartitionOf {
+                    parent: parent.clone(),
+                    bound: pbps_model::PartitionBound::Default,
+                    columns: Default::default(),
+                }),
+                ..Default::default()
+            }
+        } else {
+            columns
+        },
+    );
+    let mut ids = pbps_model::IdsFile::default();
+    ids.tables.insert("t_aaaaaa".parse().unwrap(), parent);
+    ids.tables.insert("t_bbbbbb".parse().unwrap(), p);
+    (schema, ids)
+}
+
+/// DEC-3154.1: a step a resolver's evidence puts back on a parent is refused
+/// beside a detach, under the name a renamed parent takes, and also where the
+/// engine plans a column's meeting. Beside an attach it is not.
+#[test]
+fn a_rebound_step_is_refused_under_a_renamed_parent_beside_a_detach_only() {
+    let default = Change::Column(ColumnChange::AlterColumnDefault {
+        uid: "c_aaaaaa".parse().unwrap(),
+        column: "app.u.d".parse().unwrap(),
+        from: None,
+        to: Some("app.f(1)".into()),
+    });
+    let check = Change::Constraint(ConstraintChange::AddCheck {
+        table: "app.u".parse().unwrap(),
+        name: "u_c".into(),
+        constraint: pbps_model::CheckConstraint {
+            expression: "app.f(d) > 0".into(),
+        },
+    });
+    // The parent is `app.t` before the plan and `app.u` after it.
+    let rename = [PlannedChange::new(Change::Table(
+        TableChange::RenameTable {
+            uid: "t_aaaaaa".parse().unwrap(),
+            from: "app.t".parse().unwrap(),
+            to: "app.u".parse().unwrap(),
+            defaults: Vec::new(),
+        },
+    ))];
+    let refused = |detach: bool, rebound: &Change| {
+        let (base, base_ids) = rebinding_side("t", detach);
+        let (declared, declared_ids) = rebinding_side("u", !detach);
+        refuse_rebound_partition_changes(
+            Side {
+                schema: &base,
+                ids: &base_ids,
+            },
+            Side {
+                schema: &declared,
+                ids: &declared_ids,
+            },
+            &Engine {
+                enabled: true,
+                label: "meetings",
+            },
+            &Hints::default(),
+            &rename,
+            std::slice::from_ref(rebound),
+        )
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+    };
+    for (rebound, words) in [(&default, "alter column default"), (&check, "add check")] {
+        let said = refused(true, rebound);
+        assert!(
+            said.len() == 1
+                && said[0].starts_with("app.u ")
+                && said[0].contains(words)
+                && said[0].contains("while this plan detaches app.p;"),
+            "{said:?}"
+        );
+        let said = refused(false, rebound);
+        assert!(said.is_empty(), "{said:?}");
+    }
+}

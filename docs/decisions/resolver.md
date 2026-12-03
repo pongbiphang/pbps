@@ -7487,6 +7487,13 @@ commit:
   and replan; the same happened to a survivor's check under a dropped table's
   name; and two tables' drops of an exclusion or a check, spelled alike, were
   stated once, so apply found the name taken.
+- A rebuild's restoration on a partitioned parent is refused where the same plan
+  detaches one of that parent's partitions, to be made in two, and this rule
+  passes one beside an attach or a drop: measured on 16.15 and 18.6 (exclusions
+  and generated columns on 18.6 only) for an index, exclusion, check and
+  generated column, beside a detach the detached copy kept the old binding and
+  apply was rolled back, while beside an attach or a drop the plan applied and
+  every table bound the new routine.
 - A table rename changes what each expression surface of the table binds, so
   it now replaces such an exclusion, as it does an expression index or a check,
   and needs the same approval. The drop runs ahead of the rename under the name
@@ -7534,6 +7541,17 @@ single statement of each half is pinned by
 (pbps-diff), and on the engines by
 `a_resolved_exclusion_over_a_renamed_column_is_replaced_once` and
 `a_resolved_parent_replacement_that_takes_a_partitions_own_adds_it_once`.
+The refusal beside a detach is pinned by
+`a_parents_rebinding_beside_a_detach_is_refused`,
+`a_parents_rebinding_beside_an_attach_or_a_drop_is_planned`,
+`a_rebinding_on_a_parent_with_no_membership_change_is_planned`,
+`a_detached_partitions_own_rebinding_is_planned` and
+`a_rebound_step_is_refused_under_a_renamed_parent_beside_a_detach_only`
+(pbps-diff), and on 18 and 16 by
+`a_resolved_rebinding_beside_a_detach_is_refused_on_postgres_18`,
+`a_resolved_rebinding_beside_a_detach_is_refused_on_postgres_16`,
+`a_resolved_rebinding_beside_an_attach_or_a_drop_applies_on_postgres_18` and
+`a_resolved_rebinding_beside_an_attach_or_a_drop_applies_on_postgres_16`.
 The table identity is pinned by
 `a_dropped_tables_object_is_not_torn_down_on_the_table_that_takes_its_name`,
 `a_dropped_tables_binding_does_not_rebuild_the_survivors_own_check` and
