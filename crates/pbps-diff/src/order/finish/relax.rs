@@ -300,11 +300,17 @@ pub(super) fn search<S: Clone>(
     let (Some(relaxation), Some(circle)) = (relaxation, circle) else {
         return Err(error);
     };
-    let holds_a_leg = circle.iter().any(|c| {
-        legs.iter()
-            .any(|leg| (leg.before, leg.after, leg.source) == (c.before, c.after, c.source))
-    });
-    if !holds_a_leg {
+    // Every circle the search opens must hold a leg, the first and each one a
+    // candidate stops at: a circle without one is not about what the legs ask
+    // of the order, and relaxing it would make a writer order optional only
+    // because an unrelated circle was reported first.
+    let holds_a_leg = |circle: &[Constraint]| {
+        circle.iter().any(|c| {
+            legs.iter()
+                .any(|leg| (leg.before, leg.after, leg.source) == (c.before, c.after, c.source))
+        })
+    };
+    if !holds_a_leg(&circle) {
         return Err(error);
     }
     let mut queue = Queue::default();
@@ -326,7 +332,7 @@ pub(super) fn search<S: Clone>(
                 }
             }
             Err(refused) => {
-                if let Some(circle) = refused.circle {
+                if let Some(circle) = refused.circle.filter(|circle| holds_a_leg(circle)) {
                     queue.extend(relaxation.children(&candidate, &circle));
                 }
             }

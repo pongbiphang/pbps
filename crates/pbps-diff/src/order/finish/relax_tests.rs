@@ -595,6 +595,43 @@ fn a_conflict_without_a_lifetime_leg_is_never_relaxed() {
 }
 
 #[test]
+fn a_later_circle_without_a_lifetime_leg_is_never_relaxed() {
+    // Two independent circles. `a, b` is a leg against the ids of two writers,
+    // which the search may reverse. `c, d` writes an object a fact names, but
+    // its circle closes with a declared dependency alone, so it holds no leg.
+    let provider = module("app.provider");
+    let other = module("app.other");
+    let made = version(&provider, Incarnation::Final);
+    let dialect = |declared: ModuleDeps| Stated {
+        steps: vec![
+            ("a", writes(&provider, [Lifetime::Needs(made.clone())])),
+            ("b", writes(&provider, [Lifetime::Starts(made.clone())])),
+            ("c", writes(&other, [])),
+            ("d", writes(&other, [names(&other)])),
+        ],
+        declared,
+        ..Default::default()
+    };
+    let d_before_c = ModuleDeps::from([(
+        "app.c".parse().unwrap(),
+        ["app.d".parse().unwrap()].into_iter().collect(),
+    )]);
+    // Whichever circle is reported first, the plan is refused: reversing the
+    // first circle must not open the second.
+    for given in [["a", "b", "c", "d"], ["c", "d", "a", "b"]] {
+        let result = finish(&dialect(d_before_c.clone()), &given);
+        assert!(
+            matches!(result, Err(FinishError::Cycle(_))),
+            "{given:?}: {result:?}"
+        );
+    }
+    // Without the declared dependency only the leg's circle is left, and the
+    // search reverses it.
+    let accepted = finish(&dialect(Default::default()), &["a", "b", "c", "d"]).unwrap();
+    assert_eq!(accepted, views(&["b", "a", "c", "d"]));
+}
+
+#[test]
 fn the_kept_edge_assertion_sees_a_swapped_value_write() {
     let object = module("app.provider");
     let resource = Resource::Object(object.clone(), Incarnation::Final);
