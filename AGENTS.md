@@ -103,10 +103,12 @@ Read before changing things:
     or a golden file of whose emitted SQL it changes, that engine's whole
     live suite (`scripts/live-tests.sh` for SQL Server,
     `scripts/live-tests-pg.sh` for PostgreSQL), one after the other.
-  - where a changed file is run only by a job the PR run omits, that job's
-    command, run locally: nothing else runs the file before the queue. A
-    job that cannot run on the local platform (`release-windows`) is named in
-    the PR body as first run by the merge group.
+  - where no job of the PR run executes a changed file, whatever does
+    execute it, run locally: the command of the omitted job, or the script
+    itself where only a local run uses it (`scripts/live-tests-pg.sh`).
+    Nothing else runs the file before the queue. An omitted job that cannot
+    run on the local platform (`release-windows`) is named in the PR body as
+    first run by the merge group.
   - A change that breaks something it did not touch is found by the PR run
     or, for the jobs the PR run omits, only by the merge group.
 - A docs-only push runs only the two decision checks.
@@ -127,9 +129,10 @@ Read before changing things:
   - on the fixed head, before re-queueing a PR that left the queue for its
     own defect, whether the queue ejected it or its owner took it out.
   - Both runs include the command of the job that failed, whatever the path
-    scope says. Where that job cannot run on the local platform, the PR
-    records the failed run and the local checks that did run, and the new
-    merge group is what verifies the fix.
+    scope says. Where that job cannot run on the local platform, its result
+    on the fixed head comes from the PR run if the job runs there; if the PR
+    run omits it, the PR records the failed run and the local checks that
+    did run, and the new merge group is what verifies the fix.
   - The size of a change and an expected ejection are not cases.
   - The scoping, resume and rerun rules below are for such a run. The flake
     register's own rules (an open issue, the expiry) hold for every PR.

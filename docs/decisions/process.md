@@ -2604,11 +2604,12 @@ none from a forecast:
 Both runs include the command of the job that failed, whatever the path scope
 says: a workflow-only edit can break a live job and scope as `non-live`, and
 the fixed head has to run the corrected command, not only the reproduction.
-A job that cannot run on the local platform (`release-windows`) has no result
-before re-entry, since the pull request's run omits it; the pull request
-records the failed run and the local checks that did run, and the new merge
-group verifies the fix. The same holds in the round gate for a changed file
-only such a job runs.
+A job that cannot run on the local platform takes its fixed-head result from
+the pull request's run where it runs there (`test (windows-latest)`). One the
+pull request's run omits (`release-windows`) has no result before re-entry;
+the pull request records the failed run and the local checks that did run, and
+the new merge group verifies the fix. The same holds in the round gate for a
+changed file only such a job runs.
 
 A third case was tried and withdrawn: a full gate when the diff touches a "live
 input", defined through `KEEP_FULL` in `scripts/local_gate_scope.py`. Four
@@ -2616,8 +2617,9 @@ review rounds each found a path the definition got wrong (a measurement
 appendix, a path in no class, the scope rules, a compatibility script the pull
 request's run already executes), because the list answers another question:
 what must not narrow a gate already being run. The round gate carries the
-property instead, with no list: where a changed file is run only by a job the
-pull request's run omits, that job's command is run locally. That runs the
+property instead, with no list: where no job of the pull request's run
+executes a changed file, whatever does execute it is run locally, the omitted
+job's command or a script only local runs use. That runs the
 changed file and nothing else; in the trial none of the twelve failures came
 from such a file.
 
