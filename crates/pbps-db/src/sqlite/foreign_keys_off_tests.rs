@@ -345,6 +345,13 @@ async fn a_held_transaction_ends_only_through_its_guard() {
     assert!(db(guard.conn()).in_transaction());
     // A rollback records nothing and is let through; the guard still restores.
     guard.conn().rollback(&IMMEDIATE).await.expect("rolls back");
+    // Nothing is open now, and a second guard would clear the first's hold as
+    // it ended.
+    let second = guard
+        .conn()
+        .begin_without_foreign_keys(&IMMEDIATE)
+        .map(drop);
+    assert!(refused(second).contains("through its guard"));
     assert!(refused(guard.conn().begin(&IMMEDIATE).await).contains("through its guard"));
     drop(guard);
     assert_restored(&mut conn, "a rollback on the connection");

@@ -956,8 +956,10 @@ impl<'a> ForeignKeysOff<'a> {
         framing: &TransactionFraming,
     ) -> Result<Self, DbError> {
         let sqlite = sqlite_of(conn)?;
-        // Before there is a guard: its drop rolls back, and a transaction open
-        // here is the caller's.
+        // Before there is a guard: its drop rolls back and clears `held`, and a
+        // transaction or a guard that is there already is the caller's. A
+        // guard's transaction may have ended while the guard is still held.
+        sqlite.refuse_held()?;
         sqlite.refuse_open_transaction()?;
         sqlite.held = true;
         // From here every failure restores, by the guard's drop.

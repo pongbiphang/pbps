@@ -3,7 +3,7 @@
 //!
 //! A rebuild writes the table again from the model, so whatever the stored text
 //! holds that the model does not would be gone, with no error. [`unrestatable`]
-//! names it, so that the rebuild can be refused by name instead.
+//! names it, so that a caller can refuse the rebuild by name instead.
 
 use pbps_db::DbError;
 use pbps_db::sqlite::Connection;
@@ -31,8 +31,7 @@ pub enum Object {
         /// `None` where the file gives it no name.
         name: Option<String>,
         /// What tells it from the others where it has no name: a check's
-        /// expression, else its columns. Empty for one the reader left out
-        /// after reading it, whose [`Reason::LeftOut`] says which.
+        /// expression, else its columns.
         on: String,
     },
 }
@@ -54,6 +53,13 @@ pub enum Reason {
     /// A `CHECK` that names its own table: the rebuild creates the table under
     /// another name, where SQLite refuses it (`no such column: t.a`).
     QualifiedCheck,
+    /// A foreign key that names no parent column. The engine binds it to the
+    /// parent's primary key, whatever that comes to be; written again it names
+    /// the columns that are the key now.
+    ImplicitReference,
+    /// A name on a `NOT NULL`, `NULL` or `DEFAULT`, which the model holds none
+    /// of.
+    ColumnConstraintName,
     /// The reader left the constraint out; its reason.
     LeftOut(String),
     /// The reader does not read the table at all; its reason.
@@ -65,6 +71,10 @@ pub enum Reason {
 /// the database cannot be read, `None` where it holds no such table (the
 /// ledger's tables and views are not tables here), and a list, empty for a
 /// table that can be written again whole.
+///
+/// The list is what the rebuild cannot write back as stored. Which reasons
+/// refuse is the caller's to decide: [`Reason::ImplicitReference`] is a loss
+/// only where the parent's primary key moves.
 ///
 /// Indexes and triggers are not in the list: each has stored text of its own.
 ///
@@ -99,7 +109,8 @@ pub fn unrestatable(c: &Connection, table: &str) -> Result<Option<Vec<Unrestatab
     Ok(Some(found))
 }
 
-/// What the text itself shows: each marker, and each check that names `table`.
+/// What the text itself shows: each marker, and each constraint of `table` that
+/// the text says more about than the rebuild writes.
 fn marked(table: &str, text: &TableText, found: &mut Vec<Unrestatable>) {
     for m in &text.markers {
         let object = match m.target {
@@ -123,14 +134,28 @@ fn marked(table: &str, text: &TableText, found: &mut Vec<Unrestatable>) {
         found.push(Unrestatable { object, reason });
     }
     for (at, c) in text.constraints.iter().enumerate() {
-        if let Kind::Check { expression } = &c.kind
-            && text::qualifies(expression, table)
-        {
-            found.push(Unrestatable {
-                object: constraint(text, at),
-                reason: Reason::QualifiedCheck,
-            });
-        }
+        let reason = match &c.kind {
+            Kind::Check { expression } if text::qualifies(expression, table) => {
+                Reason::QualifiedCheck
+            }
+            Kind::ForeignKey { parent_columns, .. } if parent_columns.is_empty() => {
+                Reason::ImplicitReference
+            }
+            Kind::NotNull | Kind::Null | Kind::Default { .. } if c.name.is_some() => {
+                Reason::ColumnConstraintName
+            }
+            Kind::PrimaryKey { .. }
+            | Kind::Unique { .. }
+            | Kind::ForeignKey { .. }
+            | Kind::Check { .. }
+            | Kind::NotNull
+            | Kind::Null
+            | Kind::Default { .. } => continue,
+        };
+        found.push(Unrestatable {
+            object: constraint(text, at),
+            reason,
+        });
     }
 }
 

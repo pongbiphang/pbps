@@ -1464,6 +1464,36 @@ fn a_child_key_that_stops_being_a_key_is_reported() {
 }
 
 #[test]
+fn a_parent_that_is_gone_is_reported_with_enforcement_off_though_no_row_says_so() {
+    const SETUP: &str = "CREATE TABLE p(id integer PRIMARY KEY); CREATE TABLE c(p REFERENCES p)";
+    let broken = judged(SETUP, "DROP TABLE p").broken;
+    assert_eq!(broken.len(), 1, "{broken:?}");
+    assert!(
+        broken[0].contains("`c`") && broken[0].contains("no such table: main.p"),
+        "{broken:?}"
+    );
+
+    // With enforcement on the engine says it, once, and the two are the same.
+    let mut db = file(SETUP);
+    let c = db.connection();
+    c.execute_batch("PRAGMA foreign_keys = OFF; DROP TABLE p")
+        .expect("dropped");
+    let off = resolution(c).expect("off").failing();
+    c.execute_batch("PRAGMA foreign_keys = ON").expect("on");
+    assert_eq!(resolution(c).expect("on").failing(), off);
+    assert_eq!(off.len(), 1, "{off:?}");
+
+    // Negative: one gone before the plan is not charged to it, and a parent
+    // spelled in another case is there.
+    let older = format!("{SETUP}; PRAGMA foreign_keys = OFF; DROP TABLE p");
+    let compared = judged(&older, "SELECT 1");
+    assert!(compared.broken.is_empty(), "{compared:?}");
+    assert_eq!(compared.already, off);
+    let cased = "CREATE TABLE P(id integer PRIMARY KEY); CREATE TABLE c(p REFERENCES p)";
+    assert_eq!(judged(cased, "SELECT 1"), Compared::default());
+}
+
+#[test]
 fn only_what_broke_after_the_snapshot_is_charged() {
     let mut db = file(
         "CREATE TABLE t(a integer, b integer); CREATE TABLE gone(a);

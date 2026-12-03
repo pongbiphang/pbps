@@ -274,6 +274,9 @@ pub fn resolution(scratch: &Connection) -> Result<Resolution, DbError> {
         }
     }
     triggers(scratch, &broken_views, &mut found)?;
+    // Every kind of relation: a parent that is a view or a virtual table is
+    // there, and the engine has its own words for it.
+    let relations = pragma::tables(scratch)?;
     // Asked table by table: a key the engine cannot check (a parent column that
     // is no key) fails the whole pragma, and one answer for the database would
     // hide a second such table behind the first.
@@ -285,7 +288,10 @@ pub fn resolution(scratch: &Connection) -> Result<Resolution, DbError> {
         // One answer for a table with a key: its check, and a write compiled
         // for it, on that condition alone. A check with no child row has
         // nothing to look a parent up for, so a parent that is gone goes unsaid
-        // (measured) until the next insert fails. And the two are **one**
+        // by it (measured) until the next insert fails. The compiled write says
+        // it only with enforcement on, and an apply that rebuilds runs with it
+        // off, so the catalog is asked where neither said anything. And the
+        // questions are **one**
         // finding, the check's words first: asked apart, or the write only when
         // the check passed, what never compiled (a default the library cannot
         // evaluate) reads as new once a plan takes an orphaned or uncheckable
@@ -296,13 +302,17 @@ pub fn resolution(scratch: &Connection) -> Result<Resolution, DbError> {
             &format!("PRAGMA main.foreign_key_check({})", quote(table)),
             &[],
         );
-        if let Some(error) = checked.as_ref().err().or(written.as_ref()) {
-            found.push(failed(
-                "foreign keys",
-                table.to_owned(),
-                vec![About::Table(table.to_owned())],
-                error,
-            ));
+        let said = match checked.as_ref().err().or(written.as_ref()) {
+            Some(error) => Some(error.to_string()),
+            None => missing_parent(&keys, &relations)?,
+        };
+        if let Some(words) = said {
+            found.push(Unresolved {
+                what: "foreign keys",
+                name: table.to_owned(),
+                about: vec![About::Table(table.to_owned())],
+                detail: Detail::Failed(words),
+            });
         }
         match checked {
             // Not "no orphan row": none could be counted, for any key.
@@ -354,6 +364,24 @@ pub fn resolution(scratch: &Connection) -> Result<Resolution, DbError> {
         }
     }
     Ok(Resolution(found))
+}
+
+/// The first of a table's `keys` whose parent is none of `relations`, in the
+/// words the engine has for it when it compiles a write with enforcement on.
+fn missing_parent(keys: &[Record], relations: &[Record]) -> Result<Option<String>, DbError> {
+    for key in keys {
+        let parent = key.text(foreign_key_list::TABLE)?;
+        let mut there = false;
+        for relation in relations {
+            there |= relation
+                .text(table_list::NAME)?
+                .eq_ignore_ascii_case(parent);
+        }
+        if !there {
+            return Ok(Some(format!("no such table: main.{parent}")));
+        }
+    }
+    Ok(None)
 }
 
 /// Compiles, and does not run, a write of each kind to every table and view

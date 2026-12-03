@@ -44,6 +44,7 @@ fn each_feature_the_model_cannot_hold_is_named_with_its_object() {
              CREATE TABLE t(p integer REFERENCES p(id) {clause})"
         )
     };
+    let named = |name| constraint("column constraint", Some(name), "a");
     let own = str::to_owned;
     let cases: Vec<(String, Vec<(Object, Reason)>)> = vec![
         (
@@ -89,6 +90,22 @@ fn each_feature_the_model_cannot_hold_is_named_with_its_object() {
         ),
         (child("MATCH FULL"), vec![(foreign(), Match)]),
         (
+            own("CREATE TABLE p(id integer PRIMARY KEY); CREATE TABLE t(p integer REFERENCES p)"),
+            vec![(foreign(), ImplicitReference)],
+        ),
+        (
+            own("CREATE TABLE t(a text CONSTRAINT required NOT NULL)"),
+            vec![(named("required"), ColumnConstraintName)],
+        ),
+        (
+            own("CREATE TABLE t(a text CONSTRAINT maybe NULL)"),
+            vec![(named("maybe"), ColumnConstraintName)],
+        ),
+        (
+            own("CREATE TABLE t(a text CONSTRAINT dflt DEFAULT 'x')"),
+            vec![(named("dflt"), ColumnConstraintName)],
+        ),
+        (
             own("CREATE TABLE t(a integer CONSTRAINT positive CHECK (t.a > 0))"),
             vec![(
                 constraint("check", Some("positive"), "t.a > 0"),
@@ -108,29 +125,43 @@ fn each_feature_the_model_cannot_hold_is_named_with_its_object() {
 
 #[test]
 fn a_constraint_the_reader_leaves_out_is_named() {
-    for (sql, kind, name) in [
+    let cases: [(&str, &str, Option<&str>, &[&str]); 4] = [
         (
             "CREATE TABLE p(a integer); \
              CREATE TABLE t(x integer, CONSTRAINT f FOREIGN KEY (x) REFERENCES p)",
             "foreign key",
             Some("f"),
+            &["x"],
         ),
         // Unnamed in the file: the name the reader gave it is not reported.
         (
             "CREATE TABLE p(a integer); CREATE TABLE t(x integer REFERENCES p(a))",
             "foreign key",
             None,
+            &["x"],
         ),
         (
             "CREATE TABLE t(a integer, CONSTRAINT u UNIQUE (a, a))",
             "unique constraint",
             Some("u"),
+            &["a, a"],
         ),
-    ] {
-        let found = asked(&mut database(sql), "t");
-        assert_eq!(found.len(), 1, "{sql}: {found:?}");
-        assert_eq!(found[0].object, constraint(kind, name, ""), "{sql}");
-        assert!(matches!(found[0].reason, Reason::LeftOut(_)), "{sql}");
+        // Two alike in everything but their columns are told apart by them.
+        (
+            "CREATE TABLE t(a REFERENCES missing, b REFERENCES missing)",
+            "foreign key",
+            None,
+            &["a", "b"],
+        ),
+    ];
+    for (sql, kind, name, on) in cases {
+        let left_out: Vec<Object> = asked(&mut database(sql), "t")
+            .into_iter()
+            .filter(|found| matches!(found.reason, Reason::LeftOut(_)))
+            .map(|found| found.object)
+            .collect();
+        let expected: Vec<Object> = on.iter().map(|on| constraint(kind, name, on)).collect();
+        assert_eq!(left_out, expected, "{sql}");
     }
 }
 
@@ -156,9 +187,9 @@ fn a_plain_table_has_nothing_unrestatable() {
         "CREATE TABLE p(id integer PRIMARY KEY);
          CREATE TABLE t(
              t integer,
-             a text NOT NULL DEFAULT 'x' UNIQUE,
-             p integer REFERENCES p(id),
-             CHECK (t > 0),
+             a text NOT NULL DEFAULT 'x' CONSTRAINT u UNIQUE,
+             p integer CONSTRAINT f REFERENCES p(id),
+             CONSTRAINT positive CHECK (t > 0),
              CHECK (a <> 't.a'),
              CHECK (length(a) > 0 /* t.a */));
          CREATE INDEX i ON t(a COLLATE NOCASE);

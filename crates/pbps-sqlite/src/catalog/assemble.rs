@@ -509,15 +509,24 @@ fn build(
                     },
                 );
             }
-            (kind @ Kind::ForeignKey { .. }, Some(local)) => match foreign_key(p, by_name, kind) {
-                Ok(fk) => {
-                    table.foreign_keys.insert(local, fk);
+            (kind @ Kind::ForeignKey { columns, .. }, Some(local)) => {
+                match foreign_key(p, by_name, kind) {
+                    Ok(fk) => {
+                        table.foreign_keys.insert(local, fk);
+                    }
+                    Err(why) => {
+                        note(pulled, name, format!("{} is left out: {why}", label(c)));
+                        let on = columns.join(", ");
+                        dropped.push(lost_constraint(
+                            name,
+                            "foreign key",
+                            c.name.as_deref(),
+                            on,
+                            why,
+                        ));
+                    }
                 }
-                Err(why) => {
-                    note(pulled, name, format!("{} is left out: {why}", label(c)));
-                    dropped.push(lost_constraint(name, "foreign key", c.name.as_deref(), why));
-                }
-            },
+            }
             _ => {}
         }
         let after = (
@@ -593,33 +602,41 @@ fn declarable(
             .clone()
             .and_then(|key| alone(&|t| t.primary_key = Some(key.clone())))
         {
-            table.primary_key = None;
+            let on = table
+                .primary_key
+                .take()
+                .map_or_else(String::new, |key| joined(&key.columns));
             notes.push((name.clone(), format!("the primary key is left out: {why}")));
-            dropped.push(lost_constraint(&name.name, "primary key", None, why));
+            dropped.push(lost_constraint(&name.name, "primary key", None, on, why));
         }
-        let mut out: Vec<(&'static str, ObjectLocalName, String)> = Vec::new();
+        let mut out: Vec<(&'static str, ObjectLocalName, String, String)> = Vec::new();
         for (local, unique) in &table.unique {
             if let Some(why) = alone(&|t| {
                 t.unique.insert(asked_as(local), unique.clone());
             }) {
-                out.push(("unique constraint", local.clone(), why));
+                out.push((
+                    "unique constraint",
+                    local.clone(),
+                    why,
+                    joined(&unique.columns),
+                ));
             }
         }
         for (local, check) in &table.checks {
             if let Some(why) = alone(&|t| {
                 t.checks.insert(asked_as(local), check.clone());
             }) {
-                out.push(("check", local.clone(), why));
+                out.push(("check", local.clone(), why, check.expression.clone()));
             }
         }
         for (local, index) in &table.indexes {
             if let Some(why) = alone(&|t| {
                 t.indexes.insert(local.clone(), index.clone());
             }) {
-                out.push(("index", local.clone(), why));
+                out.push(("index", local.clone(), why, String::new()));
             }
         }
-        for (kind, local, why) in out {
+        for (kind, local, why, on) in out {
             match kind {
                 "unique constraint" => drop(table.unique.remove(&local)),
                 "check" => drop(table.checks.remove(&local)),
@@ -631,7 +648,13 @@ fn declarable(
             ));
             // An index is not the table's text: it is made again from its own.
             if kind != "index" {
-                dropped.push(lost_constraint(&name.name, kind, Some(local.raw()), why));
+                dropped.push(lost_constraint(
+                    &name.name,
+                    kind,
+                    Some(local.raw()),
+                    on,
+                    why,
+                ));
             }
             gone.insert((name.clone(), local));
         }
@@ -653,11 +676,11 @@ fn declarable(
                 ))
             });
             if let Some(why) = why {
-                unkeyed.push((name.clone(), local.clone(), why));
+                unkeyed.push((name.clone(), local.clone(), why, joined(&fk.columns)));
             }
         }
     }
-    for (name, local, why) in unkeyed {
+    for (name, local, why, on) in unkeyed {
         if let Some(table) = pulled.schema.tables.get_mut(&name) {
             table.foreign_keys.remove(&local);
         }
@@ -669,6 +692,7 @@ fn declarable(
             &name.name,
             "foreign key",
             Some(local.raw()),
+            on,
             why,
         ));
         gone.insert((name, local));
@@ -685,15 +709,21 @@ fn lost_constraint(
     table: &str,
     kind: &'static str,
     name: Option<&str>,
+    on: String,
     why: String,
 ) -> (String, Unrestatable) {
     let object = Object::Constraint {
         kind,
         name: name.filter(|n| !names::is_synthetic(n)).map(str::to_owned),
-        on: String::new(),
+        on,
     };
     let reason = Reason::LeftOut(why);
     (table.to_owned(), Unrestatable { object, reason })
+}
+
+fn joined(columns: &[ColumnName]) -> String {
+    let columns: Vec<&str> = columns.iter().map(ColumnName::raw).collect();
+    columns.join(", ")
 }
 
 /// A table that is not read at all.
