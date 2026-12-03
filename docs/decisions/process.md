@@ -2617,9 +2617,10 @@ review rounds each found a path the definition got wrong (a measurement
 appendix, a path in no class, the scope rules, a compatibility script the pull
 request's run already executes), because the list answers another question:
 what must not narrow a gate already being run. The round gate carries the
-property instead, with no list: where no job of the pull request's run
-executes a changed file, whatever does execute it is run locally, the omitted
-job's command or a script only local runs use. That runs the
+property instead, with no list: where the pull request's run does not
+execute what changed, a file or a single step of a workflow, whatever does
+execute it is run locally: the omitted job's command or a script only local
+runs use. That runs the
 changed file and nothing else; in the trial none of the twelve failures came
 from such a file.
 

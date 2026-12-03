@@ -103,10 +103,11 @@ Read before changing things:
     or a golden file of whose emitted SQL it changes, that engine's whole
     live suite (`scripts/live-tests.sh` for SQL Server,
     `scripts/live-tests-pg.sh` for PostgreSQL), one after the other.
-  - where no job of the PR run executes a changed file, whatever does
-    execute it, run locally: the command of the omitted job, or the script
-    itself where only a local run uses it (`scripts/live-tests-pg.sh`).
-    Nothing else runs the file before the queue. An omitted job that cannot
+  - where the PR run does not execute what changed (a file, or one step of
+    a workflow whose other jobs do run), whatever does execute it, run
+    locally: the command of the omitted job or step, or the script itself
+    where only a local run uses it (`scripts/live-tests-pg.sh`). Nothing
+    else runs it before the queue. An omitted job that cannot
     run on the local platform (`release-windows`) is named in the PR body as
     first run by the merge group.
   - A change that breaks something it did not touch is found by the PR run
