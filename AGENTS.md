@@ -99,6 +99,10 @@ Read before changing things:
   - `fmt` and warning-free `clippy`;
   - the tests that pin the change or the round's fixes, live ones included
     when it is engine-facing.
+  - one engine's whole live suite (`scripts/live-tests.sh` for SQL Server,
+    `scripts/live-tests-pg.sh` for PostgreSQL) when the diff touches that
+    engine's crate (`pbps-mssql`, `pbps-pg`) or changes a golden file of its
+    emitted SQL.
   - A change that breaks something it did not touch is found by the PR run
     or, for the jobs the PR run omits, only by the merge group.
 - A docs-only push runs only the two decision checks.
@@ -114,10 +118,17 @@ Read before changing things:
     `cargo test --workspace --all-targets --no-fail-fast`;
   - then `scripts/live-tests.sh` and `scripts/live-tests-pg.sh`, run directly
     or through the sharded driver (DEC-2357.1).
-- **A local full gate is optional.** Run one to reproduce a merge-group
-  failure, or when the change is wide enough that you expect an ejection.
-  The scoping, resume and rerun rules below are for such a run. The flake
-  register's own rules (an open issue, the expiry) hold for every PR.
+- **A local full gate is run in three cases, and in no other:**
+  - to reproduce a merge-group failure;
+  - on the fixed head, before re-queueing a PR the queue ejected for its own
+    defect;
+  - when the diff touches a file under `scripts/` or `schemas/` that
+    `scripts/local_gate_scope.py` names as read by a live run (a live runner,
+    its driver, a fixture): the PR run omits the live jobs, so nothing else
+    runs that file before the queue.
+  - The size of a change and an expected ejection are not cases.
+  - The scoping, resume and rerun rules below are for such a run. The flake
+    register's own rules (an open issue, the expiry) hold for every PR.
 - **Scope the full gate by path** (DEC-2859.1). Run
   `python3 scripts/local_gate_scope.py --base origin/master --head HEAD` before
   a full gate.

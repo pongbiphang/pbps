@@ -2534,8 +2534,8 @@ suite, or with `fsync` off as CI runs PostgreSQL. The figures are in
 
 <a id="dec-2861-1"></a>
 
-**DEC-2861.1. The merge group is the gate; a local full gate is optional
-(#2861).** Every push but a docs-only one, which runs the two decision checks,
+**DEC-2861.1. The merge group is the gate; a local full gate is run in three
+named cases (#2861).** Every push but a docs-only one, which runs the two decision checks,
 runs the round gate: the two decision checks, the two
 raw-in-messages checks, `fmt`, warning-free `clippy`, and the tests that pin
 the change, live ones included when it is engine-facing. The merge group runs
@@ -2552,7 +2552,7 @@ group runs in about fifty minutes on the head that actually merges. This
 supersedes that requirement in both entries, and with it the reason for
 DEC-2553.3: a rebase with an unchanged patch has no full gate left to skip.
 DEC-2357.1, DEC-2553.1, DEC-2553.2, DEC-2651.1 and DEC-2859.1 keep describing
-a full gate when someone chooses to run one.
+a full gate when one is run.
 
 *Measured before deciding.* One session worked this way from 2026-11-15, at
 the maintainer's word, while every other session kept the full gate. Counted
@@ -2592,6 +2592,22 @@ current one and runs those; that is a search, not a gate.
 *The price.* A change that breaks something its own tests do not run is found
 in the merge group. With `HEADGREEN` the entries behind it are rebuilt, so the
 owner takes such an entry out of the queue at once.
+
+*When a local full gate is still run.* Three cases, each read from the diff
+or the queue and none from a forecast: to reproduce a merge-group failure; on
+the fixed head before re-queueing a pull request the queue ejected for its own
+defect, since the round gate has by then been shown not to cover it and a
+second failure holds the queue again; and when the diff touches a file under
+`scripts/` or `schemas/` that `scripts/local_gate_scope.py` names as read by a
+live run, since the pull request's run omits the live jobs and nothing else
+runs that file before the queue. The round gate adds one engine's whole live
+suite when the diff touches that engine's crate or a golden file of its
+emitted SQL: one suite, not the full gate. An earlier wording let an agent run
+a full gate "when the change is wide enough that you expect an ejection"; the
+maintainer asked for a criterion two sessions would apply alike, and the size
+of a change is not one: a wide change inside the crates the pull request's run
+tests is covered there. Rejected for the same reason: a threshold of changed
+lines or crates.
 
 Rejected: dropping the full gate only for changes confined to one engine
 crate. Neither of the two catches would have been spared by it, and it keeps
