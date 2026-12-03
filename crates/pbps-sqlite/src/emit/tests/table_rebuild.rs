@@ -2,11 +2,12 @@
 //! yet (item 8 of #2950).
 
 use pbps_dialect::lower::lower_all;
-use pbps_dialect::{Dialect as _, NewKey, PlanDialect as _};
+use pbps_dialect::{Dialect as _, NewKey, PlanDialect as _, UniqueRule};
 use pbps_model::{
-    ChangeSet, CheckConstraint, ColumnChange, ConstraintChange, DropGuard, DropRequirement,
-    IdsFile, Index, IndexChange, IndexColumn, IndexKey, PlanBaseline, PlanMode, PlanOrigin,
-    PrimaryKey, SavedPlan, Strategy, TableChange, Tombstone, UniqueConstraint,
+    ChangeSet, CheckConstraint, ColumnChange, ColumnName, ConstraintChange, DropGuard,
+    DropRequirement, IdsFile, Index, IndexChange, IndexColumn, IndexKey, ObjectLocalName,
+    PlanBaseline, PlanMode, PlanOrigin, PrimaryKey, SavedPlan, Strategy, TableChange, Tombstone,
+    UniqueConstraint,
 };
 
 use super::golden::uid;
@@ -877,4 +878,130 @@ fn a_table_under_another_spelling_is_the_same_table() {
         out[0].drop_guard.as_ref().map(|g| g.requirements.len()),
         Some(1)
     );
+}
+
+/// What the mark says the statements make is what SQLite then holds: the
+/// precheck, asked again of the rebuilt table, finds the same order.
+#[test]
+fn the_mark_lists_the_uniqueness_rules_in_the_order_the_statements_make_them() {
+    let unique = |column: &str| UniqueConstraint {
+        columns: vec![column.into()],
+        filegroup: None,
+        storage_parameters: Default::default(),
+    };
+    let mut before = table(&[
+        ("a", col("integer")),
+        ("b", col("text")),
+        ("c", col("text")),
+    ]);
+    before.primary_key = Some(key("b"));
+    before.unique.insert("uq_z".into(), unique("a"));
+    before.unique.insert("uq_a".into(), unique("c"));
+    for (name, column) in [("ix_z", "a"), ("ix_a", "c")] {
+        let mut on = index(column);
+        on.unique = true;
+        before.indexes.insert(name.into(), on);
+    }
+    before.indexes.insert("plain".into(), index("b"));
+    let mut after = before.clone();
+    after.columns[&ColumnName::from("a")] = col("text");
+    let out = emitted(&[rebuild(&before, &after), retype("a", "integer", "text")]).expect("emits");
+    let check = out[0].rebuild.clone().expect("marked");
+
+    let over = |name: Option<&str>, column: &str| UniqueRule::Constraint {
+        name: name.map(Into::into),
+        columns: vec![column.into()],
+    };
+    let on = |name: &str| UniqueRule::Index {
+        name: name.into(),
+        stands_as: vec![name.into()],
+    };
+    assert_eq!(
+        check.unique_rules,
+        vec![
+            over(None, "b"),
+            over(Some("uq_a"), "c"),
+            over(Some("uq_z"), "a"),
+            on("ix_a"),
+            on("ix_z"),
+        ]
+    );
+
+    let c = Connection::open_in_memory().expect("opens");
+    let run = |statements: &[Statement]| {
+        for statement in statements {
+            c.execute_batch(&statement.sql)
+                .unwrap_or_else(|e| panic!("{}: {e}", statement.sql));
+        }
+    };
+    c.execute_batch("PRAGMA foreign_keys = OFF").expect("sets");
+    run(&crate::emit::table::create(&tn("t"), &before).expect("creates"));
+    crate::rebuild::precheck(&c, &check).expect("as the dialect made it");
+    run(&out);
+    crate::rebuild::precheck(&c, &check).expect("as the rebuild made it");
+    // And it does look: the older index made again is the newer one.
+    c.execute_batch("DROP INDEX ix_a; CREATE UNIQUE INDEX ix_a ON t (c)")
+        .expect("remade");
+    let said = crate::rebuild::precheck(&c, &check)
+        .expect_err("reordered")
+        .to_string();
+    assert!(said.contains("`ix_z` was made before"), "{said}");
+
+    // An index stands by its definition: a renamed one under its old name, a
+    // changed one under none.
+    let renamed = PlannedChange::new(Change::Index(IndexChange::DropIndex {
+        table: tn("t"),
+        name: "ix_a".into(),
+    }));
+    let added = |name: &str, index: &Index| {
+        PlannedChange::new(Change::Index(IndexChange::AddIndex {
+            table: tn("t"),
+            name: name.into(),
+            index: Box::new(index.clone()),
+            clustered: false,
+            rehearsal: None,
+        }))
+    };
+    let mut after = before.clone();
+    let kept = after
+        .indexes
+        .remove(&ObjectLocalName::new("ix_a"))
+        .expect("there");
+    after.indexes.insert("ix_m".into(), kept.clone());
+    let mut changed = after
+        .indexes
+        .remove(&ObjectLocalName::new("ix_z"))
+        .expect("there");
+    changed.columns[0].descending = true;
+    after.indexes.insert("ix_z".into(), changed.clone());
+    let gone = PlannedChange::new(Change::Index(IndexChange::DropIndex {
+        table: tn("t"),
+        name: "ix_z".into(),
+    }));
+    let out = emitted(&[
+        rebuild(&before, &after),
+        renamed,
+        gone,
+        added("ix_m", &kept),
+        added("ix_z", &changed),
+    ])
+    .expect("emits");
+    let rules = &out[0].rebuild.as_ref().expect("marked").unique_rules;
+    let index_rule = |name: &str, stands_as: &[&str]| UniqueRule::Index {
+        name: name.into(),
+        stands_as: stands_as.iter().map(|n| (*n).into()).collect(),
+    };
+    assert_eq!(
+        rules[3..],
+        [index_rule("ix_m", &["ix_a"]), index_rule("ix_z", &[])],
+        "{rules:?}"
+    );
+
+    // The rowid takes no index.
+    before.primary_key = Some(key("a"));
+    let mut after = before.clone();
+    after.columns[&ColumnName::from("c")] = col("integer");
+    let out = emitted(&[rebuild(&before, &after), retype("c", "text", "integer")]).expect("emits");
+    let rules = &out[0].rebuild.as_ref().expect("marked").unique_rules;
+    assert_eq!(rules[0], over(Some("uq_a"), "c"), "{rules:?}");
 }

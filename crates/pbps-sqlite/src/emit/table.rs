@@ -66,6 +66,17 @@ pub(crate) fn create(name: &TableName, table: &Table) -> Sql {
     Ok(out)
 }
 
+pub(super) enum Key<'a> {
+    Primary(&'a PrimaryKey),
+    Unique(&'a ObjectLocalName, &'a UniqueConstraint),
+}
+
+/// The primary key and unique constraints, in the order [`body`] writes them.
+pub(super) fn keys(table: &Table) -> impl Iterator<Item = Key<'_>> {
+    let unique = table.unique.iter().map(|(name, u)| Key::Unique(name, u));
+    table.primary_key.iter().map(Key::Primary).chain(unique)
+}
+
 /// The `CREATE TABLE` statement under `name`, of a table already validated.
 pub(super) fn body(
     name: &TableName,
@@ -75,11 +86,11 @@ pub(super) fn body(
     for (column_name, def) in &table.columns {
         parts.push(column::definition(column_name, def)?);
     }
-    if let Some(key) = &table.primary_key {
-        parts.push(primary_key(key)?);
-    }
-    for (constraint, unique) in &table.unique {
-        parts.push(unique_clause(constraint, unique)?);
+    for key in keys(table) {
+        parts.push(match key {
+            Key::Primary(key) => primary_key(key)?,
+            Key::Unique(constraint, unique) => unique_clause(constraint, unique)?,
+        });
     }
     for (constraint, check) in &table.checks {
         parts.push(check_clause(constraint, check)?);

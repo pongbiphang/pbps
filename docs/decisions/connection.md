@@ -3186,3 +3186,16 @@ standing order and is not asked about; a key is the same one where its
 definition is, whatever it is called. Not done: keeping the order, which for one
 child means writing the keys in the stored order, which the model does not hold,
 and for two means restoring which table is newer.
+
+It refuses likewise a rebuild that would change the order SQLite checks two
+standing uniqueness rules in: unique indexes, partial ones too, unique
+constraints, and a primary key that is not the rowid. Measured: a rule made
+later is checked first, which is the order of `PRAGMA index_list`, across all
+three, and after `VACUUM` and reopening; an `INSERT ... ON CONFLICT DO UPDATE`
+with no target updates the row of the rule checked first. A repeated constraint
+over the same columns takes no second index. A rebuild makes the primary key,
+then the unique constraints by name, then the indexes by name. So renaming keeps
+the order among indexes or among unique constraints, and nothing keeps it where
+a unique constraint was made before the primary key. A rule the plan adds,
+changes or drops is not asked about, nor is an index that is not unique, which
+only the planner chooses by. Writing back the stored order is #3291.

@@ -1,7 +1,7 @@
 //! What a rebuild could not restate, asked of real SQLite databases.
 
 use pbps_db::sqlite::{Connection, OpenMode};
-use pbps_dialect::{NewKey, RebuildCheck};
+use pbps_dialect::{NewKey, RebuildCheck, UniqueRule};
 use pbps_model::{ForeignKey, ObjectLocalName, ReferentialAction, TableName};
 
 use super::{Object, Reason, Unrestatable, precheck, unrestatable};
@@ -381,6 +381,7 @@ fn mark() -> RebuildCheck {
         indexes: Vec::new(),
         key_changes: false,
         foreign_keys: Vec::new(),
+        unique_rules: Vec::new(),
         new_key: None,
     }
 }
@@ -572,6 +573,37 @@ fn sqlite_lets_the_order_of_keys_and_of_their_tables_decide_a_delete() {
         ))
     };
     assert_ne!(nulls("a", "b"), nulls("b", "a"));
+
+    // A conflict on two rules is met by the one made last, so an upsert with no
+    // target updates that one's row.
+    let hit = |schema: &str| {
+        let mut db = database(&format!(
+            "{schema}; INSERT INTO t VALUES (1, '1', 'r'), (2, '2', 'r'); \
+             INSERT INTO t VALUES (1, '2', 'new') ON CONFLICT DO UPDATE SET n = 'hit'"
+        ));
+        let rows = db
+            .connection()
+            .query("SELECT b FROM t WHERE n = 'hit'", &[])
+            .expect("reads");
+        rows[0].text(0).expect("text").to_owned()
+    };
+    let t = |rules: &str| format!("CREATE TABLE t(a INT, b text, n text{rules})");
+    let (ia, ib) = (
+        "CREATE UNIQUE INDEX ia ON t(a)",
+        "CREATE UNIQUE INDEX ib ON t(b)",
+    );
+    for (schema, row) in [
+        (format!("{}; {ia}; {ib}", t("")), "2"),
+        (format!("{}; {ib}; {ia}", t("")), "1"),
+        (t(", UNIQUE(a), UNIQUE(b)"), "2"),
+        (t(", UNIQUE(b), UNIQUE(a)"), "1"),
+        (t(", PRIMARY KEY(a), UNIQUE(b)"), "2"),
+        (t(", UNIQUE(b), PRIMARY KEY(a)"), "1"),
+        (format!("{}; {ib}", t(", UNIQUE(a)")), "2"),
+        (format!("{}; {ia}", t(", UNIQUE(b)")), "1"),
+    ] {
+        assert_eq!(hit(&schema), row, "{schema}");
+    }
 }
 
 #[test]
@@ -708,4 +740,148 @@ fn keys_of_one_definition_are_each_matched_to_their_own_and_a_rename_is_still_ke
                CONSTRAINT y FOREIGN KEY (a) REFERENCES p(id) ON DELETE CASCADE, \
                CONSTRAINT x FOREIGN KEY (a) REFERENCES p(id) ON DELETE CASCADE)";
     assert_eq!(checked(two, &keyed(vec![on_a("x"), on_a("y")])), Ok(()));
+}
+
+/// A unique constraint, or with no name the primary key, as a mark lists it.
+fn over(name: Option<&str>, columns: &[&str]) -> UniqueRule {
+    UniqueRule::Constraint {
+        name: name.map(ObjectLocalName::new),
+        columns: columns.iter().map(|c| (*c).into()).collect(),
+    }
+}
+
+/// A unique index as a mark lists it, standing under `stands_as`.
+fn unique_index(name: &str, stands_as: &[&str]) -> UniqueRule {
+    UniqueRule::Index {
+        name: ObjectLocalName::new(name),
+        stands_as: stands_as.iter().map(|n| ObjectLocalName::new(*n)).collect(),
+    }
+}
+
+/// A mark that makes `rules`, in that order, for a database with the indexes
+/// `indexes`.
+fn ruled(indexes: &[&str], rules: Vec<UniqueRule>) -> RebuildCheck {
+    RebuildCheck {
+        indexes: indexes.iter().map(|n| ObjectLocalName::new(*n)).collect(),
+        unique_rules: rules,
+        ..mark()
+    }
+}
+
+#[test]
+fn unique_indexes_that_would_be_made_the_other_way_round_are_refused() {
+    let stored = |first: &str, second: &str| {
+        let index = |name: &str| match name {
+            "z" => "CREATE UNIQUE INDEX z ON t(a)",
+            _ => "CREATE UNIQUE INDEX y ON t(b) WHERE b IS NOT 'x'",
+        };
+        format!("{PLAIN}; {}; {}", index(first), index(second))
+    };
+    let by_name = ruled(
+        &["y", "z"],
+        vec![unique_index("y", &["y"]), unique_index("z", &["z"])],
+    );
+    lost(
+        &stored("z", "y"),
+        &by_name,
+        "the index `z` was made before the index `y`",
+    );
+    lost(
+        &stored("z", "y"),
+        &by_name,
+        "name them so that `z` sorts before `y`",
+    );
+    assert_eq!(checked(&stored("y", "z"), &by_name), Ok(()));
+    // A rename keeps what the index does.
+    let renamed = ruled(
+        &["y", "z"],
+        vec![unique_index("m", &["y"]), unique_index("z", &["z"])],
+    );
+    lost(&stored("z", "y"), &renamed, "so that `z` sorts before `m`");
+    // One the plan changes has no order to keep.
+    let changed = ruled(
+        &["y", "z"],
+        vec![unique_index("y", &[]), unique_index("z", &["z"])],
+    );
+    assert_eq!(checked(&stored("z", "y"), &changed), Ok(()));
+    // Two of one definition are each matched to their own, in order.
+    let twins = format!(
+        "{PLAIN}; CREATE UNIQUE INDEX a ON t(a); CREATE UNIQUE INDEX b ON t(b); \
+         CREATE UNIQUE INDEX c ON t(a)"
+    );
+    let as_made = ruled(
+        &["a", "b", "c"],
+        vec![
+            unique_index("a", &["a", "c"]),
+            unique_index("b", &["b"]),
+            unique_index("c", &["a", "c"]),
+        ],
+    );
+    assert_eq!(checked(&twins, &as_made), Ok(()));
+    // Nor does one that is not unique: only the planner chooses by it.
+    let plain = format!("{PLAIN}; CREATE INDEX z ON t(a); CREATE UNIQUE INDEX y ON t(b)");
+    let one = ruled(&["y", "z"], vec![unique_index("y", &["y"])]);
+    assert_eq!(checked(&plain, &one), Ok(()));
+}
+
+#[test]
+fn constraints_that_would_be_made_the_other_way_round_are_refused() {
+    let stored = |rules: &str| format!("CREATE TABLE t(a integer, b text, {rules})");
+    let ab = ruled(
+        &[],
+        vec![over(Some("ua"), &["a"]), over(Some("ub"), &["b"])],
+    );
+    lost(
+        &stored("UNIQUE(b), UNIQUE(a)"),
+        &ab,
+        "the key over (b) was made before the key over (a)",
+    );
+    lost(
+        &stored("UNIQUE(b), UNIQUE(a)"),
+        &ab,
+        "name them so that `ub` sorts before `ua`",
+    );
+    assert_eq!(checked(&stored("UNIQUE(a), UNIQUE(b)"), &ab), Ok(()));
+    // Over other columns, it is not the one that stood.
+    let wider = ruled(
+        &[],
+        vec![over(Some("ua"), &["a"]), over(Some("ub"), &["b", "a"])],
+    );
+    assert_eq!(checked(&stored("UNIQUE(b), UNIQUE(a)"), &wider), Ok(()));
+    // A repeat takes no index: SQLite keeps the first.
+    let repeated = ruled(
+        &[],
+        vec![
+            over(Some("u1"), &["a"]),
+            over(Some("u2"), &["b"]),
+            over(Some("u3"), &["a"]),
+        ],
+    );
+    let twice = stored("UNIQUE(a), UNIQUE(b), UNIQUE(a)");
+    assert_eq!(checked(&twice, &repeated), Ok(()));
+
+    // The primary key is written first, whatever it is called.
+    let keyed = ruled(&[], vec![over(None, &["b"]), over(Some("ua"), &["a"])]);
+    lost(
+        &stored("UNIQUE(a), PRIMARY KEY(b)"),
+        &keyed,
+        "writes the primary key first, and cannot keep that order yet",
+    );
+    assert_eq!(
+        checked(&stored("PRIMARY KEY(b), UNIQUE(a)"), &keyed),
+        Ok(())
+    );
+
+    // Every constraint is older than every index, before and after.
+    let beside = format!("{}; CREATE UNIQUE INDEX i ON t(a)", stored("UNIQUE(b)"));
+    // The added constraint over `a` is not the index over `a`.
+    let added = ruled(
+        &["i"],
+        vec![
+            over(Some("ua"), &["a"]),
+            over(Some("ub"), &["b"]),
+            unique_index("i", &["i"]),
+        ],
+    );
+    assert_eq!(checked(&beside, &added), Ok(()));
 }

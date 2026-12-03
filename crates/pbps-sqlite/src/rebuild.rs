@@ -16,11 +16,11 @@ use std::collections::BTreeMap;
 
 use pbps_db::DbError;
 use pbps_db::sqlite::{Connection, Value};
-use pbps_dialect::{NewKey, RebuildCheck};
+use pbps_dialect::{NewKey, RebuildCheck, UniqueRule};
 use pbps_model::escape::Escaped;
 use pbps_model::{ColumnName, ForeignKey, Table, TableName};
 
-use crate::catalog::facts::Facts;
+use crate::catalog::facts::{self, Facts};
 use crate::catalog::inventory::{self, ForeignKeyEntry};
 use crate::catalog::text::{self, Kind, Marker, Place, TableText, Target};
 use crate::catalog::{assemble_with_left_out, joined, read_raw};
@@ -250,6 +250,9 @@ pub fn precheck(c: &Connection, check: &RebuildCheck) -> Result<(), DbError> {
     if let Some(why) = reordered(c, check, &triggered)? {
         return refuse(why);
     }
+    if let Some(why) = rechecked(c, check)? {
+        return refuse(why);
+    }
 
     // A rowid given no value takes a number of its own, without an error.
     let from = ["main.", &quoted(table)?].concat();
@@ -429,6 +432,85 @@ fn reordered(
                 Escaped(&shared.parent)
             )));
         }
+    }
+    Ok(None)
+}
+
+/// Why the rebuild would have two standing uniqueness rules checked in the other
+/// order. SQLite checks the one made last first, `PRAGMA index_list` lists them
+/// in that order, and which is first can decide the row an upsert updates
+/// (measured, DEC-2950.27).
+fn rechecked(c: &Connection, check: &RebuildCheck) -> Result<Option<String>, DbError> {
+    let table = &check.table.name;
+    let rows = facts::indexes(c, table)?;
+    let listed = pragma::sorted(pragma::indexes(c, table)?, |index| {
+        index.integer(index_list::SEQ)
+    })?;
+    let mut taken = vec![false; check.unique_rules.len()];
+    // The standing rule made just before, with where the rebuild makes it.
+    let mut last: Option<(usize, String)> = None;
+    // Oldest first, each to the first rule of its definition not yet taken, so
+    // that two of one definition are never reversed.
+    for index in listed.iter().rev() {
+        let name = index.text(index_list::NAME)?;
+        let Some(index) = rows.iter().find(|row| row.unique && row.name == name) else {
+            continue;
+        };
+        let created = index.origin == "c";
+        let columns = index.keys.iter().map(|(column, ..)| column.as_deref());
+        let is_it = |rule: &UniqueRule| match rule {
+            UniqueRule::Constraint { columns: over, .. } => {
+                !created
+                    && over.len() == index.keys.len()
+                    && over
+                        .iter()
+                        .zip(columns.clone())
+                        .all(|(a, b)| b.is_some_and(|b| ident::same(a.raw(), b)))
+            }
+            UniqueRule::Index { stands_as, .. } => {
+                created && stands_as.iter().any(|stood| ident::same(stood.raw(), name))
+            }
+        };
+        let Some(at) = (0..taken.len()).find(|&at| !taken[at] && is_it(&check.unique_rules[at]))
+        else {
+            continue;
+        };
+        taken[at] = true;
+        let shown = if created {
+            format!("the index `{}`", Escaped(name))
+        } else {
+            let over = escaped(columns.flatten());
+            format!("the key over ({over})")
+        };
+        if let Some((earlier, older)) = &last
+            && at < *earlier
+        {
+            // Constraints stand before indexes in both, so the two are alike.
+            let remedy = match (&check.unique_rules[*earlier], &check.unique_rules[at]) {
+                (UniqueRule::Index { name: first, .. }, UniqueRule::Index { name: then, .. })
+                | (
+                    UniqueRule::Constraint {
+                        name: Some(first), ..
+                    },
+                    UniqueRule::Constraint {
+                        name: Some(then), ..
+                    },
+                ) => format!(
+                    "name them so that `{}` sorts before `{}`",
+                    first.shown(),
+                    then.shown()
+                ),
+                (UniqueRule::Constraint { .. } | UniqueRule::Index { .. }, _) => {
+                    "it writes the primary key first, and cannot keep that order yet".to_owned()
+                }
+            };
+            return Ok(Some(format!(
+                "{older} was made before {shown}, and the rebuild would make them the other way \
+                 round; SQLite checks the one made last first, so an upsert could update another \
+                 row; {remedy}"
+            )));
+        }
+        last = Some((at, shown));
     }
     Ok(None)
 }

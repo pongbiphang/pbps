@@ -473,8 +473,28 @@ pub struct RebuildCheck {
     /// The foreign keys the statements declare, in that order. The model holds
     /// none, and an engine can act on the keys to one parent by it.
     pub foreign_keys: Vec<(pbps_model::ObjectLocalName, pbps_model::ForeignKey)>,
+    /// The uniqueness rules the statements make, in the order they make them.
+    /// An engine can check them by that order, and which it checks first can
+    /// decide the row an upsert updates.
+    pub unique_rules: Vec<UniqueRule>,
     /// The column that becomes the table's rowid.
     pub new_key: Option<NewKey>,
+}
+
+/// One rule of uniqueness a rebuild makes, with what finds it standing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UniqueRule {
+    /// A primary key (`name` is `None`) or unique constraint over `columns`.
+    Constraint {
+        name: Option<pbps_model::ObjectLocalName>,
+        columns: Vec<pbps_model::ColumnName>,
+    },
+    /// A unique index. `stands_as` names the indexes the database holds with
+    /// its definition: none for one the plan adds or changes.
+    Index {
+        name: pbps_model::ObjectLocalName,
+        stands_as: Vec<pbps_model::ObjectLocalName>,
+    },
 }
 
 /// A rowid takes a number of its own wherever it is given no value, with no

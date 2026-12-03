@@ -184,6 +184,7 @@ mod tests {
             indexes: Vec::new(),
             key_changes: false,
             foreign_keys: Vec::new(),
+            unique_rules: Vec::new(),
             new_key: None,
         });
         statement
