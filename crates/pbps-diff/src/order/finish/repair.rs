@@ -28,7 +28,7 @@ impl Fence {
         })
     }
 
-    fn crossed_by(&self, edge: &Constraint) -> Option<&'static str> {
+    pub(super) fn crossed_by(&self, edge: &Constraint) -> Option<&'static str> {
         let Self::Region { name, positions } = self else {
             return None;
         };

@@ -530,7 +530,9 @@ pub fn verify_plan(
     }
     let operations = rule.replay(&plan.changes)?;
     rule.judge(&operations)?;
-    for edge in rule.order(&plan.changes)? {
+    // The replay above judges what an edge that may give way stood for.
+    let required = rule.order(&plan.changes)?;
+    for edge in required.into_iter().filter(|e| e.source.mandatory()) {
         if !matches!((edge.before, edge.after), (Step::Plan(a), Step::Plan(b)) if a < b) {
             return Err("the final rebuild violates its expansion obligations".into());
         }

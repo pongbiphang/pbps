@@ -435,6 +435,83 @@ fn version_binding_requires_a_unique_existing_writer_chain() {
 }
 
 #[test]
+fn a_fallback_is_no_symbolic_predecessor() {
+    use pbps_model::operation::{Facet, Incarnation, Resource, symbolic::*};
+    let (_, ops, mut fx, mut state) = fixture();
+    let Clause::Move(m) = &fx[0].symbolic[0] else {
+        panic!()
+    };
+    let parent = m.parent.clone();
+    let key = Key {
+        parent: parent.clone(),
+        property: Property::Address,
+    };
+    let value = |text: &str| {
+        Fact::Known(Value {
+            datum: Datum::Definition(text.into()),
+            bindings: Default::default(),
+            ownership: Ownership::Own,
+        })
+    };
+    state.cells.insert(
+        (parent.clone(), Property::Address),
+        Cell {
+            value: value("base"),
+            version: Version::Base,
+            origin: None,
+        },
+    );
+    let object = ObjectKey::Table(parent);
+    for (at, effect) in fx.iter_mut().enumerate() {
+        effect.symbolic = vec![Clause::Recurse(RecursiveWrite {
+            key: key.clone(),
+            input: Version::Base,
+            from: value("base"),
+            to: value(if at == 0 { "a" } else { "b" }),
+            scope: Scope::ParentOnly,
+            policy: WritePolicy::PreserveOwnership,
+            lifetime: Lifetime::Retain,
+        })];
+        effect
+            .rewrites
+            .push(Resource::Object(object.clone(), Incarnation::Base));
+    }
+    let baseline = crate::order::Baseline::empty().with_symbolic(state);
+    let annotation = [crate::order::Constraint {
+        before: 1,
+        after: 0,
+        source: crate::order::Source::Annotation,
+        reason: pbps_model::resolver::OrderReason::Structural,
+    }];
+    // The writer `at` reads what the other leaves behind, or `None`.
+    let after = |fx: &[Effects], annotations: &[crate::order::Constraint], at: usize| {
+        let mut fx = fx.to_vec();
+        bind(&ops, &mut fx, &baseline, annotations);
+        let [Clause::Recurse(w)] = &fx[at].symbolic[..] else {
+            panic!()
+        };
+        (w.input == Version::After(ops.as_slice()[1 - at].id())).then(|| w.from.clone())
+    };
+    // With no lifetime fact the ids are a requirement, and an annotation
+    // against them is a circle that names no predecessor.
+    assert_eq!(after(&fx, &annotation, 0), None);
+    assert_eq!(after(&fx, &[], 1), Some(value("a")));
+
+    fx[0]
+        .lifetimes
+        .push(pbps_model::operation::Lifetime::Starts(
+            pbps_model::operation::Version {
+                object,
+                facet: Facet::Shape,
+                incarnation: Incarnation::Final,
+            },
+        ));
+    // The annotation decides, and where nothing does the ids still name one.
+    assert_eq!(after(&fx, &annotation, 0), Some(value("b")));
+    assert_eq!(after(&fx, &[], 1), Some(value("a")));
+}
+
+#[test]
 fn logical_name_positions_survive_permutation_and_appended_input() {
     use pbps_model::operation::{Owners, Spelling};
     use pbps_model::plan_names::{At, PlanNames};

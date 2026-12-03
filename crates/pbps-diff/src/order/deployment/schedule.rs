@@ -816,10 +816,19 @@ fn keep_handover_dependents(
         for edge in dependencies
             .constraints()
             .iter()
-            .filter(|e| e.before == before)
+            .filter(|e| e.before == before && e.source.mandatory())
         {
             handovers.edge(edge.before, edge.after, edge.source, edge.reason);
             pending.insert(edge.after);
+        }
+    }
+    // What may give way brings no step along; it only orders two already here.
+    for edge in dependencies.constraints() {
+        if !edge.source.mandatory()
+            && seen.contains(&edge.before)
+            && edge.source.binds_stage(seen.contains(&edge.after))
+        {
+            handovers.edge(edge.before, edge.after, edge.source, edge.reason);
         }
     }
     Ok(())
@@ -848,4 +857,96 @@ fn policy_release_schedule(
         crate::order::row_security::module_constraints(&mut schedule, edges).map_err(Refusal)?;
     }
     Ok(schedule)
+}
+
+#[cfg(test)]
+mod handover_tests {
+    use super::*;
+    use crate::order::finish::tests::Stated;
+    use crate::order::{Constraint, Schedule, Source};
+    use pbps_model::operation::{
+        Effects, Facet, Incarnation, Lifetime, ObjectKey, Requirement, Resource, Version,
+    };
+    use pbps_model::{Module, ModuleChange, ModuleKind, PlannedChange};
+
+    #[test]
+    fn a_handover_closure_does_not_follow_a_fallback() {
+        let create = |name: &str| {
+            PlannedChange::new(Change::Module(ModuleChange::CreateModule {
+                id: format!("app.{name}").parse().unwrap(),
+                module: Box::new(Module {
+                    kind: ModuleKind::View,
+                    description: None,
+                    definition: "SELECT 1".into(),
+                    options: Default::default(),
+                }),
+            }))
+        };
+        let changes = ChangeSet {
+            changes: ["a", "b", "c"].map(create).into(),
+        };
+        let shared = ObjectKey::Module("app.provider".parse().unwrap());
+        // The pairs the handover schedule gains once `a` has sunk.
+        let gained = |lifetimes: Vec<Lifetime>| {
+            let a = Effects {
+                lifetimes,
+                rewrites: vec![Resource::Object(shared.clone(), Incarnation::Final)],
+                ..Default::default()
+            };
+            let b = Effects {
+                rewrites: vec![Resource::Object(shared.clone(), Incarnation::Final)],
+                ..Default::default()
+            };
+            let c = Effects {
+                requires: vec![Requirement::Exists(ObjectKey::Module(
+                    "app.a".parse().unwrap(),
+                ))],
+                ..Default::default()
+            };
+            let dialect = Stated {
+                steps: vec![("a", a), ("b", b), ("c", c)],
+                ..Default::default()
+            };
+            let (schema, ids) = (Schema::default(), Default::default());
+            let declared = Declarations {
+                schema: &schema,
+                sources: Sources {
+                    before: crate::Side {
+                        schema: &schema,
+                        ids: &ids,
+                    },
+                    after: &ids,
+                },
+                annotations: &Default::default(),
+            };
+            let mut handovers = Schedule::new(3);
+            handovers.edge(
+                2,
+                0,
+                Source::Search,
+                pbps_model::resolver::OrderReason::Identity,
+            );
+            keep_handover_dependents(
+                &changes,
+                &declared,
+                &dialect,
+                &Default::default(),
+                &mut handovers,
+            )
+            .unwrap();
+            let constraints = handovers.constraints().iter();
+            constraints
+                .filter(|c: &&Constraint| c.source != Source::Search)
+                .map(|c| (c.before, c.after))
+                .collect::<Vec<_>>()
+        };
+        let stated = vec![Lifetime::Starts(Version {
+            object: shared.clone(),
+            facet: Facet::Shape,
+            incarnation: Incarnation::Final,
+        })];
+        assert_eq!(gained(stated), [(0, 2)]);
+        // With no lifetime fact the second writer follows `a` as `c` does.
+        assert_eq!(gained(vec![]), [(0, 1), (0, 2)]);
+    }
 }

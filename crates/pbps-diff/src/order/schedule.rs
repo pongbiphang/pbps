@@ -482,7 +482,7 @@ impl Schedule {
         // would become a fence a later stage cannot give up (DEC-2993.13).
         let edges: BTreeSet<OrderEdge> = kept
             .iter()
-            .filter(|c| c.source != Source::Fallback)
+            .filter(|c| c.source.mandatory())
             .map(|c| OrderEdge {
                 before: position[c.before],
                 after: position[c.after],
@@ -556,8 +556,9 @@ impl Schedule {
         // Steps wait on one another: give up the guesses that run against the
         // order given first, and the others only if that is not enough. A
         // by-id fallback goes before any other guess, so that it never costs
-        // a lifetime hint (DEC-2993.13).
-        for rank in [Source::Fallback, Source::Guess] {
+        // a lifetime hint; a pin to one of several removers goes next, so
+        // that the writers' id order gives way before it (DEC-2993.13).
+        for rank in [Source::Fallback, Source::AnyRemover, Source::Guess] {
             for backward_only in [true, false] {
                 if emitted.len() < n && drop_guesses(n, &mut kept, rank, backward_only, dropped) {
                     emitted = kahn(n, &kept, self.tie);
@@ -856,7 +857,7 @@ pub fn reason(edge: &Edge, operations: &[Operation]) -> OrderReason {
         Source::Declared | Source::Annotation => OrderReason::Structural,
         // A proposed edge orders a slot's handover (#1957).
         Source::Search => OrderReason::Identity,
-        Source::Inferred | Source::Fallback => reason(
+        Source::Inferred | Source::Fallback | Source::AnyRemover => reason(
             &Edge {
                 source: Source::Lexical,
                 ..edge.clone()
@@ -965,11 +966,9 @@ pub(crate) fn unsettled(graph: &Graph, operations: &[Operation]) -> Vec<Edge> {
         Ok(_) | Err(_) => graph
             .edges
             .iter()
-            // A by-id fallback requires nothing; the replay judges what it
-            // gave way to.
-            .filter(|e| {
-                !matches!(e.source, Source::Declared | Source::Fallback) && e.before >= e.after
-            })
+            // A soft edge requires nothing; the replay judges what it gave
+            // way to.
+            .filter(|e| e.source.mandatory() && e.source != Source::Declared && e.before >= e.after)
             .cloned()
             .collect(),
     }

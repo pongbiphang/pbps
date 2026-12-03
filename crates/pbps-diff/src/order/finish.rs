@@ -292,7 +292,11 @@ fn stated(source: Source) -> bool {
         | Source::Catalog
         | Source::Execution
         | Source::Search => true,
-        Source::Guess | Source::Fallback | Source::Inferred | Source::Lexical => false,
+        Source::Guess
+        | Source::Fallback
+        | Source::AnyRemover
+        | Source::Inferred
+        | Source::Lexical => false,
     }
 }
 
@@ -489,8 +493,19 @@ pub(super) fn check<S>(
         step: "the name replay's opening snapshot or catalog".into(),
         cause,
     };
+    // No pin is a requirement, but a step ahead of every pin of one need has
+    // none of the removers before it (DEC-2993.13).
+    let pins = graph.edges.iter().filter(|edge| {
+        edge.source == Source::AnyRemover && !shadow::catalog_release_waits(ops, edge, stage)
+    });
+    let unpinned = pins.clone().any(|pin| {
+        pins.clone()
+            .filter(|other| (other.after, &other.because) == (pin.after, &pin.because))
+            .all(|other| other.before >= other.after)
+    });
     if let Some(handovers) = handovers
-        && (stated_edges.clone().any(|edge| edge.before >= edge.after)
+        && (unpinned
+            || stated_edges.clone().any(|edge| edge.before >= edge.after)
             || annotations
                 .iter()
                 .any(|edge| stated(edge.source) && edge.before >= edge.after)
@@ -534,6 +549,20 @@ pub(super) fn check<S>(
         }
         for edge in annotations.iter().filter(|edge| stated(edge.source)) {
             schedule.edge(edge.before, edge.after, edge.source, edge.reason);
+        }
+        // A pin is taken either way round: the repair may have to bring any
+        // one of its removers forward. One a region fence forbids is left out,
+        // so another remover can answer.
+        for pin in pins {
+            let pin = Constraint {
+                before: pin.before,
+                after: pin.after,
+                source: pin.source,
+                reason: super::schedule::reason(pin, ops),
+            };
+            if fences.iter().all(|fence| fence.crossed_by(&pin).is_none()) {
+                schedule.edge(pin.before, pin.after, pin.source, pin.reason);
+            }
         }
         slots::schedule(&mut schedule, &handovers);
         slots::schedule(
@@ -651,7 +680,7 @@ pub fn finish_fixture<D: Dialect + ?Sized>(plan: CanonicalPlan<D>) -> FinishedPl
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::order::{Schedule, Source, propose};
     use pbps_dialect::MinimalDialect;
@@ -1219,9 +1248,9 @@ mod tests {
     /// the opening reads. Its bindings come from the default hook, so only
     /// supplied evidence answers.
     #[derive(Default)]
-    struct Stated {
-        steps: Vec<(&'static str, Effects)>,
-        reads: AtomicUsize,
+    pub(crate) struct Stated {
+        pub(crate) steps: Vec<(&'static str, Effects)>,
+        pub(crate) reads: AtomicUsize,
     }
 
     impl Dialect for Stated {
@@ -1579,6 +1608,171 @@ mod tests {
         };
         let done = dialect.finish(&["a", "b", "r"], Some(&Default::default()));
         assert_eq!(done.unwrap(), views(&["r", "b", "a"]));
+    }
+
+    /// `a` and `b` each end `app.input` as it stands, and `c` needs it gone.
+    /// `leg` asks for `c` before `a`. A `ReleaseGap` also takes `d`, which
+    /// makes it again.
+    fn two_removers(needs: &Requirement, leg: bool) -> Vec<(&'static str, Effects)> {
+        let key = needs.key().clone();
+        let provider = view_version("app.provider", Incarnation::Final);
+        let removes = Effects {
+            removes: vec![Resource::Object(key.clone(), Incarnation::Base)],
+            ..Default::default()
+        };
+        let mut a = removes.clone();
+        // Naming the object is what lets its writers' ids give way.
+        let mut c = stating(Lifetime::Starts(Version {
+            facet: Facet::Shape,
+            ..view_version("app.input", Incarnation::Final)
+        }));
+        c.requires.push(needs.clone());
+        if leg {
+            a.lifetimes.push(Lifetime::Needs(provider.clone()));
+            c.lifetimes.push(Lifetime::Starts(provider));
+        }
+        let mut steps = vec![("a", a), ("b", removes), ("c", c)];
+        if matches!(needs, Requirement::ReleaseGap(_)) {
+            let again = Effects {
+                creates: vec![Resource::Object(key, Incarnation::Final)],
+                ..Default::default()
+            };
+            steps.push(("d", again));
+        }
+        steps
+    }
+
+    #[test]
+    fn an_absence_requirement_does_not_pin_the_lowest_id_remover() {
+        let key = ObjectKey::Module("app.input".parse().unwrap());
+        let region = [Fence::Region {
+            name: "a region",
+            positions: vec![2],
+        }];
+        for needs in [
+            Requirement::Absent(key.clone()),
+            Requirement::NotBoundTo {
+                surface: key.clone(),
+                target: recorded_table(),
+            },
+            Requirement::ReleaseGap(key.clone()),
+        ] {
+            let again = matches!(needs, Requirement::ReleaseGap(_));
+            let names = |first: [&'static str; 3]| {
+                let mut names = first.to_vec();
+                names.extend(again.then_some("d"));
+                names
+            };
+            let steps = |leg: bool, facts: bool| {
+                let mut steps = two_removers(&needs, leg);
+                if !facts {
+                    steps.iter_mut().for_each(|step| step.1.lifetimes.clear());
+                }
+                steps
+            };
+            let finish = |leg, facts, given, fences: &[Fence]| {
+                let dialect = Stated {
+                    steps: steps(leg, facts),
+                    ..Default::default()
+                };
+                let done = dialect.finish_behind(&names(given), Some(&Default::default()), fences);
+                done.unwrap_or_else(|error| panic!("{needs:?} {leg} {given:?}: {error}"))
+            };
+            let ordered = |expected| views(&names(expected));
+            // The leg puts the step before the lowest id, so the other
+            // remover answers.
+            let done = finish(true, true, ["a", "b", "c"], &[]);
+            assert_eq!(done, ordered(["b", "c", "a"]), "{needs:?}");
+            let done = finish(false, true, ["a", "b", "c"], &[]);
+            assert_eq!(done, ordered(["a", "b", "c"]), "{needs:?}");
+            // Ahead of every remover, the step is moved behind them.
+            let done = finish(false, true, ["c", "a", "b"], &[]);
+            assert_eq!(done, ordered(["a", "b", "c"]), "{needs:?}");
+            // A region keeps `b` where it is, so `a` alone is brought forward.
+            let done = finish(false, true, ["c", "a", "b"], &region);
+            assert_eq!(done, ordered(["a", "c", "b"]), "{needs:?}");
+            // With no lifetime fact the lowest id is the remover waited for.
+            let done = finish(false, false, ["c", "a", "b"], &[]);
+            assert_eq!(done, ordered(["a", "c", "b"]), "{needs:?}");
+
+            // The edges into the step from its removers, and what is sealed
+            // when the three run in the order given.
+            let sealed = |facts: bool| {
+                let steps = steps(false, facts);
+                let effects: Vec<Effects> = steps.into_iter().map(|step| step.1).collect();
+                let changes = views(&names(["a", "b", "c"]));
+                let operations = Operations::of_plan(&changes.changes, ModuleEdits::InPlace);
+                let graph = crate::order::graph(
+                    operations.as_slice(),
+                    &effects,
+                    &crate::order::Baseline::from_keys([key.clone()]),
+                    &Default::default(),
+                    crate::order::Checks::ALL,
+                );
+                let pins: Vec<_> = graph
+                    .edges
+                    .iter()
+                    .filter(|e| e.after == 2 && matches!(e.because, Because::Frees(_)))
+                    .map(|e| (e.before, e.source))
+                    .collect();
+                let schedule = Schedule::of_graph(&graph, operations.as_slice());
+                let settled = schedule.settle_raw(changes).unwrap();
+                let proof = settled.proof.edges();
+                let sealed = proof
+                    .iter()
+                    .filter(|e| e.after == 2 && e.before < 2)
+                    .count();
+                (pins, sealed)
+            };
+            let soft = vec![(0, Source::AnyRemover), (1, Source::AnyRemover)];
+            assert_eq!(sealed(true), (soft, 0), "{needs:?}");
+            assert_eq!(sealed(false), (vec![(0, Source::Effect)], 1), "{needs:?}");
+        }
+    }
+
+    #[test]
+    fn a_stage_closure_does_not_follow_a_fallback() {
+        // `r` has to precede `w`, which rewrites `app.input`. `x` only shares
+        // the order of two writes with `w`.
+        let released = ObjectKey::Module("app.input".parse().unwrap());
+        let shared = view_version("app.provider", Incarnation::Final);
+        let writes = Resource::Object(shared.object.clone(), shared.incarnation);
+        let order = |facts: Vec<Lifetime>| {
+            let w = Effects {
+                lifetimes: facts,
+                rewrites: vec![
+                    Resource::Object(released.clone(), Incarnation::Final),
+                    writes.clone(),
+                ],
+                ..Default::default()
+            };
+            let x = Effects {
+                rewrites: vec![writes.clone()],
+                ..Default::default()
+            };
+            let r = Effects {
+                requires: vec![Requirement::BeforeRewrite(released.clone())],
+                ..Default::default()
+            };
+            let dialect = Stated {
+                steps: vec![("w", w), ("x", x), ("r", r)],
+                ..Default::default()
+            };
+            let schema = pbps_model::Schema::default();
+            let side = Side {
+                schema: &schema,
+                ids: &Default::default(),
+            };
+            let plan = propose(views(&["w", "x", "r"]));
+            crate::order::before_rewrites(plan, side, side, &dialect, &Default::default(), None)
+                .unwrap()
+                .changes()
+                .clone()
+        };
+        let stated = vec![Lifetime::Starts(shared.clone())];
+        assert_eq!(order(stated), views(&["x", "r", "w"]));
+        // With no lifetime fact `x` waits for `w`, and moves with it.
+        assert_eq!(order(vec![]), views(&["r", "w", "x"]));
     }
 
     struct UnreadMembership;

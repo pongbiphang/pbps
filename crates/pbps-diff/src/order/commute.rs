@@ -121,7 +121,7 @@ pub(super) fn reaches(
     direction: Direction,
 ) -> BTreeSet<usize> {
     let mut next: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for e in &graph.edges {
+    for e in graph.mandatory_edges() {
         match direction {
             Direction::Forward => next[e.before].push(e.after),
             Direction::Backward => next[e.after].push(e.before),
@@ -162,6 +162,31 @@ mod tests {
     fn keeps(g: &Graph, order: &[usize]) -> bool {
         let at = |i: usize| order.iter().position(|&x| x == i).unwrap();
         g.edges.iter().all(|e| at(e.before) < at(e.after))
+    }
+
+    #[test]
+    fn a_fallback_does_not_join_a_pair() {
+        let with = |source| {
+            let mut g = graph(&[]);
+            g.edges.insert(Edge {
+                before: 0,
+                after: 1,
+                source,
+                because: Because::Declared,
+            });
+            g
+        };
+        for soft in [Source::Fallback, Source::AnyRemover] {
+            assert!(!joined(&with(soft), 2, 0, 1), "{soft:?}");
+            // Against an edge that must hold, it makes no circle either.
+            let mut g = with(soft);
+            g.edges.extend(graph(&[(1, 0)]).edges);
+            assert!(!g.has_cycle(2), "{soft:?}");
+        }
+        assert!(joined(&with(Source::Effect), 2, 0, 1));
+        let mut g = with(Source::Effect);
+        g.edges.extend(graph(&[(1, 0)]).edges);
+        assert!(g.has_cycle(2));
     }
 
     #[test]

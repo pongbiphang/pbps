@@ -50,6 +50,28 @@ pub enum Source {
     /// itself one until the final check. It is no requirement, so the ordering
     /// proof does not hold it (DEC-2993.13).
     Fallback,
+    /// One of several removers a step that needs an object gone may wait for.
+    /// Which runs first is not known, so none of them is a requirement: a
+    /// scheduler prefers all of them, gives up those that close a circle, and
+    /// the replay judges that one ran (DEC-2993.13).
+    AnyRemover,
+}
+
+impl Source {
+    /// Whether an edge of this source must hold. False for the two that
+    /// lifetime facts let give way: only a scheduler may follow those, because
+    /// only it can give them up. A [`Source::Guess`] stays as its caller
+    /// weighs it.
+    pub fn mandatory(self) -> bool {
+        !matches!(self, Self::Fallback | Self::AnyRemover)
+    }
+
+    /// Whether a stage that moves only some steps hands its scheduler an edge
+    /// of this source. One that may give way is taken only into a step that
+    /// already takes part, so it never moves a step the stage holds in place.
+    pub fn binds_stage(self, after_takes_part: bool) -> bool {
+        self.mandatory() || after_takes_part
+    }
 }
 
 /// Why an effect edge exists, so a report can say it and a reviewer can check
@@ -176,12 +198,17 @@ pub struct Graph {
 }
 
 impl Graph {
+    /// The edges that must hold: what any reader but a scheduler reads.
+    pub fn mandatory_edges(&self) -> impl Iterator<Item = &Edge> {
+        self.edges.iter().filter(|e| e.source.mandatory())
+    }
+
     /// Whether the edges contain a cycle: a pair of constraints no order
     /// satisfies, the invented cycle of DEC-1364.1 when effects are too wide.
     pub fn has_cycle(&self, n: usize) -> bool {
         let mut incoming = vec![0usize; n];
         let mut out: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
-        for e in &self.edges {
+        for e in self.mandatory_edges() {
             if out[e.before].insert(e.after) {
                 incoming[e.after] += 1;
             }
@@ -611,6 +638,32 @@ pub(super) fn graph_indexed(
                 })
                 .unwrap_or_default();
             let removers = &removers;
+            // The removers a step that needs the object gone waits for. "After
+            // whichever runs first" is an either-or no one edge states, so
+            // where the ids may give way and several steps can each end the
+            // baseline's instance, each is a soft pin instead. One the plan's
+            // ids put after a maker ends that maker's instance, not this one.
+            let freeing = |relevant: &dyn Fn(usize) -> bool| -> (Vec<usize>, Source) {
+                let all = || {
+                    let found = index.removers.get(key).unwrap_or(&none).iter();
+                    found.copied().filter(|&i| relevant(i))
+                };
+                if checks.write_write && yields(key) && held(key) != Some(false) {
+                    let base = Resource::Object(key.clone(), Incarnation::Base);
+                    let any: Vec<usize> = all()
+                        .filter(|&a| a != b && effects[a].removes.contains(&base))
+                        .filter(|&a| {
+                            let made_later = |&c: &usize| operations[a].id() < operations[c].id();
+                            creators.iter().all(made_later)
+                        })
+                        .collect();
+                    if any.len() > 1 {
+                        return (any, Source::AnyRemover);
+                    }
+                }
+                let first = all().min_by_key(|&i| operations[i].id());
+                (first.into_iter().collect(), Source::Effect)
+            };
             // A reader of the instance runs before whichever remover runs
             // first. Where the ids may give way, that can be any of them.
             let after_reader = if checks.write_write && yields(key) {
@@ -743,18 +796,9 @@ pub(super) fn graph_indexed(
                             .bound_target(key, incarnation)
                             .is_none_or(|bound| bound == target)
                     };
-                    let removers: Vec<_> = index
-                        .removers
-                        .get(key)
-                        .unwrap_or(&none)
-                        .iter()
-                        .copied()
-                        .filter(|&i| relevant(i, Incarnation::Base))
-                        .min_by_key(|&i| operations[i].id())
-                        .into_iter()
-                        .collect();
-                    for &a in &removers {
-                        edge(a, b, Source::Effect, Because::Frees(key.clone()));
+                    let (freers, source) = freeing(&|i| relevant(i, Incarnation::Base));
+                    for &a in &freers {
+                        edge(a, b, source, Because::Frees(key.clone()));
                     }
                     for &a in creators
                         .iter()
@@ -762,7 +806,7 @@ pub(super) fn graph_indexed(
                     {
                         edge(b, a, Source::Effect, Because::Precedes(key.clone()));
                     }
-                    if removers.iter().all(|&a| a == b)
+                    if freers.iter().all(|&a| a == b)
                         && held(key) != Some(false)
                         && baseline
                             .bound_target(key)
@@ -775,24 +819,26 @@ pub(super) fn graph_indexed(
                     }
                 }
                 Requirement::ReleaseGap(_) => {
-                    for &a in removers {
+                    let (freers, source) = freeing(&|_| true);
+                    for &a in &freers {
                         for &c in creators {
                             // A single in-place edit has no released state.
                             if a != c && a != b && c != b {
-                                edge(a, b, Source::Effect, Because::Frees(key.clone()));
+                                edge(a, b, source, Because::Frees(key.clone()));
                                 edge(b, c, Source::Effect, Because::Precedes(key.clone()));
                             }
                         }
                     }
                 }
                 Requirement::Absent(_) => {
-                    for &a in removers {
-                        edge(a, b, Source::Effect, Because::Frees(key.clone()));
+                    let (freers, source) = freeing(&|_| true);
+                    for &a in &freers {
+                        edge(a, b, source, Because::Frees(key.clone()));
                     }
                     for &a in creators {
                         edge(b, a, Source::Effect, Because::Precedes(key.clone()));
                     }
-                    if removers.iter().all(|&a| a == b) && held(key) == Some(true) {
+                    if freers.iter().all(|&a| a == b) && held(key) == Some(true) {
                         unmet.push(Unmet {
                             operation: b,
                             requirement: requirement.clone(),

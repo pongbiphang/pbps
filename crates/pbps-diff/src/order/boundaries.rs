@@ -294,6 +294,23 @@ pub(super) fn bind(
             source: edge.source,
             because: super::edges::Because::Declared,
         }));
+    // An edge that may give way still names a predecessor where nothing that
+    // must hold orders the pair the other way, as the scheduler will find.
+    // Pins first: the scheduler gives them up after the writers' id order.
+    let mut soft: Vec<_> = graph
+        .edges
+        .iter()
+        .filter(|edge| !edge.source.mandatory())
+        .cloned()
+        .collect();
+    soft.sort_by_key(|edge| std::cmp::Reverse(edge.source));
+    for mut edge in soft {
+        let forward = super::commute::Direction::Forward;
+        if !super::commute::reaches(&graph, ops.len(), edge.after, forward).contains(&edge.before) {
+            edge.source = super::Source::Effect;
+            graph.edges.insert(edge);
+        }
+    }
     let mut reach = BTreeMap::new();
     for (key, group) in groups.into_iter().filter(|(_, g)| g.len() > 1) {
         for &(at, _) in &group {

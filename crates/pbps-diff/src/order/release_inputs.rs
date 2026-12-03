@@ -109,7 +109,7 @@ pub fn carry_inserts<S>(
     // effect edge to find the omitted-default inserts it misses (DEC-2291.1);
     // do not widen the catalog's trigger-sensitive NOT NULL selection.
     let mut inserts = inserts.clone();
-    inserts.extend(graph.edges.iter().filter_map(|edge| {
+    inserts.extend(graph.mandatory_edges().filter_map(|edge| {
         (drops.contains(&edge.before)
             && matches!(
                 edge.because,
@@ -127,9 +127,9 @@ pub fn carry_inserts<S>(
     let moving = consumers(&graph, operations.len(), &inserts);
     // Incoming prerequisites constrain participants too. Edges only between
     // unrelated operations belong to their own existing stages, not this one.
-    graph
-        .edges
-        .retain(|edge| moving[edge.before] || moving[edge.after]);
+    graph.edges.retain(|edge| {
+        (moving[edge.before] || moving[edge.after]) && edge.source.binds_stage(moving[edge.after])
+    });
     let dependencies = Schedule::of_graph(&graph, operations.as_slice());
     for edge in dependencies.constraints() {
         release.edge(edge.before, edge.after, edge.source, edge.reason);
@@ -143,7 +143,7 @@ fn consumers(graph: &Graph, steps: usize, inserts: &BTreeSet<usize>) -> Vec<bool
     for &at in inserts {
         moving[at] = true;
     }
-    for edge in &graph.edges {
+    for edge in graph.mandatory_edges() {
         outgoing[edge.before].push(edge.after);
     }
     let mut pending: Vec<_> = inserts.iter().copied().collect();
@@ -251,6 +251,24 @@ mod tests {
             ..Default::default()
         }
     }
+    #[test]
+    fn a_release_closure_does_not_follow_a_fallback() {
+        use crate::order::edges::{Because, Edge, Graph};
+        let taken = |source| {
+            let mut graph = Graph::default();
+            graph.edges.insert(Edge {
+                before: 0,
+                after: 1,
+                source,
+                because: Because::Declared,
+            });
+            consumers(&graph, 2, &[0].into())
+        };
+        assert_eq!(taken(Source::Fallback), [true, false]);
+        assert_eq!(taken(Source::AnyRemover), [true, false]);
+        assert_eq!(taken(Source::Effect), [true, true]);
+    }
+
     fn carried(consumer: Change, defaulted: bool) {
         let mut before = Schema::default();
         before
