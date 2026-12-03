@@ -758,7 +758,7 @@ fn keep_handover_dependents(
     captured: &pbps_model::operation::Captured,
     handovers: &mut crate::order::Schedule,
 ) -> Result<(), Refusal> {
-    use crate::order::{Schedule, Source, edges, shadow};
+    use crate::order::{Schedule, edges, shadow};
     use pbps_model::operation::{ModuleEdits, Operations, PlanOwners, Snapshot};
 
     let mut pending: BTreeSet<_> = handovers
@@ -816,28 +816,10 @@ fn keep_handover_dependents(
         for edge in dependencies
             .constraints()
             .iter()
-            .filter(|e| e.before == before && e.source.mandatory())
+            .filter(|e| e.before == before)
         {
             handovers.edge(edge.before, edge.after, edge.source, edge.reason);
             pending.insert(edge.after);
-        }
-    }
-    // What may give way brings no step along; it only orders two already here.
-    // A need is taken whole or not at all: part of one would be held as though
-    // a remover left outside could not be the one that runs first.
-    let partial: BTreeSet<_> = dependencies
-        .constraints()
-        .iter()
-        .filter(|e| matches!(e.source, Source::AnyRemover(_)) && !seen.contains(&e.before))
-        .map(|e| (e.after, e.source))
-        .collect();
-    for edge in dependencies.constraints() {
-        if !edge.source.mandatory()
-            && !partial.contains(&(edge.after, edge.source))
-            && seen.contains(&edge.before)
-            && edge.source.binds_stage(seen.contains(&edge.after))
-        {
-            handovers.edge(edge.before, edge.after, edge.source, edge.reason);
         }
     }
     Ok(())
@@ -866,194 +848,4 @@ fn policy_release_schedule(
         crate::order::row_security::module_constraints(&mut schedule, edges).map_err(Refusal)?;
     }
     Ok(schedule)
-}
-
-#[cfg(test)]
-mod handover_tests {
-    use super::*;
-    use crate::order::finish::tests::Stated;
-    use crate::order::{Constraint, Schedule, Source};
-    use pbps_model::operation::{
-        Effects, Facet, Incarnation, Lifetime, ObjectKey, Requirement, Resource, Version,
-    };
-    use pbps_model::{Module, ModuleChange, ModuleKind, PlannedChange};
-
-    /// `a` and `b` each end `app.input` and `c` needs it gone. `c` follows
-    /// `a`, so a handover that moves `a` takes `c`; it takes `b` only where
-    /// `b` follows `a` too.
-    #[test]
-    fn a_handover_takes_a_need_whole_or_not_at_all() {
-        let create = |name: &str| {
-            let definition = Module {
-                kind: ModuleKind::View,
-                description: None,
-                definition: "SELECT 1".into(),
-                options: Default::default(),
-            };
-            PlannedChange::new(Change::Module(ModuleChange::CreateModule {
-                id: format!("app.{name}").parse().unwrap(),
-                module: Box::new(definition),
-            }))
-        };
-        let changes = ChangeSet {
-            changes: ["a", "b", "c", "d"].map(create).into(),
-        };
-        let mut schema = Schema::default();
-        let Change::Module(ModuleChange::CreateModule { module, .. }) = create("input").change
-        else {
-            unreachable!()
-        };
-        schema.modules.insert("app.input".parse().unwrap(), *module);
-        let input = ObjectKey::Module("app.input".parse().unwrap());
-        let follows_a = Requirement::Exists(ObjectKey::Module("app.a".parse().unwrap()));
-        // The edges into `c` the handover schedule gains once `a` has sunk.
-        let gained = |facts: bool, b_follows: bool| {
-            let removes = Effects {
-                removes: vec![Resource::Object(input.clone(), Incarnation::Base)],
-                ..Default::default()
-            };
-            let mut b = removes.clone();
-            if b_follows {
-                b.requires.push(follows_a.clone());
-            }
-            let mut c = Effects {
-                requires: vec![follows_a.clone(), Requirement::Absent(input.clone())],
-                ..Default::default()
-            };
-            if facts {
-                c.lifetimes.push(Lifetime::Starts(Version {
-                    object: input.clone(),
-                    facet: Facet::Shape,
-                    incarnation: Incarnation::Final,
-                }));
-            }
-            let steps = vec![
-                ("a", removes),
-                ("b", b),
-                ("c", c),
-                ("d", Effects::default()),
-            ];
-            let dialect = Stated {
-                steps,
-                ..Default::default()
-            };
-            let ids = Default::default();
-            let declared = Declarations {
-                schema: &schema,
-                sources: Sources {
-                    before: crate::Side {
-                        schema: &schema,
-                        ids: &ids,
-                    },
-                    after: &ids,
-                },
-                annotations: &Default::default(),
-            };
-            let mut handovers = Schedule::new(4);
-            let reason = pbps_model::resolver::OrderReason::Identity;
-            handovers.edge(3, 0, Source::Search, reason);
-            keep_handover_dependents(
-                &changes,
-                &declared,
-                &dialect,
-                &Default::default(),
-                &mut handovers,
-            )
-            .unwrap();
-            handovers
-                .constraints()
-                .iter()
-                .filter(|c| c.after == 2)
-                .map(|c| (c.before, c.source.mandatory()))
-                .collect::<Vec<_>>()
-        };
-        // Both removers take part: the need comes whole, both pins soft.
-        assert_eq!(gained(true, true), [(0, true), (0, false), (1, false)]);
-        // `b` is left outside: no part of the need comes.
-        assert_eq!(gained(true, false), [(0, true)]);
-        // With no lifetime fact the lowest id alone is waited for, and `b`
-        // states nothing into `c`.
-        assert_eq!(gained(false, true), [(0, true)]);
-    }
-
-    #[test]
-    fn a_handover_closure_does_not_follow_a_fallback() {
-        let create = |name: &str| {
-            PlannedChange::new(Change::Module(ModuleChange::CreateModule {
-                id: format!("app.{name}").parse().unwrap(),
-                module: Box::new(Module {
-                    kind: ModuleKind::View,
-                    description: None,
-                    definition: "SELECT 1".into(),
-                    options: Default::default(),
-                }),
-            }))
-        };
-        let changes = ChangeSet {
-            changes: ["a", "b", "c"].map(create).into(),
-        };
-        let shared = ObjectKey::Module("app.provider".parse().unwrap());
-        // The pairs the handover schedule gains once `a` has sunk.
-        let gained = |lifetimes: Vec<Lifetime>| {
-            let a = Effects {
-                lifetimes,
-                rewrites: vec![Resource::Object(shared.clone(), Incarnation::Final)],
-                ..Default::default()
-            };
-            let b = Effects {
-                rewrites: vec![Resource::Object(shared.clone(), Incarnation::Final)],
-                ..Default::default()
-            };
-            let c = Effects {
-                requires: vec![Requirement::Exists(ObjectKey::Module(
-                    "app.a".parse().unwrap(),
-                ))],
-                ..Default::default()
-            };
-            let dialect = Stated {
-                steps: vec![("a", a), ("b", b), ("c", c)],
-                ..Default::default()
-            };
-            let (schema, ids) = (Schema::default(), Default::default());
-            let declared = Declarations {
-                schema: &schema,
-                sources: Sources {
-                    before: crate::Side {
-                        schema: &schema,
-                        ids: &ids,
-                    },
-                    after: &ids,
-                },
-                annotations: &Default::default(),
-            };
-            let mut handovers = Schedule::new(3);
-            handovers.edge(
-                2,
-                0,
-                Source::Search,
-                pbps_model::resolver::OrderReason::Identity,
-            );
-            keep_handover_dependents(
-                &changes,
-                &declared,
-                &dialect,
-                &Default::default(),
-                &mut handovers,
-            )
-            .unwrap();
-            let constraints = handovers.constraints().iter();
-            constraints
-                .filter(|c: &&Constraint| c.source != Source::Search)
-                .map(|c| (c.before, c.after))
-                .collect::<Vec<_>>()
-        };
-        let stated = vec![Lifetime::Starts(Version {
-            object: shared.clone(),
-            facet: Facet::Shape,
-            incarnation: Incarnation::Final,
-        })];
-        assert_eq!(gained(stated), [(0, 2)]);
-        // With no lifetime fact the second writer follows `a` as `c` does.
-        assert_eq!(gained(vec![]), [(0, 1), (0, 2)]);
-    }
 }

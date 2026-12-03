@@ -418,6 +418,16 @@ impl<'a> FactIndex<'a> {
         Ok(start)
     }
 
+    /// A release and an install of one binding at two steps, which no read has
+    /// put in order.
+    pub(super) fn unordered(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.bindings
+            .values()
+            .filter(|span| span.opening.is_none())
+            .filter_map(|span| span.start.zip(span.end))
+            .filter(|(start, end)| start != end)
+    }
+
     pub(super) fn legs(&self) -> Result<BTreeSet<Edge>, LifetimeProblem> {
         if let Some(problem) = &self.invalid {
             return Err(problem.clone());

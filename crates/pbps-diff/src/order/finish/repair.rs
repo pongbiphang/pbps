@@ -28,7 +28,7 @@ impl Fence {
         })
     }
 
-    pub(super) fn crossed_by(&self, edge: &Constraint) -> Option<&'static str> {
+    fn crossed_by(&self, edge: &Constraint) -> Option<&'static str> {
         let Self::Region { name, positions } = self else {
             return None;
         };
@@ -64,8 +64,12 @@ fn retain_other_steps(schedule: &mut Schedule, steps: usize) {
     }
 }
 
-/// The accepted legs, which every repair keeps.
-pub(super) fn legs(schedule: &mut Schedule, fences: &[Fence]) {
+pub(super) fn apply<S: Clone>(
+    base: Schedule,
+    plan: PlanningPlan<S>,
+    fences: &[Fence],
+) -> Result<PlanningPlan<S>, FinishError> {
+    let mut schedule = base.clone();
     for fence in fences {
         if let Fence::Leg {
             before,
@@ -77,15 +81,6 @@ pub(super) fn legs(schedule: &mut Schedule, fences: &[Fence]) {
             schedule.edge(before, after, Source::Catalog, reason);
         }
     }
-}
-
-pub(super) fn apply<S: Clone>(
-    base: Schedule,
-    plan: PlanningPlan<S>,
-    fences: &[Fence],
-) -> Result<PlanningPlan<S>, FinishError> {
-    let mut schedule = base.clone();
-    legs(&mut schedule, fences);
     let blocked = |before, after, fence| match base.sequence() {
         Ok(_) => FinishError::FenceBlocked {
             fence,
@@ -134,8 +129,6 @@ fn cycle<S>(plan: &PlanningPlan<S>, error: Refusal) -> FinishError {
             let after = label(plan, edge.after);
             if edge.source == Source::Declared {
                 format!("{before} must run before {after} because the plan declares a dependency")
-            } else if matches!(edge.source, Source::AnyRemover(_)) {
-                format!("{before} (or another remover) must run before {after}")
             } else {
                 format!("{before} must run before {after}")
             }

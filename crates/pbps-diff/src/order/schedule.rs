@@ -157,17 +157,12 @@ impl Refusal {
                     .iter()
                     .filter(told)
                     .map(|e| {
-                        // A need's number says nothing to a reader.
-                        let source = if matches!(e.source, Source::AnyRemover(_)) {
-                            "AnyRemover".to_owned()
-                        } else {
-                            format!("{:?}", e.source)
-                        };
                         format!(
-                            "{} before {} ({}, {source})",
+                            "{} before {} ({}, {:?})",
                             name(e.before),
                             name(e.after),
                             reason_word(e.reason),
+                            e.source
                         )
                     })
                     .collect();
@@ -483,11 +478,8 @@ impl Schedule {
                 .map(|&i| taken[i].take().expect("a sequence is a permutation"))
                 .collect(),
         };
-        // A fallback the order followed is still no requirement: sealed, it
-        // would become a fence a later stage cannot give up (DEC-2993.13).
         let edges: BTreeSet<OrderEdge> = kept
             .iter()
-            .filter(|c| c.source.mandatory())
             .map(|c| OrderEdge {
                 before: position[c.before],
                 after: position[c.after],
@@ -557,38 +549,66 @@ impl Schedule {
         if !self.obligations.is_empty() {
             return Err(Refusal::Unmet(self.obligations.clone()));
         }
-        let mut emitted = kahn(n, &kept, &[], self.tie);
+        let mut emitted = kahn(n, &kept, self.tie);
         // Steps wait on one another: give up the guesses that run against the
-        // order given first, and the others only if that is not enough. A
-        // by-id fallback goes before any other guess, so that it never costs
-        // a lifetime hint; a pin to one of several removers goes next, so
-        // that the writers' id order gives way before it (DEC-2993.13).
-        let ranks: [fn(Source) -> bool; 3] = [
-            |source| source == Source::Fallback,
-            |source| matches!(source, Source::AnyRemover(_)),
-            |source| source == Source::Guess,
-        ];
-        for (at, rank) in ranks.into_iter().enumerate() {
-            // A need keeps one pin whatever else gives way.
-            let held = if at == 1 && emitted.len() < n {
-                held_pins(n, &kept, !self.strict_declared)
-            } else {
-                BTreeSet::new()
-            };
-            for backward_only in [true, false] {
-                if emitted.len() < n
-                    && drop_guesses(n, &mut kept, rank, &held, backward_only, dropped)
-                {
-                    emitted = kahn(n, &kept, &[], self.tie);
-                }
+        // order given first, and the others only if that is not enough.
+        for backward_only in [true, false] {
+            if emitted.len() < n && drop_guesses(n, &mut kept, backward_only, dropped) {
+                emitted = kahn(n, &kept, self.tie);
             }
         }
         if emitted.len() < n && !self.strict_declared {
-            let spans = Spans::of(n, &kept);
-            if !spans.inside.is_empty() {
-                kept.retain(|c| !spans.inside.contains(&(c.before, c.after)));
-                let ordering = spans.ordering(&kept);
-                emitted = kahn(n, &ordering.iter().collect::<Vec<_>>(), &[], self.tie);
+            // A component made only of annotations is planned today, in the
+            // order the module sort gave it; the policy is #2083's. Its
+            // annotations are set aside, its members are chained in the order
+            // given, and every edge that reaches it is redirected: an edge into
+            // any member holds its first member, and an edge out of any member
+            // leaves from its last. A step ordered against any member is so
+            // held outside the span; a step unrelated to every member keeps
+            // its place in the order given, which may fall between them, as
+            // on master today (#1956 review). The chain and the redirected
+            // edges order, but the proof holds the edges as stated, which they
+            // imply.
+            let mut chain: Vec<Constraint> = Vec::new();
+            let mut declared_only: BTreeSet<(usize, usize)> = BTreeSet::new();
+            // For each member of such a component: its first and last member.
+            let mut ends: Vec<Option<(usize, usize)>> = vec![None; n];
+            for members in components(n, pairs(&kept)) {
+                if members.len() < 2 {
+                    continue;
+                }
+                let inside: BTreeSet<usize> = members.iter().copied().collect();
+                let edges: Vec<&Constraint> = kept
+                    .iter()
+                    .copied()
+                    .filter(|c| inside.contains(&c.before) && inside.contains(&c.after))
+                    .collect();
+                if edges.iter().all(|c| c.source == Source::Declared) {
+                    declared_only.extend(edges.iter().map(|c| (c.before, c.after)));
+                    chain.extend(members.windows(2).map(|pair| Constraint {
+                        before: pair[0],
+                        after: pair[1],
+                        source: Source::Declared,
+                        reason: OrderReason::Structural,
+                    }));
+                    let span = (members[0], members[members.len() - 1]);
+                    for &m in &members {
+                        ends[m] = Some(span);
+                    }
+                }
+            }
+            if !declared_only.is_empty() {
+                kept.retain(|c| !declared_only.contains(&(c.before, c.after)));
+                let redirected: Vec<Constraint> = kept
+                    .iter()
+                    .map(|c| Constraint {
+                        before: ends[c.before].map_or(c.before, |(_, last)| last),
+                        after: ends[c.after].map_or(c.after, |(first, _)| first),
+                        ..(*c).clone()
+                    })
+                    .collect();
+                let ordering: Vec<&Constraint> = redirected.iter().chain(&chain).collect();
+                emitted = kahn(n, &ordering, self.tie);
             }
         }
         // A kept order the edges reversed, among the steps that were placed:
@@ -620,7 +640,7 @@ impl Schedule {
                 .copied()
                 .filter(|c| !placed.contains(&c.before) && !placed.contains(&c.after))
                 .collect();
-            let members = components(n, &left)
+            let members = components(n, pairs(&left))
                 .into_iter()
                 .filter(|members| members.len() > 1)
                 .min()
@@ -671,204 +691,27 @@ impl Schedule {
     }
 }
 
-/// The circles made only of `depends_on:` annotations, each ordered as one
-/// span. Such a component is planned today, in the order the module sort gave
-/// it; the policy is #2083's. Its annotations are set aside, its members are
-/// chained in the order given, and every edge that reaches it is redirected:
-/// an edge into any member holds its first member, and an edge out of any
-/// member leaves from its last. A step ordered against any member is so held
-/// outside the span; a step unrelated to every member keeps its place in the
-/// order given, which may fall between them, as on master today (#1956
-/// review). The chain and the redirected edges order, but the proof holds the
-/// edges as stated, which they imply.
-#[derive(Default)]
-struct Spans {
-    /// The edges inside those circles, which the chains stand for.
-    inside: BTreeSet<(usize, usize)>,
-    chain: Vec<Constraint>,
-    /// For each member of such a component: its first and last member.
-    ends: BTreeMap<usize, (usize, usize)>,
+fn pairs<'a>(constraints: &'a [&Constraint]) -> impl Iterator<Item = (usize, usize)> + 'a {
+    constraints.iter().map(|c| (c.before, c.after))
 }
 
-impl Spans {
-    fn of(n: usize, kept: &[&Constraint]) -> Self {
-        let mut spans = Self::default();
-        for members in components(n, kept) {
-            if members.len() < 2 {
-                continue;
-            }
-            let inside: BTreeSet<usize> = members.iter().copied().collect();
-            let edges: Vec<&Constraint> = kept
-                .iter()
-                .copied()
-                .filter(|c| inside.contains(&c.before) && inside.contains(&c.after))
-                .collect();
-            if edges.iter().all(|c| c.source == Source::Declared) {
-                spans
-                    .inside
-                    .extend(edges.iter().map(|c| (c.before, c.after)));
-                spans
-                    .chain
-                    .extend(members.windows(2).map(|pair| Constraint {
-                        before: pair[0],
-                        after: pair[1],
-                        source: Source::Declared,
-                        reason: OrderReason::Structural,
-                    }));
-                let span = (members[0], members[members.len() - 1]);
-                spans.ends.extend(members.iter().map(|&m| (m, span)));
-            }
-        }
-        spans
-    }
-
-    /// The step that stands for `at` where something waits for it to start.
-    fn first(&self, at: usize) -> usize {
-        self.ends.get(&at).map_or(at, |&(first, _)| first)
-    }
-
-    /// The step that stands for `at` where something waits for it to be done.
-    fn last(&self, at: usize) -> usize {
-        self.ends.get(&at).map_or(at, |&(_, last)| last)
-    }
-
-    /// `kept` over the spans: what a Kahn pass orders by.
-    fn ordering(&self, kept: &[&Constraint]) -> Vec<Constraint> {
-        kept.iter()
-            .filter(|c| !self.inside.contains(&(c.before, c.after)))
-            .map(|c| Constraint {
-                before: self.last(c.before),
-                after: self.first(c.after),
-                ..(*c).clone()
-            })
-            .chain(self.chain.iter().cloned())
-            .collect()
-    }
-}
-
-/// The pins [`drop_guesses`] must not take: one for each need every pin of
-/// which is in a circle, so that dropping could take them all. A need with a
-/// pin outside every component keeps that one anyway (DEC-2993.13).
-///
-/// A need is met once any one of its removers has run. One Kahn pass decides
-/// that exactly, with no search: this is AND/OR precedence, where running a
-/// step only ever makes others ready, so no choice has to be undone.
-///
-/// The pass first obeys the guesses, so that a lifetime leg is not given up
-/// where another remover will do. Where a step still never runs, its needs
-/// hold every pin, and the circle they stay in is the refusal.
-///
-/// `contract` says that settlement orders a `depends_on:` circle as a span
-/// ([`Spans`]). The pass must then see the same spans, or it can hold a pin
-/// that runs first only with the circle opened.
-fn held_pins<'a>(n: usize, kept: &[&'a Constraint], contract: bool) -> BTreeSet<&'a Constraint> {
-    let mut component = vec![None; n];
-    for (id, members) in components(n, kept).into_iter().enumerate() {
-        if members.len() > 1 {
-            for member in members {
-                component[member] = Some(id);
-            }
-        }
-    }
-    let mut needs: BTreeMap<(usize, usize), Vec<&'a Constraint>> = BTreeMap::new();
-    for &c in kept {
-        if let Source::AnyRemover(need) = c.source {
-            needs.entry((c.after, need)).or_default().push(c);
-        }
-    }
-    needs.retain(|&(after, _), pins| {
-        component[after].is_some() && pins.iter().all(|c| component[c.before] == component[after])
-    });
-    if needs.is_empty() {
-        return BTreeSet::new();
-    }
-    let spans = |edges: &[&Constraint]| {
-        if contract {
-            Spans::of(n, edges)
-        } else {
-            Spans::default()
-        }
-    };
-    // The steps that run, in order, and the spans they ran over.
-    let ready = |edges: &[&Constraint]| {
-        let spans = spans(edges);
-        let any: Vec<(usize, Vec<usize>)> = needs
-            .iter()
-            .map(|(&(after, _), pins)| {
-                let befores = pins.iter().map(|c| spans.last(c.before)).collect();
-                (spans.first(after), befores)
-            })
-            .collect();
-        let ordering = spans.ordering(edges);
-        let ran = kahn(n, &ordering.iter().collect::<Vec<_>>(), &any, Tie::Sink);
-        (ran, spans)
-    };
-    let mut edges: Vec<&Constraint> = kept
-        .iter()
-        .copied()
-        .filter(|c| !matches!(c.source, Source::AnyRemover(_)))
-        .collect();
-    let (mut ran, mut over) = ready(&edges);
-    if ran.len() < n {
-        edges.retain(|c| c.source != Source::Guess);
-        // A circle among what is left that is no span is refused further on.
-        // It must not hide a remover here.
-        let spanned = spans(&edges).inside;
-        let mut circle = vec![None; n];
-        for (id, members) in components(n, &edges).into_iter().enumerate() {
-            if members.len() > 1 {
-                for member in members {
-                    circle[member] = Some(id);
-                }
-            }
-        }
-        edges.retain(|c| {
-            circle[c.before].is_none()
-                || circle[c.before] != circle[c.after]
-                || spanned.contains(&(c.before, c.after))
-        });
-        (ran, over) = ready(&edges);
-    }
-    let mut position = vec![usize::MAX; n];
-    for (at, &step) in ran.iter().enumerate() {
-        position[step] = at;
-    }
-    let mut held = BTreeSet::new();
-    for ((after, _), pins) in needs {
-        let starts = position[over.first(after)];
-        if starts == usize::MAX {
-            held.extend(pins);
-        } else {
-            // The first in the order given among those that ran before it.
-            held.extend(
-                pins.into_iter()
-                    .find(|c| position[over.last(c.before)] < starts),
-            );
-        }
-    }
-    held
-}
-
-/// Drops from `kept` the guesses of one `rank` between two members of one
-/// strongly connected component, but for those `held`, and says whether any
-/// was: those that run
-/// against the order given (`after` earlier than `before`) when
-/// `backward_only`, else all of them. The order given is one the ordinary route
-/// proved valid, and each cycle has an edge against it, so the first step is
-/// the least that can break a cycle that holds a guess against it and keeps the
-/// guesses that run with it. Each cycle lies inside one component, so after the
-/// second step of every rank what is left of them holds no guess (DEC-2389.4).
-/// A guess between components, and one in no cycle, is kept.
+/// Drops from `kept` the guesses between two members of one strongly
+/// connected component, and says whether any was: those that run against the
+/// order given (`after` earlier than `before`) when `backward_only`, else all
+/// of them. The order given is one the ordinary route proved valid, and each
+/// cycle has an edge against it, so the first step is the least that can
+/// break a cycle that holds a guess against it and keeps the guesses that
+/// run with it. Each cycle lies inside one component, so after the second
+/// step what is left of them holds no guess (DEC-2389.4). A guess between
+/// components, and one in no cycle, is kept.
 fn drop_guesses(
     n: usize,
     kept: &mut Vec<&Constraint>,
-    rank: fn(Source) -> bool,
-    held: &BTreeSet<&Constraint>,
     backward_only: bool,
     dropped: &mut Vec<super::scratch::DroppedGuess>,
 ) -> bool {
     let mut component = vec![usize::MAX; n];
-    let groups = components(n, kept);
+    let groups = components(n, pairs(kept));
     for (id, members) in groups.iter().enumerate() {
         if members.len() > 1 {
             for member in members {
@@ -878,8 +721,7 @@ fn drop_guesses(
     }
     let before = kept.len();
     kept.retain(|c| {
-        let keep = !rank(c.source)
-            || held.contains(c)
+        let keep = c.source != Source::Guess
             || component[c.before] == usize::MAX
             || component[c.before] != component[c.after]
             || (backward_only && c.after > c.before);
@@ -899,15 +741,7 @@ fn drop_guesses(
 /// ready: a step waits where an edge holds it and otherwise keeps the order
 /// given (DEC-1956.2). Returns the steps it could place, in order; fewer than
 /// `n` when the rest wait on one another.
-///
-/// Each `(after, befores)` of `any` also holds `after` until one of `befores`
-/// is placed ([`held_pins`]).
-fn kahn(
-    n: usize,
-    constraints: &[&Constraint],
-    any: &[(usize, Vec<usize>)],
-    tie: Tie,
-) -> Vec<usize> {
+fn kahn(n: usize, constraints: &[&Constraint], tie: Tie) -> Vec<usize> {
     let mut incoming = vec![0usize; n];
     let mut outgoing: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
     for c in constraints {
@@ -919,14 +753,6 @@ fn kahn(
             incoming[to] += 1;
         }
     }
-    let mut waiting = vec![Vec::new(); n];
-    let mut met = vec![false; any.len()];
-    for (at, (after, befores)) in any.iter().enumerate() {
-        incoming[*after] += 1;
-        for &before in befores {
-            waiting[before].push(at);
-        }
-    }
     let mut ready: BTreeSet<usize> = (0..n).filter(|&i| incoming[i] == 0).collect();
     let mut out = Vec::with_capacity(n);
     loop {
@@ -936,11 +762,7 @@ fn kahn(
         };
         let Some(i) = next else { break };
         out.push(i);
-        let first = waiting[i]
-            .iter()
-            .filter(|&&at| !std::mem::replace(&mut met[at], true))
-            .map(|&at| &any[at].0);
-        for &after in outgoing[i].iter().chain(first) {
+        for &after in &outgoing[i] {
             incoming[after] -= 1;
             if incoming[after] == 0 {
                 ready.insert(after);
@@ -953,13 +775,16 @@ fn kahn(
     out
 }
 
-/// The strongly connected components of the edges, each ascending, in
-/// ascending order of their least member (Tarjan's algorithm, iterative, so a
-/// long chain cannot overflow the stack).
-fn components(n: usize, constraints: &[&Constraint]) -> Vec<Vec<usize>> {
+/// The strongly connected components of the (before, after) pairs, each
+/// ascending, in ascending order of their least member (Tarjan's algorithm,
+/// iterative, so a long chain cannot overflow the stack).
+pub(super) fn components(
+    n: usize,
+    pairs: impl IntoIterator<Item = (usize, usize)>,
+) -> Vec<Vec<usize>> {
     let mut outgoing: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for c in constraints {
-        outgoing[c.before].push(c.after);
+    for (before, after) in pairs {
+        outgoing[before].push(after);
     }
     for next in &mut outgoing {
         next.sort_unstable();
@@ -1030,7 +855,7 @@ pub fn reason(edge: &Edge, operations: &[Operation]) -> OrderReason {
         Source::Declared | Source::Annotation => OrderReason::Structural,
         // A proposed edge orders a slot's handover (#1957).
         Source::Search => OrderReason::Identity,
-        Source::Inferred | Source::Fallback | Source::AnyRemover(_) => reason(
+        Source::Inferred => reason(
             &Edge {
                 source: Source::Lexical,
                 ..edge.clone()
@@ -1139,9 +964,7 @@ pub(crate) fn unsettled(graph: &Graph, operations: &[Operation]) -> Vec<Edge> {
         Ok(_) | Err(_) => graph
             .edges
             .iter()
-            // A soft edge requires nothing; the replay judges what it gave
-            // way to.
-            .filter(|e| e.source.mandatory() && e.source != Source::Declared && e.before >= e.after)
+            .filter(|e| e.source != Source::Declared && e.before >= e.after)
             .cloned()
             .collect(),
     }

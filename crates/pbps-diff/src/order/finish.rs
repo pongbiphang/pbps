@@ -17,7 +17,7 @@ use super::schedule::{Constraint, Schedule};
 use super::shadow::{self, Stage};
 use super::slots;
 use super::{
-    Baseline, Because, CanonicalPlan, Checks, DiffPlan, Edge, OrderedPlan, PlanningPlan, Source,
+    Baseline, Because, CanonicalPlan, Checks, DiffPlan, OrderedPlan, PlanningPlan, Source,
 };
 use super::{lifetime, rebuild};
 
@@ -292,11 +292,7 @@ fn stated(source: Source) -> bool {
         | Source::Catalog
         | Source::Execution
         | Source::Search => true,
-        Source::Guess
-        | Source::Fallback
-        | Source::AnyRemover(_)
-        | Source::Inferred
-        | Source::Lexical => false,
+        Source::Guess | Source::Inferred | Source::Lexical => false,
     }
 }
 
@@ -459,28 +455,6 @@ pub(super) fn check<S>(
             FinishError::Lifetime(problem.describe(label))
         }
     };
-    // The analysis bound the symbolic chains with a draft settlement and no
-    // evidence. This check judges the order given (DEC-2993.13).
-    let rebinds = super::boundaries::rebinds(effects);
-    let bound_by = |effects: &[_], baseline: &Baseline, settled: &[usize]| {
-        let mut bound = effects.to_vec();
-        super::boundaries::bind_by(
-            &operations,
-            &mut bound,
-            baseline,
-            &annotations,
-            Some(settled),
-        );
-        bound
-    };
-    let given;
-    let effects = if rebinds {
-        let order: Vec<_> = (0..ops.len()).collect();
-        given = bound_by(effects, &baseline, &order);
-        &given[..]
-    } else {
-        effects
-    };
     let facts = lifetime::FactIndex::of(effects, &baseline);
     let graph =
         super::edges::graph_indexed(ops, effects, &baseline, inputs.modules, Checks::ALL, &facts);
@@ -515,20 +489,8 @@ pub(super) fn check<S>(
         step: "the name replay's opening snapshot or catalog".into(),
         cause,
     };
-    // No pin is a requirement, but a step ahead of every pin of one need has
-    // none of the removers before it (DEC-2993.13).
-    let pins = graph.edges.iter().filter(|edge| {
-        matches!(edge.source, Source::AnyRemover(_))
-            && !shadow::catalog_release_waits(ops, edge, stage)
-    });
-    let unpinned = pins.clone().any(|pin| {
-        pins.clone()
-            .filter(|other| (other.after, &other.because) == (pin.after, &pin.because))
-            .all(|other| other.before >= other.after)
-    });
     if let Some(handovers) = handovers
-        && (unpinned
-            || stated_edges.clone().any(|edge| edge.before >= edge.after)
+        && (stated_edges.clone().any(|edge| edge.before >= edge.after)
             || annotations
                 .iter()
                 .any(|edge| stated(edge.source) && edge.before >= edge.after)
@@ -547,22 +509,7 @@ pub(super) fn check<S>(
         };
         let mut schedule = Schedule::new(ops.len());
         schedule.final_order(lines);
-        // The by-id fallbacks hold here unless they close a circle with what
-        // the repair keeps. One the incoming order already runs backward was
-        // given up before, and the region check would refuse it as a leg
-        // (DEC-2993.13).
-        let fallbacks = graph
-            .edges
-            .iter()
-            .filter(|edge| edge.source == Source::Fallback && edge.before < edge.after);
-        // The boundaries of a rebinding plan are added below, from the chain
-        // of the order everything else settles.
-        let boundary =
-            |edge: &&Edge| matches!(edge.because, Because::Boundary(_) | Because::Restores(_));
-        for edge in stated_edges
-            .filter(|edge| !(rebinds && boundary(edge)))
-            .chain(fallbacks)
-        {
+        for edge in stated_edges {
             // The effect graph groups module declarations with annotations.
             // The strict final schedule can name them separately in a cycle.
             let source = if matches!(edge.because, Because::Declared) {
@@ -580,65 +527,11 @@ pub(super) fn check<S>(
         for edge in annotations.iter().filter(|edge| stated(edge.source)) {
             schedule.edge(edge.before, edge.after, edge.source, edge.reason);
         }
-        // A pin is taken either way round: the repair may have to bring any
-        // one of its removers forward. One a region fence forbids is left out,
-        // so another remover can answer.
-        for pin in pins {
-            let pin = Constraint {
-                before: pin.before,
-                after: pin.after,
-                source: pin.source,
-                reason: super::schedule::reason(pin, ops),
-            };
-            if fences.iter().all(|fence| fence.crossed_by(&pin).is_none()) {
-                schedule.edge(pin.before, pin.after, pin.source, pin.reason);
-            }
-        }
         slots::schedule(&mut schedule, &handovers);
         slots::schedule(
             &mut schedule,
             &slots::edges(&slots, catalog.slots, &carried),
         );
-        if rebinds {
-            let mut draft = schedule.clone();
-            repair::legs(&mut draft, fences);
-            // Where even this is refused, the boundaries of the order given
-            // stand: more constraints cannot make a schedule settle.
-            let again = draft
-                .sequence()
-                .ok()
-                .map(|order| bound_by(effects, &baseline, &order));
-            let rebound = again.map(|again| {
-                super::edges::graph_indexed(
-                    ops,
-                    &again,
-                    &baseline,
-                    inputs.modules,
-                    Checks::ALL,
-                    &facts,
-                )
-            });
-            let rebound = rebound.as_ref().unwrap_or(&graph);
-            if let Some(problem) = rebound.symbolic_unmet.first() {
-                let obligation = super::schedule::symbolic_obligation(problem, ops);
-                return Err(FinishError::Symbolic {
-                    step: label(obligation.operation),
-                    reason: obligation.refusal,
-                });
-            }
-            for edge in rebound.edges.iter().filter(|edge| {
-                boundary(edge)
-                    && stated(edge.source)
-                    && !shadow::catalog_release_waits(ops, edge, stage)
-            }) {
-                schedule.edge(
-                    edge.before,
-                    edge.after,
-                    edge.source,
-                    super::schedule::reason(edge, ops),
-                );
-            }
-        }
         return Ok(Some(schedule));
     }
     for edge in stated_edges {
@@ -750,14 +643,13 @@ pub fn finish_fixture<D: Dialect + ?Sized>(plan: CanonicalPlan<D>) -> FinishedPl
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
     use crate::order::{Schedule, Source, propose};
     use pbps_dialect::MinimalDialect;
     use pbps_model::finding::Severity;
     use pbps_model::operation::{
-        Binding, BindingRead, Effects, Facet, Incarnation, Lifetime, ObjectKey, Requirement,
-        Resource, Version,
+        Binding, BindingRead, Effects, Facet, Incarnation, Lifetime, ObjectKey, Resource, Version,
     };
     use pbps_model::resolver::OrderReason;
     use pbps_model::{PlannedChange, RoleChange};
@@ -1318,9 +1210,9 @@ pub(crate) mod tests {
     /// the opening reads. Its bindings come from the default hook, so only
     /// supplied evidence answers.
     #[derive(Default)]
-    pub(crate) struct Stated {
-        pub(crate) steps: Vec<(&'static str, Effects)>,
-        pub(crate) reads: AtomicUsize,
+    struct Stated {
+        steps: Vec<(&'static str, Effects)>,
+        reads: AtomicUsize,
     }
 
     impl Dialect for Stated {
@@ -1370,15 +1262,6 @@ pub(crate) mod tests {
             names: &[&str],
             opening: Option<&OpeningBindings>,
         ) -> Result<ChangeSet, FinishError> {
-            self.finish_behind(names, opening, &[])
-        }
-
-        fn finish_behind(
-            &self,
-            names: &[&str],
-            opening: Option<&OpeningBindings>,
-            fences: &[Fence],
-        ) -> Result<ChangeSet, FinishError> {
             let mut schema = pbps_model::Schema::default();
             for name in ["app.reader", "app.input"] {
                 let standing = views(&["standing"]).changes.remove(0).change;
@@ -1404,7 +1287,7 @@ pub(crate) mod tests {
                 opening,
             };
             let plan = super::super::plan::canonical(propose(views(names)), self).unwrap();
-            connected(plan, inputs, self, catalog, fences).map(|done| done.changes().clone())
+            connected(plan, inputs, self, catalog, &[]).map(|done| done.changes().clone())
         }
     }
 
@@ -1526,714 +1409,6 @@ pub(crate) mod tests {
         };
         let done = writers.finish(&["end", "plain", "start"], Some(&Default::default()));
         assert_eq!(done.unwrap(), views(&["plain", "start", "end"]));
-    }
-
-    fn recorded_table() -> pbps_model::operation::Recorded {
-        let mut ids = pbps_model::IdsFile::default();
-        let name: pbps_model::TableName = "app.one".parse().unwrap();
-        ids.tables.insert("t_aaaaaa".parse().unwrap(), name.clone());
-        let schema = pbps_model::Schema {
-            tables: [(name.clone(), Default::default())].into(),
-            ..Default::default()
-        };
-        let snapshot = Snapshot {
-            schema: &schema,
-            ids: &ids,
-        };
-        let owners = PlanOwners::new(PlanNames::of(&[], &ids).unwrap(), &ids, &ids);
-        let table = pbps_model::operation::base_table_named(&owners, snapshot, &name)
-            .unwrap()
-            .unwrap();
-        let ObjectKey::Table(table) = table.table_key() else {
-            unreachable!()
-        };
-        table
-    }
-
-    #[test]
-    fn column_order_never_yields_to_a_lifetime_leg() {
-        // Both steps write `key`, and a lifetime leg asks for them backwards.
-        let finish = |key: ObjectKey| {
-            let version = Version {
-                object: key.clone(),
-                facet: Facet::Shape,
-                incarnation: Incarnation::Final,
-            };
-            let writes = |fact| Effects {
-                rewrites: vec![Resource::Object(key.clone(), Incarnation::Final)],
-                ..stating(fact)
-            };
-            let dialect = Stated {
-                steps: vec![
-                    ("first", writes(Lifetime::Needs(version.clone()))),
-                    ("second", writes(Lifetime::Starts(version.clone()))),
-                ],
-                ..Default::default()
-            };
-            dialect.finish(&["first", "second"], Some(&Default::default()))
-        };
-        // Reversed, the table's columns would stand in another order.
-        let error = finish(ObjectKey::ColumnOrder(recorded_table())).unwrap_err();
-        assert!(matches!(error, FinishError::Cycle(_)), "{error}");
-        let yielded = finish(ObjectKey::Table(recorded_table())).unwrap();
-        assert_eq!(yielded, views(&["second", "first"]));
-    }
-
-    #[test]
-    fn a_writer_edge_yields_against_the_final_constraints() {
-        let version = view_version("app.provider", Incarnation::Final);
-        let writes = |facts: Vec<Lifetime>| Effects {
-            lifetimes: facts,
-            rewrites: vec![Resource::Object(
-                version.object.clone(),
-                version.incarnation,
-            )],
-            ..Default::default()
-        };
-        let fences = [Fence::Leg {
-            name: "the resolver's retained order",
-            before: 2,
-            after: 0,
-            reason: OrderReason::Binding,
-        }];
-        let a = writes(vec![]);
-        let b = writes(vec![Lifetime::Starts(version.clone())]);
-        let finish = |c: Effects| {
-            let dialect = Stated {
-                steps: vec![("a", a.clone()), ("b", b.clone()), ("c", c)],
-                ..Default::default()
-            };
-            dialect.finish_behind(&["a", "b", "c"], Some(&Default::default()), &fences)
-        };
-        // The by-id edge `a -> b`, the leg `b -> c` and the fence `c -> a`
-        // are a circle only the repair holds whole.
-        let reads = stating(Lifetime::Needs(version.clone()));
-        assert_eq!(finish(reads.clone()).unwrap(), views(&["b", "c", "a"]));
-        // Without that leg there is no circle, and the ids still order the two.
-        assert_eq!(finish(Effects::default()).unwrap(), views(&["c", "a", "b"]));
-
-        // The repaired order, with the ids the steps came with: what gave way
-        // is no finding, while the same edge with no lifetime fact is one.
-        let operations =
-            Operations::of_plan(&views(&["a", "b", "c"]).changes, ModuleEdits::InPlace);
-        let reordered = crate::order::reordered_operations(&operations, &[1, 2, 0]);
-        let verify = |effects: [Effects; 3]| {
-            crate::order::verify::verify(
-                reordered.as_slice(),
-                &effects,
-                &crate::order::Baseline::empty(),
-                &Default::default(),
-            )
-        };
-        assert_eq!(verify([b.clone(), reads, a.clone()]), []);
-        let silent = writes(vec![]);
-        assert!(!verify([silent.clone(), Effects::default(), silent]).is_empty());
-    }
-
-    #[test]
-    fn a_baseline_reader_precedes_every_remover_whose_order_can_yield() {
-        let key = ObjectKey::Module("app.input".parse().unwrap());
-        let version = view_version("app.input", Incarnation::Final);
-        let removes = |facts: Vec<Lifetime>| Effects {
-            lifetimes: facts,
-            removes: vec![Resource::Object(key.clone(), Incarnation::Base)],
-            ..Default::default()
-        };
-        let reader = Effects {
-            requires: vec![Requirement::Is(key.clone(), Incarnation::Base)],
-            ..Default::default()
-        };
-        // The removers the reader is ordered before, by position.
-        let before = |facts: [Vec<Lifetime>; 2]| {
-            let [a, b] = facts.map(&removes);
-            let operations =
-                Operations::of_plan(&views(&["a", "b", "r"]).changes, ModuleEdits::InPlace);
-            crate::order::graph(
-                operations.as_slice(),
-                &[a, b, reader.clone()],
-                &crate::order::Baseline::from_keys([key.clone()]),
-                &Default::default(),
-                crate::order::Checks::ALL,
-            )
-            .edges
-            .iter()
-            .filter(|edge| edge.before == 2)
-            .map(|edge| edge.after)
-            .collect::<Vec<_>>()
-        };
-        let facts = [
-            vec![Lifetime::Needs(version.clone())],
-            vec![Lifetime::Starts(version.clone())],
-        ];
-        assert_eq!(before(facts.clone()), [0, 1]);
-        // With no lifetime fact the lowest id still runs first.
-        assert_eq!(before([vec![], vec![]]), [0]);
-
-        // The leg puts the second remover first, so the reader must not wait
-        // for the first one alone.
-        let [a, b] = facts.map(&removes);
-        let dialect = Stated {
-            steps: vec![("a", a), ("b", b), ("r", reader.clone())],
-            ..Default::default()
-        };
-        let done = dialect.finish(&["a", "b", "r"], Some(&Default::default()));
-        assert_eq!(done.unwrap(), views(&["r", "b", "a"]));
-    }
-
-    /// `a` and `b` each end `app.input` as it stands, and `c` needs it gone.
-    /// `leg` asks for `c` before `a`. A `ReleaseGap` also takes `d`, which
-    /// makes it again.
-    fn two_removers(needs: &Requirement, leg: bool) -> Vec<(&'static str, Effects)> {
-        let key = needs.key().clone();
-        let provider = view_version("app.provider", Incarnation::Final);
-        let removes = Effects {
-            removes: vec![Resource::Object(key.clone(), Incarnation::Base)],
-            ..Default::default()
-        };
-        let mut a = removes.clone();
-        // Naming the object is what lets its writers' ids give way.
-        let mut c = stating(Lifetime::Starts(Version {
-            facet: Facet::Shape,
-            ..view_version("app.input", Incarnation::Final)
-        }));
-        c.requires.push(needs.clone());
-        if leg {
-            a.lifetimes.push(Lifetime::Needs(provider.clone()));
-            c.lifetimes.push(Lifetime::Starts(provider));
-        }
-        let mut steps = vec![("a", a), ("b", removes), ("c", c)];
-        if matches!(needs, Requirement::ReleaseGap(_)) {
-            let again = Effects {
-                creates: vec![Resource::Object(key, Incarnation::Final)],
-                ..Default::default()
-            };
-            steps.push(("d", again));
-        }
-        steps
-    }
-
-    #[test]
-    fn an_absence_requirement_does_not_pin_the_lowest_id_remover() {
-        let key = ObjectKey::Module("app.input".parse().unwrap());
-        let region = [Fence::Region {
-            name: "a region",
-            positions: vec![2],
-        }];
-        for needs in [
-            Requirement::Absent(key.clone()),
-            Requirement::NotBoundTo {
-                surface: key.clone(),
-                target: recorded_table(),
-            },
-            Requirement::ReleaseGap(key.clone()),
-        ] {
-            let again = matches!(needs, Requirement::ReleaseGap(_));
-            let names = |first: [&'static str; 3]| {
-                let mut names = first.to_vec();
-                names.extend(again.then_some("d"));
-                names
-            };
-            let steps = |leg: bool, facts: bool| {
-                let mut steps = two_removers(&needs, leg);
-                if !facts {
-                    steps.iter_mut().for_each(|step| step.1.lifetimes.clear());
-                }
-                steps
-            };
-            let finish = |leg, facts, given, fences: &[Fence]| {
-                let dialect = Stated {
-                    steps: steps(leg, facts),
-                    ..Default::default()
-                };
-                let done = dialect.finish_behind(&names(given), Some(&Default::default()), fences);
-                done.unwrap_or_else(|error| panic!("{needs:?} {leg} {given:?}: {error}"))
-            };
-            let ordered = |expected| views(&names(expected));
-            // The leg puts the step before the lowest id, so the other
-            // remover answers.
-            let done = finish(true, true, ["a", "b", "c"], &[]);
-            assert_eq!(done, ordered(["b", "c", "a"]), "{needs:?}");
-            let done = finish(false, true, ["a", "b", "c"], &[]);
-            assert_eq!(done, ordered(["a", "b", "c"]), "{needs:?}");
-            // Ahead of every remover, the step is moved behind them.
-            let done = finish(false, true, ["c", "a", "b"], &[]);
-            assert_eq!(done, ordered(["a", "b", "c"]), "{needs:?}");
-            // A region keeps `b` where it is, so `a` alone is brought forward.
-            let done = finish(false, true, ["c", "a", "b"], &region);
-            assert_eq!(done, ordered(["a", "c", "b"]), "{needs:?}");
-            // With no lifetime fact the lowest id is the remover waited for.
-            let done = finish(false, false, ["c", "a", "b"], &[]);
-            assert_eq!(done, ordered(["a", "c", "b"]), "{needs:?}");
-
-            // The edges into the step from its removers, and what is sealed
-            // when the three run in the order given.
-            let sealed = |facts: bool| {
-                let steps = steps(false, facts);
-                let effects: Vec<Effects> = steps.into_iter().map(|step| step.1).collect();
-                let changes = views(&names(["a", "b", "c"]));
-                let operations = Operations::of_plan(&changes.changes, ModuleEdits::InPlace);
-                let graph = crate::order::graph(
-                    operations.as_slice(),
-                    &effects,
-                    &crate::order::Baseline::from_keys([key.clone()]),
-                    &Default::default(),
-                    crate::order::Checks::ALL,
-                );
-                let pins: Vec<_> = graph
-                    .edges
-                    .iter()
-                    .filter(|e| e.after == 2 && matches!(e.because, Because::Frees(_)))
-                    .map(|e| (e.before, e.source))
-                    .collect();
-                let schedule = Schedule::of_graph(&graph, operations.as_slice());
-                let settled = schedule.settle_raw(changes).unwrap();
-                let proof = settled.proof.edges();
-                let sealed = proof
-                    .iter()
-                    .filter(|e| e.after == 2 && e.before < 2)
-                    .count();
-                (pins, sealed)
-            };
-            let soft = vec![(0, Source::AnyRemover(0)), (1, Source::AnyRemover(0))];
-            assert_eq!(sealed(true), (soft, 0), "{needs:?}");
-            assert_eq!(sealed(false), (vec![(0, Source::Effect)], 1), "{needs:?}");
-        }
-    }
-
-    /// `c` needs `app.input` gone and precedes `a`; `a` and `b` end it. `b`
-    /// needs `app.reader` gone; `a` and `x` end that. Only `x, b, c, a` runs.
-    #[test]
-    fn every_need_keeps_one_of_its_removers() {
-        let input = ObjectKey::Module("app.input".parse().unwrap());
-        let reader = ObjectKey::Module("app.reader".parse().unwrap());
-        let gate = ObjectKey::Module("app.gate".parse().unwrap());
-        let ends = |keys: &[&ObjectKey]| Effects {
-            removes: keys
-                .iter()
-                .map(|&key| Resource::Object(key.clone(), Incarnation::Base))
-                .collect(),
-            ..Default::default()
-        };
-        // Naming an object is what lets its writers' ids give way.
-        let names = |name: &str| {
-            Lifetime::Starts(Version {
-                facet: Facet::Shape,
-                ..view_version(name, Incarnation::Final)
-            })
-        };
-        let given = ["c", "b", "a", "x"];
-        let steps = |facts: bool| {
-            let mut c = Effects {
-                requires: vec![Requirement::Absent(input.clone())],
-                creates: vec![Resource::Object(gate.clone(), Incarnation::Final)],
-                ..Default::default()
-            };
-            let mut b = ends(&[&input]);
-            b.requires.push(Requirement::Absent(reader.clone()));
-            let mut a = ends(&[&input, &reader]);
-            a.requires.push(Requirement::Exists(gate.clone()));
-            if facts {
-                c.lifetimes.push(names("app.input"));
-                b.lifetimes.push(names("app.reader"));
-            }
-            vec![("c", c), ("b", b), ("a", a), ("x", ends(&[&reader]))]
-        };
-        let settled = |facts: bool| {
-            let effects: Vec<Effects> = steps(facts).into_iter().map(|step| step.1).collect();
-            let changes = views(&given);
-            let operations = Operations::of_plan(&changes.changes, ModuleEdits::InPlace);
-            let graph = crate::order::graph(
-                operations.as_slice(),
-                &effects,
-                &crate::order::Baseline::from_keys([input.clone(), reader.clone()]),
-                &Default::default(),
-                crate::order::Checks::ALL,
-            );
-            let schedule = Schedule::of_graph(&graph, operations.as_slice());
-            schedule.settle_raw(changes).map(|settled| settled.changes)
-        };
-        let finished = |facts: bool| {
-            let dialect = Stated {
-                steps: steps(facts),
-                ..Default::default()
-            };
-            dialect.finish(&given, Some(&Default::default()))
-        };
-        let valid = views(&["x", "b", "c", "a"]);
-        assert_eq!(settled(true).unwrap(), valid);
-        assert_eq!(finished(true).unwrap(), valid);
-        // With no lifetime fact the lowest ids are requirements: a circle.
-        let refused = settled(false).unwrap_err();
-        assert!(
-            matches!(refused, crate::order::Refusal::Cycle { .. }),
-            "{refused:?}"
-        );
-        let refused = finished(false).unwrap_err();
-        assert!(matches!(refused, FinishError::Cycle(_)), "{refused}");
-    }
-
-    #[test]
-    fn the_repair_names_a_need_no_order_meets() {
-        let key = ObjectKey::Module("app.input".parse().unwrap());
-        let gate = ObjectKey::Module("app.gate".parse().unwrap());
-        // Both removers of `app.input` follow the step that needs it gone.
-        let refusal = |facts: bool| {
-            let removes = Effects {
-                removes: vec![Resource::Object(key.clone(), Incarnation::Base)],
-                requires: vec![Requirement::Exists(gate.clone())],
-                ..Default::default()
-            };
-            let mut c = Effects {
-                requires: vec![Requirement::Absent(key.clone())],
-                creates: vec![Resource::Object(gate.clone(), Incarnation::Final)],
-                ..Default::default()
-            };
-            if facts {
-                c.lifetimes.push(Lifetime::Starts(Version {
-                    facet: Facet::Shape,
-                    ..view_version("app.input", Incarnation::Final)
-                }));
-            }
-            let dialect = Stated {
-                steps: vec![("a", removes.clone()), ("b", removes), ("c", c)],
-                ..Default::default()
-            };
-            let error = dialect.finish(&["c", "a", "b"], Some(&Default::default()));
-            let error = error.unwrap_err();
-            assert!(matches!(error, FinishError::Cycle(_)), "{error}");
-            error.to_string()
-        };
-        let told = refusal(true);
-        for name in ["app.a", "app.b"] {
-            assert!(told.contains(name), "{told}");
-        }
-        assert!(
-            told.contains("(or another remover) must run before"),
-            "{told}"
-        );
-        // With no lifetime fact the lowest id is simply required.
-        let told = refusal(false);
-        assert!(!told.contains("another remover"), "{told}");
-    }
-
-    #[test]
-    fn a_stage_closure_does_not_follow_a_fallback() {
-        // `r` has to precede `w`, which rewrites `app.input`. `x` only shares
-        // the order of two writes with `w`.
-        let released = ObjectKey::Module("app.input".parse().unwrap());
-        let shared = view_version("app.provider", Incarnation::Final);
-        let writes = Resource::Object(shared.object.clone(), shared.incarnation);
-        let order = |facts: Vec<Lifetime>| {
-            let w = Effects {
-                lifetimes: facts,
-                rewrites: vec![
-                    Resource::Object(released.clone(), Incarnation::Final),
-                    writes.clone(),
-                ],
-                ..Default::default()
-            };
-            let x = Effects {
-                rewrites: vec![writes.clone()],
-                ..Default::default()
-            };
-            let r = Effects {
-                requires: vec![Requirement::BeforeRewrite(released.clone())],
-                ..Default::default()
-            };
-            let dialect = Stated {
-                steps: vec![("w", w), ("x", x), ("r", r)],
-                ..Default::default()
-            };
-            let schema = pbps_model::Schema::default();
-            let side = Side {
-                schema: &schema,
-                ids: &Default::default(),
-            };
-            let plan = propose(views(&["w", "x", "r"]));
-            crate::order::before_rewrites(plan, side, side, &dialect, &Default::default(), None)
-                .unwrap()
-                .changes()
-                .clone()
-        };
-        let stated = vec![Lifetime::Starts(shared.clone())];
-        assert_eq!(order(stated), views(&["x", "r", "w"]));
-        // With no lifetime fact `x` waits for `w`, and moves with it.
-        assert_eq!(order(vec![]), views(&["r", "w", "x"]));
-    }
-
-    /// Reads membership facts for the attach beside the writers it states.
-    struct Meeting {
-        writers: Stated,
-        facts: pbps_model::operation::symbolic::Facts,
-        child: pbps_model::operation::Recorded,
-        standing: OpeningBindings,
-    }
-
-    impl Dialect for Meeting {
-        fn name(&self) -> &'static str {
-            "stated lifetimes beside a membership meeting"
-        }
-        as_minimal!();
-        fn engine_effects(
-            &self,
-            op: &pbps_model::operation::Operation,
-            owners: &dyn pbps_model::operation::Owners,
-            before: Snapshot<'_>,
-            after: Snapshot<'_>,
-            catalog: Option<&CatalogFacts>,
-            captured: &pbps_model::operation::Captured,
-        ) -> Result<Effects, OwnerError> {
-            self.writers
-                .engine_effects(op, owners, before, after, catalog, captured)
-        }
-        fn symbolic_facts(
-            &self,
-            _before: Snapshot<'_>,
-            _after: Snapshot<'_>,
-            _stored: &MembershipCatalog,
-        ) -> pbps_model::operation::symbolic::Facts {
-            self.facts.clone()
-        }
-        fn symbolic_effects(
-            &self,
-            op: &pbps_model::operation::Operation,
-            _owners: &dyn pbps_model::operation::Owners,
-            _before: Snapshot<'_>,
-            _after: Snapshot<'_>,
-            _facts: &pbps_model::operation::symbolic::Facts,
-            _lineage: &pbps_model::operation::Lineage,
-        ) -> Result<Effects, OwnerError> {
-            use pbps_model::operation::symbolic::{Boundary, Clause, Move, MoveKind};
-            if !matches!(op.change(), Change::Partition(_)) {
-                return Ok(Default::default());
-            }
-            Ok(Effects {
-                symbolic: vec![Clause::Move(Move {
-                    parent: self.facts.parents.first().unwrap().clone(),
-                    child: self.child.clone(),
-                    kind: MoveKind::Attach,
-                    consumes: None,
-                    boundary: Boundary::All(vec![]),
-                })],
-                ..Default::default()
-            })
-        }
-        fn opening_bindings(
-            &self,
-            _operations: &[pbps_model::operation::Operation],
-            _before: Snapshot<'_>,
-            _owners: &dyn pbps_model::operation::Owners,
-            _evidence: Option<&OpeningBindings>,
-        ) -> Result<OpeningBindings, BindingReadError> {
-            Ok(self.standing.clone())
-        }
-    }
-
-    /// `install`, the lower id, binds a standing pair that `release` unbinds,
-    /// and both write one object and one symbolic value of `app.p`. The opening
-    /// read says the pair stands, so it is released first, and the chain of
-    /// that value has to run the same way.
-    #[test]
-    fn the_final_chain_follows_the_opening_evidence() {
-        use pbps_model::operation::symbolic::{
-            Cell, Clause, Datum, Fact, Facts, Key, Lifetime as Physical, Ownership, PhysicalOrigin,
-            Property, RecursiveWrite, Scope, State, Value, Version as Held, WritePolicy,
-        };
-        use pbps_model::{
-            ColumnChange, ColumnRef, PartitionBound, PartitionChange, PartitionOf, Schema,
-            TableName, Uid,
-        };
-        let parent_uid: Uid = "t_aaaaaa".parse().unwrap();
-        let child_uid: Uid = "t_bbbbbb".parse().unwrap();
-        let column_uid: Uid = "c_aaaaaa".parse().unwrap();
-        let parent_name: TableName = "app.p".parse().unwrap();
-        let child_name: TableName = "app.a".parse().unwrap();
-        let bound = PartitionBound::Range {
-            from: vec![pbps_model::BoundDatum::MinValue],
-            to: vec![pbps_model::BoundDatum::MaxValue],
-        };
-        let table = pbps_model::Table {
-            columns: [(
-                "c".into(),
-                pbps_model::Column::new("integer".parse().unwrap()),
-            )]
-            .into_iter()
-            .collect(),
-            ..Default::default()
-        };
-        let mut ids = pbps_model::IdsFile::default();
-        let mut schema = Schema::default();
-        for (uid, name) in [(&parent_uid, &parent_name), (&child_uid, &child_name)] {
-            ids.tables.insert(uid.clone(), name.clone());
-            schema.tables.insert(name.clone(), table.clone());
-        }
-        ids.columns
-            .insert(column_uid.clone(), ColumnRef::new(parent_name.clone(), "c"));
-        ids.columns.insert(
-            "c_bbbbbb".parse().unwrap(),
-            ColumnRef::new(child_name.clone(), "c"),
-        );
-        for name in ["app.reader", "app.input"] {
-            let Change::Module(pbps_model::ModuleChange::CreateModule { module, .. }) =
-                views(&["standing"]).changes.remove(0).change
-            else {
-                unreachable!()
-            };
-            schema.modules.insert(name.parse().unwrap(), *module);
-        }
-        let mut attached = schema.clone();
-        let child_table = attached.tables.get_mut(&child_name).unwrap();
-        child_table.columns = Default::default();
-        child_table.partition_of = Some(PartitionOf {
-            parent: parent_name.clone(),
-            bound: bound.clone(),
-            columns: Default::default(),
-        });
-        // A partition holds no column identity of its own.
-        let mut attached_ids = ids.clone();
-        attached_ids
-            .columns
-            .retain(|_, column| column.table != child_name);
-
-        let recorded = |name: &TableName| {
-            let snapshot = Snapshot {
-                schema: &schema,
-                ids: &ids,
-            };
-            let owners = PlanOwners::new(PlanNames::of(&[], &ids).unwrap(), &ids, &ids);
-            let found = pbps_model::operation::base_table_named(&owners, snapshot, name)
-                .unwrap()
-                .unwrap();
-            let ObjectKey::Table(table) = found.table_key() else {
-                unreachable!()
-            };
-            table
-        };
-        let (parent, child) = (recorded(&parent_name), recorded(&child_name));
-        let value = |text: &str| {
-            Fact::Known(Value {
-                datum: Datum::Definition(text.into()),
-                bindings: Default::default(),
-                ownership: Ownership::Own,
-            })
-        };
-        let opening = Cell {
-            value: value("base"),
-            version: Held::Base,
-            origin: Some(PhysicalOrigin {
-                table: parent.clone(),
-                object: ObjectKey::Table(parent.clone()),
-                birth: Held::Base,
-            }),
-        };
-        let facts = Facts {
-            parents: [parent.clone()].into(),
-            base: State {
-                tables: [parent.clone(), child.clone()].into(),
-                cells: [((parent.clone(), Property::Address), opening)].into(),
-                members: Default::default(),
-            },
-            goal: Default::default(),
-        };
-
-        let (binding, _) = standing_binding();
-        let write = |to: &str, fact: Option<Lifetime>| Effects {
-            lifetimes: fact.into_iter().collect(),
-            rewrites: vec![Resource::Object(
-                binding.input.object.clone(),
-                binding.input.incarnation,
-            )],
-            symbolic: vec![Clause::Recurse(RecursiveWrite {
-                key: Key {
-                    parent: parent.clone(),
-                    property: Property::Address,
-                },
-                input: Held::Base,
-                from: value("base"),
-                to: value(to),
-                scope: Scope::ParentOnly,
-                policy: WritePolicy::PreserveOwnership,
-                lifetime: Physical::Retain,
-            })],
-            ..Default::default()
-        };
-
-        let mut given = views(&["install", "release"]).changes;
-        given.push(PlannedChange::new(Change::Column(
-            ColumnChange::AlterColumnDefault {
-                uid: column_uid,
-                column: ColumnRef::new(parent_name.clone(), "c"),
-                from: None,
-                to: Some("1".into()),
-            },
-        )));
-        given.push(PlannedChange::new(Change::Partition(
-            PartitionChange::AttachPartition {
-                uid: child_uid.clone(),
-                table: child_name.clone(),
-                parent: parent_name.clone(),
-                bound,
-                key: Default::default(),
-                shape: Box::default(),
-                rehearsal: None,
-            },
-        )));
-
-        let finished = |lifetimes: bool| {
-            let dialect = Meeting {
-                writers: Stated {
-                    steps: vec![
-                        (
-                            "install",
-                            write(
-                                "install",
-                                lifetimes.then(|| Lifetime::Binds(binding.clone())),
-                            ),
-                        ),
-                        (
-                            "release",
-                            write(
-                                "release",
-                                lifetimes.then(|| Lifetime::Unbinds(binding.clone())),
-                            ),
-                        ),
-                    ],
-                    ..Default::default()
-                },
-                facts: facts.clone(),
-                child: child.clone(),
-                standing: read_as(&binding, true),
-            };
-            let mut plan = propose(ChangeSet {
-                changes: given.clone(),
-            });
-            plan.pending_boundaries(
-                [crate::order::boundaries::Boundary {
-                    parent: parent_uid.clone(),
-                    child: child_uid.clone(),
-                }],
-                ModuleEdits::InPlace,
-            );
-            let inputs = Inputs {
-                before: Side {
-                    schema: &schema,
-                    ids: &ids,
-                },
-                after: Side {
-                    schema: &attached,
-                    ids: &attached_ids,
-                },
-                modules: &Default::default(),
-            };
-            let done = offline(super::super::plan::state(plan), inputs, &dialect)
-                .unwrap_or_else(|error| panic!("{lifetimes}: {error}"));
-            let steps = done.changes().changes.iter();
-            steps.map(|step| step.change.clone()).collect::<Vec<_>>()
-        };
-        let ordered = |positions: [usize; 4]| positions.map(|at| given[at].change.clone());
-        assert_eq!(finished(true), ordered([1, 0, 2, 3]));
-        // With no lifetime fact the ids chain the writers.
-        assert_eq!(finished(false), ordered([0, 1, 2, 3]));
     }
 
     struct UnreadMembership;

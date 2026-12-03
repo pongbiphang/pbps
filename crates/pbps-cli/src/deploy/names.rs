@@ -376,7 +376,7 @@ pub(crate) fn order_carried_moves<S: Clone>(
         loop {
             let mut changed = false;
             for edge in effects.constraints() {
-                if edge.source.mandatory() && moving[edge.before] && !moving[edge.after] {
+                if moving[edge.before] && !moving[edge.after] {
                     moving[edge.after] = true;
                     changed = true;
                 }
@@ -399,9 +399,7 @@ pub(crate) fn order_carried_moves<S: Clone>(
             }
         }
         for edge in effects.constraints() {
-            if edge.source.binds_stage(moving[edge.after]) {
-                schedule.edge(edge.before, edge.after, edge.source, edge.reason);
-            }
+            schedule.edge(edge.before, edge.after, edge.source, edge.reason);
         }
         let Ok(ordered) = schedule.settle(cs.clone()) else {
             return Ok(());

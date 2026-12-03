@@ -366,16 +366,10 @@ fn order_name_handovers<S: Clone>(
         )
     };
     for edge in &fx_graph.edges {
-        // One that may give way keeps its source, so the schedule can.
-        let source = if edge.source.mandatory() {
-            pbps_diff::order::Source::Effect
-        } else {
-            edge.source
-        };
         schedule.edge(
             edge.before,
             edge.after,
-            source,
+            pbps_diff::order::Source::Effect,
             pbps_diff::order::schedule::reason(edge, ops.as_slice()),
         );
     }

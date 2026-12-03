@@ -2518,7 +2518,6 @@ pub fn after_the_rebuilds(
     // function ordering uses across each affected stretch. In particular,
     // a row still precedes the module changes, so carrying that row is a
     // named cycle rather than silently running it under a new trigger.
-    // Soft edges too: this asks what the schedule may delay, not what must hold.
     let arrivals: Vec<_> = schedule
         .constraints()
         .iter()

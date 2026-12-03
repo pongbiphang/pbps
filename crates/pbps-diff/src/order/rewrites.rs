@@ -150,7 +150,7 @@ fn settle_requirements<S: Clone>(
         .filter_map(|(before, after)| Some((at(before)?, at(after)?)))
         .collect();
     let mut outgoing = vec![Vec::new(); moving.len()];
-    for edge in graph.mandatory_edges() {
+    for edge in &graph.edges {
         outgoing[edge.before].push(edge.after);
     }
     for &(before, after) in &precedence {
@@ -167,9 +167,9 @@ fn settle_requirements<S: Clone>(
     }
     // Incoming prerequisites still constrain a participant. Edges between
     // unrelated steps belong to their current or later ordering stage.
-    graph.edges.retain(|edge| {
-        (moving[edge.before] || moving[edge.after]) && edge.source.binds_stage(moving[edge.after])
-    });
+    graph
+        .edges
+        .retain(|edge| moving[edge.before] || moving[edge.after]);
     let mut schedule = Schedule::of_graph(&graph, operations.as_slice());
     for &(before, after) in &precedence {
         schedule.edge(

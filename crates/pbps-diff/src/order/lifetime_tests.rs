@@ -533,12 +533,12 @@ fn an_exact_span_replaces_only_its_own_by_id_writer_leg() {
         source: Source::Binding,
         because: Because::VersionSpan(version),
     }));
-    assert!(graph.edges.contains(&Edge {
-        before: 0,
-        after: 1,
-        source: Source::Fallback,
-        because: Because::WriteWrite(resource),
-    }));
+    assert!(
+        !graph
+            .edges
+            .iter()
+            .any(|e| e.because == Because::WriteWrite(resource.clone()))
+    );
     assert!(graph.edges.contains(&Edge {
         before: 0,
         after: 1,
@@ -764,7 +764,7 @@ fn three_writers_follow_their_typed_legs_not_their_ids() {
         fx
     };
     let ops = drops(["app.a", "app.b", "app.c"]);
-    // The order the graph settles, and its by-id edges.
+    // The order the graph settles, and the by-id edges it kept.
     let settled = |steps: &[Effects]| {
         let graph = graph(
             ops.as_slice(),
@@ -773,11 +773,11 @@ fn three_writers_follow_their_typed_legs_not_their_ids() {
             &Default::default(),
             Checks::ALL,
         );
-        let by_id: Vec<(usize, usize, Source)> = graph
+        let by_id: Vec<(usize, usize)> = graph
             .edges
             .iter()
             .filter(|e| e.because == Because::WriteWrite(resource.clone()))
-            .map(|e| (e.before, e.after, e.source))
+            .map(|e| (e.before, e.after))
             .collect();
         let schedule = Schedule::of_graph(&graph, ops.as_slice());
         (schedule.sequence().expect("no circle"), by_id)
@@ -785,16 +785,12 @@ fn three_writers_follow_their_typed_legs_not_their_ids() {
     let end = || writer(vec![Lifetime::Ends(version.clone())]);
     let start = || writer(vec![Lifetime::Starts(version.clone())]);
     let read = writer(vec![Lifetime::Needs(version.clone())]);
-    let fallbacks = vec![(0, 1, Source::Fallback), (1, 2, Source::Fallback)];
-    assert_eq!(
-        settled(&[end(), read, start()]),
-        (vec![2, 1, 0], fallbacks.clone())
-    );
+    assert_eq!(settled(&[end(), read, start()]), (vec![2, 1, 0], vec![]));
     // A writer the legs never name cannot close a circle through its id: every
-    // by-id edge on that circle gives way, and the leg stays.
+    // by-id edge on that circle gives way.
     assert_eq!(
         settled(&[end(), writer(vec![]), start()]),
-        (vec![1, 2, 0], fallbacks)
+        (vec![1, 2, 0], vec![])
     );
     // A binding leg on the same object outranks the ids as a span does.
     let input = definition("app.other", Incarnation::Final);
@@ -803,18 +799,12 @@ fn three_writers_follow_their_typed_legs_not_their_ids() {
         input: input.clone(),
     })]);
     let other = effects([Lifetime::Starts(input)]);
-    assert_eq!(
-        settled(&[install, start(), other]),
-        (vec![1, 2, 0], vec![(0, 1, Source::Fallback)])
-    );
+    assert_eq!(settled(&[install, start(), other]), (vec![1, 2, 0], vec![]));
     // Independently written, the object keeps the order of its ids.
     let plain = || writer(vec![]);
     assert_eq!(
         settled(&[plain(), plain(), plain()]),
-        (
-            vec![0, 1, 2],
-            vec![(0, 1, Source::Effect), (1, 2, Source::Effect)]
-        )
+        (vec![0, 1, 2], vec![(0, 1), (1, 2)])
     );
 }
 
@@ -1358,8 +1348,8 @@ fn the_writer_fallback_yields_to_an_unordered_release_and_install() {
     let object = Resource::Object(consumer.object.clone(), Incarnation::Base);
     let values = Resource::Column(consumer.object.clone());
     let ops = operations();
-    // The by-id edges between two writers of the object and of values.
-    let by_id = |facts: [Vec<Lifetime>; 2]| {
+    // The by-id edges kept between two writers of the object and of values.
+    let kept = |facts: [Vec<Lifetime>; 2]| {
         let steps = facts.map(|facts| {
             let mut fx = effects(facts);
             fx.rewrites = vec![object.clone(), values.clone()];
@@ -1376,94 +1366,17 @@ fn the_writer_fallback_yields_to_an_unordered_release_and_install() {
             graph
                 .edges
                 .iter()
-                .find(|e| e.because == Because::WriteWrite(resource.clone()))
-                .map(|e| e.source)
+                .any(|e| e.because == Because::WriteWrite(resource.clone()))
         })
     };
-    // No read says which runs first, so the ids may not insist either. The
+    // No read says which runs first, so the ids may not say it either. The
     // order of two value writes decides the data, and stays.
-    let transitions = || {
-        [
-            vec![Lifetime::Binds(b.clone())],
-            vec![Lifetime::Unbinds(b.clone())],
-        ]
-    };
-    assert_eq!(
-        by_id(transitions()),
-        [Some(Source::Fallback), Some(Source::Effect)]
-    );
-    assert_eq!(
-        by_id([vec![], vec![]]),
-        [Some(Source::Effect), Some(Source::Effect)]
-    );
-    // Once a read orders the pair against the ids, the object edge gives way.
-    let standing = baseline.clone().with_opening_bindings(
-        [(
-            consumer.clone(),
-            Ok(BindingRead::Observed([b.clone()].into())),
-        )]
-        .into(),
-        [&IdsFile::default(); 2],
-    );
-    let steps = transitions().map(|facts| {
-        let mut fx = effects(facts);
-        fx.rewrites = vec![object.clone()];
-        fx
-    });
-    let sequence = |baseline: &Baseline| {
-        let graph = graph(
-            ops.as_slice(),
-            &steps,
-            baseline,
-            &Default::default(),
-            Checks::ALL,
-        );
-        Schedule::of_graph(&graph, ops.as_slice())
-            .sequence()
-            .unwrap()
-    };
-    assert_eq!(sequence(&standing), [1, 0]);
-    assert_eq!(sequence(&baseline), [0, 1]);
-}
-
-#[test]
-fn a_followed_writer_fallback_is_not_sealed_into_the_proof() {
-    let version = definition("app.input", Incarnation::Final);
-    let resource = Resource::Object(version.object.clone(), version.incarnation);
-    let ops = operations();
-    // The edges sealed for two writers that run in the order of their ids.
-    let sealed = |facts: Vec<Lifetime>| {
-        let mut first = effects(facts);
-        first.rewrites = vec![resource.clone()];
-        let mut second = effects([]);
-        second.rewrites = vec![resource.clone()];
-        let graph = graph(
-            ops.as_slice(),
-            &[first, second],
-            &Baseline::empty(),
-            &Default::default(),
-            Checks::ALL,
-        );
-        let changes = ChangeSet {
-            changes: ["app.s0", "app.s1"]
-                .map(|name| {
-                    PlannedChange::new(Change::Module(ModuleChange::DropModule {
-                        id: name.parse().unwrap(),
-                        kind: pbps_model::ModuleKind::View,
-                    }))
-                })
-                .into(),
-        };
-        let settled = Schedule::of_graph(&graph, ops.as_slice())
-            .settle_raw(changes)
-            .unwrap();
-        assert_eq!(settled.sequence, [0, 1]);
-        settled.proof.edges().len()
-    };
-    // Sealed, a later stage would hold it as a fence it cannot give up.
-    assert_eq!(sealed(vec![Lifetime::Starts(version.clone())]), 0);
-    // With no lifetime fact the ids are the order, and the proof says so.
-    assert_eq!(sealed(vec![]), 1);
+    let transitions = [
+        vec![Lifetime::Binds(b.clone())],
+        vec![Lifetime::Unbinds(b.clone())],
+    ];
+    assert_eq!(kept(transitions), [false, true]);
+    assert_eq!(kept([vec![], vec![]]), [true, true]);
 }
 
 #[test]
