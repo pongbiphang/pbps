@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from unittest import mock
 
@@ -204,8 +205,61 @@ def load_shards(path):
     return module
 
 
+# A case makes several driver calls and expects them to agree on the inputs
+# digest, which holds the UTC day (a registered flake expires by the day). A
+# case that straddled 00:00 UTC was refused for "previous inputs != current"
+# before it reached the refusal it tests (#3229). The driver has no seam for the
+# day, and should not grow one: a way to fake the day is a way to revive an
+# expired entry. So no case starts this close to midnight. The margin is far
+# above the longest case, which takes about ten seconds.
+MIDNIGHT_MARGIN = 120
+
+
+def wait_before_utc_midnight(now):
+    """Seconds to wait so that a case started at `now` cannot cross 00:00 UTC."""
+    midnight = (now + datetime.timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    left = (midnight - now).total_seconds()
+    return left + 1 if left <= MIDNIGHT_MARGIN else 0
+
+
+class MidnightGuard(unittest.TestCase):
+    def at(self, *clock):
+        return wait_before_utc_midnight(datetime.datetime(2026, 12, 2, *clock, tzinfo=datetime.timezone.utc))
+
+    def test_a_case_about_to_cross_midnight_waits_until_the_next_day(self):
+        self.assertEqual(self.at(23, 59, 30), 31)
+        self.assertEqual(self.at(23, 58, 0), MIDNIGHT_MARGIN + 1)
+
+    def test_a_case_clear_of_midnight_does_not_wait(self):
+        self.assertEqual(self.at(23, 57, 59), 0)
+        self.assertEqual(self.at(0, 0, 0), 0)
+        self.assertEqual(self.at(12, 0, 0), 0)
+
+    def test_every_harness_case_waits_before_it_starts(self):
+        events = []
+
+        class Case(Harness):
+            def tearDown(self):
+                pass
+
+            def test(self):
+                events.append("ran")
+
+        real = datetime.datetime
+        with mock.patch.object(time, "sleep", side_effect=events.append), \
+                mock.patch.object(datetime, "datetime", wraps=real) as clock:
+            clock.now.return_value = real(2026, 12, 2, 23, 59, 30, tzinfo=datetime.timezone.utc)
+            Case("test").run(unittest.TestResult())
+        self.assertEqual(events, [31, "ran"])
+
+
 class Harness(unittest.TestCase):
     """A repository whose scripts/ is a copy of this one's, plus stubs on PATH."""
+
+    def run(self, result=None):
+        # Here and not in setUp: several subclasses define their own.
+        time.sleep(wait_before_utc_midnight(datetime.datetime.now(datetime.timezone.utc)))
+        return super().run(result)
 
     @classmethod
     def setUpClass(cls):
