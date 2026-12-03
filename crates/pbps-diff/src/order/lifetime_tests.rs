@@ -142,6 +142,25 @@ fn installation_requires_the_exact_live_version() {
         because: Because::InstallsBinding(binding),
     }));
     assert_eq!(Schedule::of_graph(&graph, ops).sequence().unwrap(), [1, 0]);
+    // The hints chose that order, but they are no obligation: a later stage
+    // must not hold them as fences, so the proof records none of them.
+    let changes = ["app.reader", "app.input"]
+        .map(|id| {
+            PlannedChange::new(Change::Module(ModuleChange::DropModule {
+                id: id.parse().unwrap(),
+                kind: pbps_model::ModuleKind::View,
+            }))
+        })
+        .to_vec();
+    let settled = Schedule::of_graph(&graph, ops)
+        .settle_raw(ChangeSet { changes })
+        .unwrap();
+    assert_eq!(settled.sequence, [1, 0]);
+    assert!(
+        settled.proof.edges().is_empty(),
+        "{:?}",
+        settled.proof.edges()
+    );
 }
 
 #[test]
@@ -453,8 +472,11 @@ fn an_unread_reader_blocks_only_its_own_explicit_unbind() {
     );
 }
 
+/// An observed binding to an input the baseline knows is absent contradicts
+/// it. One to an input the baseline cannot place does not: the observation
+/// stands, so dropping its consumer is valid.
 #[test]
-fn an_unknown_opening_input_is_incomplete_and_a_known_absence_conflicts() {
+fn an_unknown_opening_input_stands_and_a_known_absence_conflicts() {
     let (ids, reader, ordinary, _) = local_versions();
     let ObjectKey::Part { table, .. } = &reader.object else {
         unreachable!()
@@ -480,15 +502,11 @@ fn an_unknown_opening_input_is_incomplete_and_a_known_absence_conflicts() {
             legs(&drop_reader, &baseline).map(|_| ()),
             replay(&drop_reader, &baseline),
         ] {
-            let problem = result.unwrap_err();
             if unknown {
-                assert!(matches!(
-                    problem.kind.as_ref(),
-                    Problem::Read(_, BindingReadError::Incomplete { .. })
-                ));
+                assert!(result.is_ok(), "{result:?}");
             } else {
                 assert!(matches!(
-                    problem.kind.as_ref(),
+                    result.unwrap_err().kind.as_ref(),
                     Problem::Read(_, BindingReadError::Conflicting { .. })
                 ));
             }
@@ -496,55 +514,12 @@ fn an_unknown_opening_input_is_incomplete_and_a_known_absence_conflicts() {
     }
 }
 
-/// An observed binding whose input the baseline cannot establish reads the
-/// same as the producer reporting that read incomplete: a step that does not
-/// depend on it is accepted either way, and one that does is refused either
-/// way.
+/// A complete observation stands when the baseline cannot establish an input
+/// it names: only a step that retires or needs that input refuses, and the
+/// refusal names the input. A read the producer reports incomplete with no
+/// scope still blocks every retirement.
 #[test]
-fn an_undetermined_observed_input_refuses_only_the_steps_that_depend_on_it() {
-    let (ids, reader, _, _) = local_versions();
-    let ObjectKey::Part { table, .. } = &reader.object else {
-        unreachable!()
-    };
-    let partition = Version {
-        object: ObjectKey::Column(ColumnKey::Partition {
-            table: table.clone(),
-            column: "input".into(),
-        }),
-        ..reader.clone()
-    };
-    let observed = Ok(BindingRead::Observed(
-        [Binding {
-            consumer: reader.clone(),
-            input: partition,
-        }]
-        .into(),
-    ));
-    let reported = Err(partial(&reader, None));
-    let unrelated = [effects([Lifetime::Starts(definition(
-        "app.fresh",
-        Incarnation::Final,
-    ))])];
-    let drop_reader = [effects([Lifetime::Ends(reader.clone())])];
-    for read in [observed, reported] {
-        let baseline =
-            Baseline::empty().with_opening_bindings([(reader.clone(), read)].into(), [&ids; 2]);
-        assert!(legs(&unrelated, &baseline).is_ok());
-        assert!(replay(&unrelated, &baseline).is_ok());
-        // Negative: the reader's own retirement depends on the read.
-        let problem = replay(&drop_reader, &baseline).unwrap_err();
-        assert!(matches!(
-            problem.kind.as_ref(),
-            Problem::Read(subject, BindingReadError::Incomplete { .. }) if *subject == reader
-        ));
-    }
-}
-
-/// A complete read whose named input cannot be established is uncertain only
-/// about that input: retiring it is refused, and retiring anything the read
-/// does not name stands, on its table or on another.
-#[test]
-fn an_undetermined_observed_read_blocks_only_the_inputs_it_names() {
+fn a_complete_observation_stands_when_an_input_cannot_be_established() {
     let (ids, reader, sibling, other) = local_versions();
     let ObjectKey::Part { table, .. } = &reader.object else {
         unreachable!()
@@ -556,34 +531,48 @@ fn an_undetermined_observed_read_blocks_only_the_inputs_it_names() {
         }),
         ..reader.clone()
     };
-    let observed = Ok(BindingRead::Observed(
+    let answered = |read: OpeningBindingRead| {
+        Baseline::from_keys([other.object.clone(), sibling.object.clone()])
+            .with_opening_bindings([(reader.clone(), read)].into(), [&ids; 2])
+    };
+    let observed = answered(Ok(BindingRead::Observed(
         [Binding {
             consumer: reader.clone(),
             input: partition.clone(),
         }]
         .into(),
-    ));
-    let baseline = Baseline::from_keys([other.object.clone(), sibling.object.clone()])
-        .with_opening_bindings([(reader.clone(), observed)].into(), [&ids; 2]);
+    )));
+    let valid = [
+        Lifetime::Starts(definition("app.fresh", Incarnation::Final)),
+        Lifetime::Ends(other.clone()),
+        Lifetime::Ends(sibling.clone()),
+        Lifetime::Binds(Binding {
+            consumer: reader.clone(),
+            input: other.clone(),
+        }),
+        Lifetime::Ends(reader.clone()),
+    ];
+    for fact in valid {
+        let plan = [effects([fact.clone()])];
+        assert!(legs(&plan, &observed).is_ok(), "{fact:?}");
+        assert!(replay(&plan, &observed).is_ok(), "{fact:?}");
+    }
+    // Negative: the input whose existence is unknown.
+    for fact in [
+        Lifetime::Ends(partition.clone()),
+        Lifetime::Needs(partition.clone()),
+    ] {
+        let plan = [effects([fact.clone()])];
+        assert_eq!(
+            *replay(&plan, &observed).unwrap_err().kind,
+            Problem::Missing(partition.clone()),
+            "{fact:?}"
+        );
+    }
+    // Negative: an unscoped incomplete read may hold anything.
+    let reported = answered(Err(partial(&reader, None)));
     let elsewhere = [effects([Lifetime::Ends(other.clone())])];
-    assert!(legs(&elsewhere, &baseline).is_ok());
-    assert!(replay(&elsewhere, &baseline).is_ok());
-    // A column of the reader's own table: the complete read does not name it.
-    let beside = [effects([Lifetime::Ends(sibling)])];
-    assert!(legs(&beside, &baseline).is_ok());
-    assert!(replay(&beside, &baseline).is_ok());
-    // Negative: the possible input itself.
-    let here = [effects([Lifetime::Ends(partition)])];
-    assert!(matches!(
-        replay(&here, &baseline).unwrap_err().kind.as_ref(),
-        Problem::Read(subject, BindingReadError::Incomplete { .. }) if *subject == reader
-    ));
-    // Negative: the same read reported with no scope blocks the other table.
-    let unscoped = Baseline::from_keys([other.object.clone()]).with_opening_bindings(
-        [(reader.clone(), Err(partial(&reader, None)))].into(),
-        [&ids; 2],
-    );
-    assert!(replay(&elsewhere, &unscoped).is_err());
+    assert!(replay(&elsewhere, &reported).is_err());
 }
 
 #[test]

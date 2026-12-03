@@ -514,8 +514,12 @@ impl Schedule {
         if !self.hints.is_empty() {
             let mark = dropped.len();
             let hinted = self.constraints.iter().chain(&self.hints).collect();
-            if let Ok(settled) = self.settled_over(hinted, dropped) {
-                return Ok(settled);
+            if let Ok((sequence, mut kept)) = self.settled_over(hinted, dropped) {
+                // The hints chose the order; they are no obligation. The proof
+                // records only constraints, or a later stage would hold a
+                // draft's guess as a fence.
+                kept.retain(|edge| !self.hints.iter().any(|hint| std::ptr::eq(hint, *edge)));
+                return Ok((sequence, kept));
             }
             dropped.truncate(mark);
         }

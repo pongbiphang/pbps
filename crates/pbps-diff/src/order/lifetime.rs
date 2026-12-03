@@ -166,12 +166,9 @@ impl<'a> OpeningEvidence<'a> {
     }
 }
 
-/// `named` lists, for a read this module classified as incomplete itself,
-/// the exact inputs its complete observation names.
 fn unread_opening(
     baseline: &Baseline,
     reads: &OpeningBindings,
-    named: &BTreeMap<&Version, BTreeSet<&Version>>,
     effects: &[Effects],
 ) -> Option<LifetimeProblem> {
     let unread = |read: &OpeningBindingRead| matches!(read, Err(_) | Ok(BindingRead::Unqueried));
@@ -181,23 +178,12 @@ fn unread_opening(
         .iter()
         .filter(|(subject, read)| subject.incarnation == Incarnation::Base && unread(read))
         .peekable();
-    // The first unread consumer whose inputs are not named, the first with
-    // no scope, the first on each table a scope names, and the first naming
-    // each input.
-    hidden.peek()?;
-    let mut any = None;
+    // The first unread consumer of all, the first with no scope, and the
+    // first on each table a scope names.
+    let any = *hidden.peek()?;
     let mut unscoped = None;
     let mut by_table = BTreeMap::new();
-    let mut by_input = BTreeMap::new();
     for (subject, read) in hidden {
-        // A complete observation names every input: only those are at stake.
-        if let Some(inputs) = named.get(subject) {
-            for input in inputs {
-                by_input.entry(*input).or_insert((subject, read));
-            }
-            continue;
-        }
-        any.get_or_insert((subject, read));
         // Only the producer knows where a consumer's inputs lie. Its own table
         // does not bound them.
         if let Err(BindingReadError::Incomplete {
@@ -229,13 +215,11 @@ fn unread_opening(
         let Some((subject, read)) = fx.lifetimes.iter().find_map(|fact| match fact {
             // Only an opening version can be an unread consumer's input. A
             // scope names tables, so it says nothing about a version that lies
-            // on none (a module, say): every unread read that names no inputs
-            // blocks that one.
+            // on none (a module, say): every unread read blocks that one.
             Lifetime::Ends(v) if v.incarnation == Incarnation::Base => failed(v)
-                .or_else(|| by_input.get(v).copied())
                 .or_else(|| match baseline.version_table(v) {
                     Some(table) => by_table.get(table).copied(),
-                    None => any,
+                    None => Some(any),
                 })
                 .or(unscoped),
             Lifetime::Needs(v) => conflicting(v),
@@ -265,6 +249,9 @@ fn opening<'a>(
     effects: &[Effects],
     first: usize,
 ) -> Result<impl Iterator<Item = &'a Binding> + use<'a>, LifetimeProblem> {
+    if let Some(problem) = unread_opening(baseline, reads, effects) {
+        return Err(problem);
+    }
     let observed = reads.iter().filter_map(|(subject, read)| {
         if let Ok(BindingRead::Observed(bindings)) = read {
             Some((subject, bindings))
@@ -272,63 +259,23 @@ fn opening<'a>(
             None
         }
     });
-    // A read that contradicts the baseline or names another consumer.
-    let conflicts = |subject: &Version, bindings: &BTreeSet<Binding>| {
-        subject.incarnation != Incarnation::Base
+    // A complete observation stands even where the baseline cannot establish
+    // an input it names: the uncertainty is only whether that input exists.
+    // The replay treats such an input as not there, so a step that retires or
+    // needs it refuses, and no other step depends on it.
+    for (subject, bindings) in observed.clone() {
+        if subject.incarnation != Incarnation::Base
             || bindings.iter().any(|b| {
                 &b.consumer != subject || opening_presence(baseline, &b.input) == Some(false)
             })
-    };
-    // An observed binding to an input the baseline cannot establish leaves
-    // its consumer's read incomplete. Classify it exactly as if the producer
-    // had reported it so, before the scope rules run: only a step that
-    // depends on that read refuses, never the first fact of the plan.
-    let undetermined: BTreeMap<_, _> = observed
-        .clone()
-        .filter(|(subject, bindings)| !conflicts(subject, bindings))
-        .filter_map(|(subject, bindings)| {
-            let binding = bindings
-                .iter()
-                .find(|b| opening_presence(baseline, &b.input).is_none())?;
-            let cause = BindingReadError::Incomplete {
-                subject: Box::new(subject.object.clone()),
-                detail: format!("cannot establish that {} is live", version(&binding.input)),
-                within: None,
-            };
-            Some((subject.clone(), Err(cause)))
-        })
-        .collect();
-    // The read is complete: the uncertainty is whether a named input exists,
-    // not whether the consumer holds one it did not name. So only the inputs
-    // it names are at stake, not their tables.
-    let named: BTreeMap<_, BTreeSet<_>> = observed
-        .clone()
-        .filter(|(subject, _)| undetermined.contains_key(*subject))
-        .map(|(subject, bindings)| (subject, bindings.iter().map(|b| &b.input).collect()))
-        .collect();
-    let classified;
-    let scoped = if undetermined.is_empty() {
-        reads
-    } else {
-        let mut all = reads.clone();
-        all.extend(undetermined.clone());
-        classified = all;
-        &classified
-    };
-    if let Some(problem) = unread_opening(baseline, scoped, &named, effects) {
-        return Err(problem);
-    }
-    for (subject, bindings) in observed.clone() {
-        if conflicts(subject, bindings) {
+        {
             let cause = BindingReadError::Conflicting {
                 subject: Box::new(subject.object.clone()),
             };
             return Err(Problem::Read(subject.clone(), cause).at(first));
         }
     }
-    Ok(observed
-        .filter(move |(subject, _)| !undetermined.contains_key(*subject))
-        .flat_map(|(_, bindings)| bindings))
+    Ok(observed.flat_map(|(_, bindings)| bindings))
 }
 
 #[derive(Clone, Copy, Default)]
