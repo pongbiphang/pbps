@@ -174,9 +174,31 @@ impl Adopted {
         report["findings"].as_array().unwrap().clone()
     }
 
-    /// The refusal names exactly these objects as replaced, each with the
-    /// identity remedy, and asks for no drop.
+    /// The refusal names exactly these objects as replaced, asks for no drop,
+    /// and offers a `baseline` of the identity files.
     fn replaced(&self, findings: &[Value], names: &[String]) {
+        for remedy in self.remedies(findings, names) {
+            assert!(
+                remedy.contains("pbps baseline --env \"<name>\" --reason \"\"")
+                    && !remedy.contains("pbps pull"),
+                "{remedy}"
+            );
+        }
+    }
+
+    /// The same refusal while the identity files lack the names: it says to
+    /// write them first and offers no `baseline` command.
+    fn provisionally_replaced(&self, findings: &[Value], names: &[String]) {
+        for remedy in self.remedies(findings, names) {
+            assert!(
+                remedy.contains("pbps pull --env \"<name>\" --force")
+                    && !remedy.contains("pbps baseline"),
+                "{remedy}"
+            );
+        }
+    }
+
+    fn remedies(&self, findings: &[Value], names: &[String]) -> Vec<String> {
         assert!(
             findings.iter().all(|f| {
                 let id = f["id"].as_str().unwrap();
@@ -189,7 +211,7 @@ impl Adopted {
             .filter(|f| f["id"] == "identity.replaced")
             .collect();
         assert_eq!(replaced.len(), names.len(), "{findings:?}");
-        for name in names {
+        let remedy_of = |name: &String| {
             let finding = replaced
                 .iter()
                 .find(|f| {
@@ -201,11 +223,12 @@ impl Adopted {
                 .unwrap_or_else(|| panic!("{name}: {findings:?}"));
             let remedy = finding["remedy"].as_str().unwrap();
             assert!(
-                remedy.contains("pbps state show <id> --env <name>")
-                    && remedy.contains("pbps baseline --env <name> --reason ..."),
+                remedy.contains("pbps state show \"<id>\" --env \"<name>\""),
                 "{remedy}"
             );
-        }
+            remedy.to_owned()
+        };
+        names.iter().map(remedy_of).collect()
     }
 
     fn table_and_role(&self) -> [String; 2] {
@@ -229,6 +252,42 @@ pub fn forced_pull(server: &str, pg: bool) {
     );
 }
 
+/// Identity files removed with no `pull`: the refusal's uids exist only in that
+/// run, so a `baseline` then would record the target without the table
+/// (measured on PostgreSQL 18.6: "0 table(s)"). Following the printed steps
+/// instead keeps it managed.
+pub fn unwritten_identities(server: &str, pg: bool) {
+    let a = Adopted::new(server, pg, "unwritten");
+    std::fs::remove_dir_all(a.d.dir.join(".pbps/ids")).unwrap();
+    a.provisionally_replaced(&a.refused(&a.d), &a.table_and_role());
+    ok(a.d.run(&["pull", "--db", a.connection(), "--force"]));
+    a.d.commit();
+    a.replaced(&a.refused(&a.d), &a.table_and_role());
+    ok(a.d.run(&[
+        "baseline",
+        "--db",
+        a.connection(),
+        "--reason",
+        "the recorded identity files are lost",
+    ]));
+    a.no_changes(&a.d);
+    let shown = stdout(&ok(a.d.run(&[
+        "state",
+        "show",
+        "2",
+        "--db",
+        a.connection(),
+    ])));
+    let recorded = shown.split_once("\n    schema:\n").unwrap().1;
+    let recorded = recorded.split_once("\n    ids:\n").unwrap().0;
+    assert!(
+        recorded.contains(&format!("\n        {}:\n", a.table())),
+        "{shown}"
+    );
+    assert_eq!(a.history().len(), 2);
+    assert_eq!(a.rows(), 3);
+}
+
 pub fn second_checkout(server: &str, pg: bool) {
     let a = Adopted::new(server, pg, "history");
     let second = a.second_project("history");
@@ -242,7 +301,7 @@ pub fn second_checkout(server: &str, pg: bool) {
     assert!(
         message.contains("is not a commit this repository has")
             && message.contains("still declared, under another identity")
-            && message.contains("pbps baseline --env <name> --reason ..."),
+            && message.contains("pbps baseline --env \"<name>\" --reason \"\""),
         "{message}"
     );
 }

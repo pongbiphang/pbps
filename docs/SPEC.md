@@ -2248,9 +2248,11 @@ project over an already recorded target. When the recorded identity has no
 tombstone, identity resolution refuses it as `identity.replaced`, for every kind
 with an identity of its own, and asks for no drop reason, rename or other
 intent. The remedy is to restore the recorded identity files, or to adopt the
-project's own with `pbps baseline --reason`; the checkout-ancestry refusal says
-the same when its list holds such a name. pbps copies no identity out of the
-ledger and pairs none by name (DEC-1818.1).
+project's own with `pbps baseline --reason`; while the identity files lack a
+recorded name still declared, it is to write and commit them first
+(`pbps pull --force`), because `baseline` would leave that name unmanaged. The
+checkout-ancestry refusal says the same when its list holds such a name. pbps
+copies no identity out of the ledger and pairs none by name (DEC-1818.1).
 
 ### 7.2 Risk classes
 

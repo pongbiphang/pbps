@@ -110,14 +110,35 @@ pub fn intent(i: &Intent) -> String {
     }
 }
 
-/// What answers a replaced identity, in the words of every refusal that finds
-/// one (DEC-1818.1). Only existing commands: pbps neither copies identities out
-/// of the ledger nor pairs them by name.
-pub(crate) const IDENTITY_REMEDY: &str = "Restore the recorded identity files from git history or \
-     from the repository that holds them, then plan again; `pbps state show <id> --env <name>` \
-     names the recorded identities and commit. If those files are lost and the database as it \
-     stands is the state to adopt, record this project's identities with `pbps baseline --env \
-     <name> --reason ...`; other checkouts then need these identity files.";
+/// The remedy for `identity.replaced`, also appended to checkout ancestry
+/// (DEC-1818.1). Without `persisted` the identity files lack a declared name,
+/// and a `baseline` run then would record the target without it, so no
+/// `baseline` command is printed. Every unknown argument is a quoted
+/// placeholder and the reason is empty: a command pasted unfinished is refused
+/// and writes nothing (SPEC §6.4).
+pub(crate) fn identity_remedy(persisted: bool) -> String {
+    let (id, env) = (placeholder("id"), placeholder("name"));
+    let adopt = if persisted {
+        format!(
+            "If those files are lost and the database as it stands is the state to adopt, record \
+             this project's identities with `pbps baseline --env {env} --reason \"\"`; other \
+             checkouts then need these identity files."
+        )
+    } else {
+        format!(
+            "If those files are lost, do not adopt yet: the identity files do not hold every \
+             declared name, and a baseline would leave the others out of management. Write them \
+             with `pbps pull --env {env} --force`, which also rewrites the declarations from the \
+             database; review and commit the result, and only then adopt it with a baseline, \
+             whose command the next plan prints."
+        )
+    };
+    format!(
+        "Restore the recorded identity files from git history or from the repository that holds \
+         them, then plan again; `pbps state show {id} --env {env}` names the recorded identities \
+         and commit. {adopt}"
+    )
+}
 
 pub fn blockers(list: &[Blocker]) -> String {
     blockers_with_intents(list, &[])
@@ -890,10 +911,13 @@ fn one_blocker(b: &Blocker) -> String {
                 .join(", "),
             type_arg = placeholder("type"),
         ),
-        Blocker::IdentityReplaced { name, .. } => format!(
+        Blocker::IdentityReplaced {
+            name, persisted, ..
+        } => format!(
             "  {name}: the baseline records it under an identity the identity files do not \
              hold, and they hold the same name under another one. Nothing was dropped, and no \
-             recorded drop answers this.\n\n    {IDENTITY_REMEDY}\n"
+             recorded drop answers this.\n\n    {}\n",
+            identity_remedy(*persisted)
         ),
         Blocker::DropTypeNeedsReason { name } => {
             let argument =
@@ -3978,6 +4002,40 @@ mod tests {
         }
     }
 
+    /// `baseline` reads the identity files, so it is offered only once they
+    /// hold every declared name; every printed command is refused as it stands
+    /// when pasted unfinished (SPEC §6.4).
+    #[test]
+    fn only_persisted_identities_are_offered_a_baseline_and_no_command_is_pasteable_as_is() {
+        let remedy = |persisted| {
+            blocker_finding(&Blocker::IdentityReplaced {
+                kind: pbps_model::UidKind::Table,
+                name: "table app.t".into(),
+                persisted,
+            })
+            .remedy
+            .unwrap()
+        };
+        let (persisted, provisional) = (remedy(true), remedy(false));
+        let show = "`pbps state show \"<id>\" --env \"<name>\"`";
+        let baseline = "`pbps baseline --env \"<name>\" --reason \"\"`";
+        let pull = "`pbps pull --env \"<name>\" --force`";
+        assert!(
+            persisted.contains(show) && persisted.contains(baseline),
+            "{persisted}"
+        );
+        assert!(!persisted.contains("pbps pull"), "{persisted}");
+        assert!(
+            provisional.contains(show) && provisional.contains(pull),
+            "{provisional}"
+        );
+        assert!(!provisional.contains("pbps baseline"), "{provisional}");
+        for text in [&persisted, &provisional] {
+            assert!(!has_bare_placeholder(text), "{text}");
+            assert!(!text.contains("..."), "{text}");
+        }
+    }
+
     /// A replaced identity has its own finding and the identity remedy; it
     /// asks for no drop and no intent batch (DEC-1818.1).
     #[test]
@@ -3985,6 +4043,7 @@ mod tests {
         let replaced = Blocker::IdentityReplaced {
             kind: pbps_model::UidKind::Table,
             name: "table app.t".into(),
+            persisted: true,
         };
         let finding = blocker_finding(&replaced);
         assert_eq!(finding.id, "identity.replaced");
@@ -3995,13 +4054,7 @@ mod tests {
             "{}",
             finding.message
         );
-        assert_eq!(finding.remedy.as_deref(), Some(IDENTITY_REMEDY));
-        for command in [
-            "pbps state show <id> --env <name>",
-            "pbps baseline --env <name> --reason ...",
-        ] {
-            assert!(IDENTITY_REMEDY.contains(command), "{IDENTITY_REMEDY}");
-        }
+        assert_eq!(finding.remedy, Some(identity_remedy(true)));
         let json =
             serde_json::to_value(blocker_findings(&[replaced.clone(), replaced.clone()])).unwrap();
         let ids: Vec<_> = json

@@ -1803,7 +1803,11 @@ inventory lists: table, column, role, type, extension and text search object.
 The remedy names only existing commands: restore the recorded identity files
 (`pbps state show` names the commit and the identities), or adopt the project's
 own with `pbps baseline --reason`. No intent answers it, so it joins no intent
-batch and the prompt offers no choice.
+batch and the prompt offers no choice. `baseline` is offered only when the
+identity files as read hold a uid for every recorded name still declared;
+otherwise (uids minted by this run alone, which `baseline` never sees, so it
+records the target without those names: "0 table(s)", PostgreSQL 18.6) the
+remedy is to write them with `pbps pull --force`, review and commit, then adopt.
 
 The classification relabels an existing refusal and refuses nothing new. A
 recorded retirement followed by a new identity, and a rename away followed by a

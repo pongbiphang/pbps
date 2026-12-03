@@ -24905,6 +24905,12 @@ fn fresh_identities_after_a_forced_pull_are_named_as_replaced() {
 
 #[test]
 #[ignore = "needs live SQL Server"]
+fn identity_files_removed_without_a_pull_are_not_offered_a_baseline() {
+    fresh_identity::unwritten_identities(&std::env::var("PBPS_TEST_DB").unwrap(), false);
+}
+
+#[test]
+#[ignore = "needs live SQL Server"]
 fn a_second_checkout_is_told_the_identity_remedy_with_its_ancestry_refusal() {
     fresh_identity::second_checkout(&std::env::var("PBPS_TEST_DB").unwrap(), false);
 }

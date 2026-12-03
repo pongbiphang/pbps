@@ -59,42 +59,57 @@ impl Removal {
     /// One classification for identity resolution and checkout ancestry, so
     /// the two refusals cannot disagree about which this is.
     pub fn replaced(&self, local: &IdsFile, declared: &Schema) -> bool {
+        self.still_named(local, declared)
+            .is_some_and(|(recorded, held)| held.is_some_and(|held| held != recorded))
+    }
+
+    /// Whether the declarations still hold the name and `ids`, the identity
+    /// files as read, hold no uid for it. `baseline` records only what those
+    /// files hold, so it would leave such an object out of management.
+    pub fn unwritten(&self, ids: &IdsFile, declared: &Schema) -> bool {
+        self.still_named(ids, declared)
+            .is_some_and(|(_, held)| held.is_none())
+    }
+
+    /// The recorded uid and what `ids` holds under its name, for a name the
+    /// declarations still hold and a uid that was never retired.
+    fn still_named<'a>(
+        &'a self,
+        ids: &'a IdsFile,
+        declared: &Schema,
+    ) -> Option<(&'a Uid, Option<&'a Uid>)> {
         let (recorded, held, named) = match self {
-            Self::Table { uid, name } => (
-                uid,
-                local.table_uid(name),
-                declared.tables.contains_key(name),
-            ),
+            Self::Table { uid, name } => {
+                (uid, ids.table_uid(name), declared.tables.contains_key(name))
+            }
             Self::Column { uid, name } => (
                 uid,
-                local.column_uid(name),
+                ids.column_uid(name),
                 declared
                     .tables
                     .get(&name.table)
                     .is_some_and(|table| table.columns.contains_key(&name.name)),
             ),
             Self::Role { uid, name } => {
-                (uid, local.role_uid(name), declared.roles.contains_key(name))
+                (uid, ids.role_uid(name), declared.roles.contains_key(name))
             }
             Self::Type { uid, name } => {
-                (uid, local.type_uid(name), declared.types.contains_key(name))
+                (uid, ids.type_uid(name), declared.types.contains_key(name))
             }
             Self::Extension { uid, name } => (
                 uid,
-                local.extension_uid(name),
+                ids.extension_uid(name),
                 declared.extensions.contains_key(name),
             ),
             Self::Search { uid, name } => (
                 uid,
-                local.search_uid(name),
+                ids.search_uid(name),
                 declared.search.contains_key(name),
             ),
             // Neither has a uid of its own to replace.
-            Self::ComputedColumn { .. } | Self::Exclusion { .. } => return false,
+            Self::ComputedColumn { .. } | Self::Exclusion { .. } => return None,
         };
-        named
-            && held.is_some_and(|held| held != recorded)
-            && !local.tombstones.contains_key(recorded)
+        (named && !ids.tombstones.contains_key(recorded)).then_some((recorded, held))
     }
 }
 
