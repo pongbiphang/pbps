@@ -103,6 +103,8 @@ Read before changing things:
     or a golden file of whose emitted SQL it changes, that engine's whole
     live suite (`scripts/live-tests.sh` for SQL Server,
     `scripts/live-tests-pg.sh` for PostgreSQL), one after the other.
+  - where a changed file is run only by a job the PR run omits, that job's
+    command, run locally: nothing else runs the file before the queue.
   - A change that breaks something it did not touch is found by the PR run
     or, for the jobs the PR run omits, only by the merge group.
 - A docs-only push runs only the two decision checks.
@@ -118,22 +120,12 @@ Read before changing things:
     `cargo test --workspace --all-targets --no-fail-fast`;
   - then `scripts/live-tests.sh` and `scripts/live-tests-pg.sh`, run directly
     or through the sharded driver (DEC-2357.1).
-- **A local full gate is run in three cases, and in no other:**
-  - to reproduce a merge-group failure;
+- **A local full gate is run in two cases, and in no other:**
+  - to reproduce a merge-group failure. The run includes the command of the
+    job that failed, whatever the path scope says; where that job cannot be
+    run locally, the evidence is its CI run on the fixed head.
   - on the fixed head, before re-queueing a PR that left the queue for its
-    own defect, whether the queue ejected it or its owner took it out;
-  - when the diff touches a live input: a file only a live run reads. They
-    are the entries of `KEEP_FULL` in `scripts/local_gate_scope.py` whose
-    reason names a live run (a live runner, its driver and what it imports, a
-    fixture, a compatibility cell, the envelope schema, a measurement
-    appendix a live test compiles in). The PR run omits the live jobs, so
-    nothing else reads that file before the queue. This holds for a
-    docs-only push too.
-  - Not live inputs, though the script answers `full` for them: crate source
-    and build inputs (manifests, toolchain, Cargo configuration), which the
-    PR run builds and tests; the scope rules, which their own tests cover;
-    and a path in no class. That verdict keeps a gate already being run from
-    narrowing; it does not start one.
+    own defect, whether the queue ejected it or its owner took it out.
   - The size of a change and an expected ejection are not cases.
   - The scoping, resume and rerun rules below are for such a run. The flake
     register's own rules (an open issue, the expiry) hold for every PR.

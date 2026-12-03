@@ -2534,7 +2534,7 @@ suite, or with `fsync` off as CI runs PostgreSQL. The figures are in
 
 <a id="dec-2861-1"></a>
 
-**DEC-2861.1. The merge group is the gate; a local full gate is run in three
+**DEC-2861.1. The merge group is the gate; a local full gate is run in two
 named cases (#2861).** Every push but a docs-only one, which runs the two decision checks,
 runs the round gate: the two decision checks, the two
 raw-in-messages checks, `fmt`, warning-free `clippy`, and the tests that pin
@@ -2593,24 +2593,27 @@ current one and runs those; that is a search, not a gate.
 in the merge group. With `HEADGREEN` the entries behind it are rebuilt, so the
 owner takes such an entry out of the queue at once.
 
-*When a local full gate is still run.* Three cases, each read from the diff
-or the queue and none from a forecast:
+*When a local full gate is still run.* Two cases, each read from the queue and
+none from a forecast:
 
-1. To reproduce a merge-group failure.
+1. To reproduce a merge-group failure. The run includes the command of the job
+   that failed, whatever the path scope says, since a workflow-only edit can
+   break a live job and scope as `non-live`; where the job cannot be run
+   locally, its CI run on the fixed head is the evidence.
 2. On the fixed head, before re-queueing a pull request that left the queue for
    its own defect, ejected or taken out by its owner. The round gate has by
    then been shown not to cover it, and a second failure holds the queue again.
-3. When the diff touches a live input, a file only a live run reads: the
-   entries of `KEEP_FULL` in `scripts/local_gate_scope.py` whose reason names a
-   live run (a live runner, its driver and what it imports, a fixture, a
-   compatibility cell, the envelope schema, a measurement appendix a live test
-   compiles in). The pull request's run omits the live jobs, so nothing else
-   reads that file before the queue; a docs-only push is included.
 
-Not live inputs, though the script answers `full` for them: crate source and
-build inputs, which the pull request's run builds and tests; the scope rules,
-which their own tests cover; and a path in no class. That verdict keeps a gate
-already being run from narrowing and does not start one.
+A third case was tried and withdrawn: a full gate when the diff touches a "live
+input", defined through `KEEP_FULL` in `scripts/local_gate_scope.py`. Four
+review rounds each found a path the definition got wrong (a measurement
+appendix, a path in no class, the scope rules, a compatibility script the pull
+request's run already executes), because the list answers another question:
+what must not narrow a gate already being run. The round gate carries the
+property instead, with no list: where a changed file is run only by a job the
+pull request's run omits, that job's command is run locally. That runs the
+changed file and nothing else; in the trial none of the twelve failures came
+from such a file.
 
 The round gate adds, for each engine whose crate the diff touches or a golden
 file of whose emitted SQL it changes, that engine's whole live suite: the
