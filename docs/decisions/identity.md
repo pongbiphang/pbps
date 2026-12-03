@@ -1781,3 +1781,39 @@ One rule, from #2820. It adds to DEC-2817.1; nothing there is withdrawn.
 - **Test seam.** Under `cfg(test)` the token is `0000000000000000` unless a test
   sets another, and a hook runs inside `unused_sibling` after a name is judged
   free and before the caller claims it. Production builds carry neither.
+
+<a id="dec-1818-1"></a>
+
+**DEC-1818.1. A recorded name held under another identity is refused as a
+replacement, with the identity remedy.**
+Fresh local identities against a recorded target (identity files deleted and
+pulled again, or a second project adopting the same database) were already
+refused: DEC-2414.1 by identity resolution, DEC-2397.1 by checkout ancestry
+(#1818, measured on PostgreSQL 18.6 and SQL Server 17.0.4075.5). The words were
+wrong. The refusal said the object had disappeared from the declarations that
+held it, and asked for `pbps drop-table`. That command could not record the
+retirement: it matched nothing, or, once the declaration was removed too, it
+retired the newly minted uid and left the same refusal in place for good.
+
+This amends DEC-2414.1's "using the existing reason blockers and remedies" for
+one case. A removal whose recorded uid has no tombstone, while the declarations
+still hold the name and the resolved identities hold it under another uid, is
+`identity.replaced`. It covers every kind with a uid of its own that the removal
+inventory lists: table, column, role, type, extension and text search object.
+The remedy names only existing commands: restore the recorded identity files
+(`pbps state show` names the commit and the identities), or adopt the project's
+own with `pbps baseline --reason`. No intent answers it, so it joins no intent
+batch and the prompt offers no choice.
+
+The classification relabels an existing refusal and refuses nothing new. A
+recorded retirement followed by a new identity, and a rename away followed by a
+new object under the old name, plan as before. The checkout-ancestry refusal
+appends the same remedy when its list holds such a name, because a second
+project's history has nothing to merge; one classification serves both, so they
+cannot disagree.
+
+Not chosen: copying uids out of the ledger, or pairing old and new by name. Both
+are an identity decision nobody made (SPEC 6).
+
+Out of scope here: the remedy for a recorded uid whose name the project neither
+declares nor holds (#3240), and `snapshot` recording replaced uids (#3241).

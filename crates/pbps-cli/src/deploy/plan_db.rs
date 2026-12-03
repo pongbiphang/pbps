@@ -215,10 +215,21 @@ pub(super) async fn plan_db_selected(
             };
             let removals =
                 checkout::inventory(&entry.snapshot, &ids, &loaded.schema, &loaded.intents);
-            let findings: Vec<_> =
-                checkout::assess(project.root(), &target.label, revision.as_ref(), &removals)?
-                    .into_iter()
-                    .collect();
+            let replaced = checkout::replaces_identities(
+                &entry.snapshot,
+                &ids,
+                &loaded.schema,
+                &loaded.intents,
+            );
+            let findings: Vec<_> = checkout::assess(
+                project.root(),
+                &target.label,
+                revision.as_ref(),
+                &removals,
+                replaced,
+            )?
+            .into_iter()
+            .collect();
             Ok::<_, anyhow::Error>((conn, entry, findings, revision.and_then(|r| r.git_sha)))
         }
         .await;

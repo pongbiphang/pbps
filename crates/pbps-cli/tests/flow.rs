@@ -24894,6 +24894,51 @@ fn failed_attempts_do_not_replace_deployed_commit_evidence() {
     stale_checkout::failed_attempt(&std::env::var("PBPS_TEST_DB").unwrap(), false);
 }
 
+#[path = "support/fresh_identity.rs"]
+mod fresh_identity;
+
+#[test]
+#[ignore = "needs live SQL Server"]
+fn fresh_identities_after_a_forced_pull_are_named_as_replaced() {
+    fresh_identity::forced_pull(&std::env::var("PBPS_TEST_DB").unwrap(), false);
+}
+
+#[test]
+#[ignore = "needs live SQL Server"]
+fn a_second_checkout_is_told_the_identity_remedy_with_its_ancestry_refusal() {
+    fresh_identity::second_checkout(&std::env::var("PBPS_TEST_DB").unwrap(), false);
+}
+
+#[test]
+#[ignore = "needs live SQL Server"]
+fn a_second_project_without_git_is_refused_for_replaced_identities() {
+    fresh_identity::second_project_without_git(&std::env::var("PBPS_TEST_DB").unwrap(), false);
+}
+
+#[test]
+#[ignore = "needs live SQL Server"]
+fn one_replaced_column_identity_is_named_alone() {
+    fresh_identity::one_column(&std::env::var("PBPS_TEST_DB").unwrap(), false);
+}
+
+#[test]
+#[ignore = "needs live SQL Server"]
+fn restored_identity_files_plan_no_changes() {
+    fresh_identity::restored(&std::env::var("PBPS_TEST_DB").unwrap(), false);
+}
+
+#[test]
+#[ignore = "needs live SQL Server"]
+fn adopting_fresh_identities_with_baseline_plans_no_changes() {
+    fresh_identity::adopted_by_baseline(&std::env::var("PBPS_TEST_DB").unwrap(), false);
+}
+
+#[test]
+#[ignore = "needs live SQL Server"]
+fn a_retired_and_recreated_table_stays_a_gated_destructive_change() {
+    fresh_identity::retired_and_recreated(&std::env::var("PBPS_TEST_DB").unwrap(), false);
+}
+
 #[path = "support/data_work.rs"]
 mod data_work;
 

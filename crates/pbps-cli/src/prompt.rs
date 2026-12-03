@@ -273,7 +273,10 @@ pub fn choices(b: &Blocker) -> Vec<Choice> {
         // declaration), and there is no intent this prompt could record that
         // would let resolution proceed with a name pbps's own identity format
         // cannot carry.
-        Blocker::UnrepresentableName { .. }
+        // No intent records which identity is the right one (DEC-1818.1), so
+        // offering "was dropped" would record a retirement of the wrong uid.
+        Blocker::IdentityReplaced { .. }
+        | Blocker::UnrepresentableName { .. }
         | Blocker::MissingType { .. }
         | Blocker::MoveNotBesideDefault { .. } => {}
     }
@@ -458,6 +461,7 @@ fn question(b: &Blocker) -> String {
             "Types disappeared and appeared; record their identity decisions".to_owned()
         }
         Blocker::DropTypeNeedsReason { name } => format!("type {} disappeared", name.shown()),
+        Blocker::IdentityReplaced { name, .. } => format!("{name} changed identity"),
         Blocker::ProvisionalTableIdentity { from, to, blocker } => format!(
             "if {from} -> {to} is what you meant (provisional table identity): {}",
             question(blocker),
@@ -856,6 +860,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// No answer the prompt could record settles which identity is the right
+    /// one, so a replaced identity is never asked about (DEC-1818.1).
+    #[test]
+    fn a_replaced_identity_is_not_a_question() {
+        let replaced = Blocker::IdentityReplaced {
+            kind: pbps_model::UidKind::Table,
+            name: "table dbo.customer".into(),
+        };
+        assert!(choices(&replaced).is_empty());
+        assert_eq!(
+            ask_from(std::slice::from_ref(&replaced), answers("1\nreason\n")),
+            None
+        );
+        // A drop beside it is still asked, and only the drop is answered.
+        let drop = Blocker::DropRoleNeedsReason {
+            role: "reader".into(),
+        };
+        let got = ask_from(&[replaced, drop], answers("1\nretired\n")).unwrap();
+        assert!(
+            matches!(got.as_slice(), [Intent::DropRole { .. }]),
+            "{got:?}"
+        );
     }
 
     #[test]

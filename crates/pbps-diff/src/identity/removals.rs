@@ -50,6 +50,54 @@ pub enum Removal {
     },
 }
 
+impl Removal {
+    /// Whether the identities were replaced rather than the object removed: the
+    /// declarations still hold the name, `local` holds it live under another
+    /// uid, and the recorded uid was never retired (DEC-1818.1). A drop recorded
+    /// for such a name retires the other uid, so it can never answer.
+    ///
+    /// One classification for identity resolution and checkout ancestry, so
+    /// the two refusals cannot disagree about which this is.
+    pub fn replaced(&self, local: &IdsFile, declared: &Schema) -> bool {
+        let (recorded, held, named) = match self {
+            Self::Table { uid, name } => (
+                uid,
+                local.table_uid(name),
+                declared.tables.contains_key(name),
+            ),
+            Self::Column { uid, name } => (
+                uid,
+                local.column_uid(name),
+                declared
+                    .tables
+                    .get(&name.table)
+                    .is_some_and(|table| table.columns.contains_key(&name.name)),
+            ),
+            Self::Role { uid, name } => {
+                (uid, local.role_uid(name), declared.roles.contains_key(name))
+            }
+            Self::Type { uid, name } => {
+                (uid, local.type_uid(name), declared.types.contains_key(name))
+            }
+            Self::Extension { uid, name } => (
+                uid,
+                local.extension_uid(name),
+                declared.extensions.contains_key(name),
+            ),
+            Self::Search { uid, name } => (
+                uid,
+                local.search_uid(name),
+                declared.search.contains_key(name),
+            ),
+            // Neither has a uid of its own to replace.
+            Self::ComputedColumn { .. } | Self::Exclusion { .. } => return false,
+        };
+        named
+            && held.is_some_and(|held| held != recorded)
+            && !local.tombstones.contains_key(recorded)
+    }
+}
+
 impl std::fmt::Display for Removal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

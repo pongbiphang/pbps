@@ -37,11 +37,45 @@ pub(super) fn inventory(
     removals(&snapshot.ids, &snapshot.schema, ids, schema, intents)
 }
 
+/// Whether any removal is a name the declarations still hold under another
+/// identity than the recorded one, as identity resolution would classify it.
+/// Such a "deletion" has nothing to merge when the histories are unrelated, so
+/// the refusal has to name the identity remedy as well (DEC-1818.1).
+pub(super) fn replaces_identities(
+    snapshot: &StateSnapshot,
+    ids: &IdsFile,
+    schema: &Schema,
+    intents: &[Intent],
+) -> bool {
+    replaces(&snapshot.ids, &snapshot.schema, ids, schema, intents)
+}
+
+fn replaces(
+    recorded: &IdsFile,
+    recorded_schema: &Schema,
+    local: &IdsFile,
+    schema: &Schema,
+    intents: &[Intent],
+) -> bool {
+    pbps_diff::identity::removals::inventory(
+        pbps_diff::Side {
+            schema: recorded_schema,
+            ids: recorded,
+        },
+        local,
+        schema,
+        intents,
+    )
+    .iter()
+    .any(|removal| removal.replaced(local, schema))
+}
+
 pub(super) fn assess(
     root: &std::path::Path,
     target: &str,
     revision: Option<&pbps_db::ledger::StateRevision>,
     removals: &[String],
+    replaced: bool,
 ) -> anyhow::Result<Option<Finding>> {
     use pbps_model::escape::Escaped;
     let target = Escaped(target);
@@ -114,10 +148,17 @@ pub(super) fn assess(
             ),
         ),
     };
-    let message = format!(
+    let mut message = format!(
         "Cannot plan deletions against `{target}`: {reason}\nDeletions:\n  {}\n{remedy}",
         removals.join("\n  ")
     );
+    if replaced {
+        message.push_str(
+            "\nSome of these names are still declared, under another identity than the recorded \
+             one. ",
+        );
+        message.push_str(crate::report::IDENTITY_REMEDY);
+    }
     // A known ancestry mismatch is a finding; a Git read failure could not
     // answer the question, so keep the ordinary exit-1 / JSON failure route.
     if unreadable {
@@ -409,13 +450,98 @@ mod tests {
             git_sha: Some(sha.clone().into()),
         };
         assert_eq!(
-            assess(&root.0, "db\n\x1b\u{202e}", Some(&revision), &removed)
-                .unwrap()
-                .unwrap()
-                .message,
+            assess(
+                &root.0,
+                "db\n\x1b\u{202e}",
+                Some(&revision),
+                &removed,
+                false
+            )
+            .unwrap()
+            .unwrap()
+            .message,
             format!(
                 "Cannot plan deletions against `db\\n\\u{{1b}}\\u{{202e}}`: deployed commit `{sha}` is not a commit this repository has.\nDeletions:\n  column app.t\\n\\u{{1b}}\\u{{202e}}.c\\n\\u{{1b}}\\u{{202e}}\n  role r\\n\\u{{1b}}\\u{{202e}}\nFetch the missing history, then merge or rebase onto `{sha}` and plan again."
             )
+        );
+    }
+
+    #[test]
+    fn only_a_name_still_declared_under_another_identity_adds_the_identity_remedy() {
+        let (ids, schema) = fixture();
+        let (fresh, _) = fixture();
+        assert!(replaces(&ids, &schema, &fresh, &schema, &[]));
+        assert!(!replaces(&ids, &schema, &ids, &schema, &[]));
+        // A real removal, and one the identity files list but no declaration does.
+        assert!(!replaces(
+            &ids,
+            &schema,
+            &IdsFile::default(),
+            &Schema::default(),
+            &[]
+        ));
+        assert!(!replaces(&ids, &schema, &fresh, &Schema::default(), &[]));
+        // A recorded retirement of each, then a new object under its name.
+        let mut recreated = fresh.clone();
+        for uid in ids
+            .tables
+            .keys()
+            .chain(ids.columns.keys())
+            .chain(ids.roles.keys())
+        {
+            recreated.tombstones.insert(
+                uid.clone(),
+                pbps_model::Tombstone {
+                    require: None,
+                    was: "retired".into(),
+                    dropped_at: "2026-12-03".into(),
+                    reason: "replaced on purpose".into(),
+                    operator: "operator".into(),
+                },
+            );
+        }
+        assert!(!replaces(&ids, &schema, &recreated, &schema, &[]));
+
+        // A directory that is no repository has no evidence either way, so the
+        // refusal is exercised against an empty one.
+        let root =
+            std::env::temp_dir().join(format!("pbps-checkout-{:032x}", rand::random::<u128>()));
+        std::fs::create_dir(&root).unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(["init", "-q"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let revision = pbps_db::ledger::StateRevision {
+            id: 1,
+            git_sha: Some("0".repeat(40).into()),
+        };
+        let removed = removals(&ids, &schema, &fresh, &schema, &[]);
+        let message = |replaced| {
+            assess(&root, "db", Some(&revision), &removed, replaced)
+                .unwrap()
+                .unwrap()
+        };
+        let (plain, named) = (message(false), message(true));
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(
+            named.message,
+            format!(
+                "{}\nSome of these names are still declared, under another identity than the \
+                 recorded one. {}",
+                plain.message,
+                crate::report::IDENTITY_REMEDY
+            )
+        );
+        assert_eq!(named.id, "plan.checkout-ancestry");
+        assert!(
+            !plain.message.contains("pbps baseline"),
+            "{}",
+            plain.message
         );
     }
 
@@ -427,20 +553,23 @@ mod tests {
             git_sha: None,
         };
         assert_eq!(
-            assess(&root, "db\n\x1b\u{202e}", Some(&revision), &[])
+            assess(&root, "db\n\x1b\u{202e}", Some(&revision), &[], false)
                 .unwrap()
                 .unwrap()
                 .message,
             "Checkout ancestry was not checked for `db\\n\\u{1b}\\u{202e}`: ledger entry #7 has no Git commit. Planning continues without checkout-ancestry protection."
         );
         assert_eq!(
-            assess(&root, "db", None, &[]).unwrap().unwrap().message,
+            assess(&root, "db", None, &[], false)
+                .unwrap()
+                .unwrap()
+                .message,
             "Checkout ancestry was not checked for `db`: the ledger has no retained schema-establishing entry. Planning continues without checkout-ancestry protection."
         );
         let mut revision = revision;
         revision.git_sha = Some("a".repeat(40).into());
         assert_eq!(
-            assess(&root, "db", Some(&revision), &[])
+            assess(&root, "db", Some(&revision), &[], false)
                 .unwrap()
                 .unwrap()
                 .message,
