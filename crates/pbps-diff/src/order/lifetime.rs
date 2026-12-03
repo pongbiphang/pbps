@@ -3,11 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use pbps_dialect::Dialect;
-use pbps_model::Uid;
 use pbps_model::operation::{
     Binding, BindingRead, BindingReadError, ColumnKey, Effects, Facet, Incarnation, Lifetime,
-    ObjectKey, OpeningBindingRead, OpeningBindings, Operation, Owners, PartKey, Recorded, Snapshot,
-    Version,
+    ObjectKey, OpeningBindingRead, OpeningBindings, Operation, Owners, PartKey, Snapshot, Version,
 };
 
 use super::{Baseline, Because, Edge, Source};
@@ -168,12 +166,12 @@ impl<'a> OpeningEvidence<'a> {
     }
 }
 
-/// `scopes` states, for a read this module classified as incomplete itself,
-/// the tables its observed inputs lie on.
+/// `named` lists, for a read this module classified as incomplete itself,
+/// the exact inputs its complete observation names.
 fn unread_opening(
     baseline: &Baseline,
     reads: &OpeningBindings,
-    scopes: &BTreeMap<&Version, BTreeSet<&Uid>>,
+    named: &BTreeMap<&Version, BTreeSet<&Version>>,
     effects: &[Effects],
 ) -> Option<LifetimeProblem> {
     let unread = |read: &OpeningBindingRead| matches!(read, Err(_) | Ok(BindingRead::Unqueried));
@@ -183,34 +181,35 @@ fn unread_opening(
         .iter()
         .filter(|(subject, read)| subject.incarnation == Incarnation::Base && unread(read))
         .peekable();
-    // The first unread consumer of all, the first with no scope, and the
-    // first on each table a scope names.
-    let any = *hidden.peek()?;
+    // The first unread consumer whose inputs are not named, the first with
+    // no scope, the first on each table a scope names, and the first naming
+    // each input.
+    hidden.peek()?;
+    let mut any = None;
     let mut unscoped = None;
     let mut by_table = BTreeMap::new();
+    let mut by_input = BTreeMap::new();
     for (subject, read) in hidden {
+        // A complete observation names every input: only those are at stake.
+        if let Some(inputs) = named.get(subject) {
+            for input in inputs {
+                by_input.entry(*input).or_insert((subject, read));
+            }
+            continue;
+        }
+        any.get_or_insert((subject, read));
         // Only the producer knows where a consumer's inputs lie. Its own table
         // does not bound them.
-        let scope = match (scopes.get(subject), read) {
-            (Some(tables), _) => Some(tables.iter().copied().collect::<Vec<_>>()),
-            (
-                None,
-                Err(BindingReadError::Incomplete {
-                    within: Some(tables),
-                    ..
-                }),
-            ) => Some(tables.iter().map(Recorded::uid).collect()),
-            _ => None,
-        };
-        match scope {
-            Some(tables) => {
-                for table in tables {
-                    by_table.entry(table).or_insert((subject, read));
-                }
+        if let Err(BindingReadError::Incomplete {
+            within: Some(tables),
+            ..
+        }) = read
+        {
+            for table in tables {
+                by_table.entry(table.uid()).or_insert((subject, read));
             }
-            None => {
-                unscoped.get_or_insert((subject, read));
-            }
+        } else {
+            unscoped.get_or_insert((subject, read));
         }
     }
     let failed = |subject: &Version| {
@@ -230,11 +229,13 @@ fn unread_opening(
         let Some((subject, read)) = fx.lifetimes.iter().find_map(|fact| match fact {
             // Only an opening version can be an unread consumer's input. A
             // scope names tables, so it says nothing about a version that lies
-            // on none (a module, say): every unread read blocks that one.
+            // on none (a module, say): every unread read that names no inputs
+            // blocks that one.
             Lifetime::Ends(v) if v.incarnation == Incarnation::Base => failed(v)
+                .or_else(|| by_input.get(v).copied())
                 .or_else(|| match baseline.version_table(v) {
                     Some(table) => by_table.get(table).copied(),
-                    None => Some(any),
+                    None => any,
                 })
                 .or(unscoped),
             Lifetime::Needs(v) => conflicting(v),
@@ -298,18 +299,12 @@ fn opening<'a>(
         })
         .collect();
     // The read is complete: the uncertainty is whether a named input exists,
-    // not whether the consumer holds one it did not name. Its inputs' tables
-    // bound it, unless one of them lies on no table.
-    let scopes: BTreeMap<_, _> = observed
+    // not whether the consumer holds one it did not name. So only the inputs
+    // it names are at stake, not their tables.
+    let named: BTreeMap<_, BTreeSet<_>> = observed
         .clone()
         .filter(|(subject, _)| undetermined.contains_key(*subject))
-        .filter_map(|(subject, bindings)| {
-            let tables = bindings
-                .iter()
-                .map(|b| baseline.version_table(&b.input))
-                .collect::<Option<BTreeSet<_>>>()?;
-            Some((subject, tables))
-        })
+        .map(|(subject, bindings)| (subject, bindings.iter().map(|b| &b.input).collect()))
         .collect();
     let classified;
     let scoped = if undetermined.is_empty() {
@@ -320,7 +315,7 @@ fn opening<'a>(
         classified = all;
         &classified
     };
-    if let Some(problem) = unread_opening(baseline, scoped, &scopes, effects) {
+    if let Some(problem) = unread_opening(baseline, scoped, &named, effects) {
         return Err(problem);
     }
     for (subject, bindings) in observed.clone() {

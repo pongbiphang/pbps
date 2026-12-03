@@ -269,15 +269,11 @@ impl Baseline {
         }
         self.column_tables.clear();
         self.table_names.clear();
-        if opening.values().any(|read| {
-            matches!(
-                read,
-                Err(_) | Ok(BindingRead::Unqueried | BindingRead::Observed(_))
-            )
-        }) {
-            // Only unread bindings need these lookups. An observed read is
-            // unread when an input it names cannot be established, and its
-            // scope is then its inputs' tables. A permission names its
+        if opening
+            .values()
+            .any(|read| matches!(read, Err(_) | Ok(BindingRead::Unqueried)))
+        {
+            // Only unread bindings need these lookups. A permission names its
             // table, and only an opening version is asked for one, so the name
             // is the one the opening identity file records.
             self.table_names.extend(

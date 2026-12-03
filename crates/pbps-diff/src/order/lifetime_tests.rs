@@ -541,11 +541,11 @@ fn an_undetermined_observed_input_refuses_only_the_steps_that_depend_on_it() {
 }
 
 /// A complete read whose named input cannot be established is uncertain only
-/// about that input: its scope is the tables its inputs lie on, so a
-/// retirement on another table stands, and one on that table does not.
+/// about that input: retiring it is refused, and retiring anything the read
+/// does not name stands, on its table or on another.
 #[test]
-fn an_undetermined_observed_read_is_scoped_to_its_inputs_tables() {
-    let (ids, reader, _, other) = local_versions();
+fn an_undetermined_observed_read_blocks_only_the_inputs_it_names() {
+    let (ids, reader, sibling, other) = local_versions();
     let ObjectKey::Part { table, .. } = &reader.object else {
         unreachable!()
     };
@@ -563,11 +563,15 @@ fn an_undetermined_observed_read_is_scoped_to_its_inputs_tables() {
         }]
         .into(),
     ));
-    let baseline = Baseline::from_keys([other.object.clone()])
+    let baseline = Baseline::from_keys([other.object.clone(), sibling.object.clone()])
         .with_opening_bindings([(reader.clone(), observed)].into(), [&ids; 2]);
     let elsewhere = [effects([Lifetime::Ends(other.clone())])];
     assert!(legs(&elsewhere, &baseline).is_ok());
     assert!(replay(&elsewhere, &baseline).is_ok());
+    // A column of the reader's own table: the complete read does not name it.
+    let beside = [effects([Lifetime::Ends(sibling)])];
+    assert!(legs(&beside, &baseline).is_ok());
+    assert!(replay(&beside, &baseline).is_ok());
     // Negative: the possible input itself.
     let here = [effects([Lifetime::Ends(partition)])];
     assert!(matches!(
