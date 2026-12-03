@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from unittest import mock
 
@@ -204,7 +205,68 @@ def load_shards(path):
     return module
 
 
-class Harness(unittest.TestCase):
+# A case makes several driver calls and expects them to agree on the inputs
+# digest, which holds the UTC day (a registered flake expires by the day). A
+# case that straddled 00:00 UTC was refused for "previous inputs != current"
+# before it reached the refusal it tests (#3229). The driver has no seam for the
+# day, and should not grow one: a way to fake the day is a way to revive an
+# expired entry. So no case starts this close to midnight. The margin is far
+# above the longest case, which takes about ten seconds.
+MIDNIGHT_MARGIN = 120
+
+
+def wait_before_utc_midnight(now):
+    """Seconds to wait so that a case started at `now` cannot cross 00:00 UTC."""
+    midnight = (now + datetime.timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    left = (midnight - now).total_seconds()
+    return left + 1 if left <= MIDNIGHT_MARGIN else 0
+
+
+class MidnightGuard(unittest.TestCase):
+    def at(self, *clock):
+        return wait_before_utc_midnight(datetime.datetime(2026, 12, 2, *clock, tzinfo=datetime.timezone.utc))
+
+    def test_a_case_about_to_cross_midnight_waits_until_the_next_day(self):
+        self.assertEqual(self.at(23, 59, 30), 31)
+        self.assertEqual(self.at(23, 58, 0), MIDNIGHT_MARGIN + 1)
+
+    def test_a_case_clear_of_midnight_does_not_wait(self):
+        self.assertEqual(self.at(23, 57, 59), 0)
+        self.assertEqual(self.at(0, 0, 0), 0)
+        self.assertEqual(self.at(12, 0, 0), 0)
+
+    def test_every_case_waits_before_it_starts(self):
+        events = []
+
+        class Case(ClearOfMidnight):
+            def test(self):
+                events.append("ran")
+
+        real = datetime.datetime
+        with mock.patch.object(time, "sleep", side_effect=events.append), \
+                mock.patch.object(datetime, "datetime", wraps=real) as clock:
+            clock.now.return_value = real(2026, 12, 2, 23, 59, 30, tzinfo=datetime.timezone.utc)
+            Case("test").run(unittest.TestResult())
+        self.assertEqual(events, [31, "ran"])
+
+    def test_no_case_in_this_script_is_outside_the_guard(self):
+        # A class added straight on unittest.TestCase would read the digest unguarded.
+        bare = [name for name, value in globals().items()
+                if isinstance(value, type) and issubclass(value, unittest.TestCase)
+                and value.__module__ == __name__ and not issubclass(value, ClearOfMidnight)]
+        self.assertEqual(bare, ["MidnightGuard"])
+
+
+class ClearOfMidnight(unittest.TestCase):
+    """The base of every case here that reads the inputs digest, in a driver or in process."""
+
+    def run(self, result=None):
+        # Here and not in setUp: several subclasses define their own.
+        time.sleep(wait_before_utc_midnight(datetime.datetime.now(datetime.timezone.utc)))
+        return super().run(result)
+
+
+class Harness(ClearOfMidnight):
     """A repository whose scripts/ is a copy of this one's, plus stubs on PATH."""
 
     @classmethod
@@ -1576,7 +1638,7 @@ def live_reads(root):
     return found
 
 
-class RunnerInputs(unittest.TestCase):
+class RunnerInputs(ClearOfMidnight):
     """`RUNNER_INPUTS` is what the live runners read, no less and no more (DEC-3105.1, DEC-3177.1)."""
 
     RERUN = load_shards(ROOT / "scripts/live-shards.py").RERUN
@@ -2619,7 +2681,7 @@ class Flakes(Harness):
         self.assertIn("FAILED outside", result.stderr)
 
 
-class Audit(unittest.TestCase):
+class Audit(ClearOfMidnight):
     """The union audit over combined receipts, without running anything."""
 
     shards = load_shards(ROOT / "scripts/live-shards.py")
@@ -2688,7 +2750,7 @@ class Audit(unittest.TestCase):
             self.audit(plain)
 
 
-class Identity(unittest.TestCase):
+class Identity(ClearOfMidnight):
     shards = Audit.shards
 
     def setUp(self):

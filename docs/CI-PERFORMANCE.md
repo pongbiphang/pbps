@@ -127,6 +127,58 @@ cargo test -p pbps-cli --test flow_pg -- --ignored --list --format terse \
   trigger routine function grant | grep -c ': test$'
 ```
 
+## The merge queue's time limit
+
+Measured for #3226 on merge-group runs 46924433504, 46937619881 and
+46953733620 (2026-12-02), and on the queue entries from 2026-11-30 to
+2026-12-02. The queue removes an entry whose checks take 90 minutes. The
+split of `live-pg` described above is the one #1370 introduced; `flow_pg` is
+now divided by DEC-2434.1's round-robin shares.
+
+A flow share, with four shares:
+
+| Phase | Time |
+| --- | ---: |
+| Service containers | 19–30 s |
+| Checkout, toolchain, cache restore, pg_partman | under 40 s together |
+| Compilation, cache hit | 60–93 s |
+| Tests | 40–75 min |
+
+All 1,127 `flow_pg` cases were the same in the three runs. A slow share was slow
+on every case by about the same factor, and that factor followed the runner's
+own compile time (r = 0.87 over 20 jobs). A model of case time as case times
+runner, over 24 flow jobs, left a median residual of 1.4% and runner factors of
+0.60 to 1.35.
+
+The plan runs 20 jobs at once; one run had 27 ready when `lint` ended. Six of 30
+queue entries were removed for time:
+
+| Pull request | Enqueued (UTC) | Slowest job waited | Run created after |
+| --- | --- | ---: | ---: |
+| #3167 | 11-30 08:15 | 30.1 min | 0.1 min |
+| #3155 | 11-30 16:03 | 23.2 min | 0.2 min |
+| #3155 | 11-30 17:45 | 25.2 min | 0.3 min |
+| #3183 | 11-30 19:55 | 19.2 min | 0.3 min |
+| #3215 | 12-02 16:12 | 3.8 min | 7.0 min |
+| #3215 | 12-02 17:51 | 0.0 min | 24.6 min |
+
+The first four had a second merge group in flight. The last was created during a
+GitHub Actions incident.
+
+`lint` took 7.0 to 8.3 minutes, of which `live_test_runners_test.py` took 130 to
+161 s and `live_shards_resume_test.py` 166 to 204 s.
+
+DEC-3226.1 moved those two to `quick` and doubled the flow shares. Simulated
+minutes from run creation to `ci-gate`, resampling job times of 34 merge-group
+runs into 20 job slots:
+
+| Configuration | Alone, p50 / p99 | Second of two, p50 / p90 / p99 |
+| --- | ---: | ---: |
+| Four shares | 79 / 88 | 85 / 100 / 110 |
+| Eight shares, self-tests in `quick` | 46 / 57 | 57 / 74 / 82 |
+
+These are not measurements, and pull request and nightly jobs are left out.
+
 ## The commutation sample
 
 The commutation suite (#1965) runs at most 30 pairs per engine. Each pair

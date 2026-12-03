@@ -128,7 +128,6 @@ jobs:
           node-version: 24
       - run: scripts/ci-event-policy-test.sh
       - run: python3 scripts/ci_pr_checkout_test.py
-      - run: python3 scripts/live_test_runners_test.py
       - run: python3 scripts/check_live_fixture_test.py
       # Before the toolchain: it needs none, and a duplicate decision
       # identifier from two branches merges without a textual conflict, so this
@@ -154,7 +153,6 @@ jobs:
       - run: python3 scripts/gate_scope_test.py
       - run: python3 scripts/local_gate_scope_test.py
       - run: python3 scripts/known_flakes_test.py
-      - run: python3 scripts/live_shards_resume_test.py
       - run: python3 scripts/pr_size_test.py
       - run: python3 scripts/localdb_qualify_test.py
       - run: python3 scripts/pgwin_qualify_test.py
@@ -184,6 +182,11 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
+      # The two slow self-tests. Here and not in `lint`: every other job waits
+      # for `lint`, and these two were about six of its eight minutes
+      # (DEC-3226.1).
+      - run: python3 scripts/live_test_runners_test.py
+      - run: python3 scripts/live_shards_resume_test.py
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -590,7 +593,7 @@ jobs:
   # Server, and a second engine on the same runner is the pressure the startup
   # crashes in docs/PITFALLS.md suggest is worth not adding.
   #
-  # Four runners, each with its own pair of servers. Run in sequence the suites
+  # One runner per variant, each with its own servers. Run in sequence the suites
   # took close to forty minutes, most of it in two that must stay serial
   # against one server, and nothing else in the run takes half that
   # (DEC-1370.1). Each variant runs its share exactly as the single job did;
@@ -601,10 +604,13 @@ jobs:
     needs: [approve, lint]
     if: ${{ github.event_name != 'pull_request' }}
     runs-on: ubuntu-latest
+    # A hung share fails by name rather than only running out the merge queue's
+    # wait. About 1.3 times the longest job expected here (DEC-3226.1).
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        suite: [dialect, capture, flow-0, flow-1, flow-2, flow-3]
+        suite: [dialect, capture, flow-0, flow-1, flow-2, flow-3, flow-4, flow-5, flow-6, flow-7]
     services:
       postgres:
         # Pinned by digest, for the reason the SQL Server one is: PostgreSQL
@@ -755,8 +761,9 @@ jobs:
       # database of its own.
       #
       # A fixed rule over the full list assigns new cases exactly once (DEC-2434.1).
-      # Four shares: the spread between shares is runner noise, not the split,
-      # so more shares shorten the run and weights would not (DEC-2860.1).
+      # Eight shares: the spread between shares is runner speed, not the split,
+      # so more shares shorten the run and weights would not (DEC-2860.1,
+      # DEC-3226.1).
       # pg_partman for `partitions: external` (#1533, DEC-1533.1), which
       # `pull` reads from pg_partman's own catalog: the cases install the
       # extension in a database of their own, and the package must be on both
@@ -777,23 +784,43 @@ jobs:
             pids+=($!)
           done
           for pid in "${pids[@]}"; do wait "$pid"; done
-      - run: python3 scripts/live-shards.py ci 0/4 test -p pbps-cli --test flow_pg -- --ignored
+      - run: python3 scripts/live-shards.py ci 0/8 test -p pbps-cli --test flow_pg -- --ignored
         if: matrix.suite == 'flow-0'
         env:
           PBPS_TEST_PG_CONTAINER: ${{ job.services.postgres.id }}
           PBPS_TEST_PG_OLD_CONTAINER: ${{ job.services.postgres-old.id }}
-      - run: python3 scripts/live-shards.py ci 1/4 test -p pbps-cli --test flow_pg -- --ignored
+      - run: python3 scripts/live-shards.py ci 1/8 test -p pbps-cli --test flow_pg -- --ignored
         if: matrix.suite == 'flow-1'
         env:
           PBPS_TEST_PG_CONTAINER: ${{ job.services.postgres.id }}
           PBPS_TEST_PG_OLD_CONTAINER: ${{ job.services.postgres-old.id }}
-      - run: python3 scripts/live-shards.py ci 2/4 test -p pbps-cli --test flow_pg -- --ignored
+      - run: python3 scripts/live-shards.py ci 2/8 test -p pbps-cli --test flow_pg -- --ignored
         if: matrix.suite == 'flow-2'
         env:
           PBPS_TEST_PG_CONTAINER: ${{ job.services.postgres.id }}
           PBPS_TEST_PG_OLD_CONTAINER: ${{ job.services.postgres-old.id }}
-      - run: python3 scripts/live-shards.py ci 3/4 test -p pbps-cli --test flow_pg -- --ignored
+      - run: python3 scripts/live-shards.py ci 3/8 test -p pbps-cli --test flow_pg -- --ignored
         if: matrix.suite == 'flow-3'
+        env:
+          PBPS_TEST_PG_CONTAINER: ${{ job.services.postgres.id }}
+          PBPS_TEST_PG_OLD_CONTAINER: ${{ job.services.postgres-old.id }}
+      - run: python3 scripts/live-shards.py ci 4/8 test -p pbps-cli --test flow_pg -- --ignored
+        if: matrix.suite == 'flow-4'
+        env:
+          PBPS_TEST_PG_CONTAINER: ${{ job.services.postgres.id }}
+          PBPS_TEST_PG_OLD_CONTAINER: ${{ job.services.postgres-old.id }}
+      - run: python3 scripts/live-shards.py ci 5/8 test -p pbps-cli --test flow_pg -- --ignored
+        if: matrix.suite == 'flow-5'
+        env:
+          PBPS_TEST_PG_CONTAINER: ${{ job.services.postgres.id }}
+          PBPS_TEST_PG_OLD_CONTAINER: ${{ job.services.postgres-old.id }}
+      - run: python3 scripts/live-shards.py ci 6/8 test -p pbps-cli --test flow_pg -- --ignored
+        if: matrix.suite == 'flow-6'
+        env:
+          PBPS_TEST_PG_CONTAINER: ${{ job.services.postgres.id }}
+          PBPS_TEST_PG_OLD_CONTAINER: ${{ job.services.postgres-old.id }}
+      - run: python3 scripts/live-shards.py ci 7/8 test -p pbps-cli --test flow_pg -- --ignored
+        if: matrix.suite == 'flow-7'
         env:
           PBPS_TEST_PG_CONTAINER: ${{ job.services.postgres.id }}
           PBPS_TEST_PG_OLD_CONTAINER: ${{ job.services.postgres-old.id }}

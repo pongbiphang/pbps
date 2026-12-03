@@ -1958,6 +1958,9 @@ a quarter whatever the runner does. After it, `resolver-mssql` and
 slowest share. The rule that assigns each listed test to exactly one share
 (DEC-2434.1) is unchanged; only the share count is.
 
+*Amended by [DEC-3226.1](#dec-3226-1): the share count is now eight. The
+round-robin split and the refusal of measured weights stand.*
+
 <a id="dec-2864-1"></a>
 
 **DEC-2864.1. The live PostgreSQL fixtures run with `fsync`, `synchronous_commit`
@@ -2423,3 +2426,56 @@ there, with the reason.
 
 *Limit.* The walk matches names written in the scripts, so a name assembled from
 variables is invisible to it.
+
+<a id="dec-3226-1"></a>
+
+**DEC-3226.1. The merge group runs `flow_pg` in eight round-robin shares, the
+two slow self-tests run in `quick` rather than `lint`, and a `live-pg` job
+stops after 60 minutes.** Entries whose checks all passed were removed from the
+merge queue for exceeding its 90-minute limit (#3226): 6 of the 30 entries
+from 2026-11-30 to 2026-12-02. This amends DEC-2860.1's share count only.
+Figures and run numbers are in
+[CI-PERFORMANCE](../CI-PERFORMANCE.md#the-merge-queues-time-limit).
+
+- *What spent the time.* The organisation's plan runs at most 20 jobs at once,
+  and one run had 27 ready as soon as `lint` ended. With two merge groups in
+  flight, long jobs waited 19 to 30 minutes for a runner; that explains four of
+  the six removals. The other two had their run created late by GitHub. A flow
+  job took 41 to 78 minutes, nearly all of it tests, and the same tests
+  ran at 0.60 to 1.35 times the median speed depending on the runner. A lone
+  run already took 68 to 87 minutes.
+- *Eight shares.* Each share's work halves whatever the runner does. After
+  that, `resolver-mssql` and `live-pg (dialect)` bound the run, so further
+  shares would only add jobs to the 20. Six leaves about two minutes in a
+  simulation of the second of two concurrent groups. DEC-2434.1's assignment is
+  unchanged, and the policy test requires all eight selectors.
+- *The self-tests.* `live_test_runners_test.py` and
+  `live_shards_resume_test.py` were about six of `lint`'s eight minutes, and
+  every other job waits for `lint`, which is there so that nothing expensive
+  starts for a commit that does not compile (DEC-1370.1). They run in `quick`
+  before its toolchain step, so their environment is the one they had, and the
+  local gate still runs them: it reads both jobs. The price: a failure in
+  either no longer holds back the engine jobs, and it skips the rest of
+  `quick`. `ci-gate` fails either way.
+- *The time limit.* It saves no time. It makes a hung share fail by name, where
+  the queue would remove the entry with no failed job. It counts from the job's
+  start, not from the enqueue, so after a long wait for a runner the queue can
+  still expire first.
+
+Rejected:
+
+- *Shares balanced by measured weight.* At equal runner speed round-robin is
+  within 6% of even, at four shares and at eight; DEC-2860.1's reason stands.
+- *Starting `live-pg` without waiting for `lint`.* It gives up DEC-1370.1's
+  rule for what is left of `lint`.
+- *One shared build for the flow shares.* Compilation is one to two minutes of
+  a share.
+- *More test threads against one server.* The suites are serial on purpose
+  (DEC-1370.1).
+- *Two worker processes per runner, each with its own servers.* It would add no
+  jobs, but its speed on a hosted runner is not measured.
+- *Only raising the queue's limit.* It leaves the run as slow.
+
+*Limit.* The runs are still bounded by the 20 jobs. The expected times with
+eight shares are simulated, not measured, and the simulation leaves out pull
+request and nightly jobs. The flow list keeps growing, so the margin shrinks.
