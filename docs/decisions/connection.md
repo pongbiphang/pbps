@@ -2997,8 +2997,9 @@ positional, with no marker on the wire. Policy, reports, probes, declared forms,
 the read-back guard, plan names and drop requirements keep matching them, and
 their own risk classes stand. A change of a rebuilt table a rebuild can perform
 that stands anywhere else is refused by the emitter, as is a table rebuilt twice
-in one plan. A rename is no part: it runs before, and the copy finds the values
-under the new name.
+in one plan; the rebuild reads the plan for both, so no other change does. A
+rename is no part: it runs before, and the copy finds the values under the new
+name.
 
 Folding the changes into the rebuild's own payload was rejected. Every consumer
 that matches a change would stop seeing them, and one that misses does so
@@ -3007,15 +3008,24 @@ silently; a miss here is a refusal.
 The parts must make the whole difference: applied to `before` they must give
 `after`, descriptions aside, or the emitter refuses. Otherwise the statements
 could do what no risk class named. One function says both whether a change is a
-part and what it does to the table, so the two cannot disagree.
+part and what it does to the table, so the two cannot disagree. A part that asks
+for what a rebuild does not write fits no table: external partitions, a
+conversion, a clustered unique or index, a nonclustered primary key, a parent's
+rehearsal. Each foldable variant names every field there, so a new one has to be
+decided.
+
+A declared `CHECK` that qualifies a column by its table's own name is refused by
+name: the table is created under another one, where SQLite answers `no such
+column`. An index is created after the rename, so a filter may qualify.
 
 The statements are: create under the intermediate name, copy, drop, rename,
-create the declared indexes. `legacy_alter_table` is on around the rename:
+create the declared indexes (no copy in the one case of DEC-2950.28). `legacy_alter_table` is on around the rename:
 without it SQLite reads the schema's views and triggers again at the rename, and
 one that names the dropped table fails it. A part counts no statement and its
 rebuild counts them all, and the parts' drop requirements are checked before the
-rebuild's first statement. A rebuild is refused on a staged plan and in a
-standalone SQL export.
+rebuild's first statement. The count and the lowering are one function, so a
+review counts no statement that could not be emitted. A rebuild is refused on a
+staged plan and in a standalone SQL export.
 
 The statements need a transaction with foreign keys off: with them on, the
 `DROP TABLE` deletes the rows that cascade from the table. The first statement is
@@ -3036,4 +3046,6 @@ Each row keeps its rowid. Where the new primary key is the rowid (an
 `integer` key of one column), the copy lists that column and not the rowid, which
 would give one value twice. Otherwise it lists the first of `rowid`, `_rowid_`
 and `oid` that no column of either table takes, written bare, and is refused
-where all three are taken: the rows would be numbered anew without a word.
+where all three are taken: the rows would be numbered anew without a word. Where
+every column gives way and an added `integer` key is the rowid, there is nothing
+to list and no copy is written: the mark says the table must hold no row.

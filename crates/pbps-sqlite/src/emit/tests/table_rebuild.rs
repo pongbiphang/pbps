@@ -5,8 +5,8 @@ use pbps_dialect::lower::lower_all;
 use pbps_dialect::{Dialect as _, NewKey, PlanDialect as _};
 use pbps_model::{
     ChangeSet, CheckConstraint, ColumnChange, ConstraintChange, DropGuard, DropRequirement,
-    IdsFile, Index, IndexChange, IndexColumn, IndexKey, PlanBaseline, PlanOrigin, PrimaryKey,
-    SavedPlan, Strategy, TableChange, Tombstone,
+    IdsFile, Index, IndexChange, IndexColumn, IndexKey, PlanBaseline, PlanMode, PlanOrigin,
+    PrimaryKey, SavedPlan, Strategy, TableChange, Tombstone, UniqueConstraint,
 };
 
 use super::golden::uid;
@@ -550,4 +550,217 @@ fn an_admitted_plan_checks_a_parts_requirement_before_the_rebuilds_first_stateme
         Some(1)
     );
     assert!(out.iter().skip(1).all(|s| s.drop_guard.is_none()));
+}
+
+/// The count a review shows, over the whole plan.
+fn counted(changes: &[PlannedChange], mode: PlanMode) -> Result<usize, DialectError> {
+    let d = Sqlite::default();
+    (0..changes.len()).try_fold(0, |count, position| {
+        d.statement_count_in(changes, position, mode)
+            .map(|next| count + next)
+    })
+}
+
+#[test]
+fn a_check_that_qualifies_its_own_table_is_refused_and_an_index_filter_runs() {
+    let before = table(&[("a", col("text"))]);
+    for check in ["t.a > 0", "main.t.a > 0", "\"T\".a > 0"] {
+        let mut after = before.clone();
+        after.checks.insert(
+            "k".into(),
+            CheckConstraint {
+                expression: check.into(),
+            },
+        );
+        let words = refused(&[rebuild(&before, &after), add_check("t", "k", check)]);
+        assert!(words.contains("check `k` names its table"), "{words}");
+    }
+    // An index is created once the table has its name again, so its filter
+    // may qualify.
+    let mut filtered = index("a");
+    filtered.filter = Some("t.a > '0'".into());
+    let mut before = table(&[("a", col("text"))]);
+    before.indexes.insert("t_a".into(), filtered.clone());
+    let mut after = before.clone();
+    after.columns["a"] = col("integer");
+    let out = emitted(&[rebuild(&before, &after), retype("a", "text", "integer")]).expect("emits");
+    let mut fresh = crate::tests::Fresh::memory();
+    let c = fresh.connection();
+    c.execute_batch("CREATE TABLE t(a text); CREATE INDEX t_a ON t(a) WHERE t.a > '0';")
+        .unwrap();
+    run(c, &out).expect("runs");
+}
+
+#[test]
+fn an_empty_table_whose_every_column_gives_way_to_a_new_rowid_key_has_no_copy() {
+    let before = table(&[("a", col("text"))]);
+    let mut after = table(&[("id", required("integer"))]);
+    after.primary_key = Some(key("id"));
+    let changes = [
+        rebuild(&before, &after),
+        add_column("id", required("integer")),
+        set_key(None, Some(key("id"))),
+        drop_column("a"),
+    ];
+    let out = emitted(&changes).expect("emits");
+    assert!(
+        out.iter().all(|s| !s.sql.starts_with("INSERT")),
+        "{:?}",
+        sql_text(&out)
+    );
+    let check = out[0].rebuild.as_ref().expect("marked");
+    assert_eq!(check.new_key, Some(NewKey::Unfilled("id".into())));
+    assert_eq!(counted(&changes, PlanMode::Transactional), Ok(out.len()));
+    let mut fresh = crate::tests::Fresh::memory();
+    let c = fresh.connection();
+    c.execute_batch("CREATE TABLE t(a text);").unwrap();
+    run(c, &out).expect("runs");
+    assert_eq!(
+        rows(c, "SELECT name FROM pragma_table_xinfo('t')", &[]),
+        vec![vec!["id"]]
+    );
+
+    // Without a key the rows could not be told from none, so nothing asks the
+    // table to be empty and the rows are copied by their rowids.
+    let plain = table(&[("id", col("integer"))]);
+    let out = emitted(&[
+        rebuild(&before, &plain),
+        add_column("id", col("integer")),
+        drop_column("a"),
+    ])
+    .expect("emits");
+    assert!(out[0].rebuild.as_ref().expect("marked").new_key.is_none());
+    assert!(
+        out[1].sql.contains("(rowid) SELECT rowid FROM"),
+        "{}",
+        out[1].sql
+    );
+}
+
+#[test]
+fn the_count_refuses_what_the_lowering_refuses() {
+    let before = table(&[("a", col("text"))]);
+    let mut after = before.clone();
+    after.columns["a"] = col("integer");
+    let part = retype("a", "text", "integer");
+    let head = rebuild(&before, &after);
+    let sound = [head.clone(), part.clone()];
+    counted(&sound, PlanMode::Transactional).expect("counted");
+    counted(&sound, PlanMode::Staged).expect_err("a staged rebuild");
+    let apart = add_check("t", "k", "a > 0");
+    for changes in [
+        vec![apart.clone(), head.clone(), part.clone()],
+        vec![head, part, rebuild_other(), apart],
+    ] {
+        counted(&changes, PlanMode::Transactional).expect_err("apart from its rebuild");
+    }
+}
+
+/// Each flag a change a rebuild performs can carry: a rebuild writes none of
+/// what it asks for.
+#[test]
+fn a_part_that_asks_for_what_a_rebuild_does_not_write_is_refused() {
+    let before = table(&[("a", required("text"))]);
+
+    let mut after = before.clone();
+    after.columns["a"] = required("integer");
+    let mut plain = retype("a", "text", "integer");
+    let Change::Column(ColumnChange::AlterColumnType {
+        from_nullable,
+        to_nullable,
+        ..
+    }) = &mut plain.change
+    else {
+        panic!("a retype");
+    };
+    (*from_nullable, *to_nullable) = (false, false);
+    let mut external = plain.clone();
+    let Change::Column(ColumnChange::AlterColumnType {
+        through_external_partitions,
+        ..
+    }) = &mut external.change
+    else {
+        panic!("a retype");
+    };
+    *through_external_partitions = true;
+    only_unflagged(&before, &after, plain, external);
+
+    let mut after = before.clone();
+    after.columns["a"] = col("text");
+    let nullability = |through_external_partitions| {
+        PlannedChange::new(Change::Column(ColumnChange::AlterColumnNullability {
+            uid: uid(UidKind::Column, "a"),
+            column: tn("t").column("a"),
+            ty: ty("text"),
+            to_nullable: true,
+            collation: None,
+            through_external_partitions,
+        }))
+    };
+    only_unflagged(&before, &after, nullability(false), nullability(true));
+
+    let mut after = before.clone();
+    after.primary_key = Some(key("a"));
+    let primary = |nonclustered| {
+        let mut planned = set_key(None, Some(key("a")));
+        let Change::Constraint(ConstraintChange::SetPrimaryKey {
+            nonclustered: flag, ..
+        }) = &mut planned.change
+        else {
+            panic!("a key");
+        };
+        *flag = nonclustered;
+        planned
+    };
+    only_unflagged(&before, &after, primary(false), primary(true));
+
+    let unique = UniqueConstraint {
+        columns: vec!["a".into()],
+        filegroup: None,
+        storage_parameters: Default::default(),
+    };
+    let mut after = before.clone();
+    after.unique.insert("u".into(), unique.clone());
+    let add_unique = |clustered| {
+        PlannedChange::new(Change::Constraint(ConstraintChange::AddUnique {
+            table: tn("t"),
+            name: "u".into(),
+            constraint: unique.clone(),
+            clustered,
+        }))
+    };
+    only_unflagged(&before, &after, add_unique(false), add_unique(true));
+
+    let mut after = before.clone();
+    after.indexes.insert("t_a".into(), index("a"));
+    let add_index = |clustered, rehearsal| {
+        PlannedChange::new(Change::Index(IndexChange::AddIndex {
+            table: tn("t"),
+            name: "t_a".into(),
+            index: Box::new(index("a")),
+            clustered,
+            rehearsal,
+        }))
+    };
+    only_unflagged(
+        &before,
+        &after,
+        add_index(false, None),
+        add_index(true, None),
+    );
+    let rehearsed = Some(Box::new(pbps_model::adoption::AdditionRehearsal {
+        partitions: Vec::new(),
+    }));
+    only_unflagged(
+        &before,
+        &after,
+        add_index(false, None),
+        add_index(false, rehearsed),
+    );
+}
+
+fn only_unflagged(before: &Table, after: &Table, plain: PlannedChange, flagged: PlannedChange) {
+    emitted(&[rebuild(before, after), plain]).expect("emits without the flag");
+    let words = refused(&[rebuild(before, after), flagged.clone()]);
+    assert!(words.contains("does not fit"), "{words}: {flagged:?}");
 }

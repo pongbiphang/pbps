@@ -321,17 +321,8 @@ impl Dialect for Sqlite {
         position: usize,
         mode: pbps_model::PlanMode,
     ) -> Result<usize, DialectError> {
-        if emit::table_rebuild::head_of(changes, position).is_some() {
-            return Ok(0);
-        }
-        if matches!(
-            changes[position].change,
-            Change::Table(pbps_model::TableChange::RebuildTable { .. })
-        ) {
-            return emit::emit_at(self, changes, position).map(|statements| statements.len());
-        }
-        let planned = &changes[position];
-        self.statement_count(&planned.change, planned.strategy, mode)
+        self.emitted_at(changes, position, mode)
+            .map(|statements| statements.len())
     }
 }
 
@@ -342,7 +333,8 @@ impl PlanDialect for Sqlite {
     type Plan = dyn pbps_diff::order::PlanView<Self>;
 
     fn emit(&self, plan: &Self::Plan, position: usize) -> Result<Vec<Statement>, DialectError> {
-        self.emit_in(plan, position, pbps_model::PlanMode::Transactional)
+        let changes = &pbps_dialect::PlanPayload::changes(plan).changes;
+        self.emitted_at(changes, position, pbps_model::PlanMode::Transactional)
     }
 
     fn emit_staged(
@@ -350,18 +342,21 @@ impl PlanDialect for Sqlite {
         plan: &Self::Plan,
         position: usize,
     ) -> Result<Vec<Statement>, DialectError> {
-        self.emit_in(plan, position, pbps_model::PlanMode::Staged)
+        let changes = &pbps_dialect::PlanPayload::changes(plan).changes;
+        self.emitted_at(changes, position, pbps_model::PlanMode::Staged)
     }
 }
 
 impl Sqlite {
-    fn emit_in(
+    /// What the change at `position` of a plan emits in `mode`, refusals
+    /// included. The lowering and the count a review shows both come from here,
+    /// so a count is given only for statements that could be emitted.
+    fn emitted_at(
         &self,
-        plan: &<Self as PlanDialect>::Plan,
+        changes: &[pbps_model::PlannedChange],
         position: usize,
         mode: pbps_model::PlanMode,
     ) -> Result<Vec<Statement>, DialectError> {
-        let changes = &pbps_dialect::PlanPayload::changes(plan).changes;
         let planned = &changes[position];
         let rebuild = matches!(
             planned.change,

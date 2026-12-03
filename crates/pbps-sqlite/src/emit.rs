@@ -216,7 +216,6 @@ pub(crate) fn emit_at(dialect: &Sqlite, changes: &[PlannedChange], position: usi
         kept_text(dialect, &statements)?;
         return Ok(statements);
     }
-    table_rebuild::outside(changes, position)?;
     if let Change::Constraint(ConstraintChange::AddForeignKey { table, .. }) = change
         && changes.iter().any(|planned| {
             matches!(&planned.change,
