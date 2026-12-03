@@ -276,7 +276,11 @@ pub fn resolution(scratch: &Connection) -> Result<Resolution, DbError> {
     triggers(scratch, &broken_views, &mut found)?;
     // Every kind of relation: a parent that is a view or a virtual table is
     // there, and the engine has its own words for it.
-    let relations = pragma::tables(scratch)?;
+    // Folded once, as SQLite compares names: every key's parent is looked up.
+    let relations = pragma::tables(scratch)?
+        .iter()
+        .map(|relation| Ok(relation.text(table_list::NAME)?.to_ascii_lowercase()))
+        .collect::<Result<std::collections::BTreeSet<_>, DbError>>()?;
     // Asked table by table: a key the engine cannot check (a parent column that
     // is no key) fails the whole pragma, and one answer for the database would
     // hide a second such table behind the first.
@@ -368,16 +372,13 @@ pub fn resolution(scratch: &Connection) -> Result<Resolution, DbError> {
 
 /// The first of a table's `keys` whose parent is none of `relations`, in the
 /// words the engine has for it when it compiles a write with enforcement on.
-fn missing_parent(keys: &[Record], relations: &[Record]) -> Result<Option<String>, DbError> {
+fn missing_parent(
+    keys: &[Record],
+    relations: &std::collections::BTreeSet<String>,
+) -> Result<Option<String>, DbError> {
     for key in keys {
         let parent = key.text(foreign_key_list::TABLE)?;
-        let mut there = false;
-        for relation in relations {
-            there |= relation
-                .text(table_list::NAME)?
-                .eq_ignore_ascii_case(parent);
-        }
-        if !there {
+        if !relations.contains(&parent.to_ascii_lowercase()) {
             return Ok(Some(format!("no such table: main.{parent}")));
         }
     }

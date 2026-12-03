@@ -36,7 +36,7 @@ pub mod inventory;
 mod tests;
 pub(crate) mod text;
 
-pub(crate) use assemble::{assemble, assemble_with_left_out};
+pub(crate) use assemble::{assemble, assemble_with_left_out, joined};
 use facts::Facts;
 
 use crate::pragma::{self, database_list, table_list};

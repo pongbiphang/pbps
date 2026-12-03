@@ -53,7 +53,11 @@ fn each_feature_the_model_cannot_hold_is_named_with_its_object() {
         ),
         (
             own("CREATE TABLE t(a integer PRIMARY KEY, b text) WITHOUT ROWID"),
-            vec![(table(), WithoutRowid)],
+            // Written again without the words, the key would be the rowid.
+            vec![
+                (table(), WithoutRowid),
+                (constraint("primary key", None, "a"), RowidAlias),
+            ],
         ),
         (
             own("CREATE TABLE t(id integer PRIMARY KEY AUTOINCREMENT)"),
@@ -112,6 +116,16 @@ fn each_feature_the_model_cannot_hold_is_named_with_its_object() {
                 QualifiedCheck,
             )],
         ),
+        // The engine keeps the white space of a quoted type name, and a key
+        // over it is not the rowid; the reader reads the word alone.
+        (
+            own("CREATE TABLE t(a \" integer \" CONSTRAINT k PRIMARY KEY)"),
+            vec![(constraint("primary key", Some("k"), "a"), RowidAlias)],
+        ),
+        (
+            own("CREATE TABLE t(a integer\u{a0}, PRIMARY KEY (a))"),
+            vec![(constraint("primary key", None, "a"), RowidAlias)],
+        ),
     ];
     for (sql, expected) in cases {
         let expected: Vec<Unrestatable> = expected
@@ -125,7 +139,7 @@ fn each_feature_the_model_cannot_hold_is_named_with_its_object() {
 
 #[test]
 fn a_constraint_the_reader_leaves_out_is_named() {
-    let cases: [(&str, &str, Option<&str>, &[&str]); 4] = [
+    let cases: [(&str, &str, Option<&str>, &[&str]); 6] = [
         (
             "CREATE TABLE p(a integer); \
              CREATE TABLE t(x integer, CONSTRAINT f FOREIGN KEY (x) REFERENCES p)",
@@ -153,6 +167,19 @@ fn a_constraint_the_reader_leaves_out_is_named() {
             None,
             &["a", "b"],
         ),
+        // A key compares by its column's collation, which is not read.
+        (
+            "CREATE TABLE t(a text COLLATE NOCASE CONSTRAINT u UNIQUE)",
+            "unique constraint",
+            Some("u"),
+            &["a"],
+        ),
+        (
+            "CREATE TABLE t(a text COLLATE NOCASE PRIMARY KEY)",
+            "primary key",
+            None,
+            &["a"],
+        ),
     ];
     for (sql, kind, name, on) in cases {
         let left_out: Vec<Object> = asked(&mut database(sql), "t")
@@ -178,6 +205,35 @@ fn a_table_the_reader_does_not_read_is_named_whole() {
         assert!(matches!(found[0].reason, Reason::NotRead(_)), "{sql}");
         // Another table's trouble is not this one's.
         assert_eq!(asked(&mut db, "plain"), [], "{sql}");
+    }
+}
+
+#[test]
+fn a_table_under_a_rename_s_intermediate_name_is_there_and_not_read() {
+    let mut db = database("CREATE TABLE __pbps_rename_u1(a integer)");
+    let found = asked(&mut db, "__PBPS_RENAME_U1");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(
+        found[0].object,
+        Object::Table("__pbps_rename_u1".to_owned())
+    );
+    assert!(matches!(found[0].reason, Reason::NotRead(_)), "{found:?}");
+    let absent = unrestatable(db.connection(), "__pbps_rename_u2").expect("reads");
+    assert_eq!(absent, None);
+}
+
+#[test]
+fn a_key_that_is_the_rowid_or_never_was_is_not_reported() {
+    for sql in [
+        "CREATE TABLE t(a \"integer\" PRIMARY KEY)",
+        "CREATE TABLE t(a InTeGeR, PRIMARY KEY (a))",
+        "CREATE TABLE t(a int PRIMARY KEY)",
+        "CREATE TABLE t(a \" int \" PRIMARY KEY)",
+        "CREATE TABLE t(a integer(5) PRIMARY KEY)",
+        "CREATE TABLE t(a integer, b integer, PRIMARY KEY (a, b))",
+        "CREATE TABLE t(a \" integer \" UNIQUE)",
+    ] {
+        assert_eq!(asked(&mut database(sql), "t"), [], "{sql}");
     }
 }
 

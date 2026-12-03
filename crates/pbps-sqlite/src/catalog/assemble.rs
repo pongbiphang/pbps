@@ -462,6 +462,14 @@ fn build(
                     label(c)
                 ),
             );
+            let kind = if matches!(c.kind, Kind::PrimaryKey { .. }) {
+                "primary key"
+            } else {
+                "unique constraint"
+            };
+            let why = "it is over a column with a collation".to_owned();
+            let (given, on) = (c.name.as_deref(), columns.join(", "));
+            dropped.push(lost_constraint(name, kind, given, on, why));
         }
     }
     let unnamed = synthetic(p, by_name);
@@ -721,7 +729,7 @@ fn lost_constraint(
     (table.to_owned(), Unrestatable { object, reason })
 }
 
-fn joined(columns: &[ColumnName]) -> String {
+pub(crate) fn joined(columns: &[ColumnName]) -> String {
     let columns: Vec<&str> = columns.iter().map(ColumnName::raw).collect();
     columns.join(", ")
 }
@@ -835,6 +843,7 @@ pub(crate) fn assemble_with_left_out(raw: &RawCatalog) -> (Pulled, Dropped) {
              renamed to its own name in another case, which a plan never leaves behind; it is not read",
             Escaped(name)
         ));
+        dropped.push(unread(name, "it has a name this tool keeps for a rename"));
     }
     let mut readable: BTreeMap<&str, Parsed<'_>> = BTreeMap::new();
     for t in &raw.tables {

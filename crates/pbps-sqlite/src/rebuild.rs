@@ -7,10 +7,12 @@
 
 use pbps_db::DbError;
 use pbps_db::sqlite::Connection;
+use pbps_model::{Table, TableName};
 
+use crate::catalog::facts::Facts;
 use crate::catalog::text::{self, Kind, Marker, Place, TableText, Target};
-use crate::catalog::{assemble_with_left_out, read_raw};
-use crate::ident;
+use crate::catalog::{assemble_with_left_out, joined, read_raw};
+use crate::{ident, types};
 
 /// Something of a table that a rebuild could not write again, and why. Names
 /// are as the file has them, unescaped.
@@ -60,6 +62,10 @@ pub enum Reason {
     /// A name on a `NOT NULL`, `NULL` or `DEFAULT`, which the model holds none
     /// of.
     ColumnConstraintName,
+    /// A primary key that is not the table's rowid in the file and would be
+    /// once written again: the reader trims white space that SQLite keeps in
+    /// a type name (`" integer "`), and writes no `WITHOUT ROWID`.
+    RowidAlias,
     /// The reader left the constraint out; its reason.
     LeftOut(String),
     /// The reader does not read the table at all; its reason.
@@ -67,7 +73,7 @@ pub enum Reason {
 }
 
 /// What of the table `table` of `main` a rebuild could not restate, from the
-/// stored text and the reader's own decisions. Three answers: an error where
+/// stored text, the engine's indexes and the reader's own decisions. Three answers: an error where
 /// the database cannot be read, `None` where it holds no such table (the
 /// ledger's tables and views are not tables here), and a list, empty for a
 /// table that can be written again whole.
@@ -86,12 +92,13 @@ pub fn unrestatable(c: &Connection, table: &str) -> Result<Option<Vec<Unrestatab
     let Some(name) = stored.map(|t| t.name.as_str()).or_else(|| {
         raw.virtuals
             .iter()
+            .chain(&raw.intermediates)
             .map(String::as_str)
             .find(|name| ident::same(name, table))
     }) else {
         return Ok(None);
     };
-    let left_out = assemble_with_left_out(&raw).1;
+    let (pulled, left_out) = assemble_with_left_out(&raw);
     let mut found = Vec::new();
     // A table whose text cannot be tokenised is one the reader refused, and
     // says so below.
@@ -106,7 +113,34 @@ pub fn unrestatable(c: &Connection, table: &str) -> Result<Option<Vec<Unrestatab
             .filter(|(of, _)| ident::same(of, name))
             .map(|(_, lost)| lost),
     );
+    if let Some(stored) = stored
+        && let Some(read) = pulled
+            .schema
+            .tables
+            .get(&TableName::new("main", &stored.name))
+    {
+        found.extend(rowid_moved(&stored.facts, read));
+    }
     Ok(Some(found))
+}
+
+/// The key of `read`, what the reader holds, where it would be the rowid and
+/// the stored one is not, or the other way round. A key the reader left out is
+/// named for that already.
+fn rowid_moved(facts: &Facts, read: &Table) -> Option<Unrestatable> {
+    let key = read.primary_key.as_ref()?;
+    let written = matches!(&key.columns[..], [only]
+        if read.columns.get(only).is_some_and(|c| types::rowid_alias(&c.ty)));
+    // Every primary key but the rowid has an index of its own.
+    let stored = !facts.indexes.iter().any(|index| index.origin == "pk");
+    (written != stored).then(|| Unrestatable {
+        object: Object::Constraint {
+            kind: "primary key",
+            name: key.name.as_ref().map(|name| name.raw().to_owned()),
+            on: joined(&key.columns),
+        },
+        reason: Reason::RowidAlias,
+    })
 }
 
 /// What the text itself shows: each marker, and each constraint of `table` that
