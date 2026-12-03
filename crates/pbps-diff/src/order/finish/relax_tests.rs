@@ -1,0 +1,646 @@
+use pbps_model::operation::{
+    Binding, BindingRead, Effects, Facet, ForeignKeyBinding, Grantee, Incarnation, Lifetime,
+    ModuleEdits, ObjectKey, Operations, PlanOwners, Recorded, Requirement, Resource, RowSide,
+    Snapshot, Version, base_table_named,
+    symbolic::{Clause, Fact},
+};
+use pbps_model::plan_names::PlanNames;
+use pbps_model::resolver::OrderReason;
+use pbps_model::{ChangeSet, GrantTarget, IdsFile, ModuleDeps, RowKey, Schema, TableName};
+
+use super::super::tests::{Stated, views};
+use super::super::{FinishedPlan, Stage};
+use super::*;
+
+fn module(name: &str) -> ObjectKey {
+    ObjectKey::Module(name.parse().unwrap())
+}
+
+fn version(object: &ObjectKey, incarnation: Incarnation) -> Version {
+    Version {
+        object: object.clone(),
+        facet: Facet::Definition,
+        incarnation,
+    }
+}
+
+/// Naming an object in a fact is what lets its writers' ids give way.
+fn names(object: &ObjectKey) -> Lifetime {
+    Lifetime::Starts(Version {
+        facet: Facet::Shape,
+        ..version(object, Incarnation::Final)
+    })
+}
+
+fn stating(facts: impl IntoIterator<Item = Lifetime>) -> Effects {
+    Effects {
+        lifetimes: facts.into_iter().collect(),
+        ..Default::default()
+    }
+}
+
+fn writes(object: &ObjectKey, facts: impl IntoIterator<Item = Lifetime>) -> Effects {
+    Effects {
+        rewrites: vec![Resource::Object(object.clone(), Incarnation::Final)],
+        ..stating(facts)
+    }
+}
+
+fn ends(objects: &[&ObjectKey]) -> Effects {
+    Effects {
+        removes: objects
+            .iter()
+            .map(|&object| Resource::Object(object.clone(), Incarnation::Base))
+            .collect(),
+        ..Default::default()
+    }
+}
+
+fn stated(steps: Vec<(&'static str, Effects)>) -> Stated {
+    Stated {
+        steps,
+        ..Default::default()
+    }
+}
+
+fn behind(
+    dialect: &Stated,
+    given: &[&str],
+    fences: &[Fence],
+) -> Result<FinishedPlan<Stated>, FinishError> {
+    dialect.finish_behind(given, Some(&Default::default()), fences)
+}
+
+fn finish(dialect: &Stated, given: &[&str]) -> Result<ChangeSet, FinishError> {
+    dialect.finish(given, Some(&Default::default()))
+}
+
+fn resolver(before: usize, after: usize) -> Fence {
+    Fence::Leg {
+        name: "the resolver's retained order",
+        before,
+        after,
+        reason: OrderReason::Binding,
+    }
+}
+
+fn refused_circle(result: Result<ChangeSet, FinishError>) -> String {
+    let error = result.expect_err("no order satisfies these steps");
+    assert!(matches!(error, FinishError::Cycle(_)), "{error}");
+    error.to_string()
+}
+
+fn table(uid: &str) -> Recorded {
+    let name: TableName = "app.one".parse().unwrap();
+    let mut ids = IdsFile::default();
+    ids.tables.insert(uid.parse().unwrap(), name.clone());
+    let schema = Schema {
+        tables: [(name.clone(), Default::default())].into(),
+        ..Default::default()
+    };
+    let snapshot = Snapshot {
+        schema: &schema,
+        ids: &ids,
+    };
+    let owners = PlanOwners::new(PlanNames::of(&[], &ids).unwrap(), &ids, &ids);
+    let found = base_table_named(&owners, snapshot, &name).unwrap().unwrap();
+    let ObjectKey::Table(recorded) = found.table_key() else {
+        unreachable!()
+    };
+    recorded
+}
+
+/// `start` makes a version `end` ends, `plain` states nothing, and all three
+/// write the object.
+fn three_writers(written: &ObjectKey) -> Vec<(&'static str, Effects)> {
+    let made = version(&module("app.provider"), Incarnation::Final);
+    vec![
+        ("end", writes(written, [Lifetime::Ends(made.clone())])),
+        ("plain", writes(written, [])),
+        ("start", writes(written, [Lifetime::Starts(made)])),
+    ]
+}
+
+#[test]
+fn three_writers_follow_legs_against_their_ids() {
+    let given = ["end", "plain", "start"];
+    let named = stated(three_writers(&module("app.provider")));
+    // `start, end, plain` replays too: the fewest changes in id order wins.
+    assert_eq!(
+        finish(&named, &given).unwrap(),
+        views(&["plain", "start", "end"])
+    );
+    // No fact names what these write, so their ids stand.
+    let unnamed = stated(three_writers(&module("app.unnamed")));
+    refused_circle(finish(&unnamed, &given));
+}
+
+#[test]
+fn a_standing_binding_is_released_then_reinstalled_against_the_ids() {
+    let binding = Binding {
+        consumer: version(&module("app.reader"), Incarnation::Base),
+        input: version(&module("app.input"), Incarnation::Base),
+    };
+    let opening = [(
+        binding.consumer.clone(),
+        Ok(BindingRead::Observed([binding.clone()].into())),
+    )]
+    .into();
+    let dialect = |written: &ObjectKey| {
+        let writer = |fact| Effects {
+            rewrites: vec![Resource::Object(written.clone(), Incarnation::Base)],
+            ..stating([fact])
+        };
+        stated(vec![
+            ("install", writer(Lifetime::Binds(binding.clone()))),
+            ("release", writer(Lifetime::Unbinds(binding.clone()))),
+        ])
+    };
+    let consumer = dialect(&binding.consumer.object);
+    let done = consumer.finish(&["install", "release"], Some(&opening));
+    assert_eq!(done.unwrap(), views(&["release", "install"]));
+    // The search judges every candidate by the one read.
+    assert_eq!(consumer.reads.load(std::sync::atomic::Ordering::Relaxed), 1);
+    let other = dialect(&module("app.unnamed"));
+    refused_circle(other.finish(&["install", "release"], Some(&opening)));
+}
+
+#[test]
+fn column_order_never_relaxes() {
+    let owner = table("t_aaaaaa");
+    // Both steps write `resource`, and a lifetime leg asks for them backwards.
+    let result = |resource: Resource| {
+        let made = version(resource.key(), Incarnation::Final);
+        let writer = |fact| Effects {
+            rewrites: vec![resource.clone()],
+            ..stating([fact])
+        };
+        let dialect = stated(vec![
+            ("first", writer(Lifetime::Needs(made.clone()))),
+            ("second", writer(Lifetime::Starts(made))),
+        ]);
+        finish(&dialect, &["first", "second"])
+    };
+    let object = |key| Resource::Object(key, Incarnation::Final);
+    for kept in [
+        object(ObjectKey::ColumnOrder(owner.clone())),
+        object(ObjectKey::Row {
+            table: owner.clone(),
+            key: RowKey("1".into()),
+        }),
+        object(ObjectKey::Rows {
+            table: owner.clone(),
+            side: RowSide::Written,
+        }),
+        Resource::Column(ObjectKey::Table(owner.clone())),
+    ] {
+        refused_circle(result(kept));
+    }
+    assert_eq!(
+        result(object(ObjectKey::Table(owner))).unwrap(),
+        views(&["second", "first"])
+    );
+}
+
+#[test]
+fn a_resolver_leg_closes_the_cycle_and_the_writer_order_gives_way() {
+    let object = module("app.provider");
+    let made = version(&object, Incarnation::Final);
+    let dialect = stated(vec![
+        ("a", writes(&object, [])),
+        ("b", writes(&object, [Lifetime::Starts(made.clone())])),
+        ("c", writes(&object, [Lifetime::Needs(made)])),
+    ]);
+    let given = ["a", "b", "c"];
+    let done = behind(&dialect, &given, &[resolver(2, 0)]).unwrap();
+    assert_eq!(done.changes(), &views(&["b", "c", "a"]));
+    // A fence that repeats a writer pair keeps it: nothing crosses a fence.
+    let error = behind(&dialect, &given, &[resolver(2, 0), resolver(0, 1)])
+        .err()
+        .expect("the fences keep `a` first");
+    assert!(matches!(error, FinishError::FenceBlocked { .. }), "{error}");
+}
+
+#[test]
+fn a_baseline_reader_precedes_every_remover_of_a_relaxed_order() {
+    let input = module("app.input");
+    let made = version(&input, Incarnation::Final);
+    let steps = |reader_waits: bool| {
+        let mut a = ends(&[&input]);
+        a.lifetimes.push(Lifetime::Needs(made.clone()));
+        let mut b = ends(&[&input]);
+        b.lifetimes.push(Lifetime::Starts(made.clone()));
+        let mut r = Effects {
+            requires: vec![Requirement::Is(input.clone(), Incarnation::Base)],
+            ..Default::default()
+        };
+        if reader_waits {
+            r.lifetimes.push(Lifetime::Needs(made.clone()));
+        }
+        stated(vec![("a", a), ("b", b), ("r", r)])
+    };
+    // The legs put `b` first, so the reader may not wait for `a` alone.
+    assert_eq!(
+        finish(&steps(false), &["a", "b", "r"]).unwrap(),
+        views(&["r", "b", "a"])
+    );
+    // A reader that needs what a remover makes has no place before it.
+    refused_circle(finish(&steps(true), &["a", "b", "r"]));
+}
+
+/// `a` and `b` each end `app.input` as it stands, and `c` needs it gone while a
+/// leg asks for `c` before `a`. A `ReleaseGap` also takes `d`, which makes it
+/// again.
+fn two_removers(needs: &Requirement) -> Vec<(&'static str, Effects)> {
+    let input = needs.key().clone();
+    let provider = version(&module("app.provider"), Incarnation::Final);
+    let mut a = ends(&[&input]);
+    a.lifetimes.push(Lifetime::Needs(provider.clone()));
+    let mut c = stating([names(&input), Lifetime::Starts(provider)]);
+    c.requires.push(needs.clone());
+    let mut steps = vec![("a", a), ("b", ends(&[&input])), ("c", c)];
+    if matches!(needs, Requirement::ReleaseGap(_)) {
+        let again = Effects {
+            creates: vec![Resource::Object(input, Incarnation::Final)],
+            ..Default::default()
+        };
+        steps.push(("d", again));
+    }
+    steps
+}
+
+#[test]
+fn another_remover_answers_an_absence_requirement() {
+    let input = module("app.input");
+    for needs in [
+        Requirement::Absent(input.clone()),
+        Requirement::NotBoundTo {
+            surface: input.clone(),
+            target: table("t_aaaaaa"),
+        },
+        Requirement::ReleaseGap(input.clone()),
+    ] {
+        let again = matches!(needs, Requirement::ReleaseGap(_));
+        let order = |first: [&'static str; 3]| {
+            let mut order = first.to_vec();
+            order.extend(again.then_some("d"));
+            order
+        };
+        let given = order(["a", "b", "c"]);
+        let done = finish(&stated(two_removers(&needs)), &given);
+        assert_eq!(done.unwrap(), views(&order(["b", "c", "a"])), "{needs:?}");
+
+        // With no second remover the requirement keeps the first.
+        let mut alone = two_removers(&needs);
+        alone[1].1 = Effects::default();
+        refused_circle(finish(&stated(alone), &given));
+
+        // With no lifetime fact the lowest id is simply required.
+        let mut silent = two_removers(&needs);
+        silent.iter_mut().for_each(|step| step.1.lifetimes.clear());
+        let silent = finish(&stated(silent), &order(["c", "a", "b"]));
+        assert_eq!(silent.unwrap(), views(&order(["a", "c", "b"])), "{needs:?}");
+    }
+}
+
+#[test]
+fn a_symbolic_writer_chain_is_never_relaxed() {
+    let mut steps = three_writers(&module("app.provider"));
+    // A requirement that is met adds no order, only the symbolic effect.
+    steps[1].1.symbolic.push(Clause::Require(Fact::Known(())));
+    let given = ["end", "plain", "start"];
+    let message = refused_circle(finish(&stated(steps.clone()), &given));
+    assert!(message.contains("wait on one another"), "{message}");
+    steps[1].1.symbolic.clear();
+    assert!(finish(&stated(steps), &given).is_ok());
+}
+
+/// `c` needs `app.input` gone and `a` needs what `c` starts; `a` and `b` end
+/// it. `b` needs `app.reader` gone; `a` and `x` end that. Only `x, b, c, a`
+/// runs. `reader_named` says whether any fact names `app.reader`.
+fn shared_removers(reader_named: bool) -> Vec<(&'static str, Effects)> {
+    let input = module("app.input");
+    let reader = module("app.reader");
+    let gate = module("app.gate");
+    let started = version(&input, Incarnation::Final);
+    let mut c = stating([Lifetime::Starts(started.clone())]);
+    c.requires.push(Requirement::Absent(input.clone()));
+    c.creates
+        .push(Resource::Object(gate.clone(), Incarnation::Final));
+    let mut b = ends(&[&input]);
+    b.requires.push(Requirement::Absent(reader.clone()));
+    if reader_named {
+        b.lifetimes.push(names(&reader));
+    }
+    let mut a = ends(&[&input, &reader]);
+    a.requires.push(Requirement::Exists(gate));
+    a.lifetimes.push(Lifetime::Needs(started));
+    vec![("c", c), ("b", b), ("a", a), ("x", ends(&[&reader]))]
+}
+
+#[test]
+fn two_needs_that_share_removers_find_one_order() {
+    let valid = views(&["x", "b", "c", "a"]);
+    for given in [["c", "b", "a", "x"], ["a", "b", "c", "x"]] {
+        let done = finish(&stated(shared_removers(true)), &given);
+        assert_eq!(done.unwrap(), valid, "{given:?}");
+        // Without a fact naming it, `app.reader` keeps its lowest remover.
+        refused_circle(finish(&stated(shared_removers(false)), &given));
+    }
+}
+
+#[test]
+fn a_declared_circle_is_never_relaxed() {
+    let object = module("app.provider");
+    let made = version(&object, Incarnation::Final);
+    let dialect = |declared: ModuleDeps| Stated {
+        steps: vec![
+            ("a", writes(&object, [Lifetime::Needs(made.clone())])),
+            ("b", writes(&object, [Lifetime::Starts(made.clone())])),
+        ],
+        declared,
+        ..Default::default()
+    };
+    let b_follows_a = ModuleDeps::from([(
+        "app.b".parse().unwrap(),
+        ["app.a".parse().unwrap()].into_iter().collect(),
+    )]);
+    let message = refused_circle(finish(&dialect(b_follows_a), &["a", "b"]));
+    assert!(message.contains("declares a dependency"), "{message}");
+    assert_eq!(
+        finish(&dialect(Default::default()), &["a", "b"]).unwrap(),
+        views(&["b", "a"])
+    );
+}
+
+#[test]
+fn every_remover_behind_a_fence_is_refused() {
+    // Whether a grant stands is unknown to the baseline, so only the edge from
+    // a remover keeps the requirement.
+    let grant = ObjectKey::Grant {
+        grantee: Grantee::Public,
+        target: GrantTarget::Schema("app".into()),
+    };
+    let started = version(&module("app.provider"), Incarnation::Final);
+    let mut c = stating([Lifetime::Starts(started.clone()), names(&grant)]);
+    c.requires.push(Requirement::Absent(grant.clone()));
+    let dialect = stated(vec![
+        ("c", c),
+        ("e", stating([Lifetime::Needs(started)])),
+        ("a", ends(&[&grant])),
+        ("b", ends(&[&grant])),
+    ]);
+    let given = ["c", "e", "a", "b"];
+    let error = behind(&dialect, &given, &[resolver(1, 2), resolver(1, 3)])
+        .err()
+        .expect("neither remover may run first");
+    assert!(matches!(error, FinishError::FenceBlocked { .. }), "{error}");
+    // With one remover free, it answers.
+    let done = behind(&dialect, &given, &[resolver(1, 2)]).unwrap();
+    assert_eq!(done.changes(), &views(&["b", "c", "e", "a"]));
+}
+
+#[test]
+fn a_relaxation_never_crosses_a_region() {
+    let object = module("app.provider");
+    let made = version(&object, Incarnation::Final);
+    let dialect = stated(vec![
+        ("a", writes(&object, [Lifetime::Needs(made.clone())])),
+        ("b", writes(&object, [Lifetime::Starts(made)])),
+    ]);
+    let region = Fence::Region {
+        name: "a checked region",
+        positions: vec![0, 1],
+    };
+    let error = behind(&dialect, &["a", "b"], &[region])
+        .err()
+        .expect("the region keeps `a` first");
+    assert!(matches!(error, FinishError::Cycle(_)), "{error}");
+    let done = behind(&dialect, &["a", "b"], &[]).unwrap();
+    assert_eq!(done.changes(), &views(&["b", "a"]));
+}
+
+#[test]
+fn a_removers_eligibility_comes_from_its_incarnation() {
+    let input = module("app.input");
+    let steps = |incarnation| {
+        let provider = version(&module("app.provider"), Incarnation::Final);
+        let mut first = ends(&[&input]);
+        first.lifetimes.push(Lifetime::Needs(provider.clone()));
+        let restore = Effects {
+            creates: vec![Resource::Object(input.clone(), Incarnation::Final)],
+            ..Default::default()
+        };
+        let second = Effects {
+            removes: vec![Resource::Object(input.clone(), incarnation)],
+            ..Default::default()
+        };
+        let mut consumer = stating([names(&input), Lifetime::Starts(provider)]);
+        consumer.requires.push(Requirement::Absent(input.clone()));
+        stated(vec![
+            ("remove_a", first),
+            ("restore", restore),
+            ("remove_b", second),
+            ("consumer", consumer),
+        ])
+    };
+    let given = ["remove_a", "restore", "remove_b", "consumer"];
+    // It comes after the restore, and still states the opening instance.
+    assert_eq!(
+        finish(&steps(Incarnation::Base), &given).unwrap(),
+        views(&["remove_b", "consumer", "remove_a", "restore"])
+    );
+    // A remover of the plan's own instance answers nothing here.
+    refused_circle(finish(&steps(Incarnation::Final), &given));
+}
+
+#[test]
+fn each_requirement_keeps_its_own_remover() {
+    let surface = module("app.input");
+    let (one, two) = (table("t_aaaaaa"), table("t_aaaaab"));
+    let provider = version(&module("app.provider"), Incarnation::Final);
+    let removes = |target: &Recorded| {
+        let mut fx = ends(&[&surface]);
+        fx.bindings.push(ForeignKeyBinding {
+            surface: surface.clone(),
+            incarnation: Incarnation::Base,
+            target: target.clone(),
+        });
+        fx
+    };
+    let mut first = removes(&one);
+    first.lifetimes.push(Lifetime::Needs(provider.clone()));
+    let mut consumer = stating([names(&surface), Lifetime::Starts(provider)]);
+    consumer.requires = [&one, &two]
+        .map(|target| Requirement::NotBoundTo {
+            surface: surface.clone(),
+            target: target.clone(),
+        })
+        .into();
+    let dialect = stated(vec![
+        ("r1", first),
+        ("r2", removes(&two)),
+        ("r3", removes(&one)),
+        ("c", consumer),
+    ]);
+    let given = ["r1", "r2", "r3", "c"];
+    let done = behind(&dialect, &given, &[]).unwrap();
+    assert_eq!(done.changes(), &views(&["r2", "r3", "c", "r1"]));
+    // One remover for each target is sealed ahead of the step that needs both.
+    let into_consumer: Vec<usize> = done
+        .proof()
+        .edges()
+        .iter()
+        .filter(|edge| edge.after == 2)
+        .map(|edge| edge.before)
+        .collect();
+    assert_eq!(into_consumer, [0, 1]);
+    // `r2` is the only remover for the second target.
+    let error = behind(&dialect, &given, &[resolver(3, 1)])
+        .err()
+        .expect("the second requirement has no remover left");
+    assert!(matches!(error, FinishError::Cycle(_)), "{error}");
+}
+
+#[test]
+fn a_relaxed_pair_is_not_sealed_into_the_proof() {
+    let object = module("app.provider");
+    let made = version(&object, Incarnation::Final);
+    let dialect = stated(vec![
+        ("first", writes(&object, [Lifetime::Needs(made.clone())])),
+        ("second", writes(&object, [Lifetime::Starts(made)])),
+        ("third", writes(&object, [])),
+    ]);
+    let done = behind(&dialect, &["first", "second", "third"], &[]).unwrap();
+    assert_eq!(done.changes(), &views(&["second", "first", "third"]));
+    let sealed: Vec<(usize, usize, OrderReason)> = done
+        .proof()
+        .edges()
+        .iter()
+        .map(|edge| (edge.before, edge.after, edge.reason))
+        .collect();
+    // The leg, the writer pair that stands and the pair that bridges the one
+    // given up; nothing between `first` and `second` but the leg.
+    assert_eq!(
+        sealed,
+        [
+            (0, 1, OrderReason::Binding),
+            (0, 2, OrderReason::Identity),
+            (1, 2, OrderReason::Identity),
+        ]
+    );
+}
+
+/// `app.a` to `app.j` write the object, a leg asks for the last before the
+/// first, and both of those write a value, which keeps them in id order.
+fn chain_of_writers(writers: &[&'static str]) -> Stated {
+    let object = module("app.provider");
+    let made = version(&object, Incarnation::Final);
+    let mut steps: Vec<_> = writers
+        .iter()
+        .map(|&name| (name, writes(&object, [])))
+        .collect();
+    let last = steps.len() - 1;
+    steps[0].1.lifetimes.push(Lifetime::Needs(made.clone()));
+    steps[last].1.lifetimes.push(Lifetime::Starts(made));
+    for at in [0, last] {
+        steps[at].1.rewrites.push(Resource::Column(object.clone()));
+    }
+    stated(steps)
+}
+
+#[test]
+fn the_search_budget_names_itself() {
+    let many = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"];
+    let error =
+        finish(&chain_of_writers(&many), &many).expect_err("a value write stands against the leg");
+    assert!(matches!(error, FinishError::Search(..)), "{error}");
+    let message = error.to_string();
+    for text in ["wait on one another", "stopped after 256 candidates"] {
+        assert!(message.contains(text), "{message}");
+    }
+    // A space the search can finish ends in the first refusal alone.
+    let few = ["a", "b", "c"];
+    let message = refused_circle(finish(&chain_of_writers(&few), &few));
+    assert!(!message.contains("candidates"), "{message}");
+}
+
+#[test]
+fn a_conflict_without_a_lifetime_leg_is_never_relaxed() {
+    let object = module("app.provider");
+    let made = version(&object, Incarnation::Final);
+    let result = |facts: bool| {
+        let mut steps = vec![
+            ("a", writes(&object, [])),
+            ("b", writes(&object, [])),
+            ("p", stating([Lifetime::Starts(made.clone())])),
+            ("q", stating([Lifetime::Needs(made.clone())])),
+        ];
+        if !facts {
+            steps.iter_mut().for_each(|step| step.1.lifetimes.clear());
+        }
+        let dialect = Stated {
+            steps,
+            declared: ModuleDeps::from([(
+                "app.a".parse().unwrap(),
+                ["app.b".parse().unwrap()].into_iter().collect(),
+            )]),
+            ..Default::default()
+        };
+        refused_circle(finish(&dialect, &["a", "b", "p", "q"]))
+    };
+    // The leg elsewhere names the object, yet the circle holds none, so the
+    // refusal is the one a plan without facts gets.
+    assert_eq!(result(true), result(false));
+}
+
+#[test]
+fn the_kept_edge_assertion_sees_a_swapped_value_write() {
+    let object = module("app.provider");
+    let resource = Resource::Object(object.clone(), Incarnation::Final);
+    let value = Resource::Column(object.clone());
+    let operations = Operations::of_plan(&views(&["a", "b"]).changes, ModuleEdits::InPlace);
+    let effects = [stating([names(&object)]), Effects::default()];
+    let writer_pair = |resource: &Resource| Edge {
+        before: 0,
+        after: 1,
+        source: Source::Effect,
+        because: Because::WriteWrite(resource.clone()),
+    };
+    let made = |edges: &[&Resource]| {
+        Relaxation::new(
+            Schedule::new(2),
+            edges.iter().map(|&r| writer_pair(r)).collect(),
+            operations.as_slice(),
+            &effects,
+            Stage::Final,
+        )
+    };
+    let given_up = Candidate {
+        pairs: [(resource.clone(), 0, 1)].into(),
+        ..Default::default()
+    };
+    assert!(made(&[&resource]).keeps(&given_up, &[1, 0]));
+    assert!(!made(&[&resource, &value]).keeps(&given_up, &[1, 0]));
+    assert!(made(&[&resource, &value]).keeps(&given_up, &[0, 1]));
+    // Nothing given up, every edge is held.
+    assert!(!made(&[&resource]).keeps(&Candidate::default(), &[1, 0]));
+}
+
+#[test]
+fn a_step_the_refused_order_moved_is_not_chained_by_the_candidate() {
+    let chained = |refused: &Schedule| {
+        let mut candidate = Schedule::new(4);
+        super::super::repair::retain_other_steps(&mut candidate, 4, refused.constraints());
+        candidate
+            .constraints()
+            .iter()
+            .map(|edge| (edge.before, edge.after))
+            .collect::<Vec<_>>()
+    };
+    let mut refused = Schedule::new(4);
+    refused.edge(1, 0, Source::Effect, OrderReason::Identity);
+    assert_eq!(chained(&refused), [(2, 3)]);
+    // Without the refused order, the pair would be sealed as it came.
+    assert_eq!(chained(&Schedule::new(4)), [(0, 1), (1, 2), (2, 3)]);
+}

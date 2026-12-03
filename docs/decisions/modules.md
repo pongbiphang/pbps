@@ -2739,6 +2739,8 @@ Unqueried, absent, observed-empty and failed are four answers, never one. The pr
 
 The by-id writer order stays mandatory. A lifetime leg against it is refused by name. Relaxing it is designed in #3250.
 
+*Amended by [DEC-3250.1](#dec-3250-1): the final repair alone may relax that order and the lowest-id remover, under the final check's unchanged judgement.*
+
 Three limits stand:
 
 - A pass that copies only some of a schedule's constraints does not carry the hints, so the final check must repair that order or refuse it by name.
@@ -2757,3 +2759,31 @@ Rejected:
 - Scoping an unread consumer by the table its own key names. A foreign key's inputs lie on another table.
 
 Pinned by `order::lifetime::tests` (legs as hints, no refusal before the replay, same-name replacement, producer scope, conflicting reads, absent versus empty, absence per incarnation, release and restore, duplicate boundaries, writer order against a leg), the `order::finish` tests of the observer, the single read, supplied evidence and repaired chains, `a_rebuild_reads_opening_bindings_before_certifying_a_retirement` and `final_stage_preserves_order_ids_and_bytes_without_lifetime_facts`.
+
+<a id="dec-3250-1"></a>
+
+**DEC-3250.1. Only the final repair relaxes a by-id order, and the unchanged final check judges the result (#3250).** A lifetime leg can need two writers of one object to run against their ids, or a requirement to be answered by another remover than the lowest. This amends DEC-2993.13's sentence "The by-id writer order stays mandatory. A lifetime leg against it is refused by name.": every pass still keeps that order, and so does the final stage unless it would refuse.
+
+When the repair stops at a circle that holds a lifetime leg, it may change two kinds of item among the circle's edges, only on an object a lifetime fact names:
+
+- the order of two writers of one instance. Every other pair of writers stays, so the neighbours are bridged;
+- which remover answers one requirement (`Absent`, `ReleaseGap`, `NotBoundTo`). It is replaced by one that states the same incarnation and passes the same target filter. It is never just dropped.
+
+Where such an object's writers or removers change, what read it before the lowest-id remover reads it before every remover. Rows, row sets, column order, value writes and column resources never relax, and neither does a pair any other edge orders.
+
+Each candidate is settled by the ordinary repair behind the same fences. What settles must run every edge it did not give up forward, and must then pass the same final check, on the same single opening read. The first half is needed because the check takes ids from positions and cannot see two value writes that changed places. The search is breadth-first and deterministic, and settles at most 256 candidates. When none is left the first refusal stands unchanged; when the budget runs out the refusal says so. The proof holds the bridges and the chosen removers, never an order that was given up. A plan with no lifetime facts has no legs and reaches none of this.
+
+The maintainer's four decisions (2026-12-03):
+
+1. A plan with symbolic writer chains or membership boundaries is not relaxed, so its refusal stands. The chains are bound from the by-id order before the repair; rebinding them on a relaxed order is #3275.
+2. The rebuild route is not relaxed. It has no repair stage; it is in #3275 too, to be measured first with the producer.
+3. A relaxation never crosses a fence. A resolver fence that repeats a by-id writer pair keeps that order.
+4. Among the orders the check accepts, the one with the fewest changes wins, and ties break in id order. The check cannot tell whose content should be left standing, so every producer must state a fact on each writer whose place matters.
+
+Rejected:
+
+- Soft writer edges or any-remover pins that every pass understands. #3181 tried this over several review rounds: each pass decided alone with partial knowledge, and the passes disagreed, once accepting a plan whose removers were all fenced out.
+- Relaxing only between writers that both state facts. It refuses a valid order in which one writer states nothing.
+- A second, weaker check for candidates. Nothing may be accepted that the judge did not replay.
+
+Pinned by `order::finish::relax::tests`, `a_lifetime_leg_reverses_object_writers_but_never_value_writers`, `a_release_and_install_read_reorder_object_writers_but_never_value_writers`, `a_rebuild_refuses_a_writer_order_against_its_ids` and `final_stage_preserves_order_ids_and_bytes_without_lifetime_facts`.

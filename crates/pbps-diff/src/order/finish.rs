@@ -12,6 +12,8 @@ use pbps_model::{Change, ChangeSet, Finding, ModuleDeps, PlanMode, Text};
 use std::collections::BTreeSet;
 
 pub use super::plan::{Standalone, StandaloneScheduled};
+#[path = "finish/relax.rs"]
+mod relax;
 #[path = "finish/repair.rs"]
 mod repair;
 use super::schedule::{Constraint, Schedule};
@@ -103,6 +105,10 @@ pub enum FinishError {
     },
     #[error("final order cannot satisfy a binding: {0}")]
     Lifetime(String),
+    /// The search for another writer order ran out of its budget. It carries
+    /// what was refused first.
+    #[error("{0}; the search for another writer order stopped after {1} candidates")]
+    Search(Box<FinishError>, usize),
     #[error("{0}")]
     PendingExpansion(String),
     #[error("{0}")]
@@ -318,7 +324,11 @@ fn settle<S: Clone>(
     }
     // One value for both checks: the second must not read again.
     let mut evidence = lifetime::OpeningEvidence::new(catalog.opening);
-    let Some((schedule, legs)) = check(
+    let Some(Repairable {
+        schedule,
+        legs,
+        relaxation,
+    }) = check(
         &plan,
         inputs,
         dialect,
@@ -331,27 +341,80 @@ fn settle<S: Clone>(
     else {
         return Ok(plan);
     };
-    let mut plan = repair::apply(schedule, plan, fences, &legs)?;
-    check(
-        &plan,
-        inputs,
-        dialect,
-        stage,
-        catalog,
-        &[],
-        false,
-        &mut evidence,
-    )?;
-    super::boundaries::replay(
-        &mut plan,
-        inputs.before,
-        inputs.after,
-        dialect,
-        catalog.membership,
-    )
-    .and_then(|()| plan.boundaries.ensure(&plan))
-    .map_err(FinishError::Boundary)?;
-    Ok(plan)
+    // The complete judgement of a reordered plan, the same for the repair and
+    // for each relaxed candidate.
+    let mut certify = |mut plan: PlanningPlan<S>| -> Result<PlanningPlan<S>, FinishError> {
+        check(
+            &plan,
+            inputs,
+            dialect,
+            stage,
+            catalog,
+            &[],
+            false,
+            &mut evidence,
+        )?;
+        super::boundaries::replay(
+            &mut plan,
+            inputs.before,
+            inputs.after,
+            dialect,
+            catalog.membership,
+        )
+        .and_then(|()| plan.boundaries.ensure(&plan))
+        .map_err(FinishError::Boundary)?;
+        Ok(plan)
+    };
+    match repair::apply(&schedule, plan.clone(), fences, &legs, &schedule) {
+        Ok(settled) => certify(settled.changes),
+        Err(refused) => relax::search(
+            *refused, relaxation, &plan, &schedule, fences, &legs, certify,
+        ),
+    }
+}
+
+/// An order the final check found backward, as the repair takes it.
+#[derive(Debug)]
+pub(super) struct Repairable {
+    schedule: Schedule,
+    legs: BTreeSet<Edge>,
+    /// `None` where no order may be relaxed.
+    relaxation: Option<relax::Relaxation>,
+}
+
+/// The final schedule: `fixed` holds what no effect edge states, and a relaxed
+/// candidate differs only in `edges`.
+fn assemble<'a>(
+    fixed: &Schedule,
+    edges: impl IntoIterator<Item = &'a Edge>,
+    operations: &[pbps_model::operation::Operation],
+    stage: Stage,
+) -> Schedule {
+    let mut schedule = fixed.clone();
+    for edge in edges
+        .into_iter()
+        .filter(|edge| constrains(operations, edge, stage))
+    {
+        // The effect graph groups module declarations with annotations.
+        // The strict final schedule can name them separately in a cycle.
+        let source = if matches!(edge.because, Because::Declared) {
+            Source::Declared
+        } else {
+            edge.source
+        };
+        schedule.edge(
+            edge.before,
+            edge.after,
+            source,
+            super::schedule::reason(edge, operations),
+        );
+    }
+    schedule
+}
+
+/// Whether the final check holds the order to this edge.
+fn constrains(operations: &[pbps_model::operation::Operation], edge: &Edge, stage: Stage) -> bool {
+    stated(edge.source) && !shadow::catalog_release_waits(operations, edge, stage)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -364,7 +427,7 @@ pub(super) fn check<S>(
     fences: &[Fence],
     allow_repair: bool,
     evidence: &mut lifetime::OpeningEvidence<'_>,
-) -> Result<Option<(Schedule, BTreeSet<Edge>)>, FinishError> {
+) -> Result<Option<Repairable>, FinishError> {
     super::plan::reject_pending_rebuild(plan.changes(), false)
         .map_err(FinishError::PendingExpansion)?;
     let owners = PlanOwners::new(
@@ -474,7 +537,7 @@ pub(super) fn check<S>(
         .edges
         .iter()
         .chain(&graph.hints)
-        .filter(|edge| stated(edge.source) && !shadow::catalog_release_waits(ops, edge, stage));
+        .filter(|edge| constrains(ops, edge, stage));
     let slots = slots::analyse(ops, &owners, before, dialect);
     let handovers = allow_repair.then(|| slots::stated_handovers(&slots, catalog.slots));
     let slot_owner = || {
@@ -508,32 +571,27 @@ pub(super) fn check<S>(
             }
             None => Vec::new(),
         };
-        let mut schedule = Schedule::new(ops.len());
-        schedule.final_order(lines);
-        for edge in stated_edges {
-            // The effect graph groups module declarations with annotations.
-            // The strict final schedule can name them separately in a cycle.
-            let source = if matches!(edge.because, Because::Declared) {
-                Source::Declared
-            } else {
-                edge.source
-            };
-            schedule.edge(
-                edge.before,
-                edge.after,
-                source,
-                super::schedule::reason(edge, ops),
-            );
-        }
+        let mut fixed = Schedule::new(ops.len());
+        fixed.final_order(lines);
         for edge in annotations.iter().filter(|edge| stated(edge.source)) {
-            schedule.edge(edge.before, edge.after, edge.source, edge.reason);
+            fixed.edge(edge.before, edge.after, edge.source, edge.reason);
         }
-        slots::schedule(&mut schedule, &handovers);
-        slots::schedule(
-            &mut schedule,
-            &slots::edges(&slots, catalog.slots, &carried),
-        );
-        return Ok(Some((schedule, graph.hints)));
+        slots::schedule(&mut fixed, &handovers);
+        slots::schedule(&mut fixed, &slots::edges(&slots, catalog.slots, &carried));
+        let edges: BTreeSet<Edge> = graph.edges.union(&graph.hints).cloned().collect();
+        let schedule = assemble(&fixed, &edges, ops, stage);
+        // Symbolic chains are bound from the by-id order before the repair, so
+        // a plan that has them keeps that order (DEC-3250.1, #3275). Without a
+        // lifetime leg there is nothing to relax for.
+        let relaxation = (plan.boundaries.is_empty()
+            && !graph.hints.is_empty()
+            && effects.iter().all(|fx| fx.symbolic.is_empty()))
+        .then(|| relax::Relaxation::new(fixed, edges, ops, effects, stage));
+        return Ok(Some(Repairable {
+            schedule,
+            legs: graph.hints,
+            relaxation,
+        }));
     }
     for edge in stated_edges {
         if edge.before >= edge.after {
@@ -650,7 +708,7 @@ pub(super) mod tests {
     use pbps_dialect::MinimalDialect;
     use pbps_model::finding::Severity;
     use pbps_model::operation::{
-        Binding, BindingRead, Effects, Facet, Incarnation, Lifetime, ObjectKey, Resource, Version,
+        Binding, BindingRead, Effects, Facet, Incarnation, Lifetime, ObjectKey, Version,
     };
     use pbps_model::resolver::OrderReason;
     use pbps_model::{PlannedChange, RoleChange};
@@ -1213,6 +1271,7 @@ pub(super) mod tests {
     #[derive(Default)]
     pub(in crate::order) struct Stated {
         pub(in crate::order) steps: Vec<(&'static str, Effects)>,
+        pub(in crate::order) declared: ModuleDeps,
         pub(in crate::order) reads: AtomicUsize,
     }
 
@@ -1256,13 +1315,23 @@ pub(super) mod tests {
             self.reads.swap(0, Ordering::Relaxed)
         }
 
-        /// Finishes the plan that creates `views`, over a baseline holding the
-        /// standing views `app.reader` and `app.input`.
         pub(in crate::order) fn finish(
             &self,
             names: &[&str],
             opening: Option<&OpeningBindings>,
         ) -> Result<ChangeSet, FinishError> {
+            self.finish_behind(names, opening, &[])
+                .map(|done| done.changes().clone())
+        }
+
+        /// Finishes the plan that creates `views`, over a baseline holding the
+        /// standing views `app.reader` and `app.input`.
+        pub(in crate::order) fn finish_behind(
+            &self,
+            names: &[&str],
+            opening: Option<&OpeningBindings>,
+            fences: &[Fence],
+        ) -> Result<FinishedPlan<Stated>, FinishError> {
             let mut schema = pbps_model::Schema::default();
             for name in ["app.reader", "app.input"] {
                 let standing = views(&["standing"]).changes.remove(0).change;
@@ -1280,7 +1349,7 @@ pub(super) mod tests {
             let inputs = Inputs {
                 before: side,
                 after: side,
-                modules: &Default::default(),
+                modules: &self.declared,
             };
             let catalog = Catalog {
                 slots: None,
@@ -1288,7 +1357,7 @@ pub(super) mod tests {
                 opening,
             };
             let plan = super::super::plan::canonical(propose(views(names)), self).unwrap();
-            connected(plan, inputs, self, catalog, &[]).map(|done| done.changes().clone())
+            connected(plan, inputs, self, catalog, fences)
         }
     }
 
@@ -1388,34 +1457,6 @@ pub(super) mod tests {
             .unwrap_err();
         assert!(matches!(held, FinishError::Lifetime(_)), "{held}");
         assert!(held.to_string().contains("cannot retire"), "{held}");
-
-        // Three writers of one new version keep their by-id order, which is
-        // mandatory. The legs that reverse it are refused by name, and #3250
-        // redesigns relaxing it.
-        let version = view_version("app.provider", Incarnation::Final);
-        let writes = |facts: Vec<Lifetime>| Effects {
-            lifetimes: facts,
-            rewrites: vec![Resource::Object(
-                version.object.clone(),
-                version.incarnation,
-            )],
-            ..Default::default()
-        };
-        let writers = Stated {
-            steps: vec![
-                ("end", writes(vec![Lifetime::Ends(version.clone())])),
-                ("plain", writes(vec![])),
-                ("start", writes(vec![Lifetime::Starts(version.clone())])),
-            ],
-            ..Default::default()
-        };
-        let error = writers
-            .finish(&["end", "plain", "start"], Some(&Default::default()))
-            .unwrap_err();
-        assert!(matches!(error, FinishError::Cycle(_)), "{error}");
-        let leg =
-            "step 2.0 (app.start) must run before step 0.0 (app.end) because the first starts";
-        assert!(error.to_string().contains(leg), "{error}");
     }
 
     struct UnreadMembership;

@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use pbps_dialect::Dialect;
 use pbps_model::operation::{
     Binding, BindingRead, BindingReadError, ColumnKey, Effects, Facet, Incarnation, Lifetime,
-    ObjectKey, OpeningBindingRead, OpeningBindings, Operation, Owners, PartKey, Snapshot, Version,
+    ObjectKey, OpeningBindingRead, OpeningBindings, Operation, Owners, PartKey, Requirement,
+    Resource, Snapshot, Version,
 };
 
 use super::{Baseline, Because, Edge, Source};
@@ -585,6 +586,172 @@ impl<'a> FactIndex<'a> {
             }
         }
         first.map_or(Ok(()), Err)
+    }
+}
+
+/// What the final repair may give up when lifetime legs refuse an order: the
+/// by-id order between two writers of one object a lifetime fact names, and
+/// which remover of such an object a step waits for (DEC-3250.1). Nothing else
+/// is listed here, so nothing else can be relaxed.
+#[derive(Debug, Default)]
+pub(super) struct Relaxable {
+    /// The writers of one instance, in the order of their ids.
+    pub(super) chains: BTreeMap<Resource, Vec<usize>>,
+    /// One for each requirement a lowest-id remover answers.
+    pub(super) pins: Vec<Pin>,
+    /// Every remover of each such object, whichever instance it ends, in the
+    /// order of their ids.
+    pub(super) removers: BTreeMap<ObjectKey, Vec<usize>>,
+}
+
+/// The remover one requirement waits for.
+#[derive(Debug)]
+pub(super) struct Pin {
+    pub(super) step: usize,
+    pub(super) key: ObjectKey,
+    pub(super) lowest: usize,
+    /// The removers that can answer the requirement as `lowest` does, in the
+    /// order of their ids.
+    pub(super) eligible: Vec<usize>,
+}
+
+/// The objects any version of any fact is about, both ends of a binding.
+fn named(effects: &[Effects]) -> BTreeSet<&ObjectKey> {
+    effects
+        .iter()
+        .flat_map(|fx| &fx.lifetimes)
+        .flat_map(|fact| match fact {
+            Lifetime::Starts(v) | Lifetime::Ends(v) | Lifetime::Needs(v) => [Some(v), None],
+            Lifetime::Binds(b) | Lifetime::Unbinds(b) => [Some(&b.consumer), Some(&b.input)],
+        })
+        .flatten()
+        .map(|v| &v.object)
+        .collect()
+}
+
+/// `edges` are the graph of `effects` over `operations`.
+pub(super) fn relaxable(
+    operations: &[Operation],
+    effects: &[Effects],
+    edges: &BTreeSet<Edge>,
+) -> Relaxable {
+    let named = named(effects);
+    // Which row stands, what it holds and the order of a table's columns are
+    // results of the order, which no lifetime fact describes.
+    let relaxes = |key: &ObjectKey| {
+        named.contains(key)
+            && !matches!(
+                key,
+                ObjectKey::Row { .. } | ObjectKey::Rows { .. } | ObjectKey::ColumnOrder(_)
+            )
+    };
+    let by_id = |mut steps: Vec<usize>| {
+        steps.sort_by_key(|&at| operations[at].id());
+        steps.dedup();
+        steps
+    };
+    let mut chains: BTreeMap<Resource, Vec<usize>> = BTreeMap::new();
+    for edge in edges {
+        if let Because::WriteWrite(resource @ Resource::Object(key, _)) = &edge.because
+            && relaxes(key)
+        {
+            chains
+                .entry(resource.clone())
+                .or_default()
+                .extend([edge.before, edge.after]);
+        }
+    }
+    let mut removers: BTreeMap<ObjectKey, Vec<usize>> = BTreeMap::new();
+    let mut creators: BTreeMap<&ObjectKey, Vec<usize>> = BTreeMap::new();
+    for (at, fx) in effects.iter().enumerate() {
+        for resource in &fx.removes {
+            if let Resource::Object(key, _) = resource
+                && relaxes(key)
+            {
+                removers.entry(key.clone()).or_default().push(at);
+            }
+        }
+        for resource in &fx.creates {
+            if let Resource::Object(key, _) = resource {
+                creators.entry(key).or_default().push(at);
+            }
+        }
+    }
+    let removers: BTreeMap<_, _> = removers
+        .into_iter()
+        .map(|(key, steps)| (key, by_id(steps)))
+        .collect();
+    let ends = |at: usize, key: &ObjectKey| -> BTreeSet<Incarnation> {
+        effects[at]
+            .removes
+            .iter()
+            .filter_map(|resource| match resource {
+                Resource::Object(k, incarnation) => (k == key).then_some(*incarnation),
+                Resource::Column(_) => None,
+            })
+            .collect()
+    };
+    let mut pins = Vec::new();
+    for (step, fx) in effects.iter().enumerate() {
+        for requirement in &fx.requires {
+            let key = requirement.key();
+            let Some(all) = removers.get(key) else {
+                continue;
+            };
+            // Each arm is the edge builder's own rule for the remover.
+            let (target, gap) = match requirement {
+                Requirement::Absent(_) => (None, false),
+                Requirement::ReleaseGap(_) => (None, true),
+                Requirement::NotBoundTo { target, .. } => (Some(target), false),
+                Requirement::Exists(_)
+                | Requirement::Is(..)
+                | Requirement::Holds(_)
+                | Requirement::Bound(..)
+                | Requirement::Reads(_)
+                | Requirement::BeforeRewrite(_) => continue,
+            };
+            let answering: Vec<usize> = all
+                .iter()
+                .copied()
+                .filter(|&at| {
+                    target.is_none_or(|target| {
+                        super::edges::may_bind(&effects[at], key, Incarnation::Base, target)
+                    })
+                })
+                .collect();
+            // A release gap needs another step to bring the object back.
+            let opens = |remover: usize| {
+                !gap || creators
+                    .get(key)
+                    .is_some_and(|c| c.iter().any(|&c| c != remover && c != step))
+            };
+            let Some(&lowest) = answering.first() else {
+                continue;
+            };
+            if lowest == step || !opens(lowest) {
+                continue;
+            }
+            // The incarnation is the one each remover states, never one read
+            // from where it came in the plan.
+            let stated = ends(lowest, key);
+            pins.push(Pin {
+                step,
+                key: key.clone(),
+                lowest,
+                eligible: answering
+                    .into_iter()
+                    .filter(|&at| at != step && ends(at, key) == stated && opens(at))
+                    .collect(),
+            });
+        }
+    }
+    Relaxable {
+        chains: chains
+            .into_iter()
+            .map(|(resource, steps)| (resource, by_id(steps)))
+            .collect(),
+        pins,
+        removers,
     }
 }
 

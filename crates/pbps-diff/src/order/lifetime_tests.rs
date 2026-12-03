@@ -843,7 +843,7 @@ fn a_failed_consumer_read_cannot_make_a_standing_binding_new() {
 }
 
 #[test]
-fn a_lifetime_leg_against_the_writer_order_is_refused_by_name() {
+fn a_lifetime_leg_reverses_object_writers_but_never_value_writers() {
     let version = definition("app.provider", Incarnation::Final);
     let input = definition("app.other", Incarnation::Final);
     let resource = Resource::Object(version.object.clone(), version.incarnation);
@@ -884,7 +884,23 @@ fn a_lifetime_leg_against_the_writer_order_is_refused_by_name() {
     ] {
         assert_eq!(finish(given).unwrap(), views(&settled), "{given:?}");
     }
-    // A leg against the ids is refused with its two steps and its reason.
+    // The same writers, each writing a value of the object too. A value write
+    // keeps its id order, so a leg against it is refused with its two steps and
+    // its reason.
+    let valued = Stated {
+        steps: dialect
+            .steps
+            .iter()
+            .map(|(name, fx)| {
+                let mut fx = fx.clone();
+                if !fx.rewrites.is_empty() {
+                    fx.rewrites.push(Resource::Column(version.object.clone()));
+                }
+                (*name, fx)
+            })
+            .collect(),
+        ..Default::default()
+    };
     let refusals: [([&str; 3], &[&str]); 3] = [
         (
             ["end", "read", "start"],
@@ -906,12 +922,23 @@ fn a_lifetime_leg_against_the_writer_order_is_refused_by_name() {
         ),
     ];
     for (given, named) in refusals {
-        let error = finish(given).unwrap_err();
+        let error = valued
+            .finish(&given, Some(&Default::default()))
+            .unwrap_err();
         assert!(matches!(error, FinishError::Cycle(_)), "{error}");
         let message = error.to_string();
         for leg in named {
             assert!(message.contains(leg), "{message}");
         }
+    }
+    // Where only the object is written, the ids give way to the legs.
+    for (given, settled) in [
+        (["end", "read", "start"], ["start", "read", "end"]),
+        (["end", "plain", "start"], ["plain", "start", "end"]),
+        (["install", "start", "other"], ["start", "other", "install"]),
+    ] {
+        let relaxed = finish(given).unwrap_or_else(|error| panic!("relaxed {given:?}: {error}"));
+        assert_eq!(relaxed, views(&settled), "relaxed {given:?}");
     }
 
     // No earlier pass refuses: the graph keeps every by-id edge, and a
@@ -1480,7 +1507,7 @@ fn a_conflicting_presence_read_cannot_prove_a_point_read() {
 }
 
 #[test]
-fn a_release_and_install_read_against_the_writer_order_are_refused_by_name() {
+fn a_release_and_install_read_reorder_object_writers_but_never_value_writers() {
     let consumer = definition("app.reader", Incarnation::Base);
     let input = definition("app.input", Incarnation::Base);
     let b = Binding {
@@ -1520,22 +1547,27 @@ fn a_release_and_install_read_against_the_writer_order_are_refused_by_name() {
     assert_eq!(kept(transitions), [true, true]);
     assert_eq!(kept([vec![], vec![]]), [true, true]);
 
-    let writer = |fact: Lifetime| {
-        let mut fx = effects([fact]);
-        fx.rewrites = vec![object.clone()];
-        fx
+    let writers = |written: &[Resource]| {
+        let writer = |fact: Lifetime| {
+            let mut fx = effects([fact]);
+            fx.rewrites = written.to_vec();
+            fx
+        };
+        Stated {
+            steps: vec![
+                ("install", writer(Lifetime::Binds(b.clone()))),
+                ("release", writer(Lifetime::Unbinds(b.clone()))),
+            ],
+            ..Default::default()
+        }
     };
-    let dialect = Stated {
-        steps: vec![
-            ("install", writer(Lifetime::Binds(b.clone()))),
-            ("release", writer(Lifetime::Unbinds(b.clone()))),
-        ],
-        ..Default::default()
-    };
-    let finish = |names: [&str; 2], stands: bool| {
+    let dialect = writers(std::slice::from_ref(&object));
+    let valued = writers(&[object.clone(), values.clone()]);
+    let finish_as = |dialect: &Stated, names: [&str; 2], stands: bool| {
         let read = BindingRead::Observed(stands.then(|| b.clone()).into_iter().collect());
         dialect.finish(&names, Some(&[(consumer.clone(), Ok(read))].into()))
     };
+    let finish = |names, stands| finish_as(&dialect, names, stands);
     // The read orders the two. A standing binding is released first, and a new
     // one installed first.
     for (given, stands) in [
@@ -1544,6 +1576,8 @@ fn a_release_and_install_read_against_the_writer_order_are_refused_by_name() {
     ] {
         assert_eq!(finish(given, stands).unwrap(), views(&given));
     }
+    // A writer of a value too keeps its id order, and the leg against it is
+    // refused by name.
     for (given, stands, named) in [
         (
             ["install", "release"],
@@ -1556,9 +1590,18 @@ fn a_release_and_install_read_against_the_writer_order_are_refused_by_name() {
             "step 1.0 (app.install) must run before step 0.0 (app.release) because the first installs the binding",
         ),
     ] {
-        let error = finish(given, stands).unwrap_err();
+        let error = finish_as(&valued, given, stands).unwrap_err();
         assert!(matches!(error, FinishError::Cycle(_)), "{error}");
         assert!(error.to_string().contains(named), "{error}");
+    }
+    // Where only the object is written, the ids give way to the read.
+    for (given, stands) in [
+        (["install", "release"], true),
+        (["release", "install"], false),
+    ] {
+        let relaxed =
+            finish(given, stands).unwrap_or_else(|error| panic!("relaxed {given:?}: {error}"));
+        assert_eq!(relaxed, views(&[given[1], given[0]]), "relaxed {given:?}");
     }
 }
 

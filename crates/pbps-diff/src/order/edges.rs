@@ -140,6 +140,19 @@ pub struct Edge {
     pub because: Because,
 }
 
+/// Whether the instance of `surface` a step names may bind `target`. An
+/// unknown binding may.
+pub(super) fn may_bind(
+    effects: &Effects,
+    surface: &ObjectKey,
+    incarnation: Incarnation,
+    target: &Recorded,
+) -> bool {
+    effects
+        .bound_target(surface, incarnation)
+        .is_none_or(|bound| bound == target)
+}
+
 /// A requirement neither the plan nor the baseline can satisfy. This is an
 /// observational `unprovided` fact, not a settlement obligation (DEC-1954.6).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -715,11 +728,8 @@ pub(super) fn graph_indexed(
                     }
                 }
                 Requirement::NotBoundTo { target, .. } => {
-                    let relevant = |i: usize, incarnation| {
-                        effects[i]
-                            .bound_target(key, incarnation)
-                            .is_none_or(|bound| bound == target)
-                    };
+                    let relevant =
+                        |i: usize, incarnation| may_bind(&effects[i], key, incarnation, target);
                     let removers: Vec<_> = index
                         .removers
                         .get(key)
