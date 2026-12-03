@@ -638,7 +638,10 @@ pub(in super::super) fn attached(
     // Neither engine's other settings: SQL Server's, which a partition never
     // has, since the dialect holds no partitions.
     let rest = Table {
+        // No comment is a setting: the plan writes the declared ones itself, and
+        // one the database holds undeclared is not this tool's (DEC-2729.2).
         description: None,
+        part_descriptions: Default::default(),
         columns: Default::default(),
         primary_key: None,
         unique: Default::default(),

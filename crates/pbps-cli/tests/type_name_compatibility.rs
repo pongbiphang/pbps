@@ -331,6 +331,12 @@ where
         .as_object_mut()
         .unwrap()
         .shift_remove("exclude");
+    // #2729 adds an index's `description:` (the published set, before its first release); the
+    // captured entry predates it.
+    declaration_schema["$defs"]["IndexDto"]["properties"]
+        .as_object_mut()
+        .unwrap()
+        .shift_remove("description");
     // #2729 PR A adds a partition entry's own `description:` (schema set 101); the captured
     // entry predates it.
     declaration_schema["$defs"]["PartitionEntryDto"]["properties"]
@@ -385,6 +391,8 @@ where
             .all(|step| step.drop_guard.is_none())
     );
     let changes_debug = format!("{:?}", plan.changes)
+        // A table's empty part comments (#2729).
+        .replace(" part_descriptions: PartDescriptions { indexes: {} },", "")
         .replace(", drop_guard: None", "")
         .replace(" exclude: {},", "")
         // SQL Server's `filegroup` (#2813), empty on every captured object.

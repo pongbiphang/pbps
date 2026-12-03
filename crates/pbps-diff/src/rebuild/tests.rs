@@ -2206,6 +2206,88 @@ fn a_sequence_only_one_side_holds_is_not_an_unrelated_edit_beside_a_rebuild() {
     assert!(error.why.contains("unrelated schema edits"), "{error}");
 }
 
+/// A comment outside the tree that the declarations do not hold is nobody's edit beside a
+/// rebuild (DEC-2729.2): a table's, an index's and a column's, at the approval and at the plan.
+/// Negatives: one the declarations add or change is an edit, since a rebuild's plan writes nothing
+/// outside the tree, and so is the same index changed in its definition.
+#[test]
+fn a_comment_outside_the_tree_is_not_an_unrelated_edit_beside_a_rebuild() {
+    let (mut start, _, mut away) = fixture();
+    let other = TableName::new("app", "other");
+    let mut beside = Table::default();
+    beside
+        .columns
+        .insert("v".into(), Column::new("integer".parse().unwrap()));
+    beside.indexes.insert(
+        "other_v".into(),
+        pbps_model::Index {
+            columns: vec![pbps_model::IndexColumn::column("v")],
+            include: Vec::new(),
+            unique: false,
+            filter: None,
+            method: Default::default(),
+            storage_parameters: Default::default(),
+            filegroup: None,
+        },
+    );
+    start.tables.insert(other.clone(), beside.clone());
+    away.tables.insert(other.clone(), beside);
+    let ids = crate::resolve(&start, &IdsFile::default(), &[], &ctx())
+        .unwrap()
+        .ids;
+    let with = |schema: &Schema, edit: &dyn Fn(&mut Table)| {
+        let mut schema = schema.clone();
+        edit(schema.tables.get_mut(&other).unwrap());
+        schema
+    };
+    let approve = |base: &Schema, desired: &Schema| {
+        record(
+            side(base, &ids),
+            desired,
+            &ids,
+            &table(),
+            20,
+            &reason(),
+            &ctx(),
+        )
+    };
+    let comments: [&dyn Fn(&mut Table); 3] = [
+        &|t| t.description = Some("ops".into()),
+        &|t| {
+            t.part_descriptions
+                .indexes
+                .insert("other_v".into(), "ops".into());
+        },
+        &|t| t.columns["v"].description = Some("ops".into()),
+    ];
+    for comment in comments {
+        // The database holds one the declarations do not.
+        let held = with(&start, comment);
+        let approval = approve(&held, &away).unwrap();
+        qualify(side(&held, &ids), side(&away, &approval), &table()).unwrap();
+        // Declared as the database holds it: nothing to write.
+        let both = with(&away, comment);
+        let approval = approve(&held, &both).unwrap();
+        qualify(side(&held, &ids), side(&both, &approval), &table()).unwrap();
+        // Declared and not held, by the approval and by a plan against such a database.
+        let error = approve(&start, &both).unwrap_err();
+        assert!(error.why.contains("unrelated schema edits"), "{error}");
+        let error = qualify(side(&start, &ids), side(&both, &approval), &table()).unwrap_err();
+        assert!(error.why.contains("unrelated schema edits"), "{error}");
+    }
+    // `""` is managed as no comment: it asks for a removal only where there is one.
+    let emptied = with(&away, &|t| t.description = Some("".into()));
+    approve(&start, &emptied).unwrap();
+    let held = with(&start, comments[0]);
+    let error = approve(&held, &emptied).unwrap_err();
+    assert!(error.why.contains("unrelated schema edits"), "{error}");
+    let changed = with(&away, &|t| {
+        t.indexes.values_mut().for_each(|i| i.unique = true);
+    });
+    let error = approve(&start, &changed).unwrap_err();
+    assert!(error.why.contains("unrelated schema edits"), "{error}");
+}
+
 #[test]
 fn a_composed_rebuild_without_a_net_change_still_meets_every_other_rule() {
     let (start, ids, away, first, back) = there_and_back(false);

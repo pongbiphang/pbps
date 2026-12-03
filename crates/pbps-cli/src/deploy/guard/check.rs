@@ -33,6 +33,8 @@ pub(crate) struct Fields<'a> {
     pub(crate) unlogged: bool,
     /// The comment, an empty one being none (#2729).
     pub(crate) description: Option<&'a str>,
+    /// The comments of the parts, compared by `PartChanges` (#2729).
+    pub(crate) part_descriptions: &'a pbps_model::PartDescriptions,
     pub(crate) row_security: &'a pbps_model::RowSecurity,
     pub(crate) row_policies: &'a BTreeMap<String, pbps_model::RowPolicy>,
     pub(crate) system_time: &'a Option<SystemTime>,
@@ -64,8 +66,10 @@ impl<'a> Fields<'a> {
             partition_by,
             partition_of,
             data,
+            part_descriptions,
         } = table;
         Self {
+            part_descriptions,
             columns,
             computed,
             primary_key,
@@ -283,12 +287,7 @@ pub(crate) fn table(
             name = name.shown()
         ));
     }
-    if !expected.comment.accepts(&now.description) {
-        moved.push(format!(
-            "{name} has a comment other than the one this plan sets",
-            name = name.shown()
-        ));
-    }
+    table_comment(expected, now, name, moved);
     if !expected.place.accepts(&placed.place()) {
         moved.push(format!(
             "{name}'s partition parent, bound or key is not the one the plan was approved over",
@@ -451,6 +450,51 @@ fn numbering(
         (ValueSource::None | ValueSource::Default(_) | ValueSource::Generated(_), now) => {
             pbps_model::NumberingKind::of(now).is_none()
         }
+    }
+}
+
+/// The comments of a table and of the columns both reads hold, for a table whose
+/// shape is not compared between them: one attached or detached (DEC-2729.2). A
+/// partition's read holds no columns, so across that move there are none to
+/// compare, only between two reads on the ordinary side of it.
+pub(crate) fn comments(
+    table: &super::expect::Expected<'_>,
+    columns: &super::expect::ColumnsExpected<'_>,
+    now: &Fields<'_>,
+    name: &TableName,
+    moved: &mut Vec<String>,
+) {
+    table_comment(table, now, name, moved);
+    for required in &columns.0 {
+        if let (Some(fields), Some(observed)) = (&required.fields, now.columns.get(&required.name))
+            && !fields.description.accepts(
+                &observed
+                    .description
+                    .as_ref()
+                    .filter(|t| !t.is_empty())
+                    .map(pbps_model::Text::raw),
+            )
+        {
+            moved.push(format!(
+                "{name} column `{column}` has a comment other than the one this plan leaves",
+                name = name.shown(),
+                column = required.name.shown(),
+            ));
+        }
+    }
+}
+
+fn table_comment(
+    expected: &super::expect::Expected<'_>,
+    now: &Fields<'_>,
+    name: &TableName,
+    moved: &mut Vec<String>,
+) {
+    if !expected.comment.accepts(&now.description) {
+        moved.push(format!(
+            "{name} has a comment other than the one this plan sets",
+            name = name.shown()
+        ));
     }
 }
 

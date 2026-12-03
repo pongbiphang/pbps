@@ -1,29 +1,69 @@
-//! `COMMENT ON` for a declared `description` (#2729, DEC-2729.1).
+//! `COMMENT ON` for a declared `description` (#2729, DEC-2729.1, DEC-2729.2).
 //!
-//! **Managed only where declared.** A table or column with no `description` key has no
+//! **Managed only where declared.** An object with no `description` key has no
 //! comment this tool compares, changes or removes; `description: ""` is managed as "no
 //! comment" (the engine stores an empty comment as none, measured on 16 and 18), so it is
 //! compared as `None` and planned as `IS NULL`.
 //!
 //! One pass over the declared tables, after every other pass has made its changes: an
-//! object the plan creates, or a column it adds, has no comment to compare with, so its
-//! declared text is written after the create (the drop and create of a column, and a
-//! replaced table, are one of these). Anything else is compared with what the base holds,
-//! under the object's uid, so a rename keeps its comment and a rename beside an edit
-//! plans only the edit, under the final name. A drop plans nothing: it takes the comment
-//! with it.
+//! object the plan creates, a column it adds, or a part it adds again has no comment to
+//! compare with, so its declared text is written after the create (the drop and create of
+//! a column, a rebuilt index and a replaced table are these). Anything else is compared
+//! with what the base holds, under the object's uid, so a rename keeps its comment and a
+//! rename beside an edit plans only the edit, under the final name. A drop plans nothing:
+//! it takes the comment with it.
 
 use crate::schema_diff::Side;
 use pbps_model::ColumnChange;
+use pbps_model::IndexChange;
+use pbps_model::IndexPart;
 use pbps_model::TableChange;
 use pbps_model::TablePropertyChange;
-use pbps_model::{Change, CommentTarget, Text};
+use pbps_model::{Change, CommentTarget, ObjectLocalName, Part, Table, TableName, Text};
 use std::collections::BTreeSet;
 
 /// What a description says about the comment, once the engine's reading is applied: an
 /// empty text is no comment at all.
 fn comment(description: Option<&Text>) -> Option<&Text> {
     description.filter(|text| !text.is_empty())
+}
+
+/// Whether `declared` asks for a comment `held` does not have, on a table whose
+/// shape is the same on both sides: what a plan would write on it. One nothing
+/// declares asks for nothing.
+pub(crate) fn pending(held: &Table, declared: &Table) -> bool {
+    let differs =
+        |want: Option<&Text>, have: Option<&Text>| want.is_some() && comment(want) != comment(have);
+    differs(declared.description.as_ref(), held.description.as_ref())
+        || declared.commented_parts().any(|(part, name)| {
+            differs(
+                declared.part_descriptions.get(part, name),
+                held.part_descriptions.get(part, name),
+            )
+        })
+        || declared.columns.iter().any(|(name, column)| {
+            let have = held.columns.get(name).and_then(|c| c.description.as_ref());
+            differs(column.description.as_ref(), have)
+        })
+}
+
+/// The part a change creates that can hold a comment, as its table and the kind
+/// and name [`pbps_model::PartDescriptions`] keys it by.
+// The complement creates no part that holds a comment.
+#[allow(clippy::wildcard_enum_match_arm)]
+pub(crate) fn added_part(change: &Change) -> Option<(&TableName, Part, Option<&ObjectLocalName>)> {
+    match change {
+        // A table rebuild's build of a partitioned parent's index. A key or an
+        // exclusion constraint it builds holds no comment yet.
+        Change::Index(IndexChange::BuildPartitionedIndex(build)) => match build.part() {
+            IndexPart::Index(_) => Some((&build.parent.name, Part::Index, Some(&build.name))),
+            IndexPart::PrimaryKey | IndexPart::Unique(_) | IndexPart::Exclusion(_) => None,
+        },
+        Change::Index(IndexChange::AddIndex { table, name, .. }) => {
+            Some((table, Part::Index, Some(name)))
+        }
+        _ => None,
+    }
 }
 
 /// The `SetComment` changes the declared descriptions need, given the changes already
@@ -49,6 +89,7 @@ pub(crate) fn changes(base: Side<'_>, declared: Side<'_>, planned: &[Change]) ->
             }
         })
         .collect();
+    let remade: BTreeSet<_> = planned.iter().filter_map(added_part).collect();
     let declared_ids = declared.ids.index();
     let mut out = Vec::new();
     for (name, table) in &declared.schema.tables {
@@ -69,6 +110,24 @@ pub(crate) fn changes(base: Side<'_>, declared: Side<'_>, planned: &[Change]) ->
                         uid: uid.clone(),
                         table: name.clone(),
                     },
+                    text: want.cloned(),
+                }));
+            }
+        }
+        for (part, part_name) in table.commented_parts() {
+            let Some(want) = table.part_descriptions.get(part, part_name) else {
+                continue;
+            };
+            let have = was
+                .filter(|_| !remade.contains(&(name, part, part_name)))
+                .and_then(|t| comment(t.part_descriptions.get(part, part_name)));
+            let want = comment(Some(want));
+            if want != have
+                && let Some(target) =
+                    CommentTarget::part(uid.clone(), name.clone(), part, part_name)
+            {
+                out.push(Change::TableProperty(TablePropertyChange::SetComment {
+                    target,
                     text: want.cloned(),
                 }));
             }
@@ -102,7 +161,7 @@ pub(crate) fn changes(base: Side<'_>, declared: Side<'_>, planned: &[Change]) ->
     out
 }
 
-/// How many comments the database holds on declared tables and columns whose declaration
+/// How many comments the database holds on declared objects whose declaration
 /// has no `description` key. Not drift and not a change: the plan counts them in one
 /// informational line so an unmanaged comment is not invisible (DEC-2729.1).
 pub fn undeclared(live: &pbps_model::Schema, declared: &pbps_model::Schema) -> usize {
@@ -114,6 +173,13 @@ pub fn undeclared(live: &pbps_model::Schema, declared: &pbps_model::Schema) -> u
         if table.description.is_none() && comment(held.description.as_ref()).is_some() {
             count += 1;
         }
+        count += table
+            .commented_parts()
+            .filter(|(part, name)| {
+                table.part_descriptions.get(*part, *name).is_none()
+                    && comment(held.part_descriptions.get(*part, *name)).is_some()
+            })
+            .count();
         count += table
             .columns
             .iter()
@@ -139,7 +205,7 @@ mod tests {
     use pbps_model::ColumnChange;
     use pbps_model::TableChange;
     use pbps_model::TablePropertyChange;
-    use pbps_model::{Column, Hints, IdsFile, Intent, Schema, Table};
+    use pbps_model::{Column, Hints, IdsFile, Intent, Schema};
 
     fn ctx() -> Context {
         Context {
@@ -201,6 +267,21 @@ mod tests {
         .collect()
     }
 
+    /// The object a comment is on: `table`, `table.column` or `table#Kind name`.
+    fn spelled(target: &CommentTarget) -> String {
+        if let Some(column) = target.column() {
+            return column.raw().to_string();
+        }
+        let table = target.table().raw().to_string();
+        match target.table_part() {
+            None => table,
+            Some((part, name)) => {
+                let name = name.map_or(String::new(), |n| [" ", n.raw()].concat());
+                format!("{table}#{part:?}{name}")
+            }
+        }
+    }
+
     /// Sorted: the order among comments is the plan's sort, not a property under test.
     fn comments(changes: &[Change]) -> Vec<(String, Option<String>)> {
         let mut found: Vec<_> = changes
@@ -210,13 +291,7 @@ mod tests {
                 else {
                     return None;
                 };
-                Some((
-                    match target.column() {
-                        Some(column) => column.raw().to_string(),
-                        None => target.table().raw().to_string(),
-                    },
-                    text.as_ref().map(|t| t.raw().to_owned()),
-                ))
+                Some((spelled(target), text.as_ref().map(|t| t.raw().to_owned())))
             })
             .collect();
         found.sort();
@@ -412,6 +487,176 @@ mod tests {
         assert!(!comments(&plan(&DescribingDialect, &base, &edited, &[])).is_empty());
     }
 
+    /// `schema` with an index `ix` over `column`, with `description`.
+    fn indexed(column_name: &str, description: Option<&str>) -> Schema {
+        let mut s = schema("app.t", None, None);
+        let t = s.tables.values_mut().next().unwrap();
+        t.columns.insert("b".into(), column(None));
+        t.indexes.insert(
+            "ix".into(),
+            pbps_model::Index {
+                columns: vec![pbps_model::IndexColumn::column(column_name)],
+                include: Vec::new(),
+                unique: false,
+                filter: None,
+                method: Default::default(),
+                storage_parameters: Default::default(),
+                filegroup: None,
+            },
+        );
+        if let Some(text) = description {
+            t.part_descriptions.indexes.insert("ix".into(), text.into());
+        }
+        s
+    }
+
+    /// `indexed` without its index.
+    fn unindexed() -> Schema {
+        let mut s = indexed("a", None);
+        s.tables.values_mut().next().unwrap().indexes.clear();
+        s
+    }
+
+    fn on_ix(text: Option<&str>) -> Vec<(String, Option<String>)> {
+        vec![("app.t#Index ix".to_owned(), text.map(str::to_owned))]
+    }
+
+    fn position(changes: &[Change], wanted: impl Fn(&Change) -> bool) -> usize {
+        changes.iter().position(wanted).unwrap()
+    }
+
+    /// An index's comment follows the same rule as a table's: managed only where declared,
+    /// `""` removes one, and an equal text plans nothing. A comment alone is no change of the
+    /// index.
+    #[test]
+    fn an_index_comment_is_managed_only_where_declared() {
+        let held = indexed("a", Some("held"));
+        let run = |base: &Schema, declared: &Schema| plan(&DescribingDialect, base, declared, &[]);
+        assert!(run(&held, &indexed("a", None)).is_empty());
+        assert!(run(&held, &held).is_empty());
+        for (declared, text) in [("new", Some("new")), ("", None)] {
+            let changes = run(&held, &indexed("a", Some(declared)));
+            assert_eq!(comments(&changes), on_ix(text));
+            assert_eq!(changes.len(), 1, "the index stands: {changes:?}");
+        }
+        assert!(run(&indexed("a", None), &indexed("a", Some(""))).is_empty());
+        assert!(
+            comments(&plan(
+                &MinimalDialect,
+                &held,
+                &indexed("a", Some("new")),
+                &[]
+            ))
+            .is_empty(),
+            "an engine that holds no description plans none"
+        );
+    }
+
+    /// A created index and a rebuilt one have no comment: the declared text is written after
+    /// the add, though the database held the same text. Negatives: none is written for a
+    /// rebuilt index with no declared text or `""`, and a drop plans none.
+    #[test]
+    fn a_created_and_a_rebuilt_index_get_their_comment_after_the_add() {
+        let add = |c: &Change| matches!(c, Change::Index(IndexChange::AddIndex { .. }));
+        let set = |c: &Change| {
+            matches!(
+                c,
+                Change::TableProperty(TablePropertyChange::SetComment { .. })
+            )
+        };
+        let run = |base: &Schema, declared: &Schema| plan(&DescribingDialect, base, declared, &[]);
+        for base in [unindexed(), indexed("a", Some("same"))] {
+            let changes = run(&base, &indexed("b", Some("same")));
+            assert_eq!(comments(&changes), on_ix(Some("same")), "{changes:?}");
+            assert!(
+                position(&changes, add) < position(&changes, set),
+                "{changes:?}"
+            );
+        }
+        for silent in [None, Some("")] {
+            let changes = run(&indexed("a", Some("same")), &indexed("b", silent));
+            assert!(changes.iter().any(add), "{changes:?}");
+            assert!(comments(&changes).is_empty(), "{silent:?}: {changes:?}");
+        }
+        let dropped = run(&indexed("a", Some("same")), &unindexed());
+        assert!(
+            dropped
+                .iter()
+                .any(|c| matches!(c, Change::Index(IndexChange::DropIndex { .. })))
+        );
+        assert!(comments(&dropped).is_empty(), "{dropped:?}");
+    }
+
+    /// A partition's own index is the partition's: its comment is written on it, under the
+    /// partition's name. Negative: the parent's index of another name, with no
+    /// `description`, gets none.
+    #[test]
+    fn a_partitions_own_index_gets_its_own_comment() {
+        let parent = |own: bool| {
+            let mut s = indexed("a", None);
+            let name: pbps_model::TableName = "app.t".parse().unwrap();
+            s.tables.get_mut(&name).unwrap().partition_by = Some(pbps_model::PartitionBy {
+                strategy: Default::default(),
+                columns: vec!["a".into()],
+                external: false,
+            });
+            let mut part = Table {
+                partition_of: Some(pbps_model::PartitionOf {
+                    parent: name,
+                    bound: pbps_model::PartitionBound::Default,
+                    columns: Default::default(),
+                }),
+                ..Default::default()
+            };
+            if own {
+                let index = s.tables.values().next().unwrap().indexes["ix"].clone();
+                part.indexes.insert("own".into(), index);
+                part.part_descriptions
+                    .indexes
+                    .insert("own".into(), "its own".into());
+            }
+            s.tables.insert("app.t_1".parse().unwrap(), part);
+            s
+        };
+        let changes = plan(&DescribingDialect, &parent(false), &parent(true), &[]);
+        assert_eq!(
+            comments(&changes),
+            [("app.t_1#Index own".to_owned(), Some("its own".to_owned()))],
+            "{changes:?}"
+        );
+    }
+
+    /// A table rename keeps its indexes' comments: nothing is written for the new name.
+    #[test]
+    fn a_renamed_table_keeps_its_index_comment() {
+        let base = indexed("a", Some("held"));
+        let mut renamed = base.clone();
+        let (_, t) = renamed.tables.pop_first().unwrap();
+        renamed.tables.insert("app.new".parse().unwrap(), t);
+        let changes = plan(
+            &DescribingDialect,
+            &base,
+            &renamed,
+            &[Intent::RenameTable {
+                from: "app.t".parse().unwrap(),
+                to: "app.new".parse().unwrap(),
+            }],
+        );
+        assert!(!changes.is_empty());
+        assert!(comments(&changes).is_empty(), "{changes:?}");
+    }
+
+    /// The plan's count takes an index's undeclared comment. Negatives: a declared one, an
+    /// empty one, and one on an index nothing declares are not counted.
+    #[test]
+    fn an_undeclared_index_comment_is_counted() {
+        let live = indexed("a", Some("held"));
+        assert_eq!(undeclared(&live, &indexed("a", None)), 1);
+        assert_eq!(undeclared(&live, &indexed("a", Some(""))), 0);
+        assert_eq!(undeclared(&live, &unindexed()), 0);
+        assert_eq!(undeclared(&indexed("a", Some("")), &indexed("a", None)), 0);
+    }
+
     /// The count the plan reports: a comment the database holds on a declared object whose
     /// declaration has no `description`. Negative: a declared one, an empty one, and one on an
     /// object nothing declares are not counted.
@@ -424,5 +669,138 @@ mod tests {
         assert_eq!(undeclared(&live, &schema("app.other", None, None)), 0);
         let quiet = schema("app.t", Some(""), Some(""));
         assert_eq!(undeclared(&quiet, &schema("app.t", None, None)), 0);
+    }
+
+    /// An index's comment never decides whether a table's shape is admissible (DEC-2729.2): a
+    /// table with a commented index of its own attaches, and a partition whose own index keeps its
+    /// comment detaches, managed or not. A comment held as declared is not written again; an edited
+    /// one is written once. Negative: a shape that is not admissible is refused beside the same
+    /// comment.
+    #[test]
+    fn an_index_comment_never_refuses_an_attach_or_a_detach() {
+        use pbps_model::{
+            Clustered, Index, IndexColumn, PartitionBound, PartitionBy, PartitionChange,
+        };
+        let name: TableName = "app.t".parse().unwrap();
+        let parent_name: TableName = "app.p".parse().unwrap();
+        let columns: IndexMap<_, _> = [("a".into(), column(None))].into_iter().collect();
+        let parent = Table {
+            columns: columns.clone(),
+            partition_by: Some(PartitionBy {
+                external: false,
+                columns: vec!["a".into()],
+                strategy: Default::default(),
+            }),
+            ..Default::default()
+        };
+        let tree = |mut t: Table, comment: Option<&str>| {
+            t.indexes.insert(
+                "ix".into(),
+                Index {
+                    columns: vec![IndexColumn::column("a")],
+                    include: Vec::new(),
+                    unique: false,
+                    filter: None,
+                    method: Default::default(),
+                    storage_parameters: Default::default(),
+                    filegroup: None,
+                },
+            );
+            if let Some(text) = comment {
+                t.part_descriptions.indexes.insert("ix".into(), text.into());
+            }
+            let mut s = Schema::default();
+            s.tables.insert(parent_name.clone(), parent.clone());
+            s.tables.insert(name.clone(), t);
+            s
+        };
+        let ordinary = Table {
+            columns: columns.clone(),
+            ..Default::default()
+        };
+        let partition = Table {
+            partition_of: Some(pbps_model::PartitionOf {
+                parent: parent_name.clone(),
+                bound: PartitionBound::Default,
+                columns: Default::default(),
+            }),
+            ..Default::default()
+        };
+        let moves = |changes: &[Change]| {
+            changes
+                .iter()
+                .filter(|c| {
+                    matches!(
+                        c,
+                        Change::Partition(
+                            PartitionChange::AttachPartition { .. }
+                                | PartitionChange::DetachPartition { .. }
+                        )
+                    )
+                })
+                .count()
+        };
+        for (held, declared, written) in [
+            (Some("own"), Some("own"), None),
+            (Some("own"), None, None),
+            (None, Some("new"), Some("new")),
+            (Some("own"), Some("new"), Some("new")),
+        ] {
+            for (from, to) in [(&ordinary, &partition), (&partition, &ordinary)] {
+                let changes = plan(
+                    &DescribingDialect,
+                    &tree(from.clone(), held),
+                    &tree(to.clone(), declared),
+                    &[],
+                );
+                assert_eq!(moves(&changes), 1, "{held:?} {declared:?}");
+                let expected: Vec<_> = written
+                    .into_iter()
+                    .map(|text: &str| ("app.t#Index ix".to_owned(), Some(text.to_owned())))
+                    .collect();
+                assert_eq!(comments(&changes), expected, "{held:?} {declared:?}");
+            }
+        }
+        // Negative: a setting neither shape takes, beside the same comment.
+        for (from, to, said) in [
+            (
+                &ordinary,
+                &partition,
+                "holds a setting a partition does not",
+            ),
+            (&partition, &ordinary, "declares a setting or `data:`"),
+        ] {
+            let (mut from, mut to) = (from.clone(), to.clone());
+            let heap = if from.partition_of.is_none() {
+                &mut from
+            } else {
+                &mut to
+            };
+            heap.clustered = Some(Clustered::Heap);
+            let (base, declared) = (tree(from, Some("own")), tree(to, Some("own")));
+            let base_ids = crate::resolve(&base, &IdsFile::default(), &[], &ctx())
+                .unwrap()
+                .ids;
+            let declared_ids = crate::resolve(&declared, &base_ids, &[], &ctx())
+                .unwrap()
+                .ids;
+            let errors = diff(
+                Side {
+                    schema: &base,
+                    ids: &base_ids,
+                },
+                Side {
+                    schema: &declared,
+                    ids: &declared_ids,
+                },
+                &DescribingDialect,
+                &Hints::default(),
+            )
+            .expect_err("the shape is not admissible")
+            .iter()
+            .map(ToString::to_string)
+            .collect::<String>();
+            assert!(errors.contains(said), "{errors}");
+        }
     }
 }

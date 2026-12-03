@@ -291,6 +291,11 @@ pub(in super::super) fn rebuild_subject(change: &Change) -> String {
     }
 }
 
+/// Whether the object commented is one class 13 creates.
+pub(super) fn comments_a_later_part(target: &pbps_model::CommentTarget) -> bool {
+    target.table_part().is_some()
+}
+
 pub(in super::super) fn order_key(c: &Change) -> u8 {
     match c {
         Change::Partition(PartitionChange::RebuildPartitionedTable(_))
@@ -447,7 +452,15 @@ pub(in super::super) fn order_key(c: &Change) -> u8 {
         // A comment is metadata too, on the object as the plan leaves it: after its
         // create (7, 8), alterations (9) and every rename (1), under its final name
         // (DEC-2729.1, measured: a drop and a create lose a comment, a rename keeps it).
-        Change::TableProperty(TablePropertyChange::SetComment { .. }) => 10,
+        // A part's follows the adds of class 13, which make it (`sort_class`
+        // ranks it after them).
+        Change::TableProperty(TablePropertyChange::SetComment { target, .. }) => {
+            if comments_a_later_part(target) {
+                13
+            } else {
+                10
+            }
+        }
         // Metadata too: no statement reads a storage parameter, and it runs
         // under the table's final name (DEC-1441.1).
         Change::TableProperty(TablePropertyChange::SetStorageParameters { .. }) => 10,

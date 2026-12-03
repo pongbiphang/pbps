@@ -2999,3 +2999,123 @@ fn a_comment_is_kept_unless_the_plan_sets_it_and_then_held_to_the_text_it_sets()
         .expect_err("a comment the plan leaves be moved");
     assert!(format!("{moved:#}").contains("description"), "{moved:#}");
 }
+
+/// An index's comment is held as a table's is (#2729, DEC-2729.2): kept unless the plan sets
+/// it, and where it does the close holds the text it set. An index the plan makes again has no
+/// earlier comment to keep, and only what the plan sets on it is held. Negatives: the plan's
+/// own result passes in each case.
+#[test]
+fn an_index_comment_is_kept_unless_the_plan_sets_it_and_then_held_to_the_text_it_sets() {
+    use pbps_model::CommentTarget;
+    let name = TableName::new("app", "t");
+    let index = || pbps_model::Index {
+        columns: vec![pbps_model::IndexColumn::column("id")],
+        include: Vec::new(),
+        unique: false,
+        filter: None,
+        method: Default::default(),
+        storage_parameters: Default::default(),
+        filegroup: None,
+    };
+    let mut t = table();
+    t.indexes.insert("ix".into(), index());
+    t.indexes.insert("other".into(), index());
+    let with = |comment: Option<&str>| {
+        let mut s = schema(t.clone());
+        if let Some(text) = comment {
+            s.tables
+                .get_mut(&name)
+                .unwrap()
+                .part_descriptions
+                .indexes
+                .insert("ix".into(), text.into());
+        }
+        s
+    };
+    let before = with(Some("old"));
+    let set = |text: Option<&str>| {
+        Change::TableProperty(TablePropertyChange::SetComment {
+            target: CommentTarget::Index {
+                uid: "t_000001".parse().unwrap(),
+                table: name.clone(),
+                name: "ix".into(),
+            },
+            text: text.map(Into::into),
+        })
+    };
+    let made_again = || {
+        vec![
+            Change::Index(IndexChange::DropIndex {
+                table: name.clone(),
+                name: "ix".into(),
+            }),
+            Change::Index(IndexChange::AddIndex {
+                table: name.clone(),
+                name: "ix".into(),
+                index: Box::new(index()),
+                clustered: false,
+                rehearsal: None,
+            }),
+        ]
+    };
+    let pg = pbps_pg::Postgres::new();
+    let check = |changes: Vec<Change>, after: &Schema| {
+        refuse_unplanned_movement(
+            &pg,
+            &plan(changes),
+            &before,
+            after,
+            "test",
+            Settled::Closing,
+        )
+        .map_err(|e| format!("{e:#}"))
+    };
+    // A table no step touches is compared whole, its parts' comments with it.
+    check(Vec::new(), &with(Some("old"))).expect("kept");
+    assert!(check(Vec::new(), &with(Some("someone else"))).is_err());
+    // A step on the table that is not this comment excuses neither an edit nor a removal.
+    let beside = Change::TableProperty(TablePropertyChange::SetComment {
+        target: CommentTarget::Index {
+            uid: "t_000001".parse().unwrap(),
+            table: name.clone(),
+            name: "other".into(),
+        },
+        text: Some("beside".into()),
+    });
+    let with_beside = |comment: Option<&str>| {
+        let mut s = with(comment);
+        s.tables
+            .get_mut(&name)
+            .unwrap()
+            .part_descriptions
+            .indexes
+            .insert("other".into(), "beside".into());
+        s
+    };
+    check(vec![beside.clone()], &with_beside(Some("old"))).expect("kept");
+    for moved in [Some("someone else"), None] {
+        let said =
+            check(vec![beside.clone()], &with_beside(moved)).expect_err("another session's edit");
+        assert!(
+            said.contains("index `ix` has a comment other than the one this plan leaves"),
+            "{said}"
+        );
+    }
+    // Set: the close holds the text the plan sets, and not the old one.
+    check(vec![set(Some("new"))], &with(Some("new"))).expect("the plan's own text");
+    let said = check(vec![set(Some("new"))], &with(Some("old"))).expect_err("never written");
+    assert!(
+        said.contains("index `ix` has a comment other than the one this plan sets"),
+        "{said}"
+    );
+    assert!(check(vec![set(Some("new"))], &with(Some("someone else"))).is_err());
+    check(vec![set(None)], &with(None)).expect("removed, and gone");
+    assert!(check(vec![set(None)], &with(Some("old"))).is_err());
+    // Made again: the old comment went with the drop, and is not owed.
+    check(made_again(), &with(None)).expect("a new index has no comment");
+    let mut rewritten = made_again();
+    rewritten.push(set(Some("old")));
+    check(rewritten.clone(), &with(Some("old"))).expect("written again");
+    let said = check(rewritten, &with(None)).expect_err("the plan's comment is missing");
+    assert!(said.contains("the one this plan sets"), "{said}");
+}

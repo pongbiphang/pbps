@@ -893,6 +893,20 @@ pub(super) fn refuse_pinned_movement(
         if created.get(now_name).is_some_and(|table| table.detached())
             || (created.get(now_name).is_some_and(|table| table.attached()) && !not_yet_attached)
         {
+            // No comment is in that shape, so the table's, a column's and an own
+            // index's are still kept across the move unless this plan sets them
+            // (DEC-2729.2). A read holds no clone, so an index adopted as one,
+            // or one a detach turns into the table's own, is on one side only;
+            // one made again is `PartChanges::comments`' to leave out.
+            if let (Some(was), Some(now)) = (before.tables.get(name), after.tables.get(now_name))
+                && carried.contains(now_name)
+            {
+                let table = table_changes.expect(name, now_name, was, settled.whole(), None);
+                let columns = column_changes.expect(now_name, was, now);
+                let (was, now) = (guard::Fields::of(was), guard::Fields::of(now));
+                guard::comments(&table, &columns, &now, now_name, &mut moved);
+                part_changes.comments(now_name, &was, &now, &mut moved);
+            }
             continue;
         }
         if let (Some(was), Some(now)) = (before.tables.get(name), after.tables.get(now_name))
@@ -926,6 +940,7 @@ pub(super) fn refuse_pinned_movement(
                 .then(|| created.get(now_name).map(|created| created.table()))
                 .flatten();
             part_changes.kept(now_name, &was_fields, &now_fields, pending, &mut moved);
+            part_changes.comments(now_name, &was_fields, &now_fields, &mut moved);
             let key_handoff = partition_hands.get(now_name);
             let scalar_expected =
                 table_changes.expect(name, now_name, was, settled.whole(), key_handoff);

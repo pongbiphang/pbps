@@ -1240,6 +1240,12 @@ impl SortFacts<'_> {
         {
             return (order_key(c), 0);
         }
+        // After every addition of its class, a comment on what one adds (#2729).
+        if let Change::TableProperty(TablePropertyChange::SetComment { target, .. }) = c
+            && super::keys::comments_a_later_part(target)
+        {
+            return (order_key(c), 2);
+        }
         if let Change::Column(ColumnChange::RenameColumn { table, from, .. }) = c {
             let depth = chain_depth
                 .get(&(table.clone(), from.clone()))

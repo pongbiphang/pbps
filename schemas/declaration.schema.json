@@ -808,6 +808,14 @@
             "null"
           ],
           "default": null
+        },
+        "description": {
+          "description": "The object's comment in the database (#2729): absent is unmanaged, `\"\"` is\nmanaged as no comment.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
         }
       },
       "additionalProperties": false

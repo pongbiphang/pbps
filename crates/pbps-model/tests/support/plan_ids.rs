@@ -93,7 +93,9 @@ pub(crate) fn ids(changes: &ChangeSet, before: &Schema) -> IdsFile {
                 columns.push((i, uid.clone(), Some(column.clone()), Some(column.clone())))
             }
             Change::TableProperty(TablePropertyChange::SetComment {
-                target: pbps_model::CommentTarget::Table { uid, table },
+                target:
+                    pbps_model::CommentTarget::Table { uid, table }
+                    | pbps_model::CommentTarget::Index { uid, table, .. },
                 ..
             }) => tables.push((i, uid.clone(), Some(table.clone()), Some(table.clone()))),
             Change::TableProperty(TablePropertyChange::SetComment {

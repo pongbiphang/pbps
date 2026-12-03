@@ -93,12 +93,24 @@ SELECT f.kind, i.type, i.identity, f.detail
    AND NOT EXISTS (SELECT 1 FROM session_owned s WHERE s.classid = f.classid AND s.objid = f.objid)
    AND NOT (f.classid = 'pg_catalog.pg_class'::regclass AND f.kind IN ('comment', 'security label')
             AND NOT EXISTS (SELECT 1 FROM relations r WHERE r.oid = f.objid))
-   -- A table's comment, and its columns' (a partition's columns are its parent's, which it
-   -- does not declare), are held (#2729): the notice keeps the kinds that are not.
+   -- The held kinds (#2729) draw no notice. A table's comment, and its columns' (a
+   -- partition's columns are its parent's, which it does not declare).
    AND NOT (f.classid = 'pg_catalog.pg_class'::regclass AND f.kind = 'comment'
             AND EXISTS (SELECT 1 FROM pg_catalog.pg_class c
                          WHERE c.oid = f.objid AND c.relkind IN ('r', 'p')
                            AND (f.objsubid = 0 OR NOT c.relispartition)))
+   -- A table's index, but not a partition's clone of its parent's, and not the index behind
+   -- a key or exclusion constraint, whose comment is another than the constraint's.
+   AND NOT (f.classid = 'pg_catalog.pg_class'::regclass AND f.kind = 'comment' AND f.objsubid = 0
+            AND EXISTS (SELECT 1 FROM pg_catalog.pg_index x
+                          JOIN pg_catalog.pg_class i ON i.oid = x.indexrelid
+                          JOIN pg_catalog.pg_class t ON t.oid = x.indrelid
+                         WHERE x.indexrelid = f.objid AND t.relkind IN ('r', 'p')
+                           AND NOT i.relispartition
+                           AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k
+                                            WHERE k.conindid = x.indexrelid
+                                              AND k.conrelid = x.indrelid
+                                              AND k.contype IN ('p', 'u', 'x'))))
 "#
 );
 
@@ -373,10 +385,24 @@ mod tests {
             (
                 "CREATE TABLE app.s11 (id int PRIMARY KEY, v int);
                  COMMENT ON TABLE app.s11 IS 'a'; COMMENT ON COLUMN app.s11.v IS 'b';
-                 CREATE INDEX s11_ix ON app.s11 (v); COMMENT ON INDEX app.s11_ix IS 'c'",
-                "comment(s) on index: `app.s11_ix` are not held by this model; they are not \
-                 written back (#2729)",
+                 CREATE INDEX s11_ix ON app.s11 (v); COMMENT ON INDEX app.s11_ix IS 'c';
+                 COMMENT ON INDEX app.s11_pkey IS 'the index behind the key'",
+                "`app.s11_pkey`",
                 Some("s11"),
+            ),
+            (
+                "CREATE TABLE app.s12 (id int, v int) PARTITION BY RANGE (id);
+                 CREATE TABLE app.s12_1 PARTITION OF app.s12 FOR VALUES FROM (0) TO (10);
+                 CREATE INDEX s12_parents ON app.s12 (id);
+                 CREATE INDEX s12_own ON app.s12_1 (v);
+                 CREATE MATERIALIZED VIEW app.s12_m AS SELECT id FROM app.s12;
+                 CREATE INDEX s12_mx ON app.s12_m (id);
+                 COMMENT ON INDEX app.s12_parents IS 'held';
+                 COMMENT ON INDEX app.s12_own IS 'held';
+                 COMMENT ON INDEX app.s12_1_id_idx IS 'a clone';
+                 COMMENT ON INDEX app.s12_mx IS 'on a materialized view'",
+                "comment(s) on index:",
+                Some("s12"),
             ),
         ];
         let server = std::env::var(variable).expect("the pinned PostgreSQL fixture");
@@ -455,10 +481,23 @@ mod tests {
             !notices.contains("`app.plain"),
             "a table without the properties draws no notice:\n{notices}"
         );
-        // A table's comment and a column's are held (#2729): the notice names the kinds that
-        // are not, so `app.s11`'s two comments draw none while its index's does.
+        // The held kinds draw no notice (#2729): not a table's comment, a column's, or an
+        // index's on a table, a partitioned parent or a partition's own. The index behind a
+        // key, a partition's clone and a materialized view's index are named.
+        let indexes = pulled
+            .catalog_notices
+            .iter()
+            .find(|n| n.contains(" comment(s) on index:"))
+            .unwrap_or_else(|| panic!("{variable}: no index comment notice in\n{notices}"));
+        for named in ["`app.s11_pkey`", "`app.s12_1_id_idx`", "`app.s12_mx`"] {
+            assert!(indexes.contains(named), "{variable}: {named}: {indexes}");
+        }
         assert!(
-            !notices.contains("on table:") && !notices.contains("on table column:"),
+            !notices.contains("on table:")
+                && !notices.contains("on table column:")
+                && ["s11_ix", "s12_parents", "s12_own"]
+                    .iter()
+                    .all(|held| !notices.contains(held)),
             "a held comment drew a notice:\n{notices}"
         );
         // A note, never a managed-set limitation: no plan may refuse a table for it.

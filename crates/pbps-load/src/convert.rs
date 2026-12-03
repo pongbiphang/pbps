@@ -546,7 +546,9 @@ pub(crate) fn convert_for_diagnostics(
         .map(|(k, expression)| (k, CheckConstraint { expression }))
         .collect();
 
-    let indexes = convert_indexes(src, dto.indexes, &mut errs);
+    // Beside the definitions, never in them (DEC-2729.2).
+    let mut part_descriptions = pbps_model::PartDescriptions::default();
+    let indexes = convert_indexes(src, dto.indexes, &mut part_descriptions.indexes, &mut errs);
     let exclude = convert_exclusions(src, dto.exclude, &mut errs);
 
     let row_security = pbps_model::RowSecurity {
@@ -857,17 +859,24 @@ pub(crate) fn convert_for_diagnostics(
                             continue;
                         }
                     };
+                    let mut own_descriptions = pbps_model::PartDescriptions::default();
                     let own = Table {
                         checks: e
                             .checks
                             .into_iter()
                             .map(|(k, expression)| (k, CheckConstraint { expression }))
                             .collect(),
-                        indexes: convert_indexes(src, e.indexes, &mut errs),
+                        indexes: convert_indexes(
+                            src,
+                            e.indexes,
+                            &mut own_descriptions.indexes,
+                            &mut errs,
+                        ),
                         // Its own, as a table's, beside its parent's clones (#2448).
                         exclude: convert_exclusions(src, e.exclude, &mut errs),
                         // Its own, beside its parent's clones (#1632).
                         foreign_keys: convert_foreign_keys(src, e.foreign_keys, &mut errs),
+                        part_descriptions: own_descriptions,
                         // Its own, as a table's, spelled by the same rule
                         // (#1580).
                         storage_parameters: storage_parameters_of(
@@ -965,6 +974,7 @@ pub(crate) fn convert_for_diagnostics(
                             )
                         })
                         .collect(),
+                    part_descriptions,
                     primary_key,
                     unique,
                     foreign_keys,
@@ -1156,10 +1166,14 @@ fn convert_foreign_keys(
 fn convert_indexes(
     src: &SourceFile,
     dtos: std::collections::BTreeMap<pbps_model::ObjectLocalName, crate::dto::IndexDto>,
+    descriptions: &mut std::collections::BTreeMap<pbps_model::ObjectLocalName, pbps_model::Text>,
     errs: &mut Vec<LoadError>,
 ) -> std::collections::BTreeMap<pbps_model::ObjectLocalName, Index> {
     let mut indexes = std::collections::BTreeMap::new();
     for (k, ix) in dtos {
+        if let Some(d) = ix.description {
+            descriptions.insert(k.clone(), d.into());
+        }
         let method = ix.method;
         let mut cols = Vec::with_capacity(ix.columns.len() + ix.keys.len());
         let mut ok = true;
@@ -1742,7 +1756,17 @@ pub fn convert_module(src: &SourceFile, dto: ModuleDto) -> Result<LoadedModule, 
             "only a view can be indexed; remove the keys",
         ));
     }
-    let indexes = convert_indexes(src, dto.indexes, &mut errs);
+    let mut index_descriptions = std::collections::BTreeMap::new();
+    let indexes = convert_indexes(src, dto.indexes, &mut index_descriptions, &mut errs);
+    // A view's index has no place to hold one: refused, never dropped.
+    if !index_descriptions.is_empty() {
+        errs.push(LoadError::semantic(
+            src,
+            to_span(&name_value.defined),
+            "`description:` on a view's index is not held",
+            "only a table's indexes are; remove the key",
+        ));
+    }
 
     match (id, errs.is_empty()) {
         (Some(id), true) => Ok(LoadedModule {

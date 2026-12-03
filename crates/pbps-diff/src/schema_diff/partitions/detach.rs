@@ -203,7 +203,9 @@ pub(in super::super) fn detached_names(
         &mut names,
         &mut what,
     );
-    // Everything else is the parent's too, the partitioning aside.
+    // Everything else is the parent's too, the partitioning aside. No comment
+    // is part of the shape: an own index keeps its comment through a detach,
+    // where the parent has none to match it with (DEC-2729.2).
     let rest = |t: &Table| Table {
         columns: Default::default(),
         primary_key: None,
@@ -215,6 +217,7 @@ pub(in super::super) fn detached_names(
         partition_by: None,
         partition_of: None,
         description: None,
+        part_descriptions: Default::default(),
         ..t.clone()
     };
     if rest(parent) != rest(declared) {

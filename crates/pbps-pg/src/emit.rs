@@ -5231,6 +5231,10 @@ fn comment_on(
             qualified(&column.table)?,
             quote(column.name.raw())?
         ),
+        // An index lives in its table's schema.
+        CommentTarget::Index { table, name, .. } => {
+            format!("INDEX {}.{}", quote(&table.schema)?, quote(name.raw())?)
+        }
     };
     let value = text.map_or_else(|| "NULL".to_owned(), |t| value_literal(t.raw()));
     Ok(format!("COMMENT ON {object} IS {value};"))
@@ -7850,6 +7854,36 @@ mod tests {
         assert_eq!(
             column,
             ["COMMENT ON COLUMN \"app\".\"t\".\"we\"\"ird\" IS E'中文 \u{1F600}';"]
+        );
+    }
+
+    /// An index's comment names the index in its table's schema, both quoted, with the
+    /// text as the other kinds write it; `None` is `IS NULL`. Negative: the table's own
+    /// name is no part of the statement (#2729, DEC-2729.2).
+    #[test]
+    fn an_index_comment_names_the_index_in_its_tables_schema() {
+        use pbps_model::CommentTarget;
+        let pg = Postgres::new();
+        let comment = |text: Option<&str>| {
+            sql_of(
+                &pg,
+                &Change::TableProperty(TablePropertyChange::SetComment {
+                    target: CommentTarget::Index {
+                        uid: "t_000000".parse().unwrap(),
+                        table: name("A \"b\"", "events"),
+                        name: "ix \"y\" 'z'".into(),
+                    },
+                    text: text.map(Into::into),
+                }),
+            )
+        };
+        assert_eq!(
+            comment(Some("it's \\ here")),
+            ["COMMENT ON INDEX \"A \"\"b\"\"\".\"ix \"\"y\"\" 'z'\" IS E'it''s \\\\ here';"]
+        );
+        assert_eq!(
+            comment(None),
+            ["COMMENT ON INDEX \"A \"\"b\"\"\".\"ix \"\"y\"\" 'z'\" IS NULL;"]
         );
     }
 

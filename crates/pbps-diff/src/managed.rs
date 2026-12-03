@@ -341,6 +341,8 @@ pub fn own_parts(table: &pbps_model::Table) -> Vec<&'static str> {
         partition_of,
         system_time,
         data,
+        // On a part counted here.
+        part_descriptions: _,
     } = table;
     [
         (description.is_some(), "a comment"),

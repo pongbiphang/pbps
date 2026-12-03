@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use pbps_model::IndexChange;
+use pbps_model::TablePropertyChange;
 use pbps_model::{
     Change, ChangeSet, IndexPart, Part, PartAfter, PartDefinition, Schema, Table, TableName,
     plan_names::{At, Holder, PlanNames},
@@ -24,6 +25,56 @@ enum Slot<'a> {
 }
 
 impl<'a> Slot<'a> {
+    /// The slot a comment is on; none for a kind that holds no comment.
+    fn commented(part: Part, name: Option<&'a pbps_model::ObjectLocalName>) -> Option<Self> {
+        let named = || name.map(pbps_model::ObjectLocalName::raw);
+        Some(match part {
+            Part::PrimaryKey => Self::PrimaryKey,
+            Part::Unique => Self::Unique(named()?),
+            Part::ForeignKey => Self::ForeignKey(named()?),
+            Part::Check => Self::Check(named()?),
+            Part::Exclusion => Self::Exclusion(named()?),
+            Part::Index => Self::Index(named()?),
+            Part::Computed | Part::Policy => return None,
+        })
+    }
+
+    /// The comment a read holds for the part, an empty one being none.
+    fn comment<'t>(&self, table: &Fields<'t>) -> Option<&'t str> {
+        let held = table.part_descriptions;
+        match self {
+            Self::Index(n) => held.indexes.get(*n),
+            // No comment is held on these yet.
+            Self::PrimaryKey
+            | Self::Unique(_)
+            | Self::ForeignKey(_)
+            | Self::Check(_)
+            | Self::Exclusion(_)
+            | Self::Policy(_)
+            | Self::Computed(_) => None,
+        }
+        .filter(|text| !text.is_empty())
+        .map(pbps_model::Text::raw)
+    }
+
+    /// The part as a message names it.
+    fn said(&self) -> String {
+        match self {
+            Self::PrimaryKey => self.kind().to_owned(),
+            Self::Unique(_)
+            | Self::ForeignKey(_)
+            | Self::Check(_)
+            | Self::Exclusion(_)
+            | Self::Policy(_)
+            | Self::Index(_)
+            | Self::Computed(_) => format!(
+                "{} `{}`",
+                self.kind(),
+                pbps_model::escape::Escaped(self.name())
+            ),
+        }
+    }
+
     fn of(part: pbps_model::PartChange<'a>) -> Self {
         match part.part() {
             Part::PrimaryKey => Self::PrimaryKey,
@@ -172,6 +223,8 @@ struct Effect<'a> {
 #[derive(Default)]
 struct Parts<'a> {
     effects: BTreeMap<Slot<'a>, Effect<'a>>,
+    /// The comment this plan sets on a part, `None` for none (#2729).
+    comments: BTreeMap<Slot<'a>, Option<&'a str>>,
     layout: Vec<(Slot<'a>, PartAfter<'a>)>,
 }
 
@@ -291,6 +344,19 @@ impl<'a> PartChanges<'a> {
     pub(crate) fn of(changes: &'a ChangeSet, names: &PlanNames<'_>) -> Self {
         let mut tables: BTreeMap<TableName, Parts<'a>> = BTreeMap::new();
         for (i, change) in changes.changes.iter().enumerate() {
+            if let Change::TableProperty(TablePropertyChange::SetComment { target, text }) =
+                &change.change
+                && let Some((part, name)) = target.table_part()
+                && let Some(slot) = Slot::commented(part, name)
+                && let Some(table) = final_table(names, target.table(), At::Before(i))
+            {
+                let text = text.as_ref().filter(|t| !t.is_empty());
+                tables
+                    .entry(table)
+                    .or_default()
+                    .comments
+                    .insert(slot, text.map(pbps_model::Text::raw));
+            }
             if let Some(part) = change.change.constraints()
                 && let Some(table) = final_table(names, part.table, At::Before(i))
             {
@@ -391,6 +457,36 @@ impl<'a> PartChanges<'a> {
         }
     }
 
+    /// The comments of the parts that stand across two reads (#2729): kept,
+    /// or, where this plan sets one, not yet or already set. One the plan drops or makes again
+    /// is not compared here; what it sets on a new one is [`Self::after`]'s.
+    pub(crate) fn comments(
+        &self,
+        name: &TableName,
+        was: &Fields<'_>,
+        now: &Fields<'_>,
+        moved: &mut Vec<String>,
+    ) {
+        let parts = self.0.get(name);
+        for slot in Slot::all(was).intersection(&Slot::all(now)) {
+            let made_again = parts
+                .and_then(|parts| parts.effects.get(slot))
+                .is_some_and(|effect| effect.after.is_some());
+            if made_again {
+                continue;
+            }
+            let (before, after) = (slot.comment(was), slot.comment(now));
+            let planned = parts.and_then(|parts| parts.comments.get(slot));
+            if after != before && planned != Some(&after) {
+                moved.push(format!(
+                    "{name} {} has a comment other than the one this plan leaves",
+                    slot.said(),
+                    name = name.shown()
+                ));
+            }
+        }
+    }
+
     pub(crate) fn storage(
         &self,
         name: &TableName,
@@ -469,6 +565,15 @@ impl<'a> PartChanges<'a> {
                 continue;
             };
             let table = &Fields::of(table);
+            for (slot, text) in &parts.comments {
+                if slot.read(table).is_some() && slot.comment(table) != *text {
+                    moved.push(format!(
+                        "{name} {} has a comment other than the one this plan sets",
+                        slot.said(),
+                        name = name.shown()
+                    ));
+                }
+            }
             for (slot, effect) in &parts.effects {
                 let Some(after) = effect.after else {
                     continue;
