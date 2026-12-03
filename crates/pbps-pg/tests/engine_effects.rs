@@ -516,6 +516,259 @@ fn a_package_drop_requires_the_absence_of_an_index_it_releases() {
     assert!(!released(Default::default()));
 }
 
+/// A package's drop waits for an exclusion constraint it releases as that constraint,
+/// not as an index of the name, and for every table the plan drops (DEC-2448.9).
+/// Negative: a table the plan keeps is not waited for.
+#[test]
+fn a_package_drop_requires_the_absence_of_an_exclusion_and_of_a_dropped_table() {
+    use pbps_model::operation::{ObjectKey, PartKey, Requirement};
+    use pbps_model::{ExclusionConstraint, Extension};
+    let constraint: ExclusionConstraint = serde_json::from_value(serde_json::json!({
+        "method": "gist",
+        "keys": [{"key": {"name": "body"}, "operator": "="}],
+    }))
+    .unwrap();
+    let table = |excluding: bool| {
+        let mut t = Table {
+            columns: [("body".into(), Column::new("text".parse().unwrap()))].into(),
+            ..Default::default()
+        };
+        if excluding {
+            t.exclude.insert("docs_ex".into(), constraint.clone());
+        }
+        t
+    };
+    let (docs, gone) = (TableName::new("app", "docs"), TableName::new("app", "gone"));
+    let package = Extension {
+        schema: "ext".into(),
+        version: "1.6".into(),
+    };
+    let base = Schema {
+        tables: [(docs.clone(), table(true)), (gone.clone(), table(false))].into(),
+        extensions: [("pg_trgm".into(), package.clone())].into(),
+        ..Default::default()
+    };
+    let desired = Schema {
+        tables: [(docs.clone(), table(false))].into(),
+        ..Default::default()
+    };
+    let ctx = pbps_diff::Context {
+        operator: "test".into(),
+        today: "2026-12-04".into(),
+    };
+    let base_ids = pbps_diff::resolve(&base, &IdsFile::default(), &[], &ctx)
+        .unwrap()
+        .ids;
+    let intent = pbps_model::Intent::DropTable {
+        table: gone.clone(),
+        reason: "retired".parse().unwrap(),
+    };
+    let ids = pbps_diff::resolve(&desired, &base_ids, &[intent], &ctx)
+        .unwrap()
+        .ids;
+    let uid = base_ids
+        .extensions
+        .keys()
+        .next()
+        .expect("the package is identified")
+        .clone();
+    let gone_uid = base_ids.table_uid(&gone).expect("identified").clone();
+    let docs_uid = base_ids.table_uid(&docs).expect("identified").clone();
+    let changes = vec![
+        PlannedChange::new(Change::Constraint(
+            pbps_model::ConstraintChange::SetExclusion {
+                table: docs.clone(),
+                name: "docs_ex".into(),
+                from: Some(Box::new(constraint.clone())),
+                to: None,
+                rehearsal: None,
+            },
+        )),
+        PlannedChange::new(Change::Table(TableChange::DropTable {
+            uid: gone_uid.clone(),
+            name: gone.clone(),
+            detach_from: None,
+        })),
+        PlannedChange::new(Change::Extension(ExtensionChange::DropExtension {
+            uid,
+            name: "pg_trgm".into(),
+            definition: package,
+            requirers: Default::default(),
+            releases: Default::default(),
+            index_releases: [(docs.clone(), "docs_ex".into())].into(),
+            search_releases: Default::default(),
+        })),
+    ];
+    let ops = Operations::of_plan(&changes, ModuleEdits::InPlace);
+    let owners = PlanOwners::new(PlanNames::of(&changes, &ids).unwrap(), &base_ids, &ids);
+    let effects = analyse(
+        &ops,
+        &owners,
+        Snapshot {
+            schema: &base,
+            ids: &base_ids,
+        },
+        Snapshot {
+            schema: &desired,
+            ids: &ids,
+        },
+        &Postgres::new(),
+    )
+    .expect("read the analysis baseline");
+    let effects = effects.effects().expect("read every step");
+    // Each absence as (table uid, part): `None` for the whole table.
+    let absent: Vec<(Uid, Option<PartKey>)> = effects[2]
+        .requires
+        .iter()
+        .filter_map(|r| {
+            if let Requirement::Absent(ObjectKey::Table(table)) = r {
+                Some((table.uid().clone(), None))
+            } else if let Requirement::Absent(ObjectKey::Part { table, part }) = r {
+                Some((table.uid().clone(), Some(part.clone())))
+            } else {
+                None
+            }
+        })
+        .collect();
+    for (held, wanted) in [
+        (
+            (docs_uid.clone(), Some(PartKey::Exclusion("docs_ex".into()))),
+            true,
+        ),
+        (
+            (docs_uid.clone(), Some(PartKey::Index("docs_ex".into()))),
+            false,
+        ),
+        ((gone_uid, None), true),
+        ((docs_uid, None), false),
+    ] {
+        assert_eq!(absent.contains(&held), wanted, "{held:?} in {absent:?}");
+    }
+}
+
+/// An index built again under the released name is never absent when the package
+/// goes, so the drop waits for the new one instead (DEC-2448.9); the order then
+/// holds `DROP INDEX`, the new index, and the package's drop. Negative: it does
+/// not require the name's absence, which no order of that plan satisfies.
+#[test]
+fn a_package_drop_waits_for_the_index_built_again_under_a_released_name() {
+    use pbps_model::operation::{Incarnation, ObjectKey, PartKey, Requirement};
+    use pbps_model::{Extension, Index, IndexColumn, IndexKey, IndexMethod};
+    let name = TableName::new("app", "docs");
+    let index = |method| Index {
+        columns: vec![IndexColumn {
+            key: IndexKey::Column("body".into()),
+            descending: false,
+            opclass: None,
+            collation: None,
+            opclass_parameters: Default::default(),
+        }],
+        include: Vec::new(),
+        unique: false,
+        filter: None,
+        method,
+        storage_parameters: Default::default(),
+        filegroup: None,
+    };
+    let table = |method| Table {
+        columns: [("body".into(), Column::new("text".parse().unwrap()))].into(),
+        indexes: [("docs_ix".into(), index(method))].into(),
+        ..Default::default()
+    };
+    let package = Extension {
+        schema: "ext".into(),
+        version: "1.6".into(),
+    };
+    let base = Schema {
+        tables: [(name.clone(), table(IndexMethod::Gin))].into(),
+        extensions: [("pg_trgm".into(), package.clone())].into(),
+        ..Default::default()
+    };
+    let desired = Schema {
+        tables: [(name.clone(), table(IndexMethod::Btree))].into(),
+        ..Default::default()
+    };
+    let ctx = pbps_diff::Context {
+        operator: "test".into(),
+        today: "2026-12-04".into(),
+    };
+    let base_ids = pbps_diff::resolve(&base, &IdsFile::default(), &[], &ctx)
+        .unwrap()
+        .ids;
+    let ids = pbps_diff::resolve(&desired, &base_ids, &[], &ctx)
+        .unwrap()
+        .ids;
+    let uid = base_ids
+        .extensions
+        .keys()
+        .next()
+        .expect("the package is identified")
+        .clone();
+    let changes = vec![
+        PlannedChange::new(Change::Index(IndexChange::DropIndex {
+            table: name.clone(),
+            name: "docs_ix".into(),
+        })),
+        PlannedChange::new(Change::Index(IndexChange::AddIndex {
+            table: name.clone(),
+            name: "docs_ix".into(),
+            index: Box::new(index(IndexMethod::Btree)),
+            clustered: false,
+            rehearsal: None,
+        })),
+        PlannedChange::new(Change::Extension(ExtensionChange::DropExtension {
+            uid,
+            name: "pg_trgm".into(),
+            definition: package,
+            requirers: Default::default(),
+            releases: Default::default(),
+            index_releases: [(name.clone(), "docs_ix".into())].into(),
+            search_releases: Default::default(),
+        })),
+    ];
+    let ops = Operations::of_plan(&changes, ModuleEdits::InPlace);
+    let owners = PlanOwners::new(PlanNames::of(&changes, &ids).unwrap(), &base_ids, &ids);
+    let analysis = analyse(
+        &ops,
+        &owners,
+        Snapshot {
+            schema: &base,
+            ids: &base_ids,
+        },
+        Snapshot {
+            schema: &desired,
+            ids: &ids,
+        },
+        &Postgres::new(),
+    )
+    .expect("read the analysis baseline");
+    let on_the_index: Vec<bool> = analysis.effects().expect("read every step")[2]
+        .requires
+        .iter()
+        .filter_map(|r| {
+            if let Requirement::Is(
+                ObjectKey::Part {
+                    part: PartKey::Index(_),
+                    ..
+                },
+                Incarnation::Final,
+            ) = r
+            {
+                Some(true)
+            } else if let Requirement::Absent(ObjectKey::Part {
+                part: PartKey::Index(_),
+                ..
+            }) = r
+            {
+                Some(false)
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(on_the_index, [true]);
+}
+
 /// A configuration that maps a dictionary of a package waits for the plan's create of that
 /// package, and a package's drop waits for the configuration the plan retires with it
 /// (DEC-2728.2). Negatives: an engine dictionary draws no package edge, and a drop that

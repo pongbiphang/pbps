@@ -194,9 +194,12 @@ impl Feature<pbps_pg::Postgres> for Postgres {
         approved: &Approved<'_>,
         at: Check<'_>,
     ) -> anyhow::Result<BTreeSet<i64>> {
+        let pins =
+            pbps_pg::type_refs::standing(conn, &approved.plan.type_pins, &approved.plan.changes)
+                .await?;
         Self::type_input_routines(
             conn,
-            &approved.plan.type_pins,
+            &pins,
             &approved.project.config.trusted_roles,
             approved.plan.pin_type_routines,
             matches!(at.within(), pbps_db::TransactionOwner::CallersTransaction),

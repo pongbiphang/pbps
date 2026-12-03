@@ -11223,3 +11223,36 @@ Alternative not taken: reading the result type out of `pg_index.indexprs`. The n
 engine's internal form, and no released function answers "what type does this key return".
 
 Formats: none. The query's answer changes, not its shape.
+
+<a id="dec-2448-9"></a>
+
+**DEC-2448.9. A package's drop is released by what the plan really removes (#2448 PR F).**
+
+DEC-2447.14 released only an index whose name left a surviving table. Four plans that remove every
+use were refused: an exclusion constraint retired with the package; an index built again under its
+name without the package; a dropped table; a partitioned parent's index, where the engine reports
+each partition's copy as holding the package.
+
+**Rule.** The release set is read from the plan's own changes, after every pass that adds one:
+
+- `DropIndex`, and `SetExclusion` with a `from`, release the index of that name, unless the same
+  definition is built again;
+- `DropTable` releases whatever stands on the table. No entry is recorded: the drop's effects require
+  every dropped table to be absent;
+- the connected read names a partition's copy of a partitioned index as the index at the root.
+
+An index built again under a released name is never absent when the package goes, because the drop
+runs after every addition. The effect then requires the new index to exist, which also places the
+old one's drop first. If the new definition still needs the package, the engine's `RESTRICT` refuses
+the statement and the transaction rolls back.
+
+A dropped table can hold a column of a type the package provides, and the plan seals a pin of that
+type. The checks that read pins again run after the statements too. A pin of a package the plan
+drops is therefore skipped, and only when `pg_extension` no longer holds the package: while it is
+installed the type is compared as before, and a failed read is an error.
+
+A column of such a type dropped from a table that stays, and a check or default that goes while its
+table stays, are still refused; two plans remove them.
+
+Formats: none. `index_releases` holds an exclusion constraint's name in the field it already has,
+and no plan number moves (DEC-2412.2).

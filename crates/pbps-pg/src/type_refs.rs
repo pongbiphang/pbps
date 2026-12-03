@@ -5,8 +5,9 @@ pub mod renames;
 
 use std::collections::BTreeSet;
 
-use pbps_db::{Conn, DbError};
+use pbps_db::{Conn, DbError, Param};
 use pbps_model::ColumnChange;
+use pbps_model::ExtensionChange;
 use pbps_model::IndexChange;
 use pbps_model::PartitionChange;
 use pbps_model::RowChange;
@@ -687,7 +688,8 @@ pub async fn check(
         .collect::<Result<_, _>>()?;
     require_references(&references, declared, changes)?;
     // A placeholder names a type the plan itself brings: nothing to read yet.
-    let expected: Vec<&TypePin> = expected.iter().filter(|p| !is_planned(p)).collect();
+    let owned = standing(conn, expected, changes).await?;
+    let expected: Vec<&TypePin> = owned.iter().filter(|p| !is_planned(p)).collect();
     let owned: Vec<TypePin> = expected.iter().map(|p| (*p).clone()).collect();
     let references = current_references(conn, within, &owned).await?;
     let actual: Vec<_> = read(conn, within, &references)
@@ -704,6 +706,52 @@ pub async fn check(
         }
     }
     Ok(())
+}
+
+/// The pins that still have a type to be held to. A type of a package that
+/// `changes` drop is gone once the `DROP EXTENSION` has run, and the checks that
+/// read a pin again run after it as well as before (DEC-2448.9). While the
+/// package is installed its types are held as any other.
+pub async fn standing(
+    conn: &mut Conn,
+    pins: &[TypePin],
+    changes: &ChangeSet,
+) -> Result<Vec<TypePin>, DbError> {
+    let mut out = Vec::new();
+    for pin in pins {
+        if let Some(package) = dropped_with(pin, changes)
+            && !installed(conn, package).await?
+        {
+            continue;
+        }
+        out.push(pin.clone());
+    }
+    Ok(out)
+}
+
+/// The package of a provided type's pin, when `changes` drop that package.
+fn dropped_with<'a>(pin: &'a TypePin, changes: &ChangeSet) -> Option<&'a str> {
+    let package = pin.provider.as_ref()?.extension.as_str();
+    changes
+        .changes
+        .iter()
+        .any(|step| {
+            matches!(&step.change,
+                Change::Extension(ExtensionChange::DropExtension { name, .. })
+                    if name.raw() == package)
+        })
+        .then_some(package)
+}
+
+/// Whether the database holds the package. A failed read is an error, never "no".
+async fn installed(conn: &mut Conn, package: &str) -> Result<bool, DbError> {
+    let rows = conn
+        .query_with(
+            "SELECT 1 FROM pg_catalog.pg_extension WHERE extname::pg_catalog.text = $1",
+            &[Param::Str(package)],
+        )
+        .await?;
+    Ok(!rows.is_empty())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1046,6 +1094,40 @@ mod tests {
             digest: String::new(),
             ..pin_of(schema, name, Some((extension, None)))
         }
+    }
+
+    /// Only a pin of a type that the plan's own package drop removes may go unread
+    /// once the package is gone (DEC-2448.9): not one of another package, nor one
+    /// of no package, nor any when the plan drops none.
+    #[test]
+    fn only_a_type_of_a_package_the_plan_drops_can_be_gone() {
+        let drop = ChangeSet {
+            changes: vec![pbps_model::PlannedChange::new(Change::Extension(
+                ExtensionChange::DropExtension {
+                    uid: pbps_model::Uid::derived(pbps_model::UidKind::Extension, "hstore", 0),
+                    name: "hstore".into(),
+                    definition: pbps_model::Extension {
+                        schema: "ext".into(),
+                        version: "1.8".into(),
+                    },
+                    requirers: Default::default(),
+                    releases: Default::default(),
+                    index_releases: Default::default(),
+                    search_releases: Default::default(),
+                },
+            ))],
+        };
+        let of = |provider| pin_of("ext", "hstore", provider);
+        assert_eq!(
+            dropped_with(&of(Some(("hstore", None))), &drop),
+            Some("hstore")
+        );
+        assert_eq!(dropped_with(&of(Some(("citext", None))), &drop), None);
+        assert_eq!(dropped_with(&of(None), &drop), None);
+        assert_eq!(
+            dropped_with(&of(Some(("hstore", None))), &ChangeSet::default()),
+            None
+        );
     }
 
     fn manifest(members: &[(&str, &str)]) -> pbps_model::ExtensionProvider {

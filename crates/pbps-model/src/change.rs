@@ -453,9 +453,10 @@ pub enum ExtensionChange {
         /// member function): the drop waits for each.
         #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
         releases: BTreeSet<crate::ModuleId>,
-        /// The indexes of tables this plan keeps that it also drops and that the
-        /// package's removal would be blocked by (an index under one of its
-        /// operator classes, DEC-2447.14): the drop waits for each.
+        /// The indexes and exclusion constraints (by the name of their index) of
+        /// tables this plan keeps that it also drops and that the package's removal
+        /// would be blocked by (DEC-2447.14, DEC-2448.9): the drop waits for each.
+        /// A table the plan drops needs no entry; the drop waits for it anyway.
         #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
         index_releases: BTreeSet<(TableName, ObjectLocalName)>,
         /// The text search objects this plan also drops that map a dictionary the

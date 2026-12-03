@@ -577,3 +577,202 @@ fn an_index_on_the_classes_of_two_packages_is_left_out_unless_both_are_managed()
         }
     });
 }
+
+/// `text` without the top-level section `key` and what is indented under it.
+fn without_section(text: &str, key: &str) -> String {
+    let mut inside = false;
+    let kept: Vec<&str> = text
+        .lines()
+        .filter(|line| {
+            if line.starts_with(&format!("{key}:")) {
+                inside = true;
+            } else if !line.is_empty() && !line.starts_with(' ') {
+                inside = false;
+            }
+            !inside
+        })
+        .collect();
+    assert!(kept.len() < text.lines().count(), "no `{key}` in:\n{text}");
+    kept.join("\n") + "\n"
+}
+
+/// The declarations stop managing `package`, with the intent recorded.
+fn retire(f: &Fixture, package: &str) {
+    std::fs::remove_file(f.d.dir.join(format!("schema/extensions/{package}.yml"))).unwrap();
+    succeeds(f.d.run(&["drop-extension", package, "--reason", "not needed any more"]));
+}
+
+/// Plans the declarations, requires the change `removes` (its kind and a name it
+/// holds) ahead of every `DropExtension`, applies, and requires the packages gone,
+/// an empty second plan and a clean verify.
+fn removed_in_one_plan(f: &Fixture, removes: (&str, &str), packages: &[&str]) {
+    f.d.commit();
+    let out = f.plan(&[]);
+    assert_eq!(code(&out), 0, "{}", said(&out));
+    let kinds: Vec<String> = saved(f)
+        .changes
+        .changes
+        .iter()
+        .map(|c| format!("{:?}", c.change))
+        .collect();
+    let user = kinds
+        .iter()
+        .position(|k| k.contains(removes.0) && k.contains(removes.1))
+        .unwrap_or_else(|| panic!("no {removes:?} in {kinds:#?}"));
+    let first = kinds
+        .iter()
+        .position(|k| k.contains("DropExtension"))
+        .unwrap_or_else(|| panic!("no DropExtension in {kinds:#?}"));
+    assert!(
+        user < first,
+        "{removes:?} goes before the package: {kinds:#?}"
+    );
+    succeeds(f.apply("destructive"));
+    for package in packages {
+        assert_eq!(
+            scalar(
+                f.target(),
+                &format!("SELECT count(*) FROM pg_extension WHERE extname = '{package}'")
+            ),
+            0,
+            "{package}"
+        );
+    }
+    no_changes(&succeeds(f.d.run(&["plan", "--db", f.target()])));
+    succeeds(f.d.run(&["verify", "--db", f.target()]));
+}
+
+/// An exclusion constraint blocks the removal through its index: retired and
+/// dropped in the same plan, it goes first (DEC-2448.9).
+#[test]
+#[ignore = "needs live PostgreSQL 16 and 18"]
+fn a_package_is_dropped_with_the_exclusion_that_uses_it() {
+    const EXCLUSION: &str = "ALTER TABLE app.docs ADD CONSTRAINT docs_ex \
+        EXCLUDE USING gist (body ext.gist_trgm_ops WITH OPERATOR(ext.%))";
+    on_each_server(|server, slug| {
+        let f = fixture_unselected(server, &format!("drop2448-excl-{slug}"));
+        adopted(&f, &format!("{DOCS}; {EXCLUSION}"), &["pg_trgm", "hstore"]);
+        std::fs::write(table_path(&f), without_section(&table_file(&f), "exclude")).unwrap();
+        succeeds(f.d.run(&[
+            "drop-exclusion",
+            "app.docs",
+            "docs_ex",
+            "--reason",
+            "not needed any more",
+        ]));
+        retire(&f, "pg_trgm");
+        removed_in_one_plan(&f, ("SetExclusion", "docs_ex"), &["pg_trgm"]);
+    });
+}
+
+/// An index built again under its name without the package frees it: the old one
+/// goes before the package (DEC-2448.9).
+#[test]
+#[ignore = "needs live PostgreSQL 16 and 18"]
+fn a_package_is_dropped_beside_an_index_rebuilt_without_it() {
+    const INDEX: &str = "CREATE INDEX docs_trgm ON app.docs USING gin (body ext.gin_trgm_ops)";
+    on_each_server(|server, slug| {
+        let f = fixture_unselected(server, &format!("drop2448-rebuild-{slug}"));
+        adopted(&f, &format!("{DOCS}; {INDEX}"), &["pg_trgm", "hstore"]);
+        let base = without_section(&table_file(&f), "indexes");
+        retire(&f, "pg_trgm");
+        // Negative: built again under another class of the same package, the new index
+        // is refused when planned, not left for the apply to fail on.
+        std::fs::write(
+            table_path(&f),
+            with_index(
+                &base,
+                "  docs_trgm:\n    method: gist\n    keys:\n      \
+                 - {column: body, opclass: ext.gist_trgm_ops}\n",
+            ),
+        )
+        .unwrap();
+        f.d.commit();
+        let out = f.plan(&[]);
+        assert_ne!(code(&out), 0, "{}", said(&out));
+        assert!(said(&out).contains("pg_trgm"), "{}", said(&out));
+        std::fs::write(
+            table_path(&f),
+            with_index(&base, "  docs_trgm:\n    columns: [body]\n"),
+        )
+        .unwrap();
+        removed_in_one_plan(&f, ("DropIndex", "docs_trgm"), &["pg_trgm"]);
+        assert_eq!(
+            scalar(
+                f.target(),
+                "SELECT count(*) FROM pg_class c JOIN pg_am a ON a.oid = c.relam \
+                  WHERE c.relname = 'docs_trgm' AND a.amname = 'btree'"
+            ),
+            1
+        );
+    });
+}
+
+/// A dropped table takes its columns, default, check, index and exclusion on the
+/// packages with it, so they do not hold the packages (DEC-2448.9). A use on a
+/// table that stays is still refused, and named.
+#[test]
+#[ignore = "needs live PostgreSQL 16 and 18"]
+fn a_package_is_dropped_with_the_table_that_uses_it_and_not_past_a_use_that_stays() {
+    const TABLES: &str = "CREATE TABLE app.docs (id integer PRIMARY KEY, body text); \
+        CREATE INDEX docs_trgm ON app.docs USING gin (body ext.gin_trgm_ops); \
+        CREATE TABLE app.gone (id integer PRIMARY KEY, body text, \
+          h ext.hstore DEFAULT ''::ext.hstore, \
+          CONSTRAINT gone_ck CHECK (ext.similarity(body, 'x') < 2)); \
+        CREATE INDEX gone_trgm ON app.gone USING gist (body ext.gist_trgm_ops); \
+        ALTER TABLE app.gone ADD CONSTRAINT gone_ex \
+          EXCLUDE USING gist (body ext.gist_trgm_ops WITH OPERATOR(ext.%))";
+    on_each_server(|server, slug| {
+        let f = fixture_unselected(server, &format!("drop2448-table-{slug}"));
+        adopted(&f, TABLES, &["pg_trgm", "hstore"]);
+        std::fs::remove_file(f.d.dir.join("schema/app.gone.yml")).unwrap();
+        succeeds(f.d.run(&["drop-table", "app.gone", "--reason", "not needed any more"]));
+        // `hstore` stays declared for now: with no package left in `ext`, validation
+        // would refuse the kept index before the drop is ever asked about.
+        retire(&f, "pg_trgm");
+        f.d.commit();
+        let out = f.plan(&[]);
+        assert_ne!(code(&out), 0, "{}", said(&out));
+        assert!(
+            said(&out).contains("docs_trgm")
+                && !said(&out).contains("gone_trgm")
+                && !said(&out).contains("gone_ex")
+                && !said(&out).contains("gone_ck"),
+            "{}",
+            said(&out)
+        );
+        // The use that stayed is dropped too: one plan removes all of it.
+        retire(&f, "hstore");
+        std::fs::write(table_path(&f), without_section(&table_file(&f), "indexes")).unwrap();
+        removed_in_one_plan(&f, ("DropTable", "gone"), &["pg_trgm", "hstore"]);
+    });
+}
+
+/// The engine reports each partition's copy of a partitioned index as holding the
+/// package; they are the parent's index, which the plan drops once. While the
+/// parent keeps it, the refusal names it and not the copies (DEC-2448.9).
+#[test]
+#[ignore = "needs live PostgreSQL 16 and 18"]
+fn a_package_is_dropped_with_a_partitioned_parents_index_on_it() {
+    const TREE: &str = "CREATE TABLE app.docs (id integer NOT NULL, body text) \
+          PARTITION BY RANGE (id); \
+        CREATE TABLE app.docs_a PARTITION OF app.docs FOR VALUES FROM (0) TO (10); \
+        CREATE TABLE app.docs_b PARTITION OF app.docs FOR VALUES FROM (10) TO (20); \
+        CREATE INDEX docs_trgm ON app.docs USING gist (body ext.gist_trgm_ops)";
+    on_each_server(|server, slug| {
+        let f = fixture_unselected(server, &format!("drop2448-parent-{slug}"));
+        adopted(&f, TREE, &["pg_trgm", "hstore"]);
+        let declared = table_file(&f);
+        retire(&f, "pg_trgm");
+        f.d.commit();
+        let out = f.plan(&[]);
+        assert_ne!(code(&out), 0, "{}", said(&out));
+        assert!(
+            said(&out).contains("docs_trgm") && !said(&out).contains("_body_idx"),
+            "{}",
+            said(&out)
+        );
+        std::fs::write(table_path(&f), without_section(&declared, "indexes")).unwrap();
+        removed_in_one_plan(&f, ("DropIndex", "docs_trgm"), &["pg_trgm"]);
+    });
+}

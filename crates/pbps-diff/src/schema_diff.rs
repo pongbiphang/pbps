@@ -592,14 +592,6 @@ pub(crate) fn diff_partial_rebuilding(
         crate::extensions::Packages::of(dialect),
         &hints.extension_requires,
     ));
-    let (extension_drops, extension_drop_errors) = crate::extensions::drops(
-        base,
-        declared,
-        crate::extensions::Packages::of(dialect),
-        &hints.extension_drops,
-    );
-    changes.extend(extension_drops);
-    errs.extend(extension_drop_errors);
     let (extension_updates, extension_update_errors) = crate::extensions::updates(
         base,
         declared,
@@ -768,6 +760,17 @@ pub(crate) fn diff_partial_rebuilding(
     refuse_own_parts_of_dropped_columns(base, declared, dialect, &changes, &mut errs);
     // After every pass that states a parent's addition.
     record_additions(given, dialect, &answered, &mut changes);
+    // After every pass that drops a table, an index or an exclusion constraint: a
+    // package's removal waits for those the plan really makes (DEC-2448.9).
+    let (extension_drops, extension_drop_errors) = crate::extensions::drops(
+        base,
+        declared,
+        crate::extensions::Packages::of(dialect),
+        &hints.extension_drops,
+        &changes,
+    );
+    changes.extend(extension_drops);
+    errs.extend(extension_drop_errors);
     // Descriptions are comments only where the engine holds them; elsewhere they stay the
     // free text they were (#2729).
     if dialect.holds_descriptions() {
