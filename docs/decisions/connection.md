@@ -3281,6 +3281,9 @@ connects and is never one of the two compared. The question is asked for delete
 and for update apart: a key stands for an event where its rebuild writes one
 over the same columns to the same parent columns with the same action for that
 event, so editing the other event's action takes nothing out of it.
+The columns are compared as pairs of child and parent column, not by position:
+SQLite holds a composite key written with its pairs in another order as the same
+constraint.
 
 The question is about the state the plan leaves, not each rebuild's own: the
 first rebuild's mark carries every rebuild of the plan, in the order they run,

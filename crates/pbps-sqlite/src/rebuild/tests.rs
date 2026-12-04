@@ -1134,3 +1134,25 @@ fn a_composite_key_renamed_is_still_kept_and_a_changed_one_is_not() {
     let reacting = sequenced(sql, vec![("t", key(&["a", "b"], Restrict))], &[]);
     assert_eq!(checked(sql, &reacting), Ok(()));
 }
+
+/// SQLite holds the pairs of a composite key, not the order they are listed in.
+#[test]
+fn a_composite_key_written_with_its_pairs_in_another_order_is_still_the_standing_key() {
+    use ReferentialAction::{Cascade, NoAction};
+    let sql = "CREATE TABLE p(x, y, PRIMARY KEY (x, y)); CREATE TABLE t(a integer, b text, \
+               FOREIGN KEY (a, b) REFERENCES p(x, y) ON DELETE CASCADE); \
+               CREATE TABLE y(a, b, FOREIGN KEY (a, b) REFERENCES p(x, y) ON DELETE RESTRICT); \
+               CREATE TRIGGER carries AFTER DELETE ON y BEGIN SELECT 1; END";
+    let key = |from: &[&str], to: &[&str]| {
+        let key = written("k", from, "p", to, Cascade, NoAction);
+        sequenced(sql, vec![("t", vec![key])], &[])
+    };
+    // The capitals sort apart unless folded first.
+    lost(
+        sql,
+        &key(&["B", "a"], &["y", "X"]),
+        "`y` was made after `t`",
+    );
+    // The same columns paired otherwise are another key.
+    assert_eq!(checked(sql, &key(&["a", "b"], &["y", "x"])), Ok(()));
+}

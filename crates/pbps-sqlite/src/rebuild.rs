@@ -491,6 +491,14 @@ impl Event {
 /// Whether `written` does on `event` what `stored` does: over the same columns,
 /// to the same parent columns, with the same action.
 fn declares(written: &ForeignKey, stored: &ForeignKeyEntry, event: Event) -> bool {
+    // SQLite holds a composite key's column pairs, not their order: list the
+    // written ones as the stored key does before comparing by position.
+    let place = |c: &ColumnName| stored.from.iter().position(|f| ident::same(c.raw(), f));
+    let to = written.references_columns.iter().cloned();
+    let mut pairs: Vec<_> = written.columns.iter().cloned().zip(to).collect();
+    pairs.sort_by_key(|(column, _)| place(column));
+    let mut written = written.clone();
+    (written.columns, written.references_columns) = pairs.into_iter().unzip();
     let same = |a: &[ColumnName], b: &mut dyn Iterator<Item = Option<&String>>| {
         let b: Vec<_> = b.collect();
         a.len() == b.len()
@@ -504,7 +512,7 @@ fn declares(written: &ForeignKey, stored: &ForeignKeyEntry, event: Event) -> boo
             &written.references_columns,
             &mut stored.to.iter().map(Option::as_ref),
         )
-        && event.of_stored(stored) == action(event.of_written(written))
+        && event.of_stored(stored) == action(event.of_written(&written))
 }
 
 /// The keys as the plan leaves them: a rebuilt or created table has those it is
