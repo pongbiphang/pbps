@@ -3250,6 +3250,9 @@ leaves no place, and added ones follow in the order of their names. A constraint
 the file holds no name for goes by its definition.
 A foreign key's definition is what SQLite holds: its parent, its column pairs in
 any order and both actions, compared as DEC-3291.3 compares them.
+Of several parts of one definition, the one that stays takes the place of the
+copy SQLite acts by: the first declared for a check and for the index keys share,
+the last for an index and a foreign key (measured).
 
 Keys over one list of columns share one index, made at the first of them. So
 where such a list stood, one of the keys written over it takes the earliest

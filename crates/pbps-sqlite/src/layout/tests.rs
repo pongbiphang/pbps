@@ -292,3 +292,56 @@ fn a_renamed_foreign_key_written_with_its_pairs_in_another_order_keeps_its_place
     assert_eq!(after("p", ["b", "a"], ["y", "x"], Restrict), last);
     assert_eq!(after("q", ["b", "a"], ["y", "x"], Cascade), last);
 }
+
+/// Of two identical checks the first declared is evaluated first.
+#[test]
+fn identical_checks_collapsed_into_one_take_the_earliest_place() {
+    let before = checks(&[("c", "a <> 0"), ("b", "abs(b) > 0"), ("a", "a <> 0")]);
+    let stored = ["c", "b", "a"];
+    let written = checks(&[("n", "a <> 0"), ("b", "abs(b) > 0")]);
+    assert_eq!(
+        checks_after(&stored, &before, &written),
+        locals(&["n", "b"])
+    );
+    // A copy that keeps its name keeps its own place, at either end.
+    assert_eq!(checks_after(&stored, &before, &before), locals(&stored));
+    let later = checks(&[("a", "a <> 0"), ("b", "abs(b) > 0")]);
+    assert_eq!(checks_after(&stored, &before, &later), locals(&["b", "a"]));
+}
+
+/// Of two identical indexes or foreign keys the last acts first, and keys over
+/// one list of columns share the index of the first of them.
+#[test]
+fn identical_parts_of_the_other_kinds_collapsed_into_one_take_the_place_that_acts() {
+    let before = indexed(&[("c", "a"), ("b", "b"), ("a", "a")]);
+    let layout = StoredLayout {
+        indexes: locals(&["c", "b", "a"]),
+        ..Default::default()
+    };
+    let written = indexed(&[("n", "a"), ("b", "b")]);
+    let order = written_as(layout, &before, &written);
+    assert_eq!(order.indexes, locals(&["b", "n"]));
+
+    use ReferentialAction::{Cascade, Restrict};
+    let (ab, xy) = (["a", "b"], ["x", "y"]);
+    let twice = [
+        ("c", ab, xy, Cascade),
+        ("r", ab, xy, Restrict),
+        ("d", ab, xy, Cascade),
+    ];
+    let once = [("n", ab, xy, Cascade), ("r", ab, xy, Restrict)];
+    let layout = StoredLayout {
+        foreign_keys: locals(&["c", "r", "d"]),
+        ..Default::default()
+    };
+    let order = written_as(layout, &keys_to("p", &twice), &keys_to("p", &once));
+    assert_eq!(order.foreign_keys, locals(&["r", "n"]));
+
+    let before = keyed(None, &[("u1", &["a"]), ("u2", &["b"]), ("u3", &["a"])]);
+    let written = keyed(None, &[("n", &["a"]), ("u2", &["b"])]);
+    let stored = [unique("u1"), unique("u2"), unique("u3")];
+    assert_eq!(
+        keys_after(&stored, &before, &written),
+        [unique("n"), unique("u2")]
+    );
+}

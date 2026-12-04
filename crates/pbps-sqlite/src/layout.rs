@@ -59,6 +59,7 @@ pub(crate) fn arranged(layout: &StoredLayout, before: &Table, written: &Table) -
                 .iter()
                 .filter_map(|name| Some((name, before.checks.get(name)?))),
             written.checks.iter(),
+            true,
             PartialEq::eq,
         ),
         foreign_keys: named(
@@ -67,6 +68,7 @@ pub(crate) fn arranged(layout: &StoredLayout, before: &Table, written: &Table) -
                 .iter()
                 .filter_map(|name| Some((name, before.foreign_keys.get(name)?))),
             written.foreign_keys.iter(),
+            false,
             restated,
         ),
         indexes: named(
@@ -75,6 +77,7 @@ pub(crate) fn arranged(layout: &StoredLayout, before: &Table, written: &Table) -
                 .iter()
                 .filter_map(|name| Some((name, before.indexes.get(name)?))),
             written.indexes.iter(),
+            false,
             PartialEq::eq,
         ),
     }
@@ -121,13 +124,22 @@ fn ordered<T, K: Ord>(items: Vec<T>, place: Vec<Option<K>>) -> Vec<T> {
 fn named<'a, N: PartialEq + Clone + 'a, D: 'a>(
     stored: impl Iterator<Item = (&'a N, &'a D)>,
     written: impl Iterator<Item = (&'a N, &'a D)>,
+    first_acts: bool,
     same: impl Fn(&D, &D) -> bool,
 ) -> Vec<N> {
-    let stored: Vec<(&N, &D)> = stored.collect();
+    let mut stored: Vec<(&N, &D)> = stored.collect();
     let written: Vec<(&N, &D)> = written.collect();
+    // `places` matches from the last of `stored`. Where SQLite acts by the first
+    // of several of one definition, hand them over turned round.
+    if first_acts {
+        stored.reverse();
+    }
     let place = places(&stored, &written, |s, w| s.0 == w.0, |s, w| same(s.1, w.1));
+    // Back to positions in the stored order: from the other end, or as they are.
+    let end = usize::from(first_acts) * stored.len().saturating_sub(1);
+    let place = place.into_iter().map(|at| at.map(|at| end.abs_diff(at)));
     let names = written.iter().map(|(name, _)| (*name).clone()).collect();
-    ordered(names, place)
+    ordered(names, place.collect())
 }
 
 fn columns_of<'a>(table: &'a Table, key: &StoredKey) -> Option<&'a [ColumnName]> {
