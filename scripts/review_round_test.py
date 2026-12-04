@@ -18,7 +18,7 @@ HEAD = "a" * 40
 def finding(impact, priority="P2", **answers):
     """A finding with its tier's evidence already given."""
     made = {"title": f"an {impact} finding", "priority": priority, "impact": impact}
-    made.update(fixed_in="abc1234", issue="#1", reason="DEC-1.1 chose this")
+    made.update(fixed_in="abc1234", issue="#1", reason="SPEC 7.6 chose this")
     made.update(answers)
     return made
 
@@ -65,9 +65,11 @@ class Score(unittest.TestCase):
         with self.assertRaises(rr.Invalid):
             rr.computed({"impact": "A", "introduced": "no"})
 
-    def test_a_p0_or_p1_is_fixed_whatever_it_scores(self):
-        for priority in ("P0", "P1"):
-            self.assertEqual(rr.tier({"priority": priority}, 1), "fix")
+    def test_a_p0_is_fixed_whatever_it_scores_and_a_p1_goes_by_its_score(self):
+        self.assertEqual(rr.tier({"priority": "P0"}, 1), "fix")
+        self.assertEqual(rr.tier({"priority": "P1"}, 1), "note")
+        self.assertEqual(rr.tier({"priority": "P1"}, 5), "issue")
+        self.assertEqual(rr.tier({"priority": "P1"}, 6), "fix")
         self.assertEqual(rr.tier({"priority": "P2"}, 5), "issue")
         self.assertEqual(rr.tier({"priority": "P3"}, 3), "note")
         self.assertEqual(rr.tier({"priority": "P3"}, 6), "fix")

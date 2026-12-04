@@ -38,7 +38,9 @@ BASE = {
 ADJUST = {"unreachable": -3, "second_condition": -1, "introduced": 1, "no_remedy": 1}
 FIX_FROM = 6    # fixed in the PR, and resets the draft count
 ISSUE_FROM = 4  # a deferred-review issue; below it, one line in the record
-MUST_FIX = ("P0", "P1")
+ALWAYS_FIXED = "P0"
+# A P1 resets the draft count whatever it scores; its tier is still the score's.
+RESETS = ("P0", "P1")
 STREAK = 3
 
 
@@ -79,7 +81,7 @@ def score(finding):
 
 
 def tier(finding, value):
-    if finding.get("priority") in MUST_FIX or value >= FIX_FROM:
+    if finding.get("priority") == ALWAYS_FIXED or value >= FIX_FROM:
         return "fix"
     return "issue" if value >= ISSUE_FROM else "note"
 
@@ -117,7 +119,9 @@ def quiet(round_, head):
     if round_.get("reviewed") != head:
         return False
     rows, faults = judged(round_)
-    return not faults and all(where != "fix" for _, _, where in rows)
+    return not faults and all(
+        where != "fix" and finding.get("priority") not in RESETS for finding, _, where in rows
+    )
 
 
 def may_stop(record):
@@ -130,13 +134,13 @@ def may_stop(record):
         return True, "the last review of the head has no findings"
     recent = rounds[-STREAK:]
     if len(recent) == STREAK and all(quiet(r, head) for r in recent):
-        return True, f"{STREAK} consecutive reviews of the head with nothing to fix"
+        return True, f"{STREAK} consecutive reviews of the head with no P0, no P1 and nothing to fix"
     counted = 0
     for round_ in reversed(rounds):
         if not quiet(round_, head):
             break
         counted += 1
-    return False, f"{counted} of {STREAK} consecutive reviews of the head with nothing to fix"
+    return False, f"{counted} of {STREAK} consecutive reviews of the head with no P0, no P1 and nothing to fix"
 
 
 def table(round_):
