@@ -92,6 +92,33 @@ Read before changing things:
 
 ## Local checks
 
+- **The merge group is the gate** (DEC-2861.1). It runs every job on the
+  combined head, and no local run has to repeat it.
+- Every push runs the **round gate**. All green, then push:
+  - the two decision checks and the two raw-in-messages checks;
+  - `fmt` and warning-free `clippy`;
+  - the tests that pin the change or the round's fixes, live ones included
+    when it is engine-facing.
+  - for each engine whose crate (`pbps-mssql`, `pbps-pg`) the diff touches,
+    or a golden file of whose emitted SQL it changes, that engine's whole
+    live suite (`scripts/live-tests.sh` for SQL Server,
+    `scripts/live-tests-pg.sh` for PostgreSQL), one after the other.
+  - where the PR run does not execute what changed (a file, or one step of
+    a workflow whose other jobs do run), whatever does execute it, run
+    locally: the command of the omitted job or step, or the script itself
+    where only a local run uses it (`scripts/live-tests-pg.sh`). Nothing
+    else runs it before the queue. What cannot be run locally at all (a job of
+    another platform such as `release-windows`, a step that needs the
+    Actions context) is named in the PR body, with what was checked locally,
+    as first run by the merge group.
+  - A change that breaks something it did not touch is found by the PR run
+    or, for the jobs the PR run omits, only by the merge group.
+- A docs-only push runs only the two decision checks.
+- **Sweep before a format version moves.** A PR that moves a format version
+  finds every test that derives a version from the current one, the live
+  suites included, and runs those.
+- Before marking the PR ready, confirm the head merges cleanly with
+  `origin/master`. Rebase a conflicting head first.
 - The **full gate** is what CI runs:
   - every step of the `lint` and `quick` jobs in `.github/workflows/ci.yml`:
     the Python checks, `cargo fmt --all --check`, warning-free
@@ -99,21 +126,20 @@ Read before changing things:
     `cargo test --workspace --all-targets --no-fail-fast`;
   - then `scripts/live-tests.sh` and `scripts/live-tests-pg.sh`, run directly
     or through the sharded driver (DEC-2357.1).
-- Run the full gate on every head that can be queued (DEC-1838.1,
-  DEC-2415.1). All green, then push:
-  - before marking the PR ready;
-  - before every push in the ready phase;
-  - before pushing a rebase, except a docs-only rebase (DEC-2000.1) and a
-    rebase whose own patch is unchanged (DEC-2553.3).
-- Every other push (the first push and draft-round fixes) runs the
-  **round gate**:
-  - the two decision checks and the two raw-in-messages checks;
-  - `fmt` and warning-free `clippy`;
-  - the tests that pin the change or the round's fixes, live ones included
-    when it is engine-facing.
-  - A round fix that breaks something it did not touch is found by the full
-    gate before ready.
-- A docs-only push runs only the two decision checks.
+- **A local full gate is run in two cases, and in no other:**
+  - to reproduce a merge-group failure;
+  - on the fixed head, before re-queueing a PR that left the queue for its
+    own defect, whether the queue ejected it or its owner took it out.
+  - Both runs include the command of the job that failed, whatever the path
+    scope says. Where that job cannot run on the local platform, its result
+    on the fixed head comes from the PR run if the job runs there; if the PR
+    run omits it, the PR records the failed run and the local checks that
+    did run, and the new merge group is what verifies the fix: read that the
+    step that failed ran there, since a green job can have skipped it, and
+    record the fix as unverified if it did not.
+  - The size of a change and an expected ejection are not cases.
+  - The scoping, resume and rerun rules below are for such a run. The flake
+    register's own rules (an open issue, the expiry) hold for every PR.
 - **Scope the full gate by path** (DEC-2859.1). Run
   `python3 scripts/local_gate_scope.py --base origin/master --head HEAD` before
   a full gate.
@@ -125,7 +151,6 @@ Read before changing things:
     read. Run the full gate.
   - Put the JSON line in the PR body. The primary agent reruns it before
     enqueueing. The merge group still runs every job.
-  - The docs-only and unchanged-patch rules keep their lighter gates.
 - **Complete a stopped gate; do not repeat it** (DEC-2553.1). When a sharded
   run stops on an infrastructure fault, or fails only on tests registered in
   `scripts/known-flakes.json` (DEC-2553.2), finish it on the same head with
@@ -149,8 +174,6 @@ Read before changing things:
   The register is read from `origin/master`, so an entry waives nothing in the
   PR that adds it. An expired entry is inactive; the check refuses it only in
   a PR that touches the register and in the nightly run.
-- Before queueing a full gate, confirm the head merges cleanly with
-  `origin/master`. Rebase a conflicting head first.
 - Use the Python version CI pins.
 - A new `#[ignore]` test discovered on its owner's platform can use a covered
   target/module rule without a registry edit. Cross-platform discovery needs an
@@ -198,10 +221,8 @@ Read before changing things:
   - A P0 or P1 resets the count.
   - Count a review only if its `Reviewed commit:` is the pushed head.
   - Never push a docs-only commit to move the count.
-- **On stopping.** Kill the watch and post no more `@codex review`. Run the
-  full gate on the head, then mark the PR ready.
-  - Fix a full-gate failure as a draft round. Its head needs its own completed
-    review before ready.
+- **On stopping.** Kill the watch and post no more `@codex review`. Mark the
+  PR ready.
   - Marking ready triggers the required code review. Wait for it.
   - A security review is optional. Its findings follow the same triage; its
     completion is not a gate.
@@ -227,8 +248,9 @@ Read before changing things:
     -X POST -F 'environment_ids[]=<id>' -f state=approved -f comment='review
     qualified'`, taking the id from `GET .../pending_deployments` on that run.
   - Merge-group, `master` and dispatched runs start by themselves.
-- The PR run omits `live`, `live-pg`, `resolver` and `release-windows`; the
-  merge group runs them with every other job (DEC-1835.1). `master` runs
+- The PR run omits the jobs named in `PR_OMITTED` in
+  `.github/workflows/ci.yml` (the live suites among them); the merge group
+  runs them with every other job (DEC-1835.1). `master` runs
   nightly, not per merge (DEC-1836.1).
 - The [ci-before-merge ruleset](https://github.com/pongbiphang/pbps/rules/22340053)
   uses `HEADGREEN`: required checks must pass on the combined merge-group head;
@@ -251,15 +273,20 @@ Read before changing things:
     a label was added.
 - Before enqueueing, the primary agent independently verifies:
   - the issue-to-diff match and the architecture;
-  - local-test evidence (for a resumed gate, both `summary.json` files and the
-    head tree; for an unchanged-patch rebase, the `gate_scope.py` output,
-    rerun);
+  - the round gate's evidence in the PR body: what ran, on which head;
+  - where a local full gate is required, its scope (the
+    `local_gate_scope.py` line, rerun) and its result on that head (for a
+    resumed gate, both `summary.json` files and the head tree);
   - review counts and heads, and thread dispositions;
   - dependency order and required CI checks.
 - Subagents never enqueue and never merge.
 - Enqueue with `gh pr merge --merge`. Never pass `--delete-branch`: deleting
   the head before the merge closes the PR and drops it from the queue.
 - A queued PR is not a merged one. Wait for the merge before cleanup.
+- When a merge-group run that tested our head fails and the entry is still
+  queued, read the failing job at once. If the failure is our PR's own
+  defect, take the PR out of the queue yourself, so that it does not hold the
+  entries behind it.
 - If the queue ejects the PR, first identify the failing group ref/SHA and
   queue level/entry, whether that entry was ours, and whether its tested tree
   included our head (DEC-2700.1). **Read the failing job before re-queueing**;
@@ -288,7 +315,7 @@ Read before changing things:
     the branch calls.
 - To finish a rebase:
   1. Fix what the rebase broke.
-  2. Run the full gate.
+  2. Run the round gate, with the tests of what the rebase touched.
   3. Push with `git push --force-with-lease`.
   4. Obtain a completed code review whose `Reviewed commit:` is the resulting
      head.
@@ -303,18 +330,8 @@ Read before changing things:
   1. Run the two decision checks.
   2. Push with `--force-with-lease`.
   3. Approve the CI run on the resulting head.
-  - No full gate and no new review are needed.
+  - No new review is needed.
   - A rebase for a merge-group interaction is never docs-only.
-- **Rebase with an unchanged patch** (DEC-2553.3): when `scripts/gate_scope.py`
-  reports `unchanged` for the last head a full gate passed on and the rebased
-  head, the rebase needs no new full gate:
-  1. Run the two decision checks, the two raw-in-messages checks, `fmt` and
-     warning-free `clippy` on the rebased tree.
-  2. Push with `--force-with-lease`.
-  3. Obtain the resulting-head review as for any rebase, then approve the CI
-     run on that head.
-  - Record the script's output in the PR.
-  - A rebase for a merge-group interaction is never one of these.
 
 ## Deleting a merged head branch
 

@@ -2531,3 +2531,112 @@ hash. It would split the profiles over two files, and a later profile edit in
 *Limit.* Nothing was measured on a hosted runner, on the SQL Server `flow`
 suite, or with `fsync` off as CI runs PostgreSQL. The figures are in
 [CI performance](../CI-PERFORMANCE.md#dependencies-at-opt-level-1).
+
+<a id="dec-2861-1"></a>
+
+**DEC-2861.1. The merge group is the gate; a local full gate is run in two
+named cases (#2861).** Every push but a docs-only one, which runs the two decision checks,
+runs the round gate: the two decision checks, the two
+raw-in-messages checks, `fmt`, warning-free `clippy`, and the tests that pin
+the change, live ones included when it is engine-facing. The merge group runs
+the complete suites. The pull request's run is a subset: it omits the jobs
+named in `PR_OMITTED` in `.github/workflows/ci.yml`, the live suites among them
+([DEC-1835.1](#dec-1835-1)), so for an engine-facing change those results are
+still outstanding when the pull request is queued. A local full gate is no longer required before ready, before
+a ready-phase push or before a rebase.
+
+*What it replaces.* DEC-1838.1 and DEC-2415.1 ran the full gate on every head
+that could be queued. A full gate took one to three hours and waited three to
+six hours for the single slot on the shared machine, to repeat what the merge
+group runs in about fifty minutes on the head that actually merges. This
+supersedes that requirement in both entries, and with it the reason for
+DEC-2553.3: a rebase with an unchanged patch has no full gate left to skip.
+DEC-2357.1, DEC-2553.1, DEC-2553.2, DEC-2651.1 and DEC-2859.1 keep describing
+a full gate when one is run.
+
+*Measured before deciding.* One session worked this way from 2026-11-15, at
+the maintainer's word, while every other session kept the full gate. Counted
+from the merge-group runs created from 2026-11-15 to 2026-12-03:
+
+| | Without a local full gate | With it |
+|---|---:|---:|
+| Pull requests that entered the queue | 131 | 88 |
+| Green on the first entry | 121 (92%) | 82 (93%) |
+| Failed merge-group runs | 12 of 146 | 5 of 97 |
+
+The 12, by the failed job and step of each run:
+
+| Failures | What failed | A local full gate |
+|---:|---|---|
+| 5 | A service container did not start (`Initialize containers`, `wait for SQL Server`); no test ran (#2916, #3006, #3007, #3029, #3033) | does not stop it |
+| 3 | `test (windows-latest)` (#2960, #3174, #3167); merged later with the head unchanged | runs on Linux and never runs that job |
+| 1 | Compile errors against a pull request merged just ahead (#3061) | sees the branch alone |
+| 1 | A test step of `resolver-mssql` (#3012); merged on the next entry with the head unchanged; its cause was not read | unknown |
+| 2 | Live flow tests failing on the pull request's own defect (#2837, #3103) | **would have caught it** |
+
+**Two confirmed catches, three at most: about one and a half to two and a half
+per hundred pull requests.** Each cost one failed merge-group run of about an
+hour, the rebuild of the entry behind it, and a fix round.
+
+*Limits of the count.* A few of the 131, from 2026-11-30 on, did run a local
+full gate and are not marked. The five failures of the other group were not
+classified. An earlier count of 270 local gates estimated four to six catches
+per hundred pull requests as an upper bound; the trial came in under it.
+
+*The sweep.* #2837 moved a format version, and a live test forged a row as
+`CURRENT_VERSION - 1`. The same assumption had been fixed in two offline tests
+one commit earlier and the live copy was not searched for. So a pull request
+that moves a format version finds every test that derives a version from the
+current one and runs those; that is a search, not a gate.
+
+*The price.* A change that breaks something its own tests do not run is found
+in the merge group. With `HEADGREEN` the entries behind it are rebuilt, so the
+owner takes such an entry out of the queue at once.
+
+*When a local full gate is still run.* Two cases, each read from the queue and
+none from a forecast:
+
+1. To reproduce a merge-group failure.
+2. On the fixed head, before re-queueing a pull request that left the queue for
+   its own defect, ejected or taken out by its owner. The round gate has by
+   then been shown not to cover it, and a second failure holds the queue again.
+
+Both runs include the command of the job that failed, whatever the path scope
+says: a workflow-only edit can break a live job and scope as `non-live`, and
+the fixed head has to run the corrected command, not only the reproduction.
+A job that cannot run on the local platform takes its fixed-head result from
+the pull request's run where it runs there (`test (windows-latest)`). One the
+pull request's run omits (`release-windows`) has no result before re-entry;
+the pull request records the failed run and the local checks that did run, and
+the new merge group verifies the fix, by the step that failed having run
+there and not by the job's colour, which a skipped step leaves green. The same holds in the round gate for
+whatever changed that cannot be run locally at all, a job of another platform
+or a step that needs the Actions context: the pull request names it, with what
+was checked locally, as first run by the merge group.
+
+A third case was tried and withdrawn: a full gate when the diff touches a "live
+input", defined through `KEEP_FULL` in `scripts/local_gate_scope.py`. Four
+review rounds each found a path the definition got wrong (a measurement
+appendix, a path in no class, the scope rules, a compatibility script the pull
+request's run already executes), because the list answers another question:
+what must not narrow a gate already being run. The round gate carries the
+property instead, with no list: where the pull request's run does not
+execute what changed, a file or a single step of a workflow, whatever does
+execute it is run locally: the omitted job's command or a script only local
+runs use. That runs the
+changed file and nothing else; in the trial none of the twelve failures came
+from such a file.
+
+The round gate adds, for each engine whose crate the diff touches or a golden
+file of whose emitted SQL it changes, that engine's whole live suite: the
+suites of the engines touched, not the full gate.
+
+An earlier wording let an agent run a full gate "when the change is wide
+enough that you expect an ejection". The maintainer asked for a criterion two
+sessions would apply alike, and the size of a change is not one: a wide change
+inside the crates the pull request's run tests is covered there. Rejected for
+the same reason: a threshold of changed lines or crates.
+
+Rejected: dropping the full gate only for changes confined to one engine
+crate. Neither of the two catches would have been spared by it, and it keeps
+the slot and its wait for every shared-crate change.
