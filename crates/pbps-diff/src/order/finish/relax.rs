@@ -25,8 +25,9 @@ const BUDGET: usize = 256;
 struct Candidate {
     /// Two writers of one instance that no longer keep the order of their ids.
     pairs: BTreeSet<(Resource, usize, usize)>,
-    /// For a pin, by its place in the list, the remover that answers it
-    /// instead of the lowest.
+    /// For a group of pins with the same choices, by the place of its first
+    /// in the list, the remover that answers all of them. A group is one
+    /// change, however many requirements it holds.
     pins: BTreeMap<usize, usize>,
 }
 
@@ -43,6 +44,11 @@ pub(super) struct Relaxation {
     modules: ModuleDeps,
     stage: Stage,
     items: lifetime::Relaxable,
+    /// For each pin, the first pin with the same choices. Pins with the same
+    /// choices change together: one alone leaves the others' edges in place,
+    /// so their subsets differ in nothing the order can use, and would spend
+    /// the budget. The final check still verifies each requirement.
+    leader: Vec<usize>,
 }
 
 /// What the refused graph was built from.
@@ -58,6 +64,16 @@ pub(super) struct Inputs<'a> {
 impl Relaxation {
     pub(super) fn new(fixed: Schedule, inputs: Inputs<'_>, stage: Stage) -> Self {
         let items = lifetime::relaxable(inputs.operations, inputs.effects, &inputs.edges);
+        let mut first = BTreeMap::new();
+        let leader = items
+            .pins
+            .iter()
+            .enumerate()
+            .map(|(at, pin)| {
+                let choices = (pin.step, &pin.key, pin.original, pin.lowest, &pin.eligible);
+                *first.entry(choices).or_insert(at)
+            })
+            .collect();
         Self {
             fixed,
             edges: inputs.edges,
@@ -68,6 +84,7 @@ impl Relaxation {
             modules: inputs.modules.clone(),
             stage,
             items,
+            leader,
         }
     }
 
@@ -92,7 +109,7 @@ impl Relaxation {
         let item = &self.items.pins[pin];
         candidate
             .pins
-            .get(&pin)
+            .get(&self.leader[pin])
             .copied()
             .unwrap_or(if reordered.contains(&item.key) {
                 item.lowest
@@ -231,25 +248,9 @@ impl Relaxation {
             }
         }
         for (at, pin) in self.items.pins.iter().enumerate() {
-            // Pins with the same choices change together: one alone leaves
-            // the others' edges in place, so their subsets differ in nothing
-            // the order can use, and would spend the budget. The final check
-            // still verifies each requirement on its own.
-            let alike = |other: &lifetime::Pin| {
-                (
-                    other.step,
-                    &other.key,
-                    other.original,
-                    other.lowest,
-                    &other.eligible,
-                ) == (pin.step, &pin.key, pin.original, pin.lowest, &pin.eligible)
-            };
-            if self.items.pins[..at].iter().any(alike) {
+            if self.leader[at] != at {
                 continue;
             }
-            let group: Vec<usize> = (at..self.items.pins.len())
-                .filter(|&other| alike(&self.items.pins[other]))
-                .collect();
             let now = self.remover(candidate, &reordered, at);
             let edge = Edge {
                 before: now,
@@ -266,9 +267,7 @@ impl Relaxation {
                 let mut child = candidate.clone();
                 // Stated explicitly: what an absent choice means depends on
                 // whether the object's removers are reordered.
-                for &member in &group {
-                    child.pins.insert(member, other);
-                }
+                child.pins.insert(at, other);
                 out.push(((id(now), id(pin.step)), child));
             }
         }

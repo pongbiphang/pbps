@@ -403,6 +403,50 @@ fn a_gap_answered_by_a_restoring_remover_moves_to_one_that_opens_it() {
 }
 
 #[test]
+fn a_gap_remover_states_the_incarnation_the_builders_remover_states() {
+    // `a` ends the opening `app.input` and makes it again; `b` ends the
+    // plan's own instance and `c` the opening one; `x` needs a gap and `d`
+    // makes the object later. A leg puts `x` before `a`, and a fence keeps
+    // `b` after `x`. The gap moves to `c`, which states what `a` states.
+    let input = module("app.input");
+    let provider = version(&module("app.provider"), Incarnation::Final);
+    let removes = |incarnation| Effects {
+        removes: vec![Resource::Object(input.clone(), incarnation)],
+        ..Default::default()
+    };
+    let dialect = |base_opener: bool| {
+        let mut a = removes(Incarnation::Base);
+        a.creates
+            .push(Resource::Object(input.clone(), Incarnation::Final));
+        a.lifetimes.push(Lifetime::Needs(provider.clone()));
+        let mut x = stating([names(&input), Lifetime::Starts(provider.clone())]);
+        x.requires.push(Requirement::ReleaseGap(input.clone()));
+        let d = Effects {
+            creates: vec![Resource::Object(input.clone(), Incarnation::Final)],
+            ..Default::default()
+        };
+        let c = if base_opener {
+            removes(Incarnation::Base)
+        } else {
+            Effects::default()
+        };
+        stated(vec![
+            ("a", a),
+            ("b", removes(Incarnation::Final)),
+            ("c", c),
+            ("x", x),
+            ("d", d),
+        ])
+    };
+    let given = ["a", "b", "c", "x", "d"];
+    let fence = [resolver(3, 1)];
+    assert!(behind(&dialect(true), &given, &fence).is_ok());
+    // With only the fenced remover of the plan's own instance left, the gap
+    // has no remover that states the opening one: refused.
+    assert!(behind(&dialect(false), &given, &fence).is_err());
+}
+
+#[test]
 fn a_symbolic_writer_chain_is_never_relaxed() {
     let mut steps = three_writers(&module("app.provider"));
     // A requirement that is met adds no order, only the symbolic effect.

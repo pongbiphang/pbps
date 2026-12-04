@@ -735,25 +735,27 @@ pub(super) fn relaxable(
             let Some(&original) = answering.first().filter(|&&at| at != step) else {
                 continue;
             };
+            // The incarnation is the one the builder's remover states, never
+            // one read from where it came in the plan; every other choice
+            // states the same.
+            let stated = ends(original, key);
+            let eligible: Vec<usize> = answering
+                .into_iter()
+                .filter(|&at| at != step && ends(at, key) == stated && opens(at))
+                .collect();
             // A remover that cannot open the gap answers nothing, so the
             // gap waits for the first that can once the removers may run in
             // another order (#3308).
-            let Some(&lowest) = answering.iter().find(|&&at| at != step && opens(at)) else {
+            let Some(&lowest) = eligible.first() else {
                 continue;
             };
-            // The incarnation is the one each remover states, never one read
-            // from where it came in the plan.
-            let stated = ends(lowest, key);
             pins.push(Pin {
                 step,
                 number,
                 key: key.clone(),
                 original,
                 lowest,
-                eligible: answering
-                    .into_iter()
-                    .filter(|&at| at != step && ends(at, key) == stated && opens(at))
-                    .collect(),
+                eligible,
             });
         }
     }
