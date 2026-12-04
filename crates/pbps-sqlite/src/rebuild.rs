@@ -488,6 +488,29 @@ impl Event {
     }
 }
 
+/// Whether the two are one definition: [`declares`] on every event.
+pub(crate) fn restated(stored: &ForeignKey, written: &ForeignKey) -> bool {
+    let stored = entry(stored);
+    Event::ALL.iter().all(|e| declares(written, &stored, *e))
+}
+
+/// `key` as the database would report it, with no name.
+fn entry(key: &ForeignKey) -> ForeignKeyEntry {
+    let text = |c: &ColumnName| c.raw().to_owned();
+    ForeignKeyEntry {
+        name: None,
+        parent: key.references_table.name.clone(),
+        from: key.columns.iter().map(text).collect(),
+        to: key
+            .references_columns
+            .iter()
+            .map(|c| Some(text(c)))
+            .collect(),
+        on_delete: action(key.on_delete).to_owned(),
+        on_update: action(key.on_update).to_owned(),
+    }
+}
+
 /// Whether `written` does on `event` what `stored` does: over the same columns,
 /// to the same parent columns, with the same action.
 fn declares(written: &ForeignKey, stored: &ForeignKeyEntry, event: Event) -> bool {
@@ -533,15 +556,7 @@ fn left_by(stored: &Keys, sequence: &RebuildSequence) -> Keys {
             .iter()
             .map(|(name, key)| ForeignKeyEntry {
                 name: Some(name.raw().to_owned()),
-                parent: key.references_table.name.clone(),
-                from: key.columns.iter().map(|c| c.raw().to_owned()).collect(),
-                to: key
-                    .references_columns
-                    .iter()
-                    .map(|c| Some(c.raw().to_owned()))
-                    .collect(),
-                on_delete: action(key.on_delete).to_owned(),
-                on_update: action(key.on_update).to_owned(),
+                ..entry(key)
             });
         left.insert(table.table.name.clone(), written.collect());
     }

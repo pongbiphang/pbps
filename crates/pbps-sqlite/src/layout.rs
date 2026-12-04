@@ -9,6 +9,7 @@ use pbps_model::{ColumnName, StoredKey, StoredLayout, Table};
 
 use crate::emit::table_rebuild::alias;
 use crate::ident;
+use crate::rebuild::restated;
 
 /// For each of `stored`, the position in `written` of the one it stays, if any;
 /// both in the order made. First each takes the one of its own name and
@@ -45,7 +46,8 @@ pub(crate) fn matched<S, W>(
 /// the two fit.
 ///
 /// A part keeps the place of the one it stays: the same name and definition, or
-/// the same definition under another name, since SQLite acts on the definition.
+/// the same definition under another name, since SQLite acts on the definition;
+/// of a foreign key, the one [`restated`] holds to be the same.
 /// A part changed under its name takes the place of the one it replaces. What
 /// the plan adds comes after, in the order of the names.
 pub(crate) fn arranged(layout: &StoredLayout, before: &Table, written: &Table) -> StoredLayout {
@@ -57,6 +59,7 @@ pub(crate) fn arranged(layout: &StoredLayout, before: &Table, written: &Table) -
                 .iter()
                 .filter_map(|name| Some((name, before.checks.get(name)?))),
             written.checks.iter(),
+            PartialEq::eq,
         ),
         foreign_keys: named(
             layout
@@ -64,6 +67,7 @@ pub(crate) fn arranged(layout: &StoredLayout, before: &Table, written: &Table) -
                 .iter()
                 .filter_map(|name| Some((name, before.foreign_keys.get(name)?))),
             written.foreign_keys.iter(),
+            restated,
         ),
         indexes: named(
             layout
@@ -71,6 +75,7 @@ pub(crate) fn arranged(layout: &StoredLayout, before: &Table, written: &Table) -
                 .iter()
                 .filter_map(|name| Some((name, before.indexes.get(name)?))),
             written.indexes.iter(),
+            PartialEq::eq,
         ),
     }
 }
@@ -113,13 +118,14 @@ fn ordered<T, K: Ord>(items: Vec<T>, place: Vec<Option<K>>) -> Vec<T> {
     items.into_iter().map(|(item, _)| item).collect()
 }
 
-fn named<'a, N: PartialEq + Clone + 'a, D: PartialEq + 'a>(
+fn named<'a, N: PartialEq + Clone + 'a, D: 'a>(
     stored: impl Iterator<Item = (&'a N, &'a D)>,
     written: impl Iterator<Item = (&'a N, &'a D)>,
+    same: impl Fn(&D, &D) -> bool,
 ) -> Vec<N> {
     let stored: Vec<(&N, &D)> = stored.collect();
     let written: Vec<(&N, &D)> = written.collect();
-    let place = places(&stored, &written, |s, w| s.0 == w.0, |s, w| s.1 == w.1);
+    let place = places(&stored, &written, |s, w| s.0 == w.0, |s, w| same(s.1, w.1));
     let names = written.iter().map(|(name, _)| (*name).clone()).collect();
     ordered(names, place)
 }

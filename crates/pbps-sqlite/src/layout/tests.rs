@@ -1,6 +1,6 @@
 use pbps_model::{
-    CheckConstraint, Column, Index, IndexColumn, ObjectLocalName, PrimaryKey, StoredKey,
-    StoredLayout, Table, UniqueConstraint,
+    CheckConstraint, Column, ForeignKey, Index, IndexColumn, ObjectLocalName, PrimaryKey,
+    ReferentialAction, StoredKey, StoredLayout, Table, TableName, UniqueConstraint,
 };
 
 use super::{arranged, matched};
@@ -243,4 +243,52 @@ fn a_standing_item_goes_by_name_and_definition_then_by_definition_from_the_last_
     assert_eq!(at(&[a], &[("a", 'x')]), [None]);
     assert_eq!(at(&[b, a], &[("b", 'y'), ("a", 'x')]), [Some(1), Some(0)]);
     assert_eq!(at(&[a], &[]), [None]);
+}
+
+/// A table whose foreign keys are over `a` and `b` to `parent`, each as
+/// `(name, from, to, on_delete)`.
+fn keys_to(parent: &str, keys: &[(&str, [&str; 2], [&str; 2], ReferentialAction)]) -> Table {
+    let mut table = table();
+    for (name, from, to, on_delete) in keys {
+        let columns = |names: &[&str; 2]| names.iter().map(|name| (*name).into()).collect();
+        let key = ForeignKey {
+            columns: columns(from),
+            references_table: TableName::new("main", parent),
+            references_columns: columns(to),
+            on_delete: *on_delete,
+            on_update: ReferentialAction::NoAction,
+        };
+        table.foreign_keys.insert(local(name), key);
+    }
+    table
+}
+
+/// SQLite acts on the keys in the order of their clauses, and holds the pairs
+/// of a composite key, not the order they are listed in.
+#[test]
+fn a_renamed_foreign_key_written_with_its_pairs_in_another_order_keeps_its_place() {
+    use ReferentialAction::{Cascade, Restrict};
+    let ab = ["a", "b"];
+    let xy = ["x", "y"];
+    let before = keys_to("p", &[("c", ab, xy, Cascade), ("r", ab, xy, Restrict)]);
+    let layout = StoredLayout {
+        foreign_keys: locals(&["c", "r"]),
+        ..Default::default()
+    };
+    let after = |parent, from, to, on_delete| {
+        let written = keys_to(
+            parent,
+            &[("r", ab, xy, Restrict), ("z", from, to, on_delete)],
+        );
+        written_as(layout.clone(), &before, &written).foreign_keys
+    };
+    let kept = locals(&["z", "r"]);
+    let last = locals(&["r", "z"]);
+    assert_eq!(after("p", ["b", "a"], ["y", "x"], Cascade), kept);
+    assert_eq!(after("P", ["B", "a"], ["y", "X"], Cascade), kept);
+    // The same columns paired differently are a new key, and so are another
+    // action and another parent.
+    assert_eq!(after("p", ab, ["y", "x"], Cascade), last);
+    assert_eq!(after("p", ["b", "a"], ["y", "x"], Restrict), last);
+    assert_eq!(after("q", ["b", "a"], ["y", "x"], Cascade), last);
 }
