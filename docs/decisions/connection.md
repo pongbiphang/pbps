@@ -3039,6 +3039,10 @@ hold all that is asked: the precheck also refuses a table that has a trigger, or
 anything `rebuild::unrestatable` names, since the statements restore only the
 declared indexes.
 
+Since #3291 the change also carries the order the database holds the table's
+parts in and whether it has statistics (DEC-3291.1, DEC-3291.4): the statements
+write the first and end with `ANALYZE` for the second.
+
 <a id="dec-2950-28"></a>
 
 **DEC-2950.28. A rebuilt table keeps its columns in the database's order, and a row its rowid unless a column becomes the key that is the rowid (#2950).**
@@ -3157,6 +3161,11 @@ overwritten and reads back as expected. The transaction holds the write lock fro
 definitions in the mark for the precheck to compare, a second statement of what
 the checksum already covers. A transaction that rebuilds nothing asks once.
 
+Changed by #3291: a rebuild now writes back the stored order (DEC-3291.1,
+DEC-3291.2), so of the two refusals below, the one about one child's keys and
+the one about uniqueness rules are gone, and the one about two child tables asks
+about the end of the transaction (DEC-3291.3). The measurements stand.
+
 The precheck also refuses a rebuild that would change the order SQLite acts on
 two foreign keys to one parent in, where that order can decide a delete or an
 update. Measured on the bundled library: it takes the child tables of a parent
@@ -3205,3 +3214,110 @@ no name for, as no constraint's index has). Both passes start from the one made
 last, which SQLite takes first, so of several of one definition the place that
 shows is the one kept; two of one definition are not compared with each other.
 A rule the plan drops takes its place with it, as dropping it in place would.
+
+<a id="dec-3291-1"></a>
+
+**DEC-3291.1. A rebuild carries the order the database holds the table's parts in, and the precheck reads it again (#3291).**
+SQLite acts on the order a table's text declares keys, checks and foreign keys
+in, and on the order its indexes were made: which rule an untargeted upsert
+takes, which check `OR IGNORE` skips a row at, which of two keys acts on a delete
+first (DEC-2950.27). The model keeps all four in maps sorted by name, so a
+rebuild wrote them in that order.
+
+`RebuildTable` carries a `StoredLayout`: names only, in four lists. The primary
+key and the unique constraints are one list, since SQLite numbers and checks them
+together. `rebuild::baseline` reads it from the database: constraints in the
+order of the stored text, the column-level ones by column and then the
+table-level ones, and `CREATE INDEX` indexes in the order of
+`PRAGMA index_list`, oldest first. A table that is there and is not read has no
+order to give, which is an error and not an empty one. The order moves the plan's
+checksum, and a plan with none is not read. No format number moves (DEC-2412.2).
+
+The precheck reads it again and refuses a database whose order is not the
+plan's. Neither the drift checksum nor the schema's equality sees an order, so
+nothing else would see one that moved.
+
+Rejected: making the order part of the model. It would make column-order-like
+differences drift on every engine, for a property only a rebuild needs.
+
+<a id="dec-3291-2"></a>
+
+**DEC-3291.2. A rebuild writes what the plan leaves alone in the stored order, and what it adds after that (#3291).**
+A part that stays keeps its place: the same name and definition, or the same
+definition under another name, since SQLite acts on the definition. A part
+changed under its name takes the place of the one it replaces. A dropped part
+leaves no place, and added ones follow in the order of their names. A constraint
+the file holds no name for goes by its definition.
+
+Keys over one list of columns share one index, made at the first of them. So
+where such a list stood, one of the keys written over it takes the earliest
+stored place of those columns: with `u1(a)`, `u2(b)`, `u3(a)`, dropping `u1`
+writes `u3` before `u2`. A key that is the rowid has no index and takes no part
+in this, as stored or as written.
+
+Every constraint is written as a named table-level clause, column-level ones
+too. Measured on the bundled library: the two forms act in the same order and
+number the automatic indexes alike, and no order between the kinds of constraint
+showed.
+
+What cannot be kept: SQLite numbers `sqlite_autoindex_*` consecutively, so
+dropping a constraint, or making a key the rowid, renumbers the later ones, and
+a view or trigger that names one by `INDEXED BY` can then resolve to another. A
+constraint the plan adds is inside `CREATE TABLE`, so it is made before every
+kept `CREATE INDEX` index.
+
+<a id="dec-3291-3"></a>
+
+**DEC-3291.3. Between two child tables a rebuild keeps no order, and refuses to change one that can show, asking about the end of the transaction (#3291).**
+SQLite takes the child tables of a parent last made first, and a rebuild makes
+its table the newest. Keeping the order would mean rebuilding tables the
+declarations did not ask to change, so the refusal of DEC-2950.27 stays, with
+the same conditions, and its message names both tables and the reason.
+
+The question is about the state the plan leaves, not each rebuild's own: the
+first rebuild's mark carries every rebuild of the plan, in the order they run,
+and the tables the plan drops. Tables rebuilt in the order they were made keep
+their relative order and pass, and a dropped table has no order to keep. A
+rebuilt table the database does not hold is refused.
+
+<a id="dec-3291-4"></a>
+
+**DEC-3291.4. A table that had statistics is analyzed again as the last statement of its rebuild (#3291).**
+`DROP TABLE` removes the table's rows of `sqlite_stat1` and `sqlite_stat4`, and
+the planner then chooses without them. Where `sqlite_stat1` holds rows for the
+table, the rebuild ends with `ANALYZE main."<name>"`, inside its transaction, so
+a later failure takes the new rows back with the rest. The qualification is
+needed: `ANALYZE "main"` is the whole database.
+
+The question is asked under the exact name the table has when the rebuild runs,
+the same way at plan time and in the precheck, and a database that gained or
+lost statistics since the plan is refused. Exact spelling, with no `NOCASE`:
+`DROP TABLE` and `ANALYZE` delete by exact spelling, so rows under another
+spelling are not lost with the table, while the planner reads them with case
+ignored.
+
+Limits:
+
+- What is kept is that the table has statistics, not their values: rows written
+  by hand are replaced by measured ones.
+- A table that is empty at the rebuild gets no rows, even where old ones stood.
+- `sqlite_stat4` rows with no `sqlite_stat1` row, which only a hand can make,
+  are lost with nothing said.
+- A rename leaves statistics under the old name, where the planner no longer
+  uses them. That is the rename's loss, with or without a rebuild, and this does
+  not ask under the old name.
+
+<a id="dec-3291-5"></a>
+
+**DEC-3291.5. What the change that first plans a rebuild owes the order and the statistics (#3291).**
+Nothing plans a rebuild yet. The differ that does must:
+
+- call `rebuild::baseline` on the live database for each rebuilt table, under
+  its name there and with the name it has when the rebuild runs, inside the read
+  that gives `before`: the drift checksum ignores order, so the order cannot be
+  taken from a saved state;
+- order the rebuilds of one plan by the age of their tables, oldest first. In
+  another order DEC-3291.3 refuses a plan that could have run;
+- not rely on a name the reader made for an unnamed constraint across a rename:
+  it is a digest of column and parent names, so the same constraint has another
+  one afterwards.
