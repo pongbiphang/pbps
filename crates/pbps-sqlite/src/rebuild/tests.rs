@@ -1029,6 +1029,93 @@ fn a_created_table_that_follows_both_children_connects_them() {
     }
 }
 
+/// `y`'s rebuild keeps its key to `t` and writes its key to `p` with these
+/// actions, and `t`, the older, is rebuilt after it.
+fn rewritten(
+    sql: &str,
+    on_delete: ReferentialAction,
+    on_update: ReferentialAction,
+) -> RebuildCheck {
+    use ReferentialAction::Cascade;
+    let theirs = vec![
+        written("p", &["p"], "p", &["id"], on_delete, on_update),
+        written("t", &["t"], "t", &["a"], Cascade, Cascade),
+    ];
+    let mine = vec![written("k", &["a"], "p", &["id"], Cascade, Cascade)];
+    sequenced(sql, vec![("y", theirs), ("t", mine)], &[])
+}
+
+/// `t` and `y`, where `t` does `mine` and `y` does `theirs` on `p`, and `y`
+/// follows `t`.
+fn reacting(mine: &str, theirs: &str) -> String {
+    [
+        PARENT,
+        "CREATE TABLE t(a integer REFERENCES p(id) ",
+        mine,
+        ", b text, UNIQUE (a)); CREATE TABLE y(p REFERENCES p(id) ",
+        theirs,
+        ", t REFERENCES t(a) ON DELETE CASCADE ON UPDATE CASCADE)",
+    ]
+    .concat()
+}
+
+/// What a delete does stands while only the key's update action is edited, and
+/// the other way round.
+#[test]
+fn an_edit_of_one_events_action_leaves_the_key_in_the_others_order_question() {
+    use ReferentialAction::{Cascade, NoAction, Restrict};
+    let sql = reacting("ON DELETE CASCADE", "ON DELETE RESTRICT");
+    let update_edited = rewritten(&sql, Restrict, Cascade);
+    lost(&sql, &update_edited, "`y` was made after `t`");
+    let sql = reacting("ON UPDATE CASCADE", "ON UPDATE RESTRICT");
+    let delete_edited = rewritten(&sql, Cascade, Restrict);
+    lost(&sql, &delete_edited, "`y` was made after `t`");
+    // `t`'s update action is edited here too, and `t`'s delete stands.
+    let sql = reacting("ON DELETE CASCADE", "ON DELETE RESTRICT");
+    lost(
+        &sql,
+        &rewritten(&sql, Restrict, NoAction),
+        "`y` was made after `t`",
+    );
+}
+
+#[test]
+fn a_key_whose_action_on_an_event_is_edited_has_no_order_for_that_event() {
+    use ReferentialAction::{Cascade, NoAction, Restrict};
+    let passes = |sql: &str, check: RebuildCheck| assert_eq!(checked(sql, &check), Ok(()), "{sql}");
+    let sql = reacting("ON DELETE CASCADE", "ON DELETE RESTRICT");
+    passes(&sql, rewritten(&sql, NoAction, NoAction));
+    // Only `y`'s delete action is edited: both keys stand for an update, and
+    // neither does anything on one.
+    let only_y = |on_delete| {
+        let theirs = vec![
+            written("p", &["p"], "p", &["id"], on_delete, NoAction),
+            written("t", &["t"], "t", &["a"], Cascade, Cascade),
+        ];
+        sequenced(&sql, vec![("y", theirs), ("t", mine())], &[])
+    };
+    passes(&sql, only_y(NoAction));
+    lost(&sql, &only_y(Restrict), "`y` was made after `t`");
+    let sql = reacting("ON UPDATE CASCADE", "ON UPDATE RESTRICT");
+    passes(&sql, rewritten(&sql, NoAction, NoAction));
+    // Where both events show the order, the one left alone still does.
+    let sql = reacting(
+        "ON DELETE CASCADE ON UPDATE CASCADE",
+        "ON DELETE RESTRICT ON UPDATE RESTRICT",
+    );
+    lost(
+        &sql,
+        &rewritten(&sql, NoAction, Restrict),
+        "`y` was made after `t`",
+    );
+    lost(
+        &sql,
+        &rewritten(&sql, Restrict, NoAction),
+        "`y` was made after `t`",
+    );
+    passes(&sql, rewritten(&sql, Cascade, Cascade));
+}
+
 /// A standing key is one the plan writes again, by name and definition or by
 /// definition alone.
 #[test]

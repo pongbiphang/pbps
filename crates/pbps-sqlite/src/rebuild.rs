@@ -24,7 +24,9 @@ use pbps_db::DbError;
 use pbps_db::sqlite::{Connection, Value};
 use pbps_dialect::{NewKey, RebuildCheck, RebuildSequence};
 use pbps_model::escape::Escaped;
-use pbps_model::{ColumnName, ForeignKey, StoredKey, StoredLayout, Table, TableName};
+use pbps_model::{
+    ColumnName, ForeignKey, ReferentialAction, StoredKey, StoredLayout, Table, TableName,
+};
 
 use crate::catalog::facts::Facts;
 use crate::catalog::inventory::{self, ForeignKeyEntry};
@@ -459,7 +461,36 @@ pub fn precheck(c: &Connection, check: &RebuildCheck) -> Result<(), DbError> {
 /// them.
 type Keys = BTreeMap<String, Vec<ForeignKeyEntry>>;
 
-fn declares(written: &ForeignKey, stored: &ForeignKeyEntry) -> bool {
+/// What a foreign key can react to. The order between two keys is asked about
+/// one event at a time: what a key does on one stands whatever a plan makes it
+/// do on the other.
+#[derive(Debug, Clone, Copy)]
+enum Event {
+    Delete,
+    Update,
+}
+
+impl Event {
+    const ALL: [Event; 2] = [Event::Delete, Event::Update];
+
+    fn of_stored(self, key: &ForeignKeyEntry) -> &str {
+        match self {
+            Event::Delete => &key.on_delete,
+            Event::Update => &key.on_update,
+        }
+    }
+
+    fn of_written(self, key: &ForeignKey) -> ReferentialAction {
+        match self {
+            Event::Delete => key.on_delete,
+            Event::Update => key.on_update,
+        }
+    }
+}
+
+/// Whether `written` does on `event` what `stored` does: over the same columns,
+/// to the same parent columns, with the same action.
+fn declares(written: &ForeignKey, stored: &ForeignKeyEntry, event: Event) -> bool {
     let same = |a: &[ColumnName], b: &mut dyn Iterator<Item = Option<&String>>| {
         let b: Vec<_> = b.collect();
         a.len() == b.len()
@@ -473,8 +504,7 @@ fn declares(written: &ForeignKey, stored: &ForeignKeyEntry) -> bool {
             &written.references_columns,
             &mut stored.to.iter().map(Option::as_ref),
         )
-        && stored.on_delete == action(written.on_delete)
-        && stored.on_update == action(written.on_update)
+        && event.of_stored(stored) == action(event.of_written(written))
 }
 
 /// The keys as the plan leaves them: a rebuilt or created table has those it is
@@ -529,13 +559,12 @@ fn followers<'a>(keys: &'a Keys, table: &'a str) -> Vec<&'a str> {
     reached
 }
 
-/// Whether two keys to one parent both act on one event, and not both only
+/// Whether two keys to one parent both act on `event`, and not both only
 /// refuse it. Such a pair can show its order to whatever sees the state between
 /// them, which is not enumerated (DEC-2950.27).
-fn both_act(a: &ForeignKeyEntry, b: &ForeignKeyEntry) -> bool {
-    [(&a.on_delete, &b.on_delete), (&a.on_update, &b.on_update)]
-        .into_iter()
-        .any(|(x, y)| x != "NO ACTION" && y != "NO ACTION" && !(x == "RESTRICT" && y == "RESTRICT"))
+fn both_act(a: &ForeignKeyEntry, b: &ForeignKeyEntry, event: Event) -> bool {
+    let (x, y) = (event.of_stored(a), event.of_stored(b));
+    x != "NO ACTION" && y != "NO ACTION" && !(x == "RESTRICT" && y == "RESTRICT")
 }
 
 /// Why the plan's rebuilds would change which of two child tables of a parent
@@ -579,8 +608,9 @@ fn reordered(
     let ends = |table: &str| left.iter().position(|other| *other == table);
     let paths = left_by(&keys, sequence);
 
-    // The keys that stand now and still stand when the plan is done.
-    let kept = |table: &str| -> Vec<&ForeignKeyEntry> {
+    // The keys that stand now and still do on `event` what they did when the
+    // plan is done.
+    let kept = |table: &str, event: Event| -> Vec<&ForeignKeyEntry> {
         let stored: Vec<&ForeignKeyEntry> = keys
             .iter()
             .filter(|(child, _)| ident::same(child, table))
@@ -602,7 +632,7 @@ fn reordered(
                 let stored = key.name.as_deref();
                 stored.is_some_and(|stored| ident::same(stored, name.raw()))
             },
-            |key, (_, written)| declares(written, key),
+            |key, (_, written)| declares(written, key, event),
         );
         stored
             .into_iter()
@@ -617,18 +647,20 @@ fn reordered(
     };
 
     for (at, older) in stood.iter().enumerate() {
-        let mine = kept(older);
-        if mine.is_empty() {
+        let mine = Event::ALL.map(|event| (event, kept(older, event)));
+        if mine.iter().all(|(_, keys)| keys.is_empty()) {
             continue;
         }
         for newer in &stood[at + 1..] {
             if ends(older) < ends(newer) {
                 continue;
             }
-            let theirs = kept(newer);
-            let Some(shared) = theirs.iter().find(|key| {
-                mine.iter()
-                    .any(|own| ident::same(&own.parent, &key.parent) && both_act(own, key))
+            let Some(shared) = mine.iter().find_map(|(event, mine)| {
+                kept(newer, *event).into_iter().find(|key| {
+                    mine.iter().any(|own| {
+                        ident::same(&own.parent, &key.parent) && both_act(own, key, *event)
+                    })
+                })
             }) else {
                 continue;
             };

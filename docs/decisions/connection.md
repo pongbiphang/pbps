@@ -3277,7 +3277,10 @@ paths of following keys that connect two children are those the plan leaves: a
 rebuilt table's keys are the ones its rebuild writes, a created table's the
 ones it is created with, a dropped table has none, and every other standing
 table keeps its stored ones. A created table has no standing order, so it only
-connects and is never one of the two compared.
+connects and is never one of the two compared. The question is asked for delete
+and for update apart: a key stands for an event where its rebuild writes one
+over the same columns to the same parent columns with the same action for that
+event, so editing the other event's action takes nothing out of it.
 
 The question is about the state the plan leaves, not each rebuild's own: the
 first rebuild's mark carries every rebuild of the plan, in the order they run,
