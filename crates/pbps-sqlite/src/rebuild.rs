@@ -477,9 +477,9 @@ fn declares(written: &ForeignKey, stored: &ForeignKeyEntry) -> bool {
         && stored.on_update == action(written.on_update)
 }
 
-/// The keys as the plan leaves them: a rebuilt table has those its rebuild
-/// writes, and a dropped table none. What connects two tables afterwards is
-/// what can show their order, not what connects them now.
+/// The keys as the plan leaves them: a rebuilt or created table has those it is
+/// written with, and a dropped table none. What connects two tables afterwards
+/// is what can show their order, not what connects them now.
 fn left_by(stored: &Keys, sequence: &RebuildSequence) -> Keys {
     let mut left = stored.clone();
     left.retain(|child, _| {
@@ -488,8 +488,9 @@ fn left_by(stored: &Keys, sequence: &RebuildSequence) -> Keys {
             .chain(&sequence.drops)
             .any(|gone| ident::same(&gone.name, child))
     });
-    for rebuilt in &sequence.rebuilds {
-        let written = rebuilt
+    // After the removals: a table dropped and created again has the new keys.
+    for table in sequence.rebuilds.iter().chain(&sequence.creates) {
+        let written = table
             .foreign_keys
             .iter()
             .map(|(name, key)| ForeignKeyEntry {
@@ -504,7 +505,7 @@ fn left_by(stored: &Keys, sequence: &RebuildSequence) -> Keys {
                 on_delete: action(key.on_delete).to_owned(),
                 on_update: action(key.on_update).to_owned(),
             });
-        left.insert(rebuilt.table.name.clone(), written.collect());
+        left.insert(table.table.name.clone(), written.collect());
     }
     left
 }

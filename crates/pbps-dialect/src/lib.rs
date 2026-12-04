@@ -488,17 +488,20 @@ pub struct RebuildCheck {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RebuildSequence {
     /// The rebuilt tables, in the order the plan rebuilds them.
-    pub rebuilds: Vec<Rebuilt>,
+    pub rebuilds: Vec<WrittenTable>,
+    /// The tables the plan creates. Each is made after the rebuilds and has no
+    /// order to keep, and its keys can still connect two that have one.
+    pub creates: Vec<WrittenTable>,
     /// The tables the plan drops, which have no order to keep.
     pub drops: Vec<TableName>,
 }
 
-/// One table of a [`RebuildSequence`].
+/// One table a [`RebuildSequence`] writes, rebuilt or created.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Rebuilt {
+pub struct WrittenTable {
     pub table: TableName,
-    /// The foreign keys its rebuild declares: a standing key none of them
-    /// stays has no order to keep.
+    /// The foreign keys it is written with. Of a rebuilt table, a standing key
+    /// none of them stays has no order to keep.
     pub foreign_keys: Vec<(pbps_model::ObjectLocalName, pbps_model::ForeignKey)>,
 }
 

@@ -3274,13 +3274,14 @@ its table the newest. Keeping the order would mean rebuilding tables the
 declarations did not ask to change, so the refusal of DEC-2950.27 stays, with
 the same conditions, and its message names both tables and the reason. The
 paths of following keys that connect two children are those the plan leaves: a
-rebuilt table's keys are the ones its rebuild writes, a dropped table has none,
-and every other standing table keeps its stored ones (a table the plan creates
-comes after the rebuilds and is not walked).
+rebuilt table's keys are the ones its rebuild writes, a created table's the
+ones it is created with, a dropped table has none, and every other standing
+table keeps its stored ones. A created table has no standing order, so it only
+connects and is never one of the two compared.
 
 The question is about the state the plan leaves, not each rebuild's own: the
 first rebuild's mark carries every rebuild of the plan, in the order they run,
-and the tables the plan drops. Tables rebuilt in the order they were made keep
+and the tables the plan drops and creates. Tables rebuilt in the order they were made keep
 their relative order and pass, and a dropped table has no order to keep. A
 rebuilt table the database does not hold is refused.
 

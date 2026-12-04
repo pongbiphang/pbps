@@ -1,7 +1,7 @@
 //! What a rebuild could not restate, asked of real SQLite databases.
 
 use pbps_db::sqlite::{Connection, OpenMode};
-use pbps_dialect::{NewKey, RebuildCheck, RebuildSequence, Rebuilt};
+use pbps_dialect::{NewKey, RebuildCheck, RebuildSequence, WrittenTable};
 use pbps_model::{
     ForeignKey, ObjectLocalName, ReferentialAction, StoredKey, StoredLayout, TableName,
 };
@@ -835,11 +835,12 @@ fn sequenced(
     check.sequence = Some(RebuildSequence {
         rebuilds: rebuilds
             .into_iter()
-            .map(|(table, foreign_keys)| Rebuilt {
+            .map(|(table, foreign_keys)| WrittenTable {
                 table: TableName::new("main", table),
                 foreign_keys,
             })
             .collect(),
+        creates: Vec::new(),
         drops: drops
             .iter()
             .map(|table| TableName::new("main", *table))
@@ -999,6 +1000,33 @@ fn a_path_the_plan_takes_away_between_two_children_is_no_path() {
     assert_eq!(checked(&sql, &dropped), Ok(()));
     let stays = sequenced(&sql, vec![("t", mine())], &[]);
     lost(&sql, &stays, "`y` was made after `t`");
+}
+
+/// The plan makes the table after the rebuilds, so it is in no compared pair,
+/// and it is there to show their order once the plan is done.
+#[test]
+fn a_created_table_that_follows_both_children_connects_them() {
+    use ReferentialAction::{Cascade, NoAction};
+    let apart = "CREATE TABLE y(p INTEGER PRIMARY KEY REFERENCES p(id) ON DELETE CASCADE)";
+    let sql = [PARENT, MINE, apart].concat();
+    let creating = |keys: Vec<(ObjectLocalName, ForeignKey)>| {
+        let mut check = sequenced(&sql, vec![("t", mine())], &[]);
+        check.sequence.as_mut().expect("carried").creates = vec![WrittenTable {
+            table: TableName::new("main", "z"),
+            foreign_keys: keys,
+        }];
+        check
+    };
+    let to_t = written("t", &["t"], "t", &["a"], Cascade, NoAction);
+    let to_y = written("y", &["y"], "y", &["p"], Cascade, NoAction);
+    lost(
+        &sql,
+        &creating(vec![to_t.clone(), to_y.clone()]),
+        "`y` was made after `t`",
+    );
+    for one in [to_t, to_y] {
+        assert_eq!(checked(&sql, &creating(vec![one])), Ok(()));
+    }
 }
 
 /// A standing key is one the plan writes again, by name and definition or by

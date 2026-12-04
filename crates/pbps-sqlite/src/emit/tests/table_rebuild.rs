@@ -1063,7 +1063,7 @@ fn a_table_that_had_statistics_is_analyzed_last_and_one_that_had_none_is_not() {
 }
 
 /// The question about the order between tables is the first rebuild's, with
-/// what all of them and the drops do.
+/// what all of them, the drops and the creations do.
 #[test]
 fn the_first_rebuild_of_a_plan_carries_the_sequence_and_a_later_one_none() {
     let mut before = table(&[("a", col("integer"))]);
@@ -1080,11 +1080,28 @@ fn the_first_rebuild_of_a_plan_carries_the_sequence_and_a_later_one_none() {
         name: tn("d"),
         detach_from: None,
     }));
+    // A new table as the differ plans one: its keys apart from it.
+    let made = PlannedChange::new(Change::Table(TableChange::CreateTable {
+        uid: uid(UidKind::Table, "n"),
+        name: tn("n"),
+        table: Box::new(table(&[("a", col("integer"))])),
+        beside_default: None,
+        moves_at_most: None,
+    }));
+    let added = |to: &str| {
+        PlannedChange::new(Change::Constraint(ConstraintChange::AddForeignKey {
+            table: tn(to),
+            name: "later".into(),
+            constraint: Box::new(reference("a")),
+        }))
+    };
     let changes = [
         rebuild_of("t", &before, &after, layout.clone(), false),
         drop_key,
         rebuild_of("u", &before, &before, layout, false),
         gone,
+        made,
+        added("n"),
     ];
     let d = Sqlite::default();
     let mark = |position: usize| {
@@ -1093,8 +1110,17 @@ fn the_first_rebuild_of_a_plan_carries_the_sequence_and_a_later_one_none() {
             .expect("emits");
         out[0].rebuild.clone().expect("marked").sequence
     };
-    let RebuildSequence { rebuilds, drops } = mark(0).expect("the first");
+    let RebuildSequence {
+        rebuilds,
+        creates,
+        drops,
+    } = mark(0).expect("the first");
     assert_eq!(drops, [tn("d")]);
+    let [new] = &creates[..] else {
+        panic!("one created table: {creates:?}");
+    };
+    assert_eq!(new.table, tn("n"));
+    assert_eq!(new.foreign_keys, [("later".into(), reference("a"))]);
     let tables: Vec<_> = rebuilds.iter().map(|r| r.table.clone()).collect();
     assert_eq!(tables, [tn("t"), tn("u")]);
     // The keys each declares: `t` gives its key up, `u` keeps it.

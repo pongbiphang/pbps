@@ -7,7 +7,7 @@
 //! foldable changes of its table that follow it with nothing between. A part
 //! writes no statement, and its rebuild writes them all.
 
-use pbps_dialect::{Created, DialectError, NewKey, RebuildCheck, RebuildSequence, Rebuilt};
+use pbps_dialect::{Created, DialectError, NewKey, RebuildCheck, RebuildSequence, WrittenTable};
 use pbps_model::{
     Change, ColumnChange, ColumnName, ConstraintChange, DropGuard, IndexChange, PlannedChange,
     Table, TableChange, TableName, ValueSource,
@@ -471,8 +471,8 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
     Ok(out)
 }
 
-/// What the plan's rebuilds do to the order of the tables, for the first of
-/// them to ask about: `None` for a later one.
+/// What the plan does to the order of the tables and to the keys between them,
+/// for the first of its rebuilds to ask about: `None` for a later one.
 fn sequence(changes: &[PlannedChange], head: usize) -> Option<RebuildSequence> {
     if changes[..head]
         .iter()
@@ -482,17 +482,27 @@ fn sequence(changes: &[PlannedChange], head: usize) -> Option<RebuildSequence> {
     }
     let mut found = RebuildSequence {
         rebuilds: Vec::new(),
+        creates: Vec::new(),
         drops: Vec::new(),
     };
     for planned in changes {
         if let Change::Table(TableChange::RebuildTable { name, after, .. }) = &planned.change {
-            found.rebuilds.push(Rebuilt {
+            found.rebuilds.push(WrittenTable {
                 table: name.clone(),
                 foreign_keys: after.foreign_keys.clone().into_iter().collect(),
             });
         }
         if let Change::Table(TableChange::DropTable { name, .. }) = &planned.change {
             found.drops.push(name.clone());
+        }
+        // With the keys the differ plans as additions, which `emit_at` writes
+        // inside the `CREATE`.
+        if let Change::Table(TableChange::CreateTable { name, table, .. }) = &planned.change {
+            let declared = table.foreign_keys.clone().into_iter();
+            found.creates.push(WrittenTable {
+                table: name.clone(),
+                foreign_keys: declared.chain(super::added(changes, name)).collect(),
+            });
         }
     }
     Some(found)
