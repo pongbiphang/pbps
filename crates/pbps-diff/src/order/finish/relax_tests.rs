@@ -367,6 +367,42 @@ fn a_release_gap_opens_behind_a_remover_the_legs_put_first() {
 }
 
 #[test]
+fn a_gap_answered_by_a_restoring_remover_moves_to_one_that_opens_it() {
+    // `a` ends `app.input` and makes it again, `b` only ends it, `c` needs it
+    // released and `d` makes it later. By ids the builder waits `c` for `a`;
+    // a leg puts `c` before `a`, so the gap moves to `b`, whose order against
+    // `a` then gives way.
+    let input = module("app.input");
+    let provider = version(&module("app.provider"), Incarnation::Final);
+    let steps = |leg: bool| {
+        let made = || Resource::Object(input.clone(), Incarnation::Final);
+        let mut a = ends(&[&input]);
+        a.creates.push(made());
+        let mut c = stating([names(&input)]);
+        c.requires.push(Requirement::ReleaseGap(input.clone()));
+        if leg {
+            a.lifetimes.push(Lifetime::Needs(provider.clone()));
+            c.lifetimes.push(Lifetime::Starts(provider.clone()));
+        }
+        let d = Effects {
+            creates: vec![made()],
+            ..Default::default()
+        };
+        vec![("a", a), ("b", ends(&[&input])), ("c", c), ("d", d)]
+    };
+    let given = ["a", "b", "c", "d"];
+    assert_eq!(
+        finish(&stated(steps(true)), &given).unwrap(),
+        views(&["b", "c", "a", "d"])
+    );
+    // Without the leg nothing opens the search, and the ids stand.
+    assert_eq!(
+        finish(&stated(steps(false)), &given).unwrap(),
+        views(&given)
+    );
+}
+
+#[test]
 fn a_symbolic_writer_chain_is_never_relaxed() {
     let mut steps = three_writers(&module("app.provider"));
     // A requirement that is met adds no order, only the symbolic effect.

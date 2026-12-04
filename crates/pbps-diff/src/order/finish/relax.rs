@@ -71,13 +71,34 @@ impl Relaxation {
         }
     }
 
-    /// The remover a pin waits for under `candidate`.
-    fn remover(&self, candidate: &Candidate, pin: usize) -> usize {
+    /// The objects whose removers `candidate` lets run in another order.
+    fn reordered(&self, candidate: &Candidate) -> BTreeSet<ObjectKey> {
+        Self::rechained(candidate)
+            .into_iter()
+            .map(|r| r.key().clone())
+            .chain(
+                candidate
+                    .pins
+                    .keys()
+                    .map(|&at| self.items.pins[at].key.clone()),
+            )
+            .collect()
+    }
+
+    /// The remover a pin waits for in `candidate`'s graph: the one chosen,
+    /// else the first that can answer once the removers may be reordered,
+    /// else the one the builder gives it by id (#3292 round 14).
+    fn remover(&self, candidate: &Candidate, reordered: &BTreeSet<ObjectKey>, pin: usize) -> usize {
+        let item = &self.items.pins[pin];
         candidate
             .pins
             .get(&pin)
             .copied()
-            .unwrap_or(self.items.pins[pin].lowest)
+            .unwrap_or(if reordered.contains(&item.key) {
+                item.lowest
+            } else {
+                item.original
+            })
     }
 
     /// The order the writers of one instance still keep: every pair the
@@ -117,23 +138,19 @@ impl Relaxation {
             return self.edges.clone();
         }
         let rechained = Self::rechained(candidate);
-        let reordered: BTreeSet<ObjectKey> = rechained
-            .iter()
-            .map(|r| r.key().clone())
-            .chain(
-                candidate
-                    .pins
-                    .keys()
-                    .map(|&at| self.items.pins[at].key.clone()),
-            )
-            .collect();
+        let reordered = self.reordered(candidate);
         let answers = self
             .items
             .pins
             .iter()
             .enumerate()
             .filter(|(_, pin)| reordered.contains(&pin.key))
-            .map(|(at, pin)| ((pin.step, pin.number), self.remover(candidate, at)))
+            .map(|(at, pin)| {
+                (
+                    (pin.step, pin.number),
+                    self.remover(candidate, &reordered, at),
+                )
+            })
             .collect();
         let choices = Choices { answers, reordered };
         // The legs do not depend on the choices; they are the refused graph's.
@@ -192,6 +209,7 @@ impl Relaxation {
     /// The candidates one change away that touch an item in `circle`, in the
     /// order of the ids of the edge each changes.
     fn children(&self, candidate: &Candidate, circle: &[Constraint]) -> Vec<Candidate> {
+        let reordered = self.reordered(candidate);
         let stands = |e: &Edge| {
             let reason = crate::order::schedule::reason(e, &self.operations);
             circle.iter().any(|c| {
@@ -218,8 +236,13 @@ impl Relaxation {
             // the order can use, and would spend the budget. The final check
             // still verifies each requirement on its own.
             let alike = |other: &lifetime::Pin| {
-                (other.step, &other.key, other.lowest, &other.eligible)
-                    == (pin.step, &pin.key, pin.lowest, &pin.eligible)
+                (
+                    other.step,
+                    &other.key,
+                    other.original,
+                    other.lowest,
+                    &other.eligible,
+                ) == (pin.step, &pin.key, pin.original, pin.lowest, &pin.eligible)
             };
             if self.items.pins[..at].iter().any(alike) {
                 continue;
@@ -227,7 +250,7 @@ impl Relaxation {
             let group: Vec<usize> = (at..self.items.pins.len())
                 .filter(|&other| alike(&self.items.pins[other]))
                 .collect();
-            let now = self.remover(candidate, at);
+            let now = self.remover(candidate, &reordered, at);
             let edge = Edge {
                 before: now,
                 after: pin.step,
@@ -241,12 +264,10 @@ impl Relaxation {
             // with none.
             for &other in pin.eligible.iter().filter(|&&other| other != now) {
                 let mut child = candidate.clone();
+                // Stated explicitly: what an absent choice means depends on
+                // whether the object's removers are reordered.
                 for &member in &group {
-                    if other == pin.lowest {
-                        child.pins.remove(&member);
-                    } else {
-                        child.pins.insert(member, other);
-                    }
+                    child.pins.insert(member, other);
                 }
                 out.push(((id(now), id(pin.step)), child));
             }

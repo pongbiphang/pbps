@@ -608,8 +608,11 @@ pub(super) struct Pin {
     /// The requirement's place in the step's `requires`.
     pub(super) number: usize,
     pub(super) key: ObjectKey,
-    /// The remover that answers it until the search chooses another: the
-    /// lowest id among those that can.
+    /// The remover the graph builder gives it while its object's removers
+    /// keep their ids: the lowest id that passes the target filter.
+    pub(super) original: usize,
+    /// The remover that answers it once they may run in another order, until
+    /// the search chooses another: the lowest id among those that can.
     pub(super) lowest: usize,
     /// The removers that can answer the requirement as `lowest` does, in the
     /// order of their ids.
@@ -729,9 +732,9 @@ pub(super) fn relaxable(
                 })
             };
             // A step that answers its own requirement keeps it.
-            if answering.first() == Some(&step) {
+            let Some(&original) = answering.first().filter(|&&at| at != step) else {
                 continue;
-            }
+            };
             // A remover that cannot open the gap answers nothing, so the
             // gap waits for the first that can once the removers may run in
             // another order (#3308).
@@ -745,6 +748,7 @@ pub(super) fn relaxable(
                 step,
                 number,
                 key: key.clone(),
+                original,
                 lowest,
                 eligible: answering
                     .into_iter()
