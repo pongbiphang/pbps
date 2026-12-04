@@ -11241,6 +11241,10 @@ each partition's copy as holding the package.
   every dropped table to be absent;
 - the connected read names a partition's copy of a partitioned index as the index at the root.
 
+The target is read before the plan, so a blocker is matched under the table's name before the plan,
+by the table's identity, and the release carries the name the change does, which orders it. A plan
+that also moves the table to another schema was refused when the two were taken as one.
+
 An index built again under a released name is never absent when the package goes, because the drop
 runs after every addition. The effect then requires the new index to exist, which also places the
 old one's drop first. If the new definition still needs the package, the engine's `RESTRICT` refuses

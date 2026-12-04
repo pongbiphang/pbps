@@ -627,7 +627,7 @@ fn removed_in_one_plan(f: &Fixture, removes: (&str, &str), packages: &[&str]) {
         user < first,
         "{removes:?} goes before the package: {kinds:#?}"
     );
-    succeeds(f.apply("destructive"));
+    succeeds(f.apply("rename,destructive"));
     for package in packages {
         assert_eq!(
             scalar(
@@ -656,6 +656,60 @@ fn a_package_is_dropped_with_the_exclusion_that_uses_it() {
         succeeds(f.d.run(&[
             "drop-exclusion",
             "app.docs",
+            "docs_ex",
+            "--reason",
+            "not needed any more",
+        ]));
+        retire(&f, "pg_trgm");
+        removed_in_one_plan(&f, ("SetExclusion", "docs_ex"), &["pg_trgm"]);
+    });
+}
+
+/// The declarations move `app.docs` to `new.docs`, without its top-level
+/// section `key`, with the rename recorded.
+fn moved_without(f: &Fixture, key: &str) {
+    let text = without_section(&table_file(f), key).replace("table: app.docs", "table: new.docs");
+    std::fs::write(f.d.dir.join("schema/new.docs.yml"), text).unwrap();
+    std::fs::remove_file(table_path(f)).unwrap();
+    succeeds(f.d.run(&["rename-table", "app.docs", "new.docs"]));
+}
+
+/// A plan that moves a table to another schema and drops what held the package
+/// there is one plan: the target names the blocker in the old schema (DEC-2448.9).
+#[test]
+#[ignore = "needs live PostgreSQL 16 and 18"]
+fn a_package_is_dropped_with_the_index_of_a_table_the_plan_moves() {
+    const INDEX: &str = "CREATE INDEX docs_trgm ON app.docs USING gin (body ext.gin_trgm_ops)";
+    on_each_server(|server, slug| {
+        let f = fixture_unselected(server, &format!("drop2448-moved-ix-{slug}"));
+        adopted(
+            &f,
+            &format!("{DOCS}; CREATE SCHEMA new; {INDEX}"),
+            &["pg_trgm", "hstore"],
+        );
+        moved_without(&f, "indexes");
+        retire(&f, "pg_trgm");
+        removed_in_one_plan(&f, ("DropIndex", "docs_trgm"), &["pg_trgm"]);
+    });
+}
+
+/// The same for an exclusion constraint, which blocks through its index.
+#[test]
+#[ignore = "needs live PostgreSQL 16 and 18"]
+fn a_package_is_dropped_with_the_exclusion_of_a_table_the_plan_moves() {
+    const EXCLUSION: &str = "ALTER TABLE app.docs ADD CONSTRAINT docs_ex \
+        EXCLUDE USING gist (body ext.gist_trgm_ops WITH OPERATOR(ext.%))";
+    on_each_server(|server, slug| {
+        let f = fixture_unselected(server, &format!("drop2448-moved-ex-{slug}"));
+        adopted(
+            &f,
+            &format!("{DOCS}; CREATE SCHEMA new; {EXCLUSION}"),
+            &["pg_trgm", "hstore"],
+        );
+        moved_without(&f, "exclude");
+        succeeds(f.d.run(&[
+            "drop-exclusion",
+            "new.docs",
             "docs_ex",
             "--reason",
             "not needed any more",
