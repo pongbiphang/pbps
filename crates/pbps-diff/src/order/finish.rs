@@ -367,17 +367,23 @@ fn settle<S: Clone>(
     };
     match repair::apply(&schedule, &plan, fences, &legs, &schedule) {
         Ok(settled) => certify(settled.changes),
-        Err(refused) => relax::search(
-            *refused,
-            relaxation
-                .as_ref()
-                .map(|seed| seed.relaxation(&legs, inputs.modules)),
-            &plan,
-            &schedule,
-            fences,
-            &legs,
-            certify,
-        ),
+        Err(refused) => {
+            // Built only for a cycle: a fence crossed without one is refused
+            // as it stands (#3293).
+            let cyclic = refused.circle.is_some();
+            relax::search(
+                *refused,
+                relaxation
+                    .as_ref()
+                    .filter(|_| cyclic)
+                    .map(|seed| seed.relaxation(&legs, inputs.modules)),
+                &plan,
+                &schedule,
+                fences,
+                &legs,
+                certify,
+            )
+        }
     }
 }
 
