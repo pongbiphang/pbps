@@ -185,7 +185,7 @@ pub const RECORDS: &[Record] = &[
             label: "Extensions, as declared and versioned objects (declared, pulled, created, \
                     updated, moved and dropped, #2447; a package's types, operator classes and \
                     operators held where a declaration uses them, DEC-2447.12, DEC-2447.14; \
-                    updating a package that a declaration already uses is still refused)",
+                    updated beside a use that already stands, DEC-2447.15)",
             today: "partly held",
             tracking: "#2447; census [#2444](https://github.com/pongbiphang/pbps/issues/2444)",
         }),

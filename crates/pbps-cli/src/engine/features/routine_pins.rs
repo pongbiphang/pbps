@@ -23,7 +23,7 @@ use std::collections::BTreeSet;
 
 use pbps_cli::resolver::server::PlanningDialect;
 use pbps_db::{Conn, DbError};
-use pbps_dialect::routines::Read;
+use pbps_dialect::routines::{AfterUpdate, Read};
 use pbps_model::{ChangeSet, TypeRoutine};
 
 use super::Features;
@@ -90,6 +90,19 @@ pub(crate) trait Feature<E: crate::emission::Engine + PlanningDialect> {
         changes: &ChangeSet,
     ) -> Result<BTreeSet<i64>, DbError>;
 
+    /// Once the database holds `package` at the `version` a plan updates it
+    /// to, which routines are its members and which of `asked` still exist
+    /// (DEC-2447.15). `None` before that, and for an engine that pins no
+    /// routine, so nothing is left out of a comparison. Required, for the reason
+    /// of [`Self::selected_rows`].
+    async fn updated_rows(
+        dialect: &E,
+        conn: &mut Conn,
+        package: &str,
+        version: &str,
+        asked: &[i64],
+    ) -> Result<Option<AfterUpdate>, DbError>;
+
     /// Reads the potential path of every pinned type, including unchanged
     /// columns, as the roots of the routines a type's input would run. Required,
     /// for the reason of
@@ -137,6 +150,17 @@ pub(crate) async fn retired_rows<E: Features>(
     changes: &ChangeSet,
 ) -> Result<BTreeSet<i64>, DbError> {
     E::RoutinePins::retired_rows(dialect, conn, members, changes).await
+}
+
+/// Dispatches [`Feature::updated_rows`] from a concrete `dialect` value.
+pub(crate) async fn updated_rows<E: Features>(
+    dialect: &E,
+    conn: &mut Conn,
+    package: &str,
+    version: &str,
+    asked: &[i64],
+) -> Result<Option<AfterUpdate>, DbError> {
+    E::RoutinePins::updated_rows(dialect, conn, package, version, asked).await
 }
 
 /// Dispatches [`Feature::reviewed_input_roots`] from a concrete `dialect` value.
@@ -219,6 +243,17 @@ impl Feature<pbps_pg::Postgres> for Postgres {
         pbps_pg::type_refs::retired_routines(conn, members, changes).await
     }
 
+    /// Asks the catalog what an update the plan runs has left of the package.
+    async fn updated_rows(
+        _dialect: &pbps_pg::Postgres,
+        conn: &mut Conn,
+        package: &str,
+        version: &str,
+        asked: &[i64],
+    ) -> Result<Option<AfterUpdate>, DbError> {
+        pbps_pg::type_refs::updated_routines(conn, package, version, asked).await
+    }
+
     /// Reads the input roots of the plan's type pins, under the check's transaction owner.
     async fn reviewed_input_roots(
         _dialect: &pbps_pg::Postgres,
@@ -297,6 +332,17 @@ impl Feature<pbps_mssql::Mssql> for Mssql {
         Ok(None)
     }
 
+    /// Answers that no package is updated.
+    async fn updated_rows(
+        _dialect: &pbps_mssql::Mssql,
+        _conn: &mut Conn,
+        _package: &str,
+        _version: &str,
+        _asked: &[i64],
+    ) -> Result<Option<AfterUpdate>, DbError> {
+        Ok(None)
+    }
+
     /// Answers that nothing is retired.
     async fn retired_rows(
         _dialect: &pbps_mssql::Mssql,
@@ -353,6 +399,18 @@ impl Feature<pbps_sqlite::dialect::Sqlite> for Sqlite {
         conn: &mut Conn,
         _at: Check<'_>,
     ) -> Result<Option<Read>, DbError> {
+        let _ = sqlite_conn(conn)?;
+        Ok(None)
+    }
+
+    /// Answers that no package is updated, once the connection is SQLite's.
+    async fn updated_rows(
+        _dialect: &pbps_sqlite::dialect::Sqlite,
+        conn: &mut Conn,
+        _package: &str,
+        _version: &str,
+        _asked: &[i64],
+    ) -> Result<Option<AfterUpdate>, DbError> {
         let _ = sqlite_conn(conn)?;
         Ok(None)
     }
@@ -588,6 +646,38 @@ mod tests {
                 .expect_err("nothing was read")
                 .to_string();
             assert!(failed.contains(expected), "{failed}");
+        }
+    }
+
+    /// What an update has left is read from the target: an engine that pins no
+    /// routine says there is nothing to release, and a failed read is never
+    /// that answer.
+    #[test]
+    fn a_failed_read_of_what_an_update_left_is_not_an_answer() {
+        let (_tmp, mut conn) = TempDb::create();
+        let postgres = pbps_pg::Postgres::new();
+        let failed = now(updated_rows(&postgres, &mut conn, "hstore", "1.8", &[1]))
+            .expect_err("nothing was read")
+            .to_string();
+        assert!(failed.contains("SQLite"), "{failed}");
+        let (_tmp, mut conn) = TempDb::create();
+        for read in [
+            now(updated_rows(
+                &pbps_mssql::Mssql,
+                &mut conn,
+                "hstore",
+                "1.8",
+                &[1],
+            )),
+            now(updated_rows(
+                &pbps_sqlite::dialect::Sqlite::default(),
+                &mut conn,
+                "hstore",
+                "1.8",
+                &[1],
+            )),
+        ] {
+            assert!(read.expect("no pin set").is_none());
         }
     }
 

@@ -310,7 +310,16 @@ pub(crate) async fn check_with_session<D: crate::engine::ApplySession>(
     else {
         return Ok(());
     };
-    let now = unmanaged(read.routines, &managed.modules);
+    let mut now = unmanaged(read.routines, &managed.modules);
+    let released = released(session, conn, plan, pins, &signatures(&now))
+        .await
+        .with_context(|| {
+            format!(
+                "could not read which routines this plan's package changes replaced, {} (DEC-319.1)",
+                at.when()
+            )
+        })?;
+    now.retain(|oid, _| !released.replaced.contains(oid));
     let refuse = |what: String| -> anyhow::Error {
         anyhow::anyhow!(
             "{what}, found {} on `{}`.\nA routine this plan can run was changed after the plan \
@@ -358,14 +367,8 @@ pub(crate) async fn check_with_session<D: crate::engine::ApplySession>(
             key.id()
         );
     }
-    let expected = unretired(session, conn, plan, &pins.routines)
-        .await
-        .with_context(|| {
-            format!(
-                "could not read which pinned routines a package drop removed, {} (DEC-319.1)",
-                at.when()
-            )
-        })?;
+    let mut expected = pins.routines.clone();
+    expected.retain(|oid, _| !released.gone.contains(oid) && !released.replaced.contains(oid));
     let changed = differing(&expected, &digests(&key, &now));
     if changed.is_empty() {
         return Ok(());
@@ -480,6 +483,114 @@ async fn unretired<D: crate::engine::ApplySession>(
     Ok(left)
 }
 
+/// What this plan's own package statements have done to the routines it
+/// pinned. The checks run after the statements as well as before, so a pin that
+/// such a statement has made obsolete leaves the comparison, and only once the
+/// database shows the statement ran.
+#[derive(Debug, Default)]
+struct Released {
+    /// Pinned routines that need not exist: a drop took them with its package
+    /// (DEC-2448.11), or an update removed them from it.
+    gone: BTreeSet<i64>,
+    /// Members an update leaves, whose pinned digest and presence in the pins
+    /// are not compared: what they are is what the approved update made them,
+    /// held to the manifest the rehearsal sealed (DEC-2447.15).
+    replaced: BTreeSet<i64>,
+}
+
+/// The signature of each routine read now, by OID.
+fn signatures(now: &BTreeMap<i64, Unmanaged>) -> BTreeMap<i64, String> {
+    now.iter()
+        .map(|(oid, r)| (*oid, r.signature.clone()))
+        .collect()
+}
+
+/// [`Released`] for this plan, over the routines it pinned and the ones `now`
+/// holds. A failed read is an error, never "nothing was released".
+///
+/// Only the routines pinned against replacement (DEC-319.1) are released by an
+/// update. The reviewed ones (DEC-2181.2) stay held to what was reviewed: no
+/// plan that updates a package was found to reach a review, since a conversion
+/// beside an update is the resolver's refusal and a base type's input function
+/// is not one a review admits.
+async fn released<D: crate::engine::ApplySession>(
+    session: &D,
+    conn: &mut Conn,
+    plan: &pbps_model::SavedPlan,
+    pins: Option<&RoutinePins>,
+    now: &BTreeMap<i64, String>,
+) -> Result<Released, pbps_db::DbError> {
+    let none = BTreeMap::new();
+    let pinned = pins.map_or(&none, |p| &p.routines);
+    let mut released = Released::default();
+    let installed = unretired(session, conn, plan, pinned).await?;
+    released.gone = pinned
+        .keys()
+        .filter(|oid| !installed.contains_key(oid))
+        .copied()
+        .collect();
+    let asked: Vec<i64> = pinned.keys().copied().collect();
+    for change in &plan.extension_changes {
+        if change.from.version == change.to.version {
+            continue;
+        }
+        let Some(rows) = routine_pins::updated_rows(
+            session,
+            conn,
+            change.name.raw(),
+            &change.to.version,
+            &asked,
+        )
+        .await?
+        else {
+            continue;
+        };
+        released.update(change, &rows, pinned, now);
+    }
+    Ok(released)
+}
+
+impl Released {
+    /// What one update that has run releases. A routine is a replaced one only
+    /// when it is a member of the package now **and** the sealed manifest the
+    /// rehearsal read after the update lists it: a routine that merely has a
+    /// member's signature does not stand in. A pinned one is gone only when the
+    /// package listed it before and no routine has its OID.
+    fn update(
+        &mut self,
+        change: &pbps_model::ExtensionChangePin,
+        rows: &pbps_dialect::routines::AfterUpdate,
+        pinned: &BTreeMap<i64, RoutinePin>,
+        now: &BTreeMap<i64, String>,
+    ) {
+        let before = member_signatures(&change.before);
+        let after = member_signatures(&change.after);
+        let seen = pinned
+            .iter()
+            .map(|(oid, pin)| (oid, &pin.signature))
+            .chain(now.iter());
+        for (oid, signature) in seen {
+            if rows.members.contains(oid) && after.contains(signature) {
+                self.replaced.insert(*oid);
+            }
+        }
+        for (oid, pin) in pinned {
+            if before.contains(&pin.signature) && !rows.existing.contains(oid) {
+                self.gone.insert(*oid);
+            }
+        }
+    }
+}
+
+/// The routines a sealed manifest lists, each as a pin spells it.
+fn member_signatures(manifest: &pbps_model::ExtensionProvider) -> BTreeSet<String> {
+    manifest
+        .members
+        .iter()
+        .filter_map(member_signature)
+        .collect()
+}
+
 /// The pinned routines the sealed manifest of a dropped package lists, each
 /// with that package.
 fn dropped_members<'a>(
@@ -488,12 +599,7 @@ fn dropped_members<'a>(
 ) -> Vec<(i64, &'a str)> {
     let mut out = Vec::new();
     for dropped in drops {
-        let held: BTreeSet<String> = dropped
-            .manifest
-            .members
-            .iter()
-            .filter_map(member_signature)
-            .collect();
+        let held = member_signatures(&dropped.manifest);
         out.extend(
             pinned
                 .iter()
@@ -836,6 +942,74 @@ mod tests {
         );
         // A plan that drops no package leaves every pin in the comparison.
         assert!(dropped_members(&[], &sealed).is_empty());
+    }
+
+    /// An update releases a member only while the database lists it as one and
+    /// the rehearsal sealed it afterwards, and calls a pinned member gone only
+    /// when the package listed it and its OID is nowhere (DEC-2447.15).
+    #[test]
+    fn an_update_releases_only_what_its_package_held_or_now_holds() {
+        let manifest = |names: &[&str]| pbps_model::ExtensionProvider {
+            definition: pbps_model::Extension {
+                schema: "ext".into(),
+                version: "1.0".into(),
+            },
+            requires: BTreeSet::new(),
+            members: names
+                .iter()
+                .map(|name| pbps_model::ProviderMember {
+                    class: "function".to_owned(),
+                    names: vec!["ext".to_owned(), (*name).to_owned()],
+                    args: Vec::new(),
+                })
+                .collect(),
+        };
+        let change = pbps_model::ExtensionChangePin {
+            uid: "e_aaaaaa".parse().unwrap(),
+            name: "alpha".into(),
+            from: manifest(&[]).definition,
+            to: manifest(&[]).definition,
+            path: Vec::new(),
+            before: manifest(&["kept", "removed", "recreated", "detached"]),
+            after: manifest(&["kept", "recreated", "added"]),
+        };
+        let key = key(1);
+        let sealed = pins(
+            &key,
+            vec![
+                routine(1, "ext", "kept", &[], ""),
+                routine(2, "ext", "removed", &[], ""),
+                routine(3, "ext", "recreated", &[], ""),
+                // Left the package and still exists.
+                routine(4, "ext", "detached", &[], ""),
+                // Gone, but never the package's.
+                routine(5, "ext", "outside", &[], ""),
+                // A member's signature on a routine that is no member.
+                routine(6, "ext", "added", &[], ""),
+            ],
+        );
+        let now: BTreeMap<i64, String> = [
+            (1, "ext.kept()"),
+            (4, "ext.detached()"),
+            (6, "ext.added()"),
+            (30, "ext.recreated()"),
+            (70, "ext.added()"),
+        ]
+        .into_iter()
+        .map(|(oid, name)| (oid, name.to_owned()))
+        .collect();
+        let mut released = Released::default();
+        released.update(
+            &change,
+            &pbps_dialect::routines::AfterUpdate {
+                members: [1, 30, 70].into(),
+                existing: [1, 4, 6].into(),
+            },
+            &sealed,
+            &now,
+        );
+        assert_eq!(released.replaced, BTreeSet::from([1, 30, 70]));
+        assert_eq!(released.gone, BTreeSet::from([2, 3]));
     }
 
     #[test]

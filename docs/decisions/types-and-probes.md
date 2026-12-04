@@ -5264,6 +5264,8 @@ move: a column of a provided type is an ordinary type reference (state 29), a
 provided type has no uid, and no published schema carries a type pin (checked by
 regenerating the set).
 
+*Partly replaced by [DEC-2447.15](#dec-2447-15): an update beside a use that already stands is planned.*
+
 <a id="dec-2563-5"></a>
 
 **DEC-2563.5. Index expressions, policies and created domains are judged by the same predicate at the same three moments (PostgreSQL).**
@@ -5561,6 +5563,8 @@ qualified operator an older build cannot parse). A plan with no provider class
 serialises as before.
 
 *Partly replaced by [DEC-2448.10](diff.md#dec-2448-10): under GiST and GIN a package's default class is written by name.*
+
+*Partly replaced by [DEC-2447.15](#dec-2447-15): an update beside a use that already stands is planned.*
 
 <a id="dec-2563-9"></a>
 
@@ -6311,3 +6315,66 @@ Rejected:
 - **Shared key comparison.** Every line of it is spelling, so sharing it means building SQL from fragments, which DEC-2988.1 decided against for the ledger's statements.
 - **A shared walk and dispatch.** It would turn `AsStored` into a trait to save about forty lines an engine.
 - **A hook for quoting.** The callers already hold quoted text, and a hook is one more thing an engine can answer wrongly.
+
+<a id="dec-2447-15"></a>
+
+**DEC-2447.15. A package is updated beside a use that already stands: the use is held to the version the target holds until the update runs, and to what the rehearsal proved after it.**
+
+(#2447, G4.) DEC-2447.12 and DEC-2447.14 told the user to update in a plan of its
+own, and that plan was refused as well: the rule that the installed version is
+the declared one was asked of every use, standing or added. Measured on 16.15 and
+18.6, identically: `pg_trgm` 1.5 to 1.6 beside a GiST index or an exclusion on
+`gist_trgm_ops`, and `hstore` 1.7 to 1.8 beside an `hstore` column, had no plan.
+The routine pins (DEC-319.1) were a second wall behind it. A pin's input holds the
+extension's version, and the members of a package that a role short of a
+superuser installed are pinned, so such a package could not be updated even with
+no use of it.
+
+**Standing and added.** A use stands when no change of the plan names the object,
+the project manages the package, and the plan's update starts from the version
+the target holds. A use the plan adds keeps DEC-2447.12's rule and is refused by
+name. The review made before a plan exists asks only that the package is managed:
+which version a use may stand at is the plan's to say, and the plan's seal asks.
+
+**Types, classes and operators.** Before the update runs, the pin is compared as
+sealed. The sealed manifest the rehearsal read after the update must list the
+member, so a standing object the update takes out of its package is refused at
+plan. Once the database holds the version the update goes to, the pin's digest
+and provider version are not compared; its schema, name, OID, kind and package
+are.
+
+**Beside a move.** An update and a move in one plan (DEC-2447.11) prove a
+standing type where the plan leaves it: the manifest after the change lists it in
+the destination. An index key on a class of the package is read as the move reads
+it (DEC-2447.14): the recorded key is spelled in the destination before the seal,
+so its pin is a placeholder, proved by that manifest and not compared before the
+statements. Measured with `hstore` 1.7 to 1.8 moved, beside a column and a GIN
+index, on 18.6; an operator in that position was not measured.
+
+**Pinned routines.** While the database does not hold the new version, every pin
+is held as sealed. Once it does, a routine that is a member of the package now
+**and** is listed in the sealed manifest after the update is left out of the
+comparison, changed or added; a pinned routine that the manifest before the
+update listed and whose OID is gone may be absent. Every other routine is held as
+before. A failed read is an error. This is DEC-2448.11's idea for an update.
+
+**Reviewed routines** (DEC-2181.2) are compared as before. No plan that updates a
+package was found to reach a review: a conversion beside an update is the
+resolver's refusal, and a base type's input function is not one a review admits.
+
+**Limits.**
+
+- What an update made of a member is not compared afterwards: for a routine, a
+  type, a class or an operator, only that it is the member the rehearsal listed.
+  A change by its owner after the update statement, before the commit or between
+  staged steps, is not seen. Comparing it needs the plan to seal which members
+  the update changes and what they become, which is a format change and was not
+  taken.
+- A member the update detaches from its package without dropping it stays
+  strictly compared, so such a plan is refused after the statements.
+- A package's own domain or composite records no package in its pin, so it is
+  compared exactly. Whether an update changes one is unmeasured.
+- A use is added when a change of the plan names it. A new partition under a
+  standing partitioned index gets an index that no change names.
+
+No plan format changes: the manifests and the pins are what a plan already seals.

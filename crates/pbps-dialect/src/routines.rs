@@ -158,3 +158,13 @@ pub struct Read {
     pub server_version: String,
     pub routines: Vec<Routine>,
 }
+
+/// What a database says of routines once it holds a package at the version a
+/// plan updates it to (DEC-2447.15).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AfterUpdate {
+    /// The OID of every routine that is now a member of the package.
+    pub members: BTreeSet<i64>,
+    /// Of the OIDs asked about, the ones the catalog still holds.
+    pub existing: BTreeSet<i64>,
+}

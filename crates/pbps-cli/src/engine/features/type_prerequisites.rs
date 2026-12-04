@@ -363,9 +363,13 @@ impl Feature<pbps_pg::Postgres> for Postgres {
         trusted: &BTreeSet<RoleName>,
         pin_routines: bool,
     ) -> anyhow::Result<bool> {
-        let (_, roots) =
-            Self::seal_with_input_roots(conn, declared, &Default::default(), trusted, pin_routines)
+        // No plan yet, so no version is judged here: the plan's seal judges
+        // each use once it knows what the plan adds and updates (DEC-2447.15).
+        let types = pbps_pg::type_refs::review(conn, &[declared], trusted).await?;
+        let roots =
+            routine_pins::Postgres::type_input_routines(conn, &types, trusted, pin_routines, false)
                 .await?;
+        pbps_pg::class_pins::review(conn, &[declared]).await?;
         Ok(!roots.is_empty())
     }
 

@@ -11327,5 +11327,5 @@ pin is now skipped when the sealed manifest of a package the plan drops lists it
 and the database no longer holds the package. The name is compared as the engine spells it, which
 quotes keywords. No contrib package holds an enum; the manifest lists one the same way.
 
-This covers drops. A routine or a type that an `ALTER EXTENSION ... UPDATE` of the plan removes is
-still held to its pin (#2447's G4).
+This covers drops. What an `ALTER EXTENSION ... UPDATE` of the plan removes or replaces is
+[DEC-2447.15](types-and-probes.md#dec-2447-15)'s.
