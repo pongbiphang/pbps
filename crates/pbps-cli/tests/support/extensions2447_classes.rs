@@ -784,6 +784,91 @@ fn a_package_is_dropped_with_the_reviewed_routine_its_conversion_calls() {
     });
 }
 
+/// A package's domain and composite are pinned as types, with no provider on
+/// the pin. The plan's own drop takes them with its package, whose sealed
+/// manifest lists them; every other type stays held (DEC-2448.11).
+#[test]
+#[ignore = "needs live PostgreSQL 16 and 18"]
+fn a_package_is_dropped_with_the_table_that_uses_its_domain_and_composite() {
+    const TYPES: &str = "CREATE SCHEMA IF NOT EXISTS ext; CREATE EXTENSION cube SCHEMA ext; \
+        CREATE EXTENSION earthdistance SCHEMA ext; CREATE EXTENSION lo SCHEMA ext; \
+        CREATE EXTENSION tablefunc SCHEMA ext; CREATE DOMAIN ext.\"order\" AS integer; \
+        ALTER EXTENSION earthdistance ADD DOMAIN ext.\"order\"";
+    const USES: &str = "CREATE TABLE app.docs (id integer PRIMARY KEY, place ext.earth, \
+        blob ext.lo, pair ext.tablefunc_crosstab_2, rank ext.\"order\")";
+    on_each_server(|server, slug| {
+        let f = Fixture::new(
+            server,
+            &format!("drop2448-types-{slug}"),
+            Kind::Supplied,
+            &Options {
+                externals: Some(TYPES),
+                unselected: true,
+                ..Options::default()
+            },
+        );
+        adopted(&f, USES, &["cube", "earthdistance", "lo", "tablefunc"]);
+        std::fs::remove_file(table_path(&f)).unwrap();
+        for package in ["earthdistance", "tablefunc"] {
+            let declared = format!("schema/extensions/{package}.yml");
+            std::fs::remove_file(f.d.dir.join(declared)).unwrap();
+        }
+        succeeds(f.d.run(&[
+            "intent",
+            "--drop-extension",
+            "earthdistance",
+            "retire",
+            "--drop-extension",
+            "tablefunc",
+            "retire",
+            "--drop-table",
+            "app.docs",
+            "retire",
+        ]));
+        f.d.commit();
+        succeeds(f.plan(&[]));
+        let pins = saved(&f).type_pins;
+        // `order` is a keyword, which the manifest names in quotes.
+        for name in ["earth", "lo", "order", "tablefunc_crosstab_2"] {
+            let pin = pins.iter().find(|p| p.name == name);
+            assert!(pin.is_some_and(|p| p.provider.is_none()), "{pins:?}");
+        }
+        let allow = "destructive,extension-code";
+        // Negative: the type of a package that stays, and one of a package that
+        // goes while it is still installed, are held to their pins.
+        for domain in ["lo", "earth"] {
+            let change = format!("ALTER DOMAIN ext.{domain} SET NOT NULL");
+            on_server(f.target(), &change);
+            let refused = f.apply(allow);
+            assert_eq!(code(&refused), 1, "{}", said(&refused));
+            let needle = format!("the referenced type `ext.{domain}` changed since planning");
+            assert!(said(&refused).contains(&needle), "{}", said(&refused));
+            on_server(
+                f.target(),
+                &format!("ALTER DOMAIN ext.{domain} DROP NOT NULL"),
+            );
+        }
+        succeeds(f.apply(allow));
+        assert_eq!(
+            scalar(
+                f.target(),
+                "SELECT count(*) FROM pg_extension \
+                 WHERE extname IN ('earthdistance', 'tablefunc')"
+            ),
+            0
+        );
+        assert_eq!(
+            scalar(
+                f.target(),
+                "SELECT count(*) FROM pg_extension WHERE extname IN ('cube', 'lo')"
+            ),
+            2
+        );
+        no_changes(&succeeds(f.plan(&[])));
+        succeeds(f.d.run(&["verify", "--db", f.target()]));
+    });
+}
+
 /// An exclusion constraint blocks the removal through its index: retired and
 /// dropped in the same plan, it goes first (DEC-2448.9).
 #[test]

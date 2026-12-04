@@ -11302,7 +11302,7 @@ Formats: none. A key already carries a schema-qualified class.
 
 <a id="dec-2448-11"></a>
 
-**DEC-2448.11. A routine pin goes with the package the plan drops (#2448 PR F).**
+**DEC-2448.11. A pin goes with the package the plan drops (#2448 PR F).**
 
 A plan pins a routine a role short of a superuser can replace (DEC-319.1), and one only a review
 admits (DEC-2181.2). Both sets are read again after the statements, where a `DROP EXTENSION` of the
@@ -11320,6 +11320,12 @@ does; without the `pg_catalog.` prefix that is the spelling a pin is read in (co
 18.6 for every routine of the contrib packages tried). No format moves: the manifest and the pins are
 what the plan already seals.
 
-The type pin of a package's own domain records no package, so the skip of DEC-2448.9 does not reach
-it: a plan that drops the last column of `earthdistance`'s `earth` with the package is still refused
-after the statements. An enum or a composite of a package is pinned the same way, by reading.
+**Types.** The type pin of a package's domain or composite records no package, so the skip of
+DEC-2448.9, which read the pin's provider, did not reach it, and a plan that dropped the last table
+using `earth`, `lo` or a `tablefunc` composite with its package was refused after the statements. A
+pin is now skipped when the sealed manifest of a package the plan drops lists its type, of any kind,
+and the database no longer holds the package. The name is compared as the engine spells it, which
+quotes keywords. No contrib package holds an enum; the manifest lists one the same way.
+
+This covers drops. A routine or a type that an `ALTER EXTENSION ... UPDATE` of the plan removes is
+still held to its pin (#2447's G4).

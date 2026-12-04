@@ -159,6 +159,7 @@ impl Feature<pbps_pg::Postgres> for Postgres {
             &plan.type_pins,
             &plan.declared_type_pins,
             &plan.changes,
+            &plan.extension_drops,
         )
         .await?;
         pbps_pg::class_pins::check(conn, within, &plan.provider_pins, &plan.changes).await?;
@@ -174,7 +175,8 @@ impl Feature<pbps_pg::Postgres> for Postgres {
         trusted: &BTreeSet<RoleName>,
         within: pbps_db::TransactionOwner,
     ) -> anyhow::Result<()> {
-        pbps_pg::type_refs::check(conn, within, &expected.types, &[], changes).await?;
+        // Only bootstrap rechecks prerequisites, and it drops no package.
+        pbps_pg::type_refs::check(conn, within, &expected.types, &[], changes, &[]).await?;
         pbps_pg::class_pins::check(conn, within, &expected.providers, changes).await?;
         routine_pins::Postgres::type_input_routines(
             conn,

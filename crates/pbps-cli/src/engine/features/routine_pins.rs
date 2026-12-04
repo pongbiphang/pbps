@@ -226,9 +226,13 @@ impl Feature<pbps_pg::Postgres> for Postgres {
         approved: &Approved<'_>,
         at: Check<'_>,
     ) -> anyhow::Result<BTreeSet<i64>> {
-        let pins =
-            pbps_pg::type_refs::standing(conn, &approved.plan.type_pins, &approved.plan.changes)
-                .await?;
+        let pins = pbps_pg::type_refs::standing(
+            conn,
+            &approved.plan.type_pins,
+            &approved.plan.changes,
+            &approved.plan.extension_drops,
+        )
+        .await?;
         Self::type_input_routines(
             conn,
             &pins,

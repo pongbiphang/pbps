@@ -1019,6 +1019,7 @@
         "extensions2447_classes::a_package_is_dropped_with_the_exclusion_of_a_table_the_plan_moves",
         "extensions2447_classes::a_package_is_dropped_with_the_pinned_routines_it_takes_with_it",
         "extensions2447_classes::a_package_is_dropped_with_the_reviewed_routine_its_conversion_calls",
+        "extensions2447_classes::a_package_is_dropped_with_the_table_that_uses_its_domain_and_composite",
         "extensions2447_classes::a_package_is_dropped_beside_an_index_rebuilt_without_it",
         "extensions2447_classes::a_package_is_dropped_with_the_table_that_uses_it_and_not_past_a_use_that_stays",
         "extensions2447_classes::a_package_is_dropped_with_a_partitioned_parents_index_on_it",
