@@ -492,8 +492,14 @@ pub struct RebuildSequence {
     /// The tables the plan creates. Each is made after the rebuilds and has no
     /// order to keep, and its keys can still connect two that have one.
     pub creates: Vec<WrittenTable>,
-    /// The tables the plan drops, which have no order to keep.
+    /// The tables the plan drops, which have no order to keep. One whose name
+    /// the plan renames a table into is not listed: it is gone before the first
+    /// rebuild, and the name then means the table that stays.
     pub drops: Vec<TableName>,
+    /// The triggers the plan drops, by name: a schema holds a name once.
+    pub trigger_drops: Vec<String>,
+    /// The table of each trigger the plan creates or restates.
+    pub trigger_tables: Vec<TableName>,
 }
 
 /// One table a [`RebuildSequence`] writes, rebuilt or created.

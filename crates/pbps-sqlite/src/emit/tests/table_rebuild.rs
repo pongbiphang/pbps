@@ -1114,8 +1114,11 @@ fn the_first_rebuild_of_a_plan_carries_the_sequence_and_a_later_one_none() {
         rebuilds,
         creates,
         drops,
+        trigger_drops,
+        trigger_tables,
     } = mark(0).expect("the first");
     assert_eq!(drops, [tn("d")]);
+    assert!(trigger_drops.is_empty() && trigger_tables.is_empty());
     let [new] = &creates[..] else {
         panic!("one created table: {creates:?}");
     };
@@ -1127,4 +1130,76 @@ fn the_first_rebuild_of_a_plan_carries_the_sequence_and_a_later_one_none() {
     assert!(rebuilds[0].foreign_keys.is_empty());
     assert_eq!(rebuilds[1].foreign_keys.len(), 1);
     assert_eq!(mark(2), None);
+}
+
+/// What the order question needs to know of triggers, and of a table dropped
+/// for another to take its name (#3312, DEC-536.1).
+#[test]
+fn the_sequence_names_the_triggers_a_plan_drops_and_the_tables_of_those_it_makes() {
+    let trigger = |on: &str, name: &str| pbps_model::ModuleId::Trigger {
+        on: pbps_model::ObjectName::new("main", on),
+        name: name.into(),
+    };
+    let view = || pbps_model::ModuleId::Named(pbps_model::ObjectName::new("main", "v"));
+    let module = |kind, definition: &str| {
+        Box::new(pbps_model::Module {
+            kind,
+            description: None,
+            options: Default::default(),
+            definition: definition.into(),
+        })
+    };
+    let body = |on: &str| {
+        let sql = format!("AFTER DELETE ON {on} BEGIN SELECT 1; END");
+        module(pbps_model::ModuleKind::Trigger, &sql)
+    };
+    let planned = |change| PlannedChange::new(Change::Module(change));
+    let before = table(&[("a", col("integer"))]);
+    let drop = |name: &str| {
+        PlannedChange::new(Change::Table(TableChange::DropTable {
+            uid: uid(UidKind::Table, name),
+            name: tn(name),
+            detach_from: None,
+        }))
+    };
+    let changes = [
+        planned(pbps_model::ModuleChange::DropModule {
+            id: trigger("t", "gone"),
+            kind: pbps_model::ModuleKind::Trigger,
+        }),
+        planned(pbps_model::ModuleChange::DropModule {
+            id: view(),
+            kind: pbps_model::ModuleKind::View,
+        }),
+        drop("Taken"),
+        drop("d"),
+        PlannedChange::new(Change::Table(TableChange::RenameTable {
+            uid: uid(UidKind::Table, "old"),
+            from: tn("old"),
+            to: tn("taken"),
+            defaults: Default::default(),
+        })),
+        rebuild(&before, &before),
+        planned(pbps_model::ModuleChange::CreateModule {
+            id: trigger("made", "m"),
+            module: body("made"),
+        }),
+        planned(pbps_model::ModuleChange::AlterModule {
+            id: trigger("altered", "a"),
+            module: body("altered"),
+        }),
+        planned(pbps_model::ModuleChange::CreateModule {
+            id: view(),
+            module: module(pbps_model::ModuleKind::View, "SELECT 1"),
+        }),
+    ];
+    let out = Sqlite::default()
+        .emitted_at(&changes, 5, PlanMode::Transactional)
+        .expect("emits");
+    let sequence = out[0].rebuild.clone().expect("marked").sequence;
+    let sequence = sequence.expect("the first");
+    assert_eq!(sequence.trigger_drops, ["gone"]);
+    assert_eq!(sequence.trigger_tables, [tn("made"), tn("altered")]);
+    // `taken` names the renamed table when the first rebuild runs.
+    assert_eq!(sequence.drops, [tn("d")]);
 }

@@ -3294,7 +3294,17 @@ The question is about the state the plan leaves, not each rebuild's own: the
 first rebuild's mark carries every rebuild of the plan, in the order they run,
 and the tables the plan drops and creates. Tables rebuilt in the order they were made keep
 their relative order and pass, and a dropped table has no order to keep. A
-rebuilt table the database does not hold is refused.
+rebuilt table the database does not hold is refused. A dropped table whose name
+the plan renames a table into is not listed: DEC-536.1 drops it before the
+rename, so before any rebuild, and the name means the table that stays.
+
+Triggers are taken as the plan leaves them too (#3312): the stored ones, less
+those the plan drops and those on a table it drops, and with those it creates or
+restates, a table that carries one still counting without its text being read. A
+trigger on one of the two children counts, since a table reaches itself. Only
+that final state is asked about, not the state between: the plan's transaction
+runs with foreign keys off, where no key acts, so which child is newer shows to
+nothing before the commit (measured).
 
 <a id="dec-3291-4"></a>
 

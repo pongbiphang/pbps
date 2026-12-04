@@ -414,11 +414,11 @@ pub fn precheck(c: &Connection, check: &RebuildCheck) -> Result<(), DbError> {
     }
 
     if let Some(sequence) = &check.sequence {
-        let triggered = triggers
+        let stored = triggers
             .iter()
-            .map(|trigger| trigger.text(1))
-            .collect::<Result<Vec<_>, _>>()?;
-        if let Some(why) = reordered(c, sequence, &triggered)? {
+            .map(|trigger| Ok((trigger.text(0)?, trigger.text(1)?)))
+            .collect::<Result<Vec<_>, DbError>>()?;
+        if let Some(why) = reordered(c, sequence, &triggered_after(&stored, sequence))? {
             return refuse(why);
         }
     }
@@ -561,6 +561,29 @@ fn left_by(stored: &Keys, sequence: &RebuildSequence) -> Keys {
         left.insert(table.table.name.clone(), written.collect());
     }
     left
+}
+
+/// The tables that carry a trigger when the plan is done: those of the `stored`
+/// ones, each a name and its table, that the plan neither drops nor takes with
+/// their table, and those of the ones it creates or restates. The state between
+/// is not asked about: the plan's transaction runs with foreign keys off, where
+/// no key acts and so no order shows (DEC-3291.3).
+fn triggered_after<'a>(
+    stored: &[(&'a str, &'a str)],
+    sequence: &'a RebuildSequence,
+) -> Vec<&'a str> {
+    let standing = stored.iter().filter(|(name, on)| {
+        !sequence
+            .trigger_drops
+            .iter()
+            .any(|gone| ident::same(gone, name))
+            && !sequence
+                .drops
+                .iter()
+                .any(|gone| ident::same(&gone.name, on))
+    });
+    let made = sequence.trigger_tables.iter().map(|on| on.name.as_str());
+    standing.map(|(_, on)| *on).chain(made).collect()
 }
 
 /// `table` and every table a change to its rows can reach through a key.

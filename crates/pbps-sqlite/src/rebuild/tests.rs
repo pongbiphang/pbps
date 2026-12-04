@@ -845,6 +845,8 @@ fn sequenced(
             .iter()
             .map(|table| TableName::new("main", *table))
             .collect(),
+        trigger_drops: Vec::new(),
+        trigger_tables: Vec::new(),
     });
     check
 }
@@ -1155,4 +1157,89 @@ fn a_composite_key_written_with_its_pairs_in_another_order_is_still_the_standing
     );
     // The same columns paired otherwise are another key.
     assert_eq!(checked(sql, &key(&["a", "b"], &["y", "x"])), Ok(()));
+}
+
+/// `check`, of a plan that also drops the triggers `dropped` and creates or
+/// restates one on each table of `on`.
+fn with_triggers(mut check: RebuildCheck, dropped: &[&str], on: &[&str]) -> RebuildCheck {
+    let sequence = check.sequence.as_mut().expect("a sequence");
+    sequence.trigger_drops = dropped.iter().map(|name| (*name).to_owned()).collect();
+    sequence.trigger_tables = on.iter().map(|t| TableName::new("main", *t)).collect();
+    check
+}
+
+/// `t` and a newer `y` that both cascade from `p`, nothing between them.
+const APART: &str = "CREATE TABLE y(p REFERENCES p(id) ON DELETE CASCADE); \
+                     CREATE TABLE w(v integer); ";
+
+/// Measured: a trigger on the newer child that reads the older one sees the
+/// order, and one the plan creates is there when it is done (#3312).
+#[test]
+fn a_trigger_the_plan_creates_on_either_child_makes_their_order_show() {
+    let sql = [PARENT, MINE, APART].concat();
+    let plan = |on: &[&str]| with_triggers(sequenced(&sql, vec![("t", mine())], &[]), &[], on);
+    for on in ["y", "T"] {
+        let said = checked(&sql, &plan(&[on])).expect_err("shown");
+        for words in ["`main.t` and `main.y`", "`y` was made after `t`"] {
+            assert!(said.contains(words), "{words}: {said}");
+        }
+    }
+    // Negative: no trigger change, or one on a table neither child reaches.
+    assert_eq!(checked(&sql, &plan(&[])), Ok(()));
+    assert_eq!(checked(&sql, &plan(&["w", "p"])), Ok(()));
+}
+
+/// Measured: the plan drops what connected the children and creates a trigger
+/// on the cascading one that deletes the restricting row.
+#[test]
+fn a_trigger_the_plan_creates_shows_the_order_where_the_plan_drops_the_path() {
+    let apart = "CREATE TABLE y(p REFERENCES p(id) ON DELETE RESTRICT, q integer UNIQUE); \
+                 CREATE TABLE z(t REFERENCES t(a), y REFERENCES y(q))";
+    let sql = [PARENT, MINE, apart].concat();
+    let plan = |on: &[&str]| with_triggers(sequenced(&sql, vec![("t", mine())], &["z"]), &[], on);
+    lost(&sql, &plan(&["t"]), "`y` was made after `t`");
+    assert_eq!(checked(&sql, &plan(&[])), Ok(()));
+}
+
+#[test]
+fn a_trigger_the_plan_drops_or_takes_with_its_table_shows_no_order() {
+    let on_y = "CREATE TRIGGER Carries AFTER DELETE ON y BEGIN SELECT 1; END";
+    let sql = [PARENT, MINE, APART, on_y].concat();
+    let plan = |dropped: &[&str], on: &[&str]| {
+        with_triggers(sequenced(&sql, vec![("t", mine())], &[]), dropped, on)
+    };
+    // As before: the standing trigger shows the order.
+    lost(&sql, &plan(&[], &[]), "`y` was made after `t`");
+    lost(&sql, &plan(&["other"], &[]), "`y` was made after `t`");
+    assert_eq!(checked(&sql, &plan(&["carries"], &[])), Ok(()));
+    // Dropped and made again, as a plan restates one.
+    lost(&sql, &plan(&["carries"], &["y"]), "`y` was made after `t`");
+
+    // `w` follows `t` and goes with its trigger; made again, it has none.
+    let follows = "CREATE TABLE y(p REFERENCES p(id) ON DELETE CASCADE); \
+                   CREATE TABLE w(t REFERENCES t(a)); \
+                   CREATE TRIGGER carries AFTER DELETE ON w BEGIN SELECT 1; END";
+    let sql = [PARENT, MINE, follows].concat();
+    let again = |drops: &[&str]| {
+        let mut check = sequenced(&sql, vec![("t", mine())], drops);
+        let keys = vec![written(
+            "t",
+            &["t"],
+            "t",
+            &["a"],
+            ReferentialAction::NoAction,
+            ReferentialAction::NoAction,
+        )];
+        check.sequence.as_mut().expect("a sequence").creates = vec![WrittenTable {
+            table: TableName::new("main", "w"),
+            foreign_keys: keys,
+        }];
+        check
+    };
+    assert_eq!(checked(&sql, &again(&["w"])), Ok(()));
+    lost(
+        &sql,
+        &sequenced(&sql, vec![("t", mine())], &[]),
+        "`y` was made after `t`",
+    );
 }

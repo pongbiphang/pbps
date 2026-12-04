@@ -9,8 +9,8 @@
 
 use pbps_dialect::{Created, DialectError, NewKey, RebuildCheck, RebuildSequence, WrittenTable};
 use pbps_model::{
-    Change, ColumnChange, ColumnName, ConstraintChange, DropGuard, IndexChange, PlannedChange,
-    Table, TableChange, TableName, ValueSource,
+    Change, ColumnChange, ColumnName, ConstraintChange, DropGuard, IndexChange, ModuleChange,
+    ModuleKind, PlannedChange, Table, TableChange, TableName, ValueSource,
 };
 
 use super::{Sql, index, local, qualified, statement, table};
@@ -484,6 +484,16 @@ fn sequence(changes: &[PlannedChange], head: usize) -> Option<RebuildSequence> {
         rebuilds: Vec::new(),
         creates: Vec::new(),
         drops: Vec::new(),
+        trigger_drops: Vec::new(),
+        trigger_tables: Vec::new(),
+    };
+    // A drop whose name a rename takes runs before that rename (DEC-536.1), so
+    // before any rebuild: listed, it would be the table that took the name.
+    let taken = |name: &TableName| {
+        changes.iter().any(|planned| {
+            matches!(&planned.change, Change::Table(TableChange::RenameTable { to, .. })
+                if ident::same(&to.name, &name.name))
+        })
     };
     for planned in changes {
         if let Change::Table(TableChange::RebuildTable { name, after, .. }) = &planned.change {
@@ -492,8 +502,24 @@ fn sequence(changes: &[PlannedChange], head: usize) -> Option<RebuildSequence> {
                 foreign_keys: after.foreign_keys.clone().into_iter().collect(),
             });
         }
-        if let Change::Table(TableChange::DropTable { name, .. }) = &planned.change {
+        if let Change::Table(TableChange::DropTable { name, .. }) = &planned.change
+            && !taken(name)
+        {
             found.drops.push(name.clone());
+        }
+        if let Change::Module(ModuleChange::DropModule { id, kind }) = &planned.change
+            && *kind == ModuleKind::Trigger
+        {
+            found.trigger_drops.push(id.object_name().name);
+        }
+        if let Change::Module(
+            ModuleChange::CreateModule { id, module } | ModuleChange::AlterModule { id, module },
+        ) = &planned.change
+            && module.kind == ModuleKind::Trigger
+            && let Some(on) = id.attached_to()
+        {
+            let on = TableName::new(on.schema.clone(), on.name.clone());
+            found.trigger_tables.push(on);
         }
         // With the keys the differ plans as additions, which `emit_at` writes
         // inside the `CREATE`.

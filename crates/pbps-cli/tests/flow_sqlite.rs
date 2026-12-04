@@ -2257,6 +2257,52 @@ fn connected_children_rebuilt_in_the_order_they_were_made_keep_their_delete() {
     r.refused(&["`y` was made after `t`"]);
 }
 
+/// The children above with nothing between them, and a plan that creates a
+/// trigger on `on` after the rebuild.
+fn two_children_and_a_trigger(tag: &str, on: &str) -> HandRebuild {
+    const APART: (&str, &str) = (
+        "main.y.yml",
+        "table: main.y\ncolumns:\n  p:\n    type: integer\nforeign_keys:\n  \
+         y_p:\n    columns: [p]\n    references: main.p(id)\n    on_delete: cascade\n",
+    );
+    let rest = "unique:\n  ua: [a]\nforeign_keys:\n  \
+                t_p:\n    columns: [a]\n    references: main.p(id)\n    on_delete: cascade\n";
+    let rows = "INSERT INTO p VALUES (1); INSERT INTO t (a, b) VALUES (1, 1); \
+                INSERT INTO y VALUES (1)";
+    let mut r = HandRebuild::ordered(tag, [AB, rest], &[APART], rows);
+    r.rows.push("SELECT quote(p) FROM y");
+    r.later = vec![pbps_model::Change::Module(
+        pbps_model::ModuleChange::CreateModule {
+            id: pbps_model::ModuleId::Trigger {
+                on: pbps_model::ObjectName::new("main", on),
+                name: "sees".into(),
+            },
+            module: Box::new(pbps_model::Module {
+                kind: pbps_model::ModuleKind::Trigger,
+                description: None,
+                options: Default::default(),
+                definition: format!("AFTER DELETE ON {on} BEGIN SELECT 1; END"),
+            }),
+        },
+    )];
+    r
+}
+
+#[test]
+fn a_trigger_the_plan_creates_is_there_when_the_order_of_the_children_is_asked() {
+    let r = two_children_and_a_trigger("order-trigger", "y");
+    r.refused(&[
+        "`main.t` and `main.y` both have foreign keys to `p`",
+        "`y` was made after `t`",
+        "nothing was changed",
+    ]);
+
+    // Negative: on a table neither child reaches, it changes nothing.
+    let r = two_children_and_a_trigger("order-trigger-elsewhere", "p");
+    let applied = r.apply();
+    assert_eq!(code(&applied), 0, "{}", stderr(&applied));
+}
+
 const STATS: &str =
     "SELECT tbl || ':' || ifnull(idx, '-') || ':' || stat FROM sqlite_stat1 ORDER BY 1";
 
