@@ -3413,7 +3413,9 @@ default that calls a function that does not exist and a foreign key to a column
 that is no key are refused too,
 because SQLite accepts them when they are declared and fails only when they are
 used. What failed in the same words before the plan ran is the file's own and not
-the plan's.
+the plan's. A plan whose statements rewrite the stored text of a managed view or
+trigger that it does not write is refused as well, since apply's read-back would
+refuse it (DEC-3165.1).
 
 A copy is limited to 512 MiB. A larger database, one that grows past the limit
 while it is copied, and one that stays busy for the whole wait are refused, and the

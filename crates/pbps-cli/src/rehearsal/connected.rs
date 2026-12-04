@@ -494,6 +494,7 @@ mod tests {
             structural: structural.iter().map(|line| (*line).to_owned()).collect(),
             spelling: spelling.iter().map(|line| (*line).to_owned()).collect(),
             externals_staged: false,
+            modules: Default::default(),
             extensions: Default::default(),
         }
     }

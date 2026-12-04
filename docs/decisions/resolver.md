@@ -7617,3 +7617,11 @@ and `a_surface_rewritten_in_place_is_not_put_after_the_drop` (pbps-diff), and on
 16 and 18 by
 `a_resolved_exclusion_is_rebound_as_an_index_is_when_its_routine_changes` and
 `a_resolved_routine_drop_applies_under_a_partitioned_tables_defaults`.
+
+<a id="dec-3165-1"></a>
+
+**DEC-3165.1. The SQLite rehearsal refuses a plan whose statements rewrite a managed view or trigger that the plan does not write (#3165).** SQLite's renames, and for a double-quoted string its column renames and drops, rewrite stored text, and apply's read-back refuses a managed module that moved and that no change names, so such a plan can never apply. The rehearsal compares the same two states, the scratch before the statements and after them, and refuses it as `rehearsal.structural`. `crates/pbps-cli/src/engine/plan_session/sqlite.rs`.
+
+Rejected:
+- **Matching the spelling-difference lines.** They compare the declared text with the stored one, so they are empty when that comparison fails and can name a difference that was there before the plan.
+- **Dropping the view and creating it again around the rename.** Measured: SQLite accepts a view that names a column that is gone, and every rename that reaches a view would ask for `--allow destructive`.

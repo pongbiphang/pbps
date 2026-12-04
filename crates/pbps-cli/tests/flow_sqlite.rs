@@ -3872,3 +3872,141 @@ fn validate_refuses_a_trigger_declaration_that_is_not_the_statement_it_says() {
     let two = p.pbps(&["validate"]);
     assert_eq!(code(&two), 0, "{}{}", stdout(&two), stderr(&two));
 }
+
+/// Two tables that each have a column `b`.
+const TWO_TABLES: &str = "CREATE TABLE t (a integer, b integer); CREATE TABLE u (b integer);";
+
+/// `t` and `u` with the view `v` over them, adopted.
+fn adopted_view(tag: &str, view: &str) -> SqliteProject {
+    adopted(tag, &format!("{TWO_TABLES} CREATE VIEW v AS {view};"))
+}
+
+fn rename_b_to_c(p: &SqliteProject) {
+    edit_schema(p, "main.t.yml", "  b:", "  c:");
+    let renamed = p.pbps(&["rename", "main.t.b", "c"]);
+    assert_eq!(code(&renamed), 0, "{}", stderr(&renamed));
+}
+
+fn rename_t_to_t2(p: &SqliteProject) {
+    edit_schema(p, "main.t.yml", "table: main.t", "table: main.t2");
+    let renamed = p.pbps(&["rename-table", "main.t", "main.t2"]);
+    assert_eq!(code(&renamed), 0, "{}", stderr(&renamed));
+}
+
+/// `plan --db` is a finding that names the view and both texts, and leaves
+/// neither a plan file nor a ledger entry.
+fn refused_for_the_rewrite(p: &SqliteProject, was: &str, now: &str) {
+    let ledger = |p: &SqliteProject| stdout(&p.pbps(&["state", "list", "--db", p.db_str()]));
+    let before = ledger(p);
+    let plan = p.dir.join("rewritten.plan.json");
+    let out = p.pbps(&["plan", "--db", p.db_str(), "--out", plan.to_str().unwrap()]);
+    let said = format!("{}{}", stdout(&out), stderr(&out));
+    assert_eq!(code(&out), 2, "{said}");
+    assert!(
+        said.contains(&format!(
+            "view main.v: before the plan `{was}`, after it `{now}`"
+        )),
+        "{said}"
+    );
+    assert!(said.contains("so that the plan restates it"), "{said}");
+    assert!(!plan.exists(), "{said}");
+    assert_eq!(ledger(p), before);
+    let json = p.pbps(&["plan", "--db", p.db_str(), "--format", "json"]);
+    assert_eq!(code(&json), 2, "{}", stdout(&json));
+    assert!(
+        stdout(&json).contains("\"rehearsal.structural\""),
+        "{}",
+        stdout(&json)
+    );
+}
+
+/// SQLite's renames rewrite the views that read the old name, and apply refuses
+/// a plan that moved a view it does not write, so the rehearsal refuses it first
+/// (DEC-3165.1).
+#[test]
+fn a_rename_a_declared_view_did_not_follow_is_refused_by_the_rehearsal() {
+    type Rename = fn(&SqliteProject);
+    let cases: [(&str, Rename, &str, &str); 2] = [
+        (
+            "column",
+            rename_b_to_c,
+            "SELECT b FROM t",
+            "SELECT \"c\" FROM t",
+        ),
+        (
+            "table",
+            rename_t_to_t2,
+            "SELECT a FROM t",
+            "SELECT a FROM \"t2\"",
+        ),
+    ];
+    for (case, rename, was, now) in cases {
+        let p = adopted_view(&format!("unfollowed-{case}"), was);
+        rename(&p);
+        refused_for_the_rewrite(&p, was, now);
+        // Without the rehearsal the apply still refuses, and changes nothing.
+        let held = schema_text(&p.db);
+        let (plan, _) = planned(&p, "unrehearsed.plan.json", &["--no-rehearse"]);
+        let applied = apply_saved(&p, &plan, "rename");
+        let said = format!("{}{}", stdout(&applied), stderr(&applied));
+        assert_ne!(code(&applied), 0, "{said}");
+        assert!(said.contains("main.v"), "{said}");
+        assert_eq!(schema_text(&p.db), held, "{said}");
+    }
+
+    // Negative: another table's column of the same name is not rewritten.
+    let p = adopted_view("unfollowed-other", "SELECT u.b FROM u, t");
+    rename_b_to_c(&p);
+    let (plan, _) = planned(&p, "other.plan.json", &[]);
+    applies_and_settles(&p, &plan, "rename");
+
+    // Negative: a declaration that follows the rename is written by the plan.
+    let followed: [(&str, Rename, &str, &str, &str); 2] = [
+        (
+            "column",
+            rename_b_to_c,
+            "SELECT b FROM t",
+            "SELECT b",
+            "SELECT c",
+        ),
+        (
+            "table",
+            rename_t_to_t2,
+            "SELECT a FROM t",
+            "FROM t",
+            "FROM t2",
+        ),
+    ];
+    for (case, rename, view, from, to) in followed {
+        let p = adopted_view(&format!("followed-{case}"), view);
+        rename(&p);
+        edit_schema(&p, "main.v.view.yml", from, to);
+        let (plan, said) = planned(&p, "followed.plan.json", &[]);
+        assert!(said.contains("restate view"), "{said}");
+        applies_and_settles(&p, &plan, "rename");
+    }
+
+    // Negative: apply does not compare a view the project does not manage.
+    let p = adopted("unfollowed-unmanaged", TWO_TABLES);
+    exec_sqlite(&p.db, "CREATE VIEW w AS SELECT b FROM t");
+    rename_b_to_c(&p);
+    let (plan, _) = planned(&p, "unmanaged.plan.json", &[]);
+    applies_and_settles(&p, &plan, "rename");
+    assert!(
+        schema_text(&p.db).contains(&"CREATE VIEW w AS SELECT \"c\" FROM t".to_owned()),
+        "the engine did rewrite it"
+    );
+}
+
+/// A column rename also requotes a double-quoted string in every view (#3160).
+/// The declaration followed nothing there, and the same remedy holds.
+#[test]
+fn a_requoted_string_is_refused_until_the_view_declares_what_the_engine_stores() {
+    let p = adopted_view("requoted", "SELECT \"hi\" AS k FROM u");
+    rename_b_to_c(&p);
+    refused_for_the_rewrite(&p, "SELECT \"hi\" AS k FROM u", "SELECT 'hi' AS k FROM u");
+    // Negative: written as it will read, the plan restates the view and applies.
+    edit_schema(&p, "main.v.view.yml", "\"hi\"", "'hi'");
+    let (plan, _) = planned(&p, "requoted.plan.json", &[]);
+    applies_and_settles(&p, &plan, "rename");
+}
