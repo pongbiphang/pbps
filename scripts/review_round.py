@@ -268,13 +268,27 @@ def table(round_):
     return "\n".join(lines)
 
 
+def once(pairs):
+    """An object's members, refusing a key given twice.
+
+    `json` keeps the last of two, so a second `"findings": []` would hide the
+    findings before it and the record would read as a quiet round.
+    """
+    members = {}
+    for key, value in pairs:
+        if key in members:
+            raise ValueError(f"the key {key!r} is given twice in one object")
+        members[key] = value
+    return members
+
+
 def main(argv):
     if len(argv) != 2:
         print(__doc__, file=sys.stderr)
         return 1
     try:
         with open(argv[1], encoding="utf-8") as source:
-            record = json.load(source)
+            record = json.load(source, object_pairs_hook=once)
     except (OSError, ValueError) as error:
         print(f"review_round: cannot read {argv[1]}: {error}", file=sys.stderr)
         return 1

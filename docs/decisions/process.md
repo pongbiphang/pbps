@@ -2704,6 +2704,18 @@ agent's answers alone. A reviewer sees one commit and not the earlier rounds,
 so the instruction not to repeat a finding reduces repeats and does not end
 them.
 
+*A malformed record, not a dishonest one.* The record is written by the agent
+the score holds. The script refuses what it can see is not a record: a missing
+answer or evidence, a value of the wrong type, a reference that is a
+placeholder, a commit that is not a full id, a key given twice in one object.
+It cannot see that the commit named fixes the finding, that an answer is true,
+or that the rounds listed are all there were, and no check of form reaches
+that. What a reader checks is the table the script prints, posted beside the
+reviewer's own comment. After seven draft rounds of the script's pull request,
+five of them about ever narrower well-formed records that are wrong, the
+maintainer ended that line here: a further finding of the kind is answered
+with this paragraph unless it hides a finding from the printed table.
+
 Rejected: a score the agent picks with a written reason, which is the number
 it gains from lowering. Rejected: one threshold for performance, which either
 fixes every extra query in the pull request or defers a scan of every table.

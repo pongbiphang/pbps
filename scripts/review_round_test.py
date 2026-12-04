@@ -306,6 +306,33 @@ class CommandLine(unittest.TestCase):
             self.run_on(record(round_(finding("A", fixed_in=None)))).stdout,
         )
 
+    def test_a_key_given_twice_is_refused_not_read_as_its_last_value(self):
+        unfixed = json.dumps(round_(finding("A", priority="P0", fixed_in=None)))
+        hidden = unfixed[:-1] + ', "findings": []}'
+        # What `json` alone makes of it: a round with nothing found.
+        self.assertEqual(json.loads(hidden)["findings"], [])
+        for text in (
+            f'{{"head": "{HEAD}", "rounds": [{hidden}]}}',
+            f'{{"head": "{HEAD}", "rounds": [], "rounds": []}}',
+        ):
+            with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as out:
+                out.write(text)
+            try:
+                ran = subprocess.run(
+                    [sys.executable, str(SCRIPT), out.name],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+            finally:
+                Path(out.name).unlink()
+            self.assertEqual(ran.returncode, 1, text)
+            self.assertIn("is given twice in one object", ran.stderr)
+            self.assertNotIn("No findings.", ran.stdout)
+            self.assertNotIn("nothing to fix:", ran.stdout)
+        # Negative: the same key in two objects is not twice in one.
+        self.assertEqual(self.run_on(record(round_(), round_())).returncode, 0)
+
     def test_a_missing_or_unreadable_file_is_a_usage_error_not_a_count(self):
         ran = subprocess.run(
             [sys.executable, str(SCRIPT), "/nonexistent/rounds.json"],
