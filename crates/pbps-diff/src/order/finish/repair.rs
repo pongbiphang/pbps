@@ -1,4 +1,5 @@
 use super::{Constraint, Fence, FinishError, OrderReason, PlanningPlan, Schedule, Source, label};
+use crate::order::schedule::Settled;
 use crate::order::{Edge, Refusal};
 use std::collections::BTreeSet;
 
@@ -44,10 +45,20 @@ impl Fence {
     }
 }
 
-fn retain_other_steps(schedule: &mut Schedule, steps: usize) {
+/// Chains the steps no backward constraint reaches, so the proof keeps their
+/// incoming order. `refused` holds the constraints of the order first refused:
+/// a relaxed candidate lacks some, and by its own alone the chain could seal a
+/// pair it gave up (DEC-3250.1).
+pub(super) fn retain_other_steps(
+    schedule: &mut Schedule,
+    steps: usize,
+    refused: &BTreeSet<Constraint>,
+) {
     let mut outgoing = vec![Vec::new(); steps];
     let mut pending = Vec::new();
-    for edge in schedule.constraints() {
+    // A union, not a chain: on the first repair `refused` is the schedule's
+    // own set, and each constraint is walked once.
+    for edge in schedule.constraints().union(refused) {
         outgoing[edge.before].push(edge.after);
         if edge.before >= edge.after {
             pending.extend([edge.before, edge.after]);
@@ -65,12 +76,31 @@ fn retain_other_steps(schedule: &mut Schedule, steps: usize) {
     }
 }
 
+/// Why no repaired order settled.
+pub(super) struct Refused {
+    pub(super) error: FinishError,
+    /// The edges of the circle the settlement stopped at, where it was one. A
+    /// fence can name the refusal while a circle is behind it.
+    pub(super) circle: Option<Vec<Constraint>>,
+}
+
+fn circle(error: &Refusal) -> Option<Vec<Constraint>> {
+    if let Refusal::Cycle { edges, .. } = error {
+        Some(edges.clone())
+    } else {
+        None
+    }
+}
+
+/// `refused` is the order first refused: `base` itself, or what a relaxed
+/// `base` was made from.
 pub(super) fn apply<S: Clone>(
-    base: Schedule,
-    plan: PlanningPlan<S>,
+    base: &Schedule,
+    plan: &PlanningPlan<S>,
     fences: &[Fence],
     legs: &BTreeSet<Edge>,
-) -> Result<PlanningPlan<S>, FinishError> {
+    refused: &Schedule,
+) -> Result<Settled<S>, Box<Refused>> {
     let mut schedule = base.clone();
     for fence in fences {
         if let Fence::Leg {
@@ -84,23 +114,31 @@ pub(super) fn apply<S: Clone>(
         }
     }
     let blocked = |before, after, fence| match base.sequence() {
-        Ok(_) => FinishError::FenceBlocked {
-            fence,
-            earlier: label(&plan, before),
-            later: label(&plan, after),
+        Ok(_) => Refused {
+            error: FinishError::FenceBlocked {
+                fence,
+                earlier: label(plan, before),
+                later: label(plan, after),
+            },
+            circle: None,
         },
-        Err(error) => cycle(&plan, error, legs),
+        Err(error) => Refused {
+            circle: circle(&error),
+            error: cycle(plan, error, legs),
+        },
     };
     for edge in schedule.constraints().iter().filter(|e| e.before > e.after) {
         if let Some(fence) = fences.iter().find_map(|fence| fence.crossed_by(edge)) {
-            return Err(blocked(edge.before, edge.after, fence));
+            return Err(Box::new(blocked(edge.before, edge.after, fence)));
         }
     }
-    retain_other_steps(&mut schedule, plan.changes.len());
+    retain_other_steps(&mut schedule, plan.changes.len(), refused.constraints());
+    // The one copy settlement takes; the caller keeps the plan for the
+    // search and its diagnostics.
     schedule
         .settle_projected(plan.clone())
-        .map(|done| done.changes)
         .map_err(|error| {
+            let circle = circle(&error);
             if let Refusal::Cycle { members, .. } = &error {
                 for fence in fences {
                     if let Fence::Leg {
@@ -112,12 +150,19 @@ pub(super) fn apply<S: Clone>(
                         && members.contains(&before)
                         && members.contains(&after)
                     {
-                        return blocked(after, before, name);
+                        return Refused {
+                            circle,
+                            ..blocked(after, before, name)
+                        };
                     }
                 }
             }
-            cycle(&plan, error, legs)
+            Refused {
+                circle,
+                error: cycle(plan, error, legs),
+            }
         })
+        .map_err(Box::new)
 }
 
 /// `legs` are the lifetime legs. A refused circle says why each of its legs

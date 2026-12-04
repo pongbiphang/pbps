@@ -185,6 +185,9 @@ struct Retirement {
     stated: bool,
     bound: bool,
     fails: bool,
+    /// Both retirements write one object, and a leg asks for the parent's
+    /// first.
+    reordered: bool,
     reads: AtomicUsize,
 }
 
@@ -259,13 +262,32 @@ impl Dialect for Retirement {
             Change::Table(TableChange::DropTable { uid, .. })
                 if *uid == "t_aaaaaa".parse::<Uid>().unwrap()
         );
-        Ok(Effects {
+        let mut effects = Effects {
             lifetimes: (self.stated && parent)
                 .then(|| Lifetime::Ends(opening_column()))
                 .into_iter()
                 .collect(),
             ..Default::default()
-        })
+        };
+        if self.reordered && matches!(op.change(), Change::Table(TableChange::DropTable { .. })) {
+            let made = Version {
+                object: ObjectKey::Module("app.provider".parse().unwrap()),
+                facet: Facet::Definition,
+                incarnation: Incarnation::Final,
+            };
+            effects
+                .rewrites
+                .push(pbps_model::operation::Resource::Object(
+                    made.object.clone(),
+                    made.incarnation,
+                ));
+            effects.lifetimes.push(if parent {
+                Lifetime::Starts(made)
+            } else {
+                Lifetime::Needs(made)
+            });
+        }
+        Ok(effects)
     }
     fn opening_bindings(
         &self,
@@ -295,8 +317,9 @@ impl Dialect for Retirement {
     }
 }
 
-#[test]
-fn a_rebuild_reads_opening_bindings_before_certifying_a_retirement() {
+/// What `finish::rebuild` runs before it certifies the sequence, over a
+/// rebuild that retires a partitioned table.
+fn certify(dialect: &Retirement, opening: Option<&OpeningBindings>) -> Result<(), String> {
     let (root, base, desired, addresses) = fixture::approval();
     let column = |ty: &str| {
         let mut table = Table::default();
@@ -328,7 +351,7 @@ fn a_rebuild_reads_opening_bindings_before_certifying_a_retirement() {
         naming: &Fact::Absent,
         hints: &hints,
         mode: PlanMode::Transactional,
-        opening: None,
+        opening,
     };
     // The smallest inventory the final verification accepts: the new tree,
     // its copy and analysis, then the old tree's retirement.
@@ -363,40 +386,45 @@ fn a_rebuild_reads_opening_bindings_before_certifying_a_retirement() {
         (retire("t_aaaaba", "app.p1"), Purpose::Retire),
         (retire("t_aaaaaa", "app.p"), Purpose::Retire),
     ];
-    let certify = |dialect: &Retirement, opening: Option<&OpeningBindings>| {
-        let prepared = Prepared {
-            logical: vec![PlannedChange::new(Change::Partition(
-                PartitionChange::RebuildPartitionedTable(Box::new(root.clone())),
-            ))],
-            target: desired.clone().validated().unwrap(),
-            addresses: addresses.clone(),
-            parts: parts
-                .iter()
-                .map(|(change, purpose)| PartStep {
-                    change: PlannedChange {
-                        risks: dialect.change_risks(change),
-                        ..PlannedChange::new(change.clone())
-                    },
-                    purpose: *purpose,
-                })
-                .collect(),
-            closure: Closure::default(),
-            slots: slots::Slots::default().with_effects(vec![Default::default(); parts.len()]),
-            names: CatalogFacts::default(),
-        };
-        let changes = ChangeSet {
-            changes: prepared.parts.iter().map(|p| p.change.clone()).collect(),
-        };
-        // What `finish::rebuild` runs before it certifies the sequence.
-        let input = Input { opening, ..input };
-        verify_plan(&input, &prepared, &changes, dialect)
+    let prepared = Prepared {
+        logical: vec![PlannedChange::new(Change::Partition(
+            PartitionChange::RebuildPartitionedTable(Box::new(root.clone())),
+        ))],
+        target: desired.clone().validated().unwrap(),
+        addresses: addresses.clone(),
+        parts: parts
+            .iter()
+            .map(|(change, purpose)| PartStep {
+                change: PlannedChange {
+                    risks: dialect.change_risks(change),
+                    ..PlannedChange::new(change.clone())
+                },
+                purpose: *purpose,
+            })
+            .collect(),
+        closure: Closure::default(),
+        slots: slots::Slots::default().with_effects(vec![Default::default(); parts.len()]),
+        names: CatalogFacts::default(),
     };
-    let dialect = |stated, bound| Retirement {
+    let changes = ChangeSet {
+        changes: prepared.parts.iter().map(|p| p.change.clone()).collect(),
+    };
+    verify_plan(&input, &prepared, &changes, dialect)
+}
+
+fn retirement(stated: bool, bound: bool) -> Retirement {
+    Retirement {
         stated,
         bound,
         fails: false,
+        reordered: false,
         reads: AtomicUsize::new(0),
-    };
+    }
+}
+
+#[test]
+fn a_rebuild_reads_opening_bindings_before_certifying_a_retirement() {
+    let dialect = retirement;
     // A plan without lifetime facts never asks for opening bindings.
     let silent = dialect(false, true);
     assert_eq!(certify(&silent, None), Ok(()));
@@ -429,4 +457,18 @@ fn a_rebuild_reads_opening_bindings_before_certifying_a_retirement() {
     let why = certify(&denied, None).unwrap_err();
     assert!(why.contains("cannot read the opening bindings"), "{why}");
     assert_eq!(denied.reads.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn a_rebuild_refuses_a_writer_order_against_its_ids() {
+    let reordered = Retirement {
+        reordered: true,
+        ..retirement(false, false)
+    };
+    // The final repair could reverse the two writers. A rebuild has no repair
+    // stage, so it refuses by name.
+    let why = certify(&reordered, Some(&Default::default())).unwrap_err();
+    assert!(why.contains("rebuild replay refused"), "{why}");
+    assert!(why.contains("to be live"), "{why}");
+    assert_eq!(certify(&retirement(false, false), None), Ok(()));
 }
