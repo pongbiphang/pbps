@@ -304,6 +304,30 @@ fn another_remover_answers_an_absence_requirement() {
 }
 
 #[test]
+fn requirements_with_the_same_remover_choices_give_way_together() {
+    // Nine `NotBoundTo` requirements on one surface, with targets neither
+    // remover states, have the same choices. Changing any proper subset of
+    // them leaves `a` ahead of `c`, so they change as one item: otherwise the
+    // subsets spend the budget before the one order that works.
+    let input = module("app.input");
+    let mut steps = two_removers(&Requirement::Absent(input.clone()));
+    steps[2].1.requires = "abcdefghj"
+        .chars()
+        .map(|last| Requirement::NotBoundTo {
+            surface: input.clone(),
+            target: table(&format!("t_aaaaa{last}")),
+        })
+        .collect();
+    assert_eq!(
+        finish(&stated(steps.clone()), &["a", "b", "c"]).unwrap(),
+        views(&["b", "c", "a"])
+    );
+    // With no second remover the requirements keep the first.
+    steps[1].1 = Effects::default();
+    refused_circle(finish(&stated(steps), &["a", "b", "c"]));
+}
+
+#[test]
 fn a_symbolic_writer_chain_is_never_relaxed() {
     let mut steps = three_writers(&module("app.provider"));
     // A requirement that is met adds no order, only the symbolic effect.

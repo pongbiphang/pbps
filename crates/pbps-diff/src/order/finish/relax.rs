@@ -236,6 +236,20 @@ impl Relaxation {
             }
         }
         for (at, pin) in self.items.pins.iter().enumerate() {
+            // Pins with the same choices change together: one alone leaves
+            // the others' edges in place, so their subsets differ in nothing
+            // the order can use, and would spend the budget. The final check
+            // still verifies each requirement on its own.
+            let alike = |other: &lifetime::Pin| {
+                (other.step, &other.key, other.lowest, &other.eligible)
+                    == (pin.step, &pin.key, pin.lowest, &pin.eligible)
+            };
+            if self.items.pins[..at].iter().any(alike) {
+                continue;
+            }
+            let group: Vec<usize> = (at..self.items.pins.len())
+                .filter(|&other| alike(&self.items.pins[other]))
+                .collect();
             let now = self.remover(candidate, at);
             let edge = Edge {
                 before: now,
@@ -250,10 +264,12 @@ impl Relaxation {
             // with none.
             for &other in pin.eligible.iter().filter(|&&other| other != now) {
                 let mut child = candidate.clone();
-                if other == pin.lowest {
-                    child.pins.remove(&at);
-                } else {
-                    child.pins.insert(at, other);
+                for &member in &group {
+                    if other == pin.lowest {
+                        child.pins.remove(&member);
+                    } else {
+                        child.pins.insert(member, other);
+                    }
                 }
                 out.push(((id(now), id(pin.step)), child));
             }

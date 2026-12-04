@@ -2767,7 +2767,7 @@ Pinned by `order::lifetime::tests` (legs as hints, no refusal before the replay,
 The search opens only on a lifetime refusal: the plan must state at least one lifetime leg (#3250 §2; a resolver order alone is #3294). When the repair then stops at a circle, whatever closed it, it may change two kinds of item, only on an object a lifetime fact names. The by-id order among such items carries no meaning of its own; it is a tie-break, so the final check alone decides which of them give way (#3303, maintainer decision 2026-12-04, option A). The items are:
 
 - the order of two writers of one instance. Every other pair of writers stays, so the neighbours are bridged;
-- which remover answers one requirement (`Absent`, `ReleaseGap`, `NotBoundTo`). It is replaced by one that states the same incarnation and passes the same target filter. It is never just dropped.
+- which remover answers one requirement (`Absent`, `ReleaseGap`, `NotBoundTo`). It is replaced by one that states the same incarnation and passes the same target filter. It is never just dropped. Requirements of one step on one object with the same choices change together, so subsets that differ in nothing the order can use do not spend the budget; the check still verifies each.
 
 Where such an object's writers or removers change, what read it before the lowest-id remover reads it before every remover. Rows, row sets, column order, value writes and column resources never relax, and neither does a pair any other edge orders.
 
