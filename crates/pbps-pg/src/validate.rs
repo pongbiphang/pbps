@@ -2930,7 +2930,7 @@ mod tests {
         t.part_descriptions
             .foreign_keys
             .insert("fk".into(), "\0b".into());
-        let said: Vec<_> = table_structure(&t)
+        let said: Vec<_> = table_structure(&t, &Default::default())
             .iter()
             .map(ToString::to_string)
             .filter(|m| m.contains("NUL"))
