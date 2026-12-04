@@ -7,12 +7,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use pbps_model::module::ModuleDeps;
 use pbps_model::operation::{Effects, ObjectKey, Operation, OperationId, Resource};
 
 use super::{
-    Constraint, Fence, FinishError, PlanningPlan, Schedule, Source, Stage, assemble, constrains,
-    repair,
+    Baseline, Checks, Constraint, Fence, FinishError, PlanningPlan, Schedule, Source, Stage,
+    assemble, constrains, repair,
 };
+use crate::order::edges::{Choices, graph_indexed};
 use crate::order::{Because, Edge, lifetime};
 
 /// How many candidates are settled before the search gives up.
@@ -34,24 +36,36 @@ pub(super) struct Relaxation {
     fixed: Schedule,
     /// The graph's edges and its lifetime legs.
     edges: BTreeSet<Edge>,
+    legs: BTreeSet<Edge>,
     operations: Vec<Operation>,
+    effects: Vec<Effects>,
+    baseline: Baseline,
+    modules: ModuleDeps,
     stage: Stage,
     items: lifetime::Relaxable,
 }
 
+/// What the refused graph was built from.
+pub(super) struct Inputs<'a> {
+    pub(super) edges: BTreeSet<Edge>,
+    pub(super) legs: &'a BTreeSet<Edge>,
+    pub(super) operations: &'a [Operation],
+    pub(super) effects: &'a [Effects],
+    pub(super) baseline: &'a Baseline,
+    pub(super) modules: &'a ModuleDeps,
+}
+
 impl Relaxation {
-    pub(super) fn new(
-        fixed: Schedule,
-        edges: BTreeSet<Edge>,
-        operations: &[Operation],
-        effects: &[Effects],
-        stage: Stage,
-    ) -> Self {
-        let items = lifetime::relaxable(operations, effects, &edges);
+    pub(super) fn new(fixed: Schedule, inputs: Inputs<'_>, stage: Stage) -> Self {
+        let items = lifetime::relaxable(inputs.operations, inputs.effects, &inputs.edges);
         Self {
             fixed,
-            edges,
-            operations: operations.to_vec(),
+            edges: inputs.edges,
+            legs: inputs.legs.clone(),
+            operations: inputs.operations.to_vec(),
+            effects: inputs.effects.to_vec(),
+            baseline: inputs.baseline.clone(),
+            modules: inputs.modules.clone(),
             stage,
             items,
         }
@@ -95,77 +109,57 @@ impl Relaxation {
         candidate.pairs.iter().map(|(r, ..)| r).collect()
     }
 
-    /// The steps and keys whose pin edges `candidate` changes.
-    fn repinned<'a>(&'a self, candidate: &Candidate) -> BTreeSet<(usize, &'a ObjectKey)> {
-        candidate
-            .pins
-            .keys()
-            .map(|&at| (self.items.pins[at].step, &self.items.pins[at].key))
-            .collect()
-    }
-
-    /// The refused graph with the candidate's items changed.
+    /// The candidate's graph. The builder derives every requirement's edges
+    /// from the removers the candidate chose, so no rule of its is copied
+    /// here (#3308). Only the by-id writer chain is the search's own.
     fn edges_of(&self, candidate: &Candidate) -> BTreeSet<Edge> {
+        if candidate == &Candidate::default() {
+            return self.edges.clone();
+        }
         let rechained = Self::rechained(candidate);
-        let repinned = self.repinned(candidate);
-        let mut edges: BTreeSet<Edge> = self
-            .edges
+        let reordered: BTreeSet<ObjectKey> = rechained
             .iter()
-            .filter(|e| {
-                !matches!(&e.because, Because::WriteWrite(r) if rechained.contains(r))
-                    && !matches!(&e.because, Because::Frees(k) if repinned.contains(&(e.after, k)))
-            })
-            .cloned()
+            .map(|r| r.key().clone())
+            .chain(
+                candidate
+                    .pins
+                    .keys()
+                    .map(|&at| self.items.pins[at].key.clone()),
+            )
             .collect();
-        let mut add = |before, after, source, because| {
-            edges.insert(Edge {
-                before,
-                after,
-                source,
-                because,
-            });
-        };
+        let answers = self
+            .items
+            .pins
+            .iter()
+            .enumerate()
+            .filter(|(_, pin)| reordered.contains(&pin.key))
+            .map(|(at, pin)| ((pin.step, pin.number), self.remover(candidate, at)))
+            .collect();
+        let choices = Choices { answers, reordered };
+        // The legs do not depend on the choices; they are the refused graph's.
+        let graph = graph_indexed(
+            &self.operations,
+            &self.effects,
+            &self.baseline,
+            &self.modules,
+            Checks::ALL,
+            &Ok(None),
+            Some(&choices),
+        );
+        let mut edges: BTreeSet<Edge> = graph
+            .edges
+            .into_iter()
+            .chain(self.legs.iter().cloned())
+            .filter(|e| !matches!(&e.because, Because::WriteWrite(r) if rechained.contains(r)))
+            .collect();
         for &resource in &rechained {
             for (before, after) in self.kept_writers(candidate, resource) {
-                add(
+                edges.insert(Edge {
                     before,
                     after,
-                    Source::Effect,
-                    Because::WriteWrite(resource.clone()),
-                );
-            }
-        }
-        // Every requirement of that step on that key keeps a remover of its own.
-        for (at, pin) in self.items.pins.iter().enumerate() {
-            if repinned.contains(&(pin.step, &pin.key)) {
-                add(
-                    self.remover(candidate, at),
-                    pin.step,
-                    Source::Effect,
-                    Because::Frees(pin.key.clone()),
-                );
-            }
-        }
-        // Any remover of a changed object may now run first, so what read the
-        // object before the lowest one reads it before each. This only adds
-        // order.
-        let changed: BTreeSet<&ObjectKey> = rechained
-            .iter()
-            .map(|r| r.key())
-            .chain(repinned.iter().map(|&(_, key)| key))
-            .collect();
-        for key in changed {
-            let Some(removers) = self.items.removers.get(key) else {
-                continue;
-            };
-            for read in &self.edges {
-                if read.after == removers[0]
-                    && matches!(&read.because, Because::Removes(k) if k == key)
-                {
-                    for &remover in removers.iter().filter(|&&r| r != read.before) {
-                        add(read.before, remover, read.source, read.because.clone());
-                    }
-                }
+                    source: Source::Effect,
+                    because: Because::WriteWrite(resource.clone()),
+                });
             }
         }
         edges
@@ -180,36 +174,19 @@ impl Relaxation {
         )
     }
 
-    /// Whether every edge the candidate did not give up, and every pair that
-    /// bridges what it did, runs forward in `sequence`. The final check takes
-    /// ids from positions, so it cannot see two value writes that changed
-    /// places.
+    /// Whether every edge of the candidate's graph, the pairs that bridge what
+    /// it gave up among them, runs forward in `sequence`. The final check
+    /// takes ids from positions, so it cannot see two value writes that
+    /// changed places.
     fn keeps(&self, candidate: &Candidate, sequence: &[usize]) -> bool {
         let mut position = vec![0; sequence.len()];
         for (at, &from) in sequence.iter().enumerate() {
             position[from] = at;
         }
-        let forward = |before: usize, after: usize| position[before] < position[after];
-        let repinned = self.repinned(candidate);
-        let gave_up = |e: &Edge| {
-            matches!(&e.because, Because::WriteWrite(r)
-                if candidate.pairs.contains(&(r.clone(), e.before, e.after)))
-                || matches!(&e.because, Because::Frees(k)
-                if repinned.contains(&(e.after, k))
-                    && !self.items.pins.iter().enumerate().any(|(at, pin)| {
-                        (pin.step, &pin.key) == (e.after, k)
-                            && self.remover(candidate, at) == e.before
-                    }))
-        };
-        self.edges
+        self.edges_of(candidate)
             .iter()
-            .filter(|e| constrains(&self.operations, e, self.stage) && !gave_up(e))
-            .all(|e| forward(e.before, e.after))
-            && Self::rechained(candidate).into_iter().all(|resource| {
-                self.kept_writers(candidate, resource)
-                    .into_iter()
-                    .all(|(before, after)| forward(before, after))
-            })
+            .filter(|e| constrains(&self.operations, e, self.stage))
+            .all(|e| position[e.before] < position[e.after])
     }
 
     /// The candidates one change away that touch an item in `circle`, in the

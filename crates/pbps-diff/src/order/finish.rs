@@ -520,8 +520,15 @@ pub(super) fn check<S>(
         }
     };
     let facts = lifetime::FactIndex::of(effects, &baseline);
-    let graph =
-        super::edges::graph_indexed(ops, effects, &baseline, inputs.modules, Checks::ALL, &facts);
+    let graph = super::edges::graph_indexed(
+        ops,
+        effects,
+        &baseline,
+        inputs.modules,
+        Checks::ALL,
+        &facts,
+        None,
+    );
     if let Some(problem) = graph.symbolic_unmet.first() {
         let obligation = super::schedule::symbolic_obligation(problem, ops);
         return Err(FinishError::Symbolic {
@@ -586,7 +593,17 @@ pub(super) fn check<S>(
         let relaxation = (plan.boundaries.is_empty()
             && !graph.hints.is_empty()
             && effects.iter().all(|fx| fx.symbolic.is_empty()))
-        .then(|| relax::Relaxation::new(fixed, edges, ops, effects, stage));
+        .then(|| {
+            let inputs = relax::Inputs {
+                edges,
+                legs: &graph.hints,
+                operations: ops,
+                effects,
+                baseline: &baseline,
+                modules: inputs.modules,
+            };
+            relax::Relaxation::new(fixed, inputs, stage)
+        });
         return Ok(Some(Repairable {
             schedule,
             legs: graph.hints,

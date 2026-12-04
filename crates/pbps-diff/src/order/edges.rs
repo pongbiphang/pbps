@@ -547,7 +547,23 @@ pub fn graph(
     checks: Checks,
 ) -> Graph {
     let facts = FactIndex::of(effects, baseline);
-    graph_indexed(operations, effects, baseline, declared, checks, &facts)
+    graph_indexed(
+        operations, effects, baseline, declared, checks, &facts, None,
+    )
+}
+
+/// What the final repair chose for one relaxed candidate (DEC-3250.1). The
+/// builder derives every edge from these choices itself, so the search never
+/// rebuilds a requirement's edges by hand (#3308).
+#[derive(Debug, Default)]
+pub(super) struct Choices {
+    /// The remover that answers a requirement in place of the lowest id, by
+    /// the requiring step and the requirement's index in its `requires`.
+    pub(super) answers: BTreeMap<(usize, usize), usize>,
+    /// The objects whose removers may run in another order than their ids.
+    /// Whatever reads such an object as it stands reads it before every
+    /// remover, since any of them may now run first.
+    pub(super) reordered: BTreeSet<ObjectKey>,
 }
 
 pub(super) fn graph_indexed(
@@ -557,6 +573,7 @@ pub(super) fn graph_indexed(
     declared: &ModuleDeps,
     checks: Checks,
     facts: &Result<Option<FactIndex<'_>>, LifetimeProblem>,
+    choices: Option<&Choices>,
 ) -> Graph {
     assert_eq!(operations.len(), effects.len());
     let (hints, binding_problem) = match facts {
@@ -589,24 +606,46 @@ pub(super) fn graph_indexed(
     };
     let none: Vec<usize> = Vec::new();
     for (b, fx) in effects.iter().enumerate() {
-        for requirement in &fx.requires {
+        for (number, requirement) in fx.requires.iter().enumerate() {
             let key = requirement.key();
             let creators = index.creators.get(key).unwrap_or(&none);
+            let answer = choices.and_then(|c| c.answers.get(&(b, number)).copied());
+            let reordered = choices.is_some_and(|c| c.reordered.contains(key));
             // Once the first remover has run the object is gone, and any
             // other remover of it is ordered after that one as a second write
-            // of the same resource.
+            // of the same resource. Where the final repair reordered them,
+            // any may run first.
             let removers: Vec<usize> = index
                 .removers
                 .get(key)
                 .map(|all| {
-                    all.iter()
-                        .copied()
-                        .min_by_key(|&i| operations[i].id())
-                        .into_iter()
-                        .collect()
+                    if reordered {
+                        all.clone()
+                    } else {
+                        all.iter()
+                            .copied()
+                            .min_by_key(|&i| operations[i].id())
+                            .into_iter()
+                            .collect()
+                    }
                 })
                 .unwrap_or_default();
             let removers = &removers;
+            // A requirement that waits for one remover waits for the one the
+            // repair chose, else the lowest id.
+            let lowest = |removers: &[usize]| -> Vec<usize> {
+                answer.map_or_else(
+                    || {
+                        removers
+                            .iter()
+                            .copied()
+                            .min_by_key(|&i| operations[i].id())
+                            .into_iter()
+                            .collect()
+                    },
+                    |chosen| vec![chosen],
+                )
+            };
             let rewriters = index.rewriters.get(key).unwrap_or(&none);
             let own_rewrite = rewriters.contains(&b);
             let rewrite_edges = |edge: &mut dyn FnMut(usize, usize, Source, Because)| {
@@ -730,16 +769,15 @@ pub(super) fn graph_indexed(
                 Requirement::NotBoundTo { target, .. } => {
                     let relevant =
                         |i: usize, incarnation| may_bind(&effects[i], key, incarnation, target);
-                    let removers: Vec<_> = index
+                    let relevant_removers: Vec<_> = index
                         .removers
                         .get(key)
                         .unwrap_or(&none)
                         .iter()
                         .copied()
                         .filter(|&i| relevant(i, Incarnation::Base))
-                        .min_by_key(|&i| operations[i].id())
-                        .into_iter()
                         .collect();
+                    let removers = lowest(&relevant_removers);
                     for &a in &removers {
                         edge(a, b, Source::Effect, Because::Frees(key.clone()));
                     }
@@ -762,7 +800,7 @@ pub(super) fn graph_indexed(
                     }
                 }
                 Requirement::ReleaseGap(_) => {
-                    for &a in removers {
+                    for &a in &lowest(removers) {
                         for &c in creators {
                             // A single in-place edit has no released state.
                             if a != c && a != b && c != b {
@@ -773,13 +811,13 @@ pub(super) fn graph_indexed(
                     }
                 }
                 Requirement::Absent(_) => {
-                    for &a in removers {
+                    for &a in &lowest(removers) {
                         edge(a, b, Source::Effect, Because::Frees(key.clone()));
                     }
                     for &a in creators {
                         edge(b, a, Source::Effect, Because::Precedes(key.clone()));
                     }
-                    if removers.iter().all(|&a| a == b) && held(key) == Some(true) {
+                    if lowest(removers).iter().all(|&a| a == b) && held(key) == Some(true) {
                         unmet.push(Unmet {
                             operation: b,
                             requirement: requirement.clone(),

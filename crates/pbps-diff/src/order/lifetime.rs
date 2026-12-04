@@ -597,18 +597,19 @@ impl<'a> FactIndex<'a> {
 pub(super) struct Relaxable {
     /// The writers of one instance, in the order of their ids.
     pub(super) chains: BTreeMap<Resource, Vec<usize>>,
-    /// One for each requirement a lowest-id remover answers.
+    /// One for each requirement another remover could answer.
     pub(super) pins: Vec<Pin>,
-    /// Every remover of each such object, whichever instance it ends, in the
-    /// order of their ids.
-    pub(super) removers: BTreeMap<ObjectKey, Vec<usize>>,
 }
 
 /// The remover one requirement waits for.
 #[derive(Debug)]
 pub(super) struct Pin {
     pub(super) step: usize,
+    /// The requirement's place in the step's `requires`.
+    pub(super) number: usize,
     pub(super) key: ObjectKey,
+    /// The remover that answers it until the search chooses another: the
+    /// lowest id among those that can.
     pub(super) lowest: usize,
     /// The removers that can answer the requirement as `lowest` does, in the
     /// order of their ids.
@@ -693,7 +694,7 @@ pub(super) fn relaxable(
     };
     let mut pins = Vec::new();
     for (step, fx) in effects.iter().enumerate() {
-        for requirement in &fx.requires {
+        for (number, requirement) in fx.requires.iter().enumerate() {
             let key = requirement.key();
             let Some(all) = removers.get(key) else {
                 continue;
@@ -725,17 +726,22 @@ pub(super) fn relaxable(
                     .get(key)
                     .is_some_and(|c| c.iter().any(|&c| c != remover && c != step))
             };
-            let Some(&lowest) = answering.first() else {
-                continue;
-            };
-            if lowest == step || !opens(lowest) {
+            // A step that answers its own requirement keeps it.
+            if answering.first() == Some(&step) {
                 continue;
             }
+            // A remover that cannot open the gap answers nothing, so the
+            // gap waits for the first that can once the removers may run in
+            // another order (#3308).
+            let Some(&lowest) = answering.iter().find(|&&at| at != step && opens(at)) else {
+                continue;
+            };
             // The incarnation is the one each remover states, never one read
             // from where it came in the plan.
             let stated = ends(lowest, key);
             pins.push(Pin {
                 step,
+                number,
                 key: key.clone(),
                 lowest,
                 eligible: answering
@@ -751,7 +757,6 @@ pub(super) fn relaxable(
             .map(|(resource, steps)| (resource, by_id(steps)))
             .collect(),
         pins,
-        removers,
     }
 }
 

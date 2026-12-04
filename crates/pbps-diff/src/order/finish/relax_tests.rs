@@ -11,6 +11,7 @@ use pbps_model::{ChangeSet, GrantTarget, IdsFile, ModuleDeps, RowKey, Schema, Ta
 use super::super::tests::{Stated, views};
 use super::super::{FinishedPlan, Stage};
 use super::*;
+use crate::order::edges::graph;
 
 fn module(name: &str) -> ObjectKey {
     ObjectKey::Module(name.parse().unwrap())
@@ -325,6 +326,32 @@ fn requirements_with_the_same_remover_choices_give_way_together() {
     // With no second remover the requirements keep the first.
     steps[1].1 = Effects::default();
     refused_circle(finish(&stated(steps), &["a", "b", "c"]));
+}
+
+#[test]
+fn a_release_gap_opens_behind_a_remover_the_legs_put_first() {
+    // `a` ends and makes `app.input` again, `b` only ends it, and `c` needs it
+    // released in between. A leg puts `b` before `a`, so only `b` can open
+    // the gap, and `c` runs before `a` restores it.
+    let input = module("app.input");
+    let provider = version(&module("app.provider"), Incarnation::Final);
+    let steps = |gap: bool| {
+        let mut a = ends(&[&input]);
+        a.creates
+            .push(Resource::Object(input.clone(), Incarnation::Final));
+        a.lifetimes.push(Lifetime::Needs(provider.clone()));
+        let mut b = ends(&[&input]);
+        if gap {
+            b.lifetimes.push(Lifetime::Starts(provider.clone()));
+        }
+        let mut c = stating([names(&input)]);
+        c.requires.push(Requirement::ReleaseGap(input.clone()));
+        vec![("a", a), ("b", b), ("c", c)]
+    };
+    let done = finish(&stated(steps(true)), &["a", "b", "c"]);
+    assert_eq!(done.unwrap(), views(&["b", "c", "a"]));
+    // Without the leg `a` removes first and restores at once: no gap opens.
+    assert!(finish(&stated(steps(false)), &["a", "b", "c"]).is_err());
 }
 
 #[test]
@@ -722,31 +749,44 @@ fn the_kept_edge_assertion_sees_a_swapped_value_write() {
     let resource = Resource::Object(object.clone(), Incarnation::Final);
     let value = Resource::Column(object.clone());
     let operations = Operations::of_plan(&views(&["a", "b"]).changes, ModuleEdits::InPlace);
-    let effects = [stating([names(&object)]), Effects::default()];
-    let writer_pair = |resource: &Resource| Edge {
-        before: 0,
-        after: 1,
-        source: Source::Effect,
-        because: Because::WriteWrite(resource.clone()),
-    };
-    let made = |edges: &[&Resource]| {
-        Relaxation::new(
-            Schedule::new(2),
-            edges.iter().map(|&r| writer_pair(r)).collect(),
+    // Both steps make the object; with `values` both also write its value.
+    let made = |values: bool| {
+        let writer = || {
+            let mut fx = stating([names(&object)]);
+            fx.creates.push(resource.clone());
+            if values {
+                fx.rewrites.push(value.clone());
+            }
+            fx
+        };
+        let effects = [writer(), writer()];
+        let edges = graph(
             operations.as_slice(),
             &effects,
-            Stage::Final,
+            &Baseline::default(),
+            &ModuleDeps::new(),
+            Checks::ALL,
         )
+        .edges;
+        let inputs = Inputs {
+            edges,
+            legs: &BTreeSet::new(),
+            operations: operations.as_slice(),
+            effects: &effects,
+            baseline: &Baseline::default(),
+            modules: &ModuleDeps::new(),
+        };
+        Relaxation::new(Schedule::new(2), inputs, Stage::Final)
     };
     let given_up = Candidate {
         pairs: [(resource.clone(), 0, 1)].into(),
         ..Default::default()
     };
-    assert!(made(&[&resource]).keeps(&given_up, &[1, 0]));
-    assert!(!made(&[&resource, &value]).keeps(&given_up, &[1, 0]));
-    assert!(made(&[&resource, &value]).keeps(&given_up, &[0, 1]));
+    assert!(made(false).keeps(&given_up, &[1, 0]));
+    assert!(!made(true).keeps(&given_up, &[1, 0]));
+    assert!(made(true).keeps(&given_up, &[0, 1]));
     // Nothing given up, every edge is held.
-    assert!(!made(&[&resource]).keeps(&Candidate::default(), &[1, 0]));
+    assert!(!made(false).keeps(&Candidate::default(), &[1, 0]));
 }
 
 #[test]
