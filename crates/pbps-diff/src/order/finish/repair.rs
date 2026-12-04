@@ -94,7 +94,7 @@ fn circle(error: &Refusal) -> Option<Vec<Constraint>> {
 /// `base` was made from.
 pub(super) fn apply<S: Clone>(
     base: &Schedule,
-    plan: PlanningPlan<S>,
+    plan: &PlanningPlan<S>,
     fences: &[Fence],
     legs: &BTreeSet<Edge>,
     refused: &Schedule,
@@ -115,14 +115,14 @@ pub(super) fn apply<S: Clone>(
         Ok(_) => Refused {
             error: FinishError::FenceBlocked {
                 fence,
-                earlier: label(&plan, before),
-                later: label(&plan, after),
+                earlier: label(plan, before),
+                later: label(plan, after),
             },
             circle: None,
         },
         Err(error) => Refused {
             circle: circle(&error),
-            error: cycle(&plan, error, legs),
+            error: cycle(plan, error, legs),
         },
     };
     for edge in schedule.constraints().iter().filter(|e| e.before > e.after) {
@@ -131,6 +131,8 @@ pub(super) fn apply<S: Clone>(
         }
     }
     retain_other_steps(&mut schedule, plan.changes.len(), refused.constraints());
+    // The one copy settlement takes; the caller keeps the plan for the
+    // search and its diagnostics.
     schedule
         .settle_projected(plan.clone())
         .map_err(|error| {
@@ -155,7 +157,7 @@ pub(super) fn apply<S: Clone>(
             }
             Refused {
                 circle,
-                error: cycle(&plan, error, legs),
+                error: cycle(plan, error, legs),
             }
         })
         .map_err(Box::new)

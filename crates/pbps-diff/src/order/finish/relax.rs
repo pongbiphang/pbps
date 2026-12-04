@@ -339,7 +339,7 @@ pub(super) fn search<S: Clone>(
         }
         settled_candidates += 1;
         let schedule = relaxation.schedule(&candidate);
-        match repair::apply(&schedule, plan.clone(), fences, legs, original) {
+        match repair::apply(&schedule, plan, fences, legs, original) {
             Ok(settled) => {
                 if relaxation.keeps(&candidate, &settled.sequence)
                     && let Ok(done) = certify(settled.changes)

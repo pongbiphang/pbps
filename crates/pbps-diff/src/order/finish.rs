@@ -365,7 +365,7 @@ fn settle<S: Clone>(
         .map_err(FinishError::Boundary)?;
         Ok(plan)
     };
-    match repair::apply(&schedule, plan.clone(), fences, &legs, &schedule) {
+    match repair::apply(&schedule, &plan, fences, &legs, &schedule) {
         Ok(settled) => certify(settled.changes),
         Err(refused) => relax::search(
             *refused, relaxation, &plan, &schedule, fences, &legs, certify,
