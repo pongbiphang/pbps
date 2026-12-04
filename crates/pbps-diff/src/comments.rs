@@ -18,6 +18,7 @@ use pbps_model::ColumnChange;
 use pbps_model::ConstraintChange;
 use pbps_model::IndexChange;
 use pbps_model::IndexPart;
+use pbps_model::PartitionChange;
 use pbps_model::TableChange;
 use pbps_model::TablePropertyChange;
 use pbps_model::{Change, CommentTarget, ObjectLocalName, Part, Table, TableName, Text, Uid};
@@ -131,6 +132,20 @@ pub(crate) fn changes(base: Side<'_>, declared: Side<'_>, planned: &[Change]) ->
         })
         .collect();
     let remade: BTreeSet<_> = planned.iter().filter_map(added_part).collect();
+    // The tables this plan detaches, under their declared names. A partition's read holds
+    // neither its columns' comments nor those of what it takes from its parent, and a
+    // detach keeps both. Those texts are unread, not absent (#3284): whatever the table
+    // declares on them is written, an empty text too.
+    let detached: BTreeSet<&TableName> = planned
+        .iter()
+        .filter_map(|c| {
+            if let Change::Partition(PartitionChange::DetachPartition { table, .. }) = c {
+                Some(table)
+            } else {
+                None
+            }
+        })
+        .collect();
     let declared_ids = declared.ids.index();
     let mut out = Vec::new();
     for (name, table) in &declared.schema.tables {
@@ -163,7 +178,10 @@ pub(crate) fn changes(base: Side<'_>, declared: Side<'_>, planned: &[Change]) ->
                 .filter(|_| !remade.contains(&(name, part, part_name)))
                 .and_then(|t| comment(t.part_descriptions.get(part, part_name)));
             let want = comment(Some(want));
-            if want != have
+            // What the partition holds of its own, its read held with its comment.
+            let unread = detached.contains(name)
+                && !was.is_some_and(|t| t.commented_parts().any(|p| p == (part, part_name)));
+            if (unread || want != have)
                 && let Some(target) = part_target(uid.clone(), name.clone(), table, part, part_name)
             {
                 out.push(Change::TableProperty(TablePropertyChange::SetComment {
@@ -187,7 +205,7 @@ pub(crate) fn changes(base: Side<'_>, declared: Side<'_>, planned: &[Change]) ->
                 .flatten()
                 .and_then(|c| comment(c.description.as_ref()));
             let want = comment(Some(want));
-            if want != have {
+            if detached.contains(name) || want != have {
                 out.push(Change::TableProperty(TablePropertyChange::SetComment {
                     target: CommentTarget::Column {
                         uid: column_uid.clone(),
@@ -972,6 +990,115 @@ mod tests {
             [("app.t_1#Check own".to_owned(), Some("its own".to_owned()))],
             "{changes:?}"
         );
+    }
+
+    /// A detach turns what a partition took from its parent into the table's own and keeps its
+    /// comment, which no read of the partition held, nor its columns' (#3284). Whatever the
+    /// detached table declares on them is written, an empty text too. Negatives: no
+    /// `description` plans nothing, and the partition's own check, whose comment its read held,
+    /// is written only where the declaration differs from it.
+    #[test]
+    fn a_detach_writes_every_declared_comment_the_partitions_read_did_not_hold() {
+        let name: TableName = "app.t".parse().unwrap();
+        let parent_name: TableName = "app.p".parse().unwrap();
+        let mut whole = constrained("a", None, None);
+        let ordinary = whole.tables.get_mut(&name).unwrap();
+        ordinary.indexes.insert(
+            "ix".into(),
+            pbps_model::Index {
+                columns: vec![pbps_model::IndexColumn::column("b")],
+                include: Vec::new(),
+                unique: false,
+                filter: None,
+                method: Default::default(),
+                storage_parameters: Default::default(),
+                filegroup: None,
+            },
+        );
+        let own_check = pbps_model::CheckConstraint {
+            expression: "b > 0".into(),
+        };
+        let mut parent = ordinary.clone();
+        parent.partition_by = Some(pbps_model::PartitionBy {
+            external: false,
+            columns: vec!["a".into()],
+            strategy: Default::default(),
+        });
+        ordinary.checks.insert("own".into(), own_check.clone());
+        let parts: Vec<(Part, Option<&str>)> = CONSTRAINTS
+            .into_iter()
+            .chain([(Part::Index, Some("ix"))])
+            .collect();
+        // The partition and, from the same tables, the table it is declared as once detached.
+        let sides = |held: Option<&str>| {
+            let mut partition = Table {
+                partition_of: Some(pbps_model::PartitionOf {
+                    parent: parent_name.clone(),
+                    bound: pbps_model::PartitionBound::Default,
+                    columns: Default::default(),
+                }),
+                ..Default::default()
+            };
+            partition.checks.insert("own".into(), own_check.clone());
+            if let Some(held) = held {
+                partition
+                    .part_descriptions
+                    .checks
+                    .insert("own".into(), held.into());
+            }
+            let mut base = whole.clone();
+            base.tables.insert(name.clone(), partition);
+            base.tables.insert(parent_name.clone(), parent.clone());
+            let mut detached = whole.clone();
+            detached.tables.insert(parent_name.clone(), parent.clone());
+            (base, detached)
+        };
+        let run = |base: &Schema, declared: &Schema| {
+            let changes = plan(&DescribingDialect, base, declared, &[]);
+            let detaches = |c: &Change| {
+                matches!(
+                    c,
+                    Change::Partition(PartitionChange::DetachPartition { .. })
+                )
+            };
+            assert!(changes.iter().any(detaches), "{changes:?}");
+            comments(&changes)
+        };
+
+        let (base, undeclared) = sides(None);
+        assert!(run(&base, &undeclared).is_empty());
+
+        for (text, written) in [("", None), ("new", Some("new"))] {
+            let (base, mut declared) = sides(None);
+            for &(part, part_name) in &parts {
+                describe(&mut declared, part, part_name, text);
+            }
+            let table = declared.tables.get_mut(&name).unwrap();
+            table.columns.get_mut("b").unwrap().description = Some(text.into());
+            let mut expected: Vec<_> = parts
+                .iter()
+                .map(|&(part, part_name)| on_part(part, part_name))
+                .chain(["app.t.b".to_owned()])
+                .map(|on| (on, written.map(str::to_owned)))
+                .collect();
+            expected.sort();
+            assert_eq!(run(&base, &declared), expected);
+        }
+
+        for (held, text, written) in [
+            (None, "", None),
+            (Some("kept"), "kept", None),
+            (Some("kept"), "", Some(None)),
+            (None, "new", Some(Some("new".to_owned()))),
+        ] {
+            let (base, mut declared) = sides(held);
+            describe(&mut declared, Part::Check, Some("own"), text);
+            let expected: Vec<_> = written
+                .into_iter()
+                .map(|text| (on_part(Part::Check, Some("own")), text))
+                .collect();
+            assert_eq!(run(&base, &declared), expected, "{held:?} {text:?}");
+        }
     }
 
     /// An index's comment never decides whether a table's shape is admissible (DEC-2729.2): a

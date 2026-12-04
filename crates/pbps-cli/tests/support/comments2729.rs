@@ -1561,10 +1561,10 @@ fn a_commented_own_check_is_kept_and_guarded_through_an_attach_and_a_detach() {
 
 /// A table whose commented primary key an attach takes as the parent's clone, and gets back at
 /// the detach (#2729). A partition's read holds no clone, so neither move is another session's
-/// edit of the comment: both apply, ordinary and `--staged`, and the key keeps it. So do a
-/// detach that declares the comment as none and one that declares its text; the latter is a
-/// statement more, so ordinary only. Negative: in a plan that moves nothing, the same key's
-/// comment edited by another session is refused.
+/// edit of the comment: both apply, ordinary and `--staged`, and the key keeps it. A detach
+/// that declares the comment as none clears it (#3284) and one that declares its text writes
+/// it; either is a statement more, so ordinary only. Negative: in a plan that moves nothing,
+/// the same key's comment edited by another session is refused.
 #[test]
 #[ignore = "needs PostgreSQL 18 and 16; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
 fn a_commented_primary_key_does_not_refuse_an_attach_or_a_detach() {
@@ -1636,6 +1636,8 @@ fn a_commented_primary_key_does_not_refuse_an_attach_or_a_detach() {
                 attach("attach-again.json");
                 let none = files.table.replace(line, "  description: \"\"\n");
                 detach("detach-none.json", &none);
+                assert_eq!(constraint_comments(connection, "app.t"), 0);
+                no_changes(&d, connection);
                 // Declared, the text is one more statement after the `DETACH`, which a
                 // staged plan has no room for.
                 attach("attach-third.json");
@@ -1676,6 +1678,106 @@ fn a_commented_primary_key_does_not_refuse_an_attach_or_a_detach() {
                 said(&refused)
             );
             assert!(constraint_comment(connection, "app.t", "t_pk", "the key"));
+        }
+    });
+}
+
+/// A detach turns the clones of the parent's keys, constraints and index into the table's own,
+/// and keeps their comments and its columns', none of which a partition's read holds (#3284).
+/// Declared as none, each is cleared by the detach's own plan, and the next one has nothing to
+/// do. Negative: with no `description`, every comment stays. `--staged` has no room for the
+/// statements beside the `DETACH`, so it refuses the declaring plan and applies the other.
+#[test]
+#[ignore = "needs PostgreSQL 18 and 16; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
+fn a_detach_clears_the_comments_it_declares_as_none_and_keeps_the_undeclared() {
+    const HELD: &str = "SELECT \
+        (SELECT count(*) FROM pg_description d JOIN pg_constraint k ON k.oid = d.objoid \
+           WHERE d.classoid = 'pg_constraint'::regclass AND k.conrelid = 'app.t'::regclass) \
+      + (SELECT count(*) FROM pg_description d JOIN pg_index i ON i.indexrelid = d.objoid \
+           WHERE d.classoid = 'pg_class'::regclass AND i.indrelid = 'app.t'::regclass) \
+      + (SELECT count(*) FROM pg_description d WHERE d.classoid = 'pg_class'::regclass \
+           AND d.objoid = 'app.t'::regclass AND d.objsubid > 0)";
+    let _ = server();
+    servers(|url| {
+        for (declared, staged) in [(true, false), (true, true), (false, false), (false, true)] {
+            let own = OwnDatabase::new(url, "comments-detach-none");
+            let connection = own.connection();
+            on_server(
+                connection,
+                "CREATE SCHEMA app; \
+                 CREATE TABLE app.r (id integer PRIMARY KEY); \
+                 CREATE TABLE app.p (id integer NOT NULL, v integer, w integer, \
+                   CONSTRAINT p_pk PRIMARY KEY (id), CONSTRAINT p_uq UNIQUE (id, v), \
+                   CONSTRAINT p_ck CHECK (v > 0), \
+                   CONSTRAINT p_fk FOREIGN KEY (v) REFERENCES app.r (id)) PARTITION BY RANGE (id); \
+                 CREATE INDEX p_ix ON app.p (w); \
+                 CREATE TABLE app.p1 PARTITION OF app.p FOR VALUES FROM (0) TO (10); \
+                 CREATE TABLE app.t PARTITION OF app.p FOR VALUES FROM (10) TO (20); \
+                 COMMENT ON CONSTRAINT t_pkey ON app.t IS 'key'; \
+                 COMMENT ON CONSTRAINT t_id_v_key ON app.t IS 'unique'; \
+                 COMMENT ON CONSTRAINT p_ck ON app.t IS 'check'; \
+                 COMMENT ON CONSTRAINT p_fk ON app.t IS 'reference'; \
+                 COMMENT ON INDEX app.t_w_idx IS 'index'; \
+                 COMMENT ON COLUMN app.t.w IS 'column'",
+            );
+            let d = adopted(connection, "comments-detach-none");
+            let parent = read(&d, "app.p.yml");
+            let at = parent.find("\n  t:").expect("t's entry");
+            let end = parent[at + 1..]
+                .find("\n  p1:")
+                .map_or(parent.len(), |n| at + 1 + n);
+            let without = [&parent[..at], &parent[end..]].concat();
+            std::fs::write(schema_file(&d, "app.p.yml"), without).unwrap();
+            let check = parent
+                .lines()
+                .find_map(|l| l.trim().strip_prefix("p_ck: "))
+                .expect("the parent's check");
+            let none = |indent: &str| {
+                if declared {
+                    format!("{indent}description: \"\"\n")
+                } else {
+                    String::new()
+                }
+            };
+            let (key, part) = (none("  "), none("    "));
+            std::fs::write(
+                schema_file(&d, "app.t.yml"),
+                format!(
+                    "table: app.t\ncolumns:\n  id:\n    type: integer\n    nullable: false\n  \
+                     v:\n    type: integer\n  w:\n    type: integer\n{part}\
+                     primary_key:\n  name: t_pk\n  columns: [id]\n{key}\
+                     unique:\n  t_uq:\n    columns: [id, v]\n{part}\
+                     checks:\n  t_ck:\n    expression: {check}\n{part}\
+                     foreign_keys:\n  t_fk:\n    columns: [v]\n    references: app.r(id)\n{part}\
+                     indexes:\n  t_ix:\n    columns: [w]\n{part}"
+                ),
+            )
+            .unwrap();
+            succeeds(d.run(&["plan"]));
+            d.commit();
+            let path = d.dir.join("detach.json");
+            let mut plan = vec!["plan", "--db", connection, "--out", path.to_str().unwrap()];
+            let mut extra = MOVE.to_vec();
+            if staged {
+                plan.push("--staged");
+                extra.push("--staged");
+            }
+            assert_eq!(scalar(connection, HELD), 6);
+            if declared && staged {
+                let refused = d.run(&plan);
+                assert_ne!(code(&refused), 0, "{}", said(&refused));
+                assert!(
+                    said(&refused).contains("--staged applies one logical change"),
+                    "{}",
+                    said(&refused)
+                );
+                continue;
+            }
+            succeeds(d.run(&plan));
+            succeeds(approved_apply(&d, connection, &path, &extra));
+            assert!(!is_inherited(connection, "app.t"));
+            assert_eq!(scalar(connection, HELD), if declared { 0 } else { 6 });
+            no_changes(&d, connection);
         }
     });
 }

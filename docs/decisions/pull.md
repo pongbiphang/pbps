@@ -1935,6 +1935,12 @@ a partitioned parent, and a partition's own where the model holds the kind.
   again without their comments, and keeps the parent's and a partition's own.
   `DETACH` keeps a former clone's comment, and `ATTACH` keeps that of a
   constraint it adopts. Partitioned exclusion constraints do not exist on 16.
+- **Unread at a detach.** A partition's read holds neither its clones' comments
+  nor its columns', so the plan that detaches it writes every comment the table
+  declares on a column or on what was a clone, `""` as `IS NULL`; a text
+  compared with nothing would leave the kept comment behind a successful apply
+  (#3284). Indexes follow the same rule, and `--staged` has no room for those
+  statements beside the `DETACH`.
 - **Written again.** The differ writes the declared text after each add, a
   rename of a constraint being a drop and an add, and `order::part_comments` and
   the table rebuild cover the passes that add later (DEC-2729.2). The backing
