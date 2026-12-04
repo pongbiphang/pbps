@@ -5,7 +5,7 @@
 //! some items changed; it is settled by the ordinary repair behind the same
 //! fences, and the unchanged final check judges what settles.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 
 use pbps_model::operation::{Effects, ObjectKey, Operation, OperationId, Resource};
 
@@ -285,8 +285,12 @@ impl Queue {
 /// Looks for the order with the fewest changes that settles and passes
 /// `certify`. Where there is none, the first refusal stands unchanged.
 ///
-/// Only a circle that holds a lifetime leg is searched: any other refusal is
-/// not about what the legs ask of the order.
+/// `relaxation` exists only when the plan states a lifetime leg (#3250 §2).
+/// Then every refused component is searched, whatever closed it: the items
+/// are by-id orders of objects a lifetime fact names, which carry no meaning
+/// of their own, and the unchanged final check alone decides what stands
+/// (DEC-3250.1). A second rule beside the check about which items a leg
+/// justifies kept refusing valid plans or relaxing others (#3303).
 pub(super) fn search<S: Clone>(
     refused: repair::Refused,
     relaxation: Option<Relaxation>,
@@ -298,9 +302,6 @@ pub(super) fn search<S: Clone>(
 ) -> Result<PlanningPlan<S>, FinishError> {
     let repair::Refused { error, circle } = refused;
     let (Some(relaxation), Some(circle)) = (relaxation, circle) else {
-        return Err(error);
-    };
-    let Some(circle) = leg_cycle(&circle, legs, fences) else {
         return Err(error);
     };
     let mut queue = Queue::default();
@@ -322,69 +323,13 @@ pub(super) fn search<S: Clone>(
                 }
             }
             Err(refused) => {
-                if let Some(circle) = refused
-                    .circle
-                    .and_then(|circle| leg_cycle(&circle, legs, fences))
-                {
+                if let Some(circle) = refused.circle {
                     queue.extend(relaxation.children(&candidate, &circle));
                 }
             }
         }
     }
     Err(error)
-}
-
-/// One simple cycle through a leg inside a refused component: the first leg in
-/// the component's order, and the shortest path back from its end to its
-/// start. `None` where the component holds no leg.
-///
-/// A leg is order the evidence asks for: a lifetime leg, or an order the
-/// resolver kept from the catalog (`Fence::Leg`). A declared dependency is not
-/// one (DEC-3250.1).
-///
-/// A refusal reports a whole strongly connected component, and two cycles that
-/// share one step make one component. Only an item on a cycle with a leg is
-/// about what the evidence asks of the order, so the search changes nothing
-/// else. Branching on one such cycle loses no order: every accepted one breaks
-/// it, and the next refusal brings the cycles that are left.
-fn leg_cycle(
-    component: &[Constraint],
-    legs: &BTreeSet<Edge>,
-    fences: &[Fence],
-) -> Option<Vec<Constraint>> {
-    let is_leg = |c: &Constraint| {
-        legs.iter()
-            .any(|leg| (leg.before, leg.after, leg.source) == (c.before, c.after, c.source))
-            || c.source == Source::Catalog
-                && fences.iter().any(|fence| {
-                    matches!(*fence, Fence::Leg { before, after, .. }
-                        if (before, after) == (c.before, c.after))
-                })
-    };
-    let leg = component.iter().find(|c| is_leg(c))?;
-    // Breadth-first from the leg's end; `reached[step]` is the constraint it
-    // was first reached by, so the path back is the shortest, in a fixed order.
-    let mut reached: BTreeMap<usize, &Constraint> = BTreeMap::new();
-    let mut frontier = VecDeque::from([leg.after]);
-    while let Some(at) = frontier.pop_front() {
-        if at == leg.before {
-            let mut cycle = vec![leg.clone()];
-            let mut step = at;
-            while step != leg.after {
-                let by = reached[&step];
-                cycle.push(by.clone());
-                step = by.before;
-            }
-            return Some(cycle);
-        }
-        for next in component.iter().filter(|c| c.before == at) {
-            if next.after != leg.after && !reached.contains_key(&next.after) {
-                reached.insert(next.after, next);
-                frontier.push_back(next.after);
-            }
-        }
-    }
-    None
 }
 
 #[cfg(test)]

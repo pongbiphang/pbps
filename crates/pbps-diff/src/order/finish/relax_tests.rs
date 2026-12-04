@@ -566,13 +566,16 @@ fn the_search_budget_names_itself() {
         assert!(message.contains(text), "{message}");
     }
     // A space the search can finish ends in the first refusal alone: the value
-    // write closes a cycle with the leg that holds nothing to relax.
-    let message = refused_circle(finish(&chain_of_writers(&many, true), &many));
+    // write between the ends stands against the leg whatever else gives way.
+    let few = ["a", "b", "c"];
+    let message = refused_circle(finish(&chain_of_writers(&few, true), &few));
     assert!(!message.contains("candidates"), "{message}");
 }
 
 #[test]
-fn a_conflict_without_a_lifetime_leg_is_never_relaxed() {
+fn a_named_writer_order_gives_way_to_a_declared_dependency_once_the_plan_has_a_leg() {
+    // `a, b` write a named object and a declaration puts `b` first. The leg
+    // `p, q` runs forward and touches neither writer.
     let object = module("app.provider");
     let made = version(&object, Incarnation::Final);
     let result = |facts: bool| {
@@ -593,18 +596,19 @@ fn a_conflict_without_a_lifetime_leg_is_never_relaxed() {
             )]),
             ..Default::default()
         };
-        refused_circle(finish(&dialect, &["a", "b", "p", "q"]))
+        finish(&dialect, &["a", "b", "p", "q"])
     };
-    // The leg elsewhere names the object, yet the circle holds none, so the
-    // refusal is the one a plan without facts gets.
-    assert_eq!(result(true), result(false));
+    // The by-id order of a named object's writers is only a tie-break, so the
+    // declaration wins once a leg opens the search (DEC-3250.1, #3303).
+    assert_eq!(result(true).unwrap(), views(&["b", "a", "p", "q"]));
+    // Without lifetime facts nothing opens it, and the refusal stands.
+    refused_circle(result(false));
 }
 
 #[test]
-fn a_later_circle_without_a_lifetime_leg_is_never_relaxed() {
-    // Two independent circles. `a, b` is a leg against the ids of two writers,
-    // which the search may reverse. `c, d` writes an object a fact names, but
-    // its circle closes with a declared dependency alone, so it holds no leg.
+fn the_circle_reported_first_does_not_decide_the_outcome() {
+    // Two independent circles: `a, b` is a leg against the ids of two writers,
+    // and `c, d` write a named object against a declared dependency.
     let provider = module("app.provider");
     let other = module("app.other");
     let made = version(&provider, Incarnation::Final);
@@ -622,58 +626,70 @@ fn a_later_circle_without_a_lifetime_leg_is_never_relaxed() {
         "app.c".parse().unwrap(),
         ["app.d".parse().unwrap()].into_iter().collect(),
     )]);
-    // Whichever circle is reported first, the plan is refused: reversing the
-    // first circle must not open the second.
-    for given in [["a", "b", "c", "d"], ["c", "d", "a", "b"]] {
-        let result = finish(&dialect(d_before_c.clone()), &given);
-        assert!(
-            matches!(result, Err(FinishError::Cycle(_))),
-            "{given:?}: {result:?}"
-        );
+    // Whichever circle comes first, both give way.
+    assert_eq!(
+        finish(&dialect(d_before_c.clone()), &["a", "b", "c", "d"]).unwrap(),
+        views(&["b", "a", "d", "c"])
+    );
+    assert_eq!(
+        finish(&dialect(d_before_c), &["c", "d", "a", "b"]).unwrap(),
+        views(&["d", "c", "b", "a"])
+    );
+    // A value write between `c` and `d` never gives way, so the declared
+    // circle is refused in both orders.
+    let mut valued = dialect(ModuleDeps::from([(
+        "app.c".parse().unwrap(),
+        ["app.d".parse().unwrap()].into_iter().collect(),
+    )]));
+    for step in valued
+        .steps
+        .iter_mut()
+        .filter(|step| ["c", "d"].contains(&step.0))
+    {
+        step.1.rewrites.push(Resource::Column(other.clone()));
     }
-    // Without the declared dependency only the leg's circle is left, and the
-    // search reverses it.
-    let accepted = finish(&dialect(Default::default()), &["a", "b", "c", "d"]).unwrap();
-    assert_eq!(accepted, views(&["b", "a", "c", "d"]));
+    for given in [["a", "b", "c", "d"], ["c", "d", "a", "b"]] {
+        refused_circle(finish(&valued, &given));
+    }
 }
 
 #[test]
-fn a_circle_sharing_a_step_with_a_leg_keeps_its_writer_order() {
-    // `a, b` write `x`, and a declared dependency puts `b` first. `b, c` write
-    // `y`, and a leg puts `c` before `b`. The two circles share `b`, so they
-    // are one refused component, but only the `b, c` pair is on a circle with
-    // the leg: the `a, b` order has no lifetime reason to give way.
+fn the_shortest_cycle_does_not_decide_which_orders_give_way() {
+    // #3303: the leg `d, a`; declared `a` before `c`, `b` before `c` and `b`
+    // before `a`; `a, b` write `x` and `c, d` write `y` by id. The shortest
+    // cycle through the leg holds only `c, d`, yet `b, d, a, c` needs both
+    // writer pairs to give way.
     let x = module("app.x");
     let y = module("app.y");
     let made = version(&y, Incarnation::Final);
-    let both = Effects {
-        rewrites: vec![
-            Resource::Object(x.clone(), Incarnation::Final),
-            Resource::Object(y.clone(), Incarnation::Final),
-        ],
-        ..stating([Lifetime::Needs(made.clone())])
-    };
-    let dialect = |declared: ModuleDeps| Stated {
+    let dialect = |leg: bool| Stated {
         steps: vec![
-            ("a", writes(&x, [names(&x)])),
-            ("b", both.clone()),
-            ("c", writes(&y, [Lifetime::Starts(made.clone())])),
+            ("a", writes(&x, leg.then(|| Lifetime::Needs(made.clone())))),
+            ("b", writes(&x, [names(&x)])),
+            ("c", writes(&y, [])),
+            ("d", writes(&y, [Lifetime::Starts(made.clone())])),
         ],
-        declared,
+        declared: ModuleDeps::from([
+            (
+                "app.a".parse().unwrap(),
+                ["app.b".parse().unwrap()].into_iter().collect(),
+            ),
+            (
+                "app.c".parse().unwrap(),
+                ["app.a".parse().unwrap(), "app.b".parse().unwrap()]
+                    .into_iter()
+                    .collect(),
+            ),
+        ]),
         ..Default::default()
     };
-    let b_before_a = ModuleDeps::from([(
-        "app.a".parse().unwrap(),
-        ["app.b".parse().unwrap()].into_iter().collect(),
-    )]);
-    let result = finish(&dialect(b_before_a), &["a", "b", "c"]);
-    assert!(matches!(result, Err(FinishError::Cycle(_))), "{result:?}");
-    // Without the declaration only the leg's circle is left, and its writer
-    // pair gives way.
     assert_eq!(
-        finish(&dialect(Default::default()), &["a", "b", "c"]).unwrap(),
-        views(&["a", "c", "b"])
+        finish(&dialect(true), &["a", "b", "c", "d"]).unwrap(),
+        views(&["b", "d", "a", "c"])
     );
+    // Without the leg nothing opens the search: `b` before `a` stands against
+    // their ids and is refused.
+    refused_circle(finish(&dialect(false), &["a", "b", "c", "d"]));
 }
 
 #[test]
