@@ -19,12 +19,16 @@ mod object_refs2469;
 mod plan_outputs;
 
 mod arguments;
+mod connection;
 mod identity;
+mod offline_comparison_base;
 mod output;
 mod project;
 mod saved_plans;
+mod validate;
 
 use std::path::PathBuf;
+use std::process::{Command, Output};
 
 use demo::{BIN, Demo, ONE_COLUMN, code, stderr, stdout};
 

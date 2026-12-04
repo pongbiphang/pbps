@@ -1944,7 +1944,7 @@ nothing, since only declared modules are walked.
 Pinned by `a_depends_on_cycle_is_refused_with_every_member_named`
 (`crates/pbps-model/src/module.rs`) and
 `a_depends_on_cycle_is_refused_before_planning`
-(`crates/pbps-cli/tests/flow.rs`). A broken acyclic declaration is still the
+(`crates/pbps-cli/tests/flow_neutral/validate.rs`). A broken acyclic declaration is still the
 verifier's: `a_broken_depends_on_is_refused_as_declared`
 (`crates/pbps-diff/src/order/tests.rs`).
 

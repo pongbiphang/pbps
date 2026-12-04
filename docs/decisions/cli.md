@@ -712,7 +712,7 @@ object. It also demanded a bump for compatible narrowings.
 Every emitted envelope is now also validated against every archived
 envelope schema, from set 16 on, stamped with the same wire version. The
 check lives in `tests/support/envelope_archives.rs` and is called wherever
-the tests validate an envelope: `flow.rs`'s `envelope_matches_schema`, the
+the tests validate an envelope: `support/demo.rs`'s `envelope_matches_schema`, the
 resolver selection and discovery supports, which carry the closed
 `ResolverProfile` and `Discovery` shapes, and `flow_pg.rs`'s connected
 plan. That is exactly the rule, on real output, and
