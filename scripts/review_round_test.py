@@ -191,11 +191,20 @@ class Count(unittest.TestCase):
         for made in ({"head": HEAD}, {"head": HEAD, "round": []}, {"head": HEAD, "rounds": {}}):
             self.assertEqual(rr.faults_of(made), ["the record gives no list of rounds"], made)
         self.assertEqual(rr.faults_of(record()), [])
-        self.assertEqual(rr.faults_of({"rounds": []}), ["the record names no pushed head"])
+        said = ["the record names no pushed head by its full commit id"]
+        self.assertEqual(rr.faults_of({"rounds": []}), said)
+
+    def test_a_commit_is_named_by_its_full_id(self):
+        # An abbreviation would not equal the head; HEAD names no one commit.
+        for loose in (HEAD[:10], "HEAD", "master", HEAD.upper(), HEAD + "0", " " + HEAD):
+            self.assertIn("by its full id", rr.judged(round_(reviewed=loose))[1][0], loose)
+            self.assertIn("by its full commit id", rr.faults_of(record(head=loose))[0], loose)
+        three = round_(reviewed="HEAD")
+        self.assertNotEqual(rr.faults_of(record(three, three, three, head="HEAD")), [])
 
     def test_a_round_names_its_commit_and_its_findings(self):
         for field, said in (
-            ("reviewed", "names no reviewed commit"),
+            ("reviewed", "names no reviewed commit by its full id"),
             ("findings", "gives no list of findings"),
         ):
             for nothing in (None, 0, ""):

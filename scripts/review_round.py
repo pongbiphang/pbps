@@ -13,8 +13,8 @@ current phase only.
 
 Input: a JSON file.
 
-    {"head": "<pushed head>",
-     "rounds": [{"reviewed": "<commit>", "findings": [{
+    {"head": "<pushed head, full id>",
+     "rounds": [{"reviewed": "<commit, full id>", "findings": [{
          "title": "...", "priority": "P0|P1|P2|P3",
          "impact": "A|B|C|D1|D2|E",
          "unreachable": false, "second_condition": false,
@@ -31,6 +31,7 @@ when it is not (each fault named, and no count is given), 1 on a usage error.
 """
 
 import json
+import re
 import sys
 
 # The highest impact that applies.
@@ -59,6 +60,12 @@ def text(value):
     """Whether `value` is evidence: a string with something in it. `None` and a
     number are not, though `str` would make them look so."""
     return isinstance(value, str) and bool(value.strip())
+
+
+def commit(value):
+    """Whether `value` is a full commit id. An abbreviation would not compare
+    equal to the head it names, and a ref such as HEAD names no one commit."""
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value) is not None
 
 
 def among(value, known):
@@ -139,8 +146,8 @@ def judged(round_):
     rows, faults = [], []
     if not isinstance(round_, dict):
         return rows, ["the round is not an object"]
-    if not text(round_.get("reviewed")):
-        faults.append("names no reviewed commit")
+    if not commit(round_.get("reviewed")):
+        faults.append("names no reviewed commit by its full id")
     findings = round_.get("findings")
     if not isinstance(findings, list):
         # A review with nothing found says so with an empty list.
@@ -175,8 +182,8 @@ def faults_of(record):
     faults = [
         f"round {at}: {fault}" for at, round_ in enumerate(rounds, 1) for fault in judged(round_)[1]
     ]
-    if not text(record.get("head")):
-        faults.append("the record names no pushed head")
+    if not commit(record.get("head")):
+        faults.append("the record names no pushed head by its full commit id")
     return faults
 
 
