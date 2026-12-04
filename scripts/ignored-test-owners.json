@@ -808,7 +808,7 @@
       "target": [
         "pbps-cli",
         "test",
-        "flow"
+        "flow_neutral"
       ],
       "owner": "quick",
       "validate_on": "linux",
@@ -816,8 +816,8 @@
         "darwin"
       ],
       "cases": [
-        "a_plan_path_that_is_not_utf8_becomes_the_placeholder",
-        "an_unreadable_plan_at_a_non_utf8_path_still_produces_an_envelope"
+        "output::a_plan_path_that_is_not_utf8_becomes_the_placeholder",
+        "output::an_unreadable_plan_at_a_non_utf8_path_still_produces_an_envelope"
       ]
     },
     {
