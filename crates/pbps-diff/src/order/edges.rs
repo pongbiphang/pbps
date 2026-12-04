@@ -633,18 +633,8 @@ pub(super) fn graph_indexed(
             let removers = &removers;
             // A requirement that waits for one remover waits for the one the
             // repair chose, else the lowest id.
-            let lowest = |removers: &[usize]| -> Vec<usize> {
-                answer.map_or_else(
-                    || {
-                        removers
-                            .iter()
-                            .copied()
-                            .min_by_key(|&i| operations[i].id())
-                            .into_iter()
-                            .collect()
-                    },
-                    |chosen| vec![chosen],
-                )
+            let lowest = |removers: &mut dyn Iterator<Item = usize>| -> Option<usize> {
+                answer.or_else(|| removers.min_by_key(|&i| operations[i].id()))
             };
             let rewriters = index.rewriters.get(key).unwrap_or(&none);
             let own_rewrite = rewriters.contains(&b);
@@ -769,16 +759,16 @@ pub(super) fn graph_indexed(
                 Requirement::NotBoundTo { target, .. } => {
                     let relevant =
                         |i: usize, incarnation| may_bind(&effects[i], key, incarnation, target);
-                    let relevant_removers: Vec<_> = index
-                        .removers
-                        .get(key)
-                        .unwrap_or(&none)
-                        .iter()
-                        .copied()
-                        .filter(|&i| relevant(i, Incarnation::Base))
-                        .collect();
-                    let removers = lowest(&relevant_removers);
-                    for &a in &removers {
+                    let removers = lowest(
+                        &mut index
+                            .removers
+                            .get(key)
+                            .unwrap_or(&none)
+                            .iter()
+                            .copied()
+                            .filter(|&i| relevant(i, Incarnation::Base)),
+                    );
+                    if let Some(a) = removers {
                         edge(a, b, Source::Effect, Because::Frees(key.clone()));
                     }
                     for &a in creators
@@ -787,7 +777,7 @@ pub(super) fn graph_indexed(
                     {
                         edge(b, a, Source::Effect, Because::Precedes(key.clone()));
                     }
-                    if removers.iter().all(|&a| a == b)
+                    if removers.is_none_or(|a| a == b)
                         && held(key) != Some(false)
                         && baseline
                             .bound_target(key)
@@ -800,7 +790,7 @@ pub(super) fn graph_indexed(
                     }
                 }
                 Requirement::ReleaseGap(_) => {
-                    for &a in &lowest(removers) {
+                    if let Some(a) = lowest(&mut removers.iter().copied()) {
                         for &c in creators {
                             // A single in-place edit has no released state.
                             if a != c && a != b && c != b {
@@ -811,13 +801,14 @@ pub(super) fn graph_indexed(
                     }
                 }
                 Requirement::Absent(_) => {
-                    for &a in &lowest(removers) {
+                    let first = lowest(&mut removers.iter().copied());
+                    if let Some(a) = first {
                         edge(a, b, Source::Effect, Because::Frees(key.clone()));
                     }
                     for &a in creators {
                         edge(b, a, Source::Effect, Because::Precedes(key.clone()));
                     }
-                    if lowest(removers).iter().all(|&a| a == b) && held(key) == Some(true) {
+                    if first.is_none_or(|a| a == b) && held(key) == Some(true) {
                         unmet.push(Unmet {
                             operation: b,
                             requirement: requirement.clone(),

@@ -201,7 +201,7 @@ impl Relaxation {
 
     fn schedule(&self, candidate: &Candidate) -> Schedule {
         assemble(
-            &self.fixed,
+            self.fixed.clone(),
             &self.edges_of(candidate),
             &self.operations,
             self.stage,

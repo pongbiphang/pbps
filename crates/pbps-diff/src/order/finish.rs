@@ -385,12 +385,11 @@ pub(super) struct Repairable {
 /// The final schedule: `fixed` holds what no effect edge states, and a relaxed
 /// candidate differs only in `edges`.
 fn assemble<'a>(
-    fixed: &Schedule,
+    mut schedule: Schedule,
     edges: impl IntoIterator<Item = &'a Edge>,
     operations: &[pbps_model::operation::Operation],
     stage: Stage,
 ) -> Schedule {
-    let mut schedule = fixed.clone();
     for edge in edges
         .into_iter()
         .filter(|edge| constrains(operations, edge, stage))
@@ -585,14 +584,20 @@ pub(super) fn check<S>(
         }
         slots::schedule(&mut fixed, &handovers);
         slots::schedule(&mut fixed, &slots::edges(&slots, catalog.slots, &carried));
-        let schedule = assemble(&fixed, graph.edges.iter().chain(&graph.hints), ops, stage);
         // Symbolic chains are bound from the by-id order before the repair, so
         // a plan that has them keeps that order (DEC-3250.1, #3275). Without a
         // lifetime leg there is nothing to relax for.
-        let relaxation = (plan.boundaries.is_empty()
+        let searchable = plan.boundaries.is_empty()
             && !graph.hints.is_empty()
-            && effects.iter().all(|fx| fx.symbolic.is_empty()))
-        .then(|| {
+            && effects.iter().all(|fx| fx.symbolic.is_empty());
+        // The fixed schedule is copied only for a search that reuses it.
+        let (fixed, kept) = if searchable {
+            (fixed.clone(), Some(fixed))
+        } else {
+            (fixed, None)
+        };
+        let schedule = assemble(fixed, graph.edges.iter().chain(&graph.hints), ops, stage);
+        let relaxation = kept.map(|fixed| {
             // Owned only here: a plan the search cannot open copies nothing.
             let inputs = relax::Inputs {
                 edges: graph.edges.union(&graph.hints).cloned().collect(),
