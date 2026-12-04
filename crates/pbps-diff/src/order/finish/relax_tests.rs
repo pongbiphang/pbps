@@ -447,6 +447,41 @@ fn a_gap_remover_states_the_incarnation_the_builders_remover_states() {
 }
 
 #[test]
+fn the_writer_orders_of_one_pair_of_steps_give_way_together() {
+    // Both steps rewrite nine named objects, and a leg puts the second first.
+    // Each object orders the same two steps, so giving up any proper subset
+    // leaves the circle, and its subsets would spend the budget.
+    let provider = version(&module("app.provider"), Incarnation::Final);
+    let objects: Vec<ObjectKey> = "abcdefghj"
+        .chars()
+        .map(|last| module(&format!("app.object_{last}")))
+        .collect();
+    let writer = |fact: Lifetime, named: bool| {
+        let mut fx = stating([fact]);
+        for object in &objects {
+            fx.rewrites
+                .push(Resource::Object(object.clone(), Incarnation::Final));
+            if named {
+                fx.lifetimes.push(names(object));
+            }
+        }
+        fx
+    };
+    let steps = |named: bool| {
+        stated(vec![
+            ("a", writer(Lifetime::Needs(provider.clone()), named)),
+            ("b", writer(Lifetime::Starts(provider.clone()), false)),
+        ])
+    };
+    assert_eq!(
+        finish(&steps(true), &["a", "b"]).unwrap(),
+        views(&["b", "a"])
+    );
+    // No fact names the objects, so their ids stand.
+    refused_circle(finish(&steps(false), &["a", "b"]));
+}
+
+#[test]
 fn a_symbolic_writer_chain_is_never_relaxed() {
     let mut steps = three_writers(&module("app.provider"));
     // A requirement that is met adds no order, only the symbolic effect.

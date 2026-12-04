@@ -235,17 +235,27 @@ impl Relaxation {
         };
         let id = |at: usize| self.operations[at].id();
         let mut out: Vec<((OperationId, OperationId), Candidate)> = Vec::new();
+        // The writer orders of one pair of steps give way together, as pins
+        // with the same choices do: one alone leaves the others ordering the
+        // same two steps, and their subsets would spend the budget.
+        let mut between: BTreeMap<(usize, usize), Vec<Resource>> = BTreeMap::new();
         for edge in self.edges_of(candidate) {
             if let Because::WriteWrite(resource) = &edge.because
                 && self.items.chains.contains_key(resource)
                 && stands(&edge)
             {
-                let mut child = candidate.clone();
-                child
-                    .pairs
-                    .insert((resource.clone(), edge.before, edge.after));
-                out.push(((id(edge.before), id(edge.after)), child));
+                between
+                    .entry((edge.before, edge.after))
+                    .or_default()
+                    .push(resource.clone());
             }
+        }
+        for ((before, after), resources) in between {
+            let mut child = candidate.clone();
+            for resource in resources {
+                child.pairs.insert((resource, before, after));
+            }
+            out.push(((id(before), id(after)), child));
         }
         for (at, pin) in self.items.pins.iter().enumerate() {
             if self.leader[at] != at {
@@ -288,7 +298,11 @@ impl Queue {
     fn extend(&mut self, candidates: Vec<Candidate>) {
         for candidate in candidates {
             if self.seen.insert(candidate.clone()) {
-                let changes = candidate.pairs.len() + candidate.pins.len();
+                // A pair of steps is one change, however many resources
+                // order it.
+                let steps: BTreeSet<(usize, usize)> =
+                    candidate.pairs.iter().map(|&(_, b, a)| (b, a)).collect();
+                let changes = steps.len() + candidate.pins.len();
                 self.waiting.insert((changes, self.seen.len()), candidate);
             }
         }
