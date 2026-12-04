@@ -1392,6 +1392,14 @@ pub enum TableChange {
         before: Box<Table>,
         /// The table as declared.
         after: Box<Table>,
+        /// The order the database holds `before`'s parts in, which the rebuild
+        /// writes back (DEC-3291.1). A map's order is not it. No default: a
+        /// plan with none is not one that keeps an order.
+        layout: Box<crate::StoredLayout>,
+        /// The database holds statistics under `name`, which `DROP TABLE`
+        /// takes with it, so the rebuild gathers them again (DEC-3291.4). No
+        /// default, for the same reason.
+        statistics: bool,
     },
 }
 
@@ -4854,6 +4862,8 @@ mod tests {
             name: table.clone(),
             before: Box::default(),
             after: Box::default(),
+            layout: Box::default(),
+            statistics: false,
         });
         assert_eq!(rebuild.intrinsic_risks(), [RiskClass::TableRebuild].into());
         assert!(RiskClass::TableRebuild.is_gated());

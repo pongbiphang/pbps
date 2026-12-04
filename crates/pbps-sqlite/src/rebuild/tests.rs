@@ -1,10 +1,12 @@
 //! What a rebuild could not restate, asked of real SQLite databases.
 
 use pbps_db::sqlite::{Connection, OpenMode};
-use pbps_dialect::{NewKey, RebuildCheck, UniqueRule};
-use pbps_model::{ForeignKey, ObjectLocalName, ReferentialAction, TableName};
+use pbps_dialect::{NewKey, RebuildCheck, RebuildSequence, WrittenTable};
+use pbps_model::{
+    ForeignKey, ObjectLocalName, ReferentialAction, StoredKey, StoredLayout, TableName,
+};
 
-use super::{Object, Reason, Unrestatable, precheck, unrestatable};
+use super::{Object, Reason, Unrestatable, baseline, precheck, unrestatable};
 use crate::catalog::text::qualifies;
 use crate::tests::{Fresh, refusal};
 
@@ -378,11 +380,25 @@ fn mark() -> RebuildCheck {
     RebuildCheck {
         table: TableName::new("main", "t"),
         columns: vec!["a".into(), "b".into()],
-        indexes: Vec::new(),
+        layout: StoredLayout::default(),
+        statistics: false,
         key_changes: false,
-        foreign_keys: Vec::new(),
-        unique_rules: Vec::new(),
+        sequence: None,
         new_key: None,
+    }
+}
+
+/// [`mark`] with the order and the statistics the database made by `sql`
+/// holds, which is what a plan made from it carries.
+fn planned(sql: &str) -> RebuildCheck {
+    let mut db = database(&["PRAGMA foreign_keys = OFF; ", sql].concat());
+    let found = baseline(db.connection(), "t", "t")
+        .expect(sql)
+        .expect("the table is there");
+    RebuildCheck {
+        layout: found.layout,
+        statistics: found.statistics,
+        ..mark()
     }
 }
 
@@ -462,11 +478,9 @@ fn an_index_the_declarations_do_not_hold_is_refused_by_name() {
     lost(&sql, &mark(), "`extra`");
     // Negative: a listed one is written again, and a constraint's own index is
     // part of the table's text.
-    let mut listed = mark();
-    listed.indexes = vec!["Extra".into()];
-    assert_eq!(checked(&sql, &listed), Ok(()));
+    assert_eq!(checked(&sql, &planned(&sql)), Ok(()));
     let own = "CREATE TABLE t(a integer, b text, UNIQUE (b))";
-    assert_eq!(checked(own, &mark()), Ok(()));
+    assert_eq!(checked(own, &planned(own)), Ok(()));
 }
 
 #[test]
@@ -474,13 +488,14 @@ fn a_changing_key_that_another_table_references_without_a_column_is_refused() {
     let table = "CREATE TABLE t(a integer PRIMARY KEY, b text)";
     let implicit = [table, "; CREATE TABLE c(p REFERENCES T)"].concat();
     let named = [table, "; CREATE TABLE c(p REFERENCES t(a))"].concat();
-    let mut changes = mark();
+    let stands = planned(table);
+    let mut changes = stands.clone();
     changes.key_changes = true;
     lost(&implicit, &changes, "`c`");
     // Negative: a named column stays what it is, and a key that stays moves
     // nothing.
     assert_eq!(checked(&named, &changes), Ok(()));
-    assert_eq!(checked(&implicit, &mark()), Ok(()));
+    assert_eq!(checked(&implicit, &stands), Ok(()));
 }
 
 #[test]
@@ -518,17 +533,9 @@ fn written(
     (name.into(), key)
 }
 
-/// A mark for `t(a, b)` whose statements declare `keys`, in that order.
-fn keyed(keys: Vec<(ObjectLocalName, ForeignKey)>) -> RebuildCheck {
-    RebuildCheck {
-        foreign_keys: keys,
-        ..mark()
-    }
-}
-
-/// What the precheck of `t` relies on: SQLite takes the keys to one parent in
-/// the order of a child's text, and the child tables last made first. A library
-/// that changes either fails here.
+/// What a rebuild relies on: SQLite takes the keys to one parent in the order
+/// of a child's text, the child tables last made first, and a table's checks in
+/// the order of its text. A library that changes any of these fails here.
 #[test]
 fn sqlite_lets_the_order_of_keys_and_of_their_tables_decide_a_delete() {
     let allowed = |sql: &str| {
@@ -617,391 +624,622 @@ fn sqlite_lets_the_order_of_keys_and_of_their_tables_decide_a_delete() {
     ] {
         assert_eq!(hit(&schema), row, "{schema}");
     }
+
+    // Checks are asked in the order of the text, and the first to fail ends
+    // the row: `OR IGNORE` skips it, or a later check is never reached.
+    let ignored = |checks: &str| {
+        let mut db = database(&format!("CREATE TABLE t(a, {checks})"));
+        db.connection()
+            .execute_batch("INSERT OR IGNORE INTO t VALUES (-9223372036854775808)")
+            .is_ok()
+    };
+    assert!(ignored("CHECK (a > 0), CHECK (abs(a) > 0)"));
+    assert!(!ignored("CHECK (abs(a) > 0), CHECK (a > 0)"));
+}
+
+/// Two keys, two checks, two foreign keys and two indexes, each against the
+/// order of its name.
+const ORDERED: &str = "CREATE TABLE p(id INTEGER PRIMARY KEY); CREATE TABLE t(a integer, b text, \
+     CONSTRAINT u2 UNIQUE (b), CONSTRAINT u1 UNIQUE (a), \
+     CONSTRAINT c2 CHECK (a > 0), CONSTRAINT c1 CHECK (a < 9), \
+     CONSTRAINT f2 FOREIGN KEY (a) REFERENCES p(id), \
+     CONSTRAINT f1 FOREIGN KEY (a) REFERENCES p(id)); \
+     CREATE INDEX i2 ON t(a); CREATE INDEX i1 ON t(b)";
+
+fn locals(names: &[&str]) -> Vec<ObjectLocalName> {
+    names
+        .iter()
+        .map(|name| ObjectLocalName::new(*name))
+        .collect()
+}
+
+fn unique(name: &str) -> StoredKey {
+    StoredKey::Unique(name.into())
 }
 
 #[test]
-fn two_keys_of_the_table_that_would_be_declared_the_other_way_round_are_refused() {
-    use ReferentialAction::{Cascade, NoAction, Restrict, SetNull};
-    // The file declares the key on `a` first; the plan the key on `b`.
-    let stored = |first: &str, second: &str, rest: &str| {
-        format!(
-            "CREATE TABLE p(id INTEGER PRIMARY KEY); CREATE TABLE t(a integer, b text, \
-             FOREIGN KEY (a) REFERENCES p(id) {first}, \
-             FOREIGN KEY (b) REFERENCES p(id) {second}){rest}"
-        )
-    };
-    let swapped = |first: (ReferentialAction, ReferentialAction),
-                   second: (ReferentialAction, ReferentialAction)| {
-        keyed(vec![
-            written("by_b", &["b"], "p", &["id"], second.0, second.1),
-            written("on_a", &["a"], "p", &["id"], first.0, first.1),
-        ])
-    };
-    let named = "name them so that `on_a` sorts before `by_b`";
-    let cascade = "ON DELETE CASCADE";
-    let restrict = "ON DELETE RESTRICT";
-    let refused = swapped((Cascade, NoAction), (Restrict, NoAction));
-    lost(&stored(cascade, restrict, ""), &refused, named);
-    lost(
-        &stored("ON UPDATE CASCADE", "ON UPDATE SET NULL", ""),
-        &swapped((NoAction, Cascade), (NoAction, SetNull)),
-        named,
+fn the_order_read_is_the_texts_for_constraints_and_the_making_for_indexes() {
+    let read = planned(ORDERED).layout;
+    assert_eq!(
+        read,
+        StoredLayout {
+            keys: vec![unique("u2"), unique("u1")],
+            checks: locals(&["c2", "c1"]),
+            foreign_keys: locals(&["f2", "f1"]),
+            indexes: locals(&["i2", "i1"]),
+        }
     );
-    // The same action twice, with nothing following the table: its own
-    // constraints and rows can see the state between the two.
-    let nulls = "ON DELETE SET NULL";
-    let same = swapped((SetNull, NoAction), (SetNull, NoAction));
-    lost(&stored(nulls, nulls, ""), &same, named);
-    let cascades = swapped((Cascade, NoAction), (Cascade, NoAction));
-    lost(&stored(cascade, cascade, ""), &cascades, named);
-    // The order the file already has.
-    let kept = keyed(vec![
-        written("on_a", &["a"], "p", &["id"], Cascade, NoAction),
-        written("by_b", &["b"], "p", &["id"], Restrict, NoAction),
-    ]);
-    assert_eq!(checked(&stored(cascade, restrict, ""), &kept), Ok(()));
-    // A key that acts on nothing, and two that only refuse.
-    let idle = swapped((Cascade, NoAction), (NoAction, NoAction));
-    assert_eq!(checked(&stored(cascade, "", ""), &idle), Ok(()));
-    let idle_first = swapped((NoAction, NoAction), (Cascade, NoAction));
-    assert_eq!(checked(&stored("", cascade, ""), &idle_first), Ok(()));
-    let both = swapped((Restrict, NoAction), (Restrict, NoAction));
-    let follower = "; CREATE TABLE z(a REFERENCES t(a))";
-    let stored_both = stored(restrict, restrict, follower);
-    assert_eq!(checked(&stored_both, &both), Ok(()));
-    // A key the plan changes is not one it keeps.
-    let changed = swapped((SetNull, NoAction), (Restrict, NoAction));
-    assert_eq!(checked(&stored(cascade, restrict, ""), &changed), Ok(()));
+    // A column's own constraints stand before the table's, whatever their kind,
+    // and an index made again is the newest.
+    let mixed = "CREATE TABLE t(a integer CONSTRAINT own UNIQUE, b text PRIMARY KEY, \
+                 CONSTRAINT last_ UNIQUE (b, a)); CREATE INDEX i ON t(a); \
+                 CREATE INDEX j ON t(b); DROP INDEX i; CREATE INDEX i ON t(a)";
+    let read = planned(mixed).layout;
+    assert_eq!(
+        read.keys,
+        [unique("own"), StoredKey::Primary, unique("last_")]
+    );
+    assert_eq!(read.indexes, locals(&["j", "i"]));
+}
+
+/// The names are the reader's, which are the ones a plan's `before` holds.
+#[test]
+fn a_constraint_with_no_name_is_listed_under_the_readers_and_a_left_out_one_is_not() {
+    let mut db = database("CREATE TABLE t(a integer, b text, UNIQUE (b), CHECK (a > 0))");
+    let read = baseline(db.connection(), "t", "t")
+        .expect("reads")
+        .expect("there");
+    let pulled = crate::catalog::introspect(db.connection()).expect("reads");
+    let table = &pulled.schema.tables[&TableName::new("main", "t")];
+    assert_eq!(read.layout.fits(table), Ok(()));
+    assert!(
+        read.layout.checks[0]
+            .raw()
+            .starts_with("__pbps_unnamed_check_")
+    );
+
+    let left = "CREATE TABLE t(a integer, b text COLLATE NOCASE UNIQUE)";
+    assert_eq!(planned(left).layout, StoredLayout::default());
+}
+
+/// Absent, empty and unreadable are three answers.
+#[test]
+fn no_table_has_no_order_and_one_that_is_not_read_is_an_error() {
+    let mut db = database(PLAIN);
+    assert_eq!(baseline(db.connection(), "u", "u").expect("reads"), None);
+    let bare = baseline(db.connection(), "T", "t")
+        .expect("reads")
+        .expect("there");
+    assert_eq!(bare.layout, StoredLayout::default());
+    assert!(!bare.statistics);
+    // Two constraints of one name: the reader refuses the table.
+    let mut db =
+        database("CREATE TABLE t(a, CONSTRAINT c CHECK (a > 0), CONSTRAINT c CHECK (a < 9))");
+    let error = baseline(db.connection(), "t", "t").expect_err("unread");
+    assert!(error.to_string().contains("cannot be read"), "{error}");
 }
 
 #[test]
-fn a_composite_pair_is_refused_and_keys_to_different_parents_pass_in_any_order() {
-    use ReferentialAction::{Cascade, NoAction, Restrict};
-    let composite = "CREATE TABLE p(x, y, PRIMARY KEY (x, y)); CREATE TABLE t(a integer, b text, \
-                     FOREIGN KEY (a, b) REFERENCES p(x, y) ON DELETE CASCADE, \
-                     FOREIGN KEY (b, a) REFERENCES p(x, y) ON DELETE RESTRICT)";
-    let other_way = keyed(vec![
-        written("k1", &["b", "a"], "p", &["x", "y"], Restrict, NoAction),
-        written("k2", &["a", "b"], "P", &["X", "y"], Cascade, NoAction),
-    ]);
-    lost(composite, &other_way, "the other order");
-    let apart = "CREATE TABLE p(id INTEGER PRIMARY KEY); CREATE TABLE q(id INTEGER PRIMARY KEY); \
-                 CREATE TABLE t(a integer, b text, \
-                 FOREIGN KEY (a) REFERENCES p(id) ON DELETE CASCADE, \
-                 FOREIGN KEY (b) REFERENCES q(id) ON DELETE RESTRICT)";
-    let swapped = keyed(vec![
-        written("k1", &["b"], "q", &["id"], Restrict, NoAction),
-        written("k2", &["a"], "p", &["id"], Cascade, NoAction),
-    ]);
-    assert_eq!(checked(apart, &swapped), Ok(()));
+fn an_order_that_moved_since_the_plan_is_refused_by_kind() {
+    let plan = planned(ORDERED);
+    assert_eq!(checked(ORDERED, &plan), Ok(()));
+    for (from, to, what) in [
+        (
+            "CONSTRAINT u2 UNIQUE (b), CONSTRAINT u1 UNIQUE (a)",
+            "CONSTRAINT u1 UNIQUE (a), CONSTRAINT u2 UNIQUE (b)",
+            "its keys",
+        ),
+        (
+            "CONSTRAINT c2 CHECK (a > 0), CONSTRAINT c1 CHECK (a < 9)",
+            "CONSTRAINT c1 CHECK (a < 9), CONSTRAINT c2 CHECK (a > 0)",
+            "its checks",
+        ),
+        (
+            "CONSTRAINT f2 FOREIGN KEY (a) REFERENCES p(id), \
+          CONSTRAINT f1 FOREIGN KEY (a) REFERENCES p(id)",
+            "CONSTRAINT f1 FOREIGN KEY (a) REFERENCES p(id), \
+          CONSTRAINT f2 FOREIGN KEY (a) REFERENCES p(id)",
+            "its foreign keys",
+        ),
+        (
+            "CREATE INDEX i2 ON t(a); CREATE INDEX i1 ON t(b)",
+            "CREATE INDEX i1 ON t(b); CREATE INDEX i2 ON t(a)",
+            "its indexes",
+        ),
+    ] {
+        let moved = ORDERED.replace(from, to);
+        assert_ne!(moved, ORDERED);
+        let said = checked(&moved, &plan).expect_err(what);
+        assert!(said.contains(what) && said.contains("plan again"), "{said}");
+    }
+    let swapped = ORDERED.replace(
+        "CONSTRAINT u2 UNIQUE (b), CONSTRAINT u1 UNIQUE (a)",
+        "CONSTRAINT u1 UNIQUE (a), CONSTRAINT u2 UNIQUE (b)",
+    );
+    let said = checked(&swapped, &plan).expect_err("moved");
+    assert!(
+        said.contains("are (`u1`, `u2`) and the plan was made for (`u2`, `u1`)"),
+        "{said}"
+    );
 }
 
+const ANALYZED: &str = "CREATE TABLE t(a integer, b text); CREATE INDEX i ON t(a); \
+     INSERT INTO t VALUES (1, 'x'), (2, 'y'); ANALYZE";
+
 #[test]
-fn a_newer_table_with_a_key_to_the_same_parent_is_refused_where_the_order_shows() {
+fn statistics_gained_or_lost_since_the_plan_are_refused() {
+    let with = planned(ANALYZED);
+    assert!(with.statistics);
+    assert_eq!(checked(ANALYZED, &with), Ok(()));
+    let never = ANALYZED.replace("; ANALYZE", "");
+    let without = planned(&never);
+    assert!(!without.statistics);
+    assert_eq!(checked(&never, &without), Ok(()));
+    let said = checked(ANALYZED, &without).expect_err("gained");
+    assert!(said.contains("has statistics and had none"), "{said}");
+    let said = checked(&never, &with).expect_err("lost");
+    assert!(said.contains("has no statistics and had some"), "{said}");
+    // Emptied of this table's rows, with the statistics table still there.
+    let cleared = [ANALYZED, "; DELETE FROM sqlite_stat1"].concat();
+    assert_eq!(checked(&cleared, &without), Ok(()));
+    // Another table's are not this one's.
+    let other = [
+        &never,
+        "; CREATE TABLE u(a); INSERT INTO u VALUES (1); ANALYZE u",
+    ]
+    .concat();
+    assert_eq!(checked(&other, &without), Ok(()));
+}
+
+/// `DROP TABLE` and `ANALYZE` take the rows of the exact spelling, so those are
+/// what a rebuild loses (DEC-3291.4).
+#[test]
+fn statistics_are_asked_under_the_exact_name_the_table_has_when_the_rebuild_runs() {
+    // Left under another case of the name: not lost with the table.
+    let cased = [
+        ANALYZED,
+        "; ALTER TABLE t RENAME TO between_; ALTER TABLE between_ RENAME TO T",
+    ]
+    .concat();
+    let mut db = database(&cased);
+    let asked = |db: &mut Fresh, runs_as: &str| {
+        baseline(db.connection(), "t", runs_as)
+            .expect("reads")
+            .expect("there")
+            .statistics
+    };
+    assert!(!asked(&mut db, "T"));
+    assert!(asked(&mut db, "t"));
+    // A table the plan renames is asked about under its new name: what stands
+    // under the old one is orphaned by the rename, not by the rebuild.
+    let mut db = database(ANALYZED);
+    assert!(!asked(&mut db, "u"));
+    // The precheck asks under the name as the database stores it, `T`,
+    // whatever case the plan names the table in.
+    let mut check = planned(&cased);
+    check.statistics = false;
+    assert_eq!(checked(&cased, &check), Ok(()));
+    check.statistics = true;
+    lost(&cased, &check, "has no statistics and had some");
+}
+
+/// A mark for `t` as the database made by `sql` holds it, whose plan rebuilds
+/// the tables of `rebuilds`, in that order, each with those keys, and drops
+/// `drops`.
+fn sequenced(
+    sql: &str,
+    rebuilds: Vec<(&str, Vec<(ObjectLocalName, ForeignKey)>)>,
+    drops: &[&str],
+) -> RebuildCheck {
+    let mut check = planned(sql);
+    check.sequence = Some(RebuildSequence {
+        rebuilds: rebuilds
+            .into_iter()
+            .map(|(table, foreign_keys)| WrittenTable {
+                table: TableName::new("main", table),
+                foreign_keys,
+            })
+            .collect(),
+        creates: Vec::new(),
+        drops: drops
+            .iter()
+            .map(|table| TableName::new("main", *table))
+            .collect(),
+        trigger_drops: Vec::new(),
+        trigger_tables: Vec::new(),
+    });
+    check
+}
+
+/// `on_a`, `t`'s one key to `p`.
+fn mine() -> Vec<(ObjectLocalName, ForeignKey)> {
     use ReferentialAction::{Cascade, NoAction};
-    let parent = "CREATE TABLE p(id INTEGER PRIMARY KEY); ";
-    let mine = "CREATE TABLE t(a integer REFERENCES p(id) ON DELETE CASCADE, b text, UNIQUE (a)); ";
-    let check = keyed(vec![written("k", &["a"], "p", &["id"], Cascade, NoAction)]);
-    let linked = "CREATE TABLE y(p REFERENCES p(id) ON DELETE RESTRICT, \
-                  t REFERENCES t(a) ON DELETE CASCADE); ";
-    let newer = "`y` was made after this table";
-    lost(&[parent, mine, linked].concat(), &check, newer);
-    // Two that act the same, with a table that follows both.
+    vec![written("k", &["a"], "p", &["id"], Cascade, NoAction)]
+}
+
+const PARENT: &str = "CREATE TABLE p(id INTEGER PRIMARY KEY); ";
+const MINE: &str =
+    "CREATE TABLE t(a integer REFERENCES p(id) ON DELETE CASCADE, b text, UNIQUE (a)); ";
+/// A child of `p` that also follows `t`, so their order shows.
+const LINKED: &str = "CREATE TABLE y(p REFERENCES p(id) ON DELETE RESTRICT, \
+     t REFERENCES t(a) ON DELETE CASCADE); ";
+
+#[test]
+fn a_newer_connected_child_of_the_same_parent_is_refused_naming_both_and_why() {
+    let sql = [PARENT, MINE, LINKED].concat();
+    let check = sequenced(&sql, vec![("t", mine())], &[]);
+    let said = checked(&sql, &check).expect_err("reordered");
+    for words in [
+        "`main.t` and `main.y` both have foreign keys to `p`",
+        "`y` was made after `t`",
+        "would change which of the two is newer",
+        "does not rebuild other tables",
+        "nothing was changed",
+    ] {
+        assert!(said.contains(words), "{words}: {said}");
+    }
+    // Two that act the same, with a table that follows both, or a trigger.
     let cascades = "CREATE TABLE y(p INTEGER PRIMARY KEY REFERENCES p(id) ON DELETE CASCADE); ";
     let follows = "CREATE TABLE z(t REFERENCES t(a), y REFERENCES y(p))";
-    lost(&[parent, mine, cascades, follows].concat(), &check, newer);
+    let sql = [PARENT, MINE, cascades, follows].concat();
+    let check = sequenced(&sql, vec![("t", mine())], &[]);
+    lost(&sql, &check, "`y` was made after `t`");
     let trigger = "CREATE TRIGGER carries AFTER DELETE ON y BEGIN SELECT 1; END";
-    lost(&[parent, mine, cascades, trigger].concat(), &check, newer);
-    // With nothing between the two tables their order does not show.
-    let apart = "CREATE TABLE y(p REFERENCES p(id) ON DELETE RESTRICT)";
-    assert_eq!(checked(&[parent, mine, apart].concat(), &check), Ok(()));
+    let sql = [PARENT, MINE, cascades, trigger].concat();
+    let check = sequenced(&sql, vec![("t", mine())], &[]);
+    lost(&sql, &check, "`y` was made after `t`");
+}
+
+#[test]
+fn an_order_that_cannot_show_or_does_not_change_passes() {
+    let passes =
+        |sql: String, check: RebuildCheck| assert_eq!(checked(&sql, &check), Ok(()), "{sql}");
+    let on_t = |sql: &str| sequenced(sql, vec![("t", mine())], &[]);
+    // Nothing between the two tables.
+    let apart = [
+        PARENT,
+        MINE,
+        "CREATE TABLE y(p REFERENCES p(id) ON DELETE RESTRICT)",
+    ]
+    .concat();
+    passes(apart.clone(), on_t(&apart));
     // The other made before stays before.
-    let older = [parent, linked, mine].concat();
-    let older = ["PRAGMA foreign_keys = OFF; ", &older].concat();
-    assert_eq!(checked(&older, &check), Ok(()));
+    let older = [PARENT, LINKED, MINE].concat();
+    passes(older.clone(), on_t(&older));
+    // A key that acts on nothing.
+    let idle = [
+        PARENT,
+        MINE,
+        "CREATE TABLE y(p REFERENCES p(id), t REFERENCES t(a))",
+    ]
+    .concat();
+    passes(idle.clone(), on_t(&idle));
     // A key to another parent.
     let elsewhere = "CREATE TABLE q(id INTEGER PRIMARY KEY); \
                      CREATE TABLE y(q REFERENCES q(id) ON DELETE RESTRICT, t REFERENCES t(a))";
-    assert_eq!(checked(&[parent, mine, elsewhere].concat(), &check), Ok(()));
+    let elsewhere = [PARENT, MINE, elsewhere].concat();
+    passes(elsewhere.clone(), on_t(&elsewhere));
+    // The plan keeps no key of `t` to the parent.
+    let linked = [PARENT, MINE, LINKED].concat();
+    passes(
+        linked.clone(),
+        sequenced(&linked, vec![("t", Vec::new())], &[]),
+    );
+    // The newer table goes: it has no order to keep.
+    passes(
+        linked.clone(),
+        sequenced(&linked, vec![("t", mine())], &["Y"]),
+    );
+    // A later rebuild of the plan asks nothing.
+    passes(linked.clone(), planned(&linked));
 }
 
+/// Asked of the order the last rebuild leaves, not of each rebuild alone.
 #[test]
-fn keys_of_one_definition_are_each_matched_to_their_own_and_a_rename_is_still_kept() {
+fn connected_tables_rebuilt_in_the_order_they_were_made_pass_and_in_the_other_are_refused() {
     use ReferentialAction::{Cascade, NoAction, Restrict};
-    // `a` and `c` are one definition; named or not, the file holds three keys.
-    let stored = |a: &str, b: &str, c: &str| {
-        format!(
-            "CREATE TABLE p(id INTEGER PRIMARY KEY); CREATE TABLE t(a integer, b text, \
-             {a} FOREIGN KEY (a) REFERENCES p(id) ON DELETE CASCADE, \
-             {b} FOREIGN KEY (b) REFERENCES p(id) ON DELETE RESTRICT, \
-             {c} FOREIGN KEY (a) REFERENCES p(id) ON DELETE CASCADE)"
-        )
-    };
-    let named = stored("CONSTRAINT a", "CONSTRAINT b", "CONSTRAINT c");
-    let on_a = |name| written(name, &["a"], "p", &["id"], Cascade, NoAction);
-    let on_b = |name| written(name, &["b"], "p", &["id"], Restrict, NoAction);
-    let as_they_stand = keyed(vec![on_a("a"), on_b("b"), on_a("c")]);
-    assert_eq!(checked(&named, &as_they_stand), Ok(()));
-    assert_eq!(checked(&stored("", "", ""), &as_they_stand), Ok(()));
-    let swapped = keyed(vec![on_a("a"), on_a("c"), on_b("b")]);
-    lost(&named, &swapped, "the other order");
-    // New names, in the other order: the keys are the ones that stood.
-    let renamed = keyed(vec![on_b("x"), on_a("y"), on_a("z")]);
-    lost(&named, &renamed, "the other order");
-    // Two of one definition exchanged do what they did.
-    let two = "CREATE TABLE p(id INTEGER PRIMARY KEY); CREATE TABLE t(a integer, b text, \
-               CONSTRAINT y FOREIGN KEY (a) REFERENCES p(id) ON DELETE CASCADE, \
-               CONSTRAINT x FOREIGN KEY (a) REFERENCES p(id) ON DELETE CASCADE)";
-    assert_eq!(checked(two, &keyed(vec![on_a("x"), on_a("y")])), Ok(()));
-}
-
-/// A unique constraint, or with no name the primary key, as a mark lists it.
-fn over(name: Option<&str>, columns: &[&str]) -> UniqueRule {
-    UniqueRule::Constraint {
-        name: name.map(ObjectLocalName::new),
-        columns: columns.iter().map(|c| (*c).into()).collect(),
-    }
-}
-
-/// A unique index as a mark lists it, standing under `stands_as`.
-fn unique_index(name: &str, stands_as: &[&str]) -> UniqueRule {
-    UniqueRule::Index {
-        name: ObjectLocalName::new(name),
-        stands_as: stands_as.iter().map(|n| ObjectLocalName::new(*n)).collect(),
-    }
-}
-
-/// A mark that makes `rules`, in that order, for a database with the indexes
-/// `indexes`.
-fn ruled(indexes: &[&str], rules: Vec<UniqueRule>) -> RebuildCheck {
-    RebuildCheck {
-        indexes: indexes.iter().map(|n| ObjectLocalName::new(*n)).collect(),
-        unique_rules: rules,
-        ..mark()
-    }
-}
-
-#[test]
-fn unique_indexes_that_would_be_made_the_other_way_round_are_refused() {
-    let stored = |first: &str, second: &str| {
-        let index = |name: &str| match name {
-            "z" => "CREATE UNIQUE INDEX z ON t(a)",
-            _ => "CREATE UNIQUE INDEX y ON t(b) WHERE b IS NOT 'x'",
-        };
-        format!("{PLAIN}; {}; {}", index(first), index(second))
-    };
-    let by_name = ruled(
-        &["y", "z"],
-        vec![unique_index("y", &["y"]), unique_index("z", &["z"])],
-    );
-    lost(
-        &stored("z", "y"),
-        &by_name,
-        "the index `z` was made before the index `y`",
-    );
-    lost(
-        &stored("z", "y"),
-        &by_name,
-        "name them so that `z` sorts before `y`",
-    );
-    assert_eq!(checked(&stored("y", "z"), &by_name), Ok(()));
-    // A rename keeps what the index does.
-    let renamed = ruled(
-        &["y", "z"],
-        vec![unique_index("m", &["y"]), unique_index("z", &["z"])],
-    );
-    lost(&stored("z", "y"), &renamed, "so that `z` sorts before `m`");
-    // One the plan changes has no order to keep.
-    let changed = ruled(
-        &["y", "z"],
-        vec![unique_index("y", &[]), unique_index("z", &["z"])],
-    );
-    assert_eq!(checked(&stored("z", "y"), &changed), Ok(()));
-    // Two of one definition are each matched to their own, in order.
-    let twins = format!(
-        "{PLAIN}; CREATE UNIQUE INDEX a ON t(a); CREATE UNIQUE INDEX b ON t(b); \
-         CREATE UNIQUE INDEX c ON t(a)"
-    );
-    let as_made = ruled(
-        &["a", "b", "c"],
+    let theirs = || {
         vec![
-            unique_index("a", &["a", "c"]),
-            unique_index("b", &["b"]),
-            unique_index("c", &["a", "c"]),
-        ],
-    );
-    assert_eq!(checked(&twins, &as_made), Ok(()));
-    // Nor does one that is not unique: only the planner chooses by it.
-    let plain = format!("{PLAIN}; CREATE INDEX z ON t(a); CREATE UNIQUE INDEX y ON t(b)");
-    let one = ruled(&["y", "z"], vec![unique_index("y", &["y"])]);
-    assert_eq!(checked(&plain, &one), Ok(()));
-}
-
-#[test]
-fn constraints_that_would_be_made_the_other_way_round_are_refused() {
-    let stored = |rules: &str| format!("CREATE TABLE t(a integer, b text, {rules})");
-    let ab = ruled(
-        &[],
-        vec![over(Some("ua"), &["a"]), over(Some("ub"), &["b"])],
-    );
-    lost(
-        &stored("UNIQUE(b), UNIQUE(a)"),
-        &ab,
-        "the key over (b) was made before the key over (a)",
-    );
-    lost(
-        &stored("UNIQUE(b), UNIQUE(a)"),
-        &ab,
-        "name them so that `ub` sorts before `ua`",
-    );
-    assert_eq!(checked(&stored("UNIQUE(a), UNIQUE(b)"), &ab), Ok(()));
-    // Over other columns, it is not the one that stood.
-    let wider = ruled(
-        &[],
-        vec![over(Some("ua"), &["a"]), over(Some("ub"), &["b", "a"])],
-    );
-    assert_eq!(checked(&stored("UNIQUE(b), UNIQUE(a)"), &wider), Ok(()));
-    // A repeat takes no index: SQLite keeps the first.
-    let repeated = ruled(
-        &[],
-        vec![
-            over(Some("u1"), &["a"]),
-            over(Some("u2"), &["b"]),
-            over(Some("u3"), &["a"]),
-        ],
-    );
-    let twice = stored("UNIQUE(a), UNIQUE(b), UNIQUE(a)");
-    assert_eq!(checked(&twice, &repeated), Ok(()));
-
-    // The primary key is written first, whatever it is called.
-    let keyed = ruled(&[], vec![over(None, &["b"]), over(Some("ua"), &["a"])]);
-    lost(
-        &stored("UNIQUE(a), PRIMARY KEY(b)"),
-        &keyed,
-        "writes the primary key first, and cannot keep that order yet",
-    );
-    assert_eq!(
-        checked(&stored("PRIMARY KEY(b), UNIQUE(a)"), &keyed),
-        Ok(())
-    );
-
-    // Every constraint is older than every index, before and after.
-    let beside = format!("{}; CREATE UNIQUE INDEX i ON t(a)", stored("UNIQUE(b)"));
-    // The added constraint over `a` is not the index over `a`.
-    let added = ruled(
-        &["i"],
-        vec![
-            over(Some("ua"), &["a"]),
-            over(Some("ub"), &["b"]),
-            unique_index("i", &["i"]),
-        ],
-    );
-    assert_eq!(checked(&beside, &added), Ok(()));
-}
-
-#[test]
-fn a_standing_item_goes_by_name_and_definition_then_by_definition_from_the_last_made() {
-    let at = |stored: &[(Option<&str>, char)], written: &[(&str, char)]| {
-        super::matched(stored, written, |s, w| s.0 == Some(w.0), |s, w| s.1 == w.1)
+            written("p", &["p"], "p", &["id"], Restrict, NoAction),
+            written("t", &["t"], "t", &["a"], Cascade, NoAction),
+        ]
     };
-    let (z, a, b) = ((Some("z"), 'x'), (Some("a"), 'y'), (Some("b"), 'x'));
-    let written = [("a", 'y'), ("b", 'x')];
-    // A survivor keeps its own, whether the dropped twin is older or newer.
-    assert_eq!(at(&[z, a, b], &written), [None, Some(0), Some(1)]);
-    assert_eq!(at(&[b, a, z], &written), [Some(1), Some(0), None]);
-    // Of twins both renamed, the one made last keeps the place.
-    assert_eq!(at(&[z, b], &[("w", 'x')]), [None, Some(0)]);
-    let unnamed = (None, 'x');
-    assert_eq!(
-        at(&[unnamed, unnamed], &[("u", 'x'), ("v", 'x')]),
-        [Some(0), Some(1)]
+    let sql = [PARENT, MINE, LINKED].concat();
+    let made = sequenced(&sql, vec![("t", mine()), ("y", theirs())], &[]);
+    assert_eq!(checked(&sql, &made), Ok(()));
+    let other = sequenced(&sql, vec![("y", theirs()), ("t", mine())], &[]);
+    lost(&sql, &other, "`y` was made after `t`");
+    let missing = sequenced(&sql, vec![("t", mine()), ("gone", Vec::new())], &[]);
+    lost(
+        &sql,
+        &missing,
+        "`main.gone`, which the database does not hold",
     );
-    // A survivor is taken before a rename of its definition.
-    assert_eq!(at(&[b, z], &[("b", 'x'), ("n", 'x')]), [Some(0), Some(1)]);
-    // The same name over another definition is another thing.
-    assert_eq!(at(&[a], &[("a", 'x')]), [None]);
-    assert_eq!(at(&[b, a], &[("b", 'y'), ("a", 'x')]), [Some(1), Some(0)]);
-    assert_eq!(at(&[a], &[]), [None]);
 }
 
-/// On a database file, as the commands ask it.
-fn on_file(sql: &str, check: &RebuildCheck) -> Result<(), String> {
-    let mut db = Fresh::file();
-    db.connection()
-        .execute_batch(&["PRAGMA foreign_keys = OFF; ", sql].concat())
-        .expect(sql);
-    precheck(db.connection(), check).map_err(|error| error.to_string())
-}
-
-#[test]
-fn a_dropped_index_does_not_take_the_place_of_a_surviving_twin() {
-    // `z` and `b` are over one column, `c` over another.
-    let made = |names: [&str; 3]| {
-        let index = |name: &str| {
-            let column = if name == "c" { "b" } else { "a" };
-            format!("CREATE UNIQUE INDEX {name} ON t({column})")
-        };
-        let [first, second, third] = names.map(index);
-        format!("{PLAIN}; {first}; {second}; {third}")
-    };
-    // `z` is dropped.
-    let without_z = ruled(
-        &["z", "c", "b"],
-        vec![unique_index("b", &["z", "b"]), unique_index("c", &["c"])],
-    );
-    let said = on_file(&made(["z", "c", "b"]), &without_z).expect_err("reordered");
-    assert!(
-        said.contains("the index `c` was made before the index `b`"),
-        "{said}"
-    );
-    // With the dropped one the newer, the two that stay keep their order.
-    assert_eq!(on_file(&made(["b", "c", "z"]), &without_z), Ok(()));
-
-    // Both of one definition renamed: the one made last holds the place.
-    let one = |name: &str| unique_index(name, &["z", "b"]);
-    let c = || unique_index("c", &["c"]);
-    let after = ruled(&["z", "c", "b"], vec![c(), one("w")]);
-    assert_eq!(on_file(&made(["z", "c", "b"]), &after), Ok(()));
-    let before = ruled(&["z", "c", "b"], vec![one("a_w"), c()]);
-    let said = on_file(&made(["z", "c", "b"]), &before).expect_err("reordered");
-    assert!(said.contains("was made before"), "{said}");
-
-    // Two of one definition whose names change places show no order.
-    let twins = format!("{PLAIN}; CREATE UNIQUE INDEX b ON t(a); CREATE UNIQUE INDEX a ON t(a)");
-    let both = |name: &str| unique_index(name, &["a", "b"]);
-    let as_named = ruled(&["a", "b"], vec![both("a"), both("b")]);
-    assert_eq!(on_file(&twins, &as_named), Ok(()));
-}
-
-#[test]
-fn a_dropped_key_does_not_take_the_place_of_a_surviving_twin() {
+/// `y`'s key to `p`, and the one by which it follows `t`.
+fn theirs(follows_t: bool) -> Vec<(ObjectLocalName, ForeignKey)> {
     use ReferentialAction::{Cascade, NoAction, Restrict};
-    // `z` and `b` are one definition, `a` another to the same parent.
-    let made = |names: [&str; 3]| {
-        let key = |name: &str| {
-            let (column, action) = match name {
-                "a" => ("b", "RESTRICT"),
-                _ => ("a", "CASCADE"),
-            };
-            format!("CONSTRAINT {name} FOREIGN KEY ({column}) REFERENCES p(id) ON DELETE {action}")
-        };
-        let [first, second, third] = names.map(key);
-        format!(
-            "CREATE TABLE p(id INTEGER PRIMARY KEY); \
-             CREATE TABLE t(a integer, b text, {first}, {second}, {third})"
-        )
+    let mut keys = vec![written("p", &["p"], "p", &["id"], Restrict, NoAction)];
+    if follows_t {
+        keys.push(written("t", &["t"], "t", &["a"], Cascade, NoAction));
+    }
+    keys
+}
+
+/// A delete on `p` can then go through `t` into `y` before `y` restricts it,
+/// though nothing connected the two when the plan was made (DEC-3291.3).
+#[test]
+fn a_path_the_plans_rebuilds_add_between_two_children_is_a_path() {
+    let apart = "CREATE TABLE y(p REFERENCES p(id) ON DELETE RESTRICT, t integer)";
+    let sql = [PARENT, MINE, apart].concat();
+    let rebuilds = |follows_t| vec![("y", theirs(follows_t)), ("t", mine())];
+    let added = sequenced(&sql, rebuilds(true), &[]);
+    lost(&sql, &added, "`y` was made after `t`");
+    let without = sequenced(&sql, rebuilds(false), &[]);
+    assert_eq!(checked(&sql, &without), Ok(()));
+}
+
+/// Nothing is left to show the order, so changing it changes nothing.
+#[test]
+fn a_path_the_plan_takes_away_between_two_children_is_no_path() {
+    // By a rebuild that writes the table without the key.
+    let sql = [PARENT, MINE, LINKED].concat();
+    let rebuilds = |follows_t| vec![("y", theirs(follows_t)), ("t", mine())];
+    let removed = sequenced(&sql, rebuilds(false), &[]);
+    assert_eq!(checked(&sql, &removed), Ok(()));
+    let kept = sequenced(&sql, rebuilds(true), &[]);
+    lost(&sql, &kept, "`y` was made after `t`");
+    // By dropping the third table that followed both.
+    let sql = [
+        PARENT,
+        MINE,
+        "CREATE TABLE y(p INTEGER PRIMARY KEY REFERENCES p(id) ON DELETE CASCADE); \
+         CREATE TABLE z(t REFERENCES t(a), y REFERENCES y(p))",
+    ]
+    .concat();
+    let dropped = sequenced(&sql, vec![("t", mine())], &["z"]);
+    assert_eq!(checked(&sql, &dropped), Ok(()));
+    let stays = sequenced(&sql, vec![("t", mine())], &[]);
+    lost(&sql, &stays, "`y` was made after `t`");
+}
+
+/// The plan makes the table after the rebuilds, so it is in no compared pair,
+/// and it is there to show their order once the plan is done.
+#[test]
+fn a_created_table_that_follows_both_children_connects_them() {
+    use ReferentialAction::{Cascade, NoAction};
+    let apart = "CREATE TABLE y(p INTEGER PRIMARY KEY REFERENCES p(id) ON DELETE CASCADE)";
+    let sql = [PARENT, MINE, apart].concat();
+    let creating = |keys: Vec<(ObjectLocalName, ForeignKey)>| {
+        let mut check = sequenced(&sql, vec![("t", mine())], &[]);
+        check.sequence.as_mut().expect("carried").creates = vec![WrittenTable {
+            table: TableName::new("main", "z"),
+            foreign_keys: keys,
+        }];
+        check
     };
-    // `z` is dropped, and the two that stay are written by name.
-    let without_z = keyed(vec![
-        written("a", &["b"], "p", &["id"], Restrict, NoAction),
-        written("b", &["a"], "p", &["id"], Cascade, NoAction),
-    ]);
-    assert_eq!(on_file(&made(["z", "a", "b"]), &without_z), Ok(()));
-    // The dropped one declared last, and the two that stay in the written order.
-    assert_eq!(on_file(&made(["a", "b", "z"]), &without_z), Ok(()));
+    let to_t = written("t", &["t"], "t", &["a"], Cascade, NoAction);
+    let to_y = written("y", &["y"], "y", &["p"], Cascade, NoAction);
     lost(
-        &made(["b", "a", "z"]),
-        &without_z,
-        "the foreign keys `b` and `a`",
+        &sql,
+        &creating(vec![to_t.clone(), to_y.clone()]),
+        "`y` was made after `t`",
+    );
+    for one in [to_t, to_y] {
+        assert_eq!(checked(&sql, &creating(vec![one])), Ok(()));
+    }
+}
+
+/// `y`'s rebuild keeps its key to `t` and writes its key to `p` with these
+/// actions, and `t`, the older, is rebuilt after it.
+fn rewritten(
+    sql: &str,
+    on_delete: ReferentialAction,
+    on_update: ReferentialAction,
+) -> RebuildCheck {
+    use ReferentialAction::Cascade;
+    let theirs = vec![
+        written("p", &["p"], "p", &["id"], on_delete, on_update),
+        written("t", &["t"], "t", &["a"], Cascade, Cascade),
+    ];
+    let mine = vec![written("k", &["a"], "p", &["id"], Cascade, Cascade)];
+    sequenced(sql, vec![("y", theirs), ("t", mine)], &[])
+}
+
+/// `t` and `y`, where `t` does `mine` and `y` does `theirs` on `p`, and `y`
+/// follows `t`.
+fn reacting(mine: &str, theirs: &str) -> String {
+    [
+        PARENT,
+        "CREATE TABLE t(a integer REFERENCES p(id) ",
+        mine,
+        ", b text, UNIQUE (a)); CREATE TABLE y(p REFERENCES p(id) ",
+        theirs,
+        ", t REFERENCES t(a) ON DELETE CASCADE ON UPDATE CASCADE)",
+    ]
+    .concat()
+}
+
+/// What a delete does stands while only the key's update action is edited, and
+/// the other way round.
+#[test]
+fn an_edit_of_one_events_action_leaves_the_key_in_the_others_order_question() {
+    use ReferentialAction::{Cascade, NoAction, Restrict};
+    let sql = reacting("ON DELETE CASCADE", "ON DELETE RESTRICT");
+    let update_edited = rewritten(&sql, Restrict, Cascade);
+    lost(&sql, &update_edited, "`y` was made after `t`");
+    let sql = reacting("ON UPDATE CASCADE", "ON UPDATE RESTRICT");
+    let delete_edited = rewritten(&sql, Cascade, Restrict);
+    lost(&sql, &delete_edited, "`y` was made after `t`");
+    // `t`'s update action is edited here too, and `t`'s delete stands.
+    let sql = reacting("ON DELETE CASCADE", "ON DELETE RESTRICT");
+    lost(
+        &sql,
+        &rewritten(&sql, Restrict, NoAction),
+        "`y` was made after `t`",
+    );
+}
+
+#[test]
+fn a_key_whose_action_on_an_event_is_edited_has_no_order_for_that_event() {
+    use ReferentialAction::{Cascade, NoAction, Restrict};
+    let passes = |sql: &str, check: RebuildCheck| assert_eq!(checked(sql, &check), Ok(()), "{sql}");
+    let sql = reacting("ON DELETE CASCADE", "ON DELETE RESTRICT");
+    passes(&sql, rewritten(&sql, NoAction, NoAction));
+    // Only `y`'s delete action is edited: both keys stand for an update, and
+    // neither does anything on one.
+    let only_y = |on_delete| {
+        let theirs = vec![
+            written("p", &["p"], "p", &["id"], on_delete, NoAction),
+            written("t", &["t"], "t", &["a"], Cascade, Cascade),
+        ];
+        sequenced(&sql, vec![("y", theirs), ("t", mine())], &[])
+    };
+    passes(&sql, only_y(NoAction));
+    lost(&sql, &only_y(Restrict), "`y` was made after `t`");
+    let sql = reacting("ON UPDATE CASCADE", "ON UPDATE RESTRICT");
+    passes(&sql, rewritten(&sql, NoAction, NoAction));
+    // Where both events show the order, the one left alone still does.
+    let sql = reacting(
+        "ON DELETE CASCADE ON UPDATE CASCADE",
+        "ON DELETE RESTRICT ON UPDATE RESTRICT",
+    );
+    lost(
+        &sql,
+        &rewritten(&sql, NoAction, Restrict),
+        "`y` was made after `t`",
+    );
+    lost(
+        &sql,
+        &rewritten(&sql, Restrict, NoAction),
+        "`y` was made after `t`",
+    );
+    passes(&sql, rewritten(&sql, Cascade, Cascade));
+}
+
+/// A standing key is one the plan writes again, by name and definition or by
+/// definition alone.
+#[test]
+fn a_composite_key_renamed_is_still_kept_and_a_changed_one_is_not() {
+    use ReferentialAction::{Cascade, NoAction, Restrict};
+    let sql = "CREATE TABLE p(x, y, PRIMARY KEY (x, y)); CREATE TABLE t(a integer, b text, \
+               FOREIGN KEY (a, b) REFERENCES p(x, y) ON DELETE CASCADE); \
+               CREATE TABLE y(a, b, FOREIGN KEY (a, b) REFERENCES P(X, y) ON DELETE RESTRICT); \
+               CREATE TRIGGER carries AFTER DELETE ON y BEGIN SELECT 1; END";
+    let key =
+        |from: &[&str], action| vec![written("renamed", from, "P", &["X", "y"], action, NoAction)];
+    let kept = sequenced(sql, vec![("t", key(&["a", "b"], Cascade))], &[]);
+    lost(sql, &kept, "`y` was made after `t`");
+    let changed = sequenced(sql, vec![("t", key(&["b", "a"], Cascade))], &[]);
+    assert_eq!(checked(sql, &changed), Ok(()));
+    let reacting = sequenced(sql, vec![("t", key(&["a", "b"], Restrict))], &[]);
+    assert_eq!(checked(sql, &reacting), Ok(()));
+}
+
+/// SQLite holds the pairs of a composite key, not the order they are listed in.
+#[test]
+fn a_composite_key_written_with_its_pairs_in_another_order_is_still_the_standing_key() {
+    use ReferentialAction::{Cascade, NoAction};
+    let sql = "CREATE TABLE p(x, y, PRIMARY KEY (x, y)); CREATE TABLE t(a integer, b text, \
+               FOREIGN KEY (a, b) REFERENCES p(x, y) ON DELETE CASCADE); \
+               CREATE TABLE y(a, b, FOREIGN KEY (a, b) REFERENCES p(x, y) ON DELETE RESTRICT); \
+               CREATE TRIGGER carries AFTER DELETE ON y BEGIN SELECT 1; END";
+    let key = |from: &[&str], to: &[&str]| {
+        let key = written("k", from, "p", to, Cascade, NoAction);
+        sequenced(sql, vec![("t", vec![key])], &[])
+    };
+    // The capitals sort apart unless folded first.
+    lost(
+        sql,
+        &key(&["B", "a"], &["y", "X"]),
+        "`y` was made after `t`",
+    );
+    // The same columns paired otherwise are another key.
+    assert_eq!(checked(sql, &key(&["a", "b"], &["y", "x"])), Ok(()));
+}
+
+/// `check`, of a plan that also drops the triggers `dropped` and creates or
+/// restates one on each table of `on`.
+fn with_triggers(mut check: RebuildCheck, dropped: &[&str], on: &[&str]) -> RebuildCheck {
+    let sequence = check.sequence.as_mut().expect("a sequence");
+    sequence.trigger_drops = dropped.iter().map(|name| (*name).to_owned()).collect();
+    sequence.trigger_tables = on.iter().map(|t| TableName::new("main", *t)).collect();
+    check
+}
+
+/// `t` and a newer `y` that both cascade from `p`, nothing between them.
+const APART: &str = "CREATE TABLE y(p REFERENCES p(id) ON DELETE CASCADE); \
+                     CREATE TABLE w(v integer); ";
+
+/// Measured: a trigger on the newer child that reads the older one sees the
+/// order, and one the plan creates is there when it is done (#3312).
+#[test]
+fn a_trigger_the_plan_creates_on_either_child_makes_their_order_show() {
+    let sql = [PARENT, MINE, APART].concat();
+    let plan = |on: &[&str]| with_triggers(sequenced(&sql, vec![("t", mine())], &[]), &[], on);
+    for on in ["y", "T"] {
+        let said = checked(&sql, &plan(&[on])).expect_err("shown");
+        for words in ["`main.t` and `main.y`", "`y` was made after `t`"] {
+            assert!(said.contains(words), "{words}: {said}");
+        }
+    }
+    // Negative: no trigger change, or one on a table neither child reaches.
+    assert_eq!(checked(&sql, &plan(&[])), Ok(()));
+    assert_eq!(checked(&sql, &plan(&["w", "p"])), Ok(()));
+}
+
+/// Measured: the plan drops what connected the children and creates a trigger
+/// on the cascading one that deletes the restricting row.
+#[test]
+fn a_trigger_the_plan_creates_shows_the_order_where_the_plan_drops_the_path() {
+    let apart = "CREATE TABLE y(p REFERENCES p(id) ON DELETE RESTRICT, q integer UNIQUE); \
+                 CREATE TABLE z(t REFERENCES t(a), y REFERENCES y(q))";
+    let sql = [PARENT, MINE, apart].concat();
+    let plan = |on: &[&str]| with_triggers(sequenced(&sql, vec![("t", mine())], &["z"]), &[], on);
+    lost(&sql, &plan(&["t"]), "`y` was made after `t`");
+    assert_eq!(checked(&sql, &plan(&[])), Ok(()));
+}
+
+#[test]
+fn a_trigger_the_plan_drops_or_takes_with_its_table_shows_no_order() {
+    let on_y = "CREATE TRIGGER Carries AFTER DELETE ON y BEGIN SELECT 1; END";
+    let sql = [PARENT, MINE, APART, on_y].concat();
+    let plan = |dropped: &[&str], on: &[&str]| {
+        with_triggers(sequenced(&sql, vec![("t", mine())], &[]), dropped, on)
+    };
+    // As before: the standing trigger shows the order.
+    lost(&sql, &plan(&[], &[]), "`y` was made after `t`");
+    lost(&sql, &plan(&["other"], &[]), "`y` was made after `t`");
+    assert_eq!(checked(&sql, &plan(&["carries"], &[])), Ok(()));
+    // Dropped and made again, as a plan restates one.
+    lost(&sql, &plan(&["carries"], &["y"]), "`y` was made after `t`");
+
+    // `w` follows `t` and goes with its trigger; made again, it has none.
+    let follows = "CREATE TABLE y(p REFERENCES p(id) ON DELETE CASCADE); \
+                   CREATE TABLE w(t REFERENCES t(a)); \
+                   CREATE TRIGGER carries AFTER DELETE ON w BEGIN SELECT 1; END";
+    let sql = [PARENT, MINE, follows].concat();
+    let again = |drops: &[&str]| {
+        let mut check = sequenced(&sql, vec![("t", mine())], drops);
+        let keys = vec![written(
+            "t",
+            &["t"],
+            "t",
+            &["a"],
+            ReferentialAction::NoAction,
+            ReferentialAction::NoAction,
+        )];
+        check.sequence.as_mut().expect("a sequence").creates = vec![WrittenTable {
+            table: TableName::new("main", "w"),
+            foreign_keys: keys,
+        }];
+        check
+    };
+    assert_eq!(checked(&sql, &again(&["w"])), Ok(()));
+    lost(
+        &sql,
+        &sequenced(&sql, vec![("t", mine())], &[]),
+        "`y` was made after `t`",
     );
 }

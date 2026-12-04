@@ -38,8 +38,8 @@ use pbps_db::pull::record_limitation;
 use pbps_model::escape::Escaped;
 use pbps_model::{
     CheckConstraint, Column, ColumnName, ColumnType, ForeignKey, Index, IndexColumn, Module,
-    ModuleId, ModuleKind, ObjectLocalName, ObjectName, PrimaryKey, ReferentialAction, Table,
-    TableName, UniqueConstraint, ValueSource,
+    ModuleId, ModuleKind, ObjectLocalName, ObjectName, PrimaryKey, ReferentialAction, StoredKey,
+    StoredLayout, Table, TableName, UniqueConstraint, ValueSource,
 };
 
 use super::facts::{Col, Facts, agree, agree_index};
@@ -369,14 +369,15 @@ fn foreign_key(
     })
 }
 
-/// Builds one table, and returns the names it gave its unnamed constraints.
+/// Builds one table, and returns the names it gave its unnamed constraints and
+/// the order its text declares its constraints in.
 fn build(
     pulled: &mut Pulled,
     p: &Parsed<'_>,
     by_name: &BTreeMap<&str, &Parsed<'_>>,
     raw: &RawCatalog,
     dropped: &mut Dropped,
-) -> Vec<String> {
+) -> (Vec<String>, StoredLayout) {
     let (name, facts, text) = (&p.raw.name, &p.raw.facts, &p.text);
     let mut table = Table::default();
     for (at, (col, ty)) in facts.columns.iter().zip(&p.types).enumerate() {
@@ -475,12 +476,23 @@ fn build(
     let unnamed = synthetic(p, by_name);
     // The names given that are in the model: one left out is not read under it.
     let mut given: Vec<String> = Vec::new();
+    // Taken where each is named, so there is one way to name a constraint.
+    let mut order = StoredLayout::default();
     for (at, c) in text.constraints.iter().enumerate() {
         if left_out.contains(&at) {
             continue;
         }
         let key = c.name.clone().or_else(|| unnamed.get(&at).cloned());
         let local = key.as_deref().map(ObjectLocalName::new);
+        match (&c.kind, &local) {
+            (Kind::PrimaryKey { .. }, _) => order.keys.push(StoredKey::Primary),
+            (Kind::Unique { .. }, Some(local)) => {
+                order.keys.push(StoredKey::Unique(local.clone()));
+            }
+            (Kind::Check { .. }, Some(local)) => order.checks.push(local.clone()),
+            (Kind::ForeignKey { .. }, Some(local)) => order.foreign_keys.push(local.clone()),
+            _ => {}
+        }
         let before = (
             table.unique.len(),
             table.checks.len(),
@@ -561,7 +573,7 @@ fn build(
         }
     }
     pulled.schema.tables.insert(name_of(name), table);
-    given
+    (given, order)
 }
 
 /// The table with its columns and nothing else, to hold one part alone.
@@ -809,15 +821,27 @@ fn unmanaged(pulled: &mut Pulled, kind: &'static str, target: LimitationTarget, 
 
 /// Turns one read into a [`Pulled`].
 pub(crate) fn assemble(raw: &RawCatalog) -> Pulled {
-    assemble_with_left_out(raw).0
+    assemble_with_left_out(raw).pulled
 }
 
 /// What a read leaves out of the table named, beside the warning, for a caller
 /// that must name what it would lose ([`crate::rebuild`]).
 pub(crate) type Dropped = Vec<(String, Unrestatable)>;
 
-/// [`assemble`], and the tables and constraints it left out.
-pub(crate) fn assemble_with_left_out(raw: &RawCatalog) -> (Pulled, Dropped) {
+/// What one read gives a caller that asks more than the schema.
+pub(crate) struct Assembled {
+    pub pulled: Pulled,
+    pub left_out: Dropped,
+    /// By table, its keys, checks and foreign keys in the order its text
+    /// declares them, under the names they are read by: the order SQLite acts
+    /// on, which the model's maps do not keep. Names of constraints left out of
+    /// the model are among them. No indexes.
+    pub declared: BTreeMap<String, StoredLayout>,
+}
+
+/// [`assemble`], with the tables and constraints it left out and the order of
+/// what each table's text declares.
+pub(crate) fn assemble_with_left_out(raw: &RawCatalog) -> Assembled {
     let mut pulled = Pulled::default();
     let mut dropped = Vec::new();
     for name in &raw.attached {
@@ -864,9 +888,11 @@ pub(crate) fn assemble_with_left_out(raw: &RawCatalog) -> (Pulled, Dropped) {
     }
     let by_name: BTreeMap<&str, &Parsed<'_>> = readable.iter().map(|(k, v)| (*k, v)).collect();
     let mut given: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    let mut declared = BTreeMap::new();
     for p in readable.values() {
-        let unnamed = build(&mut pulled, p, &by_name, raw, &mut dropped);
+        let (unnamed, order) = build(&mut pulled, p, &by_name, raw, &mut dropped);
         given.insert(p.raw.name.as_str(), unnamed);
+        declared.insert(p.raw.name.clone(), order);
     }
     let gone = declarable(&mut pulled, &mut dropped);
     for (name, mut list) in given {
@@ -938,7 +964,11 @@ pub(crate) fn assemble_with_left_out(raw: &RawCatalog) -> (Pulled, Dropped) {
     for t in &raw.triggers {
         trigger(&mut pulled, t);
     }
-    (pulled, dropped)
+    Assembled {
+        pulled,
+        left_out: dropped,
+        declared,
+    }
 }
 
 /// The table or view read under the name `name` (ASCII case folded), spelt as

@@ -1436,6 +1436,110 @@ struct HandRebuild {
     name: pbps_model::TableName,
     before: pbps_model::Table,
     after: pbps_model::Table,
+    /// What the file held when the plan was made, beside the model: the order
+    /// of the table's parts, and whether it had statistics.
+    baseline: pbps_sqlite::rebuild::RebuildBaseline,
+    /// Rebuilds of other tables, before and after this one's.
+    earlier: Vec<pbps_model::Change>,
+    later: Vec<pbps_model::Change>,
+    /// The queries whose answers are the rows the file holds.
+    rows: Vec<&'static str>,
+}
+
+const ITEM_ROWS: [&str; 2] = [
+    "SELECT rowid || ':' || code || ':' || ifnull(name, '-') FROM items ORDER BY rowid",
+    "SELECT id || ':' || item FROM tags ORDER BY id",
+];
+
+/// What `pbps` reads of the table `table` of the file.
+fn read_table(db: &Path, table: &str) -> pbps_model::Table {
+    let mut file =
+        pbps_db::sqlite::Connection::open(db, pbps_db::sqlite::OpenMode::ExistingOnly).unwrap();
+    let pulled = pbps_sqlite::catalog::introspect(&mut file).unwrap();
+    pulled.schema.tables[&pbps_model::TableName::new("main", table)].clone()
+}
+
+fn read_baseline(db: &Path, table: &str) -> pbps_sqlite::rebuild::RebuildBaseline {
+    let file =
+        pbps_db::sqlite::Connection::open(db, pbps_db::sqlite::OpenMode::ExistingOnly).unwrap();
+    pbps_sqlite::rebuild::baseline(&file, table, table)
+        .unwrap()
+        .expect("the table is there")
+}
+
+/// Statements of the test's own, on a connection that does not enforce keys.
+fn batch(db: &Path, sql: &str) {
+    let file =
+        pbps_db::sqlite::Connection::open(db, pbps_db::sqlite::OpenMode::ExistingOnly).unwrap();
+    file.execute_batch(&["PRAGMA foreign_keys = OFF; ", sql].concat())
+        .unwrap_or_else(|e| panic!("{sql}: {e}"));
+}
+
+/// The answer to `statement` and then to `query`, on a copy of the file with
+/// foreign keys enforced, so that asking changes nothing.
+fn outcome(db: &Path, statement: &str, query: &str) -> (bool, Vec<String>) {
+    let copy = db.with_extension("asked");
+    std::fs::copy(db, &copy).unwrap();
+    let file =
+        pbps_db::sqlite::Connection::open(&copy, pbps_db::sqlite::OpenMode::ExistingOnly).unwrap();
+    file.execute_batch("PRAGMA foreign_keys = ON").unwrap();
+    let done = file.execute_batch(statement).is_ok();
+    drop(file);
+    let rows = names(&copy, query);
+    std::fs::remove_file(&copy).unwrap();
+    (done, rows)
+}
+
+/// The plan that adds the column `note` to the one table whose declaration the
+/// caller has just given it, after any renames, with that table's name, identity and new column.
+fn added_note(
+    p: &SqliteProject,
+) -> (
+    pbps_model::SavedPlan,
+    pbps_model::TableName,
+    pbps_model::Uid,
+    pbps_model::ColumnName,
+    pbps_model::Column,
+) {
+    let added = p.pbps(&["plan"]);
+    assert_eq!(code(&added), 0, "{}", stderr(&added));
+    let (file, _) = planned(p, "note.plan.json", &[]);
+    let plan: pbps_model::SavedPlan =
+        serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    let added = plan.changes.changes.len() - renames(&plan);
+    assert_eq!(added, 1, "renames and one change: {:?}", plan.changes);
+    let added = plan.changes.changes.last().expect("a change");
+    let pbps_model::Change::Column(pbps_model::ColumnChange::AddColumn {
+        table,
+        name,
+        column,
+        ..
+    }) = &added.change
+    else {
+        panic!("an added column: {added:?}");
+    };
+    let (table, name, column) = (table.clone(), name.clone(), (**column).clone());
+    let uid = uid_of(&plan, &table);
+    (plan, table, uid, name, column)
+}
+
+/// How many table renames the plan starts with. A rebuild runs after them.
+fn renames(plan: &pbps_model::SavedPlan) -> usize {
+    let rename = |planned: &&pbps_model::PlannedChange| {
+        matches!(
+            planned.change,
+            pbps_model::Change::Table(pbps_model::TableChange::RenameTable { .. })
+        )
+    };
+    plan.changes.changes.iter().take_while(rename).count()
+}
+
+fn uid_of(plan: &pbps_model::SavedPlan, table: &pbps_model::TableName) -> pbps_model::Uid {
+    plan.ids
+        .tables
+        .iter()
+        .find_map(|(uid, held)| (held == table).then(|| uid.clone()))
+        .expect("the table's identity")
 }
 
 const REBUILT: &str = "\
@@ -1505,30 +1609,7 @@ impl HandRebuild {
                 "  note:\n    type: text\nprimary_key: [code]\n",
             ),
         );
-        let added = p.pbps(&["plan"]);
-        assert_eq!(code(&added), 0, "{}", stderr(&added));
-        let (file, _) = planned(&p, "note.plan.json", &[]);
-        let plan: pbps_model::SavedPlan =
-            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
-        let [added] = &plan.changes.changes[..] else {
-            panic!("one change: {:?}", plan.changes);
-        };
-        let pbps_model::Change::Column(pbps_model::ColumnChange::AddColumn {
-            table,
-            name,
-            column,
-            ..
-        }) = &added.change
-        else {
-            panic!("an added column: {added:?}");
-        };
-        let name_of_table = table.clone();
-        let uid = plan
-            .ids
-            .tables
-            .iter()
-            .find_map(|(uid, held)| (held == table).then(|| uid.clone()))
-            .expect("the table's identity");
+        let (plan, name_of_table, uid, name, column) = added_note(&p);
         let required = |ty: &str| {
             let mut column = pbps_model::Column::new(ty.parse().unwrap());
             column.nullable = false;
@@ -1553,7 +1634,8 @@ impl HandRebuild {
         );
         before.indexes.insert("items_by_name".into(), by("name"));
         let mut after = before.clone();
-        after.columns.insert(name.clone(), (**column).clone());
+        after.columns.insert(name, column);
+        let baseline = read_baseline(&p.db, "items");
         Self {
             p,
             plan,
@@ -1561,7 +1643,119 @@ impl HandRebuild {
             name: name_of_table,
             before,
             after,
+            baseline,
+            earlier: Vec::new(),
+            later: Vec::new(),
+            rows: ITEM_ROWS.to_vec(),
         }
+    }
+
+    /// A file holding `main.p`, the table `main.t` and `others`, where `remake`
+    /// then writes `t` again so that its parts stand in an order of the test's;
+    /// and a saved plan that rebuilds `t` with the column `note` added. `t` is
+    /// its declaration's columns and the rest of it.
+    fn ordered(tag: &str, t: [&str; 2], others: &[(&str, &str)], remake: &str) -> Self {
+        let p = SqliteProject::new(tag);
+        p.write_schema(
+            "main.p.yml",
+            "table: main.p\ncolumns:\n  id:\n    type: integer\n    nullable: false\n\
+             primary_key: [id]\n",
+        );
+        p.write_schema("main.t.yml", &t.concat());
+        for (file, yaml) in others {
+            p.write_schema(file, yaml);
+        }
+        let first = p.pbps(&["plan"]);
+        assert_eq!(code(&first), 0, "{}", stderr(&first));
+        let boot = p.pbps(&["bootstrap", "--db", p.db_str(), "--create"]);
+        assert_eq!(code(&boot), 0, "{}", stderr(&boot));
+        batch(&p.db, remake);
+        p.write_schema(
+            "main.t.yml",
+            &[t[0], "  note:\n    type: text\n", t[1]].concat(),
+        );
+        let (plan, name, uid, note, column) = added_note(&p);
+        let before = read_table(&p.db, "t");
+        let mut after = before.clone();
+        after.columns.insert(note, column);
+        let baseline = read_baseline(&p.db, "t");
+        Self {
+            p,
+            plan,
+            uid,
+            name,
+            before,
+            after,
+            baseline,
+            earlier: Vec::new(),
+            later: Vec::new(),
+            rows: vec!["SELECT quote(a) || ':' || quote(b) FROM t ORDER BY rowid"],
+        }
+    }
+
+    /// A file holding `main.t` with rows and statistics, and a saved plan that
+    /// renames it to `main.{to}` and rebuilds it with the column `note` added.
+    fn renamed(tag: &str, to: &str) -> Self {
+        let p = SqliteProject::new(tag);
+        let declared = |name: &str, note: &str| ["table: main.", name, &AB[13..], note].concat();
+        p.write_schema("main.t.yml", &declared("t", ""));
+        let first = p.pbps(&["plan"]);
+        assert_eq!(code(&first), 0, "{}", stderr(&first));
+        let boot = p.pbps(&["bootstrap", "--db", p.db_str(), "--create"]);
+        assert_eq!(code(&boot), 0, "{}", stderr(&boot));
+        batch(&p.db, "INSERT INTO t VALUES (1, 1), (2, 2); ANALYZE t");
+        p.remove_schema("main.t.yml");
+        p.write_schema(
+            &["main.", to, ".yml"].concat(),
+            &declared(to, "  note:\n    type: text\n"),
+        );
+        let renamed = p.pbps(&["rename-table", "main.t", &["main.", to].concat()]);
+        assert_eq!(code(&renamed), 0, "{}", stderr(&renamed));
+        let (plan, name, uid, note, column) = added_note(&p);
+        assert_ne!(renames(&plan), 0, "{:?}", plan.changes);
+        let before = read_table(&p.db, "t");
+        let mut after = before.clone();
+        after.columns.insert(note, column);
+        let file =
+            pbps_db::sqlite::Connection::open(&p.db, pbps_db::sqlite::OpenMode::ExistingOnly)
+                .unwrap();
+        let baseline = pbps_sqlite::rebuild::baseline(&file, "t", to)
+            .unwrap()
+            .expect("the table is there");
+        drop(file);
+        Self {
+            p,
+            plan,
+            uid,
+            name,
+            before,
+            after,
+            baseline,
+            earlier: Vec::new(),
+            later: Vec::new(),
+            rows: vec!["SELECT quote(a) || ':' || quote(b) FROM t ORDER BY rowid"],
+        }
+    }
+
+    /// Reads again what the file holds beside the model, for a test that has
+    /// changed it before the plan is taken to be made.
+    fn read(&mut self) {
+        self.baseline = read_baseline(&self.p.db, &self.name.name);
+    }
+
+    /// A rebuild of `table` with nothing changed.
+    fn again(&self, table: &str) -> pbps_model::Change {
+        let name = pbps_model::TableName::new("main", table);
+        let held = read_table(&self.p.db, table);
+        let baseline = read_baseline(&self.p.db, table);
+        pbps_model::Change::Table(pbps_model::TableChange::RebuildTable {
+            uid: uid_of(&self.plan, &name),
+            name,
+            before: Box::new(held.clone()),
+            after: Box::new(held),
+            layout: Box::new(baseline.layout),
+            statistics: baseline.statistics,
+        })
     }
 
     /// The change that lets `name` hold NULL, which SQLite writes only by
@@ -1601,30 +1795,40 @@ impl HandRebuild {
     }
 
     fn apply_allowing(&self, allow: &str) -> Output {
+        apply_saved(&self.p, &self.saved(), allow)
+    }
+
+    /// The plan with its rebuilds, written to a file.
+    fn saved(&self) -> PathBuf {
         let mut plan = self.plan.clone();
-        plan.changes.changes.insert(
-            0,
-            pbps_model::PlannedChange::new(pbps_model::Change::Table(
-                pbps_model::TableChange::RebuildTable {
-                    uid: self.uid.clone(),
-                    name: self.name.clone(),
-                    before: Box::new(self.before.clone()),
-                    after: Box::new(self.after.clone()),
-                },
-            )),
-        );
+        let rebuild = pbps_model::Change::Table(pbps_model::TableChange::RebuildTable {
+            uid: self.uid.clone(),
+            name: self.name.clone(),
+            before: Box::new(self.before.clone()),
+            after: Box::new(self.after.clone()),
+            layout: Box::new(self.baseline.layout.clone()),
+            statistics: self.baseline.statistics,
+        });
+        let first = self.earlier.iter().cloned().chain([rebuild]);
+        let head = renames(&plan);
+        for (at, change) in (head..).zip(first) {
+            plan.changes
+                .changes
+                .insert(at, pbps_model::PlannedChange::new(change));
+        }
+        let later = self.later.iter().cloned();
+        plan.changes
+            .changes
+            .extend(later.map(pbps_model::PlannedChange::new));
         let path = self.p.dir.join("rebuild.plan.json");
         std::fs::write(&path, serde_json::to_string_pretty(&plan).unwrap()).unwrap();
-        apply_saved(&self.p, &path, allow)
+        path
     }
 
     /// What the file holds: its schema's text and both tables' rows.
     fn held(&self) -> Vec<String> {
         let mut held = schema_text(&self.p.db);
-        for sql in [
-            "SELECT rowid || ':' || code || ':' || ifnull(name, '-') FROM items ORDER BY rowid",
-            "SELECT id || ':' || item FROM tags ORDER BY id",
-        ] {
+        for sql in &self.rows {
             held.extend(names(&self.p.db, sql));
         }
         held
@@ -1773,7 +1977,16 @@ fn a_rebuild_that_breaks_another_tables_key_is_refused_by_name() {
     ));
     let retyped = r.plan.changes.changes.last_mut().expect("the part");
     retyped.risks.insert(pbps_model::RiskClass::Narrowing);
+    // Statistics no `ANALYZE` of these rows would write, so that one which
+    // stayed would show. The verdict runs after the rebuild's `ANALYZE`.
+    batch(
+        &r.p.db,
+        "ANALYZE items; UPDATE sqlite_stat1 SET stat = '999 9' WHERE tbl = 'items'",
+    );
+    r.read();
+    let statistics = names(&r.p.db, STATS);
     r.refused(&["no longer resolve", "tags(item) -> items(name)"]);
+    assert_eq!(names(&r.p.db, STATS), statistics);
 }
 
 /// A part drops nothing in place, so what refuses a dropped unique constraint
@@ -1817,6 +2030,8 @@ fn a_staged_rebuild_is_refused_before_anything_runs() {
             name: r.name.clone(),
             before: Box::new(r.before.clone()),
             after: Box::new(r.before.clone()),
+            layout: Box::new(r.baseline.layout.clone()),
+            statistics: false,
         },
     ))];
     let path = r.p.dir.join("staged.plan.json");
@@ -1842,6 +2057,337 @@ fn a_staged_rebuild_is_refused_before_anything_runs() {
         stderr(&said)
     );
     assert_eq!(r.held(), held);
+}
+
+/// `t(a, b)` with what `rest` declares of it.
+const AB: &str = "table: main.t\ncolumns:\n  a:\n    type: integer\n  b:\n    type: integer\n";
+
+/// Writes `t` again as `create` says, keeping the rows `rows`, with the
+/// `indexes` made in that order.
+fn remake(create: &str, rows: &str, indexes: &str) -> String {
+    format!("DROP TABLE t; {create}; INSERT INTO t (a, b) VALUES {rows}; {indexes}")
+}
+
+/// Applies the rebuild and asks that `statement` answers as it did before it:
+/// the rebuild kept the order that decides it.
+fn kept(r: &HandRebuild, statement: &str, query: &str) -> (bool, Vec<String>) {
+    let before = outcome(&r.p.db, statement, query);
+    let applied = r.apply();
+    assert_eq!(code(&applied), 0, "{}", stderr(&applied));
+    assert!(
+        names(&r.p.db, "SELECT name FROM pragma_table_info('t')").contains(&"note".to_owned()),
+        "the table was written again"
+    );
+    assert_eq!(outcome(&r.p.db, statement, query), before, "{statement}");
+    before
+}
+
+#[test]
+fn a_rebuild_leaves_a_delete_over_two_keys_of_one_child_as_it_was() {
+    let rest = "foreign_keys:\n  \
+                by_a:\n    columns: [a]\n    references: main.p(id)\n    on_delete: restrict\n  \
+                on_b:\n    columns: [b]\n    references: main.p(id)\n    on_delete: cascade\n";
+    // The file declares the cascading key first, against the order of the names.
+    let create = "CREATE TABLE t (a integer, b integer, \
+                  CONSTRAINT on_b FOREIGN KEY (b) REFERENCES p(id) ON DELETE CASCADE, \
+                  CONSTRAINT by_a FOREIGN KEY (a) REFERENCES p(id) ON DELETE RESTRICT)";
+    let remade = ["INSERT INTO p VALUES (1); ", &remake(create, "(1, 1)", "")].concat();
+    let r = HandRebuild::ordered("order-keys", [AB, rest], &[], &remade);
+    let delete = "DELETE FROM p";
+    let (allowed, _) = kept(&r, delete, "SELECT quote(a) FROM t");
+    assert!(
+        !allowed,
+        "refused by the cascade's own restriction, as before"
+    );
+
+    // Negative: carried the other way round, it is not the file's order.
+    let mut r = HandRebuild::ordered("order-keys-moved", [AB, rest], &[], &remade);
+    r.baseline.layout.foreign_keys.reverse();
+    r.refused(&["its foreign keys", "plan again", "nothing was changed"]);
+}
+
+/// An upsert with no target updates the row of the rule checked first, which
+/// is the one made last.
+#[test]
+fn a_rebuild_leaves_an_untargeted_upsert_on_the_row_it_updated() {
+    let upsert = "INSERT INTO t (a, b) VALUES (1, 2) ON CONFLICT DO UPDATE SET b = b + 10";
+    let query = "SELECT a || ':' || b FROM t ORDER BY a";
+    let rows = "(1, 1), (2, 2)";
+    let plain = "CREATE TABLE t (a integer, b integer)";
+    let index = |name: &str| {
+        format!(
+            "  {name}:\n    columns: [{name_column}]\n    unique: true\n",
+            name_column = if name == "ib" { "b" } else { "a" }
+        )
+    };
+    let rest = ["indexes:\n", &index("ia"), &index("ib"), &index("ic")].concat();
+    let on = |name: &str| {
+        let column = if name == "ib" { "b" } else { "a" };
+        format!("CREATE UNIQUE INDEX {name} ON t ({column});")
+    };
+    // Each made in an order that is not that of the names, the last over the
+    // other column than the last name's.
+    for (tag, made) in [
+        ("order-indexes", ["ic", "ia", "ib"]),
+        ("order-indexes-apart", ["ia", "ib", "ic"]),
+        ("order-indexes-twin", ["ib", "ic", "ia"]),
+    ] {
+        let remade = remake(plain, rows, &made.map(on).concat());
+        let r = HandRebuild::ordered(tag, [AB, &rest], &[], &remade);
+        kept(&r, upsert, query);
+        assert_eq!(
+            names(
+                &r.p.db,
+                "SELECT name FROM sqlite_schema WHERE type = 'index' ORDER BY rowid"
+            )
+            .iter()
+            .filter(|name| name.starts_with('i'))
+            .collect::<Vec<_>>(),
+            made
+        );
+    }
+
+    // A key that is not the rowid made after a unique constraint.
+    let keyed = "table: main.t\ncolumns:\n  a:\n    type: integer\n  b:\n    type: text\n    \
+                 nullable: false\n";
+    let rest = "primary_key: [b]\nunique:\n  ua: [a]\n";
+    let create = "CREATE TABLE t (a integer, b text NOT NULL, CONSTRAINT ua UNIQUE (a), \
+                  PRIMARY KEY (b))";
+    let remade = remake(create, "(1, '1'), (2, '2')", "");
+    let r = HandRebuild::ordered("order-key-after", [keyed, rest], &[], &remade);
+    let upsert = "INSERT INTO t (a, b) VALUES (1, '2') ON CONFLICT DO UPDATE SET a = a + 10";
+    let covered = "SELECT l.name || ':' || i.name FROM pragma_index_list('t') AS l, \
+                   pragma_index_info(l.name) AS i ORDER BY 1";
+    let indexed = names(&r.p.db, covered);
+    assert_eq!(
+        indexed,
+        ["sqlite_autoindex_t_1:a", "sqlite_autoindex_t_2:b"]
+    );
+    let (_, updated) = kept(&r, upsert, query);
+    assert_eq!(names(&r.p.db, covered), indexed);
+    assert_eq!(updated, ["1:1", "12:2"], "the primary key's row");
+    assert_eq!(
+        names(
+            &r.p.db,
+            "SELECT name FROM pragma_index_list('t') ORDER BY seq"
+        ),
+        ["sqlite_autoindex_t_2", "sqlite_autoindex_t_1"]
+    );
+}
+
+/// `OR IGNORE` skips the row at the first check that fails, so a later one
+/// that would raise is never reached.
+#[test]
+fn a_rebuild_leaves_checks_asked_in_the_order_they_were() {
+    let rest = "checks:\n  r: \"abs(a) > 0\"\n  z: \"a > 0\"\n";
+    let create = "CREATE TABLE t (a integer, b integer, CONSTRAINT z CHECK (a > 0), \
+                  CONSTRAINT r CHECK (abs(a) > 0))";
+    let r = HandRebuild::ordered(
+        "order-checks",
+        [AB, rest],
+        &[],
+        &remake(create, "(1, 1)", ""),
+    );
+    let insert = "INSERT OR IGNORE INTO t (a, b) VALUES (-9223372036854775808, 2)";
+    let (skipped, rows) = kept(&r, insert, "SELECT quote(a) FROM t");
+    assert!(skipped, "the row is skipped, not an error");
+    assert_eq!(rows, ["1"]);
+}
+
+#[test]
+fn a_file_whose_order_moved_after_planning_is_refused_unchanged() {
+    let rest = "indexes:\n  ia:\n    columns: [a]\n  ib:\n    columns: [b]\n";
+    let made = remake(
+        "CREATE TABLE t (a integer, b integer)",
+        "(1, 1)",
+        "CREATE INDEX ib ON t (b); CREATE INDEX ia ON t (a);",
+    );
+    let r = HandRebuild::ordered("order-moved", [AB, rest], &[], &made);
+    batch(&r.p.db, "DROP INDEX ib; CREATE INDEX ib ON t (b)");
+    r.refused(&["its indexes", "plan again", "nothing was changed"]);
+}
+
+/// A second child of `p` that follows `t`, so which of the two is newer shows.
+const Y: (&str, &str) = (
+    "main.y.yml",
+    "table: main.y\ncolumns:\n  p:\n    type: integer\n  t:\n    type: integer\nforeign_keys:\n  \
+     y_p:\n    columns: [p]\n    references: main.p(id)\n    on_delete: restrict\n  \
+     y_t:\n    columns: [t]\n    references: main.t(a)\n    on_delete: cascade\n",
+);
+
+fn two_children(tag: &str) -> HandRebuild {
+    let rest = "unique:\n  ua: [a]\nforeign_keys:\n  \
+                t_p:\n    columns: [a]\n    references: main.p(id)\n    on_delete: cascade\n";
+    // `bootstrap` makes `t` before `y`, and the rows go in after both.
+    let rows = "INSERT INTO p VALUES (1); INSERT INTO t (a, b) VALUES (1, 1); \
+                INSERT INTO y VALUES (1, 1)";
+    let mut r = HandRebuild::ordered(tag, [AB, rest], &[Y], rows);
+    assert_eq!(
+        names(
+            &r.p.db,
+            "SELECT name FROM sqlite_schema WHERE type = 'table' AND name IN ('t', 'y') \
+             ORDER BY rowid"
+        ),
+        ["t", "y"]
+    );
+    r.rows.push("SELECT quote(p) FROM y");
+    r
+}
+
+#[test]
+fn a_rebuild_that_would_change_which_connected_child_is_newer_is_refused_naming_both() {
+    let r = two_children("order-tables");
+    r.refused(&[
+        "`main.t` and `main.y` both have foreign keys to `p`",
+        "`y` was made after `t`",
+        "nothing was changed",
+    ]);
+}
+
+#[test]
+fn connected_children_rebuilt_in_the_order_they_were_made_keep_their_delete() {
+    let mut r = two_children("order-tables-both");
+    r.later = vec![r.again("y")];
+    let delete = "DELETE FROM p";
+    kept(&r, delete, "SELECT quote(a) FROM t");
+
+    // Negative: the other way round would make `t` the newer.
+    let mut r = two_children("order-tables-turned");
+    r.earlier = vec![r.again("y")];
+    r.refused(&["`y` was made after `t`"]);
+}
+
+/// The children above with nothing between them, and a plan that creates a
+/// trigger on `on` after the rebuild.
+fn two_children_and_a_trigger(tag: &str, on: &str) -> HandRebuild {
+    const APART: (&str, &str) = (
+        "main.y.yml",
+        "table: main.y\ncolumns:\n  p:\n    type: integer\nforeign_keys:\n  \
+         y_p:\n    columns: [p]\n    references: main.p(id)\n    on_delete: cascade\n",
+    );
+    let rest = "unique:\n  ua: [a]\nforeign_keys:\n  \
+                t_p:\n    columns: [a]\n    references: main.p(id)\n    on_delete: cascade\n";
+    let rows = "INSERT INTO p VALUES (1); INSERT INTO t (a, b) VALUES (1, 1); \
+                INSERT INTO y VALUES (1)";
+    let mut r = HandRebuild::ordered(tag, [AB, rest], &[APART], rows);
+    r.rows.push("SELECT quote(p) FROM y");
+    r.later = vec![pbps_model::Change::Module(
+        pbps_model::ModuleChange::CreateModule {
+            id: pbps_model::ModuleId::Trigger {
+                on: pbps_model::ObjectName::new("main", on),
+                name: "sees".into(),
+            },
+            module: Box::new(pbps_model::Module {
+                kind: pbps_model::ModuleKind::Trigger,
+                description: None,
+                options: Default::default(),
+                definition: format!("AFTER DELETE ON {on} BEGIN SELECT 1; END"),
+            }),
+        },
+    )];
+    r
+}
+
+#[test]
+fn a_trigger_the_plan_creates_is_there_when_the_order_of_the_children_is_asked() {
+    let r = two_children_and_a_trigger("order-trigger", "y");
+    r.refused(&[
+        "`main.t` and `main.y` both have foreign keys to `p`",
+        "`y` was made after `t`",
+        "nothing was changed",
+    ]);
+
+    // Negative: on a table neither child reaches, it changes nothing.
+    let r = two_children_and_a_trigger("order-trigger-elsewhere", "p");
+    let applied = r.apply();
+    assert_eq!(code(&applied), 0, "{}", stderr(&applied));
+}
+
+const STATS: &str =
+    "SELECT tbl || ':' || ifnull(idx, '-') || ':' || stat FROM sqlite_stat1 ORDER BY 1";
+
+#[test]
+fn a_table_that_had_statistics_has_them_after_its_rebuild_and_the_plan_shows_it() {
+    let mut r = HandRebuild::new("rebuild-statistics", TAGS);
+    r.loosen();
+    batch(&r.p.db, "ANALYZE items");
+    r.read();
+    assert!(r.baseline.statistics);
+    let held = names(&r.p.db, STATS);
+    assert!(!held.is_empty());
+    let shown =
+        r.p.pbps(&["explain", "--plan", r.saved().to_str().unwrap()]);
+    assert_eq!(code(&shown), 0, "{}", stderr(&shown));
+    assert!(stdout(&shown).contains("ANALYZE"), "{}", stdout(&shown));
+    let applied = r.apply();
+    assert_eq!(code(&applied), 0, "{}", stderr(&applied));
+    assert_eq!(names(&r.p.db, STATS), held);
+
+    // Negative: with none before, none are made, and the table of them neither.
+    let mut r = HandRebuild::new("rebuild-no-statistics", TAGS);
+    r.loosen();
+    let shown =
+        r.p.pbps(&["explain", "--plan", r.saved().to_str().unwrap()]);
+    assert_eq!(code(&shown), 0, "{}", stderr(&shown));
+    assert!(!stdout(&shown).contains("ANALYZE"), "{}", stdout(&shown));
+    let applied = r.apply();
+    assert_eq!(code(&applied), 0, "{}", stderr(&applied));
+    assert!(
+        names(
+            &r.p.db,
+            "SELECT name FROM sqlite_schema WHERE name LIKE 'sqlite_stat%'"
+        )
+        .is_empty()
+    );
+}
+
+/// What stands under the old name is orphaned by the rename, or, where only the
+/// case changes, still read by the planner. The rebuild loses neither, so it
+/// adds none beside them.
+#[test]
+fn a_renamed_table_is_rebuilt_and_the_statistics_under_its_old_name_stay_as_they_were() {
+    for (tag, to) in [("rebuild-renamed", "u"), ("rebuild-recased", "T")] {
+        let r = HandRebuild::renamed(tag, to);
+        assert!(!r.baseline.statistics, "{to}");
+        let held = names(&r.p.db, STATS);
+        assert!(held.iter().all(|row| row.starts_with("t:")), "{held:?}");
+        assert!(!held.is_empty());
+        let applied = r.apply_allowing("rename,table-rebuild");
+        assert_eq!(code(&applied), 0, "{}", stderr(&applied));
+        assert_eq!(names(&r.p.db, STATS), held, "{to}");
+        assert_eq!(
+            names(
+                &r.p.db,
+                &["SELECT name FROM pragma_table_info('", to, "')"].concat()
+            ),
+            ["a", "b", "note"]
+        );
+    }
+}
+
+/// `ANALYZE` writes no row for an empty table, so old ones are not replaced
+/// (DEC-3291.4).
+#[test]
+fn a_table_emptied_since_it_was_analyzed_is_rebuilt_with_no_statistics() {
+    let mut r = HandRebuild::new("rebuild-emptied", TAGS);
+    r.loosen();
+    batch(
+        &r.p.db,
+        "ANALYZE items; DELETE FROM tags; DELETE FROM items",
+    );
+    r.read();
+    assert!(r.baseline.statistics);
+    let applied = r.apply();
+    assert_eq!(code(&applied), 0, "{}", stderr(&applied));
+    assert!(names(&r.p.db, STATS).is_empty());
+}
+
+#[test]
+fn statistics_gained_after_planning_are_refused() {
+    let mut r = HandRebuild::new("rebuild-statistics-gained", TAGS);
+    r.loosen();
+    batch(&r.p.db, "ANALYZE items");
+    r.refused(&["has statistics and had none", "nothing was changed"]);
 }
 
 #[test]

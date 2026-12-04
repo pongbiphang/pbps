@@ -304,6 +304,8 @@ fn every_change_kind_has_its_complete_shape_and_row_write_classification_pinned(
             name: table.clone(),
             before: Box::default(),
             after: Box::default(),
+            layout: Box::default(),
+            statistics: false,
         }),
         vec![],
         vec![],

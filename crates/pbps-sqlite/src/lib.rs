@@ -29,7 +29,8 @@
 //! | [`state`] | 5 | the ledger and the lock, as SQL |
 //! | [`preflight`] | 6 | checks before a plan runs |
 //! | [`rehearsal`], [`drop_requirements`] | 6 | the scratch a plan is rehearsed on, and what a statement does not check |
-//! | [`rebuild`] | 8 | what a table rebuild could not restate |
+//! | [`rebuild`] | 8 | what a table rebuild could not restate, and what it asks of a database |
+//! | `layout` | 8 | where a rebuild writes each part, so that the stored order stays |
 //! | `stale` | #3171 | whether a kept trigger would still name what a plan removes, asked of a private database |
 //!
 //! The functions of those modules are synchronous and take a
@@ -49,6 +50,7 @@ pub mod emit;
 pub mod engine;
 pub mod ident;
 pub mod keywords;
+mod layout;
 pub mod lexis;
 pub mod names;
 pub mod ordering;

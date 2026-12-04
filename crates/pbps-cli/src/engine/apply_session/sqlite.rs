@@ -269,10 +269,10 @@ mod tests {
         statement.rebuild = Some(pbps_dialect::RebuildCheck {
             table: TableName::new("main", "t"),
             columns: vec!["a".into()],
-            indexes: Vec::new(),
+            layout: Default::default(),
+            statistics: false,
             key_changes: false,
-            foreign_keys: Vec::new(),
-            unique_rules: Vec::new(),
+            sequence: None,
             new_key: None,
         });
         let framing = pbps_dialect::Dialect::transaction_framing(

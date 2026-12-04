@@ -2,12 +2,12 @@
 //! yet (item 8 of #2950).
 
 use pbps_dialect::lower::lower_all;
-use pbps_dialect::{Dialect as _, NewKey, PlanDialect as _, UniqueRule};
+use pbps_dialect::{Dialect as _, NewKey, PlanDialect as _, RebuildSequence};
 use pbps_model::{
     ChangeSet, CheckConstraint, ColumnChange, ColumnName, ConstraintChange, DropGuard,
-    DropRequirement, IdsFile, Index, IndexChange, IndexColumn, IndexKey, ObjectLocalName,
-    PlanBaseline, PlanMode, PlanOrigin, PrimaryKey, SavedPlan, Strategy, TableChange, Tombstone,
-    UniqueConstraint,
+    DropRequirement, ForeignKey, IdsFile, Index, IndexChange, IndexColumn, IndexKey,
+    ObjectLocalName, PlanBaseline, PlanMode, PlanOrigin, PrimaryKey, ReferentialAction, SavedPlan,
+    StoredKey, StoredLayout, Strategy, TableChange, Tombstone, UniqueConstraint,
 };
 
 use super::golden::uid;
@@ -47,12 +47,26 @@ fn key(column: &str) -> PrimaryKey {
     }
 }
 
+/// The rebuild of a table the database holds in the order of the names, with
+/// no statistics.
 fn rebuild(before: &Table, after: &Table) -> PlannedChange {
+    rebuild_of("t", before, after, StoredLayout::by_name(before), false)
+}
+
+fn rebuild_of(
+    table: &str,
+    before: &Table,
+    after: &Table,
+    layout: StoredLayout,
+    statistics: bool,
+) -> PlannedChange {
     PlannedChange::new(Change::Table(TableChange::RebuildTable {
-        uid: uid(UidKind::Table, "t"),
-        name: tn("t"),
+        uid: uid(UidKind::Table, table),
+        name: tn(table),
         before: Box::new(before.clone()),
         after: Box::new(after.clone()),
+        layout: Box::new(layout),
+        statistics,
     }))
 }
 
@@ -880,15 +894,33 @@ fn a_table_under_another_spelling_is_the_same_table() {
     );
 }
 
-/// What the mark says the statements make is what SQLite then holds: the
-/// precheck, asked again of the rebuilt table, finds the same order.
-#[test]
-fn the_mark_lists_the_uniqueness_rules_in_the_order_the_statements_make_them() {
-    let unique = |column: &str| UniqueConstraint {
+fn unique(column: &str) -> UniqueConstraint {
+    UniqueConstraint {
         columns: vec![column.into()],
         filegroup: None,
         storage_parameters: Default::default(),
-    };
+    }
+}
+
+fn check(expression: &str) -> CheckConstraint {
+    CheckConstraint {
+        expression: expression.into(),
+    }
+}
+
+fn reference(column: &str) -> ForeignKey {
+    ForeignKey {
+        columns: vec![column.into()],
+        references_table: tn("p"),
+        references_columns: vec!["id".into()],
+        on_delete: ReferentialAction::NoAction,
+        on_update: ReferentialAction::NoAction,
+    }
+}
+
+/// Two of each kind of part, and the order a database could hold them in: each
+/// against the names.
+fn ordered() -> (Table, StoredLayout) {
     let mut before = table(&[
         ("a", col("integer")),
         ("b", col("text")),
@@ -897,111 +929,277 @@ fn the_mark_lists_the_uniqueness_rules_in_the_order_the_statements_make_them() {
     before.primary_key = Some(key("b"));
     before.unique.insert("uq_z".into(), unique("a"));
     before.unique.insert("uq_a".into(), unique("c"));
-    for (name, column) in [("ix_z", "a"), ("ix_a", "c")] {
-        let mut on = index(column);
-        on.unique = true;
-        before.indexes.insert(name.into(), on);
+    before.checks.insert("ck_a".into(), check("a > 0"));
+    before.checks.insert("ck_z".into(), check("abs(a) > 0"));
+    before.foreign_keys.insert("fk_a".into(), reference("a"));
+    before.foreign_keys.insert("fk_z".into(), reference("a"));
+    for (name, column) in [("ix_a", "a"), ("ix_z", "c")] {
+        before.indexes.insert(name.into(), index(column));
     }
-    before.indexes.insert("plain".into(), index("b"));
-    let mut after = before.clone();
-    after.columns[&ColumnName::from("a")] = col("text");
-    let out = emitted(&[rebuild(&before, &after), retype("a", "integer", "text")]).expect("emits");
-    let check = out[0].rebuild.clone().expect("marked");
+    let named = |names: [&str; 2]| names.iter().map(|n| ObjectLocalName::new(*n)).collect();
+    let layout = StoredLayout {
+        keys: vec![
+            StoredKey::Unique("uq_z".into()),
+            StoredKey::Primary,
+            StoredKey::Unique("uq_a".into()),
+        ],
+        checks: named(["ck_z", "ck_a"]),
+        foreign_keys: named(["fk_z", "fk_a"]),
+        indexes: named(["ix_z", "ix_a"]),
+    };
+    (before, layout)
+}
 
-    let over = |name: Option<&str>, column: &str| UniqueRule::Constraint {
-        name: name.map(Into::into),
-        columns: vec![column.into()],
-    };
-    let on = |name: &str| UniqueRule::Index {
-        name: name.into(),
-        stands_as: vec![name.into()],
-    };
-    assert_eq!(
-        check.unique_rules,
-        vec![
-            over(None, "b"),
-            over(Some("uq_a"), "c"),
-            over(Some("uq_z"), "a"),
-            on("ix_a"),
-            on("ix_z"),
-        ]
-    );
+/// A database holding `table` as `t` in the order of `layout`.
+fn holding(table: &Table, layout: &StoredLayout) -> crate::tests::Fresh {
+    let mut db = crate::tests::Fresh::memory();
+    let c = db.connection();
+    c.execute_batch("PRAGMA foreign_keys = OFF; CREATE TABLE p(id INTEGER PRIMARY KEY)")
+        .expect("sets");
+    let create = crate::emit::table::body(&tn("t"), table, layout).expect("written");
+    c.execute_batch(&create.sql).expect("creates");
+    for name in &layout.indexes {
+        let index =
+            crate::emit::index::create(&tn("t"), name, &table.indexes[name]).expect("written");
+        c.execute_batch(&index.sql).expect("indexes");
+    }
+    db
+}
 
-    let c = Connection::open_in_memory().expect("opens");
-    let run = |statements: &[Statement]| {
-        for statement in statements {
-            c.execute_batch(&statement.sql)
-                .unwrap_or_else(|e| panic!("{}: {e}", statement.sql));
-        }
-    };
-    c.execute_batch("PRAGMA foreign_keys = OFF").expect("sets");
-    run(&crate::emit::table::create(&tn("t"), &before).expect("creates"));
-    crate::rebuild::precheck(&c, &check).expect("as the dialect made it");
-    run(&out);
-    crate::rebuild::precheck(&c, &check).expect("as the rebuild made it");
-    // And it does look: the older index made again is the newer one.
-    c.execute_batch("DROP INDEX ix_a; CREATE UNIQUE INDEX ix_a ON t (c)")
-        .expect("remade");
-    let said = crate::rebuild::precheck(&c, &check)
-        .expect_err("reordered")
-        .to_string();
-    assert!(said.contains("`ix_z` was made before"), "{said}");
+fn read(c: &Connection) -> crate::rebuild::RebuildBaseline {
+    crate::rebuild::baseline(c, "t", "t")
+        .expect("reads")
+        .expect("there")
+}
 
-    // An index stands by its definition: a renamed one under its old name, a
-    // changed one under none.
-    let renamed = PlannedChange::new(Change::Index(IndexChange::DropIndex {
-        table: tn("t"),
-        name: "ix_a".into(),
-    }));
-    let added = |name: &str, index: &Index| {
-        PlannedChange::new(Change::Index(IndexChange::AddIndex {
-            table: tn("t"),
-            name: name.into(),
-            index: Box::new(index.clone()),
-            clustered: false,
-            rehearsal: None,
-        }))
-    };
-    let mut after = before.clone();
-    let kept = after
-        .indexes
-        .remove(&ObjectLocalName::new("ix_a"))
-        .expect("there");
-    after.indexes.insert("ix_m".into(), kept.clone());
-    let mut changed = after
-        .indexes
-        .remove(&ObjectLocalName::new("ix_z"))
-        .expect("there");
-    changed.columns[0].descending = true;
-    after.indexes.insert("ix_z".into(), changed.clone());
-    let gone = PlannedChange::new(Change::Index(IndexChange::DropIndex {
-        table: tn("t"),
-        name: "ix_z".into(),
-    }));
-    let out = emitted(&[
-        rebuild(&before, &after),
-        renamed,
-        gone,
-        added("ix_m", &kept),
-        added("ix_z", &changed),
-    ])
-    .expect("emits");
-    let rules = &out[0].rebuild.as_ref().expect("marked").unique_rules;
-    let index_rule = |name: &str, stands_as: &[&str]| UniqueRule::Index {
-        name: name.into(),
-        stands_as: stands_as.iter().map(|n| (*n).into()).collect(),
-    };
-    assert_eq!(
-        rules[3..],
-        [index_rule("ix_m", &["ix_a"]), index_rule("ix_z", &[])],
-        "{rules:?}"
-    );
-
-    // The rowid takes no index.
-    before.primary_key = Some(key("a"));
+/// What the plan carries, the precheck finds in the database, and the
+/// statements leave there again.
+#[test]
+fn the_statements_write_the_stored_order_back_with_what_is_added_last() {
+    let (before, layout) = ordered();
     let mut after = before.clone();
     after.columns[&ColumnName::from("c")] = col("integer");
-    let out = emitted(&[rebuild(&before, &after), retype("c", "text", "integer")]).expect("emits");
-    let rules = &out[0].rebuild.as_ref().expect("marked").unique_rules;
-    assert_eq!(rules[0], over(Some("uq_a"), "c"), "{rules:?}");
+    after.checks.insert("ck_0".into(), check("a < 100"));
+    let changes = [
+        rebuild_of("t", &before, &after, layout.clone(), false),
+        retype("c", "text", "integer"),
+        add_check("t", "ck_0", "a < 100"),
+    ];
+    let out = emitted(&changes).expect("emits");
+    let mark = out[0].rebuild.clone().expect("marked");
+    assert_eq!(mark.layout, layout);
+
+    let mut db = holding(&before, &layout);
+    let c = db.connection();
+    assert_eq!(read(c).layout, layout);
+    crate::rebuild::precheck(c, &mark).expect("as planned");
+    run(c, &out).expect("runs");
+    let mut expected = layout.clone();
+    expected.checks.push("ck_0".into());
+    assert_eq!(read(c).layout, expected);
+    // And it does look: an older index made again is the newer one.
+    let mut db = holding(&before, &layout);
+    let c = db.connection();
+    c.execute_batch("DROP INDEX ix_z; CREATE INDEX ix_z ON t (c)")
+        .expect("remade");
+    let said = crate::rebuild::precheck(c, &mark)
+        .expect_err("moved")
+        .to_string();
+    assert!(said.contains("its indexes"), "{said}");
+}
+
+#[test]
+fn a_layout_that_does_not_name_the_tables_parts_is_not_written() {
+    let (before, layout) = ordered();
+    emitted(&[rebuild_of("t", &before, &before, layout.clone(), false)]).expect("emits");
+    let mut short = layout.clone();
+    short.checks.pop();
+    let mut extra = layout.clone();
+    extra.indexes.push("ix_n".into());
+    let mut keyless = layout.clone();
+    keyless.keys.remove(1);
+    for (layout, what) in [(short, "checks"), (extra, "indexes"), (keyless, "keys")] {
+        let words = refused(&[rebuild_of("t", &before, &before, layout, false)]);
+        assert!(
+            words.contains("the rebuild of `main.t`") && words.contains(what),
+            "{words}"
+        );
+    }
+}
+
+/// `ANALYZE` is the last statement, names its table by schema, and brings back
+/// what `DROP TABLE` took.
+#[test]
+fn a_table_that_had_statistics_is_analyzed_last_and_one_that_had_none_is_not() {
+    let mut before = table(&[("a", col("integer"))]);
+    before.indexes.insert("t_a".into(), index("a"));
+    let with = [rebuild_of(
+        "t",
+        &before,
+        &before,
+        StoredLayout::by_name(&before),
+        true,
+    )];
+    let without = [rebuild(&before, &before)];
+    let out = emitted(&with).expect("emits");
+    assert_eq!(out.last().expect("some").sql, "ANALYZE main.\"t\";");
+    assert!(out[0].rebuild.as_ref().expect("marked").statistics);
+    let plain = emitted(&without).expect("emits");
+    assert!(plain.iter().all(|s| !s.sql.contains("ANALYZE")));
+    assert_eq!(
+        counted(&with, PlanMode::Transactional).expect("counted"),
+        counted(&without, PlanMode::Transactional).expect("counted") + 1
+    );
+
+    for (statements, rows_after) in [(&out, 1), (&plain, 0)] {
+        let mut db = holding(&before, &StoredLayout::by_name(&before));
+        let c = db.connection();
+        c.execute_batch("INSERT INTO t VALUES (1), (2); ANALYZE")
+            .expect("analyzed");
+        run(c, statements).expect("runs");
+        let found = rows(c, "SELECT stat FROM sqlite_stat1 WHERE tbl = 't'", &[]);
+        assert_eq!(found.len(), rows_after);
+    }
+}
+
+/// The question about the order between tables is the first rebuild's, with
+/// what all of them, the drops and the creations do.
+#[test]
+fn the_first_rebuild_of_a_plan_carries_the_sequence_and_a_later_one_none() {
+    let mut before = table(&[("a", col("integer"))]);
+    before.foreign_keys.insert("fk".into(), reference("a"));
+    let mut after = before.clone();
+    after.foreign_keys.clear();
+    let drop_key = PlannedChange::new(Change::Constraint(ConstraintChange::DropForeignKey {
+        table: tn("t"),
+        name: "fk".into(),
+    }));
+    let layout = StoredLayout::by_name(&before);
+    let gone = PlannedChange::new(Change::Table(TableChange::DropTable {
+        uid: uid(UidKind::Table, "d"),
+        name: tn("d"),
+        detach_from: None,
+    }));
+    // A new table as the differ plans one: its keys apart from it.
+    let made = PlannedChange::new(Change::Table(TableChange::CreateTable {
+        uid: uid(UidKind::Table, "n"),
+        name: tn("n"),
+        table: Box::new(table(&[("a", col("integer"))])),
+        beside_default: None,
+        moves_at_most: None,
+    }));
+    let added = |to: &str| {
+        PlannedChange::new(Change::Constraint(ConstraintChange::AddForeignKey {
+            table: tn(to),
+            name: "later".into(),
+            constraint: Box::new(reference("a")),
+        }))
+    };
+    let changes = [
+        rebuild_of("t", &before, &after, layout.clone(), false),
+        drop_key,
+        rebuild_of("u", &before, &before, layout, false),
+        gone,
+        made,
+        added("n"),
+    ];
+    let d = Sqlite::default();
+    let mark = |position: usize| {
+        let out = d
+            .emitted_at(&changes, position, PlanMode::Transactional)
+            .expect("emits");
+        out[0].rebuild.clone().expect("marked").sequence
+    };
+    let RebuildSequence {
+        rebuilds,
+        creates,
+        drops,
+        trigger_drops,
+        trigger_tables,
+    } = mark(0).expect("the first");
+    assert_eq!(drops, [tn("d")]);
+    assert!(trigger_drops.is_empty() && trigger_tables.is_empty());
+    let [new] = &creates[..] else {
+        panic!("one created table: {creates:?}");
+    };
+    assert_eq!(new.table, tn("n"));
+    assert_eq!(new.foreign_keys, [("later".into(), reference("a"))]);
+    let tables: Vec<_> = rebuilds.iter().map(|r| r.table.clone()).collect();
+    assert_eq!(tables, [tn("t"), tn("u")]);
+    // The keys each declares: `t` gives its key up, `u` keeps it.
+    assert!(rebuilds[0].foreign_keys.is_empty());
+    assert_eq!(rebuilds[1].foreign_keys.len(), 1);
+    assert_eq!(mark(2), None);
+}
+
+/// What the order question needs to know of triggers, and of a table dropped
+/// for another to take its name (#3312, DEC-536.1).
+#[test]
+fn the_sequence_names_the_triggers_a_plan_drops_and_the_tables_of_those_it_makes() {
+    let trigger = |on: &str, name: &str| pbps_model::ModuleId::Trigger {
+        on: pbps_model::ObjectName::new("main", on),
+        name: name.into(),
+    };
+    let view = || pbps_model::ModuleId::Named(pbps_model::ObjectName::new("main", "v"));
+    let module = |kind, definition: &str| {
+        Box::new(pbps_model::Module {
+            kind,
+            description: None,
+            options: Default::default(),
+            definition: definition.into(),
+        })
+    };
+    let body = |on: &str| {
+        let sql = format!("AFTER DELETE ON {on} BEGIN SELECT 1; END");
+        module(pbps_model::ModuleKind::Trigger, &sql)
+    };
+    let planned = |change| PlannedChange::new(Change::Module(change));
+    let before = table(&[("a", col("integer"))]);
+    let drop = |name: &str| {
+        PlannedChange::new(Change::Table(TableChange::DropTable {
+            uid: uid(UidKind::Table, name),
+            name: tn(name),
+            detach_from: None,
+        }))
+    };
+    let changes = [
+        planned(pbps_model::ModuleChange::DropModule {
+            id: trigger("t", "gone"),
+            kind: pbps_model::ModuleKind::Trigger,
+        }),
+        planned(pbps_model::ModuleChange::DropModule {
+            id: view(),
+            kind: pbps_model::ModuleKind::View,
+        }),
+        drop("Taken"),
+        drop("d"),
+        PlannedChange::new(Change::Table(TableChange::RenameTable {
+            uid: uid(UidKind::Table, "old"),
+            from: tn("old"),
+            to: tn("taken"),
+            defaults: Default::default(),
+        })),
+        rebuild(&before, &before),
+        planned(pbps_model::ModuleChange::CreateModule {
+            id: trigger("made", "m"),
+            module: body("made"),
+        }),
+        planned(pbps_model::ModuleChange::AlterModule {
+            id: trigger("altered", "a"),
+            module: body("altered"),
+        }),
+        planned(pbps_model::ModuleChange::CreateModule {
+            id: view(),
+            module: module(pbps_model::ModuleKind::View, "SELECT 1"),
+        }),
+    ];
+    let out = Sqlite::default()
+        .emitted_at(&changes, 5, PlanMode::Transactional)
+        .expect("emits");
+    let sequence = out[0].rebuild.clone().expect("marked").sequence;
+    let sequence = sequence.expect("the first");
+    assert_eq!(sequence.trigger_drops, ["gone"]);
+    assert_eq!(sequence.trigger_tables, [tn("made"), tn("altered")]);
+    // `taken` names the renamed table when the first rebuild runs.
+    assert_eq!(sequence.drops, [tn("d")]);
 }
