@@ -24,10 +24,13 @@
 //! place, and nothing answers in a statement's, so such a database is read like
 //! any other, those objects included.
 
+use std::collections::BTreeMap;
+
 use pbps_db::DbError;
 use pbps_db::catalog::Pulled;
 use pbps_db::sqlite::{Connection, Version};
 use pbps_model::escape::Escaped;
+use pbps_model::{Module, ModuleId};
 
 mod assemble;
 pub(crate) mod facts;
@@ -95,8 +98,23 @@ fn unreadable(what: &str, name: &str) -> DbError {
     ))
 }
 
+/// How much of the catalog a read asks for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Scope {
+    Whole,
+    /// What the modules are made of: the views, the triggers, and the tables a
+    /// trigger is on, because whether such a table is read decides whether its
+    /// trigger is, and under what spelling. No other table is asked about.
+    Modules,
+}
+
 /// Runs the queries. Sorted by name, whatever order the engine answers in.
 pub(crate) fn read_raw(c: &Connection) -> Result<RawCatalog, DbError> {
+    read_scoped(c, Scope::Whole)
+}
+
+/// [`read_raw`], of as much as `scope` asks.
+pub(crate) fn read_scoped(c: &Connection, scope: Scope) -> Result<RawCatalog, DbError> {
     let version = c.version()?;
     if version < NEEDED {
         return Err(DbError::Refused(format!(
@@ -120,6 +138,11 @@ pub(crate) fn read_raw(c: &Connection) -> Result<RawCatalog, DbError> {
             .find(|(k, n, _, _)| k == kind && n == name)
             .and_then(|(_, _, _, sql)| sql.clone())
     };
+    let triggered = |table: &str| {
+        stored
+            .iter()
+            .any(|(kind, _, on, _)| kind == "trigger" && ident::same(on, table))
+    };
     let mut listed: Vec<String> = Vec::new();
     for r in pragma::by_name(pragma::tables(c)?, table_list::NAME)? {
         let (name, kind) = (
@@ -138,6 +161,7 @@ pub(crate) fn read_raw(c: &Connection) -> Result<RawCatalog, DbError> {
         }
         match kind.as_str() {
             "table" if names::is_intermediate(&name) => raw.intermediates.push(name),
+            "table" if scope == Scope::Modules && !triggered(&name) => {}
             "table" => {
                 let sql = text_of("table", &name).ok_or_else(|| unreadable("table", &name))?;
                 // Listed a moment ago in this snapshot and not there now cannot
@@ -188,6 +212,10 @@ pub(crate) fn read_raw(c: &Connection) -> Result<RawCatalog, DbError> {
             }),
             _ => {}
         }
+    }
+    // What is left only warns of what is outside `main`.
+    if scope == Scope::Modules {
+        return Ok(raw);
     }
     for r in pragma::by_name(pragma::databases(c)?, database_list::NAME)? {
         let name = r.text(database_list::NAME)?;
@@ -240,4 +268,18 @@ pub fn introspect_within_transaction(c: &Connection) -> Result<Pulled, DbError> 
 /// snapshot, and the read takes no write lock.
 pub fn introspect(c: &mut Connection) -> Result<Pulled, DbError> {
     c.transaction(&READ, |tx| Ok(assemble(&read_raw(tx)?)))
+}
+
+/// The modules [`introspect`] reads, equal to its own, without asking about a
+/// table no trigger is on. For a caller that compares modules only and should not
+/// pay for the tables (DEC-3165.1).
+///
+/// The same [`assemble`] decides, over less. That is enough because a view is
+/// decided from its own text, a trigger from its own text and from whether what
+/// it is on was read, and whether a table is read from that table alone. What a
+/// table holds can depend on other tables; no module asks.
+pub fn modules(c: &mut Connection) -> Result<BTreeMap<ModuleId, Module>, DbError> {
+    c.transaction(&READ, |tx| {
+        Ok(assemble(&read_scoped(tx, Scope::Modules)?).schema.modules)
+    })
 }

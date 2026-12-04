@@ -703,16 +703,16 @@ impl PlanSession for Sqlite {
         // What each module the plan does not write is held to afterwards. With
         // none there is nothing to compare, and the scratch is not read: the
         // default planning path of a project with no view or trigger should not
-        // pay a second catalog read. A failed read ends the rehearsal: an empty
-        // map would clear every plan.
+        // pay for a read. Where one is, only the modules are read, so the cost
+        // does not grow with tables that carry no trigger. A failed read ends the
+        // rehearsal: an empty map would clear every plan.
         let kept = left_unwritten(&plan.base.schema.modules, plan.ordered.changes());
         let stored = if kept.is_empty() {
             None
         } else {
-            let read = crate::engine::introspect(&mut scratch, crate::engine::Read::Snapshot)
-                .await
+            let read = pbps_sqlite::catalog::modules(sqlite_conn(&mut scratch)?)
                 .context("cannot read the rehearsal scratch before the plan")?;
-            Some(read.schema.modules)
+            Some(read)
         };
         let zone = pbps_model::SessionZone::utc();
         let statements = crate::rehearsal::all_statements(plan.statements);
