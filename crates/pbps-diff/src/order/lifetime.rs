@@ -721,10 +721,12 @@ pub(super) fn relaxable(
                 })
                 .collect();
             // A release gap needs another step to bring the object back.
+            // A remover that makes the object again in the same step restores
+            // it at once, so it opens no gap whatever else creates it.
             let opens = |remover: usize| {
-                !gap || creators
-                    .get(key)
-                    .is_some_and(|c| c.iter().any(|&c| c != remover && c != step))
+                !gap || creators.get(key).is_some_and(|c| {
+                    !c.contains(&remover) && c.iter().any(|&c| c != remover && c != step)
+                })
             };
             // A step that answers its own requirement keeps it.
             if answering.first() == Some(&step) {

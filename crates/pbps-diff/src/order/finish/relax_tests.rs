@@ -335,7 +335,7 @@ fn a_release_gap_opens_behind_a_remover_the_legs_put_first() {
     // the gap, and `c` runs before `a` restores it.
     let input = module("app.input");
     let provider = version(&module("app.provider"), Incarnation::Final);
-    let steps = |gap: bool| {
+    let steps = |gap: bool, later: bool| {
         let mut a = ends(&[&input]);
         a.creates
             .push(Resource::Object(input.clone(), Incarnation::Final));
@@ -346,12 +346,24 @@ fn a_release_gap_opens_behind_a_remover_the_legs_put_first() {
         }
         let mut c = stating([names(&input)]);
         c.requires.push(Requirement::ReleaseGap(input.clone()));
-        vec![("a", a), ("b", b), ("c", c)]
+        let mut steps = vec![("a", a), ("b", b), ("c", c)];
+        // Another step that makes the object later does not let `a` open the
+        // gap: `a` still restores it at once.
+        if later {
+            let d = Effects {
+                creates: vec![Resource::Object(input.clone(), Incarnation::Final)],
+                ..Default::default()
+            };
+            steps.push(("d", d));
+        }
+        steps
     };
-    let done = finish(&stated(steps(true)), &["a", "b", "c"]);
+    let done = finish(&stated(steps(true, false)), &["a", "b", "c"]);
     assert_eq!(done.unwrap(), views(&["b", "c", "a"]));
+    let done = finish(&stated(steps(true, true)), &["a", "b", "c", "d"]);
+    assert_eq!(done.unwrap(), views(&["b", "c", "a", "d"]));
     // Without the leg `a` removes first and restores at once: no gap opens.
-    assert!(finish(&stated(steps(false)), &["a", "b", "c"]).is_err());
+    assert!(finish(&stated(steps(false, false)), &["a", "b", "c"]).is_err());
 }
 
 #[test]
