@@ -433,6 +433,17 @@ pub struct RawObjectDescription {
     pub text: String,
 }
 
+/// A table constraint's comment as the notices' query found it, held or not (#3305).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawConstraintComment {
+    pub table_oid: i64,
+    /// `contype`.
+    pub kind: char,
+    pub name: String,
+    /// The engine's own name for the constraint, for the notice.
+    pub identity: String,
+}
+
 /// Everything one pull read, before any of it is interpreted.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RawCatalog {
@@ -440,6 +451,8 @@ pub struct RawCatalog {
     /// The comments of the tables the pull reads, and of their columns (#2729).
     pub descriptions: Vec<RawDescription>,
     pub object_descriptions: Vec<RawObjectDescription>,
+    /// Every table constraint's comment: the ones [`assemble`] holds none of are notices.
+    pub constraint_comments: Vec<RawConstraintComment>,
     /// Extension census objects, classified against managed ids by the caller.
     pub extension_notices: BTreeMap<pbps_model::ObjectLocalName, String>,
     pub types: BTreeMap<pbps_model::TypeRef, pbps_model::ManagedType>,
@@ -1257,7 +1270,19 @@ pub fn assemble(raw: &RawCatalog) -> Pulled {
     }
     // Once every part that can be held has been: a comment follows the part into
     // the pull, and one on a part left out goes with the part.
-    add_object_descriptions(raw, &mut pulled.schema);
+    let held = add_object_descriptions(raw, &mut pulled.schema);
+    // So a constraint's comment is named unless that wrote it, for whatever reason it did
+    // not: a clone, a kind or a shape the pull leaves out, a table left out whole.
+    let unheld = raw
+        .constraint_comments
+        .iter()
+        .filter(|c| !held.contains(&(c.table_oid, c.kind, c.name.as_str())))
+        .map(|c| c.identity.clone())
+        .collect();
+    if let Some(notice) = crate::catalog::comment_notice("table constraint", unheld) {
+        pulled.catalog_notices.push(notice);
+        pulled.catalog_notices.sort();
+    }
 
     let args_by_routine = group(&raw.module_args, |a| a.routine_oid);
     for raw_module in &raw.modules {
@@ -1270,7 +1295,12 @@ pub fn assemble(raw: &RawCatalog) -> Pulled {
 }
 
 /// Each comment of [`RawCatalog::object_descriptions`] on the part of `schema` it is on.
-fn add_object_descriptions(raw: &RawCatalog, schema: &mut pbps_model::Schema) {
+/// Returns the ones written, by table, kind and name.
+fn add_object_descriptions<'a>(
+    raw: &'a RawCatalog,
+    schema: &mut pbps_model::Schema,
+) -> BTreeSet<(i64, char, &'a str)> {
+    let mut written = BTreeSet::new();
     use pbps_model::{ObjectLocalName, Part};
     let tables: BTreeMap<i64, TableName> = raw
         .tables
@@ -1303,8 +1333,10 @@ fn add_object_descriptions(raw: &RawCatalog, schema: &mut pbps_model::Schema) {
         if held {
             let text = pbps_model::Text::from(found.text.as_str());
             table.part_descriptions.set(part, Some(&name), text);
+            written.insert((found.table_oid, found.kind, found.name.as_str()));
         }
     }
+    written
 }
 
 fn serial_sequence_targets(
@@ -7333,9 +7365,37 @@ mod tests {
                 found('x', 1, "gone", "no such exclusion"),
                 found('c', 9, "ck", "another table's check"),
             ],
+            // What the notices' query found: the two above that land, and three that cannot.
+            constraint_comments: [
+                (1, 'c', "ck"),
+                (1, 'p', "t_pk"),
+                (1, 'f', "gone"),
+                (1, 'u', "ck"),
+                (9, 'c', "ck"),
+            ]
+            .into_iter()
+            .map(|(table_oid, kind, name)| RawConstraintComment {
+                table_oid,
+                kind,
+                name: name.to_owned(),
+                identity: format!("{name} {kind} {table_oid}"),
+            })
+            .collect(),
             ..RawCatalog::default()
         };
-        let schema = assemble(&raw).schema;
+        let pulled = assemble(&raw);
+        // Named: each comment that was not written, and no other.
+        let [notice] = &pulled.catalog_notices[..] else {
+            panic!("{:?}", pulled.catalog_notices);
+        };
+        assert!(
+            notice.starts_with("3 comment(s) on table constraint: ")
+                && ["`gone f 1`", "`ck u 1`", "`ck c 9`"]
+                    .iter()
+                    .all(|named| notice.contains(named)),
+            "{notice}"
+        );
+        let schema = pulled.schema;
         let held = &schema.tables[&TableName::new("app", "t")].part_descriptions;
         let parts: Vec<_> = held
             .iter()

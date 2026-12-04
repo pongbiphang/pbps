@@ -1781,3 +1781,86 @@ fn a_detach_clears_the_comments_it_declares_as_none_and_keeps_the_undeclared() {
         }
     });
 }
+
+/// A constraint's comment is named by the pull's notice unless the pull wrote it (#3305). A
+/// `MATCH FULL` foreign key, a check that does not inherit, a deferrable unique constraint and
+/// a key of a table left out whole are not in the declarations, and neither are their comments.
+/// Negatives: the held key, check, unique constraint and foreign key beside them are written
+/// with theirs and named nowhere.
+#[test]
+#[ignore = "needs PostgreSQL 18 and 16; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
+fn a_comment_on_a_constraint_the_pull_leaves_out_is_named() {
+    let _ = server();
+    servers(|url| {
+        let own = OwnDatabase::new(url, "comments-left-out");
+        let connection = own.connection();
+        on_server(
+            connection,
+            "CREATE SCHEMA app; \
+             CREATE TABLE app.r (id integer PRIMARY KEY); \
+             CREATE TABLE app.t (id integer, v integer, w integer, \
+               CONSTRAINT held_pk PRIMARY KEY (id), \
+               CONSTRAINT held_ck CHECK (v > 0), \
+               CONSTRAINT held_uq UNIQUE (v), \
+               CONSTRAINT late_uq UNIQUE (w) DEFERRABLE, \
+               CONSTRAINT held_fk FOREIGN KEY (v) REFERENCES app.r (id), \
+               CONSTRAINT own_ck CHECK (w > 0) NO INHERIT, \
+               CONSTRAINT full_fk FOREIGN KEY (w) REFERENCES app.r (id) MATCH FULL); \
+             CREATE TABLE app.ruled (id integer CONSTRAINT ruled_pk PRIMARY KEY); \
+             CREATE RULE nothing AS ON INSERT TO app.ruled DO INSTEAD NOTHING; \
+             COMMENT ON CONSTRAINT held_pk ON app.t IS 'a held key'; \
+             COMMENT ON CONSTRAINT held_ck ON app.t IS 'a held check'; \
+             COMMENT ON CONSTRAINT held_fk ON app.t IS 'a held reference'; \
+             COMMENT ON CONSTRAINT held_uq ON app.t IS 'a held unique'; \
+             COMMENT ON CONSTRAINT late_uq ON app.t IS 'left out unique'; \
+             COMMENT ON CONSTRAINT own_ck ON app.t IS 'left out check'; \
+             COMMENT ON CONSTRAINT full_fk ON app.t IS 'left out reference'; \
+             COMMENT ON CONSTRAINT ruled_pk ON app.ruled IS 'left out table'",
+        );
+        // Each pull is a project of its own; the notice, and the pulled `app.t`.
+        let pull = || {
+            let d = Demo::new("comments-left-out");
+            let pulled = said(&succeeds(d.run(&["pull", "--db", connection])));
+            let notice = pulled
+                .lines()
+                .find(|l| l.contains("comment(s) on table constraint:"))
+                .unwrap_or_else(|| panic!("no constraint comment notice:\n{pulled}"))
+                .to_owned();
+            (notice, read(&d, "app.t.yml"))
+        };
+        // Four are left out; the notice shows three by name and counts the rest, so the
+        // table left out whole is asked about in a second pull.
+        let (notice, _) = pull();
+        assert!(notice.contains("4 comment(s)"), "{notice}");
+        on_server(connection, "COMMENT ON CONSTRAINT own_ck ON app.t IS NULL");
+        let (notice, table) = pull();
+        assert!(notice.contains("3 comment(s)"), "{notice}");
+        for named in [
+            "`full_fk on app.t`",
+            "`late_uq on app.t`",
+            "`ruled_pk on app.ruled`",
+        ] {
+            assert!(notice.contains(named), "{named}: {notice}");
+        }
+        on_server(
+            connection,
+            "COMMENT ON CONSTRAINT own_ck ON app.t IS 'left out check'; \
+             COMMENT ON CONSTRAINT ruled_pk ON app.ruled IS NULL",
+        );
+        let (notice, _) = pull();
+        assert!(
+            notice.contains("3 comment(s)") && notice.contains("`own_ck on app.t`"),
+            "{notice}"
+        );
+        assert!(!notice.contains("held_"), "{notice}");
+        for text in [
+            "a held key",
+            "a held check",
+            "a held unique",
+            "a held reference",
+        ] {
+            assert!(table.contains(text), "{text}:\n{table}");
+        }
+        assert!(!table.contains("left out"), "{table}");
+    });
+}

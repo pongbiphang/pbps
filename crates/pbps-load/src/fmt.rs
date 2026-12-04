@@ -2703,25 +2703,34 @@ indexes:
         assert!(written.contains("  ev_bare: [u, ts]\n"), "{written}");
     }
 
-    /// A check's expression is a string: an unquoted boolean or number arrives with its
-    /// spelling gone and is refused, and a misspelled key of the mapping is not read past.
-    /// Negative: the same expression quoted loads.
+    /// A check's expression is a string, written alone or under `expression:`: an unquoted
+    /// boolean or number arrives with its spelling gone and is refused in both forms, and a
+    /// misspelled key of the mapping is not read past. Negative: the same expression quoted
+    /// loads in both, and survives `fmt` in both.
     #[test]
     fn a_check_that_is_not_an_expression_or_its_mapping_is_refused() {
-        let load = |check: &str| {
-            let yaml =
-                format!("table: app.t\ncolumns:\n  a: {{type: int}}\nchecks:\n  ck: {check}\n");
-            crate::load_table_str(Path::new("t.yml"), &yaml)
+        let yaml = |check: &str| {
+            format!("table: app.t\ncolumns:\n  a: {{type: int}}\n\nchecks:\n  ck: {check}\n")
         };
-        let quoted = load("\"true\"").expect("the expression's own text");
-        assert_eq!(quoted.table.checks["ck"].expression, "true");
-        // `y` and `on` are booleans to this reader, and column names to the engine.
+        let load = |check: &str| crate::load_table_str(Path::new("t.yml"), &yaml(check));
+        let forms: [fn(&str) -> String; 3] = [
+            |e| e.to_owned(),
+            |e| format!("{{expression: {e}}}"),
+            |e| format!("{{expression: {e}, description: said}}"),
+        ];
+        for form in forms {
+            // `y` and `on` are booleans to this reader, and column names to the engine.
+            for plain in ["true", "false", "y", "on", "1", "1.5", "~", "[a > 0]"] {
+                assert!(load(&form(plain)).is_err(), "{}", form(plain));
+            }
+            for text in ["true", "y", "on", "1"] {
+                let written = form(&format!("\"{text}\""));
+                let quoted = load(&written).expect("the expression's own text");
+                assert_eq!(quoted.table.checks["ck"].expression, text, "{written}");
+                round_trip(&yaml(&written));
+            }
+        }
         for refused in [
-            "true",
-            "y",
-            "on",
-            "1",
-            "[a > 0]",
             "{description: no expression}",
             "{expression: a > 0, descripton: typo}",
         ] {

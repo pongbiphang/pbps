@@ -936,6 +936,7 @@ pub enum CheckDto {
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CheckSpecDto {
+    #[serde(deserialize_with = "check_expression")]
     pub expression: String,
 
     /// The constraint's comment in the database (#2729): absent is unmanaged, `""` is
@@ -944,9 +945,28 @@ pub struct CheckSpecDto {
     pub description: Option<String>,
 }
 
-// Read by hand, as `list_or_spec!` is, and asked for as whatever is written. A
-// plain `true` or `1` then arrives typed with its spelling gone, so it is
-// refused and not respelled: quoted, it is the expression's own text.
+/// A check's expression, in either form, asked for as whatever is written. A
+/// plain `true` or `1` then arrives typed with its spelling gone, so it is
+/// refused and not respelled: quoted, it is the expression's own text. Asked
+/// for as a `String`, a plain scalar arrives as its text and is taken, and a
+/// `description:` would decide what an unquoted expression means.
+fn check_expression<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    struct V;
+    impl serde::de::Visitor<'_> for V {
+        type Value = String;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(
+                "a check expression as a string (quote one that reads as a number or a boolean)",
+            )
+        }
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<String, E> {
+            Ok(v.to_owned())
+        }
+    }
+    d.deserialize_any(V)
+}
+
+// Read by hand, as `list_or_spec!` is: the short form is the expression itself.
 impl<'de> serde::Deserialize<'de> for CheckDto {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         struct V;

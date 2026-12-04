@@ -997,6 +997,7 @@
         "comments2729::a_commented_own_check_is_kept_and_guarded_through_an_attach_and_a_detach",
         "comments2729::a_commented_primary_key_does_not_refuse_an_attach_or_a_detach",
         "comments2729::a_detach_clears_the_comments_it_declares_as_none_and_keeps_the_undeclared",
+        "comments2729::a_comment_on_a_constraint_the_pull_leaves_out_is_named",
         "comments2729::a_commented_own_index_does_not_refuse_an_attach_or_a_detach",
         "comments2729::another_sessions_comment_on_an_own_index_refuses_an_attach_and_a_detach",
         "comments2729::another_sessions_comment_on_the_table_refuses_an_attach_and_a_detach",

@@ -49,6 +49,7 @@ macro_rules! session_owned_cte {
 
 mod census;
 mod properties;
+pub(crate) use properties::comment_notice;
 
 use pbps_model::ValueSource;
 use std::collections::{BTreeMap, BTreeSet};
@@ -1738,14 +1739,16 @@ fn decode_batch(batch: &CatalogBatch) -> Result<CatalogRead, DbError> {
     }
 
     let mut notices = census::notices(batch.get("census").ok_or_else(|| missing("census"))?)?;
-    notices.objects.extend(properties::notices(
+    let properties = properties::notices(
         batch
             .get("unheld_properties")
             .ok_or_else(|| missing("unheld_properties"))?,
-    )?);
+    )?;
+    notices.objects.extend(properties.notices);
     notices.objects.sort();
     let mut raw = RawCatalog {
         catalog_notices: notices.objects,
+        constraint_comments: properties.constraint_comments,
         extension_notices: notices.extensions,
         ..RawCatalog::default()
     };

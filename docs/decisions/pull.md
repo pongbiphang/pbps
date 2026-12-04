@@ -1918,15 +1918,17 @@ a partitioned parent, and a partition's own where the model holds the kind.
   leave its name to the database.
 - **Declaration.** `description:` in the mapping form of `primary_key`, a unique
   constraint, a foreign key and an exclusion constraint. A check is its
-  expression, or `{expression:, description:}`. A check's value is read by its
-  YAML shape, so a plain scalar that YAML reads as a boolean or a number
-  (`true`, `y`, `on`, `1`) arrives with its spelling gone and is refused; quoted,
-  it is the expression's text. `pbps fmt` and `pull` write such text quoted.
+  expression, or `{expression:, description:}`. In both forms the expression is
+  read by its YAML shape, so a plain scalar that YAML reads as a boolean or a
+  number (`true`, `y`, `on`, `1`) arrives with its spelling gone and is refused;
+  quoted, it is the expression's text. `pbps fmt` and `pull` write such text quoted.
 - **Not held.** What a partition takes from its parent (a key's or foreign key's
   clone, an inherited check); the clone on a referencing table of a foreign key
   that references a partitioned table; a `NOT NULL` constraint, which
   PostgreSQL 18 holds with a comment of its own and 16 does not have; a domain's
-  constraints. The S11 notice names them.
+  constraints. The S11 notice names them, and every other table constraint's
+  comment the pull does not write: the assembly decides, so a constraint or a
+  table it leaves out for any reason keeps its comment named (#3305).
 - **Measured on 16.15 and 18.6.** A rewriting `ALTER COLUMN TYPE` (of the
   referenced key too), `SET LOGGED`/`UNLOGGED`, `VALIDATE CONSTRAINT`, `RENAME
   CONSTRAINT` and a column or table rename keep the comment. A drop and an add
