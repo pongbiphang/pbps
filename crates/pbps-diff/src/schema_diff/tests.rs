@@ -718,6 +718,8 @@ fn a_table_rebuild_runs_after_the_renames_and_before_a_table_is_dropped() {
         name: name.clone(),
         before: Box::default(),
         after: Box::default(),
+        layout: Box::default(),
+        statistics: false,
     });
     let renamed = Change::Table(TableChange::RenameTable {
         uid: uid.clone(),

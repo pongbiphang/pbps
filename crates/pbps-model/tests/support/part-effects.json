@@ -180,7 +180,14 @@
             "nullable": true
           }
         }
-      }
+      },
+      "layout": {
+        "keys": [],
+        "checks": [],
+        "foreign_keys": [],
+        "indexes": []
+      },
+      "statistics": false
     }
   },
   {

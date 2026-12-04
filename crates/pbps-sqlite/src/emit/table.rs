@@ -2,8 +2,8 @@
 
 use pbps_dialect::Created;
 use pbps_model::{
-    CheckConstraint, ForeignKey, ObjectLocalName, PrimaryKey, ReferentialAction, Table,
-    TableChange, TableName, Uid, UniqueConstraint,
+    CheckConstraint, ForeignKey, ObjectLocalName, PrimaryKey, ReferentialAction, StoredKey,
+    StoredLayout, Table, TableChange, TableName, Uid, UniqueConstraint,
 };
 
 use super::{Sql, closed, column, index, local, qualified, statement};
@@ -57,7 +57,7 @@ pub(crate) fn create(name: &TableName, table: &Table) -> Sql {
     if let Some(error) = validate::table(name, table).into_iter().next() {
         return Err(error);
     }
-    let mut first = body(name, table)?;
+    let mut first = body(name, table, &StoredLayout::by_name(table))?;
     first.creates.push(Created::Table(name.clone()));
     let mut out = vec![first];
     for (index_name, def) in &table.indexes {
@@ -66,37 +66,39 @@ pub(crate) fn create(name: &TableName, table: &Table) -> Sql {
     Ok(out)
 }
 
-pub(super) enum Key<'a> {
-    Primary(&'a PrimaryKey),
-    Unique(&'a ObjectLocalName, &'a UniqueConstraint),
-}
-
-/// The primary key and unique constraints, in the order [`body`] writes them.
-pub(super) fn keys(table: &Table) -> impl Iterator<Item = Key<'_>> {
-    let unique = table.unique.iter().map(|(name, u)| Key::Unique(name, u));
-    table.primary_key.iter().map(Key::Primary).chain(unique)
-}
-
-/// The `CREATE TABLE` statement under `name`, of a table already validated.
+/// The `CREATE TABLE` statement under `name`, of a table already validated,
+/// with its constraints in `order`'s. SQLite acts on that order.
 pub(super) fn body(
     name: &TableName,
     table: &Table,
+    order: &StoredLayout,
 ) -> Result<pbps_dialect::Statement, pbps_dialect::DialectError> {
+    // A part the order left out would be written nowhere, with no error.
+    order.fits(table).map_err(invalid)?;
     let mut parts = Vec::new();
     for (column_name, def) in &table.columns {
         parts.push(column::definition(column_name, def)?);
     }
-    for key in keys(table) {
-        parts.push(match key {
-            Key::Primary(key) => primary_key(key)?,
-            Key::Unique(constraint, unique) => unique_clause(constraint, unique)?,
-        });
+    for key in &order.keys {
+        match key {
+            StoredKey::Primary => {
+                if let Some(key) = &table.primary_key {
+                    parts.push(primary_key(key)?);
+                }
+            }
+            StoredKey::Unique(constraint) => {
+                parts.push(unique_clause(constraint, &table.unique[constraint])?);
+            }
+        }
     }
-    for (constraint, check) in &table.checks {
-        parts.push(check_clause(constraint, check)?);
+    for constraint in &order.checks {
+        parts.push(check_clause(constraint, &table.checks[constraint])?);
     }
-    for (constraint, key) in &table.foreign_keys {
-        parts.push(foreign_key_clause(constraint, key)?);
+    for constraint in &order.foreign_keys {
+        parts.push(foreign_key_clause(
+            constraint,
+            &table.foreign_keys[constraint],
+        )?);
     }
     let sql = [
         "CREATE TABLE ",

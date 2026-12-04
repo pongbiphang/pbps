@@ -1,0 +1,246 @@
+use pbps_model::{
+    CheckConstraint, Column, Index, IndexColumn, ObjectLocalName, PrimaryKey, StoredKey,
+    StoredLayout, Table, UniqueConstraint,
+};
+
+use super::{arranged, matched};
+
+fn local(name: &str) -> ObjectLocalName {
+    ObjectLocalName::new(name)
+}
+
+fn locals(names: &[&str]) -> Vec<ObjectLocalName> {
+    names.iter().map(|name| local(name)).collect()
+}
+
+fn unique(name: &str) -> StoredKey {
+    StoredKey::Unique(local(name))
+}
+
+const PK: StoredKey = StoredKey::Primary;
+
+/// A table of integer columns `a`, `b` and `c`.
+fn table() -> Table {
+    let mut table = Table::default();
+    for column in ["a", "b", "c"] {
+        let ty = "integer".parse().expect("a type");
+        table.columns.insert(column.into(), Column::new(ty));
+    }
+    table
+}
+
+fn keyed(primary: Option<&[&str]>, uniques: &[(&str, &[&str])]) -> Table {
+    let columns = |names: &[&str]| names.iter().map(|name| (*name).into()).collect();
+    let mut table = table();
+    table.primary_key = primary.map(|names| PrimaryKey {
+        name: None,
+        columns: columns(names),
+        storage_parameters: Default::default(),
+        filegroup: None,
+    });
+    for (name, over) in uniques {
+        let constraint = UniqueConstraint {
+            columns: columns(over),
+            storage_parameters: Default::default(),
+            filegroup: None,
+        };
+        table.unique.insert(local(name), constraint);
+    }
+    table
+}
+
+fn checks(named: &[(&str, &str)]) -> Table {
+    let mut table = table();
+    for (name, expression) in named {
+        let check = CheckConstraint {
+            expression: (*expression).to_owned(),
+        };
+        table.checks.insert(local(name), check);
+    }
+    table
+}
+
+fn indexed(named: &[(&str, &str)]) -> Table {
+    let mut table = table();
+    for (name, column) in named {
+        let index = Index {
+            columns: vec![IndexColumn::column(*column)],
+            include: Vec::new(),
+            unique: true,
+            filter: None,
+            method: Default::default(),
+            storage_parameters: Default::default(),
+            filegroup: None,
+        };
+        table.indexes.insert(local(name), index);
+    }
+    table
+}
+
+/// Where `written` is arranged, the database holding `before` as `layout`
+/// says.
+fn written_as(layout: StoredLayout, before: &Table, written: &Table) -> StoredLayout {
+    assert_eq!(layout.fits(before), Ok(()));
+    let order = arranged(&layout, before, written);
+    assert_eq!(order.fits(written), Ok(()));
+    order
+}
+
+fn checks_after(stored: &[&str], before: &Table, written: &Table) -> Vec<ObjectLocalName> {
+    let layout = StoredLayout {
+        checks: locals(stored),
+        ..Default::default()
+    };
+    written_as(layout, before, written).checks
+}
+
+fn keys_after(stored: &[StoredKey], before: &Table, written: &Table) -> Vec<StoredKey> {
+    let layout = StoredLayout {
+        keys: stored.to_vec(),
+        ..Default::default()
+    };
+    written_as(layout, before, written).keys
+}
+
+#[test]
+fn what_stays_keeps_the_stored_order_and_what_is_added_follows_in_name_order() {
+    let before = checks(&[("a", "a > 0"), ("b", "b > 0"), ("c", "c > 0")]);
+    let stored = ["c", "a", "b"];
+    assert_eq!(checks_after(&stored, &before, &before), locals(&stored));
+    let written = checks(&[
+        ("a", "a > 0"),
+        ("c", "c > 0"),
+        ("d", "a > 4"),
+        ("0", "a > 5"),
+    ]);
+    assert_eq!(
+        checks_after(&stored, &before, &written),
+        locals(&["c", "a", "0", "d"])
+    );
+}
+
+#[test]
+fn a_rename_and_a_change_under_one_name_take_the_place_of_what_stood() {
+    let before = checks(&[("a", "a > 0"), ("b", "b > 0"), ("c", "c > 0")]);
+    let stored = ["c", "b", "a"];
+    // `b` is renamed, and `c` is changed.
+    let written = checks(&[("a", "a > 0"), ("c", "c > 1"), ("z", "b > 0")]);
+    assert_eq!(
+        checks_after(&stored, &before, &written),
+        locals(&["c", "z", "a"])
+    );
+    // Negative: another name over another definition is neither.
+    let written = checks(&[("a", "a > 0"), ("0", "a > 7")]);
+    assert_eq!(
+        checks_after(&stored, &before, &written),
+        locals(&["a", "0"])
+    );
+}
+
+#[test]
+fn indexes_keep_the_order_they_were_made_in() {
+    let before = indexed(&[("a", "a"), ("b", "b"), ("c", "c")]);
+    let layout = StoredLayout {
+        indexes: locals(&["b", "c", "a"]),
+        ..Default::default()
+    };
+    let written = indexed(&[("a", "a"), ("b", "b"), ("c", "c"), ("0", "a")]);
+    assert_eq!(
+        written_as(layout, &before, &written).indexes,
+        locals(&["b", "c", "a", "0"])
+    );
+}
+
+/// Keys over one list of columns share the index of the first of them.
+#[test]
+fn dropping_the_first_of_two_equal_keys_keeps_the_rule_where_it_stood() {
+    let before = keyed(None, &[("u1", &["a"]), ("u2", &["b"]), ("u3", &["A"])]);
+    let stored = [unique("u1"), unique("u2"), unique("u3")];
+    assert_eq!(keys_after(&stored, &before, &before), stored);
+    let without_first = keyed(None, &[("u2", &["b"]), ("u3", &["A"])]);
+    assert_eq!(
+        keys_after(&stored, &before, &without_first),
+        [unique("u3"), unique("u2")]
+    );
+    // Negative: dropping the second moves nothing.
+    let without_second = keyed(None, &[("u1", &["a"]), ("u2", &["b"])]);
+    assert_eq!(
+        keys_after(&stored, &before, &without_second),
+        [unique("u1"), unique("u2")]
+    );
+}
+
+#[test]
+fn a_key_added_over_columns_that_had_a_rule_takes_that_rules_place() {
+    // The primary key goes and a unique constraint over its column comes.
+    let before = keyed(Some(&["b", "a"]), &[("u", &["c"])]);
+    let written = keyed(None, &[("n", &["b", "a"]), ("u", &["c"])]);
+    assert_eq!(
+        keys_after(&[PK, unique("u")], &before, &written),
+        [unique("n"), unique("u")]
+    );
+    // Another order of the columns is another index, so it is added.
+    let written = keyed(None, &[("n", &["a", "b"]), ("u", &["c"])]);
+    assert_eq!(
+        keys_after(&[PK, unique("u")], &before, &written),
+        [unique("u"), unique("n")]
+    );
+    // One changed under its name to columns nothing stood over takes its
+    // place; the rule that stood on keeps its own.
+    let before = keyed(None, &[("u1", &["a"]), ("u3", &["a"])]);
+    let written = keyed(None, &[("u1", &["c"]), ("u3", &["a"])]);
+    assert_eq!(
+        keys_after(&[unique("u1"), unique("u3")], &before, &written),
+        [unique("u3"), unique("u1")]
+    );
+}
+
+/// The rowid takes no index, so it is no part of the keys that share one.
+#[test]
+fn the_rowid_key_takes_no_part_in_the_keys_over_one_list_of_columns() {
+    // `a` is the integer primary key, so it is the rowid.
+    let rowid = keyed(Some(&["a"]), &[("ua", &["a"]), ("ub", &["b"])]);
+    let stored = [PK, unique("ub"), unique("ua")];
+    // Grouped with the rowid, `ua` would move ahead of `ub`.
+    assert_eq!(keys_after(&stored, &rowid, &rowid), stored);
+    // Nor does a rowid that goes give its place to an index that comes.
+    let before = keyed(Some(&["a"]), &[("ub", &["b"])]);
+    let written = keyed(None, &[("ua", &["a"]), ("ub", &["b"])]);
+    assert_eq!(
+        keys_after(&[PK, unique("ub")], &before, &written),
+        [unique("ub"), unique("ua")]
+    );
+    // Negative: where the key is not the rowid, its columns are a rule like
+    // any other.
+    let composite = keyed(Some(&["a", "b"]), &[("u", &["c"]), ("v", &["a", "b"])]);
+    let without = keyed(None, &[("u", &["c"]), ("v", &["a", "b"])]);
+    assert_eq!(
+        keys_after(&[PK, unique("u"), unique("v")], &composite, &without),
+        [unique("v"), unique("u")]
+    );
+}
+
+#[test]
+fn a_standing_item_goes_by_name_and_definition_then_by_definition_from_the_last_made() {
+    let at = |stored: &[(Option<&str>, char)], written: &[(&str, char)]| {
+        matched(stored, written, |s, w| s.0 == Some(w.0), |s, w| s.1 == w.1)
+    };
+    let (z, a, b) = ((Some("z"), 'x'), (Some("a"), 'y'), (Some("b"), 'x'));
+    let written = [("a", 'y'), ("b", 'x')];
+    // A survivor keeps its own, whether the dropped twin is older or newer.
+    assert_eq!(at(&[z, a, b], &written), [None, Some(0), Some(1)]);
+    assert_eq!(at(&[b, a, z], &written), [Some(1), Some(0), None]);
+    // Of twins both renamed, the one made last keeps the place.
+    assert_eq!(at(&[z, b], &[("w", 'x')]), [None, Some(0)]);
+    let unnamed = (None, 'x');
+    assert_eq!(
+        at(&[unnamed, unnamed], &[("u", 'x'), ("v", 'x')]),
+        [Some(0), Some(1)]
+    );
+    // A survivor is taken before a rename of its definition.
+    assert_eq!(at(&[b, z], &[("b", 'x'), ("n", 'x')]), [Some(0), Some(1)]);
+    // The same name over another definition is another thing.
+    assert_eq!(at(&[a], &[("a", 'x')]), [None]);
+    assert_eq!(at(&[b, a], &[("b", 'y'), ("a", 'x')]), [Some(1), Some(0)]);
+    assert_eq!(at(&[a], &[]), [None]);
+}

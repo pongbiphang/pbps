@@ -2158,9 +2158,16 @@ pub fn describe(c: &Change) -> String {
             from = from.shown(),
             to = to.shown()
         ),
-        Change::Table(TableChange::RebuildTable { name, .. }) => format!(
-            "~ rebuild table {name} (every row is copied)",
-            name = name.shown()
+        Change::Table(TableChange::RebuildTable {
+            name, statistics, ..
+        }) => format!(
+            "~ rebuild table {name} (every row is copied{again})",
+            name = name.shown(),
+            again = if *statistics {
+                ", and ANALYZE reads the table again for its statistics"
+            } else {
+                ""
+            }
         ),
         Change::Column(ColumnChange::AddColumn { name, column, .. }) => {
             format!(

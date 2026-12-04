@@ -980,11 +980,14 @@ indexes:
         .iter()
         .find_map(|(uid, held)| (held == table).then(|| uid.clone()))
         .expect("the table's identity");
+    let order = pbps_model::StoredLayout::by_name(&before);
     let rebuild = pbps_model::Change::Table(pbps_model::TableChange::RebuildTable {
         uid,
         name: table.clone(),
         before: Box::new(before),
         after: Box::new(after),
+        layout: Box::new(order),
+        statistics: false,
     });
     plan.changes
         .changes

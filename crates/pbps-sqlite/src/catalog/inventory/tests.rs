@@ -2050,6 +2050,8 @@ fn rebuild_of(table: &str) -> Change {
         name: TableName::new("main", table),
         before: Box::default(),
         after: Box::default(),
+        layout: Box::default(),
+        statistics: false,
     })
 }
 

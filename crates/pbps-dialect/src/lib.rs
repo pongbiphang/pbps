@@ -465,36 +465,41 @@ pub struct RebuildCheck {
     /// The columns as the statements find them, in the order the database
     /// holds them.
     pub columns: Vec<pbps_model::ColumnName>,
-    /// The declared indexes the table has. An index the plan does not know is
-    /// gone with the table.
-    pub indexes: Vec<pbps_model::ObjectLocalName>,
+    /// The order the database holds the table's parts in, which the statements
+    /// write back (DEC-3291.1). An engine acts by it, and a database whose
+    /// order has moved would be written in another. Its index names are also
+    /// the indexes the plan knows: any other is gone with the table.
+    pub layout: pbps_model::StoredLayout,
+    /// The database holds statistics for the table, which the statements then
+    /// gather again.
+    pub statistics: bool,
     /// The columns of the primary key are not what they were.
     pub key_changes: bool,
-    /// The foreign keys the statements declare, in that order. The model holds
-    /// none, and an engine can act on the keys to one parent by it.
-    pub foreign_keys: Vec<(pbps_model::ObjectLocalName, pbps_model::ForeignKey)>,
-    /// The uniqueness rules the statements make, in the order they make them.
-    /// An engine can check them by that order, and which it checks first can
-    /// decide the row an upsert updates.
-    pub unique_rules: Vec<UniqueRule>,
+    /// On the first rebuild of a plan only: what all of them do to the order of
+    /// the tables, which is asked once, of the order they leave behind
+    /// (DEC-3291.3).
+    pub sequence: Option<RebuildSequence>,
     /// The column that becomes the table's rowid.
     pub new_key: Option<NewKey>,
 }
 
-/// One rule of uniqueness a rebuild makes, with what finds it standing.
+/// What a plan's rebuilds do to the order the tables of a schema were made in:
+/// each makes its table the newest one.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum UniqueRule {
-    /// A primary key (`name` is `None`) or unique constraint over `columns`.
-    Constraint {
-        name: Option<pbps_model::ObjectLocalName>,
-        columns: Vec<pbps_model::ColumnName>,
-    },
-    /// A unique index. `stands_as` names the indexes the database holds with
-    /// its definition: none for one the plan adds or changes.
-    Index {
-        name: pbps_model::ObjectLocalName,
-        stands_as: Vec<pbps_model::ObjectLocalName>,
-    },
+pub struct RebuildSequence {
+    /// The rebuilt tables, in the order the plan rebuilds them.
+    pub rebuilds: Vec<Rebuilt>,
+    /// The tables the plan drops, which have no order to keep.
+    pub drops: Vec<TableName>,
+}
+
+/// One table of a [`RebuildSequence`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rebuilt {
+    pub table: TableName,
+    /// The foreign keys its rebuild declares: a standing key none of them
+    /// stays has no order to keep.
+    pub foreign_keys: Vec<(pbps_model::ObjectLocalName, pbps_model::ForeignKey)>,
 }
 
 /// A rowid takes a number of its own wherever it is given no value, with no

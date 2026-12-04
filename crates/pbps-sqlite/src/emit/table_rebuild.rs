@@ -7,7 +7,7 @@
 //! foldable changes of its table that follow it with nothing between. A part
 //! writes no statement, and its rebuild writes them all.
 
-use pbps_dialect::{Created, DialectError, NewKey, RebuildCheck, UniqueRule};
+use pbps_dialect::{Created, DialectError, NewKey, RebuildCheck, RebuildSequence, Rebuilt};
 use pbps_model::{
     Change, ColumnChange, ColumnName, ConstraintChange, DropGuard, IndexChange, PlannedChange,
     Table, TableChange, TableName, ValueSource,
@@ -16,7 +16,7 @@ use pbps_model::{
 use super::{Sql, index, local, qualified, statement, table};
 use crate::catalog::text;
 use crate::validate::{self, invalid};
-use crate::{ident, types};
+use crate::{ident, layout, types};
 
 /// The one list of what a rebuild performs. `None` for a change it cannot
 /// perform; otherwise the change's table, and whether it fits `to`, the table
@@ -280,11 +280,16 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
         name,
         before,
         after,
+        layout: stored,
+        statistics,
     }) = &changes[head].change
     else {
         return Err(invalid("this change is not a table rebuild".to_owned()));
     };
     let shown = name.shown();
+    stored
+        .fits(before)
+        .map_err(|why| invalid(format!("the rebuild of `{shown}`: {why}")))?;
     if changes
         .iter()
         .filter(|planned| is_of(rebuilt(&planned.change), name))
@@ -373,16 +378,18 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
         });
     // The database holds no row where the new key is a column nothing fills.
     let unfilled = matches!(new_key, Some(NewKey::Unfilled(_)));
-    let mut create = table::body(&between, &written)?;
+    // The parts the plan leaves alone keep the database's order too
+    // (DEC-3291.2).
+    let order = layout::arranged(stored, before, &written);
+    let mut create = table::body(&between, &written, &order)?;
     create.creates.push(Created::Table(between.clone()));
     create.rebuild = Some(RebuildCheck {
         table: name.clone(),
         columns: before.columns.keys().cloned().collect(),
-        indexes: before.indexes.keys().cloned().collect(),
+        layout: (**stored).clone(),
+        statistics: *statistics,
         key_changes: key_columns(before) != key_columns(after),
-        // As `table::body` walks them.
-        foreign_keys: written.foreign_keys.clone().into_iter().collect(),
-        unique_rules: unique_rules(before, &written),
+        sequence: sequence(changes, head),
         new_key,
     });
 
@@ -448,42 +455,51 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
             .renaming(between, name.clone()),
         statement("PRAGMA legacy_alter_table = OFF".to_owned()),
     ]);
-    for (index_name, def) in &written.indexes {
-        out.push(index::create(name, index_name, def)?);
+    for index_name in &order.indexes {
+        out.push(index::create(
+            name,
+            index_name,
+            &written.indexes[index_name],
+        )?);
+    }
+    // `DROP TABLE` took the table's statistics. Inside the transaction, so a
+    // later failure takes these back with the rest (DEC-3291.4). Qualified:
+    // `ANALYZE "main"` alone is the whole database.
+    if *statistics {
+        out.push(statement(["ANALYZE ", &from].concat()));
     }
     Ok(out)
 }
 
-/// The uniqueness rules in the order the statements make them: the keys of the
-/// `CREATE TABLE`, then the indexes after it.
-fn unique_rules(before: &Table, written: &Table) -> Vec<UniqueRule> {
-    let keys = table::keys(written).filter_map(|key| match key {
-        // The rowid has no index of its own.
-        table::Key::Primary(_) if alias(written).is_some() => None,
-        table::Key::Primary(key) => Some(UniqueRule::Constraint {
-            name: None,
-            columns: key.columns.clone(),
-        }),
-        table::Key::Unique(name, unique) => Some(UniqueRule::Constraint {
-            name: Some(name.clone()),
-            columns: unique.columns.clone(),
-        }),
-    });
-    let indexes = written.indexes.iter().filter(|(_, index)| index.unique);
-    let indexes = indexes.map(|(name, index)| UniqueRule::Index {
-        name: name.clone(),
-        stands_as: before
-            .indexes
-            .iter()
-            .filter(|(_, stood)| *stood == index)
-            .map(|(stood, _)| stood.clone())
-            .collect(),
-    });
-    keys.chain(indexes).collect()
+/// What the plan's rebuilds do to the order of the tables, for the first of
+/// them to ask about: `None` for a later one.
+fn sequence(changes: &[PlannedChange], head: usize) -> Option<RebuildSequence> {
+    if changes[..head]
+        .iter()
+        .any(|planned| rebuilt(&planned.change).is_some())
+    {
+        return None;
+    }
+    let mut found = RebuildSequence {
+        rebuilds: Vec::new(),
+        drops: Vec::new(),
+    };
+    for planned in changes {
+        if let Change::Table(TableChange::RebuildTable { name, after, .. }) = &planned.change {
+            found.rebuilds.push(Rebuilt {
+                table: name.clone(),
+                foreign_keys: after.foreign_keys.clone().into_iter().collect(),
+            });
+        }
+        if let Change::Table(TableChange::DropTable { name, .. }) = &planned.change {
+            found.drops.push(name.clone());
+        }
+    }
+    Some(found)
 }
 
 /// The column that is the table's rowid, if its key is.
-fn alias(table: &Table) -> Option<&ColumnName> {
+pub(crate) fn alias(table: &Table) -> Option<&ColumnName> {
     let [only] = &table.primary_key.as_ref()?.columns[..] else {
         return None;
     };

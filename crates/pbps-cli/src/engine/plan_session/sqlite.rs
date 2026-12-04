@@ -828,6 +828,8 @@ mod tests {
                     name: name.clone(),
                     before: Box::new(before),
                     after: Box::new(after.clone()),
+                    layout: Box::default(),
+                    statistics: false,
                 })),
                 PlannedChange::new(pbps_model::Change::Column(ColumnChange::DropColumn {
                     uid: uid(UidKind::Column, 2),

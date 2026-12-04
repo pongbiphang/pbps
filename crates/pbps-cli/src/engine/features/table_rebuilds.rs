@@ -523,6 +523,8 @@ mod tests {
             name: pbps_model::TableName::new("main", "t"),
             before: Box::default(),
             after: Box::default(),
+            layout: Box::default(),
+            statistics: false,
         })]);
         let dialect = pbps_sqlite::dialect::Sqlite::default();
         require_transactional(&dialect, &rebuilt, false).expect("transactional");

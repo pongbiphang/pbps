@@ -697,6 +697,8 @@ mod effects_of_each_kind {
                     name: tn("t"),
                     before: Box::new(w.schema.tables[&tn("t")].clone()),
                     after: Box::new(w.after.tables[&tn("t")].clone()),
+                    layout: Box::default(),
+                    statistics: false,
                 }),
             ),
             (

@@ -1,7 +1,13 @@
 //! What the table rebuild asks of a database (item 8 of #2950). Nothing plans a
 //! rebuild yet.
 //!
-//! [`precheck`] is what runs before a rebuild's first statement.
+//! [`precheck`] is what runs before a rebuild's first statement. [`baseline`]
+//! reads what a rebuild keeps that the model does not hold, the order of the
+//! table's parts and whether it has statistics, for whoever makes the plan; the
+//! precheck reads it again, since the drift checksum sees neither
+//! (DEC-3291.1). Between tables there is nothing a rebuild writes back: where
+//! the order two child tables were made in can show, it refuses to change it
+//! (DEC-3291.3).
 //!
 //! A rebuild writes the table again from the model, so whatever the stored text
 //! holds that the model does not would be gone, with no error. [`unrestatable`]
@@ -16,15 +22,16 @@ use std::collections::BTreeMap;
 
 use pbps_db::DbError;
 use pbps_db::sqlite::{Connection, Value};
-use pbps_dialect::{NewKey, RebuildCheck, UniqueRule};
+use pbps_dialect::{NewKey, RebuildCheck, RebuildSequence};
 use pbps_model::escape::Escaped;
-use pbps_model::{ColumnName, ForeignKey, Table, TableName};
+use pbps_model::{ColumnName, ForeignKey, StoredKey, StoredLayout, Table, TableName};
 
-use crate::catalog::facts::{self, Facts, IndexRow};
+use crate::catalog::facts::Facts;
 use crate::catalog::inventory::{self, ForeignKeyEntry};
 use crate::catalog::text::{self, Kind, Marker, Place, TableText, Target};
 use crate::catalog::{assemble_with_left_out, joined, read_raw};
 use crate::emit::table::action;
+use crate::layout::matched;
 use crate::pragma::{self, foreign_key_list, index_list, table_list, table_xinfo};
 use crate::{ident, names, types};
 
@@ -120,7 +127,8 @@ pub fn unrestatable(c: &Connection, table: &str) -> Result<Option<Vec<Unrestatab
     }) else {
         return unread(c, table);
     };
-    let (pulled, left_out) = assemble_with_left_out(&raw);
+    let assembled = assemble_with_left_out(&raw);
+    let (pulled, left_out) = (assembled.pulled, assembled.left_out);
     let mut found = Vec::new();
     // A table whose text cannot be tokenised is one the reader refused, and
     // says so below.
@@ -144,6 +152,143 @@ pub fn unrestatable(c: &Connection, table: &str) -> Result<Option<Vec<Unrestatab
         found.extend(rowid_moved(&stored.facts, read));
     }
     Ok(Some(found))
+}
+
+/// What a rebuild keeps of a table that the model does not hold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RebuildBaseline {
+    /// The order the database holds the table's parts in.
+    pub layout: StoredLayout,
+    /// `sqlite_stat1` holds rows under the name asked.
+    pub statistics: bool,
+}
+
+/// What a plan's rebuild of the table `table` of `main` is made from, beside
+/// the model: `None` where `main` has no such table, and an error where it
+/// cannot be read, which is neither a table with no parts nor one with no
+/// statistics.
+///
+/// `runs_as` is the name the table has when the rebuild runs, spelt as SQLite
+/// stores it then: after a rename of the same plan, the new one. Statistics are
+/// asked under that name, the way [`precheck`] asks (DEC-3291.4).
+///
+/// The catalog is read in several statements, so the caller holds a read
+/// transaction.
+pub fn baseline(
+    c: &Connection,
+    table: &str,
+    runs_as: &str,
+) -> Result<Option<RebuildBaseline>, DbError> {
+    let Some((_, layout)) = stored_layout(c, table)? else {
+        return Ok(None);
+    };
+    Ok(Some(RebuildBaseline {
+        layout,
+        statistics: has_statistics(c, runs_as)?,
+    }))
+}
+
+/// The table's name as stored, and the order of the parts the reader holds.
+fn stored_layout(c: &Connection, table: &str) -> Result<Option<(String, StoredLayout)>, DbError> {
+    let raw = read_raw(c)?;
+    let assembled = assemble_with_left_out(&raw);
+    let stored = raw.tables.iter().find(|t| ident::same(&t.name, table));
+    let read = stored.and_then(|stored| {
+        let name = TableName::new("main", &stored.name);
+        Some((
+            assembled.pulled.schema.tables.get(&name)?,
+            assembled.declared.get(&stored.name)?,
+            &stored.name,
+        ))
+    });
+    let Some((read, declared, name)) = read else {
+        // There and not read is not absent.
+        let there = stored.is_some()
+            || unread(c, table)?.is_some()
+            || raw
+                .virtuals
+                .iter()
+                .chain(&raw.intermediates)
+                .any(|n| ident::same(n, table));
+        if there {
+            return Err(DbError::Refused(format!(
+                "the order of the parts of `{}` cannot be read: the table is not read",
+                Escaped(table)
+            )));
+        }
+        return Ok(None);
+    };
+    let mut layout = declared.clone();
+    // Declared and left out of the model is not a part of the table here.
+    layout.keys.retain(|key| match key {
+        StoredKey::Primary => read.primary_key.is_some(),
+        StoredKey::Unique(name) => read.unique.contains_key(name),
+    });
+    layout.checks.retain(|n| read.checks.contains_key(n));
+    layout
+        .foreign_keys
+        .retain(|n| read.foreign_keys.contains_key(n));
+    // `index_list` gives the newest first, which is the order SQLite takes them
+    // in.
+    let listed = pragma::sorted(pragma::indexes(c, name)?, |index| {
+        index.integer(index_list::SEQ)
+    })?;
+    layout.indexes.clear();
+    for index in listed.iter().rev() {
+        let made = index.text(index_list::NAME)?;
+        if index.text(index_list::ORIGIN)? == "c" && read.indexes.contains_key(made) {
+            layout.indexes.push(made.into());
+        }
+    }
+    Ok(Some((name.clone(), layout)))
+}
+
+/// Whether `sqlite_stat1` holds rows under exactly `name`. `DROP TABLE` removes
+/// those and no others, so rows under another spelling are not lost with the
+/// table. No such table is no statistics; one that cannot be read is an error.
+fn has_statistics(c: &Connection, name: &str) -> Result<bool, DbError> {
+    if pragma::table(c, "sqlite_stat1")?.is_empty() {
+        return Ok(false);
+    }
+    let rows = c.query(
+        "SELECT 1 FROM main.sqlite_stat1 WHERE tbl = ?1 LIMIT 1",
+        &[Value::Text(name.to_owned())],
+    )?;
+    Ok(!rows.is_empty())
+}
+
+/// Why the order the database holds the table's parts in is not the plan's.
+fn moved(planned: &StoredLayout, held: &StoredLayout) -> Option<String> {
+    let keys = |keys: &[StoredKey]| {
+        let shown: Vec<String> = keys
+            .iter()
+            .map(|key| match key.unique() {
+                None => "the primary key".to_owned(),
+                Some(name) => format!("`{}`", name.shown()),
+            })
+            .collect();
+        shown.join(", ")
+    };
+    let names = |names: &[pbps_model::ObjectLocalName]| escaped(names.iter().map(|n| n.raw()));
+    let (what, now, then) = if held.keys != planned.keys {
+        ("keys", keys(&held.keys), keys(&planned.keys))
+    } else if held.checks != planned.checks {
+        ("checks", names(&held.checks), names(&planned.checks))
+    } else if held.foreign_keys != planned.foreign_keys {
+        (
+            "foreign keys",
+            names(&held.foreign_keys),
+            names(&planned.foreign_keys),
+        )
+    } else if held.indexes != planned.indexes {
+        ("indexes", names(&held.indexes), names(&planned.indexes))
+    } else {
+        return None;
+    };
+    Some(format!(
+        "its {what}, in the order the database holds them, are ({now}) and the plan was made for \
+         ({then}); plan again"
+    ))
 }
 
 /// Refuses a rebuild that would lose something in silence, or that is not on
@@ -198,6 +343,7 @@ pub fn precheck(c: &Connection, check: &RebuildCheck) -> Result<(), DbError> {
         let name = index.text(index_list::NAME)?;
         if index.text(index_list::ORIGIN)? == "c"
             && !check
+                .layout
                 .indexes
                 .iter()
                 .any(|known| ident::same(known.raw(), name))
@@ -243,15 +389,36 @@ pub fn precheck(c: &Connection, check: &RebuildCheck) -> Result<(), DbError> {
         }
     }
 
-    let triggered = triggers
-        .iter()
-        .map(|trigger| trigger.text(1))
-        .collect::<Result<Vec<_>, _>>()?;
-    if let Some(why) = reordered(c, check, &triggered)? {
+    // The statements write the order the plan carries. The drift checksum does
+    // not see an order, so this is what sees one that moved.
+    let Some((name, held)) = stored_layout(c, table)? else {
+        return refuse("the database has no such table".to_owned());
+    };
+    if let Some(why) = moved(&check.layout, &held) {
         return refuse(why);
     }
-    if let Some(why) = rechecked(c, check)? {
-        return refuse(why);
+    // Both ways: statistics gained would be lost in silence, and gathering them
+    // where there are none would be the plan's own.
+    let statistics = has_statistics(c, &name)?;
+    if statistics != check.statistics {
+        let (now, then) = if statistics {
+            ("has statistics", "none")
+        } else {
+            ("has no statistics", "some")
+        };
+        return refuse(format!(
+            "it {now} and had {then} when the plan was made; plan again"
+        ));
+    }
+
+    if let Some(sequence) = &check.sequence {
+        let triggered = triggers
+            .iter()
+            .map(|trigger| trigger.text(1))
+            .collect::<Result<Vec<_>, _>>()?;
+        if let Some(why) = reordered(c, sequence, &triggered)? {
+            return refuse(why);
+        }
     }
 
     // A rowid given no value takes a number of its own, without an error.
@@ -330,258 +497,126 @@ fn followers<'a>(keys: &'a Keys, table: &'a str) -> Vec<&'a str> {
 }
 
 /// Whether two keys to one parent both act on one event, and not both only
-/// refuse it. Of one child, such a pair can show its order to whatever sees the
-/// state between them, which is not enumerated (DEC-2950.27).
+/// refuse it. Such a pair can show its order to whatever sees the state between
+/// them, which is not enumerated (DEC-2950.27).
 fn both_act(a: &ForeignKeyEntry, b: &ForeignKeyEntry) -> bool {
     [(&a.on_delete, &b.on_delete), (&a.on_update, &b.on_update)]
         .into_iter()
         .any(|(x, y)| x != "NO ACTION" && y != "NO ACTION" && !(x == "RESTRICT" && y == "RESTRICT"))
 }
 
-/// For each of `stored`, the position in `written` of the one it stays, if any;
-/// both in the order made. First each takes the one of its own name and
-/// definition, a survivor; then one left over takes a free one of its
-/// definition: a rename, or one with no name to go by. The rest are dropped,
-/// changed or added. Both passes start from the one made last, which SQLite
-/// takes first, so of several of one definition the place that shows is kept.
-fn matched<S, W>(
-    stored: &[S],
-    written: &[W],
-    named: impl Fn(&S, &W) -> bool,
-    same: impl Fn(&S, &W) -> bool,
-) -> Vec<Option<usize>> {
-    let mut at = vec![None; stored.len()];
-    let mut free = vec![true; written.len()];
-    for by_name in [true, false] {
-        for (s, item) in stored.iter().enumerate().rev() {
-            if at[s].is_some() {
-                continue;
-            }
-            at[s] = (0..written.len()).rev().find(|&w| {
-                free[w] && same(item, &written[w]) && (!by_name || named(item, &written[w]))
-            });
-            if let Some(w) = at[s] {
-                free[w] = false;
-            }
-        }
-    }
-    at
-}
-
-/// Why the rebuild would change the order SQLite acts on two keys in, where
-/// that order can decide an outcome. It takes the child tables of a parent last
-/// made first, and one child's keys in the order of its text: a rebuild writes
-/// that text in the model's order and makes its table the newest.
+/// Why the plan's rebuilds would change which of two child tables of a parent
+/// SQLite takes first, where that can decide an outcome. It takes the one made
+/// last first, and a rebuild makes its table the newest. Asked of the order the
+/// last rebuild leaves, so tables rebuilt in the order they were made pass.
 fn reordered(
     c: &Connection,
-    check: &RebuildCheck,
+    sequence: &RebuildSequence,
     triggered: &[&str],
 ) -> Result<Option<String>, DbError> {
-    let table = check.table.name.as_str();
     let keys = inventory::read_all_foreign_keys(c, &inventory::read(c, &[])?.entries)?;
+    let made = c.query(
+        "SELECT name FROM main.sqlite_schema WHERE type = 'table' ORDER BY rowid",
+        &[],
+    )?;
+    let mut stood = Vec::new();
+    for row in &made {
+        let name = row.text(0)?;
+        // A table the plan drops has no order to keep.
+        if !sequence
+            .drops
+            .iter()
+            .any(|gone| ident::same(&gone.name, name))
+        {
+            stood.push(name);
+        }
+    }
+    let mut left = stood.clone();
+    for rebuilt in &sequence.rebuilds {
+        let name = &rebuilt.table.name;
+        let Some(at) = left.iter().position(|table| ident::same(table, name)) else {
+            return Ok(Some(format!(
+                "the plan also rebuilds `{}`, which the database does not hold; plan again",
+                rebuilt.table.shown()
+            )));
+        };
+        let newest = left.remove(at);
+        left.push(newest);
+    }
+    let ends = |table: &str| left.iter().position(|other| *other == table);
+
+    // The keys that stand now and still stand when the plan is done.
+    let kept = |table: &str| -> Vec<&ForeignKeyEntry> {
+        let stored: Vec<&ForeignKeyEntry> = keys
+            .iter()
+            .filter(|(child, _)| ident::same(child, table))
+            .flat_map(|(_, of_table)| of_table)
+            .collect();
+        let Some(rebuilt) = sequence
+            .rebuilds
+            .iter()
+            .find(|rebuilt| ident::same(&rebuilt.table.name, table))
+        else {
+            return stored;
+        };
+        // A key the file holds no name for (the model's is a digest of its
+        // definition) goes by its definition alone.
+        let stays = matched(
+            &stored,
+            &rebuilt.foreign_keys,
+            |key, (name, _)| {
+                let stored = key.name.as_deref();
+                stored.is_some_and(|stored| ident::same(stored, name.raw()))
+            },
+            |key, (_, written)| declares(written, key),
+        );
+        stored
+            .into_iter()
+            .zip(stays)
+            .filter_map(|(key, stays)| stays.map(|_| key))
+            .collect()
+    };
     let has_trigger = |tables: &[&str]| {
         tables
             .iter()
             .any(|t| triggered.iter().any(|on| ident::same(on, t)))
     };
-    // Those the rebuild writes again as they are, with where it writes each. A
-    // key the file holds no name for (the model's is a digest of its
-    // definition) goes by its definition alone.
-    let stored: Vec<&ForeignKeyEntry> = keys
-        .iter()
-        .filter(|(child, _)| ident::same(child, table))
-        .flat_map(|(_, of_table)| of_table)
-        .collect();
-    let at = matched(
-        &stored,
-        &check.foreign_keys,
-        |key, (name, _)| {
-            let stored = key.name.as_deref();
-            stored.is_some_and(|stored| ident::same(stored, name.raw()))
-        },
-        |key, (_, written)| declares(written, key),
-    );
-    let kept: Vec<(&ForeignKeyEntry, usize)> = stored
-        .into_iter()
-        .zip(at)
-        .filter_map(|(key, at)| Some((key, at?)))
-        .collect();
-    if kept.is_empty() {
-        return Ok(None);
-    }
 
-    for (stood, (first, at)) in kept.iter().enumerate() {
-        for (second, then) in &kept[stood + 1..] {
-            // Two of one definition show no order between themselves.
-            if at > then
-                && !declares(&check.foreign_keys[*then].1, first)
-                && ident::same(&first.parent, &second.parent)
-                && both_act(first, second)
-            {
-                let (a, b) = (&check.foreign_keys[*at].0, &check.foreign_keys[*then].0);
-                return Ok(Some(format!(
-                    "the foreign keys `{}` and `{}` reference `{}`, and the rebuild would declare \
-                     them in the other order than the table holds them, which can change what a \
-                     delete or an update there does; name them so that `{}` sorts before `{}`",
-                    a.shown(),
-                    b.shown(),
-                    Escaped(&first.parent),
-                    a.shown(),
-                    b.shown()
-                )));
-            }
-        }
-    }
-
-    // A table made after this one stops being the newer of the two.
-    let newer = c.query(
-        "SELECT name FROM main.sqlite_schema WHERE type = 'table' AND rowid > \
-         (SELECT rowid FROM main.sqlite_schema WHERE type = 'table' AND name = ?1 COLLATE NOCASE)",
-        &[Value::Text(table.to_owned())],
-    )?;
-    // Of two children, one's order shows to the other only through following
-    // keys or a trigger. Asked only of a table that shares a parent.
-    let mut mine = None;
-    for other in newer {
-        let other = other.text(0)?;
-        let Some(shared) = keys
-            .iter()
-            .filter(|(child, _)| ident::same(child, other))
-            .flat_map(|(_, of_other)| of_other)
-            .find(|key| {
-                kept.iter()
-                    .any(|(own, _)| ident::same(&own.parent, &key.parent) && both_act(own, key))
-            })
-        else {
+    for (at, older) in stood.iter().enumerate() {
+        let mine = kept(older);
+        if mine.is_empty() {
             continue;
-        };
-        let mine = mine.get_or_insert_with(|| followers(&keys, table));
-        let theirs = followers(&keys, other);
-        if theirs
-            .iter()
-            .any(|t| mine.iter().any(|m| ident::same(m, t)))
-            || has_trigger(mine)
-            || has_trigger(&theirs)
-        {
-            return Ok(Some(format!(
-                "`{}` was made after this table and both have foreign keys to `{}`; the \
-                 rebuild would make this table the newer one, which can change what a delete \
-                 or an update there does, and it cannot keep that order yet",
-                Escaped(other),
-                Escaped(&shared.parent)
-            )));
         }
-    }
-    Ok(None)
-}
-
-/// Whether the standing `index` is what `rule` makes.
-fn makes(index: &IndexRow, rule: &UniqueRule) -> bool {
-    match rule {
-        UniqueRule::Constraint { columns, .. } => {
-            index.origin != "c"
-                && columns.len() == index.keys.len()
-                && columns
-                    .iter()
-                    .zip(&index.keys)
-                    .all(|(a, (b, ..))| b.as_deref().is_some_and(|b| ident::same(a.raw(), b)))
-        }
-        UniqueRule::Index { stands_as, .. } => {
-            index.origin == "c"
-                && stands_as
-                    .iter()
-                    .any(|stood| ident::same(stood.raw(), &index.name))
-        }
-    }
-}
-
-/// A constraint over the columns of an earlier one takes no second index.
-fn repeats(earlier: &UniqueRule, rule: &UniqueRule) -> bool {
-    match (earlier, rule) {
-        (UniqueRule::Constraint { columns: a, .. }, UniqueRule::Constraint { columns: b, .. }) => {
-            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| ident::same(a.raw(), b.raw()))
-        }
-        (UniqueRule::Constraint { .. } | UniqueRule::Index { .. }, _) => false,
-    }
-}
-
-/// Why the rebuild would have two standing uniqueness rules checked in the other
-/// order. SQLite checks the one made last first, `PRAGMA index_list` lists them
-/// in that order, and which is first can decide the row an upsert updates
-/// (measured, DEC-2950.27).
-fn rechecked(c: &Connection, check: &RebuildCheck) -> Result<Option<String>, DbError> {
-    let table = &check.table.name;
-    let rows = facts::indexes(c, table)?;
-    let listed = pragma::sorted(pragma::indexes(c, table)?, |index| {
-        index.integer(index_list::SEQ)
-    })?;
-    // Both in the order made.
-    let mut stored = Vec::new();
-    for index in listed.iter().rev() {
-        let name = index.text(index_list::NAME)?;
-        stored.extend(rows.iter().find(|row| row.unique && row.name == name));
-    }
-    let mut made: Vec<&UniqueRule> = Vec::new();
-    for rule in &check.unique_rules {
-        if !made.iter().any(|earlier| repeats(earlier, rule)) {
-            made.push(rule);
-        }
-    }
-    // A constraint's index is named by SQLite, so it goes by definition alone.
-    let at = matched(
-        &stored,
-        &made,
-        |index, rule| matches!(rule, UniqueRule::Index { name, .. } if ident::same(name.raw(), &index.name)),
-        |index, rule| makes(index, rule),
-    );
-    let standing: Vec<(&IndexRow, usize)> = stored
-        .into_iter()
-        .zip(at)
-        .filter_map(|(index, at)| Some((index, at?)))
-        .collect();
-    let shown = |index: &IndexRow| {
-        if index.origin == "c" {
-            format!("the index `{}`", Escaped(&index.name))
-        } else {
-            let columns = index
-                .keys
-                .iter()
-                .filter_map(|(column, ..)| column.as_deref());
-            format!("the key over ({})", escaped(columns))
-        }
-    };
-    for (stood, (older, at)) in standing.iter().enumerate() {
-        for (newer, then) in &standing[stood + 1..] {
-            // Two of one definition show no order between themselves.
-            if at < then || makes(older, made[*then]) {
+        for newer in &stood[at + 1..] {
+            if ends(older) < ends(newer) {
                 continue;
             }
-            // Constraints stand before indexes in both, so the two are alike.
-            let remedy = match (made[*at], made[*then]) {
-                (UniqueRule::Index { name: first, .. }, UniqueRule::Index { name: then, .. })
-                | (
-                    UniqueRule::Constraint {
-                        name: Some(first), ..
-                    },
-                    UniqueRule::Constraint {
-                        name: Some(then), ..
-                    },
-                ) => format!(
-                    "name them so that `{}` sorts before `{}`",
-                    first.shown(),
-                    then.shown()
-                ),
-                (UniqueRule::Constraint { .. } | UniqueRule::Index { .. }, _) => {
-                    "it writes the primary key first, and cannot keep that order yet".to_owned()
-                }
+            let theirs = kept(newer);
+            let Some(shared) = theirs.iter().find(|key| {
+                mine.iter()
+                    .any(|own| ident::same(&own.parent, &key.parent) && both_act(own, key))
+            }) else {
+                continue;
             };
-            return Ok(Some(format!(
-                "{} was made before {}, and the rebuild would make them the other way round; \
-                 SQLite checks the one made last first, so an upsert could update another row; \
-                 {remedy}",
-                shown(older),
-                shown(newer)
-            )));
+            // Of two children, one's order shows to the other only through
+            // following keys or a trigger.
+            let (first, second) = (followers(&keys, older), followers(&keys, newer));
+            if first
+                .iter()
+                .any(|t| second.iter().any(|o| ident::same(o, t)))
+                || has_trigger(&first)
+                || has_trigger(&second)
+            {
+                let (older, newer) = (Escaped(older), Escaped(newer));
+                let parent = Escaped(&shared.parent);
+                return Ok(Some(format!(
+                    "`main.{older}` and `main.{newer}` both have foreign keys to `{parent}`, and \
+                     `{newer}` was made after `{older}`; SQLite acts on the newer table first, and \
+                     this plan would change which of the two is newer, which can change what a \
+                     delete or an update on `{parent}` does. A rebuild does not rebuild other \
+                     tables to keep that order"
+                )));
+            }
         }
     }
     Ok(None)

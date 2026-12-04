@@ -346,6 +346,8 @@ mod table_rebuild_tests {
                 name: pbps_model::TableName::new("main", "t"),
                 before: Box::new(table.clone()),
                 after: Box::new(table),
+                layout: Box::default(),
+                statistics: false,
             },
         ));
         let changes = pbps_model::ChangeSet {
