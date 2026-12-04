@@ -216,7 +216,8 @@ Read before changing things:
   - **3 or less:** open no issue. Write one line in the round record: the SPEC
     section or DECISIONS entry that made the choice, or why it is not worth
     doing.
-  - The badge decides nothing here, except that a P0 is always fixed.
+  - The badge decides nothing here, except that a P0 is always fixed. In the
+    counts below, a P1 resets the count whatever its tier.
 - **Keep deferred issues few.**
   - Search the open issues first. A finding one already covers gets a comment
     there with the link, not a new issue.
@@ -257,8 +258,8 @@ Read before changing things:
 - **Ready phase.**
   - A completed code review with no findings qualifies the PR for CI at once.
   - Otherwise obtain three consecutive completed code reviews with no P0, no
-    P1 and no finding scored 6 or more. Findings scored below 6 go to their
-    tier and do not reset the count.
+    P1 and no finding scored 6 or more. A P2 or P3 scored below 6 goes to its
+    tier and does not reset the count.
   - The latest counted review must name the current pushed head.
   - A P0, a P1 or a score of 6 or more resets the count. Address it under the
     finding rules, move the PR back to draft, and resume the loop.
@@ -371,7 +372,8 @@ worth is computed and not argued (DEC-3297.1):
      head.
   - Findings follow the same rules and scores.
   - After a P0, a P1 or a finding scored 6 or more, address it under those
-    rules. If that moved the head, get another review of the resulting head.
+    rules and get another review of the pushed head, whether or not the head
+    moved: a P1 scored below 6 is deferred with no commit and still needs it.
   - Once a review of the pushed head has no P0, no P1 and no finding scored 6
     or more, approve the run on that head. The draft and ready three-review
     gates are not repeated.
