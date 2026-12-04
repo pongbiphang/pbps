@@ -783,11 +783,13 @@ impl Operation {
                 ..
             }) => ObjectKey::Table(recorded(uid)),
             Change::TableProperty(TablePropertyChange::SetComment {
-                target: target @ crate::CommentTarget::Index { uid, .. },
+                target:
+                    target @ (crate::CommentTarget::Index { uid, .. }
+                    | crate::CommentTarget::Constraint { uid, .. }),
                 ..
             }) => ObjectKey::Part {
                 table: recorded(uid),
-                part: comment_part(target).expect("an index is a table part"),
+                part: comment_part(target).expect("an index or a constraint is a table part"),
             },
             Change::Column(ColumnChange::AlterColumnDefault { uid, .. })
             | Change::Column(ColumnChange::AlterColumnExpression { uid, .. }) => {

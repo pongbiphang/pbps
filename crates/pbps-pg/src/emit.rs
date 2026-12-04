@@ -5223,7 +5223,8 @@ fn comment_on(
     target: &pbps_model::CommentTarget,
     text: Option<&pbps_model::Text>,
 ) -> Result<String, DialectError> {
-    use pbps_model::CommentTarget;
+    use pbps_model::{CommentTarget, CommentedConstraint};
+    let value = text.map_or_else(|| "NULL".to_owned(), |t| value_literal(t.raw()));
     let object = match target {
         CommentTarget::Table { table, .. } => format!("TABLE {}", qualified(table)?),
         CommentTarget::Column { column, .. } => format!(
@@ -5235,9 +5236,47 @@ fn comment_on(
         CommentTarget::Index { table, name, .. } => {
             format!("INDEX {}.{}", quote(&table.schema)?, quote(name.raw())?)
         }
+        CommentTarget::Constraint {
+            table, constraint, ..
+        } => {
+            let name = match constraint {
+                CommentedConstraint::PrimaryKey { name } => name.as_ref(),
+                CommentedConstraint::Unique { name }
+                | CommentedConstraint::ForeignKey { name }
+                | CommentedConstraint::Check { name }
+                | CommentedConstraint::Exclusion { name } => Some(name),
+            };
+            let Some(name) = name else {
+                return comment_on_unnamed_key(table, &value);
+            };
+            format!("CONSTRAINT {} ON {}", quote(name.raw())?, qualified(table)?)
+        }
     };
-    let value = text.map_or_else(|| "NULL".to_owned(), |t| value_literal(t.raw()));
     Ok(format!("COMMENT ON {object} IS {value};"))
+}
+
+/// The comment of a primary key declared without a name, which the database chose: read from
+/// the catalog and quoted by `format`, as [`drop_primary_key`] drops one, and with its two
+/// literal positions for the same reason. `value` is an argument of `%L`, never part of the
+/// format string, so nothing in the text is read as a placeholder; `%L` writes a null one as
+/// `NULL`. A table with no key formats a null identifier, which the engine refuses: the
+/// comment is never silently lost.
+fn comment_on_unnamed_key(table: &TableName, value: &str) -> Result<String, DialectError> {
+    let q = qualified(table)?;
+    let body = format!(
+        "DECLARE pk name := (SELECT conname FROM pg_catalog.pg_constraint\n\
+         \x20                    WHERE conrelid = {}::pg_catalog.regclass AND contype = 'p');\n\
+         BEGIN\n\
+         \x20   EXECUTE pg_catalog.format({}, pk, {value});\n\
+         END",
+        literal(&q),
+        literal(&format!(
+            "COMMENT ON CONSTRAINT %I ON {} IS %L",
+            q.replace('%', "%%")
+        ))
+    );
+    let tag = dollar_tag(&body);
+    Ok(format!("DO {tag}\n{body}\n{tag};"))
 }
 
 fn set_replica_identity(
@@ -7884,6 +7923,62 @@ mod tests {
         assert_eq!(
             comment(None),
             ["COMMENT ON INDEX \"A \"\"b\"\"\".\"ix \"\"y\"\" 'z'\" IS NULL;"]
+        );
+    }
+
+    /// A constraint's comment names the constraint on its table, both quoted; a primary key
+    /// declared without a name is looked up where the statement runs, and its text and its
+    /// table's name stay literals there (#2729). Negative: no form names an index.
+    #[test]
+    fn a_constraint_comment_names_the_constraint_on_its_table() {
+        use pbps_model::{CommentTarget, CommentedConstraint};
+        let pg = Postgres::new();
+        let comment = |constraint, text: Option<&str>| {
+            sql_of(
+                &pg,
+                &Change::TableProperty(TablePropertyChange::SetComment {
+                    target: CommentTarget::Constraint {
+                        uid: "t_000000".parse().unwrap(),
+                        table: name("A \"b\"", "e'%v"),
+                        constraint,
+                    },
+                    text: text.map(Into::into),
+                }),
+            )
+        };
+        let named = || "c \"k\"".into();
+        let on = "COMMENT ON CONSTRAINT \"c \"\"k\"\"\" ON \"A \"\"b\"\"\".\"e'%v\" IS";
+        for constraint in [
+            CommentedConstraint::PrimaryKey {
+                name: Some(named()),
+            },
+            CommentedConstraint::Unique { name: named() },
+            CommentedConstraint::ForeignKey { name: named() },
+            CommentedConstraint::Check { name: named() },
+            CommentedConstraint::Exclusion { name: named() },
+        ] {
+            assert_eq!(
+                comment(constraint.clone(), Some("it's")),
+                [format!("{on} E'it''s';")]
+            );
+            assert_eq!(comment(constraint, None), [format!("{on} NULL;")]);
+        }
+        let unnamed = comment(
+            CommentedConstraint::PrimaryKey { name: None },
+            Some("it's %I"),
+        );
+        assert_eq!(unnamed.len(), 1);
+        for part in [
+            "DO $pbps$",
+            "contype = 'p'",
+            "'COMMENT ON CONSTRAINT %I ON \"A \"\"b\"\"\".\"e''%%v\" IS %L'",
+            ", pk, E'it''s %I');",
+        ] {
+            assert!(unnamed[0].contains(part), "{part}: {}", unnamed[0]);
+        }
+        assert!(
+            comment(CommentedConstraint::PrimaryKey { name: None }, None)[0]
+                .contains(", pk, NULL);")
         );
     }
 

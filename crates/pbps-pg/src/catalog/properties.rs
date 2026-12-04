@@ -111,6 +111,14 @@ SELECT f.kind, i.type, i.identity, f.detail
                                             WHERE k.conindid = x.indexrelid
                                               AND k.conrelid = x.indrelid
                                               AND k.contype IN ('p', 'u', 'x'))))
+   -- A table's own key, foreign key, check or exclusion constraint. A partition's clone
+   -- (`conparentid`, or an inherited check), a NOT NULL constraint and a domain's are not.
+   AND NOT (f.classid = 'pg_catalog.pg_constraint'::regclass AND f.kind = 'comment'
+            AND EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k
+                          JOIN pg_catalog.pg_class t ON t.oid = k.conrelid
+                         WHERE k.oid = f.objid AND t.relkind IN ('r', 'p')
+                           AND k.contype IN ('p', 'u', 'f', 'c', 'x')
+                           AND k.conparentid = 0 AND k.coninhcount = 0))
 "#
 );
 
@@ -404,6 +412,26 @@ mod tests {
                 "comment(s) on index:",
                 Some("s12"),
             ),
+            (
+                "CREATE TABLE app.s13 (id int, v int, CONSTRAINT s13_pk PRIMARY KEY (id),
+                    CONSTRAINT s13_ck CHECK (v > 0),
+                    CONSTRAINT s13_fk FOREIGN KEY (v) REFERENCES app.s11 (id))
+                    PARTITION BY RANGE (id);
+                 CREATE TABLE app.s13_1 PARTITION OF app.s13 FOR VALUES FROM (0) TO (10);
+                 ALTER TABLE app.s13_1 ADD CONSTRAINT s13_own CHECK (v < 100);
+                 CREATE TABLE app.s13_x (u int, CONSTRAINT s13_uq UNIQUE (u),
+                    CONSTRAINT s13_ex EXCLUDE USING btree (u WITH =));
+                 COMMENT ON CONSTRAINT s13_pk ON app.s13 IS 'held';
+                 COMMENT ON CONSTRAINT s13_ck ON app.s13 IS 'held';
+                 COMMENT ON CONSTRAINT s13_fk ON app.s13 IS 'held';
+                 COMMENT ON CONSTRAINT s13_own ON app.s13_1 IS 'held';
+                 COMMENT ON CONSTRAINT s13_uq ON app.s13_x IS 'held';
+                 COMMENT ON CONSTRAINT s13_ex ON app.s13_x IS 'held';
+                 COMMENT ON CONSTRAINT s13_1_pkey ON app.s13_1 IS 'a clone';
+                 COMMENT ON CONSTRAINT s13_ck ON app.s13_1 IS 'inherited'",
+                "comment(s) on table constraint:",
+                Some("s13"),
+            ),
         ];
         let server = std::env::var(variable).expect("the pinned PostgreSQL fixture");
         let mut admin = Conn::connect(Driver::Postgres, &server).await.unwrap();
@@ -424,6 +452,16 @@ mod tests {
                 conn.execute(setup)
                     .await
                     .unwrap_or_else(|e| panic!("{setup}: {e:?}"));
+            }
+            // PostgreSQL 18 holds a NOT NULL as a constraint with a comment of its own; 16
+            // has no such constraint to comment on.
+            if variable == "PBPS_TEST_PG_DB" {
+                conn.execute(
+                    "CREATE TABLE app.s14 (v int CONSTRAINT s14_nn NOT NULL);
+                     COMMENT ON CONSTRAINT s14_nn ON app.s14 IS 'not held'",
+                )
+                .await
+                .unwrap();
             }
             super::super::introspect(&mut conn).await
         }
@@ -500,6 +538,31 @@ mod tests {
                     .all(|held| !notices.contains(held)),
             "a held comment drew a notice:\n{notices}"
         );
+        // Of the constraints', only the clone's, the inherited check's and 18's NOT NULL's.
+        let constraints = pulled
+            .catalog_notices
+            .iter()
+            .find(|n| n.contains(" comment(s) on table constraint:"))
+            .unwrap_or_else(|| panic!("{variable}: no constraint comment notice in\n{notices}"));
+        let named: &[&str] = if variable == "PBPS_TEST_PG_DB" {
+            &[
+                "`s13_1_pkey on app.s13_1`",
+                "`s13_ck on app.s13_1`",
+                "`s14_nn on app.s14`",
+            ]
+        } else {
+            &["`s13_1_pkey on app.s13_1`", "`s13_ck on app.s13_1`"]
+        };
+        assert!(
+            constraints.starts_with(&format!("{} comment(s)", named.len())),
+            "{variable}: {constraints}"
+        );
+        for named in named {
+            assert!(
+                constraints.contains(named),
+                "{variable}: {named}: {constraints}"
+            );
+        }
         // A note, never a managed-set limitation: no plan may refuse a table for it.
         assert!(
             !pulled.warnings.iter().any(|w| w.contains("STATISTICS")
@@ -523,6 +586,8 @@ mod tests {
                                    CONSTRAINT p2681_pk PRIMARY KEY (id)); \
         COMMENT ON CONSTRAINT p2681_ck ON p2681_t IS 'temporary check'; \
         COMMENT ON CONSTRAINT p2681_pk ON p2681_t IS 'temporary key'; \
+        CREATE DOMAIN pg_temp.p2681_dom AS int CONSTRAINT p2681_dck CHECK (VALUE > 0); \
+        COMMENT ON CONSTRAINT p2681_dck ON DOMAIN pg_temp.p2681_dom IS 'temporary domain check'; \
         COMMENT ON COLUMN p2681_t.id IS 'temporary column'";
 
     #[tokio::test]
@@ -561,8 +626,8 @@ mod tests {
                 "DROP SCHEMA IF EXISTS {schema} CASCADE; CREATE SCHEMA {schema}; \
                  CREATE TYPE {schema}.kept AS ENUM ('a'); \
                  COMMENT ON TYPE {schema}.kept IS 'persistent enum'; \
-                 CREATE TABLE {schema}.kt (id int CONSTRAINT kept_ck CHECK (id > 0)); \
-                 COMMENT ON CONSTRAINT kept_ck ON {schema}.kt IS 'persistent check'"
+                 CREATE DOMAIN {schema}.kd AS int CONSTRAINT kept_ck CHECK (VALUE > 0); \
+                 COMMENT ON CONSTRAINT kept_ck ON DOMAIN {schema}.kd IS 'persistent check'"
             ))
             .await
             .unwrap();
@@ -594,7 +659,7 @@ mod tests {
             identities.iter().all(|i| !i.contains("pg_temp")),
             "a temporary object's comment drew a notice: {identities:?}"
         );
-        for kept in [format!("{schema}.kept"), format!("kept_ck on {schema}.kt")] {
+        for kept in [format!("{schema}.kept"), format!("kept_ck on {schema}.kd")] {
             assert!(
                 identities.contains(&kept.as_str()),
                 "the persistent `{kept}` comment must still be named: {identities:?}"

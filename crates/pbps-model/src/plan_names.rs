@@ -381,7 +381,8 @@ fn identity_change(step: usize, change: &Change) -> IdentityChange {
         Change::TableProperty(TablePropertyChange::SetComment {
             target:
                 crate::CommentTarget::Table { uid, table }
-                | crate::CommentTarget::Index { uid, table, .. },
+                | crate::CommentTarget::Index { uid, table, .. }
+                | crate::CommentTarget::Constraint { uid, table, .. },
             ..
         }) => Table(
             Transition::new(step, uid, Some(table.clone()), Some(table.clone())),

@@ -15,11 +15,12 @@
 
 use crate::schema_diff::Side;
 use pbps_model::ColumnChange;
+use pbps_model::ConstraintChange;
 use pbps_model::IndexChange;
 use pbps_model::IndexPart;
 use pbps_model::TableChange;
 use pbps_model::TablePropertyChange;
-use pbps_model::{Change, CommentTarget, ObjectLocalName, Part, Table, TableName, Text};
+use pbps_model::{Change, CommentTarget, ObjectLocalName, Part, Table, TableName, Text, Uid};
 use std::collections::BTreeSet;
 
 /// What a description says about the comment, once the engine's reading is applied: an
@@ -52,18 +53,58 @@ pub(crate) fn pending(held: &Table, declared: &Table) -> bool {
 // The complement creates no part that holds a comment.
 #[allow(clippy::wildcard_enum_match_arm)]
 pub(crate) fn added_part(change: &Change) -> Option<(&TableName, Part, Option<&ObjectLocalName>)> {
-    match change {
-        // A table rebuild's build of a partitioned parent's index. A key or an
-        // exclusion constraint it builds holds no comment yet.
-        Change::Index(IndexChange::BuildPartitionedIndex(build)) => match build.part() {
-            IndexPart::Index(_) => Some((&build.parent.name, Part::Index, Some(&build.name))),
-            IndexPart::PrimaryKey | IndexPart::Unique(_) | IndexPart::Exclusion(_) => None,
-        },
-        Change::Index(IndexChange::AddIndex { table, name, .. }) => {
-            Some((table, Part::Index, Some(name)))
+    Some(match change {
+        // A table rebuild's build of a partitioned parent's index or key.
+        Change::Index(IndexChange::BuildPartitionedIndex(build)) => {
+            let (part, name) = match build.part() {
+                IndexPart::PrimaryKey => (Part::PrimaryKey, None),
+                IndexPart::Unique(_) => (Part::Unique, Some(&build.name)),
+                IndexPart::Index(_) => (Part::Index, Some(&build.name)),
+                IndexPart::Exclusion(_) => (Part::Exclusion, Some(&build.name)),
+            };
+            (&build.parent.name, part, name)
         }
-        _ => None,
-    }
+        Change::Index(IndexChange::AddIndex { table, name, .. }) => {
+            (table, Part::Index, Some(name))
+        }
+        Change::Constraint(ConstraintChange::SetPrimaryKey {
+            table, to: Some(_), ..
+        }) => (table, Part::PrimaryKey, None),
+        Change::Constraint(ConstraintChange::AddUnique { table, name, .. }) => {
+            (table, Part::Unique, Some(name))
+        }
+        Change::Constraint(ConstraintChange::AddForeignKey { table, name, .. }) => {
+            (table, Part::ForeignKey, Some(name))
+        }
+        Change::Constraint(ConstraintChange::AddCheck { table, name, .. }) => {
+            (table, Part::Check, Some(name))
+        }
+        Change::Constraint(ConstraintChange::SetExclusion {
+            table,
+            name,
+            to: Some(_),
+            ..
+        }) => (table, Part::Exclusion, Some(name)),
+        _ => return None,
+    })
+}
+
+/// The target of the part of `spec`, the table as declared, that is keyed by `part`
+/// and `name`, on the table the statement finds at `on`. A primary key is keyed with
+/// no name: the statement takes the one it is declared with, or none.
+pub(crate) fn part_target(
+    uid: Uid,
+    on: TableName,
+    spec: &Table,
+    part: Part,
+    name: Option<&ObjectLocalName>,
+) -> Option<CommentTarget> {
+    let name = if part == Part::PrimaryKey {
+        spec.primary_key.as_ref()?.name.as_ref()
+    } else {
+        name
+    };
+    CommentTarget::part(uid, on, part, name)
 }
 
 /// The `SetComment` changes the declared descriptions need, given the changes already
@@ -123,8 +164,7 @@ pub(crate) fn changes(base: Side<'_>, declared: Side<'_>, planned: &[Change]) ->
                 .and_then(|t| comment(t.part_descriptions.get(part, part_name)));
             let want = comment(Some(want));
             if want != have
-                && let Some(target) =
-                    CommentTarget::part(uid.clone(), name.clone(), part, part_name)
+                && let Some(target) = part_target(uid.clone(), name.clone(), table, part, part_name)
             {
                 out.push(Change::TableProperty(TablePropertyChange::SetComment {
                     target,
@@ -669,6 +709,269 @@ mod tests {
         assert_eq!(undeclared(&live, &schema("app.other", None, None)), 0);
         let quiet = schema("app.t", Some(""), Some(""));
         assert_eq!(undeclared(&quiet, &schema("app.t", None, None)), 0);
+    }
+
+    /// One constraint of each kind, by the name it is keyed by.
+    const CONSTRAINTS: [(Part, Option<&str>); 5] = [
+        (Part::PrimaryKey, None),
+        (Part::Unique, Some("uq")),
+        (Part::ForeignKey, Some("fk")),
+        (Part::Check, Some("ck")),
+        (Part::Exclusion, Some("ex")),
+    ];
+
+    /// `app.t` with a constraint of each kind over `over`, so that naming another column
+    /// replaces each of them, and `app.r` its foreign key refers to. `key` names the primary
+    /// key, and `text` is the comment declared on every constraint.
+    fn constrained(over: &str, key: Option<&str>, text: Option<&str>) -> Schema {
+        let mut s = schema("app.t", None, None);
+        let t = s.tables.values_mut().next().unwrap();
+        t.columns.insert("b".into(), column(None));
+        t.columns.values_mut().for_each(|c| c.nullable = false);
+        let over_columns = vec![pbps_model::ColumnName::from(over)];
+        t.primary_key = Some(pbps_model::PrimaryKey {
+            name: key.map(Into::into),
+            columns: over_columns.clone(),
+            storage_parameters: Default::default(),
+            filegroup: None,
+        });
+        t.unique.insert(
+            "uq".into(),
+            pbps_model::UniqueConstraint {
+                columns: over_columns.clone(),
+                storage_parameters: Default::default(),
+                filegroup: None,
+            },
+        );
+        t.foreign_keys.insert(
+            "fk".into(),
+            pbps_model::ForeignKey {
+                columns: over_columns.clone(),
+                references_table: "app.r".parse().unwrap(),
+                references_columns: vec!["a".into()],
+                on_delete: Default::default(),
+                on_update: Default::default(),
+            },
+        );
+        t.checks.insert(
+            "ck".into(),
+            pbps_model::CheckConstraint {
+                expression: format!("{over} > 0"),
+            },
+        );
+        t.exclude.insert(
+            "ex".into(),
+            pbps_model::ExclusionConstraint {
+                method: pbps_model::IndexMethod::Gist,
+                keys: vec![pbps_model::ExclusionKey {
+                    key: pbps_model::IndexColumn::column(over),
+                    operator: pbps_model::OperatorRef::symbol("=").unwrap(),
+                }],
+                include: Vec::new(),
+                filter: None,
+                storage_parameters: Default::default(),
+                timing: Default::default(),
+            },
+        );
+        if let Some(text) = text {
+            for (part, name) in CONSTRAINTS {
+                describe(&mut s, part, name, text);
+            }
+        }
+        let mut referred = schema("app.r", None, None);
+        let r = referred.tables.values_mut().next().unwrap();
+        r.columns.values_mut().for_each(|c| c.nullable = false);
+        r.primary_key = Some(pbps_model::PrimaryKey {
+            name: None,
+            columns: vec!["a".into()],
+            storage_parameters: Default::default(),
+            filegroup: None,
+        });
+        s.tables.append(&mut referred.tables);
+        s
+    }
+
+    fn describe(s: &mut Schema, part: Part, name: Option<&str>, text: &str) {
+        let t: TableName = "app.t".parse().unwrap();
+        s.tables.get_mut(&t).unwrap().part_descriptions.set(
+            part,
+            name.map(ObjectLocalName::from).as_ref(),
+            text.into(),
+        );
+    }
+
+    fn on_part(part: Part, name: Option<&str>) -> String {
+        let name = name.map_or(String::new(), |n| [" ", n].concat());
+        format!("app.t#{part:?}{name}")
+    }
+
+    /// Whether the step adds the constraint of kind `part`.
+    fn adds(change: &Change, part: Part) -> bool {
+        added_part(change).is_some_and(|(_, added, _)| added == part)
+    }
+
+    /// A constraint's comment follows the same rule as a table's, for each kind: managed only
+    /// where declared, `""` removes one, an equal text plans nothing, and a comment alone is no
+    /// change of the constraint. The count takes the undeclared one.
+    #[test]
+    fn a_constraint_comment_is_managed_only_where_declared() {
+        let bare = constrained("a", None, None);
+        let run = |base: &Schema, declared: &Schema| plan(&DescribingDialect, base, declared, &[]);
+        for (part, name) in CONSTRAINTS {
+            let with = |text: &str| {
+                let mut s = bare.clone();
+                describe(&mut s, part, name, text);
+                s
+            };
+            let held = with("held");
+            assert!(run(&held, &bare).is_empty(), "{part:?}");
+            assert!(run(&held, &held).is_empty(), "{part:?}");
+            assert!(run(&bare, &with("")).is_empty(), "{part:?}");
+            for (declared, text) in [("new", Some("new")), ("", None)] {
+                let changes = run(&held, &with(declared));
+                assert_eq!(
+                    comments(&changes),
+                    [(on_part(part, name), text.map(str::to_owned))]
+                );
+                assert_eq!(changes.len(), 1, "the constraint stands: {changes:?}");
+            }
+            assert_eq!(undeclared(&held, &bare), 1, "{part:?}");
+            assert_eq!(undeclared(&held, &with("")), 0, "{part:?}");
+        }
+    }
+
+    /// A constraint the plan creates or replaces has no comment: the declared text is written
+    /// after the add, though the database held the same text. A constraint under a new name is
+    /// one of these, so its comment goes with it. Negatives: a replacement with no declared
+    /// text or `""` writes none, and a drop writes none.
+    #[test]
+    fn a_created_and_a_replaced_constraint_get_their_comment_after_the_add() {
+        let run = |base: &Schema, declared: &Schema| plan(&DescribingDialect, base, declared, &[]);
+        let mut every: Vec<_> = CONSTRAINTS
+            .iter()
+            .map(|(part, name)| (on_part(*part, *name), Some("same".to_owned())))
+            .collect();
+        every.sort();
+        let changes = run(
+            &constrained("a", None, Some("same")),
+            &constrained("b", None, Some("same")),
+        );
+        assert_eq!(comments(&changes), every, "{changes:?}");
+        for (part, _) in CONSTRAINTS {
+            let added = position(&changes, |c| adds(c, part));
+            let set = position(&changes, |c| {
+                matches!(c, Change::TableProperty(TablePropertyChange::SetComment { target, .. })
+                    if target.table_part().is_some_and(|(p, _)| p == part))
+            });
+            assert!(added < set, "{part:?}: {changes:?}");
+        }
+        for silent in [None, Some("")] {
+            let changes = run(
+                &constrained("a", None, Some("same")),
+                &constrained("b", None, silent),
+            );
+            assert!(changes.iter().any(|c| adds(c, Part::Check)), "{changes:?}");
+            assert!(comments(&changes).is_empty(), "{silent:?}: {changes:?}");
+        }
+        // A created table: the same comments, whether the create carries the part or a later
+        // step adds it.
+        let mut without = constrained("a", None, None);
+        without
+            .tables
+            .remove(&"app.t".parse::<TableName>().unwrap());
+        assert_eq!(
+            comments(&run(&without, &constrained("a", None, Some("same")))),
+            every
+        );
+        // Renamed, which is a drop and an add.
+        let mut base = constrained("a", None, None);
+        describe(&mut base, Part::Check, Some("ck"), "same");
+        let mut renamed = constrained("a", None, None);
+        let t: TableName = "app.t".parse().unwrap();
+        let checks = &mut renamed.tables.get_mut(&t).unwrap().checks;
+        let check = checks.remove("ck").unwrap();
+        checks.insert("ck2".into(), check);
+        describe(&mut renamed, Part::Check, Some("ck2"), "same");
+        assert_eq!(
+            comments(&run(&base, &renamed)),
+            [(on_part(Part::Check, Some("ck2")), Some("same".to_owned()))]
+        );
+        let mut dropped = base.clone();
+        dropped.tables.get_mut(&t).unwrap().checks.clear();
+        dropped.tables.get_mut(&t).unwrap().part_descriptions = Default::default();
+        let changes = run(&base, &dropped);
+        assert!(!changes.is_empty());
+        assert!(comments(&changes).is_empty(), "{changes:?}");
+    }
+
+    /// A primary key's comment is written under the name it is declared with, and with none
+    /// where the database names it. A partition's own constraint is the partition's.
+    #[test]
+    fn a_primary_keys_target_takes_its_declared_name_and_a_partitions_own_is_its_own() {
+        use pbps_model::CommentedConstraint;
+        for key in [None, Some("t_key")] {
+            let held = constrained("a", key, Some("held"));
+            let changes = plan(
+                &DescribingDialect,
+                &held,
+                &constrained("a", key, Some("new")),
+                &[],
+            );
+            let named: Vec<_> = changes
+                .iter()
+                .filter_map(|c| {
+                    let Change::TableProperty(TablePropertyChange::SetComment {
+                        target:
+                            CommentTarget::Constraint {
+                                constraint: CommentedConstraint::PrimaryKey { name },
+                                ..
+                            },
+                        ..
+                    }) = c
+                    else {
+                        return None;
+                    };
+                    Some(name.as_ref().map(|n| n.raw()))
+                })
+                .collect();
+            assert_eq!(named, [key], "{changes:?}");
+        }
+        let parent = |own: bool| {
+            let mut s = schema("app.t", None, None);
+            let name: TableName = "app.t".parse().unwrap();
+            s.tables.get_mut(&name).unwrap().partition_by = Some(pbps_model::PartitionBy {
+                strategy: Default::default(),
+                columns: vec!["a".into()],
+                external: false,
+            });
+            let mut part = Table {
+                partition_of: Some(pbps_model::PartitionOf {
+                    parent: name,
+                    bound: pbps_model::PartitionBound::Default,
+                    columns: Default::default(),
+                }),
+                ..Default::default()
+            };
+            if own {
+                part.checks.insert(
+                    "own".into(),
+                    pbps_model::CheckConstraint {
+                        expression: "a > 0".into(),
+                    },
+                );
+                part.part_descriptions
+                    .checks
+                    .insert("own".into(), "its own".into());
+            }
+            s.tables.insert("app.t_1".parse().unwrap(), part);
+            s
+        };
+        let changes = plan(&DescribingDialect, &parent(false), &parent(true), &[]);
+        assert_eq!(
+            comments(&changes),
+            [("app.t_1#Check own".to_owned(), Some("its own".to_owned()))],
+            "{changes:?}"
+        );
     }
 
     /// An index's comment never decides whether a table's shape is admissible (DEC-2729.2): a

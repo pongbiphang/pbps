@@ -191,7 +191,7 @@ pub fn render_partitioned(
                 columns,
                 storage_parameters,
                 filegroup: None,
-            } if storage_parameters.is_empty() => {
+            } if storage_parameters.is_empty() && table.part_descriptions.primary_key.is_none() => {
                 let _ = writeln!(s, "primary_key: {}", seq(columns));
             }
             PrimaryKey {
@@ -211,6 +211,9 @@ pub fn render_partitioned(
                 if let Some(fg) = filegroup {
                     let _ = writeln!(s, "  filegroup: {}", scalar(fg.as_str()));
                 }
+                if let Some(d) = &table.part_descriptions.primary_key {
+                    let _ = writeln!(s, "  description: {}", scalar(d.raw()));
+                }
             }
         }
     }
@@ -218,7 +221,8 @@ pub fn render_partitioned(
     if !table.unique.is_empty() {
         s.push_str("\nunique:\n");
         for (n, u) in &table.unique {
-            if u.storage_parameters.is_empty() && u.filegroup.is_none() {
+            let description = table.part_descriptions.unique.get(n);
+            if u.storage_parameters.is_empty() && u.filegroup.is_none() && description.is_none() {
                 let _ = writeln!(s, "  {}: {}", scalar(n.raw()), seq(&u.columns));
             } else {
                 let _ = write!(s, "  {}: {{columns: {}", scalar(n.raw()), seq(&u.columns));
@@ -227,6 +231,9 @@ pub fn render_partitioned(
                 }
                 if let Some(fg) = &u.filegroup {
                     let _ = write!(s, ", filegroup: {}", scalar(fg.as_str()));
+                }
+                if let Some(d) = description {
+                    let _ = write!(s, ", description: {}", scalar(d.raw()));
                 }
                 s.push_str("}\n");
             }
@@ -869,6 +876,9 @@ fn render_foreign_keys(s: &mut String, table: &Table, pad: &str, lead: &str) {
         if fk.on_update != Default::default() {
             let _ = writeln!(s, "{pad}    on_update: {}", action(fk.on_update));
         }
+        if let Some(d) = table.part_descriptions.foreign_keys.get(n) {
+            let _ = writeln!(s, "{pad}    description: {}", scalar(d.raw()));
+        }
     }
 }
 
@@ -876,7 +886,16 @@ fn render_checks_and_indexes(s: &mut String, table: &Table, pad: &str, lead: &st
     if !table.checks.is_empty() {
         let _ = writeln!(s, "{lead}{pad}checks:");
         for (n, c) in &table.checks {
-            let _ = writeln!(s, "{pad}  {}: {}", scalar(n.raw()), scalar(&c.expression));
+            let (name, expression) = (scalar(n.raw()), scalar(&c.expression));
+            // The expression alone, or the mapping once there is a `description:`.
+            let _ = match table.part_descriptions.checks.get(n) {
+                None => writeln!(s, "{pad}  {name}: {expression}"),
+                Some(d) => writeln!(
+                    s,
+                    "{pad}  {name}:\n{pad}    expression: {expression}\n{pad}    description: {}",
+                    scalar(d.raw())
+                ),
+            };
         }
     }
 
@@ -887,7 +906,13 @@ fn render_checks_and_indexes(s: &mut String, table: &Table, pad: &str, lead: &st
         pad,
         lead,
     );
-    render_exclusions(s, &table.exclude, pad, lead);
+    render_exclusions(
+        s,
+        &table.exclude,
+        &table.part_descriptions.exclude,
+        pad,
+        lead,
+    );
 }
 
 /// An `indexes:` block, each line under `pad`: a table's, a partition's, or an
@@ -1001,6 +1026,7 @@ fn render_exclusions(
         pbps_model::ObjectLocalName,
         pbps_model::ExclusionConstraint,
     >,
+    descriptions: &std::collections::BTreeMap<pbps_model::ObjectLocalName, pbps_model::Text>,
     pad: &str,
     lead: &str,
 ) {
@@ -1059,6 +1085,9 @@ fn render_exclusions(
                 let _ = writeln!(s, "{pad}    deferrable: true");
                 let _ = writeln!(s, "{pad}    initially: deferred");
             }
+        }
+        if let Some(d) = descriptions.get(n) {
+            let _ = writeln!(s, "{pad}    description: {}", scalar(d.raw()));
         }
     }
 }
@@ -2620,6 +2649,84 @@ indexes:
         // The definition is the same with and without the text: a comment never
         // reads as a change of the index.
         assert_eq!(t.table.indexes["ev_v"], t.table.indexes["ev_bare"]);
+    }
+
+    /// A constraint's `description` is kept beside its definition, on a table and on a
+    /// partition's own, and survives `fmt` with its bytes, in each kind's own spelling; a
+    /// check without one keeps its short form. `""` stays `""`. Negatives: a part without the
+    /// key records nothing, and the text is no part of the definition (#2729).
+    #[test]
+    fn a_constraint_description_round_trips_in_each_kinds_spelling() {
+        let yaml = "table: app.ev\ncolumns:\n  ts: {type: date, nullable: false}\n  u: {type: int, nullable: false}\n  r: {type: int4range}\n\nprimary_key:\n  columns: [ts]\n  description: \"the key's, {a: b}\"\n\nunique:\n  ev_uq: {columns: [ts, u], description: \"x, y}\"}\n  ev_bare: [u, ts]\n\nforeign_keys:\n  ev_fk:\n    columns: [u]\n    references: app.users(id)\n    description: \"\"\n\nchecks:\n  ev_ck:\n    expression: u > 0\n    description: \"two\\nlines\"\n  ev_plain: u < 9\n\nexclude:\n  ev_ex:\n    method: gist\n    keys:\n    - {column: r, operator: '&&'}\n    description: apart\n\npartition_by: [ts]\n\npartitions:\n  ev_old:\n    from: [MINVALUE]\n    to: [MAXVALUE]\n    checks:\n      old_ck: {expression: u > 1, description: its own}\n    foreign_keys:\n      old_fk:\n        columns: [u]\n        references: app.users(id)\n        description: own key\n    exclude:\n      old_ex:\n        method: gist\n        keys:\n        - {column: r, operator: '&&'}\n        description: own exclusion\n";
+        round_trip(yaml);
+        let t = crate::load_table_str(Path::new("t.yml"), yaml).unwrap();
+        let held = |table: &pbps_model::Table| {
+            table
+                .part_descriptions
+                .iter()
+                .map(|(part, n, text)| {
+                    let name = n.map_or("", |n| n.raw()).to_owned();
+                    (format!("{part:?} {name}"), text.raw().to_owned())
+                })
+                .collect::<Vec<_>>()
+        };
+        let said = |part: &str, text: &str| (part.to_owned(), text.to_owned());
+        assert_eq!(
+            held(&t.table),
+            [
+                said("PrimaryKey ", "the key's, {a: b}"),
+                said("Unique ev_uq", "x, y}"),
+                said("ForeignKey ev_fk", ""),
+                said("Check ev_ck", "two\nlines"),
+                said("Exclusion ev_ex", "apart"),
+            ]
+        );
+        assert_eq!(
+            held(&t.partitions[0].1),
+            [
+                said("ForeignKey old_fk", "own key"),
+                said("Check old_ck", "its own"),
+                said("Exclusion old_ex", "own exclusion"),
+            ]
+        );
+        assert_eq!(t.table.checks["ev_ck"].expression, "u > 0");
+        assert_eq!(t.table.checks["ev_plain"].expression, "u < 9");
+        let written = render_partitioned(
+            &t.name,
+            &t.table,
+            &[(&t.partitions[0].0, &t.partitions[0].1)],
+            &[],
+            None,
+            &Default::default(),
+        );
+        assert!(written.contains("  ev_plain: u < 9\n"), "{written}");
+        assert!(written.contains("  ev_bare: [u, ts]\n"), "{written}");
+    }
+
+    /// A check's expression is a string: an unquoted boolean or number arrives with its
+    /// spelling gone and is refused, and a misspelled key of the mapping is not read past.
+    /// Negative: the same expression quoted loads.
+    #[test]
+    fn a_check_that_is_not_an_expression_or_its_mapping_is_refused() {
+        let load = |check: &str| {
+            let yaml =
+                format!("table: app.t\ncolumns:\n  a: {{type: int}}\nchecks:\n  ck: {check}\n");
+            crate::load_table_str(Path::new("t.yml"), &yaml)
+        };
+        let quoted = load("\"true\"").expect("the expression's own text");
+        assert_eq!(quoted.table.checks["ck"].expression, "true");
+        // `y` and `on` are booleans to this reader, and column names to the engine.
+        for refused in [
+            "true",
+            "y",
+            "on",
+            "1",
+            "[a > 0]",
+            "{description: no expression}",
+            "{expression: a > 0, descripton: typo}",
+        ] {
+            assert!(load(refused).is_err(), "{refused}");
+        }
     }
 
     /// A view's index holds no comment, so its `description` is refused and never

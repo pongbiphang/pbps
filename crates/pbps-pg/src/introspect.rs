@@ -423,8 +423,8 @@ pub struct RawDescription {
 }
 
 /// One comment on a part of a table (#2729). `kind` says which sort of part, as the
-/// catalog query tags it: `i` is an index. A row for a part the pull does not hold is not
-/// used.
+/// catalog query tags it: `i` is an index, and a table constraint's is its `contype`. A row
+/// for a part the pull does not hold is not used.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawObjectDescription {
     pub kind: char,
@@ -1287,6 +1287,17 @@ fn add_object_descriptions(raw: &RawCatalog, schema: &mut pbps_model::Schema) {
         };
         let (part, held) = match found.kind {
             'i' => (Part::Index, table.indexes.contains_key(&name)),
+            'p' => (
+                Part::PrimaryKey,
+                table
+                    .primary_key
+                    .as_ref()
+                    .is_some_and(|k| k.name.as_ref() == Some(&name)),
+            ),
+            'u' => (Part::Unique, table.unique.contains_key(&name)),
+            'f' => (Part::ForeignKey, table.foreign_keys.contains_key(&name)),
+            'c' => (Part::Check, table.checks.contains_key(&name)),
+            'x' => (Part::Exclusion, table.exclude.contains_key(&name)),
             _ => continue,
         };
         if held {
@@ -7282,9 +7293,10 @@ mod tests {
         );
     }
 
-    /// A comment on an index lands on the index of that name on that table (#2729).
-    /// Negatives: a row of another kind, another table, and an index the pull does not
-    /// hold (the one behind a key is one of these) give no description.
+    /// A comment on an index or a constraint lands on that one by kind and name (#2729).
+    /// Negatives: the same name under another kind (the engine keeps indexes and constraints
+    /// apart), another table, and a part the pull does not hold (the index behind a key and a
+    /// partition's clone are of these) give no description.
     #[test]
     fn a_comment_lands_on_the_held_part_of_its_own_kind_and_name() {
         use pbps_model::Part;
@@ -7294,13 +7306,17 @@ mod tests {
             name: name.into(),
             text: text.into(),
         };
+        let mut check = constraint(1, "ck", 'c');
+        check.definition = "CHECK ((k > 0))".into();
+        check.expression = Some("(k > 0)".into());
+        check.columns = vec![1];
         let mut key = constraint(1, "t_pk", 'p');
         key.definition = "PRIMARY KEY (k)".into();
         key.columns = vec![1];
         let raw = RawCatalog {
             tables: vec![table(1, "t")],
             columns: vec![col(1, 1, "k", "integer")],
-            constraints: vec![key],
+            constraints: vec![check, key],
             indexes: vec![index(10, 1, "ix")],
             object_descriptions: vec![
                 found('i', 1, "ix", "the index"),
@@ -7308,6 +7324,14 @@ mod tests {
                 found('i', 9, "ix", "another table's"),
                 found('i', 1, "gone", "no such index"),
                 found('i', 1, "t_pk", "the index behind the key"),
+                found('c', 1, "ck", "the check"),
+                found('p', 1, "t_pk", "the key"),
+                found('u', 1, "ix", "not a unique constraint"),
+                found('i', 1, "ck", "not an index"),
+                found('p', 1, "other", "not this key"),
+                found('f', 1, "gone", "no such foreign key"),
+                found('x', 1, "gone", "no such exclusion"),
+                found('c', 9, "ck", "another table's check"),
             ],
             ..RawCatalog::default()
         };
@@ -7317,7 +7341,14 @@ mod tests {
             .iter()
             .map(|(part, name, text)| (part, name.map(|n| n.raw()), text.raw()))
             .collect();
-        assert_eq!(parts, vec![(Part::Index, Some("ix"), "the index")]);
+        assert_eq!(
+            parts,
+            vec![
+                (Part::PrimaryKey, None, "the key"),
+                (Part::Check, Some("ck"), "the check"),
+                (Part::Index, Some("ix"), "the index"),
+            ]
+        );
     }
 
     /// A partition's own default that uses a sequence names the sequence, as

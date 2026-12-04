@@ -724,7 +724,7 @@ fn part_comment(
         .part_descriptions
         .get(part, name)
         .filter(|t| !t.is_empty())?;
-    let target = pbps_model::CommentTarget::part(uid.clone(), on.clone(), part, name)?;
+    let target = crate::comments::part_target(uid.clone(), on.clone(), spec, part, name)?;
     let change = Change::TableProperty(TablePropertyChange::SetComment {
         target,
         text: Some(text.clone()),
@@ -1021,5 +1021,29 @@ mod tests {
         }
         assert!(!lost(&[], &declared("")));
         assert!(!lost(&[], &Table::default()));
+        // A primary key's, whatever name the statement takes. Negative: a constraint of
+        // another kind does not write it.
+        let mut keyed = Table::default();
+        keyed.part_descriptions.primary_key = Some("held".into());
+        let on = |constraint| {
+            vec![PlannedChange::new(Change::TableProperty(
+                TablePropertyChange::SetComment {
+                    target: CommentTarget::Constraint {
+                        uid: relation.uid.clone(),
+                        table: relation.name.clone(),
+                        constraint,
+                    },
+                    text: Some("held".into()),
+                },
+            ))]
+        };
+        for name in [None, Some("t_key".into())] {
+            assert!(!lost(
+                &on(pbps_model::CommentedConstraint::PrimaryKey { name }),
+                &keyed
+            ));
+        }
+        let check = pbps_model::CommentedConstraint::Check { name: "ix".into() };
+        assert!(lost(&on(check), &keyed));
     }
 }

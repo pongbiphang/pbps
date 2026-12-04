@@ -493,6 +493,8 @@ pub(crate) fn convert_for_diagnostics(
         pbps_model::storage::canonical_index(pbps_model::IndexMethod::Btree, n, v)
     };
     let btree_help = "a B-tree index parameter: `fillfactor` or `deduplicate_items`";
+    // Beside the definitions, never in them (DEC-2729.2).
+    let mut part_descriptions = pbps_model::PartDescriptions::default();
     let primary_key = match dto.primary_key {
         None => None,
         Some(PrimaryKeyDto::Columns(columns)) => Some(PrimaryKey {
@@ -501,18 +503,21 @@ pub(crate) fn convert_for_diagnostics(
             storage_parameters: Default::default(),
             filegroup: None,
         }),
-        Some(PrimaryKeyDto::Spec(spec)) => Some(PrimaryKey {
-            name: spec.name,
-            columns: spec.columns,
-            storage_parameters: storage_parameters_of(
-                src,
-                &spec.storage_parameters,
-                &btree,
-                btree_help,
-                &mut errs,
-            ),
-            filegroup: spec.filegroup.map(pbps_model::Filegroup::new),
-        }),
+        Some(PrimaryKeyDto::Spec(spec)) => {
+            part_descriptions.primary_key = spec.description.map(pbps_model::Text::from);
+            Some(PrimaryKey {
+                name: spec.name,
+                columns: spec.columns,
+                storage_parameters: storage_parameters_of(
+                    src,
+                    &spec.storage_parameters,
+                    &btree,
+                    btree_help,
+                    &mut errs,
+                ),
+                filegroup: spec.filegroup.map(pbps_model::Filegroup::new),
+            })
+        }
     };
 
     let mut unique = std::collections::BTreeMap::new();
@@ -523,33 +528,35 @@ pub(crate) fn convert_for_diagnostics(
                 storage_parameters: Default::default(),
                 filegroup: None,
             },
-            UniqueDto::Spec(spec) => UniqueConstraint {
-                columns: spec.columns,
-                storage_parameters: storage_parameters_of(
-                    src,
-                    &spec.storage_parameters,
-                    &btree,
-                    btree_help,
-                    &mut errs,
-                ),
-                filegroup: spec.filegroup.map(pbps_model::Filegroup::new),
-            },
+            UniqueDto::Spec(spec) => {
+                if let Some(text) = spec.description {
+                    part_descriptions.unique.insert(k.clone(), text.into());
+                }
+                UniqueConstraint {
+                    columns: spec.columns,
+                    storage_parameters: storage_parameters_of(
+                        src,
+                        &spec.storage_parameters,
+                        &btree,
+                        btree_help,
+                        &mut errs,
+                    ),
+                    filegroup: spec.filegroup.map(pbps_model::Filegroup::new),
+                }
+            }
         };
         unique.insert(k, constraint);
     }
 
-    let foreign_keys = convert_foreign_keys(src, dto.foreign_keys, &mut errs);
-
-    let checks = dto
-        .checks
-        .into_iter()
-        .map(|(k, expression)| (k, CheckConstraint { expression }))
-        .collect();
-
-    // Beside the definitions, never in them (DEC-2729.2).
-    let mut part_descriptions = pbps_model::PartDescriptions::default();
+    let foreign_keys = convert_foreign_keys(
+        src,
+        dto.foreign_keys,
+        &mut part_descriptions.foreign_keys,
+        &mut errs,
+    );
+    let checks = convert_checks(dto.checks, &mut part_descriptions.checks);
     let indexes = convert_indexes(src, dto.indexes, &mut part_descriptions.indexes, &mut errs);
-    let exclude = convert_exclusions(src, dto.exclude, &mut errs);
+    let exclude = convert_exclusions(src, dto.exclude, &mut part_descriptions.exclude, &mut errs);
 
     let row_security = pbps_model::RowSecurity {
         enabled: dto.row_security.enabled,
@@ -861,11 +868,7 @@ pub(crate) fn convert_for_diagnostics(
                     };
                     let mut own_descriptions = pbps_model::PartDescriptions::default();
                     let own = Table {
-                        checks: e
-                            .checks
-                            .into_iter()
-                            .map(|(k, expression)| (k, CheckConstraint { expression }))
-                            .collect(),
+                        checks: convert_checks(e.checks, &mut own_descriptions.checks),
                         indexes: convert_indexes(
                             src,
                             e.indexes,
@@ -873,9 +876,19 @@ pub(crate) fn convert_for_diagnostics(
                             &mut errs,
                         ),
                         // Its own, as a table's, beside its parent's clones (#2448).
-                        exclude: convert_exclusions(src, e.exclude, &mut errs),
+                        exclude: convert_exclusions(
+                            src,
+                            e.exclude,
+                            &mut own_descriptions.exclude,
+                            &mut errs,
+                        ),
                         // Its own, beside its parent's clones (#1632).
-                        foreign_keys: convert_foreign_keys(src, e.foreign_keys, &mut errs),
+                        foreign_keys: convert_foreign_keys(
+                            src,
+                            e.foreign_keys,
+                            &mut own_descriptions.foreign_keys,
+                            &mut errs,
+                        ),
                         part_descriptions: own_descriptions,
                         // Its own, as a table's, spelled by the same rule
                         // (#1580).
@@ -1133,6 +1146,27 @@ fn parse_reference(
     Ok((table, columns))
 }
 
+/// A table's checks, or a partition's own: the same entry under either.
+fn convert_checks(
+    dtos: std::collections::BTreeMap<pbps_model::ObjectLocalName, crate::dto::CheckDto>,
+    descriptions: &mut std::collections::BTreeMap<pbps_model::ObjectLocalName, pbps_model::Text>,
+) -> std::collections::BTreeMap<pbps_model::ObjectLocalName, CheckConstraint> {
+    dtos.into_iter()
+        .map(|(name, check)| {
+            let expression = match check {
+                crate::dto::CheckDto::Expression(expression) => expression,
+                crate::dto::CheckDto::Spec(spec) => {
+                    if let Some(text) = spec.description {
+                        descriptions.insert(name.clone(), text.into());
+                    }
+                    spec.expression
+                }
+            };
+            (name, CheckConstraint { expression })
+        })
+        .collect()
+}
+
 /// A table's or a partition's `indexes:` (#1577), each error pushed to `errs`
 /// and its index left out.
 /// A table's foreign keys, or a partition's own (#1632): the same entry
@@ -1140,10 +1174,14 @@ fn parse_reference(
 fn convert_foreign_keys(
     src: &SourceFile,
     dtos: std::collections::BTreeMap<pbps_model::ObjectLocalName, crate::dto::ForeignKeyDto>,
+    descriptions: &mut std::collections::BTreeMap<pbps_model::ObjectLocalName, pbps_model::Text>,
     errs: &mut Vec<LoadError>,
 ) -> std::collections::BTreeMap<pbps_model::ObjectLocalName, ForeignKey> {
     let mut foreign_keys = std::collections::BTreeMap::new();
     for (k, fk) in dtos {
+        if let Some(text) = fk.description {
+            descriptions.insert(k.clone(), text.into());
+        }
         match parse_reference(src, &fk.references) {
             Ok((references_table, references_columns)) => {
                 foreign_keys.insert(
@@ -1243,11 +1281,15 @@ fn convert_indexes(
 fn convert_exclusions(
     src: &SourceFile,
     dtos: std::collections::BTreeMap<pbps_model::ObjectLocalName, crate::dto::ExclusionDto>,
+    descriptions: &mut std::collections::BTreeMap<pbps_model::ObjectLocalName, pbps_model::Text>,
     errs: &mut Vec<LoadError>,
 ) -> std::collections::BTreeMap<pbps_model::ObjectLocalName, pbps_model::ExclusionConstraint> {
     use crate::dto::InitiallyDto;
     let mut out = std::collections::BTreeMap::new();
     for (name, x) in dtos {
+        if let Some(text) = x.description {
+            descriptions.insert(name.clone(), text.into());
+        }
         let mut keys = Vec::with_capacity(x.keys.len());
         let mut ok = true;
         if x.keys.is_empty() {

@@ -43,15 +43,14 @@ impl<'a> Slot<'a> {
     fn comment<'t>(&self, table: &Fields<'t>) -> Option<&'t str> {
         let held = table.part_descriptions;
         match self {
+            Self::PrimaryKey => held.primary_key.as_ref(),
+            Self::Unique(n) => held.unique.get(*n),
+            Self::ForeignKey(n) => held.foreign_keys.get(*n),
+            Self::Check(n) => held.checks.get(*n),
+            Self::Exclusion(n) => held.exclude.get(*n),
             Self::Index(n) => held.indexes.get(*n),
-            // No comment is held on these yet.
-            Self::PrimaryKey
-            | Self::Unique(_)
-            | Self::ForeignKey(_)
-            | Self::Check(_)
-            | Self::Exclusion(_)
-            | Self::Policy(_)
-            | Self::Computed(_) => None,
+            // No comment is held on these.
+            Self::Policy(_) | Self::Computed(_) => None,
         }
         .filter(|text| !text.is_empty())
         .map(pbps_model::Text::raw)

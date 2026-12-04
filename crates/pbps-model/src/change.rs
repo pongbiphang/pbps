@@ -2009,37 +2009,77 @@ pub enum CommentTarget {
         table: TableName,
         name: crate::ObjectLocalName,
     },
+    /// A table constraint, by its table's uid. Its comment is the constraint's,
+    /// never its backing index's.
+    Constraint {
+        uid: Uid,
+        table: TableName,
+        constraint: CommentedConstraint,
+    },
+}
+
+/// Which constraint a [`CommentTarget::Constraint`] is. Only a primary key may go
+/// unnamed: the database names it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum CommentedConstraint {
+    PrimaryKey {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<crate::ObjectLocalName>,
+    },
+    Unique {
+        name: crate::ObjectLocalName,
+    },
+    ForeignKey {
+        name: crate::ObjectLocalName,
+    },
+    Check {
+        name: crate::ObjectLocalName,
+    },
+    Exclusion {
+        name: crate::ObjectLocalName,
+    },
 }
 
 impl CommentTarget {
     /// The target of a table's part of kind `part`; `None` for a kind that holds
-    /// no comment, or one of many that is given no name.
+    /// no comment, or one of many that is given no name. A primary key's `name` is
+    /// the one it is declared with, if any.
     pub fn part(
         uid: Uid,
         table: TableName,
         part: Part,
         name: Option<&crate::ObjectLocalName>,
     ) -> Option<Self> {
-        match part {
-            Part::Index => Some(Self::Index {
-                uid,
-                table,
-                name: name?.clone(),
-            }),
-            Part::PrimaryKey
-            | Part::Unique
-            | Part::ForeignKey
-            | Part::Check
-            | Part::Exclusion
-            | Part::Computed
-            | Part::Policy => None,
-        }
+        let named = || name.cloned();
+        let constraint = match part {
+            Part::Index => {
+                return Some(Self::Index {
+                    uid,
+                    table,
+                    name: named()?,
+                });
+            }
+            Part::PrimaryKey => CommentedConstraint::PrimaryKey { name: named() },
+            Part::Unique => CommentedConstraint::Unique { name: named()? },
+            Part::ForeignKey => CommentedConstraint::ForeignKey { name: named()? },
+            Part::Check => CommentedConstraint::Check { name: named()? },
+            Part::Exclusion => CommentedConstraint::Exclusion { name: named()? },
+            Part::Computed | Part::Policy => return None,
+        };
+        Some(Self::Constraint {
+            uid,
+            table,
+            constraint,
+        })
     }
 
     /// The table the object is, or is on.
     pub fn table(&self) -> &TableName {
         match self {
-            Self::Table { table, .. } | Self::Index { table, .. } => table,
+            Self::Table { table, .. }
+            | Self::Index { table, .. }
+            | Self::Constraint { table, .. } => table,
             Self::Column { column, .. } => &column.table,
         }
     }
@@ -2047,7 +2087,10 @@ impl CommentTarget {
     /// The uid the object is named by: its own, or its table's.
     pub fn uid(&self) -> &Uid {
         match self {
-            Self::Table { uid, .. } | Self::Column { uid, .. } | Self::Index { uid, .. } => uid,
+            Self::Table { uid, .. }
+            | Self::Column { uid, .. }
+            | Self::Index { uid, .. }
+            | Self::Constraint { uid, .. } => uid,
         }
     }
 
@@ -2055,17 +2098,24 @@ impl CommentTarget {
     pub fn column(&self) -> Option<&ColumnRef> {
         match self {
             Self::Column { column, .. } => Some(column),
-            Self::Table { .. } | Self::Index { .. } => None,
+            Self::Table { .. } | Self::Index { .. } | Self::Constraint { .. } => None,
         }
     }
 
     /// The part of a table this is, as the kind and name
-    /// [`crate::PartDescriptions`] keys it by.
+    /// [`crate::PartDescriptions`] keys it by: a primary key with no name.
     pub fn table_part(&self) -> Option<(Part, Option<&crate::ObjectLocalName>)> {
-        match self {
-            Self::Index { name, .. } => Some((Part::Index, Some(name))),
-            Self::Table { .. } | Self::Column { .. } => None,
-        }
+        Some(match self {
+            Self::Index { name, .. } => (Part::Index, Some(name)),
+            Self::Constraint { constraint, .. } => match constraint {
+                CommentedConstraint::PrimaryKey { .. } => (Part::PrimaryKey, None),
+                CommentedConstraint::Unique { name } => (Part::Unique, Some(name)),
+                CommentedConstraint::ForeignKey { name } => (Part::ForeignKey, Some(name)),
+                CommentedConstraint::Check { name } => (Part::Check, Some(name)),
+                CommentedConstraint::Exclusion { name } => (Part::Exclusion, Some(name)),
+            },
+            Self::Table { .. } | Self::Column { .. } => return None,
+        })
     }
 }
 

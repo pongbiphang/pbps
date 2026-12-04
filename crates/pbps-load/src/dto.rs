@@ -591,9 +591,9 @@ pub struct TableDto {
     #[serde(default)]
     pub foreign_keys: BTreeMap<pbps_model::ObjectLocalName, ForeignKeyDto>,
 
-    /// Constraint name to check expression.
+    /// Constraint name to check expression, or to `{expression:, description:}`.
     #[serde(default)]
-    pub checks: BTreeMap<pbps_model::ObjectLocalName, String>,
+    pub checks: BTreeMap<pbps_model::ObjectLocalName, CheckDto>,
 
     #[serde(default)]
     pub indexes: BTreeMap<pbps_model::ObjectLocalName, IndexDto>,
@@ -917,6 +917,57 @@ pub struct PrimaryKeySpecDto {
     /// pbps never creates or drops one. Absent is where the table sits.
     #[serde(default)]
     pub filegroup: Option<String>,
+
+    /// The constraint's comment in the database (#2729): absent is unmanaged, `""` is
+    /// managed as no comment.
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+/// A check: its expression, or `{expression:, description:}` to comment the
+/// constraint too (#2729).
+#[derive(Debug, schemars::JsonSchema)]
+#[serde(untagged)]
+pub enum CheckDto {
+    Expression(String),
+    Spec(CheckSpecDto),
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CheckSpecDto {
+    pub expression: String,
+
+    /// The constraint's comment in the database (#2729): absent is unmanaged, `""` is
+    /// managed as no comment.
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+// Read by hand, as `list_or_spec!` is, and asked for as whatever is written. A
+// plain `true` or `1` then arrives typed with its spelling gone, so it is
+// refused and not respelled: quoted, it is the expression's own text.
+impl<'de> serde::Deserialize<'de> for CheckDto {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = CheckDto;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(
+                    "a check expression as a string (quote one that reads as a number or a \
+                     boolean), or a mapping of `expression:` and `description:`",
+                )
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<CheckDto, E> {
+                Ok(CheckDto::Expression(v.to_owned()))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<CheckDto, A::Error> {
+                serde::Deserialize::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                    .map(CheckDto::Spec)
+            }
+        }
+        d.deserialize_any(V)
+    }
 }
 
 /// A UNIQUE constraint: its column list, or written out with its index's
@@ -1056,9 +1107,9 @@ pub struct PartitionEntryDto {
     /// parent's `description:` is not it. As a table's: absent is unmanaged, `""` is no comment.
     #[serde(default)]
     pub description: Option<String>,
-    /// Constraint name to check expression, the partition's own.
+    /// Constraint name to check expression, the partition's own, written as a table's.
     #[serde(default)]
-    pub checks: BTreeMap<pbps_model::ObjectLocalName, String>,
+    pub checks: BTreeMap<pbps_model::ObjectLocalName, CheckDto>,
     /// The partition's own indexes; the parent's reach it without being
     /// written here.
     #[serde(default)]
@@ -1353,6 +1404,11 @@ pub struct UniqueSpecDto {
     /// pbps never creates or drops one. Absent is where the table sits.
     #[serde(default)]
     pub filegroup: Option<String>,
+
+    /// The constraint's comment in the database (#2729): absent is unmanaged, `""` is
+    /// managed as no comment.
+    #[serde(default)]
+    pub description: Option<String>,
 }
 
 // A mirror of `pbps_model::Clustered`, which keeps `JsonSchema` off the model
@@ -1417,6 +1473,11 @@ pub struct ForeignKeyDto {
 
     #[serde(default)]
     pub on_update: ReferentialAction,
+
+    /// The constraint's comment in the database (#2729): absent is unmanaged, `""` is
+    /// managed as no comment.
+    #[serde(default)]
+    pub description: Option<String>,
 }
 
 /// How a generated column is computed (DEC-1168.1).
@@ -1652,6 +1713,11 @@ pub struct ExclusionDto {
     /// `deferred`. `deferred` needs `deferrable: true`.
     #[serde(default)]
     pub initially: Option<InitiallyDto>,
+
+    /// The constraint's comment in the database (#2729): absent is unmanaged, `""` is
+    /// managed as no comment.
+    #[serde(default)]
+    pub description: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]

@@ -1905,3 +1905,45 @@ partition's own.
 No format number moves: no release exists (DEC-2412.3), and a state or plan with
 no index comment serialises as before. The published declaration schema gains
 `description` on an index.
+
+<a id="dec-2729-3"></a>
+
+**DEC-2729.3. A constraint's `description` is its comment on PostgreSQL, held
+and written again as an index's is.** DEC-2729.2's rules apply to the primary
+key, unique, foreign key, check and exclusion constraints of an ordinary table,
+a partitioned parent, and a partition's own where the model holds the kind.
+
+- **Beside the definition.** `Table::part_descriptions`, one map per kind. The
+  primary key is keyed by its kind alone: a table has one, and a declaration may
+  leave its name to the database.
+- **Declaration.** `description:` in the mapping form of `primary_key`, a unique
+  constraint, a foreign key and an exclusion constraint. A check is its
+  expression, or `{expression:, description:}`. A check's value is read by its
+  YAML shape, so a plain scalar that YAML reads as a boolean or a number
+  (`true`, `y`, `on`, `1`) arrives with its spelling gone and is refused; quoted,
+  it is the expression's text. `pbps fmt` and `pull` write such text quoted.
+- **Not held.** What a partition takes from its parent (a key's or foreign key's
+  clone, an inherited check); the clone on a referencing table of a foreign key
+  that references a partitioned table; a `NOT NULL` constraint, which
+  PostgreSQL 18 holds with a comment of its own and 16 does not have; a domain's
+  constraints. The S11 notice names them.
+- **Measured on 16.15 and 18.6.** A rewriting `ALTER COLUMN TYPE` (of the
+  referenced key too), `SET LOGGED`/`UNLOGGED`, `VALIDATE CONSTRAINT`, `RENAME
+  CONSTRAINT` and a column or table rename keep the comment. A drop and an add
+  lose it, and `ADD CONSTRAINT … USING INDEX` does not take the index's. A
+  partitioned parent's retype of a key's column makes the partitions' clones
+  again without their comments, and keeps the parent's and a partition's own.
+  `DETACH` keeps a former clone's comment, and `ATTACH` keeps that of a
+  constraint it adopts. Partitioned exclusion constraints do not exist on 16.
+- **Written again.** The differ writes the declared text after each add, a
+  rename of a constraint being a drop and an add, and `order::part_comments` and
+  the table rebuild cover the passes that add later (DEC-2729.2). The backing
+  index's comment is separate and stays unheld.
+- **Statement:** `COMMENT ON CONSTRAINT "name" ON "schema"."table"`. A primary
+  key declared without a name has the name the database chose, so the statement
+  is a `DO` block that reads it from `pg_constraint` and formats the command, as
+  dropping such a key does. A table with no key makes the engine refuse it.
+
+No format number moves: no release exists (DEC-2412.3). The published
+declaration schema gains `description` on these constraints and the mapping form
+of a check.

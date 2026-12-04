@@ -1127,3 +1127,434 @@ fn a_comment_outside_the_tree_does_not_refuse_an_approved_rebuild() {
         no_changes(&d, connection);
     });
 }
+
+/// A constraint whose name needs quoting, in SQL and inside a literal.
+const ODD_CK_SQL: &str = r#""Odd ""name"" 'ck'""#;
+const ODD_CK: &str = r#"Odd "name" ''ck''"#;
+
+/// Whether constraint `name` on `table` carries exactly `text`.
+fn constraint_comment(connection: &str, table: &str, name: &str, text: &str) -> bool {
+    scalar(
+        connection,
+        &format!(
+            "SELECT count(*) FROM pg_description d JOIN pg_constraint k ON k.oid = d.objoid \
+             WHERE d.classoid = 'pg_constraint'::regclass AND k.conrelid = '{table}'::regclass \
+             AND k.conname = '{name}' AND d.description = '{text}'"
+        ),
+    ) == 1
+}
+
+/// How many of `table`'s constraints have a comment.
+fn constraint_comments(connection: &str, table: &str) -> i64 {
+    scalar(
+        connection,
+        &format!(
+            "SELECT count(*) FROM pg_description d JOIN pg_constraint k ON k.oid = d.objoid \
+             WHERE d.classoid = 'pg_constraint'::regclass AND k.conrelid = '{table}'::regclass"
+        ),
+    )
+}
+
+/// Every constraint kind with a comment, one name and text that need quoting and one check
+/// with none; a partitioned parent's, a partition's own, a clone's and an inherited check's.
+fn constraint_setup(connection: &str) {
+    on_server(
+        connection,
+        &format!(
+            "CREATE SCHEMA app; \
+             CREATE TABLE app.ref (id integer CONSTRAINT ref_pk PRIMARY KEY); \
+             CREATE TABLE app.docs (id integer, code integer NOT NULL, n integer, \
+               CONSTRAINT docs_pk PRIMARY KEY (id), CONSTRAINT docs_code UNIQUE (code), \
+               CONSTRAINT docs_fk FOREIGN KEY (n) REFERENCES app.ref (id), \
+               CONSTRAINT {ODD_CK_SQL} CHECK (n > 0), CONSTRAINT docs_bare CHECK (n < 1000), \
+               CONSTRAINT docs_ex EXCLUDE USING btree (n WITH =)); \
+             COMMENT ON CONSTRAINT docs_pk ON app.docs IS 'the key'; \
+             COMMENT ON CONSTRAINT docs_code ON app.docs IS 'one code'; \
+             COMMENT ON CONSTRAINT docs_fk ON app.docs IS 'the reference'; \
+             COMMENT ON CONSTRAINT {ODD_CK_SQL} ON app.docs IS E'it''s \"odd\" \\\\ here'; \
+             COMMENT ON CONSTRAINT docs_ex ON app.docs IS 'no overlap'; \
+             CREATE TABLE app.ev (id integer, at integer, n integer, \
+               CONSTRAINT ev_pk PRIMARY KEY (id, at), CONSTRAINT ev_ck CHECK (id > 0), \
+               CONSTRAINT ev_fk FOREIGN KEY (n) REFERENCES app.ref (id)) \
+               PARTITION BY RANGE (at); \
+             CREATE TABLE app.ev_1 PARTITION OF app.ev FOR VALUES FROM (0) TO (10); \
+             ALTER TABLE app.ev_1 ADD CONSTRAINT own_ck CHECK (n > 1), \
+               ADD CONSTRAINT own_fk FOREIGN KEY (id) REFERENCES app.ref (id), \
+               ADD CONSTRAINT own_ex EXCLUDE USING btree (n WITH =); \
+             COMMENT ON CONSTRAINT ev_pk ON app.ev IS 'parent key'; \
+             COMMENT ON CONSTRAINT ev_ck ON app.ev IS 'parent check'; \
+             COMMENT ON CONSTRAINT ev_fk ON app.ev IS 'parent reference'; \
+             COMMENT ON CONSTRAINT own_ck ON app.ev_1 IS 'own check'; \
+             COMMENT ON CONSTRAINT own_fk ON app.ev_1 IS 'own reference'; \
+             COMMENT ON CONSTRAINT own_ex ON app.ev_1 IS 'own exclusion'; \
+             COMMENT ON CONSTRAINT ev_1_pkey ON app.ev_1 IS 'a clone'; \
+             COMMENT ON CONSTRAINT ev_ck ON app.ev_1 IS 'inherited'"
+        ),
+    );
+}
+
+/// Pulled, a database with constraint comments plans nothing and rebuilds the same comments,
+/// of every kind, on a table, a partitioned parent and a partition's own (#2729). Negatives: a
+/// clone's and an inherited check's are not written, only named by the pull, and a constraint
+/// with no comment gets none.
+#[test]
+#[ignore = "needs PostgreSQL 18 and 16; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
+fn a_pulled_projects_constraint_comments_are_in_sync_and_rebuild_the_same() {
+    let _ = server();
+    servers(|url| {
+        let own = OwnDatabase::new(url, "comments-constraint-trip");
+        let connection = own.connection();
+        constraint_setup(connection);
+        let d = Demo::new("comments-constraint-trip");
+        let pulled = said(&succeeds(d.run(&["pull", "--db", connection])));
+        for unheld in ["ev_1_pkey on app.ev_1", "ev_ck on app.ev_1"] {
+            assert!(pulled.contains(unheld), "{unheld} is named:\n{pulled}");
+        }
+        for held in ["docs_pk on app.docs", "ev_pk on app.ev`", "own_ck on"] {
+            assert!(!pulled.contains(held), "{held} is held:\n{pulled}");
+        }
+        d.commit();
+        succeeds(d.run(&["baseline", "--db", connection, "--reason", "adopt"]));
+        let docs = read(&d, "app.docs.yml");
+        assert_eq!(docs.matches("description:").count(), 5, "{docs}");
+        let ev = read(&d, "app.ev.yml");
+        assert_eq!(ev.matches("description:").count(), 6, "{ev}");
+        assert!(!ev.contains("a clone") && !ev.contains("inherited"), "{ev}");
+        let plan = no_changes(&d, connection);
+        assert!(!plan.contains("not declared"), "{plan}");
+        succeeds(d.run(&["verify", "--db", connection]));
+
+        let target = OwnDatabase::new(url, "comments-constraint-rebuilt");
+        let db = target.connection();
+        on_server(db, "CREATE SCHEMA app");
+        succeeds(d.run(&["baseline", "--db", db, "--reason", "empty database"]));
+        let plan_file = artifact(&d, db);
+        succeeds(approved_apply(
+            &d,
+            db,
+            &plan_file,
+            &["--allow", "constraint"],
+        ));
+        for (table, name, text) in [
+            ("app.docs", "docs_pk", "the key"),
+            ("app.docs", "docs_code", "one code"),
+            ("app.docs", "docs_fk", "the reference"),
+            ("app.docs", ODD_CK, ODD_TEXT),
+            ("app.docs", "docs_ex", "no overlap"),
+            ("app.ev", "ev_pk", "parent key"),
+            ("app.ev", "ev_ck", "parent check"),
+            ("app.ev", "ev_fk", "parent reference"),
+            ("app.ev_1", "own_ck", "own check"),
+            ("app.ev_1", "own_fk", "own reference"),
+            ("app.ev_1", "own_ex", "own exclusion"),
+        ] {
+            assert!(constraint_comment(db, table, name, text), "{table} {name}");
+        }
+        assert_eq!(constraint_comments(db, "app.docs"), 5);
+        assert_eq!(constraint_comments(db, "app.ev_1"), 3);
+        no_changes(&d, db);
+        let again = Demo::new("comments-constraint-trip-again");
+        succeeds(again.run(&["pull", "--db", db]));
+        for file in ["app.docs.yml", "app.ev.yml"] {
+            assert_eq!(read(&again, file), read(&d, file), "{file}");
+        }
+    });
+}
+
+/// A constraint's comment is set, changed and cleared by one statement each; one nothing
+/// declares survives an apply and is counted; a constraint replaced or renamed gets its
+/// declared comment after the add; a primary key declared without a name gets its comment on
+/// a table the plan creates.
+#[test]
+#[ignore = "needs PostgreSQL 18 and 16; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
+fn constraint_comments_are_set_changed_cleared_and_written_again_after_a_replacement() {
+    let _ = server();
+    servers(|url| {
+        let own = OwnDatabase::new(url, "comments-constraint-edits");
+        let connection = own.connection();
+        constraint_setup(connection);
+        let d = adopted(connection, "comments-constraint-edits");
+        let file = schema_file(&d, "app.docs.yml");
+        let apply = |connection: &str| {
+            // A created table needs its identity minted before the commit.
+            succeeds(d.run(&["plan"]));
+            d.commit();
+            let (plan, sql) = plan_sql(&d, connection);
+            succeeds(approved_apply(
+                &d,
+                connection,
+                &plan,
+                &["--allow", "destructive,constraint,rename"],
+            ));
+            no_changes(&d, connection);
+            sql
+        };
+        // Applies one edit of `app.docs.yml` and returns the plan's SQL; the next plan is empty.
+        let edit = |from: &str, to: &str| {
+            let text = read(&d, "app.docs.yml");
+            assert!(text.contains(from), "`{from}` is not in:\n{text}");
+            std::fs::write(&file, text.replacen(from, to, 1)).unwrap();
+            apply(connection)
+        };
+
+        for (from, to, name) in [
+            ("the key", "the key edited", "docs_pk"),
+            ("one code", "one code edited", "docs_code"),
+            ("the reference", "the reference edited", "docs_fk"),
+            ("no overlap", "no overlap edited", "docs_ex"),
+        ] {
+            let sql = edit(from, to);
+            assert_eq!(sql.matches("COMMENT ON").count(), 1, "{name}: {sql}");
+            assert!(constraint_comment(connection, "app.docs", name, to));
+        }
+        // Set where there was none, then clear.
+        let sql = edit(
+            "  docs_bare: (n < 1000)\n",
+            "  docs_bare:\n    expression: (n < 1000)\n    description: was bare\n",
+        );
+        assert_eq!(sql.matches("COMMENT ON").count(), 1, "{sql}");
+        assert!(!sql.contains("DROP CONSTRAINT"), "{sql}");
+        assert!(constraint_comment(
+            connection,
+            "app.docs",
+            "docs_bare",
+            "was bare"
+        ));
+        let sql = edit("description: was bare", "description: \"\"");
+        assert!(
+            sql.contains("COMMENT ON CONSTRAINT \"docs_bare\" ON \"app\".\"docs\" IS NULL;"),
+            "{sql}"
+        );
+
+        // Undeclared: left as it is, counted, and still there after another edit.
+        std::fs::write(
+            &file,
+            read(&d, "app.docs.yml").replace("    description: \"\"\n", ""),
+        )
+        .unwrap();
+        d.commit();
+        on_server(
+            connection,
+            "COMMENT ON CONSTRAINT docs_bare ON app.docs IS 'ops note'",
+        );
+        let said_plan = no_changes(&d, connection);
+        assert!(
+            said_plan.contains("1 comment in the database is not declared"),
+            "{said_plan}"
+        );
+        edit("the key edited", "the key again");
+        assert!(constraint_comment(
+            connection,
+            "app.docs",
+            "docs_bare",
+            "ops note"
+        ));
+
+        // A replaced definition: the comment is written after the add.
+        for (from, to, name, text) in [
+            (
+                "columns: [id]",
+                "columns: [id, code]",
+                "docs_pk",
+                "the key again",
+            ),
+            ("n > 0", "n > 1", ODD_CK, ODD_TEXT),
+        ] {
+            let sql = edit(from, to);
+            let dropped = sql.find("DROP CONSTRAINT").expect("replaced");
+            let comment = sql.find("COMMENT ON CONSTRAINT").expect("written again");
+            assert!(dropped < comment, "{sql}");
+            assert!(
+                constraint_comment(connection, "app.docs", name, text),
+                "{name}"
+            );
+        }
+        // A rename of a constraint is a drop and an add; the comment is stated under the new
+        // name.
+        let sql = edit("  docs_code:", "  docs_code2:");
+        assert!(
+            sql.contains("ON \"app\".\"docs\" IS E'one code edited';"),
+            "{sql}"
+        );
+        assert!(constraint_comment(
+            connection,
+            "app.docs",
+            "docs_code2",
+            "one code edited"
+        ));
+
+        // A created table, its key unnamed: the statement finds the name the engine gave.
+        std::fs::write(
+            schema_file(&d, "app.fresh.yml"),
+            "table: app.fresh\ncolumns:\n  id:\n    type: integer\n    nullable: false\n\
+             primary_key:\n  columns: [id]\n  description: \"it's the %I key\"\n\
+             checks:\n  fresh_ck:\n    expression: id > 0\n    description: positive\n",
+        )
+        .unwrap();
+        apply(connection);
+        assert!(constraint_comment(
+            connection,
+            "app.fresh",
+            "fresh_pkey",
+            "it''s the %I key"
+        ));
+        assert!(constraint_comment(
+            connection,
+            "app.fresh",
+            "fresh_ck",
+            "positive"
+        ));
+    });
+}
+
+/// An approved `rebuild-table` makes a partitioned tree's constraints again, the primary key
+/// among them, and each gets its declared comment: the parent's and a partition's own (#2729).
+/// Negative: the next plan is empty and the clones get none.
+#[test]
+#[ignore = "needs PostgreSQL 18 and 16; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
+fn an_approved_rebuild_keeps_the_declared_comments_of_its_constraints() {
+    let _ = server();
+    servers(|url| {
+        let own = OwnDatabase::new(url, "comments-constraint-rebuild");
+        let connection = own.connection();
+        on_server(
+            connection,
+            "CREATE SCHEMA app; \
+             CREATE TABLE app.ref (id integer CONSTRAINT ref_pk PRIMARY KEY); \
+             INSERT INTO app.ref VALUES (1), (2); \
+             CREATE TABLE app.p (k integer NOT NULL, n integer NOT NULL, \
+               CONSTRAINT p_pk PRIMARY KEY (k), CONSTRAINT p_ck CHECK (n > 0), \
+               CONSTRAINT p_fk FOREIGN KEY (n) REFERENCES app.ref (id)) PARTITION BY RANGE (k); \
+             CREATE TABLE app.p1 PARTITION OF app.p FOR VALUES FROM (0) TO (10); \
+             ALTER TABLE app.p1 ADD CONSTRAINT p1_own CHECK (n < 100); \
+             INSERT INTO app.p VALUES (1, 2); \
+             COMMENT ON CONSTRAINT p_pk ON app.p IS 'the key'; \
+             COMMENT ON CONSTRAINT p_ck ON app.p IS 'the check'; \
+             COMMENT ON CONSTRAINT p_fk ON app.p IS 'the reference'; \
+             COMMENT ON CONSTRAINT p1_own ON app.p1 IS 'own check'",
+        );
+        let d = adopted(connection, "comments-constraint-rebuild");
+        let file = schema_file(&d, "app.p.yml");
+        let text = read(&d, "app.p.yml");
+        std::fs::write(
+            &file,
+            text.replace("  k:\n    type: integer", "  k:\n    type: bigint"),
+        )
+        .unwrap();
+        succeeds(d.run(&[
+            "rebuild-table",
+            "app.p",
+            "--max-rows",
+            "10",
+            "--reason",
+            "maintenance",
+        ]));
+        d.commit();
+        let (plan, sql) = plan_sql(&d, connection);
+        assert!(sql.contains("COMMENT ON CONSTRAINT"), "{sql}");
+        let before = scalar(connection, "SELECT 'app.p'::regclass::oid::bigint");
+        succeeds(approved_apply(
+            &d,
+            connection,
+            &plan,
+            &["--allow", "destructive,rename,constraint,narrowing,revoke"],
+        ));
+        assert_ne!(
+            scalar(connection, "SELECT 'app.p'::regclass::oid::bigint"),
+            before,
+            "rebuilt"
+        );
+        for (table, name, text) in [
+            ("app.p", "p_pk", "the key"),
+            ("app.p", "p_ck", "the check"),
+            ("app.p", "p_fk", "the reference"),
+            ("app.p1", "p1_own", "own check"),
+        ] {
+            assert!(
+                constraint_comment(connection, table, name, text),
+                "{table} {name}"
+            );
+        }
+        assert_eq!(constraint_comments(connection, "app.p1"), 1);
+        no_changes(&d, connection);
+    });
+}
+
+/// As [`MOVABLE`], with checks: `p_ck` matches the parent's, which an attach takes as its
+/// inherited copy, and `t_own` stays the table's own. Both are commented.
+const MOVABLE_CHECKS: &str = "CREATE SCHEMA app; \
+    CREATE TABLE app.p (id integer NOT NULL, v integer, CONSTRAINT p_ck CHECK (v > 0)) \
+      PARTITION BY RANGE (id); \
+    CREATE TABLE app.p1 PARTITION OF app.p FOR VALUES FROM (0) TO (10); \
+    CREATE TABLE app.t (id integer NOT NULL, v integer, CONSTRAINT p_ck CHECK (v > 0), \
+      CONSTRAINT t_own CHECK (v < 100)); \
+    COMMENT ON CONSTRAINT p_ck ON app.t IS 'adopted'; \
+    COMMENT ON CONSTRAINT t_own ON app.t IS 'own check'";
+
+/// A constraint comment goes through an attach and a detach as an index's does (#2729): the
+/// plan applies, the table's own check keeps its comment, and so does the one the attach takes
+/// from it, which the partition no longer declares and gets back when detached. Negative:
+/// another session's comment on the own check during either move is refused and rolled back.
+#[test]
+#[ignore = "needs PostgreSQL 18 and 16; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
+fn a_commented_own_check_is_kept_and_guarded_through_an_attach_and_a_detach() {
+    let _ = server();
+    servers(|url| {
+        let own = OwnDatabase::new(url, "comments-move-check");
+        let connection = own.connection();
+        on_server(connection, MOVABLE_CHECKS);
+        let d = adopted(connection, "comments-move-check");
+        let files = Ordinary::of(&d);
+        for attaching in [true, false] {
+            if attaching {
+                std::fs::remove_file(schema_file(&d, "app.t.yml")).unwrap();
+                let parent = format!(
+                    "{}\n  t:\n    from: [10]\n    to: [20]\n    checks:\n      t_own:\n        \
+                     expression: (v < 100)\n        description: own check\n",
+                    files.parent.trim_end()
+                );
+                std::fs::write(schema_file(&d, "app.p.yml"), parent).unwrap();
+            } else {
+                files.write(&d);
+            }
+            let path = connected_artifact(&d, connection, false);
+            on_server(
+                connection,
+                "CREATE FUNCTION public.pbps_concurrent_check() RETURNS event_trigger \
+                 LANGUAGE plpgsql AS $$ BEGIN \
+                   EXECUTE 'COMMENT ON CONSTRAINT t_own ON app.t IS ''someone else'''; END $$; \
+                 CREATE EVENT TRIGGER pbps_concurrent_check ON ddl_command_end \
+                 WHEN TAG IN ('ALTER TABLE') EXECUTE FUNCTION public.pbps_concurrent_check()",
+            );
+            let refused = approved_apply(&d, connection, &path, &MOVE);
+            on_server(
+                connection,
+                "DROP EVENT TRIGGER pbps_concurrent_check; \
+                 DROP FUNCTION public.pbps_concurrent_check()",
+            );
+            assert_ne!(code(&refused), 0, "{}", said(&refused));
+            assert!(
+                said(&refused).contains("`t_own` has a comment other than the one this plan"),
+                "{}",
+                said(&refused)
+            );
+            assert_eq!(is_inherited(connection, "app.t"), !attaching, "rolled back");
+            assert!(constraint_comment(
+                connection,
+                "app.t",
+                "t_own",
+                "own check"
+            ));
+            succeeds(approved_apply(&d, connection, &path, &MOVE));
+            assert_eq!(is_inherited(connection, "app.t"), attaching);
+            for (name, text) in [("t_own", "own check"), ("p_ck", "adopted")] {
+                assert!(
+                    constraint_comment(connection, "app.t", name, text),
+                    "{name}"
+                );
+            }
+            no_changes(&d, connection);
+        }
+        succeeds(d.run(&["verify", "--db", connection]));
+    });
+}
