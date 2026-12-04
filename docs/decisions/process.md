@@ -2640,3 +2640,82 @@ the same reason: a threshold of changed lines or crates.
 Rejected: dropping the full gate only for changes confined to one engine
 crate. Neither of the two catches would have been spared by it, and it keeps
 the slot and its wait for every shared-crate change.
+
+<a id="dec-3297-1"></a>
+
+**DEC-3297.1. A review finding is scored by a table, and the score decides its
+fate and the end of the draft phase (#3297).** The agent that handles a review
+answers questions of fact about each finding: its impact, the highest of six
+rows (a wrong result with no error 9, a valid plan refused 7, performance that
+grows with the user's data or lies on every `plan` or `apply` 6, misleading
+output 5, a fixed small cost 4, tidiness 2), and four adjustments (no input a
+user can make today reaches it −3, a second unusual condition −1, this pull
+request introduced it +1, no remedy +1). `scripts/review_round.py` computes the
+score from the answers. A finding scored 6 or more is fixed in the pull
+request; one scored 4 or 5 becomes a `deferred-review` issue; one scored 3 or
+less gets one line in the round record and no issue. The draft phase stops
+after three consecutive completed reviews of the pushed head with no P0, no P1
+and no finding scored 6 or more, or at the first with no findings. The ready
+phase counts the same way.
+
+*What it replaces.* The three fix cases (a valid plan refused, a wrong
+recording, a concurrent case SPEC §7.6 promises to catch) are the two highest
+impacts of the table, and score 6 or more unless nothing can reach them yet.
+Every other P1–P3 used to open an issue.
+
+*Measured before deciding.* On 2026-12-04, 145 `deferred-review` issues were
+open, of 300 open issues in all, and 51 of them had been opened in seven days:
+the number followed the count of review rounds, not the worth of the findings.
+And the stop condition looked at the priority alone: #3271 met it after three
+rounds of its second draft pass while the reviews went on finding real gaps in
+newly written text for eight rounds more.
+
+*Why a table.* The handling agent gains from a low score, since the loop ends
+sooner and nothing is fixed, so it must not choose the number. Three things
+hold it: the answers are facts that can be shown wrong; the script, not the
+agent, computes the tier, refuses a record with an answer or a tier's evidence
+missing and counts the reviews in a row that left nothing to fix; and the
+reviewer answers the same questions
+("Review guidelines" in `AGENTS.md`), the higher score standing unless the
+agent writes which answer is wrong. Performance has two rows at the
+maintainer's word: a cost that grows with the data is fixed in the pull
+request, a fixed small one is not.
+
+*A scorer, not a referee.* The script first also said whether a phase might
+stop. Three review rounds of its own pull request then found seventeen things,
+and from the second round they were one class: each rule of the loop it
+learned (the two phases, their order, the design-issue answer of the
+seven-round rule, the single review after a rebase) showed the next one it did
+not know, and it grew from 198 lines to 314. The maintainer cut it back to
+what an agent could bend: the score, the tier, the evidence and the count.
+Which rounds belong to a phase and what the count means there stay in
+`AGENTS.md`, which already says them correctly. The cost is that no machine
+checks the stop itself.
+
+*Fewer issues.* Besides the third tier: an open issue that already covers a
+finding gets a comment, not a sibling; and a pull request's findings scored 4
+or 5 share one issue.
+
+*Limits.* The base scores and adjustments are the maintainer's first setting,
+checked against six findings of #3287 and #3271, five of which it sends where
+they went; they are to be adjusted from use. Whether the reviewer gives the
+answer line reliably is not measured: a finding without one is scored on the
+agent's answers alone. A reviewer sees one commit and not the earlier rounds,
+so the instruction not to repeat a finding reduces repeats and does not end
+them.
+
+*A malformed record, not a dishonest one.* The record is written by the agent
+the score holds. The script refuses what it can see is not a record: a missing
+answer or evidence, a value of the wrong type, a reference that is a
+placeholder, a commit that is not a full id, a key given twice in one object.
+It cannot see that the commit named fixes the finding, that an answer is true,
+or that the rounds listed are all there were, and no check of form reaches
+that. What a reader checks is the table the script prints, posted beside the
+reviewer's own comment. After seven draft rounds of the script's pull request,
+five of them about ever narrower well-formed records that are wrong, the
+maintainer ended that line here: a further finding of the kind is answered
+with this paragraph unless it hides a finding from the printed table.
+
+Rejected: a score the agent picks with a written reason, which is the number
+it gains from lowering. Rejected: one threshold for performance, which either
+fixes every extra query in the pull request or defers a scan of every table.

@@ -156,6 +156,8 @@ jobs:
       - run: python3 scripts/local_gate_scope_test.py
       - run: python3 scripts/known_flakes_test.py
       - run: python3 scripts/pr_size_test.py
+      # The table that scores review findings (DEC-3297.1).
+      - run: python3 scripts/review_round_test.py
       - run: python3 scripts/localdb_qualify_test.py
       - run: python3 scripts/pgwin_qualify_test.py
       - uses: dtolnay/rust-toolchain@stable
