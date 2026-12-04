@@ -96,7 +96,7 @@
     },
     "tls": {
       "platform": "linux",
-      "fixture": "Owned TLS engine and PKI; verified round trip plus untrusted/invalid/missing trust variants.",
+      "fixture": "Owned TLS engine and PKI; verified round trip plus untrusted/invalid/missing trust variants and the platform roots alone.",
       "job": "live-pg",
       "script": "scripts/live-transport.py",
       "selection": {
@@ -1905,6 +1905,7 @@
       ],
       "cases": [
         "invalid_trust_cannot_yield_a_verified_connection",
+        "platform_roots_alone_refuse_a_private_ca",
         "verified_round_trips_reject_wrong_peers_and_corrupted_replies"
       ]
     },
