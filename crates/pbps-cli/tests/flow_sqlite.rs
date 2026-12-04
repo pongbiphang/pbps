@@ -1491,7 +1491,7 @@ fn outcome(db: &Path, statement: &str, query: &str) -> (bool, Vec<String>) {
 }
 
 /// The plan that adds the column `note` to the one table whose declaration the
-/// caller has just given it, with that table's name, identity and new column.
+/// caller has just given it, after any renames, with that table's name, identity and new column.
 fn added_note(
     p: &SqliteProject,
 ) -> (
@@ -1506,9 +1506,9 @@ fn added_note(
     let (file, _) = planned(p, "note.plan.json", &[]);
     let plan: pbps_model::SavedPlan =
         serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
-    let [added] = &plan.changes.changes[..] else {
-        panic!("one change: {:?}", plan.changes);
-    };
+    let added = plan.changes.changes.len() - renames(&plan);
+    assert_eq!(added, 1, "renames and one change: {:?}", plan.changes);
+    let added = plan.changes.changes.last().expect("a change");
     let pbps_model::Change::Column(pbps_model::ColumnChange::AddColumn {
         table,
         name,
@@ -1521,6 +1521,17 @@ fn added_note(
     let (table, name, column) = (table.clone(), name.clone(), (**column).clone());
     let uid = uid_of(&plan, &table);
     (plan, table, uid, name, column)
+}
+
+/// How many table renames the plan starts with. A rebuild runs after them.
+fn renames(plan: &pbps_model::SavedPlan) -> usize {
+    let rename = |planned: &&pbps_model::PlannedChange| {
+        matches!(
+            planned.change,
+            pbps_model::Change::Table(pbps_model::TableChange::RenameTable { .. })
+        )
+    };
+    plan.changes.changes.iter().take_while(rename).count()
 }
 
 fn uid_of(plan: &pbps_model::SavedPlan, table: &pbps_model::TableName) -> pbps_model::Uid {
@@ -1682,6 +1693,50 @@ impl HandRebuild {
         }
     }
 
+    /// A file holding `main.t` with rows and statistics, and a saved plan that
+    /// renames it to `main.{to}` and rebuilds it with the column `note` added.
+    fn renamed(tag: &str, to: &str) -> Self {
+        let p = SqliteProject::new(tag);
+        let declared = |name: &str, note: &str| ["table: main.", name, &AB[13..], note].concat();
+        p.write_schema("main.t.yml", &declared("t", ""));
+        let first = p.pbps(&["plan"]);
+        assert_eq!(code(&first), 0, "{}", stderr(&first));
+        let boot = p.pbps(&["bootstrap", "--db", p.db_str(), "--create"]);
+        assert_eq!(code(&boot), 0, "{}", stderr(&boot));
+        batch(&p.db, "INSERT INTO t VALUES (1, 1), (2, 2); ANALYZE t");
+        p.remove_schema("main.t.yml");
+        p.write_schema(
+            &["main.", to, ".yml"].concat(),
+            &declared(to, "  note:\n    type: text\n"),
+        );
+        let renamed = p.pbps(&["rename-table", "main.t", &["main.", to].concat()]);
+        assert_eq!(code(&renamed), 0, "{}", stderr(&renamed));
+        let (plan, name, uid, note, column) = added_note(&p);
+        assert_ne!(renames(&plan), 0, "{:?}", plan.changes);
+        let before = read_table(&p.db, "t");
+        let mut after = before.clone();
+        after.columns.insert(note, column);
+        let file =
+            pbps_db::sqlite::Connection::open(&p.db, pbps_db::sqlite::OpenMode::ExistingOnly)
+                .unwrap();
+        let baseline = pbps_sqlite::rebuild::baseline(&file, "t", to)
+            .unwrap()
+            .expect("the table is there");
+        drop(file);
+        Self {
+            p,
+            plan,
+            uid,
+            name,
+            before,
+            after,
+            baseline,
+            earlier: Vec::new(),
+            later: Vec::new(),
+            rows: vec!["SELECT quote(a) || ':' || quote(b) FROM t ORDER BY rowid"],
+        }
+    }
+
     /// Reads again what the file holds beside the model, for a test that has
     /// changed it before the plan is taken to be made.
     fn read(&mut self) {
@@ -1755,7 +1810,8 @@ impl HandRebuild {
             statistics: self.baseline.statistics,
         });
         let first = self.earlier.iter().cloned().chain([rebuild]);
-        for (at, change) in first.enumerate() {
+        let head = renames(&plan);
+        for (at, change) in (head..).zip(first) {
             plan.changes
                 .changes
                 .insert(at, pbps_model::PlannedChange::new(change));
@@ -2100,7 +2156,15 @@ fn a_rebuild_leaves_an_untargeted_upsert_on_the_row_it_updated() {
     let remade = remake(create, "(1, '1'), (2, '2')", "");
     let r = HandRebuild::ordered("order-key-after", [keyed, rest], &[], &remade);
     let upsert = "INSERT INTO t (a, b) VALUES (1, '2') ON CONFLICT DO UPDATE SET a = a + 10";
+    let covered = "SELECT l.name || ':' || i.name FROM pragma_index_list('t') AS l, \
+                   pragma_index_info(l.name) AS i ORDER BY 1";
+    let indexed = names(&r.p.db, covered);
+    assert_eq!(
+        indexed,
+        ["sqlite_autoindex_t_1:a", "sqlite_autoindex_t_2:b"]
+    );
     let (_, updated) = kept(&r, upsert, query);
+    assert_eq!(names(&r.p.db, covered), indexed);
     assert_eq!(updated, ["1:1", "12:2"], "the primary key's row");
     assert_eq!(
         names(
@@ -2193,7 +2257,8 @@ fn connected_children_rebuilt_in_the_order_they_were_made_keep_their_delete() {
     r.refused(&["`y` was made after `t`"]);
 }
 
-const STATS: &str = "SELECT tbl || ':' || idx || ':' || stat FROM sqlite_stat1 ORDER BY 1";
+const STATS: &str =
+    "SELECT tbl || ':' || ifnull(idx, '-') || ':' || stat FROM sqlite_stat1 ORDER BY 1";
 
 #[test]
 fn a_table_that_had_statistics_has_them_after_its_rebuild_and_the_plan_shows_it() {
@@ -2228,6 +2293,47 @@ fn a_table_that_had_statistics_has_them_after_its_rebuild_and_the_plan_shows_it(
         )
         .is_empty()
     );
+}
+
+/// What stands under the old name is orphaned by the rename, or, where only the
+/// case changes, still read by the planner. The rebuild loses neither, so it
+/// adds none beside them.
+#[test]
+fn a_renamed_table_is_rebuilt_and_the_statistics_under_its_old_name_stay_as_they_were() {
+    for (tag, to) in [("rebuild-renamed", "u"), ("rebuild-recased", "T")] {
+        let r = HandRebuild::renamed(tag, to);
+        assert!(!r.baseline.statistics, "{to}");
+        let held = names(&r.p.db, STATS);
+        assert!(held.iter().all(|row| row.starts_with("t:")), "{held:?}");
+        assert!(!held.is_empty());
+        let applied = r.apply_allowing("rename,table-rebuild");
+        assert_eq!(code(&applied), 0, "{}", stderr(&applied));
+        assert_eq!(names(&r.p.db, STATS), held, "{to}");
+        assert_eq!(
+            names(
+                &r.p.db,
+                &["SELECT name FROM pragma_table_info('", to, "')"].concat()
+            ),
+            ["a", "b", "note"]
+        );
+    }
+}
+
+/// `ANALYZE` writes no row for an empty table, so old ones are not replaced
+/// (DEC-3291.4).
+#[test]
+fn a_table_emptied_since_it_was_analyzed_is_rebuilt_with_no_statistics() {
+    let mut r = HandRebuild::new("rebuild-emptied", TAGS);
+    r.loosen();
+    batch(
+        &r.p.db,
+        "ANALYZE items; DELETE FROM tags; DELETE FROM items",
+    );
+    r.read();
+    assert!(r.baseline.statistics);
+    let applied = r.apply();
+    assert_eq!(code(&applied), 0, "{}", stderr(&applied));
+    assert!(names(&r.p.db, STATS).is_empty());
 }
 
 #[test]
