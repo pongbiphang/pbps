@@ -477,6 +477,38 @@ fn declares(written: &ForeignKey, stored: &ForeignKeyEntry) -> bool {
         && stored.on_update == action(written.on_update)
 }
 
+/// The keys as the plan leaves them: a rebuilt table has those its rebuild
+/// writes, and a dropped table none. What connects two tables afterwards is
+/// what can show their order, not what connects them now.
+fn left_by(stored: &Keys, sequence: &RebuildSequence) -> Keys {
+    let mut left = stored.clone();
+    left.retain(|child, _| {
+        let rebuilt = sequence.rebuilds.iter().map(|rebuilt| &rebuilt.table);
+        !rebuilt
+            .chain(&sequence.drops)
+            .any(|gone| ident::same(&gone.name, child))
+    });
+    for rebuilt in &sequence.rebuilds {
+        let written = rebuilt
+            .foreign_keys
+            .iter()
+            .map(|(name, key)| ForeignKeyEntry {
+                name: Some(name.raw().to_owned()),
+                parent: key.references_table.name.clone(),
+                from: key.columns.iter().map(|c| c.raw().to_owned()).collect(),
+                to: key
+                    .references_columns
+                    .iter()
+                    .map(|c| Some(c.raw().to_owned()))
+                    .collect(),
+                on_delete: action(key.on_delete).to_owned(),
+                on_update: action(key.on_update).to_owned(),
+            });
+        left.insert(rebuilt.table.name.clone(), written.collect());
+    }
+    left
+}
+
 /// `table` and every table a change to its rows can reach through a key.
 fn followers<'a>(keys: &'a Keys, table: &'a str) -> Vec<&'a str> {
     let mut reached = vec![table];
@@ -544,6 +576,7 @@ fn reordered(
         left.push(newest);
     }
     let ends = |table: &str| left.iter().position(|other| *other == table);
+    let paths = left_by(&keys, sequence);
 
     // The keys that stand now and still stand when the plan is done.
     let kept = |table: &str| -> Vec<&ForeignKeyEntry> {
@@ -600,7 +633,7 @@ fn reordered(
             };
             // Of two children, one's order shows to the other only through
             // following keys or a trigger.
-            let (first, second) = (followers(&keys, older), followers(&keys, newer));
+            let (first, second) = (followers(&paths, older), followers(&paths, newer));
             if first
                 .iter()
                 .any(|t| second.iter().any(|o| ident::same(o, t)))

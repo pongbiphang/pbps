@@ -3272,7 +3272,11 @@ kept `CREATE INDEX` index.
 SQLite takes the child tables of a parent last made first, and a rebuild makes
 its table the newest. Keeping the order would mean rebuilding tables the
 declarations did not ask to change, so the refusal of DEC-2950.27 stays, with
-the same conditions, and its message names both tables and the reason.
+the same conditions, and its message names both tables and the reason. The
+paths of following keys that connect two children are those the plan leaves: a
+rebuilt table's keys are the ones its rebuild writes, a dropped table has none,
+and every other standing table keeps its stored ones (a table the plan creates
+comes after the rebuilds and is not walked).
 
 The question is about the state the plan leaves, not each rebuild's own: the
 first rebuild's mark carries every rebuild of the plan, in the order they run,

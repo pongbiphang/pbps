@@ -954,6 +954,53 @@ fn connected_tables_rebuilt_in_the_order_they_were_made_pass_and_in_the_other_ar
     );
 }
 
+/// `y`'s key to `p`, and the one by which it follows `t`.
+fn theirs(follows_t: bool) -> Vec<(ObjectLocalName, ForeignKey)> {
+    use ReferentialAction::{Cascade, NoAction, Restrict};
+    let mut keys = vec![written("p", &["p"], "p", &["id"], Restrict, NoAction)];
+    if follows_t {
+        keys.push(written("t", &["t"], "t", &["a"], Cascade, NoAction));
+    }
+    keys
+}
+
+/// A delete on `p` can then go through `t` into `y` before `y` restricts it,
+/// though nothing connected the two when the plan was made (DEC-3291.3).
+#[test]
+fn a_path_the_plans_rebuilds_add_between_two_children_is_a_path() {
+    let apart = "CREATE TABLE y(p REFERENCES p(id) ON DELETE RESTRICT, t integer)";
+    let sql = [PARENT, MINE, apart].concat();
+    let rebuilds = |follows_t| vec![("y", theirs(follows_t)), ("t", mine())];
+    let added = sequenced(&sql, rebuilds(true), &[]);
+    lost(&sql, &added, "`y` was made after `t`");
+    let without = sequenced(&sql, rebuilds(false), &[]);
+    assert_eq!(checked(&sql, &without), Ok(()));
+}
+
+/// Nothing is left to show the order, so changing it changes nothing.
+#[test]
+fn a_path_the_plan_takes_away_between_two_children_is_no_path() {
+    // By a rebuild that writes the table without the key.
+    let sql = [PARENT, MINE, LINKED].concat();
+    let rebuilds = |follows_t| vec![("y", theirs(follows_t)), ("t", mine())];
+    let removed = sequenced(&sql, rebuilds(false), &[]);
+    assert_eq!(checked(&sql, &removed), Ok(()));
+    let kept = sequenced(&sql, rebuilds(true), &[]);
+    lost(&sql, &kept, "`y` was made after `t`");
+    // By dropping the third table that followed both.
+    let sql = [
+        PARENT,
+        MINE,
+        "CREATE TABLE y(p INTEGER PRIMARY KEY REFERENCES p(id) ON DELETE CASCADE); \
+         CREATE TABLE z(t REFERENCES t(a), y REFERENCES y(p))",
+    ]
+    .concat();
+    let dropped = sequenced(&sql, vec![("t", mine())], &["z"]);
+    assert_eq!(checked(&sql, &dropped), Ok(()));
+    let stays = sequenced(&sql, vec![("t", mine())], &[]);
+    lost(&sql, &stays, "`y` was made after `t`");
+}
+
 /// A standing key is one the plan writes again, by name and definition or by
 /// definition alone.
 #[test]
