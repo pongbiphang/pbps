@@ -56,7 +56,9 @@ pub(super) fn retain_other_steps(
 ) {
     let mut outgoing = vec![Vec::new(); steps];
     let mut pending = Vec::new();
-    for edge in schedule.constraints().iter().chain(refused) {
+    // A union, not a chain: on the first repair `refused` is the schedule's
+    // own set, and each constraint is walked once.
+    for edge in schedule.constraints().union(refused) {
         outgoing[edge.before].push(edge.after);
         if edge.before >= edge.after {
             pending.extend([edge.before, edge.after]);

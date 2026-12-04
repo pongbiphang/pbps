@@ -585,8 +585,7 @@ pub(super) fn check<S>(
         }
         slots::schedule(&mut fixed, &handovers);
         slots::schedule(&mut fixed, &slots::edges(&slots, catalog.slots, &carried));
-        let edges: BTreeSet<Edge> = graph.edges.union(&graph.hints).cloned().collect();
-        let schedule = assemble(&fixed, &edges, ops, stage);
+        let schedule = assemble(&fixed, graph.edges.iter().chain(&graph.hints), ops, stage);
         // Symbolic chains are bound from the by-id order before the repair, so
         // a plan that has them keeps that order (DEC-3250.1, #3275). Without a
         // lifetime leg there is nothing to relax for.
@@ -594,8 +593,9 @@ pub(super) fn check<S>(
             && !graph.hints.is_empty()
             && effects.iter().all(|fx| fx.symbolic.is_empty()))
         .then(|| {
+            // Owned only here: a plan the search cannot open copies nothing.
             let inputs = relax::Inputs {
-                edges,
+                edges: graph.edges.union(&graph.hints).cloned().collect(),
                 legs: &graph.hints,
                 operations: ops,
                 effects,
