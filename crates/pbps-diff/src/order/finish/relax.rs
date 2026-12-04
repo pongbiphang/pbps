@@ -11,8 +11,8 @@ use pbps_model::module::ModuleDeps;
 use pbps_model::operation::{Effects, ObjectKey, Operation, OperationId, Resource};
 
 use super::{
-    Baseline, Checks, Constraint, Fence, FinishError, PlanningPlan, Schedule, Source, Stage,
-    assemble, constrains, repair,
+    Baseline, Checks, Fence, FinishError, PlanningPlan, Schedule, Source, Stage, assemble,
+    constrains, repair,
 };
 use crate::order::edges::{Choices, graph_indexed};
 use crate::order::{Because, Edge, lifetime};
@@ -223,16 +223,12 @@ impl Relaxation {
             .all(|e| position[e.before] < position[e.after])
     }
 
-    /// The candidates one change away that touch an item in `circle`, in the
-    /// order of the ids of the edge each changes.
-    fn children(&self, candidate: &Candidate, circle: &[Constraint]) -> Vec<Candidate> {
+    /// Every candidate one change away, in the order of the ids of the edge
+    /// each changes. A refused circle does not pick the items: the change a
+    /// valid order needs can lie off it, on a fact the check sees and the
+    /// circle does not (#3313).
+    fn children(&self, candidate: &Candidate) -> Vec<Candidate> {
         let reordered = self.reordered(candidate);
-        let stands = |e: &Edge| {
-            let reason = crate::order::schedule::reason(e, &self.operations);
-            circle.iter().any(|c| {
-                (c.before, c.after, c.source, c.reason) == (e.before, e.after, e.source, reason)
-            })
-        };
         let id = |at: usize| self.operations[at].id();
         let mut out: Vec<((OperationId, OperationId), Candidate)> = Vec::new();
         // The writer orders of one pair of steps give way together, as pins
@@ -242,7 +238,6 @@ impl Relaxation {
         for edge in self.edges_of(candidate) {
             if let Because::WriteWrite(resource) = &edge.because
                 && self.items.chains.contains_key(resource)
-                && stands(&edge)
             {
                 between
                     .entry((edge.before, edge.after))
@@ -262,15 +257,6 @@ impl Relaxation {
                 continue;
             }
             let now = self.remover(candidate, &reordered, at);
-            let edge = Edge {
-                before: now,
-                after: pin.step,
-                source: Source::Effect,
-                because: Because::Frees(pin.key.clone()),
-            };
-            if !stands(&edge) {
-                continue;
-            }
             // Another remover takes its place. A requirement is never left
             // with none.
             for &other in pin.eligible.iter().filter(|&&other| other != now) {
@@ -292,10 +278,14 @@ impl Relaxation {
 struct Queue {
     seen: BTreeSet<Candidate>,
     waiting: BTreeMap<(usize, usize), Candidate>,
+    found: usize,
 }
 
 impl Queue {
-    fn extend(&mut self, candidates: Vec<Candidate>) {
+    /// Adds the candidates not seen before, then keeps only as many as can
+    /// still be settled: the rest come after them in the order and would
+    /// never be tried, so holding them only costs memory (#3293).
+    fn extend(&mut self, candidates: Vec<Candidate>, room: usize) {
         for candidate in candidates {
             if self.seen.insert(candidate.clone()) {
                 // A pair of steps is one change, however many resources
@@ -303,7 +293,13 @@ impl Queue {
                 let steps: BTreeSet<(usize, usize)> =
                     candidate.pairs.iter().map(|&(_, b, a)| (b, a)).collect();
                 let changes = steps.len() + candidate.pins.len();
-                self.waiting.insert((changes, self.seen.len()), candidate);
+                self.found += 1;
+                self.waiting.insert((changes, self.found), candidate);
+            }
+        }
+        while self.waiting.len() > room {
+            if let Some((_, dropped)) = self.waiting.pop_last() {
+                self.seen.remove(&dropped);
             }
         }
     }
@@ -328,12 +324,14 @@ pub(super) fn search<S: Clone>(
     mut certify: impl FnMut(PlanningPlan<S>) -> Result<PlanningPlan<S>, FinishError>,
 ) -> Result<PlanningPlan<S>, FinishError> {
     let repair::Refused { error, circle } = refused;
-    let (Some(relaxation), Some(circle)) = (relaxation, circle) else {
+    let (Some(relaxation), Some(_)) = (relaxation, circle) else {
         return Err(error);
     };
     let mut queue = Queue::default();
     queue.seen.insert(Candidate::default());
-    queue.extend(relaxation.children(&Candidate::default(), &circle));
+    // One more than the budget, so that a queue left over says the budget,
+    // not the space, ran out.
+    queue.extend(relaxation.children(&Candidate::default()), BUDGET + 1);
     let mut settled_candidates = 0;
     while let Some((_, candidate)) = queue.waiting.pop_first() {
         if settled_candidates == BUDGET {
@@ -349,10 +347,14 @@ pub(super) fn search<S: Clone>(
                     return Ok(done);
                 }
             }
-            Err(refused) => {
-                if let Some(circle) = refused.circle {
-                    queue.extend(relaxation.children(&candidate, &circle));
-                }
+            // Every item is a child, not only the circle's: the circle shows
+            // what is refused now, not what the check will refuse after it
+            // gives way (#3313). A candidate that settles and fails the check
+            // ends its branch; a further change it would need is a child of
+            // the refused candidate that makes it alone.
+            Err(_) => {
+                let room = BUDGET + 1 - settled_candidates;
+                queue.extend(relaxation.children(&candidate), room);
             }
         }
     }

@@ -482,6 +482,61 @@ fn the_writer_orders_of_one_pair_of_steps_give_way_together() {
 }
 
 #[test]
+fn an_item_off_the_refused_circle_can_give_way() {
+    // Two independent parts. Three writers of `app.provider` follow a leg
+    // against their ids. Apart from them `replace` ends `app.input` and makes
+    // it again, `reader` needs it released, and `drop` only ends it. Giving
+    // up the writers' order settles, but `reader` then runs with the object
+    // standing and the check refuses. With the writers' order kept as well,
+    // gap moves to `drop` and `drop, reader, replace` passes (#3313, #3292
+    // round 17). The gap's remover is on no refused circle: `replace` gives
+    // the gap no edge, so a search led by the circle never tries it.
+    let input = module("app.input");
+    let dialect = |gap: bool| {
+        let mut steps = three_writers(&module("app.provider"));
+        let mut replace = ends(&[&input]);
+        replace
+            .creates
+            .push(Resource::Object(input.clone(), Incarnation::Final));
+        replace.lifetimes.push(names(&input));
+        let mut reader = stating([]);
+        if gap {
+            reader.requires.push(Requirement::ReleaseGap(input.clone()));
+        }
+        steps.extend([
+            ("replace", replace),
+            ("reader", reader),
+            ("drop", ends(&[&input])),
+        ]);
+        stated(steps)
+    };
+    let given = ["end", "plain", "start", "replace", "reader", "drop"];
+    let done = finish(&dialect(true), &given).unwrap();
+    let names = |plan: &ChangeSet| -> Vec<String> {
+        plan.changes
+            .iter()
+            .map(|c| format!("{:?}", c.change))
+            .collect()
+    };
+    let at = |name: &str| {
+        names(&done)
+            .iter()
+            .position(|n| n.contains(&format!("name: \"{name}\"")))
+            .unwrap()
+    };
+    assert!(at("drop") < at("reader") && at("reader") < at("replace"));
+    // Without the gap the writers alone give way, and the rest keep their ids.
+    let plain = finish(&dialect(false), &given).unwrap();
+    let at = |name: &str| {
+        names(&plain)
+            .iter()
+            .position(|n| n.contains(&format!("name: \"{name}\"")))
+            .unwrap()
+    };
+    assert!(at("replace") < at("reader") && at("reader") < at("drop"));
+}
+
+#[test]
 fn a_symbolic_writer_chain_is_never_relaxed() {
     let mut steps = three_writers(&module("app.provider"));
     // A requirement that is met adds no order, only the symbolic effect.
@@ -932,4 +987,34 @@ fn a_step_the_refused_order_moved_is_not_chained_by_the_candidate() {
     assert_eq!(chained(&refused), [(2, 3)]);
     // Without the refused order, the pair would be sealed as it came.
     assert_eq!(chained(&Schedule::new(4)), [(0, 1), (1, 2), (2, 3)]);
+}
+
+#[test]
+fn the_queue_keeps_only_the_candidates_the_budget_can_still_try() {
+    let object = module("app.provider");
+    let pair = |before: usize, after: usize| Candidate {
+        pairs: [(
+            Resource::Object(object.clone(), Incarnation::Final),
+            before,
+            after,
+        )]
+        .into(),
+        ..Default::default()
+    };
+    let two = Candidate {
+        pairs: [(Resource::Object(object.clone(), Incarnation::Final), 0, 1)].into(),
+        pins: [(0, 2)].into(),
+    };
+    let mut queue = Queue::default();
+    queue.extend(vec![two.clone(), pair(0, 1), pair(1, 2), pair(2, 3)], 2);
+    // The fewest changes first, then the order they came in.
+    let kept: Vec<Candidate> = queue.waiting.values().cloned().collect();
+    assert_eq!(kept, [pair(0, 1), pair(1, 2)]);
+    // A dropped candidate is not remembered, so it can come back.
+    queue.extend(vec![pair(2, 3)], 3);
+    assert_eq!(queue.waiting.len(), 3);
+    // Room for everything drops nothing.
+    let mut roomy = Queue::default();
+    roomy.extend(vec![two, pair(0, 1)], 10);
+    assert_eq!(roomy.waiting.len(), 2);
 }
