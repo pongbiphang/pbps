@@ -5,8 +5,9 @@ pub mod renames;
 
 use std::collections::BTreeSet;
 
-use pbps_db::{Conn, DbError};
+use pbps_db::{Conn, DbError, Param};
 use pbps_model::ColumnChange;
+use pbps_model::ExtensionChange;
 use pbps_model::IndexChange;
 use pbps_model::PartitionChange;
 use pbps_model::RowChange;
@@ -15,8 +16,8 @@ use pbps_model::TypeChange;
 use pbps_model::TypeValueChange;
 use pbps_model::escape::Escaped;
 use pbps_model::{
-    Change, ChangeSet, Column, ColumnName, ColumnType, ModuleKind, Schema, TypePin, TypeProvider,
-    TypeRef, ValueSource,
+    Change, ChangeSet, Column, ColumnName, ColumnType, ExtensionDropPin, ModuleKind, Schema,
+    TypePin, TypeProvider, TypeRef, ValueSource,
 };
 
 use crate::admission::Admission;
@@ -680,6 +681,7 @@ pub async fn check(
     expected: &[TypePin],
     declared: &[pbps_model::DeclaredTypePin],
     changes: &ChangeSet,
+    dropped: &[ExtensionDropPin],
 ) -> Result<(), DbError> {
     let references: Vec<_> = expected
         .iter()
@@ -687,7 +689,8 @@ pub async fn check(
         .collect::<Result<_, _>>()?;
     require_references(&references, declared, changes)?;
     // A placeholder names a type the plan itself brings: nothing to read yet.
-    let expected: Vec<&TypePin> = expected.iter().filter(|p| !is_planned(p)).collect();
+    let owned = standing(conn, expected, changes, dropped).await?;
+    let expected: Vec<&TypePin> = owned.iter().filter(|p| !is_planned(p)).collect();
     let owned: Vec<TypePin> = expected.iter().map(|p| (*p).clone()).collect();
     let references = current_references(conn, within, &owned).await?;
     let actual: Vec<_> = read(conn, within, &references)
@@ -704,6 +707,125 @@ pub async fn check(
         }
     }
     Ok(())
+}
+
+/// The pins that still have a type to be held to. A type of a package that
+/// `changes` drop is gone once the `DROP EXTENSION` has run, and the checks that
+/// read a pin again run after it as well as before (DEC-2448.9). `dropped` is
+/// the plan's sealed manifest of each such package, which lists its types
+/// whatever their kind: a pin records a provider for a base type only
+/// (DEC-2448.11). While the package is installed its types are held as any
+/// other, and a failed read is an error.
+pub async fn standing(
+    conn: &mut Conn,
+    pins: &[TypePin],
+    changes: &ChangeSet,
+    dropped: &[ExtensionDropPin],
+) -> Result<Vec<TypePin>, DbError> {
+    if dropped.is_empty() {
+        return Ok(pins.to_vec());
+    }
+    let mut out = Vec::new();
+    for pin in pins {
+        let name = manifest_name(conn, pin).await?;
+        if let Some(package) = dropped_with(&name, changes, dropped)
+            && !installed(conn, package).await?
+        {
+            continue;
+        }
+        out.push(pin.clone());
+    }
+    Ok(out)
+}
+
+/// A pin's type as a manifest names it. The engine quotes each part by its own
+/// rule, which quotes a keyword where a [`TypeRef`] does not, so it is asked.
+async fn manifest_name(conn: &mut Conn, pin: &TypePin) -> Result<String, DbError> {
+    let rows = conn
+        .query_with(
+            "SELECT pg_catalog.quote_ident($1) || '.' || pg_catalog.quote_ident($2) AS name",
+            &[Param::Str(&pin.schema), Param::Str(&pin.name)],
+        )
+        .await?;
+    rows.first()
+        .and_then(|row| row.try_get::<&str>("name").transpose())
+        .transpose()?
+        .map(str::to_owned)
+        .ok_or_else(|| failed("the engine did not spell a type's name".to_owned()))
+}
+
+/// [`standing`]'s rule for a pinned routine: of `members`, each a routine's OID
+/// with the package that holds it, those this plan has removed. `changes` drop
+/// the package, the database no longer holds it, and no routine has the OID.
+/// A failed read is an error.
+pub async fn retired_routines(
+    conn: &mut Conn,
+    members: &[(i64, &str)],
+    changes: &ChangeSet,
+) -> Result<BTreeSet<i64>, DbError> {
+    let mut gone = BTreeSet::new();
+    let packages: BTreeSet<&str> = members.iter().map(|(_, package)| *package).collect();
+    for package in packages {
+        if drops(changes, package) && !installed(conn, package).await? {
+            let held = members.iter().filter(|(_, holder)| *holder == package);
+            gone.extend(held.map(|(oid, _)| *oid));
+        }
+    }
+    if gone.is_empty() {
+        return Ok(gone);
+    }
+    let asked: Vec<i64> = gone.iter().copied().collect();
+    let still = conn
+        .query(&format!(
+            "SELECT oid::pg_catalog.int8 AS oid FROM pg_catalog.pg_proc \
+             WHERE oid = ANY({})",
+            user_types::oid_array(&asked)
+        ))
+        .await?;
+    for row in &still {
+        let oid = row
+            .try_get::<i64>("oid")?
+            .ok_or_else(|| failed("a routine's OID is NULL".to_owned()))?;
+        gone.remove(&oid);
+    }
+    Ok(gone)
+}
+
+/// The package `changes` drop whose sealed manifest lists the type `name`.
+fn dropped_with<'a>(
+    name: &str,
+    changes: &ChangeSet,
+    dropped: &'a [ExtensionDropPin],
+) -> Option<&'a str> {
+    dropped
+        .iter()
+        .filter(|drop| {
+            drop.manifest
+                .members
+                .iter()
+                .any(|member| member.class == "type" && member.names == [name])
+        })
+        .map(|drop| drop.name.raw())
+        .find(|package| drops(changes, package))
+}
+
+fn drops(changes: &ChangeSet, package: &str) -> bool {
+    changes.changes.iter().any(|step| {
+        matches!(&step.change,
+            Change::Extension(ExtensionChange::DropExtension { name, .. })
+                if name.raw() == package)
+    })
+}
+
+/// Whether the database holds the package. A failed read is an error, never "no".
+async fn installed(conn: &mut Conn, package: &str) -> Result<bool, DbError> {
+    let rows = conn
+        .query_with(
+            "SELECT 1 FROM pg_catalog.pg_extension WHERE extname::pg_catalog.text = $1",
+            &[Param::Str(package)],
+        )
+        .await?;
+    Ok(!rows.is_empty())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1046,6 +1168,65 @@ mod tests {
             digest: String::new(),
             ..pin_of(schema, name, Some((extension, None)))
         }
+    }
+
+    /// Only a pin of a type that the plan's own package drop removes may go unread
+    /// once the package is gone (DEC-2448.9, DEC-2448.11): not a type of another
+    /// package or of none, and not any when the plan does not drop the package.
+    #[test]
+    fn only_a_type_a_dropped_package_lists_can_be_gone() {
+        let dropping = |name: &str| ChangeSet {
+            changes: vec![pbps_model::PlannedChange::new(Change::Extension(
+                ExtensionChange::DropExtension {
+                    uid: pbps_model::Uid::derived(pbps_model::UidKind::Extension, name, 0),
+                    name: name.into(),
+                    definition: pbps_model::Extension {
+                        schema: "ext".into(),
+                        version: "1.2".into(),
+                    },
+                    requirers: Default::default(),
+                    releases: Default::default(),
+                    index_releases: Default::default(),
+                    search_releases: Default::default(),
+                },
+            ))],
+        };
+        let dropped = [pbps_model::ExtensionDropPin {
+            uid: pbps_model::Uid::derived(pbps_model::UidKind::Extension, "earthdistance", 0),
+            name: "earthdistance".into(),
+            definition: manifest(&[]).definition,
+            manifest: manifest(&[
+                ("type", "ext.earth"),
+                // As the engine quotes a keyword.
+                ("type", "ext.\"order\""),
+                ("function", "ext.latitude"),
+            ]),
+            outside: Default::default(),
+        }];
+        let plan = dropping("earthdistance");
+        for held in ["ext.earth", "ext.\"order\""] {
+            assert_eq!(
+                dropped_with(held, &plan, &dropped),
+                Some("earthdistance"),
+                "{held}"
+            );
+        }
+        // Another package's type, a type of no package, the same name in another
+        // schema, and a member that is not a type.
+        for other in [
+            "ext.lo",
+            "app.mood",
+            "app.earth",
+            "ext.order",
+            "ext.latitude",
+        ] {
+            assert_eq!(dropped_with(other, &plan, &dropped), None, "{other}");
+        }
+        // A manifest is not a drop: the plan must drop that package.
+        for kept in [ChangeSet::default(), dropping("lo")] {
+            assert_eq!(dropped_with("ext.earth", &kept, &dropped), None);
+        }
+        assert_eq!(dropped_with("ext.earth", &plan, &[]), None);
     }
 
     fn manifest(members: &[(&str, &str)]) -> pbps_model::ExtensionProvider {

@@ -358,7 +358,15 @@ pub(crate) async fn check_with_session<D: crate::engine::ApplySession>(
             key.id()
         );
     }
-    let changed = differing(&pins.routines, &digests(&key, &now));
+    let expected = unretired(session, conn, plan, &pins.routines)
+        .await
+        .with_context(|| {
+            format!(
+                "could not read which pinned routines a package drop removed, {} (DEC-319.1)",
+                at.when()
+            )
+        })?;
+    let changed = differing(&expected, &digests(&key, &now));
     if changed.is_empty() {
         return Ok(());
     }
@@ -429,11 +437,15 @@ async fn check_selected<D: crate::engine::ApplySession>(
             .await?;
     let key = key(project, target).map_err(anyhow::Error::msg)?;
     let now = digests(&key, &unmanaged(read.routines, &BTreeSet::new()));
-    let changed = differing(&pins.routines, &now);
+    let standing = unretired(session, conn, plan, &pins.routines).await?;
+    let changed = differing(&standing, &now);
     if pins.key_id != key.id().as_str()
         || pins.server_version != read.server_version
         || !changed.is_empty()
-        || sources != plan.type_routines
+        || !sources.iter().eq(plan
+            .type_routines
+            .iter()
+            .filter(|r| !pins.routines.contains_key(&r.oid) || standing.contains_key(&r.oid)))
     {
         let which = if changed.is_empty() {
             String::new()
@@ -447,6 +459,75 @@ async fn check_selected<D: crate::engine::ApplySession>(
         );
     }
     Ok(())
+}
+
+/// `pinned` without the routines this plan's package drops have removed. The
+/// checks run after the statements as well as before, and a `DROP EXTENSION`
+/// takes the package's routines with it (DEC-2448.11). While the package is
+/// installed every pin is held.
+async fn unretired<D: crate::engine::ApplySession>(
+    session: &D,
+    conn: &mut Conn,
+    plan: &pbps_model::SavedPlan,
+    pinned: &BTreeMap<i64, RoutinePin>,
+) -> Result<BTreeMap<i64, RoutinePin>, pbps_db::DbError> {
+    let mut left = pinned.clone();
+    let members = dropped_members(&plan.extension_drops, pinned);
+    if !members.is_empty() {
+        let gone = routine_pins::retired_rows(session, conn, &members, &plan.changes).await?;
+        left.retain(|oid, _| !gone.contains(oid));
+    }
+    Ok(left)
+}
+
+/// The pinned routines the sealed manifest of a dropped package lists, each
+/// with that package.
+fn dropped_members<'a>(
+    drops: &'a [pbps_model::ExtensionDropPin],
+    pinned: &BTreeMap<i64, RoutinePin>,
+) -> Vec<(i64, &'a str)> {
+    let mut out = Vec::new();
+    for dropped in drops {
+        let held: BTreeSet<String> = dropped
+            .manifest
+            .members
+            .iter()
+            .filter_map(member_signature)
+            .collect();
+        out.extend(
+            pinned
+                .iter()
+                .filter(|(_, pin)| held.contains(&pin.signature))
+                .map(|(oid, _)| (*oid, dropped.name.raw())),
+        );
+    }
+    out
+}
+
+/// [`signature`] of a manifest's routine member. The manifest spells argument
+/// types as `pg_identify_object_as_address` does, which qualifies `pg_catalog`
+/// where a pin read, under the empty `search_path`, does not.
+fn member_signature(member: &pbps_model::ProviderMember) -> Option<String> {
+    if !matches!(
+        member.class.as_str(),
+        "function" | "procedure" | "aggregate"
+    ) {
+        return None;
+    }
+    let [schema, name] = member.names.as_slice() else {
+        return None;
+    };
+    Some(signature(&pbps_dialect::routines::Routine {
+        oid: 0,
+        schema: schema.clone(),
+        name: name.clone(),
+        args: member
+            .args
+            .iter()
+            .map(|a| a.strip_prefix("pg_catalog.").unwrap_or(a).to_owned())
+            .collect(),
+        input: String::new(),
+    }))
 }
 
 /// Full sources are review data; terminal rendering escapes control characters.
@@ -687,6 +768,74 @@ mod tests {
 
     fn named(planned: &BTreeMap<i64, RoutinePin>, now: &BTreeMap<i64, RoutinePin>) -> String {
         differing(planned, now).to_string()
+    }
+
+    #[test]
+    fn only_a_dropped_packages_own_routines_may_leave_the_comparison() {
+        let member = |class: &str, name: &str, args: &[&str]| pbps_model::ProviderMember {
+            class: class.to_owned(),
+            names: vec!["ext".to_owned(), name.to_owned()],
+            args: args.iter().map(|a| (*a).to_owned()).collect(),
+        };
+        let definition = pbps_model::Extension {
+            schema: "ext".into(),
+            version: "1.0".into(),
+        };
+        let dropped = pbps_model::ExtensionDropPin {
+            uid: "e_aaaaaa".parse().unwrap(),
+            name: "pg_trgm".into(),
+            definition: definition.clone(),
+            manifest: pbps_model::ExtensionProvider {
+                definition,
+                requires: BTreeSet::new(),
+                members: [
+                    // As `pg_identify_object_as_address` spells the arguments.
+                    member(
+                        "function",
+                        "similarity",
+                        &["pg_catalog.text", "pg_catalog.text"],
+                    ),
+                    member(
+                        "function",
+                        "consistent",
+                        &["pg_catalog.internal", "smallint", "pg_catalog.oid[]"],
+                    ),
+                    member("procedure", "refresh", &[]),
+                    member("aggregate", "total", &["ext.vector"]),
+                    // Not a routine, though a routine could be written like it.
+                    member("type", "vector", &[]),
+                ]
+                .into(),
+            },
+            outside: BTreeSet::new(),
+        };
+        let sealed = pins(
+            &key(1),
+            vec![
+                routine(1, "ext", "similarity", &["text", "text"], ""),
+                routine(
+                    2,
+                    "ext",
+                    "consistent",
+                    &["internal", "smallint", "oid[]"],
+                    "",
+                ),
+                routine(3, "ext", "refresh", &[], ""),
+                routine(4, "ext", "total", &["ext.vector"], ""),
+                // Another overload, another schema, a routine of no package and
+                // one named like the member that is not a routine.
+                routine(5, "ext", "similarity", &["text", "integer"], ""),
+                routine(6, "app", "similarity", &["text", "text"], ""),
+                routine(7, "ext", "mine", &[], ""),
+                routine(8, "ext", "vector", &[], ""),
+            ],
+        );
+        assert_eq!(
+            dropped_members(std::slice::from_ref(&dropped), &sealed),
+            [1, 2, 3, 4].map(|oid| (oid, "pg_trgm"))
+        );
+        // A plan that drops no package leaves every pin in the comparison.
+        assert!(dropped_members(&[], &sealed).is_empty());
     }
 
     #[test]

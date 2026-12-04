@@ -123,6 +123,73 @@ fn retired<'a>(
         })
 }
 
+/// A table and the name of an index or exclusion constraint on it.
+type OnTable = (pbps_model::TableName, pbps_model::ObjectLocalName);
+
+/// The indexes and exclusion constraints `planned` drops. The key is the name the
+/// target knows one by, its table's before this plan, since the catalog's blockers
+/// are read there; the value is the name the change carries, which is what the
+/// release is ordered by. They differ when the plan also renames or moves the table.
+/// One built again under its name with the definition it had still stands on
+/// whatever it stood on, so it is not removed. A changed definition is: what the new
+/// one names is judged where every addition's classes are read, and what that cannot
+/// see the engine's `RESTRICT` refuses.
+fn removed_indexes(
+    base: Side<'_>,
+    desired: Side<'_>,
+    planned: &[pbps_model::Change],
+) -> std::collections::BTreeMap<OnTable, OnTable> {
+    use pbps_model::{Change, ConstraintChange, IndexChange};
+    let sides = |table: &pbps_model::TableName| {
+        let uid = desired
+            .ids
+            .table_uid(table)
+            .or_else(|| base.ids.table_uid(table))?;
+        let (before, was) = base
+            .schema
+            .tables
+            .get_key_value(base.ids.tables.get(uid)?)?;
+        let now = desired
+            .ids
+            .tables
+            .get(uid)
+            .and_then(|name| desired.schema.tables.get(name));
+        Some((before, was, now))
+    };
+    planned
+        .iter()
+        .filter_map(|change| {
+            if let Change::Index(IndexChange::DropIndex { table, name }) = change {
+                let (before, was, now) = sides(table)?;
+                let rebuilt = now.and_then(|t| t.indexes.get(name)) == was.indexes.get(name);
+                (!rebuilt).then(|| {
+                    (
+                        (before.clone(), name.clone()),
+                        (table.clone(), name.clone()),
+                    )
+                })
+            } else if let Change::Constraint(ConstraintChange::SetExclusion {
+                table,
+                name,
+                from: Some(_),
+                ..
+            }) = change
+            {
+                let (before, was, now) = sides(table)?;
+                let rebuilt = now.and_then(|t| t.exclude.get(name)) == was.exclude.get(name);
+                (!rebuilt).then(|| {
+                    (
+                        (before.clone(), name.clone()),
+                        (table.clone(), name.clone()),
+                    )
+                })
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
 /// The packages a recorded intent retires, each as a `DROP EXTENSION RESTRICT`
 /// (DEC-2447.8), judged against what the target says the drop would reach.
 ///
@@ -137,6 +204,7 @@ pub fn drops(
     desired: Side<'_>,
     packages: Packages<'_>,
     facts: &std::collections::BTreeMap<pbps_model::ObjectLocalName, pbps_model::ExtensionDropFacts>,
+    planned: &[pbps_model::Change],
 ) -> (Vec<pbps_model::Change>, Vec<DiffError>) {
     if packages != Packages::Installable {
         return (Vec::new(), Vec::new());
@@ -158,23 +226,32 @@ pub fn drops(
         .keys()
         .filter(|id| !desired.schema.modules.contains_key(*id))
         .collect();
-    // The indexes of tables the plan keeps that it drops (an index under a class of the
-    // package blocks its removal): released the way a module is (DEC-2447.14).
-    let removed_indexes: Vec<(pbps_model::TableName, pbps_model::ObjectLocalName)> = base
-        .schema
-        .tables
+    // What the plan's own changes take away that can block the removal: an index or an
+    // exclusion constraint it drops, released the way a module is (DEC-2447.14), and a
+    // whole table with everything on it (DEC-2448.9).
+    let removed_indexes = removed_indexes(base, desired, planned);
+    let released_index = |member: &pbps_model::ProviderMember| {
+        member
+            .index(removed_indexes.keys())
+            .map(|before| removed_indexes[before].clone())
+    };
+    let removed_tables: Vec<_> = planned
         .iter()
-        .filter_map(|(table, was)| {
-            let now = desired.schema.tables.get(table)?;
-            Some(
-                was.indexes
-                    .keys()
-                    .filter(|n| !now.indexes.contains_key(*n))
-                    .map(|n| (table.clone(), n.clone())),
-            )
+        .filter_map(|change| {
+            if let pbps_model::Change::Table(pbps_model::TableChange::DropTable { name, .. }) =
+                change
+            {
+                base.schema.tables.get_key_value(name)
+            } else {
+                None
+            }
         })
-        .flatten()
         .collect();
+    let gone_with_a_table = |member: &pbps_model::ProviderMember| {
+        removed_tables
+            .iter()
+            .any(|(name, table)| member.on_table(name, table))
+    };
     let (mut changes, mut errors) = (Vec::new(), Vec::new());
     for (name, (uid, definition)) in &dropped {
         let Some(facts) = facts.get(*name) else {
@@ -196,12 +273,13 @@ pub fn drops(
                 Some(id) => {
                     releases.insert(id.clone());
                 }
-                None if member.index(&removed_indexes).is_some() => {
-                    index_releases.extend(member.index(&removed_indexes).cloned());
+                None if let Some(index) = released_index(member) => {
+                    index_releases.insert(index);
                 }
                 None if let Some(name) = member.search(removed_search.iter().copied()) => {
                     search_releases.insert(name.clone());
                 }
+                None if gone_with_a_table(member) => {}
                 None => found.push(format!(
                     "`{member}` depends on the package, so the engine would delete it too, and this plan does not drop it"
                 )),
@@ -222,11 +300,11 @@ pub fn drops(
                 }
             } else if let Some(id) = member.module(removed.iter().copied()) {
                 releases.insert(id.clone());
-            } else if let Some(index) = member.index(&removed_indexes) {
-                index_releases.insert(index.clone());
+            } else if let Some(index) = released_index(member) {
+                index_releases.insert(index);
             } else if let Some(name) = member.search(removed_search.iter().copied()) {
                 search_releases.insert(name.clone());
-            } else {
+            } else if !gone_with_a_table(member) {
                 found.push(format!(
                     "`{member}` depends on the package and this plan does not remove it, so the engine would refuse"
                 ));
@@ -1333,6 +1411,17 @@ mod tests {
                 pbps_model::ExtensionDropFacts,
             >,
         ) -> (Vec<pbps_model::Change>, Vec<DiffError>) {
+            self.drops_beside(facts, &[])
+        }
+
+        fn drops_beside(
+            &self,
+            facts: &std::collections::BTreeMap<
+                pbps_model::ObjectLocalName,
+                pbps_model::ExtensionDropFacts,
+            >,
+            planned: &[pbps_model::Change],
+        ) -> (Vec<pbps_model::Change>, Vec<DiffError>) {
             drops(
                 Side {
                     schema: &self.base,
@@ -1344,6 +1433,7 @@ mod tests {
                 },
                 Packages::Installable,
                 facts,
+                planned,
             )
         }
     }
@@ -1468,6 +1558,7 @@ mod tests {
             },
             Packages::Absent { engine: "mssql" },
             &facts("citext", &[], &[]),
+            &[],
         );
         assert!(changes.is_empty() && errors.is_empty());
     }
@@ -1652,72 +1743,246 @@ mod tests {
         );
     }
 
-    /// An index of a table the plan keeps that it also drops, and that blocks the package's
-    /// removal, is carried and waited for; one the declarations keep, or one of a table
-    /// the plan does not hold, is refused by name (DEC-2447.14).
-    #[test]
-    fn an_index_the_plan_drops_is_carried_and_one_it_keeps_is_refused() {
-        use pbps_model::{Index, IndexMethod, Table};
-        let index = || Index {
+    fn gin_index(method: pbps_model::IndexMethod) -> pbps_model::Index {
+        pbps_model::Index {
             columns: Vec::new(),
             include: Vec::new(),
             unique: false,
             filter: None,
-            method: IndexMethod::Gin,
+            method,
             storage_parameters: Default::default(),
             filegroup: None,
-        };
-        let table = "app.docs".parse::<pbps_model::TableName>().unwrap();
-        let blocker = member("index", &["app", "docs_trgm"]);
+        }
+    }
+
+    /// A world whose base and desired states hold `app.docs` as given, under one uid.
+    fn with_table(base: pbps_model::Table, desired: Option<pbps_model::Table>) -> World {
+        let table: pbps_model::TableName = "app.docs".parse().unwrap();
+        let uid = pbps_model::Uid::generate(pbps_model::UidKind::Table);
         let mut w = world(&["pg_trgm"], &["pg_trgm"], &[]);
-        let mut with_index = Table::default();
-        with_index.indexes.insert("docs_trgm".into(), index());
-        w.base.tables.insert(table.clone(), with_index);
-        // Dropped: the table stays, the index goes.
-        w.desired.tables.insert(table.clone(), Table::default());
-        let (changes, errors) = w.drops(&facts("pg_trgm", &[], std::slice::from_ref(&blocker)));
-        assert!(errors.is_empty(), "{errors:?}");
+        w.base.tables.insert(table.clone(), base);
+        w.base_ids.tables.insert(uid.clone(), table.clone());
+        if let Some(desired) = desired {
+            w.desired.tables.insert(table.clone(), desired);
+            w.desired_ids.tables.insert(uid, table);
+        }
+        w
+    }
+
+    fn released_indexes(changes: &[pbps_model::Change]) -> Vec<String> {
         let [
             pbps_model::Change::Extension(pbps_model::ExtensionChange::DropExtension {
                 index_releases,
                 ..
             }),
-        ] = changes.as_slice()
+        ] = changes
         else {
             panic!("{changes:?}")
         };
+        index_releases
+            .iter()
+            .map(|(table, name)| format!("{} {}", table.shown(), name.shown()))
+            .collect()
+    }
+
+    /// An index the plan drops, and that blocks the package's removal, is carried and
+    /// waited for, also when another definition is built under its name. One the plan
+    /// does not drop, or builds again as it was, is refused by name (DEC-2447.14,
+    /// DEC-2448.9).
+    #[test]
+    fn an_index_the_plan_drops_is_carried_and_one_it_keeps_is_refused() {
+        use pbps_model::{Change, IndexChange, IndexMethod, Table};
+        let held = |method| {
+            let mut t = Table::default();
+            t.indexes.insert("docs_trgm".into(), gin_index(method));
+            t
+        };
+        let drop = Change::Index(IndexChange::DropIndex {
+            table: "app.docs".parse().unwrap(),
+            name: "docs_trgm".into(),
+        });
+        let blockers = facts("pg_trgm", &[], &[member("index", &["app", "docs_trgm"])]);
+        for desired in [Table::default(), held(IndexMethod::Btree)] {
+            let w = with_table(held(IndexMethod::Gin), Some(desired));
+            let (changes, errors) = w.drops_beside(&blockers, std::slice::from_ref(&drop));
+            assert!(errors.is_empty(), "{errors:?}");
+            assert_eq!(released_indexes(&changes), ["app.docs docs_trgm"]);
+        }
+        // Negative: no change drops it; the same definition is built again; another
+        // schema's index of the same name is not it.
+        let rebuilt = with_table(held(IndexMethod::Gin), Some(held(IndexMethod::Gin)));
+        let gone = with_table(held(IndexMethod::Gin), Some(Table::default()));
+        for (w, planned, blocked, named) in [
+            (&rebuilt, Vec::new(), "app", "index app.docs_trgm"),
+            (&rebuilt, vec![drop.clone()], "app", "index app.docs_trgm"),
+            (&gone, vec![drop.clone()], "other", "index other.docs_trgm"),
+        ] {
+            let facts = facts("pg_trgm", &[], &[member("index", &[blocked, "docs_trgm"])]);
+            let (changes, errors) = w.drops_beside(&facts, &planned);
+            assert!(changes.is_empty(), "{changes:?}");
+            assert!(errors[0].to_string().contains(named), "{errors:?}");
+        }
+    }
+
+    /// An exclusion constraint blocks through its index, and is released by the drop
+    /// or by a replacement that changes it (DEC-2448.9). One the plan leaves, or puts
+    /// back as it was, is refused.
+    #[test]
+    fn an_exclusion_the_plan_drops_or_changes_is_carried() {
+        use pbps_model::{Change, ConstraintChange, ExclusionConstraint, Table};
+        let constraint = |operator: &str| -> ExclusionConstraint {
+            serde_json::from_value(serde_json::json!({
+                "method": "gist",
+                "keys": [{"key": {"name": "body"}, "operator": operator}],
+            }))
+            .unwrap()
+        };
+        let held = |operator| {
+            let mut t = Table::default();
+            t.exclude.insert("no_similar".into(), constraint(operator));
+            t
+        };
+        let drop = Change::Constraint(ConstraintChange::SetExclusion {
+            table: "app.docs".parse().unwrap(),
+            name: "no_similar".into(),
+            from: Some(Box::new(constraint("%"))),
+            to: None,
+            rehearsal: None,
+        });
+        let blockers = facts("pg_trgm", &[], &[member("index", &["app", "no_similar"])]);
+        for desired in [Table::default(), held("=")] {
+            let w = with_table(held("%"), Some(desired));
+            let (changes, errors) = w.drops_beside(&blockers, std::slice::from_ref(&drop));
+            assert!(errors.is_empty(), "{errors:?}");
+            assert_eq!(released_indexes(&changes), ["app.docs no_similar"]);
+        }
+        for (desired, planned) in [(held("%"), vec![drop.clone()]), (held("="), Vec::new())] {
+            let w = with_table(held("%"), Some(desired));
+            let (changes, errors) = w.drops_beside(&blockers, &planned);
+            assert!(changes.is_empty(), "{changes:?}");
+            assert!(errors[0].to_string().contains("no_similar"), "{errors:?}");
+        }
+    }
+
+    /// The target names a blocker by where its table stands now, and the plan's drop
+    /// by where the plan puts it: the two are matched by the table's identity, and the
+    /// release carries the planned name. A moved table's index that stays, or is
+    /// built again as it was, is still refused, by the name the target has.
+    #[test]
+    fn an_index_of_a_moved_table_is_matched_where_the_target_has_it() {
+        use pbps_model::{Change, ConstraintChange, ExclusionConstraint, IndexChange};
+        use pbps_model::{IndexMethod, Table};
+        let exclusion: ExclusionConstraint = serde_json::from_value(serde_json::json!({
+            "method": "gist",
+            "keys": [{"key": {"name": "body"}, "operator": "%"}],
+        }))
+        .unwrap();
+        let mut held = Table::default();
+        held.indexes
+            .insert("docs_trgm".into(), gin_index(IndexMethod::Gin));
+        held.exclude.insert("no_similar".into(), exclusion.clone());
+        let moved = |desired: Table| {
+            let mut w = with_table(held.clone(), None);
+            let uid = w.base_ids.tables.keys().next().unwrap().clone();
+            let to: pbps_model::TableName = "new.docs".parse().unwrap();
+            w.desired.tables.insert(to.clone(), desired);
+            w.desired_ids.tables.insert(uid, to);
+            w
+        };
+        let planned = [
+            Change::Index(IndexChange::DropIndex {
+                table: "new.docs".parse().unwrap(),
+                name: "docs_trgm".into(),
+            }),
+            Change::Constraint(ConstraintChange::SetExclusion {
+                table: "new.docs".parse().unwrap(),
+                name: "no_similar".into(),
+                from: Some(Box::new(exclusion)),
+                to: None,
+                rehearsal: None,
+            }),
+        ];
+        let at = |schema| {
+            facts(
+                "pg_trgm",
+                &[],
+                &[
+                    member("index", &[schema, "docs_trgm"]),
+                    member("index", &[schema, "no_similar"]),
+                ],
+            )
+        };
+        let (changes, errors) = moved(Table::default()).drops_beside(&at("app"), &planned);
+        assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(
-            index_releases.iter().collect::<Vec<_>>(),
-            [&(table.clone(), "docs_trgm".into())]
+            released_indexes(&changes),
+            ["new.docs docs_trgm", "new.docs no_similar"]
         );
-        // The same index when the declarations keep it: refused, and named.
-        let mut kept = Table::default();
-        kept.indexes.insert("docs_trgm".into(), index());
-        w.desired.tables.insert(table.clone(), kept);
-        let (changes, errors) = w.drops(&facts("pg_trgm", &[], std::slice::from_ref(&blocker)));
+        // Negative: both stay with the moved table, or are built again as they were;
+        // and a blocker already at the new name is not the table's before the plan.
+        for (desired, planned, schema) in [
+            (held.clone(), &[][..], "app"),
+            (held.clone(), &planned[..], "app"),
+            (Table::default(), &planned[..], "new"),
+        ] {
+            let (changes, errors) = moved(desired).drops_beside(&at(schema), planned);
+            assert!(changes.is_empty(), "{changes:?}");
+            let said = errors[0].to_string();
+            for name in ["docs_trgm", "no_similar"] {
+                assert!(said.contains(&format!("index {schema}.{name}")), "{said}");
+            }
+        }
+    }
+
+    /// A table the plan drops takes everything on it, so nothing there stands in the
+    /// package's way and no entry is needed for it (DEC-2448.9). Another table's
+    /// objects, and the same objects when the table stays, are refused.
+    #[test]
+    fn what_stands_on_a_dropped_table_is_carried_with_the_table() {
+        use pbps_model::{Change, IndexMethod, Table, TableChange};
+        let mut docs = Table::default();
+        docs.indexes
+            .insert("docs_trgm".into(), gin_index(IndexMethod::Gin));
+        let on_it = [
+            member("index", &["app", "docs_trgm"]),
+            member("table column", &["app", "docs", "v"]),
+            member("default value", &["app", "docs", "v"]),
+            member("table constraint", &["app", "docs", "ck"]),
+        ];
+        let w = with_table(docs.clone(), None);
+        let drop = Change::Table(TableChange::DropTable {
+            uid: w.base_ids.tables.keys().next().unwrap().clone(),
+            name: "app.docs".parse().unwrap(),
+            detach_from: None,
+        });
+        let (changes, errors) =
+            w.drops_beside(&facts("pg_trgm", &[], &on_it), std::slice::from_ref(&drop));
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(released_indexes(&changes).is_empty());
+        // Negative: what is not on that table, by its table, its schema or its index.
+        for other in [
+            member("table column", &["app", "other", "v"]),
+            member("table column", &["other", "docs", "v"]),
+            member("index", &["app", "other_trgm"]),
+            member("function", &["app", "docs"]),
+        ] {
+            let (changes, errors) = w.drops_beside(
+                &facts("pg_trgm", &[], std::slice::from_ref(&other)),
+                std::slice::from_ref(&drop),
+            );
+            assert!(
+                changes.is_empty() && !errors.is_empty(),
+                "{other}: {changes:?}"
+            );
+        }
+        // Negative: the table stays, so all four block.
+        let kept = with_table(docs.clone(), Some(docs));
+        let (changes, errors) = kept.drops(&facts("pg_trgm", &[], &on_it));
         assert!(changes.is_empty());
-        assert!(
-            errors[0].to_string().contains("index app.docs_trgm"),
-            "{errors:?}"
-        );
-        // Another schema's index of the same name is not it, and neither is a table
-        // the plan no longer holds (its index goes with the table, which this does not model).
-        w.desired.tables.insert(table.clone(), Table::default());
-        let (_, errors) = w.drops(&facts(
-            "pg_trgm",
-            &[],
-            &[member("index", &["other", "docs_trgm"])],
-        ));
-        assert!(
-            errors[0].to_string().contains("index other.docs_trgm"),
-            "{errors:?}"
-        );
-        w.desired.tables.clear();
-        let (_, errors) = w.drops(&facts("pg_trgm", &[], std::slice::from_ref(&blocker)));
-        assert!(
-            errors[0].to_string().contains("index app.docs_trgm"),
-            "{errors:?}"
-        );
+        let said = errors[0].to_string();
+        for member in &on_it {
+            assert!(said.contains(&member.to_string()), "{said}");
+        }
     }
 
     /// A package another package requires goes after the requirer when both

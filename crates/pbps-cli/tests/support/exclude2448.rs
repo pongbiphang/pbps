@@ -193,7 +193,7 @@ fn a_declaration_this_tool_cannot_hold_is_refused_and_an_unreadable_exclusion_is
         ),
         (
             "  x:\n    method: gist\n    keys:\n      - {column: n, operator: \"&&\"}\n".to_owned(),
-            "index an expression",
+            "`opclass: SCHEMA.gist_int4_ops`",
         ),
         (
             format!("  x:\n    method: btree\n{key}    initially: deferred\n"),

@@ -7,7 +7,9 @@
 //! cluster; the move runs on the server scratch as E's does.
 
 use super::rehearsal2379::{Fixture, Kind, Options};
-use super::{Pg, code, on_each_server, on_server, scalar, stderr, stdout, succeeds, text_of};
+use super::{
+    Pg, code, on_each_server, on_server, scalar, stderr, stdout, succeeds, text_of, try_on_server,
+};
 use std::process::Output;
 
 fn said(output: &Output) -> String {
@@ -282,9 +284,9 @@ fn a_new_index_on_a_provider_class_is_pinned_applied_and_refused_when_the_class_
                 "is for `text`",
             ),
             (
-                "the default class spelled out",
-                "  docs_x:\n    method: gin\n    keys:\n      - {column: h, opclass: ext.gin_hstore_ops}\n",
-                "leave the class out",
+                "a bare key on a package's default class",
+                "  docs_x:\n    method: gin\n    keys:\n      - {column: h}\n",
+                "`opclass: ext.gin_hstore_ops`",
             ),
             (
                 "a class under a method it is not for",
@@ -541,9 +543,7 @@ fn dropping_a_package_lists_the_index_on_its_class_and_removes_it_first() {
 fn an_index_on_the_classes_of_two_packages_is_left_out_unless_both_are_managed() {
     const TWO: &str = "CREATE SCHEMA IF NOT EXISTS ext; \
         CREATE EXTENSION pg_trgm SCHEMA ext; CREATE EXTENSION intarray SCHEMA ext";
-    // intarray's class, not btree_gin's: a package's DEFAULT class for a key type reads back as
-    // the default (the catalog query reports '' for it), so only a non-default class shows its
-    // package. `DOCS` has an hstore column; this fixture installs no hstore, so it has its own table.
+    // `DOCS` has an hstore column; this fixture installs no hstore, so it has its own table.
     const TABLE: &str = "CREATE TABLE app.docs (id integer PRIMARY KEY, body text, arr integer[])";
     const INDEX: &str = "CREATE INDEX docs_two ON app.docs USING gin \
         (body ext.gin_trgm_ops, arr ext.gin__int_ops)";
@@ -575,5 +575,766 @@ fn an_index_on_the_classes_of_two_packages_is_left_out_unless_both_are_managed()
             );
             assert!(!table_file(&g).contains("docs_two"), "{managed}");
         }
+    });
+}
+
+/// `text` without the top-level section `key` and what is indented under it.
+fn without_section(text: &str, key: &str) -> String {
+    let mut inside = false;
+    let kept: Vec<&str> = text
+        .lines()
+        .filter(|line| {
+            if line.starts_with(&format!("{key}:")) {
+                inside = true;
+            } else if !line.is_empty() && !line.starts_with(' ') {
+                inside = false;
+            }
+            !inside
+        })
+        .collect();
+    assert!(kept.len() < text.lines().count(), "no `{key}` in:\n{text}");
+    kept.join("\n") + "\n"
+}
+
+/// The declarations stop managing `package`, with the intent recorded.
+fn retire(f: &Fixture, package: &str) {
+    std::fs::remove_file(f.d.dir.join(format!("schema/extensions/{package}.yml"))).unwrap();
+    succeeds(f.d.run(&["drop-extension", package, "--reason", "not needed any more"]));
+}
+
+/// Plans the declarations, requires the change `removes` (its kind and a name it
+/// holds) ahead of every `DropExtension`, applies, and requires the packages gone,
+/// an empty second plan and a clean verify.
+fn removed_in_one_plan(f: &Fixture, removes: (&str, &str), packages: &[&str]) {
+    f.d.commit();
+    let out = f.plan(&[]);
+    assert_eq!(code(&out), 0, "{}", said(&out));
+    let kinds: Vec<String> = saved(f)
+        .changes
+        .changes
+        .iter()
+        .map(|c| format!("{:?}", c.change))
+        .collect();
+    let user = kinds
+        .iter()
+        .position(|k| k.contains(removes.0) && k.contains(removes.1))
+        .unwrap_or_else(|| panic!("no {removes:?} in {kinds:#?}"));
+    let first = kinds
+        .iter()
+        .position(|k| k.contains("DropExtension"))
+        .unwrap_or_else(|| panic!("no DropExtension in {kinds:#?}"));
+    assert!(
+        user < first,
+        "{removes:?} goes before the package: {kinds:#?}"
+    );
+    succeeds(f.apply("rename,destructive"));
+    for package in packages {
+        assert_eq!(
+            scalar(
+                f.target(),
+                &format!("SELECT count(*) FROM pg_extension WHERE extname = '{package}'")
+            ),
+            0,
+            "{package}"
+        );
+    }
+    no_changes(&succeeds(f.d.run(&["plan", "--db", f.target()])));
+    succeeds(f.d.run(&["verify", "--db", f.target()]));
+}
+
+/// A role that owns none of the packages: a routine it owns is one a plan pins.
+fn stranger(f: &Fixture, server: &str, tag: &str) -> String {
+    let role = format!("pbps2448_{tag}_{}", std::process::id()).to_lowercase();
+    on_server(server, &format!("CREATE ROLE {role}"));
+    on_server(f.target(), &format!("GRANT USAGE ON SCHEMA ext TO {role}"));
+    role
+}
+
+fn without_pg_trgm(f: &Fixture) {
+    std::fs::remove_file(f.d.dir.join("schema/extensions/pg_trgm.yml")).unwrap();
+    succeeds(f.d.run(&["drop-extension", "pg_trgm", "--reason", "retire"]));
+}
+
+/// Applies the saved plan, then requires the package gone, an empty second plan
+/// and a clean verify.
+fn applied_without_pg_trgm(f: &Fixture, allow: &str) {
+    succeeds(f.apply(allow));
+    assert_eq!(
+        scalar(
+            f.target(),
+            "SELECT count(*) FROM pg_extension WHERE extname = 'pg_trgm'"
+        ),
+        0
+    );
+    // Through the environment: a pinned routine that stays needs its key.
+    no_changes(&succeeds(f.plan(&[])));
+    succeeds(f.d.run(&["verify", "--db", f.target()]));
+}
+
+/// A plan pins a package's routine that a role short of a superuser owns, and
+/// its own `DROP EXTENSION` takes it. The checks after the statements leave it
+/// out, and still hold it until then (DEC-2448.11).
+#[test]
+#[ignore = "needs live PostgreSQL 16 and 18"]
+fn a_package_is_dropped_with_the_pinned_routines_it_takes_with_it() {
+    on_each_server(|server, slug| {
+        let f = fixture_unselected(server, &format!("drop2448-pins-{slug}"));
+        adopted(&f, "", &["pg_trgm", "hstore"]);
+        let role = stranger(&f, server, &format!("pins_{slug}"));
+        // Argument types the manifest and the pin read spell differently.
+        let consistent = "ext.gtrgm_consistent(internal, text, smallint, oid, internal)";
+        on_server(
+            f.target(),
+            &format!(
+                "ALTER FUNCTION ext.similarity(text, text) OWNER TO {role}; \
+                 ALTER FUNCTION {consistent} OWNER TO {role}; \
+                 CREATE FUNCTION ext.outside() RETURNS integer LANGUAGE sql AS 'SELECT 1'; \
+                 ALTER FUNCTION ext.outside() OWNER TO {role}"
+            ),
+        );
+        without_pg_trgm(&f);
+        f.d.commit();
+        succeeds(f.plan(&[]));
+        let pinned = saved(&f).routine_pins.expect("routine pins").routines;
+        let pinned: Vec<&str> = pinned.values().map(|p| p.signature.as_str()).collect();
+        for name in ["ext.similarity(", "ext.gtrgm_consistent(", "ext.outside("] {
+            assert!(pinned.iter().any(|s| s.starts_with(name)), "{pinned:?}");
+        }
+        // Negative: while the package stands, and for a routine of no package,
+        // a change after approval is still refused.
+        for (change, back, named) in [
+            (
+                "ALTER FUNCTION ext.similarity(text, text) COST 7",
+                "ALTER FUNCTION ext.similarity(text, text) COST 1",
+                "ext.similarity",
+            ),
+            (
+                "ALTER FUNCTION ext.outside() COST 7",
+                "ALTER FUNCTION ext.outside() COST 100",
+                "ext.outside",
+            ),
+        ] {
+            on_server(f.target(), change);
+            let refused = f.apply("destructive,extension-code");
+            assert_eq!(code(&refused), 1, "{}", said(&refused));
+            let text = said(&refused);
+            assert!(
+                text.contains("pinned routines changed") && text.contains(named),
+                "{text}"
+            );
+            on_server(f.target(), back);
+        }
+        applied_without_pg_trgm(&f, "destructive,extension-code");
+    });
+}
+
+/// The same for a routine only a review admits: a recorded conversion calls it
+/// before the plan drops its package (DEC-2448.11).
+#[test]
+#[ignore = "needs live PostgreSQL 16 and 18"]
+fn a_package_is_dropped_with_the_reviewed_routine_its_conversion_calls() {
+    on_each_server(|server, slug| {
+        let f = fixture_unselected(server, &format!("drop2448-reviewed-{slug}"));
+        adopted(&f, DOCS, &["pg_trgm", "hstore"]);
+        let role = stranger(&f, server, &format!("reviewed_{slug}"));
+        on_server(
+            f.target(),
+            &format!("ALTER FUNCTION ext.similarity(text, text) OWNER TO {role}"),
+        );
+        let config = f.d.dir.join("pbps.yml");
+        let current = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(&config, format!("{current}pin_type_routines: true\n")).unwrap();
+        let table = table_file(&f);
+        let real = table.replace("body:\n    type: text", "body:\n    type: real");
+        assert_ne!(real, table, "{table}");
+        std::fs::write(table_path(&f), real).unwrap();
+        without_pg_trgm(&f);
+        succeeds(f.d.run(&[
+            "convert",
+            "app.docs.body",
+            "--using",
+            "ext.similarity(body, 'abc')",
+            "--from",
+            "text",
+        ]));
+        f.d.commit();
+        succeeds(f.plan(&[]));
+        let reviewed = saved(&f).type_routines;
+        assert_eq!(reviewed.len(), 1, "{reviewed:?}");
+        assert_eq!(reviewed[0].name, "similarity");
+        let allow = "destructive,extension-code,narrowing";
+
+        // Negative: replaced after approval, it is still refused.
+        on_server(
+            f.target(),
+            "ALTER FUNCTION ext.similarity(text, text) COST 7",
+        );
+        let refused = f.apply(allow);
+        assert_eq!(code(&refused), 1, "{}", said(&refused));
+        assert!(
+            said(&refused).contains("reviewed type routines changed"),
+            "{}",
+            said(&refused)
+        );
+        on_server(
+            f.target(),
+            "ALTER FUNCTION ext.similarity(text, text) COST 1",
+        );
+        applied_without_pg_trgm(&f, allow);
+    });
+}
+
+/// A package's domain and composite are pinned as types, with no provider on
+/// the pin. The plan's own drop takes them with its package, whose sealed
+/// manifest lists them; every other type stays held (DEC-2448.11).
+#[test]
+#[ignore = "needs live PostgreSQL 16 and 18"]
+fn a_package_is_dropped_with_the_table_that_uses_its_domain_and_composite() {
+    const TYPES: &str = "CREATE SCHEMA IF NOT EXISTS ext; CREATE EXTENSION cube SCHEMA ext; \
+        CREATE EXTENSION earthdistance SCHEMA ext; CREATE EXTENSION lo SCHEMA ext; \
+        CREATE EXTENSION tablefunc SCHEMA ext; CREATE DOMAIN ext.\"order\" AS integer; \
+        ALTER EXTENSION earthdistance ADD DOMAIN ext.\"order\"";
+    const USES: &str = "CREATE TABLE app.docs (id integer PRIMARY KEY, place ext.earth, \
+        blob ext.lo, pair ext.tablefunc_crosstab_2, rank ext.\"order\")";
+    on_each_server(|server, slug| {
+        let f = Fixture::new(
+            server,
+            &format!("drop2448-types-{slug}"),
+            Kind::Supplied,
+            &Options {
+                externals: Some(TYPES),
+                unselected: true,
+                ..Options::default()
+            },
+        );
+        adopted(&f, USES, &["cube", "earthdistance", "lo", "tablefunc"]);
+        std::fs::remove_file(table_path(&f)).unwrap();
+        for package in ["earthdistance", "tablefunc"] {
+            let declared = format!("schema/extensions/{package}.yml");
+            std::fs::remove_file(f.d.dir.join(declared)).unwrap();
+        }
+        succeeds(f.d.run(&[
+            "intent",
+            "--drop-extension",
+            "earthdistance",
+            "retire",
+            "--drop-extension",
+            "tablefunc",
+            "retire",
+            "--drop-table",
+            "app.docs",
+            "retire",
+        ]));
+        f.d.commit();
+        succeeds(f.plan(&[]));
+        let pins = saved(&f).type_pins;
+        // `order` is a keyword, which the manifest names in quotes.
+        for name in ["earth", "lo", "order", "tablefunc_crosstab_2"] {
+            let pin = pins.iter().find(|p| p.name == name);
+            assert!(pin.is_some_and(|p| p.provider.is_none()), "{pins:?}");
+        }
+        let allow = "destructive,extension-code";
+        // Negative: the type of a package that stays, and one of a package that
+        // goes while it is still installed, are held to their pins.
+        for domain in ["lo", "earth"] {
+            let change = format!("ALTER DOMAIN ext.{domain} SET NOT NULL");
+            on_server(f.target(), &change);
+            let refused = f.apply(allow);
+            assert_eq!(code(&refused), 1, "{}", said(&refused));
+            let needle = format!("the referenced type `ext.{domain}` changed since planning");
+            assert!(said(&refused).contains(&needle), "{}", said(&refused));
+            on_server(
+                f.target(),
+                &format!("ALTER DOMAIN ext.{domain} DROP NOT NULL"),
+            );
+        }
+        succeeds(f.apply(allow));
+        assert_eq!(
+            scalar(
+                f.target(),
+                "SELECT count(*) FROM pg_extension \
+                 WHERE extname IN ('earthdistance', 'tablefunc')"
+            ),
+            0
+        );
+        assert_eq!(
+            scalar(
+                f.target(),
+                "SELECT count(*) FROM pg_extension WHERE extname IN ('cube', 'lo')"
+            ),
+            2
+        );
+        no_changes(&succeeds(f.plan(&[])));
+        succeeds(f.d.run(&["verify", "--db", f.target()]));
+    });
+}
+
+/// An exclusion constraint blocks the removal through its index: retired and
+/// dropped in the same plan, it goes first (DEC-2448.9).
+#[test]
+#[ignore = "needs live PostgreSQL 16 and 18"]
+fn a_package_is_dropped_with_the_exclusion_that_uses_it() {
+    const EXCLUSION: &str = "ALTER TABLE app.docs ADD CONSTRAINT docs_ex \
+        EXCLUDE USING gist (body ext.gist_trgm_ops WITH OPERATOR(ext.%))";
+    on_each_server(|server, slug| {
+        let f = fixture_unselected(server, &format!("drop2448-excl-{slug}"));
+        adopted(&f, &format!("{DOCS}; {EXCLUSION}"), &["pg_trgm", "hstore"]);
+        std::fs::write(table_path(&f), without_section(&table_file(&f), "exclude")).unwrap();
+        succeeds(f.d.run(&[
+            "drop-exclusion",
+            "app.docs",
+            "docs_ex",
+            "--reason",
+            "not needed any more",
+        ]));
+        retire(&f, "pg_trgm");
+        removed_in_one_plan(&f, ("SetExclusion", "docs_ex"), &["pg_trgm"]);
+    });
+}
+
+/// The declarations move `app.docs` to `new.docs`, without its top-level
+/// section `key`, with the rename recorded.
+fn moved_without(f: &Fixture, key: &str) {
+    let text = without_section(&table_file(f), key).replace("table: app.docs", "table: new.docs");
+    std::fs::write(f.d.dir.join("schema/new.docs.yml"), text).unwrap();
+    std::fs::remove_file(table_path(f)).unwrap();
+    succeeds(f.d.run(&["rename-table", "app.docs", "new.docs"]));
+}
+
+/// A plan that moves a table to another schema and drops what held the package
+/// there is one plan: the target names the blocker in the old schema (DEC-2448.9).
+#[test]
+#[ignore = "needs live PostgreSQL 16 and 18"]
+fn a_package_is_dropped_with_the_index_of_a_table_the_plan_moves() {
+    const INDEX: &str = "CREATE INDEX docs_trgm ON app.docs USING gin (body ext.gin_trgm_ops)";
+    on_each_server(|server, slug| {
+        let f = fixture_unselected(server, &format!("drop2448-moved-ix-{slug}"));
+        adopted(
+            &f,
+            &format!("{DOCS}; CREATE SCHEMA new; {INDEX}"),
+            &["pg_trgm", "hstore"],
+        );
+        moved_without(&f, "indexes");
+        retire(&f, "pg_trgm");
+        removed_in_one_plan(&f, ("DropIndex", "docs_trgm"), &["pg_trgm"]);
+    });
+}
+
+/// The same for an exclusion constraint, which blocks through its index.
+#[test]
+#[ignore = "needs live PostgreSQL 16 and 18"]
+fn a_package_is_dropped_with_the_exclusion_of_a_table_the_plan_moves() {
+    const EXCLUSION: &str = "ALTER TABLE app.docs ADD CONSTRAINT docs_ex \
+        EXCLUDE USING gist (body ext.gist_trgm_ops WITH OPERATOR(ext.%))";
+    on_each_server(|server, slug| {
+        let f = fixture_unselected(server, &format!("drop2448-moved-ex-{slug}"));
+        adopted(
+            &f,
+            &format!("{DOCS}; CREATE SCHEMA new; {EXCLUSION}"),
+            &["pg_trgm", "hstore"],
+        );
+        moved_without(&f, "exclude");
+        succeeds(f.d.run(&[
+            "drop-exclusion",
+            "new.docs",
+            "docs_ex",
+            "--reason",
+            "not needed any more",
+        ]));
+        retire(&f, "pg_trgm");
+        removed_in_one_plan(&f, ("SetExclusion", "docs_ex"), &["pg_trgm"]);
+    });
+}
+
+/// An index built again under its name without the package frees it: the old one
+/// goes before the package (DEC-2448.9).
+#[test]
+#[ignore = "needs live PostgreSQL 16 and 18"]
+fn a_package_is_dropped_beside_an_index_rebuilt_without_it() {
+    const INDEX: &str = "CREATE INDEX docs_trgm ON app.docs USING gin (body ext.gin_trgm_ops)";
+    on_each_server(|server, slug| {
+        let f = fixture_unselected(server, &format!("drop2448-rebuild-{slug}"));
+        adopted(&f, &format!("{DOCS}; {INDEX}"), &["pg_trgm", "hstore"]);
+        let base = without_section(&table_file(&f), "indexes");
+        retire(&f, "pg_trgm");
+        // Negative: built again under another class of the same package, the new index
+        // is refused when planned, not left for the apply to fail on.
+        std::fs::write(
+            table_path(&f),
+            with_index(
+                &base,
+                "  docs_trgm:\n    method: gist\n    keys:\n      \
+                 - {column: body, opclass: ext.gist_trgm_ops}\n",
+            ),
+        )
+        .unwrap();
+        f.d.commit();
+        let out = f.plan(&[]);
+        assert_ne!(code(&out), 0, "{}", said(&out));
+        assert!(said(&out).contains("pg_trgm"), "{}", said(&out));
+        std::fs::write(
+            table_path(&f),
+            with_index(&base, "  docs_trgm:\n    columns: [body]\n"),
+        )
+        .unwrap();
+        removed_in_one_plan(&f, ("DropIndex", "docs_trgm"), &["pg_trgm"]);
+        assert_eq!(
+            scalar(
+                f.target(),
+                "SELECT count(*) FROM pg_class c JOIN pg_am a ON a.oid = c.relam \
+                  WHERE c.relname = 'docs_trgm' AND a.amname = 'btree'"
+            ),
+            1
+        );
+    });
+}
+
+/// A dropped table takes its columns, default, check, index and exclusion on the
+/// packages with it, so they do not hold the packages (DEC-2448.9). A use on a
+/// table that stays is still refused, and named.
+#[test]
+#[ignore = "needs live PostgreSQL 16 and 18"]
+fn a_package_is_dropped_with_the_table_that_uses_it_and_not_past_a_use_that_stays() {
+    const TABLES: &str = "CREATE TABLE app.docs (id integer PRIMARY KEY, body text); \
+        CREATE INDEX docs_trgm ON app.docs USING gin (body ext.gin_trgm_ops); \
+        CREATE TABLE app.gone (id integer PRIMARY KEY, body text, \
+          h ext.hstore DEFAULT ''::ext.hstore, \
+          CONSTRAINT gone_ck CHECK (ext.similarity(body, 'x') < 2)); \
+        CREATE INDEX gone_trgm ON app.gone USING gist (body ext.gist_trgm_ops); \
+        ALTER TABLE app.gone ADD CONSTRAINT gone_ex \
+          EXCLUDE USING gist (body ext.gist_trgm_ops WITH OPERATOR(ext.%))";
+    on_each_server(|server, slug| {
+        let f = fixture_unselected(server, &format!("drop2448-table-{slug}"));
+        adopted(&f, TABLES, &["pg_trgm", "hstore"]);
+        std::fs::remove_file(f.d.dir.join("schema/app.gone.yml")).unwrap();
+        succeeds(f.d.run(&["drop-table", "app.gone", "--reason", "not needed any more"]));
+        // `hstore` stays declared for now: with no package left in `ext`, validation
+        // would refuse the kept index before the drop is ever asked about.
+        retire(&f, "pg_trgm");
+        f.d.commit();
+        let out = f.plan(&[]);
+        assert_ne!(code(&out), 0, "{}", said(&out));
+        assert!(
+            said(&out).contains("docs_trgm")
+                && !said(&out).contains("gone_trgm")
+                && !said(&out).contains("gone_ex")
+                && !said(&out).contains("gone_ck"),
+            "{}",
+            said(&out)
+        );
+        // The use that stayed is dropped too: one plan removes all of it.
+        retire(&f, "hstore");
+        std::fs::write(table_path(&f), without_section(&table_file(&f), "indexes")).unwrap();
+        removed_in_one_plan(&f, ("DropTable", "gone"), &["pg_trgm", "hstore"]);
+    });
+}
+
+/// The engine reports each partition's copy of a partitioned index as holding the
+/// package; they are the parent's index, which the plan drops once. While the
+/// parent keeps it, the refusal names it and not the copies (DEC-2448.9).
+#[test]
+#[ignore = "needs live PostgreSQL 16 and 18"]
+fn a_package_is_dropped_with_a_partitioned_parents_index_on_it() {
+    const TREE: &str = "CREATE TABLE app.docs (id integer NOT NULL, body text) \
+          PARTITION BY RANGE (id); \
+        CREATE TABLE app.docs_a PARTITION OF app.docs FOR VALUES FROM (0) TO (10); \
+        CREATE TABLE app.docs_b PARTITION OF app.docs FOR VALUES FROM (10) TO (20); \
+        CREATE INDEX docs_trgm ON app.docs USING gist (body ext.gist_trgm_ops)";
+    on_each_server(|server, slug| {
+        let f = fixture_unselected(server, &format!("drop2448-parent-{slug}"));
+        adopted(&f, TREE, &["pg_trgm", "hstore"]);
+        let declared = table_file(&f);
+        retire(&f, "pg_trgm");
+        f.d.commit();
+        let out = f.plan(&[]);
+        assert_ne!(code(&out), 0, "{}", said(&out));
+        assert!(
+            said(&out).contains("docs_trgm") && !said(&out).contains("_body_idx"),
+            "{}",
+            said(&out)
+        );
+        std::fs::write(table_path(&f), without_section(&declared, "indexes")).unwrap();
+        removed_in_one_plan(&f, ("DropIndex", "docs_trgm"), &["pg_trgm"]);
+    });
+}
+
+/// `btree_gist`, whose classes are the types' defaults under GiST.
+const SCALARS: &str = "CREATE SCHEMA IF NOT EXISTS ext; CREATE EXTENSION btree_gist SCHEMA ext";
+
+const BOOKING: &str = "CREATE TABLE app.booking (id integer PRIMARY KEY, room integer NOT NULL, \
+    starts integer NOT NULL, ends integer NOT NULL)";
+
+/// One room, no overlapping stays: a scalar `=` that only `btree_gist` gives GiST.
+const NO_OVERLAP: &str = "ALTER TABLE app.booking ADD CONSTRAINT no_overlap \
+    EXCLUDE USING gist (room WITH =, int4range(starts, ends) WITH &&)";
+
+/// A tree partitioned by the day, one partition under it.
+const STAYS: &str = "CREATE TABLE app.stay (room integer NOT NULL, day integer NOT NULL) \
+        PARTITION BY RANGE (day); \
+    CREATE TABLE app.stay_a PARTITION OF app.stay FOR VALUES FROM (0) TO (100)";
+
+/// A partition's own exclusion, and an index on the parent, both over `room`.
+const OWN: &str = "ALTER TABLE app.stay_a ADD CONSTRAINT own_ex \
+        EXCLUDE USING gist (room WITH =, int4range(day, day, '[]') WITH &&); \
+    CREATE INDEX stay_room ON app.stay USING gist (room)";
+
+/// A parent's exclusion, which PostgreSQL 18 holds and 16 refuses (DEC-2448.6).
+const PARENT: &str = "ALTER TABLE app.stay ADD CONSTRAINT stay_ex \
+    EXCLUDE USING gist (room WITH =, day WITH =)";
+
+fn declared_file(f: &Fixture, table: &str) -> String {
+    std::fs::read_to_string(f.d.dir.join(format!("schema/{table}.yml"))).unwrap()
+}
+
+fn rewrite(f: &Fixture, table: &str, text: &str) {
+    std::fs::write(f.d.dir.join(format!("schema/{table}.yml")), text).unwrap();
+}
+
+/// The pulled state holds `written`, plans nothing and verifies.
+fn reads_back(f: &Fixture, table: &str, written: &[&str]) {
+    let text = declared_file(f, table);
+    for word in written {
+        assert!(text.contains(word), "no `{word}` in:\n{text}");
+    }
+    no_changes(&succeeds(f.d.run(&["plan", "--db", f.target()])));
+    succeeds(f.d.run(&["verify", "--db", f.target()]));
+}
+
+/// Plans and applies the declarations, then reads them back as no change.
+fn applies_and_converges(f: &Fixture) {
+    f.d.commit();
+    let out = f.plan(&[]);
+    assert_eq!(code(&out), 0, "{}", said(&out));
+    succeeds(f.apply("constraint,destructive"));
+    no_changes(&succeeds(f.d.run(&["plan", "--db", f.target()])));
+    succeeds(f.d.run(&["verify", "--db", f.target()]));
+}
+
+fn overlap_is_refused(f: &Fixture, first: &str, second: &str) {
+    on_server(f.target(), first);
+    let why = try_on_server(f.target(), second).unwrap_err();
+    assert!(why.contains("exclusion constraint"), "{why}");
+}
+
+/// A package's default class is read back by name, and what is pulled is what
+/// can be declared: both routes end in no change, and the constraint that was
+/// built refuses an overlap (DEC-2448.10).
+#[test]
+#[ignore = "needs live PostgreSQL 16 and 18"]
+fn a_packages_default_class_round_trips_by_name_on_an_exclusion() {
+    on_each_server(|server, slug| {
+        let pulled_from = fixture_on(server, &format!("g1-pull-{slug}"), Kind::Supplied, SCALARS);
+        adopted(
+            &pulled_from,
+            &format!("{BOOKING}; {NO_OVERLAP}"),
+            &["btree_gist"],
+        );
+        reads_back(&pulled_from, "app.booking", &["opclass: ext.gist_int4_ops"]);
+
+        let f = fixture_on(server, &format!("g1-decl-{slug}"), Kind::Supplied, SCALARS);
+        adopted(&f, BOOKING, &["btree_gist"]);
+        rewrite(
+            &f,
+            "app.booking",
+            &declared_file(&pulled_from, "app.booking"),
+        );
+        applies_and_converges(&f);
+        overlap_is_refused(
+            &f,
+            "INSERT INTO app.booking VALUES (1, 7, 10, 20)",
+            "INSERT INTO app.booking VALUES (2, 7, 15, 25)",
+        );
+    });
+}
+
+/// The same on a partition's own exclusion and a parent's index on both majors,
+/// and on a parent's exclusion where the engine holds one.
+#[test]
+#[ignore = "needs live PostgreSQL 16 and 18"]
+fn a_packages_default_class_round_trips_by_name_on_a_partition_tree() {
+    on_each_server(|server, slug| {
+        let parent = slug == "PBPS_TEST_PG_DB";
+        let constraints = if parent {
+            format!("{OWN}; {PARENT}")
+        } else {
+            OWN.to_owned()
+        };
+        let pulled_from = fixture_on(server, &format!("g1-tpull-{slug}"), Kind::Supplied, SCALARS);
+        adopted(
+            &pulled_from,
+            &format!("{STAYS}; {constraints}"),
+            &["btree_gist"],
+        );
+        // A partition is written inside its parent's file.
+        let mut written = vec![
+            "own_ex",
+            "room ext.gist_int4_ops",
+            "opclass: ext.gist_int4_ops",
+        ];
+        if parent {
+            written.push("stay_ex");
+        }
+        reads_back(&pulled_from, "app.stay", &written);
+
+        let f = fixture_on(server, &format!("g1-tdecl-{slug}"), Kind::Supplied, SCALARS);
+        adopted(&f, STAYS, &["btree_gist"]);
+        rewrite(&f, "app.stay", &declared_file(&pulled_from, "app.stay"));
+        applies_and_converges(&f);
+        overlap_is_refused(
+            &f,
+            "INSERT INTO app.stay VALUES (7, 10)",
+            "INSERT INTO app.stay VALUES (7, 10)",
+        );
+    });
+}
+
+/// `hstore`'s own classes are the defaults of its type under GIN and GiST (#2765).
+#[test]
+#[ignore = "needs live PostgreSQL 16 and 18"]
+fn hstore_indexes_under_their_default_classes_round_trip_by_name() {
+    const INDEXES: &str = "CREATE INDEX docs_gin ON app.docs USING gin (h); \
+        CREATE INDEX docs_gist ON app.docs USING gist (h)";
+    let written = ["h ext.gin_hstore_ops", "h ext.gist_hstore_ops"];
+    on_each_server(|server, slug| {
+        let pulled_from = fixture(server, &format!("g1-hpull-{slug}"));
+        adopted(
+            &pulled_from,
+            &format!("{DOCS}; {INDEXES}"),
+            &["pg_trgm", "hstore"],
+        );
+        reads_back(&pulled_from, "app.docs", &written);
+
+        let f = fixture(server, &format!("g1-hdecl-{slug}"));
+        adopted(&f, DOCS, &["pg_trgm", "hstore"]);
+        rewrite(&f, "app.docs", &declared_file(&pulled_from, "app.docs"));
+        applies_and_converges(&f);
+        assert_eq!(
+            scalar(
+                f.target(),
+                "SELECT count(*) FROM pg_class WHERE relname IN ('docs_gin', 'docs_gist')"
+            ),
+            2
+        );
+    });
+}
+
+/// A move of the package respells the class and carries the constraint without
+/// rebuilding it, as for any other class of a package.
+#[test]
+#[ignore = "needs live PostgreSQL 16 and 18"]
+fn a_move_of_the_package_carries_a_default_class_without_rebuilding() {
+    on_each_server(|server, slug| {
+        // As the other moves: the rehearsal needs the server scratch.
+        if slug != "PBPS_TEST_PG_DB" {
+            return;
+        }
+        let f = fixture_on(server, &format!("g1-move-{slug}"), Kind::Server, SCALARS);
+        adopted(&f, &format!("{BOOKING}; {NO_OVERLAP}"), &["btree_gist"]);
+        let index = "SELECT pg_relation_filenode('app.no_overlap')::int8";
+        let before = scalar(f.target(), index);
+        on_server(f.target(), "CREATE SCHEMA moved");
+        let text =
+            declared_file(&f, "app.booking").replace("ext.gist_int4_ops", "moved.gist_int4_ops");
+        rewrite(&f, "app.booking", &text);
+        let declaration = f.d.dir.join("schema/extensions/btree_gist.yml");
+        let text = std::fs::read_to_string(&declaration).unwrap();
+        std::fs::write(&declaration, text.replace("schema: ext", "schema: moved")).unwrap();
+        f.d.commit();
+        let out = f.plan(&[]);
+        assert_eq!(code(&out), 0, "{}", said(&out));
+        let kinds: Vec<String> = saved(&f)
+            .changes
+            .changes
+            .iter()
+            .map(|c| format!("{:?}", c.change))
+            .collect();
+        assert!(
+            kinds.iter().any(|k| k.starts_with("SetExtensionSchema"))
+                && !kinds.iter().any(|k| k.contains("no_overlap")),
+            "{kinds:#?}"
+        );
+        succeeds(f.apply("rename,extension-code,destructive"));
+        assert_eq!(scalar(f.target(), index), before);
+        reads_back(&f, "app.booking", &["opclass: moved.gist_int4_ops"]);
+    });
+}
+
+/// With the package not managed, the objects on its default classes are left out
+/// by name and their table stays.
+#[test]
+#[ignore = "needs live PostgreSQL 16 and 18"]
+fn an_unmanaged_packages_default_class_leaves_out_the_object_and_keeps_the_table() {
+    on_each_server(|server, slug| {
+        let f = fixture_on(server, &format!("g1-unm-{slug}"), Kind::Supplied, SCALARS);
+        on_server(
+            f.target(),
+            &format!(
+                "{BOOKING}; {NO_OVERLAP}; CREATE INDEX ix_room ON app.booking USING gist (room)"
+            ),
+        );
+        let out = pulled(&f, &[]);
+        for word in ["ix_room", "no_overlap", "pull --extension btree_gist"] {
+            assert!(said(&out).contains(word), "{word}: {}", said(&out));
+        }
+        let text = declared_file(&f, "app.booking");
+        assert!(
+            text.contains("room") && !text.contains("ix_room") && !text.contains("no_overlap"),
+            "{text}"
+        );
+    });
+}
+
+/// Negatives: a bare key on a package's default is refused with the class to
+/// write, an engine default spelled by name is still refused, and a B-tree on a
+/// package's type keeps its bare spelling.
+#[test]
+#[ignore = "needs live PostgreSQL 16 and 18"]
+fn only_a_packages_default_under_gist_or_gin_is_written_by_name() {
+    const CITEXT: &str = "CREATE SCHEMA IF NOT EXISTS ext; CREATE EXTENSION citext SCHEMA ext";
+    on_each_server(|server, slug| {
+        let f = fixture_on(server, &format!("g1-neg-{slug}"), Kind::Supplied, SCALARS);
+        adopted(&f, BOOKING, &["btree_gist"]);
+        let base = declared_file(&f, "app.booking");
+        let declare = |first: &str, second: &str| {
+            let text = format!(
+                "{}\nexclude:\n  no_overlap:\n    method: gist\n    keys:\n      - {first}\n      \
+                 - {second}\n",
+                base.trim_end()
+            );
+            rewrite(&f, "app.booking", &text);
+            f.d.commit();
+            let out = f.plan(&[]);
+            assert_ne!(code(&out), 0, "{}", said(&out));
+            said(&out)
+        };
+        let range = "{expression: \"int4range(starts, ends)\", operator: \"&&\"}";
+        let bare = declare("{column: room, operator: \"=\"}", range);
+        assert!(bare.contains("`opclass: ext.gist_int4_ops`"), "{bare}");
+        for class in ["range_ops", "pg_catalog.range_ops"] {
+            let spelled = declare(
+                "{column: room, opclass: ext.gist_int4_ops, operator: \"=\"}",
+                &format!(
+                    "{{expression: \"int4range(starts, ends)\", opclass: {class}, operator: \"&&\"}}"
+                ),
+            );
+            assert!(
+                spelled.contains("range_ops`") && spelled.contains("by leaving it out"),
+                "{class}: {spelled}"
+            );
+        }
+
+        let c = fixture_on(server, &format!("g1-btree-{slug}"), Kind::Supplied, CITEXT);
+        adopted(
+            &c,
+            "CREATE TABLE app.names (id integer PRIMARY KEY, name ext.citext); \
+             CREATE INDEX names_name ON app.names (name)",
+            &["citext"],
+        );
+        reads_back(&c, "app.names", &["names_name"]);
+        assert!(
+            !declared_file(&c, "app.names").contains("opclass"),
+            "{}",
+            declared_file(&c, "app.names")
+        );
     });
 }

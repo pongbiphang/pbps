@@ -11189,3 +11189,143 @@ Alternative not taken: a connected check against the catalog's dependencies. The
 everything the rule reads, and refuses in the revision a human is editing.
 
 Formats: none. The refusal adds no change kind and no plan field.
+
+<a id="dec-2448-8"></a>
+
+**DEC-2448.8. An expression key under an engine default that stores another type reads as the default (#2448 PR F).**
+
+DEC-1169.2 takes an expression key's type from the index relation's own attribute, on the premise that
+it is the expression's result type. That premise is false for a class with an `opckeytype`: the
+attribute holds the **storage** type, and the catalog keeps the result type nowhere else. Measured on
+16.15 and 18.6, for keys that name no class:
+
+| Expression result | Class the engine chose | Index attribute |
+|---|---|---|
+| `tsvector` | `tsvector_ops` | `gtsvector` |
+| `tsquery` | `tsquery_ops` | `bigint` |
+| `point`, `circle`, `polygon` | `point_ops`, `circle_ops`, `poly_ops` | `box` |
+| a multirange | `multirange_ops` | `anyrange` |
+
+Resolving a default for the storage type then finds none, or another class, so every such index and
+exclusion was left out of a pull, and a declared one never converged.
+
+**Rule.** An expression key also reads as the default when its class is the engine's own
+(`pg_catalog`), is flagged `opcdefault`, and its `opckeytype` is the attribute's type. Every other key
+keeps DEC-1169.2's resolution. The several defaults that store a `box` are told apart by the class the
+index holds, not by the stored type, and `box_ops`, which stores no other type, stays under the old
+rule. No built-in binary cast leads into any of these input types (`pg_cast`), so a key written back
+without a class is built on the class it was read from.
+
+A class of a schema's own stays named even when it stores the same type. A package's default class is
+outside this rule whatever it stores: under GiST and GIN it is written by name (DEC-2448.10).
+
+Alternative not taken: reading the result type out of `pg_index.indexprs`. The node tree is the
+engine's internal form, and no released function answers "what type does this key return".
+
+Formats: none. The query's answer changes, not its shape.
+
+<a id="dec-2448-9"></a>
+
+**DEC-2448.9. A package's drop is released by what the plan really removes (#2448 PR F).**
+
+DEC-2447.14 released only an index whose name left a surviving table. Four plans that remove every
+use were refused: an exclusion constraint retired with the package; an index built again under its
+name without the package; a dropped table; a partitioned parent's index, where the engine reports
+each partition's copy as holding the package.
+
+**Rule.** The release set is read from the plan's own changes, after every pass that adds one:
+
+- `DropIndex`, and `SetExclusion` with a `from`, release the index of that name, unless the same
+  definition is built again;
+- `DropTable` releases whatever stands on the table. No entry is recorded: the drop's effects require
+  every dropped table to be absent;
+- the connected read names a partition's copy of a partitioned index as the index at the root.
+
+The target is read before the plan, so a blocker is matched under the table's name before the plan,
+by the table's identity, and the release carries the name the change does, which orders it. A plan
+that also moves the table to another schema was refused when the two were taken as one.
+
+An index built again under a released name is never absent when the package goes, because the drop
+runs after every addition. The effect then requires the new index to exist, which also places the
+old one's drop first. If the new definition still needs the package, the engine's `RESTRICT` refuses
+the statement and the transaction rolls back.
+
+A dropped table can hold a column of a type the package provides, and the plan seals a pin of that
+type. The checks that read pins again run after the statements too. A pin of a package the plan
+drops is therefore skipped, and only when `pg_extension` no longer holds the package: while it is
+installed the type is compared as before, and a failed read is an error.
+
+A column of such a type dropped from a table that stays, and a check or default that goes while its
+table stays, are still refused; two plans remove them.
+
+Formats: none. `index_releases` holds an exclusion constraint's name in the field it already has,
+and no plan number moves (DEC-2412.2).
+
+<a id="dec-2448-10"></a>
+
+**DEC-2448.10. A package's default class is written by name under GiST and GIN (#2448 PR F).**
+
+Maintainer decision, 2026-12-04:
+<https://github.com/pongbiphang/pbps/issues/2448#issuecomment-7393880279>. A built-in default is
+omitted (DEC-1984.1), and anything a package provides is named, as a package's operators already are.
+
+**Rule.**
+
+- The catalog read reports a GiST or GIN key's class by name, `ext.gist_int4_ops`, when the class is
+  a member of an extension, whether or not it is the type's default. Everything past the read is the
+  named-class route of DEC-2447.14: the gate, the pin, the move, the drop closure, and leaving out
+  the object whose package the project does not manage.
+- A declaration may therefore name such a default. This replaces, for these two methods only,
+  DEC-2447.14's refusal of a spelled-out default: the spelling now reads back as written. An engine
+  default spelled out is refused as before, and so is a package's default under any other method.
+- `validate` refuses a column key without a class whose only default is a package's, and names the
+  class to write. The list of such defaults is a table in `index_policy.rs`, measured on 16.15 and
+  18.6 with `btree_gist`, `btree_gin`, `intarray`, `hstore`, `ltree`, `cube` and `seg`. A package's
+  own type counts as the package's only when the project declares the package in the type's schema.
+  `inet` and `cidr` under GiST keep their advice to name the engine's `inet_ops`.
+- A B-tree key keeps its bare spelling, whoever provides the default (`citext`).
+
+One catalog state has one spelling, and the declaration shows that it depends on the package. A bare
+spelling would mean whatever class happened to be installed on the target.
+
+**Limits.**
+
+- An expression key without a class whose only default is a package's is not named by `validate`,
+  which cannot type an expression offline. With a resolver the plan is refused because it does not
+  converge; without one the apply rolls back. Nothing is written either way, but neither message
+  names the class.
+- A partition's own check sees no declared schema, so its message names the class as `SCHEMA.class`.
+- A package installed in `pg_catalog` reads as an engine class and is left out by name.
+
+Formats: none. A key already carries a schema-qualified class.
+
+
+<a id="dec-2448-11"></a>
+
+**DEC-2448.11. A pin goes with the package the plan drops (#2448 PR F).**
+
+A plan pins a routine a role short of a superuser can replace (DEC-319.1), and one only a review
+admits (DEC-2181.2). Both sets are read again after the statements, where a `DROP EXTENSION` of the
+same plan has taken its package's routines. Such a plan was refused: a drop alone when a member was
+pinned, and a recorded conversion that calls a reviewed member before the drop.
+
+**Rule.** A pin leaves a comparison only when all of these hold, and is compared otherwise:
+
+- the plan drops a package whose sealed manifest lists the routine;
+- the database no longer holds that package;
+- no routine has the pinned OID.
+
+A failed read is an error. The manifest spells argument types as `pg_identify_object_as_address`
+does; without the `pg_catalog.` prefix that is the spelling a pin is read in (compared on 16.15 and
+18.6 for every routine of the contrib packages tried). No format moves: the manifest and the pins are
+what the plan already seals.
+
+**Types.** The type pin of a package's domain or composite records no package, so the skip of
+DEC-2448.9, which read the pin's provider, did not reach it, and a plan that dropped the last table
+using `earth`, `lo` or a `tablefunc` composite with its package was refused after the statements. A
+pin is now skipped when the sealed manifest of a package the plan drops lists its type, of any kind,
+and the database no longer holds the package. The name is compared as the engine spells it, which
+quotes keywords. No contrib package holds an enum; the manifest lists one the same way.
+
+This covers drops. A routine or a type that an `ALTER EXTENSION ... UPDATE` of the plan removes is
+still held to its pin (#2447's G4).

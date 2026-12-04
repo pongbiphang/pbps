@@ -1855,10 +1855,13 @@ impl Dialect for Postgres {
             storage_parameters: partition.storage_parameters.clone(),
             ..Table::default()
         };
-        let mut found = validate::table_structure(&lent);
+        // No declared schema reaches a partition's own check: a package default is
+        // named without its schema there.
+        let declared = pbps_model::Schema::default();
+        let mut found = validate::table_structure(&lent, &declared);
         // Its own exclusions, held to the parent's columns as its indexes are: the entry
         // point for a table skips a partition, whose columns it does not declare.
-        found.extend(validate::table_exclusions(&lent));
+        found.extend(validate::table_exclusions(&lent, &declared));
         // This entry point validates a partition's own fields without going
         // through validate_table_sources. A programmatic child must not lose
         // the same RLS refusal that its YAML shape already enforces.
@@ -2067,8 +2070,8 @@ impl Dialect for Postgres {
         // A partition's columns are its parent's, which it does not declare:
         // its checks and indexes are held to them by `validate_partition`.
         if table.partition_of.is_none() {
-            found.extend(validate::table_structure(table));
-            found.extend(validate::table_exclusions(table));
+            found.extend(validate::table_structure(table, schema));
+            found.extend(validate::table_exclusions(table, schema));
         }
         found.extend(validate::provider_classes(name, table, schema));
         if table.has_row_security() {

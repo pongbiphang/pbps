@@ -9,7 +9,7 @@
 //! the table is admitted by both or by neither, and the two cannot drift.
 
 use pbps_model::storage::{KeyType, MethodPolicy};
-use pbps_model::{Column, OpClassRef};
+use pbps_model::{Column, IndexMethod, ManagedType, OpClassRef, Schema};
 
 /// Why a key's operator class is not one this model holds for the method.
 #[derive(Debug, PartialEq, Eq)]
@@ -162,10 +162,145 @@ pub(crate) fn offered(policy: &MethodPolicy, key: Option<&KeyType>) -> String {
     words.join(" or ")
 }
 
+/// The default operator classes packages give a type that has no engine class a
+/// bare key would reach, under GiST and GIN, as 16.15 and 18.6 hold them
+/// (DEC-2448.10). Only the types this model declares are listed.
+const PACKAGE_DEFAULTS: &[(IndexMethod, &str, &str, &str)] = {
+    use IndexMethod::{Gin, Gist};
+    &[
+        (Gist, "smallint", "btree_gist", "gist_int2_ops"),
+        (Gist, "integer", "btree_gist", "gist_int4_ops"),
+        (Gist, "bigint", "btree_gist", "gist_int8_ops"),
+        (Gist, "numeric", "btree_gist", "gist_numeric_ops"),
+        (Gist, "real", "btree_gist", "gist_float4_ops"),
+        (Gist, "double precision", "btree_gist", "gist_float8_ops"),
+        (Gist, "boolean", "btree_gist", "gist_bool_ops"),
+        (Gist, "character", "btree_gist", "gist_bpchar_ops"),
+        (Gist, "character varying", "btree_gist", "gist_text_ops"),
+        (Gist, "text", "btree_gist", "gist_text_ops"),
+        (Gist, "bytea", "btree_gist", "gist_bytea_ops"),
+        (Gist, "date", "btree_gist", "gist_date_ops"),
+        (
+            Gist,
+            "time without time zone",
+            "btree_gist",
+            "gist_time_ops",
+        ),
+        (Gist, "time with time zone", "btree_gist", "gist_timetz_ops"),
+        (
+            Gist,
+            "timestamp without time zone",
+            "btree_gist",
+            "gist_timestamp_ops",
+        ),
+        (
+            Gist,
+            "timestamp with time zone",
+            "btree_gist",
+            "gist_timestamptz_ops",
+        ),
+        (Gist, "interval", "btree_gist", "gist_interval_ops"),
+        (Gist, "uuid", "btree_gist", "gist_uuid_ops"),
+        (Gist, "macaddr", "btree_gist", "gist_macaddr_ops"),
+        (Gist, "enum", "btree_gist", "gist_enum_ops"),
+        (Gist, "integer[]", "intarray", "gist__int_ops"),
+        (Gin, "smallint", "btree_gin", "int2_ops"),
+        (Gin, "integer", "btree_gin", "int4_ops"),
+        (Gin, "bigint", "btree_gin", "int8_ops"),
+        (Gin, "numeric", "btree_gin", "numeric_ops"),
+        (Gin, "real", "btree_gin", "float4_ops"),
+        (Gin, "double precision", "btree_gin", "float8_ops"),
+        (Gin, "boolean", "btree_gin", "bool_ops"),
+        (Gin, "character", "btree_gin", "bpchar_ops"),
+        (Gin, "character varying", "btree_gin", "varchar_ops"),
+        (Gin, "text", "btree_gin", "text_ops"),
+        (Gin, "bytea", "btree_gin", "bytea_ops"),
+        (Gin, "date", "btree_gin", "date_ops"),
+        (Gin, "time without time zone", "btree_gin", "time_ops"),
+        (Gin, "time with time zone", "btree_gin", "timetz_ops"),
+        (
+            Gin,
+            "timestamp without time zone",
+            "btree_gin",
+            "timestamp_ops",
+        ),
+        (
+            Gin,
+            "timestamp with time zone",
+            "btree_gin",
+            "timestamptz_ops",
+        ),
+        (Gin, "interval", "btree_gin", "interval_ops"),
+        (Gin, "uuid", "btree_gin", "uuid_ops"),
+        (Gin, "inet", "btree_gin", "inet_ops"),
+        (Gin, "cidr", "btree_gin", "cidr_ops"),
+        (Gin, "macaddr", "btree_gin", "macaddr_ops"),
+        (Gin, "enum", "btree_gin", "enum_ops"),
+        // A package's own type, which it holds in its own schema.
+        (Gist, "hstore", "hstore", "gist_hstore_ops"),
+        (Gin, "hstore", "hstore", "gin_hstore_ops"),
+        (Gist, "ltree", "ltree", "gist_ltree_ops"),
+        (Gist, "ltree[]", "ltree", "gist__ltree_ops"),
+        (Gist, "cube", "cube", "gist_cube_ops"),
+        (Gist, "seg", "seg", "gist_seg_ops"),
+    ]
+};
+
+/// The package default class a bare column key stands on.
+pub(crate) struct PackageDefault<'a> {
+    pub(crate) package: &'static str,
+    pub(crate) class: &'static str,
+    /// Where the project declares the package, so where the class is.
+    pub(crate) schema: Option<&'a str>,
+}
+
+/// The package default a bare key over `column` under `method` stands on. A type
+/// of a package's own is that package's only where the project declares the
+/// package in the type's schema: a type of the user's that shares the name is not.
+pub(crate) fn package_default<'a>(
+    method: IndexMethod,
+    column: &Column,
+    declared: &'a Schema,
+) -> Option<PackageDefault<'a>> {
+    let ty = crate::types::normalize(&column.ty).ok()?;
+    let own = ty.type_ref();
+    let mut name = match own {
+        None => ty.base.clone(),
+        Some(reference)
+            if matches!(
+                declared.types.get(reference),
+                Some(ManagedType::Enum { .. })
+            ) =>
+        {
+            "enum".to_owned()
+        }
+        Some(reference) => reference.name().to_owned(),
+    };
+    if ty.is_array() {
+        name.push_str("[]");
+    }
+    let &(_, _, package, class) = PACKAGE_DEFAULTS
+        .iter()
+        .find(|(m, held, ..)| *m == method && *held == name)?;
+    let schema = declared
+        .extensions
+        .iter()
+        .find(|(name, _)| name.raw() == package)
+        .map(|(_, extension)| extension.schema.as_str());
+    let packaged_type = name.strip_suffix("[]").unwrap_or(&name) == package;
+    if packaged_type && own.map(pbps_model::TypeRef::schema) != schema.filter(|_| own.is_some()) {
+        return None;
+    }
+    Some(PackageDefault {
+        package,
+        class,
+        schema,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pbps_model::IndexMethod;
 
     fn class(text: &str) -> OpClassRef {
         text.parse().unwrap()

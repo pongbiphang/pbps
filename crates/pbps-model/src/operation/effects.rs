@@ -1808,14 +1808,51 @@ impl Cx<'_> {
                         ))));
                     }
                 }
-                // An index that blocks the removal is dropped first (DEC-2447.14).
+                // An index that blocks the removal is dropped first (DEC-2447.14). The
+                // engine names an exclusion constraint by its index, so the name is
+                // read as the part the base holds it as. One the plan builds again
+                // under its name is never absent at this step, which runs after every
+                // addition: the new one is waited for, and with it the old one's drop
+                // (DEC-2448.9).
                 for (table, name) in index_releases {
                     if let Some(owner) = self.table(table)?.reference()? {
-                        self.requires(Requirement::Absent(Self::part(
+                        let excludes = self
+                            .base_of(&owner)
+                            .is_some_and(|(_, t)| t.exclude.contains_key(name));
+                        let rebuilt = self.final_of(&owner).is_some_and(|(_, t)| {
+                            if excludes {
+                                t.exclude.contains_key(name)
+                            } else {
+                                t.indexes.contains_key(name)
+                            }
+                        });
+                        let part = Self::part(
                             &owner,
-                            PartKey::Index(name.clone()),
-                        )));
+                            if excludes {
+                                PartKey::Exclusion(name.clone())
+                            } else {
+                                PartKey::Index(name.clone())
+                            },
+                        );
+                        self.requires(if rebuilt {
+                            Requirement::Is(part, Incarnation::Final)
+                        } else {
+                            Requirement::Absent(part)
+                        });
                     }
+                }
+                // A table the plan drops takes whatever of the package stood on it,
+                // so the removal waits for every one (DEC-2448.9).
+                let dropped: Vec<_> = self
+                    .before
+                    .ids
+                    .tables
+                    .keys()
+                    .filter(|uid| !self.after.ids.tables.contains_key(*uid))
+                    .cloned()
+                    .collect();
+                for uid in dropped {
+                    self.requires(Requirement::Absent(ObjectKey::Table(Recorded(uid))));
                 }
             }
             Change::Role(RoleChange::RenameRole { uid, .. }) => {

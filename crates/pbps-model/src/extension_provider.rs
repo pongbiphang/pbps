@@ -118,6 +118,35 @@ impl ProviderMember {
             .find(|(table, index)| table.schema == *schema && index.raw() == name)
     }
 
+    /// Whether this member stands on `table`, so that dropping the table takes it:
+    /// an index by the name of one of its indexes or index-backed constraints, or
+    /// an object the engine names by the table and its own name. A module on the
+    /// table (a trigger, a policy) is dropped as a module and matched as one first.
+    pub fn on_table(&self, table: &crate::TableName, definition: &crate::Table) -> bool {
+        match (self.class.as_str(), self.names.as_slice()) {
+            ("index", [schema, name]) => {
+                table.schema == *schema
+                    && definition
+                        .indexes
+                        .keys()
+                        .chain(definition.exclude.keys())
+                        .chain(definition.unique.keys())
+                        .chain(
+                            definition
+                                .primary_key
+                                .iter()
+                                .filter_map(|k| k.name.as_ref()),
+                        )
+                        .any(|n| n.raw() == name)
+            }
+            (
+                "table column" | "default value" | "table constraint" | "trigger" | "policy",
+                [schema, on, _],
+            ) => table.schema == *schema && table.name == *on,
+            _ => false,
+        }
+    }
+
     /// The text search object of `removed` this member is: the engine names a
     /// configuration or a dictionary by its schema and its own name. `None` is any
     /// other object, which a caller must treat as not one the plan removes

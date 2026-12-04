@@ -8851,6 +8851,44 @@ mod tests {
         }
     }
 
+    /// A GiST expression key the query answered as the default (`''`) is held
+    /// with no class, whatever the engine stores for it; one the query named is
+    /// still judged by that name (DEC-2448.8). The query decides which is which.
+    #[test]
+    fn a_gist_expression_key_is_held_bare_only_where_the_query_read_the_default() {
+        let build = |class: &str| {
+            let mut ix = index(50, 1, "t_expr");
+            ix.method = "gist".to_owned();
+            ix.columns = vec![0];
+            ix.has_expressions = true;
+            ix.key_count = 1;
+            ix.options = vec![0];
+            ix.key_classes = vec![class.to_owned()];
+            ix.key_texts = vec!["point(x, y)".to_owned()];
+            ix.key_collations = vec![String::new()];
+            ix.key_options = vec![String::new()];
+            ix.key_class_extensions = vec![String::new()];
+            assemble(&RawCatalog {
+                tables: vec![table(1, "t")],
+                columns: vec![col(1, 1, "x", "double precision")],
+                indexes: vec![ix],
+                ..RawCatalog::default()
+            })
+        };
+        let pulled = build("");
+        assert!(pulled.limitations.is_empty(), "{:?}", pulled.warnings);
+        assert_eq!(only(&pulled).indexes["t_expr"].columns[0].opclass, None);
+        for class in ["pg_catalog.point_ops", "app.other_point_ops"] {
+            let pulled = build(class);
+            assert!(only(&pulled).indexes.is_empty(), "{class}");
+            assert!(
+                pulled.warnings.iter().any(|w| w.contains(class)),
+                "{class}: {:?}",
+                pulled.warnings
+            );
+        }
+    }
+
     /// A GIN expression key is held exactly when it names a class a managed package
     /// provides: the declaration accepts the same keys, so an accepted index is one the
     /// pull reads back (a wrong recording otherwise: the next plan would create it

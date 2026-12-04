@@ -209,10 +209,14 @@ fn held_by(uses: &[Use], class: &Wanted, why: String) -> String {
     }
 }
 
-/// What a key may not do with a class that stands: spell out the default the
-/// catalog cannot tell from the omission, or name a class for another type.
+/// What a key may not do with a class that stands: spell out a default the
+/// catalog reads back as the omission, or name a class for another type. Under
+/// GiST and GIN a package's default is read back by name, so it is written so
+/// (DEC-2448.10).
 fn refuse_use(class: &Class, used: &Use) -> Result<(), String> {
-    if class.is_default {
+    let read_by_name =
+        class.extension.is_some() && matches!(class.wanted.method.as_str(), "gist" | "gin");
+    if class.is_default && !read_by_name {
         return Err(format!(
             "the operator class `{}` is the default for `{}` under {}, and the catalog \
              prints a default and its omission alike; leave the class out of the key",
@@ -594,15 +598,32 @@ mod tests {
         );
     }
 
+    /// A default is spelled out only where the catalog reads it back by name: a
+    /// package's under GiST or GIN (DEC-2448.10). A B-tree's, and one no package
+    /// owns, are read back as no class, so naming them is refused. A class for
+    /// another type is refused whatever it is.
     #[test]
-    fn a_default_class_spelled_out_and_a_class_for_another_type_are_refused_by_name() {
+    fn a_default_class_is_spelled_only_where_it_reads_back_by_name() {
         let mut trgm = class("text");
         assert_eq!(refuse_use(&trgm, &used(&trgm, "text")), Ok(()));
         let why = refuse_use(&trgm, &used(&trgm, "integer")).unwrap_err();
         assert!(why.contains("is for `text`"), "{why}");
         trgm.is_default = true;
-        let why = refuse_use(&trgm, &used(&trgm, "text")).unwrap_err();
-        assert!(why.contains("leave the class out"), "{why}");
+        for method in ["gist", "gin"] {
+            trgm.wanted.method = method.into();
+            assert_eq!(refuse_use(&trgm, &used(&trgm, "text")), Ok(()), "{method}");
+            let why = refuse_use(&trgm, &used(&trgm, "integer")).unwrap_err();
+            assert!(why.contains("is for `text`"), "{why}");
+        }
+        let refused = |class: &Class| {
+            let why = refuse_use(class, &used(class, "text")).unwrap_err();
+            assert!(why.contains("leave the class out"), "{why}");
+        };
+        trgm.wanted.method = "btree".into();
+        refused(&trgm);
+        trgm.wanted.method = "gist".into();
+        trgm.extension = None;
+        refused(&trgm);
     }
 
     /// A placeholder is proved by the exact `{method, schema, name}` member of the

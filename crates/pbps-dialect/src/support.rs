@@ -182,8 +182,11 @@ pub const RECORDS: &[Record] = &[
         declared_as: &["extension"],
         census: &["extension"],
         planned: Some(Planned {
-            label: "Extensions, as declared and versioned objects",
-            today: "named by census",
+            label: "Extensions, as declared and versioned objects (declared, pulled, created, \
+                    updated, moved and dropped, #2447; a package's types, operator classes and \
+                    operators held where a declaration uses them, DEC-2447.12, DEC-2447.14; \
+                    updating a package that a declaration already uses is still refused)",
+            today: "partly held",
             tracking: "#2447; census [#2444](https://github.com/pongbiphang/pbps/issues/2444)",
         }),
         ..issue(Postgres, "Extensions", Partly, CENSUS)
@@ -194,7 +197,12 @@ pub const RECORDS: &[Record] = &[
                     add, drop, replace and retire held, DEC-2448.3, DEC-2448.4; teardown and \
                     restoration across rebuilds held, DEC-2448.5; a partitioned parent's on PostgreSQL 18 \
                     held, DEC-2448.6; a partition's own, and the detach and rebuild of a tree \
-                    that holds a parent's, held, DEC-2448.7)",
+                    that holds a parent's, held, DEC-2448.7; a package's operator class and \
+                    operator held, a default class of its written by name under `gist` and \
+                    `gin`, DEC-2447.14, DEC-2448.10). Not held: a column of a native range or \
+                    geometric type; an engine class other than the default or `inet_ops`; a \
+                    collation on an expression key. `validate` names the class to write only for \
+                    the packages in its default-class table",
             today: "partly held",
             tracking: "#2448",
         }),

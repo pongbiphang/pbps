@@ -83,7 +83,10 @@ SELECT 'member', e.extname::text, a.type, pg_catalog.array_to_json(a.object_name
 /// that requires another is a blocker of it by its `n` edge, and an object that
 /// belongs to *another* package's reach (a member of a package that requires
 /// this one, which uses a member of this one) is reported as that package, so
-/// that dropping both clears it and dropping one does not.
+/// that dropping both clears it and dropping one does not. A blocker that is a
+/// partition's copy of a partitioned index is named as the index it copies, up
+/// to the root: that is the one a plan drops, and the copies go with it
+/// (DEC-2448.9).
 macro_rules! reach {
     () => {
         "WITH RECURSIVE reach(ext, classid, objid, objsubid) AS (
@@ -131,7 +134,17 @@ SELECT 'blocker', e.extname::text, a.type, pg_catalog.array_to_json(a.object_nam
   JOIN pg_catalog.pg_extension e ON e.oid = r.ext
   JOIN pg_catalog.pg_depend d
     ON d.refclassid = r.classid AND d.refobjid = r.objid AND d.deptype = 'n'
-  LEFT JOIN LATERAL pg_catalog.pg_identify_object_as_address(d.classid, d.objid, d.objsubid) a ON true
+  CROSS JOIN LATERAL (
+       WITH RECURSIVE up(oid, depth) AS (
+         SELECT d.objid, 0
+         UNION ALL
+         SELECT i.inhparent, up.depth + 1
+           FROM up
+           JOIN pg_catalog.pg_inherits i ON i.inhrelid = up.oid
+           JOIN pg_catalog.pg_class c ON c.oid = i.inhparent AND c.relkind = 'I'
+          WHERE d.classid = 'pg_catalog.pg_class'::regclass)
+       SELECT oid FROM up ORDER BY depth DESC LIMIT 1) root
+  LEFT JOIN LATERAL pg_catalog.pg_identify_object_as_address(d.classid, root.oid, d.objsubid) a ON true
  WHERE NOT EXISTS (SELECT 1 FROM reach o WHERE o.classid = d.classid AND o.objid = d.objid)
 UNION ALL
 SELECT 'blocker', e.extname::text, 'extension', pg_catalog.array_to_json(ARRAY[o.name])::text, '[]'
