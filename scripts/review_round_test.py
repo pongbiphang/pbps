@@ -149,17 +149,29 @@ class Evidence(unittest.TestCase):
 
     def test_a_design_issue_answers_a_fix_only_with_the_maintainers_agreement(self):
         classed = finding("B", fixed_in="", design_issue="#9", maintainer_agreed="PR comment 12")
-        self.assertEqual(rr.judged(round_(classed))[1], [])
-        self.assertIn("design issue #9; the maintainer agreed: PR comment 12", rr.table(round_(classed)))
+        self.assertEqual(rr.judged(round_(classed), 7)[1], [])
+        self.assertIn(
+            "design issue #9; the maintainer agreed: PR comment 12", rr.table(round_(classed), 7)
+        )
         # It still resets the count: the finding is one to fix.
-        self.assertFalse(rr.quiet(round_(classed), HEAD))
+        self.assertFalse(rr.quiet(round_(classed), HEAD, 7))
         for field in ("design_issue", "maintainer_agreed"):
             alone = dict(classed, **{field: None})
-            self.assertIn("names no fixing commit", rr.judged(round_(alone))[1][0], field)
+            self.assertIn("names no fixing commit", rr.judged(round_(alone), 7)[1][0], field)
+
+    def test_a_design_issue_answers_nothing_before_the_seventh_round(self):
+        classed = finding("B", fixed_in="", design_issue="#9", maintainer_agreed="PR comment 12")
+        for at in (1, 6):
+            self.assertIn("only from round 7 on", rr.judged(round_(classed), at)[1][0], at)
+            self.assertIn("INCOMPLETE", rr.table(round_(classed), at))
+        # So a first-round finding cannot be waved through and followed by a stop.
+        self.assertFalse(stops(round_(classed), round_()))
+        quiet = round_(finding("D2"))
+        self.assertTrue(stops(*[quiet] * 6, round_(classed), round_()))
 
     def test_a_p0_is_never_answered_with_a_design_issue(self):
         made = finding("E", "P0", fixed_in="", design_issue="#9", maintainer_agreed="PR comment 12")
-        self.assertIn("names no fixing commit", rr.judged(round_(made))[1][0])
+        self.assertIn("names no fixing commit", rr.judged(round_(made), 7)[1][0])
 
 
 class Stop(unittest.TestCase):
@@ -223,6 +235,33 @@ class Stop(unittest.TestCase):
             self.assertEqual(len(rr.judged(made)[1]), 1, field)
             self.assertIn(said, rr.judged(made)[1][0])
 
+    def test_a_ready_review_that_found_something_to_fix_sends_the_pr_back_to_draft(self):
+        quiet = round_(finding("D2"))
+        for loud in (finding("A"), finding("E", priority="P1")):
+            blocked = round_(loud, phase="ready")
+            # A clean ready review straight after it does not erase the draft pass.
+            made = record(quiet, quiet, quiet, blocked, round_(phase="ready"))
+            self.assertFalse(rr.verdict(made)[1], loud)
+            self.assertIn("returns to draft first", rr.faults_of(made)[0])
+            self.assertTrue(stops(quiet, quiet, quiet, blocked, round_(), round_(phase="ready")))
+        # A ready review with only deferred findings is followed by another.
+        mild = round_(finding("D2"), phase="ready")
+        self.assertEqual(rr.faults_of(record(quiet, mild, mild)), [])
+
+    def test_a_record_without_a_list_of_rounds_is_incomplete_and_an_empty_one_is_not(self):
+        for made in ({"head": HEAD}, {"head": HEAD, "round": []}, {"head": HEAD, "rounds": {}}):
+            self.assertEqual(rr.faults_of(made), ["the record gives no list of rounds"], made)
+        self.assertEqual(rr.faults_of(record()), [])
+
+    def test_a_value_of_the_wrong_type_is_a_fault_not_a_crash(self):
+        for wrong in ([], {}, 1):
+            self.assertIn("is not one of", rr.judged(dict(round_(), phase=wrong))[1][0])
+            self.assertFalse(rr.verdict(record(dict(round_(), phase=wrong)))[1])
+            self.assertIn("impact", rr.judged(round_(dict(finding("A"), impact=wrong)))[1][0])
+            self.assertIn("priority", rr.judged(round_(finding("A", priority=wrong)))[1][0])
+            unhashable = finding("A", reviewer=dict(answers("A"), impact=wrong))
+            self.assertIn("impact", rr.judged(round_(unhashable))[1][0])
+
     def test_the_ready_phase_counts_its_own_rounds_only(self):
         quiet = round_(finding("D2"))
         ready = round_(finding("D2"), phase="ready")
@@ -258,6 +297,27 @@ class CommandLine(unittest.TestCase):
         self.assertIn("Draft may stop: yes", ran.stdout)
         ready = round_(phase="ready")
         self.assertIn("Ready phase qualifies: yes", self.run_on(record(quiet, ready)).stdout)
+
+    def test_a_finding_that_cannot_be_scored_is_not_printed_as_no_findings(self):
+        unanswered = finding("A")
+        del unanswered["introduced"]
+        ran = self.run_on(record(round_(unanswered)))
+        self.assertEqual(ran.returncode, 2)
+        self.assertNotIn("No findings.", ran.stdout)
+        self.assertIn("INCOMPLETE: 1 not scored", ran.stdout)
+        self.assertIn("No findings.", self.run_on(record(round_())).stdout)
+
+    def test_free_text_cannot_shift_or_split_the_row(self):
+        made = finding("D2", title="A | B\nC", issue="#1 | #2")
+        row = rr.table(round_(made)).splitlines()[-1]
+        self.assertEqual(row, "| 1 | P2 | A \\| B C | D2 | 4 | Deferred: #1 \\| #2. |")
+
+    def test_a_missing_list_of_rounds_or_a_wrong_type_exits_two_with_a_verdict(self):
+        for made in ({"head": HEAD}, record(dict(round_(), phase=[]))):
+            ran = self.run_on(made)
+            self.assertEqual(ran.returncode, 2, ran.stderr)
+            self.assertIn("Draft may stop: no (the record is incomplete).", ran.stdout)
+            self.assertNotIn("Traceback", ran.stderr)
 
     def test_an_incomplete_record_exits_two_and_names_the_fault(self):
         ran = self.run_on(record(round_(finding("A", fixed_in=""))))

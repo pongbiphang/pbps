@@ -238,7 +238,8 @@ Read before changing things:
   - Tell the maintainer. Answer the class's findings with that issue.
   - Still fix every P0. A class finding scored 6 or more is answered with the
     design issue only after the maintainer agrees (as #1366 was for #1346);
-    the record names the issue and where they agreed.
+    the record names the issue and where they agreed, and the script accepts
+    that from the seventh round on.
   - Findings outside the class follow their scores.
 - **Draft phase.** Stop after three consecutive completed reviews with no P0,
   no P1 and no finding scored 6 or more, or at the first completed review with
@@ -367,9 +368,11 @@ worth is computed and not argued (DEC-3297.1):
   4. Obtain a completed code review whose `Reviewed commit:` is the resulting
      head.
   - Findings follow the same rules and scores.
-  - After a P0 or P1, fix it and get another resulting-head review.
-  - Once a review has no P0 or P1, approve the run on that head. The draft and
-    ready three-review gates are not repeated.
+  - After a P0, a P1 or a finding scored 6 or more, address it under those
+    rules. If that moved the head, get another review of the resulting head.
+  - Once a review of the pushed head has no P0, no P1 and no finding scored 6
+    or more, approve the run on that head. The draft and ready three-review
+    gates are not repeated.
 - **Docs-only rebase** (DEC-2000.1): when every resolved conflict is in
   documentation and `git range-diff` shows the branch's own commits differ only
   in documentation:
