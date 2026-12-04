@@ -13,57 +13,73 @@ import review_round as rr  # noqa: E402
 
 SCRIPT = Path(__file__).with_name("review_round.py")
 HEAD = "a" * 40
+NO = dict(unreachable=False, second_condition=False, introduced=False, no_remedy=False)
 
 
-def finding(impact, priority="P2", **answers):
-    """A finding with its tier's evidence already given."""
-    made = {"title": f"an {impact} finding", "priority": priority, "impact": impact}
+def answers(impact, **yes):
+    """Every question answered, "no" unless said otherwise."""
+    return dict(NO, impact=impact, **yes)
+
+
+def finding(impact, priority="P2", **more):
+    """A finding with every answer and its tier's evidence already given."""
+    made = answers(impact)
+    made.update(title=f"an {impact} finding", priority=priority)
     made.update(fixed_in="abc1234", issue="#1", reason="SPEC 7.6 chose this")
-    made.update(answers)
+    made.update(more)
     return made
 
 
-def round_(*findings, reviewed=HEAD):
-    return {"reviewed": reviewed, "findings": list(findings)}
+def round_(*findings, reviewed=HEAD, phase="draft"):
+    return {"phase": phase, "reviewed": reviewed, "findings": list(findings)}
 
 
 def record(*rounds, head=HEAD):
     return {"head": head, "rounds": list(rounds)}
 
 
+def stops(*rounds, head=HEAD):
+    return rr.verdict(record(*rounds, head=head))[1]
+
+
 class Score(unittest.TestCase):
     def test_the_worked_findings_of_the_issue_score_as_it_says(self):
-        for answers, expected in (
+        for given, expected in (
             # Another writer between the baseline read and the transaction.
-            (dict(impact="A", second_condition=True, introduced=True), 9),
+            (answers("A", second_condition=True, introduced=True), 9),
             # A dropped unique index takes a survivor's place and the check passes.
-            (dict(impact="A", unreachable=True, introduced=True), 7),
+            (answers("A", unreachable=True, introduced=True), 7),
             # A rebuild refused though the order that shows is unchanged.
-            (dict(impact="B", unreachable=True, introduced=True), 5),
+            (answers("B", unreachable=True, introduced=True), 5),
             # A rehearsal scans every table with foreign keys four times.
-            (dict(impact="D1", introduced=True), 7),
+            (answers("D1", introduced=True), 7),
             # A gap in a newly written rule.
-            (dict(impact="C", introduced=True), 6),
+            (answers("C", introduced=True), 6),
             # Retiring a script nothing uses.
-            (dict(impact="E"), 2),
+            (answers("E"), 2),
         ):
-            self.assertEqual(rr.computed(answers), expected, answers)
+            self.assertEqual(rr.computed(given), expected, given)
 
     def test_performance_that_grows_with_the_data_is_fixed_and_a_fixed_cost_is_not(self):
-        self.assertEqual(rr.tier({"priority": "P2"}, rr.computed({"impact": "D1"})), "fix")
-        self.assertEqual(rr.tier({"priority": "P2"}, rr.computed({"impact": "D2"})), "issue")
+        self.assertEqual(rr.tier({"priority": "P2"}, rr.computed(answers("D1"))), "fix")
+        self.assertEqual(rr.tier({"priority": "P2"}, rr.computed(answers("D2"))), "issue")
 
     def test_the_score_stays_between_one_and_ten(self):
-        self.assertEqual(rr.computed(dict(impact="A", introduced=True, no_remedy=True)), 10)
-        self.assertEqual(rr.computed(dict(impact="E", unreachable=True, second_condition=True)), 1)
+        self.assertEqual(rr.computed(answers("A", introduced=True, no_remedy=True)), 10)
+        self.assertEqual(rr.computed(answers("E", unreachable=True, second_condition=True)), 1)
 
     def test_an_answer_the_table_has_no_row_for_is_refused(self):
-        with self.assertRaises(rr.Invalid):
-            rr.computed({"impact": "Z"})
-        with self.assertRaises(rr.Invalid):
-            rr.computed({})
-        with self.assertRaises(rr.Invalid):
-            rr.computed({"impact": "A", "introduced": "no"})
+        for bad in (answers("Z"), {}, answers("A", introduced="no"), None, "A"):
+            with self.assertRaises(rr.Invalid, msg=bad):
+                rr.computed(bad)
+
+    def test_a_question_left_out_is_not_a_no(self):
+        # Left out, `introduced` would turn a 6 to fix into a 5 to defer.
+        for question in rr.ADJUST:
+            given = answers("C", introduced=True)
+            del given[question]
+            with self.assertRaises(rr.Invalid, msg=question):
+                rr.computed(given)
 
     def test_a_p0_is_fixed_whatever_it_scores_and_a_p1_goes_by_its_score(self):
         self.assertEqual(rr.tier({"priority": "P0"}, 1), "fix")
@@ -76,20 +92,33 @@ class Score(unittest.TestCase):
 
 
 class Reviewer(unittest.TestCase):
-    def test_the_higher_of_the_two_scores_stands(self):
-        lower = finding("C", reviewer={"impact": "E"})
-        self.assertEqual(rr.score(lower), (5, None))
-        higher = finding("E", reviewer={"impact": "A"})
-        value, fault = rr.score(higher)
+    def test_the_higher_of_the_two_scores_stands_and_is_no_fault(self):
+        self.assertEqual(rr.score(finding("C", reviewer=answers("E")))[0], 5)
+        higher = finding("E", reviewer=answers("A"))
+        value, used = rr.score(higher)
         self.assertEqual(value, 9)
-        self.assertIn("no stated disagreement", fault)
+        self.assertIs(used, higher["reviewer"])
+        # Accepting it needs no dispute: the fixing commit completes the record.
+        self.assertEqual(rr.judged(round_(higher))[1], [])
+        self.assertIn("| A, the reviewer's | 9 | Fixed in `abc1234`. |", rr.table(round_(higher)))
+
+    def test_the_higher_score_asks_for_its_own_tiers_evidence(self):
+        higher = finding("E", reviewer=answers("A"), fixed_in="")
+        self.assertIn("scored 9 (fix) and names no fixing commit", rr.judged(round_(higher))[1][0])
 
     def test_a_stated_disagreement_lets_the_lower_score_stand_and_is_shown(self):
-        argued = finding("E", reviewer={"impact": "A"}, disagreement="no data is written here")
-        self.assertEqual(rr.score(argued), (2, None))
+        argued = finding("E", reviewer=answers("A"), disagreement="no data is written here")
+        self.assertEqual(rr.score(argued)[0], 2)
         self.assertIn("no data is written here", rr.table(round_(argued)))
-        blank = finding("E", reviewer={"impact": "A"}, disagreement="  ")
-        self.assertIsNotNone(rr.score(blank)[1])
+
+    def test_a_blank_or_null_disagreement_is_none(self):
+        for nothing in ("  ", None, 0, ["x"]):
+            unargued = finding("E", reviewer=answers("A"), disagreement=nothing)
+            self.assertEqual(rr.score(unargued)[0], 9, nothing)
+
+    def test_the_reviewers_answers_are_held_to_the_same_form(self):
+        partial = finding("E", reviewer={"impact": "A"})
+        self.assertIn("is not answered", rr.judged(round_(partial))[1][0])
 
 
 class Evidence(unittest.TestCase):
@@ -99,30 +128,51 @@ class Evidence(unittest.TestCase):
             ("D2", "issue", "names no issue"),
             ("E", "reason", "gives no reason"),
         ):
-            made = finding(impact)
-            self.assertEqual(rr.judged(round_(made))[1], [], impact)
-            made[field] = ""
-            faults = rr.judged(round_(made))[1]
-            self.assertEqual(len(faults), 1, faults)
-            self.assertIn(said, faults[0])
+            self.assertEqual(rr.judged(round_(finding(impact)))[1], [], impact)
+            # Null and a number are not evidence, though `str` would print them.
+            for nothing in ("", "  ", None, 0):
+                made = finding(impact)
+                made[field] = nothing
+                faults = rr.judged(round_(made))[1]
+                self.assertEqual(len(faults), 1, (impact, nothing, faults))
+                self.assertIn(said, faults[0])
 
     def test_evidence_of_another_tier_does_not_serve(self):
         made = finding("A")
         del made["fixed_in"]
         self.assertIn("names no fixing commit", rr.judged(round_(made))[1][0])
 
+    def test_a_priority_outside_p0_to_p3_is_refused(self):
+        for bad in (None, "?", "p1", 1):
+            made = finding("E", priority=bad)
+            self.assertIn("is not one of P0 to P3", rr.judged(round_(made))[1][0], bad)
+
+    def test_a_design_issue_answers_a_fix_only_with_the_maintainers_agreement(self):
+        classed = finding("B", fixed_in="", design_issue="#9", maintainer_agreed="PR comment 12")
+        self.assertEqual(rr.judged(round_(classed))[1], [])
+        self.assertIn("design issue #9; the maintainer agreed: PR comment 12", rr.table(round_(classed)))
+        # It still resets the count: the finding is one to fix.
+        self.assertFalse(rr.quiet(round_(classed), HEAD))
+        for field in ("design_issue", "maintainer_agreed"):
+            alone = dict(classed, **{field: None})
+            self.assertIn("names no fixing commit", rr.judged(round_(alone))[1][0], field)
+
+    def test_a_p0_is_never_answered_with_a_design_issue(self):
+        made = finding("E", "P0", fixed_in="", design_issue="#9", maintainer_agreed="PR comment 12")
+        self.assertIn("names no fixing commit", rr.judged(round_(made))[1][0])
+
 
 class Stop(unittest.TestCase):
     def test_three_quiet_reviews_of_the_head_stop_the_draft(self):
         quiet = round_(finding("D2"), finding("E"))
-        self.assertTrue(rr.may_stop(record(quiet, quiet, quiet))[0])
-        stop, why = rr.may_stop(record(quiet, quiet))
+        self.assertTrue(stops(quiet, quiet, quiet))
+        _, stop, why = rr.verdict(record(quiet, quiet))
         self.assertFalse(stop)
         self.assertIn("2 of 3", why)
 
     def test_one_review_with_no_findings_stops_it(self):
-        self.assertTrue(rr.may_stop(record(round_(finding("A")), round_()))[0])
-        self.assertFalse(rr.may_stop(record(round_(reviewed="b" * 40)))[0])
+        self.assertTrue(stops(round_(finding("A")), round_()))
+        self.assertFalse(stops(round_(reviewed="b" * 40)))
 
     def test_a_score_of_six_a_p1_or_another_commit_in_any_of_the_three_does_not(self):
         quiet = round_(finding("D2"))
@@ -132,19 +182,60 @@ class Stop(unittest.TestCase):
             round_(finding("D2"), reviewed="b" * 40),
         ):
             for rounds in ((loud, quiet, quiet), (quiet, loud, quiet), (quiet, quiet, loud)):
-                self.assertFalse(rr.may_stop(record(*rounds))[0], rounds)
+                self.assertFalse(stops(*rounds), rounds)
         # And it counts again from the round after.
-        loud = round_(finding("A"))
-        self.assertTrue(rr.may_stop(record(loud, quiet, quiet, quiet))[0])
+        self.assertTrue(stops(round_(finding("A")), quiet, quiet, quiet))
 
-    def test_a_round_with_a_fault_does_not_count(self):
-        faulty = finding("D2")
-        faulty["issue"] = ""
+    def test_a_fault_in_any_round_withholds_the_stop(self):
+        faulty = finding("A", fixed_in="")
         quiet = round_(finding("D2"))
-        self.assertFalse(rr.may_stop(record(quiet, quiet, round_(faulty)))[0])
+        self.assertFalse(stops(quiet, quiet, round_(faulty)))
+        # Even where a later review of the head found nothing.
+        _, stop, why = rr.verdict(record(round_(faulty), round_()))
+        self.assertFalse(stop)
+        self.assertEqual(why, "the record is incomplete")
 
     def test_no_review_is_not_a_reason_to_stop(self):
-        self.assertFalse(rr.may_stop(record())[0])
+        self.assertFalse(stops())
+
+    def test_a_round_that_names_nothing_is_not_a_review_with_no_findings(self):
+        # Two absent commits compare equal, and an absent list reads as empty.
+        for made in (
+            {"rounds": [{}]},
+            {"rounds": [{"phase": "draft"}]},
+            {"head": None, "rounds": [{"phase": "draft", "reviewed": None, "findings": []}]},
+            {"head": HEAD, "rounds": [{"phase": "draft", "reviewed": HEAD}]},
+            {"head": HEAD, "rounds": [{"phase": "draft", "reviewed": HEAD, "findings": None}]},
+            {"head": HEAD, "rounds": [{"reviewed": HEAD, "findings": []}]},
+            {"head": HEAD, "rounds": ["x"]},
+            {"head": HEAD, "rounds": "x"},
+        ):
+            self.assertFalse(rr.verdict(made)[1], made)
+
+    def test_a_round_names_its_commit_its_phase_and_its_findings(self):
+        for field, said in (
+            ("reviewed", "names no reviewed commit"),
+            ("phase", "is not one of draft, ready"),
+            ("findings", "gives no list of findings"),
+        ):
+            made = round_()
+            made[field] = None
+            self.assertEqual(len(rr.judged(made)[1]), 1, field)
+            self.assertIn(said, rr.judged(made)[1][0])
+
+    def test_the_ready_phase_counts_its_own_rounds_only(self):
+        quiet = round_(finding("D2"))
+        ready = round_(finding("D2"), phase="ready")
+        phase, stop, why = rr.verdict(record(quiet, quiet, quiet, ready))
+        self.assertEqual((phase, stop), ("ready", False))
+        self.assertIn("1 of 3 consecutive ready reviews", why)
+        self.assertTrue(stops(quiet, quiet, quiet, ready, ready, ready))
+        # A ready review with no findings qualifies at once.
+        self.assertTrue(stops(quiet, quiet, quiet, round_(phase="ready")))
+        # Back in draft after a ready finding, the draft count starts again.
+        loud = round_(finding("A"), phase="ready")
+        self.assertFalse(stops(quiet, quiet, quiet, loud, quiet, quiet))
+        self.assertTrue(stops(quiet, quiet, quiet, loud, quiet, quiet, quiet))
 
 
 class CommandLine(unittest.TestCase):
@@ -165,14 +256,27 @@ class CommandLine(unittest.TestCase):
         self.assertIn(f"**Reviewed commit:** {HEAD}", ran.stdout)
         self.assertIn("| 1 | P2 | one more query | D2 | 4 | Deferred: #1. |", ran.stdout)
         self.assertIn("Draft may stop: yes", ran.stdout)
+        ready = round_(phase="ready")
+        self.assertIn("Ready phase qualifies: yes", self.run_on(record(quiet, ready)).stdout)
 
     def test_an_incomplete_record_exits_two_and_names_the_fault(self):
-        made = finding("A")
-        made["fixed_in"] = ""
-        ran = self.run_on(record(round_(made)))
+        ran = self.run_on(record(round_(finding("A", fixed_in=""))))
         self.assertEqual(ran.returncode, 2)
         self.assertIn("round 1: an A finding: scored 9 (fix) and names no fixing commit", ran.stderr)
         self.assertIn("Draft may stop: no", ran.stdout)
+
+    def test_what_it_prints_never_says_yes_when_it_exits_two(self):
+        # stdout is what gets posted; it must not allow what stderr refuses.
+        for made in (
+            record(round_(finding("A", fixed_in="")), round_()),
+            {"rounds": [{}]},
+            {"rounds": [{"phase": "draft", "reviewed": None, "findings": []}]},
+            record(round_(finding("A", fixed_in=None))),
+        ):
+            ran = self.run_on(made)
+            self.assertEqual(ran.returncode, 2, made)
+            self.assertNotIn(": yes", ran.stdout, made)
+        self.assertIn("| 9 | INCOMPLETE: names no fixing commit. |", ran.stdout)
 
     def test_a_missing_or_unreadable_file_is_a_usage_error_not_a_verdict(self):
         ran = subprocess.run(
@@ -180,10 +284,13 @@ class CommandLine(unittest.TestCase):
             capture_output=True, text=True, check=False,
         )
         self.assertEqual(ran.returncode, 1)
-        self.assertNotIn("Draft may stop", ran.stdout)
+        self.assertNotIn("may stop", ran.stdout)
         self.assertEqual(
             subprocess.run([sys.executable, str(SCRIPT)], capture_output=True, check=False).returncode, 1
         )
+        listed = self.run_on(["not", "a", "record"])
+        self.assertEqual(listed.returncode, 1)
+        self.assertNotIn("may stop", listed.stdout)
 
 
 if __name__ == "__main__":
