@@ -729,18 +729,55 @@ pub async fn standing(
     Ok(out)
 }
 
+/// [`standing`]'s rule for a pinned routine: of `members`, each a routine's OID
+/// with the package that holds it, those this plan has removed. `changes` drop
+/// the package, the database no longer holds it, and no routine has the OID.
+/// A failed read is an error.
+pub async fn retired_routines(
+    conn: &mut Conn,
+    members: &[(i64, &str)],
+    changes: &ChangeSet,
+) -> Result<BTreeSet<i64>, DbError> {
+    let mut gone = BTreeSet::new();
+    let packages: BTreeSet<&str> = members.iter().map(|(_, package)| *package).collect();
+    for package in packages {
+        if drops(changes, package) && !installed(conn, package).await? {
+            let held = members.iter().filter(|(_, holder)| *holder == package);
+            gone.extend(held.map(|(oid, _)| *oid));
+        }
+    }
+    if gone.is_empty() {
+        return Ok(gone);
+    }
+    let asked: Vec<i64> = gone.iter().copied().collect();
+    let still = conn
+        .query(&format!(
+            "SELECT oid::pg_catalog.int8 AS oid FROM pg_catalog.pg_proc \
+             WHERE oid = ANY({})",
+            user_types::oid_array(&asked)
+        ))
+        .await?;
+    for row in &still {
+        let oid = row
+            .try_get::<i64>("oid")?
+            .ok_or_else(|| failed("a routine's OID is NULL".to_owned()))?;
+        gone.remove(&oid);
+    }
+    Ok(gone)
+}
+
 /// The package of a provided type's pin, when `changes` drop that package.
 fn dropped_with<'a>(pin: &'a TypePin, changes: &ChangeSet) -> Option<&'a str> {
     let package = pin.provider.as_ref()?.extension.as_str();
-    changes
-        .changes
-        .iter()
-        .any(|step| {
-            matches!(&step.change,
-                Change::Extension(ExtensionChange::DropExtension { name, .. })
-                    if name.raw() == package)
-        })
-        .then_some(package)
+    drops(changes, package).then_some(package)
+}
+
+fn drops(changes: &ChangeSet, package: &str) -> bool {
+    changes.changes.iter().any(|step| {
+        matches!(&step.change,
+            Change::Extension(ExtensionChange::DropExtension { name, .. })
+                if name.raw() == package)
+    })
 }
 
 /// Whether the database holds the package. A failed read is an error, never "no".

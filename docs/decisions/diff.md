@@ -11299,3 +11299,27 @@ spelling would mean whatever class happened to be installed on the target.
 
 Formats: none. A key already carries a schema-qualified class.
 
+
+<a id="dec-2448-11"></a>
+
+**DEC-2448.11. A routine pin goes with the package the plan drops (#2448 PR F).**
+
+A plan pins a routine a role short of a superuser can replace (DEC-319.1), and one only a review
+admits (DEC-2181.2). Both sets are read again after the statements, where a `DROP EXTENSION` of the
+same plan has taken its package's routines. Such a plan was refused: a drop alone when a member was
+pinned, and a recorded conversion that calls a reviewed member before the drop.
+
+**Rule.** A pin leaves a comparison only when all of these hold, and is compared otherwise:
+
+- the plan drops a package whose sealed manifest lists the routine;
+- the database no longer holds that package;
+- no routine has the pinned OID.
+
+A failed read is an error. The manifest spells argument types as `pg_identify_object_as_address`
+does; without the `pg_catalog.` prefix that is the spelling a pin is read in (compared on 16.15 and
+18.6 for every routine of the contrib packages tried). No format moves: the manifest and the pins are
+what the plan already seals.
+
+The type pin of a package's own domain records no package, so the skip of DEC-2448.9 does not reach
+it: a plan that drops the last column of `earthdistance`'s `earth` with the package is still refused
+after the statements. An enum or a composite of a package is pinned the same way, by reading.

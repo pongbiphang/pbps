@@ -642,6 +642,148 @@ fn removed_in_one_plan(f: &Fixture, removes: (&str, &str), packages: &[&str]) {
     succeeds(f.d.run(&["verify", "--db", f.target()]));
 }
 
+/// A role that owns none of the packages: a routine it owns is one a plan pins.
+fn stranger(f: &Fixture, server: &str, tag: &str) -> String {
+    let role = format!("pbps2448_{tag}_{}", std::process::id()).to_lowercase();
+    on_server(server, &format!("CREATE ROLE {role}"));
+    on_server(f.target(), &format!("GRANT USAGE ON SCHEMA ext TO {role}"));
+    role
+}
+
+fn without_pg_trgm(f: &Fixture) {
+    std::fs::remove_file(f.d.dir.join("schema/extensions/pg_trgm.yml")).unwrap();
+    succeeds(f.d.run(&["drop-extension", "pg_trgm", "--reason", "retire"]));
+}
+
+/// Applies the saved plan, then requires the package gone, an empty second plan
+/// and a clean verify.
+fn applied_without_pg_trgm(f: &Fixture, allow: &str) {
+    succeeds(f.apply(allow));
+    assert_eq!(
+        scalar(
+            f.target(),
+            "SELECT count(*) FROM pg_extension WHERE extname = 'pg_trgm'"
+        ),
+        0
+    );
+    // Through the environment: a pinned routine that stays needs its key.
+    no_changes(&succeeds(f.plan(&[])));
+    succeeds(f.d.run(&["verify", "--db", f.target()]));
+}
+
+/// A plan pins a package's routine that a role short of a superuser owns, and
+/// its own `DROP EXTENSION` takes it. The checks after the statements leave it
+/// out, and still hold it until then (DEC-2448.11).
+#[test]
+#[ignore = "needs live PostgreSQL 16 and 18"]
+fn a_package_is_dropped_with_the_pinned_routines_it_takes_with_it() {
+    on_each_server(|server, slug| {
+        let f = fixture_unselected(server, &format!("drop2448-pins-{slug}"));
+        adopted(&f, "", &["pg_trgm", "hstore"]);
+        let role = stranger(&f, server, &format!("pins_{slug}"));
+        // Argument types the manifest and the pin read spell differently.
+        let consistent = "ext.gtrgm_consistent(internal, text, smallint, oid, internal)";
+        on_server(
+            f.target(),
+            &format!(
+                "ALTER FUNCTION ext.similarity(text, text) OWNER TO {role}; \
+                 ALTER FUNCTION {consistent} OWNER TO {role}; \
+                 CREATE FUNCTION ext.outside() RETURNS integer LANGUAGE sql AS 'SELECT 1'; \
+                 ALTER FUNCTION ext.outside() OWNER TO {role}"
+            ),
+        );
+        without_pg_trgm(&f);
+        f.d.commit();
+        succeeds(f.plan(&[]));
+        let pinned = saved(&f).routine_pins.expect("routine pins").routines;
+        let pinned: Vec<&str> = pinned.values().map(|p| p.signature.as_str()).collect();
+        for name in ["ext.similarity(", "ext.gtrgm_consistent(", "ext.outside("] {
+            assert!(pinned.iter().any(|s| s.starts_with(name)), "{pinned:?}");
+        }
+        // Negative: while the package stands, and for a routine of no package,
+        // a change after approval is still refused.
+        for (change, back, named) in [
+            (
+                "ALTER FUNCTION ext.similarity(text, text) COST 7",
+                "ALTER FUNCTION ext.similarity(text, text) COST 1",
+                "ext.similarity",
+            ),
+            (
+                "ALTER FUNCTION ext.outside() COST 7",
+                "ALTER FUNCTION ext.outside() COST 100",
+                "ext.outside",
+            ),
+        ] {
+            on_server(f.target(), change);
+            let refused = f.apply("destructive,extension-code");
+            assert_eq!(code(&refused), 1, "{}", said(&refused));
+            let text = said(&refused);
+            assert!(
+                text.contains("pinned routines changed") && text.contains(named),
+                "{text}"
+            );
+            on_server(f.target(), back);
+        }
+        applied_without_pg_trgm(&f, "destructive,extension-code");
+    });
+}
+
+/// The same for a routine only a review admits: a recorded conversion calls it
+/// before the plan drops its package (DEC-2448.11).
+#[test]
+#[ignore = "needs live PostgreSQL 16 and 18"]
+fn a_package_is_dropped_with_the_reviewed_routine_its_conversion_calls() {
+    on_each_server(|server, slug| {
+        let f = fixture_unselected(server, &format!("drop2448-reviewed-{slug}"));
+        adopted(&f, DOCS, &["pg_trgm", "hstore"]);
+        let role = stranger(&f, server, &format!("reviewed_{slug}"));
+        on_server(
+            f.target(),
+            &format!("ALTER FUNCTION ext.similarity(text, text) OWNER TO {role}"),
+        );
+        let config = f.d.dir.join("pbps.yml");
+        let current = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(&config, format!("{current}pin_type_routines: true\n")).unwrap();
+        let table = table_file(&f);
+        let real = table.replace("body:\n    type: text", "body:\n    type: real");
+        assert_ne!(real, table, "{table}");
+        std::fs::write(table_path(&f), real).unwrap();
+        without_pg_trgm(&f);
+        succeeds(f.d.run(&[
+            "convert",
+            "app.docs.body",
+            "--using",
+            "ext.similarity(body, 'abc')",
+            "--from",
+            "text",
+        ]));
+        f.d.commit();
+        succeeds(f.plan(&[]));
+        let reviewed = saved(&f).type_routines;
+        assert_eq!(reviewed.len(), 1, "{reviewed:?}");
+        assert_eq!(reviewed[0].name, "similarity");
+        let allow = "destructive,extension-code,narrowing";
+
+        // Negative: replaced after approval, it is still refused.
+        on_server(
+            f.target(),
+            "ALTER FUNCTION ext.similarity(text, text) COST 7",
+        );
+        let refused = f.apply(allow);
+        assert_eq!(code(&refused), 1, "{}", said(&refused));
+        assert!(
+            said(&refused).contains("reviewed type routines changed"),
+            "{}",
+            said(&refused)
+        );
+        on_server(
+            f.target(),
+            "ALTER FUNCTION ext.similarity(text, text) COST 1",
+        );
+        applied_without_pg_trgm(&f, allow);
+    });
+}
+
 /// An exclusion constraint blocks the removal through its index: retired and
 /// dropped in the same plan, it goes first (DEC-2448.9).
 #[test]

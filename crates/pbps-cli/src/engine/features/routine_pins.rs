@@ -24,7 +24,7 @@ use std::collections::BTreeSet;
 use pbps_cli::resolver::server::PlanningDialect;
 use pbps_db::{Conn, DbError};
 use pbps_dialect::routines::Read;
-use pbps_model::TypeRoutine;
+use pbps_model::{ChangeSet, TypeRoutine};
 
 use super::Features;
 use crate::engine::apply_session::sqlite::refuse_if;
@@ -78,6 +78,18 @@ pub(crate) trait Feature<E: crate::emission::Engine + PlanningDialect> {
         at: Check<'_>,
     ) -> Result<Option<Read>, DbError>;
 
+    /// Of `members`, each a pinned routine's OID with the package whose sealed
+    /// manifest lists it, those a package drop of `changes` has removed
+    /// (DEC-2448.11). Required, for the reason of [`Self::selected_rows`]: an
+    /// engine that pins no routine answers that none is retired, so nothing is
+    /// left out of a comparison.
+    async fn retired_rows(
+        dialect: &E,
+        conn: &mut Conn,
+        members: &[(i64, &str)],
+        changes: &ChangeSet,
+    ) -> Result<BTreeSet<i64>, DbError>;
+
     /// Reads the potential path of every pinned type, including unchanged
     /// columns, as the roots of the routines a type's input would run. Required,
     /// for the reason of
@@ -115,6 +127,16 @@ pub(crate) async fn replaceable_rows<E: Features>(
     at: Check<'_>,
 ) -> Result<Option<Read>, DbError> {
     E::RoutinePins::replaceable_rows(dialect, conn, at).await
+}
+
+/// Dispatches [`Feature::retired_rows`] from a concrete `dialect` value.
+pub(crate) async fn retired_rows<E: Features>(
+    dialect: &E,
+    conn: &mut Conn,
+    members: &[(i64, &str)],
+    changes: &ChangeSet,
+) -> Result<BTreeSet<i64>, DbError> {
+    E::RoutinePins::retired_rows(dialect, conn, members, changes).await
 }
 
 /// Dispatches [`Feature::reviewed_input_roots`] from a concrete `dialect` value.
@@ -185,6 +207,16 @@ impl Feature<pbps_pg::Postgres> for Postgres {
         at: Check<'_>,
     ) -> Result<Option<Read>, DbError> {
         pbps_pg::pins::read(conn, at.within()).await.map(Some)
+    }
+
+    /// Asks the catalog which members the plan's package drops have removed.
+    async fn retired_rows(
+        _dialect: &pbps_pg::Postgres,
+        conn: &mut Conn,
+        members: &[(i64, &str)],
+        changes: &ChangeSet,
+    ) -> Result<BTreeSet<i64>, DbError> {
+        pbps_pg::type_refs::retired_routines(conn, members, changes).await
     }
 
     /// Reads the input roots of the plan's type pins, under the check's transaction owner.
@@ -261,6 +293,16 @@ impl Feature<pbps_mssql::Mssql> for Mssql {
         Ok(None)
     }
 
+    /// Answers that nothing is retired.
+    async fn retired_rows(
+        _dialect: &pbps_mssql::Mssql,
+        _conn: &mut Conn,
+        _members: &[(i64, &str)],
+        _changes: &ChangeSet,
+    ) -> Result<BTreeSet<i64>, DbError> {
+        Ok(BTreeSet::new())
+    }
+
     /// Answers no root, or refuses a plan that opts in or holds a type pin.
     async fn reviewed_input_roots(
         _dialect: &pbps_mssql::Mssql,
@@ -311,6 +353,17 @@ impl Feature<pbps_sqlite::dialect::Sqlite> for Sqlite {
         Ok(None)
     }
 
+    /// Answers that nothing is retired, once the connection is SQLite's.
+    async fn retired_rows(
+        _dialect: &pbps_sqlite::dialect::Sqlite,
+        conn: &mut Conn,
+        _members: &[(i64, &str)],
+        _changes: &ChangeSet,
+    ) -> Result<BTreeSet<i64>, DbError> {
+        let _ = sqlite_conn(conn)?;
+        Ok(BTreeSet::new())
+    }
+
     /// Refuses a plan that opts in or holds a type pin, and otherwise answers no root.
     async fn reviewed_input_roots(
         _dialect: &pbps_sqlite::dialect::Sqlite,
@@ -335,8 +388,8 @@ mod tests {
     use pbps_db::Driver;
     use pbps_dialect::Dialect as _;
     use pbps_model::{
-        ChangeSet, IdsFile, PlanBaseline, PlanOrigin, ProviderKind, ProviderPin, RoleName,
-        RoutinePins, SavedPlan, TypePin,
+        IdsFile, PlanBaseline, PlanOrigin, ProviderKind, ProviderPin, RoleName, RoutinePins,
+        SavedPlan, TypePin,
     };
 
     const MSSQL_SELECTED: &str =
