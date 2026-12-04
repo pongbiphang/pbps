@@ -798,6 +798,15 @@ fn the_search_budget_names_itself() {
     for text in ["wait on one another", "stopped after 256 candidates"] {
         assert!(message.contains(text), "{message}");
     }
+    // A long chain stops at the same budget: every settled candidate adds a
+    // chain's worth of children, and the queue keeps only what can be tried
+    // (#3293).
+    let long: Vec<&'static str> = (0..1000)
+        .map(|at| &*Box::leak(format!("w{at:04}").into_boxed_str()))
+        .collect();
+    let error =
+        finish(&chain_of_writers(&long, false), &long).expect_err("no order within the budget");
+    assert!(matches!(error, FinishError::Search(_, 256)), "{error}");
     // A space the search can finish ends in the first refusal alone: the value
     // write between the ends stands against the leg whatever else gives way.
     let few = ["a", "b", "c"];
@@ -925,14 +934,36 @@ fn the_shortest_cycle_does_not_decide_which_orders_give_way() {
     refused_circle(finish(&dialect(false), &["a", "b", "c", "d"]));
 }
 
+fn relaxation<'a>(
+    fixed: &'a Schedule,
+    edges: BTreeSet<Edge>,
+    legs: &'a BTreeSet<Edge>,
+    operations: &'a Operations,
+    effects: &'a [Effects],
+    baseline: &'a Baseline,
+    modules: &'a ModuleDeps,
+) -> Relaxation<'a> {
+    let inputs = Inputs {
+        edges,
+        legs,
+        operations: operations.as_slice(),
+        effects,
+        baseline,
+        modules,
+    };
+    Relaxation::new(fixed, inputs, Stage::Final)
+}
+
 #[test]
 fn the_kept_edge_assertion_sees_a_swapped_value_write() {
     let object = module("app.provider");
     let resource = Resource::Object(object.clone(), Incarnation::Final);
     let value = Resource::Column(object.clone());
     let operations = Operations::of_plan(&views(&["a", "b"]).changes, ModuleEdits::InPlace);
+    let fixed = Schedule::new(2);
+    let (baseline, modules, legs) = (Baseline::default(), ModuleDeps::new(), BTreeSet::new());
     // Both steps make the object; with `values` both also write its value.
-    let made = |values: bool| {
+    let effects = |values: bool| {
         let writer = || {
             let mut fx = stating([names(&object)]);
             fx.creates.push(resource.clone());
@@ -941,34 +972,49 @@ fn the_kept_edge_assertion_sees_a_swapped_value_write() {
             }
             fx
         };
-        let effects = [writer(), writer()];
-        let edges = graph(
+        [writer(), writer()]
+    };
+    let (plain, valued) = (effects(false), effects(true));
+    let edges = |effects: &[Effects]| {
+        graph(
             operations.as_slice(),
-            &effects,
-            &Baseline::default(),
-            &ModuleDeps::new(),
+            effects,
+            &baseline,
+            &modules,
             Checks::ALL,
         )
-        .edges;
-        let inputs = Inputs {
-            edges,
-            legs: &BTreeSet::new(),
-            operations: operations.as_slice(),
-            effects: &effects,
-            baseline: &Baseline::default(),
-            modules: &ModuleDeps::new(),
-        };
-        Relaxation::new(Schedule::new(2), inputs, Stage::Final)
+        .edges
     };
+    let plain_made = relaxation(
+        &fixed,
+        edges(&plain),
+        &legs,
+        &operations,
+        &plain,
+        &baseline,
+        &modules,
+    );
+    let valued_made = relaxation(
+        &fixed,
+        edges(&valued),
+        &legs,
+        &operations,
+        &valued,
+        &baseline,
+        &modules,
+    );
     let given_up = Candidate {
         pairs: [(resource.clone(), 0, 1)].into(),
         ..Default::default()
     };
-    assert!(made(false).keeps(&given_up, &[1, 0]));
-    assert!(!made(true).keeps(&given_up, &[1, 0]));
-    assert!(made(true).keeps(&given_up, &[0, 1]));
+    let keeps = |relaxation: &Relaxation<'_>, candidate: &Candidate, sequence: &[usize]| {
+        relaxation.keeps(&relaxation.edges_of(candidate), sequence)
+    };
+    assert!(keeps(&plain_made, &given_up, &[1, 0]));
+    assert!(!keeps(&valued_made, &given_up, &[1, 0]));
+    assert!(keeps(&valued_made, &given_up, &[0, 1]));
     // Nothing given up, every edge is held.
-    assert!(!made(false).keeps(&Candidate::default(), &[1, 0]));
+    assert!(!keeps(&plain_made, &Candidate::default(), &[1, 0]));
 }
 
 #[test]
@@ -991,30 +1037,97 @@ fn a_step_the_refused_order_moved_is_not_chained_by_the_candidate() {
 
 #[test]
 fn the_queue_keeps_only_the_candidates_the_budget_can_still_try() {
-    let object = module("app.provider");
-    let pair = |before: usize, after: usize| Candidate {
-        pairs: [(
-            Resource::Object(object.clone(), Incarnation::Final),
-            before,
-            after,
-        )]
-        .into(),
+    let object = Resource::Object(module("app.provider"), Incarnation::Final);
+    let writers = |before: usize, after: usize| Change::Writers {
+        before,
+        after,
+        resources: vec![object.clone()],
+    };
+    // One change already made: the pin group led by 0 waits for step 2.
+    let parent = Candidate {
+        pins: [(0, 2)].into(),
         ..Default::default()
     };
-    let two = Candidate {
-        pairs: [(Resource::Object(object.clone(), Incarnation::Final), 0, 1)].into(),
-        pins: [(0, 2)].into(),
-    };
+    let with = |change: &Change| parent.with(change);
     let mut queue = Queue::default();
-    queue.extend(vec![two.clone(), pair(0, 1), pair(1, 2), pair(2, 3)], 2);
+    let changes = || {
+        vec![
+            writers(0, 1),
+            Change::Remover { pin: 0, other: 3 },
+            writers(1, 2),
+            writers(2, 3),
+        ]
+    };
+    queue.extend(&parent, changes(), 2);
     // The fewest changes first, then the order they came in.
     let kept: Vec<Candidate> = queue.waiting.values().cloned().collect();
-    assert_eq!(kept, [pair(0, 1), pair(1, 2)]);
-    // A dropped candidate is not remembered, so it can come back.
-    queue.extend(vec![pair(2, 3)], 3);
+    let expected = [
+        with(&Change::Remover { pin: 0, other: 3 }),
+        with(&writers(0, 1)),
+    ];
+    assert_eq!(kept, expected);
+    // The two that land past the last kept place are never built.
+    assert_eq!(queue.built, 2);
+    // A dropped candidate is not remembered, so it can come back; one kept is
+    // not built twice into the queue.
+    queue.extend(&parent, vec![writers(2, 3), writers(0, 1)], 3);
     assert_eq!(queue.waiting.len(), 3);
     // Room for everything drops nothing.
     let mut roomy = Queue::default();
-    roomy.extend(vec![two, pair(0, 1)], 10);
-    assert_eq!(roomy.waiting.len(), 2);
+    roomy.extend(&parent, changes(), 10);
+    assert_eq!((roomy.waiting.len(), roomy.built), (4, 4));
+}
+
+/// `a, b` write `app.left` and `b, c` write `app.right`, both named, and a leg
+/// puts `c` before `a`. Giving up either writer order opens that circle, yet
+/// the check needs both: `o` drops `app.first` and `app.second`, `c` makes the
+/// first again for `b`, and `b` makes the second again for `a`. Each made
+/// object also has a remover, so neither need is an edge. `d` and `e` make
+/// what `b` and `a` also need, which keeps the scheduler from running them
+/// early. `remade` says whether `c` makes the first object again.
+fn two_orders_one_need(remade: bool) -> Vec<(&'static str, Effects)> {
+    let left = module("app.left");
+    let right = module("app.right");
+    let first = module("app.first");
+    let second = module("app.second");
+    let held = |name: &str| module(name);
+    let made = version(&module("app.provider"), Incarnation::Final);
+    let object = |key: &ObjectKey| Resource::Object(key.clone(), Incarnation::Final);
+    let mut a = writes(&left, [names(&left), Lifetime::Needs(made.clone())]);
+    a.requires.extend([
+        Requirement::Exists(second.clone()),
+        Requirement::Exists(held("app.late_a")),
+    ]);
+    let mut b = writes(&left, []);
+    b.rewrites.push(object(&right));
+    b.creates.push(object(&second));
+    b.requires.extend([
+        Requirement::Exists(first.clone()),
+        Requirement::Exists(held("app.late_b")),
+    ]);
+    let mut c = writes(&right, [names(&right), Lifetime::Starts(made)]);
+    if remade {
+        c.creates.push(object(&first));
+    }
+    let maker = |name: &str| Effects {
+        creates: vec![object(&held(name))],
+        ..Default::default()
+    };
+    vec![
+        ("o", ends(&[&first, &second])),
+        ("a", a),
+        ("b", b),
+        ("c", c),
+        ("d", maker("app.late_b")),
+        ("e", maker("app.late_a")),
+    ]
+}
+
+#[test]
+fn a_candidate_that_settles_and_fails_the_check_is_expanded() {
+    let given = ["o", "a", "b", "c", "d", "e"];
+    let done = finish(&stated(two_orders_one_need(true)), &given);
+    assert_eq!(done.unwrap(), views(&["o", "c", "d", "b", "e", "a"]));
+    // With nothing making the first object again, no order runs.
+    finish(&stated(two_orders_one_need(false)), &given).expect_err("`b` never finds it");
 }

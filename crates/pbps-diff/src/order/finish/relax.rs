@@ -5,17 +5,18 @@
 //! some items changed; it is settled by the ordinary repair behind the same
 //! fences, and the unchanged final check judges what settles.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use pbps_model::module::ModuleDeps;
-use pbps_model::operation::{Effects, ObjectKey, Operation, OperationId, Resource};
+use pbps_model::operation::{Effects, ObjectKey, Operation, OperationId, Operations, Resource};
 
 use super::{
     Baseline, Checks, Fence, FinishError, PlanningPlan, Schedule, Source, Stage, assemble,
     constrains, repair,
 };
 use crate::order::edges::{Choices, graph_indexed};
-use crate::order::{Because, Edge, lifetime};
+use crate::order::{Because, Edge, Shadowed, lifetime};
 
 /// How many candidates are settled before the search gives up.
 const BUDGET: usize = 256;
@@ -31,17 +32,51 @@ struct Candidate {
     pins: BTreeMap<usize, usize>,
 }
 
+/// What the final check found, kept for a search the repair may need. It is
+/// moved out of the check, never copied, and the search is built from it only
+/// once the plain repair refuses a cycle: a plan that settles pays for
+/// nothing (#3293).
+#[derive(Debug)]
+pub(super) struct Seed {
+    pub(super) fixed: Schedule,
+    /// The graph's edges, without the legs.
+    pub(super) edges: BTreeSet<Edge>,
+    pub(super) operations: Operations,
+    pub(super) analysis: Shadowed,
+    pub(super) baseline: Baseline,
+    pub(super) stage: Stage,
+}
+
+impl Seed {
+    pub(super) fn relaxation<'a>(
+        &'a self,
+        legs: &'a BTreeSet<Edge>,
+        modules: &'a ModuleDeps,
+    ) -> Relaxation<'a> {
+        let inputs = Inputs {
+            edges: self.edges.union(legs).cloned().collect(),
+            legs,
+            operations: self.operations.as_slice(),
+            // The check read every step's effects, or it refused.
+            effects: self.analysis.effects_with_unread().0,
+            baseline: &self.baseline,
+            modules,
+        };
+        Relaxation::new(&self.fixed, inputs, self.stage)
+    }
+}
+
 /// What a candidate is made from.
 #[derive(Debug)]
-pub(super) struct Relaxation {
-    fixed: Schedule,
+pub(super) struct Relaxation<'a> {
+    fixed: &'a Schedule,
     /// The graph's edges and its lifetime legs.
     edges: BTreeSet<Edge>,
-    legs: BTreeSet<Edge>,
-    operations: Vec<Operation>,
-    effects: Vec<Effects>,
-    baseline: Baseline,
-    modules: ModuleDeps,
+    legs: &'a BTreeSet<Edge>,
+    operations: &'a [Operation],
+    effects: &'a [Effects],
+    baseline: &'a Baseline,
+    modules: &'a ModuleDeps,
     stage: Stage,
     items: lifetime::Relaxable,
     /// For each pin, the first pin with the same choices. Pins with the same
@@ -61,8 +96,8 @@ pub(super) struct Inputs<'a> {
     pub(super) modules: &'a ModuleDeps,
 }
 
-impl Relaxation {
-    pub(super) fn new(fixed: Schedule, inputs: Inputs<'_>, stage: Stage) -> Self {
+impl<'a> Relaxation<'a> {
+    pub(super) fn new(fixed: &'a Schedule, inputs: Inputs<'a>, stage: Stage) -> Self {
         let items = lifetime::relaxable(inputs.operations, inputs.effects, &inputs.edges);
         let mut first = BTreeMap::new();
         let leader = items
@@ -77,11 +112,11 @@ impl Relaxation {
         Self {
             fixed,
             edges: inputs.edges,
-            legs: inputs.legs.clone(),
-            operations: inputs.operations.to_vec(),
-            effects: inputs.effects.to_vec(),
-            baseline: inputs.baseline.clone(),
-            modules: inputs.modules.clone(),
+            legs: inputs.legs,
+            operations: inputs.operations,
+            effects: inputs.effects,
+            baseline: inputs.baseline,
+            modules: inputs.modules,
             stage,
             items,
             leader,
@@ -150,9 +185,9 @@ impl Relaxation {
     /// The candidate's graph. The builder derives every requirement's edges
     /// from the removers the candidate chose, so no rule of its is copied
     /// here (#3308). Only the by-id writer chain is the search's own.
-    fn edges_of(&self, candidate: &Candidate) -> BTreeSet<Edge> {
+    fn edges_of(&self, candidate: &Candidate) -> Cow<'_, BTreeSet<Edge>> {
         if candidate == &Candidate::default() {
-            return self.edges.clone();
+            return Cow::Borrowed(&self.edges);
         }
         let rechained = Self::rechained(candidate);
         let reordered = self.reordered(candidate);
@@ -172,10 +207,10 @@ impl Relaxation {
         let choices = Choices { answers, reordered };
         // The legs do not depend on the choices; they are the refused graph's.
         let graph = graph_indexed(
-            &self.operations,
-            &self.effects,
-            &self.baseline,
-            &self.modules,
+            self.operations,
+            self.effects,
+            self.baseline,
+            self.modules,
             Checks::ALL,
             &Ok(None),
             Some(&choices),
@@ -196,46 +231,45 @@ impl Relaxation {
                 });
             }
         }
-        edges
+        Cow::Owned(edges)
     }
 
-    fn schedule(&self, candidate: &Candidate) -> Schedule {
-        assemble(
-            self.fixed.clone(),
-            &self.edges_of(candidate),
-            &self.operations,
-            self.stage,
-        )
+    /// `edges` are the candidate's, from `edges_of`: one graph a candidate.
+    fn schedule(&self, edges: &BTreeSet<Edge>) -> Schedule {
+        assemble(self.fixed.clone(), edges, self.operations, self.stage)
     }
 
     /// Whether every edge of the candidate's graph, the pairs that bridge what
     /// it gave up among them, runs forward in `sequence`. The final check
     /// takes ids from positions, so it cannot see two value writes that
     /// changed places.
-    fn keeps(&self, candidate: &Candidate, sequence: &[usize]) -> bool {
+    fn keeps(&self, edges: &BTreeSet<Edge>, sequence: &[usize]) -> bool {
         let mut position = vec![0; sequence.len()];
         for (at, &from) in sequence.iter().enumerate() {
             position[from] = at;
         }
-        self.edges_of(candidate)
+        edges
             .iter()
-            .filter(|e| constrains(&self.operations, e, self.stage))
+            .filter(|e| constrains(self.operations, e, self.stage))
             .all(|e| position[e.before] < position[e.after])
     }
 
-    /// Every candidate one change away, in the order of the ids of the edge
-    /// each changes. A refused circle does not pick the items: the change a
-    /// valid order needs can lie off it, on a fact the check sees and the
-    /// circle does not (#3313).
-    fn children(&self, candidate: &Candidate) -> Vec<Candidate> {
+    /// Every change one step away from `candidate`, in the order of the ids
+    /// of the edge each changes. `edges` are the candidate's. A refused circle
+    /// does not pick the items: the change a valid order needs can lie off
+    /// it, on a fact the check sees and the circle does not (#3313).
+    ///
+    /// A change is described, not built: the queue builds a candidate only
+    /// when it can still be settled (#3293).
+    fn children(&self, candidate: &Candidate, edges: &BTreeSet<Edge>) -> Vec<Change> {
         let reordered = self.reordered(candidate);
         let id = |at: usize| self.operations[at].id();
-        let mut out: Vec<((OperationId, OperationId), Candidate)> = Vec::new();
+        let mut out: Vec<((OperationId, OperationId), Change)> = Vec::new();
         // The writer orders of one pair of steps give way together, as pins
         // with the same choices do: one alone leaves the others ordering the
         // same two steps, and their subsets would spend the budget.
         let mut between: BTreeMap<(usize, usize), Vec<Resource>> = BTreeMap::new();
-        for edge in self.edges_of(candidate) {
+        for edge in edges {
             if let Because::WriteWrite(resource) = &edge.because
                 && self.items.chains.contains_key(resource)
             {
@@ -246,11 +280,14 @@ impl Relaxation {
             }
         }
         for ((before, after), resources) in between {
-            let mut child = candidate.clone();
-            for resource in resources {
-                child.pairs.insert((resource, before, after));
-            }
-            out.push(((id(before), id(after)), child));
+            out.push((
+                (id(before), id(after)),
+                Change::Writers {
+                    before,
+                    after,
+                    resources,
+                },
+            ));
         }
         for (at, pin) in self.items.pins.iter().enumerate() {
             if self.leader[at] != at {
@@ -258,17 +295,66 @@ impl Relaxation {
             }
             let now = self.remover(candidate, &reordered, at);
             // Another remover takes its place. A requirement is never left
-            // with none.
+            // with none. It is stated explicitly: what an absent choice means
+            // depends on whether the object's removers are reordered.
             for &other in pin.eligible.iter().filter(|&&other| other != now) {
-                let mut child = candidate.clone();
-                // Stated explicitly: what an absent choice means depends on
-                // whether the object's removers are reordered.
-                child.pins.insert(at, other);
-                out.push(((id(now), id(pin.step)), child));
+                out.push(((id(now), id(pin.step)), Change::Remover { pin: at, other }));
             }
         }
         out.sort_by_key(|(ids, _)| *ids);
-        out.into_iter().map(|(_, child)| child).collect()
+        out.into_iter().map(|(_, change)| change).collect()
+    }
+}
+
+/// One change to a candidate.
+#[derive(Debug)]
+enum Change {
+    /// The writer orders between two steps give way.
+    Writers {
+        before: usize,
+        after: usize,
+        resources: Vec<Resource>,
+    },
+    /// The pin group led by `pin` waits for `other`.
+    Remover { pin: usize, other: usize },
+}
+
+impl Candidate {
+    /// A pair of steps is one change, however many resources order it.
+    fn changes(&self) -> usize {
+        let steps: BTreeSet<(usize, usize)> = self.pairs.iter().map(|&(_, b, a)| (b, a)).collect();
+        steps.len() + self.pins.len()
+    }
+
+    fn with(&self, change: &Change) -> Self {
+        let mut child = self.clone();
+        match change {
+            Change::Writers {
+                before,
+                after,
+                resources,
+            } => {
+                for resource in resources {
+                    child.pairs.insert((resource.clone(), *before, *after));
+                }
+            }
+            Change::Remover { pin, other } => {
+                child.pins.insert(*pin, *other);
+            }
+        }
+        child
+    }
+
+    /// How many changes `self.with(change)` makes, without building it.
+    fn changes_with(&self, change: &Change) -> usize {
+        let grows = match change {
+            Change::Writers { before, after, .. } => !self
+                .pairs
+                .iter()
+                .any(|&(_, b, a)| (b, a) == (*before, *after)),
+            Change::Remover { pin, .. } => !self.pins.contains_key(pin),
+        };
+        self.changes() + usize::from(grows)
     }
 }
 
@@ -279,27 +365,38 @@ struct Queue {
     seen: BTreeSet<Candidate>,
     waiting: BTreeMap<(usize, usize), Candidate>,
     found: usize,
+    /// How many candidates were ever built, for the test of the bound.
+    built: usize,
 }
 
 impl Queue {
-    /// Adds the candidates not seen before, then keeps only as many as can
+    /// Adds `parent`'s children not seen before, keeping only as many as can
     /// still be settled: the rest come after them in the order and would
-    /// never be tried, so holding them only costs memory (#3293).
-    fn extend(&mut self, candidates: Vec<Candidate>, room: usize) {
-        for candidate in candidates {
-            if self.seen.insert(candidate.clone()) {
-                // A pair of steps is one change, however many resources
-                // order it.
-                let steps: BTreeSet<(usize, usize)> =
-                    candidate.pairs.iter().map(|&(_, b, a)| (b, a)).collect();
-                let changes = steps.len() + candidate.pins.len();
-                self.found += 1;
-                self.waiting.insert((changes, self.found), candidate);
+    /// never be tried. A child that would land past the last kept place is
+    /// never built, so one expansion holds at most `room` candidates, however
+    /// many changes it describes (#3293).
+    fn extend(&mut self, parent: &Candidate, changes: Vec<Change>, room: usize) {
+        for change in changes {
+            let place = (parent.changes_with(&change), self.found + 1);
+            let full = self.waiting.len() >= room;
+            if full
+                && self
+                    .waiting
+                    .last_key_value()
+                    .is_none_or(|(last, _)| place > *last)
+            {
+                continue;
             }
-        }
-        while self.waiting.len() > room {
-            if let Some((_, dropped)) = self.waiting.pop_last() {
-                self.seen.remove(&dropped);
+            let child = parent.with(&change);
+            self.built += 1;
+            if self.seen.insert(child.clone()) {
+                self.found += 1;
+                self.waiting.insert(place, child);
+            }
+            while self.waiting.len() > room {
+                if let Some((_, dropped)) = self.waiting.pop_last() {
+                    self.seen.remove(&dropped);
+                }
             }
         }
     }
@@ -316,7 +413,7 @@ impl Queue {
 /// justifies kept refusing valid plans or relaxing others (#3303).
 pub(super) fn search<S: Clone>(
     refused: repair::Refused,
-    relaxation: Option<Relaxation>,
+    relaxation: Option<Relaxation<'_>>,
     plan: &PlanningPlan<S>,
     original: &Schedule,
     fences: &[Fence],
@@ -328,35 +425,38 @@ pub(super) fn search<S: Clone>(
         return Err(error);
     };
     let mut queue = Queue::default();
-    queue.seen.insert(Candidate::default());
+    let root = Candidate::default();
+    queue.seen.insert(root.clone());
     // One more than the budget, so that a queue left over says the budget,
     // not the space, ran out.
-    queue.extend(relaxation.children(&Candidate::default()), BUDGET + 1);
+    queue.extend(
+        &root,
+        relaxation.children(&root, &relaxation.edges_of(&root)),
+        BUDGET + 1,
+    );
     let mut settled_candidates = 0;
     while let Some((_, candidate)) = queue.waiting.pop_first() {
         if settled_candidates == BUDGET {
             return Err(FinishError::Search(Box::new(error), BUDGET));
         }
         settled_candidates += 1;
-        let schedule = relaxation.schedule(&candidate);
-        match repair::apply(&schedule, plan, fences, legs, original) {
-            Ok(settled) => {
-                if relaxation.keeps(&candidate, &settled.sequence)
-                    && let Ok(done) = certify(settled.changes)
-                {
-                    return Ok(done);
-                }
-            }
-            // Every item is a child, not only the circle's: the circle shows
-            // what is refused now, not what the check will refuse after it
-            // gives way (#3313). A candidate that settles and fails the check
-            // ends its branch; a further change it would need is a child of
-            // the refused candidate that makes it alone.
-            Err(_) => {
-                let room = BUDGET + 1 - settled_candidates;
-                queue.extend(relaxation.children(&candidate), room);
-            }
+        // One graph a candidate, for its schedule, its assertion and its
+        // children.
+        let edges = relaxation.edges_of(&candidate);
+        let schedule = relaxation.schedule(&edges);
+        if let Ok(settled) = repair::apply(&schedule, plan, fences, legs, original)
+            && relaxation.keeps(&edges, &settled.sequence)
+            && let Ok(done) = certify(settled.changes)
+        {
+            return Ok(done);
         }
+        // Every item is a child, not only the circle's: the circle shows what
+        // is refused now, not what the check will refuse after it gives way
+        // (#3313). A candidate that settles and fails the check is expanded
+        // too: one change can open the cycle while the check needs a second
+        // (#3293).
+        let room = BUDGET + 1 - settled_candidates;
+        queue.extend(&candidate, relaxation.children(&candidate, &edges), room);
     }
     Err(error)
 }

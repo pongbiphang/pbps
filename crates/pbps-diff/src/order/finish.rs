@@ -368,7 +368,15 @@ fn settle<S: Clone>(
     match repair::apply(&schedule, &plan, fences, &legs, &schedule) {
         Ok(settled) => certify(settled.changes),
         Err(refused) => relax::search(
-            *refused, relaxation, &plan, &schedule, fences, &legs, certify,
+            *refused,
+            relaxation
+                .as_ref()
+                .map(|seed| seed.relaxation(&legs, inputs.modules)),
+            &plan,
+            &schedule,
+            fences,
+            &legs,
+            certify,
         ),
     }
 }
@@ -379,7 +387,7 @@ pub(super) struct Repairable {
     schedule: Schedule,
     legs: BTreeSet<Edge>,
     /// `None` where no order may be relaxed.
-    relaxation: Option<relax::Relaxation>,
+    relaxation: Option<relax::Seed>,
 }
 
 /// The final schedule: `fixed` holds what no effect edge states, and a relaxed
@@ -597,17 +605,15 @@ pub(super) fn check<S>(
             (fixed, None)
         };
         let schedule = assemble(fixed, graph.edges.iter().chain(&graph.hints), ops, stage);
-        let relaxation = kept.map(|fixed| {
-            // Owned only here: a plan the search cannot open copies nothing.
-            let inputs = relax::Inputs {
-                edges: graph.edges.union(&graph.hints).cloned().collect(),
-                legs: &graph.hints,
-                operations: ops,
-                effects,
-                baseline: &baseline,
-                modules: inputs.modules,
-            };
-            relax::Relaxation::new(fixed, inputs, stage)
+        // Moved, not copied: the search is built from it only if the repair
+        // refuses a cycle (#3293).
+        let relaxation = kept.map(|fixed| relax::Seed {
+            fixed,
+            edges: graph.edges,
+            operations,
+            analysis,
+            baseline,
+            stage,
         });
         return Ok(Some(Repairable {
             schedule,
