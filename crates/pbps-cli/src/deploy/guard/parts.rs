@@ -468,6 +468,13 @@ impl<'a> PartChanges<'a> {
     ) {
         let parts = self.0.get(name);
         for slot in Slot::all(was).intersection(&Slot::all(now)) {
+            // Every table has a primary-key slot, with or without a key, and a read
+            // holds no partition's clone: a key an attach takes as one, or a detach
+            // returns, is on one side only. Its comment was not read on the other,
+            // which is not a comment that is gone or new.
+            if slot.read(was).is_none() || slot.read(now).is_none() {
+                continue;
+            }
             let made_again = parts
                 .and_then(|parts| parts.effects.get(slot))
                 .is_some_and(|effect| effect.after.is_some());

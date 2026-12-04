@@ -1558,3 +1558,124 @@ fn a_commented_own_check_is_kept_and_guarded_through_an_attach_and_a_detach() {
         succeeds(d.run(&["verify", "--db", connection]));
     });
 }
+
+/// A table whose commented primary key an attach takes as the parent's clone, and gets back at
+/// the detach (#2729). A partition's read holds no clone, so neither move is another session's
+/// edit of the comment: both apply, ordinary and `--staged`, and the key keeps it. So do a
+/// detach that declares the comment as none and one that declares its text; the latter is a
+/// statement more, so ordinary only. Negative: in a plan that moves nothing, the same key's
+/// comment edited by another session is refused.
+#[test]
+#[ignore = "needs PostgreSQL 18 and 16; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
+fn a_commented_primary_key_does_not_refuse_an_attach_or_a_detach() {
+    let _ = server();
+    servers(|url| {
+        for staged in [false, true] {
+            let own = OwnDatabase::new(url, "comments-move-key");
+            let connection = own.connection();
+            on_server(
+                connection,
+                "CREATE SCHEMA app; \
+                 CREATE TABLE app.p (id integer NOT NULL, CONSTRAINT p_pk PRIMARY KEY (id)) \
+                   PARTITION BY RANGE (id); \
+                 CREATE TABLE app.p1 PARTITION OF app.p FOR VALUES FROM (0) TO (10); \
+                 CREATE TABLE app.t (id integer NOT NULL, CONSTRAINT t_pk PRIMARY KEY (id)); \
+                 COMMENT ON CONSTRAINT t_pk ON app.t IS 'the key'",
+            );
+            let d = adopted(connection, "comments-move-key");
+            let files = Ordinary::of(&d);
+            assert!(
+                files.table.contains("description: the key"),
+                "{}",
+                files.table
+            );
+            let apply = |name: &str| {
+                succeeds(d.run(&["plan"]));
+                d.commit();
+                let path = d.dir.join(name);
+                let mut plan = vec!["plan", "--db", connection, "--out", path.to_str().unwrap()];
+                let mut extra = MOVE.to_vec();
+                if staged {
+                    plan.push("--staged");
+                    extra.push("--staged");
+                }
+                succeeds(d.run(&plan));
+                succeeds(approved_apply(&d, connection, &path, &extra));
+            };
+            let settled = || {
+                assert!(constraint_comment(connection, "app.t", "t_pk", "the key"));
+                no_changes(&d, connection);
+            };
+            let attach = |name: &str| {
+                std::fs::remove_file(schema_file(&d, "app.t.yml")).unwrap();
+                let parent = format!(
+                    "{}\n  t:\n    from: [10]\n    to: [20]\n",
+                    files.parent.trim_end()
+                );
+                std::fs::write(schema_file(&d, "app.p.yml"), parent).unwrap();
+                apply(name);
+                assert!(is_inherited(connection, "app.t"));
+            };
+            let detach = |name: &str, table: &str| {
+                std::fs::write(schema_file(&d, "app.p.yml"), &files.parent).unwrap();
+                std::fs::write(schema_file(&d, "app.t.yml"), table).unwrap();
+                apply(name);
+                assert!(!is_inherited(connection, "app.t"));
+            };
+            let line = "  description: the key\n";
+            let undeclared = files.table.replace(line, "");
+            assert_ne!(undeclared, files.table);
+            attach("attach.json");
+            settled();
+            detach("detach.json", &undeclared);
+            settled();
+            if !staged {
+                // Declared as none: the clone's text was unread, so the move is not refused
+                // over it. What the plans do about the comment it returns with is not this
+                // test's question.
+                attach("attach-again.json");
+                let none = files.table.replace(line, "  description: \"\"\n");
+                detach("detach-none.json", &none);
+                // Declared, the text is one more statement after the `DETACH`, which a
+                // staged plan has no room for.
+                attach("attach-third.json");
+                detach("detach-declared.json", &files.table);
+                settled();
+            }
+
+            // Negative: a plan that moves nothing keeps the key's comment.
+            std::fs::write(
+                schema_file(&d, "app.t.yml"),
+                read(&d, "app.t.yml") + "description: the table\n",
+            )
+            .unwrap();
+            succeeds(d.run(&["plan"]));
+            d.commit();
+            let (plan, _) = plan_sql(&d, connection);
+            on_server(
+                connection,
+                "CREATE FUNCTION public.pbps_concurrent_key() RETURNS event_trigger \
+                 LANGUAGE plpgsql AS $$ BEGIN \
+                   IF coalesce(current_setting('pbps.once', true), '') = '' THEN \
+                     PERFORM set_config('pbps.once', '1', true); \
+                     EXECUTE 'COMMENT ON CONSTRAINT t_pk ON app.t IS ''someone else'''; \
+                   END IF; END $$; \
+                 CREATE EVENT TRIGGER pbps_concurrent_key ON ddl_command_end \
+                 WHEN TAG IN ('COMMENT') EXECUTE FUNCTION public.pbps_concurrent_key()",
+            );
+            let refused = approved_apply(&d, connection, &plan, &[]);
+            on_server(
+                connection,
+                "DROP EVENT TRIGGER pbps_concurrent_key; \
+                 DROP FUNCTION public.pbps_concurrent_key()",
+            );
+            assert_ne!(code(&refused), 0, "{}", said(&refused));
+            assert!(
+                said(&refused).contains("primary key has a comment other than the one this plan"),
+                "{}",
+                said(&refused)
+            );
+            assert!(constraint_comment(connection, "app.t", "t_pk", "the key"));
+        }
+    });
+}

@@ -995,6 +995,7 @@
         "comments2729::constraint_comments_are_set_changed_cleared_and_written_again_after_a_replacement",
         "comments2729::an_approved_rebuild_keeps_the_declared_comments_of_its_constraints",
         "comments2729::a_commented_own_check_is_kept_and_guarded_through_an_attach_and_a_detach",
+        "comments2729::a_commented_primary_key_does_not_refuse_an_attach_or_a_detach",
         "comments2729::a_commented_own_index_does_not_refuse_an_attach_or_a_detach",
         "comments2729::another_sessions_comment_on_an_own_index_refuses_an_attach_and_a_detach",
         "comments2729::another_sessions_comment_on_the_table_refuses_an_attach_and_a_detach",
