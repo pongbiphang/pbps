@@ -2673,12 +2673,24 @@ newly written text for eight rounds more.
 *Why a table.* The handling agent gains from a low score, since the loop ends
 sooner and nothing is fixed, so it must not choose the number. Three things
 hold it: the answers are facts that can be shown wrong; the script, not the
-agent, computes the tier, refuses a record with a tier's evidence missing and
-says whether the draft may stop; and the reviewer answers the same questions
+agent, computes the tier, refuses a record with an answer or a tier's evidence
+missing and counts the reviews in a row that left nothing to fix; and the
+reviewer answers the same questions
 ("Review guidelines" in `AGENTS.md`), the higher score standing unless the
 agent writes which answer is wrong. Performance has two rows at the
 maintainer's word: a cost that grows with the data is fixed in the pull
 request, a fixed small one is not.
+
+*A scorer, not a referee.* The script first also said whether a phase might
+stop. Three review rounds of its own pull request then found seventeen things,
+and from the second round they were one class: each rule of the loop it
+learned (the two phases, their order, the design-issue answer of the
+seven-round rule, the single review after a rebase) showed the next one it did
+not know, and it grew from 198 lines to 314. The maintainer cut it back to
+what an agent could bend: the score, the tier, the evidence and the count.
+Which rounds belong to a phase and what the count means there stay in
+`AGENTS.md`, which already says them correctly. The cost is that no machine
+checks the stop itself.
 
 *Fewer issues.* Besides the third tier: an open issue that already covers a
 finding gets a comment, not a sibling; and a pull request's findings scored 4

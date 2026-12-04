@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
-"""Score review findings by a table, and say whether the phase may stop.
+"""Score review findings by a table, and count the reviews with nothing to fix.
 
 The agent that handles a review gains from a low score: the loop ends sooner and
 nothing is fixed. So it does not choose a number. It answers questions of fact
-about each finding, and this script turns the answers into the score, the tier
-and the stop verdict (DEC-3297.1). A wrong answer can be pointed at; a low
-number cannot.
+about each finding, and this script turns the answers into the score and the
+tier (DEC-3297.1). A wrong answer can be pointed at; a low number cannot.
 
-Input: a JSON file of every round so far.
+It is a scorer, not a referee. It does not know the phases of the review loop,
+their order, or how many quiet reviews each needs: AGENTS.md says that, and the
+agent reads the count printed here against it. Give it the rounds of the
+current phase only.
+
+Input: a JSON file.
 
     {"head": "<pushed head>",
-     "rounds": [{"phase": "draft|ready", "reviewed": "<commit>", "findings": [{
+     "rounds": [{"reviewed": "<commit>", "findings": [{
          "title": "...", "priority": "P0|P1|P2|P3",
          "impact": "A|B|C|D1|D2|E",
          "unreachable": false, "second_condition": false,
@@ -21,9 +25,9 @@ Input: a JSON file of every round so far.
          "design_issue": "#456", "maintainer_agreed": "where they said so"}]}]}
 
 Every answer is given: one left out is not a "no". Output: the last round's
-record table and the verdict for its phase. Exit 0 when the record is
-complete, 2 when it is not (each fault named, and the verdict is "no"), 1 on a
-usage error.
+record table, and the number of consecutive reviews of the pushed head, ending
+with the last, that left nothing to fix. Exit 0 when the record is complete, 2
+when it is not (each fault named, and no count is given), 1 on a usage error.
 """
 
 import json
@@ -45,11 +49,6 @@ PRIORITIES = ("P0", "P1", "P2", "P3")
 ALWAYS_FIXED = "P0"
 # A P1 resets the count whatever it scores; its tier is still the score's.
 RESETS = ("P0", "P1")
-STREAK = 3
-# The seven-round rule: from this round on a class of findings may be answered
-# with a design issue the maintainer agreed to.
-DESIGN_FROM = 7
-PHASES = {"draft": "Draft may stop", "ready": "Ready phase qualifies"}
 
 
 class Invalid(Exception):
@@ -116,8 +115,9 @@ def tier(finding, value):
 
 
 def deferred_to_design(finding):
-    """Whether a finding to fix is answered with a design issue instead, which
-    the seven-round rule allows once the maintainer agrees, and never for a P0."""
+    """Whether a finding to fix names a design issue and the maintainer's
+    agreement instead of a fixing commit. Whether the seven-round rule allows
+    that here is the maintainer's judgement, not the script's; a P0 never."""
     return (
         finding.get("priority") != ALWAYS_FIXED
         and text(finding.get("design_issue"))
@@ -133,14 +133,12 @@ EVIDENCE = {
 }
 
 
-def judged(round_, at=0):
-    """Each finding of round number `at` as (finding, score, tier, answers),
-    with the faults found in the round."""
+def judged(round_):
+    """Each finding of a round as (finding, score, tier, answers), with the
+    faults found in the round."""
     rows, faults = [], []
     if not isinstance(round_, dict):
         return rows, ["the round is not an object"]
-    if not among(round_.get("phase"), PHASES):
-        faults.append(f"phase {round_.get('phase')!r} is not one of {', '.join(PHASES)}")
     if not text(round_.get("reviewed")):
         faults.append("names no reviewed commit")
     findings = round_.get("findings")
@@ -162,23 +160,10 @@ def judged(round_, at=0):
             continue
         where = tier(finding, value)
         field, missing = EVIDENCE[where]
-        if not text(finding.get(field)):
-            if where != "fix" or not deferred_to_design(finding):
-                faults.append(f"{title}: scored {value} ({where}) and {missing}")
-            elif at < DESIGN_FROM:
-                faults.append(
-                    f"{title}: a design issue answers a finding to fix only from round {DESIGN_FROM} on"
-                )
+        if not text(finding.get(field)) and not (where == "fix" and deferred_to_design(finding)):
+            faults.append(f"{title}: scored {value} ({where}) and {missing}")
         rows.append((finding, value, where, answers))
     return rows, faults
-
-
-def blocking(round_, at):
-    """Whether a round found something that resets the count."""
-    return any(
-        where == "fix" or finding["priority"] in RESETS
-        for finding, _, where, _ in judged(round_, at)[0]
-    )
 
 
 def faults_of(record):
@@ -187,58 +172,36 @@ def faults_of(record):
     if not isinstance(rounds, list):
         # Absent is not empty: a misspelled key must not read as "no rounds yet".
         return ["the record gives no list of rounds"]
-    faults = []
-    for at, round_ in enumerate(rounds, 1):
-        faults += [f"round {at}: {fault}" for fault in judged(round_, at)[1]]
-        before = rounds[at - 2] if at > 1 else None
-        if (
-            isinstance(round_, dict) and round_.get("phase") == "ready"
-            and isinstance(before, dict) and before.get("phase") == "ready"
-            and blocking(before, at - 1)
-        ):
-            faults.append(
-                f"round {at}: a ready review follows a ready review that found something to "
-                "fix; the PR returns to draft first"
-            )
+    faults = [
+        f"round {at}: {fault}" for at, round_ in enumerate(rounds, 1) for fault in judged(round_)[1]
+    ]
     if not text(record.get("head")):
         faults.append("the record names no pushed head")
     return faults
 
 
-def quiet(round_, head, at=0):
-    """Whether a round counts toward stopping: on the head, nothing to fix."""
-    if not isinstance(round_, dict) or round_.get("reviewed") != head:
-        return False
-    return not judged(round_, at)[1] and not blocking(round_, at)
+def quiet(round_, head):
+    """Whether a round left nothing to fix: it reviewed the head, and holds no
+    P0, no P1 and no finding scored to be fixed."""
+    return round_["reviewed"] == head and not any(
+        where == "fix" or finding["priority"] in RESETS for finding, _, where, _ in judged(round_)[0]
+    )
 
 
-def verdict(record):
-    """The phase of the last round, whether it may stop, and why."""
-    head, rounds = record.get("head"), record.get("rounds")
-    last = rounds[-1] if isinstance(rounds, list) and rounds else None
-    known = isinstance(last, dict) and among(last.get("phase"), PHASES)
-    phase = last["phase"] if known else "draft"
-    if faults_of(record):
-        return phase, False, "the record is incomplete"
-    if last is None:
-        return phase, False, "no completed review"
-    if not last["findings"] and last["reviewed"] == head:
-        return phase, True, "the last review of the head has no findings"
-    # Only the rounds of this phase, back to where it began.
+def streak(record):
+    """How many reviews in a row, ending with the last, were quiet. Only for a
+    record with no fault."""
     counted = 0
-    for at in range(len(rounds), 0, -1):
-        if rounds[at - 1]["phase"] != phase or not quiet(rounds[at - 1], head, at):
+    for round_ in reversed(record["rounds"]):
+        if not quiet(round_, record["head"]):
             break
         counted += 1
-    why = f"consecutive {phase} reviews of the head with no P0, no P1 and nothing to fix"
-    if counted >= STREAK:
-        return phase, True, f"{STREAK} {why}"
-    return phase, False, f"{counted} of {STREAK} {why}"
+    return counted
 
 
-def table(round_, at=0):
+def table(round_):
     """The round's record, as the PR comment carries it."""
-    rows, _ = judged(round_, at)
+    rows, _ = judged(round_)
     lines = [
         f"**Reviewed commit:** {cell(round_.get('reviewed'))}",
         "",
@@ -257,7 +220,7 @@ def table(round_, at=0):
                 "issue": f"Deferred: {given}.",
                 "note": f"Not taken up: {given}",
             }[where]
-        elif where == "fix" and deferred_to_design(finding) and at >= DESIGN_FROM:
+        elif where == "fix" and deferred_to_design(finding):
             shown = (
                 f"Answered with the design issue {finding['design_issue']}; "
                 f"the maintainer agreed: {finding['maintainer_agreed']}"
@@ -299,10 +262,16 @@ def main(argv):
     rounds = record.get("rounds")
     faults = faults_of(record)
     if isinstance(rounds, list) and rounds and isinstance(rounds[-1], dict):
-        print(table(rounds[-1], len(rounds)))
+        print(table(rounds[-1]))
         print()
-    phase, stop, why = verdict(record)
-    print(f"{PHASES[phase]}: {'yes' if stop else 'no'} ({why}).")
+    if faults:
+        # No count from a record that cannot be trusted.
+        print("The record is incomplete: no count is given.")
+    else:
+        print(
+            "Consecutive reviews of the pushed head with no P0, no P1 and nothing to fix: "
+            f"{streak(record)}."
+        )
     for fault in faults:
         print(f"review_round: {fault}", file=sys.stderr)
     return 2 if faults else 0

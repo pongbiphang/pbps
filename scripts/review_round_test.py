@@ -30,16 +30,18 @@ def finding(impact, priority="P2", **more):
     return made
 
 
-def round_(*findings, reviewed=HEAD, phase="draft"):
-    return {"phase": phase, "reviewed": reviewed, "findings": list(findings)}
+def round_(*findings, reviewed=HEAD):
+    return {"reviewed": reviewed, "findings": list(findings)}
 
 
 def record(*rounds, head=HEAD):
     return {"head": head, "rounds": list(rounds)}
 
 
-def stops(*rounds, head=HEAD):
-    return rr.verdict(record(*rounds, head=head))[1]
+def quiet_run(*rounds, head=HEAD):
+    made = record(*rounds, head=head)
+    assert rr.faults_of(made) == [], rr.faults_of(made)
+    return rr.streak(made)
 
 
 class Score(unittest.TestCase):
@@ -149,132 +151,68 @@ class Evidence(unittest.TestCase):
 
     def test_a_design_issue_answers_a_fix_only_with_the_maintainers_agreement(self):
         classed = finding("B", fixed_in="", design_issue="#9", maintainer_agreed="PR comment 12")
-        self.assertEqual(rr.judged(round_(classed), 7)[1], [])
-        self.assertIn(
-            "design issue #9; the maintainer agreed: PR comment 12", rr.table(round_(classed), 7)
-        )
-        # It still resets the count: the finding is one to fix.
-        self.assertFalse(rr.quiet(round_(classed), HEAD, 7))
+        self.assertEqual(rr.judged(round_(classed))[1], [])
+        self.assertIn("design issue #9; the maintainer agreed: PR comment 12", rr.table(round_(classed)))
+        # It is still a finding to fix: the round is not a quiet one.
+        self.assertEqual(quiet_run(round_(classed)), 0)
         for field in ("design_issue", "maintainer_agreed"):
             alone = dict(classed, **{field: None})
-            self.assertIn("names no fixing commit", rr.judged(round_(alone), 7)[1][0], field)
-
-    def test_a_design_issue_answers_nothing_before_the_seventh_round(self):
-        classed = finding("B", fixed_in="", design_issue="#9", maintainer_agreed="PR comment 12")
-        for at in (1, 6):
-            self.assertIn("only from round 7 on", rr.judged(round_(classed), at)[1][0], at)
-            self.assertIn("INCOMPLETE", rr.table(round_(classed), at))
-        # So a first-round finding cannot be waved through and followed by a stop.
-        self.assertFalse(stops(round_(classed), round_()))
-        quiet = round_(finding("D2"))
-        self.assertTrue(stops(*[quiet] * 6, round_(classed), round_()))
+            self.assertIn("names no fixing commit", rr.judged(round_(alone))[1][0], field)
+            self.assertIn("INCOMPLETE", rr.table(round_(alone)))
 
     def test_a_p0_is_never_answered_with_a_design_issue(self):
         made = finding("E", "P0", fixed_in="", design_issue="#9", maintainer_agreed="PR comment 12")
-        self.assertIn("names no fixing commit", rr.judged(round_(made), 7)[1][0])
+        self.assertIn("names no fixing commit", rr.judged(round_(made))[1][0])
 
 
-class Stop(unittest.TestCase):
-    def test_three_quiet_reviews_of_the_head_stop_the_draft(self):
+class Count(unittest.TestCase):
+    def test_it_counts_the_quiet_reviews_of_the_head_back_from_the_last(self):
         quiet = round_(finding("D2"), finding("E"))
-        self.assertTrue(stops(quiet, quiet, quiet))
-        _, stop, why = rr.verdict(record(quiet, quiet))
-        self.assertFalse(stop)
-        self.assertIn("2 of 3", why)
+        self.assertEqual(quiet_run(), 0)
+        self.assertEqual(quiet_run(quiet), 1)
+        self.assertEqual(quiet_run(quiet, quiet, quiet), 3)
+        self.assertEqual(quiet_run(round_(finding("A")), quiet, quiet), 2)
+        self.assertEqual(quiet_run(round_(finding("A")), round_()), 1)
 
-    def test_one_review_with_no_findings_stops_it(self):
-        self.assertTrue(stops(round_(finding("A")), round_()))
-        self.assertFalse(stops(round_(reviewed="b" * 40)))
-
-    def test_a_score_of_six_a_p1_or_another_commit_in_any_of_the_three_does_not(self):
+    def test_a_score_of_six_a_p1_or_another_commit_ends_the_run(self):
         quiet = round_(finding("D2"))
         for loud in (
             round_(finding("C", introduced=True)),
             round_(finding("E", priority="P1")),
+            round_(finding("E", priority="P0")),
             round_(finding("D2"), reviewed="b" * 40),
+            round_(reviewed="b" * 40),
         ):
-            for rounds in ((loud, quiet, quiet), (quiet, loud, quiet), (quiet, quiet, loud)):
-                self.assertFalse(stops(*rounds), rounds)
-        # And it counts again from the round after.
-        self.assertTrue(stops(round_(finding("A")), quiet, quiet, quiet))
-
-    def test_a_fault_in_any_round_withholds_the_stop(self):
-        faulty = finding("A", fixed_in="")
-        quiet = round_(finding("D2"))
-        self.assertFalse(stops(quiet, quiet, round_(faulty)))
-        # Even where a later review of the head found nothing.
-        _, stop, why = rr.verdict(record(round_(faulty), round_()))
-        self.assertFalse(stop)
-        self.assertEqual(why, "the record is incomplete")
-
-    def test_no_review_is_not_a_reason_to_stop(self):
-        self.assertFalse(stops())
-
-    def test_a_round_that_names_nothing_is_not_a_review_with_no_findings(self):
-        # Two absent commits compare equal, and an absent list reads as empty.
-        for made in (
-            {"rounds": [{}]},
-            {"rounds": [{"phase": "draft"}]},
-            {"head": None, "rounds": [{"phase": "draft", "reviewed": None, "findings": []}]},
-            {"head": HEAD, "rounds": [{"phase": "draft", "reviewed": HEAD}]},
-            {"head": HEAD, "rounds": [{"phase": "draft", "reviewed": HEAD, "findings": None}]},
-            {"head": HEAD, "rounds": [{"reviewed": HEAD, "findings": []}]},
-            {"head": HEAD, "rounds": ["x"]},
-            {"head": HEAD, "rounds": "x"},
-        ):
-            self.assertFalse(rr.verdict(made)[1], made)
-
-    def test_a_round_names_its_commit_its_phase_and_its_findings(self):
-        for field, said in (
-            ("reviewed", "names no reviewed commit"),
-            ("phase", "is not one of draft, ready"),
-            ("findings", "gives no list of findings"),
-        ):
-            made = round_()
-            made[field] = None
-            self.assertEqual(len(rr.judged(made)[1]), 1, field)
-            self.assertIn(said, rr.judged(made)[1][0])
-
-    def test_a_ready_review_that_found_something_to_fix_sends_the_pr_back_to_draft(self):
-        quiet = round_(finding("D2"))
-        for loud in (finding("A"), finding("E", priority="P1")):
-            blocked = round_(loud, phase="ready")
-            # A clean ready review straight after it does not erase the draft pass.
-            made = record(quiet, quiet, quiet, blocked, round_(phase="ready"))
-            self.assertFalse(rr.verdict(made)[1], loud)
-            self.assertIn("returns to draft first", rr.faults_of(made)[0])
-            self.assertTrue(stops(quiet, quiet, quiet, blocked, round_(), round_(phase="ready")))
-        # A ready review with only deferred findings is followed by another.
-        mild = round_(finding("D2"), phase="ready")
-        self.assertEqual(rr.faults_of(record(quiet, mild, mild)), [])
+            self.assertEqual(quiet_run(quiet, quiet, loud), 0, loud)
+            self.assertEqual(quiet_run(quiet, loud, quiet), 1, loud)
+            self.assertEqual(quiet_run(loud, quiet, quiet), 2, loud)
 
     def test_a_record_without_a_list_of_rounds_is_incomplete_and_an_empty_one_is_not(self):
         for made in ({"head": HEAD}, {"head": HEAD, "round": []}, {"head": HEAD, "rounds": {}}):
             self.assertEqual(rr.faults_of(made), ["the record gives no list of rounds"], made)
         self.assertEqual(rr.faults_of(record()), [])
+        self.assertEqual(rr.faults_of({"rounds": []}), ["the record names no pushed head"])
+
+    def test_a_round_names_its_commit_and_its_findings(self):
+        for field, said in (
+            ("reviewed", "names no reviewed commit"),
+            ("findings", "gives no list of findings"),
+        ):
+            for nothing in (None, 0, ""):
+                made = dict(round_(), **{field: nothing})
+                self.assertEqual(len(rr.judged(made)[1]), 1, (field, nothing))
+                self.assertIn(said, rr.judged(made)[1][0])
+        absent = round_()
+        del absent["findings"]
+        self.assertIn("gives no list of findings", rr.judged(absent)[1][0])
+        self.assertEqual(rr.faults_of(record("x")), ["round 1: the round is not an object"])
 
     def test_a_value_of_the_wrong_type_is_a_fault_not_a_crash(self):
         for wrong in ([], {}, 1):
-            self.assertIn("is not one of", rr.judged(dict(round_(), phase=wrong))[1][0])
-            self.assertFalse(rr.verdict(record(dict(round_(), phase=wrong)))[1])
             self.assertIn("impact", rr.judged(round_(dict(finding("A"), impact=wrong)))[1][0])
             self.assertIn("priority", rr.judged(round_(finding("A", priority=wrong)))[1][0])
             unhashable = finding("A", reviewer=dict(answers("A"), impact=wrong))
             self.assertIn("impact", rr.judged(round_(unhashable))[1][0])
-
-    def test_the_ready_phase_counts_its_own_rounds_only(self):
-        quiet = round_(finding("D2"))
-        ready = round_(finding("D2"), phase="ready")
-        phase, stop, why = rr.verdict(record(quiet, quiet, quiet, ready))
-        self.assertEqual((phase, stop), ("ready", False))
-        self.assertIn("1 of 3 consecutive ready reviews", why)
-        self.assertTrue(stops(quiet, quiet, quiet, ready, ready, ready))
-        # A ready review with no findings qualifies at once.
-        self.assertTrue(stops(quiet, quiet, quiet, round_(phase="ready")))
-        # Back in draft after a ready finding, the draft count starts again.
-        loud = round_(finding("A"), phase="ready")
-        self.assertFalse(stops(quiet, quiet, quiet, loud, quiet, quiet))
-        self.assertTrue(stops(quiet, quiet, quiet, loud, quiet, quiet, quiet))
 
 
 class CommandLine(unittest.TestCase):
@@ -288,15 +226,20 @@ class CommandLine(unittest.TestCase):
         finally:
             Path(out.name).unlink()
 
-    def test_it_prints_the_record_and_the_verdict(self):
+    def test_it_prints_the_record_and_the_count(self):
         quiet = round_(finding("D2", title="one more query"))
-        ran = self.run_on(record(quiet, quiet, quiet))
+        ran = self.run_on(record(round_(finding("A")), quiet, quiet))
         self.assertEqual(ran.returncode, 0, ran.stderr)
         self.assertIn(f"**Reviewed commit:** {HEAD}", ran.stdout)
         self.assertIn("| 1 | P2 | one more query | D2 | 4 | Deferred: #1. |", ran.stdout)
-        self.assertIn("Draft may stop: yes", ran.stdout)
-        ready = round_(phase="ready")
-        self.assertIn("Ready phase qualifies: yes", self.run_on(record(quiet, ready)).stdout)
+        self.assertIn("with no P0, no P1 and nothing to fix: 2.", ran.stdout)
+        self.assertIn("nothing to fix: 0.", self.run_on(record()).stdout)
+
+    def test_it_is_a_scorer_and_gives_no_verdict_on_the_phase(self):
+        quiet = round_()
+        said = self.run_on(record(quiet, quiet, quiet)).stdout
+        for word in ("may stop", "qualifies", "yes", "draft", "ready"):
+            self.assertNotIn(word, said)
 
     def test_a_finding_that_cannot_be_scored_is_not_printed_as_no_findings(self):
         unanswered = finding("A")
@@ -312,45 +255,37 @@ class CommandLine(unittest.TestCase):
         row = rr.table(round_(made)).splitlines()[-1]
         self.assertEqual(row, "| 1 | P2 | A \\| B C | D2 | 4 | Deferred: #1 \\| #2. |")
 
-    def test_a_missing_list_of_rounds_or_a_wrong_type_exits_two_with_a_verdict(self):
-        for made in ({"head": HEAD}, record(dict(round_(), phase=[]))):
-            ran = self.run_on(made)
-            self.assertEqual(ran.returncode, 2, ran.stderr)
-            self.assertIn("Draft may stop: no (the record is incomplete).", ran.stdout)
-            self.assertNotIn("Traceback", ran.stderr)
-
-    def test_an_incomplete_record_exits_two_and_names_the_fault(self):
-        ran = self.run_on(record(round_(finding("A", fixed_in=""))))
-        self.assertEqual(ran.returncode, 2)
-        self.assertIn("round 1: an A finding: scored 9 (fix) and names no fixing commit", ran.stderr)
-        self.assertIn("Draft may stop: no", ran.stdout)
-
-    def test_what_it_prints_never_says_yes_when_it_exits_two(self):
-        # stdout is what gets posted; it must not allow what stderr refuses.
-        for made in (
-            record(round_(finding("A", fixed_in="")), round_()),
-            {"rounds": [{}]},
-            {"rounds": [{"phase": "draft", "reviewed": None, "findings": []}]},
-            record(round_(finding("A", fixed_in=None))),
+    def test_an_incomplete_record_exits_two_names_the_fault_and_gives_no_count(self):
+        for made, fault in (
+            (record(round_(finding("A", fixed_in=""))), "scored 9 (fix) and names no fixing commit"),
+            (record(round_(finding("A", fixed_in=None)), round_()), "names no fixing commit"),
+            ({"head": HEAD}, "the record gives no list of rounds"),
+            ({"rounds": [{}]}, "names no reviewed commit"),
+            (record(round_(dict(finding("A"), impact=[]))), "impact"),
         ):
             ran = self.run_on(made)
             self.assertEqual(ran.returncode, 2, made)
-            self.assertNotIn(": yes", ran.stdout, made)
-        self.assertIn("| 9 | INCOMPLETE: names no fixing commit. |", ran.stdout)
+            self.assertIn(fault, ran.stderr)
+            self.assertIn("The record is incomplete: no count is given.", ran.stdout)
+            self.assertNotIn("nothing to fix:", ran.stdout)
+            self.assertNotIn("Traceback", ran.stderr)
+        self.assertIn(
+            "| 9 | INCOMPLETE: names no fixing commit. |",
+            self.run_on(record(round_(finding("A", fixed_in=None)))).stdout,
+        )
 
-    def test_a_missing_or_unreadable_file_is_a_usage_error_not_a_verdict(self):
+    def test_a_missing_or_unreadable_file_is_a_usage_error_not_a_count(self):
         ran = subprocess.run(
             [sys.executable, str(SCRIPT), "/nonexistent/rounds.json"],
             capture_output=True, text=True, check=False,
         )
         self.assertEqual(ran.returncode, 1)
-        self.assertNotIn("may stop", ran.stdout)
+        self.assertEqual(ran.stdout, "")
         self.assertEqual(
             subprocess.run([sys.executable, str(SCRIPT)], capture_output=True, check=False).returncode, 1
         )
         listed = self.run_on(["not", "a", "record"])
-        self.assertEqual(listed.returncode, 1)
-        self.assertNotIn("may stop", listed.stdout)
+        self.assertEqual((listed.returncode, listed.stdout), (1, ""))
 
 
 if __name__ == "__main__":

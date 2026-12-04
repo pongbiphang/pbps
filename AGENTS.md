@@ -224,8 +224,11 @@ Read before changing things:
 - Triage your own findings the same way. Those scored below 6 never become
   extra scope on this PR.
 - **Post the script's output as the round's record**, one PR comment per
-  round. It refuses a record with an answer or a tier's evidence missing, and
-  it says whether the phase may stop. Do not declare a stop it has not given.
+  round. Give it the rounds of the current phase.
+  - It refuses a record with an answer or a tier's evidence missing.
+  - It prints how many reviews of the pushed head in a row left nothing to
+    fix. It is a scorer, not a referee: read that count against the phase
+    rules below, and do not claim a count it has not printed.
 - On each fixed thread, reply "Fixed in `<sha>`. <what changed>. <which test
   pins it>." and nothing else.
 - Resolve every thread you replied on, fixed or deferred alike.
@@ -238,8 +241,7 @@ Read before changing things:
   - Tell the maintainer. Answer the class's findings with that issue.
   - Still fix every P0. A class finding scored 6 or more is answered with the
     design issue only after the maintainer agrees (as #1366 was for #1346);
-    the record names the issue and where they agreed, and the script accepts
-    that from the seventh round on.
+    the record names the issue and where they agreed.
   - Findings outside the class follow their scores.
 - **Draft phase.** Stop after three consecutive completed reviews with no P0,
   no P1 and no finding scored 6 or more, or at the first completed review with
