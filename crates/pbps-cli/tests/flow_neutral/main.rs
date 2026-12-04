@@ -9,14 +9,24 @@
 mod demo;
 #[path = "../support/envelope_archives.rs"]
 mod envelope_archives;
+#[path = "../support/git_baselines.rs"]
+mod git_baselines;
+#[path = "../support/idtree.rs"]
+mod idtree;
+#[path = "../support/object_refs2469.rs"]
+mod object_refs2469;
+#[path = "../support/plan_outputs.rs"]
+mod plan_outputs;
 
 mod arguments;
+mod identity;
 mod output;
+mod project;
 mod saved_plans;
 
 use std::path::PathBuf;
 
-use demo::{Demo, code, stderr};
+use demo::{BIN, Demo, ONE_COLUMN, code, stderr, stdout};
 
 /// A plan builder for the explain tests: two changes, three risk classes, one
 /// table — enough that a summary and a grouped risk list have something to say.
