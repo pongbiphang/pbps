@@ -21,10 +21,10 @@ Input: a JSON file.
          "introduced": true, "no_remedy": false,
          "reviewer": {"impact": "...", ...},      # the reviewer's answers
          "disagreement": "which answer is wrong, and why",
-         "fixed_in": "<commit>", "issue": "#123", "reason": "...",
+         "fixed_in": "<commit, 7 to 40 hex digits>", "issue": "#123", "reason": "...",
          "design_issue": "#456", "maintainer_agreed": "where they said so"}]}]}
 
-Every answer is given: one left out is not a "no". Output: the last round's
+Every answer and a title are given: an answer left out is not a "no". Output: the last round's
 record table, and the number of consecutive reviews of the pushed head, ending
 with the last, that left nothing to fix. Exit 0 when the record is complete, 2
 when it is not (each fault named, and no count is given), 1 on a usage error.
@@ -127,16 +127,28 @@ def deferred_to_design(finding):
     that here is the maintainer's judgement, not the script's; a P0 never."""
     return (
         finding.get("priority") != ALWAYS_FIXED
-        and text(finding.get("design_issue"))
+        and numbered(finding.get("design_issue"))
         and text(finding.get("maintainer_agreed"))
     )
 
 
-# What each tier has to show before the round is complete.
+def abbreviated(value):
+    """A commit as a reply names it: seven or more hex digits, not a word."""
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{7,40}", value) is not None
+
+
+def numbered(value):
+    """An issue by its number, as `#123`: `TODO` names none."""
+    return isinstance(value, str) and re.fullmatch(r"#[1-9][0-9]*", value) is not None
+
+
+# What each tier has to show before the round is complete, and its form. The
+# script cannot know that a commit fixes the finding; it can refuse a
+# placeholder where the reference belongs.
 EVIDENCE = {
-    "fix": ("fixed_in", "names no fixing commit"),
-    "issue": ("issue", "names no issue"),
-    "note": ("reason", "gives no reason"),
+    "fix": ("fixed_in", "names no fixing commit", abbreviated),
+    "issue": ("issue", "names no issue by its number", numbered),
+    "note": ("reason", "gives no reason", text),
 }
 
 
@@ -157,6 +169,10 @@ def judged(round_):
             faults.append("a finding is not an object")
             continue
         title = finding.get("title") if text(finding.get("title")) else "(untitled)"
+        if not text(finding.get("title")):
+            # A disposition must be tied to the finding it disposes of.
+            faults.append("a finding has no title")
+            continue
         if not among(finding.get("priority"), PRIORITIES):
             faults.append(f"{title}: priority {finding.get('priority')!r} is not one of P0 to P3")
             continue
@@ -166,8 +182,8 @@ def judged(round_):
             faults.append(f"{title}: {error}")
             continue
         where = tier(finding, value)
-        field, missing = EVIDENCE[where]
-        if not text(finding.get(field)) and not (where == "fix" and deferred_to_design(finding)):
+        field, missing, formed = EVIDENCE[where]
+        if not formed(finding.get(field)) and not (where == "fix" and deferred_to_design(finding)):
             faults.append(f"{title}: scored {value} ({where}) and {missing}")
         rows.append((finding, value, where, answers))
     return rows, faults
@@ -219,9 +235,9 @@ def table(round_):
         said = [answers["impact"]] + [q.replace("_", " ") for q in ADJUST if answers[q]]
         if answers is not finding:
             said.append("the reviewer's")
-        field, missing = EVIDENCE[where]
+        field, missing, formed = EVIDENCE[where]
         given = finding.get(field)
-        if text(given):
+        if formed(given):
             shown = {
                 "fix": f"Fixed in `{given}`.",
                 "issue": f"Deferred: {given}.",
@@ -238,9 +254,8 @@ def table(round_):
             finding.get("disagreement")
         ):
             shown += f" Against the reviewer's answers: {finding['disagreement']}"
-        title = finding.get("title") if text(finding.get("title")) else "(untitled)"
         lines.append(
-            f"| {row} | {finding['priority']} | {cell(title)} | {', '.join(said)} | {value} "
+            f"| {row} | {finding['priority']} | {cell(finding['title'])} | {', '.join(said)} | {value} "
             f"| {cell(shown)} |"
         )
     findings = round_.get("findings")

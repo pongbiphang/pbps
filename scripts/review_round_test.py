@@ -127,7 +127,7 @@ class Evidence(unittest.TestCase):
     def test_each_tier_is_refused_without_its_own_evidence(self):
         for impact, field, said in (
             ("A", "fixed_in", "names no fixing commit"),
-            ("D2", "issue", "names no issue"),
+            ("D2", "issue", "names no issue by its number"),
             ("E", "reason", "gives no reason"),
         ):
             self.assertEqual(rr.judged(round_(finding(impact)))[1], [], impact)
@@ -138,6 +138,29 @@ class Evidence(unittest.TestCase):
                 faults = rr.judged(round_(made))[1]
                 self.assertEqual(len(faults), 1, (impact, nothing, faults))
                 self.assertIn(said, faults[0])
+
+    def test_a_placeholder_is_not_a_reference(self):
+        for field, impact, placeholders in (
+            ("fixed_in", "A", ("pending", "TODO", "abc12", "HEAD", "the next commit", "#12")),
+            ("issue", "D2", ("TODO", "pending", "12", "#", "#0", "an issue", "abc1234")),
+        ):
+            for placeholder in placeholders:
+                made = finding(impact, **{field: placeholder})
+                self.assertEqual(len(rr.judged(round_(made))[1]), 1, (field, placeholder))
+                self.assertIn("INCOMPLETE", rr.table(round_(made)))
+        self.assertEqual(rr.judged(round_(finding("A", fixed_in="a" * 40)))[1], [])
+        # A P0 with a placeholder is not fixed, and a design issue is a number too.
+        self.assertNotEqual(rr.judged(round_(finding("E", "P0", fixed_in="pending")))[1], [])
+        loose = finding("B", fixed_in="", design_issue="soon", maintainer_agreed="PR comment 12")
+        self.assertIn("names no fixing commit", rr.judged(round_(loose))[1][0])
+
+    def test_a_finding_without_a_title_is_refused(self):
+        for nothing in ("", "  ", None, 3):
+            faults = rr.judged(round_(finding("E", title=nothing), finding("E", title=nothing)))[1]
+            self.assertEqual(faults, ["a finding has no title"] * 2, nothing)
+        untitled = finding("E")
+        del untitled["title"]
+        self.assertEqual(rr.judged(round_(untitled))[1], ["a finding has no title"])
 
     def test_evidence_of_another_tier_does_not_serve(self):
         made = finding("A")
@@ -260,9 +283,9 @@ class CommandLine(unittest.TestCase):
         self.assertIn("No findings.", self.run_on(record(round_())).stdout)
 
     def test_free_text_cannot_shift_or_split_the_row(self):
-        made = finding("D2", title="A | B\nC", issue="#1 | #2")
+        made = finding("E", title="A | B\nC", reason="x | y\nz")
         row = rr.table(round_(made)).splitlines()[-1]
-        self.assertEqual(row, "| 1 | P2 | A \\| B C | D2 | 4 | Deferred: #1 \\| #2. |")
+        self.assertEqual(row, "| 1 | P2 | A \\| B C | E | 2 | Not taken up: x \\| y z |")
 
     def test_an_incomplete_record_exits_two_names_the_fault_and_gives_no_count(self):
         for made, fault in (
