@@ -166,28 +166,37 @@ struct Rewritten<'a> {
     now: &'a pbps_model::Module,
 }
 
-/// The managed modules apply would find moved by statements that were not meant
-/// to write them (DEC-3165.1).
-///
-/// The scratch before the statements is compared with the scratch after them,
-/// and not the declared text with the stored one: this is what apply's read-back
-/// compares, and a difference that was there before the plan is not one the plan
-/// made. An unmanaged module is not apply's to compare. One that is on one side
-/// only is not asked about here: the differ finds a declared module that is gone.
-fn rewritten_unwritten<'a>(
-    managed: &BTreeMap<pbps_model::ModuleId, pbps_model::Module>,
-    before: &'a BTreeMap<pbps_model::ModuleId, pbps_model::Module>,
-    after: &'a BTreeMap<pbps_model::ModuleId, pbps_model::Module>,
+/// The managed modules no change of the plan names, which apply holds to what they
+/// were before its statements (DEC-3165.1). An unmanaged module is not apply's to
+/// compare.
+fn left_unwritten<'a>(
+    managed: &'a BTreeMap<pbps_model::ModuleId, pbps_model::Module>,
     changes: &ChangeSet,
-) -> Vec<Rewritten<'a>> {
+) -> BTreeSet<&'a pbps_model::ModuleId> {
     let written: BTreeSet<&pbps_model::ModuleId> = changes
         .changes
         .iter()
         .filter_map(|p| p.change.module_id())
         .collect();
+    managed.keys().filter(|id| !written.contains(id)).collect()
+}
+
+/// The modules of `kept` that apply would find moved by statements that were not
+/// meant to write them (DEC-3165.1).
+///
+/// The scratch before the statements is compared with the scratch after them,
+/// and not the declared text with the stored one: this is what apply's read-back
+/// compares, and a difference that was there before the plan is not one the plan
+/// made. One that is on one side only is not asked about here: the differ finds a
+/// declared module that is gone.
+fn rewritten_unwritten<'a>(
+    kept: &BTreeSet<&pbps_model::ModuleId>,
+    before: &'a BTreeMap<pbps_model::ModuleId, pbps_model::Module>,
+    after: &'a BTreeMap<pbps_model::ModuleId, pbps_model::Module>,
+) -> Vec<Rewritten<'a>> {
     before
         .iter()
-        .filter(|(id, _)| managed.contains_key(*id) && !written.contains(id))
+        .filter(|(id, _)| kept.contains(id))
         .filter_map(|(id, was)| {
             let now = after.get(id)?;
             (was != now).then_some(Rewritten { id, was, now })
@@ -691,13 +700,20 @@ impl PlanSession for Sqlite {
         let library = format!("SQLite {}", c.version()?);
         let mut scratch = Conn::Sqlite(Box::new(sq::scratch(c, sq::SCRATCH_LIMIT)?));
         let before = sq::resolution(sqlite_conn(&mut scratch)?)?;
-        // What each module the plan does not write is held to afterwards. A
-        // failed read ends the rehearsal: an empty map would clear every plan.
-        let stored = crate::engine::introspect(&mut scratch, crate::engine::Read::Snapshot)
-            .await
-            .context("cannot read the rehearsal scratch before the plan")?
-            .schema
-            .modules;
+        // What each module the plan does not write is held to afterwards. With
+        // none there is nothing to compare, and the scratch is not read: the
+        // default planning path of a project with no view or trigger should not
+        // pay a second catalog read. A failed read ends the rehearsal: an empty
+        // map would clear every plan.
+        let kept = left_unwritten(&plan.base.schema.modules, plan.ordered.changes());
+        let stored = if kept.is_empty() {
+            None
+        } else {
+            let read = crate::engine::introspect(&mut scratch, crate::engine::Read::Snapshot)
+                .await
+                .context("cannot read the rehearsal scratch before the plan")?;
+            Some(read.schema.modules)
+        };
         let zone = pbps_model::SessionZone::utc();
         let statements = crate::rehearsal::all_statements(plan.statements);
         let base = Base::Target {
@@ -764,12 +780,9 @@ impl PlanSession for Sqlite {
                 Finding::error("rehearsal.resolution", msg).remedy(opt_out),
             )));
         }
-        let rewritten = rewritten_unwritten(
-            &plan.base.schema.modules,
-            &stored,
-            &findings.modules,
-            plan.ordered.changes(),
-        );
+        let rewritten = stored.as_ref().map_or_else(Vec::new, |stored| {
+            rewritten_unwritten(&kept, stored, &findings.modules)
+        });
         if !rewritten.is_empty() {
             // No `opt_out` here: apply refuses the plan without the rehearsal.
             return Ok(Some(Verdict::Refused(
@@ -4706,18 +4719,23 @@ mod tests {
         }
     }
 
+    /// The two steps as the rehearsal takes them.
+    fn rewritten<'a>(
+        managed: &BTreeMap<pbps_model::ModuleId, pbps_model::Module>,
+        before: &'a BTreeMap<pbps_model::ModuleId, pbps_model::Module>,
+        after: &'a BTreeMap<pbps_model::ModuleId, pbps_model::Module>,
+        changes: &ChangeSet,
+    ) -> Vec<Rewritten<'a>> {
+        rewritten_unwritten(&left_unwritten(managed, changes), before, after)
+    }
+
     /// What the refusal says of `before` against `after`, all of `before` managed
     /// and no change writing any of it.
     fn said_of(
         before: &BTreeMap<pbps_model::ModuleId, pbps_model::Module>,
         after: &BTreeMap<pbps_model::ModuleId, pbps_model::Module>,
     ) -> String {
-        rewritten_on_copy(&rewritten_unwritten(
-            before,
-            before,
-            after,
-            &of_modules(Vec::new()),
-        ))
+        rewritten_on_copy(&rewritten(before, before, after, &of_modules(Vec::new())))
     }
 
     #[test]
@@ -4757,7 +4775,7 @@ mod tests {
             "{said}"
         );
         // Negative: the same trigger, not rewritten, is not named.
-        assert!(rewritten_unwritten(&before, &before, &before, &of_modules(Vec::new())).is_empty());
+        assert!(rewritten(&before, &before, &before, &of_modules(Vec::new())).is_empty());
     }
 
     #[test]
@@ -4770,7 +4788,7 @@ mod tests {
             id: id("main.v"),
             module: written.clone(),
         }]);
-        assert!(rewritten_unwritten(&before, &before, &after, &restated).is_empty());
+        assert!(rewritten(&before, &before, &after, &restated).is_empty());
         let made_again = of_modules(vec![
             ModuleChange::DropModule {
                 id: id("main.v"),
@@ -4781,16 +4799,13 @@ mod tests {
                 module: written.clone(),
             },
         ]);
-        assert!(rewritten_unwritten(&before, &before, &after, &made_again).is_empty());
+        assert!(rewritten(&before, &before, &after, &made_again).is_empty());
         // Negative: a change that writes another module excuses nothing.
         let another = of_modules(vec![ModuleChange::AlterModule {
             id: id("main.w"),
             module: written,
         }]);
-        assert_eq!(
-            rewritten_unwritten(&before, &before, &after, &another).len(),
-            1
-        );
+        assert_eq!(rewritten(&before, &before, &after, &another).len(), 1);
     }
 
     #[test]
@@ -4798,12 +4813,9 @@ mod tests {
         let before = modules(&[("main.v", view("SELECT b FROM t"))]);
         let after = modules(&[("main.v", view("SELECT c FROM t"))]);
         let nothing = of_modules(Vec::new());
-        assert!(rewritten_unwritten(&modules(&[]), &before, &after, &nothing).is_empty());
+        assert!(rewritten(&modules(&[]), &before, &after, &nothing).is_empty());
         // Negative: managed, the same rewrite is reported.
-        assert_eq!(
-            rewritten_unwritten(&before, &before, &after, &nothing).len(),
-            1
-        );
+        assert_eq!(rewritten(&before, &before, &after, &nothing).len(), 1);
     }
 
     #[test]
@@ -4811,7 +4823,58 @@ mod tests {
         let held = modules(&[("main.v", view("SELECT b FROM t"))]);
         let none = modules(&[]);
         let nothing = of_modules(Vec::new());
-        assert!(rewritten_unwritten(&held, &held, &none, &nothing).is_empty());
-        assert!(rewritten_unwritten(&held, &none, &held, &nothing).is_empty());
+        assert!(rewritten(&held, &held, &none, &nothing).is_empty());
+        assert!(rewritten(&held, &none, &held, &nothing).is_empty());
+    }
+
+    #[test]
+    fn nothing_managed_leaves_no_module_to_compare() {
+        use pbps_model::{ModuleChange, ModuleKind};
+        let nothing = of_modules(Vec::new());
+        assert!(left_unwritten(&modules(&[]), &nothing).is_empty());
+        let dropped = of_modules(vec![ModuleChange::DropModule {
+            id: id("main.v"),
+            kind: ModuleKind::View,
+        }]);
+        assert!(left_unwritten(&modules(&[]), &dropped).is_empty());
+        // Negative: one managed module and no change is one to compare.
+        let managed = modules(&[("main.v", view("SELECT 1"))]);
+        assert_eq!(left_unwritten(&managed, &nothing).len(), 1);
+    }
+
+    #[test]
+    fn a_plan_that_writes_every_managed_module_leaves_none_to_compare() {
+        use pbps_model::{ModuleChange, ModuleKind};
+        let managed = modules(&[("main.v", view("SELECT 1")), ("main.w", view("SELECT 2"))]);
+        let written = of_modules(vec![
+            ModuleChange::AlterModule {
+                id: id("main.v"),
+                module: Box::new(view("SELECT 3")),
+            },
+            ModuleChange::DropModule {
+                id: id("main.w"),
+                kind: ModuleKind::View,
+            },
+            ModuleChange::CreateModule {
+                id: id("main.w"),
+                module: Box::new(view("SELECT 4")),
+            },
+        ]);
+        assert!(left_unwritten(&managed, &written).is_empty());
+        // Negative: without those changes both are to be compared.
+        assert_eq!(left_unwritten(&managed, &of_modules(Vec::new())).len(), 2);
+    }
+
+    #[test]
+    fn a_managed_module_the_plan_does_not_write_is_left_to_compare() {
+        let managed = modules(&[("main.v", view("SELECT 1")), ("main.w", view("SELECT 2"))]);
+        let one = of_modules(vec![pbps_model::ModuleChange::AlterModule {
+            id: id("main.v"),
+            module: Box::new(view("SELECT 3")),
+        }]);
+        let kept = left_unwritten(&managed, &one);
+        assert_eq!(kept, BTreeSet::from([&id("main.w")]));
+        // Negative: the module the plan writes is not among them.
+        assert!(!kept.contains(&id("main.v")));
     }
 }
