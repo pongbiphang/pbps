@@ -14,9 +14,10 @@
 //! [`Renames::apply`] rewrites, and they are the only ones it may, with a
 //! partition's parent on PostgreSQL, which a parent's rename carries (#1690).
 
-use crate::ColumnName;
 use crate::name::{ColumnRef, TableName};
+use crate::name_slots::{self, Follow, Set, Slot};
 use crate::schema::Table;
+use crate::{ColumnName, RoleName};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
@@ -56,10 +57,6 @@ impl Renames {
             .unwrap_or_else(|| name.clone())
     }
 
-    fn column_list(&self, table: &TableName, names: &[ColumnName]) -> Vec<ColumnName> {
-        names.iter().map(|n| self.column(table, n)).collect()
-    }
-
     /// The table with every constraint the engine carries through a rename
     /// spelled as this plan leaves it.
     ///
@@ -77,64 +74,30 @@ impl Renames {
             return Cow::Borrowed(table);
         }
         let mut t = table.clone();
-        // A partition's columns are its parent's, which the engine renames in
-        // the partition's own indexes too (#1692 review), so they are looked
-        // up under the parent's name.
-        let parent = t.partition_of.as_ref().map(|of| of.parent.clone());
-        let name = parent.as_ref().unwrap_or(name);
-        if let Some(pk) = t.primary_key.as_mut() {
-            pk.columns = self.column_list(name, &pk.columns);
-        }
-        for u in t.unique.values_mut() {
-            u.columns = self.column_list(name, &u.columns);
-        }
-        for ix in t.indexes.values_mut() {
-            for c in &mut ix.columns {
-                // An expression is left as written, as a filter is: the
-                // engine renames inside the expression it stores, and the
-                // declaration spells the new name (DEC-1169.2).
-                if let crate::IndexKey::Column(column) = &mut c.key {
-                    *column = self.column(name, column);
-                }
-            }
-            ix.include = self.column_list(name, &ix.include);
-        }
-        for x in t.exclude.values_mut() {
-            for k in &mut x.keys {
-                // An expression and the predicate are left as written, as an
-                // index's are.
-                if let crate::IndexKey::Column(column) = &mut k.key.key {
-                    *column = self.column(name, column);
-                }
-            }
-            x.include = self.column_list(name, &x.include);
-        }
-        for f in t.foreign_keys.values_mut() {
-            f.columns = self.column_list(name, &f.columns);
-            // The referenced columns belong to the referenced table, so they
-            // are looked up under *its* pre-rename name — the map is keyed by
-            // the old spelling — before the table itself is brought forward.
-            f.references_columns = self.column_list(&f.references_table, &f.references_columns);
-            f.references_table = self.table(&f.references_table);
-        }
-        // A parent's key and a partition's own columns are its parent's
-        // columns, which the engine renames in both (measured on 16 and 18,
-        // #1687).
-        if let Some(by) = t.partition_by.as_mut() {
-            by.columns = self.column_list(name, &by.columns);
-        }
-        if let Some(of) = t.partition_of.as_mut() {
-            of.columns = std::mem::take(&mut of.columns)
-                .into_iter()
-                .map(|(c, own)| (self.column(name, &c), own))
-                .collect();
-            // A partition follows its parent through a rename, which is the
-            // engine's plain `RENAME` of the parent alone (measured on 16 and
-            // 18, #1690). Brought forward last: its columns are looked up
-            // under the name it was read with, as every column is.
-            of.parent = self.table(&of.parent);
-        }
+        name_slots::table_slots(name, &mut t, Set::Carried, &mut Carry(self));
         Cow::Owned(t)
+    }
+}
+
+/// A plan's renames as answers to the walk: a name moves when the plan moves
+/// it, and for no other reason.
+struct Carry<'r>(&'r Renames);
+
+impl Follow for Carry<'_> {
+    fn table(&mut self, _: Slot<'_>, name: &TableName) -> Option<TableName> {
+        self.0.tables.get(name).cloned()
+    }
+
+    fn column(&mut self, _: Slot<'_>, table: &TableName, name: &ColumnName) -> Option<ColumnName> {
+        self.0
+            .columns
+            .get(&ColumnRef::new(table.clone(), name))
+            .cloned()
+    }
+
+    // The set the engine carries holds no role.
+    fn role(&mut self, _: Slot<'_>, _: &RoleName) -> Option<RoleName> {
+        None
     }
 }
 

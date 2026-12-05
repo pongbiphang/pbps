@@ -1,0 +1,766 @@
+//! The one walk over the names a declaration refers to (DEC-3325.1, DEC-3325.2).
+//!
+//! The walk lives in `pbps-model`. It is tested here, where a declaration can be
+//! written as the file a user writes: every slot has a YAML spelling, and a
+//! slot the walk misses keeps the old name in it.
+
+use std::path::{Path, PathBuf};
+
+use pbps_model::name_slots::{self, Dangling, Set};
+use pbps_model::object_ref::Root;
+use pbps_model::{ColumnName, Intent, ModuleId, RoleName, Schema, TableName};
+
+fn table(name: &str) -> TableName {
+    name.parse().unwrap()
+}
+
+fn column(on: &str, from: &str, to: &str) -> Intent {
+    Intent::RenameColumn {
+        table: table(on),
+        from: from.into(),
+        to: to.into(),
+    }
+}
+
+fn renamed_table(from: &str, to: &str) -> Intent {
+    Intent::RenameTable {
+        from: table(from),
+        to: table(to),
+    }
+}
+
+fn role(from: &str, to: &str) -> Intent {
+    Intent::RenameRole {
+        from: from.into(),
+        to: to.into(),
+    }
+}
+
+fn load(files: &[(&str, &str)]) -> pbps_load::Loaded {
+    let files: Vec<(PathBuf, String)> = files
+        .iter()
+        .map(|(path, text)| (Path::new(path).to_owned(), (*text).to_owned()))
+        .collect();
+    pbps_load::load_schema_files(&files).unwrap_or_else(|e| panic!("{e:?}"))
+}
+
+/// Walks everything the project declares and gives the places rewritten and
+/// left, as `<name> <slot>` lines.
+fn carry(loaded: &mut pbps_load::Loaded, intents: &[Intent]) -> (Vec<String>, Vec<String>) {
+    let declared: Schema = loaded.schema.clone();
+    let mut rule = Dangling::new(&declared, intents);
+    walk(loaded, &mut rule);
+    (lines(&rule.rewritten), lines(&rule.kept))
+}
+
+fn walk(loaded: &mut pbps_load::Loaded, rule: &mut Dangling<'_>) {
+    for (name, table) in &mut loaded.schema.tables {
+        name_slots::table_slots(name, table, Set::Declared, rule);
+    }
+    for role in loaded.schema.roles.values_mut() {
+        name_slots::role_slots(role, rule);
+    }
+    let modules = std::mem::take(&mut loaded.schema.modules);
+    for (mut id, module) in modules {
+        name_slots::module_slots(&mut id, rule);
+        loaded.schema.modules.insert(id, module);
+    }
+    name_slots::dependency_slots(&mut loaded.hints.annotations.declared, true, rule);
+}
+
+fn lines(places: &std::collections::BTreeSet<(Root, String)>) -> Vec<String> {
+    places
+        .iter()
+        .map(|(old, slot)| {
+            let old = match old {
+                Root::Table(t) => t.shown().to_string(),
+                Root::Column(c) => c.shown().to_string(),
+                Root::Role(r) => r.shown().to_string(),
+                other @ (Root::Type(_) | Root::Module(_)) => panic!("{other:?}"),
+            };
+            format!("{old} {slot}")
+        })
+        .collect()
+}
+
+const PARENT: &str = "\
+table: app.parent
+columns:
+  id: {type: int, nullable: false}
+  code: {type: int, nullable: false}
+  note: {type: int}
+primary_key: [code]
+unique:
+  uq: [code, note]
+indexes:
+  ix:
+    columns: [code]
+    include: [note]
+exclude:
+  ex:
+    method: btree
+    keys:
+    - {column: code, operator: '='}
+    include: [note]
+checks:
+  ck: code > 0
+data:
+  mode: ensure
+  rows:
+    '1': {id: 1, note: 2}
+";
+
+/// A table with row-level security cannot declare rows, so its policy has a
+/// table of its own.
+const GUARDED: &str = "\
+table: app.guarded
+columns:
+  id: {type: int, nullable: false}
+row_security:
+  enabled: true
+row_policies:
+  p:
+    command: all
+    to: [reader, outsider]
+    using: id > 0
+";
+
+const CHILD: &str = "\
+table: app.child
+columns:
+  id: {type: int, nullable: false}
+  pid: {type: int}
+foreign_keys:
+  fk:
+    columns: [pid]
+    references: app.parent(code)
+depends_on:
+  - table::app.parent
+  - column::app.parent.code
+  - role::reader
+";
+
+const EV: &str = "\
+table: app.ev
+columns:
+  ts: {type: date, nullable: false}
+  u: {type: int}
+partition_by: [ts]
+partitions:
+  ev_a:
+    from: [MINVALUE]
+    to: [MAXVALUE]
+    columns:
+      u: {nullable: false}
+    indexes:
+      a_ix:
+        columns: [u]
+";
+
+const TEMPORAL: &str = "\
+table: dbo.price
+columns:
+  id: {type: int, nullable: false}
+  since: {type: 'datetime2', nullable: false}
+  until: {type: 'datetime2', nullable: false}
+primary_key: [id]
+system_time:
+  period: [since, until]
+  versioning:
+    history: dbo.price_history
+";
+
+const READER: &str = "\
+role: reader
+grants:
+  app.parent: [select]
+  sequence::app.parent.id: [usage]
+  schema::app: [usage]
+";
+
+const TRIGGER: &str = "\
+trigger: app.trg
+on: app.parent
+definition: |-
+  AFTER INSERT AS SELECT 1
+";
+
+fn project() -> pbps_load::Loaded {
+    load(&[
+        ("parent.yml", PARENT),
+        ("child.yml", CHILD),
+        ("reader.yml", READER),
+        ("guarded.yml", GUARDED),
+    ])
+}
+
+/// Renames the declaration's own keys, as a user editing the files would: the
+/// walk is only ever asked about references.
+fn rename_key(loaded: &mut pbps_load::Loaded, on: &str, from: &str, to: &str) {
+    let t = loaded.schema.tables.get_mut(&table(on)).unwrap();
+    let column = t.columns.shift_remove(&ColumnName::from(from)).unwrap();
+    t.columns.insert(to.into(), column);
+}
+
+fn move_table(loaded: &mut pbps_load::Loaded, from: &str, to: &str) {
+    move_table_in(&mut loaded.schema, from, to);
+}
+
+fn move_table_in(schema: &mut Schema, from: &str, to: &str) {
+    let t = schema.tables.remove(&table(from)).unwrap();
+    schema.tables.insert(table(to), t);
+}
+
+#[test]
+fn every_name_slot_follows_a_column_rename() {
+    let mut loaded = project();
+    rename_key(&mut loaded, "app.parent", "code", "label");
+    rename_key(&mut loaded, "app.parent", "note", "remark");
+    rename_key(&mut loaded, "app.parent", "id", "pk");
+    let (rewritten, kept) = carry(
+        &mut loaded,
+        &[
+            column("app.parent", "code", "label"),
+            column("app.parent", "note", "remark"),
+            column("app.parent", "id", "pk"),
+        ],
+    );
+    assert_eq!(
+        rewritten,
+        [
+            "app.parent.code depends_on",
+            "app.parent.code exclude.ex",
+            "app.parent.code foreign_keys.fk.references",
+            "app.parent.code indexes.ix",
+            "app.parent.code primary_key",
+            "app.parent.code unique.uq",
+            "app.parent.id data.rows",
+            "app.parent.id grants",
+            "app.parent.note data.rows",
+            "app.parent.note exclude.ex",
+            "app.parent.note indexes.ix.include",
+            "app.parent.note unique.uq",
+        ]
+    );
+    assert!(kept.is_empty(), "{kept:?}");
+    let parent = &loaded.schema.tables[&table("app.parent")];
+    let named: Vec<ColumnName> = vec!["label".into()];
+    assert_eq!(parent.primary_key.as_ref().unwrap().columns, named);
+    let row = &parent.data.as_ref().unwrap().rows;
+    let cells: Vec<&str> = row
+        .values()
+        .flat_map(|r| r.columns().map(|(c, _)| c.raw()))
+        .collect();
+    assert_eq!(cells, ["pk", "remark"]);
+    let child = &loaded.schema.tables[&table("app.child")];
+    let fk = child.foreign_keys.values().next().unwrap();
+    assert_eq!(fk.references_columns, named);
+    assert_eq!(fk.columns, [ColumnName::from("pid")]);
+}
+
+#[test]
+fn a_partitions_own_parts_and_a_period_follow_a_column_rename() {
+    let mut loaded = load(&[("ev.yml", EV), ("price.yml", TEMPORAL)]);
+    rename_key(&mut loaded, "app.ev", "ts", "at");
+    rename_key(&mut loaded, "app.ev", "u", "w");
+    rename_key(&mut loaded, "dbo.price", "since", "valid_from");
+    rename_key(&mut loaded, "dbo.price", "until", "valid_to");
+    let (rewritten, kept) = carry(
+        &mut loaded,
+        &[
+            column("app.ev", "ts", "at"),
+            column("app.ev", "u", "w"),
+            column("dbo.price", "since", "valid_from"),
+            column("dbo.price", "until", "valid_to"),
+        ],
+    );
+    assert!(kept.is_empty(), "{kept:?}");
+    assert_eq!(
+        rewritten,
+        [
+            "app.ev.ts partition_by",
+            "app.ev.u indexes.a_ix",
+            "app.ev.u partitions.columns",
+            "dbo.price.since system_time.period",
+            "dbo.price.until system_time.period",
+        ]
+    );
+    let child = &loaded.schema.tables[&table("app.ev_a")];
+    let own: Vec<&str> = child
+        .partition_of
+        .as_ref()
+        .unwrap()
+        .columns
+        .keys()
+        .map(ColumnName::raw)
+        .collect();
+    assert_eq!(own, ["w"]);
+}
+
+#[test]
+fn every_name_slot_follows_a_table_rename() {
+    let mut loaded = load(&[
+        ("parent.yml", PARENT),
+        ("child.yml", CHILD),
+        ("reader.yml", READER),
+        ("guarded.yml", GUARDED),
+        ("trg.yml", TRIGGER),
+        ("price.yml", TEMPORAL),
+    ]);
+    move_table(&mut loaded, "app.parent", "app.master");
+    let (rewritten, kept) = carry(
+        &mut loaded,
+        &[
+            renamed_table("app.parent", "app.master"),
+            renamed_table("dbo.price_history", "dbo.price_past"),
+        ],
+    );
+    assert!(kept.is_empty(), "{kept:?}");
+    assert_eq!(
+        rewritten,
+        [
+            "app.parent depends_on",
+            "app.parent foreign_keys.fk.references",
+            "app.parent grants",
+            "app.parent on",
+            "dbo.price_history system_time.versioning.history",
+        ]
+    );
+    assert!(loaded.schema.modules.contains_key(&ModuleId::Trigger {
+        on: table("app.master"),
+        name: "trg".into()
+    }));
+    let grants: Vec<String> = loaded.schema.roles[&RoleName::from("reader")]
+        .grants
+        .keys()
+        .map(|g| g.raw().to_string())
+        .collect();
+    assert_eq!(
+        grants,
+        ["app.master", "schema::app", "sequence::app.master.id"]
+    );
+    let edges = format!("{:?}", loaded.hints.annotations.declared);
+    assert!(!edges.contains("name: \"parent\""), "{edges}");
+    assert!(edges.contains("name: \"master\""), "{edges}");
+}
+
+#[test]
+fn a_column_renamed_along_with_its_table_is_looked_up_under_the_new_table() {
+    let mut loaded = project();
+    move_table(&mut loaded, "app.parent", "app.master");
+    rename_key(&mut loaded, "app.master", "code", "label");
+    carry(
+        &mut loaded,
+        &[
+            renamed_table("app.parent", "app.master"),
+            column("app.master", "code", "label"),
+        ],
+    );
+    let child = &loaded.schema.tables[&table("app.child")];
+    let fk = child.foreign_keys.values().next().unwrap();
+    assert_eq!(fk.references_table, table("app.master"));
+    assert_eq!(fk.references_columns, [ColumnName::from("label")]);
+}
+
+#[test]
+fn every_name_slot_follows_a_role_rename() {
+    let mut loaded = project();
+    let reader = loaded
+        .schema
+        .roles
+        .remove(&RoleName::from("reader"))
+        .unwrap();
+    loaded.schema.roles.insert("auditor".into(), reader);
+    let (rewritten, kept) = carry(&mut loaded, &[role("reader", "auditor")]);
+    assert!(kept.is_empty(), "{kept:?}");
+    assert_eq!(rewritten, ["reader depends_on", "reader row_policies.p.to"]);
+    let policy = &loaded.schema.tables[&table("app.guarded")].row_policies["p"];
+    let pbps_model::PolicyRoles::Roles(to) = &policy.to else {
+        panic!("{:?}", policy.to)
+    };
+    let to: Vec<&str> = to.iter().map(RoleName::raw).collect();
+    // `outsider` is a role pbps does not declare, and no rename names it.
+    assert_eq!(to, ["auditor", "outsider"]);
+}
+
+#[test]
+fn another_tables_column_of_the_same_name_is_untouched() {
+    let other = "\
+table: app.other
+columns:
+  code: {type: int, nullable: false}
+primary_key: [code]
+";
+    let mut loaded = load(&[("parent.yml", PARENT), ("other.yml", other)]);
+    rename_key(&mut loaded, "app.parent", "code", "label");
+    carry(&mut loaded, &[column("app.parent", "code", "label")]);
+    let other = &loaded.schema.tables[&table("app.other")];
+    assert_eq!(
+        other.primary_key.as_ref().unwrap().columns,
+        [ColumnName::from("code")]
+    );
+}
+
+#[test]
+fn a_name_declared_again_is_left_and_listed() {
+    // A swap: both names are declared, so no reference can be said to mean the
+    // other one now.
+    let mut loaded = project();
+    let (rewritten, kept) = carry(
+        &mut loaded,
+        &[
+            column("app.parent", "code", "note"),
+            renamed_table("app.parent", "app.child"),
+            role("reader", "auditor"),
+        ],
+    );
+    assert!(rewritten.is_empty(), "{rewritten:?}");
+    assert!(
+        kept.contains(&"app.parent.code primary_key".to_owned()),
+        "{kept:?}"
+    );
+    assert!(
+        kept.contains(&"app.parent foreign_keys.fk.references".to_owned()),
+        "{kept:?}"
+    );
+    assert!(
+        kept.contains(&"reader row_policies.p.to".to_owned()),
+        "{kept:?}"
+    );
+    assert_eq!(loaded.schema.tables, project().schema.tables);
+
+    // A computed column holds the name as much as a stored one.
+    let computed = "\
+table: dbo.t
+columns:
+  id: {type: int, nullable: false}
+  label: {type: int}
+computed:
+  code: {expression: 'id + 1'}
+indexes:
+  ix:
+    columns: [code]
+";
+    let mut loaded = load(&[("t.yml", computed)]);
+    let (rewritten, kept) = carry(&mut loaded, &[column("dbo.t", "code", "label")]);
+    assert!(rewritten.is_empty(), "{rewritten:?}");
+    assert_eq!(kept, ["dbo.t.code indexes.ix"]);
+}
+
+#[test]
+fn a_row_holding_both_names_keeps_both_cells() {
+    let both = "\
+table: app.t
+columns:
+  id: {type: int, nullable: false}
+  label: {type: int}
+primary_key: [id]
+data:
+  mode: ensure
+  rows:
+    '1': {code: 1, label: 2}
+";
+    let mut loaded = load(&[("t.yml", both)]);
+    let declared = loaded.schema.clone();
+    let intents = [column("app.t", "code", "label")];
+    let mut rule = Dangling::new(&declared, &intents);
+    let name = table("app.t");
+    let t = loaded.schema.tables.get_mut(&name).unwrap();
+    name_slots::table_slots(&name, t, Set::Declared, &mut rule);
+    assert!(rule.rewritten.is_empty(), "{:?}", rule.rewritten);
+    assert_eq!(rule.clashed.len(), 1);
+    assert_eq!(*t, declared.tables[&name]);
+}
+
+#[test]
+fn two_grants_that_would_meet_are_both_left_and_listed() {
+    let table_c = "\
+table: app.c
+columns:
+  id: {type: int, nullable: false}
+";
+    let role = "\
+role: r
+grants:
+  app.a: [select]
+  app.c: [update]
+";
+    let mut loaded = load(&[("c.yml", table_c), ("r.yml", role)]);
+    let before = loaded.schema.roles.clone();
+    let declared = loaded.schema.clone();
+    let intents = [renamed_table("app.a", "app.c")];
+    let mut rule = Dangling::new(&declared, &intents);
+    walk(&mut loaded, &mut rule);
+    assert_eq!(loaded.schema.roles, before);
+    assert!(rule.rewritten.is_empty(), "{:?}", rule.rewritten);
+    assert_eq!(lines(&rule.clashed), ["app.a grants"]);
+
+    // Leaving one entry keeps its name taken, which the next one wanted.
+    let role = "\
+role: r
+grants:
+  app.a: [select]
+  app.b: [insert]
+  app.c: [update]
+";
+    let mut loaded = load(&[("c.yml", table_c), ("r.yml", role)]);
+    let before = loaded.schema.roles.clone();
+    let intents = [
+        renamed_table("app.a", "app.b"),
+        renamed_table("app.b", "app.c"),
+    ];
+    let mut rule = Dangling::new(&declared, &intents);
+    walk(&mut loaded, &mut rule);
+    assert_eq!(loaded.schema.roles, before);
+    assert!(rule.rewritten.is_empty(), "{:?}", rule.rewritten);
+    assert_eq!(lines(&rule.clashed), ["app.a grants", "app.b grants"]);
+
+    // Two entries wanting one name the map does not hold yet.
+    let role = "\
+role: r
+grants:
+  app.a: [select]
+  app.b: [insert]
+";
+    let mut loaded = load(&[("c.yml", table_c), ("r.yml", role)]);
+    let before = loaded.schema.roles.clone();
+    let intents = [
+        renamed_table("app.a", "app.c"),
+        renamed_table("app.b", "app.c"),
+    ];
+    let mut rule = Dangling::new(&declared, &intents);
+    walk(&mut loaded, &mut rule);
+    assert_eq!(loaded.schema.roles, before);
+    assert_eq!(lines(&rule.clashed), ["app.a grants", "app.b grants"]);
+}
+
+/// Two partitioned tables, and a file that depends on a column of a partition
+/// of each.
+const MONTHS: &str = "\
+table: app.m
+columns:
+  ts: {type: date, nullable: false}
+partition_by: [ts]
+partitions:
+  m_a:
+    from: [MINVALUE]
+    to: [MAXVALUE]
+";
+
+const WATCHER: &str = "\
+table: app.watcher
+columns:
+  id: {type: int, nullable: false}
+depends_on:
+  - column::app.ev_a.ts
+  - column::app.m_a.ts
+";
+
+/// Moves the parent's key and leaves its partitions naming the old one, as a
+/// rename made in memory would. A reloaded file spells the new name in both.
+#[test]
+fn a_partitions_column_is_found_through_a_parent_still_spelled_the_old_way() {
+    let mut loaded = load(&[("ev.yml", EV), ("m.yml", MONTHS), ("w.yml", WATCHER)]);
+    move_table(&mut loaded, "app.ev", "app.events");
+    rename_key(&mut loaded, "app.events", "ts", "at");
+    carry(
+        &mut loaded,
+        &[
+            renamed_table("app.ev", "app.events"),
+            column("app.events", "ts", "at"),
+        ],
+    );
+    let edges: Vec<String> = loaded.hints.annotations.declared.0[0]
+        .1
+        .iter()
+        .map(|edge| {
+            let Root::Column(c) = &edge.root else {
+                panic!("{:?}", edge.root)
+            };
+            c.shown().to_string()
+        })
+        .collect();
+    // The other table's parent was not renamed: its partition is untouched.
+    assert_eq!(edges, ["app.ev_a.at", "app.m_a.ts"]);
+}
+
+#[test]
+fn two_members_of_a_set_that_become_equal_are_one() {
+    let guarded = GUARDED.replace("[reader, outsider]", "[reader, auditor]");
+    let mut loaded = load(&[("guarded.yml", &guarded)]);
+    let (rewritten, _) = carry(&mut loaded, &[role("reader", "auditor")]);
+    assert_eq!(rewritten, ["reader row_policies.p.to"]);
+    let policy = &loaded.schema.tables[&table("app.guarded")].row_policies["p"];
+    let pbps_model::PolicyRoles::Roles(to) = &policy.to else {
+        panic!("{:?}", policy.to)
+    };
+    let to: Vec<&str> = to.iter().map(RoleName::raw).collect();
+    assert_eq!(to, ["auditor"]);
+}
+
+#[test]
+fn a_rows_rewrite_is_reported_whichever_row_beside_it_clashes() {
+    for rows in [
+        "    '1': {code: 1}\n    '2': {code: 1, label: 2}\n",
+        "    '1': {code: 1, label: 2}\n    '2': {code: 1}\n",
+    ] {
+        let text = format!(
+            "table: app.t\ncolumns:\n  id: {{type: int, nullable: false}}\n  label: {{type: int}}\n\
+             primary_key: [id]\ndata:\n  mode: ensure\n  rows:\n{rows}"
+        );
+        let mut loaded = load(&[("t.yml", &text)]);
+        let declared = loaded.schema.clone();
+        let intents = [column("app.t", "code", "label")];
+        let mut rule = Dangling::new(&declared, &intents);
+        walk(&mut loaded, &mut rule);
+        assert_eq!(lines(&rule.rewritten), ["app.t.code data.rows"], "{rows}");
+        assert_eq!(lines(&rule.clashed), ["app.t.code data.rows"], "{rows}");
+    }
+}
+
+#[test]
+fn a_clash_names_the_table_a_rewrite_of_the_same_column_names() {
+    let mut loaded = load(&[("ev.yml", EV)]);
+    move_table(&mut loaded, "app.ev", "app.events");
+    rename_key(&mut loaded, "app.events", "u", "w");
+    let child = loaded.schema.tables.get_mut(&table("app.ev_a")).unwrap();
+    let of = child.partition_of.as_mut().unwrap();
+    let own = of.columns[&ColumnName::from("u")].clone();
+    of.columns.insert("w".into(), own);
+    let declared = loaded.schema.clone();
+    let intents = [
+        renamed_table("app.ev", "app.events"),
+        column("app.events", "u", "w"),
+    ];
+    let mut rule = Dangling::new(&declared, &intents);
+    walk(&mut loaded, &mut rule);
+    assert_eq!(lines(&rule.clashed), ["app.events.u partitions.columns"]);
+    assert_eq!(
+        lines(&rule.rewritten),
+        ["app.ev partitions", "app.events.u indexes.a_ix"]
+    );
+}
+
+#[test]
+fn a_reference_to_a_trigger_stays_where_the_trigger_may_not_move() {
+    use pbps_model::object_ref::{ObjectDeps, ObjectRef};
+    let on = |on: &str| {
+        ObjectRef::whole(Root::Module(ModuleId::Trigger {
+            on: table(on),
+            name: "trg".into(),
+        }))
+    };
+    let owner = ObjectRef::whole(Root::Table(table("app.child")));
+    let mut declared = project().schema;
+    move_table_in(&mut declared, "app.parent", "app.master");
+    let intents = [renamed_table("app.parent", "app.master")];
+    for (triggers, expected) in [(false, "app.parent"), (true, "app.master")] {
+        let mut deps = ObjectDeps(vec![(owner.clone(), [on("app.parent")].into())]);
+        let mut rule = Dangling::new(&declared, &intents);
+        name_slots::dependency_slots(&mut deps, triggers, &mut rule);
+        assert_eq!(deps.0[0].1, [on(expected)].into(), "{triggers}");
+        assert_eq!(rule.rewritten.is_empty(), !triggers);
+    }
+}
+
+#[test]
+fn a_dangling_name_with_no_rename_for_it_is_left() {
+    let mut loaded = project();
+    move_table(&mut loaded, "app.parent", "app.master");
+    rename_key(&mut loaded, "app.master", "code", "label");
+    let before = loaded.schema.clone();
+    // Neither the table nor the column is said to have become anything.
+    let (rewritten, kept) = carry(&mut loaded, &[role("nobody", "somebody")]);
+    assert!(rewritten.is_empty(), "{rewritten:?}");
+    assert!(kept.is_empty(), "{kept:?}");
+    assert_eq!(loaded.schema, before);
+}
+
+#[test]
+fn what_a_plans_renames_carry_stops_where_the_engines_own_rename_does() {
+    let loaded = load(&[("parent.yml", PARENT), ("price.yml", TEMPORAL)]);
+    let mut renames = pbps_model::Renames::default();
+    renames.rename_column(table("app.parent").column("id"), "pk");
+    renames.rename_column(table("app.parent").column("note"), "remark");
+    renames.rename_column(table("app.parent").column("code"), "label");
+    renames.rename_column(table("dbo.price").column("since"), "valid_from");
+    renames.rename_table(table("dbo.price_history"), table("dbo.price_past"));
+    let parent = &loaded.schema.tables[&table("app.parent")];
+    let carried = renames.apply(parent, &table("app.parent"));
+    // A key the engine renames is carried; a reference row is the user's.
+    assert_ne!(carried.unique, parent.unique);
+    let exclusion = &carried.exclude["ex"];
+    assert_eq!(
+        exclusion.keys[0].key.key,
+        pbps_model::IndexKey::Column("label".into())
+    );
+    assert_eq!(exclusion.include, [ColumnName::from("remark")]);
+    assert_eq!(carried.data, parent.data);
+    let price = &loaded.schema.tables[&table("dbo.price")];
+    assert_eq!(
+        renames.apply(price, &table("dbo.price")).system_time,
+        price.system_time
+    );
+}
+
+#[test]
+fn a_plan_that_renames_onto_a_dropped_column_leaves_no_entry_under_the_old_name() {
+    let loaded = load(&[("ev.yml", EV)]);
+    let mut child = loaded.schema.tables[&table("app.ev_a")].clone();
+    let of = child.partition_of.as_mut().unwrap();
+    let own = of.columns[&ColumnName::from("u")].clone();
+    of.columns.insert("v".into(), own);
+    // `v` is dropped and `u` takes its name: the old side reads one entry.
+    let mut renames = pbps_model::Renames::default();
+    renames.rename_column(table("app.ev").column("u"), "v");
+    let carried = renames.apply(&child, &table("app.ev_a"));
+    let keys: Vec<&str> = carried
+        .partition_of
+        .as_ref()
+        .unwrap()
+        .columns
+        .keys()
+        .map(ColumnName::raw)
+        .collect();
+    assert_eq!(keys, ["v"]);
+}
+
+#[test]
+fn a_partitions_parent_follows_the_parents_rename_both_ways() {
+    let mut loaded = load(&[("ev.yml", EV)]);
+    let parent_of = |t: &pbps_model::Table| t.partition_of.as_ref().unwrap().parent.clone();
+    let child = loaded.schema.tables[&table("app.ev_a")].clone();
+
+    let mut renames = pbps_model::Renames::default();
+    renames.rename_table(table("app.ev"), table("app.events"));
+    assert_eq!(
+        parent_of(&renames.apply(&child, &table("app.ev_a"))),
+        table("app.events")
+    );
+
+    move_table(&mut loaded, "app.ev", "app.events");
+    let (rewritten, _) = carry(&mut loaded, &[renamed_table("app.ev", "app.events")]);
+    assert_eq!(rewritten, ["app.ev partitions"]);
+    assert_eq!(
+        parent_of(&loaded.schema.tables[&table("app.ev_a")]),
+        table("app.events")
+    );
+}
+
+#[test]
+fn sql_text_and_constraint_names_are_byte_for_byte_the_same() {
+    let mut loaded = project();
+    rename_key(&mut loaded, "app.parent", "code", "label");
+    let before = loaded.schema.tables[&table("app.parent")].clone();
+    carry(&mut loaded, &[column("app.parent", "code", "label")]);
+    let after = &loaded.schema.tables[&table("app.parent")];
+    assert_eq!(after.checks, before.checks);
+    assert_eq!(
+        after.indexes.keys().collect::<Vec<_>>(),
+        before.indexes.keys().collect::<Vec<_>>()
+    );
+    assert_eq!(
+        after.unique.keys().collect::<Vec<_>>(),
+        before.unique.keys().collect::<Vec<_>>()
+    );
+}

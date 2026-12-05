@@ -1843,3 +1843,53 @@ are an identity decision nobody made (SPEC 6).
 
 Out of scope here: the remedy for a recorded uid whose name the project neither
 declares nor holds (#3240), and `snapshot` recording replaced uids (#3241).
+
+<a id="dec-3325-1"></a>
+
+**DEC-3325.1. The declared names a rename reaches are listed by one exhaustive
+walk (#3325).** After a user renames a declaration's own key, the old name is
+still spelled in keys, foreign keys, index columns, grants, `depends_on:` and
+reference rows. The places are `pbps-model`'s `name_slots`. It destructures each
+struct without `..` and matches each enum without `_`, so a new field or variant
+does not build until someone says whether it names something. A list kept by
+hand would go stale without a word. Each entry point takes one table, role,
+trigger identity or set of dependencies, so a new kind of declared object is
+not caught here: whoever walks a whole project has to match every kind.
+
+A name is a value the model types as one. SQL text is not walked: pbps does not
+parse SQL, and a text rewrite that is nearly right changes behaviour silently.
+Constraint and index names are not what a table, column or role rename changes.
+Types and text search objects have their own rename and are not walked.
+
+`Renames::apply`, which carries what the engine itself carries through a plan's
+renames, runs on the same walk with a smaller set (`Set::Carried`), so there is
+one list of places and not two. That set is unchanged: anything more would hide
+from the diff a change the engine will not make.
+
+A trigger's `on:` is part of its identity and is walked on its own
+(`module_slots`, and `triggers` for references to it), because whether it may
+change alone depends on whether the engine's trigger text names the table too.
+The caller answers that.
+
+<a id="dec-3325-2"></a>
+
+**DEC-3325.2. A name is rewritten only where it dangles.** A rename says where
+one object went. A use of its old name can be rewritten only when the old name
+no longer means anything: no declared table, module or sequence for a table; no
+column or computed column for a column; no role for a role. Where something
+holds the old name again, a use may mean that new object, so it is left as
+written and recorded for the caller to report. A name that dangles with no
+rename given for it is never touched: absence alone says nothing about what it
+became, and a row policy may name a role pbps does not declare. A column renamed
+along with its table is looked up under the table's new name, and a partition's
+columns under its root's, following each parent to where the renames say it went.
+
+An entry of a map whose new key is already taken (a reference row that has the
+new column beside the old one, a role granted on both the old table name and the
+new) is left as written, and recorded: joining them would drop a value, or give
+one object the other's permissions. One rule answers it for every such map. A
+place is recorded as rewritten only once its entry is accepted, so the report
+does not depend on the order of the entries. A plan's carry joins column keys,
+as it did before this walk: there the plan drops one of the two columns. A set
+(a policy's roles, a `depends_on:` target list) is not a map: two members that
+become equal said the same thing, and one is kept.
