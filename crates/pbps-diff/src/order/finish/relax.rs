@@ -524,12 +524,14 @@ impl Queue {
     /// children rank by (changes, key, the order described), which is the
     /// order a sorted list of them gave.
     ///
-    /// The changes are ranked before any candidate is built: a pass keeps
-    /// the best that fill the room, then builds those alone. A child already
-    /// seen leaves its place empty, and another pass takes the changes that
-    /// rank after the last one built. `describe` must hand out the same
-    /// changes each time. So one expansion holds at most `room` descriptions
-    /// and builds only the candidates it keeps or finds seen (#3293, #3327).
+    /// The changes are ranked before any candidate is built, against the
+    /// candidates already waiting: a pass keeps the best that can still find
+    /// a place, then builds those alone. A child already seen leaves its
+    /// place empty, and another pass takes the changes that rank after the
+    /// last one built, with spare room that doubles each time. `describe`
+    /// must hand out the same changes each time. So one expansion holds at
+    /// most `room` descriptions plus twice the seen children it meets, and
+    /// builds no more (#3293, #3327).
     fn expand<K: Ord + Clone>(
         &mut self,
         parent: &Candidate,
@@ -538,15 +540,23 @@ impl Queue {
     ) {
         let steps = parent.steps();
         let base = parent.changes();
+        // A new child ranks after every waiting candidate with as few changes
+        // or fewer, since it is found after them, and before the rest.
+        let ahead_of = |changes: usize| self.waiting.range(..(changes + 1, 0)).count();
+        let ahead = [ahead_of(base), ahead_of(base + 1)];
         let mut kept: Vec<(usize, Candidate)> = Vec::new();
         let mut taken: BTreeSet<Candidate> = BTreeSet::new();
         let mut after: Option<(usize, K, usize)> = None;
-        while kept.len() < room {
-            let need = room - kept.len();
+        // Room beyond the places, for children found already seen: it doubles
+        // with each pass that met one, so a run of seen siblings costs as many
+        // passes as its length's logarithm.
+        let mut spare = 0;
+        loop {
             let mut best: BTreeMap<(usize, K, usize), Change> = BTreeMap::new();
             let mut described = 0;
-            let next = self.found + kept.len() + 1;
-            let (waiting, held) = (&self.waiting, &mut self.held);
+            let mut more = false;
+            let before = kept.len();
+            let held = &mut self.held;
             describe(&mut |key, change| {
                 let changes = base + usize::from(parent.grows(&steps, &change));
                 let place = (changes, key, described);
@@ -554,39 +564,37 @@ impl Queue {
                 if after.as_ref().is_some_and(|after| place <= *after) {
                     return;
                 }
-                if best.len() >= need && best.last_key_value().is_none_or(|(last, _)| place > *last)
-                {
-                    return;
-                }
-                // A child lands no earlier than the next place found, so one
-                // that would land past a full queue's last is never kept.
-                if waiting.len() >= room
-                    && waiting
-                        .last_key_value()
-                        .is_none_or(|(last, _)| (changes, next) > *last)
-                {
-                    return;
-                }
                 best.insert(place, change);
-                if best.len() > need {
+                // The last kept must still find a place behind what ranks
+                // before it: waiting candidates, children kept, and the rest
+                // of this pass.
+                while let Some(((changes, ..), _)) = best.last_key_value()
+                    && ahead[changes - base] + before + best.len() > room + spare
+                {
                     best.pop_last();
+                    more = true;
                 }
                 *held = (*held).max(best.len());
             });
-            let exhausted = best.len() < need;
             let Some(last) = best.last_key_value().map(|(last, _)| last.clone()) else {
                 break;
             };
+            let mut met = 0;
             for ((changes, ..), change) in best {
                 let child = parent.with(&change);
                 self.built += 1;
                 if !self.seen.contains(&child) && taken.insert(child.clone()) {
                     kept.push((changes, child));
+                } else {
+                    met += 1;
                 }
             }
-            if exhausted {
+            // Done when nothing ranked after these, when they filled every
+            // place they could, or when every place left is filled.
+            if !more || met == 0 || ahead[0] + kept.len() >= room {
                 break;
             }
+            spare = 2 * spare + met;
             after = Some(last);
         }
         for (changes, child) in kept {

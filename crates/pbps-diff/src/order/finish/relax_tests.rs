@@ -1469,8 +1469,9 @@ fn an_expansion_keeps_what_a_sorted_list_would_and_holds_no_more_than_its_room()
 #[test]
 fn a_child_already_seen_leaves_its_place_to_the_next_change() {
     // The best change makes a candidate already queued, so the expansion
-    // takes the next one in its place: it keeps what the sorted list kept,
-    // and builds the seen child once more than it keeps (#3327).
+    // takes the next one in its place: it keeps what the sorted list kept.
+    // The pass after a seen child takes one spare change, so it builds the
+    // seen child and one spare beyond what it keeps (#3327).
     let parent = Candidate::default();
     let mut queue = Queue::default();
     let seen = parent.with(&Change::Remover { pin: 0, other: 0 });
@@ -1485,7 +1486,58 @@ fn a_child_already_seen_leaves_its_place_to_the_next_change() {
         .map(|other| parent.with(&Change::Remover { pin: 0, other }))
         .collect();
     assert_eq!(kept, expected);
-    assert_eq!(queue.built, 3);
+    assert_eq!(queue.built, 4);
+}
+
+#[test]
+fn an_expansion_ranks_its_children_against_the_candidates_already_waiting() {
+    // 99 candidates with one change wait, and the room is 100: one child with
+    // one change can still find a place, so only one is built (review round
+    // 2 of #3334).
+    let parent = Candidate::default();
+    let mut queue = Queue::default();
+    for other in 100..199 {
+        let waiting = parent.with(&Change::Remover { pin: 1, other });
+        queue.seen.insert(waiting.clone());
+        queue.found += 1;
+        queue.waiting.insert((1, queue.found), waiting);
+    }
+    queue.expand(&parent, 100, |each| {
+        for other in 0..100 {
+            each(other, Change::Remover { pin: 0, other });
+        }
+    });
+    assert_eq!(queue.waiting.len(), 100);
+    assert_eq!(queue.built, 1);
+    let last = queue.waiting.values().last().cloned();
+    assert_eq!(
+        last,
+        Some(parent.with(&Change::Remover { pin: 0, other: 0 }))
+    );
+}
+
+#[test]
+fn a_run_of_seen_siblings_costs_few_passes() {
+    // The five best children are already seen and one place is left: the
+    // spare room doubles with each pass, so three passes find the sixth,
+    // where one pass a sibling would take six (review round 2 of #3334).
+    let parent = Candidate::default();
+    let mut queue = Queue::default();
+    for other in 0..5 {
+        queue
+            .seen
+            .insert(parent.with(&Change::Remover { pin: 0, other }));
+    }
+    let mut passes = 0;
+    queue.expand(&parent, 1, |each| {
+        passes += 1;
+        for other in (0..1_000).rev() {
+            each(other, Change::Remover { pin: 0, other });
+        }
+    });
+    let kept: Vec<Candidate> = queue.waiting.into_values().collect();
+    assert_eq!(kept, [parent.with(&Change::Remover { pin: 0, other: 5 })]);
+    assert_eq!(passes, 3);
 }
 
 #[test]
