@@ -396,14 +396,27 @@ fn unaddressed_trigger(
     id: &ModuleId,
     named: &[Named],
 ) -> Option<Named> {
-    let ModuleId::Trigger { on, name } = id else {
+    if !dialect.trigger_names_are_database_wide() {
         return None;
-    };
+    }
     let holder = ObjectKey::Module(id.clone());
     let addressed = named
         .iter()
         .any(|n| n.holder == holder && n.address.kind == NameKind::Module(ModuleKind::Trigger));
-    (dialect.trigger_names_are_database_wide() && !addressed).then(|| Named {
+    if addressed {
+        None
+    } else {
+        tableless_trigger(id)
+    }
+}
+
+/// A trigger's name with no table to scope it, which only a database-wide
+/// trigger namespace can hold.
+fn tableless_trigger(id: &ModuleId) -> Option<Named> {
+    let ModuleId::Trigger { on, name } = id else {
+        return None;
+    };
+    Some(Named {
         address: Address {
             kind: NameKind::Module(ModuleKind::Trigger),
             schema: on.schema.clone(),
@@ -411,7 +424,7 @@ fn unaddressed_trigger(
             name: name.clone(),
             signature: None,
         },
-        holder,
+        holder: ObjectKey::Module(id.clone()),
     })
 }
 
@@ -430,7 +443,11 @@ pub fn baseline_names(
             }
             ModuleId::Named(_) | ModuleId::Routine(_) => None,
         };
-        out.extend(unaddressed_trigger(dialect, id, &out));
+        // No table scope: the model addressed no name for it. Asking the scope
+        // keeps this from searching every name once per trigger.
+        if dialect.trigger_names_are_database_wide() && scope.is_none() {
+            out.extend(tableless_trigger(id));
+        }
         out.extend(constraint_names(
             dialect,
             id,

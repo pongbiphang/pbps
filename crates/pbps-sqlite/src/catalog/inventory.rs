@@ -444,7 +444,15 @@ pub fn catalog_facts(
     let (_, owners, before, analysed) = analyse_plan(changes, base, desired, dialect)?;
     let baseline =
         pbps_dialect::slots::baseline_names(dialect, &owners, before).map_err(|e| e.to_string())?;
-    let base_table = |n: &str| base.schema.tables.keys().find(|t| ident::same(&t.name, n));
+    // Folded once: both are asked for every entry of the catalog.
+    let mut tables = BTreeMap::new();
+    for name in base.schema.tables.keys() {
+        tables
+            .entry(ident::fold(&name.name).into_owned())
+            .or_insert(name);
+    }
+    let triggers = declared_triggers(base.schema);
+    let base_table = |n: &str| tables.get(ident::fold(n).as_ref()).copied();
     let is_managed = |e: &SchemaEntry| match e.kind {
         EntryKind::Table => base_table(&e.name).is_some(),
         EntryKind::View => base.schema.modules.iter().any(|(id, m)| {
@@ -458,7 +466,7 @@ pub fn catalog_facts(
         }),
         // By name alone. The differ skips an occupant whose name the baseline
         // holds, so a table asked here would not be kept to (DEC-3093.8).
-        EntryKind::Trigger => declares_trigger(base.schema, &e.name),
+        EntryKind::Trigger => triggers.contains(ident::fold(&e.name).as_ref()),
     };
     let mut occupants: Vec<Occupant> = inventory
         .entries
@@ -871,6 +879,16 @@ pub fn view_dependents(
         out.insert(root.clone(), drop_order(found, &depends_on_me));
     }
     Ok(out)
+}
+
+/// The names of the triggers `schema` declares, folded as SQLite compares them.
+fn declared_triggers(schema: &Schema) -> BTreeSet<String> {
+    schema
+        .modules
+        .iter()
+        .filter(|(_, module)| module.kind == ModuleKind::Trigger)
+        .map(|(id, _)| ident::fold(id.name()).into_owned())
+        .collect()
 }
 
 /// Whether `schema` declares a trigger of this name. A trigger's name is the

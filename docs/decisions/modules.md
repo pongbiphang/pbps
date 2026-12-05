@@ -2879,19 +2879,22 @@ Pinned by `a_trigger_name_an_unmanaged_trigger_holds_is_refused_whatever_its_cas
 
 **DEC-3093.9. The rehearsal's update writes the rowid under each of its names, on a table and on a view (#3093, #3019, #3188).** This narrows [DEC-3171.1](#dec-3171-1) on what the shared builder sets. A trigger the update does not fire is never compiled, so a new or edited trigger `UPDATE OF rowid` that names nothing there applied, and the next write failed. Measured:
 
-- `UPDATE OF` fires for the name it lists only. Setting `rowid` fires `OF rowid` and `OF "ROWID"`, not `OF _rowid_` or `OF oid`, and setting the `INTEGER PRIMARY KEY` column fires none of them. One `UPDATE` may set the columns and all three names.
+- `UPDATE OF` fires for the name it lists only. Setting `rowid` fires `OF rowid` and `OF "ROWID"`, not `OF _rowid_` or `OF oid`, and setting the `INTEGER PRIMARY KEY` column fires none of them. One `UPDATE` may set the columns and all three names where its list has room: a `SET` list is bounded by the number that bounds a table's columns (2,000 here; `too many columns in set list`).
 - A column that takes one of the names is that column; the other names are still the rowid's.
 - A `WITHOUT ROWID` table has none (`no such column: rowid`).
 - A view's rowid cannot be read (`SELECT rowid FROM v` fails) and can be written: `UPDATE v SET rowid = 1` fires `INSTEAD OF UPDATE OF rowid`.
 
 So a table's update sets each name no column takes to itself, and a view's sets it to `NULL`. Run, the view's statement is a datatype mismatch; it is compiled with `EXPLAIN` and never run. This also ends a false finding, that a view whose only update trigger lists a rowid name `cannot modify` because it is a view. A trigger the differ asks with an update of its own list (DEC-3171.1) is asked as before.
 
+The columns are set by one statement and the rowid's names by another, so a table at the column limit is asked like any other. A trigger is compiled by whichever statement sets a name it lists, and one with no list by both. A view refuses an update that fires none of its triggers, so of the two only a statement that fires one is asked of a view; where neither does, one is asked and its refusal stands.
+
 Rejected:
 
 - Setting only the first name no column takes. It never fires a trigger that lists another.
+- One statement with the names added to the columns. A new update trigger on a table at the column limit was refused as one that does not compile.
 - Leaving a view's names unset. The body of a view trigger `OF` one of them would go uncompiled.
 
-Pinned by `a_trigger_of_any_rowid_name_is_compiled_by_the_update_probe`, `a_new_trigger_of_the_rowid_naming_what_is_not_there_is_a_finding`, `a_view_trigger_of_a_rowid_name_fires_and_is_compiled_by_the_update_probe`, `a_view_of_any_shape_compiles_its_update_probe`, `a_without_rowid_table_compiles_its_probe_and_reports_nothing` and `a_declared_column_of_a_rowid_name_is_not_set_as_the_alias`.
+Pinned by `a_trigger_of_any_rowid_name_is_compiled_by_the_update_probe`, `a_new_trigger_of_the_rowid_naming_what_is_not_there_is_a_finding`, `a_view_trigger_of_a_rowid_name_fires_and_is_compiled_by_the_update_probe`, `a_view_of_any_shape_compiles_its_update_probe`, `a_without_rowid_table_compiles_its_probe_and_reports_nothing`, `a_declared_column_of_a_rowid_name_is_not_set_as_the_alias`, `a_table_at_the_column_limit_takes_a_new_trigger` and `every_update_trigger_is_compiled_on_a_table_and_a_view_at_the_column_limit`.
 
 <a id="dec-3093-10"></a>
 

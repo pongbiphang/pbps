@@ -1892,3 +1892,91 @@ fn the_list_of_a_trigger_on_a_broken_view_is_not_read_as_clean() {
         "{after:?}"
     );
 }
+
+/// `c0, c1, ..`: `n` column names.
+fn numbered(n: usize) -> String {
+    (0..n)
+        .map(|i| format!("c{i}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The engine's own limit on a table's columns, found by asking it. The `SET`
+/// list of an `UPDATE` is bounded by the same number.
+fn column_limit() -> usize {
+    let mut fresh = Fresh::memory();
+    let c = fresh.connection();
+    let (mut taken, mut refused) = (1, 40_000);
+    while refused - taken > 1 {
+        let n = (taken + refused) / 2;
+        match c.execute_batch(&format!("CREATE TABLE p({}); DROP TABLE p", numbered(n))) {
+            Ok(()) => taken = n,
+            Err(error) => {
+                assert!(error.to_string().contains("too many columns"), "{error}");
+                refused = n;
+            }
+        }
+    }
+    taken
+}
+
+/// The rowid's names are three more than the columns, so a table at the
+/// engine's limit has no room for them in one `SET` list.
+#[test]
+fn a_table_at_the_column_limit_takes_a_new_trigger() {
+    let limit = column_limit();
+    for n in [limit, limit - 2] {
+        let lines = broke(
+            &format!("CREATE TABLE t({})", numbered(n)),
+            "CREATE TRIGGER tr AFTER UPDATE ON t BEGIN SELECT 1; END",
+        );
+        assert!(lines.is_empty(), "{n} of {limit}: {lines:?}");
+    }
+}
+
+/// One list cannot hold them all there, so the update is asked in two. Each
+/// trigger is still compiled by the statement that sets what it lists.
+#[test]
+fn every_update_trigger_is_compiled_on_a_table_and_a_view_at_the_column_limit() {
+    let limit = column_limit();
+    let (columns, last) = (numbered(limit), limit - 1);
+    let lists = ["", "OF c0", &format!("OF c{last}")].map(str::to_owned);
+    let rowid = ["rowid", "_rowid_", "oid"].map(|name| format!("OF {name}"));
+    let table = format!("CREATE TABLE t({columns})");
+    // A view takes as many columns, and refuses an update that fires none of
+    // its triggers: no statement may be one of those.
+    let view = format!("{table}; CREATE VIEW v AS SELECT * FROM t");
+    for (made, timing, owner) in [(&table, "AFTER", "t"), (&view, "INSTEAD OF", "v")] {
+        for of in lists.iter().chain(&rowid) {
+            let setup = format!(
+                "{made}; CREATE TABLE g(n); \
+                 CREATE TRIGGER tr {timing} UPDATE {of} ON {owner} BEGIN SELECT * FROM g; END"
+            );
+            let mut db = file(&setup);
+            let whole = resolution(db.connection()).expect("asked");
+            assert!(whole.0.is_empty(), "{owner} {of}: {whole:?}");
+            let lines = broke(&setup, "DROP TABLE g");
+            assert!(
+                lines.len() == 1
+                    && lines[0].contains(&format!("`{owner} (update)`"))
+                    && lines[0].contains("no such table: main.g"),
+                "{owner} {of}: {lines:?}"
+            );
+        }
+    }
+    // What the column-removal guard compiles too: two statements, which both
+    // compile and between them set every rowid name.
+    let mut db = file(&table);
+    let c = db.connection();
+    let statements = super::write(c, "t", "update").expect("built");
+    assert_eq!(statements.len(), 2);
+    for statement in &statements {
+        c.query(statement, &[]).expect("compiles");
+    }
+    for name in ["rowid", "_rowid_", "oid"] {
+        assert!(
+            statements[1].contains(&format!("{name} = {name}")),
+            "{name}"
+        );
+    }
+}
