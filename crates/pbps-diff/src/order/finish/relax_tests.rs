@@ -1131,3 +1131,289 @@ fn a_candidate_that_settles_and_fails_the_check_is_expanded() {
     // With nothing making the first object again, no order runs.
     finish(&stated(two_orders_one_need(false)), &given).expect_err("`b` never finds it");
 }
+
+/// `a, b, c` write `app.left` and a leg puts `c` before `a`. `c` makes
+/// `app.gate`, `a` removes it, and `b` needs it to exist, so only `c, b, a`
+/// runs. The builder cannot tell which instance `b` reads and gives it no
+/// edge (#3316, review round 19 of #3292). `gate_named` says whether a fact
+/// names `app.gate`.
+fn a_reader_between_its_creator_and_remover(gate_named: bool) -> Vec<(&'static str, Effects)> {
+    let left = module("app.left");
+    let gate = module("app.gate");
+    let made = version(&module("app.provider"), Incarnation::Final);
+    let mut a = writes(&left, [names(&left), Lifetime::Needs(made.clone())]);
+    a.removes
+        .push(Resource::Object(gate.clone(), Incarnation::Final));
+    let mut b = writes(&left, []);
+    b.requires.push(Requirement::Exists(gate.clone()));
+    let mut c = writes(&left, [Lifetime::Starts(made)]);
+    c.creates
+        .push(Resource::Object(gate.clone(), Incarnation::Final));
+    if gate_named {
+        c.lifetimes.push(names(&gate));
+    }
+    vec![("a", a), ("b", b), ("c", c)]
+}
+
+#[test]
+fn a_reader_the_builder_leaves_unordered_falls_between_a_chosen_creator_and_remover() {
+    let given = ["a", "b", "c"];
+    let done = finish(
+        &stated(a_reader_between_its_creator_and_remover(true)),
+        &given,
+    );
+    assert_eq!(done.unwrap(), views(&["c", "b", "a"]));
+    // With no fact naming the gate, its writers keep their ids: `a` removes
+    // it before `c` makes it, against the leg.
+    finish(
+        &stated(a_reader_between_its_creator_and_remover(false)),
+        &given,
+    )
+    .expect_err("the gate's writers keep their ids");
+}
+
+#[test]
+fn a_reader_follows_the_creator_that_remakes_what_a_leg_removed_first() {
+    // `a, b` write `app.left` and a leg puts `b` first. `b` removes the
+    // opening `app.gate`, `c` makes it again, and `a` needs it: only `b, c, a`
+    // runs (review round 18 of #3292).
+    let left = module("app.left");
+    let gate = module("app.gate");
+    let made = version(&module("app.provider"), Incarnation::Final);
+    let steps = |leg: bool| {
+        let mut a = writes(&left, [names(&left), names(&gate)]);
+        a.requires.push(Requirement::Exists(gate.clone()));
+        let mut b = writes(&left, []);
+        b.removes
+            .push(Resource::Object(gate.clone(), Incarnation::Base));
+        if leg {
+            a.lifetimes.push(Lifetime::Needs(made.clone()));
+            b.lifetimes.push(Lifetime::Starts(made.clone()));
+        }
+        let c = Effects {
+            creates: vec![Resource::Object(gate.clone(), Incarnation::Final)],
+            ..Default::default()
+        };
+        vec![("a", a), ("b", b), ("c", c)]
+    };
+    let given = ["a", "b", "c"];
+    assert_eq!(
+        finish(&stated(steps(true)), &given).unwrap(),
+        views(&["b", "c", "a"])
+    );
+    // Without the leg no order is refused as a cycle, so nothing opens the
+    // search, and the ids leave `a` before the gate exists.
+    finish(&stated(steps(false)), &given).expect_err("`a` reads no gate");
+}
+
+#[test]
+fn a_release_gap_ends_at_a_creator_after_its_remover() {
+    // `b` ends `app.input` and makes it again, and a leg puts `b` before `a`,
+    // which ends that instance. `c` needs the gap `a` opens, and `d` makes the
+    // object last. The builder puts the gap before every creator, `b` too, so
+    // only the end the search chooses lets `b, a, c, d` run (review round 12
+    // of #3292).
+    let input = module("app.input");
+    let made = version(&module("app.provider"), Incarnation::Final);
+    let object = || Resource::Object(input.clone(), Incarnation::Final);
+    let steps = |later: bool| {
+        let mut a = Effects {
+            removes: vec![object()],
+            ..Default::default()
+        };
+        a.lifetimes.push(Lifetime::Needs(made.clone()));
+        let mut b = ends(&[&input]);
+        b.creates.push(object());
+        b.lifetimes.push(Lifetime::Starts(made.clone()));
+        let mut c = stating([names(&input)]);
+        c.requires.push(Requirement::ReleaseGap(input.clone()));
+        let mut steps = vec![("a", a), ("b", b), ("c", c)];
+        if later {
+            let d = Effects {
+                creates: vec![object()],
+                ..Default::default()
+            };
+            steps.push(("d", d));
+        }
+        steps
+    };
+    let done = finish(&stated(steps(true)), &["a", "b", "c", "d"]);
+    assert_eq!(done.unwrap(), views(&["b", "a", "c", "d"]));
+    // With `b` the only creator, the gap has nothing to end at.
+    finish(&stated(steps(false)), &["a", "b", "c"]).expect_err("no step remakes the object");
+}
+
+#[test]
+fn an_unordered_reader_may_read_the_instance_that_stood_before() {
+    // `a` drops the opening `app.input`, `c` makes it again and `r` needs it.
+    // All three write `app.left` in that order, and a leg puts `r` before
+    // `c`: `r` must read the opening instance, so only `r, a, c` runs. No
+    // creator answers `r`, so its choice is the remover it precedes (review
+    // round 1 of #3330).
+    let left = module("app.left");
+    let input = module("app.input");
+    let made = version(&module("app.provider"), Incarnation::Final);
+    let steps = |leg: bool| {
+        let mut a = writes(&left, [names(&left), names(&input)]);
+        a.removes
+            .push(Resource::Object(input.clone(), Incarnation::Base));
+        let mut c = writes(&left, []);
+        c.creates
+            .push(Resource::Object(input.clone(), Incarnation::Final));
+        let mut r = writes(&left, []);
+        r.requires.push(Requirement::Exists(input.clone()));
+        if leg {
+            c.lifetimes.push(Lifetime::Needs(made.clone()));
+            r.lifetimes.push(Lifetime::Starts(made.clone()));
+        }
+        vec![("a", a), ("c", c), ("r", r)]
+    };
+    let given = ["a", "c", "r"];
+    assert_eq!(
+        finish(&stated(steps(true)), &given).unwrap(),
+        views(&["r", "a", "c"])
+    );
+    // Without the leg the ids stand: `r` reads the new instance.
+    assert_eq!(
+        finish(&stated(steps(false)), &given).unwrap(),
+        views(&given)
+    );
+}
+
+#[test]
+fn an_absence_and_a_gap_on_one_object_change_their_remover_together() {
+    // `x` needs `app.input` absent and released; `a` and `b` remove it and
+    // `d` makes it again. Both requirements have the same removers, so they
+    // are one remover group, whatever creators end the gap (review round 1
+    // of #3330). A second creator `e` gives the gap an end to choose, and
+    // that choice is the gap's alone.
+    let input = module("app.input");
+    let object = || Resource::Object(input.clone(), Incarnation::Base);
+    let made = || Resource::Object(input.clone(), Incarnation::Final);
+    let operations = Operations::of_plan(
+        &views(&["a", "b", "x", "d", "e"]).changes,
+        ModuleEdits::InPlace,
+    );
+    let fixed = Schedule::new(5);
+    let (baseline, modules, legs) = (Baseline::default(), ModuleDeps::new(), BTreeSet::new());
+    let creator = || Effects {
+        creates: vec![made()],
+        ..Default::default()
+    };
+    let mut x = stating([names(&input)]);
+    x.requires.push(Requirement::Absent(input.clone()));
+    x.requires.push(Requirement::ReleaseGap(input.clone()));
+    let remover = || Effects {
+        removes: vec![object()],
+        ..Default::default()
+    };
+    let effects = [remover(), remover(), x, creator(), creator()];
+    let relaxation = relaxation(
+        &fixed,
+        BTreeSet::new(),
+        &legs,
+        &operations,
+        &effects,
+        &baseline,
+        &modules,
+    );
+    let pins = &relaxation.items.pins;
+    assert_eq!(pins.len(), 2, "{pins:?}");
+    assert_eq!(relaxation.leader, [0, 0]);
+    assert!(pins[0].successors.is_empty());
+    assert_eq!(pins[1].successors, [3, 4]);
+    // The gap's end is offered once, keyed by its own pin.
+    let ends: Vec<_> = relaxation
+        .children(&Candidate::default(), &BTreeSet::new())
+        .into_iter()
+        .filter_map(|change| match change {
+            Change::End { pin, end } => Some((pin, end)),
+            Change::Writers { .. } | Change::Remover { .. } | Change::Reader { .. } => None,
+        })
+        .collect();
+    assert_eq!(ends, [(1, 3), (1, 4)]);
+}
+
+/// The reader choices `children` offers a candidate, as (creator, remover).
+fn reader_choices(
+    effects: &[Effects],
+    edges: BTreeSet<Edge>,
+    candidate: &Candidate,
+) -> Vec<(Option<usize>, Option<usize>)> {
+    let names: Vec<String> = (0..effects.len()).map(|at| format!("s{at}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let operations = Operations::of_plan(&views(&names).changes, ModuleEdits::InPlace);
+    let fixed = Schedule::new(effects.len());
+    let (baseline, modules, legs) = (Baseline::default(), ModuleDeps::new(), BTreeSet::new());
+    let relaxation = relaxation(
+        &fixed,
+        edges,
+        &legs,
+        &operations,
+        effects,
+        &baseline,
+        &modules,
+    );
+    let edges = relaxation.edges_of(candidate);
+    relaxation
+        .children(candidate, &edges)
+        .into_iter()
+        .filter_map(|change| match change {
+            Change::Reader {
+                creator, remover, ..
+            } => Some((creator, remover)),
+            Change::Writers { .. } | Change::Remover { .. } | Change::End { .. } => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_step_that_remakes_in_place_is_never_on_both_sides_of_a_reader() {
+    // `p` ends `app.input` and makes it again; `r` needs it. Reading before
+    // `p` or after it are choices, but not both at once (review round 2 of
+    // #3330).
+    let input = module("app.input");
+    let mut p = ends(&[&input]);
+    p.creates
+        .push(Resource::Object(input.clone(), Incarnation::Final));
+    let mut r = stating([names(&input)]);
+    r.requires.push(Requirement::Exists(input.clone()));
+    let choices = reader_choices(&[p, r], BTreeSet::new(), &Candidate::default());
+    assert_eq!(choices, [(Some(0), None), (None, Some(0))]);
+}
+
+#[test]
+fn a_reader_that_removes_first_is_offered_no_choice_until_its_removers_reorder() {
+    // `r` needs `app.input`, ends it and has the lowest id; `q` also ends it
+    // and `c` makes it. While the removers keep their ids the builder orders
+    // `r` first and reads no choice, so none is offered (review round 2 of
+    // #3330). Once `r` and `q` may run in either order, the choices count.
+    let input = module("app.input");
+    let mut r = ends(&[&input]);
+    r.requires.push(Requirement::Exists(input.clone()));
+    r.lifetimes.push(names(&input));
+    let c = Effects {
+        creates: vec![Resource::Object(input.clone(), Incarnation::Final)],
+        ..Default::default()
+    };
+    let effects = [r, ends(&[&input]), c];
+    let removed = Resource::Object(input.clone(), Incarnation::Base);
+    let writers = || {
+        BTreeSet::from([Edge {
+            before: 0,
+            after: 1,
+            source: Source::Effect,
+            because: Because::WriteWrite(removed.clone()),
+        }])
+    };
+    let root = Candidate::default();
+    assert_eq!(reader_choices(&effects, writers(), &root), []);
+    let reordered = Candidate {
+        pairs: [(removed.clone(), 0, 1)].into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        reader_choices(&effects, writers(), &reordered),
+        [(None, Some(1)), (Some(2), None), (Some(2), Some(1))]
+    );
+}

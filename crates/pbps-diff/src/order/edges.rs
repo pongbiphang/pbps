@@ -564,6 +564,14 @@ pub(super) struct Choices {
     /// Whatever reads such an object as it stands reads it before every
     /// remover, since any of them may now run first.
     pub(super) reordered: BTreeSet<ObjectKey>,
+    /// For an `Exists` the builder leaves unordered, the creator it follows
+    /// and the remover it precedes, each if any (#3316). With no creator it
+    /// reads the instance that stood before, and the replay judges whether
+    /// one did.
+    pub(super) between: BTreeMap<(usize, usize), (Option<usize>, Option<usize>)>,
+    /// For a release gap, the one creator it precedes in place of every
+    /// creator (#3316).
+    pub(super) ends: BTreeMap<(usize, usize), usize>,
 }
 
 pub(super) fn graph_indexed(
@@ -610,6 +618,8 @@ pub(super) fn graph_indexed(
             let key = requirement.key();
             let creators = index.creators.get(key).unwrap_or(&none);
             let answer = choices.and_then(|c| c.answers.get(&(b, number)).copied());
+            let between = choices.and_then(|c| c.between.get(&(b, number)).copied());
+            let gap_end = choices.and_then(|c| c.ends.get(&(b, number)).copied());
             let reordered = choices.is_some_and(|c| c.reordered.contains(key));
             // Once the first remover has run the object is gone, and any
             // other remover of it is ordered after that one as a second write
@@ -670,10 +680,21 @@ pub(super) fn graph_indexed(
                         creators.iter().any(|&a| a != b),
                         removers.iter().any(|&a| a != b),
                     ) {
-                        (true, true) => ambiguous.push(Ambiguous {
-                            operation: b,
-                            key: key.clone(),
-                        }),
+                        (true, true) => match between {
+                            // The instance a candidate chose to read.
+                            Some((creator, remover)) => {
+                                if let Some(creator) = creator {
+                                    edge(creator, b, Source::Effect, Because::Creates(key.clone()));
+                                }
+                                if let Some(remover) = remover {
+                                    edge(b, remover, Source::Effect, Because::Removes(key.clone()));
+                                }
+                            }
+                            None => ambiguous.push(Ambiguous {
+                                operation: b,
+                                key: key.clone(),
+                            }),
+                        },
                         (true, false) => {
                             if !in_baseline {
                                 for &a in creators {
@@ -791,7 +812,12 @@ pub(super) fn graph_indexed(
                 }
                 Requirement::ReleaseGap(_) => {
                     if let Some(a) = lowest(&mut removers.iter().copied()) {
-                        for &c in creators {
+                        // A chosen end leaves the other creators free: one
+                        // that runs before the remover cannot end the gap.
+                        for &c in creators
+                            .iter()
+                            .filter(|&&c| gap_end.is_none_or(|end| end == c))
+                        {
                             // A single in-place edit has no released state.
                             if a != c && a != b && c != b {
                                 edge(a, b, Source::Effect, Because::Frees(key.clone()));
@@ -870,8 +896,13 @@ pub(super) fn graph_indexed(
             }
             continue;
         }
+        // Where the final repair reordered the object's writers, a step that
+        // ends what stands and makes it again in place follows no other
+        // remover: their order is the writer pair given up, and the replay
+        // judges it (#3316).
+        let reordered = choices.is_some_and(|c| c.reordered.contains(key));
         if let Some(&first) = enders.iter().min_by_key(|&&i| operations[i].id()) {
-            for &made in makers {
+            for &made in makers.iter().filter(|m| !(reordered && enders.contains(m))) {
                 edge(first, made, Source::Effect, Because::Replaces(key.clone()));
             }
         }

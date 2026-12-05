@@ -30,6 +30,14 @@ struct Candidate {
     /// in the list, the remover that answers all of them. A group is one
     /// change, however many requirements it holds.
     pins: BTreeMap<usize, usize>,
+    /// For a reader the builder leaves unordered, by its place in the list,
+    /// the creator it follows, if any, and the remover it precedes, if any;
+    /// never neither (#3316). With no creator it reads what stood before.
+    readers: BTreeMap<usize, (Option<usize>, Option<usize>)>,
+    /// For a release gap, by its pin's place in the list, the creator that
+    /// ends the gap (#3316). Kept apart from the remover groups, so that an
+    /// `Absent` and a gap on one object still change their remover together.
+    ends: BTreeMap<usize, usize>,
 }
 
 /// What the final check found, kept for a search the repair may need. It is
@@ -204,7 +212,32 @@ impl<'a> Relaxation<'a> {
                 )
             })
             .collect();
-        let choices = Choices { answers, reordered };
+        let between = self
+            .items
+            .readers
+            .iter()
+            .enumerate()
+            .filter_map(|(at, reader)| {
+                let chosen = candidate.readers.get(&at)?;
+                Some(((reader.step, reader.number), *chosen))
+            })
+            .collect();
+        let ends = self
+            .items
+            .pins
+            .iter()
+            .enumerate()
+            .filter_map(|(at, pin)| {
+                let end = candidate.ends.get(&at)?;
+                Some(((pin.step, pin.number), *end))
+            })
+            .collect();
+        let choices = Choices {
+            answers,
+            reordered,
+            between,
+            ends,
+        };
         // The legs do not depend on the choices; they are the refused graph's.
         let graph = graph_indexed(
             self.operations,
@@ -301,6 +334,55 @@ impl<'a> Relaxation<'a> {
                 out.push(((id(now), id(pin.step)), Change::Remover { pin: at, other }));
             }
         }
+        for (at, reader) in self.items.readers.iter().enumerate() {
+            // The builder reads a choice only where it finds the reader
+            // unordered: a reader that removes first is not, until the
+            // object's removers are reordered.
+            if reader.removes_first && !reordered.contains(&reader.key) {
+                continue;
+            }
+            let now = candidate.readers.get(&at).copied();
+            let creators = std::iter::once(None).chain(reader.creators.iter().map(|&c| Some(c)));
+            for creator in creators {
+                let removers = reader.removers.iter().map(|&r| Some(r));
+                for remover in std::iter::once(None).chain(removers) {
+                    // A step that both makes and ends the object cannot be
+                    // on both sides of the reader.
+                    let possible = match (creator, remover) {
+                        (None, None) => false,
+                        (Some(creator), Some(remover)) => creator != remover,
+                        _ => true,
+                    };
+                    if possible && now != Some((creator, remover)) {
+                        // Ordered by the edge it adds first, as every change.
+                        let ids = match (creator, remover) {
+                            (Some(creator), _) => (id(creator), id(reader.step)),
+                            (None, remover) => {
+                                (id(reader.step), id(remover.unwrap_or(reader.step)))
+                            }
+                        };
+                        out.push((
+                            ids,
+                            Change::Reader {
+                                reader: at,
+                                creator,
+                                remover,
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+        for (at, pin) in self.items.pins.iter().enumerate() {
+            // One successor is what the builder already gives.
+            if pin.successors.len() < 2 {
+                continue;
+            }
+            let now = candidate.ends.get(&at).copied();
+            for &end in pin.successors.iter().filter(|&&end| now != Some(end)) {
+                out.push(((id(pin.step), id(end)), Change::End { pin: at, end }));
+            }
+        }
         out.sort_by_key(|(ids, _)| *ids);
         out.into_iter().map(|(_, change)| change).collect()
     }
@@ -317,13 +399,21 @@ enum Change {
     },
     /// The pin group led by `pin` waits for `other`.
     Remover { pin: usize, other: usize },
+    /// A reader follows `creator` and precedes `remover`.
+    Reader {
+        reader: usize,
+        creator: Option<usize>,
+        remover: Option<usize>,
+    },
+    /// The release gap of the pin at `pin` ends at `end`.
+    End { pin: usize, end: usize },
 }
 
 impl Candidate {
     /// A pair of steps is one change, however many resources order it.
     fn changes(&self) -> usize {
         let steps: BTreeSet<(usize, usize)> = self.pairs.iter().map(|&(_, b, a)| (b, a)).collect();
-        steps.len() + self.pins.len()
+        steps.len() + self.pins.len() + self.readers.len() + self.ends.len()
     }
 
     fn with(&self, change: &Change) -> Self {
@@ -341,6 +431,16 @@ impl Candidate {
             Change::Remover { pin, other } => {
                 child.pins.insert(*pin, *other);
             }
+            Change::Reader {
+                reader,
+                creator,
+                remover,
+            } => {
+                child.readers.insert(*reader, (*creator, *remover));
+            }
+            Change::End { pin, end } => {
+                child.ends.insert(*pin, *end);
+            }
         }
         child
     }
@@ -353,6 +453,8 @@ impl Candidate {
                 .iter()
                 .any(|&(_, b, a)| (b, a) == (*before, *after)),
             Change::Remover { pin, .. } => !self.pins.contains_key(pin),
+            Change::Reader { reader, .. } => !self.readers.contains_key(reader),
+            Change::End { pin, .. } => !self.ends.contains_key(pin),
         };
         self.changes() + usize::from(grows)
     }
