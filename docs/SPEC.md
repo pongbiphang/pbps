@@ -735,8 +735,8 @@ depends_on:
   is also its comment in the database: absent is not managed, and `""` is
   managed as no comment (DEC-2729.1 to DEC-2729.4). A constraint takes
   `description:` in its mapping form; a table's or a domain's check is its
-  expression, or `{expression:, description:}`, and a table check's expression
-  that YAML would read as a boolean or a number must be quoted.
+  expression, or `{expression:, description:}`, and in either place an
+  expression that YAML would read as a boolean or a number must be quoted.
 - **`pbps fmt` must quote string scalars on output**, covering boolean-ish
   literals (`true`/`false`/`yes`/`no`/`on`/`off`), null-ish ones (`null`/`~`) and
   number-shaped strings. Otherwise a file the tool writes would come back as a

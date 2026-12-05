@@ -307,3 +307,89 @@ fn replacement_warnings_name_both_uids_and_preserve_identity_advice() {
         );
     }
 }
+
+/// Enums at these names, each with its comment.
+fn commented(held: &[(&str, Option<&str>)]) -> Schema {
+    let mut schema = Schema::default();
+    for (name, text) in held {
+        schema.insert_type(
+            name.parse().unwrap(),
+            ManagedType::Enum { values: vec![] },
+            pbps_model::TypeDescriptions {
+                description: text.map(Into::into),
+                ..Default::default()
+            },
+        );
+    }
+    schema
+}
+
+fn renames(moves: &[(&str, &str, &str)]) -> ChangeSet {
+    ChangeSet {
+        changes: moves
+            .iter()
+            .map(|(uid, from, to)| {
+                PlannedChange::new(Change::Type(TypeChange::RenameType {
+                    uid: uid.parse().unwrap(),
+                    from: from.parse().unwrap(),
+                    to: to.parse().unwrap(),
+                    definition: Box::new(ManagedType::Enum { values: vec![] }),
+                }))
+            })
+            .collect(),
+    }
+}
+
+/// In a rename chain a name is one type's in the earlier read and another's in the later
+/// one: the comments are compared by uid (#2729). Negative: two comments exchanged under the
+/// final names are refused.
+#[test]
+fn a_rename_chain_compares_each_types_own_comment() {
+    let changes = renames(&[
+        ("y_000002", "app.b", "app.c"),
+        ("y_000001", "app.a", "app.b"),
+    ]);
+    let before = commented(&[("app.a", Some("on a")), ("app.b", Some("on b"))]);
+    let check = |b: &str, c: &str| {
+        let after = commented(&[("app.b", Some(b)), ("app.c", Some(c))]);
+        refuse_unplanned_movement(
+            &pbps_pg::Postgres::new(),
+            &changes,
+            &before,
+            &after,
+            "test",
+            Settled::Closing,
+        )
+    };
+    check("on a", "on b").unwrap();
+    let refused = check("on b", "on a").unwrap_err().to_string();
+    for name in ["app.b", "app.c"] {
+        assert!(
+            refused.contains(&format!("type `{name}` has a comment")),
+            "{refused}"
+        );
+    }
+}
+
+/// A staged close compares the last checkpoint, which already stands at the new name: a
+/// comment lost since then is refused there (#2729). Negative: a kept one is not.
+#[test]
+fn a_staged_close_after_a_rename_compares_the_new_name_with_itself() {
+    let changes = renames(&[("y_000001", "app.a", "app.b")]);
+    let checkpoint = commented(&[("app.b", Some("own"))]);
+    let close = |after: &Schema| {
+        super::super::staged_comparison(
+            &pbps_pg::Postgres::new(),
+            &changes,
+            &checkpoint,
+            after,
+            "test",
+            Settled::Closing,
+        )
+    };
+    close(&checkpoint).unwrap();
+    let refused = close(&commented(&[("app.b", None)]))
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("type `app.b` has a comment"), "{refused}");
+}

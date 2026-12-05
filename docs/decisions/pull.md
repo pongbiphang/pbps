@@ -2002,7 +2002,10 @@ comment on PostgreSQL.** DEC-2729.1's rules apply: managed only where declared,
   adds are not compared with their predecessors. At the close the expected text
   is the last one the plan sets, and else what the swap carries: a staged
   apply's read before may already lack a comment the swap was still to write.
-  Intermediate texts are taken only at a checkpoint.
+  Intermediate texts are taken only at a checkpoint. Each read finds a type by
+  uid under its own identities (the plan's base before the apply, the
+  statement's at a checkpoint, the final ones at a staged close): in a rename
+  chain one name is two types'.
 - **The note's count** matches a live type with its declaration by identity, so
   a renamed type's undeclared comments are counted.
 

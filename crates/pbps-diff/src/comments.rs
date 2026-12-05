@@ -156,10 +156,10 @@ fn type_changes(base: Side<'_>, declared: Side<'_>, planned: &[Change], out: &mu
         return;
     }
     let remade = remade_types(planned);
-    let declared_ids = declared.ids.index();
+    let declared_ids = declared.ids.type_index();
     for (name, wanted) in &declared.schema.type_descriptions {
-        let (Some(uid), Some(definition)) =
-            (declared_ids.type_uid(name), declared.schema.types.get(name))
+        let (Some(&uid), Some(definition)) =
+            (declared_ids.get(name), declared.schema.types.get(name))
         else {
             continue;
         };
@@ -395,13 +395,16 @@ pub fn undeclared(live: Side<'_>, declared: Side<'_>) -> usize {
 }
 
 fn undeclared_on_types(live: Side<'_>, declared: Side<'_>) -> usize {
-    let declared_ids = declared.ids.index();
+    if live.schema.type_descriptions.is_empty() {
+        return 0;
+    }
+    let declared_ids = declared.ids.type_index();
     declared
         .schema
         .types
         .iter()
         .filter_map(|(name, definition)| {
-            let held = comments_of(live, declared_ids.type_uid(name)?)?;
+            let held = comments_of(live, declared_ids.get(name)?)?;
             Some((name, definition, held))
         })
         .map(|(name, definition, held)| {
