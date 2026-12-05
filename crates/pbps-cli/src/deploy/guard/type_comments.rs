@@ -64,11 +64,13 @@ impl<'a> Planned<'a> {
 }
 
 /// Refusals for the type comments that are neither as the earlier read had them nor as
-/// this plan leaves them. `whole` is false at a staged checkpoint, where a statement the
-/// plan still has to run has not set its text.
+/// this plan leaves them. `then` and `now` are the identities the earlier and the later read
+/// were taken under: a type is found by its uid's address there, never by looking for a
+/// name, which in a rename chain is another type's in the other read. `whole` is false at a
+/// staged checkpoint, where a statement the plan still has to run has not set its text.
 pub(crate) fn type_comments(
     changes: &ChangeSet,
-    (base, desired): (&IdsFile, &IdsFile),
+    (then, now): (&IdsFile, &IdsFile),
     (before, after): (&Schema, &Schema),
     whole: bool,
     moved: &mut Vec<String>,
@@ -78,26 +80,19 @@ pub(crate) fn type_comments(
         let check = check.map_or_else(String::new, |c| format!(" check `{}`", c.shown()));
         format!("type `{}`{check}", name.shown())
     };
-    for (uid, name) in &desired.types {
-        // Under the name it has in a read: the old one until its rename has run.
-        let under = |read: &Schema| {
-            let old = base.types.get(uid);
-            [Some(name), old]
-                .into_iter()
-                .flatten()
-                .find(|n| read.types.contains_key(*n))
-                .cloned()
-        };
-        let (Some(_), Some(was_at), Some(now_at)) =
-            (base.types.get(uid), under(before), under(after))
-        else {
+    for (uid, now_at) in &now.types {
+        // A type that one of the reads does not hold has nothing to be compared.
+        let Some(was_at) = then.types.get(uid) else {
             continue;
         };
-        let was = before.type_descriptions.get(&was_at);
-        let now = after.type_descriptions.get(&now_at);
+        let (Some(old), Some(new)) = (before.types.get(was_at), after.types.get(now_at)) else {
+            continue;
+        };
+        let was = before.type_descriptions.get(was_at);
+        let is = after.type_descriptions.get(now_at);
         let (had, has) = (
             held(was.and_then(|t| t.description.as_ref())),
-            held(now.and_then(|t| t.description.as_ref())),
+            held(is.and_then(|t| t.description.as_ref())),
         );
         let rebuilt = planned.carried.contains_key(uid);
         let set = planned.set.get(&(uid, None));
@@ -113,13 +108,11 @@ pub(crate) fn type_comments(
         if !judged_at_the_close && !kept {
             moved.push(format!(
                 "{} has a comment other than the one this plan leaves",
-                said(&now_at, None)
+                said(now_at, None)
             ));
         }
-        let (
-            Some(ManagedType::Domain { checks: old, .. }),
-            Some(ManagedType::Domain { checks, .. }),
-        ) = (before.types.get(&was_at), after.types.get(&now_at))
+        let (ManagedType::Domain { checks: old, .. }, ManagedType::Domain { checks, .. }) =
+            (old, new)
         else {
             continue;
         };
@@ -128,11 +121,11 @@ pub(crate) fn type_comments(
                 continue;
             }
             let had = held(was.and_then(|t| t.checks.get(check)));
-            let has = held(now.and_then(|t| t.checks.get(check)));
+            let has = held(is.and_then(|t| t.checks.get(check)));
             if has != had && planned.set.get(&(uid, Some(check))) != Some(&has) {
                 moved.push(format!(
                     "{} has a comment other than the one this plan leaves",
-                    said(&now_at, Some(check))
+                    said(now_at, Some(check))
                 ));
             }
         }
@@ -149,15 +142,15 @@ pub(crate) fn type_comments(
         .collect();
     leaves.extend(planned.set);
     for ((uid, check), text) in &leaves {
-        let Some(name) = desired.types.get(*uid) else {
+        let Some(name) = now.types.get(*uid) else {
             continue;
         };
         // A type that is not there is reported by what creates or keeps it.
         if !after.types.contains_key(name) {
             continue;
         }
-        let now = after.type_descriptions.get(name);
-        let has = held(now.and_then(|t| match check {
+        let is = after.type_descriptions.get(name);
+        let has = held(is.and_then(|t| match check {
             None => t.description.as_ref(),
             Some(check) => t.checks.get(*check),
         }));

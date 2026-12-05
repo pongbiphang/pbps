@@ -414,6 +414,12 @@ pub(super) fn refuse_pinned_movement(
         expected
     };
     let desired_ids = after_changes(&base_ids, changes);
+    // The identities the earlier read was taken under, for what is compared by uid.
+    let earlier_ids = if read.earlier_is_the_last_checkpoint() {
+        &desired_ids
+    } else {
+        &base_ids
+    };
     let resolver = TypeResolver::new(&base_ids, &desired_ids);
     let renames = pbps_pg::type_refs::renames::TypeRenames::resolved(&base_ids, &desired_ids);
     let mut named_after = sequences_named(dialect, after);
@@ -1195,7 +1201,7 @@ pub(super) fn refuse_pinned_movement(
     // (DECISIONS 161).
     guard::type_comments(
         changes,
-        (&base_ids, &desired_ids),
+        (earlier_ids, &desired_ids),
         (before, after),
         settled.whole(),
         &mut moved,

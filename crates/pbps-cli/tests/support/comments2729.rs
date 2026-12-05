@@ -2552,3 +2552,133 @@ fn a_deferred_domain_checks_comment_is_planned_after_the_check() {
         assert!(function < check && check < comment, "{sql}");
     });
 }
+
+/// Moves the declaration of `from` to `to`, with `renamed_from:`, its comments kept, and
+/// records the identities.
+fn renamed(d: &Demo, kind: &str, from: &str, to: &str, suffix: &str) {
+    let old = format!("{from}{suffix}");
+    // An earlier move of this file's object is recorded by now.
+    let text: String = read(d, &old)
+        .split_inclusive('\n')
+        .filter(|line| !line.starts_with("renamed_from:"))
+        .collect();
+    let head = format!("{kind}: {from}\n");
+    assert!(text.contains(&head), "{text}");
+    std::fs::remove_file(schema_file(d, &old)).unwrap();
+    std::fs::write(
+        schema_file(d, &format!("{to}{suffix}")),
+        text.replacen(&head, &format!("{kind}: {to}\nrenamed_from: {from}\n"), 1),
+    )
+    .unwrap();
+    succeeds(d.run(&["plan", "--no-dev"]));
+    d.commit();
+}
+
+/// In a rename chain each name is another object's before the apply than after it: the
+/// closing guard compares the comments of one object, a type's and a domain check's as a
+/// table's, so the plan applies and each keeps its own. Negative of the by-name reading: a
+/// staged rename into another schema, which passes through a third address, applies too
+/// (#2729).
+#[test]
+#[ignore = "needs PostgreSQL 18 and 16; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
+fn a_rename_chain_keeps_each_objects_own_comments() {
+    let _ = server();
+    servers(|url| {
+        let own = OwnDatabase::new(url, "comments-type-chain");
+        let connection = own.connection();
+        let mut setup = "CREATE SCHEMA app; CREATE SCHEMA other".to_owned();
+        for (name, n) in [("a", 1), ("b", 2)] {
+            setup.push_str(&format!(
+                "; CREATE TYPE app.{name} AS ENUM ('{name}'); \
+                 COMMENT ON TYPE app.{name} IS 'enum {name}'; \
+                 CREATE DOMAIN app.d{name} AS integer CONSTRAINT ck CHECK (VALUE > {n}); \
+                 COMMENT ON DOMAIN app.d{name} IS 'domain {name}'; \
+                 COMMENT ON CONSTRAINT ck ON DOMAIN app.d{name} IS 'domain check {name}'"
+            ));
+        }
+        for (name, n) in [("x", 1), ("y", 2)] {
+            setup.push_str(&format!(
+                "; CREATE TABLE app.{name} (id integer, CONSTRAINT ck CHECK (id > {n})); \
+                 CREATE INDEX ix_{name} ON app.{name} (id); \
+                 COMMENT ON TABLE app.{name} IS 'table {name}'; \
+                 COMMENT ON COLUMN app.{name}.id IS 'column {name}'; \
+                 COMMENT ON CONSTRAINT ck ON app.{name} IS 'check {name}'; \
+                 COMMENT ON INDEX app.ix_{name} IS 'index {name}'"
+            ));
+        }
+        on_server(connection, &setup);
+        let d = adopted(connection, "comments-type-chain");
+
+        renamed(&d, "enum", "app.b", "app.c", ".type.yml");
+        renamed(&d, "enum", "app.a", "app.b", ".type.yml");
+        renamed(&d, "domain", "app.db", "app.dc", ".type.yml");
+        renamed(&d, "domain", "app.da", "app.db", ".type.yml");
+        apply_edit(&d, connection, false);
+        for (held, was) in [("b", "a"), ("c", "b")] {
+            assert!(type_comment(
+                connection,
+                &format!("app.{held}"),
+                &format!("enum {was}")
+            ));
+            let domain = format!("app.d{held}");
+            assert!(type_comment(connection, &domain, &format!("domain {was}")));
+            let check = format!("domain check {was}");
+            assert!(check_comment(connection, &domain, "ck", &check));
+        }
+
+        renamed(&d, "table", "app.y", "app.z", ".yml");
+        renamed(&d, "table", "app.x", "app.y", ".yml");
+        apply_edit(&d, connection, false);
+        for (held, was) in [("y", "x"), ("z", "y")] {
+            let table = format!("app.{held}");
+            assert!(has_comment(connection, &table, 0, &format!("table {was}")));
+            assert!(has_comment(connection, &table, 1, &format!("column {was}")));
+            let check = format!("check {was}");
+            assert!(constraint_comment(connection, &table, "ck", &check));
+            let index = format!("app.ix_{was}");
+            assert!(has_comment(connection, &index, 0, &format!("index {was}")));
+        }
+
+        renamed(&d, "domain", "app.dc", "other.moved", ".type.yml");
+        let sql = apply_edit(&d, connection, true);
+        assert!(sql.contains("SET SCHEMA"), "{sql}");
+        assert!(sql.contains("RENAME TO"), "{sql}");
+        assert!(type_comment(connection, "other.moved", "domain b"));
+        let check = "domain check b";
+        assert!(check_comment(connection, "other.moved", "ck", check));
+
+        // Between the two statements the domain stands at a third address, where another
+        // session's change is still seen: an event trigger clears the comment there.
+        renamed(&d, "domain", "app.db", "other.late", ".type.yml");
+        let plan = d.dir.join("moved.json");
+        succeeds(d.run(&[
+            "plan",
+            "--db",
+            connection,
+            "--staged",
+            "--out",
+            plan.to_str().unwrap(),
+        ]));
+        on_server(
+            connection,
+            "CREATE FUNCTION public.pbps_concurrent_clear() RETURNS event_trigger \
+             LANGUAGE plpgsql AS $$ BEGIN \
+             IF obj_description(to_regtype('other.db'), 'pg_type') IS NOT NULL THEN \
+               COMMENT ON DOMAIN other.db IS NULL; END IF; END $$; \
+             CREATE EVENT TRIGGER pbps_concurrent_clear ON ddl_command_end \
+             WHEN TAG IN ('ALTER DOMAIN') EXECUTE FUNCTION public.pbps_concurrent_clear()",
+        );
+        let refused = approved_apply(&d, connection, &plan, &["--allow", "rename", "--staged"]);
+        on_server(
+            connection,
+            "DROP EVENT TRIGGER pbps_concurrent_clear; \
+             DROP FUNCTION public.pbps_concurrent_clear()",
+        );
+        assert_ne!(code(&refused), 0, "{}", said(&refused));
+        let refused = said(&refused);
+        assert!(
+            refused.contains("type `other.db` has a comment other than"),
+            "{refused}"
+        );
+    });
+}

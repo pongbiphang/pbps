@@ -1008,6 +1008,7 @@
         "comments2729::a_rebuilt_type_keeps_its_declared_comments",
         "comments2729::another_sessions_edit_of_a_type_comment_is_refused",
         "comments2729::a_comment_a_staged_rebuild_should_carry_back_is_held_at_the_close",
+        "comments2729::a_rename_chain_keeps_each_objects_own_comments",
         "comments2729::a_deferred_domain_checks_comment_is_planned_after_the_check",
         "index_brin2449::a_brin_index_round_trips_alters_autosummarize_in_place_and_rebuilds_for_its_granularity",
         "index_brin2449::a_brin_declaration_the_engine_or_this_part_does_not_hold_is_refused_by_name",

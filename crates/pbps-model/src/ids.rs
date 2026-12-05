@@ -557,6 +557,17 @@ impl IdsFile {
         self.search.iter().find(|(_, n)| *n == name).map(|(u, _)| u)
     }
 
+    /// [`IdsIndex::type_uid`]'s lookup alone, for a pass that asks only about types and
+    /// should not index every table and column to do it (#2729).
+    pub fn type_index(&self) -> BTreeMap<&crate::TypeRef, &Uid> {
+        // In reverse, so that the lowest uid holding a name is the one kept.
+        self.types
+            .iter()
+            .rev()
+            .map(|(uid, name)| (name, uid))
+            .collect()
+    }
+
     /// Reverse lookups over this file, built once in one pass (#1870).
     pub fn index(&self) -> IdsIndex<'_> {
         IdsIndex::of(self)
@@ -888,12 +899,7 @@ impl<'a> IdsIndex<'a> {
             search.entry(name).or_insert(uid);
         }
         Self {
-            types: ids
-                .types
-                .iter()
-                .rev()
-                .map(|(uid, name)| (name, uid))
-                .collect(),
+            types: ids.type_index(),
             tables,
             columns,
             roles,
@@ -1849,7 +1855,19 @@ mod tests {
                 let name = search[next(3) as usize].parse().unwrap();
                 f.search.insert(uid(&format!("s_{i:06}")), name);
             }
+            // A table's name is a type's too here, in its own namespace.
+            for i in 0..next(5) {
+                let name = tables[next(3) as usize].parse().unwrap();
+                f.types.insert(uid(&format!("y_{i:06}")), name);
+            }
             let index = f.index();
+            let types = f.type_index();
+            // The last name is never given to a type, and a table may hold it.
+            for t in tables {
+                let t: crate::TypeRef = t.parse().unwrap();
+                assert_eq!(index.type_uid(&t), f.type_uid(&t), "round {round}");
+                assert_eq!(types.get(&t).copied(), f.type_uid(&t), "round {round}");
+            }
             let other = sample();
             for t in tables {
                 let t: TableName = t.parse().unwrap();
