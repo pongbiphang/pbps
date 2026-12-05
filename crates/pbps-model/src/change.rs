@@ -2016,6 +2016,17 @@ pub enum CommentTarget {
         table: TableName,
         constraint: CommentedConstraint,
     },
+    /// A declared enum or domain. `COMMENT ON TYPE` takes either.
+    Type {
+        uid: Uid,
+        name: crate::TypeRef,
+    },
+    /// A domain's check, by the domain's uid.
+    DomainConstraint {
+        uid: Uid,
+        domain: crate::TypeRef,
+        name: crate::ObjectLocalName,
+    },
 }
 
 /// Which constraint a [`CommentTarget::Constraint`] is. Only a primary key may go
@@ -2074,23 +2085,38 @@ impl CommentTarget {
         })
     }
 
-    /// The table the object is, or is on.
-    pub fn table(&self) -> &TableName {
+    /// The table the object is, or is on; `None` for a type and its checks.
+    pub fn table(&self) -> Option<&TableName> {
         match self {
             Self::Table { table, .. }
             | Self::Index { table, .. }
-            | Self::Constraint { table, .. } => table,
-            Self::Column { column, .. } => &column.table,
+            | Self::Constraint { table, .. } => Some(table),
+            Self::Column { column, .. } => Some(&column.table),
+            Self::Type { .. } | Self::DomainConstraint { .. } => None,
         }
     }
 
-    /// The uid the object is named by: its own, or its table's.
+    /// The type the object is, or is a check of.
+    pub fn type_name(&self) -> Option<&crate::TypeRef> {
+        match self {
+            Self::Type { name, .. } => Some(name),
+            Self::DomainConstraint { domain, .. } => Some(domain),
+            Self::Table { .. }
+            | Self::Column { .. }
+            | Self::Index { .. }
+            | Self::Constraint { .. } => None,
+        }
+    }
+
+    /// The uid the object is named by: its own, or its table's or domain's.
     pub fn uid(&self) -> &Uid {
         match self {
             Self::Table { uid, .. }
             | Self::Column { uid, .. }
             | Self::Index { uid, .. }
-            | Self::Constraint { uid, .. } => uid,
+            | Self::Constraint { uid, .. }
+            | Self::Type { uid, .. }
+            | Self::DomainConstraint { uid, .. } => uid,
         }
     }
 
@@ -2098,7 +2124,11 @@ impl CommentTarget {
     pub fn column(&self) -> Option<&ColumnRef> {
         match self {
             Self::Column { column, .. } => Some(column),
-            Self::Table { .. } | Self::Index { .. } | Self::Constraint { .. } => None,
+            Self::Table { .. }
+            | Self::Index { .. }
+            | Self::Constraint { .. }
+            | Self::Type { .. }
+            | Self::DomainConstraint { .. } => None,
         }
     }
 
@@ -2114,7 +2144,10 @@ impl CommentTarget {
                 CommentedConstraint::Check { name } => (Part::Check, Some(name)),
                 CommentedConstraint::Exclusion { name } => (Part::Exclusion, Some(name)),
             },
-            Self::Table { .. } | Self::Column { .. } => return None,
+            Self::Table { .. }
+            | Self::Column { .. }
+            | Self::Type { .. }
+            | Self::DomainConstraint { .. } => return None,
         })
     }
 }
@@ -2166,6 +2199,12 @@ impl Change {
             | Change::Type(TypeChange::CreateType { name, .. })
             | Change::Type(TypeChange::DropType { name, .. }) => name.raw().to_string(),
             Change::Type(TypeChange::RenameType { from, .. }) => from.raw().to_string(),
+            Change::TableProperty(TablePropertyChange::SetComment {
+                target:
+                    CommentTarget::Type { name, .. }
+                    | CommentTarget::DomainConstraint { domain: name, .. },
+                ..
+            }) => name.raw().to_string(),
             Change::Search(SearchChange::RenameSearch { from, .. }) => from.raw().to_string(),
             Change::Search(SearchChange::CreateSearch { name, .. })
             | Change::Search(SearchChange::AlterSearchMapping { name, .. })
@@ -2284,7 +2323,9 @@ impl Change {
             | Change::Column(ColumnChange::AlterColumnExpression { column, .. })
             | Change::Column(ColumnChange::AlterColumnNumbering { column, .. })
             | Change::Column(ColumnChange::SetColumnDeprecated { column, .. }) => &column.table,
-            Change::TableProperty(TablePropertyChange::SetComment { target, .. }) => target.table(),
+            Change::TableProperty(TablePropertyChange::SetComment { target, .. }) => {
+                return target.table();
+            }
             Change::Module(_)
             | Change::TypeValue(_)
             | Change::Role(_)

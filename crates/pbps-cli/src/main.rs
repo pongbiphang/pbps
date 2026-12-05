@@ -3808,6 +3808,7 @@ fn declaration_problems_with_sources(
         modules,
         roles,
         extensions,
+        type_descriptions,
     } = schema;
     let mut out = dependencies::problems(&loaded.dependencies, dialect);
     if !dialect.has_extensions() {
@@ -3828,6 +3829,22 @@ fn declaration_problems_with_sources(
                 "dialect.rejected",
                 format!("type `{}`: {error}", name.shown()),
             ));
+        }
+    }
+    // As a table's, which the dialect checks: a comment is text, which holds no NUL
+    // (#2729).
+    if dialect.holds_descriptions() {
+        for (name, held) in type_descriptions {
+            let mut texts = held.description.iter().chain(held.checks.values());
+            if texts.any(|text| text.raw().contains('\0')) {
+                out.push((
+                    "dialect.rejected",
+                    format!(
+                        "type `{}`: a `description` holds a NUL character, which a comment cannot",
+                        name.shown()
+                    ),
+                ));
+            }
         }
     }
     for (name, definition) in search {
@@ -4447,7 +4464,7 @@ fn fmt_declared(files: &[PathBuf]) -> Schema {
                 declared.extensions.insert(e.name, e.definition);
             }
             Ok(pbps_load::LoadedFile::Type(t)) => {
-                declared.types.insert(t.name, t.definition);
+                declared.insert_type(t.name, t.definition, t.descriptions);
             }
             Ok(pbps_load::LoadedFile::Search(s)) => {
                 declared.search.insert(s.name, s.definition);
@@ -4650,7 +4667,8 @@ fn cmd_fmt(project: &Project, check: bool, format: OutputFormat) -> anyhow::Resu
                     .insert(e.name.clone(), e.definition.clone());
             }
             pbps_load::LoadedFile::Type(t) => {
-                declared.types.insert(t.name.clone(), t.definition.clone());
+                let (name, definition) = (t.name.clone(), t.definition.clone());
+                declared.insert_type(name, definition, t.descriptions.clone());
             }
             pbps_load::LoadedFile::Search(s) => {
                 declared.search.insert(s.name.clone(), s.definition.clone());
@@ -4706,6 +4724,7 @@ fn cmd_fmt(project: &Project, check: bool, format: OutputFormat) -> anyhow::Resu
                         &pending,
                         &t.value_renames,
                         &pbps_load::SpelledDeps::new(&registry, &t.depends_on.deps),
+                        &t.descriptions,
                     ),
                     absorbed,
                 )
@@ -6345,6 +6364,23 @@ pub(crate) fn logical_changes(cs: &pbps_model::ChangeSet) -> usize {
     // statement by statement and resumes among them (DEC-1635.7). The
     // defaults, checks, keys and modules it drops and restores are counted as
     // the changes they are, so a rebuild with any is a transactional apply.
+    // The comments a rebuild writes on what it made anew are part of it
+    // (DEC-2729.4).
+    let remade: std::collections::BTreeSet<_> = cs
+        .changes
+        .iter()
+        .filter_map(|planned| {
+            if let pbps_model::Change::TypeValue(pbps_model::TypeValueChange::EnumRebuild {
+                uid,
+                ..
+            }) = &planned.change
+            {
+                Some(uid)
+            } else {
+                None
+            }
+        })
+        .collect();
     let mut rebuilt = std::collections::BTreeSet::new();
     cs.changes
         .iter()
@@ -6360,6 +6396,12 @@ pub(crate) fn logical_changes(cs: &pbps_model::ChangeSet) -> usize {
             ) = &planned.change
             {
                 rebuilt.insert(uid)
+            } else if let pbps_model::Change::TableProperty(
+                pbps_model::TablePropertyChange::SetComment { target, .. },
+            ) = &planned.change
+                && target.type_name().is_some()
+            {
+                !remade.contains(target.uid())
             } else {
                 true
             }
@@ -6949,6 +6991,50 @@ mod tests {
         );
         assert_eq!(fk(&load("    collation: Latin1_General_CS_AS\n")), 1);
         assert_eq!(fk(&load("    collation: latin1_general_ci_as\n")), 0);
+    }
+
+    /// A NUL in a type's or a domain check's `description` is refused before any
+    /// connection, as a table's is (#2729). Negatives: plain text, and an engine
+    /// that holds no descriptions.
+    #[test]
+    fn a_nul_in_a_types_description_is_refused() {
+        let load = |own: &str, check: &str| {
+            let mut descriptions = pbps_model::TypeDescriptions {
+                description: Some(own.into()),
+                ..Default::default()
+            };
+            descriptions.checks.insert("c".into(), check.into());
+            let mut schema = pbps_model::Schema::default();
+            schema.insert_type(
+                "app.d".parse().unwrap(),
+                pbps_model::ManagedType::Domain {
+                    base: "integer".parse().unwrap(),
+                    not_null: false,
+                    default: None,
+                    checks: [("c".into(), "VALUE > 0".to_owned())].into(),
+                    collation: None,
+                },
+                descriptions,
+            );
+            pbps_load::Loaded {
+                sources: Default::default(),
+                dependencies: Default::default(),
+                schema,
+                intents: Vec::new(),
+                hints: Default::default(),
+            }
+        };
+        let refused = |l: &pbps_load::Loaded, dialect: &dyn Dialect| {
+            declaration_problems(l, dialect)
+                .into_iter()
+                .filter(|(_, m)| m.contains("holds a NUL character"))
+                .count()
+        };
+        let pg = pbps_pg::Postgres::new();
+        assert_eq!(refused(&load("a\0b", "c"), &pg), 1);
+        assert_eq!(refused(&load("a", "c\0"), &pg), 1);
+        assert_eq!(refused(&load("a", "c"), &pg), 0);
+        assert_eq!(refused(&load("a\0b", "c"), &pbps_mssql::Mssql), 0);
     }
 
     /// The declaration pass refuses a foreign key to a declared history
