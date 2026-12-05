@@ -531,7 +531,8 @@ impl Queue {
     /// last one built, with spare room that doubles each time. `describe`
     /// must hand out the same changes each time. So one expansion holds at
     /// most `room` descriptions plus twice the seen children it meets, and
-    /// builds no more (#3293, #3327).
+    /// builds only the children it keeps and the seen ones ranked before
+    /// them (#3293, #3327).
     fn expand<K: Ord + Clone>(
         &mut self,
         parent: &Candidate,
@@ -580,7 +581,17 @@ impl Queue {
                 break;
             };
             let mut met = 0;
+            let mut filled = false;
             for ((changes, ..), change) in best {
+                // The spare room is for children found seen; once the kept
+                // ones fill every place this rank can have, the rest of the
+                // pass would never enter, so none of it is built. An
+                // expansion so builds only the children it keeps and the
+                // seen ones ranked before them.
+                if ahead[changes - base] + kept.len() >= room {
+                    filled = true;
+                    break;
+                }
                 let child = parent.with(&change);
                 self.built += 1;
                 if !self.seen.contains(&child) && taken.insert(child.clone()) {
@@ -593,7 +604,7 @@ impl Queue {
             // place they could, or when no change ranked after the last one
             // built can find a place: those make as many changes or more, so
             // as many waiting candidates rank ahead of them.
-            if !more || met == 0 || ahead[last.0 - base] + kept.len() >= room {
+            if filled || !more || met == 0 || ahead[last.0 - base] + kept.len() >= room {
                 break;
             }
             spare = 2 * spare + met;

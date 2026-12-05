@@ -1469,9 +1469,8 @@ fn an_expansion_keeps_what_a_sorted_list_would_and_holds_no_more_than_its_room()
 #[test]
 fn a_child_already_seen_leaves_its_place_to_the_next_change() {
     // The best change makes a candidate already queued, so the expansion
-    // takes the next one in its place: it keeps what the sorted list kept.
-    // The pass after a seen child takes one spare change, so it builds the
-    // seen child and one spare beyond what it keeps (#3327).
+    // takes the next one in its place: it keeps what the sorted list kept,
+    // and builds the seen child and the two it keeps (#3327).
     let parent = Candidate::default();
     let mut queue = Queue::default();
     let seen = parent.with(&Change::Remover { pin: 0, other: 0 });
@@ -1486,14 +1485,14 @@ fn a_child_already_seen_leaves_its_place_to_the_next_change() {
         .map(|other| parent.with(&Change::Remover { pin: 0, other }))
         .collect();
     assert_eq!(kept, expected);
-    assert_eq!(queue.built, 4);
+    assert_eq!(queue.built, 3);
 }
 
 #[test]
 fn an_expansion_ranks_its_children_against_the_candidates_already_waiting() {
     // 99 candidates with one change wait, and the room is 100: one child with
-    // one change can still find a place, so only one is built (review round
-    // 2 of #3334).
+    // one change can still find a place, so only one change is held and one
+    // child built (review round 2 of #3334).
     let parent = Candidate::default();
     let mut queue = Queue::default();
     for other in 100..199 {
@@ -1508,7 +1507,7 @@ fn an_expansion_ranks_its_children_against_the_candidates_already_waiting() {
         }
     });
     assert_eq!(queue.waiting.len(), 100);
-    assert_eq!(queue.built, 1);
+    assert_eq!((queue.held, queue.built), (1, 1));
     let last = queue.waiting.values().last().cloned();
     assert_eq!(
         last,
@@ -1518,10 +1517,11 @@ fn an_expansion_ranks_its_children_against_the_candidates_already_waiting() {
 
 #[test]
 fn an_expansion_stops_once_no_child_after_it_can_find_a_place() {
-    // 99 candidates with one change wait and the room is 100. Every other
-    // child is already seen, so the passes meet one each time; once one new
-    // child is kept, none ranked after it can enter, and the expansion stops
-    // having built three (review round 3 of #3334).
+    // 99 candidates with one change wait and the room is 100. The two best
+    // children and every other one after them are already seen. The second
+    // pass meets one seen child and keeps the next, which fills the room:
+    // no child ranked after it can enter, so no third pass describes them
+    // (review rounds 3 and 4 of #3334).
     let parent = Candidate::default();
     let mut queue = Queue::default();
     for other in 1_000..1_099 {
@@ -1530,12 +1530,14 @@ fn an_expansion_stops_once_no_child_after_it_can_find_a_place() {
         queue.found += 1;
         queue.waiting.insert((1, queue.found), waiting);
     }
-    for other in (0..1_000).step_by(2) {
+    for other in [0, 1].into_iter().chain((4..1_000).step_by(2)) {
         queue
             .seen
             .insert(parent.with(&Change::Remover { pin: 0, other }));
     }
+    let mut passes = 0;
     queue.expand(&parent, 100, |each| {
+        passes += 1;
         for other in 0..1_000 {
             each(other, Change::Remover { pin: 0, other });
         }
@@ -1543,10 +1545,33 @@ fn an_expansion_stops_once_no_child_after_it_can_find_a_place() {
     let last = queue.waiting.values().last().cloned();
     assert_eq!(
         last,
-        Some(parent.with(&Change::Remover { pin: 0, other: 1 }))
+        Some(parent.with(&Change::Remover { pin: 0, other: 2 }))
     );
     assert_eq!(queue.waiting.len(), 100);
-    assert_eq!(queue.built, 3);
+    assert_eq!((passes, queue.built), (2, 3));
+}
+
+#[test]
+fn an_expansion_builds_only_what_it_keeps_and_the_seen_children_before_it() {
+    // One place is left and the 22 best children are already seen. The
+    // passes take 1, 2, 5, 14 and 41 changes; the last builds the first
+    // unseen child and stops, so 22 seen and one kept are built (review
+    // round 4 of #3334).
+    let parent = Candidate::default();
+    let mut queue = Queue::default();
+    for other in 0..22 {
+        queue
+            .seen
+            .insert(parent.with(&Change::Remover { pin: 0, other }));
+    }
+    queue.expand(&parent, 1, |each| {
+        for other in 0..1_000 {
+            each(other, Change::Remover { pin: 0, other });
+        }
+    });
+    let kept: Vec<Candidate> = queue.waiting.into_values().collect();
+    assert_eq!(kept, [parent.with(&Change::Remover { pin: 0, other: 22 })]);
+    assert_eq!(queue.built, 23);
 }
 
 #[test]
