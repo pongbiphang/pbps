@@ -1,8 +1,10 @@
 //! The comments of types and of domain checks across two reads (#2729, DEC-2729.4).
 //!
 //! Held as a table's are (DEC-2729.1): kept between the reads unless this plan sets one,
-//! and where it sets one the close holds that text. A new object has no predecessor to
-//! be compared with: a rebuilt domain's checks, and a check a step adds again.
+//! and where it sets one the close holds that text. A rebuild's swap writes a type's
+//! comment back, so the close holds that text where the plan sets none. A new object has
+//! no predecessor to be compared with: a rebuilt domain's checks, and a check a step
+//! adds again.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -98,12 +100,17 @@ pub(crate) fn type_comments(
             held(now.and_then(|t| t.description.as_ref())),
         );
         let rebuilt = planned.carried.contains_key(uid);
+        let set = planned.set.get(&(uid, None));
+        // The close judges what the plan leaves by that text alone, below: the earlier
+        // read may already lack a comment the swap was still to write back.
+        let judged_at_the_close = whole && (set.is_some() || rebuilt);
         let kept = has == had
-            || planned.set.get(&(uid, None)) == Some(&has)
-            || planned.carried.get(uid) == Some(&has)
-            // Between the swap's rename and its comment.
-            || (!whole && rebuilt && has.is_none());
-        if !kept {
+            || (!whole
+                && (set == Some(&has)
+                    || planned.carried.get(uid) == Some(&has)
+                    // Between the swap's rename and its comment.
+                    || (rebuilt && has.is_none())));
+        if !judged_at_the_close && !kept {
             moved.push(format!(
                 "{} has a comment other than the one this plan leaves",
                 said(&now_at, None)
@@ -133,8 +140,15 @@ pub(crate) fn type_comments(
     if !whole {
         return;
     }
-    // What the plan sets, on a new type or check too.
-    for ((uid, check), text) in &planned.set {
+    // What the plan leaves, on a new type or check too: the last text it sets, and else
+    // what a rebuild's swap carries back.
+    let mut leaves: BTreeMap<_, _> = planned
+        .carried
+        .iter()
+        .map(|(uid, text)| ((*uid, None), *text))
+        .collect();
+    leaves.extend(planned.set);
+    for ((uid, check), text) in &leaves {
         let Some(name) = desired.types.get(*uid) else {
             continue;
         };
@@ -149,7 +163,7 @@ pub(crate) fn type_comments(
         }));
         if has != *text {
             moved.push(format!(
-                "{} has a comment other than the one this plan sets",
+                "{} has a comment other than the one this plan leaves",
                 said(name, *check)
             ));
         }
@@ -284,6 +298,33 @@ mod tests {
         assert_eq!(judged(changes, &before, &other, false).len(), 1);
         // A script planned with no database carries none: the comment is gone, as planned.
         assert!(judged(vec![swap(None)], &before, &bare, true).is_empty());
+    }
+
+    /// The close of a staged apply compares two reads that may both find no comment, the
+    /// earlier one taken before the swap wrote it back: the carried text is still held.
+    /// Negatives: a checkpoint there takes it, and so does a close with none to carry.
+    #[test]
+    fn a_close_holds_the_carried_comment_though_the_read_before_it_found_none() {
+        let bare = read("app.d", None, None);
+        let changes = vec![swap(Some("own"))];
+        let moved = judged(changes.clone(), &bare, &bare, true);
+        assert_eq!(moved.len(), 1, "{moved:?}");
+        assert!(judged(changes, &bare, &bare, false).is_empty());
+        assert!(judged(vec![swap(None)], &bare, &bare, true).is_empty());
+    }
+
+    /// A text the plan sets is what the close holds, over the one the swap carries.
+    /// Negative: a checkpoint takes either.
+    #[test]
+    fn a_set_comment_is_held_over_the_one_the_swap_carries() {
+        let before = read("app.d", Some("own"), None);
+        let new = read("app.d", Some("new"), None);
+        let changes = vec![swap(Some("own")), set(None, Some("new"))];
+        assert!(judged(changes.clone(), &before, &new, true).is_empty());
+        let moved = judged(changes.clone(), &before, &before, true);
+        assert_eq!(moved.len(), 1, "{moved:?}");
+        assert!(judged(changes.clone(), &before, &before, false).is_empty());
+        assert!(judged(changes, &before, &new, false).is_empty());
     }
 
     /// A renamed type is compared with the one under its old name.

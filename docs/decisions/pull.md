@@ -1999,7 +1999,12 @@ comment on PostgreSQL.** DEC-2729.1's rules apply: managed only where declared,
   covered as one on a re-added index is: by the checksum a person approves.
 - **Closing guard:** a comment is kept between the reads unless the plan sets it
   or a rebuild's swap carries it; a rebuilt domain's checks and a check a step
-  adds are not compared with their predecessors.
+  adds are not compared with their predecessors. At the close the expected text
+  is the last one the plan sets, and else what the swap carries: a staged
+  apply's read before may already lack a comment the swap was still to write.
+  Intermediate texts are taken only at a checkpoint.
+- **The note's count** matches a live type with its declaration by identity, so
+  a renamed type's undeclared comments are counted.
 
 No format number moves: no release exists (DEC-2412.3), and a state or plan with
 no type comment serialises as before. The published declaration schema gains

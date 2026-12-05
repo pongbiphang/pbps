@@ -732,7 +732,16 @@ pub(super) async fn plan_db_selected(
         // The comments the database holds that no declaration has a `description` for: left as
         // they are, and said once at the end of the plan (DEC-2729.1).
         if dialect.holds_descriptions() {
-            let count = pbps_diff::undeclared_comments(&scoped.schema, &loaded.schema);
+            let count = pbps_diff::undeclared_comments(
+                pbps_diff::Side {
+                    schema: &scoped.schema,
+                    ids: &recorded_ids,
+                },
+                pbps_diff::Side {
+                    schema: &loaded.schema,
+                    ids: &resolved.ids,
+                },
+            );
             if count > 0 {
                 findings.push(crate::output::Finding::note(
                     "plan.undeclared-comments",

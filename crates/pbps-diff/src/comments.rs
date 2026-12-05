@@ -25,7 +25,7 @@ use pbps_model::TypeChange;
 use pbps_model::TypeValueChange;
 use pbps_model::{
     Change, CommentTarget, DomainDelta, DomainHalf, EnumRebuildStep, ManagedType, ObjectLocalName,
-    Part, Schema, Table, TableName, Text, TypeRef, Uid,
+    Part, Table, TableName, Text, TypeDescriptions, Uid,
 };
 use std::collections::BTreeSet;
 
@@ -167,12 +167,7 @@ fn type_changes(base: Side<'_>, declared: Side<'_>, planned: &[Change], out: &mu
         // planned without a database has not read: the declared one, `""` too, is
         // written over it (DEC-2729.4).
         let rebuilt = remade.rebuilt.contains(uid);
-        let was = base
-            .ids
-            .types
-            .get(uid)
-            .and_then(|old| base.schema.type_descriptions.get(old))
-            .filter(|_| !rebuilt);
+        let was = comments_of(base, uid).filter(|_| !rebuilt);
         let mut push = |target, text: Option<&Text>| {
             out.push(Change::TableProperty(TablePropertyChange::SetComment {
                 target,
@@ -210,6 +205,12 @@ fn type_changes(base: Side<'_>, declared: Side<'_>, planned: &[Change], out: &mu
             }
         }
     }
+}
+
+/// The comments `side` holds on the type with identity `uid`, under the name it has
+/// there: its old one where the plan renames it.
+fn comments_of<'a>(side: Side<'a>, uid: &Uid) -> Option<&'a TypeDescriptions> {
+    side.schema.type_descriptions.get(side.ids.types.get(uid)?)
 }
 
 /// The target of the part of `spec`, the table as declared, that is keyed by `part`
@@ -361,10 +362,11 @@ pub(crate) fn changes(base: Side<'_>, declared: Side<'_>, planned: &[Change]) ->
 /// How many comments the database holds on declared objects whose declaration
 /// has no `description` key. Not drift and not a change: the plan counts them in one
 /// informational line so an unmanaged comment is not invisible (DEC-2729.1).
-pub fn undeclared(live: &Schema, declared: &Schema) -> usize {
+/// `live` is under the recorded identities and `declared` under the resolved ones.
+pub fn undeclared(live: Side<'_>, declared: Side<'_>) -> usize {
     let mut count = undeclared_on_types(live, declared);
-    for (name, table) in &declared.tables {
-        let Some(held) = live.tables.get(name) else {
+    for (name, table) in &declared.schema.tables {
+        let Some(held) = live.schema.tables.get(name) else {
             continue;
         };
         if table.description.is_none() && comment(held.description.as_ref()).is_some() {
@@ -392,16 +394,18 @@ pub fn undeclared(live: &Schema, declared: &Schema) -> usize {
     count
 }
 
-fn undeclared_on_types(live: &Schema, declared: &Schema) -> usize {
-    let held_on = |name: &TypeRef| {
-        let held = live.type_descriptions.get(name)?;
-        Some((held, declared.types.get(name)?))
-    };
-    live.type_descriptions
-        .keys()
-        .filter_map(|name| Some((name, held_on(name)?)))
-        .map(|(name, (held, definition))| {
-            let wanted = declared.type_descriptions.get(name);
+fn undeclared_on_types(live: Side<'_>, declared: Side<'_>) -> usize {
+    let declared_ids = declared.ids.index();
+    declared
+        .schema
+        .types
+        .iter()
+        .filter_map(|(name, definition)| {
+            let held = comments_of(live, declared_ids.type_uid(name)?)?;
+            Some((name, definition, held))
+        })
+        .map(|(name, definition, held)| {
+            let wanted = declared.schema.type_descriptions.get(name);
             let own = wanted.is_none_or(|t| t.description.is_none())
                 && comment(held.description.as_ref()).is_some();
             let checks = match definition {
@@ -429,13 +433,58 @@ mod tests {
     use pbps_model::ColumnChange;
     use pbps_model::TableChange;
     use pbps_model::TablePropertyChange;
-    use pbps_model::{Column, Hints, IdsFile, Intent, Schema};
+    use pbps_model::{Column, Hints, IdsFile, Intent, Schema, TypeRef};
 
     fn ctx() -> Context {
         Context {
             operator: "leon".into(),
             today: "2026-08-30".into(),
         }
+    }
+
+    /// [`undeclared`] as the plan asks it: `live` under its own identities, `declared`
+    /// under those resolved from them with `intents`.
+    fn counted_after(live: &Schema, declared: &Schema, intents: &[Intent]) -> usize {
+        let live_ids = crate::resolve(live, &IdsFile::default(), &[], &ctx())
+            .unwrap()
+            .ids;
+        let declared_ids = crate::resolve(declared, &live_ids, intents, &ctx())
+            .unwrap()
+            .ids;
+        undeclared(
+            Side {
+                schema: live,
+                ids: &live_ids,
+            },
+            Side {
+                schema: declared,
+                ids: &declared_ids,
+            },
+        )
+    }
+
+    fn counted(live: &Schema, declared: &Schema) -> usize {
+        counted_after(live, declared, &[])
+    }
+
+    /// [`undeclared`] over two schemas with no object, and so no identity, in common.
+    fn counted_apart(live: &Schema, declared: &Schema) -> usize {
+        let ids = |schema| {
+            crate::resolve(schema, &IdsFile::default(), &[], &ctx())
+                .unwrap()
+                .ids
+        };
+        let (live_ids, declared_ids) = (ids(live), ids(declared));
+        undeclared(
+            Side {
+                schema: live,
+                ids: &live_ids,
+            },
+            Side {
+                schema: declared,
+                ids: &declared_ids,
+            },
+        )
     }
 
     fn column(description: Option<&str>) -> Column {
@@ -882,10 +931,10 @@ mod tests {
     #[test]
     fn an_undeclared_index_comment_is_counted() {
         let live = indexed("a", Some("held"));
-        assert_eq!(undeclared(&live, &indexed("a", None)), 1);
-        assert_eq!(undeclared(&live, &indexed("a", Some(""))), 0);
-        assert_eq!(undeclared(&live, &unindexed()), 0);
-        assert_eq!(undeclared(&indexed("a", Some("")), &indexed("a", None)), 0);
+        assert_eq!(counted(&live, &indexed("a", None)), 1);
+        assert_eq!(counted(&live, &indexed("a", Some(""))), 0);
+        assert_eq!(counted(&live, &unindexed()), 0);
+        assert_eq!(counted(&indexed("a", Some("")), &indexed("a", None)), 0);
     }
 
     /// The count the plan reports: a comment the database holds on a declared object whose
@@ -894,12 +943,12 @@ mod tests {
     #[test]
     fn undeclared_comments_are_counted_only_on_declared_objects() {
         let live = schema("app.t", Some("held"), Some("held column"));
-        assert_eq!(undeclared(&live, &schema("app.t", None, None)), 2);
-        assert_eq!(undeclared(&live, &schema("app.t", Some(""), None)), 1);
-        assert_eq!(undeclared(&live, &schema("app.t", Some("x"), Some("y"))), 0);
-        assert_eq!(undeclared(&live, &schema("app.other", None, None)), 0);
+        assert_eq!(counted(&live, &schema("app.t", None, None)), 2);
+        assert_eq!(counted(&live, &schema("app.t", Some(""), None)), 1);
+        assert_eq!(counted(&live, &schema("app.t", Some("x"), Some("y"))), 0);
+        assert_eq!(counted_apart(&live, &schema("app.other", None, None)), 0);
         let quiet = schema("app.t", Some(""), Some(""));
-        assert_eq!(undeclared(&quiet, &schema("app.t", None, None)), 0);
+        assert_eq!(counted(&quiet, &schema("app.t", None, None)), 0);
     }
 
     /// One constraint of each kind, by the name it is keyed by.
@@ -1059,8 +1108,8 @@ mod tests {
                 );
                 assert_eq!(changes.len(), 1, "the constraint stands: {changes:?}");
             }
-            assert_eq!(undeclared(&held, &bare), 1, "{part:?}");
-            assert_eq!(undeclared(&held, &with("")), 0, "{part:?}");
+            assert_eq!(counted(&held, &bare), 1, "{part:?}");
+            assert_eq!(counted(&held, &with("")), 0, "{part:?}");
         }
     }
 
@@ -1654,20 +1703,49 @@ mod tests {
     #[test]
     fn undeclared_comments_on_types_are_counted() {
         let live = domain("VALUE > 0", Some("d"), Some("x"));
-        let count = |own, check| undeclared(&live, &domain("VALUE > 0", own, check));
+        let count = |own, check| counted(&live, &domain("VALUE > 0", own, check));
         assert_eq!(count(None, None), 2);
         assert_eq!(count(Some("other"), None), 1);
         assert_eq!(count(None, Some("")), 1);
         assert_eq!(count(Some(""), Some("other")), 0);
-        assert_eq!(undeclared(&live, &Schema::default()), 0);
+        assert_eq!(counted_apart(&live, &Schema::default()), 0);
         let empty = domain("VALUE > 0", Some(""), Some(""));
-        assert_eq!(undeclared(&empty, &domain("VALUE > 0", None, None)), 0);
+        assert_eq!(counted(&empty, &domain("VALUE > 0", None, None)), 0);
         let mut unchecked = domain("VALUE > 0", Some("d"), None);
         if let Some(ManagedType::Domain { checks, .. }) =
             unchecked.types.get_mut(&TYPE.parse().unwrap())
         {
             checks.clear();
         }
-        assert_eq!(undeclared(&live, &unchecked), 0);
+        assert_eq!(counted(&live, &unchecked), 0);
+    }
+
+    /// A renamed type's comments are under its old name in the database, and still counted:
+    /// an enum's own and a domain check's. Negative: a declared one on the renamed type.
+    #[test]
+    fn undeclared_comments_on_a_renamed_type_are_counted() {
+        let to: TypeRef = "app.u".parse().unwrap();
+        let count = |live: &Schema, mut declared: Schema| {
+            let from: TypeRef = TYPE.parse().unwrap();
+            let definition = declared.types.remove(&from).unwrap();
+            let descriptions = declared.type_descriptions.remove(&from).unwrap_or_default();
+            declared.insert_type(to.clone(), definition, descriptions);
+            let intent = Intent::RenameType {
+                from,
+                to: to.clone(),
+            };
+            counted_after(live, &declared, &[intent])
+        };
+        let live = enumeration(&["a"], Some("held"));
+        assert_eq!(count(&live, enumeration(&["a"], None)), 1);
+        assert_eq!(count(&live, enumeration(&["a"], Some("said"))), 0);
+
+        let live = domain("VALUE > 0", Some("d"), Some("x"));
+        assert_eq!(count(&live, domain("VALUE > 0", None, None)), 2);
+        assert_eq!(count(&live, domain("VALUE > 0", Some("said"), None)), 1);
+        assert_eq!(
+            count(&live, domain("VALUE > 0", Some("said"), Some("y"))),
+            0
+        );
     }
 }
