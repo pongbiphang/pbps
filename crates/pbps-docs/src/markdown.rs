@@ -26,6 +26,8 @@ pub fn render(schema: &Schema, ids: &IdsFile, title: &str) -> String {
         modules,
         roles,
         extensions,
+        // Not rendered, as an index's or a constraint's comment is not (#2729).
+        type_descriptions: _,
     } = schema;
     let mut s = String::new();
     let _ = writeln!(s, "# {title}\n");

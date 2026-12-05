@@ -177,6 +177,10 @@ pub struct EnumTypeDto {
     /// the rest. Persistent, like `strategy:`: `fmt` keeps it.
     #[serde(default)]
     pub depends_on: DependsOnDto,
+    /// The type's comment in the database (#2729): absent is unmanaged, `""` is
+    /// managed as no comment.
+    #[serde(default)]
+    pub description: Option<String>,
     #[schemars(schema_with = "enum_values_schema")]
     pub values: Vec<EnumValueDto>,
 }
@@ -218,6 +222,10 @@ pub struct DomainTypeDto {
     /// the rest. Persistent, like `strategy:`: `fmt` keeps it.
     #[serde(default)]
     pub depends_on: DependsOnDto,
+    /// The domain's comment in the database (#2729): absent is unmanaged, `""` is
+    /// managed as no comment.
+    #[serde(default)]
+    pub description: Option<String>,
     #[serde(rename = "type")]
     pub base: String,
     #[serde(default)]
@@ -225,7 +233,7 @@ pub struct DomainTypeDto {
     #[serde(default)]
     pub default: Option<String>,
     #[serde(default)]
-    pub checks: BTreeMap<String, String>,
+    pub checks: BTreeMap<pbps_model::ObjectLocalName, CheckDto>,
     #[serde(default)]
     pub collation: Option<String>,
 }

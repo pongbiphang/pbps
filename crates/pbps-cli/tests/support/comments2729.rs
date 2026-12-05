@@ -2023,3 +2023,423 @@ fn a_comment_on_a_constraint_the_pull_leaves_out_is_named() {
         assert!(!table.contains("left out"), "{table}");
     });
 }
+
+/// How many comments the catalog holds on the type `name` and on its constraints.
+fn type_comments_on(connection: &str, name: &str) -> i64 {
+    scalar(
+        connection,
+        &format!(
+            "SELECT count(*) FROM pg_description WHERE (classoid = 'pg_type'::regclass \
+             AND objoid = '{name}'::regtype) OR (classoid = 'pg_constraint'::regclass AND objoid IN \
+             (SELECT oid FROM pg_constraint WHERE contypid = '{name}'::regtype))"
+        ),
+    )
+}
+
+/// Whether the type `name` carries exactly `text`.
+fn type_comment(connection: &str, name: &str, text: &str) -> bool {
+    scalar(
+        connection,
+        &format!(
+            "SELECT count(*) FROM pg_description WHERE classoid = 'pg_type'::regclass \
+             AND objoid = '{name}'::regtype AND description = '{text}'"
+        ),
+    ) == 1
+}
+
+/// Whether the check `check` of the domain `name` carries exactly `text`.
+fn check_comment(connection: &str, name: &str, check: &str, text: &str) -> bool {
+    scalar(
+        connection,
+        &format!(
+            "SELECT count(*) FROM pg_description d JOIN pg_constraint k ON k.oid = d.objoid \
+             WHERE d.classoid = 'pg_constraint'::regclass AND k.contypid = '{name}'::regtype \
+             AND k.conname = '{check}' AND d.description = '{text}'"
+        ),
+    ) == 1
+}
+
+/// An enum, a domain with three checks (one whose name and comment need quoting, one with
+/// no comment), a type with none, and a table over two of them.
+const TYPES: &str = "CREATE SCHEMA app; \
+    CREATE TYPE app.mood AS ENUM ('sad', 'ok', 'happy'); \
+    COMMENT ON TYPE app.mood IS 'how it feels'; \
+    CREATE TYPE app.bare AS ENUM ('a'); \
+    CREATE DOMAIN app.qty AS integer CONSTRAINT qty_pos CHECK (VALUE > 0) \
+        CONSTRAINT qty_max CHECK (VALUE < 100) \
+        CONSTRAINT \"Odd \"\"ck\"\"\" CHECK (VALUE <> 13); \
+    COMMENT ON DOMAIN app.qty IS 'a quantity'; \
+    COMMENT ON CONSTRAINT qty_pos ON DOMAIN app.qty IS 'positive'; \
+    COMMENT ON CONSTRAINT \"Odd \"\"ck\"\"\" ON DOMAIN app.qty IS E'it''s %s \\\\ odd'; \
+    CREATE TABLE app.t (id integer PRIMARY KEY, m app.mood, q app.qty)";
+
+const ODD_CHECK: &str = r#"Odd "ck""#;
+const ODD_CHECK_TEXT: &str = r"it''s %s \ odd";
+
+fn assert_types_comments(connection: &str) {
+    assert!(type_comment(connection, "app.mood", "how it feels"));
+    assert!(type_comment(connection, "app.qty", "a quantity"));
+    assert!(check_comment(connection, "app.qty", "qty_pos", "positive"));
+    assert!(check_comment(
+        connection,
+        "app.qty",
+        ODD_CHECK,
+        ODD_CHECK_TEXT
+    ));
+    assert_eq!(type_comments_on(connection, "app.qty"), 3);
+    assert_eq!(type_comments_on(connection, "app.bare"), 0);
+}
+
+/// Pulled, a database with comments on enums, domains and domain checks plans nothing and
+/// rebuilds the same comments (#2729). Negatives: a type and a check with no comment have no
+/// `description`, and the pull names none of the held ones as unheld.
+#[test]
+#[ignore = "needs PostgreSQL 18 and 16; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
+fn a_pulled_projects_type_comments_are_in_sync_and_rebuild_the_same() {
+    let _ = server();
+    servers(|url| {
+        let own = OwnDatabase::new(url, "comments-type-trip");
+        let connection = own.connection();
+        on_server(connection, TYPES);
+        let d = Demo::new("comments-type-trip");
+        let pulled = said(&succeeds(d.run(&["pull", "--db", connection])));
+        assert!(!pulled.contains("comment(s) on"), "{pulled}");
+        d.commit();
+        succeeds(d.run(&["baseline", "--db", connection, "--reason", "adopt"]));
+        let files = ["app.mood.type.yml", "app.qty.type.yml", "app.bare.type.yml"];
+        let mood = read(&d, files[0]);
+        assert!(mood.contains("description: how it feels"), "{mood}");
+        let qty = read(&d, files[1]);
+        assert!(qty.contains("description: a quantity"), "{qty}");
+        assert!(qty.contains("description: positive"), "{qty}");
+        assert_eq!(qty.matches("description:").count(), 3, "{qty}");
+        assert!(!read(&d, files[2]).contains("description"));
+        succeeds(d.run(&["fmt", "--check"]));
+        let plan = no_changes(&d, connection);
+        assert!(!plan.contains("not declared"), "{plan}");
+        succeeds(d.run(&["verify", "--db", connection]));
+
+        let target = OwnDatabase::new(url, "comments-type-rebuilt");
+        let db = target.connection();
+        on_server(db, "CREATE SCHEMA app");
+        succeeds(d.run(&["baseline", "--db", db, "--reason", "empty database"]));
+        let plan_file = artifact(&d, db);
+        succeeds(approved_apply(&d, db, &plan_file, &[]));
+        assert_types_comments(db);
+        no_changes(&d, db);
+        let again = Demo::new("comments-type-trip-again");
+        succeeds(again.run(&["pull", "--db", db]));
+        for file in files {
+            assert_eq!(read(&again, file), read(&d, file), "{file}");
+        }
+    });
+}
+
+/// Applies one edit of the declaration `file` and returns the plan's SQL; the next plan is
+/// empty.
+fn edit_type(d: &Demo, connection: &str, file: &str, from: &str, to: &str) -> String {
+    let text = read(d, file);
+    assert!(text.contains(from), "`{from}` is not in:\n{text}");
+    std::fs::write(schema_file(d, file), text.replacen(from, to, 1)).unwrap();
+    d.commit();
+    apply_edit(d, connection, false)
+}
+
+/// Plans what the committed project asks of `connection`, applies it, and finds nothing left.
+fn apply_edit(d: &Demo, connection: &str, staged: bool) -> String {
+    let plan = d.dir.join("plan.json");
+    let sql = d.dir.join("plan.sql");
+    let mut args = vec![
+        "plan",
+        "--db",
+        connection,
+        "--out",
+        plan.to_str().unwrap(),
+        "--sql",
+        sql.to_str().unwrap(),
+    ];
+    let mut allow = vec![
+        "--allow",
+        "destructive,rename,constraint,narrowing,revoke,type-rebuild",
+    ];
+    if staged {
+        args.push("--staged");
+        allow.push("--staged");
+    }
+    succeeds(d.run(&args));
+    succeeds(approved_apply(d, connection, &plan, &allow));
+    no_changes(d, connection);
+    std::fs::read_to_string(&sql).unwrap()
+}
+
+/// A type's and a domain check's comment is set, changed and cleared by one statement each;
+/// one nothing declares survives an apply and an added enum value, and is counted; a rename
+/// keeps a comment; a check added again with another expression gets its declared one back
+/// (#2729).
+#[test]
+#[ignore = "needs PostgreSQL 18 and 16; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
+fn type_comments_are_set_changed_cleared_and_kept() {
+    let _ = server();
+    servers(|url| {
+        let own = OwnDatabase::new(url, "comments-type-edits");
+        let connection = own.connection();
+        on_server(connection, TYPES);
+        let d = adopted(connection, "comments-type-edits");
+        let (mood, qty, bare) = ("app.mood.type.yml", "app.qty.type.yml", "app.bare.type.yml");
+        let one = |sql: &str, statement: &str| {
+            assert_eq!(sql.matches("COMMENT ON").count(), 1, "{sql}");
+            assert!(sql.contains(statement), "`{statement}` is not in:\n{sql}");
+        };
+
+        let sql = edit_type(&d, connection, mood, "how it feels", "how they feel");
+        one(
+            &sql,
+            "COMMENT ON TYPE \"app\".\"mood\" IS E'how they feel';",
+        );
+        let sql = edit_type(&d, connection, qty, "positive", "above zero");
+        one(
+            &sql,
+            "COMMENT ON CONSTRAINT \"qty_pos\" ON DOMAIN \"app\".\"qty\" IS E'above zero';",
+        );
+        assert!(check_comment(
+            connection,
+            "app.qty",
+            "qty_pos",
+            "above zero"
+        ));
+        let sql = edit_type(
+            &d,
+            connection,
+            qty,
+            "description: a quantity",
+            "description: \"\"",
+        );
+        one(&sql, "COMMENT ON TYPE \"app\".\"qty\" IS NULL;");
+        assert_eq!(type_comments_on(connection, "app.qty"), 2);
+        let sql = edit_type(
+            &d,
+            connection,
+            bare,
+            "values:",
+            "description: now said\nvalues:",
+        );
+        one(&sql, "COMMENT ON TYPE \"app\".\"bare\" IS E'now said';");
+
+        // A check dropped and added with another expression: its comment is written after.
+        let sql = edit_type(&d, connection, qty, "VALUE > 0", "VALUE > 1");
+        one(&sql, "COMMENT ON CONSTRAINT \"qty_pos\" ON DOMAIN");
+        let added = sql.find("ADD CONSTRAINT \"qty_pos\"").expect("added again");
+        assert!(added < sql.find("COMMENT ON").unwrap(), "{sql}");
+        assert!(check_comment(
+            connection,
+            "app.qty",
+            "qty_pos",
+            "above zero"
+        ));
+        assert!(check_comment(
+            connection,
+            "app.qty",
+            ODD_CHECK,
+            ODD_CHECK_TEXT
+        ));
+
+        // Undeclared: left, counted, not drift, and kept by an added value.
+        let text = read(&d, mood).replace("description: how they feel\n", "");
+        std::fs::write(schema_file(&d, mood), text).unwrap();
+        d.commit();
+        on_server(connection, "COMMENT ON TYPE app.mood IS 'ops note'");
+        let said_plan = no_changes(&d, connection);
+        assert!(
+            said_plan.contains("1 comment in the database is not declared"),
+            "{said_plan}"
+        );
+        succeeds(d.run(&["verify", "--db", connection]));
+        let sql = edit_type(&d, connection, mood, "happy]", "happy, great]");
+        assert!(
+            sql.contains("ADD VALUE") && !sql.contains("COMMENT ON"),
+            "{sql}"
+        );
+        assert!(type_comment(connection, "app.mood", "ops note"));
+
+        // A rename keeps the comment and plans none.
+        let text = read(&d, bare).replace(
+            "enum: app.bare",
+            "enum: app.plain_enum\nrenamed_from: app.bare",
+        );
+        std::fs::write(schema_file(&d, bare), text).unwrap();
+        succeeds(d.run(&["plan", "--no-dev"]));
+        d.commit();
+        let sql = apply_edit(&d, connection, false);
+        assert!(
+            sql.contains("RENAME TO") && !sql.contains("COMMENT ON"),
+            "{sql}"
+        );
+        assert!(type_comment(connection, "app.plain_enum", "now said"));
+    });
+}
+
+/// A rebuilt enum or domain is a new object under the old name, and carries its declared
+/// comment and domain check comments; `""` leaves none, and an undeclared type comment is
+/// carried by the swap. A staged rebuild of a described type is still one change (#2729,
+/// DEC-2729.4).
+#[test]
+#[ignore = "needs PostgreSQL 18 and 16; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
+fn a_rebuilt_type_keeps_its_declared_comments() {
+    let _ = server();
+    servers(|url| {
+        let own = OwnDatabase::new(url, "comments-type-rebuild");
+        let connection = own.connection();
+        on_server(connection, TYPES);
+        on_server(
+            connection,
+            "INSERT INTO app.t VALUES (1, 'ok', 5); \
+             CREATE TYPE app.kept AS ENUM ('x', 'y'); COMMENT ON TYPE app.kept IS 'ops note'; \
+             CREATE TYPE app.cleared AS ENUM ('x', 'y'); COMMENT ON TYPE app.cleared IS 'old'",
+        );
+        let d = adopted(connection, "comments-type-rebuild");
+        let (mood, qty) = ("app.mood.type.yml", "app.qty.type.yml");
+        let write = |file: &str, from: &str, to: &str| {
+            let text = read(&d, file);
+            assert!(text.contains(from), "`{from}` is not in:\n{text}");
+            std::fs::write(schema_file(&d, file), text.replacen(from, to, 1)).unwrap();
+        };
+        write(mood, "[sad, ", "[");
+        write(qty, "type: integer", "type: bigint");
+        write("app.kept.type.yml", "description: ops note\n", "");
+        write("app.kept.type.yml", ", \"y\"]", "]");
+        write(
+            "app.cleared.type.yml",
+            "description: old",
+            "description: \"\"",
+        );
+        write("app.cleared.type.yml", ", \"y\"]", "]");
+        d.commit();
+        let sql = apply_edit(&d, connection, false);
+        assert!(sql.contains("pbps_rebuild_"), "{sql}");
+        assert!(type_comment(connection, "app.mood", "how it feels"));
+        assert!(type_comment(connection, "app.qty", "a quantity"));
+        assert!(check_comment(connection, "app.qty", "qty_pos", "positive"));
+        assert!(check_comment(
+            connection,
+            "app.qty",
+            ODD_CHECK,
+            ODD_CHECK_TEXT
+        ));
+        assert_eq!(type_comments_on(connection, "app.qty"), 3);
+        assert!(type_comment(connection, "app.kept", "ops note"));
+        assert_eq!(type_comments_on(connection, "app.cleared"), 0);
+        assert_eq!(scalar(connection, "SELECT count(*) FROM app.t"), 1);
+
+        write(mood, ", happy]", "]");
+        d.commit();
+        let sql = apply_edit(&d, connection, true);
+        assert!(sql.contains("COMMENT ON TYPE \"app\".\"mood\""), "{sql}");
+        assert!(type_comment(connection, "app.mood", "how it feels"));
+    });
+}
+
+/// The close holds a type's comment the plan set, and a domain check's that it did not: an
+/// event trigger stands in for another session editing one as the apply writes its own
+/// (#2729).
+#[test]
+#[ignore = "needs PostgreSQL 18 and 16; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
+fn another_sessions_edit_of_a_type_comment_is_refused() {
+    let _ = server();
+    servers(|url| {
+        for (name, other, said_of) in [
+            (
+                "comments-type-guard-set",
+                "COMMENT ON TYPE app.mood IS ''someone else''",
+                "type `app.mood`",
+            ),
+            (
+                "comments-type-guard-kept",
+                "COMMENT ON CONSTRAINT qty_pos ON DOMAIN app.qty IS ''someone else''",
+                "check `qty_pos`",
+            ),
+        ] {
+            let own = OwnDatabase::new(url, name);
+            let connection = own.connection();
+            on_server(connection, TYPES);
+            let d = adopted(connection, name);
+            let file = "app.mood.type.yml";
+            let text = read(&d, file).replace("how it feels", "planned text");
+            std::fs::write(schema_file(&d, file), text).unwrap();
+            d.commit();
+            let (plan, _) = plan_sql(&d, connection);
+            on_server(
+                connection,
+                &format!(
+                    "CREATE FUNCTION public.pbps_concurrent_comment() RETURNS event_trigger \
+                     LANGUAGE plpgsql AS $$ BEGIN \
+                     IF coalesce(current_setting('pbps.once', true), '') = '' THEN \
+                       PERFORM set_config('pbps.once', '1', true); \
+                       EXECUTE '{}'; END IF; END $$; \
+                     CREATE EVENT TRIGGER pbps_concurrent_comment ON ddl_command_end \
+                     WHEN TAG IN ('COMMENT') EXECUTE FUNCTION public.pbps_concurrent_comment()",
+                    other
+                ),
+            );
+            let refused = approved_apply(&d, connection, &plan, &[]);
+            on_server(
+                connection,
+                "DROP EVENT TRIGGER pbps_concurrent_comment; \
+                 DROP FUNCTION public.pbps_concurrent_comment()",
+            );
+            assert_ne!(code(&refused), 0, "{}", said(&refused));
+            assert!(said(&refused).contains(said_of), "{}", said(&refused));
+        }
+    });
+}
+
+/// A domain check whose `depends_on:` names a function the same plan creates is added after
+/// the function, and its comment after the check (#2729). The plan only: applying such a plan
+/// is refused with or without a comment, which is not this part's.
+#[test]
+#[ignore = "needs PostgreSQL 18 and 16; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
+fn a_deferred_domain_checks_comment_is_planned_after_the_check() {
+    let _ = server();
+    servers(|url| {
+        let own = OwnDatabase::new(url, "comments-type-late-check");
+        let connection = own.connection();
+        on_server(
+            connection,
+            "CREATE SCHEMA app; \
+             CREATE FUNCTION app.positive(i integer) RETURNS boolean LANGUAGE sql IMMUTABLE \
+                 SET search_path = pg_catalog AS 'SELECT i > 0'; \
+             CREATE DOMAIN app.pos AS integer CONSTRAINT pos_ck CHECK (app.positive(VALUE)); \
+             COMMENT ON CONSTRAINT pos_ck ON DOMAIN app.pos IS 'by function'",
+        );
+        let d = adopted(connection, "comments-type-late-check");
+        let target = OwnDatabase::new(url, "comments-type-late-check-rebuilt");
+        let db = target.connection();
+        on_server(db, "CREATE SCHEMA app");
+        succeeds(d.run(&["baseline", "--db", db, "--reason", "empty database"]));
+        // The scan does not read a domain's check for what it calls.
+        let file = "app.pos.type.yml";
+        let text = read(&d, file).replace(
+            "domain: app.pos\n",
+            "domain: app.pos\ndepends_on:\n  \"check::type::app.pos.pos_ck\": [app.positive(integer)]\n",
+        );
+        std::fs::write(schema_file(&d, file), text).unwrap();
+        d.commit();
+        let plan = d.dir.join("rebuild-plan.json");
+        let sql = d.dir.join("rebuild-plan.sql");
+        succeeds(d.run(&[
+            "plan",
+            "--db",
+            db,
+            "--out",
+            plan.to_str().unwrap(),
+            "--sql",
+            sql.to_str().unwrap(),
+        ]));
+        let sql = std::fs::read_to_string(&sql).unwrap();
+        let function = sql.find("FUNCTION \"app\".\"positive\"").expect("created");
+        let check = sql
+            .find("ADD CONSTRAINT \"pos_ck\"")
+            .unwrap_or_else(|| panic!("not added late:\n{sql}"));
+        let comment = sql.find("COMMENT ON CONSTRAINT \"pos_ck\"").unwrap();
+        assert!(function < check && check < comment, "{sql}");
+    });
+}

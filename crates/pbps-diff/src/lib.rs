@@ -8,7 +8,7 @@
 //! CLAUDE.md).
 
 mod comments;
-pub use comments::undeclared as undeclared_comments;
+pub use comments::{added_checks, undeclared as undeclared_comments};
 /// The question a partition's own indexes put to a resolver's rehearsal: an
 /// attached table's, or a standing partition's under its parent's new ones
 /// (DEC-1671.2, DEC-1671.3).
