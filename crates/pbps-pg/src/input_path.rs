@@ -768,6 +768,12 @@ pub async fn read(
     admission: &Admission,
     added: &[Added<'_>],
 ) -> Vec<InputPath> {
+    // No column to answer for is no read (DEC-3234.1). A trusted role that is
+    // missing is reported per column here, and by `missing_roles` to a caller
+    // that asks about the roles themselves.
+    if added.is_empty() {
+        return Vec::new();
+    }
     match read_all(conn, within, admission, added).await {
         Ok(reads) => reads,
         Err(e) => added
@@ -783,6 +789,10 @@ pub async fn missing_roles(
     conn: &mut Conn,
     roles: &[pbps_model::RoleName],
 ) -> Result<Vec<pbps_model::RoleName>, DbError> {
+    // No name can be missing from an empty list (DEC-3234.1).
+    if roles.is_empty() {
+        return Ok(Vec::new());
+    }
     let json = json(roles)?;
     let rows = conn
         .query_with(

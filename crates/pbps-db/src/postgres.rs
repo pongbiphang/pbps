@@ -36,6 +36,39 @@ pub struct Conn {
     zone: SessionZone,
     /// The polled connection future. Held, not detached — see the module header.
     _driver: DriverTask,
+    /// The statements [`Conn::query_reused`] keeps, by their exact text.
+    reused: Recent<tokio_postgres::Statement>,
+}
+
+/// How many statements one transaction keeps. One executed catalog statement
+/// of the row guard holds up to 2.3 MiB in the server, measured, so the number
+/// bounds the session's memory.
+const REUSED_STATEMENTS: usize = 16;
+
+/// The values last asked for, by text, the least recently used first. A list
+/// and not a map: it never holds more than [`REUSED_STATEMENTS`].
+struct Recent<V>(Vec<(String, V)>);
+
+impl<V: Clone> Recent<V> {
+    fn get(&mut self, text: &str) -> Option<V> {
+        let at = self.0.iter().position(|(kept, _)| kept == text)?;
+        let entry = self.0.remove(at);
+        let value = entry.1.clone();
+        self.0.push(entry);
+        Some(value)
+    }
+
+    /// For a text [`Recent::get`] did not find.
+    fn insert(&mut self, text: &str, value: V) {
+        if self.0.len() == REUSED_STATEMENTS {
+            self.0.remove(0);
+        }
+        self.0.push((text.to_owned(), value));
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
 }
 
 pub(crate) struct PreparedQuery {
@@ -444,6 +477,7 @@ impl Conn {
             client,
             zone,
             _driver: driver,
+            reused: Recent(Vec::new()),
         };
         // The endpoint is spelled again rather than kept: `addr` is moved into
         // whichever of the two connect errors above fires.
@@ -560,7 +594,10 @@ impl Conn {
     /// one statement.
     pub(crate) async fn query(&mut self, sql: &str) -> Result<Vec<Row>, DbError> {
         #[cfg(feature = "test-request-count")]
-        crate::request_count::record();
+        {
+            crate::request_count::record();
+            crate::request_count::record_parse();
+        }
         Ok(self
             .client
             .query(sql, &[])
@@ -570,7 +607,46 @@ impl Conn {
             .collect())
     }
 
+    /// [`Conn::query`], keeping the server's statement for the next call that
+    /// sends the same text, until the transaction ends.
+    ///
+    /// The statement is executed on every call; only its parse is kept. A
+    /// failure is returned as it is, a statement the server no longer holds
+    /// included: inside a transaction the failed command has already aborted
+    /// it, so no retry could run.
+    pub(crate) async fn query_reused(&mut self, sql: &str) -> Result<Vec<Row>, DbError> {
+        #[cfg(feature = "test-request-count")]
+        crate::request_count::record();
+        let statement = match self.reused.get(sql) {
+            Some(statement) => statement,
+            None => {
+                #[cfg(feature = "test-request-count")]
+                crate::request_count::record_parse();
+                let statement = self.client.prepare(sql).await?;
+                self.reused.insert(sql, statement.clone());
+                statement
+            }
+        };
+        Ok(self
+            .client
+            .query(&statement, &[])
+            .await?
+            .into_iter()
+            .map(Row)
+            .collect())
+    }
+
+    /// Ends the lifetime of what [`Conn::query_reused`] kept. Within one
+    /// transaction a pooler cannot move the session, and no `DISCARD ALL` or
+    /// reconnect can come between two calls, so nothing has to recover from a
+    /// statement that is gone.
+    pub(crate) fn forget_reused(&mut self) {
+        self.reused.clear();
+    }
+
     pub(crate) async fn prepare_query(&mut self, sql: &str) -> Result<PreparedQuery, DbError> {
+        #[cfg(feature = "test-request-count")]
+        crate::request_count::record_parse();
         // Describe exactly the original statement, including zero-row metadata.
         // The extended protocol refuses multiple statements with 42601.
         let statement = self.client.prepare(sql).await?;
@@ -650,7 +726,10 @@ impl Conn {
         params: &[Param<'_>],
     ) -> Result<Vec<Row>, DbError> {
         #[cfg(feature = "test-request-count")]
-        crate::request_count::record();
+        {
+            crate::request_count::record();
+            crate::request_count::record_parse();
+        }
         let bound = bind(params);
         let refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = bound
             .iter()
@@ -671,7 +750,10 @@ impl Conn {
         params: &[Param<'_>],
     ) -> Result<u64, DbError> {
         #[cfg(feature = "test-request-count")]
-        crate::request_count::record();
+        {
+            crate::request_count::record();
+            crate::request_count::record_parse();
+        }
         let bound = bind(params);
         let refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = bound
             .iter()
@@ -1239,6 +1321,47 @@ impl Row {
             "column `{column}` was read as an unsigned byte, which PostgreSQL has \
              no type for; the query asking for it is wrong"
         ))
+    }
+}
+
+#[cfg(test)]
+mod reuse_tests {
+    use super::{REUSED_STATEMENTS, Recent};
+
+    fn full() -> Recent<usize> {
+        let mut recent = Recent(Vec::new());
+        for n in 0..REUSED_STATEMENTS {
+            recent.insert(&format!("q{n}"), n);
+        }
+        recent
+    }
+
+    #[test]
+    fn one_text_past_the_cap_drops_the_least_recently_used() {
+        let mut recent = full();
+        recent.insert("one more", REUSED_STATEMENTS);
+        assert_eq!(recent.0.len(), REUSED_STATEMENTS);
+        assert_eq!(recent.get("q0"), None);
+        assert_eq!(recent.get("q1"), Some(1));
+        assert_eq!(recent.get("one more"), Some(REUSED_STATEMENTS));
+    }
+
+    #[test]
+    fn a_text_used_again_outlives_the_ones_used_less_recently() {
+        let mut recent = full();
+        assert_eq!(recent.get("q0"), Some(0));
+        recent.insert("one more", REUSED_STATEMENTS);
+        assert_eq!(recent.get("q1"), None, "q1 became the oldest");
+        assert_eq!(recent.get("q0"), Some(0));
+    }
+
+    #[test]
+    fn only_the_exact_text_is_found_and_clearing_leaves_nothing() {
+        let mut recent = full();
+        assert_eq!(recent.get("q0 "), None);
+        assert_eq!(recent.get("Q0"), None);
+        recent.clear();
+        assert_eq!(recent.get("q0"), None);
     }
 }
 

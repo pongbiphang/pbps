@@ -1063,22 +1063,27 @@ mod tests {
     fn postgres_seals_against_the_target_and_never_from_the_plan_alone() {
         let (_tmp, mut conn) = TempDb::create();
         let postgres = pbps_pg::Postgres::new();
-        // The connection holds no PostgreSQL catalog. Even a plan with nothing
-        // to pin has its trusted roles checked there, so no answer may succeed,
-        // and none is another engine's refusal of the settings.
-        for sides in everything() {
+        // The connection holds no PostgreSQL catalog. Whatever has something to
+        // ask it, a trusted role or an external type or class, may not be
+        // answered, and not by another engine's refusal of the settings.
+        // The sides in `everything`: nothing declared, a referenced type, a
+        // package's operator class, and types the project declares itself.
+        for (sides, external) in everything().iter().zip([false, true, true, false]) {
             for (trusted, pin) in [(nobody(), false), (somebody(), true)] {
-                let failures = [
-                    refusal(at_bootstrap(&postgres, &mut conn, &sides, &trusted, pin)),
-                    refusal(for_declarations(
-                        &postgres, &mut conn, &sides, &trusted, pin,
-                    )),
-                    refusal(for_review(&postgres, &mut conn, &sides, &trusted, pin)),
-                    refusal(for_the_saved_plan(
-                        &postgres, &mut conn, &sides, &trusted, pin,
-                    )),
+                let asks = external || !trusted.is_empty();
+                let answers = [
+                    at_bootstrap(&postgres, &mut conn, sides, &trusted, pin).map(drop),
+                    for_declarations(&postgres, &mut conn, sides, &trusted, pin).map(drop),
+                    for_review(&postgres, &mut conn, sides, &trusted, pin).map(drop),
+                    for_the_saved_plan(&postgres, &mut conn, sides, &trusted, pin).map(drop),
                 ];
-                for failure in failures {
+                for answer in answers {
+                    if !asks {
+                        // Nothing to ask is nothing sent (DEC-3234.1).
+                        answer.expect("no role and no external object");
+                        continue;
+                    }
+                    let failure = refusal(answer);
                     assert!(!failure.contains("supported"), "{failure}");
                     assert!(!failure.contains("has no step"), "{failure}");
                 }
@@ -1311,8 +1316,11 @@ mod tests {
         let refused = refusal(position(&pbps_mssql::Mssql, &mut conn, &somebody()));
         assert_eq!(refused, MSSQL_TRUSTED);
         position(&pbps_mssql::Mssql, &mut conn, &nobody()).expect("no setting is used");
-        // PostgreSQL's seal reads the target, which this connection is not.
-        position(&pbps_pg::Postgres::new(), &mut conn, &nobody()).expect_err("nothing was read");
+        // PostgreSQL's seal reads the target, which this connection is not, and
+        // sends nothing when there is no role and no type to ask about.
+        let postgres = pbps_pg::Postgres::new();
+        position(&postgres, &mut conn, &somebody()).expect_err("the role was not read");
+        position(&postgres, &mut conn, &nobody()).expect("nothing to ask");
     }
 
     #[test]
@@ -1374,10 +1382,10 @@ mod tests {
         let failed = refusal(seal_facts(
             &pbps_pg::Postgres::new(),
             &mut conn,
-            "",
+            "trusted_roles: [reporting]\n",
             Schema::default(),
             &creating(Schema::default()),
-            false,
+            true,
         ));
         assert!(!failed.contains(ROUTINE_PINS), "{failed}");
     }

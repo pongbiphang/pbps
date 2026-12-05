@@ -43,6 +43,11 @@ mod dependencies_tests;
 #[path = "support/alias_batches.rs"]
 mod alias_batches;
 
+// Live PostgreSQL only, which the Linux job owns (docs/TEST-EXECUTION.md).
+#[cfg(unix)]
+#[path = "support/guard_reuse.rs"]
+mod guard_reuse;
+
 #[path = "support/creation2469.rs"]
 mod creation2469;
 

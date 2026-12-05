@@ -3,6 +3,10 @@
 //! One driver query or execute invocation is one request, including a failed
 //! invocation and a batch containing several statements. This measures the
 //! batching regression's unit of work, not SQL statements or wire messages.
+//!
+//! A second count holds the Parse messages the wrapper asks for (DEC-3234.1):
+//! one for each text sent to be parsed, none for a batch and none for a
+//! statement that is reused. The driver's own type lookups are not in it.
 
 use std::future::Future;
 use std::sync::{
@@ -14,6 +18,19 @@ tokio::task_local! {
     static REQUESTS: Counter;
 }
 
+/// What one measurement saw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Counts {
+    pub requests: u64,
+    pub parses: u64,
+}
+
+#[derive(Default)]
+struct Totals {
+    requests: AtomicU64,
+    parses: AtomicU64,
+}
+
 /// Counts PostgreSQL requests made by this future on its current task.
 ///
 /// All connections called by the future share its count, including startup
@@ -22,20 +39,27 @@ tokio::task_local! {
 /// unrelated spawned work stays unmeasured. A task scope avoids counting
 /// setup or unrelated tests that happen to use the same server.
 pub async fn scope<F: Future>(future: F) -> (F::Output, u64) {
+    let (answer, counts) = counted(future).await;
+    (answer, counts.requests)
+}
+
+/// [`scope`], answering the Parse messages too.
+pub async fn counted<F: Future>(future: F) -> (F::Output, Counts) {
     REQUESTS
-        .scope(Counter(Arc::new(AtomicU64::new(0))), async {
+        .scope(Counter(Arc::default()), async {
             let answer = future.await;
-            (
-                answer,
-                REQUESTS.with(|count| count.0.load(Ordering::Relaxed)),
-            )
+            let counts = REQUESTS.with(|count| Counts {
+                requests: count.0.requests.load(Ordering::Relaxed),
+                parses: count.0.parses.load(Ordering::Relaxed),
+            });
+            (answer, counts)
         })
         .await
 }
 
 /// Opaque test measurement shared only with an explicitly owned child task.
 #[derive(Clone)]
-pub struct Counter(Arc<AtomicU64>);
+pub struct Counter(Arc<Totals>);
 
 /// Captures the current test measurement without opening a new one.
 pub fn current() -> Option<Counter> {
@@ -52,12 +76,38 @@ pub async fn inherit<F: Future>(counter: Option<Counter>, future: F) -> F::Outpu
 
 pub(crate) fn record() {
     // Requests outside a measurement must not require a measurement owner.
-    let _ = REQUESTS.try_with(|count| count.0.fetch_add(1, Ordering::Relaxed));
+    let _ = REQUESTS.try_with(|count| count.0.requests.fetch_add(1, Ordering::Relaxed));
+}
+
+pub(crate) fn record_parse() {
+    let _ = REQUESTS.try_with(|count| count.0.parses.fetch_add(1, Ordering::Relaxed));
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{current, inherit, record, scope};
+    use super::{Counts, counted, current, inherit, record, record_parse, scope};
+
+    #[tokio::test]
+    async fn parses_are_counted_apart_from_requests() {
+        let ((), counts) = counted(async {
+            record();
+            record_parse();
+            record();
+        })
+        .await;
+        assert_eq!(
+            counts,
+            Counts {
+                requests: 2,
+                parses: 1
+            }
+        );
+        assert_eq!(
+            scope(async { record_parse() }).await.1,
+            0,
+            "a parse is not a request"
+        );
+    }
 
     #[tokio::test]
     async fn concurrent_futures_keep_their_counts_across_yields() {

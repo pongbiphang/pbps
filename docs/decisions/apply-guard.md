@@ -1639,3 +1639,65 @@ approval covered (a plan that must run one is a plan to bring it into the
 project). Compatibility: a recorded trigger whose function sets no `search_path`
 is refused for reference-data writes where it was admitted, with the `ALTER
 FUNCTION` that admits it.
+
+<a id="dec-3234-1"></a>
+
+**DEC-3234.1. The row guard keeps its catalog statements for one transaction, and a reader with nothing to ask sends nothing (PostgreSQL).**
+
+(#3234.) A declared row costs one `INSERT`, `UPDATE` or `DELETE` and a check of
+what that statement will run (DECISIONS 445, DEC-2563.9). Measured on a table of
+10,000 declared rows, most of the server's time was planning the guard's own two
+large catalog queries again for every row, and most of the requests were
+prerequisite readers asked about empty sets.
+
+*Kept statements.* `check` sends four queries through `Conn::query_reused`: the
+expression sites, the triggers, the referential actions and the partition
+movement. PostgreSQL parses each text once and executes it before every row
+statement, under the same lock and the same empty `search_path` as before, so
+the check, its text, its moment and its refusals do not change. `prepare` keeps
+sending fresh texts: it runs once, with the plan's removals written in. Measured
+on 16.15 and 18.6, a site query's planning falls from 9–33 ms to about 0.1 ms,
+and a kept statement returned the rows the same text sent fresh returned in
+every comparison: after DDL on the guarded table and on others, a rolled-back
+savepoint, a role change, a `session_replication_role` change, a commit by
+another session and a rolled-back transaction.
+
+*One transaction, not the connection.* The statements are dropped at
+`Conn::begin`, `commit` and `rollback`. Inside a transaction a pooler cannot move
+the session and no `DISCARD ALL` or reconnect can come between two calls, so
+there is no path that recovers from a statement that is gone, and no retry:
+the server's error (`26000`) has already aborted the transaction, and it goes up
+as it is. A staged apply commits after each row and therefore gains nothing.
+A transaction opened by hand through `execute` does not end the lifetime;
+apply and bootstrap use the three functions.
+
+*Key and cap.* The key is the exact text, which holds the table's OID, the event
+and the column list, so one table has several. The OID stays in the text: as a
+parameter, `plan_cache_mode = auto` planned five more times before choosing a
+generic plan. At most 16 statements are kept, the least recently used dropped
+first, because an executed site query holds up to 2.3 MiB in the server. A
+write whose cascade needs more than 16 texts asks for them in the same order for
+every row, so each is dropped before it is asked for again: it costs what it
+cost before.
+
+*Empty sets.* The settled-type, operator and class readers, the input-path
+reader and `missing_roles` return before sending anything when asked about
+nothing. A failure of those reads was already discarded, since an answer for no
+object has no place to hold it, and a refusal that needs no read is made ahead
+of them. A missing trusted role is still asked about by name wherever a role is
+declared. The one difference: a broken connection is reported by the next
+statement rather than by a query over an empty list.
+
+*What stays per row.* Counted as driver requests and Parse messages
+(DEC-2121.1), for a table with no expression to judge: a bootstrapped row 35 and
+18 before, 9 and 5 after; an inserted row 42 and 22, then 15 and 8; an updated
+row 44 and 24, then 17 and 8; a deleted row 157 and 85, then 42 and 22, which
+includes the delete preflight probes. A table with a `CHECK` costs 5 more
+requests and 5 more parses a written row, before and after: judging the stored
+expression is not reused here. The wrote-the-row check's own query is not
+changed.
+
+Pinned by `deploy::row_cost_tests` in `pbps-cli` (the per-row bounds, the
+refused row and the missing role), `guard_reuse` in `pbps-pg`'s live suite (a
+change between two rows is judged) and the eviction tests in
+`pbps-db/src/postgres.rs`.

@@ -513,3 +513,7 @@ mod checkpoint_edges_tests;
 
 #[cfg(test)]
 mod sqlite_commands_tests;
+
+/// Live PostgreSQL only, which the Linux job owns (docs/TEST-EXECUTION.md).
+#[cfg(all(test, unix))]
+mod row_cost_tests;

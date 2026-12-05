@@ -41,6 +41,11 @@ impl TestDb {
         }
     }
 
+    #[cfg(unix)]
+    pub(crate) fn connection(&self) -> &str {
+        &self.connection
+    }
+
     pub(crate) async fn connect(&self) -> Conn {
         Conn::connect(Driver::Postgres, &self.connection)
             .await

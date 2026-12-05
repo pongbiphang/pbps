@@ -109,12 +109,17 @@ async fn read_all<K: Kind>(
     }
 }
 
-/// One answer per object, in order.
+/// One answer per object, in order. Nothing wanted is nothing sent
+/// (DEC-3234.1): the answer has no place to put what a read would learn, a
+/// failure included.
 pub(crate) async fn read<K: Kind>(
     conn: &mut Conn,
     within: Within,
     wanted: &[K::Wanted],
 ) -> Vec<K::Read> {
+    if wanted.is_empty() {
+        return Vec::new();
+    }
     match read_all::<K>(conn, within, wanted).await {
         Ok(reads) => reads,
         Err(e) => wanted

@@ -187,7 +187,7 @@ pub async fn prepare(
     };
     let mut sites = Vec::new();
     for write in writes {
-        let reached = reachable(conn, &write, dropped, &guard.trusted).await?;
+        let reached = reachable(conn, &write, dropped, &guard.trusted, Texts::Once).await?;
         sites.extend(reached.sites);
         for trigger in reached.triggers {
             let id = ModuleId::Trigger {
@@ -235,6 +235,26 @@ pub async fn settle(conn: &mut Conn) -> Result<(), DbError> {
     Ok(())
 }
 
+/// How a walk sends the catalog queries whose planning dominates it
+/// (DEC-3234.1). The texts and what they ask are the same either way.
+#[derive(Clone, Copy)]
+enum Texts {
+    /// Plan time and the start of apply: one walk, with what the plan removes
+    /// written into the text.
+    Once,
+    /// Before each row statement: the same texts again for every row.
+    PerRow,
+}
+
+impl Texts {
+    async fn ask(self, conn: &mut Conn, sql: &str) -> Result<Vec<pbps_db::Row>, DbError> {
+        match self {
+            Texts::Once => conn.query(sql).await,
+            Texts::PerRow => conn.query_reused(sql).await,
+        }
+    }
+}
+
 /// Recheck immediately before each row statement, including on a newly created
 /// or renamed table. The lock stays held through that statement's transaction.
 pub async fn check(
@@ -243,7 +263,14 @@ pub async fn check(
     write: &RowWrite,
     guard: &Guard,
 ) -> Result<(), DbError> {
-    let reached = reachable(conn, write, &Dropped::default(), &guard.trusted).await?;
+    let reached = reachable(
+        conn,
+        write,
+        &Dropped::default(),
+        &guard.trusted,
+        Texts::PerRow,
+    )
+    .await?;
     for trigger in reached.triggers {
         let approved = |oid: i64| guard.approved.get(&oid) == Some(&trigger.function_oid);
         if !(approved(trigger.oid) || trigger.parent_oid.is_some_and(approved))
@@ -357,6 +384,7 @@ async fn reachable(
     write: &RowWrite,
     dropped: &Dropped,
     trusted: &[pbps_model::RoleName],
+    texts: Texts,
 ) -> Result<Reached, DbError> {
     let table = &write.table;
     // No ONLY: PostgreSQL DML can reach inheritance descendants, and locking
@@ -375,7 +403,7 @@ async fn reachable(
         .to_owned();
     conn.query("SELECT pg_catalog.set_config('search_path', '', true)")
         .await?;
-    let result = walk(conn, write, dropped, trusted).await;
+    let result = walk(conn, write, dropped, trusted, texts).await;
     // On a query error the caller must roll back the transaction. On success,
     // restore its path before returning; no setting leaks into emitted SQL.
     if result.is_ok() {
@@ -393,6 +421,7 @@ async fn walk(
     write: &RowWrite,
     dropped: &Dropped,
     trusted: &[pbps_model::RoleName],
+    texts: Texts,
 ) -> Result<Reached, DbError> {
     let table = &write.table;
     let rows = conn
@@ -466,13 +495,13 @@ async fn walk(
         }
         // The expressions this statement runs, on the relation it names and on
         // the partitions and descendants it reaches (DEC-2563.9).
-        sites.extend(read_sites(conn, &statement, dropped).await?);
+        sites.extend(read_sites(conn, &statement, dropped, texts).await?);
         if !fires {
             continue;
         }
         refuse_rules(conn, &statement).await?;
         triggers.extend(
-            read_triggers(conn, &statement, dropped)
+            read_triggers(conn, &statement, dropped, texts)
                 .await?
                 .into_iter()
                 .map(|mut trigger| {
@@ -485,14 +514,14 @@ async fn walk(
         // half of a row movement fires one either: measured on 18.6, a moved
         // row's referencing rows are cascaded as an UPDATE, not deleted.
         if statement.event != INSERT && !statement.rows_only {
-            queue.extend(read_actions(conn, &statement, dropped).await?);
+            queue.extend(read_actions(conn, &statement, dropped, texts).await?);
         }
         // An UPDATE that can change a partition key moves the row instead of
         // updating it, and a movement is a DELETE on the partition it leaves
         // and an INSERT on the one it lands in (DECISIONS 451).
         if statement.event == UPDATE
             && !statement.rows_only
-            && can_move(conn, &statement, dropped).await?
+            && can_move(conn, &statement, dropped, texts).await?
         {
             queue.extend([DELETE, INSERT].map(|event| Statement {
                 relation: statement.relation,
@@ -754,6 +783,7 @@ async fn read_triggers(
     conn: &mut Conn,
     statement: &Statement,
     dropped: &Dropped,
+    texts: Texts,
 ) -> Result<Vec<Trigger>, DbError> {
     // Statement-level triggers fire on the relation the statement names, not on
     // each descendant it reaches; row-level ones fire wherever the row lands.
@@ -763,8 +793,8 @@ async fn read_triggers(
     // dropped with it, measured on 16 and 18 (#1632). It is authenticated as
     // that trigger, by the parent's table, name and definition; what fires,
     // and what the guard locks to, is still the clone's own oid and function.
-    let rows = conn
-        .query(&format!(
+    let rows = texts
+        .ask(conn, &format!(
             "{ctes}
              SELECT t.oid::int8 AS oid, t.tgfoid::int8 AS function_oid,
                     pt.oid::int8 AS parent_oid,
@@ -858,10 +888,13 @@ async fn can_move(
     conn: &mut Conn,
     statement: &Statement,
     dropped: &Dropped,
+    texts: Texts,
 ) -> Result<bool, DbError> {
-    let rows = conn
-        .query(&format!(
-            "{ctes}
+    let rows = texts
+        .ask(
+            conn,
+            &format!(
+                "{ctes}
              SELECT EXISTS (
                  SELECT 1 FROM relations r
                  JOIN pg_catalog.pg_partitioned_table part ON part.partrelid = r.oid
@@ -871,8 +904,9 @@ async fn can_move(
                        AND touched.attnum = ANY(part.partattrs)
                  )
              ) AS movable",
-            ctes = reached(statement, dropped),
-        ))
+                ctes = reached(statement, dropped),
+            ),
+        )
         .await?;
     rows.first()
         .and_then(|row| row.try_get::<bool>("movable").transpose())
@@ -894,9 +928,10 @@ async fn read_actions(
     conn: &mut Conn,
     statement: &Statement,
     dropped: &Dropped,
+    texts: Texts,
 ) -> Result<Vec<Statement>, DbError> {
-    let rows = conn
-        .query(&format!(
+    let rows = texts
+        .ask(conn, &format!(
             "{ctes},
              -- A partitioned side catalogues the declared foreign key and a
              -- copy of it per partition, and a copy can even carry another
@@ -1203,9 +1238,10 @@ async fn read_sites(
     conn: &mut Conn,
     statement: &Statement,
     dropped: &Dropped,
+    texts: Texts,
 ) -> Result<Vec<Site>, DbError> {
     let (extra, arms) = site_arms(statement, dropped);
-    run_sites(conn, statement, dropped, &extra, &arms).await
+    run_sites(conn, statement, dropped, &extra, &arms, texts).await
 }
 
 /// The queries, one per kind of expression the statement runs, and the CTE the
@@ -1555,6 +1591,7 @@ async fn run_sites(
     dropped: &Dropped,
     extra: &str,
     arms: &[String],
+    texts: Texts,
 ) -> Result<Vec<Site>, DbError> {
     if arms.is_empty() {
         return Ok(Vec::new());
@@ -1595,7 +1632,7 @@ async fn run_sites(
         relation = statement.relation,
         arms = arms.join("\n UNION ALL\n "),
     );
-    let rows = conn.query(&sql).await?;
+    let rows = texts.ask(conn, &sql).await?;
     rows.iter()
         .map(|row| {
             let label = row.try_get::<&str>("kind")?.ok_or_else(missing)?;
