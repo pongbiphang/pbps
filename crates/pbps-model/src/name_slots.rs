@@ -5,9 +5,10 @@
 //! `_`, so a new field or variant does not build until someone says here whether
 //! it names something. A list of places kept by hand would go stale in silence.
 //!
-//! The walk decides nothing. A [`Follow`] answers, for each name, what it should
-//! now be: the plan's renames ([`crate::Renames::apply`]), or the declarations'
-//! own state after the user renamed a key.
+//! The walk decides nothing. A follower answers, for each name, what it should
+//! now be, and both are in this crate: the plan's renames
+//! ([`crate::Renames::apply`]), and the declarations' own state after the user
+//! renamed a key ([`Dangling`]).
 //!
 //! What is deliberately not a name here: constraint and index names, a view's
 //! indexes (they name the view's output columns), `clustered`,
@@ -32,7 +33,7 @@ use std::fmt;
 /// The words are the declaration file's own keys, so the reader can find the
 /// place without knowing the model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Slot<'a> {
+pub(crate) enum Slot<'a> {
     PrimaryKey,
     Unique(&'a str),
     ForeignKey(&'a str),
@@ -125,10 +126,13 @@ impl fmt::Display for Slot<'_> {
 
 /// The places one map entry's rewrite would touch, not yet recorded.
 #[derive(Debug, Default)]
-pub struct Held(Vec<(Root, String)>);
+pub(crate) struct Held(Vec<(Root, String)>);
 
 /// What each name should now be. `None` leaves it as written.
-pub trait Follow {
+///
+/// Private to the crate: that a declared value is kept, and that a trigger and
+/// its references go together, must not depend on a follower a caller wrote.
+pub(crate) trait Follow {
     fn table(&mut self, at: Slot<'_>, name: &TableName) -> Option<TableName>;
 
     /// `table` is the spelling the walk found, before [`Follow::table`] was
@@ -273,11 +277,11 @@ fn rekey_columns<F: Follow, V>(
 /// new identity is taken, keeps every reference to it as written.
 ///
 /// Gives the identities of the modules that moved, old to new.
-pub fn project_slots<F: Follow>(
+pub fn project_slots(
     schema: &mut Schema,
     depends_on: &mut [&mut ObjectDeps],
     triggers: bool,
-    f: &mut F,
+    f: &mut Dangling<'_>,
 ) -> BTreeMap<ModuleId, ModuleId> {
     // The keys of these maps are the declarations' own names, never references,
     // and no type, search object, sequence or extension holds a table's, a

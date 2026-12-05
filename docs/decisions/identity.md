@@ -1855,10 +1855,13 @@ does not build until someone says whether it names something. A list kept by
 hand would go stale without a word.
 
 There is one way in for declarations, `project_slots`, over a whole `Schema` and
-its `depends_on:` lists, and it destructures `Schema` too. A walk per object left
-the maps that hold the objects to each caller, and a caller that put a renamed
-trigger back by its new identity overwrote the one already there, with its
-definition. No caller puts anything back.
+its `depends_on:` lists, and it destructures `Schema` too. A walk per object
+left the maps that hold the objects to each caller, and a caller that put a
+renamed trigger back by its new identity overwrote the one already there, with
+its definition. No caller puts anything back. The trait a follower implements is
+private to `pbps-model`, so outside the crate this walk takes `Dangling` and
+nothing else: that a declared value is kept, and that a trigger and its
+references go together, must not depend on a follower a caller wrote.
 
 A name is a value the model types as one. SQL text is not walked: pbps does not
 parse SQL, and a text rewrite that is nearly right changes behaviour silently.

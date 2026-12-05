@@ -613,6 +613,20 @@ fn a_rows_rewrite_is_reported_whichever_row_beside_it_clashes() {
 }
 
 #[test]
+fn a_partition_overriding_both_names_keeps_both_overrides() {
+    let mut loaded = load(&[("ev.yml", EV)]);
+    rename_key(&mut loaded, "app.ev", "u", "w");
+    let child = loaded.schema.tables.get_mut(&table("app.ev_a")).unwrap();
+    let columns = &mut child.partition_of.as_mut().unwrap().columns;
+    let own = columns[&ColumnName::from("u")].clone();
+    columns.insert("w".into(), own);
+    let before = columns.clone();
+    carry(&mut loaded, &[column("app.ev", "u", "w")]);
+    let child = &loaded.schema.tables[&table("app.ev_a")];
+    assert_eq!(child.partition_of.as_ref().unwrap().columns, before);
+}
+
+#[test]
 fn a_clash_names_the_table_a_rewrite_of_the_same_column_names() {
     let mut loaded = load(&[("ev.yml", EV)]);
     move_table(&mut loaded, "app.ev", "app.events");
@@ -993,124 +1007,6 @@ depends_on:
         // `grants` is also the serial column's sequence, which only a table
         // holds: `rewritten` names it where the object grant is kept.
         assert_eq!(did, rewritten, "{what}");
-    }
-}
-
-/// The least a caller of the public walk can write: one answer per kind of
-/// name, and nothing about what happens to two entries that meet.
-struct Renaming(&'static str, &'static str);
-
-impl name_slots::Follow for Renaming {
-    fn table(&mut self, _: name_slots::Slot<'_>, _: &TableName) -> Option<TableName> {
-        None
-    }
-    fn column(
-        &mut self,
-        _: name_slots::Slot<'_>,
-        _: &TableName,
-        name: &ColumnName,
-    ) -> Option<ColumnName> {
-        (name.raw() == self.0).then(|| self.1.into())
-    }
-    fn role(&mut self, _: name_slots::Slot<'_>, _: &RoleName) -> Option<RoleName> {
-        None
-    }
-}
-
-#[test]
-fn a_declared_value_is_kept_whatever_the_caller_answers() {
-    let rows = "\
-table: app.t
-columns:
-  id: {type: int, nullable: false}
-  label: {type: int}
-primary_key: [id]
-data:
-  mode: ensure
-  rows:
-    '1': {code: 1, label: 2}
-";
-    let mut loaded = load(&[("t.yml", rows)]);
-    let before = loaded.schema.clone();
-    name_slots::project_slots(
-        &mut loaded.schema,
-        &mut [],
-        true,
-        &mut Renaming("code", "label"),
-    );
-    assert_eq!(loaded.schema.tables, before.tables);
-
-    // A partition's column overrides, which a plan's carry does join.
-    let mut loaded = load(&[("ev.yml", EV)]);
-    let of = loaded.schema.tables.get_mut(&table("app.ev_a")).unwrap();
-    let columns = &mut of.partition_of.as_mut().unwrap().columns;
-    let own = columns[&ColumnName::from("u")].clone();
-    columns.insert("v".into(), own);
-    let before = columns.clone();
-    name_slots::project_slots(&mut loaded.schema, &mut [], true, &mut Renaming("u", "v"));
-    let child = &loaded.schema.tables[&table("app.ev_a")];
-    assert_eq!(child.partition_of.as_ref().unwrap().columns, before);
-}
-
-/// A caller that answers one way about a trigger's `on` and another about the
-/// same trigger named by a `depends_on:`.
-struct ByPlace {
-    on: Option<&'static str>,
-    reference: Option<&'static str>,
-}
-
-impl name_slots::Follow for ByPlace {
-    fn table(&mut self, at: name_slots::Slot<'_>, _: &TableName) -> Option<TableName> {
-        let answer = if at == name_slots::Slot::TriggerOn {
-            self.on
-        } else if at == name_slots::Slot::DependsOnTrigger {
-            self.reference
-        } else {
-            None
-        };
-        answer.map(table)
-    }
-    fn column(
-        &mut self,
-        _: name_slots::Slot<'_>,
-        _: &TableName,
-        _: &ColumnName,
-    ) -> Option<ColumnName> {
-        None
-    }
-    fn role(&mut self, _: name_slots::Slot<'_>, _: &RoleName) -> Option<RoleName> {
-        None
-    }
-}
-
-#[test]
-fn a_reference_to_a_declared_trigger_goes_where_the_trigger_went() {
-    use pbps_model::object_ref::{ObjectDeps, ObjectRef};
-    let named = |on: &str| ObjectRef::whole(Root::Module(trigger(on, "audit")));
-    let other = ObjectRef::whole(Root::Table(table("app.new")));
-    for (on, reference, expected) in [
-        (Some("app.new"), None, "app.new"),
-        (None, Some("app.new"), "app.old"),
-    ] {
-        let mut loaded = load(&[("new.yml", NEW), ("a.yml", AUDIT_OLD)]);
-        let mut deps = ObjectDeps(vec![
-            (named("app.old"), [other.clone()].into()),
-            (other.clone(), [named("app.old")].into()),
-        ]);
-        name_slots::project_slots(
-            &mut loaded.schema,
-            &mut [&mut deps],
-            true,
-            &mut ByPlace { on, reference },
-        );
-        assert!(
-            loaded
-                .schema
-                .modules
-                .contains_key(&trigger(expected, "audit"))
-        );
-        assert_eq!(deps.0[0].0, named(expected), "{expected} owner");
-        assert_eq!(deps.0[1].1, [named(expected)].into(), "{expected} target");
     }
 }
 
