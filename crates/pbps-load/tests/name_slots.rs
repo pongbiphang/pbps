@@ -703,9 +703,11 @@ fn a_plan_that_renames_onto_a_dropped_column_leaves_no_entry_under_the_old_name(
     let loaded = load(&[("ev.yml", EV)]);
     let mut child = loaded.schema.tables[&table("app.ev_a")].clone();
     let of = child.partition_of.as_mut().unwrap();
-    let own = of.columns[&ColumnName::from("u")].clone();
-    of.columns.insert("v".into(), own);
-    // `v` is dropped and `u` takes its name: the old side reads one entry.
+    let mut other = of.columns[&ColumnName::from("u")].clone();
+    other.not_null = !other.not_null;
+    of.columns.insert("v".into(), other.clone());
+    // `v` is dropped and `u` takes its name: the old side reads one entry, the
+    // later old key's, as before the walk.
     let mut renames = pbps_model::Renames::default();
     renames.rename_column(table("app.ev").column("u"), "v");
     let carried = renames.apply(&child, &table("app.ev_a"));
@@ -718,6 +720,10 @@ fn a_plan_that_renames_onto_a_dropped_column_leaves_no_entry_under_the_old_name(
         .map(ColumnName::raw)
         .collect();
     assert_eq!(keys, ["v"]);
+    assert_eq!(
+        carried.partition_of.as_ref().unwrap().columns[&ColumnName::from("v")],
+        other
+    );
 }
 
 #[test]

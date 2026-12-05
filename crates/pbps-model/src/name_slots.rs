@@ -181,16 +181,15 @@ fn columns<F: Follow>(f: &mut F, at: Slot<'_>, table: &TableName, names: &mut [C
 }
 
 /// Rewrites the names in a container's keys: the one place two entries meeting
-/// under one key is answered. Unless they may join, an entry whose new key is
-/// already held, or another entry also wants, stays as written. Gives the
-/// entries back in order, and the keys of those left.
+/// under one key is answered. An entry whose new key is already held, or
+/// another entry also wants, stays as written. Gives the entries back in order,
+/// and the keys of those left.
 ///
 /// Every entry is asked about before any is settled, so neither the outcome nor
 /// the record of it depends on their order.
 fn rekey_entries<F: Follow, K: Ord + Clone, V>(
     f: &mut F,
     entries: Vec<(K, V)>,
-    joins: bool,
     mut walk: impl FnMut(&mut F, &mut K),
 ) -> (Vec<(K, V)>, BTreeSet<K>) {
     let taken: BTreeSet<K> = entries.iter().map(|(key, _)| key.clone()).collect();
@@ -211,7 +210,7 @@ fn rekey_entries<F: Follow, K: Ord + Clone, V>(
     let placed = moved
         .into_iter()
         .map(|(old, new, held, value)| {
-            let stays = !joins && old != new && (taken.contains(&new) || wanted[&new] > 1);
+            let stays = old != new && (taken.contains(&new) || wanted[&new] > 1);
             f.settle(held, stays);
             if stays {
                 left.insert(old.clone());
@@ -224,15 +223,27 @@ fn rekey_entries<F: Follow, K: Ord + Clone, V>(
     (placed, left)
 }
 
-/// [`rekey_entries`] for a map, where a later entry takes a joined key.
+/// [`rekey_entries`] for a map. Where entries may join there is nothing to
+/// compare or hold back, so the map is rebuilt in one pass and the later old key
+/// takes a joined one: this is the path every plan's carry takes.
 fn rekey<F: Follow, K: Ord + Clone, V>(
     f: &mut F,
     map: &mut BTreeMap<K, V>,
     joins: bool,
-    walk: impl FnMut(&mut F, &mut K),
+    mut walk: impl FnMut(&mut F, &mut K),
 ) -> BTreeSet<K> {
+    if joins {
+        *map = std::mem::take(map)
+            .into_iter()
+            .map(|(mut key, value)| {
+                walk(f, &mut key);
+                (key, value)
+            })
+            .collect();
+        return BTreeSet::new();
+    }
     let entries = std::mem::take(map).into_iter().collect();
-    let (placed, left) = rekey_entries(f, entries, joins, walk);
+    let (placed, left) = rekey_entries(f, entries, walk);
     map.extend(placed);
     left
 }
@@ -306,7 +317,7 @@ pub fn project_slots<F: Follow>(
                 .map(move |(owner, targets)| (owner, (list, targets)))
         })
         .collect();
-    let (owners, _) = rekey_entries(f, owners, false, |f, owner| {
+    let (owners, _) = rekey_entries(f, owners, |f, owner| {
         reference_slots(owner, triggers, &left, f);
     });
     for (owner, (list, targets)) in owners {
@@ -614,6 +625,10 @@ fn reference_slots<F: Follow>(
 #[derive(Debug)]
 pub struct Dangling<'a> {
     declared: &'a Schema,
+    /// The names declared views have, and the names any module is referred to
+    /// by. Collected once: the walk asks for every reference.
+    views: BTreeSet<TableName>,
+    modules: BTreeSet<TableName>,
     tables: BTreeMap<&'a TableName, &'a TableName>,
     /// Keyed by the table's name as the intent spells it, which for a column
     /// renamed along with its table is the new one.
@@ -634,8 +649,19 @@ impl<'a> Dangling<'a> {
     /// renames given now. Other intents rename nothing a declaration refers
     /// to by these three kinds of name.
     pub fn new(declared: &'a Schema, intents: &'a [Intent]) -> Self {
+        let (mut views, mut modules) = (BTreeSet::new(), BTreeSet::new());
+        for (id, module) in &declared.modules {
+            if let Some(name) = id.referenced_name() {
+                if module.kind == ModuleKind::View {
+                    views.insert(name.clone());
+                }
+                modules.insert(name);
+            }
+        }
         let mut out = Self {
             declared,
+            views,
+            modules,
             tables: BTreeMap::new(),
             columns: BTreeMap::new(),
             roles: BTreeMap::new(),
@@ -681,17 +707,13 @@ impl<'a> Dangling<'a> {
 
     /// Whether some declaration a place of this kind can name still has it.
     fn holds_table(&self, names: Names, name: &TableName) -> bool {
-        let module = |views_only: bool| {
-            self.declared.modules.iter().any(|(id, module)| {
-                (!views_only || module.kind == ModuleKind::View)
-                    && id.referenced_name().as_ref() == Some(name)
-            })
-        };
         self.declared.tables.contains_key(name)
             || match names {
                 Names::Table => false,
-                Names::TableOrView => module(true),
-                Names::Object => self.declared.sequences.contains_key(name) || module(false),
+                Names::TableOrView => self.views.contains(name),
+                Names::Object => {
+                    self.declared.sequences.contains_key(name) || self.modules.contains(name)
+                }
             }
     }
 
@@ -785,5 +807,51 @@ impl Follow for Dangling<'_> {
         } else {
             self.rewritten.extend(places);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        static COPIES: Cell<u32> = const { Cell::new(0) };
+    }
+
+    /// A key that counts how often it is copied.
+    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+    struct Counted(u32);
+    impl Clone for Counted {
+        fn clone(&self) -> Self {
+            COPIES.set(COPIES.get() + 1);
+            Counted(self.0)
+        }
+    }
+
+    /// Renames nothing itself, and lets entries join as a plan's carry does.
+    struct Joins;
+    impl Follow for Joins {
+        fn table(&mut self, _: Slot<'_>, _: &TableName) -> Option<TableName> {
+            None
+        }
+        fn column(&mut self, _: Slot<'_>, _: &TableName, _: &ColumnName) -> Option<ColumnName> {
+            None
+        }
+        fn role(&mut self, _: Slot<'_>, _: &RoleName) -> Option<RoleName> {
+            None
+        }
+    }
+
+    #[test]
+    fn a_join_that_is_permitted_copies_no_key_and_the_later_old_key_wins() {
+        let mut map: BTreeMap<Counted, &str> = [(1, "first"), (2, "second"), (3, "third")]
+            .map(|(key, value)| (Counted(key), value))
+            .into();
+        let left = rekey(&mut Joins, &mut map, true, |_, key| key.0 = key.0.min(2));
+        assert!(left.is_empty());
+        let held: Vec<(u32, &str)> = map.iter().map(|(key, value)| (key.0, *value)).collect();
+        assert_eq!(held, [(1, "first"), (2, "third")]);
+        assert_eq!(COPIES.get(), 0);
     }
 }
