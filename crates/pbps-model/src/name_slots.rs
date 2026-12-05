@@ -15,7 +15,7 @@
 //! `replica_identity`, `part_descriptions` keys, a sequence's name, and every
 //! piece of SQL text. pbps does not parse SQL, so it does not rewrite it.
 
-use crate::object_ref::{ObjectDeps, ObjectRef, Root, Selector};
+use crate::object_ref::{ObjectDeps, ObjectRef, Registry, Root, Selector};
 use crate::schema::{
     ExclusionConstraint, ExclusionKey, ForeignKey, Index, IndexColumn, IndexKey, PartitionBy,
     PartitionOf, PolicyRoles, PrimaryKey, RowPolicy, SystemTime, SystemVersioning, Table,
@@ -183,18 +183,19 @@ fn columns<F: Follow>(f: &mut F, at: Slot<'_>, table: &TableName, names: &mut [C
 }
 
 /// Rewrites the names in a container's keys: the one place two entries meeting
-/// under one key is answered. An entry whose new key is already held, or
-/// another entry also wants, stays as written. Gives the entries back in order,
-/// and the keys of those left.
+/// under one key is answered. `identity` says which spellings are one key. An
+/// entry whose new key is already held, or another entry also wants, stays as
+/// written. Gives the entries back in order, and the keys of those left.
 ///
 /// Every entry is asked about before any is settled, so neither the outcome nor
 /// the record of it depends on their order.
 fn rekey_entries<F: Follow, K: Ord + Clone, V>(
     f: &mut F,
     entries: Vec<(K, V)>,
+    identity: impl Fn(&K) -> K,
     mut walk: impl FnMut(&mut F, &mut K),
 ) -> (Vec<(K, V)>, BTreeSet<K>) {
-    let taken: BTreeSet<K> = entries.iter().map(|(key, _)| key.clone()).collect();
+    let taken: BTreeSet<K> = entries.iter().map(|(key, _)| identity(key)).collect();
     let mut wanted: BTreeMap<K, usize> = BTreeMap::new();
     let moved: Vec<(K, K, Held, V)> = entries
         .into_iter()
@@ -203,7 +204,7 @@ fn rekey_entries<F: Follow, K: Ord + Clone, V>(
             f.hold();
             walk(f, &mut new);
             if new != old {
-                *wanted.entry(new.clone()).or_default() += 1;
+                *wanted.entry(identity(&new)).or_default() += 1;
             }
             (old, new, f.release(), value)
         })
@@ -212,7 +213,8 @@ fn rekey_entries<F: Follow, K: Ord + Clone, V>(
     let placed = moved
         .into_iter()
         .map(|(old, new, held, value)| {
-            let stays = old != new && (taken.contains(&new) || wanted[&new] > 1);
+            let to = identity(&new);
+            let stays = old != new && (taken.contains(&to) || wanted[&to] > 1);
             f.settle(held, stays);
             if stays {
                 left.insert(old.clone());
@@ -245,7 +247,7 @@ fn rekey<F: Follow, K: Ord + Clone, V>(
         return BTreeSet::new();
     }
     let entries = std::mem::take(map).into_iter().collect();
-    let (placed, left) = rekey_entries(f, entries, walk);
+    let (placed, left) = rekey_entries(f, entries, K::clone, walk);
     map.extend(placed);
     left
 }
@@ -325,7 +327,12 @@ pub fn project_slots(
                 .map(move |(owner, targets)| (owner, (list, targets)))
         })
         .collect();
-    let (owners, _) = rekey_entries(f, owners, |f, owner| {
+    // Owners meet where the registry says they are one, which two spellings of
+    // a computed column are.
+    let registry = Registry::new(schema);
+    let modules = &schema.modules;
+    let identity = |o: &ObjectRef| registry.identity(o).unwrap_or_else(|_| o.clone());
+    let (owners, _) = rekey_entries(f, owners, identity, |f, owner| {
         reference_slots(owner, triggers, modules, &moved, f);
     });
     for (owner, (list, targets)) in owners {

@@ -909,6 +909,60 @@ depends_on:
 }
 
 #[test]
+fn two_spellings_of_one_dependency_owner_are_both_left() {
+    use pbps_model::ColumnRef;
+    use pbps_model::object_ref::{ObjectDeps, ObjectRef, Registry, Selector};
+    use pbps_model::operation::PartKey;
+    let text = "\
+table: app.new
+columns:
+  id: {type: int, nullable: false}
+computed:
+  c: {expression: 'id + 1'}
+  d: {expression: 'id + 2'}
+";
+    // One computed column's expression, said both ways a file can say it.
+    let part = |on: &str, name: &str| ObjectRef {
+        root: Root::Table(table(on)),
+        part: Selector::Part(PartKey::Computed(name.into())),
+    };
+    let facet = |on: &str, name: &str| ObjectRef {
+        root: Root::Column(ColumnRef::new(table(on), name)),
+        part: Selector::Generation,
+    };
+    let target = ObjectRef::whole(Root::Table(table("app.new")));
+    for (first, second, meet) in [
+        (part("app.old", "c"), facet("app.new", "c"), true),
+        (facet("app.old", "c"), part("app.new", "c"), true),
+        // Both move, to one owner spelled two ways.
+        (part("app.old", "c"), facet("app.old", "c"), true),
+        (part("app.old", "c"), facet("app.new", "d"), false),
+    ] {
+        let mut loaded = load(&[("t.yml", text)]);
+        let owners = [first, second];
+        let mut deps = ObjectDeps(
+            owners
+                .clone()
+                .map(|owner| (owner, [target.clone()].into()))
+                .into(),
+        );
+        let before = deps.clone();
+        let declared = loaded.schema.clone();
+        let intents = [renamed_table("app.old", "app.new")];
+        let mut rule = Dangling::new(&declared, &intents).unwrap();
+        name_slots::project_slots(&mut loaded.schema, &mut [&mut deps], true, &mut rule);
+        let problems = Registry::new(&loaded.schema).validate(&deps, None);
+        assert!(
+            !format!("{problems:?}").contains("DuplicateOwner"),
+            "{owners:?}: clashed {:?}, {problems:?}",
+            rule.clashed
+        );
+        assert_eq!(deps == before, meet, "{owners:?}");
+        assert_eq!(rule.clashed.is_empty(), !meet, "{owners:?}");
+    }
+}
+
+#[test]
 fn a_function_of_the_old_name_does_not_hold_a_tables_reference() {
     let function = "\
 function: app.parent(integer)

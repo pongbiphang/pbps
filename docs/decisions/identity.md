@@ -1909,9 +1909,11 @@ that has the new column beside the old one, a role granted on both the old table
 name and the new, two triggers of one name on the two tables, two `depends_on:`
 owners) is left as written, and recorded: joining them would drop a value or a
 definition, give one object the other's permissions, or write an owner twice.
-One rule answers it for every such container. A
-place is recorded as rewritten only once its entry is accepted, so the report
-does not depend on the order of the entries. A plan's carry joins column keys,
-as it did before this walk: there the plan drops one of the two columns. A set
-(a policy's roles, a `depends_on:` target list) is not a map: two members that
-become equal said the same thing, and one is kept.
+Two spellings of one owner meet too: owners are compared by the registry's
+identity, the one validation refuses a duplicate by, so a computed column's
+`computed` part and its `generation` facet are one. One rule answers it for
+every such container. A place is recorded as rewritten only once its entry is
+accepted, so the report does not depend on the order of the entries. A plan's
+carry joins column keys, as it did before this walk: there the plan drops one of
+the two columns. A set (a policy's roles, a `depends_on:` target list) is not a
+map: two members that become equal said the same thing, and one is kept.
