@@ -617,6 +617,11 @@ pub(super) struct Reader {
     pub(super) creators: Vec<usize>,
     /// The other steps that remove it, in the order of their ids.
     pub(super) removers: Vec<usize>,
+    pub(super) key: ObjectKey,
+    /// Whether the reader is itself the lowest-id remover. While the
+    /// object's removers keep their ids the builder then sees no other
+    /// remover and orders the reader without a choice.
+    pub(super) removes_first: bool,
 }
 
 /// The remover one requirement waits for.
@@ -802,15 +807,19 @@ pub(super) fn relaxable(
                     steps.iter().copied().filter(|&at| at != step).collect()
                 }))
             };
+            let removers_of = |key: &ObjectKey| removers.get(key).map_or(&[][..], Vec::as_slice);
             let creators = others(creators.get(key));
             let removers = others(removers.get(key));
             // The builder's own test for an ambiguous `Exists`.
             if !creators.is_empty() && !removers.is_empty() {
+                let removes_first = removers_of(key).first() == Some(&step);
                 readers.push(Reader {
                     step,
                     number,
                     creators,
                     removers,
+                    key: key.clone(),
+                    removes_first,
                 });
             }
         }

@@ -335,12 +335,25 @@ impl<'a> Relaxation<'a> {
             }
         }
         for (at, reader) in self.items.readers.iter().enumerate() {
+            // The builder reads a choice only where it finds the reader
+            // unordered: a reader that removes first is not, until the
+            // object's removers are reordered.
+            if reader.removes_first && !reordered.contains(&reader.key) {
+                continue;
+            }
             let now = candidate.readers.get(&at).copied();
             let creators = std::iter::once(None).chain(reader.creators.iter().map(|&c| Some(c)));
             for creator in creators {
                 let removers = reader.removers.iter().map(|&r| Some(r));
                 for remover in std::iter::once(None).chain(removers) {
-                    if (creator, remover) != (None, None) && now != Some((creator, remover)) {
+                    // A step that both makes and ends the object cannot be
+                    // on both sides of the reader.
+                    let possible = match (creator, remover) {
+                        (None, None) => false,
+                        (Some(creator), Some(remover)) => creator != remover,
+                        _ => true,
+                    };
+                    if possible && now != Some((creator, remover)) {
                         // Ordered by the edge it adds first, as every change.
                         let ids = match (creator, remover) {
                             (Some(creator), _) => (id(creator), id(reader.step)),

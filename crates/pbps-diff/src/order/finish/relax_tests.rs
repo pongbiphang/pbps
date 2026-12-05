@@ -1333,3 +1333,87 @@ fn an_absence_and_a_gap_on_one_object_change_their_remover_together() {
         .collect();
     assert_eq!(ends, [(1, 3), (1, 4)]);
 }
+
+/// The reader choices `children` offers a candidate, as (creator, remover).
+fn reader_choices(
+    effects: &[Effects],
+    edges: BTreeSet<Edge>,
+    candidate: &Candidate,
+) -> Vec<(Option<usize>, Option<usize>)> {
+    let names: Vec<String> = (0..effects.len()).map(|at| format!("s{at}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let operations = Operations::of_plan(&views(&names).changes, ModuleEdits::InPlace);
+    let fixed = Schedule::new(effects.len());
+    let (baseline, modules, legs) = (Baseline::default(), ModuleDeps::new(), BTreeSet::new());
+    let relaxation = relaxation(
+        &fixed,
+        edges,
+        &legs,
+        &operations,
+        effects,
+        &baseline,
+        &modules,
+    );
+    let edges = relaxation.edges_of(candidate);
+    relaxation
+        .children(candidate, &edges)
+        .into_iter()
+        .filter_map(|change| match change {
+            Change::Reader {
+                creator, remover, ..
+            } => Some((creator, remover)),
+            Change::Writers { .. } | Change::Remover { .. } | Change::End { .. } => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_step_that_remakes_in_place_is_never_on_both_sides_of_a_reader() {
+    // `p` ends `app.input` and makes it again; `r` needs it. Reading before
+    // `p` or after it are choices, but not both at once (review round 2 of
+    // #3330).
+    let input = module("app.input");
+    let mut p = ends(&[&input]);
+    p.creates
+        .push(Resource::Object(input.clone(), Incarnation::Final));
+    let mut r = stating([names(&input)]);
+    r.requires.push(Requirement::Exists(input.clone()));
+    let choices = reader_choices(&[p, r], BTreeSet::new(), &Candidate::default());
+    assert_eq!(choices, [(Some(0), None), (None, Some(0))]);
+}
+
+#[test]
+fn a_reader_that_removes_first_is_offered_no_choice_until_its_removers_reorder() {
+    // `r` needs `app.input`, ends it and has the lowest id; `q` also ends it
+    // and `c` makes it. While the removers keep their ids the builder orders
+    // `r` first and reads no choice, so none is offered (review round 2 of
+    // #3330). Once `r` and `q` may run in either order, the choices count.
+    let input = module("app.input");
+    let mut r = ends(&[&input]);
+    r.requires.push(Requirement::Exists(input.clone()));
+    r.lifetimes.push(names(&input));
+    let c = Effects {
+        creates: vec![Resource::Object(input.clone(), Incarnation::Final)],
+        ..Default::default()
+    };
+    let effects = [r, ends(&[&input]), c];
+    let removed = Resource::Object(input.clone(), Incarnation::Base);
+    let writers = || {
+        BTreeSet::from([Edge {
+            before: 0,
+            after: 1,
+            source: Source::Effect,
+            because: Because::WriteWrite(removed.clone()),
+        }])
+    };
+    let root = Candidate::default();
+    assert_eq!(reader_choices(&effects, writers(), &root), []);
+    let reordered = Candidate {
+        pairs: [(removed.clone(), 0, 1)].into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        reader_choices(&effects, writers(), &reordered),
+        [(None, Some(1)), (Some(2), None), (Some(2), Some(1))]
+    );
+}
