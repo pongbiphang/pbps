@@ -78,6 +78,7 @@ pub mod managed_type;
 pub mod module;
 pub mod name;
 pub mod name_only;
+pub mod name_slots;
 pub mod object_ref;
 pub mod operation;
 pub mod part_effects;
