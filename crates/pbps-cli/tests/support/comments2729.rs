@@ -1473,6 +1473,7 @@ fn an_approved_rebuild_keeps_the_declared_comments_of_its_constraints() {
                CONSTRAINT p_fk FOREIGN KEY (n) REFERENCES app.ref (id)) PARTITION BY RANGE (k); \
              CREATE TABLE app.p1 PARTITION OF app.p FOR VALUES FROM (0) TO (10); \
              ALTER TABLE app.p1 ADD CONSTRAINT p1_own CHECK (n < 100); \
+             ALTER TABLE app.p1 ADD CONSTRAINT p1_quiet CHECK (n > -100); \
              INSERT INTO app.p VALUES (1, 2); \
              COMMENT ON CONSTRAINT p_pk ON app.p IS 'the key'; \
              COMMENT ON CONSTRAINT p_ck ON app.p IS 'the check'; \
@@ -1481,7 +1482,14 @@ fn an_approved_rebuild_keeps_the_declared_comments_of_its_constraints() {
         );
         let d = adopted(connection, "comments-constraint-rebuild");
         let file = schema_file(&d, "app.p.yml");
+        // One check of the partition, which has no comment, is declared to have none.
         let text = read(&d, "app.p.yml");
+        let bare = "      p1_quiet: \"(n > '-100'::integer)\"\n";
+        assert!(text.contains(bare), "{text}");
+        let text = text.replace(
+            bare,
+            "      p1_quiet:\n        expression: \"(n > '-100'::integer)\"\n        description: \"\"\n",
+        );
         std::fs::write(
             &file,
             text.replace("  k:\n    type: integer", "  k:\n    type: bigint"),
@@ -1545,6 +1553,33 @@ fn an_approved_rebuild_keeps_the_declared_comments_of_its_constraints() {
         assert!(
             !out.status.success() && said(&out).contains("lost its declared comment"),
             "{}",
+            said(&out)
+        );
+        // So is one that writes text on the check declared to have none.
+        let mut edited: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&plan).unwrap()).unwrap();
+        let steps = edited["changes"]["changes"].as_array_mut().unwrap();
+        let at = steps
+            .iter()
+            .position(|change| {
+                change["op"] == "set_comment" && change["target"]["constraint"]["name"] == "p1_own"
+            })
+            .expect("the partition's own check's comment");
+        let mut stray = steps[at].clone();
+        stray["target"]["constraint"]["name"] = "p1_quiet".into();
+        stray["text"] = "stray".into();
+        steps.insert(at + 1, stray);
+        let written_over = d.dir.join("written-over-the-empty.json");
+        std::fs::write(
+            &written_over,
+            serde_json::to_string_pretty(&edited).unwrap(),
+        )
+        .unwrap();
+        let out = approved_apply(&d, connection, &written_over, &allow);
+        assert!(
+            !out.status.success() && said(&out).contains("lost its declared comment"),
+            "applied={}\n{}",
+            out.status.success(),
             said(&out)
         );
         succeeds(approved_apply(&d, connection, &plan, &allow));

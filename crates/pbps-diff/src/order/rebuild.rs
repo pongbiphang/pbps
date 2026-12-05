@@ -834,29 +834,33 @@ impl<'a> Written<'a> {
 /// Whether the plan `written` was read from does not leave a comment the replacement
 /// `declared` carries, on `relation` under its intermediate name: its own, a part's or a
 /// column's.
-pub(super) fn lost_comment(
-    written: &Written<'_>,
-    relation: &RebuildRelation,
-    declared: &Table,
+pub(super) fn lost_comment<'a>(
+    written: &'a Written<'a>,
+    relation: &'a RebuildRelation,
+    declared: &'a Table,
 ) -> Option<&'static str> {
-    if let Some(text) = declared.description.as_ref().filter(|t| !t.is_empty())
-        && written.left(On::Table(&relation.uid)) != Some(text)
+    // A declared text must be what the plan leaves, and a declared `""` must leave nothing
+    // (DEC-2729.1: empty is managed, only absent is not). The replacement is new, so no
+    // comment is there unless a step writes one.
+    let wanted = |text: &'a pbps_model::Text| (!text.is_empty()).then_some(text);
+    if let Some(text) = declared.description.as_ref()
+        && written.left(On::Table(&relation.uid)) != wanted(text)
     {
         return Some("a replacement table lost its declared comment");
     }
     // Its parts, which the create leaves out and later steps add.
     for (part, name, text) in declared.part_descriptions.iter() {
-        if !text.is_empty() && written.left(On::Part(&relation.uid, part, name)) != Some(text) {
+        if written.left(On::Part(&relation.uid, part, name)) != wanted(text) {
             return Some("a replacement table's part lost its declared comment");
         }
     }
     for (name, column) in &declared.columns {
-        if let Some(text) = column.description.as_ref().filter(|t| !t.is_empty())
+        if let Some(text) = column.description.as_ref()
             && written
                 .columns
                 .get(&(&relation.name, name))
                 .and_then(|uid| written.left(On::Column(uid)))
-                != Some(text)
+                != wanted(text)
         {
             return Some("a replacement column lost its declared comment");
         }
