@@ -440,3 +440,104 @@ fn parts_in(
     demand.inline.check(&parts, "postgres")?;
     Ok(Some(parts))
 }
+
+#[cfg(test)]
+mod lifetime_tests {
+    use super::*;
+    use pbps_dialect::Dialect;
+    use pbps_model::operation::{
+        Incarnation, Lifetime, ModuleEdits, Operations, PlanOwners, Snapshot, effects,
+        expression_key,
+    };
+    use pbps_model::plan_names::PlanNames;
+    use pbps_model::{Column, Generated, PlannedChange, Schema, Table, TableName, Uid};
+
+    #[test]
+    fn the_generated_placeholder_leaves_final_to_set_expression() {
+        let name: TableName = "app.t".parse().unwrap();
+        let uid: Uid = "t_aaaaaa".parse().unwrap();
+        let generated: Uid = "c_aaaaab".parse().unwrap();
+        let mut table = Table::default();
+        let input = Column::new("integer".parse().unwrap());
+        table.columns.insert("a".into(), input.clone());
+        table.columns.insert(
+            "g".into(),
+            Column {
+                value_source: ValueSource::Generated(Generated {
+                    expression: "a + 1".into(),
+                    stored: true,
+                }),
+                ..input
+            },
+        );
+        let mut ids = IdsFile::default();
+        ids.tables.insert(uid.clone(), name.clone());
+        ids.columns
+            .insert("c_aaaaaa".parse().unwrap(), name.column("a"));
+        ids.columns.insert(generated.clone(), name.column("g"));
+        let create = Change::Table(TableChange::CreateTable {
+            uid,
+            name: name.clone(),
+            table: Box::new(table.clone()),
+            beside_default: None,
+            moves_at_most: None,
+        });
+        let mut demand = pbps_dialect::creation::Demand::default();
+        demand.generation.insert("g".into());
+        let parts = demanded(&create, &ids, &[], true, Some(180_000), &mut demand)
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(parts.as_slice(), [Change::Table(TableChange::CreateTable { .. }), Change::Column(ColumnChange::AlterColumnExpression { from, to, .. })] if from != to && to == "a + 1")
+        );
+        let steps: Vec<_> = parts.into_iter().map(PlannedChange::new).collect();
+        let ops = Operations::of_plan(&steps, ModuleEdits::Rebuilt);
+        let mut schema = Schema::default();
+        schema.tables.insert(name, table);
+        let before = Snapshot {
+            schema: &Default::default(),
+            ids: &Default::default(),
+        };
+        let after = Snapshot {
+            schema: &schema,
+            ids: &ids,
+        };
+        let owners = PlanOwners::new(PlanNames::of(&steps, &ids).unwrap(), before.ids, after.ids);
+        let pg = crate::Postgres::new();
+        let facts: Vec<_> = ops
+            .iter()
+            .map(|op| {
+                let engine = pg
+                    .engine_effects(op, &owners, before, after, None, &Default::default())
+                    .unwrap();
+                effects(op, &owners, before, after).unwrap().merged(engine)
+            })
+            .collect();
+        let expression = expression_key(&generated);
+        let starts_final = |fact: &Lifetime| matches!(fact, Lifetime::Starts(v) if v.object == expression && v.incarnation == Incarnation::Final);
+        assert!(!facts[0].lifetimes.iter().any(starts_final));
+        assert!(
+            !facts[0]
+                .lifetimes
+                .iter()
+                .any(|fact| matches!(fact, Lifetime::Binds(_)))
+        );
+        assert!(facts[1].lifetimes.iter().any(starts_final));
+        assert!(
+            !facts[1]
+                .lifetimes
+                .iter()
+                .any(|fact| matches!(fact, Lifetime::Ends(_)))
+        );
+        assert!(
+            facts[1]
+                .lifetimes
+                .iter()
+                .any(|fact| matches!(fact, Lifetime::Binds(b) if b.consumer.object == expression))
+        );
+        let baseline = pbps_diff::order::Baseline::of(before, &owners).unwrap();
+        let violations =
+            pbps_diff::order::verify(ops.as_slice(), &facts, &baseline, &Default::default());
+        assert!(violations.is_empty(), "{violations:?}");
+    }
+}

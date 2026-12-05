@@ -1,6 +1,8 @@
 //! The parts of a step's engine effects that dialects share (#1954,
 //! DEC-1954.3). Pure: they read the step and the baseline model.
 
+pub mod expressions;
+
 use pbps_model::ColumnChange;
 use pbps_model::operation::{
     Effects, Operation, OwnerError, Owners, PartKey, Requirement, Snapshot, base_table,
