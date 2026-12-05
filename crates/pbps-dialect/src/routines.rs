@@ -1,6 +1,6 @@
 //! Shared routine admission and catalog evidence (#2798).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -165,12 +165,12 @@ pub struct Read {
 pub struct AfterUpdate {
     /// The schema the package stands in. A plan that also moves it runs the
     /// update first, so until the move has run its members are named here and
-    /// not where the sealed manifest after the change spells them.
+    /// not where the sealed manifest after the change names them.
     pub schema: String,
-    /// `schema` as the engine writes it inside a qualified name.
-    pub spelled: String,
-    /// The OID of every routine that is now a member of the package.
-    pub members: BTreeSet<i64>,
+    /// Every routine that is now a member of the package, by OID, each as a
+    /// manifest spells it. The OID is the identity: an update that replaces a
+    /// routine, and a move, keep it (measured on 16.15 and 18.6).
+    pub members: BTreeMap<i64, pbps_model::ProviderMember>,
     /// Of the OIDs asked about, the ones the catalog still holds.
     pub existing: BTreeSet<i64>,
 }

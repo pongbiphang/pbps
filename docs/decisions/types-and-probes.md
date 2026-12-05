@@ -6362,18 +6362,47 @@ statements: it has no digest, and is held to what a plan would admit and to the
 package at that version. Without this a class whose operator family the update
 took out was applied (measured on 16.15 and 18.6). A type keeps the pin read in
 the old schema and is held through that one. The update runs before the move, and
-the checks run between them: a pinned routine is matched against the sealed
-manifest as the schema the package stands in at that step spells it. Measured with `hstore` 1.7 to 1.8 moved, beside
-a column and a GIN index, and with the package installed by a role short of a
-superuser, on 16.15 and 18.6; a standing operator in that position was not
-measured. Such a plan is two logical changes, so `--staged` refuses it.
+the checks run between them (see **Pinned routines**). Measured with `hstore` 1.7
+to 1.8 moved, beside a column and a GIN index, and with the package installed by
+a role short of a superuser, on 16.15 and 18.6; a standing operator in that
+position was not measured. Such a plan is two logical changes, so `--staged`
+refuses it.
 
-**Pinned routines.** While the database does not hold the new version, every pin
-is held as sealed. Once it does, a routine that is a member of the package now
-**and** is listed in the sealed manifest after the update is left out of the
-comparison, changed or added; a pinned routine that the manifest before the
-update listed and whose OID is gone may be absent. Every other routine is held as
-before. A failed read is an error. This is DEC-2448.11's idea for an update.
+**Pinned routines.** A routine is identified by its OID, never by how it prints.
+The change pin seals the OID of every routine the package held when the plan was
+made. While the database does not hold the new version, every pin is held as
+sealed, which also shows those OIDs still are what they were. Once it does:
+
+- a routine that is a member of the package now **and** is listed in the sealed
+  manifest after the change is left out of the comparison, changed or added. The
+  live member and the manifest's are compared part by part, as
+  `pg_identify_object_as_address` names both;
+- between an update and a move of one plan the members are not yet named as the
+  manifest names them, and membership alone leaves them out. The checks after the
+  move hold them to the manifest, and so does the move's own check of the whole
+  package;
+- a pinned routine whose OID the package held and no routine has may be absent;
+- every other routine is held as before. A failed read is an error.
+
+This is DEC-2448.11's idea for an update, and a drop of a package releases by the
+same sealed OIDs.
+
+Measured on 16.15 and 18.6: an update keeps the OID of a function, procedure or
+aggregate it replaces with `CREATE OR REPLACE`, of one it renames, and of one
+whose argument type it renames or alters; `SET SCHEMA` keeps every OID; a
+routine dropped and made again gets a new one, which reads as the old one gone
+and a member arrived.
+
+Rejected:
+
+- **Matching printed signatures.** Two routines print alike (`ext."a.b"()` and
+  `"ext.a".b()`), so an update that took the unrelated one was applied. Between
+  an update and a move a printed signature has to be translated, and a type of a
+  prerequisite that stays in the destination was translated with the rest, so a
+  valid plan was refused.
+- **Reading the membership at apply, before the update.** A `--staged --resume`
+  after the update committed can no longer read it, and the removed member would
+  stay refused with nothing to put back.
 
 **Reviewed routines** (DEC-2181.2) are compared as before. No plan that updates a
 package was found to reach a review: a conversion beside an update is the
@@ -6381,11 +6410,10 @@ resolver's refusal, and a base type's input function is not one a review admits.
 
 **Names across schemas.** The engine writes a member's schema two ways: bare as a
 part of its own, and in front of a rendered type name, where it is quoted if it
-is a keyword. A type is proved by its parsed parts, not by its spelling. A
-manifest is translated to another schema by each member's class, never by what a
-part says, since a routine may be named as a schema is; and where the result is
-compared with what the engine writes, the engine's own spelling of the schema is
-used. Measured on 16.15 and 18.6: the translation, there and back, agrees with
+is a keyword. A type is proved by its parsed parts, not by its spelling. Where a
+move's manifest is translated to predict a collision, that goes by each member's
+class, never by what a part says, since a routine may be named as a schema is.
+The release of pinned routines translates nothing. Measured on 16.15 and 18.6: the translation, there and back, agrees with
 the engine's names for every relocatable package the images ship.
 
 **Limits.**
@@ -6406,4 +6434,6 @@ the engine's names for every relocatable package the images ship.
   the statement: a pin's digest holds the routine's schema, and a move releases
   nothing (DEC-319.1; measured on 16.15 and 18.6).
 
-No plan format changes: the manifests and the pins are what a plan already seals.
+A change pin and a drop pin each seal one new field, the package's routine OIDs.
+The plan format number does not move before the first release (DEC-2412.2); the
+format fingerprint tells an earlier build's plan apart.

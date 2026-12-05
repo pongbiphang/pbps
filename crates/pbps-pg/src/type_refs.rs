@@ -872,8 +872,7 @@ pub async fn updated_routines(
 ) -> Result<Option<AfterUpdate>, DbError> {
     let held = conn
         .query_with(
-            "SELECT n.nspname::pg_catalog.text AS schema, \
-             pg_catalog.quote_ident(n.nspname) AS spelled FROM pg_catalog.pg_extension e \
+            "SELECT n.nspname::pg_catalog.text AS schema FROM pg_catalog.pg_extension e \
              JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace \
              WHERE e.extname::pg_catalog.text = $1 AND e.extversion = $2",
             &[Param::Str(package), Param::Str(version)],
@@ -882,28 +881,13 @@ pub async fn updated_routines(
     let Some(held) = held.first() else {
         return Ok(None);
     };
-    let said = |column: &str| -> Result<String, DbError> {
-        Ok(held
-            .try_get::<&str>(column)?
-            .ok_or_else(|| failed("a package's schema is NULL".to_owned()))?
-            .to_owned())
-    };
-    let (schema, spelled) = (said("schema")?, said("spelled")?);
-    let rows = conn
-        .query_with(
-            "SELECT d.objid::pg_catalog.int8 AS oid \
-             FROM pg_catalog.pg_depend d \
-             JOIN pg_catalog.pg_extension e ON e.oid = d.refobjid \
-             WHERE d.classid = 'pg_catalog.pg_proc'::pg_catalog.regclass \
-             AND d.refclassid = 'pg_catalog.pg_extension'::pg_catalog.regclass \
-             AND d.deptype = 'e' AND e.extname::pg_catalog.text = $1",
-            &[Param::Str(package)],
-        )
-        .await?;
+    let schema = held
+        .try_get::<&str>("schema")?
+        .ok_or_else(|| failed("a package's schema is NULL".to_owned()))?
+        .to_owned();
     Ok(Some(AfterUpdate {
         schema,
-        spelled,
-        members: routine_oids(&rows)?,
+        members: crate::extension_provider::member_routines(conn, package).await?,
         existing: existing_routines(conn, asked).await?,
     }))
 }
@@ -1417,6 +1401,7 @@ mod tests {
                 ("function", "ext.latitude"),
             ]),
             outside: Default::default(),
+            routines: Default::default(),
         }];
         let plan = dropping("earthdistance");
         for held in ["ext.earth", "ext.\"order\""] {
@@ -1500,6 +1485,7 @@ mod tests {
             path: Vec::new(),
             before: manifest(&[("type", "ext.citext")]),
             after: manifest(&[("type", "moved.citext")]),
+            routines: Default::default(),
         };
         provider_proof(&moved, &[], std::slice::from_ref(&change)).unwrap();
         assert!(provider_proof(&pins, &[], std::slice::from_ref(&change)).is_err());
@@ -1527,6 +1513,7 @@ mod tests {
             path: vec!["1.6".into(), to.into()],
             before: manifest(&[("type", "ext.citext")]),
             after: manifest(after),
+            routines: Default::default(),
         };
         provider_proof(&pins, &[], &[update("1.7", &[("type", "ext.citext")])]).unwrap();
         let gone = provider_proof(&pins, &[], &[update("1.7", &[])]).unwrap_err();

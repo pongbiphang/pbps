@@ -313,7 +313,7 @@ pub(crate) async fn check_with_session<D: crate::engine::ApplySession>(
     let mut now = unmanaged(read.routines, &managed.modules);
     let released = match releasing(&plan.extension_drops, &plan.extension_changes) {
         None => Released::default(),
-        Some(releasing) => released(session, conn, plan, &releasing, pins, &now)
+        Some(releasing) => released(session, conn, plan, &releasing, pins)
             .await
             .with_context(|| {
                 format!(
@@ -502,13 +502,6 @@ struct Released {
     replaced: BTreeSet<i64>,
 }
 
-/// The signature of each routine read now, by OID.
-fn signatures(now: &BTreeMap<i64, Unmanaged>) -> BTreeMap<i64, String> {
-    now.iter()
-        .map(|(oid, r)| (*oid, r.signature.clone()))
-        .collect()
-}
-
 /// The package statements of a plan that can make a pin obsolete.
 struct Releasing<'a> {
     drops: bool,
@@ -546,7 +539,6 @@ async fn released<D: crate::engine::ApplySession>(
     plan: &pbps_model::SavedPlan,
     releasing: &Releasing<'_>,
     pins: Option<&RoutinePins>,
-    now: &BTreeMap<i64, Unmanaged>,
 ) -> Result<Released, pbps_db::DbError> {
     let none = BTreeMap::new();
     let pinned = pins.map_or(&none, |p| &p.routines);
@@ -563,7 +555,6 @@ async fn released<D: crate::engine::ApplySession>(
         return Ok(released);
     }
     let asked: Vec<i64> = pinned.keys().copied().collect();
-    let now = signatures(now);
     for change in &releasing.updates {
         let Some(rows) = routine_pins::updated_rows(
             session,
@@ -576,104 +567,60 @@ async fn released<D: crate::engine::ApplySession>(
         else {
             continue;
         };
-        released.update(change, &rows, pinned, &now);
+        released.update(change, &rows, pinned);
     }
     Ok(released)
 }
 
 impl Released {
-    /// What one update that has run releases. A routine is a replaced one only
-    /// when it is a member of the package now **and** the sealed manifest the
-    /// rehearsal read after the update lists it: a routine that merely has a
-    /// member's signature does not stand in. The manifest's signatures are read
-    /// as the schema the package stands in now spells them, which is not yet the
-    /// one the manifest names while a move of the same plan is still to run. A
-    /// pinned one is gone only when the package listed it before and no routine
-    /// has its OID.
+    /// What one update that has run releases, by OID and never by how a
+    /// routine prints: two routines can print alike (`ext."a.b"()` and
+    /// `"ext.a".b()`), and an OID outlives a replacement and a move. A routine
+    /// is a replaced one when it is a member of the package now and the sealed
+    /// manifest the rehearsal read after the change lists it. A pinned one is
+    /// gone only when the package held it when the plan was made and no
+    /// routine has its OID.
     fn update(
         &mut self,
         change: &pbps_model::ExtensionChangePin,
         rows: &pbps_dialect::routines::AfterUpdate,
         pinned: &BTreeMap<i64, RoutinePin>,
-        now: &BTreeMap<i64, String>,
     ) {
-        let before = member_signatures(&change.before);
-        let after: BTreeSet<String> = change
-            .after
-            .members
-            .iter()
-            .map(|m| m.relocated_spelled(&change.to.schema, &rows.schema, &rows.spelled))
-            .filter_map(|m| member_signature(&m))
-            .collect();
-        let seen = pinned
-            .iter()
-            .map(|(oid, pin)| (oid, &pin.signature))
-            .chain(now.iter());
-        for (oid, signature) in seen {
-            if rows.members.contains(oid) && after.contains(signature) {
+        // The manifest names members where the change leaves the package.
+        // Between an update and a move of the same plan they are not there yet,
+        // so membership alone releases them; the checks after the move hold
+        // them to the manifest, and so does the move's own check of the whole
+        // package (DEC-2447.11).
+        let midway = change.from.schema != change.to.schema && rows.schema == change.from.schema;
+        for (oid, member) in &rows.members {
+            if midway || change.after.members.contains(member) {
                 self.replaced.insert(*oid);
             }
         }
-        for (oid, pin) in pinned {
-            if before.contains(&pin.signature) && !rows.existing.contains(oid) {
+        for oid in pinned.keys() {
+            if change.routines.contains(oid) && !rows.existing.contains(oid) {
                 self.gone.insert(*oid);
             }
         }
     }
 }
 
-/// The routines a sealed manifest lists, each as a pin spells it.
-fn member_signatures(manifest: &pbps_model::ExtensionProvider) -> BTreeSet<String> {
-    manifest
-        .members
-        .iter()
-        .filter_map(member_signature)
-        .collect()
-}
-
-/// The pinned routines the sealed manifest of a dropped package lists, each
-/// with that package.
+/// The pinned routines a dropped package held when the plan was made, each with
+/// that package.
 fn dropped_members<'a>(
     drops: &'a [pbps_model::ExtensionDropPin],
     pinned: &BTreeMap<i64, RoutinePin>,
 ) -> Vec<(i64, &'a str)> {
     let mut out = Vec::new();
     for dropped in drops {
-        let held = member_signatures(&dropped.manifest);
         out.extend(
             pinned
-                .iter()
-                .filter(|(_, pin)| held.contains(&pin.signature))
-                .map(|(oid, _)| (*oid, dropped.name.raw())),
+                .keys()
+                .filter(|oid| dropped.routines.contains(oid))
+                .map(|oid| (*oid, dropped.name.raw())),
         );
     }
     out
-}
-
-/// [`signature`] of a manifest's routine member. The manifest spells argument
-/// types as `pg_identify_object_as_address` does, which qualifies `pg_catalog`
-/// where a pin read, under the empty `search_path`, does not.
-fn member_signature(member: &pbps_model::ProviderMember) -> Option<String> {
-    if !matches!(
-        member.class.as_str(),
-        "function" | "procedure" | "aggregate"
-    ) {
-        return None;
-    }
-    let [schema, name] = member.names.as_slice() else {
-        return None;
-    };
-    Some(signature(&pbps_dialect::routines::Routine {
-        oid: 0,
-        schema: schema.clone(),
-        name: name.clone(),
-        args: member
-            .args
-            .iter()
-            .map(|a| a.strip_prefix("pg_catalog.").unwrap_or(a).to_owned())
-            .collect(),
-        input: String::new(),
-    }))
 }
 
 /// Full sources are review data; terminal rendering escapes control characters.
@@ -916,244 +863,176 @@ mod tests {
         differing(planned, now).to_string()
     }
 
-    #[test]
-    fn only_a_dropped_packages_own_routines_may_leave_the_comparison() {
-        let member = |class: &str, name: &str, args: &[&str]| pbps_model::ProviderMember {
-            class: class.to_owned(),
-            names: vec!["ext".to_owned(), name.to_owned()],
-            args: args.iter().map(|a| (*a).to_owned()).collect(),
-        };
-        let definition = pbps_model::Extension {
-            schema: "ext".into(),
-            version: "1.0".into(),
-        };
-        let dropped = pbps_model::ExtensionDropPin {
+    fn definition(schema: &str, version: &str) -> pbps_model::Extension {
+        pbps_model::Extension {
+            schema: schema.into(),
+            version: version.into(),
+        }
+    }
+
+    fn member(schema: &str, name: &str) -> pbps_model::ProviderMember {
+        pbps_model::ProviderMember {
+            class: "function".to_owned(),
+            names: vec![schema.to_owned(), name.to_owned()],
+            args: Vec::new(),
+        }
+    }
+
+    fn manifest(schema: &str, members: &[&str]) -> pbps_model::ExtensionProvider {
+        pbps_model::ExtensionProvider {
+            definition: definition(schema, "1.0"),
+            requires: BTreeSet::new(),
+            members: members.iter().map(|name| member(schema, name)).collect(),
+        }
+    }
+
+    /// A package change from `from` to `to`, whose package held `routines`
+    /// and ends with `after` as members.
+    fn change(
+        from: &str,
+        to: &str,
+        routines: &[i64],
+        after: &[&str],
+    ) -> pbps_model::ExtensionChangePin {
+        pbps_model::ExtensionChangePin {
             uid: "e_aaaaaa".parse().unwrap(),
-            name: "pg_trgm".into(),
-            definition: definition.clone(),
-            manifest: pbps_model::ExtensionProvider {
-                definition,
-                requires: BTreeSet::new(),
-                members: [
-                    // As `pg_identify_object_as_address` spells the arguments.
-                    member(
-                        "function",
-                        "similarity",
-                        &["pg_catalog.text", "pg_catalog.text"],
-                    ),
-                    member(
-                        "function",
-                        "consistent",
-                        &["pg_catalog.internal", "smallint", "pg_catalog.oid[]"],
-                    ),
-                    member("procedure", "refresh", &[]),
-                    member("aggregate", "total", &["ext.vector"]),
-                    // Not a routine, though a routine could be written like it.
-                    member("type", "vector", &[]),
-                ]
-                .into(),
+            name: "alpha".into(),
+            from: definition(from, "1.0"),
+            to: definition(to, "1.1"),
+            path: Vec::new(),
+            before: manifest(from, &[]),
+            after: manifest(to, after),
+            routines: routines.iter().copied().collect(),
+        }
+    }
+
+    /// What an update that has left `members` in `stands` releases of `sealed`.
+    fn updated(
+        change: &pbps_model::ExtensionChangePin,
+        stands: &str,
+        members: &[(i64, pbps_model::ProviderMember)],
+        existing: &[i64],
+        sealed: &BTreeMap<i64, RoutinePin>,
+    ) -> Released {
+        let mut released = Released::default();
+        released.update(
+            change,
+            &pbps_dialect::routines::AfterUpdate {
+                schema: stands.into(),
+                members: members.iter().cloned().collect(),
+                existing: existing.iter().copied().collect(),
             },
-            outside: BTreeSet::new(),
-        };
+            sealed,
+        );
+        released
+    }
+
+    /// Two routines that print alike, `ext."a.b"()` and `"ext.a".b()`, and one
+    /// of its own.
+    fn printing_alike() -> BTreeMap<i64, RoutinePin> {
         let sealed = pins(
             &key(1),
             vec![
-                routine(1, "ext", "similarity", &["text", "text"], ""),
-                routine(
-                    2,
-                    "ext",
-                    "consistent",
-                    &["internal", "smallint", "oid[]"],
-                    "",
-                ),
-                routine(3, "ext", "refresh", &[], ""),
-                routine(4, "ext", "total", &["ext.vector"], ""),
-                // Another overload, another schema, a routine of no package and
-                // one named like the member that is not a routine.
-                routine(5, "ext", "similarity", &["text", "integer"], ""),
-                routine(6, "app", "similarity", &["text", "text"], ""),
-                routine(7, "ext", "mine", &[], ""),
-                routine(8, "ext", "vector", &[], ""),
+                routine(1, "ext", "a.b", &[], ""),
+                routine(2, "ext.a", "b", &[], ""),
+                routine(3, "ext", "mine", &[], ""),
             ],
         );
+        assert_eq!(sealed[&1].signature, sealed[&2].signature);
+        sealed
+    }
+
+    /// A drop releases the routines the package held, by OID: one that only
+    /// prints as one of them stays in the comparison.
+    #[test]
+    fn only_a_dropped_packages_own_routines_may_leave_the_comparison() {
+        let dropped = pbps_model::ExtensionDropPin {
+            uid: "e_aaaaaa".parse().unwrap(),
+            name: "pg_trgm".into(),
+            definition: definition("ext", "1.0"),
+            manifest: manifest("ext", &["a.b"]),
+            // 4 is a member that was never pinned.
+            routines: [1, 4].into(),
+            outside: BTreeSet::new(),
+        };
+        let sealed = printing_alike();
         assert_eq!(
             dropped_members(std::slice::from_ref(&dropped), &sealed),
-            [1, 2, 3, 4].map(|oid| (oid, "pg_trgm"))
+            [(1, "pg_trgm")]
         );
         // A plan that drops no package leaves every pin in the comparison.
         assert!(dropped_members(&[], &sealed).is_empty());
     }
 
-    /// An update releases a member only while the database lists it as one and
+    /// An update releases a member only while the database holds it as one and
     /// the rehearsal sealed it afterwards, and calls a pinned member gone only
-    /// when the package listed it and its OID is nowhere (DEC-2447.15).
+    /// when the package held it and its OID is nowhere (DEC-2447.15).
     #[test]
     fn an_update_releases_only_what_its_package_held_or_now_holds() {
-        let manifest = |names: &[&str]| pbps_model::ExtensionProvider {
-            definition: pbps_model::Extension {
-                schema: "ext".into(),
-                version: "1.0".into(),
-            },
-            requires: BTreeSet::new(),
-            members: names
-                .iter()
-                .map(|name| pbps_model::ProviderMember {
-                    class: "function".to_owned(),
-                    names: vec!["ext".to_owned(), (*name).to_owned()],
-                    args: Vec::new(),
-                })
-                .collect(),
-        };
-        let change = pbps_model::ExtensionChangePin {
-            uid: "e_aaaaaa".parse().unwrap(),
-            name: "alpha".into(),
-            from: manifest(&[]).definition,
-            to: manifest(&[]).definition,
-            path: Vec::new(),
-            before: manifest(&["kept", "removed", "recreated", "detached"]),
-            after: manifest(&["kept", "recreated", "added"]),
-        };
-        let key = key(1);
+        let change = change("ext", "ext", &[1, 4, 5, 6], &["kept", "added"]);
         let sealed = pins(
-            &key,
+            &key(1),
             vec![
                 routine(1, "ext", "kept", &[], ""),
-                routine(2, "ext", "removed", &[], ""),
-                routine(3, "ext", "recreated", &[], ""),
+                // Removed.
+                routine(4, "ext", "removed", &[], ""),
+                // Dropped and made again: its old OID is gone.
+                routine(5, "ext", "kept", &["integer"], ""),
                 // Left the package and still exists.
-                routine(4, "ext", "detached", &[], ""),
+                routine(6, "ext", "detached", &[], ""),
                 // Gone, but never the package's.
-                routine(5, "ext", "outside", &[], ""),
-                // A member's signature on a routine that is no member.
-                routine(6, "ext", "added", &[], ""),
+                routine(7, "ext", "outside", &[], ""),
             ],
         );
-        let now: BTreeMap<i64, String> = [
-            (1, "ext.kept()"),
-            (4, "ext.detached()"),
-            (6, "ext.added()"),
-            (30, "ext.recreated()"),
-            (70, "ext.added()"),
-        ]
-        .into_iter()
-        .map(|(oid, name)| (oid, name.to_owned()))
-        .collect();
-        let mut released = Released::default();
-        released.update(
+        let released = updated(
             &change,
-            &pbps_dialect::routines::AfterUpdate {
-                schema: "ext".into(),
-                spelled: "ext".into(),
-                members: [1, 30, 70].into(),
-                existing: [1, 4, 6].into(),
-            },
+            "ext",
+            &[
+                (1, member("ext", "kept")),
+                (30, member("ext", "added")),
+                // A member the rehearsal did not seal.
+                (80, member("ext", "stray")),
+            ],
+            &[1, 6],
             &sealed,
-            &now,
         );
-        assert_eq!(released.replaced, BTreeSet::from([1, 30, 70]));
-        assert_eq!(released.gone, BTreeSet::from([2, 3]));
+        assert_eq!(released.replaced, BTreeSet::from([1, 30]));
+        assert_eq!(released.gone, BTreeSet::from([4, 5]));
     }
 
-    /// A plan that updates and moves a package seals the members as the
-    /// destination spells them, and runs the update first: each member is known
-    /// by the name it has at the step being checked, and by no other.
+    /// A routine that is gone is not released because it prints as one the
+    /// package held (DEC-2447.15).
     #[test]
-    fn a_member_is_released_under_the_name_it_has_before_and_after_the_move() {
-        let at = |schema: &str| pbps_model::Extension {
-            schema: schema.into(),
-            version: "1.0".into(),
-        };
-        let member = |schema: &str| pbps_model::ProviderMember {
-            class: "function".to_owned(),
-            names: vec![schema.to_owned(), "f".to_owned()],
-            args: vec![format!("{schema}.t")],
-        };
-        let manifest = |schema: &str| pbps_model::ExtensionProvider {
-            definition: at(schema),
-            requires: BTreeSet::new(),
-            members: [member(schema)].into(),
-        };
-        let change = pbps_model::ExtensionChangePin {
-            uid: "e_aaaaaa".parse().unwrap(),
-            name: "alpha".into(),
-            from: at("ext"),
-            to: at("moved"),
-            path: Vec::new(),
-            before: manifest("ext"),
-            after: manifest("moved"),
-        };
-        let sealed = pins(&key(1), vec![routine(1, "ext", "f", &["ext.t"], "")]);
-        let released = |stands: &str, now: &str| {
-            let mut released = Released::default();
-            released.update(
-                &change,
-                &pbps_dialect::routines::AfterUpdate {
-                    schema: stands.into(),
-                    spelled: stands.into(),
-                    members: [1, 2].into(),
-                    existing: [1].into(),
-                },
-                &sealed,
-                // A second member, as the update would add it.
-                &[(2, format!("{now}.f({now}.t)"))].into(),
-            );
-            released.replaced
-        };
-        // Updated, not yet moved: the pin and the live name are the old one's.
-        assert_eq!(released("ext", "ext"), BTreeSet::from([1, 2]));
-        // Moved: the live name is the destination's, and releases the pin too.
-        assert!(released("moved", "moved").contains(&2));
-        // Negatives: the name of the step that is not the current one.
-        assert!(!released("ext", "moved").contains(&2));
-        assert!(!released("moved", "ext").contains(&2));
-        assert!(!released("ext", "other").contains(&2));
+    fn a_routine_that_only_prints_as_a_removed_member_is_not_released() {
+        let sealed = printing_alike();
+        let change = change("ext", "ext", &[1], &[]);
+        let released = updated(&change, "ext", &[], &[3], &sealed);
+        assert_eq!(released.gone, BTreeSet::from([1]));
+        assert!(released.replaced.is_empty());
     }
 
-    /// The step in between spells the schema as the engine does, and only the
-    /// schema: a routine named as the destination is keeps its own name, and a
-    /// keyword schema is quoted in front of its types (DEC-2447.15).
+    /// The manifest names members where the change leaves the package. Between
+    /// an update and a move the OID alone says what is a member, and at every
+    /// other step the manifest has to list it too.
     #[test]
-    fn the_step_between_an_update_and_a_move_translates_the_schema_and_nothing_else() {
-        let at = |schema: &str| pbps_model::Extension {
-            schema: schema.into(),
-            version: "1.0".into(),
+    fn a_member_is_released_by_its_oid_between_an_update_and_a_move() {
+        let moving = change("ext", "moved", &[1], &["kept"]);
+        let sealed = pins(&key(1), vec![routine(1, "ext", "kept", &[], "")]);
+        let replaced = |change: &pbps_model::ExtensionChangePin, stands: &str, name: &str| {
+            let members = [(1, member(stands, name))];
+            updated(change, stands, &members, &[1], &sealed).replaced
         };
-        for (from, from_spelled, to) in [("ext", "ext", "f"), ("order", "\"order\"", "moved")] {
-            let member = pbps_model::ProviderMember {
-                class: "function".to_owned(),
-                names: vec![to.to_owned(), "f".to_owned()],
-                args: vec![format!("{to}.t")],
-            };
-            let manifest = |schema: &str| pbps_model::ExtensionProvider {
-                definition: at(schema),
-                requires: BTreeSet::new(),
-                members: [member.clone()].into(),
-            };
-            let change = pbps_model::ExtensionChangePin {
-                uid: "e_aaaaaa".parse().unwrap(),
-                name: "alpha".into(),
-                from: at(from),
-                to: at(to),
-                path: Vec::new(),
-                before: manifest(from),
-                after: manifest(to),
-            };
-            let arg = format!("{from_spelled}.t");
-            let sealed = pins(&key(1), vec![routine(1, from, "f", &[&arg], "")]);
-            let mut released = Released::default();
-            released.update(
-                &change,
-                &pbps_dialect::routines::AfterUpdate {
-                    schema: from.into(),
-                    spelled: from_spelled.into(),
-                    members: [1].into(),
-                    existing: [1].into(),
-                },
-                &sealed,
-                &[(1, sealed[&1].signature.clone())].into(),
-            );
-            assert_eq!(released.replaced, BTreeSet::from([1]), "{from} to {to}");
-        }
+        // Updated, not yet moved.
+        assert_eq!(replaced(&moving, "ext", "kept"), BTreeSet::from([1]));
+        assert_eq!(replaced(&moving, "ext", "stray"), BTreeSet::from([1]));
+        // Moved: held to the manifest.
+        assert_eq!(replaced(&moving, "moved", "kept"), BTreeSet::from([1]));
+        assert!(replaced(&moving, "moved", "stray").is_empty());
+        // Negatives: a schema the plan names nowhere, and an update alone,
+        // which has no step in between.
+        assert!(replaced(&moving, "other", "kept").is_empty());
+        let still = change("ext", "ext", &[1], &["kept"]);
+        assert!(replaced(&still, "ext", "stray").is_empty());
     }
 
     /// A move alone changes no version and releases nothing, so a plan with no
@@ -1161,16 +1040,12 @@ mod tests {
     /// run at each of its statements.
     #[test]
     fn only_a_dropped_or_updated_package_has_anything_to_release() {
-        let definition = |schema: &str, version: &str| pbps_model::Extension {
-            schema: schema.into(),
-            version: version.into(),
-        };
         let manifest = || pbps_model::ExtensionProvider {
             definition: definition("ext", "1.0"),
             requires: BTreeSet::new(),
             members: BTreeSet::new(),
         };
-        let change = |to: pbps_model::Extension| pbps_model::ExtensionChangePin {
+        let to_change = |to: pbps_model::Extension| pbps_model::ExtensionChangePin {
             uid: "e_aaaaaa".parse().unwrap(),
             name: "alpha".into(),
             from: definition("ext", "1.0"),
@@ -1178,18 +1053,20 @@ mod tests {
             path: Vec::new(),
             before: manifest(),
             after: manifest(),
+            routines: BTreeSet::new(),
         };
         let dropped = pbps_model::ExtensionDropPin {
             uid: "e_aaaaaa".parse().unwrap(),
             name: "beta".into(),
             definition: definition("ext", "1.0"),
             manifest: manifest(),
+            routines: BTreeSet::new(),
             outside: BTreeSet::new(),
         };
-        let moved = [change(definition("moved", "1.0"))];
+        let moved = [to_change(definition("moved", "1.0"))];
         assert!(releasing(&[], &[]).is_none());
         assert!(releasing(&[], &moved).is_none());
-        let updated = [change(definition("ext", "1.1"))];
+        let updated = [to_change(definition("ext", "1.1"))];
         let only_update = releasing(&[], &updated).unwrap();
         assert!(!only_update.drops && only_update.updates.len() == 1);
         let only_drop = releasing(std::slice::from_ref(&dropped), &moved).unwrap();

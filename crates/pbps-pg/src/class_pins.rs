@@ -734,6 +734,7 @@ mod tests {
             path: vec!["1.5".into(), "1.6".into()],
             before: manifest("1.5", Default::default()),
             after: manifest("1.6", after.into_iter().collect()),
+            routines: Default::default(),
         };
         for (pin, listed) in [
             (

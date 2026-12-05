@@ -9,7 +9,7 @@
 //! an empty list.
 
 use pbps_db::transport::QueryConnection;
-use pbps_db::{DbError, Row};
+use pbps_db::{DbError, Param, Row};
 use pbps_model::escape::Escaped;
 use pbps_model::{Extension, ExtensionDropFacts, ExtensionProvider, ProviderMember};
 use std::collections::{BTreeMap, BTreeSet};
@@ -24,6 +24,24 @@ pub(crate) const INSTALLED: &str = "SELECT e.extname::text AS name, n.nspname::t
 /// installation script (measured: PG 18 pgcrypto lists 1.0 paths and refuses
 /// `CREATE EXTENSION ... VERSION '1.0'`).
 const AVAILABLE: &str = "SELECT name::text AS name, version::text AS version, installed::text AS installed, superuser::text AS superuser, trusted::text AS trusted, relocatable::text AS relocatable, schema::text AS schema, pg_catalog.array_to_json(requires)::text AS requires FROM pg_catalog.pg_available_extension_versions";
+
+/// What a package owns: its direct members (`e` edges) and their internal and
+/// automatic subsidiaries. One text for the manifest and for the member
+/// routines' OIDs, so that the two cannot cover different sets.
+macro_rules! members {
+    () => {
+        "WITH RECURSIVE members(ext, classid, objid, objsubid) AS (
+    SELECT d.refobjid, d.classid, d.objid, d.objsubid
+      FROM pg_catalog.pg_depend d
+     WHERE d.refclassid = 'pg_catalog.pg_extension'::regclass AND d.deptype = 'e'
+    UNION
+    SELECT m.ext, d.classid, d.objid, d.objsubid
+      FROM members m JOIN pg_catalog.pg_depend d
+        ON d.refclassid = m.classid AND d.refobjid = m.objid AND d.deptype IN ('i', 'a')
+)
+"
+    };
+}
 
 /// Direct members (`e` edges) and their internal and automatic subsidiaries,
 /// the same closure the census projects out of independent declarations. An
@@ -40,17 +58,9 @@ const AVAILABLE: &str = "SELECT name::text AS name, version::text AS version, in
 /// install. The logical owner stays a member, and it is the owner that decides
 /// whether storage exists. They are found by what they are (`relkind = 't'`, or
 /// an index on such a relation), not by the shape of their names.
-const PROVIDERS: &str = "\
-WITH RECURSIVE members(ext, classid, objid, objsubid) AS (
-    SELECT d.refobjid, d.classid, d.objid, d.objsubid
-      FROM pg_catalog.pg_depend d
-     WHERE d.refclassid = 'pg_catalog.pg_extension'::regclass AND d.deptype = 'e'
-    UNION
-    SELECT m.ext, d.classid, d.objid, d.objsubid
-      FROM members m JOIN pg_catalog.pg_depend d
-        ON d.refclassid = m.classid AND d.refobjid = m.objid AND d.deptype IN ('i', 'a')
-)
-SELECT 'extension' AS kind, e.extname::text AS name, n.nspname::text AS one,
+const PROVIDERS: &str = concat!(
+    members!(),
+    "SELECT 'extension' AS kind, e.extname::text AS name, n.nspname::text AS one,
        e.extversion::text AS two, NULL::text AS three
   FROM pg_catalog.pg_extension e LEFT JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace
 UNION ALL
@@ -72,7 +82,8 @@ SELECT 'member', e.extname::text, a.type, pg_catalog.array_to_json(a.object_name
             AND (c.relkind = 't' OR EXISTS (
                  SELECT 1 FROM pg_catalog.pg_index x
                    JOIN pg_catalog.pg_class t ON t.oid = x.indrelid
-                  WHERE x.indexrelid = c.oid AND t.relkind = 't'))))";
+                  WHERE x.indexrelid = c.oid AND t.relkind = 't'))))"
+);
 
 /// Everything `DROP EXTENSION` would delete or be blocked by, per package
 /// (DEC-2447.8): the objects reachable from the package through the dependency
@@ -516,6 +527,47 @@ pub async fn providers(
         }
     }
     Ok(out)
+}
+
+/// Every routine the manifest of `package` would list now, by OID, each as it
+/// spells it. Empty is a package with no routine or a package that is not
+/// there; the caller has read which. A member the engine can no longer name is
+/// an error.
+pub async fn member_routines(
+    conn: &mut pbps_db::Conn,
+    package: &str,
+) -> Result<BTreeMap<i64, ProviderMember>, DbError> {
+    let rows = conn
+        .query_with(
+            concat!(
+                members!(),
+                "SELECT m.objid::pg_catalog.int8 AS oid, a.type AS class, \
+                 pg_catalog.array_to_json(a.object_names)::pg_catalog.text AS names, \
+                 pg_catalog.array_to_json(a.object_args)::pg_catalog.text AS args \
+                 FROM members m \
+                 JOIN pg_catalog.pg_extension e ON e.oid = m.ext \
+                 LEFT JOIN LATERAL \
+                 pg_catalog.pg_identify_object_as_address(m.classid, m.objid, m.objsubid) a \
+                 ON true \
+                 WHERE m.classid = 'pg_catalog.pg_proc'::pg_catalog.regclass \
+                 AND e.extname::pg_catalog.text = $1"
+            ),
+            &[Param::Str(package)],
+        )
+        .await?;
+    rows.iter()
+        .map(|row| {
+            let oid = row
+                .try_get::<i64>("oid")?
+                .ok_or_else(|| DbError::BadRow("a routine's OID is NULL".into()))?;
+            let member = ProviderMember {
+                class: text(row, "class")?,
+                names: names(row.try_get::<&str>("names")?, "a routine's names")?,
+                args: names(row.try_get::<&str>("args")?, "a routine's arguments")?,
+            };
+            Ok((oid, member))
+        })
+        .collect()
 }
 
 fn kind(row: &Row) -> Option<&str> {
@@ -2766,6 +2818,7 @@ mod tests {
                 definition: all[name].definition.clone(),
                 manifest: all[name].clone(),
                 outside: facts.remove(name).unwrap().outside,
+                routines: Default::default(),
             };
             let all = providers(&mut conn).await.unwrap();
             let mut facts = drop_facts(&mut conn, &all).await.unwrap();
@@ -2986,6 +3039,7 @@ mod tests {
             path,
             before,
             after,
+            routines: Default::default(),
         }
     }
 
@@ -3020,6 +3074,46 @@ mod tests {
                 let want = want.map(|v| v.into_iter().map(str::to_owned).collect::<Vec<_>>());
                 assert_eq!(got, want, "{variable} {name} {from} -> {to}");
             }
+            discard(admin, db, conn).await;
+        }
+    }
+
+    /// The routines a plan seals by OID are the ones its manifest lists,
+    /// constructors that are members through their type alone included
+    /// (`ADD TYPE` records no edge of their own), and no routine beside the
+    /// package.
+    #[tokio::test]
+    #[ignore = "needs both live PostgreSQL versions; PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
+    async fn the_routines_read_by_oid_are_the_ones_the_manifest_lists() {
+        for variable in ["PBPS_TEST_PG_OLD_DB", "PBPS_TEST_PG_DB"] {
+            let (admin, db, mut conn) = fresh(variable, "oids").await;
+            for sql in [
+                "CREATE EXTENSION upd2447 SCHEMA public",
+                "CREATE TYPE public.span AS RANGE (subtype = integer)",
+                "ALTER EXTENSION upd2447 ADD TYPE public.span",
+                "CREATE FUNCTION public.beside() RETURNS integer LANGUAGE sql AS 'SELECT 1'",
+            ] {
+                conn.execute(sql).await.unwrap();
+            }
+            let manifest = providers(&mut conn).await.unwrap().remove("upd2447");
+            let listed: BTreeSet<ProviderMember> = manifest
+                .unwrap()
+                .members
+                .into_iter()
+                .filter(|m| matches!(m.class.as_str(), "function" | "procedure" | "aggregate"))
+                .collect();
+            let read = member_routines(&mut conn, "upd2447").await.unwrap();
+            let named: BTreeSet<ProviderMember> = read.values().cloned().collect();
+            assert_eq!(named, listed, "{variable}");
+            assert_eq!(read.len(), listed.len(), "{variable}");
+            let has = |name: &str| named.iter().any(|m| m.names.last().unwrap() == name);
+            assert!(has("span") && !has("beside"), "{variable}: {named:?}");
+            assert!(
+                member_routines(&mut conn, "nosuch")
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
             discard(admin, db, conn).await;
         }
     }
@@ -3495,6 +3589,7 @@ mod tests {
                 path: Vec::new(),
                 before: before.clone(),
                 after: after.clone(),
+                routines: Default::default(),
             };
             // The relocated names are the ones the engine gives the members.
             let predicted: BTreeSet<ProviderMember> = before

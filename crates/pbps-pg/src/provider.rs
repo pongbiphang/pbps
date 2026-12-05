@@ -982,6 +982,7 @@ mod tests {
             path: vec!["1.0".into(), to.into()],
             before: manifest(&[]),
             after: manifest(&[]),
+            routines: Default::default(),
         };
         assert!(updated_by(Some(&sealed), &[changed("alpha", "1.1")]));
         assert!(!updated_by(Some(&sealed), &[changed("beta", "1.1")]));

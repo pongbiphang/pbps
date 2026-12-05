@@ -682,6 +682,86 @@ fn pinned_members_are_matched_between_an_update_and_a_move_whatever_the_schemas_
     });
 }
 
+const AMBIGUOUS: Package = Package {
+    name: "amb2447",
+    from: "1.0",
+    to: "1.1",
+};
+
+/// A pinned member prints as `ext.a.b()`, and so does a pinned routine of no
+/// package. What an update removes is what the package held, not whatever
+/// printed as one of its members did: 1.1 removes the member alone and applies,
+/// 2.0 takes the other too and 3.0 takes one under a name of its own, and both
+/// are refused.
+fn beside_a_routine_that_prints_as_a_member_does(pg: Pg) {
+    pg.run(|server: &str, slug: &str| {
+        let setup = "CREATE SCHEMA \"ext.a\"; \
+             CREATE FUNCTION \"ext.a\".b() RETURNS integer LANGUAGE sql AS 'SELECT 1'; \
+             CREATE FUNCTION ext.\"by.hand\"() RETURNS integer LANGUAGE sql AS 'SELECT 1'; \
+             ALTER FUNCTION \"ext.a\".b() OWNER TO {role}; \
+             ALTER FUNCTION ext.\"by.hand\"() OWNER TO {role}; \
+             ALTER FUNCTION ext.\"a.b\"() OWNER TO {role};";
+        for (version, removed) in [
+            ("1.1", None),
+            ("2.0", Some("removed `ext.a.b()`")),
+            ("3.0", Some("removed `ext.by.hand()`")),
+        ] {
+            let package = Package {
+                to: version,
+                ..AMBIGUOUS
+            };
+            let f = adopted(
+                server,
+                &format!("standing2447-prints-{}-{slug}", &version[..1]),
+                package,
+                setup,
+            );
+            declare(&f, package.name, "ext", package.to);
+            planned(&f, &[]);
+            match removed {
+                None => applied(&f, package, &[]),
+                Some(why) => refused_apply(&f, package, &[], why),
+            }
+        }
+    });
+}
+
+/// A pinned member takes a type of a package that stays where it is, in the
+/// schema its own package moves to, and one of its own package's, which moves.
+/// Between the update and the move it is still the same routine.
+/// PostgreSQL 18 only, as the others.
+#[test]
+#[ignore]
+fn a_pinned_member_over_a_prerequisites_type_is_released_across_the_move() {
+    Pg::Current.run(|server: &str, slug: &str| {
+        let externals = |at: &str, version: &str| {
+            format!(
+                "CREATE SCHEMA IF NOT EXISTS ext; CREATE SCHEMA IF NOT EXISTS moved; \
+                 CREATE EXTENSION pre2447 SCHEMA moved; \
+                 CREATE EXTENSION dep2447 SCHEMA {at} VERSION '{version}'"
+            )
+        };
+        let package = Package {
+            name: "dep2447",
+            from: "1.0",
+            to: "1.1",
+        };
+        let f = adopted_as(
+            server,
+            &format!("standing2447-prerequisite-{slug}"),
+            Kind::Server,
+            &externals("ext", package.from),
+            package,
+            "ALTER FUNCTION ext.dep2447_takes(moved.pre2447_t, ext.dep2447_t) OWNER TO {role}",
+        );
+        declare(&f, package.name, "moved", package.to);
+        planned(&f, &[]);
+        let out = f.apply_with(MOVE_ALLOW, &[]);
+        assert_eq!(code(&out), 0, "{}", said(&out));
+        assert_eq!(held(&f, "'dep2447'"), "dep2447@moved@1.1");
+    });
+}
+
 on_both_servers! {
     a_package_in_a_schema_named_by_a_keyword_is_updated_beside_its_standing_column => beside_a_column_in_a_keyword_schema,
     a_package_is_updated_beside_a_standing_index_on_its_class => beside_an_index,
@@ -689,4 +769,5 @@ on_both_servers! {
     a_package_is_updated_beside_standing_columns_of_its_type_and_not_beside_an_added_one => beside_a_column,
     a_package_is_updated_over_the_members_a_plan_pins => beside_pinned_members,
     a_package_a_role_installed_is_updated_over_its_pinned_members => of_a_package_a_role_installed,
+    an_update_releases_only_what_the_package_held_whatever_a_routine_prints_as => beside_a_routine_that_prints_as_a_member_does,
 }

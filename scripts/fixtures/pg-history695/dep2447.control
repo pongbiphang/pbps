@@ -1,0 +1,5 @@
+comment = 'routines over a prerequisite package''s type (#2447)'
+default_version = '1.0'
+relocatable = true
+trusted = true
+requires = 'pre2447'

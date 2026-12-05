@@ -11311,14 +11311,14 @@ pinned, and a recorded conversion that calls a reviewed member before the drop.
 
 **Rule.** A pin leaves a comparison only when all of these hold, and is compared otherwise:
 
-- the plan drops a package whose sealed manifest lists the routine;
+- the plan drops a package that held the routine when the plan was made, by the
+  routine's OID as the drop pin seals it
+  ([DEC-2447.15](types-and-probes.md#dec-2447-15); at first by its signature in
+  the sealed manifest, which two routines can share);
 - the database no longer holds that package;
 - no routine has the pinned OID.
 
-A failed read is an error. The manifest spells argument types as `pg_identify_object_as_address`
-does; without the `pg_catalog.` prefix that is the spelling a pin is read in (compared on 16.15 and
-18.6 for every routine of the contrib packages tried). No format moves: the manifest and the pins are
-what the plan already seals.
+A failed read is an error.
 
 **Types.** The type pin of a package's domain or composite records no package, so the skip of
 DEC-2448.9, which read the pin's provider, did not reach it, and a plan that dropped the last table

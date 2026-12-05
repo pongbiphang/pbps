@@ -635,6 +635,10 @@ pub struct ExtensionDropPin {
     pub name: crate::ObjectLocalName,
     pub definition: crate::Extension,
     pub manifest: crate::ExtensionProvider,
+    /// The OID of every routine that was a member of the package when this was
+    /// planned. Which pinned routines the drop releases is decided by these
+    /// and never by how a routine prints (DEC-2447.15).
+    pub routines: std::collections::BTreeSet<i64>,
     /// What the drop reaches beyond the manifest and the plan removes first.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub outside: std::collections::BTreeSet<crate::ProviderMember>,
@@ -658,6 +662,9 @@ pub struct ExtensionChangePin {
     pub path: Vec<String>,
     pub before: crate::ExtensionProvider,
     pub after: crate::ExtensionProvider,
+    /// As [`ExtensionDropPin::routines`]: what the package held before the
+    /// change, which is what an update can remove.
+    pub routines: std::collections::BTreeSet<i64>,
 }
 
 /// A referenced type's identity and unkeyed canonical-definition digest.
@@ -1882,6 +1889,7 @@ mod tests {
                 members: Default::default(),
             },
             outside: Default::default(),
+            routines: Default::default(),
         });
         let written = serde_json::to_value(&dropping).unwrap();
         assert_eq!(written["extension_drops"][0]["name"], "citext");
@@ -2039,6 +2047,7 @@ mod tests {
             path: ["1.4", "1.5", "1.6"].map(str::to_owned).to_vec(),
             before: provider("1.4"),
             after: provider("1.6"),
+            routines: Default::default(),
         });
         let written = serde_json::to_value(&updating).unwrap();
         assert_eq!(written["extension_changes"][0]["path"][2], "1.6");
@@ -2059,6 +2068,7 @@ mod tests {
             path: Vec::new(),
             before: provider("1.6"),
             after: provider("1.6"),
+            routines: Default::default(),
         });
         let written = serde_json::to_value(&moving).unwrap();
         assert_eq!(

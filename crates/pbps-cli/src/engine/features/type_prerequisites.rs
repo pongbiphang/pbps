@@ -957,6 +957,7 @@ mod tests {
             path: Vec::new(),
             before: manifest(Vec::new()),
             after: manifest(Vec::new()),
+            routines: Default::default(),
         }
     }
 
