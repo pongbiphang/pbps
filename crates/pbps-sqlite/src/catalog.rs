@@ -132,12 +132,13 @@ pub(crate) fn read_scoped(c: &Connection, scope: Scope) -> Result<RawCatalog, Db
         let sql = (r.integer(3)? == 0).then(|| r.text(4).map(str::to_owned)).transpose()?;
         stored.push((r.text(0)?.to_owned(), r.text(1)?.to_owned(), r.text(2)?.to_owned(), sql));
     }
-    let text_of = |kind: &str, name: &str| {
-        stored
-            .iter()
-            .find(|(k, n, _, _)| k == kind && n == name)
-            .and_then(|(_, _, _, sql)| sql.clone())
-    };
+    // Indexed once, so that an object's text is not searched for through every
+    // row; of two rows of one kind and name, the first.
+    let mut texts = BTreeMap::new();
+    for (kind, name, _, sql) in &stored {
+        texts.entry((kind.as_str(), name.as_str())).or_insert(sql);
+    }
+    let text_of = |kind: &str, name: &str| texts.get(&(kind, name)).and_then(|sql| (*sql).clone());
     // What some trigger is on, folded as SQLite compares names, for a modules
     // read to ask each table of. Gathered once: a search of the stored rows for
     // each table would cost the square of the schema.
