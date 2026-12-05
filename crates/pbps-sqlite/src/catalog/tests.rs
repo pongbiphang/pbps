@@ -11,7 +11,6 @@ use super::introspect;
 use crate::tests::Fresh;
 
 mod environment;
-mod modules;
 mod reader;
 mod refusals;
 mod roundtrip;

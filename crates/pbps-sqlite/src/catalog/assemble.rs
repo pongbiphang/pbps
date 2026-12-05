@@ -44,7 +44,7 @@ use pbps_model::{
 
 use super::facts::{Col, Facts, agree, agree_index};
 use super::text::{self, Constraint, Kind, Marker, Place, Reaction, TableText, Target};
-use super::{RawCatalog, RawIndex, RawTable, RawTrigger};
+use super::{RawCatalog, RawTable, RawTrigger};
 use crate::emit::closed;
 use crate::rebuild::{Object, Reason, Unrestatable};
 use crate::{ident, lexis, names, types, validate};
@@ -259,7 +259,7 @@ fn spelled(cols: &[Col], names: &[String]) -> String {
 }
 
 /// The stable names of a table's unnamed constraints, by constraint position.
-fn synthetic(p: &Parsed<'_>, by_name: &BTreeMap<String, &Parsed<'_>>) -> BTreeMap<usize, String> {
+fn synthetic(p: &Parsed<'_>, by_name: &BTreeMap<&str, &Parsed<'_>>) -> BTreeMap<usize, String> {
     let mut seen: BTreeMap<String, usize> = BTreeMap::new();
     let mut out = BTreeMap::new();
     for (at, c) in p.text.constraints.iter().enumerate() {
@@ -277,7 +277,7 @@ fn synthetic(p: &Parsed<'_>, by_name: &BTreeMap<String, &Parsed<'_>>) -> BTreeMa
                 on_delete,
                 on_update,
             } => {
-                let target = by_name.get(ident::fold(parent).as_ref());
+                let target = by_name.values().find(|t| ident::same(&t.raw.name, parent));
                 let theirs = target.map_or(&[][..], |t| t.raw.facts.columns.as_slice());
                 let parent_name = target.map_or(parent.as_str(), |t| t.raw.name.as_str());
                 (
@@ -315,7 +315,7 @@ fn synthetic(p: &Parsed<'_>, by_name: &BTreeMap<String, &Parsed<'_>>) -> BTreeMa
 /// A foreign key as the model holds it, or why it cannot be read.
 fn foreign_key(
     p: &Parsed<'_>,
-    by_name: &BTreeMap<String, &Parsed<'_>>,
+    by_name: &BTreeMap<&str, &Parsed<'_>>,
     kind: &Kind,
 ) -> Result<ForeignKey, String> {
     let Kind::ForeignKey {
@@ -328,7 +328,7 @@ fn foreign_key(
     else {
         return Err("not a foreign key".into());
     };
-    let Some(parent_table) = by_name.get(ident::fold(parent).as_ref()) else {
+    let Some(parent_table) = by_name.values().find(|t| ident::same(&t.raw.name, parent)) else {
         return Err(format!(
             "it references `{}`, which is not read",
             Escaped(parent)
@@ -374,8 +374,8 @@ fn foreign_key(
 fn build(
     pulled: &mut Pulled,
     p: &Parsed<'_>,
-    by_name: &BTreeMap<String, &Parsed<'_>>,
-    indexes: &[&RawIndex],
+    by_name: &BTreeMap<&str, &Parsed<'_>>,
+    raw: &RawCatalog,
     dropped: &mut Dropped,
 ) -> (Vec<String>, StoredLayout) {
     let (name, facts, text) = (&p.raw.name, &p.raw.facts, &p.text);
@@ -558,7 +558,7 @@ fn build(
             given.push(name.clone());
         }
     }
-    for index in indexes {
+    for index in raw.indexes.iter().filter(|i| ident::same(&i.table, name)) {
         match built_index(index, name, facts) {
             Ok(built) => {
                 table
@@ -886,23 +886,11 @@ pub(crate) fn assemble_with_left_out(raw: &RawCatalog) -> Assembled {
         refuse(&mut pulled, name, why);
         dropped.push(unread(name, why));
     }
-    // By folded name, which is how a foreign key names its parent and an index
-    // its table: each made once, so that neither searches the whole schema.
-    let mut by_name: BTreeMap<String, &Parsed<'_>> = BTreeMap::new();
-    for (name, p) in &readable {
-        by_name.entry(ident::fold(name).into_owned()).or_insert(p);
-    }
-    let mut indexes_on: BTreeMap<_, Vec<&RawIndex>> = BTreeMap::new();
-    for index in &raw.indexes {
-        let on = ident::fold(&index.table);
-        indexes_on.entry(on).or_default().push(index);
-    }
+    let by_name: BTreeMap<&str, &Parsed<'_>> = readable.iter().map(|(k, v)| (*k, v)).collect();
     let mut given: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     let mut declared = BTreeMap::new();
     for p in readable.values() {
-        let on = indexes_on.get(&ident::fold(&p.raw.name));
-        let indexes = on.map_or(&[][..], Vec::as_slice);
-        let (unnamed, order) = build(&mut pulled, p, &by_name, indexes, &mut dropped);
+        let (unnamed, order) = build(&mut pulled, p, &by_name, raw, &mut dropped);
         given.insert(p.raw.name.as_str(), unnamed);
         declared.insert(p.raw.name.clone(), order);
     }
@@ -973,9 +961,8 @@ pub(crate) fn assemble_with_left_out(raw: &RawCatalog) -> Assembled {
             ),
         }
     }
-    let targets = targets(&pulled);
     for t in &raw.triggers {
-        trigger(&mut pulled, &targets, t);
+        trigger(&mut pulled, t);
     }
     Assembled {
         pulled,
@@ -984,10 +971,9 @@ pub(crate) fn assemble_with_left_out(raw: &RawCatalog) -> Assembled {
     }
 }
 
-/// The tables and views read, by folded name, each spelt as it was read: what a
-/// trigger can be on. Made once, after the last of them, so that a trigger does
-/// not search them all. Of two names that fold alike, a table before a view.
-fn targets(pulled: &Pulled) -> BTreeMap<String, ObjectName> {
+/// The table or view read under the name `name` (ASCII case folded), spelt as
+/// it was read.
+fn read_target(pulled: &Pulled, name: &str) -> Option<ObjectName> {
     let table = pulled.schema.tables.keys();
     let view = pulled
         .schema
@@ -998,17 +984,15 @@ fn targets(pulled: &Pulled) -> BTreeMap<String, ObjectName> {
             ModuleId::Named(name) => Some(name),
             ModuleId::Routine(_) | ModuleId::Trigger { .. } => None,
         });
-    let mut targets = BTreeMap::new();
-    for read in table.chain(view) {
-        let name = ident::fold(&read.name).into_owned();
-        targets.entry(name).or_insert_with(|| read.clone());
-    }
-    targets
+    table
+        .chain(view)
+        .find(|read| ident::same(&read.name, name))
+        .cloned()
 }
 
 /// Reads one trigger as a declaration, or names why it is left out.
-fn trigger(pulled: &mut Pulled, targets: &BTreeMap<String, ObjectName>, raw: &RawTrigger) {
-    let target = targets.get(ident::fold(&raw.table).as_ref()).cloned();
+fn trigger(pulled: &mut Pulled, raw: &RawTrigger) {
+    let target = read_target(pulled, &raw.table);
     let id = ModuleId::Trigger {
         on: target
             .clone()

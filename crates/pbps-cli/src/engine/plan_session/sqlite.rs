@@ -7,7 +7,6 @@
 //! drop-blocker and final-order checks (`check_final_order`).
 
 use super::*;
-use anyhow::Context as _;
 use pbps_dialect::Dialect as _;
 use pbps_sqlite::catalog::inventory::{self, Inventory};
 use pbps_sqlite::dialect::Sqlite;
@@ -184,11 +183,11 @@ fn left_unwritten<'a>(
 /// The modules of `kept` that apply would find moved by statements that were not
 /// meant to write them (DEC-3165.1).
 ///
-/// The scratch before the statements is compared with the scratch after them,
-/// and not the declared text with the stored one: this is what apply's read-back
-/// compares, and a difference that was there before the plan is not one the plan
-/// made. One that is on one side only is not asked about here: the differ finds a
-/// declared module that is gone.
+/// What the plan read of the target is compared with the scratch after the
+/// statements, and not the declared text with the stored one: apply compares its
+/// own read of the target with its read-back, and a difference that was there
+/// before the plan is not one the plan made. One that is on one side only is not
+/// asked about here: the differ finds a declared module that is gone.
 fn rewritten_unwritten<'a>(
     kept: &BTreeSet<&pbps_model::ModuleId>,
     before: &'a BTreeMap<pbps_model::ModuleId, pbps_model::Module>,
@@ -204,8 +203,9 @@ fn rewritten_unwritten<'a>(
         .collect()
 }
 
-/// States the rewrite and not its cause: a rename the declaration did not follow
-/// and a double-quoted string the engine requotes look the same from here.
+/// States the difference and not its cause: a rename the declaration did not
+/// follow, a double-quoted string the engine requotes, and another session's
+/// change between the read and the copy all look the same from here.
 fn rewritten_on_copy(rewritten: &[Rewritten<'_>]) -> String {
     let lines: Vec<String> = rewritten
         .iter()
@@ -220,8 +220,8 @@ fn rewritten_on_copy(rewritten: &[Rewritten<'_>]) -> String {
         })
         .collect();
     format!(
-        "the plan's statements rewrite the stored text of a view or trigger that the plan does \
-         not write, so `apply` would refuse it:\n  {}",
+        "after the plan's statements ran on a copy of the database, a view or trigger that the \
+         plan does not write no longer has the text the plan read:\n  {}",
         lines.join("\n  ")
     )
 }
@@ -700,20 +700,6 @@ impl PlanSession for Sqlite {
         let library = format!("SQLite {}", c.version()?);
         let mut scratch = Conn::Sqlite(Box::new(sq::scratch(c, sq::SCRATCH_LIMIT)?));
         let before = sq::resolution(sqlite_conn(&mut scratch)?)?;
-        // What each module the plan does not write is held to afterwards. With
-        // none there is nothing to compare, and the scratch is not read: the
-        // default planning path of a project with no view or trigger should not
-        // pay for a read. Where one is, only the modules are read, so the cost
-        // does not grow with tables that carry no trigger. A failed read ends the
-        // rehearsal: an empty map would clear every plan.
-        let kept = left_unwritten(&plan.base.schema.modules, plan.ordered.changes());
-        let stored = if kept.is_empty() {
-            None
-        } else {
-            let read = pbps_sqlite::catalog::modules(sqlite_conn(&mut scratch)?)
-                .context("cannot read the rehearsal scratch before the plan")?;
-            Some(read)
-        };
         let zone = pbps_model::SessionZone::utc();
         let statements = crate::rehearsal::all_statements(plan.statements);
         let base = Base::Target {
@@ -780,15 +766,19 @@ impl PlanSession for Sqlite {
                 Finding::error("rehearsal.resolution", msg).remedy(opt_out),
             )));
         }
-        let rewritten = stored.as_ref().map_or_else(Vec::new, |stored| {
-            rewritten_unwritten(&kept, stored, &findings.modules)
-        });
+        // What apply will hold them to is its own read of the target before the
+        // statements, so the counterpart here is the read this plan made of it,
+        // not the declared text and not a second read of the copy (DEC-3165.1).
+        let kept = left_unwritten(plan.stored, plan.ordered.changes());
+        let rewritten = rewritten_unwritten(&kept, plan.stored, &findings.modules);
         if !rewritten.is_empty() {
             // No `opt_out` here: apply refuses the plan without the rehearsal.
             return Ok(Some(Verdict::Refused(
                 Finding::error("rehearsal.structural", rewritten_on_copy(&rewritten)).remedy(
                     "write each declaration as it should read after the plan (after a rename, \
-                     with the new name), so that the plan restates it; nothing was written",
+                     with the new name), so that the plan restates it; if the view or trigger \
+                     was changed in the database while this plan was being made, run `plan` \
+                     again; nothing was written",
                 ),
             )));
         }
@@ -892,6 +882,118 @@ mod tests {
         schema
     }
 
+    /// What the rehearsal answers for a plan that creates the view `w` in a file
+    /// holding the view `v`, with `stored` as the plan's read of `v` and `base`
+    /// as the text the differ's baseline holds for it.
+    fn verdict_over_a_view(stored: &str, base: &str) -> crate::rehearsal::connected::Verdict {
+        let (tmp, mut conn) = TempDb::create();
+        now(conn.execute("CREATE TABLE t (a text)")).expect("table");
+        now(conn.execute("CREATE VIEW v AS SELECT a FROM t")).expect("view");
+        let read = pbps_sqlite::catalog::introspect(sqlite_conn(&mut conn).expect("SQLite"))
+            .expect("read")
+            .schema;
+        let name = TableName::new("main", "t");
+        let uid = |kind, n| pbps_model::Uid::derived(kind, "main.t", n);
+        let mut ids = pbps_model::IdsFile::default();
+        ids.tables
+            .insert(uid(pbps_model::UidKind::Table, 0), name.clone());
+        ids.columns
+            .insert(uid(pbps_model::UidKind::Column, 1), name.column("a"));
+        let v: pbps_model::ModuleId = "main.v".parse().expect("a module id");
+        assert_eq!(read.modules[&v].definition, "SELECT a FROM t");
+        let with = |definition: &str| {
+            let mut schema = read.clone();
+            schema.modules.get_mut(&v).expect("the view").definition = definition.to_owned();
+            schema
+        };
+        let (stored, base) = (with(stored), with(base));
+
+        let dialect = Sqlite::default();
+        let hints = pbps_model::Hints::default();
+        let w: pbps_model::ModuleId = "main.w".parse().expect("a module id");
+        let mut one = read.modules[&v].clone();
+        one.definition = "SELECT 1 AS one".to_owned();
+        let mut declared = read.clone();
+        declared.modules.insert(w.clone(), one.clone());
+        let ordered = pbps_diff::order::singleton(
+            pbps_model::PlannedChange::new(pbps_model::Change::Module(
+                pbps_model::ModuleChange::CreateModule {
+                    id: w,
+                    module: Box::new(one),
+                },
+            )),
+            pbps_model::PlanMode::Transactional,
+            &dialect,
+        );
+        let statements = crate::statements(&ordered, &dialect).expect("lowered");
+        let operations = pbps_dialect::PlanPayload::operations(&ordered);
+        let plan = crate::rehearsal::connected::Plan {
+            dialect: &dialect,
+            base: pbps_diff::Side {
+                schema: &base,
+                ids: &ids,
+            },
+            stored: &stored.modules,
+            desired: pbps_diff::Side {
+                schema: &declared,
+                ids: &ids,
+            },
+            declared: &declared,
+            hints: &hints,
+            base_hints: &hints,
+            dependencies: &Default::default(),
+            ordered: &ordered,
+            operations: &operations,
+            statements: &statements,
+            staged: false,
+        };
+        let target = crate::db::Target::test_owned_with_driver(
+            pbps_db::Driver::Sqlite,
+            tmp.path().display().to_string(),
+            Vec::new(),
+        );
+        crate::db::runtime()
+            .expect("a runtime")
+            .block_on(dialect.rehearse_connected(None, &mut conn, &target, &plan, &mut |_| {}))
+            .expect("rehearsed")
+            .expect("SQLite rehearses")
+    }
+
+    /// The text a kept view is held to is the one passed as the plan's read of
+    /// the target: not a read of the copy, which here holds something else, and
+    /// not the baseline's, which holds the declared spelling (DEC-3165.1).
+    #[test]
+    fn the_rehearsal_holds_a_kept_view_to_the_text_the_plan_read() {
+        use crate::rehearsal::connected::Verdict;
+        let Verdict::Refused(finding) =
+            verdict_over_a_view("SELECT a AS was FROM t", "SELECT a FROM t")
+        else {
+            panic!("a view that is not what the plan read is refused");
+        };
+        assert_eq!(finding.id, "rehearsal.structural", "{}", finding.message);
+        assert!(
+            finding.message.contains(
+                "view main.v: before the plan `SELECT a AS was FROM t`, after it `SELECT a FROM t`"
+            ),
+            "{}",
+            finding.message
+        );
+        assert!(
+            finding
+                .remedy
+                .as_deref()
+                .is_some_and(|r| r.contains("while this plan was being made, run `plan` again")),
+            "{:?}",
+            finding.remedy
+        );
+        // Negative: the read and the copy agree. That the baseline spells the
+        // view with its terminator is not a difference the plan made.
+        assert!(matches!(
+            verdict_over_a_view("SELECT a FROM t", "SELECT a FROM t;"),
+            Verdict::Sealed(..)
+        ));
+    }
+
     /// A rebuild's transaction takes the verdict as it commits, so the
     /// rehearsal gets it from where apply does and says it as its own finding.
     #[test]
@@ -971,9 +1073,12 @@ mod tests {
             schema: &empty,
             ids: &ids,
         };
+        let read = pbps_sqlite::catalog::introspect(sqlite_conn(&mut conn).expect("SQLite"))
+            .expect("read");
         let plan = crate::rehearsal::connected::Plan {
             dialect: &dialect,
             base: side,
+            stored: &read.schema.modules,
             desired: pbps_diff::Side {
                 schema: &declared,
                 ids: &ids,
