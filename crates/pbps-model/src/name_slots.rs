@@ -80,6 +80,10 @@ impl fmt::Display for Slot<'_> {
     }
 }
 
+/// The places one map entry's rewrite would touch, not yet recorded.
+#[derive(Debug, Default)]
+pub struct Held(Vec<(Root, String)>);
+
 /// What each name should now be. `None` leaves it as written.
 pub trait Follow {
     fn table(&mut self, at: Slot<'_>, name: &TableName) -> Option<TableName>;
@@ -90,13 +94,24 @@ pub trait Follow {
 
     fn role(&mut self, at: Slot<'_>, name: &RoleName) -> Option<RoleName>;
 
-    /// Two entries of one map would end up under one column name. `true`
-    /// leaves `name`'s entry as written, since joining them would drop a value.
-    /// `false`, a plan's answer, joins them: there the plan is dropping one of
-    /// the two columns.
-    fn clash(&mut self, _at: Slot<'_>, _table: &TableName, _name: &ColumnName) -> bool {
-        false
+    /// Whether two entries keyed by column may become one. A plan's carry says
+    /// yes: there the plan is dropping one of the two columns.
+    fn joins(&self) -> bool {
+        true
     }
+
+    /// The answers from here to [`Follow::release`] belong to one map entry,
+    /// which may yet be left as written.
+    fn hold(&mut self) {}
+
+    /// What the answers since [`Follow::hold`] would record.
+    fn release(&mut self) -> Held {
+        Held::default()
+    }
+
+    /// Records a released entry: `left` where it stays as written because it
+    /// would have met another.
+    fn settle(&mut self, _entry: Held, _left: bool) {}
 }
 
 /// Which of a table's slots to walk.
@@ -122,33 +137,47 @@ fn columns<F: Follow>(f: &mut F, at: Slot<'_>, table: &TableName, names: &mut [C
     }
 }
 
-/// Rewrites the column names a map is keyed by. Whether two entries may become
-/// one is [`Follow::clash`]'s answer.
-fn rekey<F: Follow, V>(
+/// Rewrites the names in a map's keys: the one place two entries meeting under
+/// one key is answered. Unless they may join, an entry whose new key the map
+/// already holds, or another entry also wants, stays as written.
+///
+/// Every entry is asked about before any is settled, so neither the outcome nor
+/// the record of it depends on their order.
+fn rekey<F: Follow, K: Ord + Clone, V>(
+    f: &mut F,
+    map: &mut BTreeMap<K, V>,
+    joins: bool,
+    mut walk: impl FnMut(&mut F, &mut K),
+) {
+    let taken: BTreeSet<K> = map.keys().cloned().collect();
+    let mut wanted: BTreeMap<K, usize> = BTreeMap::new();
+    let moved: Vec<(K, K, Held, V)> = std::mem::take(map)
+        .into_iter()
+        .map(|(old, value)| {
+            let mut new = old.clone();
+            f.hold();
+            walk(f, &mut new);
+            if new != old {
+                *wanted.entry(new.clone()).or_default() += 1;
+            }
+            (old, new, f.release(), value)
+        })
+        .collect();
+    for (old, new, held, value) in moved {
+        let left = !joins && old != new && (taken.contains(&new) || wanted[&new] > 1);
+        f.settle(held, left);
+        map.insert(if left { old } else { new }, value);
+    }
+}
+
+fn rekey_columns<F: Follow, V>(
     f: &mut F,
     at: Slot<'_>,
     table: &TableName,
     map: &mut BTreeMap<ColumnName, V>,
 ) {
-    let moved: Vec<(ColumnName, ColumnName, V)> = std::mem::take(map)
-        .into_iter()
-        .map(|(old, value)| {
-            let mut new = old.clone();
-            column(f, at, table, &mut new);
-            (old, new, value)
-        })
-        .collect();
-    let mut wanted: BTreeMap<ColumnName, usize> = BTreeMap::new();
-    for (_, new, _) in &moved {
-        *wanted.entry(new.clone()).or_default() += 1;
-    }
-    for (old, new, value) in moved {
-        if old != new && wanted[&new] > 1 && f.clash(at, table, &old) {
-            map.insert(old, value);
-        } else {
-            map.insert(new, value);
-        }
-    }
+    let joins = f.joins();
+    rekey(f, map, joins, |f, name| column(f, at, table, name));
 }
 
 fn table_name<F: Follow>(f: &mut F, at: Slot<'_>, name: &mut TableName) {
@@ -291,7 +320,7 @@ pub fn table_slots<F: Follow>(name: &TableName, table: &mut Table, set: Set, f: 
         columns: own,
     }) = partition_of
     {
-        rekey(f, Slot::PartitionColumns, name, own);
+        rekey_columns(f, Slot::PartitionColumns, name, own);
         // A partition follows its parent through a rename (measured on 16 and
         // 18, #1690). Last: its columns are looked up under the name it was
         // read with, as every column is.
@@ -340,11 +369,14 @@ pub fn table_slots<F: Follow>(name: &TableName, table: &mut Table, set: Set, f: 
         // by column.
         for row in rows.values_mut() {
             let crate::Row(cells) = row;
-            rekey(f, Slot::Data, name, cells);
+            rekey_columns(f, Slot::Data, name, cells);
         }
     }
 }
 
+/// A set of names: two that meet were naming one role twice, and a set holds
+/// nothing but the names, so nothing is lost. The same holds of a `depends_on:`
+/// target set.
 fn role_set<F: Follow>(f: &mut F, at: Slot<'_>, roles: &mut BTreeSet<RoleName>) {
     *roles = std::mem::take(roles)
         .into_iter()
@@ -371,28 +403,19 @@ pub fn role_slots<F: Follow>(role: &mut Role, f: &mut F) {
         description: _,
         grants,
     } = role;
-    let mut walked = BTreeMap::new();
-    for (mut target, permissions) in std::mem::take(grants) {
-        match &mut target {
-            // A relation or a module, which share one name type. A module's
-            // name is never in the rename set, so it is left.
-            GrantTarget::Object(object) => table_name(f, Slot::Grants, object),
-            GrantTarget::Sequence(ColumnRef { table, name }) => {
-                column(f, Slot::Grants, table, name);
-                table_name(f, Slot::Grants, table);
-            }
-            // Argument types are SQL text, and a schema is not renamed here.
-            GrantTarget::Routine(_) | GrantTarget::Schema(_) => {}
+    // Never joined: a target's permissions are its own, and two targets
+    // meeting would hand one object the other's.
+    rekey(f, grants, false, |f, target| match target {
+        // A relation or a module, which share one name type. A module's name
+        // is never in the rename set, so it is left.
+        GrantTarget::Object(object) => table_name(f, Slot::Grants, object),
+        GrantTarget::Sequence(ColumnRef { table, name }) => {
+            column(f, Slot::Grants, table, name);
+            table_name(f, Slot::Grants, table);
         }
-        // Two targets can only meet if the declarations already held both the
-        // old and the new name, and then neither was rewritten. Joined anyway:
-        // a permission must not vanish if that ever changes.
-        walked
-            .entry(target)
-            .or_insert_with(BTreeSet::new)
-            .extend(permissions);
-    }
-    *grants = walked;
+        // Argument types are SQL text, and a schema is not renamed here.
+        GrantTarget::Routine(_) | GrantTarget::Schema(_) => {}
+    });
 }
 
 /// Walks every `depends_on:` owner and target.
@@ -469,8 +492,10 @@ pub struct Dangling<'a> {
     pub rewritten: BTreeSet<(Root, String)>,
     /// Every place left holding an old name that is declared again.
     pub kept: BTreeSet<(Root, String)>,
-    /// Every place that already holds the new name beside the old one.
+    /// Every place left because its new name is taken beside it.
     pub clashed: BTreeSet<(Root, String)>,
+    /// The map entry being asked about, if one is.
+    held: Option<Vec<(Root, String)>>,
 }
 
 impl<'a> Dangling<'a> {
@@ -486,6 +511,7 @@ impl<'a> Dangling<'a> {
             rewritten: BTreeSet::new(),
             kept: BTreeSet::new(),
             clashed: BTreeSet::new(),
+            held: None,
         };
         for intent in intents {
             match intent {
@@ -534,11 +560,24 @@ impl<'a> Dangling<'a> {
     }
 
     /// The table whose columns `table`'s are: itself, or the root of its
-    /// partition tree, which is what a column rename names.
+    /// partition tree, which is what a column rename names. The table, and
+    /// each parent on the way up, is taken where the renames say it went.
     fn column_owner<'t>(&'t self, table: &'t TableName) -> &'t TableName {
-        crate::partitions::ancestor_chain(table, &self.declared.tables)
-            .and_then(|chain| chain.last().map(|(root, _)| *root))
-            .unwrap_or(table)
+        let now = self.moved_table(table).unwrap_or(table);
+        crate::partitions::ancestor_chain_through(now, &self.declared.tables, |parent| {
+            self.moved_table(parent)
+        })
+        .and_then(|chain| chain.last().map(|(root, _)| *root))
+        .unwrap_or(now)
+    }
+
+    fn rewrote(&mut self, place: (Root, String)) {
+        match &mut self.held {
+            Some(held) => held.push(place),
+            None => {
+                self.rewritten.insert(place);
+            }
+        }
     }
 
     /// A computed column holds its name as much as a stored one does.
@@ -558,16 +597,14 @@ impl Follow for Dangling<'_> {
             self.kept.insert(place);
             return None;
         }
-        self.rewritten.insert(place);
+        self.rewrote(place);
         Some(new)
     }
 
     fn column(&mut self, at: Slot<'_>, table: &TableName, name: &ColumnName) -> Option<ColumnName> {
-        // The table first: a column of a renamed table is looked up where the
-        // table is declared now. Asked without recording; the walk asks about
-        // the table itself where it holds the name.
-        let now = self.moved_table(table).unwrap_or(table);
-        let owner = self.column_owner(now);
+        // The walk asks about the table itself where it holds the name, so
+        // finding where it went records nothing.
+        let owner = self.column_owner(table);
         let new = (*self.columns.get(&(owner, name))?).clone();
         let place = (
             Root::Column(ColumnRef::new(owner.clone(), name)),
@@ -577,7 +614,7 @@ impl Follow for Dangling<'_> {
             self.kept.insert(place);
             return None;
         }
-        self.rewritten.insert(place);
+        self.rewrote(place);
         Some(new)
     }
 
@@ -590,16 +627,27 @@ impl Follow for Dangling<'_> {
             self.kept.insert(place);
             return None;
         }
-        self.rewritten.insert(place);
+        self.rewrote(place);
         Some(new)
     }
 
-    fn clash(&mut self, at: Slot<'_>, table: &TableName, name: &ColumnName) -> bool {
-        let owner = self.column_owner(table).clone();
-        let place = (Root::Column(ColumnRef::new(owner, name)), at.to_string());
-        // The walk asked, so it was counted as rewritten; it was not.
-        self.rewritten.remove(&place);
-        self.clashed.insert(place);
-        true
+    fn joins(&self) -> bool {
+        false
+    }
+
+    fn hold(&mut self) {
+        self.held = Some(Vec::new());
+    }
+
+    fn release(&mut self) -> Held {
+        Held(self.held.take().unwrap_or_default())
+    }
+
+    fn settle(&mut self, Held(places): Held, left: bool) {
+        if left {
+            self.clashed.extend(places);
+        } else {
+            self.rewritten.extend(places);
+        }
     }
 }

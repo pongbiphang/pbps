@@ -1882,9 +1882,14 @@ written and recorded for the caller to report. A name that dangles with no
 rename given for it is never touched: absence alone says nothing about what it
 became, and a row policy may name a role pbps does not declare. A column renamed
 along with its table is looked up under the table's new name, and a partition's
-columns under its root's.
+columns under its root's, following each parent to where the renames say it went.
 
-Two entries of one map that would take one name (a reference row that already
-has the new column key beside the old one) are both left, and recorded: joining
-them would drop a value. A plan's carry joins them, as it did before this walk:
-there the plan drops one of the two columns.
+An entry of a map whose new key is already taken (a reference row that has the
+new column beside the old one, a role granted on both the old table name and the
+new) is left as written, and recorded: joining them would drop a value, or give
+one object the other's permissions. One rule answers it for every such map. A
+place is recorded as rewritten only once its entry is accepted, so the report
+does not depend on the order of the entries. A plan's carry joins column keys,
+as it did before this walk: there the plan drops one of the two columns. A set
+(a policy's roles, a `depends_on:` target list) is not a map: two members that
+become equal said the same thing, and one is kept.

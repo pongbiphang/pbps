@@ -49,33 +49,38 @@ fn load(files: &[(&str, &str)]) -> pbps_load::Loaded {
 fn carry(loaded: &mut pbps_load::Loaded, intents: &[Intent]) -> (Vec<String>, Vec<String>) {
     let declared: Schema = loaded.schema.clone();
     let mut rule = Dangling::new(&declared, intents);
+    walk(loaded, &mut rule);
+    (lines(&rule.rewritten), lines(&rule.kept))
+}
+
+fn walk(loaded: &mut pbps_load::Loaded, rule: &mut Dangling<'_>) {
     for (name, table) in &mut loaded.schema.tables {
-        name_slots::table_slots(name, table, Set::Declared, &mut rule);
+        name_slots::table_slots(name, table, Set::Declared, rule);
     }
     for role in loaded.schema.roles.values_mut() {
-        name_slots::role_slots(role, &mut rule);
+        name_slots::role_slots(role, rule);
     }
     let modules = std::mem::take(&mut loaded.schema.modules);
     for (mut id, module) in modules {
-        name_slots::module_slots(&mut id, &mut rule);
+        name_slots::module_slots(&mut id, rule);
         loaded.schema.modules.insert(id, module);
     }
-    name_slots::dependency_slots(&mut loaded.hints.annotations.declared, true, &mut rule);
-    let lines = |places: &std::collections::BTreeSet<(Root, String)>| {
-        places
-            .iter()
-            .map(|(old, slot)| {
-                let old = match old {
-                    Root::Table(t) => t.shown().to_string(),
-                    Root::Column(c) => c.shown().to_string(),
-                    Root::Role(r) => r.shown().to_string(),
-                    other @ (Root::Type(_) | Root::Module(_)) => panic!("{other:?}"),
-                };
-                format!("{old} {slot}")
-            })
-            .collect()
-    };
-    (lines(&rule.rewritten), lines(&rule.kept))
+    name_slots::dependency_slots(&mut loaded.hints.annotations.declared, true, rule);
+}
+
+fn lines(places: &std::collections::BTreeSet<(Root, String)>) -> Vec<String> {
+    places
+        .iter()
+        .map(|(old, slot)| {
+            let old = match old {
+                Root::Table(t) => t.shown().to_string(),
+                Root::Column(c) => c.shown().to_string(),
+                Root::Role(r) => r.shown().to_string(),
+                other @ (Root::Type(_) | Root::Module(_)) => panic!("{other:?}"),
+            };
+            format!("{old} {slot}")
+        })
+        .collect()
 }
 
 const PARENT: &str = "\
@@ -465,6 +470,175 @@ data:
     assert!(rule.rewritten.is_empty(), "{:?}", rule.rewritten);
     assert_eq!(rule.clashed.len(), 1);
     assert_eq!(*t, declared.tables[&name]);
+}
+
+#[test]
+fn two_grants_that_would_meet_are_both_left_and_listed() {
+    let table_c = "\
+table: app.c
+columns:
+  id: {type: int, nullable: false}
+";
+    let role = "\
+role: r
+grants:
+  app.a: [select]
+  app.c: [update]
+";
+    let mut loaded = load(&[("c.yml", table_c), ("r.yml", role)]);
+    let before = loaded.schema.roles.clone();
+    let declared = loaded.schema.clone();
+    let intents = [renamed_table("app.a", "app.c")];
+    let mut rule = Dangling::new(&declared, &intents);
+    walk(&mut loaded, &mut rule);
+    assert_eq!(loaded.schema.roles, before);
+    assert!(rule.rewritten.is_empty(), "{:?}", rule.rewritten);
+    assert_eq!(lines(&rule.clashed), ["app.a grants"]);
+
+    // Leaving one entry keeps its name taken, which the next one wanted.
+    let role = "\
+role: r
+grants:
+  app.a: [select]
+  app.b: [insert]
+  app.c: [update]
+";
+    let mut loaded = load(&[("c.yml", table_c), ("r.yml", role)]);
+    let before = loaded.schema.roles.clone();
+    let intents = [
+        renamed_table("app.a", "app.b"),
+        renamed_table("app.b", "app.c"),
+    ];
+    let mut rule = Dangling::new(&declared, &intents);
+    walk(&mut loaded, &mut rule);
+    assert_eq!(loaded.schema.roles, before);
+    assert!(rule.rewritten.is_empty(), "{:?}", rule.rewritten);
+    assert_eq!(lines(&rule.clashed), ["app.a grants", "app.b grants"]);
+
+    // Two entries wanting one name the map does not hold yet.
+    let role = "\
+role: r
+grants:
+  app.a: [select]
+  app.b: [insert]
+";
+    let mut loaded = load(&[("c.yml", table_c), ("r.yml", role)]);
+    let before = loaded.schema.roles.clone();
+    let intents = [
+        renamed_table("app.a", "app.c"),
+        renamed_table("app.b", "app.c"),
+    ];
+    let mut rule = Dangling::new(&declared, &intents);
+    walk(&mut loaded, &mut rule);
+    assert_eq!(loaded.schema.roles, before);
+    assert_eq!(lines(&rule.clashed), ["app.a grants", "app.b grants"]);
+}
+
+/// Two partitioned tables, and a file that depends on a column of a partition
+/// of each.
+const MONTHS: &str = "\
+table: app.m
+columns:
+  ts: {type: date, nullable: false}
+partition_by: [ts]
+partitions:
+  m_a:
+    from: [MINVALUE]
+    to: [MAXVALUE]
+";
+
+const WATCHER: &str = "\
+table: app.watcher
+columns:
+  id: {type: int, nullable: false}
+depends_on:
+  - column::app.ev_a.ts
+  - column::app.m_a.ts
+";
+
+/// Moves the parent's key and leaves its partitions naming the old one, as a
+/// rename made in memory would. A reloaded file spells the new name in both.
+#[test]
+fn a_partitions_column_is_found_through_a_parent_still_spelled_the_old_way() {
+    let mut loaded = load(&[("ev.yml", EV), ("m.yml", MONTHS), ("w.yml", WATCHER)]);
+    move_table(&mut loaded, "app.ev", "app.events");
+    rename_key(&mut loaded, "app.events", "ts", "at");
+    carry(
+        &mut loaded,
+        &[
+            renamed_table("app.ev", "app.events"),
+            column("app.events", "ts", "at"),
+        ],
+    );
+    let edges: Vec<String> = loaded.hints.annotations.declared.0[0]
+        .1
+        .iter()
+        .map(|edge| {
+            let Root::Column(c) = &edge.root else {
+                panic!("{:?}", edge.root)
+            };
+            c.shown().to_string()
+        })
+        .collect();
+    // The other table's parent was not renamed: its partition is untouched.
+    assert_eq!(edges, ["app.ev_a.at", "app.m_a.ts"]);
+}
+
+#[test]
+fn two_members_of_a_set_that_become_equal_are_one() {
+    let guarded = GUARDED.replace("[reader, outsider]", "[reader, auditor]");
+    let mut loaded = load(&[("guarded.yml", &guarded)]);
+    let (rewritten, _) = carry(&mut loaded, &[role("reader", "auditor")]);
+    assert_eq!(rewritten, ["reader row_policies.p.to"]);
+    let policy = &loaded.schema.tables[&table("app.guarded")].row_policies["p"];
+    let pbps_model::PolicyRoles::Roles(to) = &policy.to else {
+        panic!("{:?}", policy.to)
+    };
+    let to: Vec<&str> = to.iter().map(RoleName::raw).collect();
+    assert_eq!(to, ["auditor"]);
+}
+
+#[test]
+fn a_rows_rewrite_is_reported_whichever_row_beside_it_clashes() {
+    for rows in [
+        "    '1': {code: 1}\n    '2': {code: 1, label: 2}\n",
+        "    '1': {code: 1, label: 2}\n    '2': {code: 1}\n",
+    ] {
+        let text = format!(
+            "table: app.t\ncolumns:\n  id: {{type: int, nullable: false}}\n  label: {{type: int}}\n\
+             primary_key: [id]\ndata:\n  mode: ensure\n  rows:\n{rows}"
+        );
+        let mut loaded = load(&[("t.yml", &text)]);
+        let declared = loaded.schema.clone();
+        let intents = [column("app.t", "code", "label")];
+        let mut rule = Dangling::new(&declared, &intents);
+        walk(&mut loaded, &mut rule);
+        assert_eq!(lines(&rule.rewritten), ["app.t.code data.rows"], "{rows}");
+        assert_eq!(lines(&rule.clashed), ["app.t.code data.rows"], "{rows}");
+    }
+}
+
+#[test]
+fn a_clash_names_the_table_a_rewrite_of_the_same_column_names() {
+    let mut loaded = load(&[("ev.yml", EV)]);
+    move_table(&mut loaded, "app.ev", "app.events");
+    rename_key(&mut loaded, "app.events", "u", "w");
+    let child = loaded.schema.tables.get_mut(&table("app.ev_a")).unwrap();
+    let of = child.partition_of.as_mut().unwrap();
+    let own = of.columns[&ColumnName::from("u")].clone();
+    of.columns.insert("w".into(), own);
+    let declared = loaded.schema.clone();
+    let intents = [
+        renamed_table("app.ev", "app.events"),
+        column("app.events", "u", "w"),
+    ];
+    let mut rule = Dangling::new(&declared, &intents);
+    walk(&mut loaded, &mut rule);
+    assert_eq!(lines(&rule.clashed), ["app.events.u partitions.columns"]);
+    assert_eq!(
+        lines(&rule.rewritten),
+        ["app.ev partitions", "app.events.u indexes.a_ix"]
+    );
 }
 
 #[test]

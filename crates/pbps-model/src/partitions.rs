@@ -26,13 +26,23 @@ pub fn ancestor_chain<'a>(
     table: &TableName,
     tables: &'a BTreeMap<TableName, Table>,
 ) -> Option<Vec<(&'a TableName, &'a Table)>> {
+    ancestor_chain_through(table, tables, |_| None)
+}
+
+/// [`ancestor_chain`] where a parent may be spelled by a name `renamed` knows
+/// another for: declarations in which a parent's own key moved first.
+pub(crate) fn ancestor_chain_through<'a>(
+    table: &TableName,
+    tables: &'a BTreeMap<TableName, Table>,
+    renamed: impl Fn(&TableName) -> Option<&'a TableName>,
+) -> Option<Vec<(&'a TableName, &'a Table)>> {
     let mut next = table;
     let mut chain = Vec::new();
     for _ in 0..tables.len() {
         let (name, table) = tables.get_key_value(next)?;
         chain.push((name, table));
         if let Some(of) = &table.partition_of {
-            next = &of.parent;
+            next = renamed(&of.parent).unwrap_or(&of.parent);
         } else {
             return Some(chain);
         }
