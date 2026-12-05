@@ -1884,22 +1884,25 @@ trigger the project does not declare is asked about on its own.
 <a id="dec-3325-2"></a>
 
 **DEC-3325.2. A name is rewritten only where it dangles.** A rename says where
-one object went. A use of its old name can be rewritten only when the old name
-no longer means anything: no declared table, module or sequence for a table; no
-column or computed column for a column; no role for a role. Where something
-holds the old name again, a use may mean that new object, so it is left as
-written and recorded for the caller to report. What "holds" a
-table's name depends on what the place can name (`Slot::names`): a foreign key's
+one object went. Two that give one name different new names are refused before
+anything is walked: which was meant is the user's to say, and the order they
+arrived in is not a decision. A use of its old name can be rewritten only when
+the old name no longer means anything: no declared table, module or sequence for
+a table; no column or computed column for a column; no role for a role. Where
+something holds the old name again, a use may mean that new object, so it is
+left as written and recorded for the caller to report. What "holds" a table's
+name depends on what the place can name (`Slot::names`): a foreign key's
 referenced table, a partition's parent, a history table, a `table::` or column
 dependency and a serial column's sequence can only be a table; a trigger's `on:`
 can be a view as well; an object grant can be any declared table, view, routine
-or sequence. The last is approximate: whether an engine's grant can name a routine
-or a sequence by that name alone is the dialect's to say, and `pbps-model` cannot
-ask it, so it keeps. A name that dangles with no
-rename given for it is never touched: absence alone says nothing about what it
-became, and a row policy may name a role pbps does not declare. A column renamed
-along with its table is looked up under the table's new name, and a partition's
-columns under its root's, following each parent to where the renames say it went.
+or sequence. The last is approximate: whether an engine's grant can name a
+routine or a sequence by that name alone is the dialect's to say, and
+`pbps-model` cannot ask it, so it keeps. A name that dangles with no rename
+given for it is never touched: absence alone says nothing about what it became,
+and a row policy may name a role pbps does not declare. A column renamed along
+with its table is looked up under the table's new name, and a partition's
+columns under its root's, following each parent to where the renames say it
+went.
 
 An entry of a keyed container whose new key is already taken (a reference row
 that has the new column beside the old one, a role granted on both the old table

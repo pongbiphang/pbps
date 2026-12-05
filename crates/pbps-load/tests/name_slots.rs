@@ -50,7 +50,7 @@ fn load(files: &[(&str, &str)]) -> pbps_load::Loaded {
 /// left, as `<name> <slot>` lines.
 fn carry(loaded: &mut pbps_load::Loaded, intents: &[Intent]) -> (Vec<String>, Vec<String>) {
     let declared: Schema = loaded.schema.clone();
-    let mut rule = Dangling::new(&declared, intents);
+    let mut rule = Dangling::new(&declared, intents).unwrap();
     walk(loaded, &mut rule);
     (lines(&rule.rewritten), lines(&rule.kept))
 }
@@ -459,7 +459,7 @@ data:
     let mut loaded = load(&[("t.yml", both)]);
     let declared = loaded.schema.clone();
     let intents = [column("app.t", "code", "label")];
-    let mut rule = Dangling::new(&declared, &intents);
+    let mut rule = Dangling::new(&declared, &intents).unwrap();
     walk(&mut loaded, &mut rule);
     assert!(rule.rewritten.is_empty(), "{:?}", rule.rewritten);
     assert_eq!(rule.clashed.len(), 1);
@@ -483,7 +483,7 @@ grants:
     let before = loaded.schema.roles.clone();
     let declared = loaded.schema.clone();
     let intents = [renamed_table("app.a", "app.c")];
-    let mut rule = Dangling::new(&declared, &intents);
+    let mut rule = Dangling::new(&declared, &intents).unwrap();
     walk(&mut loaded, &mut rule);
     assert_eq!(loaded.schema.roles, before);
     assert!(rule.rewritten.is_empty(), "{:?}", rule.rewritten);
@@ -503,7 +503,7 @@ grants:
         renamed_table("app.a", "app.b"),
         renamed_table("app.b", "app.c"),
     ];
-    let mut rule = Dangling::new(&declared, &intents);
+    let mut rule = Dangling::new(&declared, &intents).unwrap();
     walk(&mut loaded, &mut rule);
     assert_eq!(loaded.schema.roles, before);
     assert!(rule.rewritten.is_empty(), "{:?}", rule.rewritten);
@@ -522,7 +522,7 @@ grants:
         renamed_table("app.a", "app.c"),
         renamed_table("app.b", "app.c"),
     ];
-    let mut rule = Dangling::new(&declared, &intents);
+    let mut rule = Dangling::new(&declared, &intents).unwrap();
     walk(&mut loaded, &mut rule);
     assert_eq!(loaded.schema.roles, before);
     assert_eq!(lines(&rule.clashed), ["app.a grants", "app.b grants"]);
@@ -605,7 +605,7 @@ fn a_rows_rewrite_is_reported_whichever_row_beside_it_clashes() {
         let mut loaded = load(&[("t.yml", &text)]);
         let declared = loaded.schema.clone();
         let intents = [column("app.t", "code", "label")];
-        let mut rule = Dangling::new(&declared, &intents);
+        let mut rule = Dangling::new(&declared, &intents).unwrap();
         walk(&mut loaded, &mut rule);
         assert_eq!(lines(&rule.rewritten), ["app.t.code data.rows"], "{rows}");
         assert_eq!(lines(&rule.clashed), ["app.t.code data.rows"], "{rows}");
@@ -640,7 +640,7 @@ fn a_clash_names_the_table_a_rewrite_of_the_same_column_names() {
         renamed_table("app.ev", "app.events"),
         column("app.events", "u", "w"),
     ];
-    let mut rule = Dangling::new(&declared, &intents);
+    let mut rule = Dangling::new(&declared, &intents).unwrap();
     walk(&mut loaded, &mut rule);
     assert_eq!(lines(&rule.clashed), ["app.events.u partitions.columns"]);
     assert_eq!(
@@ -664,7 +664,7 @@ fn a_reference_to_a_trigger_stays_where_the_trigger_may_not_move() {
     let intents = [renamed_table("app.parent", "app.master")];
     for (triggers, expected) in [(false, "app.parent"), (true, "app.master")] {
         let mut deps = ObjectDeps(vec![(owner.clone(), [on("app.parent")].into())]);
-        let mut rule = Dangling::new(&declared, &intents);
+        let mut rule = Dangling::new(&declared, &intents).unwrap();
         let mut nothing = Schema::default();
         name_slots::project_slots(&mut nothing, &mut [&mut deps], triggers, &mut rule);
         assert_eq!(deps.0[0].1, [on(expected)].into(), "{triggers}");
@@ -792,7 +792,7 @@ fn a_trigger_that_would_take_anothers_identity_is_left() {
     let before = loaded.schema.modules.clone();
     let declared = loaded.schema.clone();
     let intents = [renamed_table("app.old", "app.new")];
-    let mut rule = Dangling::new(&declared, &intents);
+    let mut rule = Dangling::new(&declared, &intents).unwrap();
     let moved = name_slots::project_slots(
         &mut loaded.schema,
         &mut [&mut loaded.hints.annotations.declared],
@@ -818,7 +818,7 @@ fn every_reference_to_a_trigger_that_is_left_stays_as_written() {
     let mut loaded = load(&[("new.yml", NEW), ("a.yml", AUDIT_OLD), ("b.yml", AUDIT_NEW)]);
     let declared = loaded.schema.clone();
     let intents = [renamed_table("app.old", "app.new")];
-    let mut rule = Dangling::new(&declared, &intents);
+    let mut rule = Dangling::new(&declared, &intents).unwrap();
     use pbps_model::object_ref::{ObjectDeps, ObjectRef};
     let object = |id: ModuleId| ObjectRef::whole(Root::Module(id));
     let table_ref = ObjectRef::whole(Root::Table(table("app.new")));
@@ -846,7 +846,7 @@ fn a_trigger_that_moves_takes_its_references_with_it() {
     let mut loaded = load(&[("new.yml", NEW), ("a.yml", AUDIT_OLD)]);
     let declared = loaded.schema.clone();
     let intents = [renamed_table("app.old", "app.new")];
-    let mut rule = Dangling::new(&declared, &intents);
+    let mut rule = Dangling::new(&declared, &intents).unwrap();
     use pbps_model::object_ref::{ObjectDeps, ObjectRef};
     let named = |on: &str| ObjectRef::whole(Root::Module(trigger(on, "audit")));
     // The second owner is already spelled as the first would be.
@@ -891,7 +891,7 @@ depends_on:
     let before = loaded.hints.annotations.declared.clone();
     let declared = loaded.schema.clone();
     let intents = [column("app.t", "old", "new")];
-    let mut rule = Dangling::new(&declared, &intents);
+    let mut rule = Dangling::new(&declared, &intents).unwrap();
     walk(&mut loaded, &mut rule);
     assert_eq!(loaded.hints.annotations.declared, before);
     assert_eq!(lines(&rule.clashed), ["app.t.old depends_on"]);
@@ -903,7 +903,7 @@ depends_on:
     lists[1].0.retain(|(owner, _)| owner == &before.0[0].0);
     let split = lists.clone();
     let [a, b] = &mut lists;
-    let mut rule = Dangling::new(&declared, &intents);
+    let mut rule = Dangling::new(&declared, &intents).unwrap();
     name_slots::project_slots(&mut loaded.schema, &mut [a, b], true, &mut rule);
     assert_eq!(lists, split);
 }
@@ -1007,6 +1007,35 @@ depends_on:
         // `grants` is also the serial column's sequence, which only a table
         // holds: `rewritten` names it where the object grant is kept.
         assert_eq!(did, rewritten, "{what}");
+    }
+}
+
+#[test]
+fn two_new_names_for_one_name_are_refused_in_either_order() {
+    let declared = Schema::default();
+    // Two claims on one name, and another name sent where the first goes.
+    for [first, second, beside] in [
+        [
+            renamed_table("app.old", "app.a"),
+            renamed_table("app.old", "app.b"),
+            renamed_table("app.new", "app.a"),
+        ],
+        [
+            column("app.t", "old", "a"),
+            column("app.t", "old", "b"),
+            column("app.t", "new", "a"),
+        ],
+        [role("old", "a"), role("old", "b"), role("new", "a")],
+    ] {
+        for given in [[&first, &second], [&second, &first]] {
+            let given = given.map(Intent::clone);
+            let refused = Dangling::new(&declared, &given).unwrap_err();
+            assert_eq!(refused.0, [first.clone(), second.clone()]);
+        }
+        // A repeat says nothing new, and one place for two names is not this
+        // refusal: entries that would meet there are left where they do.
+        Dangling::new(&declared, &[first.clone(), first.clone()]).unwrap();
+        Dangling::new(&declared, &[first, beside]).unwrap();
     }
 }
 

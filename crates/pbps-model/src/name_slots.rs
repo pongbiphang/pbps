@@ -625,6 +625,11 @@ fn reference_slots<F: Follow>(
     }
 }
 
+/// Two renames that give one name different new names, in [`Intent`]'s order.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("two renames give one name two different new names")]
+pub struct RenameConflict(pub Vec<Intent>);
+
 /// The renames a command was given, applied only to names the declarations no
 /// longer hold.
 ///
@@ -657,8 +662,9 @@ pub struct Dangling<'a> {
 impl<'a> Dangling<'a> {
     /// `declared` is the project as the files now say it, and `intents` the
     /// renames given now. Other intents rename nothing a declaration refers
-    /// to by these three kinds of name.
-    pub fn new(declared: &'a Schema, intents: &'a [Intent]) -> Self {
+    /// to by these three kinds of name. Refused before anything is walked where
+    /// two of them send one name to two places.
+    pub fn new(declared: &'a Schema, intents: &'a [Intent]) -> Result<Self, RenameConflict> {
         let (mut views, mut modules) = (BTreeSet::new(), BTreeSet::new());
         for (id, module) in &declared.modules {
             if let Some(name) = id.referenced_name() {
@@ -680,16 +686,21 @@ impl<'a> Dangling<'a> {
             clashed: BTreeSet::new(),
             held: None,
         };
-        for intent in intents {
-            match intent {
+        // Sorted, repeats gone: a refusal does not depend on the order given.
+        let mut claimed = BTreeMap::new();
+        for intent in intents.iter().collect::<BTreeSet<_>>() {
+            let source = match intent {
                 Intent::RenameTable { from, to } => {
                     out.tables.insert(from, to);
+                    Root::Table(from.clone())
                 }
                 Intent::RenameColumn { table, from, to } => {
                     out.columns.insert((table, from), to);
+                    Root::Column(ColumnRef::new(table.clone(), from))
                 }
                 Intent::RenameRole { from, to } => {
                     out.roles.insert(from, to);
+                    Root::Role(from.clone())
                 }
                 Intent::RenameType { .. }
                 | Intent::RenameSearch { .. }
@@ -700,10 +711,13 @@ impl<'a> Dangling<'a> {
                 | Intent::DropExtension { .. }
                 | Intent::DropSearch { .. }
                 | Intent::DropExclusion { .. }
-                | Intent::MoveRows { .. } => {}
+                | Intent::MoveRows { .. } => continue,
+            };
+            if let Some(other) = claimed.insert(source, intent) {
+                return Err(RenameConflict(vec![other.clone(), intent.clone()]));
             }
         }
-        out
+        Ok(out)
     }
 
     /// The name a reference to `name` should now be, if the table it meant is
