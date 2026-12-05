@@ -146,13 +146,14 @@ pub(crate) fn read_scoped(c: &Connection, scope: Scope) -> Result<RawCatalog, Db
         .filter(|(kind, ..)| scope == Scope::Modules && kind == "trigger")
         .map(|(_, _, on, _)| ident::fold(on))
         .collect();
-    let mut listed: Vec<String> = Vec::new();
+    // A set, since every row of the schema table is looked up in it.
+    let mut listed: BTreeSet<String> = BTreeSet::new();
     for r in pragma::by_name(pragma::tables(c)?, table_list::NAME)? {
         let (name, kind) = (
             r.text(table_list::NAME)?.to_owned(),
             r.text(table_list::KIND)?.to_owned(),
         );
-        listed.push(name.clone());
+        listed.insert(name.clone());
         // `sqlite_*` is SQLite's, and a shadow table belongs to its virtual one.
         // Only a table can be the ledger's: a view under one of its names is
         // the file's own, and is said so by the assembly.
