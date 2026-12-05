@@ -250,7 +250,10 @@ pub struct Resolution(Vec<Unresolved>);
 pub fn resolution(scratch: &Connection) -> Result<Resolution, DbError> {
     let mut found = Vec::new();
     let mut broken_views: Vec<String> = Vec::new();
-    for name in &listed(scratch, "view")? {
+    // Read once: the pragma walks the whole schema, asked for one name too (the
+    // bundled library), and nothing here changes what it answers.
+    let tables = pragma::by_name(pragma::tables(scratch)?, table_list::NAME)?;
+    for name in &listed(&tables, "view")? {
         let sql = format!("SELECT * FROM main.{} LIMIT 0", quote(name));
         if let Err(error) = scratch.query(&sql, &[]) {
             found.push(failed(
@@ -264,7 +267,7 @@ pub fn resolution(scratch: &Connection) -> Result<Resolution, DbError> {
     }
     // A virtual table's columns are not asked of (its module may be missing), nor
     // a shadow table's; a generated column has no default.
-    for table in &listed(scratch, "table")? {
+    for table in &listed(&tables, "table")? {
         for column in &visible_columns(scratch, table)? {
             let name = column.text(table_xinfo::NAME)?;
             let Some(default) = column.optional_text(table_xinfo::DEFAULT)? else {
@@ -283,11 +286,11 @@ pub fn resolution(scratch: &Connection) -> Result<Resolution, DbError> {
         }
     }
     triggers(scratch, &broken_views, &mut found)?;
-    watched(scratch, &broken_views, &mut found)?;
+    watched(scratch, &tables, &broken_views, &mut found)?;
     // Asked table by table: a key the engine cannot check (a parent column that
     // is no key) fails the whole pragma, and one answer for the database would
     // hide a second such table behind the first.
-    for table in &listed(scratch, "table")? {
+    for table in &listed(&tables, "table")? {
         let keys = pragma::foreign_keys(scratch, table)?;
         if keys.is_empty() {
             continue;
@@ -436,10 +439,17 @@ fn triggers(
 /// are [`Detail::Unknown`]: neither is a trigger with no list.
 fn watched(
     scratch: &Connection,
+    tables: &[Record],
     broken_views: &[String],
     found: &mut Vec<Unresolved>,
 ) -> Result<(), DbError> {
     let broken: BTreeSet<_> = broken_views.iter().map(|view| ident::fold(view)).collect();
+    let mut without_rowid = BTreeSet::new();
+    for row in tables {
+        if row.integer(table_list::WITHOUT_ROWID)? != 0 {
+            without_rowid.insert(ident::fold(row.text(table_list::NAME)?).into_owned());
+        }
+    }
     // One reading of each table or view for all the triggers on it, however
     // each spells it.
     let mut owners: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -476,7 +486,10 @@ fn watched(
         }
         let listable = match owners.entry(ident::fold(owner).into_owned()) {
             Entry::Occupied(read) => read.into_mut(),
-            Entry::Vacant(new) => new.insert(listable(scratch, owner)?),
+            Entry::Vacant(new) => {
+                let rowid = !without_rowid.contains(new.key());
+                new.insert(listable(scratch, owner, rowid)?)
+            }
         };
         for column in &head.update_of {
             if listable.contains(ident::fold(column).as_ref()) {
@@ -501,20 +514,17 @@ fn watched(
 /// Every name a trigger on `owner` can list and fire for, folded: its columns,
 /// and the three names of the rowid. **A rowid name is not a missing column**:
 /// `UPDATE OF` fires for it where no column takes it, on a view too, whose rowid
-/// can be written and not read (measured). A `WITHOUT ROWID` table has none.
+/// can be written and not read (measured). A `WITHOUT ROWID` table has none,
+/// which is where `rowid` is false.
 ///
 /// That the update of [`write`] sets the columns only, and so never compiles a
 /// trigger `OF` a rowid name, is another matter (#3347).
-fn listable(scratch: &Connection, owner: &str) -> Result<BTreeSet<String>, DbError> {
-    let mut without = false;
-    for row in &pragma::table(scratch, owner)? {
-        without |= row.integer(table_list::WITHOUT_ROWID)? != 0;
-    }
+fn listable(scratch: &Connection, owner: &str, rowid: bool) -> Result<BTreeSet<String>, DbError> {
     let mut names = BTreeSet::new();
     for column in &pragma::columns(scratch, owner)? {
         names.insert(ident::fold(column.text(table_xinfo::NAME)?).into_owned());
     }
-    if !without {
+    if rowid {
         names.extend(["rowid", "_rowid_", "oid"].map(str::to_owned));
     }
     Ok(names)
@@ -611,10 +621,11 @@ fn failed(what: &'static str, name: String, about: Vec<About>, error: &DbError) 
     }
 }
 
-/// The names `main` lists under one kind (`table` or `view`), in name order.
-fn listed(scratch: &Connection, kind: &str) -> Result<Vec<String>, DbError> {
+/// The names `tables`, a [`pragma::tables`] reading, holds under one kind
+/// (`table` or `view`), in its order.
+fn listed(tables: &[Record], kind: &str) -> Result<Vec<String>, DbError> {
     let mut names = Vec::new();
-    for row in pragma::by_name(pragma::tables(scratch)?, table_list::NAME)? {
+    for row in tables {
         if row.text(table_list::KIND)? == kind {
             names.push(row.text(table_list::NAME)?.to_owned());
         }

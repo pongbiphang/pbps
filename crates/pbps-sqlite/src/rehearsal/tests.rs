@@ -22,6 +22,7 @@ use crate::catalog::introspect;
 use crate::dialect::Sqlite;
 use crate::emit::tests::golden::{WithDefault, index};
 use crate::emit::tests::{col, ids, plan, table, tn};
+use crate::pragma::TABLE_LISTS;
 use crate::tests::Fresh;
 
 /// (what, the database, the declarations, the declarations' identity seeds)
@@ -1756,4 +1757,69 @@ fn the_list_of_a_trigger_on_a_broken_view_is_not_read_as_clean() {
             .any(|line| line.contains("`UPDATE OF nope`")),
         "{after:?}"
     );
+}
+
+/// SQLite reads U+FEFF as white space where a token starts, so a bare name
+/// after one is the column and the trigger fires for it. Quoted with the name,
+/// or at the name's end, it is part of another name.
+#[test]
+fn a_byte_order_mark_before_a_bare_name_is_no_part_of_it() {
+    const SETUP: &str = "CREATE TABLE t(a, b); CREATE VIEW v AS SELECT a, b FROM t; \
+                         CREATE TABLE log(n); INSERT INTO t VALUES(0, 0)";
+    for (owner, timing) in [("t", "AFTER"), ("v", "INSTEAD OF")] {
+        for (listed, is_the_column) in [
+            ("\u{feff}a", true),
+            ("\u{feff}\u{feff}a", true),
+            ("\"\u{feff}a\"", false),
+            ("[\u{feff}a]", false),
+            ("a\u{feff}", false),
+        ] {
+            // `b` stays listed, so a view is writable whatever `listed` names.
+            let trigger = format!(
+                "CREATE TRIGGER g {timing} UPDATE OF b, {listed} ON {owner} \
+                 BEGIN INSERT INTO log VALUES (1); END"
+            );
+            let mut db = file(&format!("{SETUP}; {trigger}"));
+            let c = db.connection();
+            // A view refuses the write that none of its triggers fires for.
+            let written = c.execute_batch(&format!("UPDATE {owner} SET a = 1"));
+            assert_eq!(
+                written.is_ok(),
+                is_the_column || owner == "t",
+                "{trigger:?}: {written:?}"
+            );
+            let fired = c.query("SELECT 1 FROM log", &[]).expect("read").len();
+            assert_eq!(fired, usize::from(is_the_column), "{trigger:?}");
+
+            let found = broke(SETUP, &trigger);
+            if is_the_column {
+                assert!(found.is_empty(), "{trigger:?}: {found:?}");
+            } else {
+                assert_eq!(found.len(), 1, "{trigger:?}: {found:?}");
+                assert!(found[0].contains("has no such column"), "{found:?}");
+            }
+        }
+    }
+}
+
+/// `table_list` walks the whole schema even for one name, so a resolution asks
+/// it once, however many tables and views have a trigger with a list. What it
+/// says of a table is found under the trigger's own spelling of the name.
+#[test]
+fn the_tables_are_listed_once_however_many_have_a_watched_trigger() {
+    let mut db = file(
+        "CREATE TABLE a(x); CREATE TABLE b(x); \
+         CREATE TABLE w(k PRIMARY KEY) WITHOUT ROWID; CREATE VIEW v AS SELECT x FROM a; \
+         CREATE TRIGGER on_a AFTER UPDATE OF x ON a BEGIN SELECT 1; END; \
+         CREATE TRIGGER on_b AFTER UPDATE OF rowid ON B BEGIN SELECT 1; END; \
+         CREATE TRIGGER on_w AFTER UPDATE OF rowid ON W BEGIN SELECT 1; END; \
+         CREATE TRIGGER on_v INSTEAD OF UPDATE OF x ON v BEGIN SELECT 1; END",
+    );
+    let asked = || TABLE_LISTS.with(std::cell::Cell::get);
+    let before = asked();
+    let found = resolution(db.connection()).expect("asked");
+    assert_eq!(asked() - before, 1);
+    let failing = found.failing();
+    assert_eq!(failing.len(), 1, "{failing:?}");
+    assert!(failing[0].contains("`on_w`"), "{failing:?}");
 }

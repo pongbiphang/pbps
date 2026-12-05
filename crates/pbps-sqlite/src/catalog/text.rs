@@ -365,7 +365,11 @@ fn lex_code<'a>(
     let mut i = 0;
     while i < chars.len() {
         let (start, c) = chars[i];
-        if lexis::is_space(c) {
+        // SQLite reads U+FEFF as white space where a token starts, and as a
+        // part of the name it stands in or ends (measured). So it is skipped
+        // here, where a token starts, and `lexis::is_space` does not take it:
+        // what asks that one does not know whether a token has started.
+        if lexis::is_space(c) || c == '\u{feff}' {
             i += 1;
             continue;
         }
