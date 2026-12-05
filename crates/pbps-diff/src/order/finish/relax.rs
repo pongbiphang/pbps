@@ -545,6 +545,13 @@ impl Queue {
         // or fewer, since it is found after them, and before the rest.
         let ahead_of = |changes: usize| self.waiting.range(..(changes + 1, 0)).count();
         let ahead = [ahead_of(base), ahead_of(base + 1)];
+        // Every child makes as many changes as its parent or more, so when
+        // the room is already taken by candidates ranked ahead of the
+        // parent's own count, none can enter: nothing is described
+        // (adversarial review of #3334).
+        if ahead[0] >= room {
+            return;
+        }
         let mut kept: Vec<(usize, Candidate)> = Vec::new();
         let mut taken: BTreeSet<Candidate> = BTreeSet::new();
         let mut after: Option<(usize, K, usize)> = None;

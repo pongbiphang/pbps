@@ -1575,6 +1575,40 @@ fn an_expansion_builds_only_what_it_keeps_and_the_seen_children_before_it() {
 }
 
 #[test]
+fn a_queue_full_of_candidates_ranked_ahead_describes_nothing() {
+    // The room of 3 is taken by candidates with no changes, which every
+    // child of a parent with none ranks behind: no child can enter, so the
+    // expansion describes nothing and the queue stays as it was
+    // (adversarial review of #3334). With one place free it describes.
+    let parent = Candidate::default();
+    let fill = |queue: &mut Queue, count: usize| {
+        for other in 0..count {
+            let waiting = parent.with(&Change::Remover { pin: 1, other });
+            queue.found += 1;
+            queue.waiting.insert((0, queue.found), waiting);
+        }
+    };
+    let run = |queue: &mut Queue| {
+        let mut passes = 0;
+        queue.expand(&parent, 3, |each| {
+            passes += 1;
+            each(0, Change::Remover { pin: 0, other: 0 });
+        });
+        passes
+    };
+    let mut full = Queue::default();
+    fill(&mut full, 3);
+    let before: Vec<Candidate> = full.waiting.values().cloned().collect();
+    assert_eq!(run(&mut full), 0);
+    let after: Vec<Candidate> = full.waiting.values().cloned().collect();
+    assert_eq!(after, before);
+    let mut open = Queue::default();
+    fill(&mut open, 2);
+    assert_eq!(run(&mut open), 1);
+    assert_eq!(open.waiting.len(), 3);
+}
+
+#[test]
 fn a_run_of_seen_siblings_costs_few_passes() {
     // The five best children are already seen and one place is left: the
     // spare room doubles with each pass, so three passes find the sixth,
