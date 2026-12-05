@@ -208,10 +208,10 @@ impl PinKind for OperatorPins {
 /// Reads and checks every package operator the desired schema names; one missing from the
 /// target in the schema of exactly one declared package is that package's placeholder
 /// (DEC-2447.12).
-pub async fn seal(
+pub(crate) async fn seal(
     conn: &mut Conn,
     schemas: &[&Schema],
-    changes: &ChangeSet,
+    changes: Option<&ChangeSet>,
 ) -> Result<Vec<ProviderPin>, DbError> {
     provider::seal_kind::<OperatorPins>(conn, schemas, changes).await
 }

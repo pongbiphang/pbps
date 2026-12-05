@@ -367,6 +367,19 @@ pub async fn seal(
     schemas: &[&Schema],
     changes: &ChangeSet,
 ) -> Result<Vec<ProviderPin>, DbError> {
+    seal_over(conn, schemas, Some(changes)).await
+}
+
+/// [`seal`] before a plan exists: the version rule waits for the plan's seal.
+pub async fn review(conn: &mut Conn, schemas: &[&Schema]) -> Result<(), DbError> {
+    seal_over(conn, schemas, None).await.map(|_| ())
+}
+
+async fn seal_over(
+    conn: &mut Conn,
+    schemas: &[&Schema],
+    changes: Option<&ChangeSet>,
+) -> Result<Vec<ProviderPin>, DbError> {
     let mut pins = provider::seal_kind::<ClassPins>(conn, schemas, changes).await?;
     pins.extend(crate::operator_pins::seal(conn, schemas, changes).await?);
     Ok(pins)
@@ -677,5 +690,246 @@ mod tests {
         let mut real = pin;
         real.planned = false;
         assert_eq!(proof(&[real], &[], &[]), Ok(()));
+    }
+
+    /// A class or an operator that stands through an update of its package must
+    /// still be a member in the manifest the rehearsal sealed after it
+    /// (DEC-2447.15).
+    #[test]
+    fn a_standing_class_or_operator_the_update_takes_out_of_its_package_is_refused() {
+        let provider = TypeProvider {
+            extension: "pg_trgm".into(),
+            version: "1.5".into(),
+            moved_to: None,
+        };
+        let standing = |kind, method: &str, name: &str| ProviderPin {
+            kind,
+            schema: "ext".into(),
+            name: name.into(),
+            method: method.into(),
+            oid: 1,
+            digest: "ab".repeat(32),
+            planned: false,
+            provider: Some(provider.clone()),
+        };
+        let definition = |version: &str| pbps_model::Extension {
+            schema: "ext".into(),
+            version: version.into(),
+        };
+        let manifest = |version: &str, members| pbps_model::ExtensionProvider {
+            definition: definition(version),
+            requires: Default::default(),
+            members,
+        };
+        let member = |class: &str, names: &[&str]| ProviderMember {
+            class: class.into(),
+            names: names.iter().map(|n| (*n).to_owned()).collect(),
+            args: Vec::new(),
+        };
+        let update = |after: Vec<ProviderMember>| pbps_model::ExtensionChangePin {
+            uid: "e_aaaaaa".parse().unwrap(),
+            name: "pg_trgm".into(),
+            from: definition("1.5"),
+            to: definition("1.6"),
+            path: vec!["1.5".into(), "1.6".into()],
+            before: manifest("1.5", Default::default()),
+            after: manifest("1.6", after.into_iter().collect()),
+            routines: Default::default(),
+        };
+        for (pin, listed) in [
+            (
+                standing(ProviderKind::Class, "gist", "gist_trgm_ops"),
+                member("operator class", &["gist", "ext", "gist_trgm_ops"]),
+            ),
+            (
+                standing(ProviderKind::Operator, "", "%"),
+                member("operator", &["ext", "%"]),
+            ),
+        ] {
+            let pins = std::slice::from_ref(&pin);
+            assert_eq!(proof(pins, &[], &[update(vec![listed.clone()])]), Ok(()));
+            let gone = proof(pins, &[], &[update(Vec::new())]).unwrap_err();
+            assert!(gone.contains("is not a member of the extension"), "{gone}");
+            // An update that also moves the package lists the member where it
+            // goes, and no longer where it stands.
+            let mut moving = pin.clone();
+            moving.provider.as_mut().unwrap().moved_to = Some("moved".into());
+            let mut there = listed.clone();
+            // Both spellings put the schema second from the end.
+            let at = there.names.len() - 2;
+            there.names[at] = "moved".into();
+            let moving = std::slice::from_ref(&moving);
+            assert_eq!(proof(moving, &[], &[update(vec![there])]), Ok(()));
+            assert!(proof(moving, &[], &[update(vec![listed])]).is_err());
+        }
+    }
+
+    /// Once the update has run its digest is not compared, so what a plan would
+    /// refuse is asked of the read itself: an operator with an overload outside
+    /// the package, and a class whose family is (DEC-2447.15).
+    #[test]
+    fn what_no_plan_would_admit_is_refused_after_an_update_though_the_pin_matches() {
+        use crate::operator_pins::OperatorPins;
+        use crate::operator_read::{self, Operator, OperatorRead};
+        use std::collections::BTreeMap;
+
+        let definition = |version: &str| pbps_model::Extension {
+            schema: "ext".into(),
+            version: version.into(),
+        };
+        let changes = ChangeSet {
+            changes: vec![pbps_model::PlannedChange::new(Change::Extension(
+                pbps_model::ExtensionChange::UpdateExtension {
+                    uid: "e_aaaaaa".parse().unwrap(),
+                    name: "alpha".into(),
+                    from: definition("1.0"),
+                    to: definition("1.1"),
+                    requires: Default::default(),
+                    releases: Default::default(),
+                },
+            ))],
+        };
+
+        let class = |version: &str, family: Option<&str>, digest: &str| {
+            ClassRead::Present(Box::new(Class {
+                wanted: Wanted {
+                    method: "btree".into(),
+                    schema: "ext".into(),
+                    name: "alpha_ops".into(),
+                },
+                oid: 1,
+                is_default: false,
+                input_type: "integer".into(),
+                extension: Some(("alpha".into(), version.into())),
+                family_extension: family.map(str::to_owned),
+                digest: digest.into(),
+            }))
+        };
+        let before = class("1.0", Some("alpha"), "a");
+        let pin = ClassPins::pin(ClassPins::present(&before).unwrap());
+        let judged = |read: ClassRead| {
+            let key = ClassPins::wanted_of(&pin);
+            provider::judge::<ClassPins>(&[&pin], &BTreeMap::from([(key, read)]), &changes)
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(judged(before.clone()), Ok(()));
+        assert_eq!(judged(class("1.1", Some("alpha"), "b")), Ok(()));
+        let detached = judged(class("1.1", None, "b")).unwrap_err();
+        assert!(
+            detached.contains("changed since planning")
+                && detached.contains("but its operator family does not"),
+            "{detached}"
+        );
+
+        let operator = |version: &str, mixed: bool, digest: &str| {
+            OperatorRead::Present(Box::new(Operator {
+                wanted: operator_read::Wanted {
+                    schema: "ext".into(),
+                    symbol: "===".into(),
+                },
+                oid: 2,
+                extension: Some(("alpha".into(), version.into())),
+                mixed,
+                digest: digest.into(),
+            }))
+        };
+        let before = operator("1.0", false, "a");
+        let pin = OperatorPins::pin(OperatorPins::present(&before).unwrap());
+        let judged = |read: OperatorRead| {
+            let key = OperatorPins::wanted_of(&pin);
+            provider::judge::<OperatorPins>(&[&pin], &BTreeMap::from([(key, read)]), &changes)
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(judged(operator("1.1", false, "b")), Ok(()));
+        let mixed = judged(operator("1.1", true, "b")).unwrap_err();
+        assert!(
+            mixed.contains("do not all belong to one extension"),
+            "{mixed}"
+        );
+    }
+
+    /// A class that stands through an update and a move was never read: its pin
+    /// is a placeholder. Once both statements have run it has no digest to be
+    /// held to, but it is held to what a plan would admit and to its package. A
+    /// placeholder this plan's update did not bring is not read at all.
+    #[test]
+    fn a_placeholder_an_update_brought_is_held_to_admission_and_its_package() {
+        use std::collections::BTreeMap;
+
+        let definition = |schema: &str, version: &str| pbps_model::Extension {
+            schema: schema.into(),
+            version: version.into(),
+        };
+        let update = |from: &str, to: &str| ChangeSet {
+            changes: vec![pbps_model::PlannedChange::new(Change::Extension(
+                pbps_model::ExtensionChange::UpdateExtension {
+                    uid: "e_aaaaaa".parse().unwrap(),
+                    name: "alpha".into(),
+                    from: definition("ext", from),
+                    to: definition("ext", to),
+                    requires: Default::default(),
+                    releases: Default::default(),
+                },
+            ))],
+        };
+        let wanted = Wanted {
+            method: "btree".into(),
+            schema: "moved".into(),
+            name: "alpha_ops".into(),
+        };
+        let pin = ClassPins::placeholder(
+            &wanted,
+            TypeProvider {
+                extension: "alpha".into(),
+                version: "1.1".into(),
+                moved_to: None,
+            },
+        );
+        let brought = update("1.0", "1.1");
+        assert!(provider::updated_placeholder(&pin, &brought).is_some());
+        // Negatives: no change (a package this plan creates or only moves), an
+        // update to another version, and a pin that was read.
+        assert!(provider::updated_placeholder(&pin, &ChangeSet::default()).is_none());
+        assert!(provider::updated_placeholder(&pin, &update("1.0", "1.2")).is_none());
+        let read = ProviderPin {
+            planned: false,
+            ..pin.clone()
+        };
+        assert!(provider::updated_placeholder(&read, &brought).is_none());
+
+        let class = |extension: Option<(&str, &str)>, family: Option<&str>| {
+            ClassRead::Present(Box::new(Class {
+                wanted: wanted.clone(),
+                oid: 7,
+                is_default: false,
+                input_type: "integer".into(),
+                extension: extension.map(|(e, v)| (e.into(), v.into())),
+                family_extension: family.map(str::to_owned),
+                digest: "anything".into(),
+            }))
+        };
+        let judged = |read: ClassRead| {
+            provider::judge::<ClassPins>(
+                &[&pin],
+                &BTreeMap::from([(wanted.clone(), read)]),
+                &brought,
+            )
+            .map_err(|e| e.to_string())
+        };
+        assert_eq!(judged(class(Some(("alpha", "1.1")), Some("alpha"))), Ok(()));
+        let detached = judged(class(Some(("alpha", "1.1")), None)).unwrap_err();
+        assert!(
+            detached.contains("`moved.alpha_ops`")
+                && detached.contains("but its operator family does not"),
+            "{detached}"
+        );
+        for gone in [
+            class(Some(("beta", "1.1")), Some("beta")),
+            class(Some(("alpha", "1.0")), Some("alpha")),
+            ClassRead::Absent,
+        ] {
+            let error = judged(gone).unwrap_err();
+            assert!(error.contains("changed since planning"), "{error}");
+        }
     }
 }

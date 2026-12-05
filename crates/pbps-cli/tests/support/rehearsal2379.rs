@@ -543,6 +543,11 @@ impl Fixture {
 
     /// `apply` of the plan file with the scratch out of reach.
     pub fn apply(&self, allow: &str) -> Output {
+        self.apply_with(allow, &[])
+    }
+
+    /// [`Self::apply`] with `extra` arguments, such as `--staged`.
+    pub fn apply_with(&self, allow: &str, extra: &[&str]) -> Output {
         let checksum = plan_checksum(&self.artifact());
         let mut cmd = Command::new(BIN);
         cmd.arg("--project")
@@ -558,6 +563,7 @@ impl Fixture {
                 "--allow",
                 allow,
             ])
+            .args(extra)
             .env(TARGET, self.target())
             .env(SCRATCH, "host=127.0.0.1 port=1 dbname=unused");
         cmd.output().unwrap()

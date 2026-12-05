@@ -63,41 +63,100 @@ impl fmt::Display for ProviderMember {
     }
 }
 
+/// Whether a name reads back as itself without quotes, keywords aside.
+fn plain(name: &str) -> bool {
+    name.chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+fn quoted(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
 impl ProviderMember {
-    /// This member as the engine names it once its package lives in schema `to`
-    /// instead of `from`: a schema part, and a type or argument rendered with
-    /// the schema in front (`ext.citext`), follow the move (DEC-2447.11). A
-    /// part that merely starts with the same letters does not.
+    /// [`relocated_spelled`](Self::relocated_spelled) where the result is only
+    /// parsed afterwards, so that how a qualified name quotes `to` is
+    /// immaterial. A keyword is left bare here, which the engine does not do:
+    /// what is compared with the engine's spelling takes the other form.
     pub fn relocated(&self, from: &str, to: &str) -> ProviderMember {
-        // As the engine renders a name inside a qualified one: quoted unless it
-        // is plain lower case.
-        let quoted = |s: &str| {
-            let plain = s
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
-                && s.chars()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
-            if plain {
-                s.to_owned()
-            } else {
-                format!("\"{}\"", s.replace('"', "\"\""))
-            }
+        let spelled = if plain(to) { to.to_owned() } else { quoted(to) };
+        self.relocated_spelled(from, to, &spelled)
+    }
+
+    /// This member as the engine names it once its package lives in schema `to`
+    /// instead of `from`: its schema part, and each type it renders with the
+    /// schema in front (`ext.citext`), follow the move (DEC-2447.11). `spelled`
+    /// is `to` as the engine writes it inside a qualified name, which only the
+    /// engine knows: it quotes a keyword.
+    ///
+    /// Which part is which goes by the member's class, never by what the part
+    /// says: a routine or a column may be named as the schema is, and a local
+    /// name may hold a dot (DEC-2447.15).
+    pub fn relocated_spelled(&self, from: &str, to: &str, spelled: &str) -> ProviderMember {
+        let class = self.class.as_str();
+        // The schema follows the access method for what belongs to one.
+        let schema_at = usize::from(matches!(
+            class,
+            "operator class"
+                | "operator family"
+                | "operator of access method"
+                | "function of access method"
+        ));
+        let rendered_names = matches!(class, "type" | "cast" | "domain constraint" | "transform");
+        let rendered_args = matches!(
+            class,
+            "function"
+                | "procedure"
+                | "aggregate"
+                | "operator"
+                | "cast"
+                | "operator of access method"
+                | "function of access method"
+        );
+        // In front of a rendered name the schema is quoted, or bare where that
+        // reads back as itself.
+        let mut fronts = vec![format!("{}.", quoted(from))];
+        if plain(from) {
+            fronts.push(format!("{from}."));
+        }
+        let rendered = |part: &String| match fronts.iter().find_map(|f| part.strip_prefix(f)) {
+            Some(rest) => format!("{spelled}.{rest}"),
+            None => part.clone(),
         };
-        let (old, new) = (quoted(from), quoted(to));
-        let moves = |part: &String| -> String {
-            if part == from || *part == old {
-                to.to_owned()
-            } else if let Some(rest) = part.strip_prefix(&format!("{old}.")) {
-                format!("{new}.{rest}")
-            } else {
-                part.clone()
-            }
-        };
+        // A schema part is followed by a name of its own, save where the member
+        // is the schema.
+        let qualified = self.names.len() > schema_at + 1 || class == "schema";
         ProviderMember {
             class: self.class.clone(),
-            names: self.names.iter().map(moves).collect(),
-            args: self.args.iter().map(moves).collect(),
+            names: self
+                .names
+                .iter()
+                .enumerate()
+                .map(|(at, part)| {
+                    if rendered_names {
+                        rendered(part)
+                    } else if qualified && at == schema_at && part == from {
+                        to.to_owned()
+                    } else {
+                        part.clone()
+                    }
+                })
+                .collect(),
+            args: self
+                .args
+                .iter()
+                .map(|arg| {
+                    if rendered_args {
+                        rendered(arg)
+                    } else {
+                        arg.clone()
+                    }
+                })
+                .collect(),
         }
     }
 

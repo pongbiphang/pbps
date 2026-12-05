@@ -1418,6 +1418,15 @@ result and that every object outside the package that depended on it is still
 there (a script that drops a member `CASCADE` takes its dependents along, which
 the engine does not refuse); any difference rolls it back and records nothing.
 
+A use that already stands (a column of the package's type, an index or exclusion
+on its class or operator) does not stop the update; a use the same plan adds does,
+also one spelled where the plan moves the package to or one of a member the
+update brings (DEC-2447.15). The standing use is held as sealed until the update
+runs, and the manifest the rehearsal read after the update must still list the
+object. After it, that object must still be one a plan would admit, and it and
+the package's pinned routines (§7) are held to being members the rehearsal
+listed, not to the content they had before.
+
 **Moving a package (DEC-2447.11).** A declaration in another schema than the
 target holds, under one identity, is one `ALTER EXTENSION name SET SCHEMA s`:
 `rename`, because the members keep their identity and only the schema they are
@@ -1446,7 +1455,7 @@ package's create, update and move come first, the type of a package the same pla
 creates is proved by its sealed manifest after the rehearsal, and a move carries
 its columns without retyping them; a default, CHECK or module that spells the old
 schema is re-planned as a text change. A retype to or from such a type, and an
-update of a package beside a use of its type, are refused by name.
+update of a package in the plan that adds a use of its type, are refused by name.
 
 **Dropping a package (DEC-2447.8, DEC-2447.9).** Removing a declaration is not a
 drop: `plan` names the package and the command, and a human runs `pbps
@@ -2710,7 +2719,8 @@ Missing, undefined and unreadable types refuse separately before DDL.
 pins, under the environment's fingerprint key, every unmanaged routine not
 held only by superusers, one digest per routine in plan format 51 (DEC-2333.1).
 A version 50 schema-set pin plan requires replanning. `apply` refuses
-a changed pin, naming each changed, added and removed routine, under the lock
+a changed pin, naming each changed, added and removed routine (what the plan's own
+package drop or update did is excepted, DEC-2448.11, DEC-2447.15), under the lock
 before pre-flight, again inside the transaction before the first statement,
 and again before recording. A staged plan is checked before and after each step; a
 mismatch found after a step committed records that step's checkpoint, then

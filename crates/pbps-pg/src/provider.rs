@@ -14,11 +14,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use pbps_db::{Conn, DbError};
+use pbps_db::{Conn, DbError, Param};
 use pbps_model::ExtensionChange;
 use pbps_model::escape::Escaped;
 use pbps_model::{
-    Change, ChangeSet, ProviderKind, ProviderMember, ProviderPin, Schema, TypePin, TypeProvider,
+    Change, ChangeSet, ExtensionChangePin, ProviderKind, ProviderMember, ProviderPin, Schema,
+    TypePin, TypeProvider,
 };
 
 use crate::pins::Within;
@@ -116,8 +117,9 @@ pub fn defer_to_package(
     })
 }
 
-/// The proof after the rehearsal for one placeholder: the package the plan
-/// creates, or moves and updates, must list that exact member among its sealed
+/// The proof after the rehearsal for one placeholder, or for a use that stands
+/// through an update: the package the plan creates, or moves and updates, must
+/// list that exact member among its sealed
 /// members (as the engine names it), so an object of the same spelling from
 /// anywhere else does not stand in for the one the order assumed (DEC-2447.12).
 /// A created package is held to its manifest, a changed one to the manifest it
@@ -186,7 +188,9 @@ pub fn proof_where(
 
 /// A provided object is usable only when the project manages its package at
 /// the version the target holds: a package nobody opted in has no proof route
-/// (DEC-2447.3, DEC-2447.12). `shown` is the object as a message names it.
+/// (DEC-2447.3, DEC-2447.12). `shown` is the object as a message names it. The
+/// desired schema, the last one, says the version; an earlier one answers only
+/// for a package the desired schema no longer declares.
 pub fn check_package(
     schemas: &[&Schema],
     extension: &str,
@@ -194,41 +198,134 @@ pub fn check_package(
     shown: &str,
     noun: Noun,
 ) -> Result<(), String> {
-    let declared = schemas.iter().find_map(|s| {
-        s.extensions
-            .iter()
-            .find(|(name, _)| name.raw() == extension)
-            .map(|(_, definition)| definition)
-    });
-    match declared {
-        None => Err(format!(
-            "the {} `{shown}` belongs to the extension `{}`, which this project does not \
-             manage; opt it in with `pbps pull --extension {}` and record it with \
-             `pbps baseline`, then plan again",
-            noun.object,
-            Escaped(extension),
-            Escaped(extension),
-        )),
-        Some(definition) if definition.version != version => Err(format!(
+    let declared = managed(schemas, extension, shown, noun)?;
+    if declared != version {
+        return Err(format!(
             "the {} `{shown}` belongs to the extension `{}` at version `{}`, and the \
              project records version `{}`; bring them together before planning",
             noun.object,
             Escaped(extension),
             Escaped(version),
-            Escaped(&definition.version),
-        )),
-        Some(_) => Ok(()),
+            Escaped(declared),
+        ));
+    }
+    Ok(())
+}
+
+/// The version the project declares for a package it manages.
+fn managed<'a>(
+    schemas: &[&'a Schema],
+    extension: &str,
+    shown: &str,
+    noun: Noun,
+) -> Result<&'a str, String> {
+    schemas
+        .iter()
+        .rev()
+        .find_map(|s| {
+            s.extensions
+                .iter()
+                .find(|(name, _)| name.raw() == extension)
+                .map(|(_, definition)| definition.version.as_str())
+        })
+        .ok_or_else(|| {
+            format!(
+                "the {} `{shown}` belongs to the extension `{}`, which this project does not \
+                 manage; opt it in with `pbps pull --extension {}` and record it with \
+                 `pbps baseline`, then plan again",
+                noun.object,
+                Escaped(extension),
+                Escaped(extension),
+            )
+        })
+}
+
+/// The version `changes` update `extension` to from `version`, when they do.
+fn updated_to<'a>(changes: &'a ChangeSet, extension: &str, version: &str) -> Option<&'a str> {
+    changes.changes.iter().find_map(|planned| {
+        let Change::Extension(ExtensionChange::UpdateExtension { name, from, to, .. }) =
+            &planned.change
+        else {
+            return None;
+        };
+        (name.raw() == extension && from.version == version && to.version != version)
+            .then_some(to.version.as_str())
+    })
+}
+
+/// Whether a use stands through this plan's update of its package: the plan
+/// does not add it, and the update starts from the version the target holds
+/// (DEC-2447.15). Such a use is held to that version until the update runs, and
+/// to what the rehearsal proved after it. `added` is whether a change of the
+/// plan names the object.
+pub fn stands_through_update(
+    changes: &ChangeSet,
+    extension: &str,
+    version: &str,
+    added: bool,
+) -> bool {
+    !added && updated_to(changes, extension, version).is_some()
+}
+
+/// The version rule for one use. A plan that updates the package from the
+/// version the target holds leaves the two versions apart because the user asked
+/// for that, so no version is compared: whether the use may be beside the update
+/// at all is [`refuse_update_beside_provided`]'s to say, which says what to do.
+/// `changes` is `None` in the review made before a plan exists, which asks only
+/// that the package is managed: the plan's seal asks again.
+pub fn check_use(
+    schemas: &[&Schema],
+    changes: Option<&ChangeSet>,
+    extension: &str,
+    version: &str,
+    shown: &str,
+    noun: Noun,
+) -> Result<(), String> {
+    if changes.is_none_or(|c| updated_to(c, extension, version).is_some()) {
+        managed(schemas, extension, shown, noun).map(|_| ())
+    } else {
+        check_package(schemas, extension, version, shown, noun)
     }
 }
 
-/// A package is not updated in the plan that uses one of its objects
+/// Whether `now` is an object read after this plan's update of the package that
+/// `sealed` names has run: the same package, at the version the update leaves.
+/// What the object does is then the update's to change, so a pin of it is no
+/// longer compared by its digest or by the package's version (DEC-2447.15).
+pub fn read_after_update(
+    sealed: Option<&TypeProvider>,
+    now: Option<&TypeProvider>,
+    changes: &ChangeSet,
+) -> bool {
+    sealed.zip(now).is_some_and(|(sealed, now)| {
+        sealed.extension == now.extension
+            && updated_to(changes, &sealed.extension, &sealed.version) == Some(&now.version)
+    })
+}
+
+/// Whether a pin is one a sealed update of its package must still list: the
+/// plan holds it from the version the update starts at (DEC-2447.15).
+pub fn updated_by(provider: Option<&TypeProvider>, changed: &[ExtensionChangePin]) -> bool {
+    provider.is_some_and(|p| {
+        changed.iter().any(|c| {
+            c.name.raw() == p.extension && c.from.version == p.version && c.to.version != p.version
+        })
+    })
+}
+
+/// A package is not updated in the plan that adds a use of one of its objects
 /// (DEC-2447.12): an update can change what the object does (measured:
-/// `hstore` 1.4 to 1.8 adds its subscript handler), the object's pin covers
-/// that, and a pin that moves inside the plan that approved it can never be
-/// checked. The update goes in its own plan, which re-reads and re-pins it.
-/// `used` answers, for a package name, the first object of it the plan uses.
+/// `hstore` 1.4 to 1.8 adds its subscript handler), and a new use would be
+/// approved over an object the plan itself changes. The update goes in its own
+/// plan. A use that only stands is not one of these (DEC-2447.15).
+/// `used` answers, for a package name, the first object of it that is held to
+/// this rule, as the message names it. `added` are the placeholders the plan adds
+/// a use of, each with its package: the target had nothing under that name to
+/// read, which is how a name where this plan moves the package reads, and a
+/// member the update brings, and each is added all the same.
 pub fn refuse_update_beside_provided(
     used: impl Fn(&str) -> Option<String>,
+    added: &[(&str, String)],
     changes: &ChangeSet,
     noun: Noun,
 ) -> Result<(), String> {
@@ -237,9 +334,15 @@ pub fn refuse_update_beside_provided(
         else {
             continue;
         };
-        if let Some(shown) = used(name.raw()) {
+        let placeholder = || {
+            added
+                .iter()
+                .find(|(extension, _)| *extension == name.raw())
+                .map(|(_, label)| label.clone())
+        };
+        if let Some(shown) = used(name.raw()).or_else(placeholder) {
             return Err(format!(
-                "this plan updates extension `{}` and also uses its {} `{shown}`; an update \
+                "this plan updates extension `{}` and also uses its {} {shown}; an update \
                  can change what the {} does, so update the package in a plan of its own first",
                 name.shown(),
                 noun.object,
@@ -357,7 +460,7 @@ fn shown<K: PinKind>(wanted: &K::Wanted) -> String {
 pub(crate) async fn seal_kind<K: PinKind>(
     conn: &mut Conn,
     schemas: &[&Schema],
-    changes: &ChangeSet,
+    changes: Option<&ChangeSet>,
 ) -> Result<Vec<ProviderPin>, DbError> {
     let uses = K::uses(schemas);
     let wanted: Vec<K::Wanted> = uses
@@ -370,6 +473,7 @@ pub(crate) async fn seal_kind<K: PinKind>(
         return Ok(Vec::new());
     }
     let declared = packages_by_schema(schemas);
+    let added = changes.map(K::named_by).unwrap_or_default();
     let reads = K::read(conn, Within::OwnTransaction, &wanted).await;
     let mut pins = Vec::new();
     let mut items = Vec::new();
@@ -387,7 +491,7 @@ pub(crate) async fn seal_kind<K: PinKind>(
             }
             let (extension, version) =
                 K::extension(item).expect("a refusal-free object has a package");
-            check_package(schemas, extension, version, &name, K::NOUN)
+            check_use(schemas, changes, extension, version, &name, K::NOUN)
                 .map_err(|why| failed(K::held_by(&uses, one, why)))?;
             items.push(item);
             pins.push(K::pin(item));
@@ -397,13 +501,36 @@ pub(crate) async fn seal_kind<K: PinKind>(
         }
     }
     K::refuse_uses(&items, &uses).map_err(failed)?;
+    let none = ChangeSet::default();
+    let changes = changes.unwrap_or(&none);
+    // The object as the refusal names it, with what holds it.
+    let label = |wanted: &K::Wanted| K::held_by(&uses, wanted, format!("`{}`", shown::<K>(wanted)));
+    let added_planned: Vec<(&str, String)> = pins
+        .iter()
+        .filter(|p| p.planned && added.contains(&K::wanted_of(p)))
+        .filter_map(|p| {
+            let package = p.provider.as_ref()?;
+            Some((package.extension.as_str(), label(&K::wanted_of(p))))
+        })
+        .collect();
     refuse_update_beside_provided(
         |extension| {
             items
                 .iter()
-                .find(|i| K::extension(i).is_some_and(|(e, _)| e == extension))
-                .map(|i| shown::<K>(K::item_wanted(i)))
+                .find(|i| {
+                    K::extension(i).is_some_and(|(e, version)| {
+                        e == extension
+                            && !stands_through_update(
+                                changes,
+                                e,
+                                version,
+                                added.contains(K::item_wanted(i)),
+                            )
+                    })
+                })
+                .map(|i| label(K::item_wanted(i)))
         },
+        &added_planned,
         changes,
         K::NOUN,
     )
@@ -417,11 +544,19 @@ pub(crate) async fn seal_kind<K: PinKind>(
 }
 
 /// A pin read again is the pin that was sealed, except that an object its package's move
-/// carried is in the schema the plan said it would be.
-pub(crate) fn same_moved(sealed: &ProviderPin, now: &ProviderPin) -> bool {
+/// carried is in the schema the plan said it would be, and that once this plan's update of
+/// the package has run the object does what the update made it do.
+pub(crate) fn same_after(sealed: &ProviderPin, now: &ProviderPin, changes: &ChangeSet) -> bool {
+    let mut now = now.clone();
+    if read_after_update(sealed.provider.as_ref(), now.provider.as_ref(), changes) {
+        now.digest.clone_from(&sealed.digest);
+        if let (Some(now), Some(sealed)) = (&mut now.provider, &sealed.provider) {
+            now.version.clone_from(&sealed.version);
+        }
+    }
     same_pin(
         sealed,
-        now,
+        &now,
         |p| {
             (
                 p.schema.clone(),
@@ -461,7 +596,12 @@ pub(crate) async fn check_kind<K: PinKind>(
             )));
         }
     }
-    let live: Vec<&ProviderPin> = ours.into_iter().filter(|p| !p.planned).collect();
+    let mut live = Vec::new();
+    for pin in ours {
+        if !pin.planned || arrived(conn, pin, changes).await? {
+            live.push(pin);
+        }
+    }
     // Where each object is now: under its own name or the name its package's move gave it; it
     // keeps its OID, so exactly one is there.
     let mut candidates = Vec::new();
@@ -476,14 +616,63 @@ pub(crate) async fn check_kind<K: PinKind>(
         .cloned()
         .zip(K::read(conn, within, &candidates).await)
         .collect();
-    judge::<K>(&live, &reads)
+    judge::<K>(&live, &reads, changes)
+}
+
+/// The package, and its version, that this plan's update brings a placeholder's
+/// object with. `None` for a pin that was read, and for a placeholder of a
+/// package this plan creates or only moves, which no update can have changed.
+pub(crate) fn updated_placeholder<'a>(
+    pin: &'a ProviderPin,
+    changes: &ChangeSet,
+) -> Option<&'a TypeProvider> {
+    let provider = pin.provider.as_ref().filter(|_| pin.planned)?;
+    changes
+        .changes
+        .iter()
+        .any(|planned| {
+            matches!(&planned.change,
+                Change::Extension(ExtensionChange::UpdateExtension { name, from, to, .. })
+                    if name.raw() == provider.extension
+                        && from.version != to.version
+                        && to.version == provider.version)
+        })
+        .then_some(provider)
+}
+
+/// Whether the statements that bring [`updated_placeholder`]'s object have run:
+/// the package stands at the version, and in the schema, the pin names. A failed
+/// read is an error, never "not yet".
+async fn arrived(conn: &mut Conn, pin: &ProviderPin, changes: &ChangeSet) -> Result<bool, DbError> {
+    let Some(provider) = updated_placeholder(pin, changes) else {
+        return Ok(false);
+    };
+    let rows = conn
+        .query_with(
+            "SELECT 1 FROM pg_catalog.pg_extension e \
+             JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace \
+             WHERE e.extname::pg_catalog.text = $1 AND e.extversion = $2 \
+             AND n.nspname::pg_catalog.text = $3",
+            &[
+                Param::Str(&provider.extension),
+                Param::Str(&provider.version),
+                Param::Str(&pin.schema),
+            ],
+        )
+        .await?;
+    Ok(!rows.is_empty())
 }
 
 /// Each live pin against what was read now: the object must be there, under its own name or the
-/// one its package's move gave it, and be the object that was sealed.
-fn judge<K: PinKind>(
+/// one its package's move gave it, still be one a plan would admit, and be the object that was
+/// sealed. Admission is asked again because a pin holds less than it asks (one overload's package
+/// of an operator's several, a class's and not its family's), and once an update has run the digest
+/// that would have shown the difference is not compared (DEC-2447.15). A placeholder that has
+/// [`arrived`] was never read, so it has no digest: it is held to admission and to its package.
+pub(crate) fn judge<K: PinKind>(
     live: &[&ProviderPin],
     reads: &BTreeMap<K::Wanted, K::Read>,
+    changes: &ChangeSet,
 ) -> Result<(), DbError> {
     for pin in live {
         let own = K::wanted_of(pin);
@@ -496,31 +685,55 @@ fn judge<K: PinKind>(
             .as_ref()
             .and_then(|m| reads.get(m).filter(|r| K::present(r).is_some()))
             .or_else(|| reads.get(&own));
-        match now.and_then(|r| K::present(r)) {
-            Some(item) if same_moved(pin, &K::pin(item)) => {}
-            _ => {
-                return Err(failed(format!(
-                    "the {} `{}.{}` changed since planning; plan again",
-                    K::NOUN.object,
-                    Escaped(&pin.schema),
-                    Escaped(&pin.name)
-                )));
+        let item = now.and_then(|r| K::present(r));
+        let refused = now
+            .zip(item)
+            .and_then(|(read, item)| K::refusal(read, K::item_wanted(item)));
+        let held = item.is_some_and(|item| {
+            if pin.planned {
+                K::extension(item).is_some_and(|(extension, version)| {
+                    pin.provider
+                        .as_ref()
+                        .is_some_and(|p| p.extension == *extension && p.version == *version)
+                })
+            } else {
+                same_after(pin, &K::pin(item), changes)
             }
+        });
+        if refused.is_none() && held {
+            continue;
         }
+        let why = refused.map_or_else(String::new, |why| format!(": {why}"));
+        return Err(failed(format!(
+            "the {} `{}.{}` changed since planning{why}; plan again",
+            K::NOUN.object,
+            Escaped(&pin.schema),
+            Escaped(&pin.name)
+        )));
     }
     Ok(())
 }
 
-/// The proof after the rehearsal for each placeholder of the kind (DEC-2447.12).
+/// The proof after the rehearsal for each placeholder of the kind (DEC-2447.12), and for each
+/// object that stands through an update of its package (DEC-2447.15).
 pub(crate) fn proof_kind<K: PinKind>(
     pins: &[ProviderPin],
     created: &[pbps_model::ExtensionPin],
     changed: &[pbps_model::ExtensionChangePin],
 ) -> Result<(), String> {
-    for pin in pins.iter().filter(|p| p.kind == K::KIND && p.planned) {
+    for pin in pins
+        .iter()
+        .filter(|p| p.kind == K::KIND && (p.planned || updated_by(p.provider.as_ref(), changed)))
+    {
+        // Where the plan leaves the object: the manifest after an update that
+        // also moves the package lists it there.
+        let mut left = pin.clone();
+        if let Some(moved) = pin.provider.as_ref().and_then(|p| p.moved_to.as_ref()) {
+            left.schema.clone_from(moved);
+        }
         proof_where(
             Standing::from(pin),
-            |m| K::is_member(pin, m),
+            |m| K::is_member(&left, m),
             K::NOUN,
             created,
             changed,
@@ -672,18 +885,110 @@ mod tests {
     }
 
     /// An update of a package whose object the plan uses is refused; an update
-    /// of another package, no update, and no use are not.
+    /// of another package, no update, and no use are not. A placeholder the plan
+    /// adds is a use as much as an object that was read.
     #[test]
     fn a_package_is_not_updated_beside_a_use_of_its_object() {
-        let uses = |extension: &str| (extension == "alpha").then(|| "ext.w".to_owned());
-        let refused = refuse_update_beside_provided(uses, &update("alpha"), KIND).unwrap_err();
+        let uses = |extension: &str| (extension == "alpha").then(|| "`ext.w`".to_owned());
+        let refused = refuse_update_beside_provided(uses, &[], &update("alpha"), KIND).unwrap_err();
         assert!(
             refused.contains("also uses its widget `ext.w`"),
             "{refused}"
         );
-        refuse_update_beside_provided(uses, &update("beta"), KIND).unwrap();
-        refuse_update_beside_provided(uses, &ChangeSet::default(), KIND).unwrap();
-        refuse_update_beside_provided(|_| None, &update("alpha"), KIND).unwrap();
+        refuse_update_beside_provided(uses, &[], &update("beta"), KIND).unwrap();
+        refuse_update_beside_provided(uses, &[], &ChangeSet::default(), KIND).unwrap();
+        refuse_update_beside_provided(|_| None, &[], &update("alpha"), KIND).unwrap();
+
+        let added = [("alpha", "`moved.w`".to_owned())];
+        let refused =
+            refuse_update_beside_provided(|_| None, &added, &update("alpha"), KIND).unwrap_err();
+        assert!(
+            refused.contains("also uses its widget `moved.w`")
+                && refused.contains("in a plan of its own first"),
+            "{refused}"
+        );
+        refuse_update_beside_provided(|_| None, &added, &update("beta"), KIND).unwrap();
+        refuse_update_beside_provided(|_| None, &added, &ChangeSet::default(), KIND).unwrap();
+    }
+
+    /// Beside its own package's update from the installed version, no version is
+    /// compared: the update rule answers for the use. Beside another package's
+    /// update, no update, or a target the update does not start from, the
+    /// versions must agree (DEC-2447.15).
+    #[test]
+    fn only_the_packages_own_update_lifts_the_version_rule() {
+        // The desired schema, last, records the version the update leaves.
+        let (base, desired) = (
+            schema_with(&[("alpha", "ext", "1.0")]),
+            schema_with(&[("alpha", "ext", "1.1")]),
+        );
+        let judged = |changes: Option<&ChangeSet>, installed: &str| {
+            check_use(
+                &[&base, &desired],
+                changes,
+                "alpha",
+                installed,
+                "ext.w",
+                KIND,
+            )
+        };
+        let plan = update("alpha");
+        judged(Some(&plan), "1.0").unwrap();
+        // Negatives: another package's update, no update, and a target at a
+        // version the update does not start from.
+        for refused in [
+            judged(Some(&update("beta")), "1.0"),
+            judged(Some(&ChangeSet::default()), "1.0"),
+            judged(Some(&plan), "0.9"),
+        ] {
+            let refused = refused.unwrap_err();
+            assert!(refused.contains("bring them together"), "{refused}");
+        }
+        // A use under a version the plan does not move is unchanged.
+        judged(Some(&update("beta")), "1.1").unwrap();
+        // The review before a plan asks only that the package is managed.
+        judged(None, "1.0").unwrap();
+        let unmanaged = check_use(&[&desired], None, "beta", "1.0", "ext.w", KIND);
+        assert!(unmanaged.unwrap_err().contains("does not manage"));
+    }
+
+    /// Only an object read at the version this plan's update of its own package
+    /// leaves is read as the update's; and only such a pin needs the member the
+    /// rehearsal sealed.
+    #[test]
+    fn an_object_is_the_updates_only_once_its_own_packages_update_has_run() {
+        let provider = |extension: &str, version: &str| TypeProvider {
+            extension: extension.into(),
+            version: version.into(),
+            moved_to: None,
+        };
+        let sealed = provider("alpha", "1.0");
+        let after = |now: &TypeProvider, changes: &ChangeSet| {
+            read_after_update(Some(&sealed), Some(now), changes)
+        };
+        assert!(after(&provider("alpha", "1.1"), &update("alpha")));
+        assert!(!after(&provider("alpha", "1.0"), &update("alpha")));
+        assert!(!after(&provider("alpha", "1.2"), &update("alpha")));
+        assert!(!after(&provider("beta", "1.1"), &update("alpha")));
+        assert!(!after(&provider("alpha", "1.1"), &update("beta")));
+        assert!(!after(&provider("alpha", "1.1"), &ChangeSet::default()));
+        assert!(!read_after_update(Some(&sealed), None, &update("alpha")));
+
+        let changed = |name: &str, to: &str| pbps_model::ExtensionChangePin {
+            uid: "e_aaaaaa".parse().unwrap(),
+            name: name.into(),
+            from: extension("ext", "1.0"),
+            to: extension("ext", to),
+            path: vec!["1.0".into(), to.into()],
+            before: manifest(&[]),
+            after: manifest(&[]),
+            routines: Default::default(),
+        };
+        assert!(updated_by(Some(&sealed), &[changed("alpha", "1.1")]));
+        assert!(!updated_by(Some(&sealed), &[changed("beta", "1.1")]));
+        // A move keeps the version, so it proves nothing by this rule.
+        assert!(!updated_by(Some(&sealed), &[changed("alpha", "1.0")]));
+        assert!(!updated_by(None, &[changed("alpha", "1.1")]));
     }
 
     /// The placeholder is proved by the sealed manifest naming the exact member
@@ -805,21 +1110,60 @@ mod tests {
         let read_of = |entries: Vec<(K::Wanted, K::Read)>| entries.into_iter().collect();
         // Unchanged is accepted; a changed digest, an absent object and an unreadable one are
         // "changed since planning".
-        judge::<K>(&[&pin], &read_of(vec![(own.clone(), present(sealed))])).unwrap();
+        let none = ChangeSet::default();
+        judge::<K>(
+            &[&pin],
+            &read_of(vec![(own.clone(), present(sealed))]),
+            &none,
+        )
+        .unwrap();
         let why = judge::<K>(
             &[&pin],
             &read_of(vec![(own.clone(), present(digest_changed))]),
+            &none,
         )
         .unwrap_err()
         .to_string();
         assert!(why.contains("changed since planning"), "{why}");
-        assert!(judge::<K>(&[&pin], &read_of(vec![(own.clone(), absent)])).is_err());
-        assert!(judge::<K>(&[&pin], &read_of(vec![])).is_err());
+        assert!(judge::<K>(&[&pin], &read_of(vec![(own.clone(), absent)]), &none).is_err());
+        assert!(judge::<K>(&[&pin], &read_of(vec![]), &none).is_err());
         // An object its package's move carried is found where the plan said, and only there.
         pin.provider.as_mut().unwrap().moved_to = Some("elsewhere".into());
         let there = K::in_schema(&own, "elsewhere");
         let reads = read_of(vec![(there, present(carried_to_other))]);
-        judge::<K>(&[&pin], &reads).unwrap();
+        judge::<K>(&[&pin], &reads, &none).unwrap();
+    }
+
+    /// Once the plan's update of its package has run, a sealed class is held to
+    /// being there, as the same object of the same package at the new version,
+    /// and no longer to its digest (DEC-2447.15).
+    #[test]
+    fn a_pin_of_an_updated_package_is_held_to_what_the_update_may_not_change() {
+        use crate::class_pins::ClassPins;
+        use crate::class_read::{Class, Wanted};
+        let class = |version: &str, digest: &str, oid: i64| Class {
+            wanted: Wanted {
+                method: "gist".into(),
+                schema: "ext".into(),
+                name: "gist_trgm_ops".into(),
+            },
+            oid,
+            is_default: false,
+            input_type: "text".into(),
+            extension: Some(("alpha".into(), version.into())),
+            family_extension: Some("alpha".into()),
+            digest: digest.into(),
+        };
+        let sealed = ClassPins::pin(&class("1.0", "d", 1));
+        let same =
+            |now: Class, changes: &ChangeSet| same_after(&sealed, &ClassPins::pin(&now), changes);
+        assert!(same(class("1.1", "new", 1), &update("alpha")));
+        // Before the update runs, and without it, the digest is held.
+        assert!(!same(class("1.0", "new", 1), &update("alpha")));
+        assert!(!same(class("1.1", "new", 1), &update("beta")));
+        assert!(!same(class("1.1", "d", 1), &ChangeSet::default()));
+        // Another object under the name is not the one sealed.
+        assert!(!same(class("1.1", "new", 2), &update("alpha")));
     }
 
     #[test]

@@ -6,6 +6,7 @@ pub mod renames;
 use std::collections::BTreeSet;
 
 use pbps_db::{Conn, DbError, Param};
+use pbps_dialect::routines::AfterUpdate;
 use pbps_model::ColumnChange;
 use pbps_model::ExtensionChange;
 use pbps_model::IndexChange;
@@ -348,7 +349,24 @@ pub async fn seal(
         .into_iter()
         .filter(|r| !managed.contains(r))
         .collect();
-    seal_references(conn, schemas, references, changes).await
+    seal_references(conn, schemas, references, Some(changes)).await
+}
+
+/// [`seal`] before a plan exists, for the review of what the types' input paths
+/// run: nothing is added or updated yet, so the version rule waits for the
+/// plan's own seal ([`provider::check_use`]).
+pub async fn review(
+    conn: &mut Conn,
+    schemas: &[&Schema],
+    trusted: &BTreeSet<pbps_model::RoleName>,
+) -> Result<Vec<TypePin>, DbError> {
+    trusted_roles(conn, trusted).await?;
+    let managed = managed_names(schemas, &ChangeSet::default());
+    let references: Vec<_> = references(schemas, &ChangeSet::default())
+        .into_iter()
+        .filter(|r| !managed.contains(r))
+        .collect();
+    seal_references(conn, schemas, references, None).await
 }
 
 /// Planning supplies both uid maps; bootstrap's single-side inventory stays separate.
@@ -363,7 +381,13 @@ pub async fn seal_sides(
     let references = external_references(base, desired, changes)
         .into_iter()
         .collect();
-    seal_references(conn, &[base.schema, desired.schema], references, changes).await
+    seal_references(
+        conn,
+        &[base.schema, desired.schema],
+        references,
+        Some(changes),
+    )
+    .await
 }
 
 /// Reads each reference. One that the target lacks, in the schema of exactly
@@ -423,7 +447,8 @@ fn declared_packages<'a>(
     provider::packages_by_schema(schemas)
 }
 
-/// The proof after the rehearsal for each placeholder pin: the package the plan
+/// The proof after the rehearsal for each placeholder pin, and for each type that
+/// stands through an update of its package (DEC-2447.15): the package the plan
 /// creates, or moves and updates, must list that exact type among its sealed
 /// members (class `type`, as the engine names it), so a type of the same
 /// spelling from anywhere else does not stand in for the one the order assumed
@@ -434,17 +459,26 @@ pub fn provider_proof(
     created: &[pbps_model::ExtensionPin],
     changed: &[pbps_model::ExtensionChangePin],
 ) -> Result<(), String> {
-    for pin in pins.iter().filter(|p| is_planned(p)) {
-        // The engine names a type as one qualified name.
-        let reference = TypeRef::new(&pin.schema, &pin.name).map_err(|e| e.to_string())?;
-        let member = pbps_model::ProviderMember {
-            class: "type".to_owned(),
-            names: vec![reference.raw().to_string()],
-            args: Vec::new(),
-        };
-        provider::proof(
+    for pin in pins
+        .iter()
+        .filter(|p| is_planned(p) || provider::updated_by(p.provider.as_ref(), changed))
+    {
+        // The engine names a type as one qualified name, in the schema the
+        // plan leaves it: the manifest after an update that also moves the
+        // package lists it there.
+        let moved = pin.provider.as_ref().and_then(|p| p.moved_to.as_deref());
+        let reference =
+            TypeRef::new(moved.unwrap_or(&pin.schema), &pin.name).map_err(|e| e.to_string())?;
+        // The parts are compared, not the spelling: the engine quotes a keyword
+        // (`"order".hstore`), which a reference does not.
+        provider::proof_where(
             Standing::from(pin),
-            &member,
+            |member| {
+                member.class == "type"
+                    && member.args.is_empty()
+                    && matches!(member.names.as_slice(),
+                        [name] if name.parse::<TypeRef>().is_ok_and(|listed| listed == reference))
+            },
             provider::TYPE,
             created,
             changed,
@@ -454,12 +488,18 @@ pub fn provider_proof(
 }
 
 /// A provided type is usable only when the project manages its package at the
-/// version the target holds (DEC-2447.3, DEC-2447.12).
-fn check_providers(schemas: &[&Schema], types: &[UserType]) -> Result<(), String> {
+/// version the target holds (DEC-2447.3, DEC-2447.12), or when it stands through
+/// the plan's update of that package (DEC-2447.15).
+fn check_providers(
+    schemas: &[&Schema],
+    types: &[UserType],
+    changes: Option<&ChangeSet>,
+) -> Result<(), String> {
     for ty in types {
         if let Some((extension, version)) = ty.provider() {
-            provider::check_package(
+            provider::check_use(
                 schemas,
+                changes,
                 extension,
                 version,
                 &ty.reference().shown().to_string(),
@@ -470,16 +510,45 @@ fn check_providers(schemas: &[&Schema], types: &[UserType]) -> Result<(), String
     Ok(())
 }
 
-/// A package is not updated in the plan that holds a column of one of its
-/// types (DEC-2447.12).
-fn refuse_update_beside_provided(types: &[UserType], changes: &ChangeSet) -> Result<(), String> {
+/// A package is not updated in the plan that adds a column of one of its types
+/// (DEC-2447.12); one that only stands does not stop the update (DEC-2447.15).
+fn refuse_update_beside_provided(
+    types: &[UserType],
+    planned: &[TypePin],
+    changes: &ChangeSet,
+) -> Result<(), String> {
+    let added = references(&[], changes);
+    let added_planned: Vec<(&str, String)> = planned
+        .iter()
+        .filter(|p| {
+            added
+                .iter()
+                .any(|r| p.schema == r.schema() && p.name == r.name())
+        })
+        .filter_map(|p| {
+            let package = p.provider.as_ref()?;
+            let label = format!("`{}.{}`", Escaped(&p.schema), Escaped(&p.name));
+            Some((package.extension.as_str(), label))
+        })
+        .collect();
     provider::refuse_update_beside_provided(
         |extension| {
             types
                 .iter()
-                .find(|t| t.provider().is_some_and(|(e, _)| e == extension))
-                .map(|t| t.reference().shown().to_string())
+                .find(|t| {
+                    t.provider().is_some_and(|(e, version)| {
+                        e == extension
+                            && !provider::stands_through_update(
+                                changes,
+                                e,
+                                version,
+                                added.contains(t.reference()),
+                            )
+                    })
+                })
+                .map(|t| format!("`{}`", t.reference().shown()))
         },
+        &added_planned,
         changes,
         provider::TYPE,
     )
@@ -497,11 +566,20 @@ fn note_moves(pins: &mut [TypePin], changes: &ChangeSet) {
 }
 
 /// A pin read again is the pin that was sealed, except that a type its package's
-/// move carried is in the schema the plan said it would be (DEC-2447.12).
-fn same_pin(sealed: &TypePin, now: &TypePin) -> bool {
+/// move carried is in the schema the plan said it would be (DEC-2447.12), and
+/// that once the plan's update of the package has run the type does what the
+/// update made it do (DEC-2447.15).
+fn same_pin(sealed: &TypePin, now: &TypePin, changes: &ChangeSet) -> bool {
+    let mut now = now.clone();
+    if provider::read_after_update(sealed.provider.as_ref(), now.provider.as_ref(), changes) {
+        now.digest.clone_from(&sealed.digest);
+        if let (Some(now), Some(sealed)) = (&mut now.provider, &sealed.provider) {
+            now.version.clone_from(&sealed.version);
+        }
+    }
     provider::same_pin(
         sealed,
-        now,
+        &now,
         |pin| {
             (
                 pin.schema.clone(),
@@ -563,12 +641,14 @@ async fn seal_references(
     conn: &mut Conn,
     schemas: &[&Schema],
     references: Vec<TypeRef>,
-    changes: &ChangeSet,
+    changes: Option<&ChangeSet>,
 ) -> Result<Vec<TypePin>, DbError> {
     let (types, planned) = read_or_defer(conn, &references, schemas).await?;
-    check_providers(schemas, &types).map_err(failed)?;
+    check_providers(schemas, &types, changes).map_err(failed)?;
+    let none = ChangeSet::default();
+    let changes = changes.unwrap_or(&none);
     refuse_retype_of_provided(&types, &planned, changes).map_err(failed)?;
-    refuse_update_beside_provided(&types, changes).map_err(failed)?;
+    refuse_update_beside_provided(&types, &planned, changes).map_err(failed)?;
     for schema in schemas {
         check_defaults(schema, &types).map_err(failed)?;
     }
@@ -699,7 +779,7 @@ pub async fn check(
         .map(pin)
         .collect();
     for (old, new) in expected.iter().copied().zip(&actual) {
-        if !same_pin(old, new) {
+        if !same_pin(old, new, changes) {
             return Err(failed(format!(
                 "the referenced type `{}.{}` changed since planning; plan again",
                 old.schema, old.name
@@ -775,20 +855,62 @@ pub async fn retired_routines(
         return Ok(gone);
     }
     let asked: Vec<i64> = gone.iter().copied().collect();
-    let still = conn
-        .query(&format!(
-            "SELECT oid::pg_catalog.int8 AS oid FROM pg_catalog.pg_proc \
-             WHERE oid = ANY({})",
-            user_types::oid_array(&asked)
-        ))
-        .await?;
-    for row in &still {
-        let oid = row
-            .try_get::<i64>("oid")?
-            .ok_or_else(|| failed("a routine's OID is NULL".to_owned()))?;
+    for oid in existing_routines(conn, &asked).await? {
         gone.remove(&oid);
     }
     Ok(gone)
+}
+
+/// [`AfterUpdate`] of `package`, or `None` while the database does not hold
+/// it at `version`: before the update has run every pin is held as sealed
+/// (DEC-2447.15). A failed read is an error.
+pub async fn updated_routines(
+    conn: &mut Conn,
+    package: &str,
+    version: &str,
+    asked: &[i64],
+) -> Result<Option<AfterUpdate>, DbError> {
+    let held = conn
+        .query_with(
+            "SELECT n.nspname::pg_catalog.text AS schema FROM pg_catalog.pg_extension e \
+             JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace \
+             WHERE e.extname::pg_catalog.text = $1 AND e.extversion = $2",
+            &[Param::Str(package), Param::Str(version)],
+        )
+        .await?;
+    let Some(held) = held.first() else {
+        return Ok(None);
+    };
+    let schema = held
+        .try_get::<&str>("schema")?
+        .ok_or_else(|| failed("a package's schema is NULL".to_owned()))?
+        .to_owned();
+    Ok(Some(AfterUpdate {
+        schema,
+        members: crate::extension_provider::member_routines(conn, package).await?,
+        existing: existing_routines(conn, asked).await?,
+    }))
+}
+
+/// Of the routines asked about, the ones the catalog still holds.
+async fn existing_routines(conn: &mut Conn, asked: &[i64]) -> Result<BTreeSet<i64>, DbError> {
+    let rows = conn
+        .query(&format!(
+            "SELECT oid::pg_catalog.int8 AS oid FROM pg_catalog.pg_proc \
+             WHERE oid = ANY({})",
+            user_types::oid_array(asked)
+        ))
+        .await?;
+    routine_oids(&rows)
+}
+
+fn routine_oids(rows: &[pbps_db::Row]) -> Result<BTreeSet<i64>, DbError> {
+    rows.iter()
+        .map(|row| {
+            row.try_get::<i64>("oid")?
+                .ok_or_else(|| failed("a routine's OID is NULL".to_owned()))
+        })
+        .collect()
 }
 
 /// The package `changes` drop whose sealed manifest lists the type `name`.
@@ -1062,6 +1184,10 @@ mod tests {
     #[test]
     fn a_provided_type_needs_its_package_managed_at_the_installed_version() {
         let types = [provided("ext.citext", "citext", "1.6")];
+        let none = ChangeSet::default();
+        let check_providers = |schemas: &[&Schema], types: &[UserType]| {
+            super::check_providers(schemas, types, Some(&none))
+        };
         check_providers(&[&schema_with(Some(("citext", "ext", "1.6")))], &types).unwrap();
         // Managed on either side of a comparison.
         let (base, desired) = (
@@ -1088,10 +1214,11 @@ mod tests {
         check_providers(&[&schema_with(None)], &[]).unwrap();
     }
 
-    /// An update of a package is refused in the plan that uses its type, and
-    /// any other update, or another package's, is not.
+    /// An update of a package is refused in the plan that adds a use of its
+    /// type; a use that only stands, another package's update and no update are
+    /// not (DEC-2447.15).
     #[test]
-    fn an_update_beside_a_use_of_the_packages_type_is_refused() {
+    fn an_update_beside_an_added_use_of_the_packages_type_is_refused() {
         let update = |name: &str| ChangeSet {
             changes: vec![pbps_model::PlannedChange::new(
                 pbps_model::Change::Extension(pbps_model::ExtensionChange::UpdateExtension {
@@ -1111,11 +1238,83 @@ mod tests {
             )],
         };
         let types = [provided("ext.citext", "citext", "1.5")];
-        let refused = refuse_update_beside_provided(&types, &update("citext")).unwrap_err();
+        let adds = |mut changes: ChangeSet| {
+            let mut table = pbps_model::Table::default();
+            table.columns.insert(
+                "c".into(),
+                pbps_model::Column::new("ext.citext".parse().unwrap()),
+            );
+            changes
+                .changes
+                .push(pbps_model::PlannedChange::new(pbps_model::Change::Table(
+                    pbps_model::TableChange::CreateTable {
+                        uid: "t_aaaaaa".parse().unwrap(),
+                        name: "app.added".parse().unwrap(),
+                        table: Box::new(table),
+                        beside_default: None,
+                        moves_at_most: None,
+                    },
+                )));
+            changes
+        };
+        let refused =
+            refuse_update_beside_provided(&types, &[], &adds(update("citext"))).unwrap_err();
         assert!(refused.contains("plan of its own"), "{refused}");
-        refuse_update_beside_provided(&types, &update("hstore")).unwrap();
-        refuse_update_beside_provided(&[], &update("citext")).unwrap();
-        refuse_update_beside_provided(&types, &ChangeSet::default()).unwrap();
+        refuse_update_beside_provided(&types, &[], &adds(update("hstore"))).unwrap();
+        // Standing, so not refused.
+        refuse_update_beside_provided(&types, &[], &update("citext")).unwrap();
+        refuse_update_beside_provided(&[], &[], &update("citext")).unwrap();
+        refuse_update_beside_provided(&types, &[], &ChangeSet::default()).unwrap();
+
+        // The same column where the target holds no such type yet: a
+        // placeholder, added all the same. One no change names only stands.
+        let planned = [TypePin {
+            schema: "ext".into(),
+            name: "citext".into(),
+            oid: 0,
+            kind: PLANNED.to_owned(),
+            digest: String::new(),
+            provider: Some(TypeProvider {
+                extension: "citext".into(),
+                version: "1.6".into(),
+                moved_to: None,
+            }),
+        }];
+        let refused =
+            refuse_update_beside_provided(&[], &planned, &adds(update("citext"))).unwrap_err();
+        assert!(
+            refused.contains("`ext.citext`") && refused.contains("plan of its own"),
+            "{refused}"
+        );
+        refuse_update_beside_provided(&[], &planned, &update("citext")).unwrap();
+        refuse_update_beside_provided(&[], &planned, &adds(update("hstore"))).unwrap();
+    }
+
+    /// The version rule for a type under a package the plan updates: the use
+    /// that stands is held to the version the target holds (DEC-2447.15).
+    #[test]
+    fn a_standing_type_is_held_to_the_version_its_update_starts_from() {
+        let types = [provided("ext.citext", "citext", "1.5")];
+        let desired = schema_with(Some(("citext", "ext", "1.6")));
+        let from = pbps_model::Extension {
+            schema: "ext".into(),
+            version: "1.5".into(),
+        };
+        let plan = ChangeSet {
+            changes: vec![pbps_model::PlannedChange::new(
+                pbps_model::Change::Extension(pbps_model::ExtensionChange::UpdateExtension {
+                    uid: "e_aaaaaa".parse().unwrap(),
+                    name: "citext".into(),
+                    from,
+                    to: desired.extensions["citext"].clone(),
+                    requires: Default::default(),
+                    releases: Default::default(),
+                }),
+            )],
+        };
+        check_providers(&[&desired], &types, Some(&plan)).unwrap();
+        check_providers(&[&desired], &types, None).unwrap();
+        assert!(check_providers(&[&desired], &types, Some(&ChangeSet::default())).is_err());
     }
 
     /// A type a package provides is a possible prerequisite of a replay only
@@ -1202,6 +1401,7 @@ mod tests {
                 ("function", "ext.latitude"),
             ]),
             outside: Default::default(),
+            routines: Default::default(),
         }];
         let plan = dropping("earthdistance");
         for held in ["ext.earth", "ext.\"order\""] {
@@ -1285,11 +1485,56 @@ mod tests {
             path: Vec::new(),
             before: manifest(&[("type", "ext.citext")]),
             after: manifest(&[("type", "moved.citext")]),
+            routines: Default::default(),
         };
         provider_proof(&moved, &[], std::slice::from_ref(&change)).unwrap();
         assert!(provider_proof(&pins, &[], std::slice::from_ref(&change)).is_err());
         // A pin that is not a placeholder is not this check's.
         provider_proof(&[pin_of("ext", "citext", Some(("citext", None)))], &[], &[]).unwrap();
+    }
+
+    /// A type that stands through an update of its package must still be a
+    /// member in the manifest the rehearsal sealed after it: its digest is not
+    /// compared once the update has run (DEC-2447.15).
+    #[test]
+    fn a_standing_type_the_update_takes_out_of_its_package_is_refused() {
+        let pins = [pin_of("ext", "citext", Some(("citext", None)))];
+        let update = |to: &str, after: &[(&str, &str)]| pbps_model::ExtensionChangePin {
+            uid: "e_aaaaaa".parse().unwrap(),
+            name: "citext".into(),
+            from: pbps_model::Extension {
+                schema: "ext".into(),
+                version: "1.6".into(),
+            },
+            to: pbps_model::Extension {
+                schema: "ext".into(),
+                version: to.into(),
+            },
+            path: vec!["1.6".into(), to.into()],
+            before: manifest(&[("type", "ext.citext")]),
+            after: manifest(after),
+            routines: Default::default(),
+        };
+        provider_proof(&pins, &[], &[update("1.7", &[("type", "ext.citext")])]).unwrap();
+        let gone = provider_proof(&pins, &[], &[update("1.7", &[])]).unwrap_err();
+        assert!(gone.contains("not a member"), "{gone}");
+        // Negative: a change that keeps the version is not this rule's.
+        provider_proof(&pins, &[], &[update("1.6", &[])]).unwrap();
+        // An update that also moves the package lists the type where it goes.
+        let moved = [pin_of("ext", "citext", Some(("citext", Some("moved"))))];
+        provider_proof(&moved, &[], &[update("1.7", &[("type", "moved.citext")])]).unwrap();
+        // The engine quotes a keyword schema, which a reference does not.
+        let keyword = [pin_of("order", "citext", Some(("citext", None)))];
+        for listed in ["\"order\".citext", "order.citext"] {
+            provider_proof(&keyword, &[], &[update("1.7", &[("type", listed)])]).unwrap();
+        }
+        for other in ["\"Order\".citext", "order.\"Citext\"", "\"order.citext\""] {
+            assert!(
+                provider_proof(&keyword, &[], &[update("1.7", &[("type", other)])]).is_err(),
+                "{other}"
+            );
+        }
+        assert!(provider_proof(&moved, &[], &[update("1.7", &[("type", "ext.citext")])]).is_err());
     }
 
     /// A type pin read again is the pin sealed, except that a type its
@@ -1301,32 +1546,37 @@ mod tests {
         // Before the move, and after it.
         assert!(same_pin(
             &sealed,
-            &pin_of("ext", "citext", Some(("citext", None)))
+            &pin_of("ext", "citext", Some(("citext", None))),
+            &ChangeSet::default()
         ));
         assert!(same_pin(
             &sealed,
-            &pin_of("moved", "citext", Some(("citext", None)))
+            &pin_of("moved", "citext", Some(("citext", None))),
+            &ChangeSet::default()
         ));
         // Negative: another schema, a changed digest or OID, another package, a
         // pin that names no move.
         assert!(!same_pin(
             &sealed,
-            &pin_of("other", "citext", Some(("citext", None)))
+            &pin_of("other", "citext", Some(("citext", None))),
+            &ChangeSet::default()
         ));
         let mut digest = pin_of("moved", "citext", Some(("citext", None)));
         digest.digest = "cd".repeat(32);
-        assert!(!same_pin(&sealed, &digest));
+        assert!(!same_pin(&sealed, &digest, &ChangeSet::default()));
         let mut oid = pin_of("moved", "citext", Some(("citext", None)));
         oid.oid += 1;
-        assert!(!same_pin(&sealed, &oid));
+        assert!(!same_pin(&sealed, &oid, &ChangeSet::default()));
         assert!(!same_pin(
             &sealed,
-            &pin_of("moved", "citext", Some(("hstore", None)))
+            &pin_of("moved", "citext", Some(("hstore", None))),
+            &ChangeSet::default()
         ));
         let stays = pin_of("ext", "citext", Some(("citext", None)));
         assert!(!same_pin(
             &stays,
-            &pin_of("moved", "citext", Some(("citext", None)))
+            &pin_of("moved", "citext", Some(("citext", None))),
+            &ChangeSet::default()
         ));
     }
 

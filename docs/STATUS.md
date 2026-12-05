@@ -22,8 +22,8 @@ exact package metadata before DDL. Installed extension members remain excluded; 
 advisories. An index or exclusion key may name a managed package's operator
 class, and an exclusion its operator (#2447 PR F and #2448; DEC-2447.14,
 DEC-2448.10). A package's functions in a default or CHECK are admitted by the one
-admission predicate (DEC-2563.2). Updating a package that a declaration already
-uses is still refused (#2447).
+admission predicate (DEC-2563.2). A package is updated beside a use that already
+stands, not beside one the same plan adds (DEC-2447.15).
 
 
 Preview `plan --dev` shares the resolver's SQL Server server/Docker acquisition
@@ -550,7 +550,7 @@ How each kind is handled today:
 <!-- generated:postgres-planned -->
 | Kind | Today | Tracking |
 |---|---|---|
-| Extensions, as declared and versioned objects (declared, pulled, created, updated, moved and dropped, #2447; a package's types, operator classes and operators held where a declaration uses them, DEC-2447.12, DEC-2447.14; updating a package that a declaration already uses is still refused) | partly held | #2447; census [#2444](https://github.com/pongbiphang/pbps/issues/2444) |
+| Extensions, as declared and versioned objects (declared, pulled, created, updated, moved and dropped, #2447; a package's types, operator classes and operators held where a declaration uses them, DEC-2447.12, DEC-2447.14; updated beside a use that already stands, DEC-2447.15) | partly held | #2447; census [#2444](https://github.com/pongbiphang/pbps/issues/2444) |
 | `gist` indexes (held, DEC-2448.2) and `EXCLUDE` constraints (read, declare, add, drop, replace and retire held, DEC-2448.3, DEC-2448.4; teardown and restoration across rebuilds held, DEC-2448.5; a partitioned parent's on PostgreSQL 18 held, DEC-2448.6; a partition's own, and the detach and rebuild of a tree that holds a parent's, held, DEC-2448.7; a package's operator class and operator held, a default class of its written by name under `gist` and `gin`, DEC-2447.14, DEC-2448.10). Not held: a column of a native range or geometric type; an engine class other than the default or `inet_ops`; a collation on an expression key. `validate` names the class to write only for the packages in its default-class table | partly held | #2448 |
 | Standalone sequences (read, declared and pulled, DEC-2721.1; their current value is never schema; create, drop, alter and rename next) | partly held | #2721 |
 | Text search configurations and dictionaries (a user's, over the built-in parser and templates, are held and pulled, DEC-2728.1; create and drop planned, DEC-2728.2; mappings and options altered in place when nothing stale stands on them, DEC-2728.3; renamed in place within its schema, DEC-2728.5) | partly held | #2728 |
