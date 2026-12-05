@@ -2854,3 +2854,24 @@ Pinned by `an_expansion_keeps_what_a_sorted_list_would_and_holds_no_more_than_it
 - **The opener as a gap's end.** When the remover that opens a gap also makes the object again, it was offered as the gap's end. The builder then dropped both of the gap's edges. The replay still refuses a step that runs while the object is present, so no wrong order was accepted, but a settlement was spent. The step that currently opens the gap is no longer offered as its end; once another remover opens it, that step may end it.
 
 Pinned by `a_candidate_that_did_not_settle_is_offered_no_reader_choice` and `the_step_that_opens_a_gap_is_never_offered_as_its_end`.
+
+<a id="dec-2993-14"></a>
+
+**DEC-2993.14. PostgreSQL states exact lifetimes only for generated expressions it can prove, and leaves the rest to the existing reader (#2993 slice 3 PR 1b).** DEC-2993.13 landed the core with no producer. PostgreSQL's generated columns are the first: `engine_effects::expressions` states their lifetime facts, and the dialect's `opening_bindings` reads which inputs each opening expression holds.
+
+An expression is proved only when it is plain arithmetic over names and integers: parentheses, `+ - * / %`, bare or quoted names of columns on its own table that have a recorded owner and are not generated themselves. Anything else (a call, a cast, a literal, a comment, a decimal, a qualified name, an unterminated quoted name, a partition child's inherited column) proves nothing.
+
+- **Proved.** A step that installs the expression starts its definition and binds it to each input's shape, the opening shape when the input keeps its type and collation, else the new one. Outside a `CREATE TABLE` it also requires the input to hold its name. A step that changes or drops the expression ends the opening definition; a drop or a retype of a column ends its shape. The opening read observes each proved opening expression with its bindings.
+- **Not proved.** No binding is stated, and the opening read leaves the consumer out. Absent there is not unread (DEC-2993.13): it blocks no retirement, and the ordering the ranks and the generated-input releases already give stands for it, as before this change.
+- **Address-qualified owners** (the explicit intermediate inputs of DEC-2298.9) get no facts, so a rebuild expansion keeps its current ordering and never meets the core's "no repair stage" limit through this producer.
+- **Evidence a caller supplies wins** over the baseline model, so a rehearsal or a recorded plan is judged by the read it was proved against.
+
+To tell these forms apart, the shared code tokenizer now returns closing parentheses, integers and arithmetic operators as their own tokens, and returns an unterminated quoted name as `Other`. The other scans look only for names, dots and opening parentheses, so the first three change nothing for them; the last affects only text the engine would refuse to parse.
+
+Rejected:
+
+- Proving through calls and casts by resolving their signatures. It needs the function and cast catalog this producer does not read; those expressions keep the existing reader, which orders them already.
+- Reading an unproved consumer as `Unqueried`. With no scope it would block the retirement of every opening version (DEC-2993.13), and refuse valid plans the existing ordering handles.
+- Reading the opening bindings from the live catalog. The model holds the declared text, and the core reads one evidence per run; a catalog read stays a later producer's choice.
+
+Pinned by `the_generated_placeholder_leaves_final_to_set_expression`, `a_proved_expression_change_rebinds_its_input_and_the_opening_read_names_it`, `an_expression_the_producer_cannot_prove_states_no_binding_and_is_not_read`, `only_operands_of_complete_local_expressions_are_proved` and `a_partition_column_without_a_recorded_owner_cannot_supply_an_input`.
