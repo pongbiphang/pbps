@@ -31,10 +31,12 @@ struct Candidate {
     /// change, however many requirements it holds.
     pins: BTreeMap<usize, usize>,
     /// For a reader the builder leaves unordered, by its place in the list,
-    /// the creator it follows and the remover it precedes (#3316).
-    readers: BTreeMap<usize, (usize, Option<usize>)>,
-    /// For a release gap's pin group, by the place of its first, the creator
-    /// that ends the gap (#3316).
+    /// the creator it follows, if any, and the remover it precedes, if any;
+    /// never neither (#3316). With no creator it reads what stood before.
+    readers: BTreeMap<usize, (Option<usize>, Option<usize>)>,
+    /// For a release gap, by its pin's place in the list, the creator that
+    /// ends the gap (#3316). Kept apart from the remover groups, so that an
+    /// `Absent` and a gap on one object still change their remover together.
     ends: BTreeMap<usize, usize>,
 }
 
@@ -111,14 +113,7 @@ impl<'a> Relaxation<'a> {
             .iter()
             .enumerate()
             .map(|(at, pin)| {
-                let choices = (
-                    pin.step,
-                    &pin.key,
-                    pin.original,
-                    pin.lowest,
-                    &pin.eligible,
-                    &pin.successors,
-                );
+                let choices = (pin.step, &pin.key, pin.original, pin.lowest, &pin.eligible);
                 *first.entry(choices).or_insert(at)
             })
             .collect();
@@ -233,7 +228,7 @@ impl<'a> Relaxation<'a> {
             .iter()
             .enumerate()
             .filter_map(|(at, pin)| {
-                let end = candidate.ends.get(&self.leader[at])?;
+                let end = candidate.ends.get(&at)?;
                 Some(((pin.step, pin.number), *end))
             })
             .collect();
@@ -341,12 +336,20 @@ impl<'a> Relaxation<'a> {
         }
         for (at, reader) in self.items.readers.iter().enumerate() {
             let now = candidate.readers.get(&at).copied();
-            for &creator in &reader.creators {
+            let creators = std::iter::once(None).chain(reader.creators.iter().map(|&c| Some(c)));
+            for creator in creators {
                 let removers = reader.removers.iter().map(|&r| Some(r));
                 for remover in std::iter::once(None).chain(removers) {
-                    if now != Some((creator, remover)) {
+                    if (creator, remover) != (None, None) && now != Some((creator, remover)) {
+                        // Ordered by the edge it adds first, as every change.
+                        let ids = match (creator, remover) {
+                            (Some(creator), _) => (id(creator), id(reader.step)),
+                            (None, remover) => {
+                                (id(reader.step), id(remover.unwrap_or(reader.step)))
+                            }
+                        };
                         out.push((
-                            (id(creator), id(reader.step)),
+                            ids,
                             Change::Reader {
                                 reader: at,
                                 creator,
@@ -359,7 +362,7 @@ impl<'a> Relaxation<'a> {
         }
         for (at, pin) in self.items.pins.iter().enumerate() {
             // One successor is what the builder already gives.
-            if self.leader[at] != at || pin.successors.len() < 2 {
+            if pin.successors.len() < 2 {
                 continue;
             }
             let now = candidate.ends.get(&at).copied();
@@ -386,10 +389,10 @@ enum Change {
     /// A reader follows `creator` and precedes `remover`.
     Reader {
         reader: usize,
-        creator: usize,
+        creator: Option<usize>,
         remover: Option<usize>,
     },
-    /// The release gap of the pin group led by `pin` ends at `end`.
+    /// The release gap of the pin at `pin` ends at `end`.
     End { pin: usize, end: usize },
 }
 

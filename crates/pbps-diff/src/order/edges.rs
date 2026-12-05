@@ -565,8 +565,10 @@ pub(super) struct Choices {
     /// remover, since any of them may now run first.
     pub(super) reordered: BTreeSet<ObjectKey>,
     /// For an `Exists` the builder leaves unordered, the creator it follows
-    /// and the remover, if any, it precedes (#3316).
-    pub(super) between: BTreeMap<(usize, usize), (usize, Option<usize>)>,
+    /// and the remover it precedes, each if any (#3316). With no creator it
+    /// reads the instance that stood before, and the replay judges whether
+    /// one did.
+    pub(super) between: BTreeMap<(usize, usize), (Option<usize>, Option<usize>)>,
     /// For a release gap, the one creator it precedes in place of every
     /// creator (#3316).
     pub(super) ends: BTreeMap<(usize, usize), usize>,
@@ -681,7 +683,9 @@ pub(super) fn graph_indexed(
                         (true, true) => match between {
                             // The instance a candidate chose to read.
                             Some((creator, remover)) => {
-                                edge(creator, b, Source::Effect, Because::Creates(key.clone()));
+                                if let Some(creator) = creator {
+                                    edge(creator, b, Source::Effect, Because::Creates(key.clone()));
+                                }
                                 if let Some(remover) = remover {
                                     edge(b, remover, Source::Effect, Because::Removes(key.clone()));
                                 }

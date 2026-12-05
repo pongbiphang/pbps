@@ -1242,3 +1242,94 @@ fn a_release_gap_ends_at_a_creator_after_its_remover() {
     // With `b` the only creator, the gap has nothing to end at.
     finish(&stated(steps(false)), &["a", "b", "c"]).expect_err("no step remakes the object");
 }
+
+#[test]
+fn an_unordered_reader_may_read_the_instance_that_stood_before() {
+    // `a` drops the opening `app.input`, `c` makes it again and `r` needs it.
+    // All three write `app.left` in that order, and a leg puts `r` before
+    // `c`: `r` must read the opening instance, so only `r, a, c` runs. No
+    // creator answers `r`, so its choice is the remover it precedes (review
+    // round 1 of #3330).
+    let left = module("app.left");
+    let input = module("app.input");
+    let made = version(&module("app.provider"), Incarnation::Final);
+    let steps = |leg: bool| {
+        let mut a = writes(&left, [names(&left), names(&input)]);
+        a.removes
+            .push(Resource::Object(input.clone(), Incarnation::Base));
+        let mut c = writes(&left, []);
+        c.creates
+            .push(Resource::Object(input.clone(), Incarnation::Final));
+        let mut r = writes(&left, []);
+        r.requires.push(Requirement::Exists(input.clone()));
+        if leg {
+            c.lifetimes.push(Lifetime::Needs(made.clone()));
+            r.lifetimes.push(Lifetime::Starts(made.clone()));
+        }
+        vec![("a", a), ("c", c), ("r", r)]
+    };
+    let given = ["a", "c", "r"];
+    assert_eq!(
+        finish(&stated(steps(true)), &given).unwrap(),
+        views(&["r", "a", "c"])
+    );
+    // Without the leg the ids stand: `r` reads the new instance.
+    assert_eq!(
+        finish(&stated(steps(false)), &given).unwrap(),
+        views(&given)
+    );
+}
+
+#[test]
+fn an_absence_and_a_gap_on_one_object_change_their_remover_together() {
+    // `x` needs `app.input` absent and released; `a` and `b` remove it and
+    // `d` makes it again. Both requirements have the same removers, so they
+    // are one remover group, whatever creators end the gap (review round 1
+    // of #3330). A second creator `e` gives the gap an end to choose, and
+    // that choice is the gap's alone.
+    let input = module("app.input");
+    let object = || Resource::Object(input.clone(), Incarnation::Base);
+    let made = || Resource::Object(input.clone(), Incarnation::Final);
+    let operations = Operations::of_plan(
+        &views(&["a", "b", "x", "d", "e"]).changes,
+        ModuleEdits::InPlace,
+    );
+    let fixed = Schedule::new(5);
+    let (baseline, modules, legs) = (Baseline::default(), ModuleDeps::new(), BTreeSet::new());
+    let creator = || Effects {
+        creates: vec![made()],
+        ..Default::default()
+    };
+    let mut x = stating([names(&input)]);
+    x.requires.push(Requirement::Absent(input.clone()));
+    x.requires.push(Requirement::ReleaseGap(input.clone()));
+    let remover = || Effects {
+        removes: vec![object()],
+        ..Default::default()
+    };
+    let effects = [remover(), remover(), x, creator(), creator()];
+    let relaxation = relaxation(
+        &fixed,
+        BTreeSet::new(),
+        &legs,
+        &operations,
+        &effects,
+        &baseline,
+        &modules,
+    );
+    let pins = &relaxation.items.pins;
+    assert_eq!(pins.len(), 2, "{pins:?}");
+    assert_eq!(relaxation.leader, [0, 0]);
+    assert!(pins[0].successors.is_empty());
+    assert_eq!(pins[1].successors, [3, 4]);
+    // The gap's end is offered once, keyed by its own pin.
+    let ends: Vec<_> = relaxation
+        .children(&Candidate::default(), &BTreeSet::new())
+        .into_iter()
+        .filter_map(|change| match change {
+            Change::End { pin, end } => Some((pin, end)),
+            Change::Writers { .. } | Change::Remover { .. } | Change::Reader { .. } => None,
+        })
+        .collect();
+    assert_eq!(ends, [(1, 3), (1, 4)]);
+}
