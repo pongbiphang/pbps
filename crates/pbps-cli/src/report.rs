@@ -433,6 +433,37 @@ fn batch_flags(blocker: &Blocker, fixed: &mut Vec<String>, choices: &mut Vec<Str
 
 #[cfg(test)]
 mod batch_tests {
+    /// A comment's line says which kind of part it is on, and a primary key has no name to
+    /// say (#2729). Negative: no two kinds under one name read alike.
+    #[test]
+    fn a_constraint_comment_is_named_by_its_kind() {
+        use pbps_model::{CommentTarget, CommentedConstraint as Constraint};
+        let said = |constraint| {
+            super::comment_subject(&CommentTarget::Constraint {
+                uid: "t_000000".parse().unwrap(),
+                table: "app.t".parse().unwrap(),
+                constraint,
+            })
+        };
+        let n = || "n".into();
+        assert_eq!(
+            [
+                said(Constraint::PrimaryKey { name: Some(n()) }),
+                said(Constraint::Unique { name: n() }),
+                said(Constraint::ForeignKey { name: n() }),
+                said(Constraint::Check { name: n() }),
+                said(Constraint::Exclusion { name: n() }),
+            ],
+            [
+                "primary key comment",
+                "unique constraint n comment",
+                "foreign key n comment",
+                "check n comment",
+                "exclusion constraint n comment",
+            ]
+        );
+    }
+
     use super::*;
     use pbps_model::ModuleChange;
 
@@ -1751,11 +1782,20 @@ fn server_files_note(definition: &pbps_model::SearchObject) -> String {
 
 /// What a comment change is on, under the table the line is listed for.
 fn comment_subject(target: &pbps_model::CommentTarget) -> String {
-    use pbps_model::CommentTarget;
+    use pbps_model::{CommentTarget, CommentedConstraint};
+    let named =
+        |kind: &str, name: &pbps_model::ObjectLocalName| format!("{kind} {} comment", name.shown());
     match target {
         CommentTarget::Table { .. } => "comment".to_owned(),
         CommentTarget::Column { column, .. } => format!("{} comment", column.name.shown()),
-        CommentTarget::Index { name, .. } => format!("index {} comment", name.shown()),
+        CommentTarget::Index { name, .. } => named("index", name),
+        CommentTarget::Constraint { constraint, .. } => match constraint {
+            CommentedConstraint::PrimaryKey { .. } => "primary key comment".to_owned(),
+            CommentedConstraint::Unique { name } => named("unique constraint", name),
+            CommentedConstraint::ForeignKey { name } => named("foreign key", name),
+            CommentedConstraint::Check { name } => named("check", name),
+            CommentedConstraint::Exclusion { name } => named("exclusion constraint", name),
+        },
     }
 }
 

@@ -49,6 +49,7 @@ macro_rules! session_owned_cte {
 
 mod census;
 mod properties;
+pub(crate) use properties::comment_notice;
 
 use pbps_model::ValueSource;
 use std::collections::{BTreeMap, BTreeSet};
@@ -1507,15 +1508,23 @@ const DESCRIPTIONS: &str = "SELECT d.objoid::int8 AS table_oid, d.objsubid::int4
       WHERE d.classoid = 'pg_catalog.pg_class'::regclass";
 
 /// The comments of the held tables' parts (#2729), one arm per kind of part, tagged by
-/// `kind`: `i` is an index. The index behind a key or exclusion constraint is not a declared
-/// index, and the assembly gives its comment to nothing.
+/// `kind`: `i` is an index, and a table constraint's is its `contype`. A constraint's comment
+/// is its own, not its backing index's: that index is not a declared one, and the assembly
+/// gives its comment to nothing, as it does a clone's, which no table declares.
 const OBJECT_DESCRIPTIONS: &str = "SELECT 'i'::text AS kind, i.indrelid::int8 AS table_oid,
             c.relname::text AS name, d.description::text AS description
        FROM pg_catalog.pg_description d
        JOIN pg_catalog.pg_index i ON i.indexrelid = d.objoid
        JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid
        JOIN pbps_read_tables t ON t.oid = i.indrelid::int8
-      WHERE d.classoid = 'pg_catalog.pg_class'::regclass AND d.objsubid = 0";
+      WHERE d.classoid = 'pg_catalog.pg_class'::regclass AND d.objsubid = 0
+     UNION ALL
+     SELECT k.contype::text, k.conrelid::int8, k.conname::text, d.description::text
+       FROM pg_catalog.pg_description d
+       JOIN pg_catalog.pg_constraint k ON k.oid = d.objoid
+       JOIN pbps_read_tables t ON t.oid = k.conrelid::int8
+      WHERE d.classoid = 'pg_catalog.pg_constraint'::regclass
+        AND k.contype IN ('p', 'u', 'f', 'c', 'x')";
 
 /// Direct catalog access is deliberate: pg_policies can still answer after
 /// pg_policy SELECT was revoked. An unreadable part must fail the whole batch.
@@ -1730,14 +1739,16 @@ fn decode_batch(batch: &CatalogBatch) -> Result<CatalogRead, DbError> {
     }
 
     let mut notices = census::notices(batch.get("census").ok_or_else(|| missing("census"))?)?;
-    notices.objects.extend(properties::notices(
+    let properties = properties::notices(
         batch
             .get("unheld_properties")
             .ok_or_else(|| missing("unheld_properties"))?,
-    )?);
+    )?;
+    notices.objects.extend(properties.notices);
     notices.objects.sort();
     let mut raw = RawCatalog {
         catalog_notices: notices.objects,
+        constraint_comments: properties.constraint_comments,
         extension_notices: notices.extensions,
         ..RawCatalog::default()
     };

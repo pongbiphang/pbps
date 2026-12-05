@@ -6,6 +6,7 @@
 //! or clusters a table, `pbps` never resets these on an existing database,
 //! and refusing such a table would block adoption for a property nothing
 //! here would change.
+use crate::introspect::RawConstraintComment;
 use pbps_db::DbError;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -87,8 +88,14 @@ pub(super) const QUERY: &str = concat!(
       FROM pg_catalog.pg_seclabel l
      WHERE l.objoid >= 16384
 )
-SELECT f.kind, i.type, i.identity, f.detail
+SELECT f.kind, i.type, i.identity, f.detail,
+       k.conrelid::int8 AS table_oid, k.contype::text AS part_kind, k.conname::text AS part_name
   FROM found f CROSS JOIN LATERAL pg_catalog.pg_identify_object(f.classid, f.objid, f.objsubid) i
+  -- Which of these comments the pull holds is the assembly's to say (#3305): a table
+  -- constraint's row carries what it knows the constraint by. A domain's has no table.
+  LEFT JOIN pg_catalog.pg_constraint k
+    ON f.kind = 'comment' AND f.classid = 'pg_catalog.pg_constraint'::regclass
+   AND k.oid = f.objid AND k.conrelid <> 0
  WHERE NOT EXISTS (SELECT 1 FROM extension_members e WHERE e.classid = f.classid AND e.objid = f.objid)
    AND NOT EXISTS (SELECT 1 FROM session_owned s WHERE s.classid = f.classid AND s.objid = f.objid)
    AND NOT (f.classid = 'pg_catalog.pg_class'::regclass AND f.kind IN ('comment', 'security label')
@@ -117,11 +124,49 @@ SELECT f.kind, i.type, i.identity, f.detail
 /// How many examples a grouped notice names before it counts the rest.
 const EXAMPLES: usize = 3;
 
+/// What [`QUERY`] found: the notices, and the table constraints' comments, which are
+/// notices only where the assembly holds none of them.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Found {
+    pub(super) notices: Vec<String>,
+    pub(super) constraint_comments: Vec<RawConstraintComment>,
+}
+
+/// The notice for the comments on `ty` that the pull does not hold. `None` for none.
+pub(crate) fn comment_notice(ty: &str, identities: Vec<String>) -> Option<String> {
+    (!identities.is_empty()).then(|| grouped_notice("comment", ty, identities))
+}
+
+fn grouped_notice(kind: &str, ty: &str, mut identities: Vec<String>) -> String {
+    identities.sort();
+    identities.dedup();
+    let shown: Vec<_> = identities
+        .iter()
+        .take(EXAMPLES)
+        .map(|i| format!("`{}`", pbps_model::escape::Escaped(i)))
+        .collect();
+    let more = match identities.len().saturating_sub(EXAMPLES) {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    let issue = if kind == "comment" {
+        "; they are not written back (#2729)"
+    } else {
+        ""
+    };
+    format!(
+        "{} {kind}(s) on {ty}: {}{more} are not held by this model{issue}",
+        identities.len(),
+        shown.join(", "),
+    )
+}
+
 /// The notices for the rows [`QUERY`] returned: one per object for a property
 /// of an object, one per object type for comments and security labels (a
 /// documented database has thousands, and a line each would bury the rest).
-pub(super) fn notices(rows: &[Value]) -> Result<Vec<String>, DbError> {
+pub(super) fn notices(rows: &[Value]) -> Result<Found, DbError> {
     let mut out = Vec::new();
+    let mut constraint_comments = Vec::new();
     let mut grouped: BTreeMap<(&'static str, String), Vec<String>> = BTreeMap::new();
     for row in rows {
         // Every field is decoded for every row: an unreadable row is never an
@@ -129,6 +174,9 @@ pub(super) fn notices(rows: &[Value]) -> Result<Vec<String>, DbError> {
         let kind = super::text(row, "kind")?;
         let ty = super::text(row, "type")?;
         let detail = super::optional_text(row, "detail")?;
+        let table_oid = super::CatalogFields::integer(row, "table_oid")?;
+        let part_kind = super::optional_text(row, "part_kind")?;
+        let part_name = super::optional_text(row, "part_name")?;
         let identity = super::optional_text(row, "identity")?.ok_or_else(|| {
             DbError::Refused(format!(
                 "the catalog changed while it was being read: an object with {kind} \
@@ -166,10 +214,27 @@ pub(super) fn notices(rows: &[Value]) -> Result<Vec<String>, DbError> {
                  declarations do not hold: dropping the extension would drop it",
                 detail_of()?
             )),
-            "comment" => grouped
-                .entry(("comment", ty))
-                .or_default()
-                .push(identity.clone()),
+            "comment" => match (table_oid, part_kind, part_name) {
+                (None, None, None) => grouped
+                    .entry(("comment", ty))
+                    .or_default()
+                    .push(identity.clone()),
+                (Some(table_oid), Some(part_kind), Some(name)) => {
+                    constraint_comments.push(RawConstraintComment {
+                        table_oid,
+                        kind: super::first_char(&part_kind).ok_or_else(|| {
+                            DbError::BadRow("a comment on a constraint of no kind".into())
+                        })?,
+                        name,
+                        identity: identity.clone(),
+                    });
+                }
+                _ => {
+                    return Err(DbError::BadRow(
+                        "a comment row that names only part of its constraint".into(),
+                    ));
+                }
+            },
             "security label" => grouped
                 .entry(("security label", ty))
                 .or_default()
@@ -182,32 +247,15 @@ pub(super) fn notices(rows: &[Value]) -> Result<Vec<String>, DbError> {
             }
         }
     }
-    for ((kind, ty), mut identities) in grouped {
-        identities.sort();
-        identities.dedup();
-        let shown: Vec<_> = identities
-            .iter()
-            .take(EXAMPLES)
-            .map(|i| format!("`{}`", pbps_model::escape::Escaped(i)))
-            .collect();
-        let more = match identities.len().saturating_sub(EXAMPLES) {
-            0 => String::new(),
-            n => format!(" and {n} more"),
-        };
-        let issue = if kind == "comment" {
-            "; they are not written back (#2729)"
-        } else {
-            ""
-        };
-        out.push(format!(
-            "{} {kind}(s) on {ty}: {}{more} are not held by this model{issue}",
-            identities.len(),
-            shown.join(", "),
-        ));
+    for ((kind, ty), identities) in grouped {
+        out.push(grouped_notice(kind, &ty, identities));
     }
     out.sort();
     out.dedup();
-    Ok(out)
+    Ok(Found {
+        notices: out,
+        constraint_comments,
+    })
 }
 
 #[cfg(test)]
@@ -216,7 +264,40 @@ mod tests {
     use serde_json::json;
 
     fn row(kind: &str, ty: &str, identity: &str, detail: Option<&str>) -> Value {
-        json!({"kind": kind, "type": ty, "identity": identity, "detail": detail})
+        json!({"kind": kind, "type": ty, "identity": identity, "detail": detail,
+               "table_oid": null, "part_kind": null, "part_name": null})
+    }
+
+    /// A table constraint's comment is handed to the assembly and no notice yet (#3305).
+    /// Negatives: a domain constraint's, which has no table, is named here, and a row that
+    /// names only part of its constraint is an error.
+    #[test]
+    fn a_table_constraints_comment_is_left_to_the_assembly() {
+        let mut of_table = row("comment", "table constraint", "ck on app.t", None);
+        of_table["table_oid"] = json!(7);
+        of_table["part_kind"] = json!("c");
+        of_table["part_name"] = json!("ck");
+        let domain = row("comment", "domain constraint", "ck on app.d", None);
+        let found = notices(&[of_table.clone(), domain]).unwrap();
+        assert_eq!(
+            found.constraint_comments,
+            [RawConstraintComment {
+                table_oid: 7,
+                kind: 'c',
+                name: "ck".to_owned(),
+                identity: "ck on app.t".to_owned(),
+            }]
+        );
+        assert_eq!(found.notices.len(), 1, "{found:?}");
+        assert!(found.notices[0].contains("`ck on app.d`"), "{found:?}");
+        for key in ["table_oid", "part_kind", "part_name"] {
+            let mut partial = of_table.clone();
+            partial[key] = Value::Null;
+            assert!(notices(&[partial]).is_err(), "{key} null");
+            let mut missing = of_table.clone();
+            missing.as_object_mut().unwrap().remove(key);
+            assert!(notices(&[missing]).is_err(), "{key} missing");
+        }
     }
 
     #[test]
@@ -238,7 +319,8 @@ mod tests {
                 Some("pgcrypto"),
             ),
         ])
-        .unwrap();
+        .unwrap()
+        .notices;
         let all = found.join("\n");
         for needle in [
             "table column `app.t.v` has STATISTICS 500, which the declarations do not hold",
@@ -261,7 +343,7 @@ mod tests {
             .map(|n| row("comment", "table", &format!("app.t{n}"), None))
             .chain([row("security label", "table", "app.t0", Some("selinux"))])
             .collect();
-        let found = notices(&rows).unwrap();
+        let found = notices(&rows).unwrap().notices;
         assert_eq!(found.len(), 2, "{found:?}");
         assert!(
             found.iter().any(|m| m.contains("5 comment(s) on table")
@@ -278,7 +360,7 @@ mod tests {
 
     #[test]
     fn an_unreadable_or_unknown_row_is_an_error_not_an_empty_report() {
-        assert!(notices(&[]).unwrap().is_empty());
+        assert_eq!(notices(&[]).unwrap(), Found::default());
         let good = row("statistics", "table column", "app.t.v", Some("500"));
         for key in ["kind", "type", "identity", "detail"] {
             let mut missing = good.clone();
@@ -404,6 +486,26 @@ mod tests {
                 "comment(s) on index:",
                 Some("s12"),
             ),
+            (
+                "CREATE TABLE app.s13 (id int, v int, CONSTRAINT s13_pk PRIMARY KEY (id),
+                    CONSTRAINT s13_ck CHECK (v > 0),
+                    CONSTRAINT s13_fk FOREIGN KEY (v) REFERENCES app.s11 (id))
+                    PARTITION BY RANGE (id);
+                 CREATE TABLE app.s13_1 PARTITION OF app.s13 FOR VALUES FROM (0) TO (10);
+                 ALTER TABLE app.s13_1 ADD CONSTRAINT s13_own CHECK (v < 100);
+                 CREATE TABLE app.s13_x (u int, CONSTRAINT s13_uq UNIQUE (u),
+                    CONSTRAINT s13_ex EXCLUDE USING btree (u WITH =));
+                 COMMENT ON CONSTRAINT s13_pk ON app.s13 IS 'held';
+                 COMMENT ON CONSTRAINT s13_ck ON app.s13 IS 'held';
+                 COMMENT ON CONSTRAINT s13_fk ON app.s13 IS 'held';
+                 COMMENT ON CONSTRAINT s13_own ON app.s13_1 IS 'held';
+                 COMMENT ON CONSTRAINT s13_uq ON app.s13_x IS 'held';
+                 COMMENT ON CONSTRAINT s13_ex ON app.s13_x IS 'held';
+                 COMMENT ON CONSTRAINT s13_1_pkey ON app.s13_1 IS 'a clone';
+                 COMMENT ON CONSTRAINT s13_ck ON app.s13_1 IS 'inherited'",
+                "comment(s) on table constraint:",
+                Some("s13"),
+            ),
         ];
         let server = std::env::var(variable).expect("the pinned PostgreSQL fixture");
         let mut admin = Conn::connect(Driver::Postgres, &server).await.unwrap();
@@ -424,6 +526,16 @@ mod tests {
                 conn.execute(setup)
                     .await
                     .unwrap_or_else(|e| panic!("{setup}: {e:?}"));
+            }
+            // PostgreSQL 18 holds a NOT NULL as a constraint with a comment of its own; 16
+            // has no such constraint to comment on.
+            if variable == "PBPS_TEST_PG_DB" {
+                conn.execute(
+                    "CREATE TABLE app.s14 (v int CONSTRAINT s14_nn NOT NULL);
+                     COMMENT ON CONSTRAINT s14_nn ON app.s14 IS 'not held'",
+                )
+                .await
+                .unwrap();
             }
             super::super::introspect(&mut conn).await
         }
@@ -500,6 +612,31 @@ mod tests {
                     .all(|held| !notices.contains(held)),
             "a held comment drew a notice:\n{notices}"
         );
+        // Of the constraints', only the clone's, the inherited check's and 18's NOT NULL's.
+        let constraints = pulled
+            .catalog_notices
+            .iter()
+            .find(|n| n.contains(" comment(s) on table constraint:"))
+            .unwrap_or_else(|| panic!("{variable}: no constraint comment notice in\n{notices}"));
+        let named: &[&str] = if variable == "PBPS_TEST_PG_DB" {
+            &[
+                "`s13_1_pkey on app.s13_1`",
+                "`s13_ck on app.s13_1`",
+                "`s14_nn on app.s14`",
+            ]
+        } else {
+            &["`s13_1_pkey on app.s13_1`", "`s13_ck on app.s13_1`"]
+        };
+        assert!(
+            constraints.starts_with(&format!("{} comment(s)", named.len())),
+            "{variable}: {constraints}"
+        );
+        for named in named {
+            assert!(
+                constraints.contains(named),
+                "{variable}: {named}: {constraints}"
+            );
+        }
         // A note, never a managed-set limitation: no plan may refuse a table for it.
         assert!(
             !pulled.warnings.iter().any(|w| w.contains("STATISTICS")
@@ -523,6 +660,8 @@ mod tests {
                                    CONSTRAINT p2681_pk PRIMARY KEY (id)); \
         COMMENT ON CONSTRAINT p2681_ck ON p2681_t IS 'temporary check'; \
         COMMENT ON CONSTRAINT p2681_pk ON p2681_t IS 'temporary key'; \
+        CREATE DOMAIN pg_temp.p2681_dom AS int CONSTRAINT p2681_dck CHECK (VALUE > 0); \
+        COMMENT ON CONSTRAINT p2681_dck ON DOMAIN pg_temp.p2681_dom IS 'temporary domain check'; \
         COMMENT ON COLUMN p2681_t.id IS 'temporary column'";
 
     #[tokio::test]
@@ -561,8 +700,8 @@ mod tests {
                 "DROP SCHEMA IF EXISTS {schema} CASCADE; CREATE SCHEMA {schema}; \
                  CREATE TYPE {schema}.kept AS ENUM ('a'); \
                  COMMENT ON TYPE {schema}.kept IS 'persistent enum'; \
-                 CREATE TABLE {schema}.kt (id int CONSTRAINT kept_ck CHECK (id > 0)); \
-                 COMMENT ON CONSTRAINT kept_ck ON {schema}.kt IS 'persistent check'"
+                 CREATE DOMAIN {schema}.kd AS int CONSTRAINT kept_ck CHECK (VALUE > 0); \
+                 COMMENT ON CONSTRAINT kept_ck ON DOMAIN {schema}.kd IS 'persistent check'"
             ))
             .await
             .unwrap();
@@ -594,7 +733,7 @@ mod tests {
             identities.iter().all(|i| !i.contains("pg_temp")),
             "a temporary object's comment drew a notice: {identities:?}"
         );
-        for kept in [format!("{schema}.kept"), format!("kept_ck on {schema}.kt")] {
+        for kept in [format!("{schema}.kept"), format!("kept_ck on {schema}.kd")] {
             assert!(
                 identities.contains(&kept.as_str()),
                 "the persistent `{kept}` comment must still be named: {identities:?}"

@@ -88,7 +88,7 @@ the existing settlements or change their order (DEC-1959.5, DEC-1959.6).
    obligations; they cannot replace a rename with a drop and create. The driver
    checks intent, scope, execution mode, each part's risk and targeted progress,
    with a plan-size budget as a backstop. New-table parts, partition-default
-   restorations and the comments of remade table parts (DEC-2729.2) use this
+   restorations and the comments of remade table parts (DEC-2729.2, DEC-2729.3) use this
    same mechanism. Added origins remain explainable and
    are not added to the saved-plan wire format (DEC-1958.2, DEC-1959.2,
    DEC-1959.4).
@@ -338,7 +338,7 @@ The differ sorts every planned change by, in order:
    | 10 | `SetColumnDeprecated`, a table's or column's `SetComment`; P: `SetStorageParameters`, `SetIndexStorageParameters` |
    | 11 | `InsertRow`, `UpdateRow` |
    | 12 | `DeleteRow` |
-   | 13 | A partitioned parent's `AddIndex` and `SetExclusion` add first (13, 0); `SetPrimaryKey { to: Some }`, `AddUnique`, `SetExclusion { to: Some }`, `AddForeignKey`, `AddCheck`, `AddIndex`; a domain's `Tighten` (`AlterDomain`); P: an index's `SetComment` and the other `SetReplicaIdentity`, last (13, 2) |
+   | 13 | A partitioned parent's `AddIndex` and `SetExclusion` add first (13, 0); `SetPrimaryKey { to: Some }`, `AddUnique`, `SetExclusion { to: Some }`, `AddForeignKey`, `AddCheck`, `AddIndex`; a domain's `Tighten` (`AlterDomain`); P: an index's or constraint's `SetComment` and the other `SetReplicaIdentity`, last (13, 2) |
    | 14 | `CreateModule`, `AlterModule`; `PublicExecution` immediately after its routine's create (#687); P: `CreatePolicy` at (14, 2), then `SetRowSecurity` at (14, 3) |
    | 15 | `CreateRole` |
    | 16 | `Grant` |
@@ -585,7 +585,7 @@ requirement is common to all of them, so it is listed once,
 | `AlterColumnNumbering` | 9; −3 giving up a source or an identity, +2 otherwise; (9, 0) retuning a kept identity on a column this plan narrows; (6, 1 + chain depth) giving up, renaming, or turning into an identity an owned sequence on a column it neither tightens nor retypes; (12, 3) putting a source on a table whose rows it updates or deletes and does not only insert | Putting an identity on: the column `NOT NULL`. Putting a source on: the column in its final type, and a plain default the baseline gives it removed first, by the change the differ splits out for it. Giving up an identity: the column still `NOT NULL`. P: no value too near the bound it counts toward to continue past; a kept source's bounds moved: its counter inside them (pre-flight) | The column's identity or owned sequence put on, taken off, retuned or converted; one put on continues past the column's values (DEC-1889.1); its bounds, cycle and cache set (DEC-1921.1) | Exists, Absent |
 | `AddComputedColumn` | 9 (9, 3) | S: the columns it reads, in their final type. Functions it calls exist (one this plan creates is refused by name) | A computed column at the end of its table (DEC-1174.1); appends to the table's column order (DEC-2080.1). Its part effect is the column's `Column` and `Generated` parts created, and a created table contains its computed columns' parts (DEC-2143.2) | Exists, creates, rewrites |
 | `SetColumnDeprecated` | 10 | Nothing | Metadata only | Exists |
-| `SetComment` | 10; an index's 13, after the class's additions | The object it comments, in its last incarnation: after its create, its rebuild (a drop and a create lose the comment) and its final rename, under that name (DEC-2729.1, DEC-2729.2) | Metadata only | Is |
+| `SetComment` | 10; an index's or constraint's 13, after the class's additions | The object it comments, in its last incarnation: after its create, its rebuild (a drop and a create lose the comment) and its final rename, under that name (DEC-2729.1, DEC-2729.2, DEC-2729.3) | Metadata only | Is |
 | `SetTablePersistence` | 9 (9, 10 + depth) | P: the foreign keys that stand: to logged, the tables it references logged first; to unlogged, the tables referencing it unlogged first (refused the other way round, measured) | Rewrites the table and its indexes under `AccessExclusiveLock` (DEC-1443.1) | Exists |
 | `SetStorageParameters` | 10 | P: the table, under its final name. Nothing reads a storage parameter | The table's heap storage parameters; no rewrite (DEC-1441.1) | Exists |
 | `SetIndexStorageParameters` | 10 | P: the index, which stands: one the plan adds or rebuilds takes its parameters in its `CREATE` instead | An index's storage parameters, in place; no rebuild (DEC-1442.1) | Exists |
@@ -761,7 +761,7 @@ and the expression-bearing changes that need a function.
 | Retype of a generated column → its `AlterColumnExpression` | fixed | rank −1 before 0: the new expression is computed in the final type | ✓ DEC-1168.1 (`a_generated_columns_nullability_relaxes_before_and_tightens_after_its_expression`) |
 | Referenced key → `AddForeignKey` | fixed | rank inside class 13; P: a key delayed by a constraint-trigger name handover keeps its effects edge to the FK in the same settle | ✓ DEC-2100.3 |
 | P: `SetPrimaryKey`, `AddUnique` or `AddIndex` of the identity's index, new or rebuilt → `SetReplicaIdentity` | fixed | rank 2, last in class 13. A rebuilt index is not the identity until it is set again, so the differ plans the identity wherever the plan re-adds its index. A key delayed by a constraint-trigger name handover keeps its effects edge to the identity in the same settle | ✓ DEC-1444.1, DEC-2100.3 |
-| P: `AddIndex`, or a table rebuild's index build → `SetComment` on that index | fixed, effects | rank 2 in class 13. A new index has no comment, so the differ writes the declared one for each index it adds; `order::part_comments`, the last pass that adds, writes it for an index a later pass makes again and orders it after the add | ✓ DEC-2729.2 |
+| P: the add of an index or constraint, or a table rebuild's build of it → `SetComment` on it | fixed, effects | rank 2 in class 13. A new part has no comment, so the differ writes the declared one for each index and constraint it adds; `order::part_comments`, the last pass that adds, writes it for a part a later pass makes again and orders it after the add | ✓ DEC-2729.2, DEC-2729.3 |
 | P: `SetReplicaIdentity` to a target that stands → `DropIndex`, `DropUnique` or `SetPrimaryKey { to: None }` of the old identity's index | fixed | (0, 1) before class 2. Dropped first, the old index leaves the table identifying no row until the identity is set | ✓ DEC-1444.1 |
 | `CreateRole` → `Grant` to it | fixed | class 15 before 16 | ✓ |
 | `CreateModule` or `AlterModule` → `Grant` on the routine | fixed | class 14 before 16. P: a rebuild's lost grants are restated after it | ✓ ADR-0010 §5 |

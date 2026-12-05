@@ -43,15 +43,14 @@ impl<'a> Slot<'a> {
     fn comment<'t>(&self, table: &Fields<'t>) -> Option<&'t str> {
         let held = table.part_descriptions;
         match self {
+            Self::PrimaryKey => held.primary_key.as_ref(),
+            Self::Unique(n) => held.unique.get(*n),
+            Self::ForeignKey(n) => held.foreign_keys.get(*n),
+            Self::Check(n) => held.checks.get(*n),
+            Self::Exclusion(n) => held.exclude.get(*n),
             Self::Index(n) => held.indexes.get(*n),
-            // No comment is held on these yet.
-            Self::PrimaryKey
-            | Self::Unique(_)
-            | Self::ForeignKey(_)
-            | Self::Check(_)
-            | Self::Exclusion(_)
-            | Self::Policy(_)
-            | Self::Computed(_) => None,
+            // No comment is held on these.
+            Self::Policy(_) | Self::Computed(_) => None,
         }
         .filter(|text| !text.is_empty())
         .map(pbps_model::Text::raw)
@@ -469,6 +468,13 @@ impl<'a> PartChanges<'a> {
     ) {
         let parts = self.0.get(name);
         for slot in Slot::all(was).intersection(&Slot::all(now)) {
+            // Every table has a primary-key slot, with or without a key, and a read
+            // holds no partition's clone: a key an attach takes as one, or a detach
+            // returns, is on one side only. Its comment was not read on the other,
+            // which is not a comment that is gone or new.
+            if slot.read(was).is_none() || slot.read(now).is_none() {
+                continue;
+            }
             let made_again = parts
                 .and_then(|parts| parts.effects.get(slot))
                 .is_some_and(|effect| effect.after.is_some());

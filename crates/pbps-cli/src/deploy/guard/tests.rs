@@ -3119,3 +3119,144 @@ fn an_index_comment_is_kept_unless_the_plan_sets_it_and_then_held_to_the_text_it
     let said = check(rewritten, &with(None)).expect_err("the plan's comment is missing");
     assert!(said.contains("the one this plan sets"), "{said}");
 }
+
+/// A constraint's comment is held as an index's is, for each kind (#2729, DEC-2729.2): kept
+/// unless the plan sets it, and where it does the close holds the text it set. Negatives: the
+/// plan's own result passes, and the same text on another kind's part of the same name is not it.
+#[test]
+fn a_constraint_comment_is_kept_unless_the_plan_sets_it_and_then_held_to_the_text_it_sets() {
+    use pbps_model::{CommentTarget, CommentedConstraint, Part};
+    let name = TableName::new("app", "t");
+    let mut t = table();
+    t.primary_key = Some(pbps_model::PrimaryKey {
+        name: Some("t_pk".into()),
+        columns: vec!["id".into()],
+        storage_parameters: Default::default(),
+        filegroup: None,
+    });
+    t.unique.insert(
+        "n".into(),
+        pbps_model::UniqueConstraint {
+            columns: vec!["id".into()],
+            storage_parameters: Default::default(),
+            filegroup: None,
+        },
+    );
+    t.foreign_keys.insert(
+        "f".into(),
+        pbps_model::ForeignKey {
+            columns: vec!["id".into()],
+            references_table: name.clone(),
+            references_columns: vec!["id".into()],
+            on_delete: Default::default(),
+            on_update: Default::default(),
+        },
+    );
+    t.checks.insert(
+        "c".into(),
+        pbps_model::CheckConstraint {
+            expression: "id > 0".into(),
+        },
+    );
+    t.exclude.insert(
+        "x".into(),
+        pbps_model::ExclusionConstraint {
+            method: pbps_model::IndexMethod::Gist,
+            keys: vec![pbps_model::ExclusionKey {
+                key: pbps_model::IndexColumn::column("id"),
+                operator: pbps_model::OperatorRef::symbol("=").unwrap(),
+            }],
+            include: Vec::new(),
+            filter: None,
+            storage_parameters: Default::default(),
+            timing: Default::default(),
+        },
+    );
+    let pg = pbps_pg::Postgres::new();
+    for (part, part_name, constraint, said) in [
+        (
+            Part::PrimaryKey,
+            None,
+            CommentedConstraint::PrimaryKey {
+                name: Some("t_pk".into()),
+            },
+            "primary key",
+        ),
+        (
+            Part::Unique,
+            Some("n"),
+            CommentedConstraint::Unique { name: "n".into() },
+            "`n`",
+        ),
+        (
+            Part::ForeignKey,
+            Some("f"),
+            CommentedConstraint::ForeignKey { name: "f".into() },
+            "`f`",
+        ),
+        (
+            Part::Check,
+            Some("c"),
+            CommentedConstraint::Check { name: "c".into() },
+            "`c`",
+        ),
+        (
+            Part::Exclusion,
+            Some("x"),
+            CommentedConstraint::Exclusion { name: "x".into() },
+            "`x`",
+        ),
+    ] {
+        let with = |comment: Option<&str>| {
+            let mut s = schema(t.clone());
+            if let Some(text) = comment {
+                s.tables.get_mut(&name).unwrap().part_descriptions.set(
+                    part,
+                    part_name.map(pbps_model::ObjectLocalName::from).as_ref(),
+                    text.into(),
+                );
+            }
+            s
+        };
+        let before = with(Some("old"));
+        let set = |text: Option<&str>| {
+            Change::TableProperty(TablePropertyChange::SetComment {
+                target: CommentTarget::Constraint {
+                    uid: "t_000001".parse().unwrap(),
+                    table: name.clone(),
+                    constraint: constraint.clone(),
+                },
+                text: text.map(Into::into),
+            })
+        };
+        let check = |changes: Vec<Change>, after: &Schema| {
+            refuse_unplanned_movement(
+                &pg,
+                &plan(changes),
+                &before,
+                after,
+                "test",
+                Settled::Closing,
+            )
+            .map_err(|e| format!("{e:#}"))
+        };
+        check(Vec::new(), &with(Some("old"))).expect("kept");
+        assert!(
+            check(Vec::new(), &with(Some("someone else"))).is_err(),
+            "{part:?}"
+        );
+        check(vec![set(Some("new"))], &with(Some("new"))).expect("the plan's own text");
+        for other in [Some("old"), Some("someone else"), None] {
+            let moved = check(vec![set(Some("new"))], &with(other)).expect_err("not the text");
+            assert!(
+                moved.contains(said) && moved.contains("comment other than the one this plan sets"),
+                "{part:?}: {moved}"
+            );
+        }
+        check(vec![set(None)], &with(None)).expect("removed, and gone");
+        assert!(
+            check(vec![set(None)], &with(Some("old"))).is_err(),
+            "{part:?}"
+        );
+    }
+}

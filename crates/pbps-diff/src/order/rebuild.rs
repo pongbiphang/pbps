@@ -724,7 +724,7 @@ fn part_comment(
         .part_descriptions
         .get(part, name)
         .filter(|t| !t.is_empty())?;
-    let target = pbps_model::CommentTarget::part(uid.clone(), on.clone(), part, name)?;
+    let target = crate::comments::part_target(uid.clone(), on.clone(), spec, part, name)?;
     let change = Change::TableProperty(TablePropertyChange::SetComment {
         target,
         text: Some(text.clone()),
@@ -778,46 +778,155 @@ fn described(
     Ok(out)
 }
 
-/// Whether a plan lacks a comment the replacement `declared` carries, written on `relation`
-/// under its intermediate name: its own, or a column's.
-pub(super) fn lost_comment(
-    plan: &[PlannedChange],
-    relation: &RebuildRelation,
-    declared: &Table,
+/// What a plan's comment steps leave, folded in execution order: a step replaces what an
+/// earlier one left on the same object, a clear included. Read from the plan once, since
+/// admission asks of every declared comment of every replacement.
+#[derive(Default)]
+pub(super) struct Written<'a> {
+    /// The text the last step leaves on each object: `None` is no comment.
+    left: BTreeMap<On<'a>, Option<&'a pbps_model::Text>>,
+    /// Every target a step writes or clears, a superseded one too: each is a statement.
+    targets: Vec<&'a pbps_model::CommentTarget>,
+}
+
+/// What a comment is on, by identity: the swap renames a table, and a later step reaches the
+/// same object under the other name.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum On<'a> {
+    Table(&'a Uid),
+    Column(&'a Uid),
+    /// As [`pbps_model::CommentTarget::table_part`] keys a table's parts.
+    Part(&'a Uid, pbps_model::Part, Option<&'a ObjectLocalName>),
+}
+
+impl<'a> Written<'a> {
+    pub(super) fn of(plan: &'a [PlannedChange]) -> Self {
+        let mut written = Self::default();
+        for p in plan {
+            let Change::TableProperty(TablePropertyChange::SetComment { target, text }) = &p.change
+            else {
+                continue;
+            };
+            let on = if target.column().is_some() {
+                On::Column(target.uid())
+            } else if let Some((part, name)) = target.table_part() {
+                On::Part(target.uid(), part, name)
+            } else {
+                On::Table(target.uid())
+            };
+            written.left.insert(on, text.as_ref());
+            written.targets.push(target);
+        }
+        written
+    }
+
+    /// The comment the plan leaves on `on`, where a step writes one there.
+    fn left<'b>(&'b self, on: On<'b>) -> Option<&'b pbps_model::Text> {
+        let left: &BTreeMap<On<'b>, Option<&'b pbps_model::Text>> = &self.left;
+        left.get(&on).copied().flatten()
+    }
+}
+
+/// Whether the plan `written` was read from does not leave a comment the replacement
+/// `declared` carries, on `relation` under its intermediate name: its own, a part's or a
+/// column's. `ids` are the identities the plan ends in, which name a column under the name
+/// the swap gives its table: a step may reach it under that name alone.
+pub(super) fn lost_comment<'a>(
+    written: &'a Written<'a>,
+    ids: &'a IdsFile,
+    relation: &'a RebuildRelation,
+    declared: &'a Table,
 ) -> Option<&'static str> {
-    let written = |wanted: &dyn Fn(&pbps_model::CommentTarget) -> bool, text: &pbps_model::Text| {
-        plan.iter().any(|p| {
-            matches!(&p.change, Change::TableProperty(TablePropertyChange::SetComment { target, text: Some(x) }) if wanted(target) && x == text)
-        })
-    };
-    if let Some(text) = declared.description.as_ref().filter(|t| !t.is_empty())
-        && !written(
-            &|t| matches!(t, pbps_model::CommentTarget::Table { uid, .. } if uid == &relation.uid),
-            text,
-        )
+    // A declared text must be what the plan leaves, and a declared `""` must leave nothing
+    // (DEC-2729.1: empty is managed, only absent is not). The replacement is new, so no
+    // comment is there unless a step writes one.
+    let wanted = |text: &'a pbps_model::Text| (!text.is_empty()).then_some(text);
+    if let Some(text) = declared.description.as_ref()
+        && written.left(On::Table(&relation.uid)) != wanted(text)
     {
         return Some("a replacement table lost its declared comment");
     }
     // Its parts, which the create leaves out and later steps add.
     for (part, name, text) in declared.part_descriptions.iter() {
-        let on_part = |t: &pbps_model::CommentTarget| {
-            t.uid() == &relation.uid && t.table_part() == Some((part, name))
-        };
-        if !text.is_empty() && !written(&on_part, text) {
+        if written.left(On::Part(&relation.uid, part, name)) != wanted(text) {
             return Some("a replacement table's part lost its declared comment");
         }
     }
+    let columns = std::cell::LazyCell::new(|| {
+        let table = ids.tables.get(&relation.uid);
+        let own = ids.columns.iter().filter(|(_, c)| Some(&c.table) == table);
+        own.map(|(uid, c)| (&c.name, uid))
+            .collect::<BTreeMap<_, _>>()
+    });
     for (name, column) in &declared.columns {
-        if let Some(text) = column.description.as_ref().filter(|t| !t.is_empty())
-            && !written(
-                &|t| matches!(t, pbps_model::CommentTarget::Column { column: c, .. } if c.table == relation.name && &c.name == name),
-                text,
-            )
-        {
+        let Some(text) = column.description.as_ref() else {
+            continue;
+        };
+        let Some(uid) = columns.get(name) else {
+            return Some("a replacement column has a comment and no recorded identity");
+        };
+        if written.left(On::Column(uid)) != wanted(text) {
             return Some("a replacement column lost its declared comment");
         }
     }
     None
+}
+
+/// Why a comment on a part of the replacement tree, the relations `tree` names, is written
+/// on something no step of the plan makes there. A statement takes its target's names as they
+/// are, and a part's slot holds no name for a primary key
+/// ([`pbps_model::CommentTarget::table_part`]), so the name a key's target gives is held to the
+/// one the step making that key gives it. Which table a target's uid stands at is the identity
+/// check's.
+pub(super) fn misaimed_comment(
+    plan: &[PlannedChange],
+    written: &Written<'_>,
+    tree: &BTreeSet<&Uid>,
+) -> Option<&'static str> {
+    // What the steps make, keyed as a comment is, with the name each gives a primary key.
+    let made: BTreeMap<_, _> = plan
+        .iter()
+        .filter_map(|p| {
+            let part = crate::comments::added_part(&p.change)?;
+            let key = if let Change::Constraint(ConstraintChange::SetPrimaryKey {
+                to: Some(key),
+                ..
+            }) = &p.change
+            {
+                key.name.as_ref()
+            } else if let Change::Index(IndexChange::BuildPartitionedIndex(build)) = &p.change
+                && let PartitionIndexDefinition::PrimaryKey(key) = &build.definition
+            {
+                key.name.as_ref()
+            } else {
+                None
+            };
+            Some((part, key))
+        })
+        .collect();
+    let aimed = |target: &pbps_model::CommentTarget| {
+        // A table's and a column's comment are no part's.
+        let Some((part, name)) = target.table_part() else {
+            return true;
+        };
+        let Some(key) = made.get(&(target.table(), part, name)) else {
+            return false;
+        };
+        if let pbps_model::CommentTarget::Constraint {
+            constraint: pbps_model::CommentedConstraint::PrimaryKey { name: Some(given) },
+            ..
+        } = target
+        {
+            key == &Some(given)
+        } else {
+            true
+        }
+    };
+    written
+        .targets
+        .iter()
+        .any(|target| tree.contains(target.uid()) && !aimed(target))
+        .then_some("a replacement table's comment names a part the plan does not make")
 }
 
 /// Check the persisted copy against its lineage and the named endpoint parts.
@@ -838,6 +947,10 @@ pub(super) fn validate_saved(
             }
         })
         .collect();
+    // Only a copy's replacement tree reads the plan's comments, and most saved
+    // plans rebuild nothing. Built on the first copy, so an ordinary plan with
+    // many comment steps pays nothing for an index it never reads.
+    let written = std::cell::LazyCell::new(|| Written::of(&plan.changes.changes));
     for p in &plan.changes.changes {
         if matches!(
             p.change,
@@ -956,10 +1069,18 @@ pub(super) fn validate_saved(
         // rebuild the tables and lose the comments the state records.
         for relation in std::iter::once(&copy.target).chain(&copy.target_partitions) {
             if let Some((_, declared)) = create(&relation.uid)
-                && let Some(lost) = lost_comment(&plan.changes.changes, relation, declared)
+                && let Some(lost) = lost_comment(&written, &plan.ids, relation, declared)
             {
                 return Err(lost.into());
             }
+        }
+        // And none of them names, on a replacement, what the plan does not make there.
+        let tree = std::iter::once(&copy.target)
+            .chain(&copy.target_partitions)
+            .map(|relation| &relation.uid)
+            .collect();
+        if let Some(misaimed) = misaimed_comment(&plan.changes.changes, &written, &tree) {
+            return Err(misaimed.into());
         }
         for relation in std::iter::once(&copy.target).chain(&copy.target_partitions) {
             let final_name = root
@@ -977,6 +1098,152 @@ pub(super) fn validate_saved(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A comment on a replacement's part names what a step of the plan makes there: a primary
+    /// key's explicit name is the one its build gives it, whether the build is the key's own or
+    /// a partitioned parent's. Negatives: a name the build does not give, a name no step makes
+    /// of that kind, and a table no step makes the part on are refused; a table's and a
+    /// column's comment, and one on a table outside the tree, are not this check's.
+    #[test]
+    fn a_rebuilds_part_comment_names_what_the_plan_makes_there() {
+        use pbps_model::{CommentTarget, CommentedConstraint, PrimaryKey};
+        let uid = |text: &str| text.parse::<Uid>().unwrap();
+        let tree_uid = uid("t_aaaaaa");
+        let tree = BTreeSet::from([&tree_uid]);
+        let under = TableName::new("app", "t_new");
+        let standing = TableName::new("app", "t");
+        let key = |name: Option<&str>| PrimaryKey {
+            name: name.map(Into::into),
+            columns: vec!["a".into()],
+            storage_parameters: Default::default(),
+            filegroup: None,
+        };
+        let own_key = |name| {
+            PlannedChange::new(Change::Constraint(ConstraintChange::SetPrimaryKey {
+                table: under.clone(),
+                from: None,
+                to: Some(key(name)),
+                nonclustered: false,
+            }))
+        };
+        let parents_key = PlannedChange::new(Change::Index(IndexChange::BuildPartitionedIndex(
+            Box::new(pbps_model::BuildPartitionedIndex {
+                parent: RebuildRelation {
+                    uid: tree_uid.clone(),
+                    name: under.clone(),
+                },
+                name: "t_pk".into(),
+                definition: PartitionIndexDefinition::PrimaryKey(key(Some("t_pk"))),
+                clones: Vec::new(),
+            }),
+        )));
+        let check = PlannedChange::new(Change::Constraint(ConstraintChange::AddCheck {
+            table: under.clone(),
+            name: "ck".into(),
+            constraint: pbps_model::CheckConstraint {
+                expression: "a > 0".into(),
+            },
+        }));
+        // A rebuild adds a foreign key after the swap, under the table's own name.
+        let reference = PlannedChange::new(Change::Constraint(ConstraintChange::AddForeignKey {
+            table: standing.clone(),
+            name: "fk".into(),
+            constraint: Box::new(pbps_model::ForeignKey {
+                columns: vec!["a".into()],
+                references_table: TableName::new("app", "r"),
+                references_columns: vec!["a".into()],
+                on_delete: Default::default(),
+                on_update: Default::default(),
+            }),
+        }));
+        let comment = |target| {
+            PlannedChange::new(Change::TableProperty(TablePropertyChange::SetComment {
+                target,
+                text: Some("said".into()),
+            }))
+        };
+        let on = |relation: &Uid, table: &TableName, constraint| {
+            comment(CommentTarget::Constraint {
+                uid: relation.clone(),
+                table: table.clone(),
+                constraint,
+            })
+        };
+        let keyed = |name: Option<&str>| CommentedConstraint::PrimaryKey {
+            name: name.map(Into::into),
+        };
+        let checked = |name: &str| CommentedConstraint::Check { name: name.into() };
+        let referring = || CommentedConstraint::ForeignKey { name: "fk".into() };
+        let refused = |build: &PlannedChange, written: PlannedChange| {
+            let plan = [build.clone(), check.clone(), reference.clone(), written];
+            misaimed_comment(&plan, &Written::of(&plan), &tree).is_some()
+        };
+
+        let named = own_key(Some("t_pk"));
+        let unnamed = own_key(None);
+        for build in [&named, &parents_key] {
+            for name in [None, Some("t_pk")] {
+                assert!(
+                    !refused(build, on(&tree_uid, &under, keyed(name))),
+                    "{name:?}"
+                );
+            }
+            for name in ["ck", "other"] {
+                assert!(
+                    refused(build, on(&tree_uid, &under, keyed(Some(name)))),
+                    "{name}"
+                );
+            }
+        }
+        assert!(!refused(&unnamed, on(&tree_uid, &under, keyed(None))));
+        assert!(refused(
+            &unnamed,
+            on(&tree_uid, &under, keyed(Some("t_pk")))
+        ));
+        assert!(!refused(&named, on(&tree_uid, &under, checked("ck"))));
+        assert!(!refused(&named, on(&tree_uid, &standing, referring())));
+        for written in [
+            on(&tree_uid, &under, checked("t_pk")),
+            on(
+                &tree_uid,
+                &under,
+                CommentedConstraint::Unique { name: "ck".into() },
+            ),
+            on(&tree_uid, &standing, checked("ck")),
+            on(&tree_uid, &under, referring()),
+            comment(CommentTarget::Index {
+                uid: tree_uid.clone(),
+                table: under.clone(),
+                name: "t_pk".into(),
+            }),
+        ] {
+            assert!(refused(&named, written.clone()), "{written:?}");
+        }
+        // A statement a later one supersedes still runs: either order of a wrong and a right
+        // name on the one key is refused.
+        let right = on(&tree_uid, &under, keyed(Some("t_pk")));
+        let wrong = on(&tree_uid, &under, keyed(Some("ck")));
+        for [first, second] in [[&right, &wrong], [&wrong, &right]] {
+            let plan = [named.clone(), first.clone(), second.clone()];
+            assert!(misaimed_comment(&plan, &Written::of(&plan), &tree).is_some());
+        }
+        // No key is built at all.
+        let alone = [on(&tree_uid, &under, keyed(None))];
+        assert!(misaimed_comment(&alone, &Written::of(&alone), &tree).is_some());
+        for written in [
+            on(&uid("t_bbbbbb"), &standing, keyed(Some("ck"))),
+            comment(CommentTarget::Table {
+                uid: tree_uid.clone(),
+                table: under.clone(),
+            }),
+            comment(CommentTarget::Column {
+                uid: uid("c_aaaaaa"),
+                column: under.column("a"),
+            }),
+        ] {
+            assert!(!refused(&named, written.clone()), "{written:?}");
+        }
+    }
 
     /// A saved rebuild is admitted only with every part's declared comment written on the
     /// replacement: on this relation, on this part, with this text. Negatives: `""` and no
@@ -1007,8 +1274,9 @@ mod tests {
                 },
             ))]
         };
-        let lost =
-            |plan: &[PlannedChange], table: &Table| lost_comment(plan, &relation, table).is_some();
+        let lost = |plan: &[PlannedChange], table: &Table| {
+            lost_comment(&Written::of(plan), &IdsFile::default(), &relation, table).is_some()
+        };
         let held = declared("held");
         assert!(!lost(&written("t_aaaaaa", "ix", "held"), &held));
         for plan in [
@@ -1021,5 +1289,29 @@ mod tests {
         }
         assert!(!lost(&[], &declared("")));
         assert!(!lost(&[], &Table::default()));
+        // A primary key's, whatever name the statement takes. Negative: a constraint of
+        // another kind does not write it.
+        let mut keyed = Table::default();
+        keyed.part_descriptions.primary_key = Some("held".into());
+        let on = |constraint| {
+            vec![PlannedChange::new(Change::TableProperty(
+                TablePropertyChange::SetComment {
+                    target: CommentTarget::Constraint {
+                        uid: relation.uid.clone(),
+                        table: relation.name.clone(),
+                        constraint,
+                    },
+                    text: Some("held".into()),
+                },
+            ))]
+        };
+        for name in [None, Some("t_key".into())] {
+            assert!(!lost(
+                &on(pbps_model::CommentedConstraint::PrimaryKey { name }),
+                &keyed
+            ));
+        }
+        let check = pbps_model::CommentedConstraint::Check { name: "ix".into() };
+        assert!(lost(&on(check), &keyed));
     }
 }

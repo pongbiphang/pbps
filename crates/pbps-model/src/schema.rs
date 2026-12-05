@@ -184,10 +184,19 @@ impl Schema {
 
 impl Table {
     /// Every part of this table a `description` can be written on, as the kind
-    /// and name [`PartDescriptions`] keys it by (#2729). A kind that holds no
-    /// comment yet is not listed.
+    /// and name [`PartDescriptions`] keys it by (#2729): the primary key with no
+    /// name, since a table has one and may leave it for the database to name.
     pub fn commented_parts(&self) -> impl Iterator<Item = (crate::Part, Option<&ObjectLocalName>)> {
-        self.indexes.keys().map(|n| (crate::Part::Index, Some(n)))
+        use crate::Part;
+        let named = |part: Part| move |name| (part, Some(name));
+        self.primary_key
+            .iter()
+            .map(|_| (Part::PrimaryKey, None))
+            .chain(self.unique.keys().map(named(Part::Unique)))
+            .chain(self.foreign_keys.keys().map(named(Part::ForeignKey)))
+            .chain(self.checks.keys().map(named(Part::Check)))
+            .chain(self.exclude.keys().map(named(Part::Exclusion)))
+            .chain(self.indexes.keys().map(named(Part::Index)))
     }
 
     /// Disabled policies and FORCE without ENABLE are state too (DEC-1172.1).
@@ -660,12 +669,24 @@ pub struct Table {
 /// absent entry is a comment nothing here manages, as for a table's own.
 ///
 /// A part is named by its [`crate::Part`] and, where the kind has many to a
-/// table, its name. A kind with no map here holds no comment yet.
+/// table, its name. The primary key has one slot and is named by no name, so a
+/// key declared with a name and one left to the database are keyed alike. A
+/// constraint's text is the constraint's comment, never its backing index's.
 #[derive(
     Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, JsonSchema,
 )]
 #[serde(deny_unknown_fields)]
 pub struct PartDescriptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_key: Option<crate::Text>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unique: BTreeMap<ObjectLocalName, crate::Text>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub foreign_keys: BTreeMap<ObjectLocalName, crate::Text>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub checks: BTreeMap<ObjectLocalName, crate::Text>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub exclude: BTreeMap<ObjectLocalName, crate::Text>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub indexes: BTreeMap<ObjectLocalName, crate::Text>,
 }
@@ -675,31 +696,33 @@ impl PartDescriptions {
         *self == Self::default()
     }
 
-    /// The description of the part of kind `part` named `name`.
+    /// The description of the part of kind `part` named `name`; the primary key
+    /// takes no name. A computed column and a policy hold no comment.
     pub fn get(&self, part: crate::Part, name: Option<&ObjectLocalName>) -> Option<&crate::Text> {
         match part {
+            crate::Part::PrimaryKey => self.primary_key.as_ref(),
+            crate::Part::Unique => self.unique.get(name?),
+            crate::Part::ForeignKey => self.foreign_keys.get(name?),
+            crate::Part::Check => self.checks.get(name?),
+            crate::Part::Exclusion => self.exclude.get(name?),
             crate::Part::Index => self.indexes.get(name?),
-            crate::Part::PrimaryKey
-            | crate::Part::Unique
-            | crate::Part::ForeignKey
-            | crate::Part::Check
-            | crate::Part::Exclusion
-            | crate::Part::Computed
-            | crate::Part::Policy => None,
+            crate::Part::Computed | crate::Part::Policy => None,
         }
     }
 
     /// Records `text` for a part; nothing for a kind that holds no comment.
     pub fn set(&mut self, part: crate::Part, name: Option<&ObjectLocalName>, text: crate::Text) {
         let map = match part {
+            crate::Part::PrimaryKey => {
+                self.primary_key = Some(text);
+                return;
+            }
+            crate::Part::Unique => &mut self.unique,
+            crate::Part::ForeignKey => &mut self.foreign_keys,
+            crate::Part::Check => &mut self.checks,
+            crate::Part::Exclusion => &mut self.exclude,
             crate::Part::Index => &mut self.indexes,
-            crate::Part::PrimaryKey
-            | crate::Part::Unique
-            | crate::Part::ForeignKey
-            | crate::Part::Check
-            | crate::Part::Exclusion
-            | crate::Part::Computed
-            | crate::Part::Policy => return,
+            crate::Part::Computed | crate::Part::Policy => return,
         };
         if let Some(name) = name {
             map.insert(name.clone(), text);
@@ -710,9 +733,22 @@ impl PartDescriptions {
     pub fn iter(
         &self,
     ) -> impl Iterator<Item = (crate::Part, Option<&ObjectLocalName>, &crate::Text)> {
-        self.indexes
+        use crate::Part;
+        let named = [
+            (Part::Unique, &self.unique),
+            (Part::ForeignKey, &self.foreign_keys),
+            (Part::Check, &self.checks),
+            (Part::Exclusion, &self.exclude),
+            (Part::Index, &self.indexes),
+        ];
+        self.primary_key
             .iter()
-            .map(|(n, t)| (crate::Part::Index, Some(n), t))
+            .map(|t| (Part::PrimaryKey, None, t))
+            .chain(
+                named
+                    .into_iter()
+                    .flat_map(|(part, map)| map.iter().map(move |(n, t)| (part, Some(n), t))),
+            )
     }
 }
 

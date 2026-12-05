@@ -337,6 +337,34 @@ where
         .as_object_mut()
         .unwrap()
         .shift_remove("description");
+    // #2729 adds a constraint's `description:`, and a check's `{expression:, description:}`
+    // form (the published set, before its first release); the captured entries predate it.
+    for dto in ["PrimaryKeySpecDto", "UniqueSpecDto", "ForeignKeyDto"] {
+        declaration_schema["$defs"][dto]["properties"]
+            .as_object_mut()
+            .unwrap()
+            .shift_remove("description");
+    }
+    for definition in ["CheckDto", "CheckSpecDto"] {
+        declaration_schema["$defs"]
+            .as_object_mut()
+            .unwrap()
+            .shift_remove(definition);
+    }
+    for (dto, words) in [
+        ("TableDto", "Constraint name to check expression."),
+        (
+            "PartitionEntryDto",
+            "Constraint name to check expression, the partition's own.",
+        ),
+    ] {
+        declaration_schema["$defs"][dto]["properties"]["checks"] = serde_json::json!({
+            "description": words,
+            "type": "object",
+            "additionalProperties": {"type": "string"},
+            "default": {}
+        });
+    }
     // #2729 PR A adds a partition entry's own `description:` (schema set 101); the captured
     // entry predates it.
     declaration_schema["$defs"]["PartitionEntryDto"]["properties"]
@@ -392,7 +420,7 @@ where
     );
     let changes_debug = format!("{:?}", plan.changes)
         // A table's empty part comments (#2729).
-        .replace(" part_descriptions: PartDescriptions { indexes: {} },", "")
+        .replace(" part_descriptions: PartDescriptions { primary_key: None, unique: {}, foreign_keys: {}, checks: {}, exclude: {}, indexes: {} },", "")
         .replace(", drop_guard: None", "")
         .replace(" exclude: {},", "")
         // SQL Server's `filegroup` (#2813), empty on every captured object.

@@ -151,14 +151,15 @@ fn dependent_meetings_keep_the_complete_canonical_changes_order_and_spellings() 
                                     // Nonempty options/USING remain visible and fail the oracle.
                                     .replace("options: ModuleOptions { schemabinding: false, indexes: {}, clustered: None }, ", "")
                                     .replace(", using: None", "")
+                                    // And a table's empty part comments (#2729), before the line below takes
+                                    // `exclude` out of them.
+                                    .replace(" part_descriptions: PartDescriptions { primary_key: None, unique: {}, foreign_keys: {}, checks: {}, exclude: {}, indexes: {} },", "")
                                     // And this one, with the exclusion constraints (#2448).
                                     .replace(" exclude: {},", "")
                                     // And this one, SQL Server's `filegroup` (#2813).
                                     .replace(", filegroup: None", "")
                                     // And an attach's absent rehearsal (#1671).
-                                    .replace(", rehearsal: None", "")
-                                    // And a table's empty part comments (#2729).
-                                    .replace(" part_descriptions: PartDescriptions { indexes: {} },", ""))
+                                    .replace(", rehearsal: None", ""))
                                 .collect();
                             let spellings: Vec<String> = ordered
                                 .operations()

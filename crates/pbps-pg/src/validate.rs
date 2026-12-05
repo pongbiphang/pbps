@@ -70,8 +70,17 @@ pub(crate) fn table_structure(table: &Table, declared: &pbps_model::Schema) -> V
     }
     for (part, name, text) in table.part_descriptions.iter() {
         if text.raw().contains('\0') {
-            let kind = format!("{part:?}").to_lowercase();
-            let what = name.map_or_else(|| kind.clone(), |n| format!("{kind} `{}`", n.shown()));
+            let kind = match part {
+                pbps_model::Part::PrimaryKey => "primary key",
+                pbps_model::Part::Unique => "unique constraint",
+                pbps_model::Part::ForeignKey => "foreign key",
+                pbps_model::Part::Check => "check",
+                pbps_model::Part::Exclusion => "exclusion constraint",
+                pbps_model::Part::Index => "index",
+                pbps_model::Part::Computed => "computed column",
+                pbps_model::Part::Policy => "policy",
+            };
+            let what = name.map_or_else(|| kind.to_owned(), |n| format!("{kind} `{}`", n.shown()));
             found.push(invalid(format!(
                 "{what}'s `description` holds a NUL character, which a PostgreSQL comment cannot"
             )));
@@ -2915,6 +2924,23 @@ mod tests {
         let index = with_index("fine", "fine", "a\0b");
         assert_eq!(index.len(), 1);
         assert!(index[0].contains("index `ix`'s `description`"), "{index:?}");
+        // A constraint's, by the words of its kind; the primary key has no name to give.
+        let mut t = Table::default();
+        t.part_descriptions.primary_key = Some("a\0".into());
+        t.part_descriptions
+            .foreign_keys
+            .insert("fk".into(), "\0b".into());
+        let said: Vec<_> = table_structure(&t, &Default::default())
+            .iter()
+            .map(ToString::to_string)
+            .filter(|m| m.contains("NUL"))
+            .collect();
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(said[0].contains("primary key's `description`"), "{said:?}");
+        assert!(
+            said[1].contains("foreign key `fk`'s `description`"),
+            "{said:?}"
+        );
         assert_eq!(with("a\0b", "fine").len(), 1);
         assert_eq!(with("fine", "a\0b").len(), 1);
         assert_eq!(with("a\0", "\0b").len(), 2);

@@ -472,6 +472,11 @@ fn a_rebuilt_trees_declared_comments_are_written_on_its_replacements_before_the_
                         CommentTarget::Index { table, name, .. } => {
                             [table.name.as_str(), "#index ", name.raw()].concat()
                         }
+                        CommentTarget::Constraint { table, .. } => {
+                            let (_, name) = target.table_part().unwrap();
+                            let name = name.map_or("", |n| n.raw());
+                            [table.name.as_str(), "#constraint ", name].concat()
+                        }
                     },
                     text.as_ref().map(|t| t.raw().to_owned()),
                 )
@@ -498,9 +503,20 @@ fn a_rebuilt_trees_declared_comments_are_written_on_its_replacements_before_the_
         table.description = Some("the parent".into());
         table.columns.get_mut("k").unwrap().description = Some("the key".into());
         table.columns.get_mut("added").unwrap().description = Some(String::new().into());
-        // An index the build makes.
-        let described = &mut table.part_descriptions.indexes;
-        described.insert("p_idx".into(), "the index".into());
+        // An index the build makes and a check the expansion adds, and one more check
+        // declared as no comment.
+        for name in ["p_ck", "p_ck_empty"] {
+            table.checks.insert(
+                name.into(),
+                pbps_model::CheckConstraint {
+                    expression: "k > 0".into(),
+                },
+            );
+        }
+        let described = &mut table.part_descriptions;
+        described.indexes.insert("p_idx".into(), "the index".into());
+        described.checks.insert("p_ck".into(), "the check".into());
+        described.checks.insert("p_ck_empty".into(), "".into());
         desired
             .tables
             .get_mut(&TableName::new("app", "p1"))
@@ -527,6 +543,10 @@ fn a_rebuilt_trees_declared_comments_are_written_on_its_replacements_before_the_
         (
             format!("{parent_address}#index p_idx"),
             Some("the index".to_owned()),
+        ),
+        (
+            format!("{parent_address}#constraint p_ck"),
+            Some("the check".to_owned()),
         ),
     ];
     expected.sort();

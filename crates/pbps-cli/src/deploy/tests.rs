@@ -2721,6 +2721,161 @@ fn a_table_and_column_comment_is_kept_through_an_attach_and_a_detach() {
     held(&changes, before(), other, Settled::Whole).expect_err("not the plan's text");
 }
 
+/// A primary key's comment is compared between two reads only where both hold the key (#2729).
+/// An attach turns the table's key into a clone and a detach returns one, and a partition's read
+/// holds neither the key nor its comment, which is no comment gone or new. Negatives: between two
+/// reads that both hold the key, before the attach, after the detach or with no move at all,
+/// another session's comment is refused, and so is one other than the text the plan sets.
+#[test]
+fn a_primary_keys_comment_is_compared_only_where_both_reads_hold_the_key() {
+    use pbps_model::{
+        Change, ChangeSet, Column, CommentTarget, CommentedConstraint, PartitionBound, PartitionBy,
+        PartitionChange, PartitionOf, PlannedChange, PrimaryKey, Table, TablePropertyChange,
+    };
+    let name = TableName::new("app", "t");
+    let parent_name = TableName::new("app", "ev");
+    let columns = || {
+        let mut id = Column::new("integer".parse().unwrap());
+        id.nullable = false;
+        [("id".into(), id)].into_iter().collect()
+    };
+    let key = || PrimaryKey {
+        name: Some("t_pk".into()),
+        columns: vec!["id".into()],
+        storage_parameters: Default::default(),
+        filegroup: None,
+    };
+    let parent = Table {
+        columns: columns(),
+        primary_key: Some(key()),
+        partition_by: Some(PartitionBy {
+            external: false,
+            columns: vec!["id".into()],
+            strategy: Default::default(),
+        }),
+        ..Table::default()
+    };
+    let ordinary = |comment: Option<&str>| {
+        let mut table = Table {
+            columns: columns(),
+            primary_key: Some(key()),
+            ..Table::default()
+        };
+        table.part_descriptions.primary_key = comment.map(Into::into);
+        table
+    };
+    let partition = || Table {
+        partition_of: Some(PartitionOf {
+            parent: parent_name.clone(),
+            bound: PartitionBound::Default,
+            columns: Default::default(),
+        }),
+        ..Table::default()
+    };
+    let schema = |t: Table| {
+        let mut s = Schema::default();
+        s.tables.insert(parent_name.clone(), parent.clone());
+        s.tables.insert(name.clone(), t);
+        s
+    };
+    let uid = || "t_aaaaaa".parse().unwrap();
+    let attach = PlannedChange::new(Change::Partition(PartitionChange::AttachPartition {
+        uid: uid(),
+        table: name.clone(),
+        parent: parent_name.clone(),
+        bound: PartitionBound::Default,
+        key: Vec::new(),
+        shape: Box::new(partition()),
+        rehearsal: None,
+    }));
+    let detach = PlannedChange::new(Change::Partition(PartitionChange::DetachPartition {
+        uid: uid(),
+        table: name.clone(),
+        parent: parent_name.clone(),
+        names: Vec::new(),
+        shape: Box::new(ordinary(None)),
+    }));
+    let held = |changes: &[PlannedChange], before: Table, after: Table, settled: Settled| {
+        refuse_unplanned_movement(
+            &pbps_pg::Postgres::new(),
+            &ChangeSet {
+                changes: changes.to_vec(),
+            },
+            &schema(before),
+            &schema(after),
+            "prod",
+            settled,
+        )
+        .map_err(|e| format!("{e:#}"))
+    };
+    const MOVED: &str = "app.t primary key has a comment other than the one this plan leaves";
+    let attaching = std::slice::from_ref(&attach);
+    let detaching = std::slice::from_ref(&detach);
+    for settled in [Settled::SoFar, Settled::Whole, Settled::Closing] {
+        for comment in [None, Some("of the key")] {
+            held(attaching, ordinary(comment), partition(), settled).expect("a clone is not read");
+            held(detaching, partition(), ordinary(comment), settled).expect("a clone was not read");
+        }
+        for moved in [Some("someone else"), None] {
+            let before = ordinary(Some("of the key"));
+            let e = held(detaching, before, ordinary(moved), settled)
+                .expect_err("both reads hold the key");
+            assert!(e.contains(MOVED), "{e}");
+        }
+    }
+    // A step on the table that moves nothing, and is not the key's comment.
+    let beside = [PlannedChange::new(Change::TableProperty(
+        TablePropertyChange::SetComment {
+            target: CommentTarget::Table {
+                uid: uid(),
+                table: name.clone(),
+            },
+            text: None,
+        },
+    ))];
+    for moved in [Some("someone else"), None] {
+        let before = ordinary(Some("of the key"));
+        let e = held(&beside, before, ordinary(moved), Settled::Whole).expect_err("nothing moves");
+        assert!(e.contains(MOVED), "{e}");
+    }
+    // A staged checkpoint ahead of the `ATTACH` still reads an ordinary table.
+    let e = held(
+        attaching,
+        ordinary(Some("of the key")),
+        ordinary(Some("someone else")),
+        Settled::SoFar,
+    )
+    .expect_err("not attached yet");
+    assert!(e.contains(MOVED), "{e}");
+    // The plan sets the returned key's: its own text passes, and no other.
+    let set = PlannedChange::new(Change::TableProperty(TablePropertyChange::SetComment {
+        target: CommentTarget::Constraint {
+            uid: uid(),
+            table: name.clone(),
+            constraint: CommentedConstraint::PrimaryKey {
+                name: Some("t_pk".into()),
+            },
+        },
+        text: Some("planned".into()),
+    }));
+    let changes = [detach.clone(), set];
+    held(
+        &changes,
+        partition(),
+        ordinary(Some("planned")),
+        Settled::Whole,
+    )
+    .expect("the plan's text");
+    for other in [Some("someone else"), None] {
+        let e = held(&changes, partition(), ordinary(other), Settled::Whole)
+            .expect_err("not the plan's text");
+        assert!(
+            e.contains("app.t primary key has a comment other than the one this plan sets"),
+            "{e}"
+        );
+    }
+}
+
 /// An unlogged partition this plan creates under a parent a permanent
 /// table's key references is refused, naming the table and the key
 /// (#1595, DEC-1595.1). Not refused: a permanent partition, a key under

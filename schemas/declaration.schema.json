@@ -181,12 +181,11 @@
           }
         },
         "checks": {
-          "description": "Constraint name to check expression.",
+          "description": "Constraint name to check expression, or to `{expression:, description:}`.",
           "type": "object",
           "additionalProperties": {
-            "type": "string"
-          },
-          "default": {}
+            "$ref": "#/$defs/CheckDto"
+          }
         },
         "indexes": {
           "type": "object",
@@ -644,6 +643,14 @@
             "null"
           ],
           "default": null
+        },
+        "description": {
+          "description": "The constraint's comment in the database (#2729): absent is unmanaged, `\"\"` is\nmanaged as no comment.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
         }
       },
       "additionalProperties": false,
@@ -706,6 +713,14 @@
             "null"
           ],
           "default": null
+        },
+        "description": {
+          "description": "The constraint's comment in the database (#2729): absent is unmanaged, `\"\"` is\nmanaged as no comment.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
         }
       },
       "additionalProperties": false,
@@ -733,6 +748,14 @@
         "on_update": {
           "$ref": "#/$defs/ReferentialAction",
           "default": "no_action"
+        },
+        "description": {
+          "description": "The constraint's comment in the database (#2729): absent is unmanaged, `\"\"` is\nmanaged as no comment.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
         }
       },
       "additionalProperties": false,
@@ -750,6 +773,37 @@
         "cascade",
         "set_null",
         "set_default"
+      ]
+    },
+    "CheckDto": {
+      "description": "A check: its expression, or `{expression:, description:}` to comment the\nconstraint too (#2729).",
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/CheckSpecDto"
+        }
+      ]
+    },
+    "CheckSpecDto": {
+      "type": "object",
+      "properties": {
+        "expression": {
+          "type": "string"
+        },
+        "description": {
+          "description": "The constraint's comment in the database (#2729): absent is unmanaged, `\"\"` is\nmanaged as no comment.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "expression"
       ]
     },
     "IndexDto": {
@@ -962,6 +1016,14 @@
               "type": "null"
             }
           ]
+        },
+        "description": {
+          "description": "The constraint's comment in the database (#2729): absent is unmanaged, `\"\"` is\nmanaged as no comment.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
         }
       },
       "additionalProperties": false,
@@ -1386,12 +1448,11 @@
           "default": null
         },
         "checks": {
-          "description": "Constraint name to check expression, the partition's own.",
+          "description": "Constraint name to check expression, the partition's own, written as a table's.",
           "type": "object",
           "additionalProperties": {
-            "type": "string"
-          },
-          "default": {}
+            "$ref": "#/$defs/CheckDto"
+          }
         },
         "indexes": {
           "description": "The partition's own indexes; the parent's reach it without being\nwritten here.",

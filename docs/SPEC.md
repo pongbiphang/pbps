@@ -730,9 +730,12 @@ depends_on:
 - **Comments belong in `description` fields only.** The tool owns the file format
   and `pbps fmt` rewrites files canonically, so ordinary YAML comments are lost.
   `description` doubles as the source for data-catalogue integration. On
-  PostgreSQL the `description` of a table, a column and a table's index (a
-  partition's own too) is also its comment in the database: absent is not
-  managed, and `""` is managed as no comment (DEC-2729.1, DEC-2729.2).
+  PostgreSQL the `description` of a table, a column, and a table's index and
+  constraints (a partition's own too) is also its comment in the database:
+  absent is not managed, and `""` is managed as no comment (DEC-2729.1,
+  DEC-2729.2, DEC-2729.3). A constraint takes `description:` in its mapping
+  form; a check is its expression, or `{expression:, description:}`, and an
+  expression that YAML would read as a boolean or a number must be quoted.
 - **`pbps fmt` must quote string scalars on output**, covering boolean-ish
   literals (`true`/`false`/`yes`/`no`/`on`/`off`), null-ish ones (`null`/`~`) and
   number-shaped strings. Otherwise a file the tool writes would come back as a
@@ -2625,9 +2628,9 @@ designed to *notice*, not to prevent.
 - Fields no catalog reads back (a column's `deprecated` reason, and a
   `description` on an engine that does not hold comments). They cannot move in
   a read-back and are not compared. On PostgreSQL the `description` of a table,
-  a column and a table's index is the object's comment (DEC-2729.1,
-  DEC-2729.2): an observed field the close keeps, and holds to the text the
-  plan sets where it sets one.
+  a column, and a table's index and constraints is the object's comment
+  (DEC-2729.1, DEC-2729.2, DEC-2729.3): an observed field the close keeps, and
+  holds to the text the plan sets where it sets one.
 
 A finding that falls inside the last list is a recorded limitation of this
 section, not a defect; it is answered by pointing here.

@@ -251,12 +251,23 @@ fn rebuild_roots_and_partial_parts_are_refused_by_the_shared_route() {
     }
 }
 
+/// The identities a rebuild plan ends in for `relation`: the swap names it `app.t`, and its
+/// column `k` is `c_000001`.
+fn final_ids(relation: &pbps_model::RebuildRelation) -> pbps_model::IdsFile {
+    let mut ids = pbps_model::IdsFile::default();
+    let table = pbps_model::TableName::new("app", "t");
+    ids.columns
+        .insert("c_000001".parse().unwrap(), table.column("k"));
+    ids.tables.insert(relation.uid.clone(), table);
+    ids
+}
+
 /// A saved rebuild must carry the comments its replacements are declared with (#2729): a plan
 /// without one is named, for the table's own comment and for a column's. Negatives: the plan that
 /// has them passes, and a replacement declaring none (or `""`) is owed none.
 #[test]
 fn a_saved_rebuild_that_lost_a_declared_comment_is_named() {
-    use super::rebuild::lost_comment;
+    use super::rebuild::{Written, lost_comment};
     use pbps_model::{CommentTarget, RebuildRelation};
     let relation = RebuildRelation {
         uid: "t_000001".parse().unwrap(),
@@ -268,14 +279,24 @@ fn a_saved_rebuild_that_lost_a_declared_comment_is_named() {
         .insert("k".into(), Column::new("integer".parse().unwrap()));
     let none: Vec<PlannedChange> = Vec::new();
     assert_eq!(
-        lost_comment(&none, &relation, &declared),
+        lost_comment(
+            &Written::of(&none),
+            &final_ids(&relation),
+            &relation,
+            &declared
+        ),
         None,
         "nothing declared, nothing owed"
     );
     declared.description = Some(String::new().into());
     declared.columns["k"].description = Some(String::new().into());
     assert_eq!(
-        lost_comment(&none, &relation, &declared),
+        lost_comment(
+            &Written::of(&none),
+            &final_ids(&relation),
+            &relation,
+            &declared
+        ),
         None,
         "`\"\"` is no comment"
     );
@@ -302,11 +323,21 @@ fn a_saved_rebuild_that_lost_a_declared_comment_is_named() {
         "the key",
     );
     assert_eq!(
-        lost_comment(std::slice::from_ref(&key), &relation, &declared),
+        lost_comment(
+            &Written::of(std::slice::from_ref(&key)),
+            &final_ids(&relation),
+            &relation,
+            &declared
+        ),
         Some("a replacement table lost its declared comment")
     );
     assert_eq!(
-        lost_comment(std::slice::from_ref(&table), &relation, &declared),
+        lost_comment(
+            &Written::of(std::slice::from_ref(&table)),
+            &final_ids(&relation),
+            &relation,
+            &declared
+        ),
         Some("a replacement column lost its declared comment")
     );
     let other_text = write(
@@ -316,8 +347,153 @@ fn a_saved_rebuild_that_lost_a_declared_comment_is_named() {
         },
         "someone else's text",
     );
-    assert!(lost_comment(&[other_text, key.clone()], &relation, &declared).is_some());
-    assert_eq!(lost_comment(&[table, key], &relation, &declared), None);
+    assert!(
+        lost_comment(
+            &Written::of(&[other_text, key.clone()]),
+            &final_ids(&relation),
+            &relation,
+            &declared
+        )
+        .is_some()
+    );
+    // Another relation's comment, the same text on another column and on another table's
+    // column: none of them is what is owed.
+    let elsewhere = write(
+        CommentTarget::Table {
+            uid: "t_000002".parse().unwrap(),
+            table: relation.name.clone(),
+        },
+        "the table",
+    );
+    assert_eq!(
+        lost_comment(
+            &Written::of(&[elsewhere, key.clone()]),
+            &final_ids(&relation),
+            &relation,
+            &declared
+        ),
+        Some("a replacement table lost its declared comment")
+    );
+    for column in [
+        relation.name.column("other"),
+        pbps_model::TableName::new("app", "other").column("k"),
+    ] {
+        let elsewhere = write(
+            CommentTarget::Column {
+                uid: "c_000002".parse().unwrap(),
+                column,
+            },
+            "the key",
+        );
+        assert_eq!(
+            lost_comment(
+                &Written::of(&[table.clone(), elsewhere]),
+                &final_ids(&relation),
+                &relation,
+                &declared
+            ),
+            Some("a replacement column lost its declared comment")
+        );
+    }
+    assert_eq!(
+        lost_comment(
+            &Written::of(&[table.clone(), key.clone()]),
+            &final_ids(&relation),
+            &relation,
+            &declared
+        ),
+        None
+    );
+}
+
+/// The comment held is the one the last step leaves: a write followed by a clear, or by another
+/// text, is refused, and so is a clear under the name the swap gives the table or column.
+/// Negatives: a clear followed by the declared write is admitted, and a clear of another object
+/// changes nothing.
+#[test]
+fn a_saved_rebuild_holds_the_comment_its_last_step_leaves() {
+    use super::rebuild::{Written, lost_comment};
+    use pbps_model::{CommentTarget, CommentedConstraint, RebuildRelation, TableName};
+    let relation = RebuildRelation {
+        uid: "t_000001".parse().unwrap(),
+        name: "app.__pbps_rebuild_t_000001".parse().unwrap(),
+    };
+    let swapped: TableName = "app.t".parse().unwrap();
+    let mut declared = Table::default();
+    declared
+        .columns
+        .insert("k".into(), Column::new("integer".parse().unwrap()));
+    declared.columns["k"].description = Some("said".into());
+    declared.description = Some("said".into());
+    declared
+        .part_descriptions
+        .checks
+        .insert("ck".into(), "said".into());
+    let on_table = |table: &TableName| CommentTarget::Table {
+        uid: relation.uid.clone(),
+        table: table.clone(),
+    };
+    let on_column = |table: &TableName| CommentTarget::Column {
+        uid: "c_000001".parse().unwrap(),
+        column: table.column("k"),
+    };
+    let on_check = |table: &TableName| CommentTarget::Constraint {
+        uid: relation.uid.clone(),
+        table: table.clone(),
+        constraint: CommentedConstraint::Check { name: "ck".into() },
+    };
+    let step = |target, text: Option<&str>| {
+        PlannedChange::new(Change::TableProperty(TablePropertyChange::SetComment {
+            target,
+            text: text.map(Into::into),
+        }))
+    };
+    type On<'a> = &'a dyn Fn(&TableName) -> CommentTarget;
+    let targets: [(On<'_>, &str); 3] = [
+        (&on_table, "a replacement table lost its declared comment"),
+        (
+            &on_check,
+            "a replacement table's part lost its declared comment",
+        ),
+        (&on_column, "a replacement column lost its declared comment"),
+    ];
+    let written: Vec<_> = targets
+        .iter()
+        .map(|(on, _)| step(on(&relation.name), Some("said")))
+        .collect();
+    let lost = |more: Vec<PlannedChange>| {
+        let plan: Vec<_> = written.iter().cloned().chain(more).collect();
+        lost_comment(
+            &Written::of(&plan),
+            &final_ids(&relation),
+            &relation,
+            &declared,
+        )
+    };
+    assert_eq!(lost(Vec::new()), None);
+    for (on, why) in &targets {
+        for table in [&relation.name, &swapped] {
+            for text in [None, Some(""), Some("other")] {
+                assert_eq!(
+                    lost(vec![step(on(table), text)]),
+                    Some(*why),
+                    "{table:?} {text:?}"
+                );
+            }
+        }
+        assert_eq!(
+            lost(vec![
+                step(on(&relation.name), None),
+                step(on(&relation.name), Some("said"))
+            ]),
+            None
+        );
+    }
+    let elsewhere = CommentTarget::Table {
+        uid: "t_000002".parse().unwrap(),
+        table: swapped.clone(),
+    };
+    assert_eq!(lost(vec![step(elsewhere, None)]), None);
 }
 
 /// A parent's parts the rebuild builds through a recipe are its primary key, unique constraints,
@@ -348,4 +524,204 @@ fn a_parents_recipes_cover_its_exclusions_as_parts_of_their_own_kind() {
         found[&IndexPart::Index("slot".into())],
         PartitionIndexDefinition::Index(_)
     ));
+}
+
+/// A saved plan that rebuilds nothing is admitted with its comment steps, and a half-written
+/// rebuild is refused although no copy step is there to check it against: the unexpanded
+/// root, a part built for a rebuild, and the retirement of a recorded source. Negative: the
+/// same drop of a table no lineage retires is admitted.
+#[test]
+fn a_plan_with_no_copy_is_admitted_and_still_refuses_half_a_rebuild() {
+    use pbps_model::{
+        CommentTarget, IdsFile, PlanBaseline, PlanMode, PlanOrigin, SavedPlan, TableName,
+    };
+    let (root, _, desired, _) = fixture::approval();
+    let comment = Change::TableProperty(TablePropertyChange::SetComment {
+        target: CommentTarget::Table {
+            uid: "t_000001".parse().unwrap(),
+            table: TableName::new("app", "t"),
+        },
+        text: Some("said".into()),
+    });
+    let admitted = |step: Option<Change>, ids: &IdsFile| {
+        let mut plan = SavedPlan::new(
+            PlanOrigin::Database,
+            "minimal",
+            "2026-12-05T00:00:00Z",
+            PlanBaseline {
+                description: "target".into(),
+                checksum: "baseline".into(),
+                database_collation: None,
+                time_zone: None,
+            },
+            ChangeSet {
+                changes: std::iter::once(comment.clone())
+                    .chain(step)
+                    .map(PlannedChange::new)
+                    .collect(),
+            },
+            ids.clone(),
+        );
+        plan.mode = PlanMode::Transactional;
+        super::rebuild::validate_saved(&plan, &MinimalDialect)
+    };
+    let retired = desired
+        .rebuilds
+        .keys()
+        .next()
+        .expect("a recorded lineage")
+        .clone();
+    let drop_source = Change::Table(TableChange::DropTable {
+        uid: retired,
+        name: root.table.clone(),
+        detach_from: None,
+    });
+    assert_eq!(admitted(None, &IdsFile::default()), Ok(()));
+    assert_eq!(admitted(None, &desired), Ok(()));
+    assert_eq!(
+        admitted(Some(drop_source.clone()), &IdsFile::default()),
+        Ok(())
+    );
+    for (step, why) in [
+        (
+            fixture::changes().remove(0),
+            "an unexpanded rebuild cannot be admitted",
+        ),
+        (
+            Change::Index(IndexChange::BuildPartitionedIndex(Box::new(
+                fixture::index_recipe(),
+            ))),
+            "an incomplete rebuild part has no copy",
+        ),
+        (drop_source, "source retirement has no approved copy"),
+    ] {
+        assert_eq!(admitted(Some(step), &desired), Err(why.to_owned()));
+    }
+}
+
+/// A declared `""` is managed as no comment: a saved rebuild whose last step leaves text on
+/// that table, part or column is refused. Negatives: with no step, or with a write that a
+/// clear follows, it is admitted, and an absent description is left to whatever the plan
+/// writes.
+#[test]
+fn a_saved_rebuild_that_writes_over_a_declared_empty_comment_is_refused() {
+    use super::rebuild::{Written, lost_comment};
+    use pbps_model::{CommentTarget, CommentedConstraint, RebuildRelation};
+    let relation = RebuildRelation {
+        uid: "t_000001".parse().unwrap(),
+        name: "app.__pbps_rebuild_t_000001".parse().unwrap(),
+    };
+    let mut absent = Table::default();
+    absent
+        .columns
+        .insert("k".into(), Column::new("integer".parse().unwrap()));
+    let mut table = absent.clone();
+    table.description = Some(String::new().into());
+    let mut part = absent.clone();
+    part.part_descriptions
+        .checks
+        .insert("ck".into(), String::new().into());
+    let mut column = absent.clone();
+    column.columns["k"].description = Some(String::new().into());
+    let step = |target, text: Option<&str>| {
+        PlannedChange::new(Change::TableProperty(TablePropertyChange::SetComment {
+            target,
+            text: text.map(Into::into),
+        }))
+    };
+    let cases = [
+        (
+            table,
+            CommentTarget::Table {
+                uid: relation.uid.clone(),
+                table: relation.name.clone(),
+            },
+            "a replacement table lost its declared comment",
+        ),
+        (
+            part,
+            CommentTarget::Constraint {
+                uid: relation.uid.clone(),
+                table: relation.name.clone(),
+                constraint: CommentedConstraint::Check { name: "ck".into() },
+            },
+            "a replacement table's part lost its declared comment",
+        ),
+        (
+            column,
+            CommentTarget::Column {
+                uid: "c_000001".parse().unwrap(),
+                column: relation.name.column("k"),
+            },
+            "a replacement column lost its declared comment",
+        ),
+    ];
+    for (declared, target, why) in cases {
+        let lost = |declared: &Table, texts: &[Option<&str>]| {
+            let plan: Vec<_> = texts
+                .iter()
+                .map(|text| step(target.clone(), *text))
+                .collect();
+            lost_comment(
+                &Written::of(&plan),
+                &final_ids(&relation),
+                &relation,
+                declared,
+            )
+        };
+        assert_eq!(lost(&declared, &[Some("stray")]), Some(why));
+        assert_eq!(lost(&declared, &[None, Some("stray")]), Some(why));
+        assert_eq!(lost(&declared, &[]), None, "{why}");
+        assert_eq!(lost(&declared, &[None]), None, "{why}");
+        assert_eq!(lost(&declared, &[Some("stray"), None]), None, "{why}");
+        assert_eq!(lost(&absent, &[Some("stray")]), None, "{why}");
+    }
+}
+
+/// A column's comment is asked of its identity, so a step that reaches the column under the
+/// name the swap gives the table, with no step before the swap, is held like any other: text
+/// on a column declared `""` is refused, and the declared text is admitted. A described
+/// column no identity names is refused, not read as one with no comment.
+#[test]
+fn a_saved_rebuild_holds_a_columns_comment_written_only_after_the_swap() {
+    use super::rebuild::{Written, lost_comment};
+    use pbps_model::{CommentTarget, IdsFile, RebuildRelation, TableName};
+    let relation = RebuildRelation {
+        uid: "t_000001".parse().unwrap(),
+        name: "app.__pbps_rebuild_t_000001".parse().unwrap(),
+    };
+    let declaring = |text: &str| {
+        let mut table = Table::default();
+        table
+            .columns
+            .insert("k".into(), Column::new("integer".parse().unwrap()));
+        table.columns["k"].description = Some(text.into());
+        table
+    };
+    let after_the_swap = |text: &str| {
+        [PlannedChange::new(Change::TableProperty(
+            TablePropertyChange::SetComment {
+                target: CommentTarget::Column {
+                    uid: "c_000001".parse().unwrap(),
+                    column: TableName::new("app", "t").column("k"),
+                },
+                text: Some(text.into()),
+            },
+        ))]
+    };
+    let lost = |declared: &str, written: &str, ids: &IdsFile| {
+        let plan = after_the_swap(written);
+        lost_comment(&Written::of(&plan), ids, &relation, &declaring(declared))
+    };
+    let ids = final_ids(&relation);
+    let why = Some("a replacement column lost its declared comment");
+    assert_eq!(lost("", "stray", &ids), why);
+    assert_eq!(lost("said", "other", &ids), why);
+    assert_eq!(lost("said", "said", &ids), None);
+    for declared in ["", "said"] {
+        assert_eq!(
+            lost(declared, "said", &IdsFile::default()),
+            Some("a replacement column has a comment and no recorded identity")
+        );
+    }
 }
