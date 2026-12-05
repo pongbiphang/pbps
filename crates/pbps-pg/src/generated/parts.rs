@@ -576,13 +576,13 @@ mod lifetime_tests {
         };
         let mut ids = IdsFile::default();
         ids.tables.insert("t_aaaaaa".parse().unwrap(), name.clone());
-        ids.columns.insert(input, name.column("a"));
+        ids.columns.insert(input.clone(), name.column("a"));
         ids.columns.insert(generated.clone(), name.column("g"));
         let (mut old, mut new) = (Schema::default(), Schema::default());
         old.tables.insert(name.clone(), table(from, "integer"));
         let a = if retyped { "bigint" } else { "integer" };
         new.tables.insert(name.clone(), table(to, a));
-        let steps = vec![PlannedChange::new(Change::Column(
+        let mut steps = vec![PlannedChange::new(Change::Column(
             ColumnChange::AlterColumnExpression {
                 uid: generated.clone(),
                 column: name.column("g"),
@@ -590,6 +590,22 @@ mod lifetime_tests {
                 to: to.into(),
             },
         ))];
+        if retyped {
+            steps.push(PlannedChange::new(Change::Column(
+                ColumnChange::AlterColumnType {
+                    uid: input.clone(),
+                    column: name.column("a"),
+                    from: "integer".parse().unwrap(),
+                    to: "bigint".parse().unwrap(),
+                    from_nullable: true,
+                    to_nullable: true,
+                    from_collation: None,
+                    to_collation: None,
+                    through_external_partitions: false,
+                    using: None,
+                },
+            )));
+        }
         let ops = Operations::of_plan(&steps, ModuleEdits::Rebuilt);
         let before = Snapshot {
             schema: &old,
@@ -661,28 +677,30 @@ mod lifetime_tests {
     }
 
     #[test]
-    fn a_new_expression_reading_an_input_the_plan_retypes_states_no_binding() {
+    fn a_new_expression_reading_an_input_the_plan_retypes_states_nothing_about_it() {
         // PostgreSQL refuses to retype a column a generated expression reads,
-        // so no order binds `a + b` to `a`'s new type; DEC-1391.1 refuses
-        // the plan by name at `plan --db`. The producer leaves it alone
-        // instead of refusing it earlier as an unnamed cycle (DEC-2993.14).
-        // The opening binding is still read, so the old expression's
-        // release still orders the retype after it.
+        // so no order runs `a + 1` beside `a`'s retype; DEC-1391.1 refuses
+        // the plan by name at `plan --db`. A binding to `a`'s new shape is an
+        // unnamed cycle, and releasing only the opening binding asks for an
+        // order the catalog passes forbid, so the producer states nothing
+        // about `g`: no release, no binding, no opening read (DEC-2993.14).
         let (facts, opening, definition) = expression_change("a * 2", "a + 1", true);
-        assert!(
-            !facts.iter().any(|fact| matches!(fact, Lifetime::Binds(_))),
-            "{facts:?}"
-        );
+        assert!(facts.is_empty(), "{facts:?}");
+        assert!(!opening.contains_key(&definition), "{opening:?}");
+        // Negative: a new expression that stops reading `a` still releases
+        // the opening binding, which orders the retype after it.
+        let (facts, opening, definition) = expression_change("a * 2", "1 + 2", true);
         assert!(
             facts.contains(&Lifetime::Ends(definition.clone())),
             "{facts:?}"
         );
         assert!(opening.contains_key(&definition), "{opening:?}");
         // Negative: the same change with `a` keeping its type binds it.
-        let (facts, ..) = expression_change("a * 2", "a + 1", false);
+        let (facts, opening, definition) = expression_change("a * 2", "a + 1", false);
         assert!(
             facts.iter().any(|fact| matches!(fact, Lifetime::Binds(_))),
             "{facts:?}"
         );
+        assert!(opening.contains_key(&definition), "{opening:?}");
     }
 }
