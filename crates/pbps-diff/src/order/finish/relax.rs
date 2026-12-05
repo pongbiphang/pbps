@@ -287,40 +287,57 @@ impl<'a> Relaxation<'a> {
             .all(|e| position[e.before] < position[e.after])
     }
 
-    /// Every change one step away from `candidate`, in the order of the ids
-    /// of the edge each changes. `edges` are the candidate's. A refused circle
-    /// does not pick the items: the change a valid order needs can lie off
-    /// it, on a fact the check sees and the circle does not (#3313).
+    /// Hands `each` every change one step away from `candidate`, with the
+    /// ids of the edge it changes, which order it. `edges` are the
+    /// candidate's. A refused circle does not pick the items: the change a
+    /// valid order needs can lie off it, on a fact the check sees and the
+    /// circle does not (#3313).
     ///
-    /// A change is described, not built: the queue builds a candidate only
-    /// when it can still be settled (#3293).
-    fn children(&self, candidate: &Candidate, edges: &BTreeSet<Edge>) -> Vec<Change> {
+    /// A change is described, not built, and none is kept here: the queue
+    /// keeps only what it can still settle (#3293, #3327). Reader choices
+    /// only add edges, so they cannot open the cycle of a candidate that did
+    /// not settle; they are offered only once one has (#3331).
+    fn describe(
+        &self,
+        candidate: &Candidate,
+        edges: &BTreeSet<Edge>,
+        settled: bool,
+        mut each: impl FnMut((OperationId, OperationId), Change),
+    ) {
         let reordered = self.reordered(candidate);
         let id = |at: usize| self.operations[at].id();
-        let mut out: Vec<((OperationId, OperationId), Change)> = Vec::new();
         // The writer orders of one pair of steps give way together, as pins
         // with the same choices do: one alone leaves the others ordering the
         // same two steps, and their subsets would spend the budget.
-        let mut between: BTreeMap<(usize, usize), Vec<Resource>> = BTreeMap::new();
-        for edge in edges {
-            if let Because::WriteWrite(resource) = &edge.because
-                && self.items.chains.contains_key(resource)
+        // Edges are ordered by their steps first, so one pair's writer edges
+        // come together and each group is handed on as it ends (#3327).
+        let mut writers = edges
+            .iter()
+            .filter_map(|edge| {
+                let Because::WriteWrite(resource) = &edge.because else {
+                    return None;
+                };
+                self.items.chains.contains_key(resource).then_some((
+                    edge.before,
+                    edge.after,
+                    resource,
+                ))
+            })
+            .peekable();
+        while let Some((before, after, first)) = writers.next() {
+            let mut resources = vec![first.clone()];
+            while let Some((.., resource)) = writers.next_if(|&(b, a, _)| (b, a) == (before, after))
             {
-                between
-                    .entry((edge.before, edge.after))
-                    .or_default()
-                    .push(resource.clone());
+                resources.push(resource.clone());
             }
-        }
-        for ((before, after), resources) in between {
-            out.push((
+            each(
                 (id(before), id(after)),
                 Change::Writers {
                     before,
                     after,
                     resources,
                 },
-            ));
+            );
         }
         for (at, pin) in self.items.pins.iter().enumerate() {
             if self.leader[at] != at {
@@ -331,10 +348,15 @@ impl<'a> Relaxation<'a> {
             // with none. It is stated explicitly: what an absent choice means
             // depends on whether the object's removers are reordered.
             for &other in pin.eligible.iter().filter(|&&other| other != now) {
-                out.push(((id(now), id(pin.step)), Change::Remover { pin: at, other }));
+                each((id(now), id(pin.step)), Change::Remover { pin: at, other });
             }
         }
-        for (at, reader) in self.items.readers.iter().enumerate() {
+        let readers = if settled {
+            &self.items.readers[..]
+        } else {
+            &[]
+        };
+        for (at, reader) in readers.iter().enumerate() {
             // The builder reads a choice only where it finds the reader
             // unordered: a reader that removes first is not, until the
             // object's removers are reordered.
@@ -361,14 +383,14 @@ impl<'a> Relaxation<'a> {
                                 (id(reader.step), id(remover.unwrap_or(reader.step)))
                             }
                         };
-                        out.push((
+                        each(
                             ids,
                             Change::Reader {
                                 reader: at,
                                 creator,
                                 remover,
                             },
-                        ));
+                        );
                     }
                 }
             }
@@ -379,17 +401,38 @@ impl<'a> Relaxation<'a> {
                 continue;
             }
             let now = candidate.ends.get(&at).copied();
-            for &end in pin.successors.iter().filter(|&&end| now != Some(end)) {
-                out.push(((id(pin.step), id(end)), Change::End { pin: at, end }));
+            // The step that opens the gap cannot end it: the builder would
+            // then drop both of the gap's edges (#3331).
+            let opener = self.remover(candidate, &reordered, at);
+            for &end in pin
+                .successors
+                .iter()
+                .filter(|&&end| now != Some(end) && end != opener)
+            {
+                each((id(pin.step), id(end)), Change::End { pin: at, end });
             }
         }
+    }
+
+    /// Every change `describe` hands out, in the order the queue ranks them.
+    #[cfg(test)]
+    fn children(
+        &self,
+        candidate: &Candidate,
+        edges: &BTreeSet<Edge>,
+        settled: bool,
+    ) -> Vec<Change> {
+        let mut out = Vec::new();
+        self.describe(candidate, edges, settled, |ids, change| {
+            out.push((ids, change))
+        });
         out.sort_by_key(|(ids, _)| *ids);
         out.into_iter().map(|(_, change)| change).collect()
     }
 }
 
 /// One change to a candidate.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum Change {
     /// The writer orders between two steps give way.
     Writers {
@@ -412,8 +455,7 @@ enum Change {
 impl Candidate {
     /// A pair of steps is one change, however many resources order it.
     fn changes(&self) -> usize {
-        let steps: BTreeSet<(usize, usize)> = self.pairs.iter().map(|&(_, b, a)| (b, a)).collect();
-        steps.len() + self.pins.len() + self.readers.len() + self.ends.len()
+        self.steps().len() + self.pins.len() + self.readers.len() + self.ends.len()
     }
 
     fn with(&self, change: &Change) -> Self {
@@ -445,18 +487,20 @@ impl Candidate {
         child
     }
 
-    /// How many changes `self.with(change)` makes, without building it.
-    fn changes_with(&self, change: &Change) -> usize {
-        let grows = match change {
-            Change::Writers { before, after, .. } => !self
-                .pairs
-                .iter()
-                .any(|&(_, b, a)| (b, a) == (*before, *after)),
+    /// The pairs of steps whose writer orders gave way.
+    fn steps(&self) -> BTreeSet<(usize, usize)> {
+        self.pairs.iter().map(|&(_, b, a)| (b, a)).collect()
+    }
+
+    /// Whether `self.with(change)` makes one change more, without building
+    /// it. `steps` are `self.steps()`, computed once for every child.
+    fn grows(&self, steps: &BTreeSet<(usize, usize)>, change: &Change) -> bool {
+        match change {
+            Change::Writers { before, after, .. } => !steps.contains(&(*before, *after)),
             Change::Remover { pin, .. } => !self.pins.contains_key(pin),
             Change::Reader { reader, .. } => !self.readers.contains_key(reader),
             Change::End { pin, .. } => !self.ends.contains_key(pin),
-        };
-        self.changes() + usize::from(grows)
+        }
     }
 }
 
@@ -467,21 +511,115 @@ struct Queue {
     seen: BTreeSet<Candidate>,
     waiting: BTreeMap<(usize, usize), Candidate>,
     found: usize,
-    /// How many candidates were ever built, for the test of the bound.
+    /// How many candidates were ever built, and the most one expansion held
+    /// at once, for the tests of the bound.
     built: usize,
+    held: usize,
 }
 
 impl Queue {
     /// Adds `parent`'s children not seen before, keeping only as many as can
     /// still be settled: the rest come after them in the order and would
-    /// never be tried. A child that would land past the last kept place is
-    /// never built, so one expansion holds at most `room` candidates, however
-    /// many changes it describes (#3293).
-    fn extend(&mut self, parent: &Candidate, changes: Vec<Change>, room: usize) {
-        for change in changes {
-            let place = (parent.changes_with(&change), self.found + 1);
-            let full = self.waiting.len() >= room;
-            if full
+    /// never be tried. `describe` hands out each change with a key; the
+    /// children rank by (changes, key, the order described), which is the
+    /// order a sorted list of them gave.
+    ///
+    /// The changes are ranked before any candidate is built, against the
+    /// candidates already waiting: a pass keeps the best that can still find
+    /// a place, then builds those alone. A child already seen leaves its
+    /// place empty, and another pass takes the changes that rank after the
+    /// last one built, with spare room that doubles each time. `describe`
+    /// must hand out the same changes each time. So one expansion holds at
+    /// most `room` descriptions plus twice the seen children it meets, and
+    /// builds only the children it keeps and the seen ones ranked before
+    /// them (#3293, #3327).
+    fn expand<K: Ord + Clone>(
+        &mut self,
+        parent: &Candidate,
+        room: usize,
+        mut describe: impl FnMut(&mut dyn FnMut(K, Change)),
+    ) {
+        let steps = parent.steps();
+        let base = parent.changes();
+        // A new child ranks after every waiting candidate with as few changes
+        // or fewer, since it is found after them, and before the rest.
+        let ahead_of = |changes: usize| self.waiting.range(..(changes + 1, 0)).count();
+        let ahead = [ahead_of(base), ahead_of(base + 1)];
+        // Every child makes as many changes as its parent or more, so when
+        // the room is already taken by candidates ranked ahead of the
+        // parent's own count, none can enter: nothing is described
+        // (adversarial review of #3334).
+        if ahead[0] >= room {
+            return;
+        }
+        let mut kept: Vec<(usize, Candidate)> = Vec::new();
+        let mut taken: BTreeSet<Candidate> = BTreeSet::new();
+        let mut after: Option<(usize, K, usize)> = None;
+        // Room beyond the places, for children found already seen: it doubles
+        // with each pass that met one, so a run of seen siblings costs as many
+        // passes as its length's logarithm.
+        let mut spare = 0;
+        loop {
+            let mut best: BTreeMap<(usize, K, usize), Change> = BTreeMap::new();
+            let mut described = 0;
+            let mut more = false;
+            let before = kept.len();
+            let held = &mut self.held;
+            describe(&mut |key, change| {
+                let changes = base + usize::from(parent.grows(&steps, &change));
+                let place = (changes, key, described);
+                described += 1;
+                if after.as_ref().is_some_and(|after| place <= *after) {
+                    return;
+                }
+                best.insert(place, change);
+                // The last kept must still find a place behind what ranks
+                // before it: waiting candidates, children kept, and the rest
+                // of this pass.
+                while let Some(((changes, ..), _)) = best.last_key_value()
+                    && ahead[changes - base] + before + best.len() > room + spare
+                {
+                    best.pop_last();
+                    more = true;
+                }
+                *held = (*held).max(best.len());
+            });
+            let Some(last) = best.last_key_value().map(|(last, _)| last.clone()) else {
+                break;
+            };
+            let mut met = 0;
+            let mut filled = false;
+            for ((changes, ..), change) in best {
+                // The spare room is for children found seen; once the kept
+                // ones fill every place this rank can have, the rest of the
+                // pass would never enter, so none of it is built. An
+                // expansion so builds only the children it keeps and the
+                // seen ones ranked before them.
+                if ahead[changes - base] + kept.len() >= room {
+                    filled = true;
+                    break;
+                }
+                let child = parent.with(&change);
+                self.built += 1;
+                if !self.seen.contains(&child) && taken.insert(child.clone()) {
+                    kept.push((changes, child));
+                } else {
+                    met += 1;
+                }
+            }
+            // Done when nothing ranked after these, when they filled every
+            // place they could, or when no change ranked after the last one
+            // built can find a place: those make as many changes or more, so
+            // as many waiting candidates rank ahead of them.
+            if filled || !more || met == 0 || ahead[last.0 - base] + kept.len() >= room {
+                break;
+            }
+            spare = 2 * spare + met;
+            after = Some(last);
+        }
+        for (changes, child) in kept {
+            let place = (changes, self.found + 1);
+            if self.waiting.len() >= room
                 && self
                     .waiting
                     .last_key_value()
@@ -489,12 +627,9 @@ impl Queue {
             {
                 continue;
             }
-            let child = parent.with(&change);
-            self.built += 1;
-            if self.seen.insert(child.clone()) {
-                self.found += 1;
-                self.waiting.insert(place, child);
-            }
+            self.seen.insert(child.clone());
+            self.found += 1;
+            self.waiting.insert(place, child);
             while self.waiting.len() > room {
                 if let Some((_, dropped)) = self.waiting.pop_last() {
                     self.seen.remove(&dropped);
@@ -531,11 +666,11 @@ pub(super) fn search<S: Clone>(
     queue.seen.insert(root.clone());
     // One more than the budget, so that a queue left over says the budget,
     // not the space, ran out.
-    queue.extend(
-        &root,
-        relaxation.children(&root, &relaxation.edges_of(&root)),
-        BUDGET + 1,
-    );
+    // The root is the refused order: it did not settle.
+    let edges = relaxation.edges_of(&root);
+    queue.expand(&root, BUDGET + 1, |each| {
+        relaxation.describe(&root, &edges, false, each);
+    });
     let mut settled_candidates = 0;
     while let Some((_, candidate)) = queue.waiting.pop_first() {
         if settled_candidates == BUDGET {
@@ -546,9 +681,11 @@ pub(super) fn search<S: Clone>(
         // children.
         let edges = relaxation.edges_of(&candidate);
         let schedule = relaxation.schedule(&edges);
-        if let Ok(settled) = repair::apply(&schedule, plan, fences, legs, original)
-            && relaxation.keeps(&edges, &settled.sequence)
-            && let Ok(done) = certify(settled.changes)
+        let repaired = repair::apply(&schedule, plan, fences, legs, original);
+        let settled = repaired.is_ok();
+        if let Ok(repaired) = repaired
+            && relaxation.keeps(&edges, &repaired.sequence)
+            && let Ok(done) = certify(repaired.changes)
         {
             return Ok(done);
         }
@@ -558,7 +695,9 @@ pub(super) fn search<S: Clone>(
         // too: one change can open the cycle while the check needs a second
         // (#3293).
         let room = BUDGET + 1 - settled_candidates;
-        queue.extend(&candidate, relaxation.children(&candidate, &edges), room);
+        queue.expand(&candidate, room, |each| {
+            relaxation.describe(&candidate, &edges, settled, each);
+        });
     }
     Err(error)
 }

@@ -1035,6 +1035,16 @@ fn a_step_the_refused_order_moved_is_not_chained_by_the_candidate() {
     assert_eq!(chained(&Schedule::new(4)), [(0, 1), (1, 2), (2, 3)]);
 }
 
+/// Offers `changes` to the queue as one expansion of `parent`, ranked in the
+/// order given.
+fn extend(queue: &mut Queue, parent: &Candidate, changes: Vec<Change>, room: usize) {
+    queue.expand(parent, room, |each| {
+        for (rank, change) in changes.iter().enumerate() {
+            each(rank, change.clone());
+        }
+    });
+}
+
 #[test]
 fn the_queue_keeps_only_the_candidates_the_budget_can_still_try() {
     let object = Resource::Object(module("app.provider"), Incarnation::Final);
@@ -1058,7 +1068,7 @@ fn the_queue_keeps_only_the_candidates_the_budget_can_still_try() {
             writers(2, 3),
         ]
     };
-    queue.extend(&parent, changes(), 2);
+    extend(&mut queue, &parent, changes(), 2);
     // The fewest changes first, then the order they came in.
     let kept: Vec<Candidate> = queue.waiting.values().cloned().collect();
     let expected = [
@@ -1070,11 +1080,11 @@ fn the_queue_keeps_only_the_candidates_the_budget_can_still_try() {
     assert_eq!(queue.built, 2);
     // A dropped candidate is not remembered, so it can come back; one kept is
     // not built twice into the queue.
-    queue.extend(&parent, vec![writers(2, 3), writers(0, 1)], 3);
+    extend(&mut queue, &parent, vec![writers(2, 3), writers(0, 1)], 3);
     assert_eq!(queue.waiting.len(), 3);
     // Room for everything drops nothing.
     let mut roomy = Queue::default();
-    roomy.extend(&parent, changes(), 10);
+    extend(&mut roomy, &parent, changes(), 10);
     assert_eq!((roomy.waiting.len(), roomy.built), (4, 4));
 }
 
@@ -1324,7 +1334,7 @@ fn an_absence_and_a_gap_on_one_object_change_their_remover_together() {
     assert_eq!(pins[1].successors, [3, 4]);
     // The gap's end is offered once, keyed by its own pin.
     let ends: Vec<_> = relaxation
-        .children(&Candidate::default(), &BTreeSet::new())
+        .children(&Candidate::default(), &BTreeSet::new(), true)
         .into_iter()
         .filter_map(|change| match change {
             Change::End { pin, end } => Some((pin, end)),
@@ -1339,6 +1349,16 @@ fn reader_choices(
     effects: &[Effects],
     edges: BTreeSet<Edge>,
     candidate: &Candidate,
+) -> Vec<(Option<usize>, Option<usize>)> {
+    settled_reader_choices(effects, edges, candidate, true)
+}
+
+/// As `reader_choices`, for a candidate that `settled` or did not.
+fn settled_reader_choices(
+    effects: &[Effects],
+    edges: BTreeSet<Edge>,
+    candidate: &Candidate,
+    settled: bool,
 ) -> Vec<(Option<usize>, Option<usize>)> {
     let names: Vec<String> = (0..effects.len()).map(|at| format!("s{at}")).collect();
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -1356,7 +1376,7 @@ fn reader_choices(
     );
     let edges = relaxation.edges_of(candidate);
     relaxation
-        .children(candidate, &edges)
+        .children(candidate, &edges, settled)
         .into_iter()
         .filter_map(|change| match change {
             Change::Reader {
@@ -1416,4 +1436,275 @@ fn a_reader_that_removes_first_is_offered_no_choice_until_its_removers_reorder()
         reader_choices(&effects, writers(), &reordered),
         [(None, Some(1)), (Some(2), None), (Some(2), Some(1))]
     );
+}
+
+#[test]
+fn an_expansion_keeps_what_a_sorted_list_would_and_holds_no_more_than_its_room() {
+    // Many removers for one pin group, offered in three orders: the
+    // expansion keeps the same candidates as the sorted list, never holds
+    // more than its room, and builds only what it keeps (#3327).
+    let parent = Candidate::default();
+    let run = |order: Vec<usize>| {
+        let mut queue = Queue::default();
+        queue.expand(&parent, 3, |each| {
+            for &other in &order {
+                each(other, Change::Remover { pin: 0, other });
+            }
+        });
+        let kept: Vec<Candidate> = queue.waiting.into_values().collect();
+        (kept, queue.held, queue.built)
+    };
+    let expected: Vec<Candidate> = (0..3)
+        .map(|other| parent.with(&Change::Remover { pin: 0, other }))
+        .collect();
+    let sorted = run((0..1_000).collect());
+    let shuffled = run((0..1_000).map(|i| (i * 617) % 1_000).collect());
+    let descending = run((0..1_000).rev().collect());
+    for (kept, held, built) in [sorted, shuffled, descending] {
+        assert_eq!(kept, expected);
+        assert_eq!((held, built), (3, 3));
+    }
+}
+
+#[test]
+fn a_child_already_seen_leaves_its_place_to_the_next_change() {
+    // The best change makes a candidate already queued, so the expansion
+    // takes the next one in its place: it keeps what the sorted list kept,
+    // and builds the seen child and the two it keeps (#3327).
+    let parent = Candidate::default();
+    let mut queue = Queue::default();
+    let seen = parent.with(&Change::Remover { pin: 0, other: 0 });
+    queue.seen.insert(seen.clone());
+    queue.expand(&parent, 2, |each| {
+        for other in (0..10).rev() {
+            each(other, Change::Remover { pin: 0, other });
+        }
+    });
+    let kept: Vec<Candidate> = queue.waiting.into_values().collect();
+    let expected: Vec<Candidate> = (1..3)
+        .map(|other| parent.with(&Change::Remover { pin: 0, other }))
+        .collect();
+    assert_eq!(kept, expected);
+    assert_eq!(queue.built, 3);
+}
+
+#[test]
+fn an_expansion_ranks_its_children_against_the_candidates_already_waiting() {
+    // 99 candidates with one change wait, and the room is 100: one child with
+    // one change can still find a place, so only one change is held and one
+    // child built (review round 2 of #3334).
+    let parent = Candidate::default();
+    let mut queue = Queue::default();
+    for other in 100..199 {
+        let waiting = parent.with(&Change::Remover { pin: 1, other });
+        queue.seen.insert(waiting.clone());
+        queue.found += 1;
+        queue.waiting.insert((1, queue.found), waiting);
+    }
+    queue.expand(&parent, 100, |each| {
+        for other in 0..100 {
+            each(other, Change::Remover { pin: 0, other });
+        }
+    });
+    assert_eq!(queue.waiting.len(), 100);
+    assert_eq!((queue.held, queue.built), (1, 1));
+    let last = queue.waiting.values().last().cloned();
+    assert_eq!(
+        last,
+        Some(parent.with(&Change::Remover { pin: 0, other: 0 }))
+    );
+}
+
+#[test]
+fn an_expansion_stops_once_no_child_after_it_can_find_a_place() {
+    // 99 candidates with one change wait and the room is 100. The two best
+    // children and every other one after them are already seen. The second
+    // pass meets one seen child and keeps the next, which fills the room:
+    // no child ranked after it can enter, so no third pass describes them
+    // (review rounds 3 and 4 of #3334).
+    let parent = Candidate::default();
+    let mut queue = Queue::default();
+    for other in 1_000..1_099 {
+        let waiting = parent.with(&Change::Remover { pin: 1, other });
+        queue.seen.insert(waiting.clone());
+        queue.found += 1;
+        queue.waiting.insert((1, queue.found), waiting);
+    }
+    for other in [0, 1].into_iter().chain((4..1_000).step_by(2)) {
+        queue
+            .seen
+            .insert(parent.with(&Change::Remover { pin: 0, other }));
+    }
+    let mut passes = 0;
+    queue.expand(&parent, 100, |each| {
+        passes += 1;
+        for other in 0..1_000 {
+            each(other, Change::Remover { pin: 0, other });
+        }
+    });
+    let last = queue.waiting.values().last().cloned();
+    assert_eq!(
+        last,
+        Some(parent.with(&Change::Remover { pin: 0, other: 2 }))
+    );
+    assert_eq!(queue.waiting.len(), 100);
+    assert_eq!((passes, queue.built), (2, 3));
+}
+
+#[test]
+fn an_expansion_builds_only_what_it_keeps_and_the_seen_children_before_it() {
+    // One place is left and the 22 best children are already seen. The
+    // passes take 1, 2, 5, 14 and 41 changes; the last builds the first
+    // unseen child and stops, so 22 seen and one kept are built (review
+    // round 4 of #3334).
+    let parent = Candidate::default();
+    let mut queue = Queue::default();
+    for other in 0..22 {
+        queue
+            .seen
+            .insert(parent.with(&Change::Remover { pin: 0, other }));
+    }
+    queue.expand(&parent, 1, |each| {
+        for other in 0..1_000 {
+            each(other, Change::Remover { pin: 0, other });
+        }
+    });
+    let kept: Vec<Candidate> = queue.waiting.into_values().collect();
+    assert_eq!(kept, [parent.with(&Change::Remover { pin: 0, other: 22 })]);
+    assert_eq!(queue.built, 23);
+}
+
+#[test]
+fn a_queue_full_of_candidates_ranked_ahead_describes_nothing() {
+    // The room of 3 is taken by candidates with no changes, which every
+    // child of a parent with none ranks behind: no child can enter, so the
+    // expansion describes nothing and the queue stays as it was
+    // (adversarial review of #3334). With one place free it describes.
+    let parent = Candidate::default();
+    let fill = |queue: &mut Queue, count: usize| {
+        for other in 0..count {
+            let waiting = parent.with(&Change::Remover { pin: 1, other });
+            queue.found += 1;
+            queue.waiting.insert((0, queue.found), waiting);
+        }
+    };
+    let run = |queue: &mut Queue| {
+        let mut passes = 0;
+        queue.expand(&parent, 3, |each| {
+            passes += 1;
+            each(0, Change::Remover { pin: 0, other: 0 });
+        });
+        passes
+    };
+    let mut full = Queue::default();
+    fill(&mut full, 3);
+    let before: Vec<Candidate> = full.waiting.values().cloned().collect();
+    assert_eq!(run(&mut full), 0);
+    let after: Vec<Candidate> = full.waiting.values().cloned().collect();
+    assert_eq!(after, before);
+    let mut open = Queue::default();
+    fill(&mut open, 2);
+    assert_eq!(run(&mut open), 1);
+    assert_eq!(open.waiting.len(), 3);
+}
+
+#[test]
+fn a_run_of_seen_siblings_costs_few_passes() {
+    // The five best children are already seen and one place is left: the
+    // spare room doubles with each pass, so three passes find the sixth,
+    // where one pass a sibling would take six (review round 2 of #3334).
+    let parent = Candidate::default();
+    let mut queue = Queue::default();
+    for other in 0..5 {
+        queue
+            .seen
+            .insert(parent.with(&Change::Remover { pin: 0, other }));
+    }
+    let mut passes = 0;
+    queue.expand(&parent, 1, |each| {
+        passes += 1;
+        for other in (0..1_000).rev() {
+            each(other, Change::Remover { pin: 0, other });
+        }
+    });
+    let kept: Vec<Candidate> = queue.waiting.into_values().collect();
+    assert_eq!(kept, [parent.with(&Change::Remover { pin: 0, other: 5 })]);
+    assert_eq!(passes, 3);
+}
+
+#[test]
+fn a_candidate_that_did_not_settle_is_offered_no_reader_choice() {
+    // A reader choice only adds edges, so it cannot open the cycle of a
+    // refused candidate; only a settled one is offered them (#3331).
+    let input = module("app.input");
+    let mut p = ends(&[&input]);
+    p.creates
+        .push(Resource::Object(input.clone(), Incarnation::Final));
+    let mut r = stating([names(&input)]);
+    r.requires.push(Requirement::Exists(input.clone()));
+    let effects = [p, r];
+    let root = Candidate::default();
+    assert_eq!(
+        settled_reader_choices(&effects, BTreeSet::new(), &root, false),
+        []
+    );
+    assert_eq!(
+        settled_reader_choices(&effects, BTreeSet::new(), &root, true),
+        [(Some(0), None), (None, Some(0))]
+    );
+}
+
+#[test]
+fn the_step_that_opens_a_gap_is_never_offered_as_its_end() {
+    // `a` ends `app.input` and makes it again and has the lowest id, `b`
+    // only ends it, `d` makes it and `x` needs the gap. The builder opens
+    // the gap at `a` until the pin moves, so `a` cannot also end it; once the
+    // gap opens at `b`, `a` may end it (#3331).
+    let input = module("app.input");
+    let made = || Resource::Object(input.clone(), Incarnation::Final);
+    let mut a = ends(&[&input]);
+    a.creates.push(made());
+    let mut x = stating([names(&input)]);
+    x.requires.push(Requirement::ReleaseGap(input.clone()));
+    let d = Effects {
+        creates: vec![made()],
+        ..Default::default()
+    };
+    let effects = [a, ends(&[&input]), x, d];
+    let operations =
+        Operations::of_plan(&views(&["a", "b", "x", "d"]).changes, ModuleEdits::InPlace);
+    let fixed = Schedule::new(4);
+    let (baseline, modules, legs) = (Baseline::default(), ModuleDeps::new(), BTreeSet::new());
+    let relaxation = relaxation(
+        &fixed,
+        BTreeSet::new(),
+        &legs,
+        &operations,
+        &effects,
+        &baseline,
+        &modules,
+    );
+    assert_eq!(
+        relaxation.items.pins.len(),
+        1,
+        "{:?}",
+        relaxation.items.pins
+    );
+    assert_eq!(relaxation.items.pins[0].original, 0);
+    let ends_of = |candidate: &Candidate| -> Vec<usize> {
+        relaxation
+            .children(candidate, &BTreeSet::new(), true)
+            .into_iter()
+            .filter_map(|change| match change {
+                Change::End { end, .. } => Some(end),
+                Change::Writers { .. } | Change::Remover { .. } | Change::Reader { .. } => None,
+            })
+            .collect()
+    };
+    assert_eq!(ends_of(&Candidate::default()), [3]);
+    let at_b = Candidate {
+        pins: [(0, 1)].into(),
+        ..Default::default()
+    };
+    assert_eq!(ends_of(&at_b), [0, 3]);
 }
