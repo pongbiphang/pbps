@@ -2791,6 +2791,8 @@ Rejected:
 - Children only from the refused circle. Review of #3292 found valid plans whose needed change, such as a release gap's remover, gives no edge on any circle (#3313).
 - A rule beside the check for which items a leg justifies: first "the circle must hold a leg", then "only the simple cycle through the leg". Review of #3292 found a counterexample to each. The first relaxed or refused depending on which circle was reported first. The second refused a valid plan, because a pair can lie on a longer cycle through the leg than the shortest one (#3303). The exact criterion, a pair on some simple cycle through a leg, is a two-disjoint-paths question per pair, and still only approximates the check.
 
+*Amended by [DEC-3316.1](#dec-3316-1): a candidate may also choose which instance an unordered `Exists` reads and where a release gap ends, and an in-place recreator follows no other remover on a reordered object.*
+
 Pinned by `order::finish::relax::tests`, `a_lifetime_leg_reverses_object_writers_but_never_value_writers`, `a_release_and_install_read_reorder_object_writers_but_never_value_writers`, `a_rebuild_refuses_a_writer_order_against_its_ids` and `final_stage_preserves_order_ids_and_bytes_without_lifetime_facts`.
 
 <a id="dec-3293-1"></a>
@@ -2807,3 +2809,22 @@ Rejected:
 - A queue trimmed after every child is built. Its peak memory grows with the number of described changes, not with the budget.
 
 Pinned by `a_candidate_that_settles_and_fails_the_check_is_expanded`, `the_queue_keeps_only_the_candidates_the_budget_can_still_try` and the 1,000-writer case in `the_search_budget_names_itself`.
+
+<a id="dec-3316-1"></a>
+
+**DEC-3316.1. A candidate chooses which instance an unordered reader reads and where a release gap ends (#3316).** DEC-3250.1's candidates changed edges only where a rule's choice is a step: a writer pair or a remover. Two rules still answered by the by-id graph alone once a candidate reordered an object's writers, so the scheduler's tie-break, not the check, decided, and a valid order was refused:
+
+- an `Exists` on an object that a step creates and another removes gets no edge, since the builder cannot tell which instance it reads;
+- a release gap precedes every creator of the object, a creator that runs before the chosen remover included;
+- the object's lowest-id remover precedes every creator, so a step that ends the object and makes it again in place could not run before it.
+
+The first two become choices of the same kind as a remover (#3308), on an object a lifetime fact names. An unordered reader may follow one chosen creator and, optionally, precede one chosen remover. A release gap with more than one other creator may end at one chosen creator; the others are left free. The graph builder derives the edges from these choices and the search copies none of its rules. With no choice made, each rule is as before. The third is not a choice: where a candidate reordered the object's writers, a step that ends the object and makes it again follows no other remover, since their order is the writer pair the candidate gave up, and the replay judges it.
+
+Each choice is one change, inside the same 256 settlements, and the unchanged final check decides. A plan with no lifetime facts makes no choices and reaches none of this.
+
+Rejected:
+
+- Deriving these edges from the candidate's writer order (option 1 as the issue first wrote it). A candidate only drops by-id pairs and sets no new order, so there is no order to derive them from.
+- Trying other topological orders of the same graph after the check fails (option 2). The edges stay wrong, and the number of orders has no budget of its own.
+
+Pinned by `a_reader_the_builder_leaves_unordered_falls_between_a_chosen_creator_and_remover` (round 19 of #3292), `a_reader_follows_the_creator_that_remakes_what_a_leg_removed_first` (round 18) and `a_release_gap_ends_at_a_creator_after_its_remover` (round 12).

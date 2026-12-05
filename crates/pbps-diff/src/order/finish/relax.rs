@@ -30,6 +30,12 @@ struct Candidate {
     /// in the list, the remover that answers all of them. A group is one
     /// change, however many requirements it holds.
     pins: BTreeMap<usize, usize>,
+    /// For a reader the builder leaves unordered, by its place in the list,
+    /// the creator it follows and the remover it precedes (#3316).
+    readers: BTreeMap<usize, (usize, Option<usize>)>,
+    /// For a release gap's pin group, by the place of its first, the creator
+    /// that ends the gap (#3316).
+    ends: BTreeMap<usize, usize>,
 }
 
 /// What the final check found, kept for a search the repair may need. It is
@@ -105,7 +111,14 @@ impl<'a> Relaxation<'a> {
             .iter()
             .enumerate()
             .map(|(at, pin)| {
-                let choices = (pin.step, &pin.key, pin.original, pin.lowest, &pin.eligible);
+                let choices = (
+                    pin.step,
+                    &pin.key,
+                    pin.original,
+                    pin.lowest,
+                    &pin.eligible,
+                    &pin.successors,
+                );
                 *first.entry(choices).or_insert(at)
             })
             .collect();
@@ -204,7 +217,32 @@ impl<'a> Relaxation<'a> {
                 )
             })
             .collect();
-        let choices = Choices { answers, reordered };
+        let between = self
+            .items
+            .readers
+            .iter()
+            .enumerate()
+            .filter_map(|(at, reader)| {
+                let chosen = candidate.readers.get(&at)?;
+                Some(((reader.step, reader.number), *chosen))
+            })
+            .collect();
+        let ends = self
+            .items
+            .pins
+            .iter()
+            .enumerate()
+            .filter_map(|(at, pin)| {
+                let end = candidate.ends.get(&self.leader[at])?;
+                Some(((pin.step, pin.number), *end))
+            })
+            .collect();
+        let choices = Choices {
+            answers,
+            reordered,
+            between,
+            ends,
+        };
         // The legs do not depend on the choices; they are the refused graph's.
         let graph = graph_indexed(
             self.operations,
@@ -301,6 +339,34 @@ impl<'a> Relaxation<'a> {
                 out.push(((id(now), id(pin.step)), Change::Remover { pin: at, other }));
             }
         }
+        for (at, reader) in self.items.readers.iter().enumerate() {
+            let now = candidate.readers.get(&at).copied();
+            for &creator in &reader.creators {
+                let removers = reader.removers.iter().map(|&r| Some(r));
+                for remover in std::iter::once(None).chain(removers) {
+                    if now != Some((creator, remover)) {
+                        out.push((
+                            (id(creator), id(reader.step)),
+                            Change::Reader {
+                                reader: at,
+                                creator,
+                                remover,
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+        for (at, pin) in self.items.pins.iter().enumerate() {
+            // One successor is what the builder already gives.
+            if self.leader[at] != at || pin.successors.len() < 2 {
+                continue;
+            }
+            let now = candidate.ends.get(&at).copied();
+            for &end in pin.successors.iter().filter(|&&end| now != Some(end)) {
+                out.push(((id(pin.step), id(end)), Change::End { pin: at, end }));
+            }
+        }
         out.sort_by_key(|(ids, _)| *ids);
         out.into_iter().map(|(_, change)| change).collect()
     }
@@ -317,13 +383,21 @@ enum Change {
     },
     /// The pin group led by `pin` waits for `other`.
     Remover { pin: usize, other: usize },
+    /// A reader follows `creator` and precedes `remover`.
+    Reader {
+        reader: usize,
+        creator: usize,
+        remover: Option<usize>,
+    },
+    /// The release gap of the pin group led by `pin` ends at `end`.
+    End { pin: usize, end: usize },
 }
 
 impl Candidate {
     /// A pair of steps is one change, however many resources order it.
     fn changes(&self) -> usize {
         let steps: BTreeSet<(usize, usize)> = self.pairs.iter().map(|&(_, b, a)| (b, a)).collect();
-        steps.len() + self.pins.len()
+        steps.len() + self.pins.len() + self.readers.len() + self.ends.len()
     }
 
     fn with(&self, change: &Change) -> Self {
@@ -341,6 +415,16 @@ impl Candidate {
             Change::Remover { pin, other } => {
                 child.pins.insert(*pin, *other);
             }
+            Change::Reader {
+                reader,
+                creator,
+                remover,
+            } => {
+                child.readers.insert(*reader, (*creator, *remover));
+            }
+            Change::End { pin, end } => {
+                child.ends.insert(*pin, *end);
+            }
         }
         child
     }
@@ -353,6 +437,8 @@ impl Candidate {
                 .iter()
                 .any(|&(_, b, a)| (b, a) == (*before, *after)),
             Change::Remover { pin, .. } => !self.pins.contains_key(pin),
+            Change::Reader { reader, .. } => !self.readers.contains_key(reader),
+            Change::End { pin, .. } => !self.ends.contains_key(pin),
         };
         self.changes() + usize::from(grows)
     }

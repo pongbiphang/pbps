@@ -590,15 +590,33 @@ impl<'a> FactIndex<'a> {
 }
 
 /// What the final repair may give up when lifetime legs refuse an order: the
-/// by-id order between two writers of one object a lifetime fact names, and
-/// which remover of such an object a step waits for (DEC-3250.1). Nothing else
-/// is listed here, so nothing else can be relaxed.
+/// by-id order between two writers of one object a lifetime fact names, which
+/// remover of such an object a step waits for (DEC-3250.1), and which of its
+/// writers a reader the graph leaves unordered falls between (DEC-3316.1).
+/// Nothing else is listed here, so nothing else can be relaxed.
 #[derive(Debug, Default)]
 pub(super) struct Relaxable {
     /// The writers of one instance, in the order of their ids.
     pub(super) chains: BTreeMap<Resource, Vec<usize>>,
     /// One for each requirement another remover could answer.
     pub(super) pins: Vec<Pin>,
+    /// One for each `Exists` the builder leaves unordered.
+    pub(super) readers: Vec<Reader>,
+}
+
+/// An `Exists` on an object that both a step creates and a step removes. The
+/// builder cannot tell which instance it reads, so it gives no edge, and the
+/// scheduler's tie-break decides alone (#3316). A candidate may choose the
+/// creator it follows and the remover it precedes.
+#[derive(Debug)]
+pub(super) struct Reader {
+    pub(super) step: usize,
+    /// The requirement's place in the step's `requires`.
+    pub(super) number: usize,
+    /// The other steps that create the object, in the order of their ids.
+    pub(super) creators: Vec<usize>,
+    /// The other steps that remove it, in the order of their ids.
+    pub(super) removers: Vec<usize>,
 }
 
 /// The remover one requirement waits for.
@@ -617,6 +635,11 @@ pub(super) struct Pin {
     /// The removers that can answer the requirement as `lowest` does, in the
     /// order of their ids.
     pub(super) eligible: Vec<usize>,
+    /// For a release gap, the other steps that create the object again, in
+    /// the order of their ids. The builder makes the gap precede them all; a
+    /// candidate may name the one that ends it, since one that runs before the
+    /// remover cannot (#3316). Empty for every other requirement.
+    pub(super) successors: Vec<usize>,
 }
 
 /// The objects any version of any fact is about, both ends of a binding.
@@ -749,6 +772,13 @@ pub(super) fn relaxable(
             let Some(&lowest) = eligible.first() else {
                 continue;
             };
+            let successors = if gap {
+                by_id(creators.get(key).map_or_else(Vec::new, |c| {
+                    c.iter().copied().filter(|&c| c != step).collect()
+                }))
+            } else {
+                Vec::new()
+            };
             pins.push(Pin {
                 step,
                 number,
@@ -756,7 +786,33 @@ pub(super) fn relaxable(
                 original,
                 lowest,
                 eligible,
+                successors,
             });
+        }
+    }
+    let mut readers = Vec::new();
+    for (step, fx) in effects.iter().enumerate() {
+        for (number, requirement) in fx.requires.iter().enumerate() {
+            let Requirement::Exists(key) = requirement else {
+                continue;
+            };
+            // `removers` holds only objects that may relax.
+            let others = |steps: Option<&Vec<usize>>| {
+                by_id(steps.map_or_else(Vec::new, |steps| {
+                    steps.iter().copied().filter(|&at| at != step).collect()
+                }))
+            };
+            let creators = others(creators.get(key));
+            let removers = others(removers.get(key));
+            // The builder's own test for an ambiguous `Exists`.
+            if !creators.is_empty() && !removers.is_empty() {
+                readers.push(Reader {
+                    step,
+                    number,
+                    creators,
+                    removers,
+                });
+            }
         }
     }
     Relaxable {
@@ -765,6 +821,7 @@ pub(super) fn relaxable(
             .map(|(resource, steps)| (resource, by_id(steps)))
             .collect(),
         pins,
+        readers,
     }
 }
 
