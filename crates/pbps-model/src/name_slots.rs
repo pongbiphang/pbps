@@ -21,8 +21,8 @@ use crate::schema::{
     UniqueConstraint,
 };
 use crate::{
-    ColumnName, ColumnRef, GrantTarget, Intent, ModuleId, ModuleKind, Role, RoleName, Schema,
-    TableName,
+    ColumnName, ColumnRef, GrantTarget, Intent, Module, ModuleId, ModuleKind, Role, RoleName,
+    Schema, TableName,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -136,6 +136,9 @@ pub trait Follow {
     fn column(&mut self, at: Slot<'_>, table: &TableName, name: &ColumnName) -> Option<ColumnName>;
 
     fn role(&mut self, at: Slot<'_>, name: &RoleName) -> Option<RoleName>;
+
+    /// Said, never asked: a `depends_on:` trigger is moving off `_on`.
+    fn follows_trigger(&mut self, _on: &TableName) {}
 
     /// The answers from here to [`Follow::release`] belong to one map entry,
     /// which may yet be left as written.
@@ -295,12 +298,12 @@ pub fn project_slots<F: Follow>(
         role_slots(role, f);
     }
 
+    // Each trigger is decided here, once, and its references take the outcome.
     let mut moved = BTreeMap::new();
-    let mut left = BTreeSet::new();
     if triggers {
-        left = rekey(f, modules, false, |f, id| {
+        let left = rekey(f, modules, false, |f, id| {
             let old = id.clone();
-            module_slots(id, f);
+            module_slots(id, Slot::TriggerOn, f);
             if *id != old {
                 moved.insert(old, id.clone());
             }
@@ -319,14 +322,14 @@ pub fn project_slots<F: Follow>(
         })
         .collect();
     let (owners, _) = rekey_entries(f, owners, |f, owner| {
-        reference_slots(owner, triggers, &left, f);
+        reference_slots(owner, triggers, modules, &moved, f);
     });
     for (owner, (list, targets)) in owners {
         // A set: two targets that become equal said the same thing.
         let targets = targets
             .into_iter()
             .map(|mut target| {
-                reference_slots(&mut target, triggers, &left, f);
+                reference_slots(&mut target, triggers, modules, &moved, f);
                 target
             })
             .collect();
@@ -540,9 +543,9 @@ fn role_set<F: Follow>(f: &mut F, at: Slot<'_>, roles: &mut BTreeSet<RoleName>) 
 }
 
 /// A trigger's identity holds the table or view it is on.
-fn module_slots<F: Follow>(id: &mut ModuleId, f: &mut F) {
+fn module_slots<F: Follow>(id: &mut ModuleId, at: Slot<'_>, f: &mut F) {
     match id {
-        ModuleId::Trigger { on, name: _ } => table_name(f, Slot::TriggerOn, on),
+        ModuleId::Trigger { on, name: _ } => table_name(f, at, on),
         // A module's own name is not renamed by these commands, and a routine's
         // argument types are SQL text.
         ModuleId::Named(_) | ModuleId::Routine(_) => {}
@@ -575,7 +578,8 @@ fn role_slots<F: Follow>(role: &mut Role, f: &mut F) {
 fn reference_slots<F: Follow>(
     reference: &mut ObjectRef,
     triggers: bool,
-    left: &BTreeSet<ModuleId>,
+    modules: &BTreeMap<ModuleId, Module>,
+    moved: &BTreeMap<ModuleId, ModuleId>,
     f: &mut F,
 ) {
     let ObjectRef { root, part } = reference;
@@ -596,14 +600,15 @@ fn reference_slots<F: Follow>(
             table_name(f, Slot::DependsOn, table);
         }
         Root::Module(id) => {
-            if triggers && !left.contains(id) {
-                // The same walk as the module's own file, under this slot.
+            if let Some(new) = moved.get(id) {
                 match id {
-                    ModuleId::Trigger { on, name: _ } => {
-                        table_name(f, Slot::DependsOnTrigger, on);
-                    }
+                    ModuleId::Trigger { on, name: _ } => f.follows_trigger(on),
                     ModuleId::Named(_) | ModuleId::Routine(_) => {}
                 }
+                *id = new.clone();
+            } else if triggers && !modules.contains_key(id) {
+                // Not declared, so nothing has decided where this trigger is.
+                module_slots(id, Slot::DependsOnTrigger, f);
             }
         }
         Root::Role(role) => {
@@ -788,6 +793,11 @@ impl Follow for Dangling<'_> {
         }
         self.rewrote(place);
         Some(new)
+    }
+
+    fn follows_trigger(&mut self, on: &TableName) {
+        let slot = Slot::DependsOnTrigger.to_string();
+        self.rewrote((Root::Table(on.clone()), slot));
     }
 
     fn hold(&mut self) {

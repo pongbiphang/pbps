@@ -1873,7 +1873,10 @@ from the diff a change the engine will not make.
 A trigger's `on:` is part of its identity, and whether it may change alone
 depends on whether the engine's trigger text names the table too. The caller
 answers that (`triggers`). A trigger that stays, for that reason or because its
-new identity is taken, keeps every reference to it as written.
+new identity is taken, keeps every reference to it as written. A declared
+trigger is decided once, as a module: a `depends_on:` naming it goes where it
+went and asks nothing, so no caller can send the two to different places. Only a
+trigger the project does not declare is asked about on its own.
 
 <a id="dec-3325-2"></a>
 

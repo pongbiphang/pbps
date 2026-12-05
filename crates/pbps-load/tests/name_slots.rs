@@ -654,7 +654,12 @@ fn a_reference_to_a_trigger_stays_where_the_trigger_may_not_move() {
         let mut nothing = Schema::default();
         name_slots::project_slots(&mut nothing, &mut [&mut deps], triggers, &mut rule);
         assert_eq!(deps.0[0].1, [on(expected)].into(), "{triggers}");
-        assert_eq!(rule.rewritten.is_empty(), !triggers);
+        let told: &[&str] = if triggers {
+            &["app.parent depends_on"]
+        } else {
+            &[]
+        };
+        assert_eq!(lines(&rule.rewritten), told);
     }
 }
 
@@ -828,7 +833,14 @@ fn a_trigger_that_moves_takes_its_references_with_it() {
     let declared = loaded.schema.clone();
     let intents = [renamed_table("app.old", "app.new")];
     let mut rule = Dangling::new(&declared, &intents);
-    let moved = name_slots::project_slots(&mut loaded.schema, &mut [], true, &mut rule);
+    use pbps_model::object_ref::{ObjectDeps, ObjectRef};
+    let named = |on: &str| ObjectRef::whole(Root::Module(trigger(on, "audit")));
+    // The second owner is already spelled as the first would be.
+    let mut deps = ObjectDeps(vec![
+        (named("app.old"), [].into()),
+        (named("app.new"), [named("app.old")].into()),
+    ]);
+    let moved = name_slots::project_slots(&mut loaded.schema, &mut [&mut deps], true, &mut rule);
     assert_eq!(
         moved,
         [(trigger("app.old", "audit"), trigger("app.new", "audit"))].into()
@@ -838,6 +850,15 @@ fn a_trigger_that_moves_takes_its_references_with_it() {
             .schema
             .modules
             .contains_key(&trigger("app.new", "audit"))
+    );
+    assert_eq!(deps.0[0].0, named("app.old"));
+    assert_eq!(deps.0[1].1, [named("app.new")].into());
+    // Each place a reference went, or could not go, is still told.
+    assert_eq!(lines(&rule.clashed), ["app.old depends_on"]);
+    assert!(
+        lines(&rule.rewritten).contains(&"app.old depends_on".to_owned()),
+        "{:?}",
+        rule.rewritten
     );
 }
 
@@ -1029,6 +1050,68 @@ data:
     name_slots::project_slots(&mut loaded.schema, &mut [], true, &mut Renaming("u", "v"));
     let child = &loaded.schema.tables[&table("app.ev_a")];
     assert_eq!(child.partition_of.as_ref().unwrap().columns, before);
+}
+
+/// A caller that answers one way about a trigger's `on` and another about the
+/// same trigger named by a `depends_on:`.
+struct ByPlace {
+    on: Option<&'static str>,
+    reference: Option<&'static str>,
+}
+
+impl name_slots::Follow for ByPlace {
+    fn table(&mut self, at: name_slots::Slot<'_>, _: &TableName) -> Option<TableName> {
+        let answer = if at == name_slots::Slot::TriggerOn {
+            self.on
+        } else if at == name_slots::Slot::DependsOnTrigger {
+            self.reference
+        } else {
+            None
+        };
+        answer.map(table)
+    }
+    fn column(
+        &mut self,
+        _: name_slots::Slot<'_>,
+        _: &TableName,
+        _: &ColumnName,
+    ) -> Option<ColumnName> {
+        None
+    }
+    fn role(&mut self, _: name_slots::Slot<'_>, _: &RoleName) -> Option<RoleName> {
+        None
+    }
+}
+
+#[test]
+fn a_reference_to_a_declared_trigger_goes_where_the_trigger_went() {
+    use pbps_model::object_ref::{ObjectDeps, ObjectRef};
+    let named = |on: &str| ObjectRef::whole(Root::Module(trigger(on, "audit")));
+    let other = ObjectRef::whole(Root::Table(table("app.new")));
+    for (on, reference, expected) in [
+        (Some("app.new"), None, "app.new"),
+        (None, Some("app.new"), "app.old"),
+    ] {
+        let mut loaded = load(&[("new.yml", NEW), ("a.yml", AUDIT_OLD)]);
+        let mut deps = ObjectDeps(vec![
+            (named("app.old"), [other.clone()].into()),
+            (other.clone(), [named("app.old")].into()),
+        ]);
+        name_slots::project_slots(
+            &mut loaded.schema,
+            &mut [&mut deps],
+            true,
+            &mut ByPlace { on, reference },
+        );
+        assert!(
+            loaded
+                .schema
+                .modules
+                .contains_key(&trigger(expected, "audit"))
+        );
+        assert_eq!(deps.0[0].0, named(expected), "{expected} owner");
+        assert_eq!(deps.0[1].1, [named(expected)].into(), "{expected} target");
+    }
 }
 
 #[test]
