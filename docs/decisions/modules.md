@@ -2713,8 +2713,6 @@ Rejected:
 
 Pinned by `a_kept_trigger_naming_what_the_result_lacks_is_refused_naming_both`, `a_drop_beside_a_kept_trigger_that_only_spells_the_name_applies`, `a_column_read_bare_and_dropped_is_refused_whatever_word_it_spells`, `a_trigger_reading_what_the_model_does_not_hold_is_not_refused_by_the_differ`, `a_refusal_that_names_nothing_removed_is_not_the_differs`, `only_a_kept_trigger_is_asked_about_what_a_plan_removes`, `a_refusal_the_trigger_had_before_the_plan_is_not_the_plans`, `an_update_of_column_the_target_loses_is_refused_though_the_engine_says_nothing`, `a_default_a_check_or_a_foreign_key_neither_hides_nor_fakes_a_stale_name`, `every_way_the_engine_names_what_is_gone_is_read`, `a_name_read_only_in_an_order_by_is_refused_by_the_schema_check`, `a_bare_stale_name_is_found_behind_a_quoted_string_beside_a_broken_view`, `a_kept_trigger_reading_a_view_the_plan_breaks_is_refused`, `what_one_answer_cannot_say_stays_as_recorded`, `a_refusal_names_a_removal_only_in_the_engines_own_words`, `a_refusal_is_laid_to_the_removal_it_qualifies`, `a_failure_that_is_not_about_the_text_is_an_error_and_not_nothing_stale`, `the_schema_check_says_what_it_found_of_the_trigger`, `a_dialect_that_cannot_answer_about_stale_names_refuses_the_plan`, `a_trigger_of_the_rowid_is_asked_with_an_update_that_fires_it` and `a_connected_plan_that_turns_a_triggers_quoted_name_into_a_string_is_refused`.
 
-*Amended by [DEC-3093.9](#dec-3093-9): the shared builder also writes the rowid's names.*
-
 Some tests that DEC-3093.5 and DEC-3093.6 name are replaced:
 
 | Named there | Now |
@@ -2877,24 +2875,28 @@ Pinned by `a_trigger_name_an_unmanaged_trigger_holds_is_refused_whatever_its_cas
 
 <a id="dec-3093-9"></a>
 
-**DEC-3093.9. The rehearsal's update writes the rowid under each of its names, on a table and on a view (#3093, #3019, #3188).** This narrows [DEC-3171.1](#dec-3171-1) on what the shared builder sets. A trigger the update does not fire is never compiled, so a new or edited trigger `UPDATE OF rowid` that names nothing there applied, and the next write failed. Measured:
+**DEC-3093.9. The rehearsal's update writes the rowid under each of its names, on a table and on a view (#3093, #3019, #3188).** A trigger the update does not fire is never compiled, so a new or edited trigger `UPDATE OF rowid` that names nothing there applied, and the next write failed. Measured:
 
 - `UPDATE OF` fires for the name it lists only. Setting `rowid` fires `OF rowid` and `OF "ROWID"`, not `OF _rowid_` or `OF oid`, and setting the `INTEGER PRIMARY KEY` column fires none of them. One `UPDATE` may set the columns and all three names where its list has room: a `SET` list is bounded by the number that bounds a table's columns (2,000 here; `too many columns in set list`).
 - A column that takes one of the names is that column; the other names are still the rowid's.
 - A `WITHOUT ROWID` table has none (`no such column: rowid`).
 - A view's rowid cannot be read (`SELECT rowid FROM v` fails) and can be written: `UPDATE v SET rowid = 1` fires `INSTEAD OF UPDATE OF rowid`.
 
-So a table's update sets each name no column takes to itself, and a view's sets it to `NULL`. Run, the view's statement is a datatype mismatch; it is compiled with `EXPLAIN` and never run. This also ends a false finding, that a view whose only update trigger lists a rowid name `cannot modify` because it is a view. A trigger the differ asks with an update of its own list (DEC-3171.1) is asked as before.
+So a second update, the update of rowid, sets each name no column takes: a table's to itself, and a view's to `NULL`. Run, the view's statement is a datatype mismatch; it is compiled with `EXPLAIN` and never run. This also ends a false finding, that a view whose only update trigger lists a rowid name `cannot modify` because it is a view. The differ's question ([DEC-3171.1](#dec-3171-1)) is as before: the builder it shares sets the columns, and a trigger `UPDATE OF` a list is asked with that list.
 
-The columns are set by one statement and the rowid's names by another, so a table at the column limit is asked like any other. A trigger is compiled by whichever statement sets a name it lists, and one with no list by both. A view refuses an update that fires none of its triggers, so of the two only a statement that fires one is asked of a view; where neither does, one is asked and its refusal stands.
+**The update of the columns and the update of rowid are two writes**, each with its own finding, compared with its own earlier answer. A trigger already broken before the plan under one excuses nothing under the other. Two statements also fit the list of a table at the column limit. A trigger with no list fires for both, and a new break in one is said twice. A table is asked both whatever its triggers; a view only an update one of its triggers fires for, since it refuses any other as a write to a view. That refusal must never be an update's earlier answer, and a name nothing fires for is [DEC-3093.10](#dec-3093-10)'s finding.
+
+What one write holds is still one finding: of two triggers one write fires, one already broken still excuses a new break in the other. That is older than this decision, and so for an insert and a delete.
 
 Rejected:
 
 - Setting only the first name no column takes. It never fires a trigger that lists another.
 - One statement with the names added to the columns. A new update trigger on a table at the column limit was refused as one that does not compile.
+- Two statements as one write. The first refusal stood for both, so a trigger already broken `OF rowid` excused a new break `OF` a column, and the reverse.
+- Asking a table the update of rowid only where a trigger lists one of its names. A trigger with no list, broken all along, would then be charged to the plan that first adds such a list.
 - Leaving a view's names unset. The body of a view trigger `OF` one of them would go uncompiled.
 
-Pinned by `a_trigger_of_any_rowid_name_is_compiled_by_the_update_probe`, `a_new_trigger_of_the_rowid_naming_what_is_not_there_is_a_finding`, `a_view_trigger_of_a_rowid_name_fires_and_is_compiled_by_the_update_probe`, `a_view_of_any_shape_compiles_its_update_probe`, `a_without_rowid_table_compiles_its_probe_and_reports_nothing`, `a_declared_column_of_a_rowid_name_is_not_set_as_the_alias`, `a_table_at_the_column_limit_takes_a_new_trigger` and `every_update_trigger_is_compiled_on_a_table_and_a_view_at_the_column_limit`.
+Pinned by `a_trigger_of_any_rowid_name_is_compiled_by_the_update_probe`, `a_new_trigger_of_the_rowid_naming_what_is_not_there_is_a_finding`, `a_view_trigger_of_a_rowid_name_fires_and_is_compiled_by_the_update_probe`, `a_view_of_any_shape_compiles_its_update_probe`, `a_without_rowid_table_compiles_its_probe_and_reports_nothing`, `a_declared_column_of_a_rowid_name_is_not_set_as_the_alias`, `a_table_at_the_column_limit_takes_a_new_trigger`, `every_update_trigger_is_compiled_on_a_table_and_a_view_at_the_column_limit`, `a_trigger_broken_under_one_update_excuses_nothing_under_the_other`, `a_view_is_asked_only_the_updates_its_triggers_fire_for` and `neither_update_of_a_view_broken_before_the_plan_is_charged_to_it`.
 
 <a id="dec-3093-10"></a>
 

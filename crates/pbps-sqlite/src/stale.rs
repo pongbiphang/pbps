@@ -220,11 +220,12 @@ impl Skeleton {
             .map(|head| head.update_of)
             .filter(|columns| !columns.is_empty());
         let built = match listed {
-            Some(columns) => Ok(vec![update_of(on, &columns)]),
+            Some(columns) => Ok(Some(update_of(on, &columns))),
             None => rehearsal::write(&self.0, on, kind),
         };
-        let statements = match built {
-            Ok(statements) => statements,
+        let sql = match built {
+            Ok(Some(sql)) => sql,
+            Ok(None) => return Ok([None, None]),
             // The columns of a view that does not resolve: the engine's answer
             // to an update of it.
             Err(error) => {
@@ -232,14 +233,10 @@ impl Skeleton {
                 return Ok([refusal.clone(), refusal]);
             }
         };
-        let [mut open, mut strict] = [None, None];
-        for sql in &statements {
-            let one = answered(self.0.query(sql, &[]))?;
-            let other = answered(self.0.prepare_authorized(sql, |_| Ok(())))?;
-            open = open.or(one);
-            strict = strict.or(other);
-        }
-        Ok([open, strict])
+        Ok([
+            answered(self.0.query(&sql, &[]))?,
+            answered(self.0.prepare_authorized(&sql, |_| Ok(())))?,
+        ])
     }
 
     /// The check SQLite makes of every view and trigger before it renames a

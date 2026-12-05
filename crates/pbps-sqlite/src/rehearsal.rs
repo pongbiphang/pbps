@@ -395,7 +395,7 @@ fn triggers(
         let mut writes = Vec::new();
         for kind in ["insert", "delete"] {
             if asks(kind) {
-                writes.push((kind, write(scratch, owner, kind)?));
+                writes.extend(write(scratch, owner, kind)?.map(|sql| (kind, sql)));
             }
         }
         // A trigger's owner is stored as the trigger wrote it, and a view's name
@@ -404,23 +404,30 @@ fn triggers(
             .iter()
             .any(|view| view.eq_ignore_ascii_case(owner));
         if asks("update") && broken {
-            found.push(Unresolved {
-                what: "trigger",
-                name: format!("{owner} (update)"),
-                about: vec![About::Table(owner.to_owned()), About::Write("update")],
-                detail: Detail::Unknown,
-            });
+            for kind in ["update", ROWID_UPDATE] {
+                found.push(Unresolved {
+                    what: "trigger",
+                    name: format!("{owner} ({kind})"),
+                    about: vec![About::Table(owner.to_owned()), About::Write(kind)],
+                    detail: Detail::Unknown,
+                });
+            }
         }
         if asks("update") && !broken {
             let relation = relation(scratch, relations, owner)?;
-            writes.push(("update", updates(owner, relation, asked.as_ref())));
+            for (kind, sets) in [
+                ("update", column_sets(relation)),
+                (ROWID_UPDATE, rowid_sets(relation)),
+            ] {
+                // A view refuses an update that fires none of its triggers, as a
+                // write to a view. A table takes any update.
+                if asked.as_ref().is_none_or(|view| view.fires(&sets)) {
+                    writes.extend(update(owner, &sets).map(|sql| (kind, sql)));
+                }
+            }
         }
-        for (kind, statements) in writes {
-            // One finding for a write, however many statements ask it.
-            let refused = statements
-                .iter()
-                .find_map(|sql| scratch.query(sql, &[]).err());
-            if let Some(error) = refused {
+        for (kind, sql) in writes {
+            if let Err(error) = scratch.query(&sql, &[]) {
                 found.push(failed(
                     "trigger",
                     format!("{owner} ({kind})"),
@@ -559,89 +566,74 @@ fn read_relation(scratch: &Connection, owner: &str) -> Result<Relation, DbError>
     })
 }
 
-/// The statements of one write of `kind` (`insert`, `delete` or `update`) to the
-/// table or view `owner`, which together compile the triggers it fires and run
-/// none of them. Empty for an update of a relation with no name a statement can
-/// set, and for any other `kind`. An update reads the relation's columns, which
+/// One write of `kind` (`insert`, `delete` or `update`) to the table or view
+/// `owner`, as a statement that compiles the triggers it fires and runs none of
+/// them. `None` for an update of a relation with no column a statement can set,
+/// and for any other `kind`. An update reads the relation's columns, which
 /// fails for a view that does not resolve.
-pub(crate) fn write(scratch: &Connection, owner: &str, kind: &str) -> Result<Vec<String>, DbError> {
+pub(crate) fn write(
+    scratch: &Connection,
+    owner: &str,
+    kind: &str,
+) -> Result<Option<String>, DbError> {
     let target = format!("main.{}", quote(owner));
     Ok(match kind {
-        "insert" => vec![format!("EXPLAIN INSERT INTO {target} DEFAULT VALUES")],
-        "delete" => vec![format!("EXPLAIN DELETE FROM {target}")],
-        "update" => {
-            let relation = read_relation(scratch, owner)?;
-            updates(owner, &relation, view_writes(scratch, owner)?.as_ref())
-        }
-        _ => Vec::new(),
+        "insert" => Some(format!("EXPLAIN INSERT INTO {target} DEFAULT VALUES")),
+        "delete" => Some(format!("EXPLAIN DELETE FROM {target}")),
+        "update" => update(owner, &column_sets(&read_relation(scratch, owner)?)),
+        _ => None,
     })
 }
 
-/// An update of `owner` in up to two statements: one sets every column, one
-/// every name of the rowid. `UPDATE OF` fires for the name it lists and not for
-/// another name of the same value, nor for the column that is the rowid
-/// (measured, #3019), so a trigger is compiled by whichever statement sets a
-/// name it lists, and a trigger with no list by both.
+/// The second update the resolution asks, beside the columns'. **A write of its
+/// own**, compared with its own earlier answer: as one write with the columns',
+/// a trigger already broken under either would excuse a new break under the
+/// other.
 ///
-/// **Two and not one**: SQLite bounds a `SET` list by the number it bounds a
-/// table's columns by, so the columns always fit one list and the columns with
-/// the rowid's names need not.
-fn updates(owner: &str, relation: &Relation, view: Option<&ViewTriggers>) -> Vec<String> {
-    // Every column is set to itself, so a trigger `OF` any column fires.
-    let columns: Vec<(&str, String)> = relation
+/// Not one statement with them either: SQLite bounds a `SET` list by the number
+/// it bounds a table's columns by, so the columns always fit one list and the
+/// columns with these names need not.
+const ROWID_UPDATE: &str = "update of rowid";
+
+/// Each column an update can set, set to itself, so a trigger `OF` any fires.
+fn column_sets(relation: &Relation) -> Vec<(&str, String)> {
+    relation
         .settable
         .iter()
         .map(|name| {
             let quoted = quote(name);
             (name.as_str(), format!("{quoted} = {quoted}"))
         })
-        .collect();
-    // The rowid's names are written bare, since a quoted name that resolves to
-    // nothing is read as a string. A view's can only be written, so it is given
-    // a constant. Run, that is a datatype mismatch; this is compiled and never
-    // run.
-    let rowid: Vec<(&str, String)> = relation
+        .collect()
+}
+
+/// The rowid under each of its names: `UPDATE OF` fires for the name it lists
+/// and not for another name of the same value, nor for the column that is the
+/// rowid (measured, #3019). Written bare, since a quoted name that resolves to
+/// nothing is read as a string. A view's can only be written, so it is given a
+/// constant. Run, that is a datatype mismatch; this is compiled and never run.
+fn rowid_sets(relation: &Relation) -> Vec<(&str, String)> {
+    relation
         .rowid
         .iter()
         .map(|&alias| {
             let value = if relation.view { "NULL" } else { alias };
             (alias, format!("{alias} = {value}"))
         })
-        .collect();
-    let mut lists = vec![columns, rowid];
-    lists.retain(|list| !list.is_empty());
-    // A view refuses an update that fires none of its triggers, as a write to a
-    // view. A table takes any update.
-    if let Some(view) = view
-        && lists.len() > 1
-    {
-        let fires = |list: &[(&str, String)]| {
-            view.update_of.iter().any(|of| {
-                of.is_empty()
-                    || of
-                        .iter()
-                        .any(|column| list.iter().any(|(name, _)| ident::same(name, column)))
-            })
-        };
-        if lists.iter().any(|list| fires(list)) {
-            lists.retain(|list| fires(list));
-        } else {
-            // Nothing fires for any name the view has: one statement, whose
-            // refusal says so.
-            lists.truncate(1);
-        }
-    }
-    lists
-        .into_iter()
-        .map(|list| {
-            let sets: Vec<String> = list.into_iter().map(|(_, set)| set).collect();
-            format!(
-                "EXPLAIN UPDATE main.{} SET {}",
-                quote(owner),
-                sets.join(", ")
-            )
-        })
         .collect()
+}
+
+/// An update of `owner` setting `sets`, compiled and not run, or `None` when
+/// there is nothing to set.
+fn update(owner: &str, sets: &[(&str, String)]) -> Option<String> {
+    let sets: Vec<&str> = sets.iter().map(|(_, set)| set.as_str()).collect();
+    (!sets.is_empty()).then(|| {
+        format!(
+            "EXPLAIN UPDATE main.{} SET {}",
+            quote(owner),
+            sets.join(", ")
+        )
+    })
 }
 
 /// What the triggers of a view fire for.
@@ -650,9 +642,21 @@ struct ViewTriggers {
     /// The kinds of write it has a trigger for.
     kinds: BTreeSet<&'static str>,
     /// The `UPDATE OF` list of each update trigger, empty for one with no list.
-    /// A head that cannot be read counts as no list, so no statement of an
-    /// update is left out on a guess.
+    /// A head that cannot be read counts as no list, so no update is left out
+    /// on a guess.
     update_of: Vec<Vec<String>>,
+}
+
+impl ViewTriggers {
+    /// Whether an update setting `sets` fires one of the view's triggers.
+    fn fires(&self, sets: &[(&str, String)]) -> bool {
+        self.update_of.iter().any(|of| {
+            of.is_empty()
+                || of
+                    .iter()
+                    .any(|column| sets.iter().any(|(name, _)| ident::same(name, column)))
+        })
+    }
 }
 
 /// The triggers of the view `owner`, or `None` when `owner` is a table (which
