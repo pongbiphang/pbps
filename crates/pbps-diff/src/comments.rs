@@ -108,6 +108,22 @@ pub(crate) fn part_target(
     CommentTarget::part(uid, on, part, name)
 }
 
+/// Whether `table` has the part itself, commented or not: one lookup, since a caller asks
+/// it of every part of a table.
+fn has_part(table: &Table, part: Part, name: Option<&ObjectLocalName>) -> bool {
+    let named = |held: &dyn Fn(&ObjectLocalName) -> bool| name.is_some_and(held);
+    match part {
+        Part::PrimaryKey => table.primary_key.is_some(),
+        Part::Unique => named(&|n| table.unique.contains_key(n)),
+        Part::ForeignKey => named(&|n| table.foreign_keys.contains_key(n)),
+        Part::Check => named(&|n| table.checks.contains_key(n)),
+        Part::Exclusion => named(&|n| table.exclude.contains_key(n)),
+        Part::Index => named(&|n| table.indexes.contains_key(n)),
+        // Neither holds a comment.
+        Part::Computed | Part::Policy => false,
+    }
+}
+
 /// The `SetComment` changes the declared descriptions need, given the changes already
 /// planned. Empty for a dialect that does not hold descriptions: the caller asks first.
 pub(crate) fn changes(base: Side<'_>, declared: Side<'_>, planned: &[Change]) -> Vec<Change> {
@@ -179,8 +195,8 @@ pub(crate) fn changes(base: Side<'_>, declared: Side<'_>, planned: &[Change]) ->
                 .and_then(|t| comment(t.part_descriptions.get(part, part_name)));
             let want = comment(Some(want));
             // What the partition holds of its own, its read held with its comment.
-            let unread = detached.contains(name)
-                && !was.is_some_and(|t| t.commented_parts().any(|p| p == (part, part_name)));
+            let unread =
+                detached.contains(name) && !was.is_some_and(|t| has_part(t, part, part_name));
             if (unread || want != have)
                 && let Some(target) = part_target(uid.clone(), name.clone(), table, part, part_name)
             {
@@ -821,6 +837,39 @@ mod tests {
     fn on_part(part: Part, name: Option<&str>) -> String {
         let name = name.map_or(String::new(), |n| [" ", n].concat());
         format!("app.t#{part:?}{name}")
+    }
+
+    /// A part is looked up by its kind and name, commented or not. Negatives: another name,
+    /// another kind's name, and a table without the part.
+    #[test]
+    fn a_part_is_found_by_its_own_kind_and_name_whether_or_not_it_is_commented() {
+        let mut whole = constrained("a", None, None);
+        let table = whole.tables.get_mut(&"app.t".parse().unwrap()).unwrap();
+        table.indexes.insert(
+            "ix".into(),
+            pbps_model::Index {
+                columns: vec![pbps_model::IndexColumn::column("b")],
+                include: Vec::new(),
+                unique: false,
+                filter: None,
+                method: Default::default(),
+                storage_parameters: Default::default(),
+                filegroup: None,
+            },
+        );
+        assert!(table.part_descriptions.is_empty());
+        let empty = Table::default();
+        let other = ObjectLocalName::from("other");
+        for (part, name) in CONSTRAINTS.into_iter().chain([(Part::Index, Some("ix"))]) {
+            let name = name.map(ObjectLocalName::from);
+            assert!(has_part(table, part, name.as_ref()), "{part:?}");
+            assert!(!has_part(&empty, part, name.as_ref()), "{part:?}");
+            if name.is_some() {
+                assert!(!has_part(table, part, Some(&other)), "{part:?}");
+                assert!(!has_part(table, part, None), "{part:?}");
+            }
+        }
+        assert!(!has_part(table, Part::Check, Some(&"uq".into())));
     }
 
     /// Whether the step adds the constraint of kind `part`.

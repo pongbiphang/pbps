@@ -820,6 +820,63 @@ pub(super) fn lost_comment(
     None
 }
 
+/// Why a comment on a part of the replacement tree, the relations `tree` names, is written
+/// on something no step of the plan makes there. A statement takes its target's names as they
+/// are, and a part's slot holds no name for a primary key
+/// ([`pbps_model::CommentTarget::table_part`]), so the name a key's target gives is held to the
+/// one the step making that key gives it. Which table a target's uid stands at is the identity
+/// check's.
+pub(super) fn misaimed_comment(
+    plan: &[PlannedChange],
+    tree: &BTreeSet<&Uid>,
+) -> Option<&'static str> {
+    // What the steps make, keyed as a comment is, with the name each gives a primary key.
+    let made: BTreeMap<_, _> = plan
+        .iter()
+        .filter_map(|p| {
+            let part = crate::comments::added_part(&p.change)?;
+            let key = if let Change::Constraint(ConstraintChange::SetPrimaryKey {
+                to: Some(key),
+                ..
+            }) = &p.change
+            {
+                key.name.as_ref()
+            } else if let Change::Index(IndexChange::BuildPartitionedIndex(build)) = &p.change
+                && let PartitionIndexDefinition::PrimaryKey(key) = &build.definition
+            {
+                key.name.as_ref()
+            } else {
+                None
+            };
+            Some((part, key))
+        })
+        .collect();
+    let aimed = |target: &pbps_model::CommentTarget| {
+        // A table's and a column's comment are no part's.
+        let Some((part, name)) = target.table_part() else {
+            return true;
+        };
+        let Some(key) = made.get(&(target.table(), part, name)) else {
+            return false;
+        };
+        if let pbps_model::CommentTarget::Constraint {
+            constraint: pbps_model::CommentedConstraint::PrimaryKey { name: Some(given) },
+            ..
+        } = target
+        {
+            key == &Some(given)
+        } else {
+            true
+        }
+    };
+    plan.iter()
+        .any(|p| {
+            matches!(&p.change, Change::TableProperty(TablePropertyChange::SetComment { target, .. })
+                if tree.contains(target.uid()) && !aimed(target))
+        })
+        .then_some("a replacement table's comment names a part the plan does not make")
+}
+
 /// Check the persisted copy against its lineage and the named endpoint parts.
 /// Admission preserves reviewed order; it does not invent missing operations.
 pub(super) fn validate_saved(
@@ -961,6 +1018,14 @@ pub(super) fn validate_saved(
                 return Err(lost.into());
             }
         }
+        // And none of them names, on a replacement, what the plan does not make there.
+        let tree = std::iter::once(&copy.target)
+            .chain(&copy.target_partitions)
+            .map(|relation| &relation.uid)
+            .collect();
+        if let Some(misaimed) = misaimed_comment(&plan.changes.changes, &tree) {
+            return Err(misaimed.into());
+        }
         for relation in std::iter::once(&copy.target).chain(&copy.target_partitions) {
             let final_name = root
                 .intent
@@ -977,6 +1042,143 @@ pub(super) fn validate_saved(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A comment on a replacement's part names what a step of the plan makes there: a primary
+    /// key's explicit name is the one its build gives it, whether the build is the key's own or
+    /// a partitioned parent's. Negatives: a name the build does not give, a name no step makes
+    /// of that kind, and a table no step makes the part on are refused; a table's and a
+    /// column's comment, and one on a table outside the tree, are not this check's.
+    #[test]
+    fn a_rebuilds_part_comment_names_what_the_plan_makes_there() {
+        use pbps_model::{CommentTarget, CommentedConstraint, PrimaryKey};
+        let uid = |text: &str| text.parse::<Uid>().unwrap();
+        let tree_uid = uid("t_aaaaaa");
+        let tree = BTreeSet::from([&tree_uid]);
+        let under = TableName::new("app", "t_new");
+        let standing = TableName::new("app", "t");
+        let key = |name: Option<&str>| PrimaryKey {
+            name: name.map(Into::into),
+            columns: vec!["a".into()],
+            storage_parameters: Default::default(),
+            filegroup: None,
+        };
+        let own_key = |name| {
+            PlannedChange::new(Change::Constraint(ConstraintChange::SetPrimaryKey {
+                table: under.clone(),
+                from: None,
+                to: Some(key(name)),
+                nonclustered: false,
+            }))
+        };
+        let parents_key = PlannedChange::new(Change::Index(IndexChange::BuildPartitionedIndex(
+            Box::new(pbps_model::BuildPartitionedIndex {
+                parent: RebuildRelation {
+                    uid: tree_uid.clone(),
+                    name: under.clone(),
+                },
+                name: "t_pk".into(),
+                definition: PartitionIndexDefinition::PrimaryKey(key(Some("t_pk"))),
+                clones: Vec::new(),
+            }),
+        )));
+        let check = PlannedChange::new(Change::Constraint(ConstraintChange::AddCheck {
+            table: under.clone(),
+            name: "ck".into(),
+            constraint: pbps_model::CheckConstraint {
+                expression: "a > 0".into(),
+            },
+        }));
+        // A rebuild adds a foreign key after the swap, under the table's own name.
+        let reference = PlannedChange::new(Change::Constraint(ConstraintChange::AddForeignKey {
+            table: standing.clone(),
+            name: "fk".into(),
+            constraint: Box::new(pbps_model::ForeignKey {
+                columns: vec!["a".into()],
+                references_table: TableName::new("app", "r"),
+                references_columns: vec!["a".into()],
+                on_delete: Default::default(),
+                on_update: Default::default(),
+            }),
+        }));
+        let comment = |target| {
+            PlannedChange::new(Change::TableProperty(TablePropertyChange::SetComment {
+                target,
+                text: Some("said".into()),
+            }))
+        };
+        let on = |relation: &Uid, table: &TableName, constraint| {
+            comment(CommentTarget::Constraint {
+                uid: relation.clone(),
+                table: table.clone(),
+                constraint,
+            })
+        };
+        let keyed = |name: Option<&str>| CommentedConstraint::PrimaryKey {
+            name: name.map(Into::into),
+        };
+        let checked = |name: &str| CommentedConstraint::Check { name: name.into() };
+        let referring = || CommentedConstraint::ForeignKey { name: "fk".into() };
+        let refused = |build: &PlannedChange, written: PlannedChange| {
+            let plan = [build.clone(), check.clone(), reference.clone(), written];
+            misaimed_comment(&plan, &tree).is_some()
+        };
+
+        let named = own_key(Some("t_pk"));
+        let unnamed = own_key(None);
+        for build in [&named, &parents_key] {
+            for name in [None, Some("t_pk")] {
+                assert!(
+                    !refused(build, on(&tree_uid, &under, keyed(name))),
+                    "{name:?}"
+                );
+            }
+            for name in ["ck", "other"] {
+                assert!(
+                    refused(build, on(&tree_uid, &under, keyed(Some(name)))),
+                    "{name}"
+                );
+            }
+        }
+        assert!(!refused(&unnamed, on(&tree_uid, &under, keyed(None))));
+        assert!(refused(
+            &unnamed,
+            on(&tree_uid, &under, keyed(Some("t_pk")))
+        ));
+        assert!(!refused(&named, on(&tree_uid, &under, checked("ck"))));
+        assert!(!refused(&named, on(&tree_uid, &standing, referring())));
+        for written in [
+            on(&tree_uid, &under, checked("t_pk")),
+            on(
+                &tree_uid,
+                &under,
+                CommentedConstraint::Unique { name: "ck".into() },
+            ),
+            on(&tree_uid, &standing, checked("ck")),
+            on(&tree_uid, &under, referring()),
+            comment(CommentTarget::Index {
+                uid: tree_uid.clone(),
+                table: under.clone(),
+                name: "t_pk".into(),
+            }),
+        ] {
+            assert!(refused(&named, written.clone()), "{written:?}");
+        }
+        // No key is built at all.
+        assert!(misaimed_comment(&[on(&tree_uid, &under, keyed(None))], &tree).is_some());
+        for written in [
+            on(&uid("t_bbbbbb"), &standing, keyed(Some("ck"))),
+            comment(CommentTarget::Table {
+                uid: tree_uid.clone(),
+                table: under.clone(),
+            }),
+            comment(CommentTarget::Column {
+                uid: uid("c_aaaaaa"),
+                column: under.column("a"),
+            }),
+        ] {
+            assert!(!refused(&named, written.clone()), "{written:?}");
+        }
+    }
 
     /// A saved rebuild is admitted only with every part's declared comment written on the
     /// replacement: on this relation, on this part, with this text. Negatives: `""` and no

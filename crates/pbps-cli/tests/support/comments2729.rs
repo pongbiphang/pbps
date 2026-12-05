@@ -1453,12 +1453,33 @@ fn an_approved_rebuild_keeps_the_declared_comments_of_its_constraints() {
         let (plan, sql) = plan_sql(&d, connection);
         assert!(sql.contains("COMMENT ON CONSTRAINT"), "{sql}");
         let before = scalar(connection, "SELECT 'app.p'::regclass::oid::bigint");
-        succeeds(approved_apply(
-            &d,
-            connection,
-            &plan,
-            &["--allow", "destructive,rename,constraint,narrowing,revoke"],
-        ));
+        let allow = ["--allow", "destructive,rename,constraint,narrowing,revoke"];
+        // A saved plan edited so that the key's comment names the check is refused before
+        // anything runs, its checksum approved or not (#3304).
+        let mut edited: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&plan).unwrap()).unwrap();
+        let key = edited["changes"]["changes"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .filter(|change| change["op"] == "set_comment")
+            .map(|change| &mut change["target"]["constraint"])
+            .find(|constraint| constraint["type"] == "primary_key")
+            .expect("the key's comment");
+        key["name"] = "p_ck".into();
+        let aimed_at_the_check = d.dir.join("aimed-at-the-check.json");
+        std::fs::write(
+            &aimed_at_the_check,
+            serde_json::to_string_pretty(&edited).unwrap(),
+        )
+        .unwrap();
+        let out = approved_apply(&d, connection, &aimed_at_the_check, &allow);
+        assert!(
+            !out.status.success() && said(&out).contains("cannot be admitted"),
+            "{}",
+            said(&out)
+        );
+        succeeds(approved_apply(&d, connection, &plan, &allow));
         assert_ne!(
             scalar(connection, "SELECT 'app.p'::regclass::oid::bigint"),
             before,
