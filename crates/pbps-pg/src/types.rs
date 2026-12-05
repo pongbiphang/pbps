@@ -1808,7 +1808,7 @@ pub(crate) fn quoted_len(text: &str) -> Option<usize> {
 
 /// Whether the engine writes this name without quotes: `quote_identifier`'s
 /// rule, which is the character class above and the keyword table below.
-fn bare_to_the_engine(name: &str) -> bool {
+pub(crate) fn bare_to_the_engine(name: &str) -> bool {
     let mut chars = name.chars();
     chars
         .next()

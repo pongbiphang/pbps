@@ -167,6 +167,8 @@ pub struct AfterUpdate {
     /// update first, so until the move has run its members are named here and
     /// not where the sealed manifest after the change spells them.
     pub schema: String,
+    /// `schema` as the engine writes it inside a qualified name.
+    pub spelled: String,
     /// The OID of every routine that is now a member of the package.
     pub members: BTreeSet<i64>,
     /// Of the OIDs asked about, the ones the catalog still holds.

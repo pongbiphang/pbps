@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use pbps_db::{Conn, DbError};
+use pbps_db::{Conn, DbError, Param};
 use pbps_model::ExtensionChange;
 use pbps_model::escape::Escaped;
 use pbps_model::{
@@ -596,7 +596,12 @@ pub(crate) async fn check_kind<K: PinKind>(
             )));
         }
     }
-    let live: Vec<&ProviderPin> = ours.into_iter().filter(|p| !p.planned).collect();
+    let mut live = Vec::new();
+    for pin in ours {
+        if !pin.planned || arrived(conn, pin, changes).await? {
+            live.push(pin);
+        }
+    }
     // Where each object is now: under its own name or the name its package's move gave it; it
     // keeps its OID, so exactly one is there.
     let mut candidates = Vec::new();
@@ -614,11 +619,56 @@ pub(crate) async fn check_kind<K: PinKind>(
     judge::<K>(&live, &reads, changes)
 }
 
+/// The package, and its version, that this plan's update brings a placeholder's
+/// object with. `None` for a pin that was read, and for a placeholder of a
+/// package this plan creates or only moves, which no update can have changed.
+pub(crate) fn updated_placeholder<'a>(
+    pin: &'a ProviderPin,
+    changes: &ChangeSet,
+) -> Option<&'a TypeProvider> {
+    let provider = pin.provider.as_ref().filter(|_| pin.planned)?;
+    changes
+        .changes
+        .iter()
+        .any(|planned| {
+            matches!(&planned.change,
+                Change::Extension(ExtensionChange::UpdateExtension { name, from, to, .. })
+                    if name.raw() == provider.extension
+                        && from.version != to.version
+                        && to.version == provider.version)
+        })
+        .then_some(provider)
+}
+
+/// Whether the statements that bring [`updated_placeholder`]'s object have run:
+/// the package stands at the version, and in the schema, the pin names. A failed
+/// read is an error, never "not yet".
+async fn arrived(conn: &mut Conn, pin: &ProviderPin, changes: &ChangeSet) -> Result<bool, DbError> {
+    let Some(provider) = updated_placeholder(pin, changes) else {
+        return Ok(false);
+    };
+    let rows = conn
+        .query_with(
+            "SELECT 1 FROM pg_catalog.pg_extension e \
+             JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace \
+             WHERE e.extname::pg_catalog.text = $1 AND e.extversion = $2 \
+             AND n.nspname::pg_catalog.text = $3",
+            &[
+                Param::Str(&provider.extension),
+                Param::Str(&provider.version),
+                Param::Str(&pin.schema),
+            ],
+        )
+        .await?;
+    Ok(!rows.is_empty())
+}
+
 /// Each live pin against what was read now: the object must be there, under its own name or the
 /// one its package's move gave it, still be one a plan would admit, and be the object that was
 /// sealed. Admission is asked again because a pin holds less than it asks (one overload's package
 /// of an operator's several, a class's and not its family's), and once an update has run the digest
-/// that would have shown the difference is not compared (DEC-2447.15).
+/// that would have shown the difference is not compared (DEC-2447.15). A placeholder that has
+/// [`arrived`] was never read, so it has no digest: it is held to admission and to its package.
 pub(crate) fn judge<K: PinKind>(
     live: &[&ProviderPin],
     reads: &BTreeMap<K::Wanted, K::Read>,
@@ -639,7 +689,18 @@ pub(crate) fn judge<K: PinKind>(
         let refused = now
             .zip(item)
             .and_then(|(read, item)| K::refusal(read, K::item_wanted(item)));
-        if refused.is_none() && item.is_some_and(|i| same_after(pin, &K::pin(i), changes)) {
+        let held = item.is_some_and(|item| {
+            if pin.planned {
+                K::extension(item).is_some_and(|(extension, version)| {
+                    pin.provider
+                        .as_ref()
+                        .is_some_and(|p| p.extension == *extension && p.version == *version)
+                })
+            } else {
+                same_after(pin, &K::pin(item), changes)
+            }
+        });
+        if refused.is_none() && held {
             continue;
         }
         let why = refused.map_or_else(String::new, |why| format!(": {why}"));

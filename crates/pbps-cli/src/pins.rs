@@ -602,7 +602,7 @@ impl Released {
             .after
             .members
             .iter()
-            .map(|m| m.relocated(&change.to.schema, &rows.schema))
+            .map(|m| m.relocated_spelled(&change.to.schema, &rows.schema, &rows.spelled))
             .filter_map(|m| member_signature(&m))
             .collect();
         let seen = pinned
@@ -1043,6 +1043,7 @@ mod tests {
             &change,
             &pbps_dialect::routines::AfterUpdate {
                 schema: "ext".into(),
+                spelled: "ext".into(),
                 members: [1, 30, 70].into(),
                 existing: [1, 4, 6].into(),
             },
@@ -1088,6 +1089,7 @@ mod tests {
                 &change,
                 &pbps_dialect::routines::AfterUpdate {
                     schema: stands.into(),
+                    spelled: stands.into(),
                     members: [1, 2].into(),
                     existing: [1].into(),
                 },
@@ -1105,6 +1107,53 @@ mod tests {
         assert!(!released("ext", "moved").contains(&2));
         assert!(!released("moved", "ext").contains(&2));
         assert!(!released("ext", "other").contains(&2));
+    }
+
+    /// The step in between spells the schema as the engine does, and only the
+    /// schema: a routine named as the destination is keeps its own name, and a
+    /// keyword schema is quoted in front of its types (DEC-2447.15).
+    #[test]
+    fn the_step_between_an_update_and_a_move_translates_the_schema_and_nothing_else() {
+        let at = |schema: &str| pbps_model::Extension {
+            schema: schema.into(),
+            version: "1.0".into(),
+        };
+        for (from, from_spelled, to) in [("ext", "ext", "f"), ("order", "\"order\"", "moved")] {
+            let member = pbps_model::ProviderMember {
+                class: "function".to_owned(),
+                names: vec![to.to_owned(), "f".to_owned()],
+                args: vec![format!("{to}.t")],
+            };
+            let manifest = |schema: &str| pbps_model::ExtensionProvider {
+                definition: at(schema),
+                requires: BTreeSet::new(),
+                members: [member.clone()].into(),
+            };
+            let change = pbps_model::ExtensionChangePin {
+                uid: "e_aaaaaa".parse().unwrap(),
+                name: "alpha".into(),
+                from: at(from),
+                to: at(to),
+                path: Vec::new(),
+                before: manifest(from),
+                after: manifest(to),
+            };
+            let arg = format!("{from_spelled}.t");
+            let sealed = pins(&key(1), vec![routine(1, from, "f", &[&arg], "")]);
+            let mut released = Released::default();
+            released.update(
+                &change,
+                &pbps_dialect::routines::AfterUpdate {
+                    schema: from.into(),
+                    spelled: from_spelled.into(),
+                    members: [1].into(),
+                    existing: [1].into(),
+                },
+                &sealed,
+                &[(1, sealed[&1].signature.clone())].into(),
+            );
+            assert_eq!(released.replaced, BTreeSet::from([1]), "{from} to {to}");
+        }
     }
 
     /// A move alone changes no version and releases nothing, so a plan with no

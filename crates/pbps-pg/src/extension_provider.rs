@@ -1032,12 +1032,18 @@ pub fn relocated_members(
         .iter()
         .filter_map(|(name, (from, to))| {
             let provider = all.get(name)?;
+            // Compared with what the destination holds, as the engine names it.
+            let spelled = if crate::types::bare_to_the_engine(&to.schema) {
+                to.schema.clone()
+            } else {
+                format!("\"{}\"", to.schema.replace('"', "\"\""))
+            };
             Some((
                 name.clone(),
                 provider
                     .members
                     .iter()
-                    .map(|m| m.relocated(&from.schema, &to.schema))
+                    .map(|m| m.relocated_spelled(&from.schema, &to.schema, &spelled))
                     .collect(),
             ))
         })
@@ -2064,6 +2070,122 @@ mod tests {
         assert_eq!(back.args, ["character", "extra.citext", "ext_two"]);
         // Negative: moving from a schema the member is not in changes nothing.
         assert_eq!(member.relocated("other", "x"), member);
+    }
+
+    /// Which part is the schema goes by the member's class, not by what a part
+    /// says: a local name equal to a schema, or holding a dot, stays, and so does
+    /// an argument that names no type. The engine quotes a keyword schema in
+    /// front of a rendered name only (measured on 16.15 and 18.6).
+    #[test]
+    fn a_relocated_member_keeps_every_local_name() {
+        let member = |class: &str, names: &[&str], args: &[&str]| ProviderMember {
+            class: class.into(),
+            names: names.iter().map(|n| (*n).to_owned()).collect(),
+            args: args.iter().map(|a| (*a).to_owned()).collect(),
+        };
+        for (before, from, to, spelled, after) in [
+            (
+                member("function", &["ext", "f"], &["ext.f", "f.x"]),
+                "ext",
+                "f",
+                "f",
+                member("function", &["f", "f"], &["f.f", "f.x"]),
+            ),
+            (
+                member("function", &["f", "f"], &["f.f"]),
+                "f",
+                "ext",
+                "ext",
+                member("function", &["ext", "f"], &["ext.f"]),
+            ),
+            (
+                member("operator class", &["btree", "btree", "ext"], &[]),
+                "btree",
+                "ext",
+                "ext",
+                member("operator class", &["btree", "ext", "ext"], &[]),
+            ),
+            (
+                member("table column", &["ext", "ext", "ext.a"], &[]),
+                "ext",
+                "order",
+                "\"order\"",
+                member("table column", &["order", "ext", "ext.a"], &[]),
+            ),
+            (
+                member("function", &["order", "g"], &["\"order\".t[]"]),
+                "order",
+                "ext",
+                "ext",
+                member("function", &["ext", "g"], &["ext.t[]"]),
+            ),
+            (
+                member("type", &["ext.t"], &[]),
+                "ext",
+                "order",
+                "\"order\"",
+                member("type", &["\"order\".t"], &[]),
+            ),
+            (
+                member("domain constraint", &["ext.d"], &["ext.positive"]),
+                "ext",
+                "moved",
+                "moved",
+                member("domain constraint", &["moved.d"], &["ext.positive"]),
+            ),
+            // A name of no schema is not one, save where the member is a schema.
+            (
+                member("language", &["ext"], &[]),
+                "ext",
+                "moved",
+                "moved",
+                member("language", &["ext"], &[]),
+            ),
+            (
+                member("schema", &["ext"], &[]),
+                "ext",
+                "moved",
+                "moved",
+                member("schema", &["moved"], &[]),
+            ),
+        ] {
+            assert_eq!(
+                before.relocated_spelled(from, to, spelled),
+                after,
+                "{before}"
+            );
+        }
+    }
+
+    /// What a moved package's members collide with is read as the engine names
+    /// it, so they are predicted that way too.
+    #[test]
+    fn a_member_moved_into_a_keyword_schema_is_predicted_as_the_engine_names_it() {
+        let definition = |schema: &str| Extension {
+            schema: schema.into(),
+            version: "1.0".into(),
+        };
+        let provider = ExtensionProvider {
+            definition: definition("ext"),
+            requires: BTreeSet::new(),
+            members: [ProviderMember {
+                class: "type".into(),
+                names: vec!["ext.t".into()],
+                args: Vec::new(),
+            }]
+            .into(),
+        };
+        for (to, spelled) in [("order", "\"order\".t"), ("moved", "moved.t")] {
+            let moved = relocated_members(
+                &[("alpha".to_owned(), provider.clone())].into(),
+                &[("alpha".to_owned(), (definition("ext"), definition(to)))].into(),
+            );
+            let names: Vec<_> = moved["alpha"]
+                .iter()
+                .flat_map(|m| m.names.clone())
+                .collect();
+            assert_eq!(names, [spelled]);
+        }
     }
 
     /// What may update a package follows the control file of the version it
@@ -3487,6 +3609,45 @@ mod tests {
                 .collect();
             assert_eq!(predicted, moved.members, "{variable}");
             conn.execute("DROP EXTENSION citext").await.unwrap();
+
+            // The prediction holds, there and back, into a schema the engine
+            // quotes and one named as a member of the package is (DEC-2447.15).
+            for (package, destination, spelled) in [
+                ("citext", "order", "\"order\""),
+                ("citext", "citext", "citext"),
+                ("hstore", "akeys", "akeys"),
+                ("hstore", "order", "\"order\""),
+            ] {
+                conn.execute(&format!(
+                    "BEGIN; CREATE SCHEMA IF NOT EXISTS \"{destination}\"; \
+                     CREATE EXTENSION {package} SCHEMA ext"
+                ))
+                .await
+                .unwrap();
+                let there = providers(&mut conn).await.unwrap()[package].clone();
+                conn.execute(&format!(
+                    "ALTER EXTENSION {package} SET SCHEMA \"{destination}\""
+                ))
+                .await
+                .unwrap();
+                let moved = providers(&mut conn).await.unwrap()[package].clone();
+                conn.execute("ROLLBACK").await.unwrap();
+                let predicted: BTreeSet<ProviderMember> = there
+                    .members
+                    .iter()
+                    .map(|m| m.relocated_spelled("ext", destination, spelled))
+                    .collect();
+                assert_eq!(
+                    predicted, moved.members,
+                    "{variable} {package} {destination}"
+                );
+                let back: BTreeSet<ProviderMember> = moved
+                    .members
+                    .iter()
+                    .map(|m| m.relocated_spelled(destination, "ext", "ext"))
+                    .collect();
+                assert_eq!(back, there.members, "{variable} {package} {destination}");
+            }
 
             // The destination's occupants, of every class a package comes in.
             conn.execute(

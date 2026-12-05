@@ -469,14 +469,16 @@ pub fn provider_proof(
         let moved = pin.provider.as_ref().and_then(|p| p.moved_to.as_deref());
         let reference =
             TypeRef::new(moved.unwrap_or(&pin.schema), &pin.name).map_err(|e| e.to_string())?;
-        let member = pbps_model::ProviderMember {
-            class: "type".to_owned(),
-            names: vec![reference.raw().to_string()],
-            args: Vec::new(),
-        };
-        provider::proof(
+        // The parts are compared, not the spelling: the engine quotes a keyword
+        // (`"order".hstore`), which a reference does not.
+        provider::proof_where(
             Standing::from(pin),
-            &member,
+            |member| {
+                member.class == "type"
+                    && member.args.is_empty()
+                    && matches!(member.names.as_slice(),
+                        [name] if name.parse::<TypeRef>().is_ok_and(|listed| listed == reference))
+            },
             provider::TYPE,
             created,
             changed,
@@ -870,7 +872,8 @@ pub async fn updated_routines(
 ) -> Result<Option<AfterUpdate>, DbError> {
     let held = conn
         .query_with(
-            "SELECT n.nspname::pg_catalog.text AS schema FROM pg_catalog.pg_extension e \
+            "SELECT n.nspname::pg_catalog.text AS schema, \
+             pg_catalog.quote_ident(n.nspname) AS spelled FROM pg_catalog.pg_extension e \
              JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace \
              WHERE e.extname::pg_catalog.text = $1 AND e.extversion = $2",
             &[Param::Str(package), Param::Str(version)],
@@ -879,10 +882,13 @@ pub async fn updated_routines(
     let Some(held) = held.first() else {
         return Ok(None);
     };
-    let schema = held
-        .try_get::<&str>("schema")?
-        .ok_or_else(|| failed("a package's schema is NULL".to_owned()))?
-        .to_owned();
+    let said = |column: &str| -> Result<String, DbError> {
+        Ok(held
+            .try_get::<&str>(column)?
+            .ok_or_else(|| failed("a package's schema is NULL".to_owned()))?
+            .to_owned())
+    };
+    let (schema, spelled) = (said("schema")?, said("spelled")?);
     let rows = conn
         .query_with(
             "SELECT d.objid::pg_catalog.int8 AS oid \
@@ -896,6 +902,7 @@ pub async fn updated_routines(
         .await?;
     Ok(Some(AfterUpdate {
         schema,
+        spelled,
         members: routine_oids(&rows)?,
         existing: existing_routines(conn, asked).await?,
     }))
@@ -1529,6 +1536,17 @@ mod tests {
         // An update that also moves the package lists the type where it goes.
         let moved = [pin_of("ext", "citext", Some(("citext", Some("moved"))))];
         provider_proof(&moved, &[], &[update("1.7", &[("type", "moved.citext")])]).unwrap();
+        // The engine quotes a keyword schema, which a reference does not.
+        let keyword = [pin_of("order", "citext", Some(("citext", None)))];
+        for listed in ["\"order\".citext", "order.citext"] {
+            provider_proof(&keyword, &[], &[update("1.7", &[("type", listed)])]).unwrap();
+        }
+        for other in ["\"Order\".citext", "order.\"Citext\"", "\"order.citext\""] {
+            assert!(
+                provider_proof(&keyword, &[], &[update("1.7", &[("type", other)])]).is_err(),
+                "{other}"
+            );
+        }
         assert!(provider_proof(&moved, &[], &[update("1.7", &[("type", "ext.citext")])]).is_err());
     }
 

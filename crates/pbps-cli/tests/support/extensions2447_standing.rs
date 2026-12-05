@@ -326,16 +326,20 @@ fn beside_pinned_members(pg: Pg) {
     });
 }
 
-/// `hstore` put back by a role short of a superuser, which then owns its
-/// members, so every one of them is pinned (DEC-319.1).
-const ROLE_INSTALLS_HSTORE: &str = "DROP EXTENSION hstore; \
-    GRANT CREATE, USAGE ON SCHEMA ext TO {role}; \
-    DO $$ BEGIN EXECUTE format('GRANT CREATE ON DATABASE %I TO {role}', \
-      current_database()); END $$; \
-    SET ROLE {role}; CREATE EXTENSION hstore SCHEMA ext VERSION '1.7'; RESET ROLE; \
-    REVOKE CREATE, USAGE ON SCHEMA ext FROM {role}; \
-    DO $$ BEGIN EXECUTE format('REVOKE CREATE ON DATABASE %I FROM {role}', \
-      current_database()); END $$";
+/// `hstore` put back in `schema` by a role short of a superuser, which then
+/// owns its members, so every one of them is pinned (DEC-319.1).
+fn role_installs_hstore(schema: &str) -> String {
+    format!(
+        "DROP EXTENSION hstore; \
+         GRANT CREATE, USAGE ON SCHEMA \"{schema}\" TO {{role}}; \
+         DO $$ BEGIN EXECUTE format('GRANT CREATE ON DATABASE %I TO {{role}}', \
+           current_database()); END $$; \
+         SET ROLE {{role}}; CREATE EXTENSION hstore SCHEMA \"{schema}\" VERSION '1.7'; \
+         RESET ROLE; REVOKE CREATE, USAGE ON SCHEMA \"{schema}\" FROM {{role}}; \
+         DO $$ BEGIN EXECUTE format('REVOKE CREATE ON DATABASE %I FROM {{role}}', \
+           current_database()); END $$"
+    )
+}
 
 /// A trusted package a role short of a superuser installed: every member is
 /// pinned, the update changes each pin's version, and it adds one more.
@@ -346,7 +350,7 @@ fn of_a_package_a_role_installed(pg: Pg) {
                 server,
                 &format!("standing2447-owned-{mode_name}-{slug}"),
                 HSTORE,
-                ROLE_INSTALLS_HSTORE,
+                &role_installs_hstore("ext"),
             );
             declare(&f, HSTORE.name, "ext", HSTORE.to);
             planned(&f, mode);
@@ -355,38 +359,63 @@ fn of_a_package_a_role_installed(pg: Pg) {
     });
 }
 
-const STANDING_DOCS: &str = "CREATE TABLE app.docs (id integer PRIMARY KEY, h ext.hstore); \
-    CREATE INDEX docs_h ON app.docs USING gin (h ext.gin_hstore_ops)";
+/// A column of the type and an index on its class, the package in `schema`.
+fn standing_docs(schema: &str) -> String {
+    format!(
+        "CREATE TABLE app.docs (id integer PRIMARY KEY, h \"{schema}\".hstore); \
+         CREATE INDEX docs_h ON app.docs USING gin (h \"{schema}\".gin_hstore_ops)"
+    )
+}
 
-/// `hstore` adopted in `ext`, then declared moved to `moved` and updated, with
+fn two_schemas(one: &str, other: &str, installed: &str, name: &str, version: &str) -> String {
+    format!(
+        "CREATE SCHEMA IF NOT EXISTS \"{one}\"; CREATE SCHEMA IF NOT EXISTS \"{other}\"; \
+         CREATE EXTENSION {name} SCHEMA \"{installed}\" VERSION '{version}'"
+    )
+}
+
+/// `package` adopted in `from`, then declared moved to `to` and updated, with
 /// the table's spellings following it. The rehearsal of a move needs a
 /// superuser's scratch.
-fn moving(server: &str, slug: &str, setup: &str) -> Adopted {
-    let externals = format!(
-        "CREATE SCHEMA IF NOT EXISTS moved; {}",
-        externals(HSTORE, HSTORE.from)
-    );
-    let f = adopted_as(server, slug, Kind::Server, &externals, HSTORE, setup);
+fn moving_package(
+    server: &str,
+    slug: &str,
+    package: Package,
+    from: &str,
+    to: &str,
+    setup: &str,
+) -> Adopted {
+    let externals = two_schemas(from, to, from, package.name, package.from);
+    let f = adopted_as(server, slug, Kind::Server, &externals, package, setup);
     let path = f.d.dir.join("schema/app.docs.yml");
     let text = std::fs::read_to_string(&path).unwrap();
-    let spelled = text.replace("ext.", "moved.");
+    let spelled = text.replace(&format!("{from}."), &format!("{to}."));
     assert_ne!(spelled, text, "the table spells the package's schema");
     std::fs::write(&path, spelled).unwrap();
-    declare(&f, HSTORE.name, "moved", HSTORE.to);
+    declare(&f, package.name, to, package.to);
     f
+}
+
+fn moving(server: &str, slug: &str, setup: &str) -> Adopted {
+    moving_package(server, slug, HSTORE, "ext", "moved", setup)
 }
 
 const MOVE_ALLOW: &str = "rename,extension-code,destructive";
 
-fn moved_and_settled(f: &Fixture) {
+/// Applies, raises the externals file, and requires the next plan to find
+/// nothing and the target to verify.
+fn moved_and_settled_in(f: &Fixture, package: Package, from: &str, to: &str) {
     let out = f.apply_with(MOVE_ALLOW, &[]);
     assert_eq!(code(&out), 0, "{}", said(&out));
-    assert_eq!(held(f, "'hstore'"), "hstore@moved@1.8");
+    assert_eq!(
+        held(f, &format!("'{}'", package.name)),
+        format!("{}@{to}@{}", package.name, package.to)
+    );
     // Through the environment: a package a role installed leaves routines
     // pinned, which takes its fingerprint key. The scratch is raised first.
     std::fs::write(
         f.d.dir.join("externals.sql"),
-        "CREATE SCHEMA IF NOT EXISTS moved; CREATE EXTENSION hstore SCHEMA moved VERSION '1.8';\n",
+        format!("{};\n", two_schemas(from, to, to, package.name, package.to)),
     )
     .unwrap();
     f.d.commit();
@@ -396,6 +425,10 @@ fn moved_and_settled(f: &Fixture) {
     succeeds(f.d.run(&["verify", "--db", f.target()]));
 }
 
+fn moved_and_settled(f: &Fixture) {
+    moved_and_settled_in(f, HSTORE, "ext", "moved");
+}
+
 /// An update that also moves the package, beside a column of its type and an
 /// index on its class: the type is proved where the plan leaves it, and the
 /// class as a move reads it. PostgreSQL 18 only, for the superuser's scratch.
@@ -403,7 +436,11 @@ fn moved_and_settled(f: &Fixture) {
 #[ignore]
 fn a_package_is_updated_and_moved_beside_a_standing_column_and_index() {
     Pg::Current.run(|server: &str, slug: &str| {
-        let f = moving(server, &format!("standing2447-moved-{slug}"), STANDING_DOCS);
+        let f = moving(
+            server,
+            &format!("standing2447-moved-{slug}"),
+            &standing_docs("ext"),
+        );
         planned(&f, &[]);
         moved_and_settled(&f);
     });
@@ -418,7 +455,7 @@ fn a_package_a_role_installed_is_updated_and_moved_over_its_pinned_members() {
         let f = moving(
             server,
             &format!("standing2447-movedpins-{slug}"),
-            &format!("{ROLE_INSTALLS_HSTORE}; {STANDING_DOCS}"),
+            &format!("{}; {}", role_installs_hstore("ext"), standing_docs("ext")),
         );
         // Two logical changes, so there is no staged plan of it to apply.
         let staged = f.plan(&["--staged"]);
@@ -450,7 +487,8 @@ fn a_use_added_where_an_updated_package_is_moved_to_is_refused() {
             &format!(
                 "DROP VIEW app.v; DROP FUNCTION app.f(integer); DROP INDEX app.ix; \
                  ALTER TABLE app.t ALTER COLUMN amount DROP DEFAULT, DROP CONSTRAINT ck; \
-                 {STANDING_DOCS}"
+                 {}",
+                standing_docs("ext")
             ),
         );
         let path = f.d.dir.join("schema/app.docs.yml");
@@ -537,7 +575,115 @@ fn an_update_that_leaves_part_of_an_object_outside_its_package_is_not_applied() 
     });
 }
 
+/// A class that stands through an update and a move has nothing under the name
+/// the plan spells until both have run, so it is sealed unread. Once they have,
+/// it is held to what a plan would admit: a class whose operator family the
+/// update took out of the package is not applied. An overload the update took
+/// out stays behind in the old schema, so under the new one the operator is the
+/// package's alone and the move applies. PostgreSQL 18 only, as the others.
+#[test]
+#[ignore]
+fn a_class_an_update_and_move_leave_inadmissible_is_not_applied() {
+    Pg::Current.run(|server: &str, slug: &str| {
+        for (to, refusal) in [
+            ("2.0", Some("but its operator family does not")),
+            ("1.1", None),
+        ] {
+            let detach = Package {
+                name: "opdetach2447",
+                from: "1.0",
+                to,
+            };
+            let f = moving_package(
+                server,
+                &format!("standing2447-mvdet{}-{slug}", to.replace('.', "")),
+                detach,
+                "ext",
+                "moved",
+                "CREATE TABLE app.docs (id integer PRIMARY KEY, n integer, \
+                 CONSTRAINT docs_n EXCLUDE USING btree \
+                 (n ext.opdetach2447_ops WITH OPERATOR(ext.===)))",
+            );
+            planned(&f, &[]);
+            let plan: pbps_model::SavedPlan =
+                serde_json::from_slice(&std::fs::read(f.artifact()).unwrap()).unwrap();
+            assert!(
+                plan.provider_pins.len() == 2 && plan.provider_pins.iter().all(|p| p.planned),
+                "{:?}",
+                plan.provider_pins
+            );
+            let out = f.apply_with(MOVE_ALLOW, &[]);
+            // No next plan is asked of this one: an install of 1.1 makes the
+            // overload it detaches where the package stands, and this target's
+            // stayed behind.
+            let Some(why) = refusal else {
+                assert_eq!(code(&out), 0, "{}", said(&out));
+                assert_eq!(held(&f, "'opdetach2447'"), "opdetach2447@moved@1.1");
+                continue;
+            };
+            assert_eq!(code(&out), 1, "{}", said(&out));
+            assert!(
+                said(&out).contains("`moved.opdetach2447_ops`") && said(&out).contains(why),
+                "{}",
+                said(&out)
+            );
+            assert_eq!(held(&f, "'opdetach2447'"), "opdetach2447@ext@1.0");
+        }
+    });
+}
+
+/// The engine quotes a schema named by a keyword, which a type reference does
+/// not: a type that stands through an update there is the same type.
+fn beside_a_column_in_a_keyword_schema(pg: Pg) {
+    pg.run(|server: &str, slug: &str| {
+        both_modes(|mode_name, mode| {
+            let externals = two_schemas("order", "order", "order", "hstore", HSTORE.from);
+            let f = adopted_as(
+                server,
+                &format!("standing2447-keyword-{mode_name}-{slug}"),
+                Kind::Supplied,
+                &externals,
+                HSTORE,
+                &standing_docs("order"),
+            );
+            declare(&f, HSTORE.name, "order", HSTORE.to);
+            planned(&f, mode);
+            let out = f.apply_with(ALLOW, mode);
+            assert_eq!(code(&out), 0, "{}", said(&out));
+            assert_eq!(held(&f, "'hstore'"), "hstore@order@1.8");
+        });
+    });
+}
+
+/// Between the update and the move each pinned member is matched under the
+/// schema it is still in, however the engine spells either schema: one named by
+/// a keyword, and one named as one of the package's own routines is, whose local
+/// name the translation must leave alone. PostgreSQL 18 only, as the others.
+#[test]
+#[ignore]
+fn pinned_members_are_matched_between_an_update_and_a_move_whatever_the_schemas_are_called() {
+    Pg::Current.run(|server: &str, slug: &str| {
+        for (case, from, to) in [
+            ("into", "ext", "order"),
+            ("outof", "order", "moved"),
+            ("named", "ext", "akeys"),
+        ] {
+            let f = moving_package(
+                server,
+                &format!("standing2447-spelled-{case}-{slug}"),
+                HSTORE,
+                from,
+                to,
+                &format!("{}; {}", role_installs_hstore(from), standing_docs(from)),
+            );
+            planned(&f, &[]);
+            moved_and_settled_in(&f, HSTORE, from, to);
+        }
+    });
+}
+
 on_both_servers! {
+    a_package_in_a_schema_named_by_a_keyword_is_updated_beside_its_standing_column => beside_a_column_in_a_keyword_schema,
     a_package_is_updated_beside_a_standing_index_on_its_class => beside_an_index,
     a_package_is_updated_beside_a_standing_exclusion_on_its_class_and_operator => beside_an_exclusion,
     a_package_is_updated_beside_standing_columns_of_its_type_and_not_beside_an_added_one => beside_a_column,

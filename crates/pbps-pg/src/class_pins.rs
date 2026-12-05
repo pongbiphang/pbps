@@ -846,4 +846,89 @@ mod tests {
             "{mixed}"
         );
     }
+
+    /// A class that stands through an update and a move was never read: its pin
+    /// is a placeholder. Once both statements have run it has no digest to be
+    /// held to, but it is held to what a plan would admit and to its package. A
+    /// placeholder this plan's update did not bring is not read at all.
+    #[test]
+    fn a_placeholder_an_update_brought_is_held_to_admission_and_its_package() {
+        use std::collections::BTreeMap;
+
+        let definition = |schema: &str, version: &str| pbps_model::Extension {
+            schema: schema.into(),
+            version: version.into(),
+        };
+        let update = |from: &str, to: &str| ChangeSet {
+            changes: vec![pbps_model::PlannedChange::new(Change::Extension(
+                pbps_model::ExtensionChange::UpdateExtension {
+                    uid: "e_aaaaaa".parse().unwrap(),
+                    name: "alpha".into(),
+                    from: definition("ext", from),
+                    to: definition("ext", to),
+                    requires: Default::default(),
+                    releases: Default::default(),
+                },
+            ))],
+        };
+        let wanted = Wanted {
+            method: "btree".into(),
+            schema: "moved".into(),
+            name: "alpha_ops".into(),
+        };
+        let pin = ClassPins::placeholder(
+            &wanted,
+            TypeProvider {
+                extension: "alpha".into(),
+                version: "1.1".into(),
+                moved_to: None,
+            },
+        );
+        let brought = update("1.0", "1.1");
+        assert!(provider::updated_placeholder(&pin, &brought).is_some());
+        // Negatives: no change (a package this plan creates or only moves), an
+        // update to another version, and a pin that was read.
+        assert!(provider::updated_placeholder(&pin, &ChangeSet::default()).is_none());
+        assert!(provider::updated_placeholder(&pin, &update("1.0", "1.2")).is_none());
+        let read = ProviderPin {
+            planned: false,
+            ..pin.clone()
+        };
+        assert!(provider::updated_placeholder(&read, &brought).is_none());
+
+        let class = |extension: Option<(&str, &str)>, family: Option<&str>| {
+            ClassRead::Present(Box::new(Class {
+                wanted: wanted.clone(),
+                oid: 7,
+                is_default: false,
+                input_type: "integer".into(),
+                extension: extension.map(|(e, v)| (e.into(), v.into())),
+                family_extension: family.map(str::to_owned),
+                digest: "anything".into(),
+            }))
+        };
+        let judged = |read: ClassRead| {
+            provider::judge::<ClassPins>(
+                &[&pin],
+                &BTreeMap::from([(wanted.clone(), read)]),
+                &brought,
+            )
+            .map_err(|e| e.to_string())
+        };
+        assert_eq!(judged(class(Some(("alpha", "1.1")), Some("alpha"))), Ok(()));
+        let detached = judged(class(Some(("alpha", "1.1")), None)).unwrap_err();
+        assert!(
+            detached.contains("`moved.alpha_ops`")
+                && detached.contains("but its operator family does not"),
+            "{detached}"
+        );
+        for gone in [
+            class(Some(("beta", "1.1")), Some("beta")),
+            class(Some(("alpha", "1.0")), Some("alpha")),
+            ClassRead::Absent,
+        ] {
+            let error = judged(gone).unwrap_err();
+            assert!(error.contains("changed since planning"), "{error}");
+        }
+    }
 }

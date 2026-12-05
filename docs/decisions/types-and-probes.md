@@ -6356,9 +6356,14 @@ standing type where the plan leaves it: the manifest after the change lists it i
 the destination. An index key on a class of the package is read as the move reads
 it (DEC-2447.14): the recorded key is spelled in the destination before the seal,
 so its pin is a placeholder, proved by that manifest and not compared before the
-statements. The update runs before the move, and the checks run between them:
-a pinned routine is matched against the sealed manifest as the schema the package
-stands in at that step spells it. Measured with `hstore` 1.7 to 1.8 moved, beside
+statements. A placeholder of a package this plan updates is read once the package
+stands at the version and in the schema the pin names, which is after both
+statements: it has no digest, and is held to what a plan would admit and to the
+package at that version. Without this a class whose operator family the update
+took out was applied (measured on 16.15 and 18.6). A type keeps the pin read in
+the old schema and is held through that one. The update runs before the move, and
+the checks run between them: a pinned routine is matched against the sealed
+manifest as the schema the package stands in at that step spells it. Measured with `hstore` 1.7 to 1.8 moved, beside
 a column and a GIN index, and with the package installed by a role short of a
 superuser, on 16.15 and 18.6; a standing operator in that position was not
 measured. Such a plan is two logical changes, so `--staged` refuses it.
@@ -6373,6 +6378,15 @@ before. A failed read is an error. This is DEC-2448.11's idea for an update.
 **Reviewed routines** (DEC-2181.2) are compared as before. No plan that updates a
 package was found to reach a review: a conversion beside an update is the
 resolver's refusal, and a base type's input function is not one a review admits.
+
+**Names across schemas.** The engine writes a member's schema two ways: bare as a
+part of its own, and in front of a rendered type name, where it is quoted if it
+is a keyword. A type is proved by its parsed parts, not by its spelling. A
+manifest is translated to another schema by each member's class, never by what a
+part says, since a routine may be named as a schema is; and where the result is
+compared with what the engine writes, the engine's own spelling of the schema is
+used. Measured on 16.15 and 18.6: the translation, there and back, agrees with
+the engine's names for every relocatable package the images ship.
 
 **Limits.**
 
