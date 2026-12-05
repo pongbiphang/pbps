@@ -519,7 +519,7 @@ What a project can declare, by the leading key of the declaration file.
 | `view:` | managed | managed | managed |
 | `procedure:` | managed | managed | refused |
 | `function:` | managed | managed | refused |
-| `trigger:` | managed | managed | managed |
+| `trigger:` | managed | managed | partly held |
 | `extension:` | partly held | refused | refused |
 | `role:` | partly held | managed | refused |
 | `enum:` | managed | refused | refused |
@@ -532,7 +532,9 @@ What a project can declare, by the leading key of the declaration file.
 
 On PostgreSQL a `role:` is `partly held` because a plan grants to the role and
 never creates it. An `extension:` and the two text search declarations are
-`partly held` as the tables below say.
+`partly held` as the tables below say. On SQLite a `trigger:` is `partly held`:
+`pull` writes it, a plan compares it, and a plan creates, changes and drops it
+(#3093); what is still missing is in the SQLite table below.
 
 ## PostgreSQL objects and properties pbps does not hold
 
@@ -729,6 +731,7 @@ is not read is left out with it.
 <!-- generated:sqlite -->
 | Kind | Today | Tracking |
 |---|---|---|
+| Triggers: rehearsing `UPDATE OF rowid` | partly held | #3017; #3347 |
 | Virtual tables (including FTS and R-Tree) | named |  |
 | Views with a column list | named |  |
 | Objects in `temp` or attached databases | named |  |

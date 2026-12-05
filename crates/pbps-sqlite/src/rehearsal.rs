@@ -282,9 +282,8 @@ pub fn resolution(scratch: &Connection) -> Result<Resolution, DbError> {
             }
         }
     }
-    let mut relations = Relations::new();
-    triggers(scratch, &broken_views, &mut relations, &mut found)?;
-    watched(scratch, &broken_views, &mut relations, &mut found)?;
+    triggers(scratch, &broken_views, &mut found)?;
+    watched(scratch, &broken_views, &mut found)?;
     // Asked table by table: a key the engine cannot check (a parent column that
     // is no key) fails the whole pragma, and one answer for the database would
     // hide a second such table behind the first.
@@ -378,7 +377,6 @@ pub fn resolution(scratch: &Connection) -> Result<Resolution, DbError> {
 fn triggers(
     scratch: &Connection,
     broken_views: &[String],
-    relations: &mut Relations,
     found: &mut Vec<Unresolved>,
 ) -> Result<(), DbError> {
     let owners = scratch.query(
@@ -391,7 +389,7 @@ fn triggers(
         // (measured: the others are refused as writes to a view, with no trigger
         // at fault), so only those are asked of it. A table takes every kind.
         let asked = view_writes(scratch, owner)?;
-        let asks = |kind: &str| asked.as_ref().is_none_or(|view| view.kinds.contains(kind));
+        let asks = |kind: &str| asked.as_ref().is_none_or(|kinds| kinds.contains(kind));
         let mut writes = Vec::new();
         for kind in ["insert", "delete"] {
             if asks(kind) {
@@ -404,27 +402,15 @@ fn triggers(
             .iter()
             .any(|view| view.eq_ignore_ascii_case(owner));
         if asks("update") && broken {
-            for kind in ["update", ROWID_UPDATE] {
-                found.push(Unresolved {
-                    what: "trigger",
-                    name: format!("{owner} ({kind})"),
-                    about: vec![About::Table(owner.to_owned()), About::Write(kind)],
-                    detail: Detail::Unknown,
-                });
-            }
+            found.push(Unresolved {
+                what: "trigger",
+                name: format!("{owner} (update)"),
+                about: vec![About::Table(owner.to_owned()), About::Write("update")],
+                detail: Detail::Unknown,
+            });
         }
         if asks("update") && !broken {
-            let relation = relation(scratch, relations, owner)?;
-            for (kind, sets) in [
-                ("update", column_sets(relation)),
-                (ROWID_UPDATE, rowid_sets(relation)),
-            ] {
-                // A view refuses an update that fires none of its triggers, as a
-                // write to a view. A table takes any update.
-                if asked.as_ref().is_none_or(|view| view.fires(&sets)) {
-                    writes.extend(update(owner, &sets).map(|sql| (kind, sql)));
-                }
-            }
+            writes.extend(write(scratch, owner, "update")?.map(|sql| ("update", sql)));
         }
         for (kind, sql) in writes {
             if let Err(error) = scratch.query(&sql, &[]) {
@@ -451,10 +437,12 @@ fn triggers(
 fn watched(
     scratch: &Connection,
     broken_views: &[String],
-    relations: &mut Relations,
     found: &mut Vec<Unresolved>,
 ) -> Result<(), DbError> {
     let broken: BTreeSet<_> = broken_views.iter().map(|view| ident::fold(view)).collect();
+    // One reading of each table or view for all the triggers on it, however
+    // each spells it.
+    let mut owners: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let triggers = scratch.query(
         "SELECT name, tbl_name, sql FROM sqlite_schema WHERE type = 'trigger' ORDER BY name",
         &[],
@@ -486,9 +474,12 @@ fn watched(
             found.push(unknown());
             continue;
         }
-        let relation = relation(scratch, relations, owner)?;
+        let listable = match owners.entry(ident::fold(owner).into_owned()) {
+            Entry::Occupied(read) => read.into_mut(),
+            Entry::Vacant(new) => new.insert(listable(scratch, owner)?),
+        };
         for column in &head.update_of {
-            if relation.held.contains(ident::fold(column).as_ref()) {
+            if listable.contains(ident::fold(column).as_ref()) {
                 continue;
             }
             let mut about = about.clone();
@@ -507,63 +498,26 @@ fn watched(
     Ok(())
 }
 
-/// What the update probe and the list check read of a table or view.
-struct Relation {
-    view: bool,
-    /// The columns a statement can set, in the relation's order.
-    settable: Vec<String>,
-    /// The names SQLite gives the rowid that no column takes. A table's can be
-    /// read and written. A view's can only be written: `SELECT rowid` fails
-    /// there, and a trigger `UPDATE OF rowid` fires for the write. A `WITHOUT
-    /// ROWID` table has none (measured).
-    rowid: Vec<&'static str>,
-    /// Every name a trigger can list and fire for, folded.
-    held: BTreeSet<String>,
-}
-
-/// The relations read so far, by folded name: one reading for every trigger on
-/// an owner, however each spells it.
-type Relations = BTreeMap<String, Relation>;
-
-fn relation<'a>(
-    scratch: &Connection,
-    read: &'a mut Relations,
-    owner: &str,
-) -> Result<&'a Relation, DbError> {
-    Ok(match read.entry(ident::fold(owner).into_owned()) {
-        Entry::Occupied(known) => known.into_mut(),
-        Entry::Vacant(new) => new.insert(read_relation(scratch, owner)?),
-    })
-}
-
-/// Fails for a view that does not resolve, whose columns cannot be read.
-fn read_relation(scratch: &Connection, owner: &str) -> Result<Relation, DbError> {
-    let (mut without, mut view) = (false, false);
+/// Every name a trigger on `owner` can list and fire for, folded: its columns,
+/// and the three names of the rowid. **A rowid name is not a missing column**:
+/// `UPDATE OF` fires for it where no column takes it, on a view too, whose rowid
+/// can be written and not read (measured). A `WITHOUT ROWID` table has none.
+///
+/// That the update of [`write`] sets the columns only, and so never compiles a
+/// trigger `OF` a rowid name, is another matter (#3347).
+fn listable(scratch: &Connection, owner: &str) -> Result<BTreeSet<String>, DbError> {
+    let mut without = false;
     for row in &pragma::table(scratch, owner)? {
         without |= row.integer(table_list::WITHOUT_ROWID)? != 0;
-        view |= row.text(table_list::KIND)? == "view";
     }
-    let (mut settable, mut held) = (Vec::new(), BTreeSet::new());
-    for column in &pragma::sorted(pragma::columns(scratch, owner)?, |column| {
-        column.integer(table_xinfo::CID)
-    })? {
-        let name = column.text(table_xinfo::NAME)?;
-        held.insert(ident::fold(name).into_owned());
-        if column.integer(table_xinfo::HIDDEN)? == 0 {
-            settable.push(name.to_owned());
-        }
+    let mut names = BTreeSet::new();
+    for column in &pragma::columns(scratch, owner)? {
+        names.insert(ident::fold(column.text(table_xinfo::NAME)?).into_owned());
     }
-    let rowid: Vec<&'static str> = ["rowid", "_rowid_", "oid"]
-        .into_iter()
-        .filter(|alias| !without && !held.contains(*alias))
-        .collect();
-    held.extend(rowid.iter().map(|alias| (*alias).to_owned()));
-    Ok(Relation {
-        view,
-        settable,
-        rowid,
-        held,
-    })
+    if !without {
+        names.extend(["rowid", "_rowid_", "oid"].map(str::to_owned));
+    }
+    Ok(names)
 }
 
 /// One write of `kind` (`insert`, `delete` or `update`) to the table or view
@@ -580,88 +534,25 @@ pub(crate) fn write(
     Ok(match kind {
         "insert" => Some(format!("EXPLAIN INSERT INTO {target} DEFAULT VALUES")),
         "delete" => Some(format!("EXPLAIN DELETE FROM {target}")),
-        "update" => update(owner, &column_sets(&read_relation(scratch, owner)?)),
+        "update" => {
+            // Every column is set to itself, so a trigger `OF` any column fires.
+            let mut sets = Vec::new();
+            for column in &visible_columns(scratch, owner)? {
+                let name = quote(column.text(table_xinfo::NAME)?);
+                sets.push(format!("{name} = {name}"));
+            }
+            (!sets.is_empty()).then(|| format!("EXPLAIN UPDATE {target} SET {}", sets.join(", ")))
+        }
         _ => None,
     })
 }
 
-/// The second update the resolution asks, beside the columns'. **A write of its
-/// own**, compared with its own earlier answer: as one write with the columns',
-/// a trigger already broken under either would excuse a new break under the
-/// other.
-///
-/// Not one statement with them either: SQLite bounds a `SET` list by the number
-/// it bounds a table's columns by, so the columns always fit one list and the
-/// columns with these names need not.
-const ROWID_UPDATE: &str = "update of rowid";
-
-/// Each column an update can set, set to itself, so a trigger `OF` any fires.
-fn column_sets(relation: &Relation) -> Vec<(&str, String)> {
-    relation
-        .settable
-        .iter()
-        .map(|name| {
-            let quoted = quote(name);
-            (name.as_str(), format!("{quoted} = {quoted}"))
-        })
-        .collect()
-}
-
-/// The rowid under each of its names: `UPDATE OF` fires for the name it lists
-/// and not for another name of the same value, nor for the column that is the
-/// rowid (measured, #3019). Written bare, since a quoted name that resolves to
-/// nothing is read as a string. A view's can only be written, so it is given a
-/// constant. Run, that is a datatype mismatch; this is compiled and never run.
-fn rowid_sets(relation: &Relation) -> Vec<(&str, String)> {
-    relation
-        .rowid
-        .iter()
-        .map(|&alias| {
-            let value = if relation.view { "NULL" } else { alias };
-            (alias, format!("{alias} = {value}"))
-        })
-        .collect()
-}
-
-/// An update of `owner` setting `sets`, compiled and not run, or `None` when
-/// there is nothing to set.
-fn update(owner: &str, sets: &[(&str, String)]) -> Option<String> {
-    let sets: Vec<&str> = sets.iter().map(|(_, set)| set.as_str()).collect();
-    (!sets.is_empty()).then(|| {
-        format!(
-            "EXPLAIN UPDATE main.{} SET {}",
-            quote(owner),
-            sets.join(", ")
-        )
-    })
-}
-
-/// What the triggers of a view fire for.
-#[derive(Default)]
-struct ViewTriggers {
-    /// The kinds of write it has a trigger for.
-    kinds: BTreeSet<&'static str>,
-    /// The `UPDATE OF` list of each update trigger, empty for one with no list.
-    /// A head that cannot be read counts as no list, so no update is left out
-    /// on a guess.
-    update_of: Vec<Vec<String>>,
-}
-
-impl ViewTriggers {
-    /// Whether an update setting `sets` fires one of the view's triggers.
-    fn fires(&self, sets: &[(&str, String)]) -> bool {
-        self.update_of.iter().any(|of| {
-            of.is_empty()
-                || of
-                    .iter()
-                    .any(|column| sets.iter().any(|(name, _)| ident::same(name, column)))
-        })
-    }
-}
-
-/// The triggers of the view `owner`, or `None` when `owner` is a table (which
-/// takes every kind).
-fn view_writes(scratch: &Connection, owner: &str) -> Result<Option<ViewTriggers>, DbError> {
+/// The kinds of write the view `owner` has a trigger for, or `None` when
+/// `owner` is a table (which takes every kind).
+fn view_writes(
+    scratch: &Connection,
+    owner: &str,
+) -> Result<Option<std::collections::BTreeSet<&'static str>>, DbError> {
     let name = [pbps_db::sqlite::Value::Text(owner.to_owned())];
     let views = scratch.query(
         "SELECT 1 FROM sqlite_schema WHERE type = 'view' AND name = ?1 COLLATE NOCASE",
@@ -671,30 +562,21 @@ fn view_writes(scratch: &Connection, owner: &str) -> Result<Option<ViewTriggers>
         return Ok(None);
     }
     let triggers = scratch.query(
-        "SELECT name, sql FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = ?1 \
-         COLLATE NOCASE",
+        "SELECT sql FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = ?1 COLLATE NOCASE",
         &name,
     )?;
-    let mut view = ViewTriggers::default();
+    let mut kinds = std::collections::BTreeSet::new();
     for trigger in &triggers {
-        let (name, sql) = (trigger.text(0)?, trigger.text(1)?);
-        match trigger_event(sql) {
+        match trigger_event(trigger.text(0)?) {
             Some(kind) => {
-                view.kinds.insert(kind);
-                if kind == "update" {
-                    let head = catalog::text::trigger(name, sql)
-                        .ok()
-                        .and_then(|text| catalog::text::trigger_head(&text.definition));
-                    view.update_of
-                        .push(head.map_or_else(Vec::new, |head| head.update_of));
-                }
+                kinds.insert(kind);
             }
             // A definition this cannot read: every kind is asked, as of a table,
             // and none is skipped on a guess.
             None => return Ok(None),
         }
     }
-    Ok(Some(view))
+    Ok(Some(kinds))
 }
 
 /// The event of a `CREATE TRIGGER` definition: the first of `DELETE`, `INSERT`

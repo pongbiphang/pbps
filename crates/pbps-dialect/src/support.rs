@@ -161,7 +161,8 @@ pub const RECORDS: &[Record] = &[
     declared(Postgres, &["view"], Managed),
     declared(SqlServer, &["view"], Managed),
     declared(Sqlite, &["view"], Managed),
-    declared(Sqlite, &["trigger"], Managed),
+    // Held but for what the row of the SQLite table below names (#3093).
+    declared(Sqlite, &["trigger"], Partly),
     declared(Postgres, &["procedure"], Managed),
     declared(SqlServer, &["procedure"], Managed),
     declared(Postgres, &["function"], Managed),
@@ -312,6 +313,12 @@ pub const RECORDS: &[Record] = &[
         MSSQL_CENSUS,
     ),
     // SQLite: what the pull names and leaves out; `validate` refuses what is not built yet.
+    issue(
+        Sqlite,
+        "Triggers: rehearsing `UPDATE OF rowid`",
+        Partly,
+        "#3017; #3347",
+    ),
     issue(
         Sqlite,
         "Virtual tables (including FTS and R-Tree)",

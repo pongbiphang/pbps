@@ -2873,43 +2873,19 @@ Rejected:
 
 Pinned by `a_trigger_name_an_unmanaged_trigger_holds_is_refused_whatever_its_case_or_table`, `a_table_may_take_an_unmanaged_triggers_name`, `an_edit_of_a_managed_trigger_does_not_collide_with_its_own_row`, `a_managed_trigger_name_moves_between_tables_views_and_cases`, `a_trigger_on_a_view_takes_a_name_only_where_trigger_names_are_database_wide` and `a_trigger_name_nobody_declares_but_the_file_holds_is_refused_before_a_plan_is_written`.
 
-<a id="dec-3093-9"></a>
-
-**DEC-3093.9. The rehearsal's update writes the rowid under each of its names, on a table and on a view (#3093, #3019, #3188).** A trigger the update does not fire is never compiled, so a new or edited trigger `UPDATE OF rowid` that names nothing there applied, and the next write failed. Measured:
-
-- `UPDATE OF` fires for the name it lists only. Setting `rowid` fires `OF rowid` and `OF "ROWID"`, not `OF _rowid_` or `OF oid`, and setting the `INTEGER PRIMARY KEY` column fires none of them. One `UPDATE` may set the columns and all three names where its list has room: a `SET` list is bounded by the number that bounds a table's columns (2,000 here; `too many columns in set list`).
-- A column that takes one of the names is that column; the other names are still the rowid's.
-- A `WITHOUT ROWID` table has none (`no such column: rowid`).
-- A view's rowid cannot be read (`SELECT rowid FROM v` fails) and can be written: `UPDATE v SET rowid = 1` fires `INSTEAD OF UPDATE OF rowid`.
-
-So a second update, the update of rowid, sets each name no column takes: a table's to itself, and a view's to `NULL`. Run, the view's statement is a datatype mismatch; it is compiled with `EXPLAIN` and never run. This also ends a false finding, that a view whose only update trigger lists a rowid name `cannot modify` because it is a view. The differ's question ([DEC-3171.1](#dec-3171-1)) is as before: the builder it shares sets the columns, and a trigger `UPDATE OF` a list is asked with that list.
-
-**The update of the columns and the update of rowid are two writes**, each with its own finding, compared with its own earlier answer. A trigger already broken before the plan under one excuses nothing under the other. Two statements also fit the list of a table at the column limit. A trigger with no list fires for both, and a new break in one is said twice. A table is asked both whatever its triggers; a view only an update one of its triggers fires for, since it refuses any other as a write to a view. That refusal must never be an update's earlier answer, and a name nothing fires for is [DEC-3093.10](#dec-3093-10)'s finding.
-
-What one write holds is still one finding: of two triggers one write fires, one already broken still excuses a new break in the other. That is older than this decision, and so for an insert and a delete.
-
-Rejected:
-
-- Setting only the first name no column takes. It never fires a trigger that lists another.
-- One statement with the names added to the columns. A new update trigger on a table at the column limit was refused as one that does not compile.
-- Two statements as one write. The first refusal stood for both, so a trigger already broken `OF rowid` excused a new break `OF` a column, and the reverse.
-- Asking a table the update of rowid only where a trigger lists one of its names. A trigger with no list, broken all along, would then be charged to the plan that first adds such a list.
-- Leaving a view's names unset. The body of a view trigger `OF` one of them would go uncompiled.
-
-Pinned by `a_trigger_of_any_rowid_name_is_compiled_by_the_update_probe`, `a_new_trigger_of_the_rowid_naming_what_is_not_there_is_a_finding`, `a_view_trigger_of_a_rowid_name_fires_and_is_compiled_by_the_update_probe`, `a_view_of_any_shape_compiles_its_update_probe`, `a_without_rowid_table_compiles_its_probe_and_reports_nothing`, `a_declared_column_of_a_rowid_name_is_not_set_as_the_alias`, `a_table_at_the_column_limit_takes_a_new_trigger`, `every_update_trigger_is_compiled_on_a_table_and_a_view_at_the_column_limit`, `a_trigger_broken_under_one_update_excuses_nothing_under_the_other`, `a_view_is_asked_only_the_updates_its_triggers_fire_for` and `neither_update_of_a_view_broken_before_the_plan_is_charged_to_it`.
-
 <a id="dec-3093-10"></a>
 
 **DEC-3093.10. A trigger `UPDATE OF` a name that what it is on does not have is a finding of the rehearsal (#3093, #3017).** SQLite keeps such a trigger, creates it without a word and never fires it for that name, so no compile of a write says it. `validate` refuses one of a declared trigger on a table (DEC-3093.7) but has no view's columns: a view edit that renamed a listed column applied, and the next update of the view failed.
 
-- The resolution reads the list of each stored trigger with the parsers the reader and `validate` use, and asks the columns of its table or view. The rowid's names count as DEC-3093.9 has them: present on a table and on a view where no column takes them, absent on a `WITHOUT ROWID` table.
+- The resolution reads the list of each stored trigger with the parsers the reader and `validate` use, and asks the columns of its table or view. `rowid`, `_rowid_` and `oid` count as there on a table and on a view, and absent on a `WITHOUT ROWID` table unless a column takes the name. A view's rowid cannot be read (`SELECT rowid FROM v` fails) and can be written: `UPDATE v SET rowid = 1` fires `INSTEAD OF UPDATE OF rowid` (measured).
+- The rehearsal's update sets the columns only, so the body of a trigger `UPDATE OF` a rowid name is still not compiled, and a view whose only update trigger lists one is still answered `cannot modify`. [#3347](https://github.com/pongbiphang/pbps/issues/3347) holds that with the comparison key it needs: one finding for a write hides, behind a trigger broken before the plan, another the plan breaks.
 - As every finding of the resolution, only one new after the plan refuses it, under the names the plan renames. One that was there before is a note. A finding is known by its trigger, so one that was inert excuses no other.
+- `trigger:` stays `partly held` on SQLite in the support table: the bodies of triggers `UPDATE OF` a rowid name are not rehearsed (#3017, #3347). The names undeclared triggers hold, the other gap that row named, are [DEC-3093.8](#dec-3093-8)'s.
 - A head that cannot be read, and a view that does not resolve, make the list unknown, which is neither clean nor new once it can be read.
 - The limit: with `--no-rehearse`, and in a plan made offline, no view's list is read this way. What DEC-3171.1 refuses of a kept trigger stands.
-- With DEC-3093.8 and DEC-3093.9 this closes the gaps the support table named for SQLite triggers, so `trigger:` is `managed` there.
 
 Rejected:
 
 - Holding the check to views. The one loop answers for a table too, and a table trigger nobody declares is not `validate`'s.
 
-Pinned by `a_view_trigger_left_watching_a_column_the_view_lost_is_a_finding`, `a_rowid_name_watched_on_a_without_rowid_table_is_a_finding`, `a_watched_name_that_is_there_and_a_trigger_with_no_list_are_not_findings`, `a_trigger_inert_before_the_plan_is_not_charged_to_it`, `the_list_of_a_trigger_on_a_broken_view_is_not_read_as_clean`, `the_resolution_reports_a_trigger_made_again_with_a_stale_name` and `a_view_edit_that_leaves_a_trigger_watching_a_lost_column_is_refused`.
+Pinned by `a_view_trigger_left_watching_a_column_the_view_lost_is_a_finding`, `a_rowid_name_watched_on_a_without_rowid_table_is_a_finding`, `a_watched_name_that_is_there_and_a_trigger_with_no_list_are_not_findings`, `a_name_of_the_rowid_in_a_list_is_not_a_missing_column`, `a_trigger_inert_before_the_plan_is_not_charged_to_it`, `the_list_of_a_trigger_on_a_broken_view_is_not_read_as_clean`, `the_resolution_reports_a_trigger_made_again_with_a_stale_name` and `a_view_edit_that_leaves_a_trigger_watching_a_lost_column_is_refused`.

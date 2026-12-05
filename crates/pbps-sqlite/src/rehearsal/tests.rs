@@ -918,11 +918,10 @@ fn an_update_a_broken_view_could_not_be_asked_is_not_new_when_the_plan_mends_the
     assert!(after.failing().iter().any(|l| l.contains("trigger")));
     let new = after.new_since(&before, &Renamed::default());
     assert!(new.is_empty(), "{new:?}");
-    // A trigger with no list fires for both updates, the columns' and the rowid's.
-    assert_eq!(after.not_compared(&before, &Renamed::default()).len(), 2);
+    assert_eq!(after.not_compared(&before, &Renamed::default()).len(), 1);
     // Negative: asked and clean before, the same trigger is the plan's.
     let new = after.new_since(&Resolution::default(), &Renamed::default());
-    assert_eq!(new.len(), 2, "{new:?}");
+    assert_eq!(new.len(), 1, "{new:?}");
 }
 
 #[test]
@@ -1593,166 +1592,31 @@ fn broke(setup: &str, change: &str) -> Vec<String> {
         .new_since(&before, &Renamed::default())
 }
 
-/// The three names of the rowid are not one name to `UPDATE OF`: each fires for
-/// an update that writes it, and not for another, nor for the column that is the
-/// rowid. The probe writes each of them, so the body of each is compiled (#3019).
+/// `UPDATE OF` a name of the rowid watches the rowid, on a table and on a view,
+/// so it is not a missing column. A view's can be written and not read, and the
+/// write fires the trigger.
 #[test]
-fn a_trigger_of_any_rowid_name_is_compiled_by_the_update_probe() {
-    for table in ["t(a)", "t(id integer PRIMARY KEY, a)"] {
-        for list in ["rowid", "_rowid_", "oid", "OID", "\"ROWID\""] {
+fn a_name_of_the_rowid_in_a_list_is_not_a_missing_column() {
+    for (owner, timing) in [("t", "AFTER"), ("v", "INSTEAD OF")] {
+        for name in ["rowid", "_rowid_", "oid", "\"ROWID\""] {
             let setup = format!(
-                "CREATE TABLE {table}; CREATE TABLE g(n); \
-                 CREATE TRIGGER tr AFTER UPDATE OF {list} ON t BEGIN SELECT * FROM g; END"
+                "CREATE TABLE t(a); CREATE VIEW v AS SELECT a FROM t; CREATE TABLE fired(n); \
+                 INSERT INTO t VALUES (1); CREATE TRIGGER g {timing} UPDATE OF {name} ON {owner} \
+                 BEGIN INSERT INTO fired VALUES (1); END"
             );
             let mut db = file(&setup);
-            let whole = resolution(db.connection()).expect("asked");
-            assert!(whole.0.is_empty(), "{setup}: {whole:?}");
-            let lines = broke(&setup, "DROP TABLE g");
-            assert!(
-                lines.len() == 1
-                    && lines[0].contains("`t (update of rowid)`")
-                    && lines[0].contains("no such table: main.g"),
-                "{setup}: {lines:?}"
-            );
-            // The engine's side of it: the write that names it is the one that
-            // fails.
             let c = db.connection();
-            c.execute_batch("INSERT INTO t(a) VALUES (1); DROP TABLE g; UPDATE t SET a = 2")
-                .expect("an update of a column does not fire it");
-            let name = list.trim_matches('"');
-            let error = c
-                .execute_batch(&format!("UPDATE t SET {name} = {name}"))
-                .expect_err("fires")
-                .to_string();
-            assert!(error.contains("no such table"), "{setup}: {error}");
+            let found = resolution(c).expect("asked");
+            assert!(
+                found.0.iter().all(|u| u.what != "update list of trigger"),
+                "{setup}: {found:?}"
+            );
+            let written = name.trim_matches('"');
+            c.execute_batch(&format!("UPDATE {owner} SET {written} = 1"))
+                .expect("written");
+            assert_eq!(count(c, "SELECT count(*) FROM fired"), 1, "{setup}");
         }
     }
-}
-
-#[test]
-fn a_new_trigger_of_the_rowid_naming_what_is_not_there_is_a_finding() {
-    for (body, said) in [
-        ("INSERT INTO nope VALUES (1)", "no such table: main.nope"),
-        ("SELECT nope FROM t", "no such column: nope"),
-    ] {
-        let lines = broke(
-            "CREATE TABLE t(a)",
-            &format!("CREATE TRIGGER tr AFTER UPDATE OF rowid ON t BEGIN {body}; END"),
-        );
-        assert!(
-            lines.len() == 1 && lines[0].contains(said),
-            "{body}: {lines:?}"
-        );
-    }
-}
-
-/// A `WITHOUT ROWID` table has no rowid: setting one would fail the probe
-/// itself, and read as a broken trigger.
-#[test]
-fn a_without_rowid_table_compiles_its_probe_and_reports_nothing() {
-    for setup in [
-        "CREATE TABLE t(k text PRIMARY KEY, a) WITHOUT ROWID; \
-         CREATE TRIGGER tr AFTER UPDATE OF a ON t BEGIN SELECT 1; END",
-        "CREATE TABLE T(k text PRIMARY KEY) WITHOUT ROWID; \
-         CREATE TRIGGER tr AFTER UPDATE ON t BEGIN SELECT 1; END",
-    ] {
-        let mut db = file(setup);
-        let resolved = resolution(db.connection()).expect("asked");
-        assert!(resolved.0.is_empty(), "{setup}: {resolved:?}");
-    }
-}
-
-/// A view's rowid can be written and not read: `UPDATE OF rowid` on a view fires
-/// for a write to it, so the probe writes each of the three names a view's
-/// column does not take, with a constant, and compiles the body (#3019).
-#[test]
-fn a_view_trigger_of_a_rowid_name_fires_and_is_compiled_by_the_update_probe() {
-    for list in ["rowid", "_rowid_", "oid", "\"ROWID\""] {
-        let setup = format!(
-            "CREATE TABLE t(a); CREATE TABLE g(n); CREATE VIEW v AS SELECT a FROM t; \
-             CREATE TRIGGER tr INSTEAD OF UPDATE OF {list} ON V BEGIN SELECT * FROM g; END; \
-             INSERT INTO t VALUES (1)"
-        );
-        // The only update trigger of the view, and no report that the view
-        // cannot be modified.
-        let mut db = file(&setup);
-        let whole = resolution(db.connection()).expect("asked");
-        assert!(whole.0.is_empty(), "{setup}: {whole:?}");
-        let lines = broke(&setup, "DROP TABLE g");
-        assert!(
-            lines.len() == 1
-                && lines[0].contains("`V (update of rowid)`")
-                && lines[0].contains("no such table: main.g"),
-            "{setup}: {lines:?}"
-        );
-        // The engine's side of it: the write fires it, and the name cannot be
-        // read.
-        let c = db.connection();
-        let name = list.trim_matches('"');
-        c.execute_batch("DROP TABLE g").expect("dropped");
-        let error = c
-            .execute_batch(&format!("UPDATE v SET {name} = 1"))
-            .expect_err("fires")
-            .to_string();
-        assert!(error.contains("no such table: main.g"), "{setup}: {error}");
-        let error = c
-            .query(&format!("SELECT {name} FROM v"), &[])
-            .expect_err("a view's rowid is not read")
-            .to_string();
-        assert!(error.contains("no such column"), "{setup}: {error}");
-    }
-}
-
-/// The constants the probe gives a view's rowid names compile whatever the view
-/// selects from, and beside a column of one of those names.
-#[test]
-fn a_view_of_any_shape_compiles_its_update_probe() {
-    for body in [
-        "SELECT a FROM t",
-        "SELECT k FROM w",
-        "SELECT a, count(*) AS n FROM t GROUP BY a",
-        "SELECT a FROM t UNION SELECT k FROM w",
-        "SELECT 1 AS one",
-        "SELECT a AS rowid, a AS oid FROM t",
-    ] {
-        let setup = format!(
-            "CREATE TABLE t(a); CREATE TABLE w(k PRIMARY KEY) WITHOUT ROWID; \
-             CREATE VIEW v AS {body}; \
-             CREATE TRIGGER tr INSTEAD OF UPDATE ON v BEGIN SELECT 1; END"
-        );
-        let mut db = file(&setup);
-        let resolved = resolution(db.connection()).expect("asked");
-        assert!(resolved.0.is_empty(), "{setup}: {resolved:?}");
-    }
-}
-
-/// A column of one of the rowid's names takes it: the probe sets that column as
-/// a column, and not again, a generated one not at all. The names no column
-/// takes are still the rowid's.
-#[test]
-fn a_declared_column_of_a_rowid_name_is_not_set_as_the_alias() {
-    for columns in [
-        "rowid integer, a",
-        "_ROWID_ integer, a",
-        "a, oid integer GENERATED ALWAYS AS (a + 1)",
-        "rowid, _rowid_, oid",
-    ] {
-        let setup = format!(
-            "CREATE TABLE t({columns}); CREATE TRIGGER tr AFTER UPDATE ON t BEGIN SELECT 1; END"
-        );
-        let mut db = file(&setup);
-        let resolved = resolution(db.connection()).expect("asked");
-        assert!(resolved.0.is_empty(), "{setup}: {resolved:?}");
-    }
-    let lines = broke(
-        "CREATE TABLE t(rowid integer, a); CREATE TABLE g(n); \
-         CREATE TRIGGER tr AFTER UPDATE OF _rowid_ ON t BEGIN SELECT * FROM g; END",
-        "DROP TABLE g",
-    );
-    assert!(
-        lines.len() == 1 && lines[0].contains("no such table: main.g"),
-        "{lines:?}"
-    );
 }
 
 /// SQLite keeps a view's trigger `UPDATE OF` a column the view no longer has,
@@ -1825,7 +1689,7 @@ fn a_watched_name_that_is_there_and_a_trigger_with_no_list_are_not_findings() {
         "CREATE TABLE t(a, c); CREATE VIEW v AS SELECT a, c AS x FROM t; \
          CREATE TRIGGER g INSTEAD OF UPDATE OF X ON V BEGIN SELECT 1; END",
         "CREATE TABLE t(a); CREATE VIEW v AS SELECT a FROM t; \
-         CREATE TRIGGER g INSTEAD OF UPDATE OF rowid, _rowid_, OID ON V BEGIN SELECT 1; END",
+         CREATE TRIGGER g INSTEAD OF UPDATE OF a, rowid, _rowid_, OID ON V BEGIN SELECT 1; END",
     ] {
         let mut db = file(setup);
         let resolved = resolution(db.connection()).expect("asked");
@@ -1892,163 +1756,4 @@ fn the_list_of_a_trigger_on_a_broken_view_is_not_read_as_clean() {
             .any(|line| line.contains("`UPDATE OF nope`")),
         "{after:?}"
     );
-}
-
-/// `c0, c1, ..`: `n` column names.
-fn numbered(n: usize) -> String {
-    (0..n)
-        .map(|i| format!("c{i}"))
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-/// The engine's own limit on a table's columns, found by asking it. The `SET`
-/// list of an `UPDATE` is bounded by the same number.
-fn column_limit() -> usize {
-    let mut fresh = Fresh::memory();
-    let c = fresh.connection();
-    let (mut taken, mut refused) = (1, 40_000);
-    while refused - taken > 1 {
-        let n = (taken + refused) / 2;
-        match c.execute_batch(&format!("CREATE TABLE p({}); DROP TABLE p", numbered(n))) {
-            Ok(()) => taken = n,
-            Err(error) => {
-                assert!(error.to_string().contains("too many columns"), "{error}");
-                refused = n;
-            }
-        }
-    }
-    taken
-}
-
-/// The rowid's names are three more than the columns, so a table at the
-/// engine's limit has no room for them in one `SET` list.
-#[test]
-fn a_table_at_the_column_limit_takes_a_new_trigger() {
-    let limit = column_limit();
-    for n in [limit, limit - 2] {
-        let lines = broke(
-            &format!("CREATE TABLE t({})", numbered(n)),
-            "CREATE TRIGGER tr AFTER UPDATE ON t BEGIN SELECT 1; END",
-        );
-        assert!(lines.is_empty(), "{n} of {limit}: {lines:?}");
-    }
-}
-
-/// One list cannot hold them all there, so the update is asked in two. Each
-/// trigger is still compiled by the statement that sets what it lists.
-#[test]
-fn every_update_trigger_is_compiled_on_a_table_and_a_view_at_the_column_limit() {
-    let limit = column_limit();
-    let (columns, last) = (numbered(limit), limit - 1);
-    let lists = ["", "OF c0", &format!("OF c{last}")].map(str::to_owned);
-    let rowid = ["rowid", "_rowid_", "oid"].map(|name| format!("OF {name}"));
-    let table = format!("CREATE TABLE t({columns})");
-    // A view takes as many columns, and refuses an update that fires none of
-    // its triggers: no statement may be one of those.
-    let view = format!("{table}; CREATE VIEW v AS SELECT * FROM t");
-    for (made, timing, owner) in [(&table, "AFTER", "t"), (&view, "INSTEAD OF", "v")] {
-        let asked = lists
-            .iter()
-            .map(|of| (of, "update"))
-            .chain(rowid.iter().map(|of| (of, "update of rowid")));
-        for (of, write) in asked {
-            let setup = format!(
-                "{made}; CREATE TABLE g(n); \
-                 CREATE TRIGGER tr {timing} UPDATE {of} ON {owner} BEGIN SELECT * FROM g; END"
-            );
-            let mut db = file(&setup);
-            let whole = resolution(db.connection()).expect("asked");
-            assert!(whole.0.is_empty(), "{owner} {of}: {whole:?}");
-            let lines = broke(&setup, "DROP TABLE g");
-            // A trigger with no list fires for both updates, and each says it.
-            let writes: &[&str] = if of.is_empty() {
-                &["update", "update of rowid"]
-            } else {
-                &[write]
-            };
-            assert_eq!(lines.len(), writes.len(), "{owner} {of}: {lines:?}");
-            for (line, write) in lines.iter().zip(writes) {
-                assert!(
-                    line.contains(&format!("`{owner} ({write})`"))
-                        && line.contains("no such table: main.g"),
-                    "{owner} {of}: {lines:?}"
-                );
-            }
-        }
-    }
-    // What the column-removal guard compiles too fits the list.
-    let mut db = file(&table);
-    let c = db.connection();
-    let statement = super::write(c, "t", "update")
-        .expect("built")
-        .expect("a table has columns");
-    c.query(&statement, &[]).expect("compiles");
-}
-
-/// The columns' update and the rowid's are two writes, each compared with its
-/// own earlier answer: a trigger broken before the plan under one does not
-/// excuse what the plan breaks under the other.
-#[test]
-fn a_trigger_broken_under_one_update_excuses_nothing_under_the_other() {
-    for (old, new) in [("rowid", "a"), ("a", "rowid")] {
-        let setup = format!(
-            "CREATE TABLE t(a); CREATE TABLE h(n); \
-             CREATE TRIGGER old AFTER UPDATE OF {old} ON t BEGIN SELECT * FROM gone; END"
-        );
-        let trigger = format!("CREATE TRIGGER new AFTER UPDATE OF {new} ON t BEGIN SELECT * FROM");
-        // The plan adds a trigger that does not compile.
-        let added = broke(&setup, &format!("{trigger} missing; END"));
-        // The plan takes away what a trigger that was whole reads.
-        let kept = broke(&format!("{setup}; {trigger} h; END"), "DROP TABLE h");
-        for (lines, gone) in [(added, "main.missing"), (kept, "main.h")] {
-            assert!(
-                lines.len() == 1 && lines[0].contains(gone),
-                "old OF {old}, new OF {new}: {lines:?}"
-            );
-        }
-        // Negative: what was broken before the plan is not the plan's.
-        assert!(broke(&setup, "DROP TABLE h").is_empty(), "OF {old}");
-    }
-}
-
-/// A view is asked an update only where one of its triggers fires for it, so
-/// the engine's `cannot modify` never stands as the earlier answer of an update
-/// a plan then breaks. A name nothing fires for is the list check's to say.
-#[test]
-fn a_view_is_asked_only_the_updates_its_triggers_fire_for() {
-    const VIEW: &str = "CREATE TABLE t(a); CREATE VIEW v AS SELECT a FROM t";
-    let inert =
-        format!("{VIEW}; CREATE TRIGGER inert INSTEAD OF UPDATE OF lost ON v BEGIN SELECT 1; END");
-    let lines = broke(
-        &inert,
-        "CREATE TRIGGER new INSTEAD OF UPDATE OF a ON v BEGIN SELECT * FROM missing; END",
-    );
-    assert!(
-        lines.len() == 1 && lines[0].contains("main.missing"),
-        "{lines:?}"
-    );
-    let lines = broke(
-        VIEW,
-        "CREATE TRIGGER new INSTEAD OF UPDATE OF lost ON v BEGIN SELECT 1; END",
-    );
-    assert!(
-        lines.len() == 1 && lines[0].contains("does not fire for all it lists"),
-        "{lines:?}"
-    );
-}
-
-/// A view that did not resolve before the plan could be asked neither update,
-/// so neither is the plan's once the view is mended.
-#[test]
-fn neither_update_of_a_view_broken_before_the_plan_is_charged_to_it() {
-    for list in ["a", "rowid"] {
-        let setup = format!(
-            "CREATE TABLE t(a); CREATE VIEW v AS SELECT a FROM t; \
-             CREATE TRIGGER tr INSTEAD OF UPDATE OF {list} ON v BEGIN SELECT * FROM gone; END; \
-             DROP TABLE t"
-        );
-        let lines = broke(&setup, "CREATE TABLE t(a)");
-        assert!(lines.is_empty(), "OF {list}: {lines:?}");
-    }
 }
