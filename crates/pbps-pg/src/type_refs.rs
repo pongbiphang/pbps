@@ -894,14 +894,22 @@ pub async fn updated_routines(
 
 /// Of the routines asked about, the ones the catalog still holds.
 async fn existing_routines(conn: &mut Conn, asked: &[i64]) -> Result<BTreeSet<i64>, DbError> {
-    let rows = conn
-        .query(&format!(
+    let Some(query) = existing_query(asked) else {
+        return Ok(BTreeSet::new());
+    };
+    let rows = conn.query(&query).await?;
+    routine_oids(&rows)
+}
+
+/// `None` when no routine is asked about: there is nothing to read.
+fn existing_query(asked: &[i64]) -> Option<String> {
+    (!asked.is_empty()).then(|| {
+        format!(
             "SELECT oid::pg_catalog.int8 AS oid FROM pg_catalog.pg_proc \
              WHERE oid = ANY({})",
             user_types::oid_array(asked)
-        ))
-        .await?;
-    routine_oids(&rows)
+        )
+    })
 }
 
 fn routine_oids(rows: &[pbps_db::Row]) -> Result<BTreeSet<i64>, DbError> {
@@ -1160,6 +1168,18 @@ mod tests {
     use pbps_model::RowChange;
     use pbps_model::TableChange;
     use pbps_model::TypeChange;
+
+    /// No routine to ask about is no query; the ones asked about are all it
+    /// names.
+    #[test]
+    fn no_routine_asked_about_is_no_query() {
+        assert_eq!(existing_query(&[]), None);
+        let query = existing_query(&[7, 9]).unwrap();
+        assert!(
+            query.ends_with("ANY(ARRAY[7, 9]::pg_catalog.oid[])"),
+            "{query}"
+        );
+    }
 
     fn provided(name: &str, extension: &str, version: &str) -> UserType {
         UserType::provided_for_test(name.parse().unwrap(), extension, version)

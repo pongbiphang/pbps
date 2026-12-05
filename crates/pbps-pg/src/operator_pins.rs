@@ -149,13 +149,14 @@ impl PinKind for OperatorPins {
     fn extension(op: &Operator) -> Option<&(String, String)> {
         op.extension.as_ref()
     }
+    /// Holding the oldest overload, which is what a symbol no constraint uses is held by.
     fn pin(op: &Operator) -> ProviderPin {
         ProviderPin {
             kind: ProviderKind::Operator,
             schema: op.wanted.schema.clone(),
             name: op.wanted.symbol.clone(),
             method: String::new(),
-            oid: op.oid,
+            oid: op.overloads.first().copied().unwrap_or_default(),
             digest: op.digest.clone(),
             planned: false,
             provider: op
@@ -166,6 +167,34 @@ impl PinKind for OperatorPins {
                     version: version.clone(),
                     moved_to: None,
                 }),
+        }
+    }
+    /// One pin for each overload a constraint uses: a plan names a symbol, and what stands
+    /// on it is an overload (DEC-2447.15).
+    fn pins(op: &Operator) -> Vec<ProviderPin> {
+        if op.used.is_empty() {
+            return vec![Self::pin(op)];
+        }
+        op.used
+            .iter()
+            .map(|&oid| ProviderPin {
+                oid,
+                ..Self::pin(op)
+            })
+            .collect()
+    }
+    /// The overload the sealed pin holds, while the symbol still has it; another's OID,
+    /// which the comparison refuses, once it does not. Not which overload is oldest: an
+    /// update may drop one nothing uses.
+    fn read_again(op: &Operator, sealed: &ProviderPin) -> ProviderPin {
+        let held = Self::pin(op);
+        ProviderPin {
+            oid: if op.overloads.contains(&sealed.oid) {
+                sealed.oid
+            } else {
+                held.oid
+            },
+            ..held
         }
     }
     fn placeholder(wanted: &Wanted, provider: TypeProvider) -> ProviderPin {
@@ -346,6 +375,83 @@ mod tests {
             })),
             ["ext.%"]
         );
+    }
+
+    /// A plan pins each overload a constraint uses, and the oldest when none is used. After
+    /// the package's update, an overload the symbol lost is nothing to a pin that does not
+    /// hold it, and refuses the one that does, though every digest is the update's to change.
+    #[test]
+    fn an_update_may_take_only_an_overload_no_constraint_uses() {
+        let wanted = Wanted {
+            schema: "ext".into(),
+            symbol: "%".into(),
+        };
+        let read = |version: &str, overloads: &[i64], used: &[i64], digest: &str| {
+            OperatorRead::Present(Box::new(Operator {
+                wanted: wanted.clone(),
+                overloads: overloads.iter().copied().collect(),
+                used: used.iter().copied().collect(),
+                extension: Some(("alpha".into(), version.into())),
+                mixed: false,
+                digest: digest.into(),
+            }))
+        };
+        let sealed = |used: &[i64]| {
+            OperatorPins::pins(OperatorPins::present(&read("1.0", &[1, 2, 3], used, "a")).unwrap())
+        };
+        let oids = |pins: &[ProviderPin]| pins.iter().map(|p| p.oid).collect::<Vec<_>>();
+        assert_eq!(oids(&sealed(&[])), [1]);
+        let pins = sealed(&[2, 3]);
+        assert_eq!(oids(&pins), [2, 3]);
+
+        let definition = |version: &str| pbps_model::Extension {
+            schema: "ext".into(),
+            version: version.into(),
+        };
+        let update = ChangeSet {
+            changes: vec![pbps_model::PlannedChange::new(Change::Extension(
+                pbps_model::ExtensionChange::UpdateExtension {
+                    uid: "e_aaaaaa".parse().unwrap(),
+                    name: "alpha".into(),
+                    from: definition("1.0"),
+                    to: definition("1.1"),
+                    requires: Default::default(),
+                    releases: Default::default(),
+                },
+            ))],
+        };
+        let judged = |pins: &[ProviderPin], now: OperatorRead, changes: &ChangeSet| {
+            provider::judge::<OperatorPins>(
+                &pins.iter().collect::<Vec<_>>(),
+                &std::collections::BTreeMap::from([(wanted.clone(), now)]),
+                changes,
+            )
+            .is_ok()
+        };
+        let none = ChangeSet::default();
+        assert!(judged(&pins, read("1.0", &[1, 2, 3], &[2, 3], "a"), &none));
+        // Before the update the digest is compared, over every overload.
+        assert!(!judged(&pins, read("1.0", &[2, 3], &[2, 3], "b"), &update));
+        // After it: the unused oldest is gone, and one is new.
+        assert!(judged(
+            &pins,
+            read("1.1", &[2, 3, 9], &[2, 3], "b"),
+            &update
+        ));
+        // Either used one gone, replaced or not, is refused.
+        assert!(!judged(&pins, read("1.1", &[1, 3, 9], &[3], "b"), &update));
+        assert!(!judged(&pins, read("1.1", &[1, 2, 9], &[2], "b"), &update));
+        // With none used, the oldest is what is held.
+        assert!(judged(
+            &sealed(&[]),
+            read("1.1", &[1, 9], &[], "b"),
+            &update
+        ));
+        assert!(!judged(
+            &sealed(&[]),
+            read("1.1", &[2, 3], &[], "b"),
+            &update
+        ));
     }
 
     /// A placeholder is proved only by an operator of that schema and symbol among the

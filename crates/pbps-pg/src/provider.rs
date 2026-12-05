@@ -435,6 +435,15 @@ pub(crate) trait PinKind {
     fn item_wanted(item: &Self::Item) -> &Self::Wanted;
     fn extension(item: &Self::Item) -> Option<&(String, String)>;
     fn pin(item: &Self::Item) -> ProviderPin;
+    /// What a seal records of an object that stands: one pin, unless a kind holds more
+    /// than one thing under the name.
+    fn pins(item: &Self::Item) -> Vec<ProviderPin> {
+        vec![Self::pin(item)]
+    }
+    /// An object read again, as `sealed` is compared with it.
+    fn read_again(item: &Self::Item, _sealed: &ProviderPin) -> ProviderPin {
+        Self::pin(item)
+    }
     fn placeholder(wanted: &Self::Wanted, provider: TypeProvider) -> ProviderPin;
     fn wanted_of(pin: &ProviderPin) -> Self::Wanted;
     fn in_schema(wanted: &Self::Wanted, schema: &str) -> Self::Wanted;
@@ -494,7 +503,7 @@ pub(crate) async fn seal_kind<K: PinKind>(
             check_use(schemas, changes, extension, version, &name, K::NOUN)
                 .map_err(|why| failed(K::held_by(&uses, one, why)))?;
             items.push(item);
-            pins.push(K::pin(item));
+            pins.extend(K::pins(item));
         } else {
             let why = K::refusal(read, one).expect("a non-present object refuses");
             return Err(failed(K::held_by(&uses, one, why)));
@@ -604,13 +613,15 @@ pub(crate) async fn check_kind<K: PinKind>(
     }
     // Where each object is now: under its own name or the name its package's move gave it; it
     // keeps its OID, so exactly one is there.
-    let mut candidates = Vec::new();
+    let mut candidates = BTreeSet::new();
     for pin in &live {
-        candidates.push(K::wanted_of(pin));
+        candidates.insert(K::wanted_of(pin));
         if let Some(schema) = pin.provider.as_ref().and_then(|p| p.moved_to.as_deref()) {
-            candidates.push(K::in_schema(&K::wanted_of(pin), schema));
+            candidates.insert(K::in_schema(&K::wanted_of(pin), schema));
         }
     }
+    // Once each: two pins may hold two things under one name.
+    let candidates: Vec<K::Wanted> = candidates.into_iter().collect();
     let reads: BTreeMap<K::Wanted, K::Read> = candidates
         .iter()
         .cloned()
@@ -697,7 +708,7 @@ pub(crate) fn judge<K: PinKind>(
                         .is_some_and(|p| p.extension == *extension && p.version == *version)
                 })
             } else {
-                same_after(pin, &K::pin(item), changes)
+                same_after(pin, &K::read_again(item, pin), changes)
             }
         });
         if refused.is_none() && held {
@@ -1201,7 +1212,8 @@ mod tests {
                 schema: schema.into(),
                 symbol: "%".into(),
             },
-            oid: 1,
+            overloads: BTreeSet::from([1]),
+            used: BTreeSet::new(),
             extension: Some(("pg_trgm".into(), "1.6".into())),
             mixed: false,
             digest: digest.into(),

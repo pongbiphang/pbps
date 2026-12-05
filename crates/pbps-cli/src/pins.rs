@@ -554,8 +554,8 @@ async fn released<D: crate::engine::ApplySession>(
     if releasing.updates.is_empty() {
         return Ok(released);
     }
-    let asked: Vec<i64> = pinned.keys().copied().collect();
     for change in &releasing.updates {
+        let asked = pinned_members(change, pinned);
         let Some(rows) = routine_pins::updated_rows(
             session,
             conn,
@@ -570,6 +570,20 @@ async fn released<D: crate::engine::ApplySession>(
         released.update(change, &rows, pinned);
     }
     Ok(released)
+}
+
+/// The pinned routines the package held when the plan was made: the only ones
+/// an update of it can have removed, so the only ones whose existence is asked.
+/// A database can pin far more routines than any one package holds.
+fn pinned_members(
+    change: &pbps_model::ExtensionChangePin,
+    pinned: &BTreeMap<i64, RoutinePin>,
+) -> Vec<i64> {
+    pinned
+        .keys()
+        .filter(|oid| change.routines.contains(oid))
+        .copied()
+        .collect()
 }
 
 impl Released {
@@ -597,9 +611,9 @@ impl Released {
                 self.replaced.insert(*oid);
             }
         }
-        for oid in pinned.keys() {
-            if change.routines.contains(oid) && !rows.existing.contains(oid) {
-                self.gone.insert(*oid);
+        for oid in pinned_members(change, pinned) {
+            if !rows.existing.contains(&oid) {
+                self.gone.insert(oid);
             }
         }
     }
@@ -962,6 +976,20 @@ mod tests {
         );
         // A plan that drops no package leaves every pin in the comparison.
         assert!(dropped_members(&[], &sealed).is_empty());
+    }
+
+    /// What is asked of the database is what the package held of the pins, not
+    /// every pin: none for a package that held no pinned routine.
+    #[test]
+    fn only_a_packages_own_pinned_routines_are_asked_about() {
+        let sealed = printing_alike();
+        // 4 is a member that was never pinned.
+        assert_eq!(
+            pinned_members(&change("ext", "ext", &[1, 3, 4], &[]), &sealed),
+            [1, 3]
+        );
+        assert!(pinned_members(&change("ext", "ext", &[4], &[]), &sealed).is_empty());
+        assert!(pinned_members(&change("ext", "ext", &[], &[]), &sealed).is_empty());
     }
 
     /// An update releases a member only while the database holds it as one and

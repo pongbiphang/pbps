@@ -762,6 +762,84 @@ fn a_pinned_member_over_a_prerequisites_type_is_released_across_the_move() {
     });
 }
 
+const OVERLOADED: Package = Package {
+    name: "ovl2447",
+    from: "1.0",
+    to: "1.1",
+};
+
+/// The exclusions stand on the `integer` and `inet` overloads of `ext.===`; the
+/// `text` one is older than both and unused. A plan holds each overload a
+/// constraint uses, not whichever of the symbol is oldest, so 1.1, which drops
+/// the unused one, applies, while a used one changed after planning is refused
+/// before the update runs.
+///
+/// 2.0 replaces the `inet` one, which is in a family of the engine's own, where
+/// the constraint does not hold it: the constraint is left pointing at nothing.
+/// It does so only where the table holds a row, as the target's does and a
+/// rehearsal's does not. A staged apply is refused by the comparison of the used
+/// overload after the statement, and nothing else would stop it committing; a
+/// plain one is refused by its own read of the catalog.
+fn beside_an_operator_with_an_unused_overload(pg: Pg) {
+    pg.run(|server: &str, slug: &str| {
+        for version in ["1.1", "2.0"] {
+            let package = Package {
+                to: version,
+                ..OVERLOADED
+            };
+            both_modes(|mode_name, mode| {
+                let f = adopted(
+                    server,
+                    &format!("standing2447-ovl{}-{mode_name}-{slug}", &version[..1]),
+                    package,
+                    "CREATE TABLE app.docs (id integer PRIMARY KEY, n integer, b inet, \
+                     CONSTRAINT docs_n EXCLUDE USING btree \
+                     (n ext.ovl2447_int_ops WITH OPERATOR(ext.===)), \
+                     CONSTRAINT docs_b EXCLUDE USING gist \
+                     (b pg_catalog.inet_ops WITH OPERATOR(ext.===))); \
+                     INSERT INTO app.docs VALUES (1, 1, NULL)",
+                );
+                declare(&f, package.name, "ext", package.to);
+                planned(&f, mode);
+                let plan: pbps_model::SavedPlan =
+                    serde_json::from_slice(&std::fs::read(f.artifact()).unwrap()).unwrap();
+                let held_by_the_plan: Vec<i64> = plan
+                    .provider_pins
+                    .iter()
+                    .filter(|p| p.kind == pbps_model::ProviderKind::Operator)
+                    .map(|p| p.oid)
+                    .collect();
+                let used = ["integer", "inet"].map(|of| {
+                    super::scalar(
+                        f.target(),
+                        &format!("SELECT 'ext.===({of},{of})'::regoperator::oid::int8"),
+                    )
+                });
+                assert_eq!(held_by_the_plan, used, "{:?}", plan.provider_pins);
+                if version == "2.0" {
+                    let why = if mode.is_empty() {
+                        "cache lookup failed for operator"
+                    } else {
+                        "the operator `ext.===` changed since planning"
+                    };
+                    refused_apply(&f, package, mode, why);
+                    return;
+                }
+                let owned_by = |role: &str| {
+                    on_server(
+                        f.target(),
+                        &format!("ALTER OPERATOR ext.===(inet, inet) OWNER TO {role}"),
+                    );
+                };
+                owned_by("pg_monitor");
+                refused_apply(&f, package, mode, "the operator `ext.===` changed");
+                owned_by("CURRENT_USER");
+                applied(&f, package, mode);
+            });
+        }
+    });
+}
+
 on_both_servers! {
     a_package_in_a_schema_named_by_a_keyword_is_updated_beside_its_standing_column => beside_a_column_in_a_keyword_schema,
     a_package_is_updated_beside_a_standing_index_on_its_class => beside_an_index,
@@ -770,4 +848,5 @@ on_both_servers! {
     a_package_is_updated_over_the_members_a_plan_pins => beside_pinned_members,
     a_package_a_role_installed_is_updated_over_its_pinned_members => of_a_package_a_role_installed,
     an_update_releases_only_what_the_package_held_whatever_a_routine_prints_as => beside_a_routine_that_prints_as_a_member_does,
+    an_update_holds_each_operator_overload_an_exclusion_uses_and_no_other => beside_an_operator_with_an_unused_overload,
 }

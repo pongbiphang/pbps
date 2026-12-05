@@ -6345,11 +6345,26 @@ sealed. The sealed manifest the rehearsal read after the update must list the
 member, so a standing object the update takes out of its package is refused at
 plan. Once the database holds the version the update goes to, the pin's digest
 and provider version are not compared; its schema, name, OID, kind and package
-are. A class or operator read again must also still be one a plan would admit,
+are. An operator is named by schema and symbol, so the OID a pin holds is that of
+the overload an exclusion constraint uses (`pg_constraint.conexclop`, any
+constraint of the database), one pin for each, and the oldest overload's only
+when none is used. Read again, the symbol must still have that OID among its
+overloads, and every overload must still be one package's: an overload nothing
+uses may be dropped or added. Holding the oldest overload alone refused a valid
+update that dropped it (measured on 16.15 and 18.6). A class or operator read again must also still be one a plan would admit,
 since its pin holds less than admission asks: an update script can take one
 overload of an operator, or a class's family, out of the package and leave the
 pin matching (measured on 16.15 and 18.6). Such a plan is made, because the use
 stands, and its apply is refused after the statement and rolled back.
+
+An update can take a used overload in one shape (measured on 16.15 and 18.6).
+The engine refuses `DROP OPERATOR` while the operator is in the family of an
+index's class, and `CASCADE` takes the index, which the update's dependency
+check refuses. One that is a loose member of a family of the engine's own drops
+without `CASCADE` and leaves the constraint pointing at nothing. A plain apply
+then fails on its own read of the catalog and rolls back. A staged apply reads
+that only after the statement has committed: holding the oldest overload let it
+commit the broken constraint, and the used OID refuses it before the commit.
 
 **Beside a move.** An update and a move in one plan (DEC-2447.11) prove a
 standing type where the plan leaves it: the manifest after the change lists it in
@@ -6381,7 +6396,9 @@ sealed, which also shows those OIDs still are what they were. Once it does:
   manifest names them, and membership alone leaves them out. The checks after the
   move hold them to the manifest, and so does the move's own check of the whole
   package;
-- a pinned routine whose OID the package held and no routine has may be absent;
+- a pinned routine whose OID the package held and no routine has may be absent.
+  Only the pinned routines the package held are asked about, and nothing is when
+  there are none;
 - every other routine is held as before. A failed read is an error.
 
 This is DEC-2448.11's idea for an update, and a drop of a package releases by the
@@ -6426,6 +6443,8 @@ the engine's names for every relocatable package the images ship.
   taken.
 - A member the update detaches from its package without dropping it stays
   strictly compared, so such a plan is refused after the statements.
+- A pin held as a placeholder, for an update beside a move, holds no OID: which
+  overload of an operator a standing constraint uses is not compared there.
 - A package's own domain or composite records no package in its pin, so it is
   compared exactly. Whether an update changes one is unmeasured.
 - A use is added when a change of the plan names it. A new partition under a

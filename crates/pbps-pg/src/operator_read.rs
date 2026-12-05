@@ -10,8 +10,14 @@
 //! join properties, and the operator families it is a member of, because an update that
 //! changes any of them changes the exclusion under the plan that approved it.
 //!
+//! Which of the overloads is one a constraint stands on is the engine's to say
+//! (`pg_constraint.conexclop`), and a pin holds each such one by its OID, so that an update
+//! that drops an overload nothing uses leaves it (DEC-2447.15).
+//!
 //! Read as a class is: the whole set twice and compared, so an operator that changed between
 //! the queries comes back unreadable and never as one that never existed.
+
+use std::collections::BTreeSet;
 
 use pbps_db::{Conn, DbError, Param};
 use pbps_model::escape::Escaped;
@@ -37,8 +43,10 @@ impl Wanted {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Operator {
     pub wanted: Wanted,
-    /// The lowest OID of the overloads, which the pin records.
-    pub oid: i64,
+    /// Every overload, by OID.
+    pub overloads: BTreeSet<i64>,
+    /// The overloads an exclusion constraint of the database uses.
+    pub used: BTreeSet<i64>,
     /// The package every overload belongs to; `None` when one belongs to none.
     pub extension: Option<(String, String)>,
     /// Overloads that belong to different packages, or to a package and to none.
@@ -87,6 +95,9 @@ impl OperatorRead {
 /// One row per overload, with everything the digest covers.
 const LOOKUP: &str = "
     SELECT o.oid::pg_catalog.int8 AS oid,
+           o.oid IN (SELECT pg_catalog.unnest(c.conexclop)
+                       FROM pg_catalog.pg_constraint c
+                      WHERE c.contype = 'x') AS used,
            pg_catalog.has_schema_privilege(n.oid, 'USAGE') AS schema_usage,
            (SELECT e.extname::pg_catalog.text
               FROM pg_catalog.pg_depend d
@@ -136,7 +147,8 @@ async fn read_one(conn: &mut Conn, wanted: &Wanted) -> Result<OperatorRead, DbEr
     }
     let mut extensions = Vec::new();
     let mut facts = Sha256::new();
-    let mut oid = i64::MAX;
+    let mut overloads = BTreeSet::new();
+    let mut used = BTreeSet::new();
     for row in &rows {
         if !need::<bool>(row, "schema_usage")? {
             return Ok(OperatorRead::Unreadable(format!(
@@ -144,7 +156,12 @@ async fn read_one(conn: &mut Conn, wanted: &Wanted) -> Result<OperatorRead, DbEr
                 Escaped(&wanted.schema)
             )));
         }
-        oid = oid.min(need::<i64>(row, "oid")?);
+        let oid = need::<i64>(row, "oid")?;
+        overloads.insert(oid);
+        // Not part of the digest: a constraint the plan adds changes no operator.
+        if need::<bool>(row, "used")? {
+            used.insert(oid);
+        }
         extensions.push(
             row.try_get::<&str>("extension")?
                 .map(str::to_owned)
@@ -159,7 +176,8 @@ async fn read_one(conn: &mut Conn, wanted: &Wanted) -> Result<OperatorRead, DbEr
         .any(|e| e.as_ref().map(|e| &e.0) != first.as_ref().map(|e| &e.0));
     Ok(OperatorRead::Present(Box::new(Operator {
         wanted: wanted.clone(),
-        oid,
+        overloads,
+        used,
         extension: first,
         mixed,
         digest: hex(&facts.finalize()),
@@ -207,7 +225,8 @@ mod tests {
                 schema: "ext".into(),
                 symbol: "%".into(),
             },
-            oid: 1,
+            overloads: BTreeSet::from([1]),
+            used: BTreeSet::new(),
             extension: extension.map(|(a, b)| (a.into(), b.into())),
             mixed,
             digest: "d".into(),
