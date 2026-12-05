@@ -306,12 +306,19 @@ mod tests {
         }
     }
 
+    /// Judged on what a person sees: the location is printed before the
+    /// message, so an escaped message alone does not keep the line whole.
     #[test]
-    fn a_refusal_escapes_the_path_in_its_message() {
+    fn a_refusal_renders_as_one_inert_line() {
         let tree = Tree::new();
         let findings = tree
-            .select(&[tree.path("schema/line\nbreak.yml")])
+            .select(&[tree.path("schema/line\nbreak\u{1b}[2J.yml")])
             .unwrap_err();
-        assert!(!findings[0].message.contains('\n'), "{findings:?}");
+        let text = output::human(&findings);
+        let line = text.strip_suffix('\n').unwrap();
+        assert!(!line.chars().any(char::is_control), "{text:?}");
+        // The location a consumer opens stays the path as it was given.
+        let location = &findings[0].location.as_ref().unwrap().file;
+        assert!(location.contains("line\nbreak\u{1b}"), "{location:?}");
     }
 }

@@ -320,6 +320,25 @@ fn a_refused_path_is_named_and_no_named_file_is_rewritten() {
 }
 
 #[test]
+fn a_refused_path_cannot_forge_a_diagnostic_line() {
+    let p = Project::new();
+    p.write("a.yml", &loose("a"));
+    let forged = "x\nerror: forged\u{1b}[2J.yml";
+
+    let o = p.run_in(&p.dir, &["fmt", forged]);
+    assert_eq!(code(&o), 1, "{}", stderr(&o));
+    let text = stderr(&o);
+    assert!(!text.contains('\u{1b}'), "{text:?}");
+    // The refusal and the summary, and nothing the argument wrote.
+    assert_eq!(text.lines().count(), 2, "{text:?}");
+
+    let args = ["fmt", forged, "--format", "json"];
+    let json = report(&p.run_in(&p.dir, &args), 1);
+    assert_eq!(findings(&json)[0]["location"]["file"], forged, "{json}");
+    assert_eq!(p.read("a.yml"), loose("a"));
+}
+
+#[test]
 fn a_load_error_in_an_unnamed_file_fails_and_names_it() {
     let p = Project::new();
     p.write("a.yml", &loose("a"));
