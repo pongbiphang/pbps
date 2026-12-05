@@ -309,18 +309,27 @@ impl<'a> Relaxation<'a> {
         // The writer orders of one pair of steps give way together, as pins
         // with the same choices do: one alone leaves the others ordering the
         // same two steps, and their subsets would spend the budget.
-        let mut between: BTreeMap<(usize, usize), Vec<Resource>> = BTreeMap::new();
-        for edge in edges {
-            if let Because::WriteWrite(resource) = &edge.because
-                && self.items.chains.contains_key(resource)
+        // Edges are ordered by their steps first, so one pair's writer edges
+        // come together and each group is handed on as it ends (#3327).
+        let mut writers = edges
+            .iter()
+            .filter_map(|edge| {
+                let Because::WriteWrite(resource) = &edge.because else {
+                    return None;
+                };
+                self.items.chains.contains_key(resource).then_some((
+                    edge.before,
+                    edge.after,
+                    resource,
+                ))
+            })
+            .peekable();
+        while let Some((before, after, first)) = writers.next() {
+            let mut resources = vec![first.clone()];
+            while let Some((.., resource)) = writers.next_if(|&(b, a, _)| (b, a) == (before, after))
             {
-                between
-                    .entry((edge.before, edge.after))
-                    .or_default()
-                    .push(resource.clone());
+                resources.push(resource.clone());
             }
-        }
-        for ((before, after), resources) in between {
             each(
                 (id(before), id(after)),
                 Change::Writers {
@@ -423,7 +432,7 @@ impl<'a> Relaxation<'a> {
 }
 
 /// One change to a candidate.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum Change {
     /// The writer orders between two steps give way.
     Writers {
@@ -509,111 +518,93 @@ struct Queue {
 }
 
 impl Queue {
-    /// Starts adding `parent`'s children, keeping only as many as can still
-    /// be settled: the rest come after them in the order and would never be
-    /// tried.
-    fn expansion<'q, K: Ord>(&'q mut self, parent: &'q Candidate, room: usize) -> Expansion<'q, K> {
-        Expansion {
-            steps: parent.steps(),
-            base: parent.changes(),
-            queue: self,
-            parent,
-            room,
-            best: BTreeMap::new(),
-            kept: BTreeMap::new(),
-            offered: 0,
-        }
-    }
-}
-
-/// The children of one candidate as they are described. It holds at most
-/// `room` of them, the best by (changes, key, the order they came in): the
-/// ones a sorted list would have put first. So one expansion holds at most
-/// `room` candidates and as many descriptions, however many changes it is
-/// offered (#3293, #3327).
-struct Expansion<'q, K> {
-    queue: &'q mut Queue,
-    parent: &'q Candidate,
-    steps: BTreeSet<(usize, usize)>,
-    base: usize,
-    room: usize,
-    best: BTreeMap<(usize, K, usize), Candidate>,
-    /// The place of each candidate in `best`, so that one built twice keeps
-    /// its better place.
-    kept: BTreeMap<Candidate, (usize, K, usize)>,
-    offered: usize,
-}
-
-impl<K: Ord + Clone> Expansion<'_, K> {
-    fn offer(&mut self, key: K, change: Change) {
-        let changes = self.base + usize::from(self.parent.grows(&self.steps, &change));
-        let place = (changes, key, self.offered);
-        self.offered += 1;
-        let worse = |last: &(usize, K, usize)| place > *last;
-        if self.best.len() >= self.room
-            && self
-                .best
-                .last_key_value()
-                .is_none_or(|(last, _)| worse(last))
-        {
-            return;
-        }
-        // A child lands no earlier than the next place found, so one that
-        // would land past a full queue's last is never built either.
-        let first = (changes, self.queue.found + 1);
-        if self.queue.waiting.len() >= self.room
-            && self
-                .queue
-                .waiting
-                .last_key_value()
-                .is_none_or(|(last, _)| first > *last)
-        {
-            return;
-        }
-        let child = self.parent.with(&change);
-        self.queue.built += 1;
-        if self.queue.seen.contains(&child) {
-            return;
-        }
-        if let Some(earlier) = self.kept.get(&child) {
-            if *earlier < place {
-                return;
+    /// Adds `parent`'s children not seen before, keeping only as many as can
+    /// still be settled: the rest come after them in the order and would
+    /// never be tried. `describe` hands out each change with a key; the
+    /// children rank by (changes, key, the order described), which is the
+    /// order a sorted list of them gave.
+    ///
+    /// The changes are ranked before any candidate is built: a pass keeps
+    /// the best that fill the room, then builds those alone. A child already
+    /// seen leaves its place empty, and another pass takes the changes that
+    /// rank after the last one built. `describe` must hand out the same
+    /// changes each time. So one expansion holds at most `room` descriptions
+    /// and builds only the candidates it keeps or finds seen (#3293, #3327).
+    fn expand<K: Ord + Clone>(
+        &mut self,
+        parent: &Candidate,
+        room: usize,
+        mut describe: impl FnMut(&mut dyn FnMut(K, Change)),
+    ) {
+        let steps = parent.steps();
+        let base = parent.changes();
+        let mut kept: Vec<(usize, Candidate)> = Vec::new();
+        let mut taken: BTreeSet<Candidate> = BTreeSet::new();
+        let mut after: Option<(usize, K, usize)> = None;
+        while kept.len() < room {
+            let need = room - kept.len();
+            let mut best: BTreeMap<(usize, K, usize), Change> = BTreeMap::new();
+            let mut described = 0;
+            let next = self.found + kept.len() + 1;
+            let (waiting, held) = (&self.waiting, &mut self.held);
+            describe(&mut |key, change| {
+                let changes = base + usize::from(parent.grows(&steps, &change));
+                let place = (changes, key, described);
+                described += 1;
+                if after.as_ref().is_some_and(|after| place <= *after) {
+                    return;
+                }
+                if best.len() >= need && best.last_key_value().is_none_or(|(last, _)| place > *last)
+                {
+                    return;
+                }
+                // A child lands no earlier than the next place found, so one
+                // that would land past a full queue's last is never kept.
+                if waiting.len() >= room
+                    && waiting
+                        .last_key_value()
+                        .is_none_or(|(last, _)| (changes, next) > *last)
+                {
+                    return;
+                }
+                best.insert(place, change);
+                if best.len() > need {
+                    best.pop_last();
+                }
+                *held = (*held).max(best.len());
+            });
+            let exhausted = best.len() < need;
+            let Some(last) = best.last_key_value().map(|(last, _)| last.clone()) else {
+                break;
+            };
+            for ((changes, ..), change) in best {
+                let child = parent.with(&change);
+                self.built += 1;
+                if !self.seen.contains(&child) && taken.insert(child.clone()) {
+                    kept.push((changes, child));
+                }
             }
-            let earlier = earlier.clone();
-            self.best.remove(&earlier);
-        }
-        self.kept.insert(child.clone(), place.clone());
-        self.best.insert(place, child);
-        while self.best.len() > self.room {
-            if let Some((_, dropped)) = self.best.pop_last() {
-                self.kept.remove(&dropped);
+            if exhausted {
+                break;
             }
+            after = Some(last);
         }
-        self.queue.held = self.queue.held.max(self.best.len());
-    }
-
-    /// Adds what is kept to the queue, in the order kept, behind what is
-    /// already waiting. The queue still keeps at most `room` in all.
-    fn commit(self) {
-        let Self {
-            queue, best, room, ..
-        } = self;
-        for ((changes, ..), child) in best {
-            let place = (changes, queue.found + 1);
-            if queue.waiting.len() >= room
-                && queue
+        for (changes, child) in kept {
+            let place = (changes, self.found + 1);
+            if self.waiting.len() >= room
+                && self
                     .waiting
                     .last_key_value()
                     .is_none_or(|(last, _)| place > *last)
             {
                 continue;
             }
-            queue.seen.insert(child.clone());
-            queue.found += 1;
-            queue.waiting.insert(place, child);
-            while queue.waiting.len() > room {
-                if let Some((_, dropped)) = queue.waiting.pop_last() {
-                    queue.seen.remove(&dropped);
+            self.seen.insert(child.clone());
+            self.found += 1;
+            self.waiting.insert(place, child);
+            while self.waiting.len() > room {
+                if let Some((_, dropped)) = self.waiting.pop_last() {
+                    self.seen.remove(&dropped);
                 }
             }
         }
@@ -647,12 +638,11 @@ pub(super) fn search<S: Clone>(
     queue.seen.insert(root.clone());
     // One more than the budget, so that a queue left over says the budget,
     // not the space, ran out.
-    let mut expansion = queue.expansion(&root, BUDGET + 1);
     // The root is the refused order: it did not settle.
-    relaxation.describe(&root, &relaxation.edges_of(&root), false, |ids, change| {
-        expansion.offer(ids, change);
+    let edges = relaxation.edges_of(&root);
+    queue.expand(&root, BUDGET + 1, |each| {
+        relaxation.describe(&root, &edges, false, each);
     });
-    expansion.commit();
     let mut settled_candidates = 0;
     while let Some((_, candidate)) = queue.waiting.pop_first() {
         if settled_candidates == BUDGET {
@@ -677,11 +667,9 @@ pub(super) fn search<S: Clone>(
         // too: one change can open the cycle while the check needs a second
         // (#3293).
         let room = BUDGET + 1 - settled_candidates;
-        let mut expansion = queue.expansion(&candidate, room);
-        relaxation.describe(&candidate, &edges, settled, |ids, change| {
-            expansion.offer(ids, change);
+        queue.expand(&candidate, room, |each| {
+            relaxation.describe(&candidate, &edges, settled, each);
         });
-        expansion.commit();
     }
     Err(error)
 }

@@ -2837,13 +2837,14 @@ Pinned by `a_reader_the_builder_leaves_unordered_falls_between_a_chosen_creator_
 
 **DEC-3327.1. An expansion holds no more descriptions than its room (#3327).** DEC-3293.1 bounded the candidates one expansion builds, but each change was still described into a list and sorted first. One pin group with many removers, or one reader with many creators and removers (DEC-3316.1), made that list grow with their product, however little room was left.
 
-The changes are now handed to the queue one by one as they are described. The queue keeps the best `room` of them by (changes, the ids of the edge each changes, the order they came in). That is the order the sorted list gave, so the same candidates are kept and numbered as before. It checks a change against the candidates already seen as it goes, so a duplicate takes no place. The parent's pairs of steps are computed once per expansion, not once per change.
+The changes are now handed to the queue one by one as they are described, and the writer edges of one pair of steps are grouped as they come, since edges are ordered by their steps. The queue ranks the changes before it builds any candidate. A pass keeps the best `room` by (changes, the ids of the edge each changes, the order described), then builds only those. That is the order the sorted list gave, so the same candidates are kept and numbered as before. A child already seen leaves its place empty, and another pass takes the changes that rank after the last one built; describing is deterministic, so each pass sees the same changes. The parent's pairs of steps are computed once per expansion, not once per change.
 
 Rejected:
 
 - Bounding each kind of change separately. The queue ranks across kinds, so a per-kind bound either keeps too many or drops one the queue would keep.
+- Building each change's candidate as it arrives and keeping the best. When the changes arrive in falling order, every one beats the worst kept and is built.
 
-Pinned by `an_expansion_keeps_what_a_sorted_list_would_and_holds_no_more_than_its_room` and `the_queue_keeps_only_the_candidates_the_budget_can_still_try`.
+Pinned by `an_expansion_keeps_what_a_sorted_list_would_and_holds_no_more_than_its_room` (sorted, shuffled and descending offers, holding and building three), `a_child_already_seen_leaves_its_place_to_the_next_change` and `the_queue_keeps_only_the_candidates_the_budget_can_still_try`.
 
 <a id="dec-3331-1"></a>
 

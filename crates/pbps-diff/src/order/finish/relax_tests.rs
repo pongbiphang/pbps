@@ -1038,11 +1038,11 @@ fn a_step_the_refused_order_moved_is_not_chained_by_the_candidate() {
 /// Offers `changes` to the queue as one expansion of `parent`, ranked in the
 /// order given.
 fn extend(queue: &mut Queue, parent: &Candidate, changes: Vec<Change>, room: usize) {
-    let mut expansion = queue.expansion(parent, room);
-    for (rank, change) in changes.into_iter().enumerate() {
-        expansion.offer(rank, change);
-    }
-    expansion.commit();
+    queue.expand(parent, room, |each| {
+        for (rank, change) in changes.iter().enumerate() {
+            each(rank, change.clone());
+        }
+    });
 }
 
 #[test]
@@ -1440,36 +1440,52 @@ fn a_reader_that_removes_first_is_offered_no_choice_until_its_removers_reorder()
 
 #[test]
 fn an_expansion_keeps_what_a_sorted_list_would_and_holds_no_more_than_its_room() {
-    // Many removers for one pin group, offered out of order: the expansion
-    // keeps the same candidates as the sorted list, and never holds more
-    // than its room (#3327).
+    // Many removers for one pin group, offered in three orders: the
+    // expansion keeps the same candidates as the sorted list, never holds
+    // more than its room, and builds only what it keeps (#3327).
     let parent = Candidate::default();
-    let changes = |order: &[usize]| -> Vec<(usize, Change)> {
-        order
-            .iter()
-            .map(|&other| (other, Change::Remover { pin: 0, other }))
-            .collect()
-    };
-    let sorted: Vec<usize> = (0..1_000).collect();
-    let shuffled: Vec<usize> = (0..1_000).map(|i| (i * 617) % 1_000).collect();
-    let kept = |order: &[usize]| {
+    let run = |order: Vec<usize>| {
         let mut queue = Queue::default();
-        let mut expansion = queue.expansion(&parent, 3);
-        for (key, change) in changes(order) {
-            expansion.offer(key, change);
-        }
-        expansion.commit();
+        queue.expand(&parent, 3, |each| {
+            for &other in &order {
+                each(other, Change::Remover { pin: 0, other });
+            }
+        });
         let kept: Vec<Candidate> = queue.waiting.into_values().collect();
-        (kept, queue.held)
+        (kept, queue.held, queue.built)
     };
-    let (from_sorted, held_sorted) = kept(&sorted);
-    let (from_shuffled, held_shuffled) = kept(&shuffled);
-    assert_eq!(from_sorted, from_shuffled);
     let expected: Vec<Candidate> = (0..3)
         .map(|other| parent.with(&Change::Remover { pin: 0, other }))
         .collect();
-    assert_eq!(from_sorted, expected);
-    assert_eq!((held_sorted, held_shuffled), (3, 3));
+    let sorted = run((0..1_000).collect());
+    let shuffled = run((0..1_000).map(|i| (i * 617) % 1_000).collect());
+    let descending = run((0..1_000).rev().collect());
+    for (kept, held, built) in [sorted, shuffled, descending] {
+        assert_eq!(kept, expected);
+        assert_eq!((held, built), (3, 3));
+    }
+}
+
+#[test]
+fn a_child_already_seen_leaves_its_place_to_the_next_change() {
+    // The best change makes a candidate already queued, so the expansion
+    // takes the next one in its place: it keeps what the sorted list kept,
+    // and builds the seen child once more than it keeps (#3327).
+    let parent = Candidate::default();
+    let mut queue = Queue::default();
+    let seen = parent.with(&Change::Remover { pin: 0, other: 0 });
+    queue.seen.insert(seen.clone());
+    queue.expand(&parent, 2, |each| {
+        for other in (0..10).rev() {
+            each(other, Change::Remover { pin: 0, other });
+        }
+    });
+    let kept: Vec<Candidate> = queue.waiting.into_values().collect();
+    let expected: Vec<Candidate> = (1..3)
+        .map(|other| parent.with(&Change::Remover { pin: 0, other }))
+        .collect();
+    assert_eq!(kept, expected);
+    assert_eq!(queue.built, 3);
 }
 
 #[test]
