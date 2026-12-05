@@ -2275,6 +2275,36 @@ fn type_comments_are_set_changed_cleared_and_kept() {
             "{sql}"
         );
         assert!(type_comment(connection, "app.plain_enum", "now said"));
+
+        // Renamed, a type's undeclared comments are still counted: an enum's own and a
+        // domain check's.
+        on_server(
+            connection,
+            "COMMENT ON CONSTRAINT qty_max ON DOMAIN app.qty IS 'ops check'",
+        );
+        for (file, from, to) in [
+            (
+                mood,
+                "enum: app.mood",
+                "enum: app.feeling\nrenamed_from: app.mood",
+            ),
+            (
+                qty,
+                "domain: app.qty",
+                "domain: app.amount\nrenamed_from: app.qty",
+            ),
+        ] {
+            let text = read(&d, file);
+            assert!(text.contains(from), "`{from}` is not in:\n{text}");
+            std::fs::write(schema_file(&d, file), text.replacen(from, to, 1)).unwrap();
+        }
+        succeeds(d.run(&["plan", "--no-dev"]));
+        d.commit();
+        let renaming = said(&succeeds(d.run(&["plan", "--db", connection])));
+        assert!(
+            renaming.contains("2 comments in the database are not declared"),
+            "{renaming}"
+        );
     });
 }
 
@@ -2389,6 +2419,85 @@ fn another_sessions_edit_of_a_type_comment_is_refused() {
             assert_ne!(code(&refused), 0, "{}", said(&refused));
             assert!(said(&refused).contains(said_of), "{}", said(&refused));
         }
+    });
+}
+
+/// A rebuild's swap writes the undeclared comment back, and the close of a staged apply holds
+/// it to that text: an event trigger stands in for another session clearing it as the swap
+/// writes it, between two reads that then both find none. Negative: the same staged rebuild
+/// with no trigger applies and keeps the comment (#2729).
+#[test]
+#[ignore = "needs PostgreSQL 18 and 16; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
+fn a_comment_a_staged_rebuild_should_carry_back_is_held_at_the_close() {
+    let _ = server();
+    servers(|url| {
+        let own = OwnDatabase::new(url, "comments-type-carried");
+        let connection = own.connection();
+        on_server(
+            connection,
+            "CREATE SCHEMA app; CREATE TYPE app.kept AS ENUM ('x', 'y', 'z'); \
+             COMMENT ON TYPE app.kept IS 'ops note'",
+        );
+        let d = adopted(connection, "comments-type-carried");
+        let file = "app.kept.type.yml";
+        let write = |from: &str, to: &str| {
+            let text = read(&d, file);
+            assert!(text.contains(from), "`{from}` is not in:\n{text}");
+            std::fs::write(schema_file(&d, file), text.replacen(from, to, 1)).unwrap();
+            d.commit();
+        };
+        write("description: ops note\n", "");
+        write(", z]", "]");
+        let sql = apply_edit(&d, connection, true);
+        assert!(sql.contains("pbps_rebuild_"), "{sql}");
+        assert!(type_comment(connection, "app.kept", "ops note"));
+
+        write(", \"y\"]", "]");
+        let plan = d.dir.join("carried.json");
+        succeeds(d.run(&[
+            "plan",
+            "--db",
+            connection,
+            "--staged",
+            "--out",
+            plan.to_str().unwrap(),
+        ]));
+        // Only the replacement's comment: the old type keeps its own until it is dropped.
+        let old = scalar(connection, "SELECT 'app.kept'::regtype::oid::bigint");
+        on_server(
+            connection,
+            &format!(
+                "CREATE FUNCTION public.pbps_concurrent_clear() RETURNS event_trigger \
+                 LANGUAGE plpgsql AS $$ DECLARE t oid := to_regtype('app.kept'); BEGIN \
+                 IF t <> {old} AND obj_description(t, 'pg_type') IS NOT NULL THEN \
+                   COMMENT ON TYPE app.kept IS NULL; END IF; END $$; \
+                 CREATE EVENT TRIGGER pbps_concurrent_clear ON ddl_command_end \
+                 WHEN TAG IN ('COMMENT') EXECUTE FUNCTION public.pbps_concurrent_clear()"
+            ),
+        );
+        let refused = approved_apply(
+            &d,
+            connection,
+            &plan,
+            &[
+                "--allow",
+                "destructive,rename,constraint,narrowing,revoke,type-rebuild",
+                "--staged",
+            ],
+        );
+        on_server(
+            connection,
+            "DROP EVENT TRIGGER pbps_concurrent_clear; \
+             DROP FUNCTION public.pbps_concurrent_clear()",
+        );
+        // The trigger did clear it: what the apply left is not what the plan leaves.
+        assert_eq!(type_comments_on(connection, "app.kept"), 0);
+        assert_ne!(code(&refused), 0, "{}", said(&refused));
+        assert!(
+            said(&refused).contains("type `app.kept` has a comment other than"),
+            "{}",
+            said(&refused)
+        );
     });
 }
 
