@@ -5,6 +5,7 @@
 //! takes no comment, so the declared one is written again. Expansion supplies the missing
 //! steps; Schedule owns their order, which here is only that a comment follows its add.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use pbps_model::resolver::OrderReason;
@@ -22,7 +23,7 @@ pub struct PartComments<'a> {
     pub ids: &'a [&'a IdsFile],
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Lost {
     table: TableName,
     part: Part,
@@ -76,18 +77,20 @@ impl PartComments<'_> {
 
     /// Each add whose declared comment no step of the plan writes.
     fn missing(&self, plan: &[PlannedChange]) -> Vec<(usize, Lost, Text)> {
-        let written: Vec<_> = plan.iter().filter_map(|p| commented(&p.change)).collect();
-        let mut out: Vec<(usize, Lost, Text)> = Vec::new();
+        // The parts the plan comments, and then those found owed one: one lookup per add,
+        // however many comments the plan holds.
+        let mut answered: BTreeSet<_> = plan.iter().filter_map(|p| commented(&p.change)).collect();
+        let mut out = Vec::new();
         for (at, p) in plan.iter().enumerate() {
             let Some(lost) = made(&p.change) else {
                 continue;
             };
-            if written.contains(&lost) || out.iter().any(|(_, seen, _)| *seen == lost) {
+            if answered.contains(&lost) {
                 continue;
             }
             if let Some((_, text)) = self.declared_text(&lost) {
-                let text = text.clone();
-                out.push((at, lost, text));
+                out.push((at, lost.clone(), text.clone()));
+                answered.insert(lost);
             }
         }
         out
@@ -149,16 +152,20 @@ impl Expansion for PartComments<'_> {
     }
 
     fn order(&self, plan: &[PlannedChange]) -> Result<Vec<Order>, String> {
+        // Where each part is added last: a later add of one replaces an earlier.
+        let mut last = BTreeMap::new();
+        for (at, p) in plan.iter().enumerate() {
+            if let Some(part) = made(&p.change) {
+                last.insert(part, at);
+            }
+        }
         let mut out = Vec::new();
         for (at, p) in plan.iter().enumerate() {
             let Some(on) = commented(&p.change) else {
                 continue;
             };
             // After the last add of it, where an earlier pass moved one.
-            if let Some(add) = plan
-                .iter()
-                .rposition(|q| made(&q.change).is_some_and(|m| m == on))
-            {
+            if let Some(&add) = last.get(&on) {
                 out.push(Order {
                     before: Step::Plan(add),
                     after: Step::Plan(at),
@@ -347,6 +354,90 @@ mod tests {
             assert_eq!(changes.len(), 3, "{changes:?}");
             assert!(changes.contains(&written), "{changes:?}");
         }
+    }
+
+    /// A part added twice is owed one comment, which follows the later add.
+    #[test]
+    fn a_part_added_twice_is_owed_one_comment_after_the_later_add() {
+        assert_eq!(
+            expanded(Some("held"), vec![add(), drop_index(), add()]).unwrap(),
+            [add(), drop_index(), add(), comment("held")]
+        );
+        let (declared, ids) = world(Some("held"));
+        let ids = [&ids];
+        let rule = PartComments {
+            declared: &declared,
+            ids: &ids,
+        };
+        let uncommented: Vec<_> = [add(), drop_index(), add()]
+            .into_iter()
+            .map(PlannedChange::new)
+            .collect();
+        assert_eq!(rule.unmet(&uncommented).unwrap().len(), 1);
+        let plan: Vec<_> = [comment("held"), add(), drop_index(), add()]
+            .into_iter()
+            .map(PlannedChange::new)
+            .collect();
+        let order = rule.order(&plan).unwrap();
+        assert!(
+            matches!(
+                order.as_slice(),
+                [Order {
+                    before: Step::Plan(3),
+                    after: Step::Plan(0),
+                    ..
+                }]
+            ),
+            "{} edges",
+            order.len()
+        );
+    }
+
+    /// A comment answers, and is ordered after, only its own part: one on another kind or
+    /// another table under the same name leaves the added index owed its comment, and takes
+    /// no edge from the index's add.
+    #[test]
+    fn another_parts_comment_neither_answers_nor_follows_an_add() {
+        let (declared, ids) = world(Some("held"));
+        let ids = [&ids];
+        let rule = PartComments {
+            declared: &declared,
+            ids: &ids,
+        };
+        let on = |target| {
+            Change::TableProperty(TablePropertyChange::SetComment {
+                target,
+                text: Some("held".into()),
+            })
+        };
+        let uid = || "t_aaaaaa".parse().unwrap();
+        for other in [
+            CommentTarget::Constraint {
+                uid: uid(),
+                table: table(),
+                constraint: pbps_model::CommentedConstraint::Check { name: "ix".into() },
+            },
+            CommentTarget::Index {
+                uid: uid(),
+                table: TableName::new("app", "u"),
+                name: "ix".into(),
+            },
+            CommentTarget::Index {
+                uid: uid(),
+                table: table(),
+                name: "other".into(),
+            },
+        ] {
+            let plan = [PlannedChange::new(on(other)), PlannedChange::new(add())];
+            assert_eq!(rule.unmet(&plan).unwrap().len(), 1);
+            assert!(rule.order(&plan).unwrap().is_empty());
+        }
+        let own = [
+            PlannedChange::new(comment("held")),
+            PlannedChange::new(add()),
+        ];
+        assert!(rule.unmet(&own).unwrap().is_empty());
+        assert_eq!(rule.order(&own).unwrap().len(), 1);
     }
 
     /// A comment the plan already writes is not written twice, and stands after the last add of

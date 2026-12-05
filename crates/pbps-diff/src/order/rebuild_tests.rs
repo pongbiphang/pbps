@@ -256,7 +256,7 @@ fn rebuild_roots_and_partial_parts_are_refused_by_the_shared_route() {
 /// has them passes, and a replacement declaring none (or `""`) is owed none.
 #[test]
 fn a_saved_rebuild_that_lost_a_declared_comment_is_named() {
-    use super::rebuild::lost_comment;
+    use super::rebuild::{Written, lost_comment};
     use pbps_model::{CommentTarget, RebuildRelation};
     let relation = RebuildRelation {
         uid: "t_000001".parse().unwrap(),
@@ -268,14 +268,14 @@ fn a_saved_rebuild_that_lost_a_declared_comment_is_named() {
         .insert("k".into(), Column::new("integer".parse().unwrap()));
     let none: Vec<PlannedChange> = Vec::new();
     assert_eq!(
-        lost_comment(&none, &relation, &declared),
+        lost_comment(&Written::of(&none), &relation, &declared),
         None,
         "nothing declared, nothing owed"
     );
     declared.description = Some(String::new().into());
     declared.columns["k"].description = Some(String::new().into());
     assert_eq!(
-        lost_comment(&none, &relation, &declared),
+        lost_comment(&Written::of(&none), &relation, &declared),
         None,
         "`\"\"` is no comment"
     );
@@ -302,11 +302,19 @@ fn a_saved_rebuild_that_lost_a_declared_comment_is_named() {
         "the key",
     );
     assert_eq!(
-        lost_comment(std::slice::from_ref(&key), &relation, &declared),
+        lost_comment(
+            &Written::of(std::slice::from_ref(&key)),
+            &relation,
+            &declared
+        ),
         Some("a replacement table lost its declared comment")
     );
     assert_eq!(
-        lost_comment(std::slice::from_ref(&table), &relation, &declared),
+        lost_comment(
+            &Written::of(std::slice::from_ref(&table)),
+            &relation,
+            &declared
+        ),
         Some("a replacement column lost its declared comment")
     );
     let other_text = write(
@@ -316,8 +324,55 @@ fn a_saved_rebuild_that_lost_a_declared_comment_is_named() {
         },
         "someone else's text",
     );
-    assert!(lost_comment(&[other_text, key.clone()], &relation, &declared).is_some());
-    assert_eq!(lost_comment(&[table, key], &relation, &declared), None);
+    assert!(
+        lost_comment(
+            &Written::of(&[other_text, key.clone()]),
+            &relation,
+            &declared
+        )
+        .is_some()
+    );
+    // Another relation's comment, the same text on another column and on another table's
+    // column: none of them is what is owed.
+    let elsewhere = write(
+        CommentTarget::Table {
+            uid: "t_000002".parse().unwrap(),
+            table: relation.name.clone(),
+        },
+        "the table",
+    );
+    assert_eq!(
+        lost_comment(
+            &Written::of(&[elsewhere, key.clone()]),
+            &relation,
+            &declared
+        ),
+        Some("a replacement table lost its declared comment")
+    );
+    for column in [
+        relation.name.column("other"),
+        pbps_model::TableName::new("app", "other").column("k"),
+    ] {
+        let elsewhere = write(
+            CommentTarget::Column {
+                uid: "c_000001".parse().unwrap(),
+                column,
+            },
+            "the key",
+        );
+        assert_eq!(
+            lost_comment(
+                &Written::of(&[table.clone(), elsewhere]),
+                &relation,
+                &declared
+            ),
+            Some("a replacement column lost its declared comment")
+        );
+    }
+    assert_eq!(
+        lost_comment(&Written::of(&[table, key]), &relation, &declared),
+        None
+    );
 }
 
 /// A parent's parts the rebuild builds through a recipe are its primary key, unique constraints,

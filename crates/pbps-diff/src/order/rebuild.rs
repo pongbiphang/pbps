@@ -778,41 +778,72 @@ fn described(
     Ok(out)
 }
 
-/// Whether a plan lacks a comment the replacement `declared` carries, written on `relation`
-/// under its intermediate name: its own, or a column's.
+/// The comments a plan writes, each kind looked up by what it is written on and by its text.
+/// Read from the plan once, since admission asks of every declared comment of every replacement.
+#[derive(Default)]
+pub(super) struct Written<'a> {
+    tables: BTreeSet<(&'a Uid, &'a pbps_model::Text)>,
+    /// A table's parts, as [`pbps_model::CommentTarget::table_part`] keys them.
+    parts: BTreeSet<(
+        &'a Uid,
+        pbps_model::Part,
+        Option<&'a ObjectLocalName>,
+        &'a pbps_model::Text,
+    )>,
+    columns: BTreeSet<(&'a TableName, &'a ColumnName, &'a pbps_model::Text)>,
+}
+
+impl<'a> Written<'a> {
+    pub(super) fn of(plan: &'a [PlannedChange]) -> Self {
+        let mut written = Self::default();
+        for p in plan {
+            let Change::TableProperty(TablePropertyChange::SetComment {
+                target,
+                text: Some(text),
+            }) = &p.change
+            else {
+                continue;
+            };
+            match target {
+                pbps_model::CommentTarget::Table { uid, .. } => {
+                    written.tables.insert((uid, text));
+                }
+                pbps_model::CommentTarget::Column { column, .. } => {
+                    written.columns.insert((&column.table, &column.name, text));
+                }
+                pbps_model::CommentTarget::Index { uid, .. }
+                | pbps_model::CommentTarget::Constraint { uid, .. } => {
+                    if let Some((part, name)) = target.table_part() {
+                        written.parts.insert((uid, part, name, text));
+                    }
+                }
+            }
+        }
+        written
+    }
+}
+
+/// Whether the plan `written` was read from lacks a comment the replacement `declared` carries,
+/// written on `relation` under its intermediate name: its own, a part's or a column's.
 pub(super) fn lost_comment(
-    plan: &[PlannedChange],
+    written: &Written<'_>,
     relation: &RebuildRelation,
     declared: &Table,
 ) -> Option<&'static str> {
-    let written = |wanted: &dyn Fn(&pbps_model::CommentTarget) -> bool, text: &pbps_model::Text| {
-        plan.iter().any(|p| {
-            matches!(&p.change, Change::TableProperty(TablePropertyChange::SetComment { target, text: Some(x) }) if wanted(target) && x == text)
-        })
-    };
     if let Some(text) = declared.description.as_ref().filter(|t| !t.is_empty())
-        && !written(
-            &|t| matches!(t, pbps_model::CommentTarget::Table { uid, .. } if uid == &relation.uid),
-            text,
-        )
+        && !written.tables.contains(&(&relation.uid, text))
     {
         return Some("a replacement table lost its declared comment");
     }
     // Its parts, which the create leaves out and later steps add.
     for (part, name, text) in declared.part_descriptions.iter() {
-        let on_part = |t: &pbps_model::CommentTarget| {
-            t.uid() == &relation.uid && t.table_part() == Some((part, name))
-        };
-        if !text.is_empty() && !written(&on_part, text) {
+        if !text.is_empty() && !written.parts.contains(&(&relation.uid, part, name, text)) {
             return Some("a replacement table's part lost its declared comment");
         }
     }
     for (name, column) in &declared.columns {
         if let Some(text) = column.description.as_ref().filter(|t| !t.is_empty())
-            && !written(
-                &|t| matches!(t, pbps_model::CommentTarget::Column { column: c, .. } if c.table == relation.name && &c.name == name),
-                text,
-            )
+            && !written.columns.contains(&(&relation.name, name, text))
         {
             return Some("a replacement column lost its declared comment");
         }
@@ -895,6 +926,7 @@ pub(super) fn validate_saved(
             }
         })
         .collect();
+    let written = Written::of(&plan.changes.changes);
     for p in &plan.changes.changes {
         if matches!(
             p.change,
@@ -1013,7 +1045,7 @@ pub(super) fn validate_saved(
         // rebuild the tables and lose the comments the state records.
         for relation in std::iter::once(&copy.target).chain(&copy.target_partitions) {
             if let Some((_, declared)) = create(&relation.uid)
-                && let Some(lost) = lost_comment(&plan.changes.changes, relation, declared)
+                && let Some(lost) = lost_comment(&written, relation, declared)
             {
                 return Err(lost.into());
             }
@@ -1209,8 +1241,9 @@ mod tests {
                 },
             ))]
         };
-        let lost =
-            |plan: &[PlannedChange], table: &Table| lost_comment(plan, &relation, table).is_some();
+        let lost = |plan: &[PlannedChange], table: &Table| {
+            lost_comment(&Written::of(plan), &relation, table).is_some()
+        };
         let held = declared("held");
         assert!(!lost(&written("t_aaaaaa", "ix", "held"), &held));
         for plan in [
