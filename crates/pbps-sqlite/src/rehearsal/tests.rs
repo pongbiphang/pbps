@@ -1891,3 +1891,77 @@ fn the_tables_are_listed_once_however_many_have_a_watched_trigger() {
     assert_eq!(failing.len(), 1, "{failing:?}");
     assert!(failing[0].contains("`on_w`"), "{failing:?}");
 }
+
+/// A view that does not resolve makes unknown the names its triggers listed
+/// then, and no other: a name the plan adds while it mends the view is the
+/// plan's.
+#[test]
+fn only_the_names_listed_while_the_view_was_broken_are_unknown() {
+    const BROKEN: &str = "CREATE TABLE gone(a); CREATE VIEW v AS SELECT * FROM gone; \
+         CREATE TRIGGER g INSTEAD OF UPDATE OF a ON v BEGIN SELECT 1; END; DROP TABLE gone";
+    let trigger = |name: &str, list: &str| {
+        format!("CREATE TRIGGER {name} INSTEAD OF UPDATE OF {list} ON v BEGIN SELECT 1; END")
+    };
+    // (the plan, the names it is refused for, the names it could not compare),
+    // each as `trigger: name`.
+    for (change, new, unknown) in [
+        (
+            format!(
+                "CREATE TABLE gone(a); DROP TRIGGER g; {}",
+                trigger("g", "a, typo")
+            ),
+            &["g: typo"][..],
+            &[][..],
+        ),
+        // Negative: the list unchanged, and all of it there.
+        ("CREATE TABLE gone(a)".to_owned(), &[], &[]),
+        // A name listed then and missing now was not seen to be there: it is
+        // not the plan's, and is said apart (DEC-3093.10).
+        ("CREATE TABLE gone(b)".to_owned(), &[], &["g: a"]),
+        // That name alone, however it is spelled now.
+        (
+            format!(
+                "CREATE TABLE gone(b); DROP TRIGGER g; {}",
+                trigger("g", "A, typo")
+            ),
+            &["g: typo"],
+            &["g: A"],
+        ),
+        // And for that trigger alone.
+        (
+            format!("CREATE TABLE gone(b); {}", trigger("h", "a")),
+            &["h: a"],
+            &["g: a"],
+        ),
+    ] {
+        let mut db = file(BROKEN);
+        let c = db.connection();
+        let before = resolution(c).expect("before");
+        c.execute_batch(&change).expect("changed");
+        let after = resolution(c).expect("after");
+        let renamed = Renamed::default();
+        let lists = |lines: Vec<String>| -> Vec<String> {
+            let mut found: Vec<String> = lines
+                .iter()
+                .filter(|line| line.contains("`UPDATE OF "))
+                .map(|line| {
+                    let name = line.split('`').nth(1).expect("the trigger");
+                    let column = line.split("`UPDATE OF ").nth(1).expect("the list");
+                    format!("{name}: {}", column.split('`').next().expect("the name"))
+                })
+                .collect();
+            found.sort();
+            found
+        };
+        assert_eq!(
+            lists(after.new_since(&before, &renamed)),
+            new,
+            "{change}: {after:?}"
+        );
+        assert_eq!(
+            lists(after.not_compared(&before, &renamed)),
+            unknown,
+            "{change}: {after:?}"
+        );
+    }
+}

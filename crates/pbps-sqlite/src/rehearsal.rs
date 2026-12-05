@@ -439,8 +439,10 @@ fn triggers(
 /// trigger on a table (#3158); a view's columns are not in the model, and are
 /// read here.
 ///
-/// A stored text whose head cannot be read, and a view whose columns cannot be,
-/// are [`Detail::Unknown`]: neither is a trigger with no list.
+/// Neither a head that cannot be read nor a view whose columns cannot be is a
+/// trigger with no list: both are [`Detail::Unknown`]. An unread head is unknown
+/// for the whole trigger. Of an unresolved view the head is read, and each name
+/// it lists is unknown, so that a name a plan adds is still the plan's.
 fn watched(
     scratch: &Connection,
     tables: &[Record],
@@ -467,21 +469,28 @@ fn watched(
             About::Table(owner.to_owned()),
             About::Trigger(name.to_owned()),
         ];
-        let unknown = || Unresolved {
+        let said = |about: Vec<About>, detail| Unresolved {
             what: "update list of trigger",
             name: name.to_owned(),
-            about: about.clone(),
-            detail: Detail::Unknown,
+            about,
+            detail,
+        };
+        let of_column = |column: &str| {
+            let mut about = about.clone();
+            about.push(About::Column(owner.to_owned(), column.to_owned()));
+            about
         };
         let Some(head) = stored_head(name, trigger.optional_text(2)?) else {
-            found.push(unknown());
+            found.push(said(about, Detail::Unknown));
             continue;
         };
         if head.update_of.is_empty() {
             continue;
         }
         if broken.contains(&ident::fold(owner)) {
-            found.push(unknown());
+            for column in &head.update_of {
+                found.push(said(of_column(column), Detail::Unknown));
+            }
             continue;
         }
         let listable = match owners.entry(ident::fold(owner).into_owned()) {
@@ -495,17 +504,11 @@ fn watched(
             if listable.contains(ident::fold(column).as_ref()) {
                 continue;
             }
-            let mut about = about.clone();
-            about.push(About::Column(owner.to_owned(), column.clone()));
-            found.push(Unresolved {
-                what: "update list of trigger",
-                name: name.to_owned(),
-                about,
-                detail: Detail::Failed(format!(
-                    "it is `UPDATE OF {column}` and `{owner}` has no such column, so SQLite \
-                     never fires it for that name"
-                )),
-            });
+            let why = format!(
+                "it is `UPDATE OF {column}` and `{owner}` has no such column, so SQLite \
+                 never fires it for that name"
+            );
+            found.push(said(of_column(column), Detail::Failed(why)));
         }
     }
     Ok(())
