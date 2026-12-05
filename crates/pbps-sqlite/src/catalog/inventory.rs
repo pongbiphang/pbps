@@ -444,7 +444,15 @@ pub fn catalog_facts(
     let (_, owners, before, analysed) = analyse_plan(changes, base, desired, dialect)?;
     let baseline =
         pbps_dialect::slots::baseline_names(dialect, &owners, before).map_err(|e| e.to_string())?;
-    let base_table = |n: &str| base.schema.tables.keys().find(|t| ident::same(&t.name, n));
+    // Folded once: both are asked for every entry of the catalog.
+    let mut tables = BTreeMap::new();
+    for name in base.schema.tables.keys() {
+        tables
+            .entry(ident::fold(&name.name).into_owned())
+            .or_insert(name);
+    }
+    let triggers = declared_triggers(base.schema);
+    let base_table = |n: &str| tables.get(ident::fold(n).as_ref()).copied();
     let is_managed = |e: &SchemaEntry| match e.kind {
         EntryKind::Table => base_table(&e.name).is_some(),
         EntryKind::View => base.schema.modules.iter().any(|(id, m)| {
@@ -456,22 +464,33 @@ pub fn catalog_facts(
                 .keys()
                 .any(|ix| ident::same(ix.raw(), &e.name))
         }),
-        EntryKind::Trigger => false,
+        // By name alone. The differ skips an occupant whose name the baseline
+        // holds, so a table asked here would not be kept to (DEC-3093.8).
+        EntryKind::Trigger => triggers.contains(ident::fold(&e.name).as_ref()),
     };
     let mut occupants: Vec<Occupant> = inventory
         .entries
         .iter()
-        .filter(|e| !matches!(e.kind, EntryKind::Trigger) && !is_managed(e))
-        .map(|e| Occupant {
-            slot: SlotKey {
-                namespace: Namespace::Relations(crate::validate::SCHEMA.to_owned()),
-                name: e.name.clone(),
-            },
-            kind: e.kind.as_str().to_owned(),
-            owner: matches!(e.kind, EntryKind::Index)
-                .then(|| base_table(&e.table).cloned())
-                .flatten(),
-            column: None,
+        .filter(|e| !is_managed(e))
+        .map(|e| {
+            let main = crate::validate::SCHEMA.to_owned();
+            Occupant {
+                slot: SlotKey {
+                    // Triggers have a namespace of their own (DEC-3093.8).
+                    namespace: match e.kind {
+                        EntryKind::Trigger => Namespace::Triggers(main),
+                        EntryKind::Table | EntryKind::View | EntryKind::Index => {
+                            Namespace::Relations(main)
+                        }
+                    },
+                    name: e.name.clone(),
+                },
+                kind: e.kind.as_str().to_owned(),
+                owner: matches!(e.kind, EntryKind::Index | EntryKind::Trigger)
+                    .then(|| base_table(&e.table).cloned())
+                    .flatten(),
+                column: None,
+            }
         })
         .collect();
     for (table_name, cols) in &inventory.columns {
@@ -524,10 +543,15 @@ pub fn catalog_facts(
     }
     let mut groups: BTreeMap<(Namespace, String), Vec<SlotKey>> = BTreeMap::new();
     for slot in &compared {
-        let ns = if let Namespace::Relations(s) = &slot.namespace {
-            Namespace::Relations(ident::fold(s).into_owned())
-        } else {
-            slot.namespace.clone()
+        let ns = match &slot.namespace {
+            Namespace::Relations(s) => Namespace::Relations(ident::fold(s).into_owned()),
+            Namespace::Triggers(s) => Namespace::Triggers(ident::fold(s).into_owned()),
+            other @ (Namespace::Types(_)
+            | Namespace::Routines(_)
+            | Namespace::Table(..)
+            | Namespace::Roles
+            | Namespace::Extensions
+            | Namespace::Search(..)) => other.clone(),
         };
         groups
             .entry((ns, ident::fold(&slot.name).into_owned()))
@@ -602,6 +626,21 @@ pub fn verify_names(
                 || fallback.to_owned(),
                 |e| format!("{} `main.{}`", e.label(), Escaped(&e.name)),
             ),
+        Namespace::Triggers(_) => inventory
+            .entries
+            .iter()
+            .find(|e| matches!(e.kind, EntryKind::Trigger) && ident::same(&e.name, &slot.name))
+            .map_or_else(
+                || fallback.to_owned(),
+                |e| {
+                    format!(
+                        "{} `main.{}` on `main.{}`",
+                        e.label(),
+                        Escaped(&e.name),
+                        Escaped(&e.table)
+                    )
+                },
+            ),
         Namespace::Table(ObjectKey::Table(rec), TableSpace::Columns) => base
             .ids
             .tables
@@ -658,7 +697,8 @@ pub fn verify_names(
     }
     Err(format!(
         "SQLite target `{}` already holds {} name(s) this plan claims (tables, views and \
-         indexes share one ASCII case-insensitive namespace, and columns are unique per table):\n  \
+         indexes share one ASCII case-insensitive namespace, triggers another, and columns are \
+         unique per table):\n  \
          {}\nRename the declaration, drop or rename the existing object in the database, or \
          adopt a readable object with `pbps baseline --reason ...`.",
         Escaped(label),
@@ -839,6 +879,16 @@ pub fn view_dependents(
         out.insert(root.clone(), drop_order(found, &depends_on_me));
     }
     Ok(out)
+}
+
+/// The names of the triggers `schema` declares, folded as SQLite compares them.
+fn declared_triggers(schema: &Schema) -> BTreeSet<String> {
+    schema
+        .modules
+        .iter()
+        .filter(|(_, module)| module.kind == ModuleKind::Trigger)
+        .map(|(id, _)| ident::fold(id.name()).into_owned())
+        .collect()
 }
 
 /// Whether `schema` declares a trigger of this name. A trigger's name is the

@@ -130,14 +130,29 @@ fn about(c: &Connection, pragma: &str, name: &str) -> Result<Vec<Record>, DbErro
     c.query(&format!("PRAGMA main.{pragma}({})", argument(name)?), &[])
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often this thread asked `table_list`, named or not.
+    pub(crate) static TABLE_LISTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts, in a test build, one walk of the whole schema: what `table_list`
+/// costs however it is asked, so a test can hold how often a caller asks it.
+fn walked() {
+    #[cfg(test)]
+    TABLE_LISTS.with(|count| count.set(count.get() + 1));
+}
+
 /// Every table and view of `main`, `sqlite_schema` and the shadow tables
 /// included ([`table_list`]).
 pub(crate) fn tables(c: &Connection) -> Result<Vec<Record>, DbError> {
+    walked();
     listing(c, "main.table_list")
 }
 
 /// Every table and view of every schema on the connection ([`table_list`]).
 pub(crate) fn tables_everywhere(c: &Connection) -> Result<Vec<Record>, DbError> {
+    walked();
     listing(c, "table_list")
 }
 
@@ -148,6 +163,7 @@ pub(crate) fn databases(c: &Connection) -> Result<Vec<Record>, DbError> {
 
 /// The [`table_list`] row of one table or view of `main`.
 pub(crate) fn table(c: &Connection, name: &str) -> Result<Vec<Record>, DbError> {
+    walked();
     about(c, "table_list", name)
 }
 

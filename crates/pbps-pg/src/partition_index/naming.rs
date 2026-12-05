@@ -228,6 +228,7 @@ impl<'a> Allocation<'a> {
                     Namespace::Types(_)
                     | Namespace::Table(_, _)
                     | Namespace::Routines(_)
+                    | Namespace::Triggers(_)
                     | Namespace::Roles
                     | Namespace::Search(..)
                     | Namespace::Extensions => None,
