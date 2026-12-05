@@ -203,7 +203,7 @@ fn each_edit_is_one_statement_and_an_undeclared_comment_is_left_alone() {
         let said_plan = no_changes(&d, connection);
         assert!(
             said_plan.contains(
-                "1 comment in the database is not declared; pbps leaves them as they are."
+                "1 comment in the database is not declared; pbps leaves them as they are, except"
             ),
             "{said_plan}"
         );
@@ -1155,6 +1155,52 @@ fn constraint_comments(connection: &str, table: &str) -> i64 {
     )
 }
 
+/// A comment nobody declared stays on a constraint the plan leaves alone, and goes with one
+/// the plan drops and makes again under the same name: the note says both, with the remedy, and
+/// declaring it keeps it (#3304).
+#[test]
+#[ignore = "needs PostgreSQL 18 and 16; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
+fn an_undeclared_comment_on_a_replaced_check_is_not_kept_and_the_note_says_so() {
+    let _ = server();
+    servers(|url| {
+        let own = OwnDatabase::new(url, "comments-replaced");
+        let connection = own.connection();
+        on_server(
+            connection,
+            "CREATE SCHEMA app; \
+             CREATE TABLE app.t (a integer NOT NULL, CONSTRAINT t_ck CHECK (a > 0))",
+        );
+        let d = adopted(connection, "comments-replaced");
+        on_server(
+            connection,
+            "COMMENT ON CONSTRAINT t_ck ON app.t IS 'ops note'",
+        );
+        let note = "1 comment in the database is not declared; pbps leaves them as they are, \
+                    except one on an object a plan drops and makes again, which is not kept: \
+                    declare it as a `description` to keep it.";
+        let left = no_changes(&d, connection);
+        assert!(left.contains(note), "{left}");
+        assert_eq!(constraint_comments(connection, "app.t"), 1);
+
+        let file = schema_file(&d, "app.t.yml");
+        let text = read(&d, "app.t.yml");
+        assert!(text.contains("a > 0"), "{text}");
+        std::fs::write(&file, text.replace("a > 0", "a > 1")).unwrap();
+        d.commit();
+        let said_plan = succeeds(d.run(&["plan", "--db", connection]));
+        assert!(stdout(&said_plan).contains(note), "{}", said(&said_plan));
+        let (plan, sql) = plan_sql(&d, connection);
+        assert!(!sql.contains("COMMENT ON"), "{sql}");
+        succeeds(approved_apply(
+            &d,
+            connection,
+            &plan,
+            &["--allow", "destructive,constraint,narrowing"],
+        ));
+        assert_eq!(constraint_comments(connection, "app.t"), 0);
+    });
+}
+
 /// Every constraint kind with a comment, one name and text that need quoting and one check
 /// with none; a partitioned parent's, a partition's own, a clone's and an inherited check's.
 fn constraint_setup(connection: &str) {
@@ -1476,6 +1522,28 @@ fn an_approved_rebuild_keeps_the_declared_comments_of_its_constraints() {
         let out = approved_apply(&d, connection, &aimed_at_the_check, &allow);
         assert!(
             !out.status.success() && said(&out).contains("cannot be admitted"),
+            "{}",
+            said(&out)
+        );
+        // So is one that writes the check's comment and then clears it: the text held is the
+        // last one, which no write before it answers for.
+        let mut edited: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&plan).unwrap()).unwrap();
+        let steps = edited["changes"]["changes"].as_array_mut().unwrap();
+        let at = steps
+            .iter()
+            .position(|change| {
+                change["op"] == "set_comment" && change["target"]["constraint"]["name"] == "p_ck"
+            })
+            .expect("the check's comment");
+        let mut clear = steps[at].clone();
+        clear["text"] = serde_json::Value::Null;
+        steps.insert(at + 1, clear);
+        let cleared = d.dir.join("written-then-cleared.json");
+        std::fs::write(&cleared, serde_json::to_string_pretty(&edited).unwrap()).unwrap();
+        let out = approved_apply(&d, connection, &cleared, &allow);
+        assert!(
+            !out.status.success() && said(&out).contains("lost its declared comment"),
             "{}",
             said(&out)
         );

@@ -1300,7 +1300,9 @@ The rules, each measured on 16.15 and 18.6 (`COMMENT ON` takes a
   drift, and the plan compares the declared ones itself. A rebuild's approval
   still pins the declared description (`state_checksum`). The plan ends with
   one note, "N comments in the database are not declared; pbps leaves them as
-  they are", which is `plan.undeclared-comments` in JSON.
+  they are, except one on an object a plan drops and makes again, which is not
+  kept: declare it as a `description` to keep it", which is
+  `plan.undeclared-comments` in JSON.
 - **The closing guard** holds a comment like every other observed field: kept
   between the reads unless this plan sets it, and where the plan sets it the
   close holds the text it set (a promise per `SetComment` on a column, an

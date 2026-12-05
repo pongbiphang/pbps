@@ -778,72 +778,85 @@ fn described(
     Ok(out)
 }
 
-/// The comments a plan writes, each kind looked up by what it is written on and by its text.
-/// Read from the plan once, since admission asks of every declared comment of every replacement.
+/// What a plan's comment steps leave, folded in execution order: a step replaces what an
+/// earlier one left on the same object, a clear included. Read from the plan once, since
+/// admission asks of every declared comment of every replacement.
 #[derive(Default)]
 pub(super) struct Written<'a> {
-    tables: BTreeSet<(&'a Uid, &'a pbps_model::Text)>,
-    /// A table's parts, as [`pbps_model::CommentTarget::table_part`] keys them.
-    parts: BTreeSet<(
-        &'a Uid,
-        pbps_model::Part,
-        Option<&'a ObjectLocalName>,
-        &'a pbps_model::Text,
-    )>,
-    columns: BTreeSet<(&'a TableName, &'a ColumnName, &'a pbps_model::Text)>,
+    /// The text the last step leaves on each object: `None` is no comment.
+    left: BTreeMap<On<'a>, Option<&'a pbps_model::Text>>,
+    /// The identity the steps name each column by.
+    columns: BTreeMap<(&'a TableName, &'a ColumnName), &'a Uid>,
+    /// Every target a step writes or clears, a superseded one too: each is a statement.
+    targets: Vec<&'a pbps_model::CommentTarget>,
+}
+
+/// What a comment is on, by identity: the swap renames a table, and a later step reaches the
+/// same object under the other name.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum On<'a> {
+    Table(&'a Uid),
+    Column(&'a Uid),
+    /// As [`pbps_model::CommentTarget::table_part`] keys a table's parts.
+    Part(&'a Uid, pbps_model::Part, Option<&'a ObjectLocalName>),
 }
 
 impl<'a> Written<'a> {
     pub(super) fn of(plan: &'a [PlannedChange]) -> Self {
         let mut written = Self::default();
         for p in plan {
-            let Change::TableProperty(TablePropertyChange::SetComment {
-                target,
-                text: Some(text),
-            }) = &p.change
+            let Change::TableProperty(TablePropertyChange::SetComment { target, text }) = &p.change
             else {
                 continue;
             };
-            match target {
-                pbps_model::CommentTarget::Table { uid, .. } => {
-                    written.tables.insert((uid, text));
-                }
-                pbps_model::CommentTarget::Column { column, .. } => {
-                    written.columns.insert((&column.table, &column.name, text));
-                }
-                pbps_model::CommentTarget::Index { uid, .. }
-                | pbps_model::CommentTarget::Constraint { uid, .. } => {
-                    if let Some((part, name)) = target.table_part() {
-                        written.parts.insert((uid, part, name, text));
-                    }
-                }
-            }
+            let on = if let Some(column) = target.column() {
+                let named = (&column.table, &column.name);
+                written.columns.insert(named, target.uid());
+                On::Column(target.uid())
+            } else if let Some((part, name)) = target.table_part() {
+                On::Part(target.uid(), part, name)
+            } else {
+                On::Table(target.uid())
+            };
+            written.left.insert(on, text.as_ref());
+            written.targets.push(target);
         }
         written
     }
+
+    /// The comment the plan leaves on `on`, where a step writes one there.
+    fn left<'b>(&'b self, on: On<'b>) -> Option<&'b pbps_model::Text> {
+        let left: &BTreeMap<On<'b>, Option<&'b pbps_model::Text>> = &self.left;
+        left.get(&on).copied().flatten()
+    }
 }
 
-/// Whether the plan `written` was read from lacks a comment the replacement `declared` carries,
-/// written on `relation` under its intermediate name: its own, a part's or a column's.
+/// Whether the plan `written` was read from does not leave a comment the replacement
+/// `declared` carries, on `relation` under its intermediate name: its own, a part's or a
+/// column's.
 pub(super) fn lost_comment(
     written: &Written<'_>,
     relation: &RebuildRelation,
     declared: &Table,
 ) -> Option<&'static str> {
     if let Some(text) = declared.description.as_ref().filter(|t| !t.is_empty())
-        && !written.tables.contains(&(&relation.uid, text))
+        && written.left(On::Table(&relation.uid)) != Some(text)
     {
         return Some("a replacement table lost its declared comment");
     }
     // Its parts, which the create leaves out and later steps add.
     for (part, name, text) in declared.part_descriptions.iter() {
-        if !text.is_empty() && !written.parts.contains(&(&relation.uid, part, name, text)) {
+        if !text.is_empty() && written.left(On::Part(&relation.uid, part, name)) != Some(text) {
             return Some("a replacement table's part lost its declared comment");
         }
     }
     for (name, column) in &declared.columns {
         if let Some(text) = column.description.as_ref().filter(|t| !t.is_empty())
-            && !written.columns.contains(&(&relation.name, name, text))
+            && written
+                .columns
+                .get(&(&relation.name, name))
+                .and_then(|uid| written.left(On::Column(uid)))
+                != Some(text)
         {
             return Some("a replacement column lost its declared comment");
         }
@@ -859,6 +872,7 @@ pub(super) fn lost_comment(
 /// check's.
 pub(super) fn misaimed_comment(
     plan: &[PlannedChange],
+    written: &Written<'_>,
     tree: &BTreeSet<&Uid>,
 ) -> Option<&'static str> {
     // What the steps make, keyed as a comment is, with the name each gives a primary key.
@@ -900,11 +914,10 @@ pub(super) fn misaimed_comment(
             true
         }
     };
-    plan.iter()
-        .any(|p| {
-            matches!(&p.change, Change::TableProperty(TablePropertyChange::SetComment { target, .. })
-                if tree.contains(target.uid()) && !aimed(target))
-        })
+    written
+        .targets
+        .iter()
+        .any(|target| tree.contains(target.uid()) && !aimed(target))
         .then_some("a replacement table's comment names a part the plan does not make")
 }
 
@@ -1058,7 +1071,7 @@ pub(super) fn validate_saved(
             .chain(&copy.target_partitions)
             .map(|relation| &relation.uid)
             .collect();
-        if let Some(misaimed) = misaimed_comment(&plan.changes.changes, &tree) {
+        if let Some(misaimed) = misaimed_comment(&plan.changes.changes, &written, &tree) {
             return Err(misaimed.into());
         }
         for relation in std::iter::once(&copy.target).chain(&copy.target_partitions) {
@@ -1155,7 +1168,7 @@ mod tests {
         let referring = || CommentedConstraint::ForeignKey { name: "fk".into() };
         let refused = |build: &PlannedChange, written: PlannedChange| {
             let plan = [build.clone(), check.clone(), reference.clone(), written];
-            misaimed_comment(&plan, &tree).is_some()
+            misaimed_comment(&plan, &Written::of(&plan), &tree).is_some()
         };
 
         let named = own_key(Some("t_pk"));
@@ -1198,8 +1211,17 @@ mod tests {
         ] {
             assert!(refused(&named, written.clone()), "{written:?}");
         }
+        // A statement a later one supersedes still runs: either order of a wrong and a right
+        // name on the one key is refused.
+        let right = on(&tree_uid, &under, keyed(Some("t_pk")));
+        let wrong = on(&tree_uid, &under, keyed(Some("ck")));
+        for [first, second] in [[&right, &wrong], [&wrong, &right]] {
+            let plan = [named.clone(), first.clone(), second.clone()];
+            assert!(misaimed_comment(&plan, &Written::of(&plan), &tree).is_some());
+        }
         // No key is built at all.
-        assert!(misaimed_comment(&[on(&tree_uid, &under, keyed(None))], &tree).is_some());
+        let alone = [on(&tree_uid, &under, keyed(None))];
+        assert!(misaimed_comment(&alone, &Written::of(&alone), &tree).is_some());
         for written in [
             on(&uid("t_bbbbbb"), &standing, keyed(Some("ck"))),
             comment(CommentTarget::Table {

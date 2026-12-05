@@ -605,14 +605,19 @@ pub(super) fn moved_time_zone(
 }
 
 /// The informational line that ends a plan when the database holds comments no declaration
-/// manages (DEC-2729.1): a note, not a change.
+/// manages (DEC-2729.1): a note, not a change. A comment goes with its object, so one on a
+/// constraint or index the plan makes again is not kept, and the line says so (#3304).
 pub(super) fn undeclared_comments_note(count: usize) -> String {
     let (are, comments) = if count == 1 {
         ("is", "comment in the database")
     } else {
         ("are", "comments in the database")
     };
-    format!("{count} {comments} {are} not declared; pbps leaves them as they are.")
+    format!(
+        "{count} {comments} {are} not declared; pbps leaves them as they are, except one on an \
+         object a plan drops and makes again, which is not kept: declare it as a `description` \
+         to keep it."
+    )
 }
 
 /// The two sides of a drift comparison as the differ is given them, and what the differ
