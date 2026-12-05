@@ -110,6 +110,33 @@ fn column<'a>(side: Snapshot<'a>, uid: &Uid) -> Option<&'a Column> {
     table.columns.get(&address.name)
 }
 
+/// Whether a column's input keeps its type and collation through the plan.
+fn kept(before: Snapshot<'_>, after: Snapshot<'_>, uid: &Uid) -> bool {
+    column(before, uid)
+        .zip(column(after, uid))
+        .is_some_and(|(a, b)| a.ty == b.ty && a.collation == b.collation)
+}
+
+/// Whether the plan's new expression of `uid` reads an input the plan
+/// retypes. PostgreSQL refuses to retype a column a generated expression
+/// reads, so no executable order binds a new expression to an input's new
+/// shape, and DEC-1391.1 refuses such a plan by name at `plan --db`. Facts
+/// about this consumer, old or new, would refuse it earlier and in other
+/// words: binding it is an unnamed cycle, and releasing only its opening
+/// binding asks for an order the catalog passes forbid. Until one judge
+/// explains every refusal (#3350), the producer states nothing about it
+/// (DEC-2993.14).
+fn reads_a_retyped_input(
+    lex: Lexicon,
+    text: &str,
+    table: &Table,
+    owner: impl Fn(&ColumnName) -> Result<Option<Uid>, OwnerError>,
+    retyped: impl Fn(&Uid) -> bool,
+) -> Result<bool, OwnerError> {
+    Ok(proved_inputs(lex, text, table, owner)?
+        .is_some_and(|inputs| inputs.iter().any(|(_, input)| retyped(input))))
+}
+
 pub fn generated_opening(
     lex: Lexicon,
     operations: &[Operation],
@@ -131,6 +158,42 @@ pub fn generated_opening(
             }
         })
         .collect();
+    // The opening side sees the plan, not the declarations: an input is
+    // retyped when a step changes its type or collation, and a consumer's
+    // new expression is the text its expression step installs, read over
+    // the opening table. A miss here (a name the same plan also renames)
+    // keeps the opening read, which can only refuse a plan DEC-1391.1
+    // refuses anyway.
+    let retyped: BTreeSet<&Uid> = operations
+        .iter()
+        .filter_map(|op| {
+            let Change::Column(ColumnChange::AlterColumnType {
+                uid,
+                from,
+                to,
+                from_collation,
+                to_collation,
+                ..
+            }) = op.change()
+            else {
+                return None;
+            };
+            (from != to || from_collation != to_collation).then_some(uid)
+        })
+        .collect();
+    let mut silent = BTreeSet::new();
+    for op in operations {
+        if let Change::Column(ColumnChange::AlterColumnExpression { uid, to, .. }) = op.change()
+            && let Some((_, table)) = table_of(before, uid)
+            && let Some(name) = before.ids.columns.get(uid).map(|column| &column.table)
+        {
+            let owner =
+                |column: &ColumnName| own_uid(owners.column(&name.column(column), Spelling::Base));
+            if reads_a_retyped_input(lex, to, table, owner, |input| retyped.contains(input))? {
+                silent.insert(uid);
+            }
+        }
+    }
     let mut result = OpeningBindings::new();
     for name in tables {
         let Some(table) = before.schema.tables.get(name) else {
@@ -141,6 +204,7 @@ pub fn generated_opening(
         for (name, column) in &table.columns {
             if let Some(text) = expression(column)
                 && let Some(uid) = owner(name)?
+                && !silent.contains(&uid)
                 && let Some(inputs) = proved_inputs(lex, text, table, owner)?
             {
                 let consumer = definition(&uid, Incarnation::Base);
@@ -207,18 +271,9 @@ impl Install<'_> {
         let Some(inputs) = proved_inputs(self.lex, text, table, owner)? else {
             return Ok(());
         };
-        // An input the plan retypes cannot be read across the retype:
-        // PostgreSQL refuses to retype a column a generated expression reads,
-        // so no executable order binds a new expression to an input's new
-        // shape. Such a plan is refused at `plan --db` by name (DEC-1391.1);
-        // stating the binding would refuse it earlier, as a cycle that names
-        // no column. Until one judge explains every refusal, this producer
-        // leaves it alone (DEC-2993.14).
-        let opening = |uid: &Uid| {
-            column(self.before, uid)
-                .zip(column(self.after, uid))
-                .is_some_and(|(a, b)| a.ty == b.ty && a.collation == b.collation)
-        };
+        // See `reads_a_retyped_input`: this covers a consumer the step
+        // creates, whose inputs are read in the step's own spelling.
+        let opening = |uid: &Uid| kept(self.before, self.after, uid);
         let fresh = |uid: &Uid| column(self.before, uid).is_none();
         if !inputs.iter().all(|(_, uid)| opening(uid) || fresh(uid)) {
             return Ok(());
@@ -316,6 +371,16 @@ pub fn generated_effects(
             ..
         } = step
         {
+            let owner = |column: &ColumnName| {
+                own_uid(owners.column(&address.table.column(column), Spelling::Final))
+            };
+            if let Some((_, table)) = table_of(after, uid)
+                && reads_a_retyped_input(lex, to, table, owner, |input| {
+                    column(before, input).is_some() && !kept(before, after, input)
+                })?
+            {
+                return Ok(());
+            }
             if column(before, uid).and_then(expression).is_some() {
                 fx.lifetimes.push(Ends(definition(uid, Base)));
             }
