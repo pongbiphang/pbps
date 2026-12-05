@@ -3008,7 +3008,7 @@ recorded structure and declared reference data, not lost business rows (14.3).
 | `pbps plan` | Resolve identity ambiguities, update the identity files, and compare against a baseline to produce a change plan |
 | `pbps plan --base <file>` | Use a state snapshot file as the baseline instead (for environments without git) |
 | `pbps plan --check` | CI mode: fail only when intent is missing or the identity files are not what `plan` would write (6.2), never prompt, and never connect |
-| `pbps fmt` / `fmt --check` | Canonicalize the declaration format |
+| `pbps fmt [<path>...]` / `fmt --check [<path>...]` | Canonicalize the declaration format. With paths, write or judge only those declaration files; the whole project is still read (9.8). With none, every declaration file |
 | `pbps partitions extend <table> --every <step> --until <end> [--from <start>]` | Declare a PostgreSQL RANGE-partitioned table's next partitions in its file, from the last declared range to an end the user states; reads no clock and no database, writes no identity (see 4.3) |
 | `pbps rename` / `rename-table` / `rename-role` / `drop` / `drop-table` / `drop-role` / `drop-exclusion` / `move-rows` / `convert` | Record intent into the identity files |
 | `pbps ids migrate` | Move a project's identities from the single file `schema.ids.json` into the identity files, replace `ids_file` by `ids_dir` in `pbps.yml` and delete the old file (5.4). It checks that the files read back to the same mapping, stages nothing, and finishes the work if run again after an interruption |
@@ -4844,6 +4844,22 @@ warnings, leaves every source file unchanged, and returns `unanswerable`
 `fmt --check` remains read-only. Formatting is not a multi-file filesystem
 transaction: if a later write fails, the failure report names that file and
 retains notes for every completed rewrite and annotation removal.
+
+`fmt <path>...` and `fmt --check <path>...` restrict what is written and what is
+judged, never what is read: every declaration and the identity files are loaded
+as without paths, because a file's canonical text can depend on them, so a
+formatted file is byte for byte what a full run writes. A read or parse error in
+any declaration file fails the command, named or not. Findings, counts, the
+summary and exit `2` speak of the named files only, and a `fmt.not-canonical`
+remedy names the file, so that following it rewrites nothing else.
+
+A path is relative to the current directory. It names a declaration when it is
+the same file on disk as one of the `*.yml` and `*.yaml` files under the
+declarations directory, so two spellings are one file. Every other path is
+refused by name, all of them in one run, as `unanswerable` (exit `1`) with
+nothing written: `fmt.path-missing`, `fmt.path-outside` (not inside the
+declarations directory), `fmt.path-not-declaration`, `fmt.path-directory` (a
+directory is not a way to name the files in it) and `fmt.path-unreadable`.
 
 A pipeline that cannot tell 1 from 2 sends half of every alert to the wrong
 person. `status` is the deliberate exception and always exits 0: it is a report

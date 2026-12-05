@@ -21,6 +21,7 @@
 
 use std::path::Path;
 
+use pbps_model::escape::Escaped;
 use serde::Serialize;
 
 /// The version of *this envelope*, bumped when a consumer would have to change.
@@ -375,6 +376,26 @@ fn or_unanswerable_with<T>(
     }
 }
 
+/// A location's path as a person reads it.
+///
+/// It is a file name or an argument, so it is shown as other text from outside
+/// is (DEC-2032.1): a line break in it would start a line the tool never wrote.
+/// Only here; the JSON envelope keeps the path itself, which a consumer opens.
+///
+/// Where `\` separates directories, a path with nothing else to escape stays as
+/// it is, so that it can still be pasted and followed.
+fn shown_path(file: &str, backslash_separates: bool) -> String {
+    let mut judged = file.to_owned();
+    if backslash_separates {
+        judged.retain(|c| c != '\\');
+    }
+    if Escaped(&judged).to_string() == judged {
+        file.to_owned()
+    } else {
+        Escaped(file).to_string()
+    }
+}
+
 /// Renders the findings for a person.
 ///
 /// Deliberately plain: the rich span-annotated form belongs to the loader's own
@@ -385,10 +406,13 @@ pub fn human(findings: &[Finding]) -> String {
     let mut out = String::new();
     for f in findings {
         let where_ = match &f.location {
-            Some(l) => match l.line {
-                Some(line) => format!("{}:{line}: ", l.file),
-                None => format!("{}: ", l.file),
-            },
+            Some(l) => {
+                let file = shown_path(&l.file, cfg!(windows));
+                match l.line {
+                    Some(line) => format!("{file}:{line}: "),
+                    None => format!("{file}: "),
+                }
+            }
             None => String::new(),
         };
         let label = match f.severity {
@@ -449,6 +473,46 @@ mod tests {
             assert_eq!(json["findings"][0]["remedy"], remedy);
             assert_eq!(json["data"]["table"], format!("app.{part}"));
         }
+    }
+
+    #[test]
+    fn a_location_is_shown_inert_to_a_person_and_kept_as_it_is_in_json() {
+        for (file, shown) in [
+            (
+                "schema/a\nerror: forged\r\u{1b}[2J.yml",
+                r"schema/a\nerror: forged\r\u{1b}[2J.yml",
+            ),
+            ("schema/\u{202e}x.yml", r"schema/\u{202e}x.yml"),
+            // Negative: an ordinary path is not rewritten.
+            ("schema/名前 `x`.yml", "schema/名前 `x`.yml"),
+        ] {
+            for (line, at) in [(None, ""), (Some(7), ":7")] {
+                let finding = super::Finding::error("x.y", "m").at(file, line);
+                assert_eq!(
+                    super::human(std::slice::from_ref(&finding)),
+                    format!("  {shown}{at}: error: m\n")
+                );
+                let json = serde_json::to_value(&finding).unwrap();
+                assert_eq!(json["location"]["file"], file);
+            }
+        }
+    }
+
+    #[test]
+    fn a_separator_is_not_escaped_where_it_separates() {
+        let windows = r"C:\p\schema\a.yml";
+        assert_eq!(super::shown_path(windows, true), windows);
+        // Negative: elsewhere a backslash is a character of the name, and is
+        // doubled so that it is not read as an escape.
+        assert_eq!(
+            super::shown_path(r"schema/a\nb.yml", false),
+            r"schema/a\\nb.yml"
+        );
+        // Anything else to escape escapes the whole path, separators too.
+        assert_eq!(
+            super::shown_path("C:\\p\\a\u{202e}.yml", true),
+            r"C:\\p\\a\u{202e}.yml"
+        );
     }
 
     #[test]
