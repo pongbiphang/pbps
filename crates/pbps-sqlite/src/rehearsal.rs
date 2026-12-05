@@ -24,8 +24,10 @@
 //! gone, a default calling a function that does not exist, a trigger that names
 //! what is gone, a foreign key to a column that is no key. SQLite accepts them when they are declared and refuses
 //! them when they are used, so a plan that leaves one behind runs every statement
-//! and ends with a database that fails later. Asked before the plan and again
-//! after it on the copy, so only what the plan broke is the plan's.
+//! and ends with a database that fails later. A trigger `UPDATE OF` a column
+//! that is gone is accepted too and never fails: it stops firing for it. Asked
+//! before the plan and again after it on the copy, so only what the plan broke
+//! is the plan's.
 
 use std::time::Duration;
 
@@ -34,9 +36,9 @@ use pbps_db::sqlite::{Connection, Record};
 use pbps_model::escape::Escaped;
 use pbps_model::{Change, ChangeSet, ColumnChange, TableChange};
 
-use crate::lexis;
 use crate::pragma::{self, foreign_key_list, table_list, table_xinfo};
 use crate::state::{BUSY_WAIT, waiting};
+use crate::{catalog, ident, lexis};
 
 /// The most a copy may take, in bytes: 512 MiB. A larger database is refused, and
 /// the rehearsal is turned off by the operator, never skipped by the tool.
@@ -148,6 +150,8 @@ enum About {
     Column(String, String),
     /// Which write of a trigger's owner.
     Write(&'static str),
+    /// A trigger, by its name, which is one namespace for the database.
+    Trigger(String),
 }
 
 /// The names a plan changes, so that what failed before it under one name is
@@ -208,6 +212,7 @@ impl Renamed {
                 About::Column(table, column)
             }
             About::Write(kind) => About::Write(kind),
+            About::Trigger(name) => About::Trigger(name.clone()),
         }
     }
 }
@@ -220,6 +225,7 @@ impl About {
                 a.eq_ignore_ascii_case(b) && x.eq_ignore_ascii_case(y)
             }
             (About::Write(a), About::Write(b)) => a == b,
+            (About::Trigger(a), About::Trigger(b)) => a.eq_ignore_ascii_case(b),
             _ => false,
         }
     }
@@ -230,8 +236,9 @@ impl About {
 pub struct Resolution(Vec<Unresolved>);
 
 /// Selects from every view, evaluates every column default, compiles a write to
-/// everything that has a trigger and checks each table's foreign keys, on
-/// `scratch`. Nothing is written. An engine refusal is a finding, not an
+/// everything that has a trigger, reads each trigger's `UPDATE OF` list against
+/// the columns it is over and checks each table's foreign keys, on `scratch`.
+/// Nothing is written. An engine refusal is a finding, not an
 /// error: it is the thing being asked.
 ///
 /// What there is to ask of is read with the catalog's pragmas as statements
@@ -274,6 +281,7 @@ pub fn resolution(scratch: &Connection) -> Result<Resolution, DbError> {
         }
     }
     triggers(scratch, &broken_views, &mut found)?;
+    watched(scratch, &broken_views, &mut found)?;
     // Asked table by table: a key the engine cannot check (a parent column that
     // is no key) fails the whole pragma, and one answer for the database would
     // hide a second such table behind the first.
@@ -416,9 +424,109 @@ fn triggers(
     Ok(())
 }
 
+/// A name in a trigger's `UPDATE OF` list that what the trigger is on does not
+/// have. SQLite takes such a trigger and never fires it for that name, so no
+/// compile of a write says it (#3017). `validate` refuses one of a declared
+/// trigger on a table (#3158); a view's columns are not in the model, and are
+/// read here.
+///
+/// A stored text whose head cannot be read, and a view whose columns cannot be,
+/// are [`Detail::Unknown`]: neither is a trigger with no list.
+fn watched(
+    scratch: &Connection,
+    broken_views: &[String],
+    found: &mut Vec<Unresolved>,
+) -> Result<(), DbError> {
+    let triggers = scratch.query(
+        "SELECT name, tbl_name, sql FROM sqlite_schema WHERE type = 'trigger' ORDER BY name",
+        &[],
+    )?;
+    for trigger in &triggers {
+        let (name, owner) = (trigger.text(0)?, trigger.text(1)?);
+        let about = vec![
+            About::Table(owner.to_owned()),
+            About::Trigger(name.to_owned()),
+        ];
+        let unknown = || Unresolved {
+            what: "update list of trigger",
+            name: name.to_owned(),
+            about: about.clone(),
+            detail: Detail::Unknown,
+        };
+        let head = trigger
+            .optional_text(2)?
+            .and_then(|sql| catalog::text::trigger(name, sql).ok())
+            .and_then(|text| catalog::text::trigger_head(&text.definition));
+        let Some(head) = head else {
+            found.push(unknown());
+            continue;
+        };
+        if head.update_of.is_empty() {
+            continue;
+        }
+        if broken_views
+            .iter()
+            .any(|view| view.eq_ignore_ascii_case(owner))
+        {
+            found.push(unknown());
+            continue;
+        }
+        let mut held = rowid_names(scratch, owner)?
+            .0
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        for column in &pragma::columns(scratch, owner)? {
+            held.push(column.text(table_xinfo::NAME)?.to_owned());
+        }
+        for column in &head.update_of {
+            if held.iter().any(|held| ident::same(held, column)) {
+                continue;
+            }
+            let mut about = about.clone();
+            about.push(About::Column(owner.to_owned(), column.clone()));
+            found.push(Unresolved {
+                what: "update list of trigger",
+                name: name.to_owned(),
+                about,
+                detail: Detail::Failed(format!(
+                    "it is `UPDATE OF {column}` and `{owner}` has no such column, so SQLite \
+                     never fires it for that name"
+                )),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// The names SQLite gives the rowid of `owner` that no column of it takes, and
+/// whether a statement can read them as well as write them. A table's can be
+/// both. A view's can only be written: `SELECT rowid` fails there, and a
+/// trigger `UPDATE OF rowid` fires for the write. A `WITHOUT ROWID` table has
+/// none (measured).
+fn rowid_names(scratch: &Connection, owner: &str) -> Result<(Vec<&'static str>, bool), DbError> {
+    let (mut without, mut view) = (false, false);
+    for row in &pragma::table(scratch, owner)? {
+        without |= row.integer(table_list::WITHOUT_ROWID)? != 0;
+        view |= row.text(table_list::KIND)? == "view";
+    }
+    if without {
+        return Ok((Vec::new(), false));
+    }
+    let mut taken = Vec::new();
+    for column in &pragma::columns(scratch, owner)? {
+        taken.push(column.text(table_xinfo::NAME)?.to_owned());
+    }
+    let names = ["rowid", "_rowid_", "oid"]
+        .into_iter()
+        .filter(|alias| !taken.iter().any(|column| ident::same(column, alias)))
+        .collect();
+    Ok((names, !view))
+}
+
 /// One write of `kind` (`insert`, `delete` or `update`) to the table or view
 /// `owner`, as a statement that compiles the triggers it fires and runs none of
-/// them. `None` for an update of a relation with no column a statement can set,
+/// them. `None` for an update of a relation with no name a statement can set,
 /// and for any other `kind`. An update reads the relation's columns, which
 /// fails for a view that does not resolve.
 pub(crate) fn write(
@@ -436,6 +544,17 @@ pub(crate) fn write(
             for column in &visible_columns(scratch, owner)? {
                 let name = quote(column.text(table_xinfo::NAME)?);
                 sets.push(format!("{name} = {name}"));
+            }
+            // And the rowid under each of its names: `UPDATE OF` fires for the
+            // name it lists and not for another name of the same value, nor for
+            // the column that is the rowid (measured, #3019). Written bare,
+            // since a quoted name that resolves to nothing is read as a string.
+            // A view's can only be written, so it is given a constant. Run, that
+            // is a datatype mismatch; this is compiled and never run.
+            let (aliases, readable) = rowid_names(scratch, owner)?;
+            for alias in aliases {
+                let value = if readable { alias } else { "NULL" };
+                sets.push(format!("{alias} = {value}"));
             }
             (!sets.is_empty()).then(|| format!("EXPLAIN UPDATE {target} SET {}", sets.join(", ")))
         }
@@ -631,6 +750,11 @@ impl Resolution {
             match (&item.detail, earlier.map(|b| &b.detail)) {
                 (Detail::Failed(_), Some(Detail::Failed(_))) => {}
                 (Detail::Failed(now), _) => lines.push(match item.what {
+                    "update list of trigger" => format!(
+                        "the trigger `{}` does not fire for all it lists after the plan: {}",
+                        Escaped(&item.name),
+                        Escaped(now)
+                    ),
                     "view" => format!(
                         "the view `{}` cannot be selected from after the plan: {}",
                         Escaped(&item.name),

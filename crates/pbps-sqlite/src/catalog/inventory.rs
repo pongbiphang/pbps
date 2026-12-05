@@ -456,22 +456,33 @@ pub fn catalog_facts(
                 .keys()
                 .any(|ix| ident::same(ix.raw(), &e.name))
         }),
-        EntryKind::Trigger => false,
+        // By name alone. The differ skips an occupant whose name the baseline
+        // holds, so a table asked here would not be kept to (DEC-3093.8).
+        EntryKind::Trigger => declares_trigger(base.schema, &e.name),
     };
     let mut occupants: Vec<Occupant> = inventory
         .entries
         .iter()
-        .filter(|e| !matches!(e.kind, EntryKind::Trigger) && !is_managed(e))
-        .map(|e| Occupant {
-            slot: SlotKey {
-                namespace: Namespace::Relations(crate::validate::SCHEMA.to_owned()),
-                name: e.name.clone(),
-            },
-            kind: e.kind.as_str().to_owned(),
-            owner: matches!(e.kind, EntryKind::Index)
-                .then(|| base_table(&e.table).cloned())
-                .flatten(),
-            column: None,
+        .filter(|e| !is_managed(e))
+        .map(|e| {
+            let main = crate::validate::SCHEMA.to_owned();
+            Occupant {
+                slot: SlotKey {
+                    // Triggers have a namespace of their own (DEC-3093.8).
+                    namespace: match e.kind {
+                        EntryKind::Trigger => Namespace::Triggers(main),
+                        EntryKind::Table | EntryKind::View | EntryKind::Index => {
+                            Namespace::Relations(main)
+                        }
+                    },
+                    name: e.name.clone(),
+                },
+                kind: e.kind.as_str().to_owned(),
+                owner: matches!(e.kind, EntryKind::Index | EntryKind::Trigger)
+                    .then(|| base_table(&e.table).cloned())
+                    .flatten(),
+                column: None,
+            }
         })
         .collect();
     for (table_name, cols) in &inventory.columns {
@@ -524,10 +535,15 @@ pub fn catalog_facts(
     }
     let mut groups: BTreeMap<(Namespace, String), Vec<SlotKey>> = BTreeMap::new();
     for slot in &compared {
-        let ns = if let Namespace::Relations(s) = &slot.namespace {
-            Namespace::Relations(ident::fold(s).into_owned())
-        } else {
-            slot.namespace.clone()
+        let ns = match &slot.namespace {
+            Namespace::Relations(s) => Namespace::Relations(ident::fold(s).into_owned()),
+            Namespace::Triggers(s) => Namespace::Triggers(ident::fold(s).into_owned()),
+            other @ (Namespace::Types(_)
+            | Namespace::Routines(_)
+            | Namespace::Table(..)
+            | Namespace::Roles
+            | Namespace::Extensions
+            | Namespace::Search(..)) => other.clone(),
         };
         groups
             .entry((ns, ident::fold(&slot.name).into_owned()))
@@ -602,6 +618,21 @@ pub fn verify_names(
                 || fallback.to_owned(),
                 |e| format!("{} `main.{}`", e.label(), Escaped(&e.name)),
             ),
+        Namespace::Triggers(_) => inventory
+            .entries
+            .iter()
+            .find(|e| matches!(e.kind, EntryKind::Trigger) && ident::same(&e.name, &slot.name))
+            .map_or_else(
+                || fallback.to_owned(),
+                |e| {
+                    format!(
+                        "{} `main.{}` on `main.{}`",
+                        e.label(),
+                        Escaped(&e.name),
+                        Escaped(&e.table)
+                    )
+                },
+            ),
         Namespace::Table(ObjectKey::Table(rec), TableSpace::Columns) => base
             .ids
             .tables
@@ -658,7 +689,8 @@ pub fn verify_names(
     }
     Err(format!(
         "SQLite target `{}` already holds {} name(s) this plan claims (tables, views and \
-         indexes share one ASCII case-insensitive namespace, and columns are unique per table):\n  \
+         indexes share one ASCII case-insensitive namespace, triggers another, and columns are \
+         unique per table):\n  \
          {}\nRename the declaration, drop or rename the existing object in the database, or \
          adopt a readable object with `pbps baseline --reason ...`.",
         Escaped(label),

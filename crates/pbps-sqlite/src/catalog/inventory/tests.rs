@@ -2900,3 +2900,291 @@ fn a_carried_foreign_key_is_labelled_as_the_catalog_spells_it() {
         "foreign key `fk_1` on table `main.child`"
     );
 }
+
+/// Tables `t` and `u`, view `v`, and the declared triggers, as `(name, on)`.
+fn with_triggers(declared: &[(&str, &str)]) -> Schema {
+    let mut schema = Schema::default();
+    for table in ["t", "u"] {
+        schema
+            .tables
+            .insert(TableName::new("main", table), plain_table(&["a"]));
+    }
+    schema.modules.insert(
+        ModuleId::Named(TableName::new("main", "v")),
+        a_module(ModuleKind::View, "SELECT a FROM t"),
+    );
+    for (name, on) in declared {
+        schema.modules.insert(trigger_id(name, on), a_trigger(on));
+    }
+    schema
+}
+
+fn a_module(kind: ModuleKind, definition: &str) -> Module {
+    Module {
+        kind,
+        description: None,
+        definition: definition.into(),
+        options: Default::default(),
+    }
+}
+
+fn a_trigger(on: &str) -> Module {
+    let timing = if on == "v" { "INSTEAD OF" } else { "AFTER" };
+    a_module(
+        ModuleKind::Trigger,
+        &format!("{timing} INSERT ON {on} BEGIN SELECT 1; END"),
+    )
+}
+
+fn trigger_id(name: &str, on: &str) -> ModuleId {
+    ModuleId::Trigger {
+        on: TableName::new("main", on),
+        name: name.into(),
+    }
+}
+
+fn creates(name: &str, on: &str) -> Change {
+    Change::Module(ModuleChange::CreateModule {
+        id: trigger_id(name, on),
+        module: Box::new(a_trigger(on)),
+    })
+}
+
+fn drops(name: &str, on: &str) -> Change {
+    Change::Module(ModuleChange::DropModule {
+        id: trigger_id(name, on),
+        kind: ModuleKind::Trigger,
+    })
+}
+
+fn identity_of(tables: &[&str]) -> IdsFile {
+    let mut ids = IdsFile::default();
+    for table in tables {
+        let name = TableName::new("main", *table);
+        ids.tables
+            .insert(uid(UidKind::Table, &format!("main.{table}")), name.clone());
+        ids.columns.insert(
+            uid(UidKind::Column, &format!("main.{table}.a")),
+            name.column("a"),
+        );
+    }
+    ids
+}
+
+/// The names check of `changes`, planned from the declarations of `base`,
+/// against a file that holds `t`, `u`, `v` and `triggers`.
+fn names_check(
+    triggers: &str,
+    base: &[(&str, &str)],
+    desired: &Schema,
+    changes: Vec<Change>,
+) -> Result<(), String> {
+    let mut db = Fresh::file();
+    let c = db.connection();
+    c.execute_batch(&format!(
+        "CREATE TABLE t(a integer); CREATE TABLE u(a integer); \
+         CREATE VIEW v AS SELECT a FROM t; {triggers}"
+    ))
+    .expect("the file");
+    let inventory = read(c, &[]).expect("read");
+    let base = with_triggers(base);
+    let base_ids = identity_of(&["t", "u"]);
+    let desired_ids = identity_of(&["t", "u", "TR"]);
+    let changes = ChangeSet {
+        changes: changes.into_iter().map(PlannedChange::new).collect(),
+    };
+    let dialect = Sqlite::default();
+    let from = pbps_diff::Side {
+        schema: &base,
+        ids: &base_ids,
+    };
+    let to = pbps_diff::Side {
+        schema: desired,
+        ids: &desired_ids,
+    };
+    let facts = catalog_facts(&inventory, &changes, from, to, &dialect)?;
+    verify_names(&inventory, &changes, from, to, &dialect, &facts, "test.db")
+}
+
+fn on(table: &str) -> String {
+    let timing = if table.eq_ignore_ascii_case("v") {
+        "INSTEAD OF"
+    } else {
+        "AFTER"
+    };
+    format!("{timing} INSERT ON {table} BEGIN SELECT 1; END")
+}
+
+/// SQLite keeps one namespace for all trigger names, so an undeclared trigger
+/// holds its name against a trigger on any table or view (#3062).
+#[test]
+fn a_trigger_name_an_unmanaged_trigger_holds_is_refused_whatever_its_case_or_table() {
+    for held_on in ["t", "u", "v"] {
+        for made_on in ["t", "v"] {
+            let catalog = format!("CREATE TRIGGER tr {}", on(held_on));
+            let desired = with_triggers(&[("TR", made_on)]);
+            let said = names_check(&catalog, &[], &desired, vec![creates("TR", made_on)])
+                .expect_err("the name is held");
+            assert!(
+                said.contains("SQLite")
+                    && said.contains(&format!(
+                        "`TR`: SQLite already has trigger `main.tr` on `main.{held_on}`"
+                    )),
+                "{held_on}, {made_on}: {said}"
+            );
+            // What the refusal stands for.
+            let mut db = Fresh::memory();
+            let c = db.connection();
+            c.execute_batch(&format!(
+                "CREATE TABLE t(a); CREATE TABLE u(a); CREATE VIEW v AS SELECT a FROM t; {catalog}"
+            ))
+            .expect("the file");
+            assert!(
+                c.execute_batch(&format!("CREATE TRIGGER TR {}", on(made_on)))
+                    .is_err()
+            );
+        }
+    }
+}
+
+#[test]
+fn a_table_may_take_an_unmanaged_triggers_name() {
+    let mut desired = with_triggers(&[]);
+    let name = TableName::new("main", "TR");
+    desired.tables.insert(name.clone(), plain_table(&["a"]));
+    let create = Change::Table(TableChange::CreateTable {
+        uid: uid(UidKind::Table, "main.TR"),
+        name,
+        table: Box::new(plain_table(&["a"])),
+        beside_default: None,
+        moves_at_most: None,
+    });
+    names_check(
+        &format!("CREATE TRIGGER tr {}", on("u")),
+        &[],
+        &desired,
+        vec![create],
+    )
+    .expect("a trigger is not in the tables' namespace");
+}
+
+/// The row of a declared trigger is that declaration, in any case, so a plan
+/// that makes it again meets no holder but itself.
+#[test]
+fn an_edit_of_a_managed_trigger_does_not_collide_with_its_own_row() {
+    for table in ["t", "v"] {
+        let catalog = format!("CREATE TRIGGER G {}", on(&table.to_ascii_uppercase()));
+        let desired = with_triggers(&[("g", table)]);
+        for changes in [
+            vec![drops("g", table), creates("g", table)],
+            vec![Change::Module(ModuleChange::AlterModule {
+                id: trigger_id("g", table),
+                module: Box::new(a_trigger(table)),
+            })],
+        ] {
+            names_check(&catalog, &[("g", table)], &desired, changes).expect("its own name");
+        }
+    }
+}
+
+#[test]
+fn a_managed_trigger_name_moves_between_tables_views_and_cases() {
+    for (from, to, name) in [
+        ("u", "t", "TR"),
+        ("u", "v", "TR"),
+        ("v", "t", "tr"),
+        ("t", "t", "TR"),
+        ("v", "v", "TR"),
+    ] {
+        names_check(
+            &format!("CREATE TRIGGER tr {}", on(from)),
+            &[("tr", from)],
+            &with_triggers(&[(name, to)]),
+            vec![drops("tr", from), creates(name, to)],
+        )
+        .unwrap_or_else(|said| panic!("{from} to {to} as {name}: {said}"));
+    }
+    // Negative: made before the holder is dropped.
+    for (from, to) in [("u", "t"), ("v", "t"), ("u", "v")] {
+        let said = names_check(
+            &format!("CREATE TRIGGER tr {}", on(from)),
+            &[("tr", from)],
+            &with_triggers(&[("TR", to)]),
+            vec![creates("TR", to), drops("tr", from)],
+        )
+        .expect_err("still held");
+        assert!(said.to_ascii_lowercase().contains("`tr`"), "{said}");
+    }
+}
+
+/// The model scopes a trigger by the table it is on and so gives one on a view
+/// no address. Where trigger names are database-wide none is needed, and the
+/// name is claimed, released and held at the baseline (DEC-3093.8).
+#[test]
+fn a_trigger_on_a_view_takes_a_name_only_where_trigger_names_are_database_wide() {
+    let base = with_triggers(&[("g", "v"), ("h", "t")]);
+    let ids = identity_of(&["t", "u"]);
+    let changes = [creates("n", "v"), drops("g", "v"), creates("m", "t")];
+    let changes: Vec<PlannedChange> = changes.into_iter().map(PlannedChange::new).collect();
+    let names = PlanNames::of(&changes, &ids).expect("names");
+    let owners = PlanOwners::new(names, &ids, &ids);
+    let ops = Operations::of_plan(&changes, ModuleEdits::Rebuilt);
+    let before = Snapshot {
+        schema: &base,
+        ids: &ids,
+    };
+    let database_wide = Sqlite::default();
+    let slots_of = |dialect: &dyn pbps_dialect::Dialect, named: &[pbps_model::operation::Named]| {
+        named
+            .iter()
+            .filter(|n| n.address.kind == NameKind::Module(ModuleKind::Trigger))
+            .flat_map(|n| slots(dialect, &n.address))
+            .map(|slot| {
+                (
+                    matches!(slot.namespace, Namespace::Triggers(_)),
+                    matches!(slot.namespace, Namespace::Table(_, TableSpace::Triggers)),
+                    slot.name,
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let wide = |name: &str| (true, false, name.to_owned());
+    let elsewhere = |name: &str| (false, false, name.to_owned());
+    for (dialect, claimed_on_view, released_on_view, claimed_on_table, held) in [
+        (
+            &database_wide as &dyn pbps_dialect::Dialect,
+            vec![wide("n")],
+            vec![wide("g")],
+            vec![wide("m")],
+            vec![wide("h"), wide("g")],
+        ),
+        // Where trigger names are not database-wide, a view's trigger takes
+        // none, as before.
+        (
+            &pbps_dialect::MinimalDialect,
+            vec![],
+            vec![],
+            vec![elsewhere("m")],
+            vec![elsewhere("h")],
+        ),
+    ] {
+        let of = |at: usize| {
+            pbps_dialect::slots::names(
+                dialect,
+                &ops.as_slice()[at],
+                &owners,
+                before,
+                ops.as_slice(),
+            )
+            .expect("names")
+        };
+        assert_eq!(slots_of(dialect, &of(0).claims), claimed_on_view);
+        assert_eq!(slots_of(dialect, &of(1).releases), released_on_view);
+        assert_eq!(slots_of(dialect, &of(2).claims), claimed_on_table);
+        let baseline =
+            pbps_dialect::slots::baseline_names(dialect, &owners, before).expect("baseline");
+        let mut found = slots_of(dialect, &baseline);
+        found.sort_by(|a, b| b.2.cmp(&a.2));
+        assert_eq!(found, held);
+    }
+}

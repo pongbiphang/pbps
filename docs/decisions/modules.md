@@ -2621,6 +2621,8 @@ Rejected:
 
 Pinned by `a_trigger_is_created_dropped_and_edited_on_the_engine_and_reads_back_as_declared`, `a_trigger_drop_is_destructive_and_a_restated_one_is_not`, `a_dialect_that_does_not_restate_triggers_keeps_a_remade_triggers_drop_destructive`, `a_created_triggers_line_says_it_runs_on_writes_and_no_other_line_does`, `a_staged_run_refuses_a_trigger_made_again_under_another_identity`, `a_trigger_is_edited_dropped_and_created_through_the_gate` and `a_trigger_name_nobody_declares_but_the_file_holds_is_refused_by_the_rehearsal_and_else_at_apply`.
 
+*Amended by [DEC-3093.8](#dec-3093-8): the names check now compares a name an undeclared trigger holds, and the last test named here is replaced by `a_trigger_name_nobody_declares_but_the_file_holds_is_refused_before_a_plan_is_written`.*
+
 <a id="dec-3093-5"></a>
 
 **DEC-3093.5. A trigger is made again around a change where a measurement shows the engine drops it, rewrites it or refuses the change over its old text; only for a refusal is an unedited one naming what the plan drops for good left standing (#3093).** The differ's schema-bound teardown holds the rules, and the create that follows states the declared text. The order among the module classes is the one every engine has: a trigger is created after its table and after the views it is on or names, and dropped before them.
@@ -2710,6 +2712,8 @@ Rejected:
 - A new switch on `Connection` for double-quoted strings. `prepare_authorized` already turns them off for the one compile.
 
 Pinned by `a_kept_trigger_naming_what_the_result_lacks_is_refused_naming_both`, `a_drop_beside_a_kept_trigger_that_only_spells_the_name_applies`, `a_column_read_bare_and_dropped_is_refused_whatever_word_it_spells`, `a_trigger_reading_what_the_model_does_not_hold_is_not_refused_by_the_differ`, `a_refusal_that_names_nothing_removed_is_not_the_differs`, `only_a_kept_trigger_is_asked_about_what_a_plan_removes`, `a_refusal_the_trigger_had_before_the_plan_is_not_the_plans`, `an_update_of_column_the_target_loses_is_refused_though_the_engine_says_nothing`, `a_default_a_check_or_a_foreign_key_neither_hides_nor_fakes_a_stale_name`, `every_way_the_engine_names_what_is_gone_is_read`, `a_name_read_only_in_an_order_by_is_refused_by_the_schema_check`, `a_bare_stale_name_is_found_behind_a_quoted_string_beside_a_broken_view`, `a_kept_trigger_reading_a_view_the_plan_breaks_is_refused`, `what_one_answer_cannot_say_stays_as_recorded`, `a_refusal_names_a_removal_only_in_the_engines_own_words`, `a_refusal_is_laid_to_the_removal_it_qualifies`, `a_failure_that_is_not_about_the_text_is_an_error_and_not_nothing_stale`, `the_schema_check_says_what_it_found_of_the_trigger`, `a_dialect_that_cannot_answer_about_stale_names_refuses_the_plan`, `a_trigger_of_the_rowid_is_asked_with_an_update_that_fires_it` and `a_connected_plan_that_turns_a_triggers_quoted_name_into_a_string_is_refused`.
+
+*Amended by [DEC-3093.9](#dec-3093-9): the shared builder also writes the rowid's names.*
 
 Some tests that DEC-3093.5 and DEC-3093.6 name are replaced:
 
@@ -2854,3 +2858,53 @@ Pinned by `an_expansion_keeps_what_a_sorted_list_would_and_holds_no_more_than_it
 - **The opener as a gap's end.** When the remover that opens a gap also makes the object again, it was offered as the gap's end. The builder then dropped both of the gap's edges. The replay still refuses a step that runs while the object is present, so no wrong order was accepted, but a settlement was spent. The step that currently opens the gap is no longer offered as its end; once another remover opens it, that step may end it.
 
 Pinned by `a_candidate_that_did_not_settle_is_offered_no_reader_choice` and `the_step_that_opens_a_gap_is_never_offered_as_its_end`.
+
+<a id="dec-3093-8"></a>
+
+**DEC-3093.8. Where trigger names are database-wide, a plan's name slots keep them in one namespace, and triggers nobody declares occupy it (#3093, #3062).** SQLite refuses `CREATE TRIGGER` for a name any trigger of the database holds, ASCII case ignored, while a table may take that name (measured). A name slot kept per table never contests a claim on another table, so an undeclared holder was found by the rehearsal in the engine's words, and with `--no-rehearse` by the apply.
+
+- `Namespace::Triggers(schema)` is used only where `Dialect::trigger_names_are_database_wide` says so, which is SQLite alone. Every other engine keeps a trigger's name per table.
+- The model gives a trigger on a view no address, since it scopes a trigger by a table of the identity file. Where names are database-wide none is needed, so `pbps_dialect::slots` adds the claim, the release and the baseline name there, and only there. Without them a declared view trigger would claim nothing, and its own catalog row would stand against every other plan of its name. `pbps-model` is unchanged.
+- A catalog trigger is a declared one when the baseline declares a trigger of its name, whatever it is on. The differ skips an occupant whose slot the baseline holds, so a rule that also asked the table would not be kept to. A declared trigger moved to another table outside the tool is drift, which `plan` refuses before this check (measured). Which table such a row belongs to is #3168's question.
+- A trigger made after the plan is still the apply's to refuse.
+
+Rejected:
+
+- Keeping triggers among tables, views and indexes. A table may take a trigger's name.
+- A per-table slot with undeclared occupants. It never contests a claim on another table.
+
+Pinned by `a_trigger_name_an_unmanaged_trigger_holds_is_refused_whatever_its_case_or_table`, `a_table_may_take_an_unmanaged_triggers_name`, `an_edit_of_a_managed_trigger_does_not_collide_with_its_own_row`, `a_managed_trigger_name_moves_between_tables_views_and_cases`, `a_trigger_on_a_view_takes_a_name_only_where_trigger_names_are_database_wide` and `a_trigger_name_nobody_declares_but_the_file_holds_is_refused_before_a_plan_is_written`.
+
+<a id="dec-3093-9"></a>
+
+**DEC-3093.9. The rehearsal's update writes the rowid under each of its names, on a table and on a view (#3093, #3019, #3188).** This narrows [DEC-3171.1](#dec-3171-1) on what the shared builder sets. A trigger the update does not fire is never compiled, so a new or edited trigger `UPDATE OF rowid` that names nothing there applied, and the next write failed. Measured:
+
+- `UPDATE OF` fires for the name it lists only. Setting `rowid` fires `OF rowid` and `OF "ROWID"`, not `OF _rowid_` or `OF oid`, and setting the `INTEGER PRIMARY KEY` column fires none of them. One `UPDATE` may set the columns and all three names.
+- A column that takes one of the names is that column; the other names are still the rowid's.
+- A `WITHOUT ROWID` table has none (`no such column: rowid`).
+- A view's rowid cannot be read (`SELECT rowid FROM v` fails) and can be written: `UPDATE v SET rowid = 1` fires `INSTEAD OF UPDATE OF rowid`.
+
+So a table's update sets each name no column takes to itself, and a view's sets it to `NULL`. Run, the view's statement is a datatype mismatch; it is compiled with `EXPLAIN` and never run. This also ends a false finding, that a view whose only update trigger lists a rowid name `cannot modify` because it is a view. A trigger the differ asks with an update of its own list (DEC-3171.1) is asked as before.
+
+Rejected:
+
+- Setting only the first name no column takes. It never fires a trigger that lists another.
+- Leaving a view's names unset. The body of a view trigger `OF` one of them would go uncompiled.
+
+Pinned by `a_trigger_of_any_rowid_name_is_compiled_by_the_update_probe`, `a_new_trigger_of_the_rowid_naming_what_is_not_there_is_a_finding`, `a_view_trigger_of_a_rowid_name_fires_and_is_compiled_by_the_update_probe`, `a_view_of_any_shape_compiles_its_update_probe`, `a_without_rowid_table_compiles_its_probe_and_reports_nothing` and `a_declared_column_of_a_rowid_name_is_not_set_as_the_alias`.
+
+<a id="dec-3093-10"></a>
+
+**DEC-3093.10. A trigger `UPDATE OF` a name that what it is on does not have is a finding of the rehearsal (#3093, #3017).** SQLite keeps such a trigger, creates it without a word and never fires it for that name, so no compile of a write says it. `validate` refuses one of a declared trigger on a table (DEC-3093.7) but has no view's columns: a view edit that renamed a listed column applied, and the next update of the view failed.
+
+- The resolution reads the list of each stored trigger with the parsers the reader and `validate` use, and asks the columns of its table or view. The rowid's names count as DEC-3093.9 has them: present on a table and on a view where no column takes them, absent on a `WITHOUT ROWID` table.
+- As every finding of the resolution, only one new after the plan refuses it, under the names the plan renames. One that was there before is a note. A finding is known by its trigger, so one that was inert excuses no other.
+- A head that cannot be read, and a view that does not resolve, make the list unknown, which is neither clean nor new once it can be read.
+- The limit: with `--no-rehearse`, and in a plan made offline, no view's list is read this way. What DEC-3171.1 refuses of a kept trigger stands.
+- With DEC-3093.8 and DEC-3093.9 this closes the gaps the support table named for SQLite triggers, so `trigger:` is `managed` there.
+
+Rejected:
+
+- Holding the check to views. The one loop answers for a table too, and a table trigger nobody declares is not `validate`'s.
+
+Pinned by `a_view_trigger_left_watching_a_column_the_view_lost_is_a_finding`, `a_rowid_name_watched_on_a_without_rowid_table_is_a_finding`, `a_watched_name_that_is_there_and_a_trigger_with_no_list_are_not_findings`, `a_trigger_inert_before_the_plan_is_not_charged_to_it`, `the_list_of_a_trigger_on_a_broken_view_is_not_read_as_clean`, `the_resolution_reports_a_trigger_made_again_with_a_stale_name` and `a_view_edit_that_leaves_a_trigger_watching_a_lost_column_is_refused`.
