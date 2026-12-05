@@ -540,4 +540,118 @@ mod lifetime_tests {
             pbps_diff::order::verify(ops.as_slice(), &facts, &baseline, &Default::default());
         assert!(violations.is_empty(), "{violations:?}");
     }
+
+    /// The facts and the opening read for one step that changes `app.t.g`
+    /// from `from` to `to`, where `a` is a plain column.
+    fn expression_change(
+        from: &str,
+        to: &str,
+    ) -> (
+        Vec<Lifetime>,
+        pbps_model::operation::OpeningBindings,
+        pbps_model::operation::Version,
+    ) {
+        let name: TableName = "app.t".parse().unwrap();
+        let input: Uid = "c_aaaaaa".parse().unwrap();
+        let generated: Uid = "c_aaaaab".parse().unwrap();
+        let table = |text: &str| {
+            let mut table = Table::default();
+            let plain = Column::new("integer".parse().unwrap());
+            table.columns.insert("a".into(), plain.clone());
+            table.columns.insert(
+                "g".into(),
+                Column {
+                    value_source: ValueSource::Generated(Generated {
+                        expression: text.into(),
+                        stored: true,
+                    }),
+                    ..plain
+                },
+            );
+            table
+        };
+        let mut ids = IdsFile::default();
+        ids.tables.insert("t_aaaaaa".parse().unwrap(), name.clone());
+        ids.columns.insert(input, name.column("a"));
+        ids.columns.insert(generated.clone(), name.column("g"));
+        let (mut old, mut new) = (Schema::default(), Schema::default());
+        old.tables.insert(name.clone(), table(from));
+        new.tables.insert(name.clone(), table(to));
+        let steps = vec![PlannedChange::new(Change::Column(
+            ColumnChange::AlterColumnExpression {
+                uid: generated.clone(),
+                column: name.column("g"),
+                from: from.into(),
+                to: to.into(),
+            },
+        ))];
+        let ops = Operations::of_plan(&steps, ModuleEdits::Rebuilt);
+        let before = Snapshot {
+            schema: &old,
+            ids: &ids,
+        };
+        let after = Snapshot {
+            schema: &new,
+            ids: &ids,
+        };
+        let owners = PlanOwners::new(PlanNames::of(&steps, &ids).unwrap(), before.ids, after.ids);
+        let pg = crate::Postgres::new();
+        let op = &ops.as_slice()[0];
+        let engine = pg
+            .engine_effects(op, &owners, before, after, None, &Default::default())
+            .unwrap();
+        let opening = pg
+            .opening_bindings(ops.as_slice(), before, &owners, None)
+            .unwrap();
+        let opening_definition = pbps_model::operation::Version {
+            object: expression_key(&generated),
+            facet: pbps_model::operation::Facet::Definition,
+            incarnation: Incarnation::Base,
+        };
+        (engine.lifetimes, opening, opening_definition)
+    }
+
+    #[test]
+    fn a_proved_expression_change_rebinds_its_input_and_the_opening_read_names_it() {
+        let (facts, opening, definition) = expression_change("a + 1", "(a * 2)");
+        assert!(
+            facts.contains(&Lifetime::Ends(definition.clone())),
+            "{facts:?}"
+        );
+        let binds: Vec<_> = facts
+            .iter()
+            .filter_map(|fact| match fact {
+                Lifetime::Binds(binding) => Some(binding),
+                Lifetime::Starts(_)
+                | Lifetime::Ends(_)
+                | Lifetime::Needs(_)
+                | Lifetime::Unbinds(_) => None,
+            })
+            .collect();
+        assert_eq!(binds.len(), 1, "{facts:?}");
+        assert_eq!(binds[0].consumer.incarnation, Incarnation::Final);
+        // The opening definition reads the same column, so it is observed
+        // with one binding.
+        let read = opening.get(&definition).cloned();
+        assert!(
+            matches!(&read, Some(Ok(pbps_model::operation::BindingRead::Observed(b))) if b.len() == 1),
+            "{read:?}"
+        );
+    }
+
+    #[test]
+    fn an_expression_the_producer_cannot_prove_states_no_binding_and_is_not_read() {
+        // A call, a cast or a qualified name keeps its inputs to the existing
+        // reader: no binding is stated, and the opening read leaves the
+        // consumer out rather than calling it unread, so nothing is refused
+        // for it (#2993 PR 1b).
+        for (from, to) in [("abs(a)", "abs(a) + 1"), ("a::bigint", "a + 1.5")] {
+            let (facts, opening, definition) = expression_change(from, to);
+            assert!(
+                !facts.iter().any(|fact| matches!(fact, Lifetime::Binds(_))),
+                "{from} -> {to}: {facts:?}"
+            );
+            assert!(!opening.contains_key(&definition), "{from}: {opening:?}");
+        }
+    }
 }
