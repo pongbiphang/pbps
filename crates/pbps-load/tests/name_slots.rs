@@ -975,6 +975,62 @@ depends_on:
     }
 }
 
+/// The least a caller of the public walk can write: one answer per kind of
+/// name, and nothing about what happens to two entries that meet.
+struct Renaming(&'static str, &'static str);
+
+impl name_slots::Follow for Renaming {
+    fn table(&mut self, _: name_slots::Slot<'_>, _: &TableName) -> Option<TableName> {
+        None
+    }
+    fn column(
+        &mut self,
+        _: name_slots::Slot<'_>,
+        _: &TableName,
+        name: &ColumnName,
+    ) -> Option<ColumnName> {
+        (name.raw() == self.0).then(|| self.1.into())
+    }
+    fn role(&mut self, _: name_slots::Slot<'_>, _: &RoleName) -> Option<RoleName> {
+        None
+    }
+}
+
+#[test]
+fn a_declared_value_is_kept_whatever_the_caller_answers() {
+    let rows = "\
+table: app.t
+columns:
+  id: {type: int, nullable: false}
+  label: {type: int}
+primary_key: [id]
+data:
+  mode: ensure
+  rows:
+    '1': {code: 1, label: 2}
+";
+    let mut loaded = load(&[("t.yml", rows)]);
+    let before = loaded.schema.clone();
+    name_slots::project_slots(
+        &mut loaded.schema,
+        &mut [],
+        true,
+        &mut Renaming("code", "label"),
+    );
+    assert_eq!(loaded.schema.tables, before.tables);
+
+    // A partition's column overrides, which a plan's carry does join.
+    let mut loaded = load(&[("ev.yml", EV)]);
+    let of = loaded.schema.tables.get_mut(&table("app.ev_a")).unwrap();
+    let columns = &mut of.partition_of.as_mut().unwrap().columns;
+    let own = columns[&ColumnName::from("u")].clone();
+    columns.insert("v".into(), own);
+    let before = columns.clone();
+    name_slots::project_slots(&mut loaded.schema, &mut [], true, &mut Renaming("u", "v"));
+    let child = &loaded.schema.tables[&table("app.ev_a")];
+    assert_eq!(child.partition_of.as_ref().unwrap().columns, before);
+}
+
 #[test]
 fn sql_text_and_constraint_names_are_byte_for_byte_the_same() {
     let mut loaded = project();

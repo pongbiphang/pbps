@@ -137,12 +137,6 @@ pub trait Follow {
 
     fn role(&mut self, at: Slot<'_>, name: &RoleName) -> Option<RoleName>;
 
-    /// Whether two entries keyed by column may become one. A plan's carry says
-    /// yes: there the plan is dropping one of the two columns.
-    fn joins(&self) -> bool {
-        true
-    }
-
     /// The answers from here to [`Follow::release`] belong to one map entry,
     /// which may yet be left as written.
     fn hold(&mut self) {}
@@ -162,9 +156,10 @@ pub trait Follow {
 pub(crate) enum Set {
     /// Only what the engine itself carries through `ALTER ... RENAME`. A diff
     /// reads the old side through the plan's renames with this set; anything
-    /// more would hide a change the engine will not make.
+    /// more would hide a change the engine will not make. Only here may two
+    /// column entries become one: the plan is dropping one of the columns.
     Carried,
-    /// Every slot, for rewriting what the user declared.
+    /// Every slot, for rewriting what the user declared. Every value is kept.
     Declared,
 }
 
@@ -250,11 +245,17 @@ fn rekey<F: Follow, K: Ord + Clone, V>(
 
 fn rekey_columns<F: Follow, V>(
     f: &mut F,
+    set: Set,
     at: Slot<'_>,
     table: &TableName,
     map: &mut BTreeMap<ColumnName, V>,
 ) {
-    let joins = f.joins();
+    // From the walk, never from the callback: a declared value is not the
+    // caller's to lose.
+    let joins = match set {
+        Set::Carried => true,
+        Set::Declared => false,
+    };
     rekey(f, map, joins, |f, name| column(f, at, table, name));
 }
 
@@ -474,7 +475,7 @@ pub(crate) fn table_slots<F: Follow>(name: &TableName, table: &mut Table, set: S
         columns: own,
     }) = partition_of
     {
-        rekey_columns(f, Slot::PartitionColumns, name, own);
+        rekey_columns(f, set, Slot::PartitionColumns, name, own);
         // A partition follows its parent through a rename (measured on 16 and
         // 18, #1690). Last: its columns are looked up under the name it was
         // read with, as every column is.
@@ -523,7 +524,7 @@ pub(crate) fn table_slots<F: Follow>(name: &TableName, table: &mut Table, set: S
         // by column.
         for row in rows.values_mut() {
             let crate::Row(cells) = row;
-            rekey_columns(f, Slot::Data, name, cells);
+            rekey_columns(f, set, Slot::Data, name, cells);
         }
     }
 }
@@ -789,10 +790,6 @@ impl Follow for Dangling<'_> {
         Some(new)
     }
 
-    fn joins(&self) -> bool {
-        false
-    }
-
     fn hold(&mut self) {
         self.held = Some(Vec::new());
     }
@@ -829,9 +826,9 @@ mod tests {
         }
     }
 
-    /// Renames nothing itself, and lets entries join as a plan's carry does.
-    struct Joins;
-    impl Follow for Joins {
+    /// Renames nothing itself: the test's closure does.
+    struct Silent;
+    impl Follow for Silent {
         fn table(&mut self, _: Slot<'_>, _: &TableName) -> Option<TableName> {
             None
         }
@@ -848,7 +845,7 @@ mod tests {
         let mut map: BTreeMap<Counted, &str> = [(1, "first"), (2, "second"), (3, "third")]
             .map(|(key, value)| (Counted(key), value))
             .into();
-        let left = rekey(&mut Joins, &mut map, true, |_, key| key.0 = key.0.min(2));
+        let left = rekey(&mut Silent, &mut map, true, |_, key| key.0 = key.0.min(2));
         assert!(left.is_empty());
         let held: Vec<(u32, &str)> = map.iter().map(|(key, value)| (key.0, *value)).collect();
         assert_eq!(held, [(1, "first"), (2, "third")]);
