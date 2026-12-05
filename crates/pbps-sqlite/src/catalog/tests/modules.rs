@@ -92,3 +92,26 @@ fn the_modules_read_asks_about_no_table_without_a_trigger() {
         ["audit", "customers", "odd", "orders"]
     );
 }
+
+#[test]
+fn a_trigger_is_matched_to_its_table_whichever_side_is_in_capitals() {
+    let (mut fresh, whole) = read_sql(
+        "CREATE TABLE Capital (a integer); CREATE TABLE small (a integer); \
+         CREATE TABLE Quiet (a integer); \
+         CREATE TRIGGER low AFTER INSERT ON capital BEGIN SELECT 1; END; \
+         CREATE TRIGGER high AFTER INSERT ON SMALL BEGIN SELECT 1; END",
+    );
+    assert_eq!(whole.schema.modules.len(), 2, "{:?}", ids(&whole));
+    assert_eq!(
+        modules(fresh.connection()).expect("the modules read"),
+        whole.schema.modules
+    );
+    // Negative: folding does not make the table without a trigger one of them.
+    let asked: Vec<String> = read_scoped(fresh.connection(), Scope::Modules)
+        .expect("the catalog reads")
+        .tables
+        .into_iter()
+        .map(|t| t.name)
+        .collect();
+    assert_eq!(asked, ["Capital", "small"]);
+}

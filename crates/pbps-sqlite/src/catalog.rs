@@ -24,7 +24,7 @@
 //! place, and nothing answers in a statement's, so such a database is read like
 //! any other, those objects included.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use pbps_db::DbError;
 use pbps_db::catalog::Pulled;
@@ -138,11 +138,14 @@ pub(crate) fn read_scoped(c: &Connection, scope: Scope) -> Result<RawCatalog, Db
             .find(|(k, n, _, _)| k == kind && n == name)
             .and_then(|(_, _, _, sql)| sql.clone())
     };
-    let triggered = |table: &str| {
-        stored
-            .iter()
-            .any(|(kind, _, on, _)| kind == "trigger" && ident::same(on, table))
-    };
+    // What some trigger is on, folded as SQLite compares names, for a modules
+    // read to ask each table of. Gathered once: a search of the stored rows for
+    // each table would cost the square of the schema.
+    let triggered: BTreeSet<_> = stored
+        .iter()
+        .filter(|(kind, ..)| scope == Scope::Modules && kind == "trigger")
+        .map(|(_, _, on, _)| ident::fold(on))
+        .collect();
     let mut listed: Vec<String> = Vec::new();
     for r in pragma::by_name(pragma::tables(c)?, table_list::NAME)? {
         let (name, kind) = (
@@ -161,7 +164,8 @@ pub(crate) fn read_scoped(c: &Connection, scope: Scope) -> Result<RawCatalog, Db
         }
         match kind.as_str() {
             "table" if names::is_intermediate(&name) => raw.intermediates.push(name),
-            "table" if scope == Scope::Modules && !triggered(&name) => {}
+            "table"
+                if scope == Scope::Modules && !triggered.contains(ident::fold(&name).as_ref()) => {}
             "table" => {
                 let sql = text_of("table", &name).ok_or_else(|| unreadable("table", &name))?;
                 // Listed a moment ago in this snapshot and not there now cannot
