@@ -1035,6 +1035,16 @@ fn a_step_the_refused_order_moved_is_not_chained_by_the_candidate() {
     assert_eq!(chained(&Schedule::new(4)), [(0, 1), (1, 2), (2, 3)]);
 }
 
+/// Offers `changes` to the queue as one expansion of `parent`, ranked in the
+/// order given.
+fn extend(queue: &mut Queue, parent: &Candidate, changes: Vec<Change>, room: usize) {
+    let mut expansion = queue.expansion(parent, room);
+    for (rank, change) in changes.into_iter().enumerate() {
+        expansion.offer(rank, change);
+    }
+    expansion.commit();
+}
+
 #[test]
 fn the_queue_keeps_only_the_candidates_the_budget_can_still_try() {
     let object = Resource::Object(module("app.provider"), Incarnation::Final);
@@ -1058,7 +1068,7 @@ fn the_queue_keeps_only_the_candidates_the_budget_can_still_try() {
             writers(2, 3),
         ]
     };
-    queue.extend(&parent, changes(), 2);
+    extend(&mut queue, &parent, changes(), 2);
     // The fewest changes first, then the order they came in.
     let kept: Vec<Candidate> = queue.waiting.values().cloned().collect();
     let expected = [
@@ -1070,11 +1080,11 @@ fn the_queue_keeps_only_the_candidates_the_budget_can_still_try() {
     assert_eq!(queue.built, 2);
     // A dropped candidate is not remembered, so it can come back; one kept is
     // not built twice into the queue.
-    queue.extend(&parent, vec![writers(2, 3), writers(0, 1)], 3);
+    extend(&mut queue, &parent, vec![writers(2, 3), writers(0, 1)], 3);
     assert_eq!(queue.waiting.len(), 3);
     // Room for everything drops nothing.
     let mut roomy = Queue::default();
-    roomy.extend(&parent, changes(), 10);
+    extend(&mut roomy, &parent, changes(), 10);
     assert_eq!((roomy.waiting.len(), roomy.built), (4, 4));
 }
 
@@ -1324,7 +1334,7 @@ fn an_absence_and_a_gap_on_one_object_change_their_remover_together() {
     assert_eq!(pins[1].successors, [3, 4]);
     // The gap's end is offered once, keyed by its own pin.
     let ends: Vec<_> = relaxation
-        .children(&Candidate::default(), &BTreeSet::new())
+        .children(&Candidate::default(), &BTreeSet::new(), true)
         .into_iter()
         .filter_map(|change| match change {
             Change::End { pin, end } => Some((pin, end)),
@@ -1339,6 +1349,16 @@ fn reader_choices(
     effects: &[Effects],
     edges: BTreeSet<Edge>,
     candidate: &Candidate,
+) -> Vec<(Option<usize>, Option<usize>)> {
+    settled_reader_choices(effects, edges, candidate, true)
+}
+
+/// As `reader_choices`, for a candidate that `settled` or did not.
+fn settled_reader_choices(
+    effects: &[Effects],
+    edges: BTreeSet<Edge>,
+    candidate: &Candidate,
+    settled: bool,
 ) -> Vec<(Option<usize>, Option<usize>)> {
     let names: Vec<String> = (0..effects.len()).map(|at| format!("s{at}")).collect();
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -1356,7 +1376,7 @@ fn reader_choices(
     );
     let edges = relaxation.edges_of(candidate);
     relaxation
-        .children(candidate, &edges)
+        .children(candidate, &edges, settled)
         .into_iter()
         .filter_map(|change| match change {
             Change::Reader {
@@ -1416,4 +1436,115 @@ fn a_reader_that_removes_first_is_offered_no_choice_until_its_removers_reorder()
         reader_choices(&effects, writers(), &reordered),
         [(None, Some(1)), (Some(2), None), (Some(2), Some(1))]
     );
+}
+
+#[test]
+fn an_expansion_keeps_what_a_sorted_list_would_and_holds_no_more_than_its_room() {
+    // Many removers for one pin group, offered out of order: the expansion
+    // keeps the same candidates as the sorted list, and never holds more
+    // than its room (#3327).
+    let parent = Candidate::default();
+    let changes = |order: &[usize]| -> Vec<(usize, Change)> {
+        order
+            .iter()
+            .map(|&other| (other, Change::Remover { pin: 0, other }))
+            .collect()
+    };
+    let sorted: Vec<usize> = (0..1_000).collect();
+    let shuffled: Vec<usize> = (0..1_000).map(|i| (i * 617) % 1_000).collect();
+    let kept = |order: &[usize]| {
+        let mut queue = Queue::default();
+        let mut expansion = queue.expansion(&parent, 3);
+        for (key, change) in changes(order) {
+            expansion.offer(key, change);
+        }
+        expansion.commit();
+        let kept: Vec<Candidate> = queue.waiting.into_values().collect();
+        (kept, queue.held)
+    };
+    let (from_sorted, held_sorted) = kept(&sorted);
+    let (from_shuffled, held_shuffled) = kept(&shuffled);
+    assert_eq!(from_sorted, from_shuffled);
+    let expected: Vec<Candidate> = (0..3)
+        .map(|other| parent.with(&Change::Remover { pin: 0, other }))
+        .collect();
+    assert_eq!(from_sorted, expected);
+    assert_eq!((held_sorted, held_shuffled), (3, 3));
+}
+
+#[test]
+fn a_candidate_that_did_not_settle_is_offered_no_reader_choice() {
+    // A reader choice only adds edges, so it cannot open the cycle of a
+    // refused candidate; only a settled one is offered them (#3331).
+    let input = module("app.input");
+    let mut p = ends(&[&input]);
+    p.creates
+        .push(Resource::Object(input.clone(), Incarnation::Final));
+    let mut r = stating([names(&input)]);
+    r.requires.push(Requirement::Exists(input.clone()));
+    let effects = [p, r];
+    let root = Candidate::default();
+    assert_eq!(
+        settled_reader_choices(&effects, BTreeSet::new(), &root, false),
+        []
+    );
+    assert_eq!(
+        settled_reader_choices(&effects, BTreeSet::new(), &root, true),
+        [(Some(0), None), (None, Some(0))]
+    );
+}
+
+#[test]
+fn the_step_that_opens_a_gap_is_never_offered_as_its_end() {
+    // `a` ends `app.input` and makes it again and has the lowest id, `b`
+    // only ends it, `d` makes it and `x` needs the gap. The builder opens
+    // the gap at `a` until the pin moves, so `a` cannot also end it; once the
+    // gap opens at `b`, `a` may end it (#3331).
+    let input = module("app.input");
+    let made = || Resource::Object(input.clone(), Incarnation::Final);
+    let mut a = ends(&[&input]);
+    a.creates.push(made());
+    let mut x = stating([names(&input)]);
+    x.requires.push(Requirement::ReleaseGap(input.clone()));
+    let d = Effects {
+        creates: vec![made()],
+        ..Default::default()
+    };
+    let effects = [a, ends(&[&input]), x, d];
+    let operations =
+        Operations::of_plan(&views(&["a", "b", "x", "d"]).changes, ModuleEdits::InPlace);
+    let fixed = Schedule::new(4);
+    let (baseline, modules, legs) = (Baseline::default(), ModuleDeps::new(), BTreeSet::new());
+    let relaxation = relaxation(
+        &fixed,
+        BTreeSet::new(),
+        &legs,
+        &operations,
+        &effects,
+        &baseline,
+        &modules,
+    );
+    assert_eq!(
+        relaxation.items.pins.len(),
+        1,
+        "{:?}",
+        relaxation.items.pins
+    );
+    assert_eq!(relaxation.items.pins[0].original, 0);
+    let ends_of = |candidate: &Candidate| -> Vec<usize> {
+        relaxation
+            .children(candidate, &BTreeSet::new(), true)
+            .into_iter()
+            .filter_map(|change| match change {
+                Change::End { end, .. } => Some(end),
+                Change::Writers { .. } | Change::Remover { .. } | Change::Reader { .. } => None,
+            })
+            .collect()
+    };
+    assert_eq!(ends_of(&Candidate::default()), [3]);
+    let at_b = Candidate {
+        pins: [(0, 1)].into(),
+        ..Default::default()
+    };
+    assert_eq!(ends_of(&at_b), [0, 3]);
 }

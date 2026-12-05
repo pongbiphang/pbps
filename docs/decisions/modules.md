@@ -2808,6 +2808,8 @@ Rejected:
 - Expanding only refused candidates. It misses the pair above while budget is left.
 - A queue trimmed after every child is built. Its peak memory grows with the number of described changes, not with the budget.
 
+*Amended by [DEC-3327.1](#dec-3327-1): the descriptions are bounded too, not only the candidates.*
+
 Pinned by `a_candidate_that_settles_and_fails_the_check_is_expanded`, `the_queue_keeps_only_the_candidates_the_budget_can_still_try` and the 1,000-writer case in `the_search_budget_names_itself`.
 
 <a id="dec-3316-1"></a>
@@ -2827,4 +2829,27 @@ Rejected:
 - Deriving these edges from the candidate's writer order (option 1 as the issue first wrote it). A candidate only drops by-id pairs and sets no new order, so there is no order to derive them from.
 - Trying other topological orders of the same graph after the check fails (option 2). The edges stay wrong, and the number of orders has no budget of its own.
 
+*Amended by [DEC-3331.1](#dec-3331-1): reader choices are offered only from a candidate that settled, and the step that opens a gap is never offered as its end.*
+
 Pinned by `a_reader_the_builder_leaves_unordered_falls_between_a_chosen_creator_and_remover` (round 19 of #3292), `a_reader_follows_the_creator_that_remakes_what_a_leg_removed_first` (round 18) `a_release_gap_ends_at_a_creator_after_its_remover` (round 12), `an_unordered_reader_may_read_the_instance_that_stood_before` `an_absence_and_a_gap_on_one_object_change_their_remover_together`, `a_step_that_remakes_in_place_is_never_on_both_sides_of_a_reader` and `a_reader_that_removes_first_is_offered_no_choice_until_its_removers_reorder`.
+
+<a id="dec-3327-1"></a>
+
+**DEC-3327.1. An expansion holds no more descriptions than its room (#3327).** DEC-3293.1 bounded the candidates one expansion builds, but each change was still described into a list and sorted first. One pin group with many removers, or one reader with many creators and removers (DEC-3316.1), made that list grow with their product, however little room was left.
+
+The changes are now handed to the queue one by one as they are described. The queue keeps the best `room` of them by (changes, the ids of the edge each changes, the order they came in). That is the order the sorted list gave, so the same candidates are kept and numbered as before. It checks a change against the candidates already seen as it goes, so a duplicate takes no place. The parent's pairs of steps are computed once per expansion, not once per change.
+
+Rejected:
+
+- Bounding each kind of change separately. The queue ranks across kinds, so a per-kind bound either keeps too many or drops one the queue would keep.
+
+Pinned by `an_expansion_keeps_what_a_sorted_list_would_and_holds_no_more_than_its_room` and `the_queue_keeps_only_the_candidates_the_budget_can_still_try`.
+
+<a id="dec-3331-1"></a>
+
+**DEC-3331.1. Reader choices wait for a settled candidate, and a gap's opener never ends it (#3331).** Review of #3330 found two ways in which DEC-3316.1's choices spent the budget without being able to help:
+
+- **Reader choices from a refused candidate.** A reader choice only adds edges, so it cannot open the cycle of a candidate that did not settle. Many readers whose ids come before a writer pair filled the 256 settlements with candidates that still held the cycle. A reader choice is now offered only when a candidate that settled and failed the check is expanded. The root, which is the refused order, never offers one.
+- **The opener as a gap's end.** When the remover that opens a gap also makes the object again, it was offered as the gap's end. The builder then dropped both of the gap's edges. The replay still refuses a step that runs while the object is present, so no wrong order was accepted, but a settlement was spent. The step that currently opens the gap is no longer offered as its end; once another remover opens it, that step may end it.
+
+Pinned by `a_candidate_that_did_not_settle_is_offered_no_reader_choice` and `the_step_that_opens_a_gap_is_never_offered_as_its_end`.
