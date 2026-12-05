@@ -2771,7 +2771,10 @@ The search opens only on a lifetime refusal: the plan must state at least one li
 
 A release gap waits for the lowest-id remover that can open it, since one that restores the object at once answers nothing. The graph builder derives each candidate's requirement edges from the removers it chose, and the search copies none of its rules (#3308): hand-built copies kept missing a case. Where such an object's writers or removers change, what read it before the lowest-id remover reads it before every remover. Rows, row sets, column order, value writes and column resources never relax, and neither does a pair any other edge orders.
 
-Each candidate is settled by the ordinary repair behind the same fences. What settles must run every edge of the candidate's graph forward, and must then pass the same final check, on the same single opening read. The first half is needed because the check takes ids from positions and cannot see two value writes that changed places. The search is breadth-first and deterministic, and settles at most 256 candidates. A refused candidate's children are every item one change away, not only those on its circle: the change a valid order needs can lie off the circle, on a fact the check sees and the circle does not (#3313). A candidate that settles and fails the check ends its branch, since a further change it needs is a child of the refused candidate that makes it alone. The queue keeps only as many candidates as the budget can still settle. When none is left the first refusal stands unchanged; when the budget runs out the refusal says so. The proof holds the bridges and the chosen removers, never an order that was given up. A plan with no lifetime facts has no legs and reaches none of this.
+Each candidate is settled by the ordinary repair behind the same fences. What settles must run every edge of the candidate's graph forward, and must then pass the same final check, on the same single opening read. The first half is needed because the check takes ids from positions and cannot see two value writes that changed places. The search is breadth-first and deterministic, and settles at most 256 candidates. A refused candidate's children are every item one change away, not only those on its circle: the change a valid order needs can lie off the circle, on a fact the check sees and the circle does not (#3313). A candidate that settles and fails the check ends its branch, since a further change it needs is a child of the refused candidate that makes it alone. The queue keeps only as many candidates as the budget can still settle.
+
+*Amended by [DEC-3293.1](#dec-3293-1): a candidate that settles and fails the check is expanded too, and the search state is built only on a refused cycle.*
+ When none is left the first refusal stands unchanged; when the budget runs out the refusal says so. The proof holds the bridges and the chosen removers, never an order that was given up. A plan with no lifetime facts has no legs and reaches none of this.
 
 The maintainer's four decisions (2026-12-03):
 
@@ -2789,3 +2792,18 @@ Rejected:
 - A rule beside the check for which items a leg justifies: first "the circle must hold a leg", then "only the simple cycle through the leg". Review of #3292 found a counterexample to each. The first relaxed or refused depending on which circle was reported first. The second refused a valid plan, because a pair can lie on a longer cycle through the leg than the shortest one (#3303). The exact criterion, a pair on some simple cycle through a leg, is a two-disjoint-paths question per pair, and still only approximates the check.
 
 Pinned by `order::finish::relax::tests`, `a_lifetime_leg_reverses_object_writers_but_never_value_writers`, `a_release_and_install_read_reorder_object_writers_but_never_value_writers`, `a_rebuild_refuses_a_writer_order_against_its_ids` and `final_stage_preserves_order_ids_and_bytes_without_lifetime_facts`.
+
+<a id="dec-3293-1"></a>
+
+**DEC-3293.1. The relaxation search costs nothing until the repair refuses, and expands every candidate it settles (#3293).** Review of #3292 found three costs and one gap in DEC-3250.1's search.
+
+- **Built on a refusal.** The final check moves what the search needs (the fixed schedule, the graph's edges, the operations, the effects and the baseline) into a seed. The search is built from the seed, borrowing it, only once the plain repair refuses a cycle; a fence crossed without a cycle is refused as it stands. A plan the repair settles builds no remover index and copies none of these. The fixed schedule alone is copied, once, when the plan can be searched: the repair consumes one copy and the seed keeps the other.
+- **One graph a candidate.** Each settled candidate's graph is built once, and serves its schedule, its kept-edge assertion and its children.
+- **A bounded expansion.** Children are described as changes first. A candidate is built only when it would land before the last place the budget can still reach, so one expansion holds at most that many candidates, however many removers or writer pairs it describes.
+- **Every settled candidate is expanded.** DEC-3250.1 ended the branch of a candidate that settles and fails the check, on the reasoning that a further change it needs comes from a refused candidate. That reasoning fails when two changes each open the cycle and the check needs both: both singles settle, neither is refused, and the pair was never tried. Every settled candidate that fails the check now has children, inside the same 256 settlements.
+
+Rejected:
+- Expanding only refused candidates. It misses the pair above while budget is left.
+- A queue trimmed after every child is built. Its peak memory grows with the number of described changes, not with the budget.
+
+Pinned by `a_candidate_that_settles_and_fails_the_check_is_expanded`, `the_queue_keeps_only_the_candidates_the_budget_can_still_try` and the 1,000-writer case in `the_search_budget_names_itself`.
