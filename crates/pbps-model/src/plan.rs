@@ -1598,6 +1598,74 @@ mod tests {
         assert!(serde_json::from_value::<SavedPlan>(json).is_err());
     }
 
+    /// A comment's target decides which object a `COMMENT ON` names, so a
+    /// misspelled field of it dropped before hashing would leave the reviewed
+    /// checksum standing for a plan other than the file (SPEC 7.5).
+    #[test]
+    fn unknown_fields_in_a_comments_target_are_refused() {
+        use crate::{CommentTarget, CommentedConstraint, TablePropertyChange};
+        let uid = || "t_a1b2c3".parse::<crate::Uid>().unwrap();
+        let table = || TableName::new("app", "customer");
+        let constraint = |constraint| CommentTarget::Constraint {
+            uid: uid(),
+            table: table(),
+            constraint,
+        };
+        let targets = [
+            CommentTarget::Table {
+                uid: uid(),
+                table: table(),
+            },
+            CommentTarget::Column {
+                uid: "c_a1b2c3".parse().unwrap(),
+                column: table().column("score"),
+            },
+            CommentTarget::Index {
+                uid: uid(),
+                table: table(),
+                name: "ix".into(),
+            },
+            constraint(CommentedConstraint::PrimaryKey { name: None }),
+            constraint(CommentedConstraint::PrimaryKey {
+                name: Some("pk".into()),
+            }),
+            constraint(CommentedConstraint::Unique { name: "uq".into() }),
+            constraint(CommentedConstraint::ForeignKey { name: "fk".into() }),
+            constraint(CommentedConstraint::Check { name: "ck".into() }),
+            constraint(CommentedConstraint::Exclusion { name: "ex".into() }),
+        ];
+
+        let mut accepted = Vec::new();
+        for target in targets {
+            let wire = serde_json::to_value(plan_over(ChangeSet {
+                changes: vec![PlannedChange::new(Change::TableProperty(
+                    TablePropertyChange::SetComment {
+                        target: target.clone(),
+                        text: Some("said".into()),
+                    },
+                ))],
+            }))
+            .unwrap();
+            // The plan as written decodes, so a refusal below is the stray field's.
+            serde_json::from_value::<SavedPlan>(wire.clone()).unwrap();
+
+            let mut stray = wire.clone();
+            stray["changes"]["changes"][0]["target"]["naem"] = serde_json::json!("x");
+            if serde_json::from_value::<SavedPlan>(stray).is_ok() {
+                accepted.push(format!("the target of {target:?}"));
+            }
+            if matches!(target, CommentTarget::Constraint { .. }) {
+                let mut stray = wire;
+                stray["changes"]["changes"][0]["target"]["constraint"]["naem"] =
+                    serde_json::json!("x");
+                if serde_json::from_value::<SavedPlan>(stray).is_ok() {
+                    accepted.push(format!("the constraint of {target:?}"));
+                }
+            }
+        }
+        assert!(accepted.is_empty(), "{accepted:#?}");
+    }
+
     /// Strictness has to follow the whole artifact tree. Checking only the
     /// SavedPlan and Change envelopes would still let a typo silently disappear
     /// from the reviewed execution strategy or model payload before hashing.

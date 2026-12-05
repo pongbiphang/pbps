@@ -1993,7 +1993,7 @@ impl Change {
 /// names the object by, as the other changes on it do, and the name it has when the
 /// statement runs (the final one, after any rename).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, JsonSchema)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CommentTarget {
     Table {
         uid: Uid,
@@ -2021,7 +2021,7 @@ pub enum CommentTarget {
 /// Which constraint a [`CommentTarget::Constraint`] is. Only a primary key may go
 /// unnamed: the database names it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, JsonSchema)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CommentedConstraint {
     PrimaryKey {
         #[serde(default, skip_serializing_if = "Option::is_none")]
