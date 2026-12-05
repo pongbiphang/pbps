@@ -208,20 +208,16 @@ impl Skeleton {
     /// an application's connection compiles it, then with double-quoted strings
     /// off. The other events do not fire it.
     fn compile(&mut self, on: &str, definition: &str) -> Result<[Answer; 2], DbError> {
-        let Some(kind) = rehearsal::trigger_event(definition) else {
+        let Some(head) = catalog::text::trigger_head(definition) else {
             return Ok([None, None]);
         };
         // An update fires a trigger `OF` a list only when it sets a name of the
         // list, and the rowid's names are not among the columns a table lists:
         // so such a trigger is asked with an update of its own list.
-        let listed = (kind == "update")
-            .then(|| catalog::text::trigger_head(definition))
-            .flatten()
-            .map(|head| head.update_of)
-            .filter(|columns| !columns.is_empty());
-        let built = match listed {
-            Some(columns) => Ok(Some(update_of(on, &columns))),
-            None => rehearsal::write(&self.0, on, kind),
+        let built = if head.update_of.is_empty() {
+            rehearsal::write(&self.0, on, head.event)
+        } else {
+            Ok(Some(update_of(on, &head.update_of)))
         };
         let sql = match built {
             Ok(Some(sql)) => sql,

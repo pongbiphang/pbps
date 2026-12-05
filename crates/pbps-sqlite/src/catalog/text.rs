@@ -1290,6 +1290,8 @@ pub(crate) enum Timing {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TriggerHead {
     pub timing: Timing,
+    /// The write that fires it: `insert`, `update` or `delete`.
+    pub event: &'static str,
     /// The columns of `UPDATE OF`, unquoted; empty without that clause.
     pub update_of: Vec<String>,
 }
@@ -1308,7 +1310,7 @@ pub(crate) fn trigger_head(definition: &str) -> Option<TriggerHead> {
         Timing::Before
     };
     let mut update_of = Vec::new();
-    if p.eat_word("update") {
+    let event = if p.eat_word("update") {
         if p.eat_word("of") {
             loop {
                 update_of.push(p.name("a column's name").ok()?);
@@ -1317,11 +1319,20 @@ pub(crate) fn trigger_head(definition: &str) -> Option<TriggerHead> {
                 }
             }
         }
-    } else if !(p.eat_word("insert") || p.eat_word("delete")) {
+        "update"
+    } else if p.eat_word("insert") {
+        "insert"
+    } else if p.eat_word("delete") {
+        "delete"
+    } else {
         return None;
-    }
+    };
     p.expect_word("on").ok()?;
-    Some(TriggerHead { timing, update_of })
+    Some(TriggerHead {
+        timing,
+        event,
+        update_of,
+    })
 }
 
 /// [`trigger_on`] from the parser's cursor.

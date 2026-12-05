@@ -719,8 +719,8 @@ fn a_broken_view_whose_trigger_spells_it_in_another_case_is_a_finding_and_not_an
 }
 
 #[test]
-fn the_event_of_a_trigger_is_read_from_its_code_only() {
-    for (definition, event) in [
+fn the_event_of_a_trigger_is_read_from_its_head_only() {
+    for (sql, event) in [
         (
             "CREATE TRIGGER g AFTER INSERT ON t BEGIN DELETE FROM t; END",
             Some("insert"),
@@ -737,11 +737,79 @@ fn the_event_of_a_trigger_is_read_from_its_code_only() {
             "CREATE TRIGGER [update] DELETE ON t BEGIN SELECT 1; END",
             Some("delete"),
         ),
-        // Negative: nothing that names an event, and a longer word is not one.
+        (
+            "CREATE TRIGGER g INSTEAD OF \u{feff}UPDATE ON v BEGIN INSERT INTO t VALUES (1); END",
+            Some("update"),
+        ),
+        // Negative: nothing in the head that names an event, whatever the body
+        // says, and a longer word is not one.
         ("CREATE TRIGGER g", None),
         ("CREATE TRIGGER inserted ON t", None),
+        (
+            "CREATE TRIGGER g AFTER TRUNCATE ON t BEGIN INSERT INTO t VALUES (1); END",
+            None,
+        ),
     ] {
-        assert_eq!(super::trigger_event(definition), event, "{definition}");
+        let head = super::stored_head("g", Some(sql));
+        assert_eq!(head.map(|head| head.event), event, "{sql}");
+    }
+}
+
+/// The write asked of a view is the one its trigger's head names, with a U+FEFF
+/// before the event as with a space: a word of the body is not it.
+#[test]
+fn a_view_is_asked_the_event_of_the_head_and_not_a_word_of_the_body() {
+    const SETUP: &str = "CREATE TABLE t(a); CREATE VIEW v AS SELECT a FROM t";
+    for head in [
+        "INSTEAD OF \u{feff}UPDATE OF a ON v",
+        "INSTEAD OF \u{feff}UPDATE OF a \u{feff}ON v",
+        "INSTEAD OF \u{feff}DELETE ON v",
+    ] {
+        let working = format!("CREATE TRIGGER g {head} BEGIN INSERT INTO t VALUES (1); END");
+        let found = broke(SETUP, &working);
+        assert!(found.is_empty(), "{working:?}: {found:?}");
+    }
+    // The write the head names is compiled: a broken body is a finding of it.
+    let found = broke(
+        SETUP,
+        "CREATE TRIGGER g INSTEAD OF \u{feff}UPDATE ON v BEGIN INSERT INTO gone VALUES (1); END",
+    );
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].contains("`v (update)`"), "{found:?}");
+}
+
+/// Of a view with a trigger whose head is not read, no write is guessed: what no
+/// read head names is unknown, and no finding.
+#[test]
+fn a_view_trigger_whose_head_is_not_read_asks_no_write_on_a_guess() {
+    let mut db = file(
+        "CREATE TABLE t(a); CREATE VIEW v AS SELECT a FROM t; \
+         CREATE TRIGGER g INSTEAD OF UPDATE ON v BEGIN INSERT INTO t VALUES (1); END",
+    );
+    // A text the engine loads and the reader does not: `IF NOT EXISTS`, which
+    // the engine never stores itself.
+    db.connection()
+        .execute_batch(
+            "PRAGMA writable_schema = ON; \
+             UPDATE sqlite_schema SET sql = replace(sql, 'TRIGGER g', 'TRIGGER IF NOT EXISTS g') \
+             WHERE name = 'g'; \
+             PRAGMA writable_schema = RESET",
+        )
+        .expect("rewritten");
+    db.reopen();
+    let c = db.connection();
+    c.execute_batch("EXPLAIN UPDATE v SET a = 1")
+        .expect("the engine still has the trigger");
+    let found = resolution(c).expect("asked");
+    assert!(found.failing().is_empty(), "{:?}", found.failing());
+    for write in ["v (insert)", "v (delete)", "v (update)"] {
+        assert!(
+            found
+                .0
+                .iter()
+                .any(|item| item.name == write && item.detail == Detail::Unknown),
+            "{write}: {found:?}"
+        );
     }
 }
 

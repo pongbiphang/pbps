@@ -40,7 +40,7 @@ use pbps_model::{Change, ChangeSet, ColumnChange, TableChange};
 
 use crate::pragma::{self, foreign_key_list, table_list, table_xinfo};
 use crate::state::{BUSY_WAIT, waiting};
-use crate::{catalog, ident, lexis};
+use crate::{catalog, ident};
 
 /// The most a copy may take, in bytes: 512 MiB. A larger database is refused, and
 /// the rehearsal is turned off by the operator, never skipped by the tool.
@@ -392,7 +392,16 @@ fn triggers(
         // (measured: the others are refused as writes to a view, with no trigger
         // at fault), so only those are asked of it. A table takes every kind.
         let asked = view_writes(scratch, owner)?;
-        let asks = |kind: &str| asked.as_ref().is_none_or(|kinds| kinds.contains(kind));
+        let asks = |kind: &str| asked.as_ref().is_none_or(|view| view.kinds.contains(kind));
+        // A trigger whose head is not read may fire for any other write: those
+        // are unknown, neither asked on a guess nor passed as clean.
+        if asked.as_ref().is_some_and(|view| view.unread) {
+            for kind in ["insert", "delete", "update"] {
+                if !asks(kind) {
+                    found.push(unasked(owner, kind));
+                }
+            }
+        }
         let mut writes = Vec::new();
         for kind in ["insert", "delete"] {
             if asks(kind) {
@@ -405,12 +414,7 @@ fn triggers(
             .iter()
             .any(|view| view.eq_ignore_ascii_case(owner));
         if asks("update") && broken {
-            found.push(Unresolved {
-                what: "trigger",
-                name: format!("{owner} (update)"),
-                about: vec![About::Table(owner.to_owned()), About::Write("update")],
-                detail: Detail::Unknown,
-            });
+            found.push(unasked(owner, "update"));
         }
         if asks("update") && !broken {
             writes.extend(write(scratch, owner, "update")?.map(|sql| ("update", sql)));
@@ -469,11 +473,7 @@ fn watched(
             about: about.clone(),
             detail: Detail::Unknown,
         };
-        let head = trigger
-            .optional_text(2)?
-            .and_then(|sql| catalog::text::trigger(name, sql).ok())
-            .and_then(|text| catalog::text::trigger_head(&text.definition));
-        let Some(head) = head else {
+        let Some(head) = stored_head(name, trigger.optional_text(2)?) else {
             found.push(unknown());
             continue;
         };
@@ -557,12 +557,26 @@ pub(crate) fn write(
     })
 }
 
-/// The kinds of write the view `owner` has a trigger for, or `None` when
+/// A trigger's write that was not asked: no finding, and not clean either.
+fn unasked(owner: &str, kind: &'static str) -> Unresolved {
+    Unresolved {
+        what: "trigger",
+        name: format!("{owner} ({kind})"),
+        about: vec![About::Table(owner.to_owned()), About::Write(kind)],
+        detail: Detail::Unknown,
+    }
+}
+
+/// What the triggers of one view are fired by.
+struct ViewWrites {
+    kinds: BTreeSet<&'static str>,
+    /// Whether one of them has a head that is not read.
+    unread: bool,
+}
+
+/// The writes the view `owner` has a trigger for, or `None` when
 /// `owner` is a table (which takes every kind).
-fn view_writes(
-    scratch: &Connection,
-    owner: &str,
-) -> Result<Option<std::collections::BTreeSet<&'static str>>, DbError> {
+fn view_writes(scratch: &Connection, owner: &str) -> Result<Option<ViewWrites>, DbError> {
     let name = [pbps_db::sqlite::Value::Text(owner.to_owned())];
     let views = scratch.query(
         "SELECT 1 FROM sqlite_schema WHERE type = 'view' AND name = ?1 COLLATE NOCASE",
@@ -572,44 +586,30 @@ fn view_writes(
         return Ok(None);
     }
     let triggers = scratch.query(
-        "SELECT sql FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = ?1 COLLATE NOCASE",
+        "SELECT name, sql FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = ?1 COLLATE NOCASE",
         &name,
     )?;
-    let mut kinds = std::collections::BTreeSet::new();
+    let mut view = ViewWrites {
+        kinds: BTreeSet::new(),
+        unread: false,
+    };
     for trigger in &triggers {
-        match trigger_event(trigger.text(0)?) {
-            Some(kind) => {
-                kinds.insert(kind);
+        match stored_head(trigger.text(0)?, trigger.optional_text(1)?) {
+            Some(head) => {
+                view.kinds.insert(head.event);
             }
-            // A definition this cannot read: every kind is asked, as of a table,
-            // and none is skipped on a guess.
-            None => return Ok(None),
+            None => view.unread = true,
         }
     }
-    Ok(Some(kinds))
+    Ok(Some(view))
 }
 
-/// The event of a `CREATE TRIGGER` definition: the first of `DELETE`, `INSERT`
-/// and `UPDATE` as a bare word in its code. The three are reserved, so none can
-/// be the trigger's unquoted name, and a quoted name or a comment is not code.
-pub(crate) fn trigger_event(definition: &str) -> Option<&'static str> {
-    for piece in lexis::pieces(definition) {
-        let lexis::Piece::Code(code) = piece else {
-            continue;
-        };
-        for word in code.split(|c| !crate::ident::identifier_continues(c)) {
-            for (event, kind) in [
-                ("DELETE", "delete"),
-                ("INSERT", "insert"),
-                ("UPDATE", "update"),
-            ] {
-                if word.eq_ignore_ascii_case(event) {
-                    return Some(kind);
-                }
-            }
-        }
-    }
-    None
+/// The head of a trigger as `sqlite_schema` stores it, read by the tokenizer the
+/// catalog is read with. No second scan of the text: one would differ from it on
+/// where a word starts, and take a word of the body for the event.
+fn stored_head(name: &str, sql: Option<&str>) -> Option<catalog::text::TriggerHead> {
+    sql.and_then(|sql| catalog::text::trigger(name, sql).ok())
+        .and_then(|text| catalog::text::trigger_head(&text.definition))
 }
 
 fn failed(what: &'static str, name: String, about: Vec<About>, error: &DbError) -> Unresolved {
