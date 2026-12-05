@@ -785,8 +785,6 @@ fn described(
 pub(super) struct Written<'a> {
     /// The text the last step leaves on each object: `None` is no comment.
     left: BTreeMap<On<'a>, Option<&'a pbps_model::Text>>,
-    /// The identity the steps name each column by.
-    columns: BTreeMap<(&'a TableName, &'a ColumnName), &'a Uid>,
     /// Every target a step writes or clears, a superseded one too: each is a statement.
     targets: Vec<&'a pbps_model::CommentTarget>,
 }
@@ -809,9 +807,7 @@ impl<'a> Written<'a> {
             else {
                 continue;
             };
-            let on = if let Some(column) = target.column() {
-                let named = (&column.table, &column.name);
-                written.columns.insert(named, target.uid());
+            let on = if target.column().is_some() {
                 On::Column(target.uid())
             } else if let Some((part, name)) = target.table_part() {
                 On::Part(target.uid(), part, name)
@@ -833,9 +829,11 @@ impl<'a> Written<'a> {
 
 /// Whether the plan `written` was read from does not leave a comment the replacement
 /// `declared` carries, on `relation` under its intermediate name: its own, a part's or a
-/// column's.
+/// column's. `ids` are the identities the plan ends in, which name a column under the name
+/// the swap gives its table: a step may reach it under that name alone.
 pub(super) fn lost_comment<'a>(
     written: &'a Written<'a>,
+    ids: &'a IdsFile,
     relation: &'a RebuildRelation,
     declared: &'a Table,
 ) -> Option<&'static str> {
@@ -854,14 +852,20 @@ pub(super) fn lost_comment<'a>(
             return Some("a replacement table's part lost its declared comment");
         }
     }
+    let columns = std::cell::LazyCell::new(|| {
+        let table = ids.tables.get(&relation.uid);
+        let own = ids.columns.iter().filter(|(_, c)| Some(&c.table) == table);
+        own.map(|(uid, c)| (&c.name, uid))
+            .collect::<BTreeMap<_, _>>()
+    });
     for (name, column) in &declared.columns {
-        if let Some(text) = column.description.as_ref()
-            && written
-                .columns
-                .get(&(&relation.name, name))
-                .and_then(|uid| written.left(On::Column(uid)))
-                != wanted(text)
-        {
+        let Some(text) = column.description.as_ref() else {
+            continue;
+        };
+        let Some(uid) = columns.get(name) else {
+            return Some("a replacement column has a comment and no recorded identity");
+        };
+        if written.left(On::Column(uid)) != wanted(text) {
             return Some("a replacement column lost its declared comment");
         }
     }
@@ -1065,7 +1069,7 @@ pub(super) fn validate_saved(
         // rebuild the tables and lose the comments the state records.
         for relation in std::iter::once(&copy.target).chain(&copy.target_partitions) {
             if let Some((_, declared)) = create(&relation.uid)
-                && let Some(lost) = lost_comment(&written, relation, declared)
+                && let Some(lost) = lost_comment(&written, &plan.ids, relation, declared)
             {
                 return Err(lost.into());
             }
@@ -1271,7 +1275,7 @@ mod tests {
             ))]
         };
         let lost = |plan: &[PlannedChange], table: &Table| {
-            lost_comment(&Written::of(plan), &relation, table).is_some()
+            lost_comment(&Written::of(plan), &IdsFile::default(), &relation, table).is_some()
         };
         let held = declared("held");
         assert!(!lost(&written("t_aaaaaa", "ix", "held"), &held));

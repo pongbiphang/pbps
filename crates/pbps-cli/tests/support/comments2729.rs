@@ -1490,6 +1490,10 @@ fn an_approved_rebuild_keeps_the_declared_comments_of_its_constraints() {
             bare,
             "      p1_quiet:\n        expression: \"(n > '-100'::integer)\"\n        description: \"\"\n",
         );
+        // And one column, which has none either.
+        let column = "  \"n\":\n    type: integer\n";
+        assert!(text.contains(column), "{text}");
+        let text = text.replace(column, &format!("{column}    description: \"\"\n"));
         std::fs::write(
             &file,
             text.replace("  k:\n    type: integer", "  k:\n    type: bigint"),
@@ -1576,6 +1580,37 @@ fn an_approved_rebuild_keeps_the_declared_comments_of_its_constraints() {
         )
         .unwrap();
         let out = approved_apply(&d, connection, &written_over, &allow);
+        assert!(
+            !out.status.success() && said(&out).contains("lost its declared comment"),
+            "applied={}\n{}",
+            out.status.success(),
+            said(&out)
+        );
+        // And one that writes on the column declared `""` after the swap, under the table's
+        // own name, with no step on it before.
+        let mut edited: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&plan).unwrap()).unwrap();
+        let uid = edited["ids"]["columns"]
+            .as_object()
+            .and_then(|columns| columns.iter().find(|(_, name)| *name == "app.p.n"))
+            .map(|(uid, _)| uid.clone())
+            .unwrap_or_else(|| panic!("{}", edited["ids"]));
+        let steps = edited["changes"]["changes"].as_array_mut().unwrap();
+        let mut stray = steps
+            .iter()
+            .find(|change| change["op"] == "set_comment")
+            .expect("a comment step")
+            .clone();
+        stray["target"] = serde_json::json!({"kind": "column", "uid": uid, "column": "app.p.n"});
+        stray["text"] = "stray".into();
+        steps.push(stray);
+        let after_the_swap = d.dir.join("written-after-the-swap.json");
+        std::fs::write(
+            &after_the_swap,
+            serde_json::to_string_pretty(&edited).unwrap(),
+        )
+        .unwrap();
+        let out = approved_apply(&d, connection, &after_the_swap, &allow);
         assert!(
             !out.status.success() && said(&out).contains("lost its declared comment"),
             "applied={}\n{}",
