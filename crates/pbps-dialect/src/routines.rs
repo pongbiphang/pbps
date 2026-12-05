@@ -163,6 +163,10 @@ pub struct Read {
 /// plan updates it to (DEC-2447.15).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AfterUpdate {
+    /// The schema the package stands in. A plan that also moves it runs the
+    /// update first, so until the move has run its members are named here and
+    /// not where the sealed manifest after the change spells them.
+    pub schema: String,
     /// The OID of every routine that is now a member of the package.
     pub members: BTreeSet<i64>,
     /// Of the OIDs asked about, the ones the catalog still holds.

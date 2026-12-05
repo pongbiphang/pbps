@@ -367,13 +367,12 @@ fn a_package_update_beside_a_use_of_its_class_is_refused_by_name() {
         f.d.commit();
         let out = f.plan(&[]);
         assert_ne!(code(&out), 0, "{}", said(&out));
-        // Refused by name, and naming the index. The version check fires first in the
-        // plan's own order (the project records a version the target does not hold); the
-        // rule that a package is not updated beside a use of its class is the kernel's and is
-        // proved by its unit test, because this path never reaches it.
+        // Refused by name, naming the index and the way out. The versions differ
+        // because the plan asks for the update, so it is not told to bring them
+        // together (DEC-2447.15).
         let text = said(&out);
         assert!(
-            text.contains("bring them together before planning")
+            text.contains("update the package in a plan of its own first")
                 && text.contains("gin_trgm_ops")
                 && text.contains("docs_trgm"),
             "{text}"

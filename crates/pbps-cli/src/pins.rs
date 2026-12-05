@@ -311,14 +311,18 @@ pub(crate) async fn check_with_session<D: crate::engine::ApplySession>(
         return Ok(());
     };
     let mut now = unmanaged(read.routines, &managed.modules);
-    let released = released(session, conn, plan, pins, &signatures(&now))
-        .await
-        .with_context(|| {
-            format!(
-                "could not read which routines this plan's package changes replaced, {} (DEC-319.1)",
-                at.when()
-            )
-        })?;
+    let released = match releasing(&plan.extension_drops, &plan.extension_changes) {
+        None => Released::default(),
+        Some(releasing) => released(session, conn, plan, &releasing, pins, &now)
+            .await
+            .with_context(|| {
+                format!(
+                    "could not read which routines this plan's package changes replaced, {} \
+                     (DEC-319.1)",
+                    at.when()
+                )
+            })?,
+    };
     now.retain(|oid, _| !released.replaced.contains(oid));
     let refuse = |what: String| -> anyhow::Error {
         anyhow::anyhow!(
@@ -505,6 +509,29 @@ fn signatures(now: &BTreeMap<i64, Unmanaged>) -> BTreeMap<i64, String> {
         .collect()
 }
 
+/// The package statements of a plan that can make a pin obsolete.
+struct Releasing<'a> {
+    drops: bool,
+    updates: Vec<&'a pbps_model::ExtensionChangePin>,
+}
+
+/// `None` for a plan with no drop and no update of a package, which is most
+/// plans: the checks run at every statement, and such a plan has nothing to read
+/// or copy for them. A move alone changes no version and releases nothing.
+fn releasing<'a>(
+    drops: &[pbps_model::ExtensionDropPin],
+    changes: &'a [pbps_model::ExtensionChangePin],
+) -> Option<Releasing<'a>> {
+    let updates: Vec<_> = changes
+        .iter()
+        .filter(|c| c.from.version != c.to.version)
+        .collect();
+    (!drops.is_empty() || !updates.is_empty()).then_some(Releasing {
+        drops: !drops.is_empty(),
+        updates,
+    })
+}
+
 /// [`Released`] for this plan, over the routines it pinned and the ones `now`
 /// holds. A failed read is an error, never "nothing was released".
 ///
@@ -517,23 +544,27 @@ async fn released<D: crate::engine::ApplySession>(
     session: &D,
     conn: &mut Conn,
     plan: &pbps_model::SavedPlan,
+    releasing: &Releasing<'_>,
     pins: Option<&RoutinePins>,
-    now: &BTreeMap<i64, String>,
+    now: &BTreeMap<i64, Unmanaged>,
 ) -> Result<Released, pbps_db::DbError> {
     let none = BTreeMap::new();
     let pinned = pins.map_or(&none, |p| &p.routines);
     let mut released = Released::default();
-    let installed = unretired(session, conn, plan, pinned).await?;
-    released.gone = pinned
-        .keys()
-        .filter(|oid| !installed.contains_key(oid))
-        .copied()
-        .collect();
+    if releasing.drops {
+        let installed = unretired(session, conn, plan, pinned).await?;
+        released.gone = pinned
+            .keys()
+            .filter(|oid| !installed.contains_key(oid))
+            .copied()
+            .collect();
+    }
+    if releasing.updates.is_empty() {
+        return Ok(released);
+    }
     let asked: Vec<i64> = pinned.keys().copied().collect();
-    for change in &plan.extension_changes {
-        if change.from.version == change.to.version {
-            continue;
-        }
+    let now = signatures(now);
+    for change in &releasing.updates {
         let Some(rows) = routine_pins::updated_rows(
             session,
             conn,
@@ -545,7 +576,7 @@ async fn released<D: crate::engine::ApplySession>(
         else {
             continue;
         };
-        released.update(change, &rows, pinned, now);
+        released.update(change, &rows, pinned, &now);
     }
     Ok(released)
 }
@@ -554,8 +585,11 @@ impl Released {
     /// What one update that has run releases. A routine is a replaced one only
     /// when it is a member of the package now **and** the sealed manifest the
     /// rehearsal read after the update lists it: a routine that merely has a
-    /// member's signature does not stand in. A pinned one is gone only when the
-    /// package listed it before and no routine has its OID.
+    /// member's signature does not stand in. The manifest's signatures are read
+    /// as the schema the package stands in now spells them, which is not yet the
+    /// one the manifest names while a move of the same plan is still to run. A
+    /// pinned one is gone only when the package listed it before and no routine
+    /// has its OID.
     fn update(
         &mut self,
         change: &pbps_model::ExtensionChangePin,
@@ -564,7 +598,13 @@ impl Released {
         now: &BTreeMap<i64, String>,
     ) {
         let before = member_signatures(&change.before);
-        let after = member_signatures(&change.after);
+        let after: BTreeSet<String> = change
+            .after
+            .members
+            .iter()
+            .map(|m| m.relocated(&change.to.schema, &rows.schema))
+            .filter_map(|m| member_signature(&m))
+            .collect();
         let seen = pinned
             .iter()
             .map(|(oid, pin)| (oid, &pin.signature))
@@ -1002,6 +1042,7 @@ mod tests {
         released.update(
             &change,
             &pbps_dialect::routines::AfterUpdate {
+                schema: "ext".into(),
                 members: [1, 30, 70].into(),
                 existing: [1, 4, 6].into(),
             },
@@ -1010,6 +1051,100 @@ mod tests {
         );
         assert_eq!(released.replaced, BTreeSet::from([1, 30, 70]));
         assert_eq!(released.gone, BTreeSet::from([2, 3]));
+    }
+
+    /// A plan that updates and moves a package seals the members as the
+    /// destination spells them, and runs the update first: each member is known
+    /// by the name it has at the step being checked, and by no other.
+    #[test]
+    fn a_member_is_released_under_the_name_it_has_before_and_after_the_move() {
+        let at = |schema: &str| pbps_model::Extension {
+            schema: schema.into(),
+            version: "1.0".into(),
+        };
+        let member = |schema: &str| pbps_model::ProviderMember {
+            class: "function".to_owned(),
+            names: vec![schema.to_owned(), "f".to_owned()],
+            args: vec![format!("{schema}.t")],
+        };
+        let manifest = |schema: &str| pbps_model::ExtensionProvider {
+            definition: at(schema),
+            requires: BTreeSet::new(),
+            members: [member(schema)].into(),
+        };
+        let change = pbps_model::ExtensionChangePin {
+            uid: "e_aaaaaa".parse().unwrap(),
+            name: "alpha".into(),
+            from: at("ext"),
+            to: at("moved"),
+            path: Vec::new(),
+            before: manifest("ext"),
+            after: manifest("moved"),
+        };
+        let sealed = pins(&key(1), vec![routine(1, "ext", "f", &["ext.t"], "")]);
+        let released = |stands: &str, now: &str| {
+            let mut released = Released::default();
+            released.update(
+                &change,
+                &pbps_dialect::routines::AfterUpdate {
+                    schema: stands.into(),
+                    members: [1, 2].into(),
+                    existing: [1].into(),
+                },
+                &sealed,
+                // A second member, as the update would add it.
+                &[(2, format!("{now}.f({now}.t)"))].into(),
+            );
+            released.replaced
+        };
+        // Updated, not yet moved: the pin and the live name are the old one's.
+        assert_eq!(released("ext", "ext"), BTreeSet::from([1, 2]));
+        // Moved: the live name is the destination's, and releases the pin too.
+        assert!(released("moved", "moved").contains(&2));
+        // Negatives: the name of the step that is not the current one.
+        assert!(!released("ext", "moved").contains(&2));
+        assert!(!released("moved", "ext").contains(&2));
+        assert!(!released("ext", "other").contains(&2));
+    }
+
+    /// A move alone changes no version and releases nothing, so a plan with no
+    /// package drop and no update reads and copies nothing for the checks that
+    /// run at each of its statements.
+    #[test]
+    fn only_a_dropped_or_updated_package_has_anything_to_release() {
+        let definition = |schema: &str, version: &str| pbps_model::Extension {
+            schema: schema.into(),
+            version: version.into(),
+        };
+        let manifest = || pbps_model::ExtensionProvider {
+            definition: definition("ext", "1.0"),
+            requires: BTreeSet::new(),
+            members: BTreeSet::new(),
+        };
+        let change = |to: pbps_model::Extension| pbps_model::ExtensionChangePin {
+            uid: "e_aaaaaa".parse().unwrap(),
+            name: "alpha".into(),
+            from: definition("ext", "1.0"),
+            to,
+            path: Vec::new(),
+            before: manifest(),
+            after: manifest(),
+        };
+        let dropped = pbps_model::ExtensionDropPin {
+            uid: "e_aaaaaa".parse().unwrap(),
+            name: "beta".into(),
+            definition: definition("ext", "1.0"),
+            manifest: manifest(),
+            outside: BTreeSet::new(),
+        };
+        let moved = [change(definition("moved", "1.0"))];
+        assert!(releasing(&[], &[]).is_none());
+        assert!(releasing(&[], &moved).is_none());
+        let updated = [change(definition("ext", "1.1"))];
+        let only_update = releasing(&[], &updated).unwrap();
+        assert!(!only_update.drops && only_update.updates.len() == 1);
+        let only_drop = releasing(std::slice::from_ref(&dropped), &moved).unwrap();
+        assert!(only_drop.drops && only_drop.updates.is_empty());
     }
 
     #[test]

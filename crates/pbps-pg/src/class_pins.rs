@@ -762,4 +762,88 @@ mod tests {
             assert!(proof(moving, &[], &[update(vec![listed])]).is_err());
         }
     }
+
+    /// Once the update has run its digest is not compared, so what a plan would
+    /// refuse is asked of the read itself: an operator with an overload outside
+    /// the package, and a class whose family is (DEC-2447.15).
+    #[test]
+    fn what_no_plan_would_admit_is_refused_after_an_update_though_the_pin_matches() {
+        use crate::operator_pins::OperatorPins;
+        use crate::operator_read::{self, Operator, OperatorRead};
+        use std::collections::BTreeMap;
+
+        let definition = |version: &str| pbps_model::Extension {
+            schema: "ext".into(),
+            version: version.into(),
+        };
+        let changes = ChangeSet {
+            changes: vec![pbps_model::PlannedChange::new(Change::Extension(
+                pbps_model::ExtensionChange::UpdateExtension {
+                    uid: "e_aaaaaa".parse().unwrap(),
+                    name: "alpha".into(),
+                    from: definition("1.0"),
+                    to: definition("1.1"),
+                    requires: Default::default(),
+                    releases: Default::default(),
+                },
+            ))],
+        };
+
+        let class = |version: &str, family: Option<&str>, digest: &str| {
+            ClassRead::Present(Box::new(Class {
+                wanted: Wanted {
+                    method: "btree".into(),
+                    schema: "ext".into(),
+                    name: "alpha_ops".into(),
+                },
+                oid: 1,
+                is_default: false,
+                input_type: "integer".into(),
+                extension: Some(("alpha".into(), version.into())),
+                family_extension: family.map(str::to_owned),
+                digest: digest.into(),
+            }))
+        };
+        let before = class("1.0", Some("alpha"), "a");
+        let pin = ClassPins::pin(ClassPins::present(&before).unwrap());
+        let judged = |read: ClassRead| {
+            let key = ClassPins::wanted_of(&pin);
+            provider::judge::<ClassPins>(&[&pin], &BTreeMap::from([(key, read)]), &changes)
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(judged(before.clone()), Ok(()));
+        assert_eq!(judged(class("1.1", Some("alpha"), "b")), Ok(()));
+        let detached = judged(class("1.1", None, "b")).unwrap_err();
+        assert!(
+            detached.contains("changed since planning")
+                && detached.contains("but its operator family does not"),
+            "{detached}"
+        );
+
+        let operator = |version: &str, mixed: bool, digest: &str| {
+            OperatorRead::Present(Box::new(Operator {
+                wanted: operator_read::Wanted {
+                    schema: "ext".into(),
+                    symbol: "===".into(),
+                },
+                oid: 2,
+                extension: Some(("alpha".into(), version.into())),
+                mixed,
+                digest: digest.into(),
+            }))
+        };
+        let before = operator("1.0", false, "a");
+        let pin = OperatorPins::pin(OperatorPins::present(&before).unwrap());
+        let judged = |read: OperatorRead| {
+            let key = OperatorPins::wanted_of(&pin);
+            provider::judge::<OperatorPins>(&[&pin], &BTreeMap::from([(key, read)]), &changes)
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(judged(operator("1.1", false, "b")), Ok(()));
+        let mixed = judged(operator("1.1", true, "b")).unwrap_err();
+        assert!(
+            mixed.contains("do not all belong to one extension"),
+            "{mixed}"
+        );
+    }
 }

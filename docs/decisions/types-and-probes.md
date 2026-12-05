@@ -6333,23 +6333,35 @@ no use of it.
 **Standing and added.** A use stands when no change of the plan names the object,
 the project manages the package, and the plan's update starts from the version
 the target holds. A use the plan adds keeps DEC-2447.12's rule and is refused by
-name. The review made before a plan exists asks only that the package is managed:
-which version a use may stand at is the plan's to say, and the plan's seal asks.
+name, with the two-plan remedy and not as a version mismatch. That holds whether
+the target has the object or the plan holds a placeholder for it: a name where
+the same plan moves the package, and a member the update brings, read as absent
+and are added all the same. The review made before a plan exists asks only that
+the package is managed: which version a use may stand at is the plan's to say,
+and the plan's seal asks.
 
 **Types, classes and operators.** Before the update runs, the pin is compared as
 sealed. The sealed manifest the rehearsal read after the update must list the
 member, so a standing object the update takes out of its package is refused at
 plan. Once the database holds the version the update goes to, the pin's digest
 and provider version are not compared; its schema, name, OID, kind and package
-are.
+are. A class or operator read again must also still be one a plan would admit,
+since its pin holds less than admission asks: an update script can take one
+overload of an operator, or a class's family, out of the package and leave the
+pin matching (measured on 16.15 and 18.6). Such a plan is made, because the use
+stands, and its apply is refused after the statement and rolled back.
 
 **Beside a move.** An update and a move in one plan (DEC-2447.11) prove a
 standing type where the plan leaves it: the manifest after the change lists it in
 the destination. An index key on a class of the package is read as the move reads
 it (DEC-2447.14): the recorded key is spelled in the destination before the seal,
 so its pin is a placeholder, proved by that manifest and not compared before the
-statements. Measured with `hstore` 1.7 to 1.8 moved, beside a column and a GIN
-index, on 18.6; an operator in that position was not measured.
+statements. The update runs before the move, and the checks run between them:
+a pinned routine is matched against the sealed manifest as the schema the package
+stands in at that step spells it. Measured with `hstore` 1.7 to 1.8 moved, beside
+a column and a GIN index, and with the package installed by a role short of a
+superuser, on 16.15 and 18.6; a standing operator in that position was not
+measured. Such a plan is two logical changes, so `--staged` refuses it.
 
 **Pinned routines.** While the database does not hold the new version, every pin
 is held as sealed. Once it does, a routine that is a member of the package now
@@ -6376,5 +6388,8 @@ resolver's refusal, and a base type's input function is not one a review admits.
   compared exactly. Whether an update changes one is unmeasured.
 - A use is added when a change of the plan names it. A new partition under a
   standing partitioned index gets an index that no change names.
+- A move **alone** of a package whose members are pinned is still refused after
+  the statement: a pin's digest holds the routine's schema, and a move releases
+  nothing (DEC-319.1; measured on 16.15 and 18.6).
 
 No plan format changes: the manifests and the pins are what a plan already seals.

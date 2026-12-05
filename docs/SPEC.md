@@ -1416,11 +1416,13 @@ there (a script that drops a member `CASCADE` takes its dependents along, which
 the engine does not refuse); any difference rolls it back and records nothing.
 
 A use that already stands (a column of the package's type, an index or exclusion
-on its class or operator) does not stop the update; a use the same plan adds does
-(DEC-2447.15). The standing use is held as sealed until the update runs, and the
-manifest the rehearsal read after the update must still list the object. After
-it, that object and the package's pinned routines (§7) are held to being members
-the rehearsal listed, not to the content they had before.
+on its class or operator) does not stop the update; a use the same plan adds does,
+also one spelled where the plan moves the package to or one of a member the
+update brings (DEC-2447.15). The standing use is held as sealed until the update
+runs, and the manifest the rehearsal read after the update must still list the
+object. After it, that object must still be one a plan would admit, and it and
+the package's pinned routines (§7) are held to being members the rehearsal
+listed, not to the content they had before.
 
 **Moving a package (DEC-2447.11).** A declaration in another schema than the
 target holds, under one identity, is one `ALTER EXTENSION name SET SCHEMA s`:

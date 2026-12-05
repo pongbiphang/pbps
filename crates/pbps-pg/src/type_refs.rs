@@ -493,13 +493,11 @@ fn check_providers(
     types: &[UserType],
     changes: Option<&ChangeSet>,
 ) -> Result<(), String> {
-    let added = changes.map(|c| references(&[], c)).unwrap_or_default();
     for ty in types {
         if let Some((extension, version)) = ty.provider() {
             provider::check_use(
                 schemas,
                 changes,
-                added.contains(ty.reference()),
                 extension,
                 version,
                 &ty.reference().shown().to_string(),
@@ -512,8 +510,25 @@ fn check_providers(
 
 /// A package is not updated in the plan that adds a column of one of its types
 /// (DEC-2447.12); one that only stands does not stop the update (DEC-2447.15).
-fn refuse_update_beside_provided(types: &[UserType], changes: &ChangeSet) -> Result<(), String> {
+fn refuse_update_beside_provided(
+    types: &[UserType],
+    planned: &[TypePin],
+    changes: &ChangeSet,
+) -> Result<(), String> {
     let added = references(&[], changes);
+    let added_planned: Vec<(&str, String)> = planned
+        .iter()
+        .filter(|p| {
+            added
+                .iter()
+                .any(|r| p.schema == r.schema() && p.name == r.name())
+        })
+        .filter_map(|p| {
+            let package = p.provider.as_ref()?;
+            let label = format!("`{}.{}`", Escaped(&p.schema), Escaped(&p.name));
+            Some((package.extension.as_str(), label))
+        })
+        .collect();
     provider::refuse_update_beside_provided(
         |extension| {
             types
@@ -529,8 +544,9 @@ fn refuse_update_beside_provided(types: &[UserType], changes: &ChangeSet) -> Res
                             )
                     })
                 })
-                .map(|t| t.reference().shown().to_string())
+                .map(|t| format!("`{}`", t.reference().shown()))
         },
+        &added_planned,
         changes,
         provider::TYPE,
     )
@@ -630,7 +646,7 @@ async fn seal_references(
     let none = ChangeSet::default();
     let changes = changes.unwrap_or(&none);
     refuse_retype_of_provided(&types, &planned, changes).map_err(failed)?;
-    refuse_update_beside_provided(&types, changes).map_err(failed)?;
+    refuse_update_beside_provided(&types, &planned, changes).map_err(failed)?;
     for schema in schemas {
         check_defaults(schema, &types).map_err(failed)?;
     }
@@ -854,14 +870,19 @@ pub async fn updated_routines(
 ) -> Result<Option<AfterUpdate>, DbError> {
     let held = conn
         .query_with(
-            "SELECT 1 FROM pg_catalog.pg_extension \
-             WHERE extname::pg_catalog.text = $1 AND extversion = $2",
+            "SELECT n.nspname::pg_catalog.text AS schema FROM pg_catalog.pg_extension e \
+             JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace \
+             WHERE e.extname::pg_catalog.text = $1 AND e.extversion = $2",
             &[Param::Str(package), Param::Str(version)],
         )
         .await?;
-    if held.is_empty() {
+    let Some(held) = held.first() else {
         return Ok(None);
-    }
+    };
+    let schema = held
+        .try_get::<&str>("schema")?
+        .ok_or_else(|| failed("a package's schema is NULL".to_owned()))?
+        .to_owned();
     let rows = conn
         .query_with(
             "SELECT d.objid::pg_catalog.int8 AS oid \
@@ -874,6 +895,7 @@ pub async fn updated_routines(
         )
         .await?;
     Ok(Some(AfterUpdate {
+        schema,
         members: routine_oids(&rows)?,
         existing: existing_routines(conn, asked).await?,
     }))
@@ -1244,13 +1266,37 @@ mod tests {
                 )));
             changes
         };
-        let refused = refuse_update_beside_provided(&types, &adds(update("citext"))).unwrap_err();
+        let refused =
+            refuse_update_beside_provided(&types, &[], &adds(update("citext"))).unwrap_err();
         assert!(refused.contains("plan of its own"), "{refused}");
-        refuse_update_beside_provided(&types, &adds(update("hstore"))).unwrap();
+        refuse_update_beside_provided(&types, &[], &adds(update("hstore"))).unwrap();
         // Standing, so not refused.
-        refuse_update_beside_provided(&types, &update("citext")).unwrap();
-        refuse_update_beside_provided(&[], &update("citext")).unwrap();
-        refuse_update_beside_provided(&types, &ChangeSet::default()).unwrap();
+        refuse_update_beside_provided(&types, &[], &update("citext")).unwrap();
+        refuse_update_beside_provided(&[], &[], &update("citext")).unwrap();
+        refuse_update_beside_provided(&types, &[], &ChangeSet::default()).unwrap();
+
+        // The same column where the target holds no such type yet: a
+        // placeholder, added all the same. One no change names only stands.
+        let planned = [TypePin {
+            schema: "ext".into(),
+            name: "citext".into(),
+            oid: 0,
+            kind: PLANNED.to_owned(),
+            digest: String::new(),
+            provider: Some(TypeProvider {
+                extension: "citext".into(),
+                version: "1.6".into(),
+                moved_to: None,
+            }),
+        }];
+        let refused =
+            refuse_update_beside_provided(&[], &planned, &adds(update("citext"))).unwrap_err();
+        assert!(
+            refused.contains("`ext.citext`") && refused.contains("plan of its own"),
+            "{refused}"
+        );
+        refuse_update_beside_provided(&[], &planned, &update("citext")).unwrap();
+        refuse_update_beside_provided(&[], &planned, &adds(update("hstore"))).unwrap();
     }
 
     /// The version rule for a type under a package the plan updates: the use
