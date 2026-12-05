@@ -21,7 +21,8 @@ use crate::schema::{
     UniqueConstraint,
 };
 use crate::{
-    ColumnName, ColumnRef, GrantTarget, Intent, ModuleId, Role, RoleName, Schema, TableName,
+    ColumnName, ColumnRef, GrantTarget, Intent, ModuleId, ModuleKind, Role, RoleName, Schema,
+    TableName,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -47,8 +48,50 @@ pub enum Slot<'a> {
     Data,
     Policy(&'a str),
     DependsOn,
+    /// The `on` of a trigger a `depends_on:` names.
+    DependsOnTrigger,
     TriggerOn,
     Grants,
+    /// The table of a serial column's sequence, in a role's grants.
+    SequenceGrant,
+}
+
+/// What the name in one place can stand for, as far as the model can tell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Names {
+    Table,
+    TableOrView,
+    /// Any table, view, routine or sequence of the name. Which of these an
+    /// engine's grant can name by that name alone is the dialect's to say, so
+    /// this errs towards keeping.
+    Object,
+}
+
+impl Slot<'_> {
+    fn names(self) -> Names {
+        match self {
+            Slot::TriggerOn | Slot::DependsOnTrigger => Names::TableOrView,
+            Slot::Grants => Names::Object,
+            // The places that hold a table's name, then those that hold a
+            // column's or a role's and are never asked about a table.
+            Slot::References(_)
+            | Slot::PartitionOf
+            | Slot::History
+            | Slot::DependsOn
+            | Slot::SequenceGrant
+            | Slot::PrimaryKey
+            | Slot::Unique(_)
+            | Slot::ForeignKey(_)
+            | Slot::Index(_)
+            | Slot::Include(_)
+            | Slot::Exclusion(_)
+            | Slot::PartitionBy
+            | Slot::PartitionColumns
+            | Slot::Period
+            | Slot::Data
+            | Slot::Policy(_) => Names::Table,
+        }
+    }
 }
 
 impl fmt::Display for Slot<'_> {
@@ -73,9 +116,9 @@ impl fmt::Display for Slot<'_> {
             Slot::History => f.write_str("system_time.versioning.history"),
             Slot::Data => f.write_str("data.rows"),
             Slot::Policy(name) => named(f, "row_policies", name, ".to"),
-            Slot::DependsOn => f.write_str("depends_on"),
+            Slot::DependsOn | Slot::DependsOnTrigger => f.write_str("depends_on"),
             Slot::TriggerOn => f.write_str("on"),
-            Slot::Grants => f.write_str("grants"),
+            Slot::Grants | Slot::SequenceGrant => f.write_str("grants"),
         }
     }
 }
@@ -116,7 +159,7 @@ pub trait Follow {
 
 /// Which of a table's slots to walk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Set {
+pub(crate) enum Set {
     /// Only what the engine itself carries through `ALTER ... RENAME`. A diff
     /// reads the old side through the plan's renames with this set; anything
     /// more would hide a change the engine will not make.
@@ -137,21 +180,22 @@ fn columns<F: Follow>(f: &mut F, at: Slot<'_>, table: &TableName, names: &mut [C
     }
 }
 
-/// Rewrites the names in a map's keys: the one place two entries meeting under
-/// one key is answered. Unless they may join, an entry whose new key the map
-/// already holds, or another entry also wants, stays as written.
+/// Rewrites the names in a container's keys: the one place two entries meeting
+/// under one key is answered. Unless they may join, an entry whose new key is
+/// already held, or another entry also wants, stays as written. Gives the
+/// entries back in order, and the keys of those left.
 ///
 /// Every entry is asked about before any is settled, so neither the outcome nor
 /// the record of it depends on their order.
-fn rekey<F: Follow, K: Ord + Clone, V>(
+fn rekey_entries<F: Follow, K: Ord + Clone, V>(
     f: &mut F,
-    map: &mut BTreeMap<K, V>,
+    entries: Vec<(K, V)>,
     joins: bool,
     mut walk: impl FnMut(&mut F, &mut K),
-) {
-    let taken: BTreeSet<K> = map.keys().cloned().collect();
+) -> (Vec<(K, V)>, BTreeSet<K>) {
+    let taken: BTreeSet<K> = entries.iter().map(|(key, _)| key.clone()).collect();
     let mut wanted: BTreeMap<K, usize> = BTreeMap::new();
-    let moved: Vec<(K, K, Held, V)> = std::mem::take(map)
+    let moved: Vec<(K, K, Held, V)> = entries
         .into_iter()
         .map(|(old, value)| {
             let mut new = old.clone();
@@ -163,11 +207,34 @@ fn rekey<F: Follow, K: Ord + Clone, V>(
             (old, new, f.release(), value)
         })
         .collect();
-    for (old, new, held, value) in moved {
-        let left = !joins && old != new && (taken.contains(&new) || wanted[&new] > 1);
-        f.settle(held, left);
-        map.insert(if left { old } else { new }, value);
-    }
+    let mut left = BTreeSet::new();
+    let placed = moved
+        .into_iter()
+        .map(|(old, new, held, value)| {
+            let stays = !joins && old != new && (taken.contains(&new) || wanted[&new] > 1);
+            f.settle(held, stays);
+            if stays {
+                left.insert(old.clone());
+                (old, value)
+            } else {
+                (new, value)
+            }
+        })
+        .collect();
+    (placed, left)
+}
+
+/// [`rekey_entries`] for a map, where a later entry takes a joined key.
+fn rekey<F: Follow, K: Ord + Clone, V>(
+    f: &mut F,
+    map: &mut BTreeMap<K, V>,
+    joins: bool,
+    walk: impl FnMut(&mut F, &mut K),
+) -> BTreeSet<K> {
+    let entries = std::mem::take(map).into_iter().collect();
+    let (placed, left) = rekey_entries(f, entries, joins, walk);
+    map.extend(placed);
+    left
 }
 
 fn rekey_columns<F: Follow, V>(
@@ -178,6 +245,82 @@ fn rekey_columns<F: Follow, V>(
 ) {
     let joins = f.joins();
     rekey(f, map, joins, |f, name| column(f, at, table, name));
+}
+
+/// Walks every name a project's declarations refer to: the schema's objects,
+/// and the `depends_on:` lists given beside it.
+///
+/// Every container keyed by a name is rebuilt here, under one rule for two
+/// entries that would meet, so no caller puts anything back itself. `triggers`
+/// is the engine's answer to whether a trigger's identity may move with its
+/// table: where its definition text names the table too, the two change
+/// together, by hand. A trigger left as written, for that reason or because its
+/// new identity is taken, keeps every reference to it as written.
+///
+/// Gives the identities of the modules that moved, old to new.
+pub fn project_slots<F: Follow>(
+    schema: &mut Schema,
+    depends_on: &mut [&mut ObjectDeps],
+    triggers: bool,
+    f: &mut F,
+) -> BTreeMap<ModuleId, ModuleId> {
+    // The keys of these maps are the declarations' own names, never references,
+    // and no type, search object, sequence or extension holds a table's, a
+    // column's or a role's name outside SQL text.
+    let Schema {
+        tables,
+        types: _,
+        search: _,
+        sequences: _,
+        extensions: _,
+        modules,
+        roles,
+    } = schema;
+    for (name, table) in tables {
+        table_slots(name, table, Set::Declared, f);
+    }
+    for role in roles.values_mut() {
+        role_slots(role, f);
+    }
+
+    let mut moved = BTreeMap::new();
+    let mut left = BTreeSet::new();
+    if triggers {
+        left = rekey(f, modules, false, |f, id| {
+            let old = id.clone();
+            module_slots(id, f);
+            if *id != old {
+                moved.insert(old, id.clone());
+            }
+        });
+        moved.retain(|old, _| !left.contains(old));
+    }
+
+    // All the lists' owners together: they are one mapping, written in parts.
+    let owners = depends_on
+        .iter_mut()
+        .enumerate()
+        .flat_map(|(list, deps)| {
+            std::mem::take(&mut deps.0)
+                .into_iter()
+                .map(move |(owner, targets)| (owner, (list, targets)))
+        })
+        .collect();
+    let (owners, _) = rekey_entries(f, owners, false, |f, owner| {
+        reference_slots(owner, triggers, &left, f);
+    });
+    for (owner, (list, targets)) in owners {
+        // A set: two targets that become equal said the same thing.
+        let targets = targets
+            .into_iter()
+            .map(|mut target| {
+                reference_slots(&mut target, triggers, &left, f);
+                target
+            })
+            .collect();
+        depends_on[list].0.push((owner, targets));
+    }
+    moved
 }
 
 fn table_name<F: Follow>(f: &mut F, at: Slot<'_>, name: &mut TableName) {
@@ -206,7 +349,7 @@ fn keys<F: Follow>(f: &mut F, at: Slot<'_>, table: &TableName, key: &mut IndexCo
 /// `name` is the table's name **as `table` spells its references**: the old one
 /// where the caller is reading a base through renames. A partition's columns are
 /// its parent's, so they are looked up under the parent's name.
-pub fn table_slots<F: Follow>(name: &TableName, table: &mut Table, set: Set, f: &mut F) {
+pub(crate) fn table_slots<F: Follow>(name: &TableName, table: &mut Table, set: Set, f: &mut F) {
     let parent = table.partition_of.as_ref().map(|of| of.parent.clone());
     let name = parent.as_ref().unwrap_or(name);
     let Table {
@@ -385,10 +528,7 @@ fn role_set<F: Follow>(f: &mut F, at: Slot<'_>, roles: &mut BTreeSet<RoleName>) 
 }
 
 /// A trigger's identity holds the table or view it is on.
-///
-/// Whether that may be rewritten alone is the engine's answer: where the
-/// definition text names the table too, the two change together, by hand.
-pub fn module_slots<F: Follow>(id: &mut ModuleId, f: &mut F) {
+fn module_slots<F: Follow>(id: &mut ModuleId, f: &mut F) {
     match id {
         ModuleId::Trigger { on, name: _ } => table_name(f, Slot::TriggerOn, on),
         // A module's own name is not renamed by these commands, and a routine's
@@ -398,7 +538,7 @@ pub fn module_slots<F: Follow>(id: &mut ModuleId, f: &mut F) {
 }
 
 /// Walks a role's grant targets. The role's own name is its declaration's key.
-pub fn role_slots<F: Follow>(role: &mut Role, f: &mut F) {
+fn role_slots<F: Follow>(role: &mut Role, f: &mut F) {
     let Role {
         description: _,
         grants,
@@ -410,33 +550,22 @@ pub fn role_slots<F: Follow>(role: &mut Role, f: &mut F) {
         // is never in the rename set, so it is left.
         GrantTarget::Object(object) => table_name(f, Slot::Grants, object),
         GrantTarget::Sequence(ColumnRef { table, name }) => {
-            column(f, Slot::Grants, table, name);
-            table_name(f, Slot::Grants, table);
+            column(f, Slot::SequenceGrant, table, name);
+            table_name(f, Slot::SequenceGrant, table);
         }
         // Argument types are SQL text, and a schema is not renamed here.
         GrantTarget::Routine(_) | GrantTarget::Schema(_) => {}
     });
 }
 
-/// Walks every `depends_on:` owner and target.
-///
-/// `triggers` is the engine's answer for [`module_slots`]: where a trigger's
-/// identity stays as written, so does every reference to it.
-pub fn dependency_slots<F: Follow>(deps: &mut ObjectDeps, triggers: bool, f: &mut F) {
-    let ObjectDeps(entries) = deps;
-    for (owner, targets) in entries {
-        reference_slots(owner, triggers, f);
-        *targets = std::mem::take(targets)
-            .into_iter()
-            .map(|mut target| {
-                reference_slots(&mut target, triggers, f);
-                target
-            })
-            .collect();
-    }
-}
-
-fn reference_slots<F: Follow>(reference: &mut ObjectRef, triggers: bool, f: &mut F) {
+/// One `depends_on:` owner or target. `left` holds the trigger identities that
+/// stay as written because their new one is taken.
+fn reference_slots<F: Follow>(
+    reference: &mut ObjectRef,
+    triggers: bool,
+    left: &BTreeSet<ModuleId>,
+    f: &mut F,
+) {
     let ObjectRef { root, part } = reference;
     match part {
         // A selector names a constraint, index or computed column by its own
@@ -455,10 +584,12 @@ fn reference_slots<F: Follow>(reference: &mut ObjectRef, triggers: bool, f: &mut
             table_name(f, Slot::DependsOn, table);
         }
         Root::Module(id) => {
-            if triggers {
+            if triggers && !left.contains(id) {
                 // The same walk as the module's own file, under this slot.
                 match id {
-                    ModuleId::Trigger { on, name: _ } => table_name(f, Slot::DependsOn, on),
+                    ModuleId::Trigger { on, name: _ } => {
+                        table_name(f, Slot::DependsOnTrigger, on);
+                    }
                     ModuleId::Named(_) | ModuleId::Routine(_) => {}
                 }
             }
@@ -488,7 +619,7 @@ pub struct Dangling<'a> {
     /// renamed along with its table is the new one.
     columns: BTreeMap<(&'a TableName, &'a ColumnName), &'a ColumnName>,
     roles: BTreeMap<&'a RoleName, &'a RoleName>,
-    /// Every place rewritten, as the old name and where it sat.
+    /// Every place rewritten, as the old name and the slot it sat in.
     pub rewritten: BTreeSet<(Root, String)>,
     /// Every place left holding an old name that is declared again.
     pub kept: BTreeSet<(Root, String)>,
@@ -545,18 +676,23 @@ impl<'a> Dangling<'a> {
         self.tables
             .get(name)
             .copied()
-            .filter(|_| !self.holds_table(name))
+            .filter(|_| !self.holds_table(Names::Table, name))
     }
 
-    /// Whether some declaration is still referred to by this name.
-    fn holds_table(&self, name: &TableName) -> bool {
+    /// Whether some declaration a place of this kind can name still has it.
+    fn holds_table(&self, names: Names, name: &TableName) -> bool {
+        let module = |views_only: bool| {
+            self.declared.modules.iter().any(|(id, module)| {
+                (!views_only || module.kind == ModuleKind::View)
+                    && id.referenced_name().as_ref() == Some(name)
+            })
+        };
         self.declared.tables.contains_key(name)
-            || self.declared.sequences.contains_key(name)
-            || self
-                .declared
-                .modules
-                .keys()
-                .any(|id| id.referenced_name().as_ref() == Some(name))
+            || match names {
+                Names::Table => false,
+                Names::TableOrView => module(true),
+                Names::Object => self.declared.sequences.contains_key(name) || module(false),
+            }
     }
 
     /// The table whose columns `table`'s are: itself, or the root of its
@@ -593,7 +729,7 @@ impl Follow for Dangling<'_> {
     fn table(&mut self, at: Slot<'_>, name: &TableName) -> Option<TableName> {
         let new = (*self.tables.get(name)?).clone();
         let place = (Root::Table(name.clone()), at.to_string());
-        if self.holds_table(name) {
+        if self.holds_table(at.names(), name) {
             self.kept.insert(place);
             return None;
         }

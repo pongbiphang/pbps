@@ -6,7 +6,9 @@
 
 use std::path::{Path, PathBuf};
 
-use pbps_model::name_slots::{self, Dangling, Set};
+use std::collections::BTreeSet;
+
+use pbps_model::name_slots::{self, Dangling};
 use pbps_model::object_ref::Root;
 use pbps_model::{ColumnName, Intent, ModuleId, RoleName, Schema, TableName};
 
@@ -54,21 +56,15 @@ fn carry(loaded: &mut pbps_load::Loaded, intents: &[Intent]) -> (Vec<String>, Ve
 }
 
 fn walk(loaded: &mut pbps_load::Loaded, rule: &mut Dangling<'_>) {
-    for (name, table) in &mut loaded.schema.tables {
-        name_slots::table_slots(name, table, Set::Declared, rule);
-    }
-    for role in loaded.schema.roles.values_mut() {
-        name_slots::role_slots(role, rule);
-    }
-    let modules = std::mem::take(&mut loaded.schema.modules);
-    for (mut id, module) in modules {
-        name_slots::module_slots(&mut id, rule);
-        loaded.schema.modules.insert(id, module);
-    }
-    name_slots::dependency_slots(&mut loaded.hints.annotations.declared, true, rule);
+    name_slots::project_slots(
+        &mut loaded.schema,
+        &mut [&mut loaded.hints.annotations.declared],
+        true,
+        rule,
+    );
 }
 
-fn lines(places: &std::collections::BTreeSet<(Root, String)>) -> Vec<String> {
+fn lines(places: &BTreeSet<(Root, String)>) -> Vec<String> {
     places
         .iter()
         .map(|(old, slot)| {
@@ -464,12 +460,10 @@ data:
     let declared = loaded.schema.clone();
     let intents = [column("app.t", "code", "label")];
     let mut rule = Dangling::new(&declared, &intents);
-    let name = table("app.t");
-    let t = loaded.schema.tables.get_mut(&name).unwrap();
-    name_slots::table_slots(&name, t, Set::Declared, &mut rule);
+    walk(&mut loaded, &mut rule);
     assert!(rule.rewritten.is_empty(), "{:?}", rule.rewritten);
     assert_eq!(rule.clashed.len(), 1);
-    assert_eq!(*t, declared.tables[&name]);
+    assert_eq!(loaded.schema.tables, declared.tables);
 }
 
 #[test]
@@ -657,7 +651,8 @@ fn a_reference_to_a_trigger_stays_where_the_trigger_may_not_move() {
     for (triggers, expected) in [(false, "app.parent"), (true, "app.master")] {
         let mut deps = ObjectDeps(vec![(owner.clone(), [on("app.parent")].into())]);
         let mut rule = Dangling::new(&declared, &intents);
-        name_slots::dependency_slots(&mut deps, triggers, &mut rule);
+        let mut nothing = Schema::default();
+        name_slots::project_slots(&mut nothing, &mut [&mut deps], triggers, &mut rule);
         assert_eq!(deps.0[0].1, [on(expected)].into(), "{triggers}");
         assert_eq!(rule.rewritten.is_empty(), !triggers);
     }
@@ -745,6 +740,233 @@ fn a_partitions_parent_follows_the_parents_rename_both_ways() {
         parent_of(&loaded.schema.tables[&table("app.ev_a")]),
         table("app.events")
     );
+}
+
+/// A table under its new name, and a trigger of one name on each of the two.
+const NEW: &str = "\
+table: app.new
+columns:
+  id: {type: int, nullable: false}
+";
+const AUDIT_OLD: &str = "\
+trigger: app.audit
+on: app.old
+definition: |-
+  AFTER INSERT AS SELECT 1
+";
+const AUDIT_NEW: &str = "\
+trigger: app.audit
+on: app.new
+definition: |-
+  AFTER INSERT AS SELECT 2
+";
+
+#[test]
+fn a_trigger_that_would_take_anothers_identity_is_left() {
+    let mut loaded = load(&[("new.yml", NEW), ("a.yml", AUDIT_OLD), ("b.yml", AUDIT_NEW)]);
+    let before = loaded.schema.modules.clone();
+    let declared = loaded.schema.clone();
+    let intents = [renamed_table("app.old", "app.new")];
+    let mut rule = Dangling::new(&declared, &intents);
+    let moved = name_slots::project_slots(
+        &mut loaded.schema,
+        &mut [&mut loaded.hints.annotations.declared],
+        true,
+        &mut rule,
+    );
+    assert_eq!(loaded.schema.modules, before);
+    assert!(moved.is_empty(), "{moved:?}");
+    assert_eq!(lines(&rule.clashed), ["app.old on"]);
+    assert!(rule.rewritten.is_empty(), "{:?}", rule.rewritten);
+}
+
+fn trigger(on: &str, name: &str) -> ModuleId {
+    ModuleId::Trigger {
+        on: table(on),
+        name: name.into(),
+    }
+}
+
+#[test]
+fn every_reference_to_a_trigger_that_is_left_stays_as_written() {
+    // The file that names `app.old`'s trigger, in a list of its own.
+    let mut loaded = load(&[("new.yml", NEW), ("a.yml", AUDIT_OLD), ("b.yml", AUDIT_NEW)]);
+    let declared = loaded.schema.clone();
+    let intents = [renamed_table("app.old", "app.new")];
+    let mut rule = Dangling::new(&declared, &intents);
+    use pbps_model::object_ref::{ObjectDeps, ObjectRef};
+    let object = |id: ModuleId| ObjectRef::whole(Root::Module(id));
+    let table_ref = ObjectRef::whole(Root::Table(table("app.new")));
+    let mut first = ObjectDeps(vec![(
+        object(trigger("app.old", "audit")),
+        [table_ref.clone()].into(),
+    )]);
+    let mut second = ObjectDeps(vec![(
+        table_ref,
+        [object(trigger("app.old", "audit"))].into(),
+    )]);
+    let before = (first.clone(), second.clone());
+    name_slots::project_slots(
+        &mut loaded.schema,
+        &mut [&mut first, &mut second],
+        true,
+        &mut rule,
+    );
+    assert_eq!((first, second), before);
+    assert!(rule.rewritten.is_empty(), "{:?}", rule.rewritten);
+}
+
+#[test]
+fn a_trigger_that_moves_takes_its_references_with_it() {
+    let mut loaded = load(&[("new.yml", NEW), ("a.yml", AUDIT_OLD)]);
+    let declared = loaded.schema.clone();
+    let intents = [renamed_table("app.old", "app.new")];
+    let mut rule = Dangling::new(&declared, &intents);
+    let moved = name_slots::project_slots(&mut loaded.schema, &mut [], true, &mut rule);
+    assert_eq!(
+        moved,
+        [(trigger("app.old", "audit"), trigger("app.new", "audit"))].into()
+    );
+    assert!(
+        loaded
+            .schema
+            .modules
+            .contains_key(&trigger("app.new", "audit"))
+    );
+}
+
+#[test]
+fn two_dependency_owners_that_would_meet_are_both_left() {
+    let text = "\
+table: app.t
+columns:
+  id: {type: int, nullable: false}
+  new: {type: int}
+depends_on:
+  column::app.t.old: [table::app.a]
+  column::app.t.new: [table::app.b]
+";
+    let mut loaded = load(&[("t.yml", text)]);
+    let before = loaded.hints.annotations.declared.clone();
+    let declared = loaded.schema.clone();
+    let intents = [column("app.t", "old", "new")];
+    let mut rule = Dangling::new(&declared, &intents);
+    walk(&mut loaded, &mut rule);
+    assert_eq!(loaded.hints.annotations.declared, before);
+    assert_eq!(lines(&rule.clashed), ["app.t.old depends_on"]);
+    assert!(rule.rewritten.is_empty(), "{:?}", rule.rewritten);
+
+    // One mapping written in two lists meets all the same.
+    let mut lists = [before.clone(), before.clone()];
+    lists[0].0.retain(|(owner, _)| owner != &before.0[0].0);
+    lists[1].0.retain(|(owner, _)| owner == &before.0[0].0);
+    let split = lists.clone();
+    let [a, b] = &mut lists;
+    let mut rule = Dangling::new(&declared, &intents);
+    name_slots::project_slots(&mut loaded.schema, &mut [a, b], true, &mut rule);
+    assert_eq!(lists, split);
+}
+
+#[test]
+fn a_function_of_the_old_name_does_not_hold_a_tables_reference() {
+    let function = "\
+function: app.parent(integer)
+definition: |-
+  RETURNS integer LANGUAGE sql AS 'select 1'
+";
+    let mut loaded = load(&[
+        ("parent.yml", PARENT),
+        ("child.yml", CHILD),
+        ("f.yml", function),
+    ]);
+    move_table(&mut loaded, "app.parent", "app.master");
+    carry(&mut loaded, &[renamed_table("app.parent", "app.master")]);
+    let child = &loaded.schema.tables[&table("app.child")];
+    let fk = child.foreign_keys.values().next().unwrap();
+    assert_eq!(fk.references_table, table("app.master"));
+}
+
+#[test]
+fn what_holds_an_old_name_depends_on_what_the_place_can_name() {
+    let renamed = [renamed_table("app.parent", "app.master")];
+    let watcher = "\
+table: app.watcher
+columns:
+  id: {type: int, nullable: false}
+depends_on:
+  - table::app.parent
+";
+    // The table has moved; `also` is what has taken its old name, if a file does.
+    let files = |also: Option<(&'static str, &'static str)>| {
+        let mut texts = vec![
+            ("parent.yml", PARENT),
+            ("child.yml", CHILD),
+            ("reader.yml", READER),
+            ("trg.yml", TRIGGER),
+            ("watcher.yml", watcher),
+        ];
+        texts.extend(also);
+        let mut loaded = load(&texts);
+        move_table(&mut loaded, "app.parent", "app.master");
+        loaded
+    };
+    let view = (
+        "v.yml",
+        "view: app.parent\ndefinition: |-\n  select 1 as id\n",
+    );
+    let function = (
+        "f.yml",
+        "function: app.parent(integer)\ndefinition: |-\n  RETURNS integer LANGUAGE sql AS 'select 1'\n",
+    );
+    for (what, also, kept, rewritten) in [
+        // A view can be what a trigger or an object grant means, and never
+        // what a foreign key or `table::` does.
+        (
+            "view",
+            Some(view),
+            vec!["app.parent grants", "app.parent on"],
+            vec![
+                "app.parent depends_on",
+                "app.parent foreign_keys.fk.references",
+                "app.parent grants",
+            ],
+        ),
+        // A function is neither; only an object grant is not told apart.
+        (
+            "function",
+            Some(function),
+            vec!["app.parent grants"],
+            vec![
+                "app.parent depends_on",
+                "app.parent foreign_keys.fk.references",
+                "app.parent grants",
+                "app.parent on",
+            ],
+        ),
+        // A table holds the name everywhere.
+        (
+            "table",
+            None,
+            vec![
+                "app.parent depends_on",
+                "app.parent foreign_keys.fk.references",
+                "app.parent grants",
+                "app.parent on",
+            ],
+            vec![],
+        ),
+    ] {
+        let mut loaded = files(also);
+        if what == "table" {
+            let again = loaded.schema.tables[&table("app.master")].clone();
+            loaded.schema.tables.insert(table("app.parent"), again);
+        }
+        let (did, left) = carry(&mut loaded, &renamed);
+        assert_eq!(left, kept, "{what}");
+        // `grants` is also the serial column's sequence, which only a table
+        // holds: `rewritten` names it where the object grant is kept.
+        assert_eq!(did, rewritten, "{what}");
+    }
 }
 
 #[test]
