@@ -757,6 +757,11 @@ pub(crate) fn write_declarations_with_deps(
                 &[],
                 &BTreeMap::new(),
                 &of(&Declaration::Type(name.clone())),
+                &schema
+                    .type_descriptions
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_default(),
             ),
         )
         .with_context(|| format!("cannot write `{}`", path.display()))?;

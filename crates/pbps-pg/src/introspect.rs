@@ -422,13 +422,18 @@ pub struct RawDescription {
     pub text: String,
 }
 
-/// One comment on a part of a table (#2729). `kind` says which sort of part, as the
-/// catalog query tags it: `i` is an index, and a table constraint's is its `contype`. A row
-/// for a part the pull does not hold is not used.
+/// One comment on a part of a table, a type or a domain's check (#2729). `kind` says which,
+/// as the catalog query tags it: `i` is an index, a table constraint's is its `contype`, `t`
+/// is an enum or a domain and `d` a domain's check. A part carries its table's oid, a type
+/// and its check the type's schema and name. A row for an object the pull does not hold is
+/// not used.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawObjectDescription {
     pub kind: char,
     pub table_oid: i64,
+    pub type_schema: String,
+    pub type_name: String,
+    /// The part's or the check's; empty for a type itself.
     pub name: String,
     pub text: String,
 }
@@ -444,6 +449,19 @@ pub struct RawConstraintComment {
     pub identity: String,
 }
 
+/// An enum's, a domain's or a domain constraint's comment as the notices' query found it,
+/// held or not (#3305).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawTypeComment {
+    pub type_schema: String,
+    pub type_name: String,
+    /// A domain constraint's `contype` and name; `None` for the type's own.
+    pub constraint: Option<(char, String)>,
+    /// The engine's word for the object, and its own name for it, for the notice.
+    pub object_type: String,
+    pub identity: String,
+}
+
 /// Everything one pull read, before any of it is interpreted.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RawCatalog {
@@ -453,6 +471,8 @@ pub struct RawCatalog {
     pub object_descriptions: Vec<RawObjectDescription>,
     /// Every table constraint's comment: the ones [`assemble`] holds none of are notices.
     pub constraint_comments: Vec<RawConstraintComment>,
+    /// Likewise every enum's, domain's and domain constraint's.
+    pub type_comments: Vec<RawTypeComment>,
     /// Extension census objects, classified against managed ids by the caller.
     pub extension_notices: BTreeMap<pbps_model::ObjectLocalName, String>,
     pub types: BTreeMap<pbps_model::TypeRef, pbps_model::ManagedType>,
@@ -1271,17 +1291,38 @@ pub fn assemble(raw: &RawCatalog) -> Pulled {
     // Once every part that can be held has been: a comment follows the part into
     // the pull, and one on a part left out goes with the part.
     let held = add_object_descriptions(raw, &mut pulled.schema);
-    // So a constraint's comment is named unless that wrote it, for whatever reason it did
-    // not: a clone, a kind or a shape the pull leaves out, a table left out whole.
+    // So a constraint's, an enum's or a domain's comment is named unless that wrote it,
+    // for whatever reason it did not: a clone, a kind or a shape the pull leaves out, a
+    // table or a type left out whole.
     let unheld = raw
         .constraint_comments
         .iter()
-        .filter(|c| !held.contains(&(c.table_oid, c.kind, c.name.as_str())))
-        .map(|c| c.identity.clone())
-        .collect();
-    if let Some(notice) = crate::catalog::comment_notice("table constraint", unheld) {
-        pulled.catalog_notices.push(notice);
-        pulled.catalog_notices.sort();
+        .filter(|c| !held.parts.contains(&(c.table_oid, c.kind, c.name.as_str())))
+        .map(|c| ("table constraint", c.identity.clone()));
+    let unheld_on_types = raw
+        .type_comments
+        .iter()
+        .filter(|c| {
+            let check = match &c.constraint {
+                None => None,
+                Some(('c', name)) => Some(name.as_str()),
+                // A domain's NOT NULL, which PostgreSQL 18 holds as a constraint.
+                Some(_) => return true,
+            };
+            !held
+                .types
+                .contains(&(c.type_schema.as_str(), c.type_name.as_str(), check))
+        })
+        .map(|c| (c.object_type.as_str(), c.identity.clone()));
+    let mut by_type: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for (ty, identity) in unheld.chain(unheld_on_types) {
+        by_type.entry(ty).or_default().push(identity);
+    }
+    for (ty, identities) in by_type {
+        if let Some(notice) = crate::catalog::comment_notice(ty, identities) {
+            pulled.catalog_notices.push(notice);
+            pulled.catalog_notices.sort();
+        }
     }
 
     let args_by_routine = group(&raw.module_args, |a| a.routine_oid);
@@ -1294,21 +1335,55 @@ pub fn assemble(raw: &RawCatalog) -> Pulled {
     pulled
 }
 
-/// Each comment of [`RawCatalog::object_descriptions`] on the part of `schema` it is on.
-/// Returns the ones written, by table, kind and name.
-fn add_object_descriptions<'a>(
-    raw: &'a RawCatalog,
-    schema: &mut pbps_model::Schema,
-) -> BTreeSet<(i64, char, &'a str)> {
-    let mut written = BTreeSet::new();
+/// The comments the assembly wrote, by what a catalog row knows each object by.
+#[derive(Default)]
+struct Held<'a> {
+    parts: BTreeSet<(i64, char, &'a str)>,
+    /// A type's own with no check name.
+    types: BTreeSet<(&'a str, &'a str, Option<&'a str>)>,
+}
+
+/// Each comment of [`RawCatalog::object_descriptions`] on the part or type of `schema` it
+/// is on. Returns the ones written.
+fn add_object_descriptions<'a>(raw: &'a RawCatalog, schema: &mut pbps_model::Schema) -> Held<'a> {
+    let mut written = Held::default();
     use pbps_model::{ObjectLocalName, Part};
     let tables: BTreeMap<i64, TableName> = raw
         .tables
         .iter()
         .map(|t| (t.oid, TableName::new(&t.schema, &t.name)))
         .collect();
+    // The held types by the schema and name a row has, built once.
+    let types: BTreeMap<(&str, &str), &pbps_model::TypeRef> = raw
+        .types
+        .keys()
+        .map(|ty| ((ty.schema(), ty.name()), ty))
+        .collect();
     for found in &raw.object_descriptions {
         let name: ObjectLocalName = found.name.as_str().into();
+        if matches!(found.kind, 't' | 'd') {
+            let key = (found.type_schema.as_str(), found.type_name.as_str());
+            let Some(&ty) = types.get(&key) else {
+                continue;
+            };
+            let check = (found.kind == 'd').then_some(found.name.as_str());
+            let has_check = matches!(
+                schema.types.get(ty),
+                Some(pbps_model::ManagedType::Domain { checks, .. }) if checks.contains_key(&name)
+            );
+            if !schema.types.contains_key(ty) || check.is_some() && !has_check {
+                continue;
+            }
+            let text = pbps_model::Text::from(found.text.as_str());
+            let descriptions = schema.type_descriptions.entry(ty.clone()).or_default();
+            if check.is_some() {
+                descriptions.checks.insert(name, text);
+            } else {
+                descriptions.description = Some(text);
+            }
+            written.types.insert((key.0, key.1, check));
+            continue;
+        }
         let Some(table) = tables
             .get(&found.table_oid)
             .and_then(|t| schema.tables.get_mut(t))
@@ -1333,7 +1408,9 @@ fn add_object_descriptions<'a>(
         if held {
             let text = pbps_model::Text::from(found.text.as_str());
             table.part_descriptions.set(part, Some(&name), text);
-            written.insert((found.table_oid, found.kind, found.name.as_str()));
+            written
+                .parts
+                .insert((found.table_oid, found.kind, found.name.as_str()));
         }
     }
     written
@@ -7335,6 +7412,8 @@ mod tests {
         let found = |kind, table_oid, name: &str, text: &str| RawObjectDescription {
             kind,
             table_oid,
+            type_schema: String::new(),
+            type_name: String::new(),
             name: name.into(),
             text: text.into(),
         };
@@ -7409,6 +7488,98 @@ mod tests {
                 (Part::Index, Some("ix"), "the index"),
             ]
         );
+    }
+
+    /// An enum's, a domain's and a domain check's comment lands on that one by the type's
+    /// schema and name (#2729). Negatives: a type of that name in another schema, a type the
+    /// pull does not hold, a check the domain does not have and a check named on an enum give
+    /// no description and are named, as a domain's NOT NULL comment is even under a name a
+    /// check has.
+    #[test]
+    fn a_comment_lands_on_the_held_type_or_domain_check_of_its_own_name() {
+        use pbps_model::{ManagedType, TypeRef};
+        let rows = [
+            ('t', "app", "e", "", "the enum"),
+            ('t', "app", "d", "", "the domain"),
+            ('d', "app", "d", "d_ck", "the domain's check"),
+            ('t', "other", "e", "", "another schema's"),
+            ('t', "app", "gone", "", "no such type"),
+            ('d', "app", "d", "gone", "no such check"),
+            ('d', "app", "e", "d_ck", "an enum has no check"),
+        ];
+        let unheld =
+            |type_name: &str, constraint: Option<(char, &str)>, identity: &str| RawTypeComment {
+                type_schema: "app".into(),
+                type_name: type_name.into(),
+                constraint: constraint.map(|(kind, name)| (kind, name.to_owned())),
+                object_type: if constraint.is_some() {
+                    "domain constraint".into()
+                } else {
+                    "type".into()
+                },
+                identity: identity.into(),
+            };
+        let ty = |name: &str| TypeRef::new("app", name).unwrap();
+        let raw = RawCatalog {
+            types: [
+                (
+                    ty("e"),
+                    ManagedType::Enum {
+                        values: vec!["a".into()],
+                    },
+                ),
+                (
+                    ty("d"),
+                    ManagedType::Domain {
+                        base: "integer".parse().unwrap(),
+                        not_null: true,
+                        default: None,
+                        checks: [("d_ck".into(), "VALUE > 0".into())].into(),
+                        collation: None,
+                    },
+                ),
+            ]
+            .into(),
+            object_descriptions: rows
+                .into_iter()
+                .map(|(kind, schema, ty, name, text)| RawObjectDescription {
+                    kind,
+                    table_oid: 0,
+                    type_schema: schema.into(),
+                    type_name: ty.into(),
+                    name: name.into(),
+                    text: text.into(),
+                })
+                .collect(),
+            type_comments: vec![
+                unheld("e", None, "kept enum"),
+                unheld("d", None, "kept domain"),
+                unheld("d", Some(('c', "d_ck")), "kept check"),
+                unheld("gone", None, "left out"),
+                unheld("d", Some(('c', "gone")), "no check"),
+                unheld("d", Some(('n', "d_ck")), "not null"),
+            ],
+            ..RawCatalog::default()
+        };
+        let pulled = assemble(&raw);
+        let notices = pulled.catalog_notices.join("\n");
+        assert_eq!(pulled.catalog_notices.len(), 2, "{notices}");
+        for named in ["`left out`", "`no check`", "`not null`"] {
+            assert!(notices.contains(named), "{named}: {notices}");
+        }
+        assert!(!notices.contains("`kept "), "{notices}");
+        let held = &pulled.schema.type_descriptions;
+        assert_eq!(held.len(), 2);
+        let said = |t: &Option<pbps_model::Text>| t.as_ref().map(|t| t.raw().to_owned());
+        assert_eq!(
+            said(&held[&ty("e")].description).as_deref(),
+            Some("the enum")
+        );
+        assert!(held[&ty("e")].checks.is_empty());
+        let domain = &held[&ty("d")];
+        assert_eq!(said(&domain.description).as_deref(), Some("the domain"));
+        assert_eq!(domain.checks.len(), 1);
+        assert_eq!(domain.checks["d_ck"].raw(), "the domain's check");
     }
 
     /// A partition's own default that uses a sequence names the sequence, as

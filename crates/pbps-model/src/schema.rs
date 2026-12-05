@@ -37,6 +37,12 @@ pub struct Schema {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub types: BTreeMap<crate::TypeRef, crate::ManagedType>,
 
+    /// The `description` of the types above and of their domain checks (#2729,
+    /// DEC-2729.4). Beside the definitions: definition equality decides a type's
+    /// rebuild, and a comment never must.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub type_descriptions: BTreeMap<crate::TypeRef, TypeDescriptions>,
+
     /// Text search configurations and dictionaries, in a namespace of their own
     /// (#2728, DEC-2728.1). Held and pulled; planning them arrives with a later part.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -89,6 +95,19 @@ pub struct Extension {
 }
 
 impl Schema {
+    /// Puts a declared or pulled type into the schema with its descriptions.
+    pub fn insert_type(
+        &mut self,
+        name: crate::TypeRef,
+        definition: crate::ManagedType,
+        descriptions: TypeDescriptions,
+    ) {
+        if !descriptions.is_empty() {
+            self.type_descriptions.insert(name.clone(), descriptions);
+        }
+        self.types.insert(name, definition);
+    }
+
     /// This schema without the comments of its objects (#2729). A comment is
     /// reconciled when a plan is made and held for the ones the plan writes; it is not
     /// part of the state a drift check compares, because an object with none declared has
@@ -101,6 +120,7 @@ impl Schema {
                 column.description = None;
             }
         }
+        self.type_descriptions.clear();
     }
 
     pub fn get(&self, name: &TableName) -> Option<&Table> {
@@ -661,6 +681,26 @@ pub struct Table {
     /// existed describes a table that declares no rows, not a broken file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<TableData>,
+}
+
+/// The `description` of a declared type and of its domain checks (#2729). An
+/// absent text is a comment nothing here manages, and `""` is no comment, as for a
+/// table's own.
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, JsonSchema,
+)]
+#[serde(deny_unknown_fields)]
+pub struct TypeDescriptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<crate::Text>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub checks: BTreeMap<ObjectLocalName, crate::Text>,
+}
+
+impl TypeDescriptions {
+    pub fn is_empty(&self) -> bool {
+        self.description.is_none() && self.checks.is_empty()
+    }
 }
 
 /// The `description` of a table's parts (#2729, DEC-2729.2), beside their
@@ -3024,5 +3064,29 @@ mod tests {
         // The method's policy says which methods may back one.
         assert!(IndexMethod::Btree.policy().exclusion && IndexMethod::Gist.policy().exclusion);
         assert!(!IndexMethod::Gin.policy().exclusion && !IndexMethod::Brin.policy().exclusion);
+    }
+
+    /// A type's comments serialise only when there are some, `""` among them, an
+    /// unknown field is refused, and a drift comparison drops them (#2729).
+    #[test]
+    fn type_descriptions_are_held_beside_the_type_and_are_not_drift() {
+        let name: crate::TypeRef = "app.e".parse().unwrap();
+        let enumeration = crate::ManagedType::Enum { values: vec![] };
+        let mut schema = Schema::default();
+        schema.insert_type(name.clone(), enumeration.clone(), Default::default());
+        assert!(schema.type_descriptions.is_empty());
+        let written = serde_json::to_value(&schema).unwrap();
+        assert!(written.get("type_descriptions").is_none(), "{written}");
+        let described = TypeDescriptions {
+            description: Some("".into()),
+            ..Default::default()
+        };
+        assert!(!described.is_empty());
+        schema.insert_type(name, enumeration, described);
+        let written = serde_json::to_value(&schema).unwrap();
+        assert_eq!(serde_json::from_value::<Schema>(written).unwrap(), schema);
+        assert!(serde_json::from_str::<TypeDescriptions>(r#"{"comment":"x"}"#).is_err());
+        schema.clear_descriptions();
+        assert!(schema.type_descriptions.is_empty() && schema.types.len() == 1);
     }
 }

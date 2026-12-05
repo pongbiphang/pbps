@@ -1193,6 +1193,13 @@ pub(super) fn refuse_pinned_movement(
     // with no grants has nothing *but* its name, so without this a
     // `CREATE ROLE` another session undid was recorded as success
     // (DECISIONS 161).
+    guard::type_comments(
+        changes,
+        (&base_ids, &desired_ids),
+        (before, after),
+        settled.whole(),
+        &mut moved,
+    );
     if settled.whole() {
         let mut expected_roles: BTreeMap<&pbps_model::RoleName, pbps_model::Presence> =
             BTreeMap::new();

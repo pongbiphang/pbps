@@ -6029,6 +6029,37 @@ fn a_rebuilds_steps_are_one_logical_change_and_its_companions_are_not() {
         name: "c".into(),
     }));
     assert_eq!(count(with_default), 2);
+    // The comments written on what a rebuild made anew are part of it
+    // (DEC-2729.4). Negatives: another type's comment, and a type's comment
+    // with no rebuild beside another change.
+    let comment = |uid: &str, check: Option<&str>| {
+        let (uid, name) = (uid.parse().unwrap(), "app.e".parse().unwrap());
+        let target = match check {
+            None => pbps_model::CommentTarget::Type { uid, name },
+            Some(check) => pbps_model::CommentTarget::DomainConstraint {
+                uid,
+                domain: name,
+                name: check.into(),
+            },
+        };
+        Change::TableProperty(pbps_model::TablePropertyChange::SetComment {
+            target,
+            text: Some("x".into()),
+        })
+    };
+    let mut described = rebuild("y_000001");
+    described.push(comment("y_000001", None));
+    described.push(comment("y_000001", Some("c")));
+    assert_eq!(count(described.clone()), 1);
+    described.push(comment("y_000002", None));
+    assert_eq!(count(described), 2);
+    assert_eq!(
+        count(vec![
+            comment("y_000001", None),
+            comment("y_000001", Some("c"))
+        ]),
+        2
+    );
 }
 
 /// DECISIONS 415: a probe is answered under the settings the statement it

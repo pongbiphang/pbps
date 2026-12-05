@@ -214,6 +214,7 @@ fn format_file(registry: &Registry<'_>, file: &LoadedFile) -> String {
             &[],
             &t.value_renames,
             &SpelledDeps::new(registry, &t.depends_on.deps),
+            &t.descriptions,
         ),
         LoadedFile::Extension(_)
         | LoadedFile::Dependency(_)

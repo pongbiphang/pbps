@@ -123,7 +123,12 @@ macro_rules! __define_kinds {
         /// failure this module exists to remove.
         #[allow(dead_code)]
         fn every_field_of_a_schema_is_a_kind(schema: &Schema) {
-            let Schema { $($field: _),+ } = schema;
+            // `type_descriptions` is keyed by the types' names and holds no object
+            // of its own (#2729).
+            let Schema {
+                type_descriptions: _,
+                $($field: _),+
+            } = schema;
         }
     };
 }

@@ -807,6 +807,10 @@ impl<'a> Written<'a> {
             else {
                 continue;
             };
+            // A type's and a domain check's is nothing of a rebuilt table.
+            if target.type_name().is_some() {
+                continue;
+            }
             let on = if target.column().is_some() {
                 On::Column(target.uid())
             } else if let Some((part, name)) = target.table_part() {
@@ -909,7 +913,10 @@ pub(super) fn misaimed_comment(
         let Some((part, name)) = target.table_part() else {
             return true;
         };
-        let Some(key) = made.get(&(target.table(), part, name)) else {
+        let Some(key) = target
+            .table()
+            .and_then(|table| made.get(&(table, part, name)))
+        else {
             return false;
         };
         if let pbps_model::CommentTarget::Constraint {

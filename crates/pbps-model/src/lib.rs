@@ -168,8 +168,8 @@ pub use schema::{
     IndexColumn, IndexKey, IndexMethod, ListDatum, OwnedSequence, PartDescriptions, PartitionBound,
     PartitionBy, PartitionColumn, PartitionOf, PartitionStrategy, PolicyCommand, PolicyRoles,
     PrimaryKey, ReferentialAction, ReplicaIdentity, Retention, RetentionUnit, RowPolicy,
-    RowSecurity, Schema, SequenceOptions, SystemTime, SystemVersioning, Table, UniqueConstraint,
-    ValueSource,
+    RowSecurity, Schema, SequenceOptions, SystemTime, SystemVersioning, Table, TypeDescriptions,
+    UniqueConstraint, ValueSource,
 };
 pub use search::{SearchCensus, SearchKind, SearchName, SearchObject, SearchRef};
 pub use sequence::Sequence;

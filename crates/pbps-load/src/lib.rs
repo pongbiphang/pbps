@@ -397,7 +397,9 @@ fn collect_files(
                         .enum_value_renames
                         .insert(t.name.clone(), t.value_renames);
                 }
-                loaded.schema.types.insert(t.name, t.definition);
+                loaded
+                    .schema
+                    .insert_type(t.name, t.definition, t.descriptions);
                 continue;
             }
             LoadedFile::Search(s) => {

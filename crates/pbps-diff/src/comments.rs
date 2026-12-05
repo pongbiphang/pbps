@@ -5,13 +5,13 @@
 //! comment" (the engine stores an empty comment as none, measured on 16 and 18), so it is
 //! compared as `None` and planned as `IS NULL`.
 //!
-//! One pass over the declared tables, after every other pass has made its changes: an
-//! object the plan creates, a column it adds, or a part it adds again has no comment to
-//! compare with, so its declared text is written after the create (the drop and create of
-//! a column, a rebuilt index and a replaced table are these). Anything else is compared
-//! with what the base holds, under the object's uid, so a rename keeps its comment and a
-//! rename beside an edit plans only the edit, under the final name. A drop plans nothing:
-//! it takes the comment with it.
+//! One pass over the declared tables and types, after every other pass has made its
+//! changes: an object the plan creates, a column it adds, or a part or domain check it
+//! adds again has no comment to compare with, so its declared text is written after the
+//! create (the drop and create of a column, a rebuilt index or type and a replaced table
+//! are these). Anything else is compared with what the base holds, under the object's uid,
+//! so a rename keeps its comment and a rename beside an edit plans only the edit, under
+//! the final name. A drop plans nothing: it takes the comment with it.
 
 use crate::schema_diff::Side;
 use pbps_model::ColumnChange;
@@ -21,7 +21,12 @@ use pbps_model::IndexPart;
 use pbps_model::PartitionChange;
 use pbps_model::TableChange;
 use pbps_model::TablePropertyChange;
-use pbps_model::{Change, CommentTarget, ObjectLocalName, Part, Table, TableName, Text, Uid};
+use pbps_model::TypeChange;
+use pbps_model::TypeValueChange;
+use pbps_model::{
+    Change, CommentTarget, DomainDelta, DomainHalf, EnumRebuildStep, ManagedType, ObjectLocalName,
+    Part, Schema, Table, TableName, Text, TypeRef, Uid,
+};
 use std::collections::BTreeSet;
 
 /// What a description says about the comment, once the engine's reading is applied: an
@@ -88,6 +93,123 @@ pub(crate) fn added_part(change: &Change) -> Option<(&TableName, Part, Option<&O
         }) => (table, Part::Exclusion, Some(name)),
         _ => return None,
     })
+}
+
+/// The domain checks a step creates, under the domain's name as the step has it.
+// The complement creates no domain check.
+#[allow(clippy::wildcard_enum_match_arm)]
+pub fn added_checks(change: &Change) -> Vec<(&Uid, &ObjectLocalName)> {
+    match change {
+        Change::Type(TypeChange::CreateType {
+            uid, definition, ..
+        }) => match definition.as_ref() {
+            ManagedType::Domain { checks, .. } => checks.keys().map(|c| (uid, c)).collect(),
+            ManagedType::Enum { .. } => Vec::new(),
+        },
+        Change::TypeValue(TypeValueChange::AlterDomain {
+            uid,
+            from,
+            to,
+            half: DomainHalf::Tighten,
+            ..
+        }) => DomainDelta::of(from, to).map_or_else(Vec::new, |delta| {
+            delta
+                .add_checks
+                .into_iter()
+                .map(|(c, _)| (uid, c))
+                .collect()
+        }),
+        _ => Vec::new(),
+    }
+}
+
+/// What the plan makes anew under a standing identity: a rebuilt type (a new object
+/// renamed over the old, whose domain checks start with no comment) and the checks a
+/// step adds. A created type is not here: its identity has nothing in the base.
+#[derive(Default)]
+struct RemadeTypes<'a> {
+    rebuilt: BTreeSet<&'a Uid>,
+    checks: BTreeSet<(&'a Uid, &'a ObjectLocalName)>,
+}
+
+// The complement makes no type anew.
+#[allow(clippy::wildcard_enum_match_arm)]
+fn remade_types(planned: &[Change]) -> RemadeTypes<'_> {
+    let mut out = RemadeTypes::default();
+    for change in planned {
+        out.checks.extend(added_checks(change));
+        if let Change::TypeValue(TypeValueChange::EnumRebuild {
+            uid,
+            step: EnumRebuildStep::Create { .. },
+            ..
+        }) = change
+        {
+            out.rebuilt.insert(uid);
+        }
+    }
+    out
+}
+
+/// The `SetComment` changes the declared types and domain checks need.
+fn type_changes(base: Side<'_>, declared: Side<'_>, planned: &[Change], out: &mut Vec<Change>) {
+    if declared.schema.type_descriptions.is_empty() {
+        return;
+    }
+    let remade = remade_types(planned);
+    let declared_ids = declared.ids.index();
+    for (name, wanted) in &declared.schema.type_descriptions {
+        let (Some(uid), Some(definition)) =
+            (declared_ids.type_uid(name), declared.schema.types.get(name))
+        else {
+            continue;
+        };
+        // A rebuild's swap carries the comment the old type had, which a script
+        // planned without a database has not read: the declared one, `""` too, is
+        // written over it (DEC-2729.4).
+        let rebuilt = remade.rebuilt.contains(uid);
+        let was = base
+            .ids
+            .types
+            .get(uid)
+            .and_then(|old| base.schema.type_descriptions.get(old))
+            .filter(|_| !rebuilt);
+        let mut push = |target, text: Option<&Text>| {
+            out.push(Change::TableProperty(TablePropertyChange::SetComment {
+                target,
+                text: text.cloned(),
+            }));
+        };
+        if let Some(want) = &wanted.description {
+            let want = comment(Some(want));
+            if rebuilt || want != was.and_then(|t| comment(t.description.as_ref())) {
+                let target = CommentTarget::Type {
+                    uid: uid.clone(),
+                    name: name.clone(),
+                };
+                push(target, want);
+            }
+        }
+        let ManagedType::Domain { checks, .. } = definition else {
+            continue;
+        };
+        for (check, want) in &wanted.checks {
+            if !checks.contains_key(check) {
+                continue;
+            }
+            let want = comment(Some(want));
+            let have = was
+                .filter(|_| !remade.checks.contains(&(uid, check)))
+                .and_then(|t| comment(t.checks.get(check)));
+            if want != have {
+                let target = CommentTarget::DomainConstraint {
+                    uid: uid.clone(),
+                    domain: name.clone(),
+                    name: check.clone(),
+                };
+                push(target, want);
+            }
+        }
+    }
 }
 
 /// The target of the part of `spec`, the table as declared, that is keyed by `part`
@@ -232,14 +354,15 @@ pub(crate) fn changes(base: Side<'_>, declared: Side<'_>, planned: &[Change]) ->
             }
         }
     }
+    type_changes(base, declared, planned, &mut out);
     out
 }
 
 /// How many comments the database holds on declared objects whose declaration
 /// has no `description` key. Not drift and not a change: the plan counts them in one
 /// informational line so an unmanaged comment is not invisible (DEC-2729.1).
-pub fn undeclared(live: &pbps_model::Schema, declared: &pbps_model::Schema) -> usize {
-    let mut count = 0;
+pub fn undeclared(live: &Schema, declared: &Schema) -> usize {
+    let mut count = undeclared_on_types(live, declared);
     for (name, table) in &declared.tables {
         let Some(held) = live.tables.get(name) else {
             continue;
@@ -267,6 +390,33 @@ pub fn undeclared(live: &pbps_model::Schema, declared: &pbps_model::Schema) -> u
             .count();
     }
     count
+}
+
+fn undeclared_on_types(live: &Schema, declared: &Schema) -> usize {
+    let held_on = |name: &TypeRef| {
+        let held = live.type_descriptions.get(name)?;
+        Some((held, declared.types.get(name)?))
+    };
+    live.type_descriptions
+        .keys()
+        .filter_map(|name| Some((name, held_on(name)?)))
+        .map(|(name, (held, definition))| {
+            let wanted = declared.type_descriptions.get(name);
+            let own = wanted.is_none_or(|t| t.description.is_none())
+                && comment(held.description.as_ref()).is_some();
+            let checks = match definition {
+                ManagedType::Domain { checks, .. } => checks
+                    .keys()
+                    .filter(|check| {
+                        wanted.is_none_or(|t| !t.checks.contains_key(*check))
+                            && comment(held.checks.get(*check)).is_some()
+                    })
+                    .count(),
+                ManagedType::Enum { .. } => 0,
+            };
+            usize::from(own) + checks
+        })
+        .sum()
 }
 
 #[cfg(test)]
@@ -341,12 +491,19 @@ mod tests {
         .collect()
     }
 
-    /// The object a comment is on: `table`, `table.column` or `table#Kind name`.
+    /// The object a comment is on: `table`, `table.column`, `table#Kind name`, `type`
+    /// or `domain#check`.
     fn spelled(target: &CommentTarget) -> String {
         if let Some(column) = target.column() {
             return column.raw().to_string();
         }
-        let table = target.table().raw().to_string();
+        if let CommentTarget::DomainConstraint { domain, name, .. } = target {
+            return [&domain.raw().to_string(), "#", name.raw()].concat();
+        }
+        if let Some(name) = target.type_name() {
+            return name.raw().to_string();
+        }
+        let table = target.table().expect("a table's object").raw().to_string();
         match target.table_part() {
             None => table,
             Some((part, name)) => {
@@ -1281,5 +1438,236 @@ mod tests {
             .collect::<String>();
             assert!(errors.contains(said), "{errors}");
         }
+    }
+
+    const TYPE: &str = "app.t";
+
+    fn enumeration(values: &[&str], own: Option<&str>) -> Schema {
+        let mut schema = Schema::default();
+        schema.insert_type(
+            TYPE.parse().unwrap(),
+            ManagedType::Enum {
+                values: values.iter().map(|v| (*v).to_owned()).collect(),
+            },
+            pbps_model::TypeDescriptions {
+                description: own.map(Into::into),
+                ..Default::default()
+            },
+        );
+        schema
+    }
+
+    /// A domain over `int` with one check `c` of `expression`.
+    fn domain(expression: &str, own: Option<&str>, check: Option<&str>) -> Schema {
+        let mut descriptions = pbps_model::TypeDescriptions {
+            description: own.map(Into::into),
+            ..Default::default()
+        };
+        if let Some(text) = check {
+            descriptions.checks.insert("c".into(), text.into());
+        }
+        let mut schema = Schema::default();
+        schema.insert_type(
+            TYPE.parse().unwrap(),
+            ManagedType::Domain {
+                base: "int".parse().unwrap(),
+                not_null: false,
+                default: None,
+                checks: [("c".into(), expression.to_owned())].into(),
+                collation: None,
+            },
+            descriptions,
+        );
+        schema
+    }
+
+    fn said(object: &str, text: Option<&str>) -> (String, Option<String>) {
+        (object.to_owned(), text.map(str::to_owned))
+    }
+
+    fn typed(base: &Schema, declared: &Schema) -> Vec<Change> {
+        plan(&DescribingDialect, base, declared, &[])
+    }
+
+    fn sets(c: &Change) -> bool {
+        matches!(
+            c,
+            Change::TableProperty(TablePropertyChange::SetComment { .. })
+        )
+    }
+
+    /// A type's and a domain check's comment is set, changed and cleared, and one that
+    /// is not declared is left alone (#2729). Negatives: the same text, and `""` where
+    /// there is none, plan nothing.
+    #[test]
+    fn a_standing_types_comment_is_managed_only_where_declared() {
+        let own = |held, want| {
+            comments(&typed(
+                &enumeration(&["a"], held),
+                &enumeration(&["a"], want),
+            ))
+        };
+        assert_eq!(own(None, Some("new")), [said(TYPE, Some("new"))]);
+        assert_eq!(own(Some("old"), Some("new")), [said(TYPE, Some("new"))]);
+        assert_eq!(own(Some("old"), Some("")), [said(TYPE, None)]);
+        for (held, want) in [
+            (Some("old"), None),
+            (Some("old"), Some("old")),
+            (None, Some("")),
+        ] {
+            assert!(own(held, want).is_empty(), "{held:?} {want:?}");
+        }
+        let on = |held_own, held, want_own, want| {
+            comments(&typed(
+                &domain("VALUE > 0", held_own, held),
+                &domain("VALUE > 0", want_own, want),
+            ))
+        };
+        let check = "app.t#c";
+        assert_eq!(on(None, None, None, Some("x")), [said(check, Some("x"))]);
+        assert_eq!(on(None, Some("x"), None, Some("")), [said(check, None)]);
+        assert_eq!(on(None, None, Some("d"), None), [said(TYPE, Some("d"))]);
+        for (held, want) in [(Some("x"), None), (Some("x"), Some("x")), (None, Some(""))] {
+            assert!(on(None, held, None, want).is_empty(), "{held:?} {want:?}");
+        }
+        // A new label keeps the type, so there is nothing to write again.
+        let grown = typed(
+            &enumeration(&["a"], Some("kept")),
+            &enumeration(&["a", "b"], Some("kept")),
+        );
+        assert!(
+            !grown.is_empty() && comments(&grown).is_empty(),
+            "{grown:?}"
+        );
+    }
+
+    /// A created type and an added domain check get their declared comment after the
+    /// step that makes them. Negatives: `""` writes nothing on a new one.
+    #[test]
+    fn a_new_type_and_a_readded_domain_check_get_their_comment() {
+        let created = typed(
+            &Schema::default(),
+            &domain("VALUE > 0", Some("d"), Some("x")),
+        );
+        assert_eq!(
+            comments(&created),
+            [said(TYPE, Some("d")), said("app.t#c", Some("x"))]
+        );
+        let first = position(&created, sets);
+        assert!(
+            position(&created, |c| matches!(c, Change::Type(_))) < first,
+            "{created:?}"
+        );
+        let silent = typed(&Schema::default(), &domain("VALUE > 0", Some(""), Some("")));
+        assert!(comments(&silent).is_empty(), "{silent:?}");
+
+        // A changed expression drops the check and adds it again: the comment goes.
+        let again = |want| {
+            typed(
+                &domain("VALUE > 0", Some("d"), Some("x")),
+                &domain("VALUE > 1", Some("d"), want),
+            )
+        };
+        let changes = again(Some("x"));
+        assert_eq!(comments(&changes), [said("app.t#c", Some("x"))]);
+        let tighten = position(&changes, |c| {
+            matches!(
+                c,
+                Change::TypeValue(TypeValueChange::AlterDomain {
+                    half: DomainHalf::Tighten,
+                    ..
+                })
+            )
+        });
+        assert!(tighten < position(&changes, sets), "{changes:?}");
+        for silent in [None, Some("")] {
+            assert!(comments(&again(silent)).is_empty(), "{silent:?}");
+        }
+    }
+
+    /// A rebuilt enum's declared comment is written after the swap even when it is the
+    /// one the base holds, since an offline script has not read what the swap carries;
+    /// `""` clears what it carries. Negative: an undeclared comment is the swap's alone.
+    #[test]
+    fn a_rebuilt_types_declared_comment_is_written_after_the_swap() {
+        let rebuilt = |want| {
+            typed(
+                &enumeration(&["a", "b"], Some("same")),
+                &enumeration(&["a"], want),
+            )
+        };
+        let swap = |c: &Change| {
+            matches!(
+                c,
+                Change::TypeValue(TypeValueChange::EnumRebuild {
+                    step: EnumRebuildStep::Swap { .. },
+                    ..
+                })
+            )
+        };
+        for (want, text) in [(Some("same"), Some("same")), (Some(""), None)] {
+            let changes = rebuilt(want);
+            assert_eq!(comments(&changes), [said(TYPE, text)], "{changes:?}");
+            assert!(
+                position(&changes, swap) < position(&changes, sets),
+                "{changes:?}"
+            );
+        }
+        let silent = rebuilt(None);
+        assert!(silent.iter().any(swap), "{silent:?}");
+        assert!(comments(&silent).is_empty(), "{silent:?}");
+    }
+
+    /// A rename keeps a type's comment, and a rename beside an edit plans the edit under
+    /// the new name. A dialect that holds no descriptions plans none.
+    #[test]
+    fn a_renamed_type_keeps_its_comment() {
+        let renamed = |want| {
+            let mut declared = enumeration(&["a"], Some(want));
+            let name: TypeRef = TYPE.parse().unwrap();
+            let to: TypeRef = "app.u".parse().unwrap();
+            let definition = declared.types.remove(&name).unwrap();
+            let descriptions = declared.type_descriptions.remove(&name).unwrap();
+            declared.insert_type(to.clone(), definition, descriptions);
+            plan(
+                &DescribingDialect,
+                &enumeration(&["a"], Some("old")),
+                &declared,
+                &[Intent::RenameType { from: name, to }],
+            )
+        };
+        let kept = renamed("old");
+        assert!(!kept.is_empty() && comments(&kept).is_empty(), "{kept:?}");
+        assert_eq!(comments(&renamed("new")), [said("app.u", Some("new"))]);
+        let none = plan(
+            &MinimalDialect,
+            &enumeration(&["a"], None),
+            &enumeration(&["a"], Some("x")),
+            &[],
+        );
+        assert!(none.is_empty(), "{none:?}");
+    }
+
+    /// The plan's note counts the comments on declared types and domain checks that no
+    /// declaration manages. Negatives: a declared one, an empty one, and a type or check
+    /// that is not declared.
+    #[test]
+    fn undeclared_comments_on_types_are_counted() {
+        let live = domain("VALUE > 0", Some("d"), Some("x"));
+        let count = |own, check| undeclared(&live, &domain("VALUE > 0", own, check));
+        assert_eq!(count(None, None), 2);
+        assert_eq!(count(Some("other"), None), 1);
+        assert_eq!(count(None, Some("")), 1);
+        assert_eq!(count(Some(""), Some("other")), 0);
+        assert_eq!(undeclared(&live, &Schema::default()), 0);
+        let empty = domain("VALUE > 0", Some(""), Some(""));
+        assert_eq!(undeclared(&empty, &domain("VALUE > 0", None, None)), 0);
+        let mut unchecked = domain("VALUE > 0", Some("d"), None);
+        if let Some(ManagedType::Domain { checks, .. }) =
+            unchecked.types.get_mut(&TYPE.parse().unwrap())
+        {
+            checks.clear();
+        }
+        assert_eq!(undeclared(&live, &unchecked), 0);
     }
 }

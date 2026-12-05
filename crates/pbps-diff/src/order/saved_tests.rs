@@ -261,6 +261,39 @@ fn rebuild_step(uid: &str, tmp: &str, step: pbps_model::EnumRebuildStep) -> (Ids
     (ids, change)
 }
 
+/// Admission counts as the planner does (DEC-2729.4): the comments written on what a
+/// rebuild made anew are part of that one change. Negative: a type this plan does not
+/// rebuild keeps its comment as a change of its own.
+#[test]
+fn a_rebuilds_comments_are_part_of_its_one_logical_change() {
+    use pbps_model::{ChangeSet, CommentTarget, PlannedChange, TablePropertyChange};
+    let step = pbps_model::EnumRebuildStep::Create {
+        definition: Box::new(pbps_model::ManagedType::Enum { values: vec![] }),
+        removed: vec![],
+        ordinal: 0,
+        over: None,
+        why: None,
+    };
+    let (_, rebuild) = rebuild_step("y_000001", "app.pbps_rebuild_y_000001", step);
+    let comment = |uid: &str| {
+        Change::TableProperty(TablePropertyChange::SetComment {
+            target: CommentTarget::Type {
+                uid: uid.parse().unwrap(),
+                name: "app.e".parse().unwrap(),
+            },
+            text: None,
+        })
+    };
+    let count = |changes: Vec<Change>| {
+        super::saved::logical_changes(&ChangeSet {
+            changes: changes.into_iter().map(PlannedChange::new).collect(),
+        })
+    };
+    assert_eq!(count(vec![rebuild.clone(), comment("y_000001")]), 1);
+    assert_eq!(count(vec![rebuild, comment("y_000002")]), 2);
+    assert_eq!(count(vec![comment("y_000001")]), 1);
+}
+
 /// The swap drops one type and renames another to its name, so an edited plan
 /// must not be able to aim it at a type that is not the replacement pbps made
 /// (DEC-1635.7).

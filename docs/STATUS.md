@@ -611,7 +611,7 @@ sets or resets it, and a plan never refuses a table for it.
 | Column options such as `n_distinct` | [#168](https://github.com/pongbiphang/pbps/issues/168) |
 | A column-owned sequence set `UNLOGGED` (reset after a crash) | [#168](https://github.com/pongbiphang/pbps/issues/168) |
 | `DEPENDS ON EXTENSION` | [#168](https://github.com/pongbiphang/pbps/issues/168) |
-| Comments on objects other than tables, columns and a table's indexes and constraints (held, DEC-2729.1 to DEC-2729.3); a partition's clones, a `NOT NULL` constraint and the index behind a key or exclusion constraint are among the others | [#2729](https://github.com/pongbiphang/pbps/issues/2729) |
+| Comments on objects other than tables, columns, a table's indexes and constraints, enums, domains and domain checks (held, DEC-2729.1 to DEC-2729.4); a partition's clones, a table's or domain's `NOT NULL` constraint and the index behind a key or exclusion constraint are among the others | [#2729](https://github.com/pongbiphang/pbps/issues/2729) |
 | Security labels, by object type | [#168](https://github.com/pongbiphang/pbps/issues/168) |
 
 A live test per supported major lists every column of every `pg_catalog` table

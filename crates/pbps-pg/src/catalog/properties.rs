@@ -6,7 +6,7 @@
 //! or clusters a table, `pbps` never resets these on an existing database,
 //! and refusing such a table would block adoption for a property nothing
 //! here would change.
-use crate::introspect::RawConstraintComment;
+use crate::introspect::{RawConstraintComment, RawTypeComment};
 use pbps_db::DbError;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -89,13 +89,21 @@ pub(super) const QUERY: &str = concat!(
      WHERE l.objoid >= 16384
 )
 SELECT f.kind, i.type, i.identity, f.detail,
-       k.conrelid::int8 AS table_oid, k.contype::text AS part_kind, k.conname::text AS part_name
+       NULLIF(k.conrelid, 0)::int8 AS table_oid,
+       k.contype::text AS part_kind, k.conname::text AS part_name,
+       n.nspname::text AS type_schema, y.typname::text AS type_name
   FROM found f CROSS JOIN LATERAL pg_catalog.pg_identify_object(f.classid, f.objid, f.objsubid) i
-  -- Which of these comments the pull holds is the assembly's to say (#3305): a table
-  -- constraint's row carries what it knows the constraint by. A domain's has no table.
+  -- Which of these comments the pull holds is the assembly's to say (#3305): a
+  -- constraint's, an enum's and a domain's row carries what it knows the object by.
   LEFT JOIN pg_catalog.pg_constraint k
     ON f.kind = 'comment' AND f.classid = 'pg_catalog.pg_constraint'::regclass
-   AND k.oid = f.objid AND k.conrelid <> 0
+   AND k.oid = f.objid
+  LEFT JOIN pg_catalog.pg_type y
+    ON f.kind = 'comment'
+   AND ((f.classid = 'pg_catalog.pg_type'::regclass AND y.oid = f.objid
+         AND y.typtype IN ('e', 'd'))
+        OR y.oid = k.contypid)
+  LEFT JOIN pg_catalog.pg_namespace n ON n.oid = y.typnamespace
  WHERE NOT EXISTS (SELECT 1 FROM extension_members e WHERE e.classid = f.classid AND e.objid = f.objid)
    AND NOT EXISTS (SELECT 1 FROM session_owned s WHERE s.classid = f.classid AND s.objid = f.objid)
    AND NOT (f.classid = 'pg_catalog.pg_class'::regclass AND f.kind IN ('comment', 'security label')
@@ -124,12 +132,13 @@ SELECT f.kind, i.type, i.identity, f.detail,
 /// How many examples a grouped notice names before it counts the rest.
 const EXAMPLES: usize = 3;
 
-/// What [`QUERY`] found: the notices, and the table constraints' comments, which are
-/// notices only where the assembly holds none of them.
+/// What [`QUERY`] found: the notices, and the comments on constraints, enums and domains,
+/// which are notices only where the assembly holds none of them.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Found {
     pub(super) notices: Vec<String>,
     pub(super) constraint_comments: Vec<RawConstraintComment>,
+    pub(super) type_comments: Vec<RawTypeComment>,
 }
 
 /// The notice for the comments on `ty` that the pull does not hold. `None` for none.
@@ -167,6 +176,7 @@ fn grouped_notice(kind: &str, ty: &str, mut identities: Vec<String>) -> String {
 pub(super) fn notices(rows: &[Value]) -> Result<Found, DbError> {
     let mut out = Vec::new();
     let mut constraint_comments = Vec::new();
+    let mut type_comments = Vec::new();
     let mut grouped: BTreeMap<(&'static str, String), Vec<String>> = BTreeMap::new();
     for row in rows {
         // Every field is decoded for every row: an unreadable row is never an
@@ -177,6 +187,8 @@ pub(super) fn notices(rows: &[Value]) -> Result<Found, DbError> {
         let table_oid = super::CatalogFields::integer(row, "table_oid")?;
         let part_kind = super::optional_text(row, "part_kind")?;
         let part_name = super::optional_text(row, "part_name")?;
+        let type_schema = super::optional_text(row, "type_schema")?;
+        let type_name = super::optional_text(row, "type_name")?;
         let identity = super::optional_text(row, "identity")?.ok_or_else(|| {
             DbError::Refused(format!(
                 "the catalog changed while it was being read: an object with {kind} \
@@ -214,27 +226,50 @@ pub(super) fn notices(rows: &[Value]) -> Result<Found, DbError> {
                  declarations do not hold: dropping the extension would drop it",
                 detail_of()?
             )),
-            "comment" => match (table_oid, part_kind, part_name) {
-                (None, None, None) => grouped
-                    .entry(("comment", ty))
-                    .or_default()
-                    .push(identity.clone()),
-                (Some(table_oid), Some(part_kind), Some(name)) => {
-                    constraint_comments.push(RawConstraintComment {
-                        table_oid,
-                        kind: super::first_char(&part_kind).ok_or_else(|| {
-                            DbError::BadRow("a comment on a constraint of no kind".into())
-                        })?,
-                        name,
-                        identity: identity.clone(),
-                    });
+            "comment" => {
+                let kind_of = |kind: &str| {
+                    super::first_char(kind).ok_or_else(|| {
+                        DbError::BadRow("a comment on a constraint of no kind".into())
+                    })
+                };
+                match (table_oid, part_kind, part_name, type_schema, type_name) {
+                    (None, None, None, None, None) => grouped
+                        .entry(("comment", ty))
+                        .or_default()
+                        .push(identity.clone()),
+                    (Some(table_oid), Some(part_kind), Some(name), None, None) => {
+                        constraint_comments.push(RawConstraintComment {
+                            table_oid,
+                            kind: kind_of(&part_kind)?,
+                            name,
+                            identity: identity.clone(),
+                        });
+                    }
+                    (None, part_kind, part_name, Some(type_schema), Some(type_name)) => {
+                        let constraint = match (part_kind, part_name) {
+                            (None, None) => None,
+                            (Some(kind), Some(name)) => Some((kind_of(&kind)?, name)),
+                            _ => {
+                                return Err(DbError::BadRow(
+                                    "a comment row that names only part of its constraint".into(),
+                                ));
+                            }
+                        };
+                        type_comments.push(RawTypeComment {
+                            type_schema,
+                            type_name,
+                            constraint,
+                            object_type: ty,
+                            identity: identity.clone(),
+                        });
+                    }
+                    _ => {
+                        return Err(DbError::BadRow(
+                            "a comment row that names only part of its object".into(),
+                        ));
+                    }
                 }
-                _ => {
-                    return Err(DbError::BadRow(
-                        "a comment row that names only part of its constraint".into(),
-                    ));
-                }
-            },
+            }
             "security label" => grouped
                 .entry(("security label", ty))
                 .or_default()
@@ -255,6 +290,7 @@ pub(super) fn notices(rows: &[Value]) -> Result<Found, DbError> {
     Ok(Found {
         notices: out,
         constraint_comments,
+        type_comments,
     })
 }
 
@@ -265,20 +301,29 @@ mod tests {
 
     fn row(kind: &str, ty: &str, identity: &str, detail: Option<&str>) -> Value {
         json!({"kind": kind, "type": ty, "identity": identity, "detail": detail,
-               "table_oid": null, "part_kind": null, "part_name": null})
+               "table_oid": null, "part_kind": null, "part_name": null,
+               "type_schema": null, "type_name": null})
     }
 
-    /// A table constraint's comment is handed to the assembly and no notice yet (#3305).
-    /// Negatives: a domain constraint's, which has no table, is named here, and a row that
-    /// names only part of its constraint is an error.
+    /// A table constraint's, a domain constraint's and an enum's or domain's own comment is
+    /// handed to the assembly and no notice yet (#3305). Negatives: any other is named here,
+    /// and a row that names only part of its object is an error.
     #[test]
-    fn a_table_constraints_comment_is_left_to_the_assembly() {
+    fn a_constraints_or_types_comment_is_left_to_the_assembly() {
         let mut of_table = row("comment", "table constraint", "ck on app.t", None);
         of_table["table_oid"] = json!(7);
         of_table["part_kind"] = json!("c");
         of_table["part_name"] = json!("ck");
-        let domain = row("comment", "domain constraint", "ck on app.d", None);
-        let found = notices(&[of_table.clone(), domain]).unwrap();
+        let mut of_domain = row("comment", "domain constraint", "ck on app.d", None);
+        of_domain["part_kind"] = json!("c");
+        of_domain["part_name"] = json!("ck");
+        of_domain["type_schema"] = json!("app");
+        of_domain["type_name"] = json!("d");
+        let mut of_type = row("comment", "type", "app.d", None);
+        of_type["type_schema"] = json!("app");
+        of_type["type_name"] = json!("d");
+        let other = row("comment", "type", "app.composite", None);
+        let found = notices(&[of_table.clone(), of_domain.clone(), of_type, other]).unwrap();
         assert_eq!(
             found.constraint_comments,
             [RawConstraintComment {
@@ -288,15 +333,38 @@ mod tests {
                 identity: "ck on app.t".to_owned(),
             }]
         );
+        let on_type =
+            |constraint: Option<(char, &str)>, object_type: &str, identity: &str| RawTypeComment {
+                type_schema: "app".to_owned(),
+                type_name: "d".to_owned(),
+                constraint: constraint.map(|(kind, name)| (kind, name.to_owned())),
+                object_type: object_type.to_owned(),
+                identity: identity.to_owned(),
+            };
+        assert_eq!(
+            found.type_comments,
+            [
+                on_type(Some(('c', "ck")), "domain constraint", "ck on app.d"),
+                on_type(None, "type", "app.d"),
+            ]
+        );
         assert_eq!(found.notices.len(), 1, "{found:?}");
-        assert!(found.notices[0].contains("`ck on app.d`"), "{found:?}");
-        for key in ["table_oid", "part_kind", "part_name"] {
-            let mut partial = of_table.clone();
-            partial[key] = Value::Null;
-            assert!(notices(&[partial]).is_err(), "{key} null");
-            let mut missing = of_table.clone();
-            missing.as_object_mut().unwrap().remove(key);
-            assert!(notices(&[missing]).is_err(), "{key} missing");
+        assert!(found.notices[0].contains("`app.composite`"), "{found:?}");
+        for (whole, keys) in [
+            (&of_table, &["table_oid", "part_kind", "part_name"][..]),
+            (
+                &of_domain,
+                &["part_kind", "part_name", "type_schema", "type_name"][..],
+            ),
+        ] {
+            for key in keys {
+                let mut partial = whole.clone();
+                partial[*key] = Value::Null;
+                assert!(notices(&[partial]).is_err(), "{key} null");
+                let mut missing = whole.clone();
+                missing.as_object_mut().unwrap().remove(*key);
+                assert!(notices(&[missing]).is_err(), "{key} missing");
+            }
         }
     }
 
@@ -506,6 +574,15 @@ mod tests {
                 "comment(s) on table constraint:",
                 Some("s13"),
             ),
+            (
+                "CREATE TYPE app.s15_e AS ENUM ('a'); COMMENT ON TYPE app.s15_e IS 'held';
+                 CREATE DOMAIN app.s15_d AS int CONSTRAINT s15_ck CHECK (VALUE > 0);
+                 COMMENT ON DOMAIN app.s15_d IS 'held';
+                 COMMENT ON CONSTRAINT s15_ck ON DOMAIN app.s15_d IS 'held';
+                 CREATE TYPE app.s15_c AS (a int); COMMENT ON TYPE app.s15_c IS 'composite'",
+                "1 comment(s) on type: `app.s15_c`",
+                None,
+            ),
         ];
         let server = std::env::var(variable).expect("the pinned PostgreSQL fixture");
         let mut admin = Conn::connect(Driver::Postgres, &server).await.unwrap();
@@ -532,7 +609,9 @@ mod tests {
             if variable == "PBPS_TEST_PG_DB" {
                 conn.execute(
                     "CREATE TABLE app.s14 (v int CONSTRAINT s14_nn NOT NULL);
-                     COMMENT ON CONSTRAINT s14_nn ON app.s14 IS 'not held'",
+                     COMMENT ON CONSTRAINT s14_nn ON app.s14 IS 'not held';
+                     CREATE DOMAIN app.s16_d AS int CONSTRAINT s16_nn NOT NULL;
+                     COMMENT ON CONSTRAINT s16_nn ON DOMAIN app.s16_d IS 'not held'",
                 )
                 .await
                 .unwrap();
@@ -637,6 +716,19 @@ mod tests {
                 "{variable}: {named}: {constraints}"
             );
         }
+        // An enum's, a domain's and a domain check's comment draws no notice; 18's domain
+        // NOT NULL's does.
+        assert!(
+            ["s15_e", "s15_d", "s15_ck"]
+                .iter()
+                .all(|held| !notices.contains(held)),
+            "a held type comment drew a notice:\n{notices}"
+        );
+        assert_eq!(
+            notices.contains("`s16_nn on app.s16_d`"),
+            variable == "PBPS_TEST_PG_DB",
+            "{variable}: {notices}"
+        );
         // A note, never a managed-set limitation: no plan may refuse a table for it.
         assert!(
             !pulled.warnings.iter().any(|w| w.contains("STATISTICS")
