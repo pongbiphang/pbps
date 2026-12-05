@@ -1727,3 +1727,34 @@ step on an engine leaves the count by changing its row's status. The pointer
 is `--format json`, not `explain --plan`: the rows are a connected answer
 beside the saved plan, not part of it, so a saved plan cannot list them. JSON
 output, the saved plan and its checksum are unchanged.
+
+<a id="dec-3342-1"></a>
+
+**DEC-3342.1. A path given to `fmt` selects what is written, never what is
+read.** `fmt <path>...` and `fmt --check <path>...` write or judge only the named
+declaration files, and still read and parse the whole project and the identity
+files. Loading only the named files is the obvious shortcut and gives a second
+canonical form: whether a table, role, type or text search `renamed_from:` is
+already absorbed can depend on another file declaring the old name again, and
+how a `depends_on:` reference is spelled depends on the modules the project
+declares. So a read or parse error anywhere still fails the command
+(DEC-1802.1).
+
+A path names a declaration when it is the same file on disk as one the listing
+holds (device and inode on Unix, the resolved path elsewhere), not when it is
+spelled like one: `..` cannot be dropped lexically across a link. A relative
+path starts at the current directory, as other path arguments do; `--project`
+only says where discovery starts. A path that names none is refused with one of
+five ids (SPEC 9.8), all refusals together, with nothing written, because a
+mistyped path must not read as "nothing to do". A directory is refused rather
+than read as the files under it: that would need rules of its own for links and
+for an empty directory, and accepting it later breaks nobody while withdrawing
+it would.
+
+With paths, the `fmt.not-canonical` remedy names the file. The unrestricted
+`pbps fmt` would rewrite the whole project, which is what naming a file was for
+avoiding; a path no shell carries safely leaves a placeholder instead.
+
+What `fmt` counts as a load error is unchanged: it parses each file on its own
+and does not run the cross-file merge checks, so a duplicate declaration or an
+ambiguous `depends_on:` spelling does not fail it, with or without paths.

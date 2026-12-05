@@ -75,6 +75,30 @@ pub(crate) fn same_file(a: &Path, b: &Path) -> anyhow::Result<bool> {
     }
 }
 
+/// What [`file_key`] answers: device and inode on Unix, elsewhere the path the
+/// system resolves, so two hard links stay two there (DEC-1800.1).
+#[cfg(unix)]
+pub(crate) type FileKey = (u64, u64);
+#[cfg(not(unix))]
+pub(crate) type FileKey = PathBuf;
+
+/// The identity of an existing file or directory: two spellings of one give
+/// equal keys. For matching many paths against many, where asking [`same_file`]
+/// of every pair would grow with their product. The error is returned as it is,
+/// so a caller can tell a missing path from one it cannot inspect.
+pub(crate) fn file_key(path: &Path) -> std::io::Result<FileKey> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let metadata = std::fs::metadata(path)?;
+        Ok((metadata.dev(), metadata.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::canonicalize(path)
+    }
+}
+
 /// An existing declaration candidate is also a publication destination. Reject
 /// foreign aliases before decoding it (DEC-2447.3), and recheck all destinations
 /// before publication; protected inputs remain protected under force (DEC-2351.1).

@@ -19,6 +19,7 @@ mod drop_requirement;
 mod engine;
 mod explain;
 mod externals_draft;
+mod fmt_paths;
 mod hooks;
 mod ids_cmd;
 mod ids_store;
@@ -382,6 +383,9 @@ enum Command {
 
     /// Rewrite the declarations in canonical form
     Fmt {
+        /// Declaration files to format; with none, every declaration file
+        paths: Vec<PathBuf>,
+
         /// Only check; exit non-zero if any file needs rewriting, and change nothing
         #[arg(long)]
         check: bool,
@@ -1638,7 +1642,11 @@ fn run() -> anyhow::Result<()> {
             doctor::cmd_doctor(&project, one, format == OutputFormat::Json)
         }
         Command::Validate { format, since } => cmd_validate(&project, format, since.as_deref()),
-        Command::Fmt { check, format } => cmd_fmt(&project, check, format),
+        Command::Fmt {
+            paths,
+            check,
+            format,
+        } => cmd_fmt(&project, &paths, check, format),
         Command::Ids { command } => ids_cmd::run(&project, command),
         Command::Intent(_) => cmd_intent(&project, batch.expect("validated before discovery")),
         Command::Rename { from, to } => {
@@ -4538,13 +4546,29 @@ fn stage_fmt_inputs(files: &[PathBuf]) -> Result<Vec<FmtInput>, Vec<pbps_load::L
 
 /// The same completed-change notes belong on success and write failure. A
 /// failure cannot erase the rewrites or annotations the user must review.
-fn fmt_change_findings(changed: &[(PathBuf, Vec<Intent>)], check: bool) -> Vec<output::Finding> {
+fn fmt_change_findings(
+    changed: &[(PathBuf, Vec<Intent>)],
+    check: bool,
+    named: bool,
+) -> Vec<output::Finding> {
     let mut findings = Vec::new();
     for (path, _) in changed {
         findings.push(if check {
+            // A user who named files must not be told to rewrite the project.
+            // A path no shell can carry leaves a placeholder, which is refused
+            // if pasted, never the wider command.
+            let remedy = if named {
+                let arg = path.to_str().and_then(report::shell_arg);
+                format!(
+                    "pbps fmt {}",
+                    arg.unwrap_or_else(|| report::placeholder("file"))
+                )
+            } else {
+                "pbps fmt".to_owned()
+            };
             output::Finding::error("fmt.not-canonical", "not in canonical form")
                 .at(path, None)
-                .remedy("pbps fmt")
+                .remedy(remedy)
         } else {
             output::Finding::note("fmt.rewritten", "rewritten in canonical form").at(path, None)
         });
@@ -4567,12 +4591,17 @@ fn fmt_change_findings(changed: &[(PathBuf, Vec<Intent>)], check: bool) -> Vec<o
     findings
 }
 
-/// Canonicalizes every declaration file.
+/// Canonicalizes every declaration file, or only those `paths` names.
 ///
 /// This rewrites each file in full, so ordinary YAML comments are lost —
 /// explanatory prose belongs in a `description` field (SPEC §4.2, "the tool owns
 /// the file format").
-fn cmd_fmt(project: &Project, check: bool, format: OutputFormat) -> anyhow::Result<()> {
+fn cmd_fmt(
+    project: &Project,
+    paths: &[PathBuf],
+    check: bool,
+    format: OutputFormat,
+) -> anyhow::Result<()> {
     let dir = project.schema_dir();
     let json = format == OutputFormat::Json;
     let files = output::or_unanswerable(
@@ -4633,6 +4662,33 @@ fn cmd_fmt(project: &Project, check: bool, format: OutputFormat) -> anyhow::Resu
         anyhow::anyhow!("cannot format declarations with unreadable or invalid input")
     })?;
 
+    // Which files are written. Chosen after every declaration was read, so a
+    // listed file can be identified on disk; it narrows nothing above or below
+    // but the write, because a file's canonical text depends on the others.
+    let named = !paths.is_empty();
+    let chosen: Option<std::collections::BTreeSet<&PathBuf>> = if named {
+        let selected = fmt_paths::select(&files, &dir, paths).map_err(|mut refused| {
+            let count = refused.len();
+            if json {
+                refused.append(&mut findings);
+                output::unanswerable("fmt", refused);
+            } else {
+                eprint!("{}", output::human(&findings));
+                eprint!("{}", output::human(&refused));
+            }
+            anyhow::anyhow!(
+                "refused {count} path(s); nothing was {}",
+                if check { "checked" } else { "written" }
+            )
+        })?;
+        Some(selected.into_iter().map(|index| &files[index]).collect())
+    } else {
+        None
+    };
+    let judged = chosen
+        .as_ref()
+        .map_or(files.len(), std::collections::BTreeSet::len);
+
     // A table's, role's or type's rename source may be declared in another file (#404).
     // Use the staged declarations, never a second read with different contents.
     let mut declared = Schema::default();
@@ -4678,6 +4734,12 @@ fn cmd_fmt(project: &Project, check: bool, format: OutputFormat) -> anyhow::Resu
         loaded,
     } in staged
     {
+        if chosen
+            .as_ref()
+            .is_some_and(|chosen| !chosen.contains(&path))
+        {
+            continue;
+        }
         let (rendered, absorbed): (String, Vec<Intent>) = match loaded {
             pbps_load::LoadedFile::Dependency(d) => (
                 pbps_load::render_dependency(&d.name, &d.declaration),
@@ -4770,7 +4832,7 @@ fn cmd_fmt(project: &Project, check: bool, format: OutputFormat) -> anyhow::Resu
             && let Err(error) = std::fs::write(&path, &rendered)
                 .with_context(|| format!("cannot write `{}`", path.display()))
         {
-            findings.extend(fmt_change_findings(&changed, false));
+            findings.extend(fmt_change_findings(&changed, false, named));
             if json {
                 findings.insert(
                     0,
@@ -4787,13 +4849,13 @@ fn cmd_fmt(project: &Project, check: bool, format: OutputFormat) -> anyhow::Resu
         }
         changed.push((path, absorbed));
     }
-    findings.extend(fmt_change_findings(&changed, check));
+    findings.extend(fmt_change_findings(&changed, check, named));
 
     let report = output::Report::new(
         "fmt",
         findings,
         Some(FmtData {
-            checked: files.len(),
+            checked: judged,
             changed: changed.len(),
             mode: if check { "check" } else { "write" },
         }),
@@ -4804,12 +4866,13 @@ fn cmd_fmt(project: &Project, check: bool, format: OutputFormat) -> anyhow::Resu
 
     eprint!("{}", output::human(&report.findings));
     if changed.is_empty() {
-        println!("All {} file(s) are already in canonical form.", files.len());
+        println!("All {judged} file(s) are already in canonical form.");
         return report.outcome();
     }
     if check {
+        let same = if named { " with the same paths" } else { "" };
         return Err(Found::new(format!(
-            "{} file(s) are not in canonical form; run `pbps fmt`",
+            "{} file(s) are not in canonical form; run `pbps fmt`{same}",
             changed.len()
         ))
         .into());

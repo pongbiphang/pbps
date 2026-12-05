@@ -213,7 +213,7 @@ that differs from the database's default, and a collation change is a planned
 `ALTER COLUMN` that rebuilds the keys around it (#1175, DEC-1175.1).
 
 Offline: `plan` (`--check` / `--since` / `--base` / `--out` / `--sql` / `--dev`),
-`validate` (`--since`), `fmt` (`--check`), `rename`, `rename-table`, `rename-role`, `drop`,
+`validate` (`--since`), `fmt` (`<path>...` / `--check`), `rename`, `rename-table`, `rename-role`, `drop`,
 `drop-table`, `drop-role`, `intent` (repeatable rename/drop pairs),
 `move-rows` (`--max-rows` / `--reason`),
 `ids migrate`, `ids fmt` (`--check`), `ids resolve`,
