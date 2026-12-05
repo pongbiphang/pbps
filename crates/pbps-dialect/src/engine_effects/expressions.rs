@@ -207,18 +207,31 @@ impl Install<'_> {
         let Some(inputs) = proved_inputs(self.lex, text, table, owner)? else {
             return Ok(());
         };
+        // An input the plan retypes cannot be read across the retype:
+        // PostgreSQL refuses to retype a column a generated expression reads,
+        // so no executable order binds a new expression to an input's new
+        // shape. Such a plan is refused at `plan --db` by name (DEC-1391.1);
+        // stating the binding would refuse it earlier, as a cycle that names
+        // no column. Until one judge explains every refusal, this producer
+        // leaves it alone (DEC-2993.14).
+        let opening = |uid: &Uid| {
+            column(self.before, uid)
+                .zip(column(self.after, uid))
+                .is_some_and(|(a, b)| a.ty == b.ty && a.collation == b.collation)
+        };
+        let fresh = |uid: &Uid| column(self.before, uid).is_none();
+        if !inputs.iter().all(|(_, uid)| opening(uid) || fresh(uid)) {
+            return Ok(());
+        }
         let table = table_key(&owners.table(name, scope)?);
         let inline = matches!(
             self.op.change(),
             Change::Table(TableChange::CreateTable { .. })
         );
         for (name, uid) in inputs {
-            let same = column(self.before, &uid)
-                .zip(column(self.after, &uid))
-                .is_some_and(|(a, b)| a.ty == b.ty && a.collation == b.collation);
             let input = shape(
                 &uid,
-                if same {
+                if opening(&uid) {
                     Incarnation::Base
                 } else {
                     Incarnation::Final

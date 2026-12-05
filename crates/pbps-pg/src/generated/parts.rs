@@ -542,10 +542,12 @@ mod lifetime_tests {
     }
 
     /// The facts and the opening read for one step that changes `app.t.g`
-    /// from `from` to `to`, where `a` is a plain column.
+    /// from `from` to `to`, where `a` is a plain column, retyped to `bigint`
+    /// by the same plan when `retyped`.
     fn expression_change(
         from: &str,
         to: &str,
+        retyped: bool,
     ) -> (
         Vec<Lifetime>,
         pbps_model::operation::OpeningBindings,
@@ -554,10 +556,12 @@ mod lifetime_tests {
         let name: TableName = "app.t".parse().unwrap();
         let input: Uid = "c_aaaaaa".parse().unwrap();
         let generated: Uid = "c_aaaaab".parse().unwrap();
-        let table = |text: &str| {
+        let table = |text: &str, a: &str| {
             let mut table = Table::default();
             let plain = Column::new("integer".parse().unwrap());
-            table.columns.insert("a".into(), plain.clone());
+            table
+                .columns
+                .insert("a".into(), Column::new(a.parse().unwrap()));
             table.columns.insert(
                 "g".into(),
                 Column {
@@ -575,8 +579,9 @@ mod lifetime_tests {
         ids.columns.insert(input, name.column("a"));
         ids.columns.insert(generated.clone(), name.column("g"));
         let (mut old, mut new) = (Schema::default(), Schema::default());
-        old.tables.insert(name.clone(), table(from));
-        new.tables.insert(name.clone(), table(to));
+        old.tables.insert(name.clone(), table(from, "integer"));
+        let a = if retyped { "bigint" } else { "integer" };
+        new.tables.insert(name.clone(), table(to, a));
         let steps = vec![PlannedChange::new(Change::Column(
             ColumnChange::AlterColumnExpression {
                 uid: generated.clone(),
@@ -613,7 +618,7 @@ mod lifetime_tests {
 
     #[test]
     fn a_proved_expression_change_rebinds_its_input_and_the_opening_read_names_it() {
-        let (facts, opening, definition) = expression_change("a + 1", "(a * 2)");
+        let (facts, opening, definition) = expression_change("a + 1", "(a * 2)", false);
         assert!(
             facts.contains(&Lifetime::Ends(definition.clone())),
             "{facts:?}"
@@ -646,12 +651,38 @@ mod lifetime_tests {
         // consumer out rather than calling it unread, so nothing is refused
         // for it (#2993 PR 1b).
         for (from, to) in [("abs(a)", "abs(a) + 1"), ("a::bigint", "a + 1.5")] {
-            let (facts, opening, definition) = expression_change(from, to);
+            let (facts, opening, definition) = expression_change(from, to, false);
             assert!(
                 !facts.iter().any(|fact| matches!(fact, Lifetime::Binds(_))),
                 "{from} -> {to}: {facts:?}"
             );
             assert!(!opening.contains_key(&definition), "{from}: {opening:?}");
         }
+    }
+
+    #[test]
+    fn a_new_expression_reading_an_input_the_plan_retypes_states_no_binding() {
+        // PostgreSQL refuses to retype a column a generated expression reads,
+        // so no order binds `a + b` to `a`'s new type; DEC-1391.1 refuses
+        // the plan by name at `plan --db`. The producer leaves it alone
+        // instead of refusing it earlier as an unnamed cycle (DEC-2993.14).
+        // The opening binding is still read, so the old expression's
+        // release still orders the retype after it.
+        let (facts, opening, definition) = expression_change("a * 2", "a + 1", true);
+        assert!(
+            !facts.iter().any(|fact| matches!(fact, Lifetime::Binds(_))),
+            "{facts:?}"
+        );
+        assert!(
+            facts.contains(&Lifetime::Ends(definition.clone())),
+            "{facts:?}"
+        );
+        assert!(opening.contains_key(&definition), "{opening:?}");
+        // Negative: the same change with `a` keeping its type binds it.
+        let (facts, ..) = expression_change("a * 2", "a + 1", false);
+        assert!(
+            facts.iter().any(|fact| matches!(fact, Lifetime::Binds(_))),
+            "{facts:?}"
+        );
     }
 }
