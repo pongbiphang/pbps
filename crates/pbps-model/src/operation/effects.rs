@@ -3299,6 +3299,16 @@ pub fn column_key(uid: &crate::Uid) -> ObjectKey {
     ObjectKey::Column(ColumnKey::Recorded(Recorded(uid.clone())))
 }
 
+pub fn table_key(uid: &crate::Uid) -> ObjectKey {
+    ObjectKey::Table(Recorded(uid.clone()))
+}
+
+/// The key of a generated column's expression, a facet of the column kept
+/// apart from its shape so the two can change separately (#2993).
+pub fn expression_key(uid: &crate::Uid) -> ObjectKey {
+    ObjectKey::Default(ColumnKey::Recorded(Recorded(uid.clone())))
+}
+
 /// A column's type in the baseline and in the desired state, found by
 /// identity: its name may differ between the two.
 pub fn column_types<'a>(
