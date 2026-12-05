@@ -157,6 +157,78 @@ fn unresolved_on_copy(broken: &[String]) -> String {
     )
 }
 
+/// A managed view or trigger whose stored form the plan's statements changed
+/// although no change of the plan writes it.
+struct Rewritten<'a> {
+    id: &'a pbps_model::ModuleId,
+    was: &'a pbps_model::Module,
+    now: &'a pbps_model::Module,
+}
+
+/// The managed modules no change of the plan names, which apply holds to what they
+/// were before its statements (DEC-3165.1). An unmanaged module is not apply's to
+/// compare.
+fn left_unwritten<'a>(
+    managed: &'a BTreeMap<pbps_model::ModuleId, pbps_model::Module>,
+    changes: &ChangeSet,
+) -> BTreeSet<&'a pbps_model::ModuleId> {
+    let written: BTreeSet<&pbps_model::ModuleId> = changes
+        .changes
+        .iter()
+        .filter_map(|p| p.change.module_id())
+        .collect();
+    managed.keys().filter(|id| !written.contains(id)).collect()
+}
+
+/// The modules of `kept` that apply would find moved by statements that were not
+/// meant to write them (DEC-3165.1).
+///
+/// What the plan read of the target is compared with the scratch after the
+/// statements, and not the declared text with the stored one: apply compares its
+/// own read of the target with its read-back, and a difference that was there
+/// before the plan is not one the plan made. One that is on one side only is not
+/// asked about here: the differ finds a declared module that is gone.
+fn rewritten_unwritten<'a>(
+    kept: &BTreeSet<&pbps_model::ModuleId>,
+    before: &'a BTreeMap<pbps_model::ModuleId, pbps_model::Module>,
+    after: &'a BTreeMap<pbps_model::ModuleId, pbps_model::Module>,
+) -> Vec<Rewritten<'a>> {
+    before
+        .iter()
+        .filter(|(id, _)| kept.contains(id))
+        .filter_map(|(id, was)| {
+            let now = after.get(id)?;
+            (was != now).then_some(Rewritten { id, was, now })
+        })
+        .collect()
+}
+
+/// States the difference and not its cause: a rename the declaration did not
+/// follow, a double-quoted string the engine requotes, and another session's
+/// change between the read and the copy all look the same from here.
+///
+/// Each text is shown whole. The catalog reader has already taken SQLite's white
+/// space off both ends, and what `str::trim` takes besides can be part of a name.
+fn rewritten_on_copy(rewritten: &[Rewritten<'_>]) -> String {
+    let lines: Vec<String> = rewritten
+        .iter()
+        .map(|r| {
+            format!(
+                "{} {}: before the plan `{}`, after it `{}`",
+                r.now.kind,
+                r.id.shown(),
+                pbps_model::escape::Escaped(&r.was.definition),
+                pbps_model::escape::Escaped(&r.now.definition),
+            )
+        })
+        .collect();
+    format!(
+        "after the plan's statements ran on a copy of the database, a view or trigger that the \
+         plan does not write no longer has the text the plan read:\n  {}",
+        lines.join("\n  ")
+    )
+}
+
 fn ensure_inventory<'a>(
     state: &'a mut PlanState,
     conn: &mut Conn,
@@ -697,6 +769,22 @@ impl PlanSession for Sqlite {
                 Finding::error("rehearsal.resolution", msg).remedy(opt_out),
             )));
         }
+        // What apply will hold them to is its own read of the target before the
+        // statements, so the counterpart here is the read this plan made of it,
+        // not the declared text and not a second read of the copy (DEC-3165.1).
+        let kept = left_unwritten(plan.stored, plan.ordered.changes());
+        let rewritten = rewritten_unwritten(&kept, plan.stored, &findings.modules);
+        if !rewritten.is_empty() {
+            // No `opt_out` here: apply refuses the plan without the rehearsal.
+            return Ok(Some(Verdict::Refused(
+                Finding::error("rehearsal.structural", rewritten_on_copy(&rewritten)).remedy(
+                    "write each declaration as it should read after the plan (after a rename, \
+                     with the new name), so that the plan restates it; if the view or trigger \
+                     was changed in the database while this plan was being made, run `plan` \
+                     again; nothing was written",
+                ),
+            )));
+        }
         let spelling = findings
             .spelling
             .iter()
@@ -797,6 +885,118 @@ mod tests {
         schema
     }
 
+    /// What the rehearsal answers for a plan that creates the view `w` in a file
+    /// holding the view `v`, with `stored` as the plan's read of `v` and `base`
+    /// as the text the differ's baseline holds for it.
+    fn verdict_over_a_view(stored: &str, base: &str) -> crate::rehearsal::connected::Verdict {
+        let (tmp, mut conn) = TempDb::create();
+        now(conn.execute("CREATE TABLE t (a text)")).expect("table");
+        now(conn.execute("CREATE VIEW v AS SELECT a FROM t")).expect("view");
+        let read = pbps_sqlite::catalog::introspect(sqlite_conn(&mut conn).expect("SQLite"))
+            .expect("read")
+            .schema;
+        let name = TableName::new("main", "t");
+        let uid = |kind, n| pbps_model::Uid::derived(kind, "main.t", n);
+        let mut ids = pbps_model::IdsFile::default();
+        ids.tables
+            .insert(uid(pbps_model::UidKind::Table, 0), name.clone());
+        ids.columns
+            .insert(uid(pbps_model::UidKind::Column, 1), name.column("a"));
+        let v: pbps_model::ModuleId = "main.v".parse().expect("a module id");
+        assert_eq!(read.modules[&v].definition, "SELECT a FROM t");
+        let with = |definition: &str| {
+            let mut schema = read.clone();
+            schema.modules.get_mut(&v).expect("the view").definition = definition.to_owned();
+            schema
+        };
+        let (stored, base) = (with(stored), with(base));
+
+        let dialect = Sqlite::default();
+        let hints = pbps_model::Hints::default();
+        let w: pbps_model::ModuleId = "main.w".parse().expect("a module id");
+        let mut one = read.modules[&v].clone();
+        one.definition = "SELECT 1 AS one".to_owned();
+        let mut declared = read.clone();
+        declared.modules.insert(w.clone(), one.clone());
+        let ordered = pbps_diff::order::singleton(
+            pbps_model::PlannedChange::new(pbps_model::Change::Module(
+                pbps_model::ModuleChange::CreateModule {
+                    id: w,
+                    module: Box::new(one),
+                },
+            )),
+            pbps_model::PlanMode::Transactional,
+            &dialect,
+        );
+        let statements = crate::statements(&ordered, &dialect).expect("lowered");
+        let operations = pbps_dialect::PlanPayload::operations(&ordered);
+        let plan = crate::rehearsal::connected::Plan {
+            dialect: &dialect,
+            base: pbps_diff::Side {
+                schema: &base,
+                ids: &ids,
+            },
+            stored: &stored.modules,
+            desired: pbps_diff::Side {
+                schema: &declared,
+                ids: &ids,
+            },
+            declared: &declared,
+            hints: &hints,
+            base_hints: &hints,
+            dependencies: &Default::default(),
+            ordered: &ordered,
+            operations: &operations,
+            statements: &statements,
+            staged: false,
+        };
+        let target = crate::db::Target::test_owned_with_driver(
+            pbps_db::Driver::Sqlite,
+            tmp.path().display().to_string(),
+            Vec::new(),
+        );
+        crate::db::runtime()
+            .expect("a runtime")
+            .block_on(dialect.rehearse_connected(None, &mut conn, &target, &plan, &mut |_| {}))
+            .expect("rehearsed")
+            .expect("SQLite rehearses")
+    }
+
+    /// The text a kept view is held to is the one passed as the plan's read of
+    /// the target: not a read of the copy, which here holds something else, and
+    /// not the baseline's, which holds the declared spelling (DEC-3165.1).
+    #[test]
+    fn the_rehearsal_holds_a_kept_view_to_the_text_the_plan_read() {
+        use crate::rehearsal::connected::Verdict;
+        let Verdict::Refused(finding) =
+            verdict_over_a_view("SELECT a AS was FROM t", "SELECT a FROM t")
+        else {
+            panic!("a view that is not what the plan read is refused");
+        };
+        assert_eq!(finding.id, "rehearsal.structural", "{}", finding.message);
+        assert!(
+            finding.message.contains(
+                "view main.v: before the plan `SELECT a AS was FROM t`, after it `SELECT a FROM t`"
+            ),
+            "{}",
+            finding.message
+        );
+        assert!(
+            finding
+                .remedy
+                .as_deref()
+                .is_some_and(|r| r.contains("while this plan was being made, run `plan` again")),
+            "{:?}",
+            finding.remedy
+        );
+        // Negative: the read and the copy agree. That the baseline spells the
+        // view with its terminator is not a difference the plan made.
+        assert!(matches!(
+            verdict_over_a_view("SELECT a FROM t", "SELECT a FROM t;"),
+            Verdict::Sealed(..)
+        ));
+    }
+
     /// A rebuild's transaction takes the verdict as it commits, so the
     /// rehearsal gets it from where apply does and says it as its own finding.
     #[test]
@@ -876,9 +1076,12 @@ mod tests {
             schema: &empty,
             ids: &ids,
         };
+        let read = pbps_sqlite::catalog::introspect(sqlite_conn(&mut conn).expect("SQLite"))
+            .expect("read");
         let plan = crate::rehearsal::connected::Plan {
             dialect: &dialect,
             base: side,
+            stored: &read.schema.modules,
             desired: pbps_diff::Side {
                 schema: &declared,
                 ids: &ids,
@@ -4587,5 +4790,227 @@ mod tests {
         .expect_err("locked file must error");
         assert!(!lock_err.to_string().is_empty(), "{lock_err}");
         locker.execute("ROLLBACK", &[]).expect("unlock");
+    }
+
+    fn module(kind: pbps_model::ModuleKind, definition: &str) -> pbps_model::Module {
+        pbps_model::Module {
+            kind,
+            description: None,
+            options: Default::default(),
+            definition: definition.to_owned(),
+        }
+    }
+
+    fn view(definition: &str) -> pbps_model::Module {
+        module(pbps_model::ModuleKind::View, definition)
+    }
+
+    fn id(name: &str) -> pbps_model::ModuleId {
+        name.parse().expect("a module id")
+    }
+
+    fn modules(
+        entries: &[(&str, pbps_model::Module)],
+    ) -> BTreeMap<pbps_model::ModuleId, pbps_model::Module> {
+        entries
+            .iter()
+            .map(|(name, module)| (id(name), module.clone()))
+            .collect()
+    }
+
+    fn of_modules(changes: Vec<pbps_model::ModuleChange>) -> ChangeSet {
+        ChangeSet {
+            changes: changes
+                .into_iter()
+                .map(|change| pbps_model::PlannedChange::new(pbps_model::Change::Module(change)))
+                .collect(),
+        }
+    }
+
+    /// The two steps as the rehearsal takes them.
+    fn rewritten<'a>(
+        managed: &BTreeMap<pbps_model::ModuleId, pbps_model::Module>,
+        before: &'a BTreeMap<pbps_model::ModuleId, pbps_model::Module>,
+        after: &'a BTreeMap<pbps_model::ModuleId, pbps_model::Module>,
+        changes: &ChangeSet,
+    ) -> Vec<Rewritten<'a>> {
+        rewritten_unwritten(&left_unwritten(managed, changes), before, after)
+    }
+
+    /// What the refusal says of `before` against `after`, all of `before` managed
+    /// and no change writing any of it.
+    fn said_of(
+        before: &BTreeMap<pbps_model::ModuleId, pbps_model::Module>,
+        after: &BTreeMap<pbps_model::ModuleId, pbps_model::Module>,
+    ) -> String {
+        rewritten_on_copy(&rewritten(before, before, after, &of_modules(Vec::new())))
+    }
+
+    #[test]
+    fn a_kept_view_the_statements_rewrote_is_reported_with_both_texts() {
+        let before = modules(&[
+            ("main.v", view("SELECT b\nFROM t")),
+            ("main.w", view("SELECT 1")),
+        ]);
+        let after = modules(&[
+            ("main.v", view("SELECT \"c\"\nFROM t")),
+            ("main.w", view("SELECT 1")),
+        ]);
+        let said = said_of(&before, &after);
+        // The engine's text is escaped: its line break starts no line of ours.
+        assert!(
+            said.ends_with(
+                "\n  view main.v: before the plan `SELECT b\\nFROM t`, after it \
+                 `SELECT \"c\"\\nFROM t`"
+            ),
+            "{said}"
+        );
+        // Negative: the view that reads as it did is not named.
+        assert!(!said.contains("main.w"), "{said}");
+    }
+
+    /// SQLite reads U+2028 as part of a name, so a column can end in it, and a
+    /// declaration written from a text shown without it would rename the column.
+    #[test]
+    fn a_definition_is_shown_to_its_last_character() {
+        let said = |ending: &str| {
+            let before = view(&format!("SELECT \"hi\" AS k{ending}"));
+            let after = view(&format!("SELECT 'hi' AS k{ending}"));
+            said_of(
+                &modules(&[("main.v", before)]),
+                &modules(&[("main.v", after)]),
+            )
+        };
+        let with = said("\u{2028}");
+        assert!(
+            with.contains(
+                "before the plan `SELECT \"hi\" AS k\\u{2028}`, after it `SELECT 'hi' AS k\\u{2028}`"
+            ),
+            "{with}"
+        );
+        // Negative: a definition without it is shown without one.
+        let without = said("");
+        assert!(
+            without.contains("before the plan `SELECT \"hi\" AS k`, after it `SELECT 'hi' AS k`"),
+            "{without}"
+        );
+        assert!(!without.contains("2028"), "{without}");
+    }
+
+    #[test]
+    fn a_kept_trigger_the_statements_rewrote_is_reported_as_a_trigger() {
+        let trigger = |text| module(pbps_model::ModuleKind::Trigger, text);
+        let before = modules(&[("main.u.g", trigger("AFTER INSERT ON u BEGIN SELECT b; END"))]);
+        let after = modules(&[(
+            "main.u.g",
+            trigger("AFTER INSERT ON u BEGIN SELECT \"c\"; END"),
+        )]);
+        let said = said_of(&before, &after);
+        assert!(
+            said.contains("\n  trigger main.u.g: before the plan"),
+            "{said}"
+        );
+        // Negative: the same trigger, not rewritten, is not named.
+        assert!(rewritten(&before, &before, &before, &of_modules(Vec::new())).is_empty());
+    }
+
+    #[test]
+    fn a_rewritten_module_the_plan_writes_is_not_reported() {
+        use pbps_model::{ModuleChange, ModuleKind};
+        let before = modules(&[("main.v", view("SELECT b FROM t"))]);
+        let after = modules(&[("main.v", view("SELECT c FROM t"))]);
+        let written = Box::new(view("SELECT c FROM t"));
+        let restated = of_modules(vec![ModuleChange::AlterModule {
+            id: id("main.v"),
+            module: written.clone(),
+        }]);
+        assert!(rewritten(&before, &before, &after, &restated).is_empty());
+        let made_again = of_modules(vec![
+            ModuleChange::DropModule {
+                id: id("main.v"),
+                kind: ModuleKind::View,
+            },
+            ModuleChange::CreateModule {
+                id: id("main.v"),
+                module: written.clone(),
+            },
+        ]);
+        assert!(rewritten(&before, &before, &after, &made_again).is_empty());
+        // Negative: a change that writes another module excuses nothing.
+        let another = of_modules(vec![ModuleChange::AlterModule {
+            id: id("main.w"),
+            module: written,
+        }]);
+        assert_eq!(rewritten(&before, &before, &after, &another).len(), 1);
+    }
+
+    #[test]
+    fn a_rewritten_module_that_is_not_managed_is_not_reported() {
+        let before = modules(&[("main.v", view("SELECT b FROM t"))]);
+        let after = modules(&[("main.v", view("SELECT c FROM t"))]);
+        let nothing = of_modules(Vec::new());
+        assert!(rewritten(&modules(&[]), &before, &after, &nothing).is_empty());
+        // Negative: managed, the same rewrite is reported.
+        assert_eq!(rewritten(&before, &before, &after, &nothing).len(), 1);
+    }
+
+    #[test]
+    fn a_module_on_one_side_only_is_not_reported() {
+        let held = modules(&[("main.v", view("SELECT b FROM t"))]);
+        let none = modules(&[]);
+        let nothing = of_modules(Vec::new());
+        assert!(rewritten(&held, &held, &none, &nothing).is_empty());
+        assert!(rewritten(&held, &none, &held, &nothing).is_empty());
+    }
+
+    #[test]
+    fn nothing_managed_leaves_no_module_to_compare() {
+        use pbps_model::{ModuleChange, ModuleKind};
+        let nothing = of_modules(Vec::new());
+        assert!(left_unwritten(&modules(&[]), &nothing).is_empty());
+        let dropped = of_modules(vec![ModuleChange::DropModule {
+            id: id("main.v"),
+            kind: ModuleKind::View,
+        }]);
+        assert!(left_unwritten(&modules(&[]), &dropped).is_empty());
+        // Negative: one managed module and no change is one to compare.
+        let managed = modules(&[("main.v", view("SELECT 1"))]);
+        assert_eq!(left_unwritten(&managed, &nothing).len(), 1);
+    }
+
+    #[test]
+    fn a_plan_that_writes_every_managed_module_leaves_none_to_compare() {
+        use pbps_model::{ModuleChange, ModuleKind};
+        let managed = modules(&[("main.v", view("SELECT 1")), ("main.w", view("SELECT 2"))]);
+        let written = of_modules(vec![
+            ModuleChange::AlterModule {
+                id: id("main.v"),
+                module: Box::new(view("SELECT 3")),
+            },
+            ModuleChange::DropModule {
+                id: id("main.w"),
+                kind: ModuleKind::View,
+            },
+            ModuleChange::CreateModule {
+                id: id("main.w"),
+                module: Box::new(view("SELECT 4")),
+            },
+        ]);
+        assert!(left_unwritten(&managed, &written).is_empty());
+        // Negative: without those changes both are to be compared.
+        assert_eq!(left_unwritten(&managed, &of_modules(Vec::new())).len(), 2);
+    }
+
+    #[test]
+    fn a_managed_module_the_plan_does_not_write_is_left_to_compare() {
+        let managed = modules(&[("main.v", view("SELECT 1")), ("main.w", view("SELECT 2"))]);
+        let one = of_modules(vec![pbps_model::ModuleChange::AlterModule {
+            id: id("main.v"),
+            module: Box::new(view("SELECT 3")),
+        }]);
+        let kept = left_unwritten(&managed, &one);
+        assert_eq!(kept, BTreeSet::from([&id("main.w")]));
+        // Negative: the module the plan writes is not among them.
+        assert!(!kept.contains(&id("main.v")));
     }
 }

@@ -330,6 +330,10 @@ pub struct Findings {
     pub structural: Vec<String>,
     pub spelling: Vec<String>,
     pub externals_staged: bool,
+    /// Every module the scratch holds after the statements, as read back and
+    /// not scoped to the declarations, so that a caller can ask what became of
+    /// one without reading the catalog again (DEC-3165.1).
+    pub modules: std::collections::BTreeMap<pbps_model::ModuleId, pbps_model::Module>,
     /// What each package the plan installed or updated owns on the scratch after
     /// the replay, read from the scratch itself: the manifest the plan pins
     /// (DEC-2447.6, DEC-2447.10). Empty for a plan that changes none.
@@ -602,6 +606,7 @@ pub async fn rehearse_in<D: pbps_cli::resolver::server::PlanningDialect>(
         structural,
         spelling,
         externals_staged: false,
+        modules: built.schema.modules,
         extensions,
     })
 }

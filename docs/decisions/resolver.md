@@ -7617,3 +7617,12 @@ and `a_surface_rewritten_in_place_is_not_put_after_the_drop` (pbps-diff), and on
 16 and 18 by
 `a_resolved_exclusion_is_rebound_as_an_index_is_when_its_routine_changes` and
 `a_resolved_routine_drop_applies_under_a_partitioned_tables_defaults`.
+
+<a id="dec-3165-1"></a>
+
+**DEC-3165.1. The SQLite rehearsal refuses a plan whose statements rewrite a managed view or trigger that the plan does not write (#3165).** SQLite's renames, and for a double-quoted string its column renames and drops, rewrite stored text, and apply's read-back refuses a managed module that moved and that no change names, so such a plan can never apply. Apply compares its own read of the target with its read-back, so the rehearsal compares the target as this plan read it with the scratch after the statements, and refuses the plan as `rehearsal.structural`. "Before" is not the plan's base, which holds the declared text wherever the ledger recorded one: measured, a plan that applies would be refused for a view declared with a closing `;`, with spaces round it or with a final line ending (`a_view_declared_with_a_terminator_and_a_closing_line_ending_applies_and_verifies_clean`). No transaction covers that read and the scratch copy, so a view or trigger that another session changes between them is refused as well, with the remedy to run `plan` again: while the change stands apply would have refused the plan too, and once it is undone the next `plan` succeeds. `crates/pbps-cli/src/engine/plan_session/sqlite.rs`.
+
+Rejected:
+- **Matching the spelling-difference lines.** They compare the declared text with the stored one, so they are empty when that comparison fails and can name a difference that was there before the plan.
+- **Dropping the view and creating it again around the rename.** Measured: SQLite accepts a view that names a column that is gone, and every rename that reaches a view would ask for `--allow destructive`.
+- **A second read of the scratch before the statements.** Its two states come from one copy, so another session's write never shows as a difference, but it is a cost on every plan that leaves a view or trigger alone, and five review rounds went on narrowing it. The plan already holds the value.
