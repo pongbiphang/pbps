@@ -1517,6 +1517,39 @@ fn an_expansion_ranks_its_children_against_the_candidates_already_waiting() {
 }
 
 #[test]
+fn an_expansion_stops_once_no_child_after_it_can_find_a_place() {
+    // 99 candidates with one change wait and the room is 100. Every other
+    // child is already seen, so the passes meet one each time; once one new
+    // child is kept, none ranked after it can enter, and the expansion stops
+    // having built three (review round 3 of #3334).
+    let parent = Candidate::default();
+    let mut queue = Queue::default();
+    for other in 1_000..1_099 {
+        let waiting = parent.with(&Change::Remover { pin: 1, other });
+        queue.seen.insert(waiting.clone());
+        queue.found += 1;
+        queue.waiting.insert((1, queue.found), waiting);
+    }
+    for other in (0..1_000).step_by(2) {
+        queue
+            .seen
+            .insert(parent.with(&Change::Remover { pin: 0, other }));
+    }
+    queue.expand(&parent, 100, |each| {
+        for other in 0..1_000 {
+            each(other, Change::Remover { pin: 0, other });
+        }
+    });
+    let last = queue.waiting.values().last().cloned();
+    assert_eq!(
+        last,
+        Some(parent.with(&Change::Remover { pin: 0, other: 1 }))
+    );
+    assert_eq!(queue.waiting.len(), 100);
+    assert_eq!(queue.built, 3);
+}
+
+#[test]
 fn a_run_of_seen_siblings_costs_few_passes() {
     // The five best children are already seen and one place is left: the
     // spare room doubles with each pass, so three passes find the sixth,

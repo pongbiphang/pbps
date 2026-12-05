@@ -590,8 +590,10 @@ impl Queue {
                 }
             }
             // Done when nothing ranked after these, when they filled every
-            // place they could, or when every place left is filled.
-            if !more || met == 0 || ahead[0] + kept.len() >= room {
+            // place they could, or when no change ranked after the last one
+            // built can find a place: those make as many changes or more, so
+            // as many waiting candidates rank ahead of them.
+            if !more || met == 0 || ahead[last.0 - base] + kept.len() >= room {
                 break;
             }
             spare = 2 * spare + met;
