@@ -206,6 +206,9 @@ fn rewritten_unwritten<'a>(
 /// States the difference and not its cause: a rename the declaration did not
 /// follow, a double-quoted string the engine requotes, and another session's
 /// change between the read and the copy all look the same from here.
+///
+/// Each text is shown whole. The catalog reader has already taken SQLite's white
+/// space off both ends, and what `str::trim` takes besides can be part of a name.
 fn rewritten_on_copy(rewritten: &[Rewritten<'_>]) -> String {
     let lines: Vec<String> = rewritten
         .iter()
@@ -214,8 +217,8 @@ fn rewritten_on_copy(rewritten: &[Rewritten<'_>]) -> String {
                 "{} {}: before the plan `{}`, after it `{}`",
                 r.now.kind,
                 r.id.shown(),
-                pbps_model::escape::Escaped(r.was.definition.trim()),
-                pbps_model::escape::Escaped(r.now.definition.trim()),
+                pbps_model::escape::Escaped(&r.was.definition),
+                pbps_model::escape::Escaped(&r.now.definition),
             )
         })
         .collect();
@@ -4864,6 +4867,34 @@ mod tests {
         );
         // Negative: the view that reads as it did is not named.
         assert!(!said.contains("main.w"), "{said}");
+    }
+
+    /// SQLite reads U+2028 as part of a name, so a column can end in it, and a
+    /// declaration written from a text shown without it would rename the column.
+    #[test]
+    fn a_definition_is_shown_to_its_last_character() {
+        let said = |ending: &str| {
+            let before = view(&format!("SELECT \"hi\" AS k{ending}"));
+            let after = view(&format!("SELECT 'hi' AS k{ending}"));
+            said_of(
+                &modules(&[("main.v", before)]),
+                &modules(&[("main.v", after)]),
+            )
+        };
+        let with = said("\u{2028}");
+        assert!(
+            with.contains(
+                "before the plan `SELECT \"hi\" AS k\\u{2028}`, after it `SELECT 'hi' AS k\\u{2028}`"
+            ),
+            "{with}"
+        );
+        // Negative: a definition without it is shown without one.
+        let without = said("");
+        assert!(
+            without.contains("before the plan `SELECT \"hi\" AS k`, after it `SELECT 'hi' AS k`"),
+            "{without}"
+        );
+        assert!(!without.contains("2028"), "{without}");
     }
 
     #[test]

@@ -3896,7 +3896,14 @@ fn rename_t_to_t2(p: &SqliteProject) {
 /// `plan --db` is a finding that names the view and both texts, and leaves
 /// neither a plan file nor a ledger entry.
 fn refused_for_the_rewrite(p: &SqliteProject, was: &str, now: &str) {
-    let ledger = |p: &SqliteProject| stdout(&p.pbps(&["state", "list", "--db", p.db_str()]));
+    // Two failed or empty listings would compare equal and show nothing.
+    let ledger = |p: &SqliteProject| {
+        let out = p.pbps(&["state", "list", "--db", p.db_str()]);
+        assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+        let listed = stdout(&out);
+        assert!(listed.contains("adopted"), "{listed}{}", stderr(&out));
+        listed
+    };
     let before = ledger(p);
     let plan = p.dir.join("rewritten.plan.json");
     let out = p.pbps(&["plan", "--db", p.db_str(), "--out", plan.to_str().unwrap()]);
