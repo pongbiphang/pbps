@@ -144,7 +144,7 @@ struct Unresolved {
 }
 
 /// One part of what a finding is about.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum About {
     /// A table or a view.
     Table(String),
@@ -200,6 +200,8 @@ impl Renamed {
 
     /// `about`, a part of a finding from before the plan, under the plan's names.
     fn after(&self, about: &About) -> About {
+        #[cfg(test)]
+        RENAMED_PARTS.with(|count| count.set(count.get() + 1));
         match about {
             About::Table(table) => About::Table(self.table(table)),
             About::Column(table, column) => {
@@ -219,16 +221,63 @@ impl Renamed {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often this thread named a part of an earlier finding after a plan.
+    static RENAMED_PARTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl About {
-    fn same(&self, other: &About) -> bool {
-        match (self, other) {
-            (About::Table(a), About::Table(b)) => a.eq_ignore_ascii_case(b),
-            (About::Column(a, x), About::Column(b, y)) => {
-                a.eq_ignore_ascii_case(b) && x.eq_ignore_ascii_case(y)
+    /// This part as a key: names without ASCII case, as SQLite compares them.
+    fn folded(mut self) -> Self {
+        match &mut self {
+            About::Table(name) | About::Trigger(name) => name.make_ascii_lowercase(),
+            About::Column(table, column) => {
+                table.make_ascii_lowercase();
+                column.make_ascii_lowercase();
             }
-            (About::Write(a), About::Write(b)) => a == b,
-            (About::Trigger(a), About::Trigger(b)) => a.eq_ignore_ascii_case(b),
-            _ => false,
+            About::Write(_) => {}
+        }
+        self
+    }
+}
+
+/// A finding's kind and what it is about.
+type Key = (&'static str, Vec<About>);
+
+/// The findings from before a plan, under the names the plan gave. Looked up and
+/// never searched: one trigger's list makes a finding for each missing name, so
+/// a search of them all for each later finding grew with the square of the list.
+/// The first answer about a key is kept, unless any of them is unknown.
+fn keyed<'a>(before: &'a Resolution, renamed: &Renamed) -> BTreeMap<Key, &'a Detail> {
+    let mut found = BTreeMap::new();
+    for item in &before.0 {
+        let about = item.about.iter().map(|part| renamed.after(part).folded());
+        let kept = found
+            .entry((item.what, about.collect()))
+            .or_insert(&item.detail);
+        if item.detail == Detail::Unknown {
+            *kept = &item.detail;
+        }
+    }
+    found
+}
+
+fn key_of(item: &Unresolved) -> Key {
+    let about = item.about.iter().cloned().map(About::folded);
+    (item.what, about.collect())
+}
+
+/// Whether a question about `key` could not be put before the plan: an unknown
+/// of the same kind about the same things, or about the first of them (every key
+/// of a table at once).
+fn unknown(before: &BTreeMap<Key, &Detail>, mut key: Key) -> bool {
+    loop {
+        if before.get(&key) == Some(&&Detail::Unknown) {
+            return true;
+        }
+        if key.1.pop().is_none() {
+            return false;
         }
     }
 }
@@ -690,29 +739,15 @@ impl Resolution {
     /// to be older than it either. A note beside [`Resolution::failing`].
     #[must_use]
     pub fn not_compared(&self, before: &Resolution, renamed: &Renamed) -> Vec<String> {
+        let before = keyed(before, renamed);
         let now = Resolution(
             self.0
                 .iter()
-                .filter(|item| before.unknown(item, renamed))
+                .filter(|item| unknown(&before, key_of(item)))
                 .cloned()
                 .collect(),
         );
         now.failing()
-    }
-
-    /// Whether `item`'s question could not be put when `self` was asked: an
-    /// unknown of the same kind about the same things, or about the first of
-    /// them (every key of a table at once).
-    fn unknown(&self, item: &Unresolved, renamed: &Renamed) -> bool {
-        self.0.iter().any(|b| {
-            b.detail == Detail::Unknown
-                && b.what == item.what
-                && b.about.len() <= item.about.len()
-                && b.about
-                    .iter()
-                    .zip(&item.about)
-                    .all(|(was, now)| renamed.after(was).same(now))
-        })
     }
 
     /// One line for each thing that fails now and did not fail before: what the
@@ -733,20 +768,13 @@ impl Resolution {
     /// new rows without a parent in `p2` when the plan only renamed the table.
     #[must_use]
     pub fn new_since(&self, before: &Resolution, renamed: &Renamed) -> Vec<String> {
+        let before = keyed(before, renamed);
         let mut lines = Vec::new();
         for item in &self.0 {
-            if item.detail == Detail::Unknown || before.unknown(item, renamed) {
+            if item.detail == Detail::Unknown || unknown(&before, key_of(item)) {
                 continue;
             }
-            let earlier = before.0.iter().find(|b| {
-                b.what == item.what
-                    && b.about.len() == item.about.len()
-                    && b.about
-                        .iter()
-                        .zip(&item.about)
-                        .all(|(was, now)| renamed.after(was).same(now))
-            });
-            match (&item.detail, earlier.map(|b| &b.detail)) {
+            match (&item.detail, before.get(&key_of(item)).copied()) {
                 (Detail::Failed(_), Some(Detail::Failed(_))) => {}
                 (Detail::Failed(now), _) => lines.push(match item.what {
                     "update list of trigger" => format!(

@@ -1965,3 +1965,150 @@ fn only_the_names_listed_while_the_view_was_broken_are_unknown() {
         );
     }
 }
+
+/// An unknown from before a plan excuses what it is about and what lies under
+/// it, a trigger's whole list or one name of it, and an earlier failure is the
+/// same finding only about exactly the same things. Both under the names the
+/// plan gave, without ASCII case.
+#[test]
+fn an_earlier_finding_is_found_by_everything_it_is_about() {
+    let said = |about: &[About], detail: Detail| Unresolved {
+        what: "update list of trigger",
+        name: "g".to_owned(),
+        about: about.to_vec(),
+        detail,
+    };
+    let table = |name: &str| About::Table(name.to_owned());
+    let trigger = |name: &str| About::Trigger(name.to_owned());
+    let column = |name: &str| About::Column("P2".to_owned(), name.to_owned());
+    let failed = || Detail::Failed("no".to_owned());
+    let renamed = Renamed {
+        tables: vec![("p".to_owned(), "p2".to_owned())],
+        columns: Vec::new(),
+    };
+    let whole = [table("p"), trigger("g")];
+    let one = [
+        table("p"),
+        trigger("g"),
+        About::Column("p".to_owned(), "X".to_owned()),
+    ];
+    // (before, what it answered, after, new lines, lines not compared)
+    for (was, answer, now, new, apart) in [
+        // An unread list excuses every name of that trigger, and no other's.
+        (
+            &whole[..],
+            Detail::Unknown,
+            [table("P2"), trigger("G"), column("y")],
+            0,
+            1,
+        ),
+        (
+            &whole[..],
+            Detail::Unknown,
+            [table("p2"), trigger("h"), column("y")],
+            1,
+            0,
+        ),
+        // One name's unknown excuses that name, and no other.
+        (
+            &one[..],
+            Detail::Unknown,
+            [table("p2"), trigger("g"), column("x")],
+            0,
+            1,
+        ),
+        (
+            &one[..],
+            Detail::Unknown,
+            [table("p2"), trigger("g"), column("y")],
+            1,
+            0,
+        ),
+        // A failure is not found by the first parts of another.
+        (
+            &whole[..],
+            failed(),
+            [table("p2"), trigger("g"), column("x")],
+            1,
+            0,
+        ),
+        (
+            &one[..],
+            failed(),
+            [table("p2"), trigger("g"), column("x")],
+            0,
+            0,
+        ),
+    ] {
+        let before = Resolution(vec![said(was, answer)]);
+        let after = Resolution(vec![said(&now, failed())]);
+        let found = (
+            after.new_since(&before, &renamed).len(),
+            after.not_compared(&before, &renamed).len(),
+        );
+        assert_eq!(found, (new, apart), "{before:?} {after:?}");
+    }
+    // An unknown about a thing stands whatever else was said of it.
+    for answers in [[failed(), Detail::Unknown], [Detail::Unknown, failed()]] {
+        let before = Resolution(answers.map(|detail| said(&whole, detail)).to_vec());
+        let after = Resolution(vec![said(&[table("p2"), trigger("g")], failed())]);
+        assert_eq!(after.not_compared(&before, &renamed).len(), 1, "{before:?}");
+        assert!(after.new_since(&before, &renamed).is_empty(), "{before:?}");
+    }
+    // Nothing shorter than an unknown lies under it.
+    let before = Resolution(vec![said(&one, Detail::Unknown)]);
+    let after = Resolution(vec![said(&[table("p2"), trigger("g")], failed())]);
+    assert_eq!(after.new_since(&before, &renamed).len(), 1);
+    // Of two answers about the same things the first is the earlier one.
+    let before = Resolution(vec![
+        said(&whole, Detail::Rows(1)),
+        said(&whole, Detail::Rows(5)),
+    ]);
+    let after = Resolution(vec![said(&[table("p2"), trigger("g")], Detail::Rows(3))]);
+    let new = after.new_since(&before, &renamed);
+    assert!(new[0].starts_with("2 more row(s)"), "{new:?}");
+}
+
+/// The findings from before a plan are keyed once and looked up: each of their
+/// parts is named after the plan one time, however many findings are compared.
+#[test]
+fn the_findings_before_a_plan_are_keyed_once_however_many_are_compared() {
+    let list: Vec<String> = (0..200).map(|i| format!("x{i}")).collect();
+    let list = list.join(", ");
+    // A list that stays as it was, and one that could not be read then.
+    for (setup, change, apart) in [
+        (
+            format!(
+                "CREATE TABLE t(a); CREATE VIEW v AS SELECT a FROM t; \
+                 CREATE TRIGGER g INSTEAD OF UPDATE OF a, {list} ON v BEGIN SELECT 1; END"
+            ),
+            "CREATE TABLE other(a)",
+            0,
+        ),
+        (
+            format!(
+                "CREATE TABLE gone(a); CREATE VIEW v AS SELECT * FROM gone; \
+                 CREATE TRIGGER g INSTEAD OF UPDATE OF a, {list} ON v BEGIN SELECT 1; END; \
+                 DROP TABLE gone"
+            ),
+            "CREATE TABLE gone(a)",
+            200,
+        ),
+    ] {
+        let mut db = file(&setup);
+        let c = db.connection();
+        let before = resolution(c).expect("before");
+        c.execute_batch(change).expect("changed");
+        let after = resolution(c).expect("after");
+        let parts: usize = before.0.iter().map(|item| item.about.len()).sum();
+        let named = || super::RENAMED_PARTS.with(std::cell::Cell::get);
+        let renamed = Renamed::default();
+
+        let start = named();
+        assert!(after.new_since(&before, &renamed).is_empty());
+        assert_eq!(named() - start, parts, "{change}");
+        let start = named();
+        assert_eq!(after.not_compared(&before, &renamed).len(), apart);
+        assert_eq!(named() - start, parts, "{change}");
+    }
+}
