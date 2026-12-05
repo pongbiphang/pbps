@@ -285,8 +285,10 @@ fn row_cost_is_at_most(tag: &str, step: Step, requests: u32, parses: u32) {
         let many = measure(tag, step, MANY).await;
         let (request_slope, parse_slope) = per_row(few, many);
         println!("{tag}: {request_slope} requests and {parse_slope} parses a row");
+        // An upper bound passes on a counter that saw nothing, so each has a
+        // floor: every row has lookups the guard does not keep, parsed again.
         assert!(
-            request_slope >= 1.0,
+            request_slope >= 1.0 && parse_slope >= 1.0,
             "the rows were counted: {few:?} {many:?}"
         );
         assert!(
@@ -360,10 +362,8 @@ fn a_row_refused_in_the_middle_fails_the_whole_step_and_is_named() {
         assert_eq!(case.rows().await, ["sku_01=a"], "the second row went back");
         let after = case.ledger().await;
         assert_eq!(after[..before.len()], before[..]);
-        assert!(
-            after[before.len()..].iter().all(|kind| kind == "failed"),
-            "{after:?}"
-        );
+        // SPEC 7.5: the ledger records the failed attempt, one entry of it.
+        assert_eq!(after[before.len()..], ["failed"], "{after:?}");
         case.drop().await;
     });
 }
