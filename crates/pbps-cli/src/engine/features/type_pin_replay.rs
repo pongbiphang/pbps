@@ -565,20 +565,22 @@ mod tests {
     fn postgres_replays_against_the_target_and_never_from_the_plan_alone() {
         let (_tmp, mut conn) = TempDb::create();
         let postgres = pbps_pg::Postgres::new();
-        // The connection holds no PostgreSQL catalog. Even a plan with nothing
-        // pinned has its trusted roles checked there, so no replay may succeed,
-        // and none is another engine's refusal.
-        for (types, providers, trusted) in [
-            (false, false, false),
-            (true, false, false),
-            (false, true, false),
-            (false, false, true),
-        ] {
-            for within in OWNERS {
+        // The connection holds no PostgreSQL catalog. A plan with something to
+        // ask it, a trusted role or a pin, may not be replayed, and not by
+        // another engine's refusal.
+        for (within, read) in OWNERS.into_iter().zip([FOREIGN_BEGIN, FOREIGN_QUERY]) {
+            for (types, providers, trusted, expected) in [
+                (true, false, false, read),
+                (false, true, false, CLASS_CHANGED),
+                (false, false, true, FOREIGN_QUERY),
+            ] {
                 let held = held(types, providers, trusted);
                 let failed = refusal(replay(&postgres, &mut conn, &held, within));
-                assert!(failed.contains(FOREIGN_QUERY), "{failed}");
+                assert!(failed.contains(expected), "{failed}");
             }
+            // Nothing pinned and nobody trusted is nothing sent (DEC-3234.1).
+            let held = held(false, false, false);
+            replay(&postgres, &mut conn, &held, within).expect("nothing to ask");
         }
     }
 

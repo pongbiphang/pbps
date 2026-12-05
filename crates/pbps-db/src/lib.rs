@@ -845,6 +845,35 @@ impl Conn {
         }
     }
 
+    /// [`Conn::query`] for a text this transaction sends again and again.
+    ///
+    /// PostgreSQL parses it once and keeps the statement until [`Conn::begin`],
+    /// [`Conn::commit`] or [`Conn::rollback`], or until 16 other texts have
+    /// been used more recently; it is executed on every call, so the rows are
+    /// the ones the same text sent fresh would return. A transaction opened or
+    /// closed by hand through [`Conn::execute`] does not end that lifetime.
+    /// SQL Server keeps its own plan cache by text, so this is [`Conn::query`]
+    /// there.
+    pub async fn query_reused(&mut self, sql: &str) -> Result<Vec<Row>, DbError> {
+        match self {
+            Conn::Postgres(c) => Ok(c
+                .query_reused(sql)
+                .await?
+                .into_iter()
+                .map(Row::Postgres)
+                .collect()),
+            Conn::Mssql(_) | Conn::Sqlite(_) => self.query(sql).await,
+        }
+    }
+
+    /// Drops what [`Conn::query_reused`] kept, at a transaction's edge.
+    fn forget_reused(&mut self) {
+        match self {
+            Conn::Postgres(c) => c.forget_reused(),
+            Conn::Mssql(_) | Conn::Sqlite(_) => {}
+        }
+    }
+
     /// Describes one statement without executing it, borrowing this connection
     /// until the caller has checked its result types and consumed the query.
     pub async fn prepare_query(&mut self, sql: &str) -> Result<query::PreparedQuery<'_>, DbError> {
@@ -946,6 +975,7 @@ impl Conn {
     /// be set and read back before the statement, because inside a
     /// transaction the setting is ignored without an error.
     pub async fn begin(&mut self, framing: &TransactionFraming) -> Result<(), DbError> {
+        self.forget_reused();
         match self {
             Conn::Sqlite(c) => c.begin(framing),
             Conn::Mssql(_) | Conn::Postgres(_) => self.execute(&framing.begin).await,
@@ -963,6 +993,7 @@ impl Conn {
     }
 
     pub async fn commit(&mut self, framing: &TransactionFraming) -> Result<(), DbError> {
+        self.forget_reused();
         match self {
             Conn::Sqlite(c) => c.commit(framing),
             Conn::Mssql(_) | Conn::Postgres(_) => self.execute(&framing.commit).await,
@@ -973,6 +1004,7 @@ impl Conn {
     /// transaction the server has already killed, so that its own error cannot
     /// replace the real failure — the statement that broke — with a second one.
     pub async fn rollback(&mut self, framing: &TransactionFraming) -> Result<(), DbError> {
+        self.forget_reused();
         match self {
             Conn::Sqlite(c) => c.rollback(framing),
             Conn::Mssql(_) | Conn::Postgres(_) => self.execute(&framing.rollback).await,
