@@ -926,7 +926,10 @@ pub(super) fn validate_saved(
             }
         })
         .collect();
-    let written = Written::of(&plan.changes.changes);
+    // Only a copy's replacement tree reads the plan's comments, and most saved
+    // plans rebuild nothing. Built on the first copy, so an ordinary plan with
+    // many comment steps pays nothing for an index it never reads.
+    let written = std::cell::LazyCell::new(|| Written::of(&plan.changes.changes));
     for p in &plan.changes.changes {
         if matches!(
             p.change,

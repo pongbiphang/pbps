@@ -404,3 +404,76 @@ fn a_parents_recipes_cover_its_exclusions_as_parts_of_their_own_kind() {
         PartitionIndexDefinition::Index(_)
     ));
 }
+
+/// A saved plan that rebuilds nothing is admitted with its comment steps, and a half-written
+/// rebuild is refused although no copy step is there to check it against: the unexpanded
+/// root, a part built for a rebuild, and the retirement of a recorded source. Negative: the
+/// same drop of a table no lineage retires is admitted.
+#[test]
+fn a_plan_with_no_copy_is_admitted_and_still_refuses_half_a_rebuild() {
+    use pbps_model::{
+        CommentTarget, IdsFile, PlanBaseline, PlanMode, PlanOrigin, SavedPlan, TableName,
+    };
+    let (root, _, desired, _) = fixture::approval();
+    let comment = Change::TableProperty(TablePropertyChange::SetComment {
+        target: CommentTarget::Table {
+            uid: "t_000001".parse().unwrap(),
+            table: TableName::new("app", "t"),
+        },
+        text: Some("said".into()),
+    });
+    let admitted = |step: Option<Change>, ids: &IdsFile| {
+        let mut plan = SavedPlan::new(
+            PlanOrigin::Database,
+            "minimal",
+            "2026-12-05T00:00:00Z",
+            PlanBaseline {
+                description: "target".into(),
+                checksum: "baseline".into(),
+                database_collation: None,
+                time_zone: None,
+            },
+            ChangeSet {
+                changes: std::iter::once(comment.clone())
+                    .chain(step)
+                    .map(PlannedChange::new)
+                    .collect(),
+            },
+            ids.clone(),
+        );
+        plan.mode = PlanMode::Transactional;
+        super::rebuild::validate_saved(&plan, &MinimalDialect)
+    };
+    let retired = desired
+        .rebuilds
+        .keys()
+        .next()
+        .expect("a recorded lineage")
+        .clone();
+    let drop_source = Change::Table(TableChange::DropTable {
+        uid: retired,
+        name: root.table.clone(),
+        detach_from: None,
+    });
+    assert_eq!(admitted(None, &IdsFile::default()), Ok(()));
+    assert_eq!(admitted(None, &desired), Ok(()));
+    assert_eq!(
+        admitted(Some(drop_source.clone()), &IdsFile::default()),
+        Ok(())
+    );
+    for (step, why) in [
+        (
+            fixture::changes().remove(0),
+            "an unexpanded rebuild cannot be admitted",
+        ),
+        (
+            Change::Index(IndexChange::BuildPartitionedIndex(Box::new(
+                fixture::index_recipe(),
+            ))),
+            "an incomplete rebuild part has no copy",
+        ),
+        (drop_source, "source retirement has no approved copy"),
+    ] {
+        assert_eq!(admitted(Some(step), &desired), Err(why.to_owned()));
+    }
+}
