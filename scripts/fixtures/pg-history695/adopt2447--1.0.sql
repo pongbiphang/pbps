@@ -1,0 +1,1 @@
+CREATE FUNCTION adopt2447_keep() RETURNS integer LANGUAGE sql AS 'SELECT 1';

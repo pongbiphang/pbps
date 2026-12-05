@@ -828,7 +828,6 @@ mod tests {
                     symbol: "===".into(),
                 },
                 overloads: BTreeSet::from([2]),
-                used: BTreeSet::new(),
                 extension: Some(("alpha".into(), version.into())),
                 mixed,
                 digest: digest.into(),

@@ -27,19 +27,24 @@ const AVAILABLE: &str = "SELECT name::text AS name, version::text AS version, in
 
 /// What a package owns: its direct members (`e` edges) and their internal and
 /// automatic subsidiaries. One text for the manifest and for the member
-/// routines' OIDs, so that the two cannot cover different sets.
+/// routines' OIDs, so that the two cannot cover different sets. `seed` narrows
+/// the direct members the walk starts from.
 macro_rules! members {
-    () => {
-        "WITH RECURSIVE members(ext, classid, objid, objsubid) AS (
+    ($seed:literal) => {
+        concat!(
+            "WITH RECURSIVE members(ext, classid, objid, objsubid) AS (
     SELECT d.refobjid, d.classid, d.objid, d.objsubid
       FROM pg_catalog.pg_depend d
-     WHERE d.refclassid = 'pg_catalog.pg_extension'::regclass AND d.deptype = 'e'
+     WHERE d.refclassid = 'pg_catalog.pg_extension'::regclass AND d.deptype = 'e'",
+            $seed,
+            "
     UNION
     SELECT m.ext, d.classid, d.objid, d.objsubid
       FROM members m JOIN pg_catalog.pg_depend d
         ON d.refclassid = m.classid AND d.refobjid = m.objid AND d.deptype IN ('i', 'a')
 )
 "
+        )
     };
 }
 
@@ -59,7 +64,7 @@ macro_rules! members {
 /// whether storage exists. They are found by what they are (`relkind = 't'`, or
 /// an index on such a relation), not by the shape of their names.
 const PROVIDERS: &str = concat!(
-    members!(),
+    members!(""),
     "SELECT 'extension' AS kind, e.extname::text AS name, n.nspname::text AS one,
        e.extversion::text AS two, NULL::text AS three
   FROM pg_catalog.pg_extension e LEFT JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace
@@ -529,6 +534,21 @@ pub async fn providers(
     Ok(out)
 }
 
+/// [`member_routines`]'s read, which walks only the one package's dependencies.
+const MEMBER_ROUTINES: &str = concat!(
+    members!(
+        " AND d.refobjid = (SELECT x.oid FROM pg_catalog.pg_extension x \
+         WHERE x.extname::pg_catalog.text = $1)"
+    ),
+    "SELECT m.objid::pg_catalog.int8 AS oid, a.type AS class, \
+     pg_catalog.array_to_json(a.object_names)::pg_catalog.text AS names, \
+     pg_catalog.array_to_json(a.object_args)::pg_catalog.text AS args \
+     FROM members m \
+     LEFT JOIN LATERAL \
+     pg_catalog.pg_identify_object_as_address(m.classid, m.objid, m.objsubid) a ON true \
+     WHERE m.classid = 'pg_catalog.pg_proc'::pg_catalog.regclass"
+);
+
 /// Every routine the manifest of `package` would list now, by OID, each as it
 /// spells it. Empty is a package with no routine or a package that is not
 /// there; the caller has read which. A member the engine can no longer name is
@@ -538,22 +558,7 @@ pub async fn member_routines(
     package: &str,
 ) -> Result<BTreeMap<i64, ProviderMember>, DbError> {
     let rows = conn
-        .query_with(
-            concat!(
-                members!(),
-                "SELECT m.objid::pg_catalog.int8 AS oid, a.type AS class, \
-                 pg_catalog.array_to_json(a.object_names)::pg_catalog.text AS names, \
-                 pg_catalog.array_to_json(a.object_args)::pg_catalog.text AS args \
-                 FROM members m \
-                 JOIN pg_catalog.pg_extension e ON e.oid = m.ext \
-                 LEFT JOIN LATERAL \
-                 pg_catalog.pg_identify_object_as_address(m.classid, m.objid, m.objsubid) a \
-                 ON true \
-                 WHERE m.classid = 'pg_catalog.pg_proc'::pg_catalog.regclass \
-                 AND e.extname::pg_catalog.text = $1"
-            ),
-            &[Param::Str(package)],
-        )
+        .query_with(MEMBER_ROUTINES, &[Param::Str(package)])
         .await?;
     rows.iter()
         .map(|row| {
@@ -1268,6 +1273,16 @@ pub async fn vet(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The member routines of one package are read by walking from that package
+    /// alone; the inventory, which reports every package, walks from all.
+    #[test]
+    fn only_the_asked_package_seeds_the_walk_for_its_member_routines() {
+        let seed = |query: &str| query.split("UNION").next().unwrap().contains("$1");
+        assert!(seed(MEMBER_ROUTINES), "{MEMBER_ROUTINES}");
+        assert_eq!(MEMBER_ROUTINES.matches("$1").count(), 1);
+        assert!(!seed(PROVIDERS) && !PROVIDERS.contains("$1"), "{PROVIDERS}");
+    }
 
     fn control(schema: Option<&str>, requires: &[&str]) -> Control {
         Control {

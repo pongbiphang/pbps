@@ -436,9 +436,9 @@ pub(crate) trait PinKind {
     fn extension(item: &Self::Item) -> Option<&(String, String)>;
     fn pin(item: &Self::Item) -> ProviderPin;
     /// What a seal records of an object that stands: one pin, unless a kind holds more
-    /// than one thing under the name.
-    fn pins(item: &Self::Item) -> Vec<ProviderPin> {
-        vec![Self::pin(item)]
+    /// than one thing under the name, which it may ask the database for.
+    async fn pins(_conn: &mut Conn, item: &Self::Item) -> Result<Vec<ProviderPin>, DbError> {
+        Ok(vec![Self::pin(item)])
     }
     /// An object read again, as `sealed` is compared with it.
     fn read_again(item: &Self::Item, _sealed: &ProviderPin) -> ProviderPin {
@@ -503,7 +503,7 @@ pub(crate) async fn seal_kind<K: PinKind>(
             check_use(schemas, changes, extension, version, &name, K::NOUN)
                 .map_err(|why| failed(K::held_by(&uses, one, why)))?;
             items.push(item);
-            pins.extend(K::pins(item));
+            pins.extend(K::pins(conn, item).await?);
         } else {
             let why = K::refusal(read, one).expect("a non-present object refuses");
             return Err(failed(K::held_by(&uses, one, why)));
@@ -1213,7 +1213,6 @@ mod tests {
                 symbol: "%".into(),
             },
             overloads: BTreeSet::from([1]),
-            used: BTreeSet::new(),
             extension: Some(("pg_trgm".into(), "1.6".into())),
             mixed: false,
             digest: digest.into(),

@@ -840,6 +840,44 @@ fn beside_an_operator_with_an_unused_overload(pg: Pg) {
     });
 }
 
+const ADOPTING: Package = Package {
+    name: "adopt2447",
+    from: "1.0",
+    to: "1.1",
+};
+
+/// 1.1 brings a routine. On a target that holds a pinned routine of no package
+/// that the script looks for, it renames that one and takes it in: the manifest
+/// reads the same, but the package never held the routine, so its pin stays in
+/// the comparison and the apply is refused. A routine the update really adds has
+/// no pin, and applies beside a pinned routine it leaves alone. The dot keeps
+/// each name out of what a pull declares.
+fn beside_a_routine_an_update_takes_over(pg: Pg) {
+    pg.run(|server: &str, slug: &str| {
+        both_modes(|mode_name, mode| {
+            for (case, taken) in [("hand", true), ("other", false)] {
+                let name = format!("ext.\"adopt2447.{case}\"()");
+                let f = adopted(
+                    server,
+                    &format!("standing2447-{case}-{mode_name}-{slug}"),
+                    ADOPTING,
+                    &format!(
+                        "CREATE FUNCTION {name} RETURNS integer LANGUAGE sql AS 'SELECT 1'; \
+                         ALTER FUNCTION {name} OWNER TO {{role}};"
+                    ),
+                );
+                declare(&f, ADOPTING.name, "ext", ADOPTING.to);
+                planned(&f, mode);
+                if taken {
+                    refused_apply(&f, ADOPTING, mode, "changed `ext.adopt2447.hand()`");
+                } else {
+                    applied(&f, ADOPTING, mode);
+                }
+            }
+        });
+    });
+}
+
 on_both_servers! {
     a_package_in_a_schema_named_by_a_keyword_is_updated_beside_its_standing_column => beside_a_column_in_a_keyword_schema,
     a_package_is_updated_beside_a_standing_index_on_its_class => beside_an_index,
@@ -849,4 +887,5 @@ on_both_servers! {
     a_package_a_role_installed_is_updated_over_its_pinned_members => of_a_package_a_role_installed,
     an_update_releases_only_what_the_package_held_whatever_a_routine_prints_as => beside_a_routine_that_prints_as_a_member_does,
     an_update_holds_each_operator_overload_an_exclusion_uses_and_no_other => beside_an_operator_with_an_unused_overload,
+    an_update_keeps_a_pinned_routine_it_takes_over_in_the_comparison => beside_a_routine_an_update_takes_over,
 }

@@ -6351,7 +6351,10 @@ constraint of the database), one pin for each, and the oldest overload's only
 when none is used. Read again, the symbol must still have that OID among its
 overloads, and every overload must still be one package's: an overload nothing
 uses may be dropped or added. Holding the oldest overload alone refused a valid
-update that dropped it (measured on 16.15 and 18.6). A class or operator read again must also still be one a plan would admit,
+update that dropped it (measured on 16.15 and 18.6). Which overloads are used is
+asked when the plan is sealed and by no read an apply repeats: that query grows
+with the database's constraints, and a pin read again is compared by the
+overloads alone. A class or operator read again must also still be one a plan would admit,
 since its pin holds less than admission asks: an update script can take one
 overload of an operator, or a class's family, out of the package and leave the
 pin matching (measured on 16.15 and 18.6). Such a plan is made, because the use
@@ -6400,6 +6403,12 @@ sealed, which also shows those OIDs still are what they were. Once it does:
   Only the pinned routines the package held are asked about, and nothing is when
   there are none;
 - every other routine is held as before. A failed read is an error.
+
+In both of the first two, a pinned routine is left out only if the package held
+it when the plan was made. An update can rename a routine of no package and take
+it in under the address the rehearsal's new member has; left out by what it is
+afterwards alone, that apply committed (measured on 16.15 and 18.6). A routine
+the update really adds has no pin.
 
 This is DEC-2448.11's idea for an update, and a drop of a package releases by the
 same sealed OIDs.

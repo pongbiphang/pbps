@@ -592,8 +592,9 @@ impl Released {
     /// `"ext.a".b()`), and an OID outlives a replacement and a move. A routine
     /// is a replaced one when it is a member of the package now and the sealed
     /// manifest the rehearsal read after the change lists it. A pinned one is
-    /// gone only when the package held it when the plan was made and no
-    /// routine has its OID.
+    /// replaced or gone only when the package held it when the plan was made
+    /// (one renamed and taken in since was not), and gone only when no routine
+    /// has its OID.
     fn update(
         &mut self,
         change: &pbps_model::ExtensionChangePin,
@@ -607,7 +608,8 @@ impl Released {
         // package (DEC-2447.11).
         let midway = change.from.schema != change.to.schema && rows.schema == change.from.schema;
         for (oid, member) in &rows.members {
-            if midway || change.after.members.contains(member) {
+            let held = !pinned.contains_key(oid) || change.routines.contains(oid);
+            if held && (midway || change.after.members.contains(member)) {
                 self.replaced.insert(*oid);
             }
         }
@@ -1010,6 +1012,8 @@ mod tests {
                 routine(6, "ext", "detached", &[], ""),
                 // Gone, but never the package's.
                 routine(7, "ext", "outside", &[], ""),
+                // Never the package's, renamed and taken in since.
+                routine(8, "ext", "hand", &[], ""),
             ],
         );
         let released = updated(
@@ -1017,11 +1021,13 @@ mod tests {
             "ext",
             &[
                 (1, member("ext", "kept")),
+                (8, member("ext", "added")),
+                // Really new: it had no pin.
                 (30, member("ext", "added")),
                 // A member the rehearsal did not seal.
                 (80, member("ext", "stray")),
             ],
-            &[1, 6],
+            &[1, 6, 8],
             &sealed,
         );
         assert_eq!(released.replaced, BTreeSet::from([1, 30]));
@@ -1056,6 +1062,9 @@ mod tests {
         // Moved: held to the manifest.
         assert_eq!(replaced(&moving, "moved", "kept"), BTreeSet::from([1]));
         assert!(replaced(&moving, "moved", "stray").is_empty());
+        // Not between them either may a pinned routine the package did not hold.
+        let other = change("ext", "moved", &[], &["kept"]);
+        assert!(replaced(&other, "ext", "kept").is_empty());
         // Negatives: a schema the plan names nowhere, and an update alone,
         // which has no step in between.
         assert!(replaced(&moving, "other", "kept").is_empty());

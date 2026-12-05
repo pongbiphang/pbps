@@ -169,19 +169,8 @@ impl PinKind for OperatorPins {
                 }),
         }
     }
-    /// One pin for each overload a constraint uses: a plan names a symbol, and what stands
-    /// on it is an overload (DEC-2447.15).
-    fn pins(op: &Operator) -> Vec<ProviderPin> {
-        if op.used.is_empty() {
-            return vec![Self::pin(op)];
-        }
-        op.used
-            .iter()
-            .map(|&oid| ProviderPin {
-                oid,
-                ..Self::pin(op)
-            })
-            .collect()
+    async fn pins(conn: &mut Conn, op: &Operator) -> Result<Vec<ProviderPin>, DbError> {
+        Ok(held(op, &operator_read::used(conn, &op.wanted).await?))
     }
     /// The overload the sealed pin holds, while the symbol still has it; another's OID,
     /// which the comparison refuses, once it does not. Not which overload is oldest: an
@@ -232,6 +221,19 @@ impl PinKind for OperatorPins {
     fn is_member(pin: &ProviderPin, member: &ProviderMember) -> bool {
         member.class == "operator" && member.names == [pin.schema.clone(), pin.name.clone()]
     }
+}
+
+/// One pin for each overload a constraint uses, since a plan names a symbol and what stands
+/// on it is an overload; the oldest when none is used (DEC-2447.15).
+fn held(op: &Operator, used: &[i64]) -> Vec<ProviderPin> {
+    if used.is_empty() {
+        return vec![OperatorPins::pin(op)];
+    }
+    let pin = |&oid| ProviderPin {
+        oid,
+        ..OperatorPins::pin(op)
+    };
+    used.iter().map(pin).collect()
 }
 
 /// Reads and checks every package operator the desired schema names; one missing from the
@@ -386,18 +388,20 @@ mod tests {
             schema: "ext".into(),
             symbol: "%".into(),
         };
-        let read = |version: &str, overloads: &[i64], used: &[i64], digest: &str| {
+        let read = |version: &str, overloads: &[i64], digest: &str| {
             OperatorRead::Present(Box::new(Operator {
                 wanted: wanted.clone(),
                 overloads: overloads.iter().copied().collect(),
-                used: used.iter().copied().collect(),
                 extension: Some(("alpha".into(), version.into())),
                 mixed: false,
                 digest: digest.into(),
             }))
         };
         let sealed = |used: &[i64]| {
-            OperatorPins::pins(OperatorPins::present(&read("1.0", &[1, 2, 3], used, "a")).unwrap())
+            held(
+                OperatorPins::present(&read("1.0", &[1, 2, 3], "a")).unwrap(),
+                used,
+            )
         };
         let oids = |pins: &[ProviderPin]| pins.iter().map(|p| p.oid).collect::<Vec<_>>();
         assert_eq!(oids(&sealed(&[])), [1]);
@@ -429,29 +433,17 @@ mod tests {
             .is_ok()
         };
         let none = ChangeSet::default();
-        assert!(judged(&pins, read("1.0", &[1, 2, 3], &[2, 3], "a"), &none));
+        assert!(judged(&pins, read("1.0", &[1, 2, 3], "a"), &none));
         // Before the update the digest is compared, over every overload.
-        assert!(!judged(&pins, read("1.0", &[2, 3], &[2, 3], "b"), &update));
+        assert!(!judged(&pins, read("1.0", &[2, 3], "b"), &update));
         // After it: the unused oldest is gone, and one is new.
-        assert!(judged(
-            &pins,
-            read("1.1", &[2, 3, 9], &[2, 3], "b"),
-            &update
-        ));
+        assert!(judged(&pins, read("1.1", &[2, 3, 9], "b"), &update));
         // Either used one gone, replaced or not, is refused.
-        assert!(!judged(&pins, read("1.1", &[1, 3, 9], &[3], "b"), &update));
-        assert!(!judged(&pins, read("1.1", &[1, 2, 9], &[2], "b"), &update));
+        assert!(!judged(&pins, read("1.1", &[1, 3, 9], "b"), &update));
+        assert!(!judged(&pins, read("1.1", &[1, 2, 9], "b"), &update));
         // With none used, the oldest is what is held.
-        assert!(judged(
-            &sealed(&[]),
-            read("1.1", &[1, 9], &[], "b"),
-            &update
-        ));
-        assert!(!judged(
-            &sealed(&[]),
-            read("1.1", &[2, 3], &[], "b"),
-            &update
-        ));
+        assert!(judged(&sealed(&[]), read("1.1", &[1, 9], "b"), &update));
+        assert!(!judged(&sealed(&[]), read("1.1", &[2, 3], "b"), &update));
     }
 
     /// A placeholder is proved only by an operator of that schema and symbol among the
