@@ -165,8 +165,18 @@ fn leaves(
     let Some(text) = table.columns.get(&address.name).and_then(expression) else {
         return Ok(false);
     };
+    // A name the desired side no longer has is read by its opening owner on
+    // the consumer's opening table: a kept `a + 1` whose `a` the plan drops
+    // reads the dropped column. A name the desired side reuses resolves to
+    // its new owner first, so it is never mistaken for the old column.
+    let opening = before.ids.columns.get(uid).map(|at| &at.table);
     let last = read_by(lex, text, |column| {
-        own_uid(owners.column(&address.table.column(column), Spelling::Final))
+        match own_uid(owners.column(&address.table.column(column), Spelling::Final))? {
+            Some(uid) => Ok(Some(uid)),
+            None => opening.map_or(Ok(None), |table| {
+                own_uid(owners.column(&table.column(column), Spelling::Base))
+            }),
+        }
     })?;
     Ok(last
         .iter()
