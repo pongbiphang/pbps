@@ -1933,7 +1933,64 @@ with its table is looked up under the table's new name, and a partition's
 columns under its root's, following each parent to where the renames say it
 went.
 
-For the third, two names are left without being listed: a trigger held back by
-`triggers`, with the references to it, which the calling command has to say from
-the trigger's table; and a `depends_on:` reference to a declared trigger that
-stays, whose own `on:` is listed.
+For the third, two names are not recorded by the walk: a trigger held back by
+`triggers`, with the references to it; and a `depends_on:` reference to a
+declared trigger that stays, whose own `on:` is recorded. The command that calls
+the walk lists both, from the triggers and the lists it holds (DEC-3325.5).
+
+<a id="dec-3325-3"></a>
+
+**DEC-3325.3. A rename writes only canonical files, declarations before
+identity (#3325).** A rewrite renders the whole file, so a comment or a layout
+that `pbps fmt` would change would be lost. A file that has to change and is not
+canonical refuses the whole command (`rename.not-canonical`), identity files
+included, and prints the `pbps fmt` line for exactly those files; above 20 it is
+plain `pbps fmt` (the line follows DEC-3342.1's quoting). A file the rename does
+not change is not asked to be canonical. Each rendered file is read back and must
+load as the intended model before anything is written (`rename.unreadable-result`).
+
+Every file is staged beside its target before the first one is replaced, the
+target of a link is what is replaced, and the file's mode is kept. The identity
+files are written last. A run that stops between two files leaves the rename
+unrecorded and some names already carried; carrying is a no-op on those, so the
+same command finishes it. The opposite order would record a rename whose
+references still dangle, with nothing left that would carry them.
+
+<a id="dec-3325-4"></a>
+
+**DEC-3325.4. What the walk leaves is written and listed; only the safety of the
+write refuses it (#3325, #3354).** The command calls the walk once over every
+file's names, so two triggers in two files that would meet are seen. Whatever the
+walk leaves as written (a name the declarations have again, an entry that would
+have met another) is listed under the file it is in, and the rest is carried and
+recorded, with exit 0. The writer's refusals are the safety of the write: a file
+that is not canonical, and a result that would not read back.
+
+Refusing on a left entry was the other reading. Every left entry measured is
+reported by `validate`, so writing hides nothing, and a name held again, the one
+case `validate` accepts either way, is written under both. One behaviour for
+everything pbps does not rewrite is easier to know than two, and a new reason for
+the walk to leave something then needs no new branch here. What the user gives up
+is a rerun that carries the rest: what stays is the entry a person has to decide.
+
+After the write the command asks `validate` about the project as it now stands, by
+the same function, and prints its errors under "`validate` still reports". Warnings
+and notes stay with `validate`; errors that were there before are listed too. It
+prints nothing when there is none: `validate` does not check every slot, so
+"valid" would claim more than was asked. The exit code stays 0: the rename is
+recorded, and a non-zero code would read as nothing having happened.
+
+<a id="dec-3325-5"></a>
+
+**DEC-3325.5. A trigger left behind takes its `depends_on:` lines into the list
+(#3325, #3354).** On PostgreSQL and SQLite a trigger's text names its table, so
+`Dialect::trigger_table_is_in_text` answers `true` (the default) and the walk does
+not move it; SQL Server composes the `ON` clause from `on:` and answers `false`.
+A trigger that stays on a table that moved, because of that or because its new
+identity is taken, is the user's to change. A `depends_on:` that names it keeps
+reading correctly until then and then stops, so `validate` shows it only in a
+second round. The command lists the trigger (`rename.trigger-table` for the first
+reason, the left-entry line for the second) and each file whose `depends_on:`
+names it (`rename.trigger-reference`). This closes the two names DEC-3325.2 says
+the walk does not record. It is the command's, not the walk's: the walk would be
+recording names nothing is yet wrong with.

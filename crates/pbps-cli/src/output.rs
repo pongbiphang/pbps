@@ -384,7 +384,7 @@ fn or_unanswerable_with<T>(
 ///
 /// Where `\` separates directories, a path with nothing else to escape stays as
 /// it is, so that it can still be pasted and followed.
-fn shown_path(file: &str, backslash_separates: bool) -> String {
+pub(crate) fn shown_path(file: &str, backslash_separates: bool) -> String {
     let mut judged = file.to_owned();
     if backslash_separates {
         judged.retain(|c| c != '\\');
