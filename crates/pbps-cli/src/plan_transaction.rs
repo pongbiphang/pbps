@@ -248,7 +248,9 @@ mod tests {
         let trigger = "CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO c VALUES (new.x); END";
         let (broken, tables) = committed(&[orphan, third], trigger);
         assert!(
-            broken.iter().any(|line| line.contains("t (insert)")),
+            broken
+                .iter()
+                .any(|line| line.contains("the trigger `tr` on `t`")),
             "{broken:?}"
         );
         assert_eq!(tables, 2, "rolled back");
@@ -270,9 +272,12 @@ mod tests {
         ];
         let (broken, tables) = committed(&setup, "DROP TABLE log");
         // The child's own trigger is seen either way; the parent's only where
-        // the cascade is compiled.
+        // the cascade is compiled, and then it is charged for a write that
+        // reaches a trigger it does not own.
         assert!(
-            broken.iter().any(|line| line.contains("p (delete)")),
+            broken
+                .iter()
+                .any(|line| line.contains("the trigger `pt` on `p`")),
             "{broken:?}"
         );
         assert_eq!(tables, 5, "rolled back");
