@@ -1883,14 +1883,43 @@ trigger the project does not declare is asked about on its own.
 
 <a id="dec-3325-2"></a>
 
-**DEC-3325.2. A name is rewritten only where it dangles.** A rename says where
-one object went. Two that give one name different new names are refused before
-anything is walked: which was meant is the user's to say, and the order they
-arrived in is not a decision. A use of its old name can be rewritten only when
-the old name no longer means anything: no declared table, module or sequence for
-a table; no column or computed column for a column; no role for a role. Where
-something holds the old name again, a use may mean that new object, so it is
-left as written and recorded for the caller to report. What "holds" a table's
+**DEC-3325.2. The walk over declared names has three duties, and validity is not
+one (#3325, #3354).** A rename says where one object went. What nothing else can
+do for the walk is its own:
+
+1. No declared value is lost. In a container that holds one entry per key, in
+   the model or in the file, two entries never overwrite each other.
+2. Only a name the declarations no longer hold is rewritten.
+3. Every slot is walked, and every rewrite, kept name and left entry is listed.
+
+Whether the result is valid is `validate`'s to say, and whether the rename
+intents agree with each other is identity resolution's. The walk predicts
+neither: each prediction would copy a rule owned elsewhere, and there is no end
+to them. So it may write what `validate` then refuses (one `depends_on:` owner
+spelled two ways), and of two intents that give one name different new names it
+takes the later in `Intent`'s order, whatever order they came in. It is for the
+command that calls the walk to run `validate` afterwards and list what is left.
+`validate` does not check every slot (a foreign key's referenced table, a
+history table, a policy's role), so a slot the walk missed there would be
+silent: hence the third duty.
+
+For the first: an entry whose new key is already taken (a reference row that has
+the new column beside the old one, a role granted on both the old table name and
+the new, two triggers of one name on the two tables, two `depends_on:` owners)
+is left as written, and listed: joining them would drop a value or a definition,
+give one object the other's permissions, or write one key of a file twice, which
+does not read back. One rule answers it for every such container. A place is
+recorded as rewritten only once its entry is accepted, so the report does not
+depend on the order of the entries. A plan's carry joins column keys, as it did
+before this walk: there the plan drops one of the two columns. A set (a policy's
+roles, a `depends_on:` target list) is not a map: two members that become equal
+said the same thing, and one is kept.
+
+For the second: a use of an old name can be rewritten only when that name no
+longer means anything: no declared table, module or sequence for a table; no
+column or computed column for a column; no role for a role. Where something
+holds the old name again (a swap, a new column that takes it), a use may mean
+that new object, so it is left as written and listed. What "holds" a table's
 name depends on what the place can name (`Slot::names`): a foreign key's
 referenced table, a partition's parent, a history table, a `table::` or column
 dependency and a serial column's sequence can only be a table; a trigger's `on:`
@@ -1904,16 +1933,7 @@ with its table is looked up under the table's new name, and a partition's
 columns under its root's, following each parent to where the renames say it
 went.
 
-An entry of a keyed container whose new key is already taken (a reference row
-that has the new column beside the old one, a role granted on both the old table
-name and the new, two triggers of one name on the two tables, two `depends_on:`
-owners) is left as written, and recorded: joining them would drop a value or a
-definition, give one object the other's permissions, or write an owner twice.
-Two spellings of one owner meet too: owners are compared by the registry's
-identity, the one validation refuses a duplicate by, so a computed column's
-`computed` part and its `generation` facet are one. One rule answers it for
-every such container. A place is recorded as rewritten only once its entry is
-accepted, so the report does not depend on the order of the entries. A plan's
-carry joins column keys, as it did before this walk: there the plan drops one of
-the two columns. A set (a policy's roles, a `depends_on:` target list) is not a
-map: two members that become equal said the same thing, and one is kept.
+For the third, two names are left without being listed: a trigger held back by
+`triggers`, with the references to it, which the calling command has to say from
+the trigger's table; and a `depends_on:` reference to a declared trigger that
+stays, whose own `on:` is listed.

@@ -15,7 +15,7 @@
 //! `replica_identity`, `part_descriptions` keys, a sequence's name, and every
 //! piece of SQL text. pbps does not parse SQL, so it does not rewrite it.
 
-use crate::object_ref::{ObjectDeps, ObjectRef, Registry, Root, Selector};
+use crate::object_ref::{ObjectDeps, ObjectRef, Root, Selector};
 use crate::schema::{
     ExclusionConstraint, ExclusionKey, ForeignKey, Index, IndexColumn, IndexKey, PartitionBy,
     PartitionOf, PolicyRoles, PrimaryKey, RowPolicy, SystemTime, SystemVersioning, Table,
@@ -183,19 +183,18 @@ fn columns<F: Follow>(f: &mut F, at: Slot<'_>, table: &TableName, names: &mut [C
 }
 
 /// Rewrites the names in a container's keys: the one place two entries meeting
-/// under one key is answered. `identity` says which spellings are one key. An
-/// entry whose new key is already held, or another entry also wants, stays as
-/// written. Gives the entries back in order, and the keys of those left.
+/// under one key is answered. An entry whose new key is already held, or
+/// another entry also wants, stays as written. Gives the entries back in order,
+/// and the keys of those left.
 ///
 /// Every entry is asked about before any is settled, so neither the outcome nor
 /// the record of it depends on their order.
 fn rekey_entries<F: Follow, K: Ord + Clone, V>(
     f: &mut F,
     entries: Vec<(K, V)>,
-    identity: impl Fn(&K) -> K,
     mut walk: impl FnMut(&mut F, &mut K),
 ) -> (Vec<(K, V)>, BTreeSet<K>) {
-    let taken: BTreeSet<K> = entries.iter().map(|(key, _)| identity(key)).collect();
+    let taken: BTreeSet<K> = entries.iter().map(|(key, _)| key.clone()).collect();
     let mut wanted: BTreeMap<K, usize> = BTreeMap::new();
     let moved: Vec<(K, K, Held, V)> = entries
         .into_iter()
@@ -204,7 +203,7 @@ fn rekey_entries<F: Follow, K: Ord + Clone, V>(
             f.hold();
             walk(f, &mut new);
             if new != old {
-                *wanted.entry(identity(&new)).or_default() += 1;
+                *wanted.entry(new.clone()).or_default() += 1;
             }
             (old, new, f.release(), value)
         })
@@ -213,8 +212,7 @@ fn rekey_entries<F: Follow, K: Ord + Clone, V>(
     let placed = moved
         .into_iter()
         .map(|(old, new, held, value)| {
-            let to = identity(&new);
-            let stays = old != new && (taken.contains(&to) || wanted[&to] > 1);
+            let stays = old != new && (taken.contains(&new) || wanted[&new] > 1);
             f.settle(held, stays);
             if stays {
                 left.insert(old.clone());
@@ -247,7 +245,7 @@ fn rekey<F: Follow, K: Ord + Clone, V>(
         return BTreeSet::new();
     }
     let entries = std::mem::take(map).into_iter().collect();
-    let (placed, left) = rekey_entries(f, entries, K::clone, walk);
+    let (placed, left) = rekey_entries(f, entries, walk);
     map.extend(placed);
     left
 }
@@ -269,7 +267,9 @@ fn rekey_columns<F: Follow, V>(
 }
 
 /// Walks every name a project's declarations refer to: the schema's objects,
-/// and the `depends_on:` lists given beside it.
+/// and the `depends_on:` lists given beside it. It keeps every declared value,
+/// moves only dangling names and lists what it did and left; whether the result
+/// is valid is `validate`'s to say (DEC-3325.2).
 ///
 /// Every container keyed by a name is rebuilt here, under one rule for two
 /// entries that would meet, so no caller puts anything back itself. `triggers`
@@ -327,12 +327,7 @@ pub fn project_slots(
                 .map(move |(owner, targets)| (owner, (list, targets)))
         })
         .collect();
-    // Owners meet where the registry says they are one, which two spellings of
-    // a computed column are.
-    let registry = Registry::new(schema);
-    let modules = &schema.modules;
-    let identity = |o: &ObjectRef| registry.identity(o).unwrap_or_else(|_| o.clone());
-    let (owners, _) = rekey_entries(f, owners, identity, |f, owner| {
+    let (owners, _) = rekey_entries(f, owners, |f, owner| {
         reference_slots(owner, triggers, modules, &moved, f);
     });
     for (owner, (list, targets)) in owners {
@@ -632,18 +627,15 @@ fn reference_slots<F: Follow>(
     }
 }
 
-/// Two renames that give one name different new names, in [`Intent`]'s order.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("two renames give one name two different new names")]
-pub struct RenameConflict(pub Vec<Intent>);
-
 /// The renames a command was given, applied only to names the declarations no
 /// longer hold.
 ///
 /// A name is rewritten when it dangles. One the declarations still hold may
 /// mean the new object that took it (a swap, a computed column of that name),
 /// so it is left and reported instead. A name that dangles without a rename for
-/// it is not touched either: nothing says what it should become.
+/// it is not touched either: nothing says what it should become. It predicts
+/// neither `validate` nor identity resolution, which says whether the renames
+/// agree (DEC-3325.2).
 #[derive(Debug)]
 pub struct Dangling<'a> {
     declared: &'a Schema,
@@ -669,9 +661,9 @@ pub struct Dangling<'a> {
 impl<'a> Dangling<'a> {
     /// `declared` is the project as the files now say it, and `intents` the
     /// renames given now. Other intents rename nothing a declaration refers
-    /// to by these three kinds of name. Refused before anything is walked where
-    /// two of them send one name to two places.
-    pub fn new(declared: &'a Schema, intents: &'a [Intent]) -> Result<Self, RenameConflict> {
+    /// to by these three kinds of name. Of two that give one name different new
+    /// names, the later in [`Intent`]'s order is taken.
+    pub fn new(declared: &'a Schema, intents: &'a [Intent]) -> Self {
         let (mut views, mut modules) = (BTreeSet::new(), BTreeSet::new());
         for (id, module) in &declared.modules {
             if let Some(name) = id.referenced_name() {
@@ -693,21 +685,17 @@ impl<'a> Dangling<'a> {
             clashed: BTreeSet::new(),
             held: None,
         };
-        // Sorted, repeats gone: a refusal does not depend on the order given.
-        let mut claimed = BTreeMap::new();
+        // Sorted, repeats gone: the outcome does not depend on the order given.
         for intent in intents.iter().collect::<BTreeSet<_>>() {
-            let source = match intent {
+            match intent {
                 Intent::RenameTable { from, to } => {
                     out.tables.insert(from, to);
-                    Root::Table(from.clone())
                 }
                 Intent::RenameColumn { table, from, to } => {
                     out.columns.insert((table, from), to);
-                    Root::Column(ColumnRef::new(table.clone(), from))
                 }
                 Intent::RenameRole { from, to } => {
                     out.roles.insert(from, to);
-                    Root::Role(from.clone())
                 }
                 Intent::RenameType { .. }
                 | Intent::RenameSearch { .. }
@@ -718,13 +706,10 @@ impl<'a> Dangling<'a> {
                 | Intent::DropExtension { .. }
                 | Intent::DropSearch { .. }
                 | Intent::DropExclusion { .. }
-                | Intent::MoveRows { .. } => continue,
-            };
-            if let Some(other) = claimed.insert(source, intent) {
-                return Err(RenameConflict(vec![other.clone(), intent.clone()]));
+                | Intent::MoveRows { .. } => {}
             }
         }
-        Ok(out)
+        out
     }
 
     /// The name a reference to `name` should now be, if the table it meant is

@@ -468,13 +468,6 @@ impl<'a> Registry<'a> {
         })
     }
 
-    /// What [`Registry::validate`] takes for one reference, however it was
-    /// spelled: two with one identity are one owner.
-    pub(crate) fn identity(&self, reference: &ObjectRef) -> Result<ObjectRef, Problem> {
-        self.entry(reference)
-            .map(|entry| (self.normalize)(&entry.reference))
-    }
-
     /// Whether the schema declares this reference, selector included.
     pub fn contains(&self, reference: &ObjectRef) -> bool {
         self.entry(reference).is_ok()
@@ -616,9 +609,10 @@ impl<'a> Registry<'a> {
             Bound(ObjectRef<BoundRoot>),
         }
         let key = |r: &ObjectRef| -> Result<Key, Problem> {
+            let entry = self.entry(r)?;
             match binding {
                 Some((owners, spelling)) => self.bind(r, owners, spelling).map(Key::Bound),
-                None => self.identity(r).map(Key::Named),
+                None => Ok(Key::Named((self.normalize)(&entry.reference))),
             }
         };
         let mut problems = Vec::new();
