@@ -1919,9 +1919,10 @@ a suppression's `on`, and `trusted_roles` for a role) are listed, not edited. A 
 
 A file the rename has to change must already be in canonical form (4.3):
 otherwise nothing is written, identity files included, and the refusal prints
-the `pbps fmt` command. Declarations are written first and the identity files
-last, so a run that stops part-way is finished by the same command
-(DEC-3325.3).
+the `pbps fmt` command. The identity write is planned before the first declaration
+is written, so a refusal it can make writes nothing. Declarations are written
+first and the identity files last, so a run that stops part-way is finished by the
+same command (DEC-3325.3).
 
 What the walk leaves as written is listed under its file and the rest is carried
 and recorded, with exit 0: a name the declarations hold again, an entry that

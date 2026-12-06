@@ -5215,14 +5215,14 @@ fn cmd_intent_with(
     let ids = read_ids(project)?;
     // A rename the walk can carry reads and rewrites the declarations; every
     // other intent only reads them, as before.
-    let (loaded, rewrite) = if rename_files::carries(&supplied) {
+    let (mut loaded, rewrite) = if rename_files::carries(&supplied) {
         let (loaded, rewrite) = rename_files::plan_rewrite(project, &ids, &supplied)?;
         (loaded, Some(rewrite))
     } else {
         (load(project, dialect(project)?.as_ref())?, None)
     };
     let annotation_count = loaded.intents.len();
-    let mut intents = loaded.intents;
+    let mut intents = std::mem::take(&mut loaded.intents);
     intents.extend(supplied.iter().cloned());
 
     match pbps_diff::resolve_with_annotations(
@@ -5241,10 +5241,17 @@ fn cmd_intent_with(
                 );
                 return Ok(());
             }
+            // The identity tree is planned from the declarations as they will
+            // stand, so a refusal it can make is made before anything is written.
+            let tree = ids_store::plan(
+                project,
+                &res.ids,
+                &loaded.declared_paths(&project.schema_dir())?,
+            )?;
             // Declarations first, identity last: a run that stops between the
             // two leaves the rename pending, and the same command finishes it.
             let report = rewrite.map(rename_files::apply_rewrite).transpose()?;
-            write_ids(project, &res.ids)?;
+            tree.apply()?;
             if let Some(report) = &report {
                 report.print_changes();
             }

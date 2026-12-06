@@ -287,6 +287,43 @@ fn a_rename_carries_the_names_and_the_project_validates() {
     }
 }
 
+/// What the identity tree cannot take is refused before the first declaration is
+/// written: `child.yml` and `child.yaml` map to one identity file, which `plan`
+/// and `validate` refuse as well, and the rename would otherwise have rewritten
+/// `child.yml` first and then failed.
+#[test]
+fn an_identity_refusal_writes_no_declaration_and_the_rename_finishes_once_it_is_fixed() {
+    for engine in ENGINES {
+        let p = Project::standard(engine);
+        let s = engine.schema;
+        p.write(
+            "child.yaml",
+            &format!(
+                "table: {s}.other\ncolumns:\n  id: {{type: {}, nullable: false}}\nprimary_key: [id]\n",
+                engine.int
+            ),
+        );
+        p.ok(&["fmt"]);
+        p.edit("parent.yml", "\n  code:\n", "\n  label:\n");
+        let before = p.snapshot();
+        let o = p.run(&["rename", &format!("{s}.parent.code"), "label"]);
+        let said = text(&o);
+        assert_eq!(code(&o), 1, "{said}");
+        assert!(said.contains("are both declared at"), "{said}");
+        assert!(said.contains("nothing was written"), "{said}");
+        // No declaration and no identity file changed: `child.yml` still names
+        // the old column.
+        assert_eq!(p.snapshot(), before, "{said}");
+        assert!(p.read("child.yml").contains("parent(code)"));
+        // Negative: with the file renamed, the same command finishes.
+        std::fs::rename(p.path("child.yaml"), p.path("other.yaml")).unwrap();
+        let said = p.ok(&["rename", &format!("{s}.parent.code"), "label"]);
+        assert!(said.contains("-> label"), "{said}");
+        assert!(p.read("child.yml").contains("parent(label)"));
+        p.ok(&["validate"]);
+    }
+}
+
 #[test]
 fn a_foreign_key_follows_the_rename() {
     for engine in ENGINES {
@@ -655,6 +692,40 @@ fn a_trigger_file_is_listed_on_pg_and_sqlite_and_rewritten_on_sql_server() {
             assert!(said.contains(&native("schema/w.yml")), "{said}");
         }
     }
+}
+
+/// The project the written files make is the one the renderer's spelling is
+/// judged in: a trigger moved onto `column::app.new` has the legacy name
+/// `column::app.new.c`, which is also how `column::app.new.c` (a column of
+/// another table) would be typed, so the renderer writes `object::` for it
+/// (DEC-2469.8) and the cross-file check must read that spelling, not the old one.
+#[test]
+fn the_renderers_spelling_is_what_the_cross_file_check_reads() {
+    let p = Project::new(MSSQL);
+    p.write(
+        "n.yml",
+        "table: app.new\ncolumns:\n  c: {type: int, nullable: false}\n",
+    );
+    p.write(
+        "old.yml",
+        "table: dbo.old\ncolumns:\n  id: {type: int, nullable: false}\n",
+    );
+    p.write(
+        "trg.yml",
+        "trigger: dbo.c\non: dbo.old\ndepends_on: ['column::app.new.c']\n\
+         definition: |-\n  AFTER INSERT AS SELECT 1\n",
+    );
+    p.record();
+    p.edit("old.yml", "table: dbo.old\n", "table: column::app.new\n");
+    let said = p.ok(&["rename-table", "dbo.old", "column::app.new"]);
+    let trigger = p.read("trg.yml");
+    assert!(
+        trigger.contains("on: \"column::app.new\""),
+        "{trigger}\n{said}"
+    );
+    assert!(trigger.contains("object::"), "{trigger}\n{said}");
+    // The written text reads back as what was meant: nothing is ambiguous.
+    p.ok(&["validate"]);
 }
 
 #[test]
