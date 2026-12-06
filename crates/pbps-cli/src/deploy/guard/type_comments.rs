@@ -4,12 +4,9 @@
 //! and where it sets one the close holds that text. A rebuild's swap writes a type's
 //! comment back, so the close holds that text where the plan sets none.
 //!
-//! One rule says which reads an object is compared across: an object is compared between
-//! two reads when both hold the same object. What the plan makes anew (a created type, a
-//! rebuilt domain's checks, a check a step adds) is no object of a read taken before it,
-//! whatever that read finds under its name, and is held to what the plan leaves alone. A
-//! read taken after the plan's last statement, the staged close's earlier one, holds all
-//! of it, and compares all of it.
+//! One rule says which reads an object is compared across: both must hold it. What a
+//! statement makes anew (a created type, a rebuilt domain's checks, an added check) is no
+//! object of a read before that statement, and is held to what the plan leaves.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -34,29 +31,24 @@ struct Planned<'a> {
     made: BTreeSet<(&'a Uid, &'a ObjectLocalName)>,
     /// Types the plan creates.
     created: BTreeSet<&'a Uid>,
+    /// The temporary name each rebuilt type's replacement stands at until the swap.
+    tmp: BTreeMap<&'a Uid, &'a TypeRef>,
 }
 
-/// Which two reads are compared, and which of the plan's statements lie between them.
+/// Which statements of the plan lie between the two reads.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Between<'a> {
-    /// A transactional apply: the earlier read precedes the plan, and every statement lies
-    /// between them.
+    /// A transactional apply: all of them.
     Plan,
-    /// A staged checkpoint: one statement lies between them. `made` is the type that
-    /// statement creates, swaps in or alters, when it carries one; `whole` is whether it was
-    /// the plan's last, so every text the plan sets has been written.
+    /// A checkpoint: one. `made` is the type it creates or alters; `whole`, whether it was last.
     Statement { made: Option<&'a Uid>, whole: bool },
-    /// The staged close: the earlier read is the last checkpoint, and no statement lies
-    /// between them.
+    /// The staged close: none, its earlier read is the last checkpoint.
     Close,
 }
 
 impl Between<'_> {
     fn whole(self) -> bool {
-        match self {
-            Self::Plan | Self::Close => true,
-            Self::Statement { whole, .. } => whole,
-        }
+        !matches!(self, Self::Statement { whole: false, .. })
     }
 
     /// Whether a statement that makes `uid` anew lies between the reads.
@@ -91,13 +83,12 @@ impl<'a> Planned<'a> {
                     };
                     out.set.insert((target.uid(), check), held(text.as_ref()));
                 }
-                Change::TypeValue(TypeValueChange::EnumRebuild {
-                    uid,
-                    step: EnumRebuildStep::Swap { comment, .. },
-                    ..
-                }) => {
-                    let text = comment.as_deref().filter(|t| !t.is_empty());
-                    out.carried.insert(uid, text);
+                Change::TypeValue(TypeValueChange::EnumRebuild { uid, tmp, step, .. }) => {
+                    out.tmp.insert(uid, tmp);
+                    if let EnumRebuildStep::Swap { comment, .. } = step {
+                        let text = comment.as_deref().filter(|t| !t.is_empty());
+                        out.carried.insert(uid, text);
+                    }
                 }
                 _ => {}
             }
@@ -125,9 +116,8 @@ pub(crate) fn type_comments(
         format!("type `{}`{check}", name.shown())
     };
     for (uid, now_at) in &now.types {
-        // A type the plan creates is none of the earlier read's, which the identities may
-        // still place under the name of the type it replaces: a deferred check's step
-        // certifies its holder. What the plan sets on it is held below.
+        // A type the plan creates is none of the earlier read's, though the identities may
+        // place it under the name it replaces. What the plan sets on it is held below.
         if between.makes(uid) && planned.created.contains(uid) {
             continue;
         }
@@ -135,7 +125,17 @@ pub(crate) fn type_comments(
         let Some(was_at) = then.types.get(uid) else {
             continue;
         };
-        let (Some(old), Some(new)) = (before.types.get(was_at), after.types.get(now_at)) else {
+        let Some(old) = before.types.get(was_at) else {
+            // A moved type stands where the checkpoint before left it: unread, not absent.
+            if matches!(between, Between::Statement { .. }) && was_at != now_at {
+                moved.push(format!(
+                    "{} was not read at the checkpoint before",
+                    said(was_at, None)
+                ));
+            }
+            continue;
+        };
+        let Some(new) = after.types.get(now_at) else {
             continue;
         };
         let was = before.type_descriptions.get(was_at);
@@ -167,8 +167,17 @@ pub(crate) fn type_comments(
             continue;
         };
         for check in checks.keys() {
-            // A rebuilt domain's checks and a check a step adds are new objects.
-            let anew = between.makes(uid) && (rebuilt || planned.made.contains(&(uid, check)));
+            // A rebuilt domain's checks are made where the replacement is (its move onto
+            // the temporary name); its rename makes none. A step's added check, there.
+            let replaced = match between {
+                Between::Plan => true,
+                Between::Statement { .. } => {
+                    was_at != now_at && planned.tmp.get(uid) == Some(&now_at)
+                }
+                Between::Close => false,
+            };
+            let anew = (rebuilt && replaced)
+                || (between.makes(uid) && planned.made.contains(&(uid, check)));
             if !old.contains_key(check) || anew {
                 continue;
             }
@@ -293,16 +302,35 @@ mod tests {
     enum Kind {
         Plan,
         Close,
-        /// A checkpoint: whether its statement makes the type, and whether it was the last.
+        /// A checkpoint: where the type stood before its statement and where it stands
+        /// after, whether the statement makes it, and whether it was the last.
         At {
+            from: &'static str,
+            to: &'static str,
             makes: bool,
             whole: bool,
         },
     }
 
-    /// A checkpoint whose statement makes the type, as a swap's does.
+    /// A checkpoint whose statement makes the type in place, as a created type's does.
     fn checkpoint(whole: bool) -> Kind {
-        Kind::At { makes: true, whole }
+        Kind::At {
+            from: "app.d",
+            to: "app.d",
+            makes: true,
+            whole,
+        }
+    }
+
+    /// A checkpoint of a staged rebuild: the statement moves the type from one address to
+    /// another, as the replacement's creation and its rename do.
+    fn moving(from: &'static str, to: &'static str) -> Kind {
+        Kind::At {
+            from,
+            to,
+            makes: true,
+            whole: false,
+        }
     }
 
     fn judged(changes: Vec<Change>, before: &Schema, after: &Schema, whole: bool) -> Vec<String> {
@@ -319,18 +347,32 @@ mod tests {
         let changes = ChangeSet {
             changes: changes.into_iter().map(PlannedChange::new).collect(),
         };
-        let ids = ids("app.d");
         let held = uid();
-        let between = match kind {
-            Kind::Plan => Between::Plan,
-            Kind::Close => Between::Close,
-            Kind::At { makes, whole } => Between::Statement {
-                made: makes.then_some(&held),
+        let (between, then, now) = match kind {
+            Kind::Plan => (Between::Plan, ids("app.d"), ids("app.d")),
+            Kind::Close => (Between::Close, ids("app.d"), ids("app.d")),
+            Kind::At {
+                from,
+                to,
+                makes,
                 whole,
-            },
+            } => (
+                Between::Statement {
+                    made: makes.then_some(&held),
+                    whole,
+                },
+                ids(from),
+                ids(to),
+            ),
         };
         let mut moved = Vec::new();
-        type_comments(&changes, (&ids, &ids), (before, after), between, &mut moved);
+        type_comments(
+            &changes,
+            (&then, &now),
+            (before, after),
+            between,
+            &mut moved,
+        );
         moved
     }
 
@@ -373,11 +415,13 @@ mod tests {
         let bare = read("app.d", None, None);
         let changes = vec![swap(Some("own"))];
         assert!(judged(changes.clone(), &before, &carried, true).is_empty());
-        // Between the swap's rename and its comment.
-        assert!(judged(changes.clone(), &before, &bare, false).is_empty());
+        // The replacement made under its temporary name, with no comment yet.
+        let made = read("app.tmp", None, None);
+        let create = moving("app.d", "app.tmp");
+        assert!(judged_between(changes.clone(), &before, &made, create).is_empty());
         assert_eq!(judged(changes.clone(), &before, &bare, true).len(), 1);
-        let other = read("app.d", Some("other"), None);
-        assert_eq!(judged(changes, &before, &other, false).len(), 1);
+        let other = read("app.tmp", Some("other"), None);
+        assert_eq!(judged_between(changes, &before, &other, create).len(), 1);
         // A script planned with no database carries none: the comment is gone, as planned.
         assert!(judged(vec![swap(None)], &before, &bare, true).is_empty());
     }
@@ -454,46 +498,45 @@ mod tests {
         assert!(judged_between(changes, &old, &new, Kind::Plan).is_empty());
     }
 
-    /// A rebuilt domain's new check is exempt only at the checkpoint whose statement swaps
-    /// it in. The checkpoints after it hold the same object, so an edit of its comment
-    /// before the plan's own text is written is refused there (#2729). A staged sequence:
-    /// the swap at step k, the edit after it, the declared text at step k+2. Negatives:
-    /// the swap's own checkpoint takes the new check, a transactional apply does, and the
-    /// sequence with no edit applies.
+    /// A staged domain rebuild is read at each statement under where the type stands
+    /// then: the replacement is made under its temporary name, and the swap's rename moves
+    /// it to the declared one, which makes none of its checks (#2729). Another session's
+    /// edit of a check's comment on the replacement between those two checkpoints is
+    /// refused at the rename. Negatives: the creation's own checkpoint takes the new
+    /// checks, a transactional apply does, the checkpoints with no edit apply, and the
+    /// rename's earlier read lacking the replacement is an error, not a skip.
     #[test]
-    fn a_rebuilt_domains_check_is_compared_at_the_checkpoints_after_its_swap() {
+    fn a_rebuilt_domains_check_is_compared_across_its_rename() {
         let changes = vec![swap(Some("own")), set(Some("c"), Some("declared"))];
         let old = read("app.d", Some("own"), Some("ops note"));
-        let swapped = read("app.d", Some("own"), None);
-        let edited = read("app.d", Some("own"), Some("someone else"));
-        let written = read("app.d", Some("own"), Some("declared"));
-        let at = |makes, before: &Schema, after: &Schema| {
-            judged_between(
-                changes.clone(),
-                before,
-                after,
-                Kind::At {
-                    makes,
-                    whole: false,
-                },
-            )
+        let made = read("app.tmp", None, None);
+        let renamed = read("app.d", None, None);
+        let edited = read("app.d", None, Some("someone else"));
+        let at = |kind, before: &Schema, after: &Schema| {
+            judged_between(changes.clone(), before, after, kind)
         };
-        // The swap: the check is new, and no comment of the old one is its.
-        assert!(at(true, &old, &swapped).is_empty());
-        // The next statement edits nothing: applies. Then the declared text is written.
-        assert!(at(false, &swapped, &swapped).is_empty());
-        assert!(at(false, &swapped, &written).is_empty());
-        // Another session edits between the swap and the plan's text.
-        let moved = at(false, &swapped, &edited);
+        let (create, rename) = (moving("app.d", "app.tmp"), moving("app.tmp", "app.d"));
+        let held = moving("app.tmp", "app.tmp");
+        // The creation: the check is new, and no comment of the old one is its.
+        assert!(at(create, &old, &made).is_empty());
+        // The statements between hold the same replacement.
+        assert!(at(held, &made, &made).is_empty());
+        let moved = at(held, &made, &read("app.tmp", None, Some("someone else")));
+        assert_eq!(moved.len(), 1, "{moved:?}");
+        // The rename moves it, and nobody made its checks.
+        assert!(at(rename, &made, &renamed).is_empty());
+        let moved = at(rename, &made, &edited);
         assert_eq!(moved.len(), 1, "{moved:?}");
         assert!(moved[0].contains("check `c`"), "{moved:?}");
-        // A checkpoint whose statement is the swap takes any new check, as a transactional
-        // apply does.
-        assert!(at(true, &old, &edited).is_empty());
+        // A transactional apply compares the old type with the finished one.
+        let written = read("app.d", Some("own"), Some("declared"));
         assert!(judged_between(changes.clone(), &old, &written, Kind::Plan).is_empty());
-        // And the close still holds the plan's own text.
-        let moved = judged_between(changes, &old, &edited, Kind::Plan);
+        // An earlier read without the replacement the creation left is not a read of it.
+        let moved = at(rename, &old, &renamed);
         assert_eq!(moved.len(), 1, "{moved:?}");
+        assert!(moved[0].contains("was not read"), "{moved:?}");
+        // A plain statement with no move has nothing to be unread.
+        assert!(at(held, &old, &old).is_empty());
     }
 
     /// A check a step adds is compared at the staged close as any other. Negative: a

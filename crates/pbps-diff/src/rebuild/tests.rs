@@ -2206,6 +2206,84 @@ fn a_sequence_only_one_side_holds_is_not_an_unrelated_edit_beside_a_rebuild() {
     assert!(error.why.contains("unrelated schema edits"), "{error}");
 }
 
+/// A description of a type outside the tree is held as a table's is (DEC-2729.4): one the
+/// database holds and the declarations do not is nobody's edit beside a rebuild, and one
+/// the declarations add or change is, since a rebuild's plan writes nothing outside the
+/// tree. An enum's, a domain's and a domain check's, at the approval and at the plan.
+#[test]
+fn a_type_comment_outside_the_tree_is_held_as_a_table_comment_beside_a_rebuild() {
+    use pbps_model::{ManagedType, TypeDescriptions, TypeRef};
+    let (mut start, _, mut away) = fixture();
+    let enum_name: TypeRef = "app.mood".parse().unwrap();
+    let domain_name: TypeRef = "app.pos".parse().unwrap();
+    let mood = ManagedType::Enum {
+        values: vec!["ok".into(), "sad".into()],
+    };
+    let pos = ManagedType::Domain {
+        base: "integer".parse().unwrap(),
+        not_null: false,
+        default: None,
+        checks: [("positive".into(), "VALUE > 0".into())].into(),
+        collation: None,
+    };
+    for schema in [&mut start, &mut away] {
+        schema.insert_type(enum_name.clone(), mood.clone(), Default::default());
+        schema.insert_type(domain_name.clone(), pos.clone(), Default::default());
+    }
+    let ids = crate::resolve(&start, &IdsFile::default(), &[], &ctx())
+        .unwrap()
+        .ids;
+    let with = |schema: &Schema, name: &TypeRef, text: &str, check: bool| {
+        let mut schema = schema.clone();
+        let mut held = TypeDescriptions::default();
+        if check {
+            held.checks.insert("positive".into(), text.into());
+        } else {
+            held.description = Some(text.into());
+        }
+        schema.type_descriptions.insert(name.clone(), held);
+        schema
+    };
+    let approve = |base: &Schema, desired: &Schema| {
+        record(
+            side(base, &ids),
+            desired,
+            &ids,
+            &table(),
+            20,
+            &reason(),
+            &ctx(),
+        )
+    };
+    for (name, check) in [
+        (&enum_name, false),
+        (&domain_name, false),
+        (&domain_name, true),
+    ] {
+        // The database holds one the declarations do not.
+        let held = with(&start, name, "ops", check);
+        let approval = approve(&held, &away).unwrap();
+        qualify(side(&held, &ids), side(&away, &approval), &table()).unwrap();
+        // Declared as the database holds it: nothing to write.
+        let both = with(&away, name, "ops", check);
+        let approval = approve(&held, &both).unwrap();
+        qualify(side(&held, &ids), side(&both, &approval), &table()).unwrap();
+        // Declared and not held, or held as another text: an edit, at the approval and at
+        // the plan.
+        let error = approve(&start, &both).unwrap_err();
+        assert!(error.why.contains("unrelated schema edits"), "{error}");
+        let error = qualify(side(&start, &ids), side(&both, &approval), &table()).unwrap_err();
+        assert!(error.why.contains("unrelated schema edits"), "{error}");
+        let error = approve(&held, &with(&away, name, "edited", check)).unwrap_err();
+        assert!(error.why.contains("unrelated schema edits"), "{error}");
+        // `""` is managed as no comment: it asks for a removal only where there is one.
+        let emptied = with(&away, name, "", check);
+        approve(&start, &emptied).unwrap();
+        let error = approve(&held, &emptied).unwrap_err();
+        assert!(error.why.contains("unrelated schema edits"), "{error}");
+    }
+}
+
 /// A comment outside the tree that the declarations do not hold is nobody's edit beside a
 /// rebuild (DEC-2729.2): a table's, an index's and a column's, at the approval and at the plan.
 /// Negatives: one the declarations add or change is an edit, since a rebuild's plan writes nothing

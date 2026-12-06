@@ -26,7 +26,7 @@ use pbps_model::TypeChange;
 use pbps_model::TypeValueChange;
 use pbps_model::{
     Change, CommentTarget, DomainDelta, DomainHalf, EnumRebuildStep, ManagedType, ObjectLocalName,
-    Part, Table, TableName, Text, TypeDescriptions, Uid,
+    Part, Schema, Table, TableName, Text, TypeDescriptions, Uid,
 };
 use std::collections::BTreeSet;
 
@@ -53,6 +53,23 @@ pub(crate) fn pending(held: &Table, declared: &Table) -> bool {
             let have = held.columns.get(name).and_then(|c| c.description.as_ref());
             differs(column.description.as_ref(), have)
         })
+}
+
+/// Whether the declarations ask for a type or domain check comment `held` lacks (DEC-2729.4).
+pub(crate) fn pending_on_types(held: &Schema, declared: &Schema) -> bool {
+    declared.type_descriptions.iter().any(|(name, want)| {
+        let have = held
+            .type_descriptions
+            .get(name)
+            .cloned()
+            .unwrap_or_default();
+        let differs = |w: Option<&Text>, h: Option<&Text>| w.is_some() && comment(w) != comment(h);
+        differs(want.description.as_ref(), have.description.as_ref())
+            || want
+                .checks
+                .iter()
+                .any(|(c, w)| differs(Some(w), have.checks.get(c)))
+    })
 }
 
 /// The part a change creates that can hold a comment, as its table and the kind

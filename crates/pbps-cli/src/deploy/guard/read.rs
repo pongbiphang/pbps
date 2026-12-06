@@ -19,8 +19,8 @@ enum Mode {
 pub(in crate::deploy) struct Read<'a> {
     plan: Plan<'a>,
     mode: Mode,
-    /// The type the checkpoint's statement creates, swaps in or alters.
-    step: Option<&'a Uid>,
+    /// What the checkpoint's own statement did to the types.
+    step: Option<&'a Step>,
     retained: Option<&'a dyn pbps_dialect::RetainedComparison>,
     defaults: Cow<'a, BTreeMap<Uid, ManagedType>>,
 }
@@ -44,7 +44,7 @@ impl<'a> Read<'a> {
     }
 
     fn staged(
-        (plan, step): (Plan<'a>, Option<&'a Uid>),
+        (plan, step): (Plan<'a>, Option<&'a Step>),
         read: StagedRead,
         defaults: Cow<'a, BTreeMap<Uid, ManagedType>>,
     ) -> Self {
@@ -86,18 +86,21 @@ impl<'a> Read<'a> {
         &self.defaults
     }
 
-    /// Which statements of the plan lie between the two reads of this comparison: all of
-    /// them for a transactional apply, the one a checkpoint follows, and none at the staged
-    /// close, whose earlier read is the last checkpoint.
+    /// Which statements of the plan lie between the two reads of this comparison.
     pub(in crate::deploy) fn between(&self) -> super::Between<'_> {
         match self.mode {
             Mode::Transactional => super::Between::Plan,
             Mode::StagedClosing => super::Between::Close,
             Mode::StagedMid | Mode::StagedWhole => super::Between::Statement {
-                made: self.step,
+                made: self.step.and_then(|s| s.made.as_ref()),
                 whole: matches!(self.mode, Mode::StagedWhole),
             },
         }
+    }
+
+    /// The identities the earlier checkpoint and this one were read under (DEC-2729.4).
+    pub(in crate::deploy) fn type_addresses(&self) -> Option<(&IdsFile, &IdsFile)> {
+        self.step.map(|s| (&s.then, &s.now))
     }
 
     pub(in crate::deploy) fn parts(&self) -> (Plan<'a>, Settled) {
@@ -115,7 +118,7 @@ impl<'a> Read<'a> {
 
 /// Validate once, before executing SQL; statement views preserve this proof
 /// without discovering a new admission error after a statement has committed.
-pub(in crate::deploy) struct Staged<'a>(Plan<'a>, Option<&'a Uid>);
+pub(in crate::deploy) struct Staged<'a>(Plan<'a>, Option<&'a Step>);
 
 impl<'a> Staged<'a> {
     pub(in crate::deploy) fn new(plan: Plan<'a>) -> anyhow::Result<Self> {
@@ -145,11 +148,10 @@ impl<'a> Staged<'a> {
         Read::staged((self.0, self.1), read, defaults)
     }
 
-    pub(in crate::deploy) fn statement(
-        &self,
-        statement: &pbps_dialect::Statement,
-        previous: Option<&pbps_dialect::Statement>,
-    ) -> StatementPlan {
+    /// The view of the last of `done`, the statements run so far.
+    pub(in crate::deploy) fn statement(&self, done: &[pbps_dialect::Statement]) -> StatementPlan {
+        let (statement, before) = done.split_last().expect("a statement has run");
+        let previous = before.last();
         let mut changes = self.0.changes.clone();
         let mut ids = self.0.ids.clone();
         // One logical rename can emit a schema transfer followed by a rename.
@@ -177,16 +179,44 @@ impl<'a> Staged<'a> {
             ids.types.insert(uid.clone(), emitted.name.clone());
             *to = emitted.name.clone();
         }
-        let step = statement.declared_type.as_ref().map(|t| t.uid.clone());
+        let step = Step {
+            made: statement.declared_type.as_ref().map(|t| t.uid.clone()),
+            then: standing((&ids, &changes), before),
+            now: standing((&ids, &changes), done),
+        };
         StatementPlan { changes, ids, step }
     }
+}
+
+/// What a checkpoint's statement did to the types: the one it makes, and the identities
+/// before it and after it.
+pub(in crate::deploy) struct Step {
+    made: Option<Uid>,
+    then: IdsFile,
+    now: IdsFile,
+}
+
+/// Where each type stands once `done` has run: the plan's base, moved by the statements. A
+/// rebuilt domain stands at its temporary name until the swap renames it.
+fn standing((ids, changes): (&IdsFile, &ChangeSet), done: &[pbps_dialect::Statement]) -> IdsFile {
+    let types = pbps_diff::identity::type_refs::before_changes(ids, changes).types;
+    let mut at = IdsFile {
+        types,
+        ..IdsFile::default()
+    };
+    for typed in done.iter().filter_map(|s| s.declared_type.as_ref()) {
+        match typed.definition {
+            Some(_) => at.types.insert(typed.uid.clone(), typed.name.clone()),
+            None => at.types.remove(&typed.uid),
+        };
+    }
+    at
 }
 
 pub(in crate::deploy) struct StatementPlan {
     changes: ChangeSet,
     ids: IdsFile,
-    /// The type the statement creates, swaps in or alters.
-    step: Option<Uid>,
+    step: Step,
 }
 
 impl StatementPlan {
@@ -198,7 +228,7 @@ impl StatementPlan {
                 changes: &self.changes,
                 ids: &self.ids,
             },
-            self.step.as_ref(),
+            Some(&self.step),
         )
     }
 }
@@ -478,7 +508,7 @@ mod tests {
         let mut before = baseline;
         for (i, statement) in statements.iter().enumerate() {
             let emitted = statement.declared_type.as_ref().unwrap();
-            let at_statement = staged.statement(statement, statements.get(i.wrapping_sub(1)));
+            let at_statement = staged.statement(&statements[..=i]);
             assert_eq!(at_statement.ids.types[&uid], emitted.name);
             let mut after = before.clone();
             after.types.clear();
@@ -542,7 +572,7 @@ mod tests {
             assert_eq!(statements.len(), 2, "a transfer and a rename");
             let mut before = baseline.clone();
             for (i, statement) in statements.iter().enumerate() {
-                let at_statement = staged.statement(statement, statements.get(i.wrapping_sub(1)));
+                let at_statement = staged.statement(&statements[..=i]);
                 let [(.., address)] = statement.renames.as_slice() else {
                     panic!("emitted rename metadata")
                 };

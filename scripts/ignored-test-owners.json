@@ -1003,6 +1003,7 @@
         "comments2729::another_sessions_comment_on_an_own_index_refuses_an_attach_and_a_detach",
         "comments2729::another_sessions_comment_on_the_table_refuses_an_attach_and_a_detach",
         "comments2729::a_comment_outside_the_tree_does_not_refuse_an_approved_rebuild",
+        "comments2729::a_comment_set_on_a_staged_replacement_before_its_rename_is_refused",
         "comments2729::a_pulled_projects_type_comments_are_in_sync_and_rebuild_the_same",
         "comments2729::type_comments_are_set_changed_cleared_and_kept",
         "comments2729::a_rebuilt_type_keeps_its_declared_comments",

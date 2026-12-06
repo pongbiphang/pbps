@@ -717,7 +717,7 @@ pub(super) async fn apply_staged_under_lock<D: crate::engine::ApplySession>(
         // true — refusing before writing it would lose the record of a
         // statement that has already committed, which is what checkpoints are
         // for. Stopping is the whole remedy a staged run has.
-        let statement_plan = staged.statement(stmt, statements.get(i.wrapping_sub(1)));
+        let statement_plan = staged.statement(&statements[..=i]);
         staged_pinned_movement(
             dialect,
             statement_plan.staged(),

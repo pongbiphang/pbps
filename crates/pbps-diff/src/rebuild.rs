@@ -203,11 +203,11 @@ fn shape(
     }
     // A comment nothing declares is no edit, and the database holds such ones.
     // One the declarations ask for is: a rebuild's plan writes nothing outside
-    // the tree (DEC-2729.2).
+    // the tree, a type's comment among them (DEC-2729.2, DEC-2729.4).
     let unwritten = outside_after.tables.iter().any(|(name, declared)| {
         let held = outside_before.tables.get(name);
         held.is_some_and(|held| crate::comments::pending(held, declared))
-    });
+    }) || crate::comments::pending_on_types(&outside_before, &outside_after);
     outside_before.clear_descriptions();
     outside_after.clear_descriptions();
     if unwritten || outside_before != outside_after {

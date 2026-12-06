@@ -1053,7 +1053,8 @@ fn another_sessions_comment_on_the_table_refuses_an_attach_and_a_detach() {
 /// A comment on a table outside the rebuilt tree that the declarations do not hold is no
 /// "unrelated schema edit" (DEC-2729.2), and the database keeps it. Negatives: one the revision
 /// edits still is one, since the rebuild's plan writes nothing outside the tree, and so is a
-/// column added to that table.
+/// column added to that table. A type's comment is held the same way (DEC-2729.4): an enum's
+/// description the revision edits is refused, and the one the database holds, declared, is not.
 #[test]
 #[ignore = "needs PostgreSQL 18 and 16; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
 fn a_comment_outside_the_tree_does_not_refuse_an_approved_rebuild() {
@@ -1070,7 +1071,9 @@ fn a_comment_outside_the_tree_does_not_refuse_an_approved_rebuild() {
              CREATE INDEX o_v ON app.o (v); \
              COMMENT ON TABLE app.o IS 'ops table'; \
              COMMENT ON INDEX app.o_v IS 'ops index'; \
-             COMMENT ON COLUMN app.o.v IS 'ops column'",
+             COMMENT ON COLUMN app.o.v IS 'ops column'; \
+             CREATE TYPE app.mood AS ENUM ('ok', 'sad'); \
+             COMMENT ON TYPE app.mood IS 'ops type'",
         );
         let d = adopted(connection, "comments-beside-rebuild");
         let pulled = read(&d, "app.o.yml");
@@ -1110,7 +1113,24 @@ fn a_comment_outside_the_tree_does_not_refuse_an_approved_rebuild() {
                 said(&refused)
             );
         }
-        std::fs::write(schema_file(&d, "app.o.yml"), beside).unwrap();
+        // A type's comment is held as a table's (DEC-2729.4): the revision that declares the
+        // one the database holds asks for nothing, and one it edits is an edit.
+        let mood = read(&d, "app.mood.type.yml");
+        assert!(mood.contains("ops type"), "{mood}");
+        std::fs::write(schema_file(&d, "app.o.yml"), &beside).unwrap();
+        std::fs::write(
+            schema_file(&d, "app.mood.type.yml"),
+            mood.replace("ops type", "edited type"),
+        )
+        .unwrap();
+        let refused = d.run(&rebuild);
+        assert_ne!(code(&refused), 0, "{}", said(&refused));
+        assert!(
+            said(&refused).contains("unrelated schema edits"),
+            "{}",
+            said(&refused)
+        );
+        std::fs::write(schema_file(&d, "app.mood.type.yml"), mood).unwrap();
         succeeds(d.run(&rebuild));
         d.commit();
         let (plan, sql) = plan_sql(&d, connection);
@@ -2495,6 +2515,88 @@ fn a_comment_a_staged_rebuild_should_carry_back_is_held_at_the_close() {
         assert_ne!(code(&refused), 0, "{}", said(&refused));
         assert!(
             said(&refused).contains("type `app.kept` has a comment other than"),
+            "{}",
+            said(&refused)
+        );
+    });
+}
+
+/// A staged domain rebuild is read at each statement where its type stands then: the
+/// replacement is made under a temporary name, and the swap renames it, which makes none of its
+/// checks. An event trigger stands in for another session commenting a check of the replacement
+/// as the swap renames it; the checkpoint after the rename holds a comment the one before did
+/// not (#2729, DEC-2729.4). Negative: the same staged rebuild with no trigger applies.
+#[test]
+#[ignore = "needs PostgreSQL 18 and 16; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
+fn a_comment_set_on_a_staged_replacement_before_its_rename_is_refused() {
+    let _ = server();
+    servers(|url| {
+        let own = OwnDatabase::new(url, "comments-staged-replacement");
+        let connection = own.connection();
+        on_server(
+            connection,
+            "CREATE SCHEMA app; \
+             CREATE DOMAIN app.pos AS integer CONSTRAINT pos_ck CHECK (VALUE > 0)",
+        );
+        let d = adopted(connection, "comments-staged-replacement");
+        let file = "app.pos.type.yml";
+        let write = |from: &str, to: &str| {
+            let text = read(&d, file);
+            assert!(text.contains(from), "`{from}` is not in:\n{text}");
+            std::fs::write(schema_file(&d, file), text.replacen(from, to, 1)).unwrap();
+            d.commit();
+        };
+        let staged = |plan: &std::path::Path| {
+            succeeds(d.run(&[
+                "plan",
+                "--db",
+                connection,
+                "--staged",
+                "--out",
+                plan.to_str().unwrap(),
+            ]));
+            approved_apply(
+                &d,
+                connection,
+                plan,
+                &[
+                    "--allow",
+                    "destructive,rename,constraint,narrowing,revoke,type-rebuild",
+                    "--staged",
+                ],
+            )
+        };
+        write("type: integer", "type: bigint");
+        let plan = d.dir.join("without.json");
+        succeeds(staged(&plan));
+        no_changes(&d, connection);
+        assert_eq!(type_comments_on(connection, "app.pos"), 0);
+
+        write("type: bigint", "type: integer");
+        on_server(
+            connection,
+            "CREATE FUNCTION public.pbps_comment_replacement() RETURNS event_trigger \
+             LANGUAGE plpgsql AS $$ DECLARE r text; BEGIN \
+             SELECT typname INTO r FROM pg_type WHERE typtype = 'd' \
+               AND typnamespace = 'app'::regnamespace AND typname LIKE 'pbps_rebuild_%'; \
+             IF r IS NOT NULL AND to_regtype('app.pos') IS NULL THEN \
+               EXECUTE format('COMMENT ON CONSTRAINT pos_ck ON DOMAIN app.%I IS %L', r, 'other'); \
+             END IF; END $$; \
+             CREATE EVENT TRIGGER pbps_comment_replacement ON ddl_command_start \
+             WHEN TAG IN ('ALTER DOMAIN') EXECUTE FUNCTION public.pbps_comment_replacement()",
+        );
+        let plan = d.dir.join("with.json");
+        let refused = staged(&plan);
+        on_server(
+            connection,
+            "DROP EVENT TRIGGER pbps_comment_replacement; \
+             DROP FUNCTION public.pbps_comment_replacement()",
+        );
+        // The trigger did comment the check the rename kept.
+        assert!(check_comment(connection, "app.pos", "pos_ck", "other"));
+        assert_ne!(code(&refused), 0, "{}", said(&refused));
+        assert!(
+            said(&refused).contains("type `app.pos` check `pos_ck` has a comment other than"),
             "{}",
             said(&refused)
         );

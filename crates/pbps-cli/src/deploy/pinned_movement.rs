@@ -1200,13 +1200,9 @@ pub(super) fn refuse_pinned_movement(
     // with no grants has nothing *but* its name, so without this a
     // `CREATE ROLE` another session undid was recorded as success
     // (DECISIONS 161).
-    guard::type_comments(
-        changes,
-        (earlier_ids, &desired_ids),
-        (before, after),
-        between,
-        &mut moved,
-    );
+    // A checkpoint's types are read where its statements left them (DEC-2729.4).
+    let type_ids = read.type_addresses().unwrap_or((earlier_ids, &desired_ids));
+    guard::type_comments(changes, type_ids, (before, after), between, &mut moved);
     if settled.whole() {
         let mut expected_roles: BTreeMap<&pbps_model::RoleName, pbps_model::Presence> =
             BTreeMap::new();

@@ -2045,21 +2045,30 @@ comment on PostgreSQL.** DEC-2729.1's rules apply: managed only where declared,
   or a rebuild's swap carries it. One rule says which reads an object is
   compared across: an object is compared between two reads when both hold that
   object. Each read finds a type by uid under its own identities (the plan's
-  base before the apply, the statement's at a checkpoint, the final ones at a
-  staged close), never by name: in a rename chain one name is two types'. What
+  base before the apply, where the statements so far left it at a checkpoint,
+  the final ones at a staged close), never by name: in a rename chain one name
+  is two types', and a rebuilt domain stands at its temporary name until the
+  swap renames it. What
   the plan makes anew (a created type, a rebuilt domain and its checks, a check a
   step adds) is no object of a read taken before the statement that makes it,
   whatever that read holds under the name, so it has no predecessor to be
   compared with; it is held to what the plan leaves. An object is exempt only
   where that statement lies between the two reads: for a transactional apply the
   whole plan; for a staged checkpoint the one statement it follows, when that
-  statement creates, swaps in or alters the type; for the staged close none,
-  since its earlier read is the last checkpoint. Every other pair of reads holds
-  the same object and compares it, so an edit made between two checkpoints after
-  the swap is refused.
+  statement creates or alters the type, or moves a rebuilt domain onto its
+  temporary name, which makes its checks (the rename that follows makes none);
+  for the staged close none, since its earlier read is the last checkpoint.
+  Every other pair of reads holds the same object and compares it, so an edit
+  made between two checkpoints after the replacement is made is refused. A type
+  a statement moved that the earlier read does not hold is an unread type, and
+  refuses the checkpoint: it is not an absent one to skip.
   At the close the expected text is the last one the plan sets, and else what
   the swap carries: a staged apply's read before may already lack a comment the
   swap was still to write. Intermediate texts are taken only at a checkpoint.
+- **A rebuild's approval** holds a type's comment as a table's (DEC-2729.2): a
+  description of a type or domain check outside the tree that the declarations
+  ask for and the database does not hold is an unrelated edit, since the
+  rebuild's plan writes none; one nothing declares is not.
 - **The note's count** matches a live type with its declaration by identity, so
   a renamed type's undeclared comments are counted.
 
