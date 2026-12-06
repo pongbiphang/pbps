@@ -276,19 +276,25 @@ type Unknowns = BTreeMap<&'static str, BTreeMap<usize, BTreeSet<Vec<About>>>>;
 /// answer about each key, and apart from those the unknowns. Looked up and never
 /// searched: one trigger's list makes a finding for each missing name, so a
 /// search of them all for each later finding grew with the square of the list.
-fn keyed<'a>(before: &'a Resolution, renamed: &Renamed) -> (BTreeMap<Key, &'a Detail>, Unknowns) {
-    let (mut answers, mut unknowns) = (BTreeMap::new(), Unknowns::new());
+fn keyed<'a>(
+    before: &'a Resolution,
+    renamed: &Renamed,
+) -> (BTreeMap<Key, &'a Detail>, Unknowns, BTreeSet<About>) {
+    let (mut answers, mut unknowns, mut asked) =
+        (BTreeMap::new(), Unknowns::new(), BTreeSet::new());
     for item in &before.0 {
         let about = item.about.iter().map(|part| renamed.after(part).folded());
         let about: Vec<About> = about.collect();
-        if item.detail == Detail::Unknown {
+        if item.what == "asked" {
+            asked.extend(about);
+        } else if item.detail == Detail::Unknown {
             let of_kind = unknowns.entry(item.what).or_default();
             of_kind.entry(about.len()).or_default().insert(about);
         } else {
             answers.entry((item.what, about)).or_insert(&item.detail);
         }
     }
-    (answers, unknowns)
+    (answers, unknowns, asked)
 }
 
 fn key_of(item: &Unresolved) -> Key {
@@ -572,10 +578,10 @@ fn asks_of(owner: &str, columns: &Columns, rowid: bool) -> Vec<Ask> {
 /// relation they refuse, so a refusal of another view (a trigger's body writing a
 /// read-only view) is not this one, whatever the owner is.
 fn refused_as_view(error: &DbError, owner: &str) -> bool {
-    error.to_string().to_ascii_lowercase().contains(&format!(
-        "cannot modify {} because it is a view",
-        owner.to_ascii_lowercase()
-    ))
+    // The whole text: a view named like its end is not the owner.
+    error
+        .to_string()
+        .eq_ignore_ascii_case(&format!("cannot modify {owner} because it is a view"))
 }
 
 /// Whether the trigger with `head` is fired by `ask`: the same kind of write, and
@@ -667,6 +673,19 @@ fn writes(
             }
             let columns = Columns::of(scratch, owner)?;
             let asks = asks_of(owner, &columns, !without_rowid.contains(&key));
+            // What was asked, so that a write absent from the answers reads as
+            // clean only if it was: a name the plan adds was not. (`Unknown`
+            // because it says nothing is wrong.)
+            let named = asks.iter().filter_map(|ask| ask.name.as_ref());
+            let mut about = vec![About::Table(owner.clone())];
+            about.extend(named.map(|name| About::Column(owner.clone(), name.clone())));
+            found.push(Unresolved {
+                what: "asked",
+                name: owner.clone(),
+                about,
+                detail: Detail::Unknown,
+                event: "",
+            });
             let mut failing = false;
             // The statements that compile on the schema as it is. One compiles
             // every trigger it fires, so such a trigger is proven to compile.
@@ -1182,7 +1201,7 @@ impl Resolution {
     /// ([`Resolution::new_since`], whose words these are). One pass, so the
     /// answers from before are keyed once however the verdict is asked.
     fn classified(&self, before: &Resolution, renamed: &Renamed) -> (Vec<String>, Vec<String>) {
-        let (before, unknowns) = keyed(before, renamed);
+        let (before, unknowns, asked) = keyed(before, renamed);
         let (mut not_compared, mut lines) = (Vec::new(), Vec::new());
         // Writes are told after the loop, one line for a table and a kind of
         // write: an update of each column of a table is one question each.
@@ -1208,7 +1227,15 @@ impl Resolution {
             }
             match (&item.detail, before.get(&key_of(item)).copied()) {
                 (Detail::Failed(_), Some(Detail::Failed(_))) => {}
-                (Detail::Failed(_), _) if item.what == "write" => writes.push(item),
+                // A name the plan adds was not asked, so nothing worked before it.
+                (Detail::Failed(_), _) if item.what == "write" => {
+                    let new = item.about.get(2).is_some_and(|name| !asked.contains(&name.clone().folded()));
+                    if new && asked.contains(&About::Table(item.name.clone()).folded()) {
+                        unasked.push(item);
+                    } else {
+                        writes.push(item);
+                    }
+                }
                 (Detail::Failed(now), _) => lines.push(match item.what {
                     "update list of trigger" => format!(
                         "the trigger `{}` does not fire for all it lists after the plan: {}",
