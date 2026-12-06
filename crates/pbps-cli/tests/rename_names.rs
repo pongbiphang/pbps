@@ -54,9 +54,15 @@ struct Project {
 
 impl Project {
     fn new(engine: Engine) -> Self {
+        Self::named(engine, "")
+    }
+
+    /// `label` is part of the directory's name: a space in it is a project path
+    /// the printed command has to quote.
+    fn named(engine: Engine, label: &str) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
-            "pbps-rename-names-{}-{}",
+            "pbps-rename-names{label}-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
@@ -80,7 +86,11 @@ impl Project {
     /// names the table in `depends_on:`, and where the engine has roles, one
     /// that holds a grant on it.
     fn standard(engine: Engine) -> Self {
-        let p = Self::new(engine);
+        Self::standard_named(engine, "")
+    }
+
+    fn standard_named(engine: Engine, label: &str) -> Self {
+        let p = Self::named(engine, label);
         let Engine {
             schema: s,
             int,
@@ -217,6 +227,17 @@ impl Drop for Project {
     }
 }
 
+/// A project-relative path as the command prints it: with the separator of the
+/// platform it runs on, which `Path::join` also gives (`schema\parent.yml` on
+/// Windows).
+fn native(relative: &str) -> String {
+    relative
+        .split('/')
+        .collect::<PathBuf>()
+        .display()
+        .to_string()
+}
+
 fn code(o: &Output) -> i32 {
     o.status.code().unwrap_or(-1)
 }
@@ -238,15 +259,18 @@ fn a_rename_carries_the_names_and_the_project_validates() {
         let said = p.ok(&["rename", &format!("{s}.parent.code"), "label"]);
         assert!(
             said.contains(&format!(
-                "{s}.parent.code -> label (already in schema/parent.yml)\n"
+                "{s}.parent.code -> label (already in {})\n",
+                native("schema/parent.yml")
             )),
             "{said}"
         );
         let rows = if engine.rows { "data.rows, " } else { "" };
         assert!(
             said.contains(&format!(
-                "  schema/child.yml: foreign_keys.fk_child.references\n  \
-                 schema/parent.yml: {rows}indexes.ix_parent, unique.uq_parent\n"
+                "  {}: foreign_keys.fk_child.references\n  {}: {rows}indexes.ix_parent, \
+                 unique.uq_parent\n",
+                native("schema/child.yml"),
+                native("schema/parent.yml")
             )),
             "{said}"
         );
@@ -343,7 +367,7 @@ fn a_non_canonical_file_refuses_and_nothing_is_written_ids_included() {
         let o = p.run(&["rename", &format!("{s}.parent.code"), "label"]);
         assert_eq!(code(&o), 2, "{}", text(&o));
         let said = text(&o);
-        assert!(said.contains("schema/child.yml"), "{said}");
+        assert!(said.contains(&native("schema/child.yml")), "{said}");
         assert!(said.contains("not in canonical form"), "{said}");
         assert!(said.contains("nothing was written"), "{said}");
         assert!(!said.contains("updated "), "{said}");
@@ -368,16 +392,45 @@ fn printed_command(said: &str) -> Vec<String> {
         .map(str::trim)
         .find(|line| line.starts_with("pbps ") && line.contains("fmt"))
         .unwrap_or_else(|| panic!("no command in: {said}"));
-    line.split_whitespace()
-        .skip(1)
-        .map(|a| a.trim_matches(['\'', '"']).to_owned())
-        .collect()
+    words(line).into_iter().skip(1).collect()
+}
+
+/// The words of a printed command. The command quotes an argument one way: bare
+/// when it has nothing a shell would split, otherwise in double quotes with no
+/// quote or escape inside (`report::shell_arg`), so a space inside quotes stays
+/// in the word and the quotes are not part of it.
+fn words(line: &str) -> Vec<String> {
+    let (mut words, mut word, mut quoted, mut started) = (Vec::new(), String::new(), false, false);
+    for c in line.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                started = true;
+            }
+            c if c.is_whitespace() && !quoted => {
+                if started {
+                    words.push(std::mem::take(&mut word));
+                }
+                started = false;
+            }
+            c => {
+                word.push(c);
+                started = true;
+            }
+        }
+    }
+    if started {
+        words.push(word);
+    }
+    words
 }
 
 #[test]
 fn the_printed_fmt_line_run_as_given_makes_the_rename_succeed() {
-    for outside in [false, true] {
-        let p = Project::standard(POSTGRES);
+    // Outside the project the line carries `--project <path>`, which is quoted
+    // when the path has a space.
+    for (outside, label) in [(false, ""), (true, ""), (true, " with space")] {
+        let p = Project::standard_named(POSTGRES, label);
         p.edit("parent.yml", "\n  code:\n", "\n  label:\n");
         let child = p.read("child.yml");
         p.write("child.yml", &format!("# kept by hand\n{child}"));
@@ -407,7 +460,13 @@ fn the_printed_fmt_line_run_as_given_makes_the_rename_succeed() {
             "{command:?}"
         );
         if !outside {
-            assert_eq!(command, ["fmt", "schema/child.yml"]);
+            assert_eq!(command, ["fmt".to_owned(), native("schema/child.yml")]);
+        } else {
+            // One word, the quotes not part of it, a space or not.
+            assert!(
+                command.contains(&p.dir.display().to_string()),
+                "{command:?}"
+            );
         }
         let o = in_cwd(&command);
         assert_eq!(code(&o), 0, "{command:?}: {}", text(&o));
@@ -480,9 +539,10 @@ fn a_failed_write_leaves_the_intent_pending_and_a_rerun_finishes() {
     mode(0o644);
     assert_eq!(code(&o), 1, "{}", text(&o));
     let said = text(&o);
-    assert!(said.contains("schema/sub/child.yml"), "{said}");
+    assert!(said.contains(&native("schema/sub/child.yml")), "{said}");
     assert!(
-        said.contains("already written: ") && said.contains("schema/parent.yml; the rename"),
+        said.contains("already written: ")
+            && said.contains(&format!("{}; the rename", native("schema/parent.yml"))),
         "{said}"
     );
     assert!(said.contains("the rename is not recorded"), "{said}");
@@ -583,7 +643,7 @@ fn a_trigger_file_is_listed_on_pg_and_sqlite_and_rewritten_on_sql_server() {
             // Negative: the old name is not declared again, so the trigger
             // is not said to be held.
             assert!(!said.contains("the declarations have it again"), "{said}");
-            assert!(said.contains("schema/trg.yml"), "{said}");
+            assert!(said.contains(&native("schema/trg.yml")), "{said}");
             assert!(said.contains("`ON` clause together"), "{said}");
             // The line reads correctly until the user changes the trigger, so
             // only this says it will have to change.
@@ -594,7 +654,7 @@ fn a_trigger_file_is_listed_on_pg_and_sqlite_and_rewritten_on_sql_server() {
                 )),
                 "{said}"
             );
-            assert!(said.contains("schema/w.yml"), "{said}");
+            assert!(said.contains(&native("schema/w.yml")), "{said}");
         }
     }
 }
@@ -616,7 +676,10 @@ fn a_policy_role_list_follows_a_role_rename() {
     p.edit("reader.yml", "role: reader\n", "role: auditor\n");
     let said = p.ok(&["rename-role", "reader", "auditor"]);
     assert!(
-        said.contains("  schema/guarded.yml: row_policies.p.to\n"),
+        said.contains(&format!(
+            "  {}: row_policies.p.to\n",
+            native("schema/guarded.yml")
+        )),
         "{said}"
     );
     let table = p.read("guarded.yml");
@@ -920,14 +983,14 @@ fn a_trigger_on_a_table_name_declared_again_is_listed_on_every_engine() {
             )),
             "{said}"
         );
-        assert!(said.contains("schema/trg.yml"), "{said}");
+        assert!(said.contains(&native("schema/trg.yml")), "{said}");
         assert!(
             said.contains(&format!(
                 "`depends_on` names trigger `{s}.old.trg`, which is left as written"
             )),
             "{said}"
         );
-        assert!(said.contains("schema/w.yml"), "{said}");
+        assert!(said.contains(&native("schema/w.yml")), "{said}");
     }
 }
 
