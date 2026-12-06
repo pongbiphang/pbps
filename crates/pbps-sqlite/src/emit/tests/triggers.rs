@@ -636,6 +636,26 @@ fn a_double_quoted_name_that_goes_is_refused_though_the_engine_reads_it_as_a_str
     }
 }
 
+/// The guard compiles the write the trigger's head names. A U+FEFF before the
+/// event is white space to SQLite, and a word of the body is not the event.
+#[test]
+fn a_byte_order_mark_before_the_event_hides_no_trigger_from_the_guard() {
+    for body in ["SELECT \"b\" FROM t", "INSERT INTO log SELECT \"b\" FROM t"] {
+        let definition = format!("AFTER \u{feff}UPDATE ON u BEGIN {body}; END");
+        let kept = [("u", "g", definition.as_str())];
+        let mut dropped = tables(&[]);
+        dropped
+            .tables
+            .insert(tn("t"), table(&[("a", col("integer"))]));
+        let refusal = refused(&with(tables(&[]), &kept), &with(dropped, &kept), &[]);
+        assert!(
+            refusal.contains("trigger `main.u.g`")
+                && refusal.contains("drops the column `main.t.b`"),
+            "{body}: {refusal}"
+        );
+    }
+}
+
 /// A column named like a word of the syntax: a trigger left as it was and
 /// reading it bare is refused, and one edited to stop reading it is made again
 /// before the drop, for all the `END` it still writes.

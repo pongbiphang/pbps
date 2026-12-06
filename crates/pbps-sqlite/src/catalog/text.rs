@@ -365,7 +365,11 @@ fn lex_code<'a>(
     let mut i = 0;
     while i < chars.len() {
         let (start, c) = chars[i];
-        if lexis::is_space(c) {
+        // SQLite reads U+FEFF as white space where a token starts, and as a
+        // part of the name it stands in or ends (measured). So it is skipped
+        // here, where a token starts, and `lexis::is_space` does not take it:
+        // what asks that one does not know whether a token has started.
+        if lexis::is_space(c) || c == '\u{feff}' {
             i += 1;
             continue;
         }
@@ -1286,6 +1290,8 @@ pub(crate) enum Timing {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TriggerHead {
     pub timing: Timing,
+    /// The write that fires it: `insert`, `update` or `delete`.
+    pub event: &'static str,
     /// The columns of `UPDATE OF`, unquoted; empty without that clause.
     pub update_of: Vec<String>,
 }
@@ -1304,7 +1310,7 @@ pub(crate) fn trigger_head(definition: &str) -> Option<TriggerHead> {
         Timing::Before
     };
     let mut update_of = Vec::new();
-    if p.eat_word("update") {
+    let event = if p.eat_word("update") {
         if p.eat_word("of") {
             loop {
                 update_of.push(p.name("a column's name").ok()?);
@@ -1313,11 +1319,20 @@ pub(crate) fn trigger_head(definition: &str) -> Option<TriggerHead> {
                 }
             }
         }
-    } else if !(p.eat_word("insert") || p.eat_word("delete")) {
+        "update"
+    } else if p.eat_word("insert") {
+        "insert"
+    } else if p.eat_word("delete") {
+        "delete"
+    } else {
         return None;
-    }
+    };
     p.expect_word("on").ok()?;
-    Some(TriggerHead { timing, update_of })
+    Some(TriggerHead {
+        timing,
+        event,
+        update_of,
+    })
 }
 
 /// [`trigger_on`] from the parser's cursor.

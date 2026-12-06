@@ -22,6 +22,7 @@ use crate::catalog::introspect;
 use crate::dialect::Sqlite;
 use crate::emit::tests::golden::{WithDefault, index};
 use crate::emit::tests::{col, ids, plan, table, tn};
+use crate::pragma::TABLE_LISTS;
 use crate::tests::Fresh;
 
 /// (what, the database, the declarations, the declarations' identity seeds)
@@ -718,8 +719,8 @@ fn a_broken_view_whose_trigger_spells_it_in_another_case_is_a_finding_and_not_an
 }
 
 #[test]
-fn the_event_of_a_trigger_is_read_from_its_code_only() {
-    for (definition, event) in [
+fn the_event_of_a_trigger_is_read_from_its_head_only() {
+    for (sql, event) in [
         (
             "CREATE TRIGGER g AFTER INSERT ON t BEGIN DELETE FROM t; END",
             Some("insert"),
@@ -736,11 +737,79 @@ fn the_event_of_a_trigger_is_read_from_its_code_only() {
             "CREATE TRIGGER [update] DELETE ON t BEGIN SELECT 1; END",
             Some("delete"),
         ),
-        // Negative: nothing that names an event, and a longer word is not one.
+        (
+            "CREATE TRIGGER g INSTEAD OF \u{feff}UPDATE ON v BEGIN INSERT INTO t VALUES (1); END",
+            Some("update"),
+        ),
+        // Negative: nothing in the head that names an event, whatever the body
+        // says, and a longer word is not one.
         ("CREATE TRIGGER g", None),
         ("CREATE TRIGGER inserted ON t", None),
+        (
+            "CREATE TRIGGER g AFTER TRUNCATE ON t BEGIN INSERT INTO t VALUES (1); END",
+            None,
+        ),
     ] {
-        assert_eq!(super::trigger_event(definition), event, "{definition}");
+        let head = super::stored_head("g", Some(sql));
+        assert_eq!(head.map(|head| head.event), event, "{sql}");
+    }
+}
+
+/// The write asked of a view is the one its trigger's head names, with a U+FEFF
+/// before the event as with a space: a word of the body is not it.
+#[test]
+fn a_view_is_asked_the_event_of_the_head_and_not_a_word_of_the_body() {
+    const SETUP: &str = "CREATE TABLE t(a); CREATE VIEW v AS SELECT a FROM t";
+    for head in [
+        "INSTEAD OF \u{feff}UPDATE OF a ON v",
+        "INSTEAD OF \u{feff}UPDATE OF a \u{feff}ON v",
+        "INSTEAD OF \u{feff}DELETE ON v",
+    ] {
+        let working = format!("CREATE TRIGGER g {head} BEGIN INSERT INTO t VALUES (1); END");
+        let found = broke(SETUP, &working);
+        assert!(found.is_empty(), "{working:?}: {found:?}");
+    }
+    // The write the head names is compiled: a broken body is a finding of it.
+    let found = broke(
+        SETUP,
+        "CREATE TRIGGER g INSTEAD OF \u{feff}UPDATE ON v BEGIN INSERT INTO gone VALUES (1); END",
+    );
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].contains("`v (update)`"), "{found:?}");
+}
+
+/// Of a view with a trigger whose head is not read, no write is guessed: what no
+/// read head names is unknown, and no finding.
+#[test]
+fn a_view_trigger_whose_head_is_not_read_asks_no_write_on_a_guess() {
+    let mut db = file(
+        "CREATE TABLE t(a); CREATE VIEW v AS SELECT a FROM t; \
+         CREATE TRIGGER g INSTEAD OF UPDATE ON v BEGIN INSERT INTO t VALUES (1); END",
+    );
+    // A text the engine loads and the reader does not: `IF NOT EXISTS`, which
+    // the engine never stores itself.
+    db.connection()
+        .execute_batch(
+            "PRAGMA writable_schema = ON; \
+             UPDATE sqlite_schema SET sql = replace(sql, 'TRIGGER g', 'TRIGGER IF NOT EXISTS g') \
+             WHERE name = 'g'; \
+             PRAGMA writable_schema = RESET",
+        )
+        .expect("rewritten");
+    db.reopen();
+    let c = db.connection();
+    c.execute_batch("EXPLAIN UPDATE v SET a = 1")
+        .expect("the engine still has the trigger");
+    let found = resolution(c).expect("asked");
+    assert!(found.failing().is_empty(), "{:?}", found.failing());
+    for write in ["v (insert)", "v (delete)", "v (update)"] {
+        assert!(
+            found
+                .0
+                .iter()
+                .any(|item| item.name == write && item.detail == Detail::Unknown),
+            "{write}: {found:?}"
+        );
     }
 }
 
@@ -1293,10 +1362,10 @@ fn a_database_busy_for_the_size_read_gets_the_sentence_and_the_way_out_too() {
 }
 
 /// A trigger made again after a change, still saying what the change removed:
-/// SQLite creates it, and the resolution says so. A stale `UPDATE OF` column is
-/// the one it does not (#3017), which `validate` refuses (#3093).
+/// SQLite creates it, and the resolution says so, a column of `UPDATE OF` among
+/// them (#3017).
 #[test]
-fn the_resolution_reports_a_trigger_made_again_with_a_stale_name_but_not_in_update_of() {
+fn the_resolution_reports_a_trigger_made_again_with_a_stale_name() {
     const SETUP: &str = "CREATE TABLE t(a, b); CREATE TABLE u(x); \
          CREATE TRIGGER g AFTER INSERT ON u BEGIN SELECT 1; END";
     for (change, made_again, said) in [
@@ -1323,7 +1392,7 @@ fn the_resolution_reports_a_trigger_made_again_with_a_stale_name_but_not_in_upda
         (
             "ALTER TABLE t DROP COLUMN b",
             "AFTER UPDATE OF b ON t BEGIN SELECT 1; END",
-            None,
+            Some("it is `UPDATE OF b` and `t` has no such column"),
         ),
         // Negative: a trigger that names nothing removed.
         (
@@ -1578,4 +1647,534 @@ fn what_failed_under_a_name_the_plan_changed_is_not_charged() {
     };
     let unexplained = compare(c, &before, &nothing).expect("asked");
     assert_eq!(unexplained.broken.len(), 1, "{unexplained:?}");
+}
+
+/// What `change` newly breaks in a database made by `setup`.
+fn broke(setup: &str, change: &str) -> Vec<String> {
+    let mut db = file(setup);
+    let c = db.connection();
+    let before = resolution(c).expect("before");
+    c.execute_batch(change)
+        .unwrap_or_else(|e| panic!("{setup}: {change}: {e}"));
+    resolution(c)
+        .expect("after")
+        .new_since(&before, &Renamed::default())
+}
+
+/// `UPDATE OF` a name of the rowid watches the rowid, on a table and on a view,
+/// so it is not a missing column. A view's can be written and not read, and the
+/// write fires the trigger.
+#[test]
+fn a_name_of_the_rowid_in_a_list_is_not_a_missing_column() {
+    for (owner, timing) in [("t", "AFTER"), ("v", "INSTEAD OF")] {
+        for name in ["rowid", "_rowid_", "oid", "\"ROWID\""] {
+            let setup = format!(
+                "CREATE TABLE t(a); CREATE VIEW v AS SELECT a FROM t; CREATE TABLE fired(n); \
+                 INSERT INTO t VALUES (1); CREATE TRIGGER g {timing} UPDATE OF {name} ON {owner} \
+                 BEGIN INSERT INTO fired VALUES (1); END"
+            );
+            let mut db = file(&setup);
+            let c = db.connection();
+            let found = resolution(c).expect("asked");
+            assert!(
+                found.0.iter().all(|u| u.what != "update list of trigger"),
+                "{setup}: {found:?}"
+            );
+            let written = name.trim_matches('"');
+            c.execute_batch(&format!("UPDATE {owner} SET {written} = 1"))
+                .expect("written");
+            assert_eq!(count(c, "SELECT count(*) FROM fired"), 1, "{setup}");
+        }
+    }
+}
+
+/// SQLite keeps a view's trigger `UPDATE OF` a column the view no longer has,
+/// creates it so, and says nothing (#3017).
+#[test]
+fn a_view_trigger_left_watching_a_column_the_view_lost_is_a_finding() {
+    const SETUP: &str = "CREATE TABLE t(a, c); CREATE VIEW v AS SELECT a, c AS x FROM t; \
+         CREATE TRIGGER g INSTEAD OF UPDATE OF a, x ON v BEGIN SELECT 1; END";
+    // The view edited as a plan edits one: dropped and made again, with it.
+    const EDIT: &str = "DROP TRIGGER g; DROP VIEW v; CREATE VIEW v AS SELECT a, c AS y FROM t; \
+         CREATE TRIGGER g INSTEAD OF UPDATE OF a, x ON v BEGIN SELECT 1; END";
+    let lines = broke(SETUP, EDIT);
+    assert_eq!(
+        lines,
+        [
+            "the trigger `g` does not fire for all it lists after the plan: it is `UPDATE OF x` \
+          and `v` has no such column, so SQLite never fires it for that name"
+        ]
+    );
+    // What the finding stands for: the column the view has now fires nothing.
+    let mut db = file(SETUP);
+    let c = db.connection();
+    c.execute_batch(EDIT).expect("the engine takes it");
+    let error = c
+        .execute_batch("INSERT INTO t VALUES (1, 2); UPDATE v SET y = 3")
+        .expect_err("no trigger takes it")
+        .to_string();
+    assert!(error.contains("because it is a view"), "{error}");
+    // A list with nothing left in it says so too, beside the update the view
+    // then takes none of.
+    let lines = broke(
+        "CREATE TABLE t(a); CREATE VIEW v AS SELECT a FROM t",
+        "CREATE TRIGGER g INSTEAD OF UPDATE OF nope ON v BEGIN SELECT 1; END",
+    );
+    assert!(
+        lines.iter().any(|line| line.contains("`UPDATE OF nope`")),
+        "{lines:?}"
+    );
+}
+
+/// A `WITHOUT ROWID` table has no rowid: a list that names one there never
+/// fires for it.
+#[test]
+fn a_rowid_name_watched_on_a_without_rowid_table_is_a_finding() {
+    const SETUP: &str = "CREATE TABLE w(k text PRIMARY KEY) WITHOUT ROWID";
+    const CREATE: &str = "CREATE TRIGGER g AFTER UPDATE OF rowid ON w BEGIN SELECT 1; END";
+    let lines = broke(SETUP, CREATE);
+    assert!(
+        lines.iter().any(|line| line.contains("`UPDATE OF rowid`")),
+        "{lines:?}"
+    );
+    let mut db = file(&format!("{SETUP}; {CREATE}"));
+    let error = db
+        .connection()
+        .execute_batch("UPDATE w SET rowid = 1")
+        .expect_err("no rowid to write")
+        .to_string();
+    assert!(error.contains("no such column: rowid"), "{error}");
+}
+
+#[test]
+fn a_watched_name_that_is_there_and_a_trigger_with_no_list_are_not_findings() {
+    for setup in [
+        "CREATE TABLE t(a, \"b c\", d integer GENERATED ALWAYS AS (a + 1)); \
+         CREATE TRIGGER g AFTER UPDATE OF A, \"B C\", d, rowid, _rowid_, oid ON t BEGIN SELECT 1; END",
+        "CREATE TABLE t(a, [b c]); \
+         CREATE TRIGGER g BEFORE UPDATE OF 'a', `b c` ON t BEGIN SELECT 1; END",
+        "CREATE TABLE T(a); CREATE TRIGGER g AFTER UPDATE ON t BEGIN SELECT 1; END; \
+         CREATE TRIGGER h AFTER INSERT ON t BEGIN SELECT 1; END",
+        "CREATE TABLE t(a, c); CREATE VIEW v AS SELECT a, c AS x FROM t; \
+         CREATE TRIGGER g INSTEAD OF UPDATE OF X ON V BEGIN SELECT 1; END",
+        "CREATE TABLE t(a); CREATE VIEW v AS SELECT a FROM t; \
+         CREATE TRIGGER g INSTEAD OF UPDATE OF a, rowid, _rowid_, OID ON V BEGIN SELECT 1; END",
+    ] {
+        let mut db = file(setup);
+        let resolved = resolution(db.connection()).expect("asked");
+        assert!(resolved.0.is_empty(), "{setup}: {resolved:?}");
+    }
+}
+
+/// A trigger inert before the plan is a note, under the names the plan gave. It
+/// excuses no other trigger of the same table and name.
+#[test]
+fn a_trigger_inert_before_the_plan_is_not_charged_to_it() {
+    const SETUP: &str = "CREATE TABLE t(a, b); \
+         CREATE TRIGGER old AFTER UPDATE OF gone ON t BEGIN SELECT 1; END";
+    let mut db = file(SETUP);
+    let c = db.connection();
+    let before = resolution(c).expect("before");
+    assert!(
+        matches!(before.failing().as_slice(), [line] if line.contains("`old` does not resolve")),
+        "{before:?}"
+    );
+    c.execute_batch("ALTER TABLE t DROP COLUMN b; ALTER TABLE t RENAME TO t2")
+        .expect("changed");
+    let renamed = Renamed {
+        tables: vec![("t".to_owned(), "t2".to_owned())],
+        columns: Vec::new(),
+    };
+    let after = resolution(c).expect("after");
+    assert!(after.new_since(&before, &renamed).is_empty(), "{after:?}");
+    c.execute_batch("CREATE TRIGGER new AFTER UPDATE OF gone ON t2 BEGIN SELECT 1; END")
+        .expect("the engine takes it");
+    let lines = resolution(c).expect("after").new_since(&before, &renamed);
+    assert!(
+        lines.len() == 1 && lines[0].starts_with("the trigger `new` "),
+        "{lines:?}"
+    );
+}
+
+/// A view that does not resolve has no columns to read: its list is unknown,
+/// not empty and not missing, so what is found once the view is mended is not
+/// the plan's.
+#[test]
+fn the_list_of_a_trigger_on_a_broken_view_is_not_read_as_clean() {
+    let mut db = file(
+        "CREATE TABLE gone(x); CREATE VIEW v AS SELECT x FROM gone; \
+         CREATE TRIGGER g INSTEAD OF UPDATE OF nope ON v BEGIN SELECT 1; END",
+    );
+    let c = db.connection();
+    c.execute_batch("DROP TABLE gone").expect("broken");
+    let before = resolution(c).expect("before");
+    c.execute_batch("CREATE TABLE gone(x)").expect("mended");
+    let after = resolution(c).expect("after");
+    let renamed = Renamed::default();
+    assert!(
+        !after
+            .new_since(&before, &renamed)
+            .iter()
+            .any(|line| line.contains("`UPDATE OF nope`")),
+        "{after:?}"
+    );
+    assert!(
+        after
+            .not_compared(&before, &renamed)
+            .iter()
+            .any(|line| line.contains("`UPDATE OF nope`")),
+        "{after:?}"
+    );
+}
+
+/// SQLite reads U+FEFF as white space where a token starts, so a bare name
+/// after one is the column and the trigger fires for it. Quoted with the name,
+/// or at the name's end, it is part of another name.
+#[test]
+fn a_byte_order_mark_before_a_bare_name_is_no_part_of_it() {
+    const SETUP: &str = "CREATE TABLE t(a, b); CREATE VIEW v AS SELECT a, b FROM t; \
+                         CREATE TABLE log(n); INSERT INTO t VALUES(0, 0)";
+    for (owner, timing) in [("t", "AFTER"), ("v", "INSTEAD OF")] {
+        for (listed, is_the_column) in [
+            ("\u{feff}a", true),
+            ("\u{feff}\u{feff}a", true),
+            ("\"\u{feff}a\"", false),
+            ("[\u{feff}a]", false),
+            ("a\u{feff}", false),
+        ] {
+            // `b` stays listed, so a view is writable whatever `listed` names.
+            let trigger = format!(
+                "CREATE TRIGGER g {timing} UPDATE OF b, {listed} ON {owner} \
+                 BEGIN INSERT INTO log VALUES (1); END"
+            );
+            let mut db = file(&format!("{SETUP}; {trigger}"));
+            let c = db.connection();
+            // A view refuses the write that none of its triggers fires for.
+            let written = c.execute_batch(&format!("UPDATE {owner} SET a = 1"));
+            assert_eq!(
+                written.is_ok(),
+                is_the_column || owner == "t",
+                "{trigger:?}: {written:?}"
+            );
+            let fired = c.query("SELECT 1 FROM log", &[]).expect("read").len();
+            assert_eq!(fired, usize::from(is_the_column), "{trigger:?}");
+
+            let found = broke(SETUP, &trigger);
+            if is_the_column {
+                assert!(found.is_empty(), "{trigger:?}: {found:?}");
+            } else {
+                assert_eq!(found.len(), 1, "{trigger:?}: {found:?}");
+                assert!(found[0].contains("has no such column"), "{found:?}");
+            }
+        }
+    }
+}
+
+/// `table_list` walks the whole schema even for one name, so a resolution asks
+/// it once, however many tables and views have a trigger with a list. What it
+/// says of a table is found under the trigger's own spelling of the name.
+#[test]
+fn the_tables_are_listed_once_however_many_have_a_watched_trigger() {
+    let mut db = file(
+        "CREATE TABLE a(x); CREATE TABLE b(x); \
+         CREATE TABLE w(k PRIMARY KEY) WITHOUT ROWID; CREATE VIEW v AS SELECT x FROM a; \
+         CREATE TRIGGER on_a AFTER UPDATE OF x ON a BEGIN SELECT 1; END; \
+         CREATE TRIGGER on_b AFTER UPDATE OF rowid ON B BEGIN SELECT 1; END; \
+         CREATE TRIGGER on_w AFTER UPDATE OF rowid ON W BEGIN SELECT 1; END; \
+         CREATE TRIGGER on_v INSTEAD OF UPDATE OF x ON v BEGIN SELECT 1; END",
+    );
+    let asked = || TABLE_LISTS.with(std::cell::Cell::get);
+    let before = asked();
+    let found = resolution(db.connection()).expect("asked");
+    assert_eq!(asked() - before, 1);
+    let failing = found.failing();
+    assert_eq!(failing.len(), 1, "{failing:?}");
+    assert!(failing[0].contains("`on_w`"), "{failing:?}");
+}
+
+/// A view that does not resolve makes unknown the names its triggers listed
+/// then, and no other: a name the plan adds while it mends the view is the
+/// plan's.
+#[test]
+fn only_the_names_listed_while_the_view_was_broken_are_unknown() {
+    const BROKEN: &str = "CREATE TABLE gone(a); CREATE VIEW v AS SELECT * FROM gone; \
+         CREATE TRIGGER g INSTEAD OF UPDATE OF a ON v BEGIN SELECT 1; END; DROP TABLE gone";
+    let trigger = |name: &str, list: &str| {
+        format!("CREATE TRIGGER {name} INSTEAD OF UPDATE OF {list} ON v BEGIN SELECT 1; END")
+    };
+    // (the plan, the names it is refused for, the names it could not compare),
+    // each as `trigger: name`.
+    for (change, new, unknown) in [
+        (
+            format!(
+                "CREATE TABLE gone(a); DROP TRIGGER g; {}",
+                trigger("g", "a, typo")
+            ),
+            &["g: typo"][..],
+            &[][..],
+        ),
+        // Negative: the list unchanged, and all of it there.
+        ("CREATE TABLE gone(a)".to_owned(), &[], &[]),
+        // A name listed then and missing now was not seen to be there: it is
+        // not the plan's, and is said apart (DEC-3093.10).
+        ("CREATE TABLE gone(b)".to_owned(), &[], &["g: a"]),
+        // That name alone, however it is spelled now.
+        (
+            format!(
+                "CREATE TABLE gone(b); DROP TRIGGER g; {}",
+                trigger("g", "A, typo")
+            ),
+            &["g: typo"],
+            &["g: A"],
+        ),
+        // And for that trigger alone.
+        (
+            format!("CREATE TABLE gone(b); {}", trigger("h", "a")),
+            &["h: a"],
+            &["g: a"],
+        ),
+    ] {
+        let mut db = file(BROKEN);
+        let c = db.connection();
+        let before = resolution(c).expect("before");
+        c.execute_batch(&change).expect("changed");
+        let after = resolution(c).expect("after");
+        let renamed = Renamed::default();
+        let lists = |lines: Vec<String>| -> Vec<String> {
+            let mut found: Vec<String> = lines
+                .iter()
+                .filter(|line| line.contains("`UPDATE OF "))
+                .map(|line| {
+                    let name = line.split('`').nth(1).expect("the trigger");
+                    let column = line.split("`UPDATE OF ").nth(1).expect("the list");
+                    format!("{name}: {}", column.split('`').next().expect("the name"))
+                })
+                .collect();
+            found.sort();
+            found
+        };
+        assert_eq!(
+            lists(after.new_since(&before, &renamed)),
+            new,
+            "{change}: {after:?}"
+        );
+        assert_eq!(
+            lists(after.not_compared(&before, &renamed)),
+            unknown,
+            "{change}: {after:?}"
+        );
+    }
+}
+
+/// An unknown from before a plan excuses what it is about and what lies under
+/// it, a trigger's whole list or one name of it, and an earlier failure is the
+/// same finding only about exactly the same things. Both under the names the
+/// plan gave, without ASCII case.
+#[test]
+fn an_earlier_finding_is_found_by_everything_it_is_about() {
+    let said = |about: &[About], detail: Detail| Unresolved {
+        what: "update list of trigger",
+        name: "g".to_owned(),
+        about: about.to_vec(),
+        detail,
+    };
+    let table = |name: &str| About::Table(name.to_owned());
+    let trigger = |name: &str| About::Trigger(name.to_owned());
+    let column = |name: &str| About::Column("P2".to_owned(), name.to_owned());
+    let failed = || Detail::Failed("no".to_owned());
+    let renamed = Renamed {
+        tables: vec![("p".to_owned(), "p2".to_owned())],
+        columns: Vec::new(),
+    };
+    let whole = [table("p"), trigger("g")];
+    let one = [
+        table("p"),
+        trigger("g"),
+        About::Column("p".to_owned(), "X".to_owned()),
+    ];
+    // (before, what it answered, after, new lines, lines not compared)
+    for (was, answer, now, new, apart) in [
+        // An unread list excuses every name of that trigger, and no other's.
+        (
+            &whole[..],
+            Detail::Unknown,
+            [table("P2"), trigger("G"), column("y")],
+            0,
+            1,
+        ),
+        (
+            &whole[..],
+            Detail::Unknown,
+            [table("p2"), trigger("h"), column("y")],
+            1,
+            0,
+        ),
+        // One name's unknown excuses that name, and no other.
+        (
+            &one[..],
+            Detail::Unknown,
+            [table("p2"), trigger("g"), column("x")],
+            0,
+            1,
+        ),
+        (
+            &one[..],
+            Detail::Unknown,
+            [table("p2"), trigger("g"), column("y")],
+            1,
+            0,
+        ),
+        // A failure is not found by the first parts of another.
+        (
+            &whole[..],
+            failed(),
+            [table("p2"), trigger("g"), column("x")],
+            1,
+            0,
+        ),
+        (
+            &one[..],
+            failed(),
+            [table("p2"), trigger("g"), column("x")],
+            0,
+            0,
+        ),
+    ] {
+        let before = Resolution(vec![said(was, answer)]);
+        let after = Resolution(vec![said(&now, failed())]);
+        let found = (
+            after.new_since(&before, &renamed).len(),
+            after.not_compared(&before, &renamed).len(),
+        );
+        assert_eq!(found, (new, apart), "{before:?} {after:?}");
+    }
+    // An unknown about a thing stands whatever else was said of it.
+    for answers in [[failed(), Detail::Unknown], [Detail::Unknown, failed()]] {
+        let before = Resolution(answers.map(|detail| said(&whole, detail)).to_vec());
+        let after = Resolution(vec![said(&[table("p2"), trigger("g")], failed())]);
+        assert_eq!(after.not_compared(&before, &renamed).len(), 1, "{before:?}");
+        assert!(after.new_since(&before, &renamed).is_empty(), "{before:?}");
+    }
+    // Nothing shorter than an unknown lies under it.
+    let before = Resolution(vec![said(&one, Detail::Unknown)]);
+    let after = Resolution(vec![said(&[table("p2"), trigger("g")], failed())]);
+    assert_eq!(after.new_since(&before, &renamed).len(), 1);
+    // Of two answers about the same things the first is the earlier one.
+    let before = Resolution(vec![
+        said(&whole, Detail::Rows(1)),
+        said(&whole, Detail::Rows(5)),
+    ]);
+    let after = Resolution(vec![said(&[table("p2"), trigger("g")], Detail::Rows(3))]);
+    let new = after.new_since(&before, &renamed);
+    assert!(new[0].starts_with("2 more row(s)"), "{new:?}");
+}
+
+/// The findings from before a plan are keyed once and looked up: each of their
+/// parts is named after the plan one time, however many findings are compared.
+#[test]
+fn the_findings_before_a_plan_are_keyed_once_however_many_are_compared() {
+    let list: Vec<String> = (0..200).map(|i| format!("x{i}")).collect();
+    let list = list.join(", ");
+    // A list that stays as it was, and one that could not be read then.
+    for (setup, change, apart) in [
+        (
+            format!(
+                "CREATE TABLE t(a); CREATE VIEW v AS SELECT a FROM t; \
+                 CREATE TRIGGER g INSTEAD OF UPDATE OF a, {list} ON v BEGIN SELECT 1; END"
+            ),
+            "CREATE TABLE other(a)",
+            0,
+        ),
+        (
+            format!(
+                "CREATE TABLE gone(a); CREATE VIEW v AS SELECT * FROM gone; \
+                 CREATE TRIGGER g INSTEAD OF UPDATE OF a, {list} ON v BEGIN SELECT 1; END; \
+                 DROP TABLE gone"
+            ),
+            "CREATE TABLE gone(a)",
+            200,
+        ),
+    ] {
+        let mut db = file(&setup);
+        let c = db.connection();
+        let before = resolution(c).expect("before");
+        c.execute_batch(change).expect("changed");
+        let after = resolution(c).expect("after");
+        let parts: usize = before.0.iter().map(|item| item.about.len()).sum();
+        let named = || super::RENAMED_PARTS.with(std::cell::Cell::get);
+        let renamed = Renamed::default();
+
+        let start = named();
+        assert!(after.new_since(&before, &renamed).is_empty());
+        assert_eq!(named() - start, parts, "{change}");
+        let start = named();
+        assert_eq!(after.not_compared(&before, &renamed).len(), apart);
+        assert_eq!(named() - start, parts, "{change}");
+    }
+
+    // A foreign key's finding is about every column on both sides. Only fronts
+    // as long as an unknown of its kind are looked up: none where there is no
+    // unknown, and one part where another table's keys went unchecked.
+    let columns: Vec<String> = (0..32).map(|i| format!("c{i}")).collect();
+    let (list, ones) = (columns.join(", "), vec!["1"; 32].join(", "));
+    let looked = || super::FRONT_PARTS.with(std::cell::Cell::get);
+    for (unchecked, new_since, not_compared) in [
+        ("", 0, 0),
+        // The unchecked table's own unknown is asked about too, there.
+        (
+            "CREATE TABLE e(x); CREATE TABLE d(y REFERENCES e(x));",
+            1,
+            2,
+        ),
+    ] {
+        let mut db = file(&format!(
+            "{unchecked} CREATE TABLE p({list}, PRIMARY KEY ({list})); \
+             CREATE TABLE c({list}, FOREIGN KEY ({list}) REFERENCES p({list})); \
+             PRAGMA foreign_keys = OFF; INSERT INTO c VALUES ({ones}); PRAGMA foreign_keys = ON"
+        ));
+        let before = resolution(db.connection()).expect("before");
+        assert!(
+            before.0.iter().any(|item| item.about.len() == 66),
+            "{before:?}"
+        );
+        let renamed = Renamed::default();
+        let start = looked();
+        assert!(before.new_since(&before, &renamed).is_empty());
+        assert_eq!(looked() - start, new_since, "{unchecked}");
+        let start = looked();
+        assert!(before.not_compared(&before, &renamed).is_empty());
+        assert_eq!(looked() - start, not_compared, "{unchecked}");
+    }
+}
+
+/// One kind can hold unknowns of two lengths, a trigger whose list was not read
+/// and one name of another's: both are looked up.
+#[test]
+fn unknowns_of_two_lengths_of_one_kind_both_excuse() {
+    let said = |trigger: &str, column: Option<&str>, detail: Detail| {
+        let mut about = vec![
+            About::Table("v".to_owned()),
+            About::Trigger(trigger.to_owned()),
+        ];
+        about.extend(column.map(|c| About::Column("v".to_owned(), c.to_owned())));
+        Unresolved {
+            what: "update list of trigger",
+            name: trigger.to_owned(),
+            about,
+            detail,
+        }
+    };
+    let failed = || Detail::Failed("no".to_owned());
+    let before = Resolution(vec![
+        said("g", None, Detail::Unknown),
+        said("h", Some("x"), Detail::Unknown),
+    ]);
+    let after = Resolution(vec![
+        said("g", Some("y"), failed()),
+        said("h", Some("x"), failed()),
+        said("h", Some("y"), failed()),
+    ]);
+    let renamed = Renamed::default();
+    assert_eq!(after.new_since(&before, &renamed).len(), 1);
+    assert_eq!(after.not_compared(&before, &renamed).len(), 2);
 }

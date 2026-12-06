@@ -4057,3 +4057,50 @@ fn a_requoted_string_is_refused_until_the_view_declares_what_the_engine_stores()
     let (plan, _) = planned(&p, "requoted.plan.json", &[]);
     applies_and_settles(&p, &plan, "rename");
 }
+
+/// A plan that a rehearsal refuses, in the words it said.
+fn refused_by_rehearsal(p: &SqliteProject) -> String {
+    let plan = p.dir.join("rehearsed.plan.json");
+    let out = p.pbps(&["plan", "--db", p.db_str(), "--out", plan.to_str().unwrap()]);
+    let said = format!("{}{}", stdout(&out), stderr(&out));
+    assert_eq!(code(&out), 2, "{said}");
+    assert!(!plan.exists(), "a refused plan is not written:\n{said}");
+    said
+}
+
+/// A view with a trigger `UPDATE OF` two of its columns and one `OF` the rowid,
+/// which a view has for a write alone.
+const WATCHED_VIEW: &str = "\
+CREATE TABLE t (a integer, c integer);
+CREATE VIEW v AS SELECT a, c AS x FROM t;
+CREATE TRIGGER g INSTEAD OF UPDATE OF a, x ON v BEGIN SELECT 1; END;
+CREATE TRIGGER r INSTEAD OF UPDATE OF rowid ON v BEGIN SELECT 1; END;
+";
+
+/// SQLite keeps a view's trigger `UPDATE OF` a column the view has lost, so the
+/// plan applied and the trigger stopped firing. The rehearsal refuses it (#3017).
+#[test]
+fn a_view_edit_that_leaves_a_trigger_watching_a_lost_column_is_refused() {
+    let p = adopted("view-watched", WATCHED_VIEW);
+    // Negative: a trigger `OF rowid` on a view is a working one, in a plan that
+    // restates it too.
+    edit_schema(
+        &p,
+        "main.v.view.yml",
+        "SELECT a, c AS x",
+        "SELECT a, c + 0 AS x",
+    );
+    let (kept, _) = planned(&p, "kept.plan.json", &[]);
+    applies_and_settles(&p, &kept, "");
+
+    edit_schema(&p, "main.v.view.yml", "AS x", "AS y");
+    let before = schema_text(&p.db);
+    let said = refused_by_rehearsal(&p);
+    assert!(
+        said.contains("the trigger `g` does not fire for all it lists after the plan")
+            && said.contains("it is `UPDATE OF x` and `v` has no such column"),
+        "{said}"
+    );
+    assert!(!said.contains("the trigger `r`"), "{said}");
+    assert_eq!(schema_text(&p.db), before);
+}

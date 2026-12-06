@@ -3,7 +3,7 @@
 
 use super::super::{
     Conflict, Constraint, Deferral, Kind, Marked, Marker, Place, Reaction, TableText, Target,
-    Timing, index, table, trigger_head, view,
+    Timing, index, qualifies, table, trigger_head, view,
 };
 use super::facts::stored;
 use crate::tests::Fresh;
@@ -651,6 +651,26 @@ fn a_temporary_view_is_refused_as_one_and_not_as_a_missing_word() {
             .unwrap_err()
             .what()
             .contains("temporary view")
+    );
+}
+
+/// U+FEFF where a token starts is white space to the engine, and every reader
+/// of this tokenizer takes it so. Inside a name it is part of the name.
+#[test]
+fn a_byte_order_mark_is_space_only_where_a_token_starts() {
+    let mut fresh = Fresh::memory();
+    let sql = "CREATE TABLE t(\u{feff}a, b\u{feff}, \"\u{feff}c\", \
+               CHECK (\u{feff}t.\u{feff}a > 0))";
+    fresh.connection().execute_batch(sql).expect("the engine");
+    let read = t(sql);
+    let found = read.columns;
+    assert_eq!(found, ["a", "b\u{feff}", "\u{feff}c"]);
+    assert!(qualifies("\u{feff}t.a > 0", "t"));
+    assert!(!qualifies("t\u{feff}.a > 0", "t"));
+    let head = trigger_head("\u{feff}AFTER UPDATE OF \u{feff}a, b\u{feff} \u{feff}ON t");
+    assert_eq!(
+        head.map(|head| head.update_of),
+        Some(names(&["a", "b\u{feff}"]))
     );
 }
 
