@@ -292,14 +292,16 @@ pub fn check_use(
 /// `sealed` names has run: the same package, at the version the update leaves.
 /// What the object does is then the update's to change, so a pin of it is no
 /// longer compared by its digest or by the package's version (DEC-2447.15).
-pub fn read_after_update(
+/// `changes` is asked for, and searched, only once the versions differ.
+pub fn read_after_update<'a>(
     sealed: Option<&TypeProvider>,
     now: Option<&TypeProvider>,
-    changes: &ChangeSet,
+    changes: impl FnOnce() -> &'a ChangeSet,
 ) -> bool {
     sealed.zip(now).is_some_and(|(sealed, now)| {
         sealed.extension == now.extension
-            && updated_to(changes, &sealed.extension, &sealed.version) == Some(&now.version)
+            && sealed.version != now.version
+            && updated_to(changes(), &sealed.extension, &sealed.version) == Some(&now.version)
     })
 }
 
@@ -427,6 +429,10 @@ pub(crate) trait PinKind {
     fn used(used: &Self::Use) -> &Self::Wanted;
     /// The objects the changes of a plan name, which a sealed plan must carry a pin for.
     fn named_by(changes: &ChangeSet) -> BTreeSet<Self::Wanted>;
+    /// [`Self::named_by`] with what holds each, for a kind whose refusal names one holder.
+    fn adding(_changes: &ChangeSet) -> Vec<Self::Use> {
+        Vec::new()
+    }
     async fn read(conn: &mut Conn, within: Within, wanted: &[Self::Wanted]) -> Vec<Self::Read>;
     fn present(read: &Self::Read) -> Option<&Self::Item>;
     fn is_absent(read: &Self::Read) -> bool;
@@ -471,7 +477,9 @@ pub(crate) async fn seal_kind<K: PinKind>(
     schemas: &[&Schema],
     changes: Option<&ChangeSet>,
 ) -> Result<Vec<ProviderPin>, DbError> {
-    let uses = K::uses(schemas);
+    // What the plan adds comes first: a refusal is about it, and a standing use may stay.
+    let mut uses = changes.map(K::adding).unwrap_or_default();
+    uses.extend(K::uses(schemas));
     let wanted: Vec<K::Wanted> = uses
         .iter()
         .map(|u| K::used(u).clone())
@@ -503,7 +511,10 @@ pub(crate) async fn seal_kind<K: PinKind>(
             check_use(schemas, changes, extension, version, &name, K::NOUN)
                 .map_err(|why| failed(K::held_by(&uses, one, why)))?;
             items.push(item);
-            pins.extend(K::pins(conn, item).await?);
+            // A review keeps no pin, and what a pin holds can be a database-wide question.
+            if changes.is_some() {
+                pins.extend(K::pins(conn, item).await?);
+            }
         } else {
             let why = K::refusal(read, one).expect("a non-present object refuses");
             return Err(failed(K::held_by(&uses, one, why)));
@@ -557,7 +568,7 @@ pub(crate) async fn seal_kind<K: PinKind>(
 /// the package has run the object does what the update made it do.
 pub(crate) fn same_after(sealed: &ProviderPin, now: &ProviderPin, changes: &ChangeSet) -> bool {
     let mut now = now.clone();
-    if read_after_update(sealed.provider.as_ref(), now.provider.as_ref(), changes) {
+    if read_after_update(sealed.provider.as_ref(), now.provider.as_ref(), || changes) {
         now.digest.clone_from(&sealed.digest);
         if let (Some(now), Some(sealed)) = (&mut now.provider, &sealed.provider) {
             now.version.clone_from(&sealed.version);
@@ -975,7 +986,7 @@ mod tests {
         };
         let sealed = provider("alpha", "1.0");
         let after = |now: &TypeProvider, changes: &ChangeSet| {
-            read_after_update(Some(&sealed), Some(now), changes)
+            read_after_update(Some(&sealed), Some(now), || changes)
         };
         assert!(after(&provider("alpha", "1.1"), &update("alpha")));
         assert!(!after(&provider("alpha", "1.0"), &update("alpha")));
@@ -983,7 +994,21 @@ mod tests {
         assert!(!after(&provider("beta", "1.1"), &update("alpha")));
         assert!(!after(&provider("alpha", "1.1"), &update("beta")));
         assert!(!after(&provider("alpha", "1.1"), &ChangeSet::default()));
-        assert!(!read_after_update(Some(&sealed), None, &update("alpha")));
+        assert!(!read_after_update(Some(&sealed), None, || unreachable!()));
+        // At the sealed version no change is looked at; at another one they are.
+        let asked = std::cell::Cell::new(0);
+        let changes = update("alpha");
+        let counted = |version: &str| {
+            let now = provider("alpha", version);
+            read_after_update(Some(&sealed), Some(&now), || {
+                asked.set(asked.get() + 1);
+                &changes
+            })
+        };
+        assert!(!counted("1.0"));
+        assert_eq!(asked.get(), 0);
+        assert!(counted("1.1"));
+        assert_eq!(asked.get(), 1);
 
         let changed = |name: &str, to: &str| pbps_model::ExtensionChangePin {
             uid: "e_aaaaaa".parse().unwrap(),

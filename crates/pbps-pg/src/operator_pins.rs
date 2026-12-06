@@ -69,7 +69,7 @@ pub(crate) fn uses(schemas: &[&Schema]) -> Vec<Use> {
 /// The operators the changes of a plan name, which a sealed plan must carry a pin for.
 // Only these two changes carry an exclusion, or a table with exclusions.
 #[allow(clippy::wildcard_enum_match_arm)]
-fn named_by(changes: &ChangeSet) -> BTreeSet<Wanted> {
+fn named_by(changes: &ChangeSet) -> Vec<Use> {
     let mut out = Vec::new();
     for planned in &changes.changes {
         match &planned.change {
@@ -97,7 +97,7 @@ fn named_by(changes: &ChangeSet) -> BTreeSet<Wanted> {
             _ => {}
         }
     }
-    out.into_iter().map(|u| u.wanted).collect()
+    out
 }
 
 /// A refusal about an operator, with the first constraint that names it.
@@ -126,6 +126,9 @@ impl PinKind for OperatorPins {
         &used.wanted
     }
     fn named_by(changes: &ChangeSet) -> BTreeSet<Wanted> {
+        named_by(changes).into_iter().map(|u| u.wanted).collect()
+    }
+    fn adding(changes: &ChangeSet) -> Vec<Use> {
         named_by(changes)
     }
     async fn read(conn: &mut Conn, within: Within, wanted: &[Wanted]) -> Vec<OperatorRead> {
@@ -321,7 +324,7 @@ mod tests {
             changes: vec![pbps_model::PlannedChange::new(c)],
         };
         let named = |c| {
-            named_by(&planned(c))
+            OperatorPins::named_by(&planned(c))
                 .into_iter()
                 .map(|w| format!("{}.{}", w.schema, w.symbol))
                 .collect::<Vec<_>>()
@@ -444,6 +447,84 @@ mod tests {
         // With none used, the oldest is what is held.
         assert!(judged(&sealed(&[]), read("1.1", &[1, 9], "b"), &update));
         assert!(!judged(&sealed(&[]), read("1.1", &[2, 3], "b"), &update));
+    }
+
+    /// The review before a plan keeps no pin, so it asks about no constraint: a role that
+    /// may not read `pg_constraint` passes the review and not the seal. Revoking that read
+    /// in a database of the test's own stands in for watching the statements.
+    #[tokio::test]
+    #[ignore = "needs a live PostgreSQL; PBPS_TEST_PG_DB"]
+    async fn only_a_seal_asks_which_overloads_a_constraint_uses() {
+        let base = std::env::var("PBPS_TEST_PG_DB").expect("live PostgreSQL fixture setting");
+        let open = async |settings: &str| {
+            pbps_db::Conn::connect(pbps_db::Driver::Postgres, settings)
+                .await
+                .unwrap()
+        };
+        let mut admin = open(&base).await;
+        let name = format!(
+            "pbps_ext2447_seal_{}",
+            crate::catalog::probe_token().replace('-', "_")
+        );
+        admin
+            .execute(&format!("CREATE DATABASE {name} TEMPLATE template0"))
+            .await
+            .unwrap();
+        admin
+            .execute(&format!("CREATE ROLE {name} LOGIN PASSWORD 'priv'"))
+            .await
+            .unwrap();
+        let mut owner = open(&format!("{base} dbname={name}")).await;
+        for sql in [
+            "CREATE SCHEMA ext".to_owned(),
+            "CREATE EXTENSION pg_trgm SCHEMA ext VERSION '1.6'".to_owned(),
+            format!("GRANT USAGE ON SCHEMA ext TO {name}"),
+            "REVOKE SELECT ON pg_catalog.pg_constraint FROM PUBLIC".to_owned(),
+        ] {
+            owner.execute(&sql).await.unwrap();
+        }
+        let words: Vec<_> = base
+            .split_whitespace()
+            .filter(|w| !w.starts_with("user=") && !w.starts_with("password="))
+            .collect();
+        let settings = format!(
+            "{} user={name} password=priv dbname={name}",
+            words.join(" ")
+        );
+        let mut reader = open(&settings).await;
+
+        let mut table = Table::default();
+        table
+            .exclude
+            .insert("no_dup".into(), exclusion(&[Some("ext")]));
+        let mut desired = Schema::default();
+        desired.tables.insert("app.docs".parse().unwrap(), table);
+        desired.extensions.insert(
+            "pg_trgm".into(),
+            pbps_model::Extension {
+                schema: "ext".into(),
+                version: "1.6".into(),
+            },
+        );
+        let none = ChangeSet::default();
+        crate::class_pins::review(&mut reader, &[&desired])
+            .await
+            .unwrap();
+        let refused = crate::class_pins::seal(&mut reader, &[&desired], &none)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("pg_constraint"), "{refused}");
+        let sealed = crate::class_pins::seal(&mut owner, &[&desired], &none).await;
+        assert_eq!(sealed.unwrap().len(), 1);
+
+        drop((reader, owner));
+        for sql in [
+            format!("DROP DATABASE {name} WITH (FORCE)"),
+            format!("DROP ROLE {name}"),
+        ] {
+            admin.execute(&sql).await.unwrap();
+        }
     }
 
     /// A placeholder is proved only by an operator of that schema and symbol among the

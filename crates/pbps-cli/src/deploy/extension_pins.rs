@@ -430,23 +430,28 @@ pub(crate) async fn extension_drop_pins(
     }
     let all = pbps_pg::extension_provider::providers(conn).await?;
     let mut facts = pbps_pg::extension_provider::drop_facts(conn, &all).await?;
-    let mut pins = Vec::new();
-    for (uid, name, definition) in drops {
-        let manifest = all.get(name.raw()).filter(|m| m.definition == *definition);
-        let manifest = manifest.ok_or_else(|| {
-            anyhow::anyhow!(
-                "extension `{}` is not installed as the plan assumed, so the plan cannot pin its drop",
-                name.shown()
-            )
-        })?;
-        pins.push(pbps_model::ExtensionDropPin {
-            uid: uid.clone(),
-            name: name.clone(),
-            definition: definition.clone(),
-            manifest: manifest.clone(),
-            routines: member_oids(conn, name).await?,
-            outside: facts.remove(name.raw()).unwrap_or_default().outside,
-        });
+    let mut pins = drops
+        .into_iter()
+        .map(|(uid, name, definition)| {
+            let manifest = all.get(name.raw()).filter(|m| m.definition == *definition);
+            let manifest = manifest.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "extension `{}` is not installed as the plan assumed, so the plan cannot pin its drop",
+                    name.shown()
+                )
+            })?;
+            Ok(pbps_model::ExtensionDropPin {
+                uid: uid.clone(),
+                name: name.clone(),
+                definition: definition.clone(),
+                manifest: manifest.clone(),
+                routines: BTreeSet::new(),
+                outside: facts.remove(name.raw()).unwrap_or_default().outside,
+            })
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    for pin in &mut pins {
+        pin.routines = member_oids(conn, &pin.name).await?;
     }
     Ok(pins)
 }

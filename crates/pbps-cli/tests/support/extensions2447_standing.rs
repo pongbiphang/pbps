@@ -878,6 +878,50 @@ fn beside_a_routine_an_update_takes_over(pg: Pg) {
     });
 }
 
+/// A package operator is named by a standing exclusion and by one the plan adds,
+/// beside the package's update. The plan is refused for the added one, and the
+/// refusal names it, not the constraint that may stay; with none standing it
+/// names the added one all the same. PostgreSQL 18 only, as the others.
+#[test]
+#[ignore]
+fn an_update_refused_for_an_added_exclusion_names_it() {
+    Pg::Current.run(|server: &str, slug: &str| {
+        const TABLE: &str = "CREATE TABLE app.docs (id integer PRIMARY KEY, b inet";
+        const STANDING: &str = ", CONSTRAINT docs_b EXCLUDE USING gist \
+             (b pg_catalog.inet_ops WITH OPERATOR(ext.===))";
+        for (case, standing) in [("beside", STANDING), ("alone", "")] {
+            let f = adopted(
+                server,
+                &format!("standing2447-named-{case}-{slug}"),
+                OVERLOADED,
+                &format!("{TABLE}{standing})"),
+            );
+            let path = f.d.dir.join("schema/app.docs.yml");
+            let mut declared = std::fs::read_to_string(&path)
+                .unwrap()
+                .trim_end()
+                .to_owned();
+            if !declared.contains("exclude:") {
+                declared.push_str("\nexclude:");
+            }
+            let added = "\n  docs_c:\n    method: gist\n    keys:\n      \
+                 - {column: b, opclass: pg_catalog.inet_ops, operator: \"ext.===\"}\n";
+            std::fs::write(&path, declared + added).unwrap();
+            succeeds(f.d.run(&["plan"]));
+            declare(&f, OVERLOADED.name, "ext", OVERLOADED.to);
+            let out = f.plan(&[]);
+            assert_ne!(code(&out), 0, "{}", said(&out));
+            let said = said(&out);
+            assert!(
+                said.contains("update the package in a plan of its own first")
+                    && said.contains("docs_c")
+                    && !said.contains("docs_b"),
+                "{case}: {said}"
+            );
+        }
+    });
+}
+
 on_both_servers! {
     a_package_in_a_schema_named_by_a_keyword_is_updated_beside_its_standing_column => beside_a_column_in_a_keyword_schema,
     a_package_is_updated_beside_a_standing_index_on_its_class => beside_an_index,

@@ -525,8 +525,7 @@ fn releasing<'a>(
     })
 }
 
-/// [`Released`] for this plan, over the routines it pinned and the ones `now`
-/// holds. A failed read is an error, never "nothing was released".
+/// [`Released`] for this plan, over the routines it pinned. A failed read is an error, never "nothing was released".
 ///
 /// Only the routines pinned against replacement (DEC-319.1) are released by an
 /// update. The reviewed ones (DEC-2181.2) stay held to what was reviewed: no
@@ -550,9 +549,6 @@ async fn released<D: crate::engine::ApplySession>(
             .filter(|oid| !installed.contains_key(oid))
             .copied()
             .collect();
-    }
-    if releasing.updates.is_empty() {
-        return Ok(released);
     }
     for change in &releasing.updates {
         let asked = pinned_members(change, pinned);

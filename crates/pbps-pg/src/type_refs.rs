@@ -571,7 +571,7 @@ fn note_moves(pins: &mut [TypePin], changes: &ChangeSet) {
 /// update made it do (DEC-2447.15).
 fn same_pin(sealed: &TypePin, now: &TypePin, changes: &ChangeSet) -> bool {
     let mut now = now.clone();
-    if provider::read_after_update(sealed.provider.as_ref(), now.provider.as_ref(), changes) {
+    if provider::read_after_update(sealed.provider.as_ref(), now.provider.as_ref(), || changes) {
         now.digest.clone_from(&sealed.digest);
         if let (Some(now), Some(sealed)) = (&mut now.provider, &sealed.provider) {
             now.version.clone_from(&sealed.version);

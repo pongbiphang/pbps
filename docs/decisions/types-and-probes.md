@@ -6352,8 +6352,8 @@ when none is used. Read again, the symbol must still have that OID among its
 overloads, and every overload must still be one package's: an overload nothing
 uses may be dropped or added. Holding the oldest overload alone refused a valid
 update that dropped it (measured on 16.15 and 18.6). Which overloads are used is
-asked when the plan is sealed and by no read an apply repeats: that query grows
-with the database's constraints, and a pin read again is compared by the
+asked when the plan is sealed, not by the review before it nor by any read an
+apply repeats: that query grows with the database's constraints, and a pin read again is compared by the
 overloads alone. A class or operator read again must also still be one a plan would admit,
 since its pin holds less than admission asks: an update script can take one
 overload of an operator, or a class's family, out of the package and leave the
