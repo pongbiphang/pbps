@@ -69,7 +69,7 @@ pub(crate) fn token_now() -> u64 {
 
 /// Runs `hook` once, with the name just judged free, inside the next name
 /// choice of this thread. Production builds carry no such hook.
-pub(crate) fn on_name_judged_free(hook: impl FnOnce(&Path) + 'static) {
+fn on_name_judged_free(hook: impl FnOnce(&Path) + 'static) {
     AFTER_NAME_FREE.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
 }
 
@@ -1264,7 +1264,7 @@ fn claim_as_writer_b(dest: &Path, bytes: &str) -> PathBuf {
     let tmp =
         crate::ids_cmd::unused_sibling(dest, "tmp", "", &mut BTreeSet::new(), PathKey::default())
             .unwrap();
-    crate::ids_cmd::create_exclusive(&tmp, bytes, None).unwrap();
+    crate::ids_cmd::create_exclusive(&tmp, bytes).unwrap();
     set_token(0);
     tmp
 }
@@ -3002,38 +3002,4 @@ fn a_component_outside_the_project_that_cannot_be_inspected_is_an_error() {
     let error = link_refusal(&gone, &project.root.join("l/ids"));
     assert!(error.contains("cannot inspect"), "{error}");
     assert!(error.contains("gone"), "{error}");
-}
-
-/// The mode of a file, the permission bits only.
-#[cfg(unix)]
-fn mode_of(path: &Path) -> u32 {
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
-}
-
-/// A staged file stands in for a file its owner may have closed to everyone
-/// else, so it must not be open to them from the moment it exists, not only
-/// once the exact mode is set.
-#[cfg(unix)]
-#[test]
-fn a_file_is_born_within_the_owner_bits_of_the_mode_it_stands_in_for() {
-    use std::os::unix::fs::PermissionsExt as _;
-    let dir = project("born").root().join("schema");
-    for (bits, born_with) in [(0o600, 0o600), (0o640, 0o600), (0o755, 0o700)] {
-        let path = dir.join(format!("born-{bits:o}"));
-        let mode = std::fs::Permissions::from_mode(bits);
-        crate::ids_cmd::create_exclusive(&path, "x", Some(&mode)).unwrap();
-        // The umask may only take bits away.
-        assert_eq!(
-            mode_of(&path) & !born_with,
-            0,
-            "{bits:o}: born wider than the owner bits"
-        );
-        assert_ne!(mode_of(&path) & 0o400, 0, "{bits:o}");
-    }
-    // Negative: with no mode given the file is made as any other is.
-    let (plain, given) = (dir.join("plain"), dir.join("given"));
-    std::fs::write(&plain, "x").unwrap();
-    crate::ids_cmd::create_exclusive(&given, "x", None).unwrap();
-    assert_eq!(mode_of(&given), mode_of(&plain));
 }
