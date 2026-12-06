@@ -822,6 +822,14 @@ fn a_view_trigger_whose_head_is_not_read_asks_no_write_on_a_guess() {
         .expect("the engine still has the trigger");
     let found = resolution(c).expect("asked");
     assert!(found.failing().is_empty(), "{:?}", found.failing());
+    // The writes the trigger may fire for are unknown: neither failing nor passed.
+    assert!(
+        found
+            .0
+            .iter()
+            .any(|item| item.what == "write" && item.detail == Detail::Unknown),
+        "{found:?}"
+    );
     // It is unknown as a trigger, whatever write it is for.
     assert!(
         found.0.iter().any(|item| item.what == "trigger"
@@ -2836,14 +2844,17 @@ fn a_write_to_a_view_with_no_trigger_is_refused_in_the_words_the_probe_reads() {
         "UPDATE main.v SET a = a",
     ] {
         let error = db.connection().prepares(sql).expect_err("refused");
-        assert!(super::refused_as_view(&error), "{sql}: {error}");
+        assert!(super::refused_as_view(&error, "v"), "{sql}: {error}");
+        // Negative: the words name the view they refuse, so they are not the
+        // refusal of another relation.
+        assert!(!super::refused_as_view(&error, "t"), "{sql}: {error}");
     }
     // Negative: a write that fails for another reason is not that.
     let error = db
         .connection()
         .prepares("DELETE FROM main.nowhere")
         .expect_err("no table");
-    assert!(!super::refused_as_view(&error), "{error}");
+    assert!(!super::refused_as_view(&error, "v"), "{error}");
     assert!(resolution(db.connection()).expect("asked").is_empty());
 }
 
@@ -3516,4 +3527,147 @@ fn a_write_that_never_compiled_is_not_new_because_a_trigger_made_it_asked() {
         .expect("after")
         .new_since(&before, &Renamed::default());
     assert!(new.is_empty(), "{new:?}");
+}
+
+/// Round 3 F1. A trigger on a TABLE whose body writes a read-only view makes the
+/// table's own write fail with the words of a refusal as a view. Those words
+/// are not the refusal of the table, and the plan that adds the trigger breaks
+/// every application write of it.
+#[test]
+fn a_new_trigger_on_a_table_that_writes_a_read_only_view_is_the_plans_break() {
+    let setup = format!("{TWO}CREATE VIEW v AS SELECT n FROM h");
+    let change = "CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO v VALUES (1); END";
+    let (new, not_compared) = asked(&setup, change);
+    names_one(&new, "g", "t", "cannot modify v because it is a view");
+    assert!(not_compared.is_empty(), "{not_compared:?}");
+    // The words name the view the trigger writes, and not the table.
+    let mut db = file(&setup);
+    db.connection().execute_batch(change).expect("the plan");
+    let error = db
+        .connection()
+        .prepares("INSERT INTO main.t DEFAULT VALUES")
+        .expect_err("the write fails now");
+    assert!(super::refused_as_view(&error, "v"), "{error}");
+    assert!(!super::refused_as_view(&error, "t"), "{error}");
+    // On a connection that may not write, the write is told as the write.
+    let lines = asked_read_only(&setup, change);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].starts_with("an insert into `t` does not compile")
+            && lines[0].contains("cannot modify v because it is a view"),
+        "{lines:?}"
+    );
+    // Negative: a trigger on the table that writes a table is clean.
+    let clean = "CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO h VALUES (1); END";
+    assert_eq!(asked(&setup, clean), (Vec::new(), Vec::new()));
+}
+
+/// Round 3 F1, on a view: an `INSTEAD OF` trigger whose body writes another
+/// read-only view fails the view's write for that reason, and it is the trigger's.
+/// The isolation asks it with the view's own refusal gone and keeps the other.
+#[test]
+fn an_instead_of_trigger_that_writes_another_read_only_view_is_the_plans_break() {
+    let setup =
+        format!("{TWO}CREATE VIEW v AS SELECT a, b FROM t; CREATE VIEW w AS SELECT n FROM h");
+    let change = "CREATE TRIGGER g INSTEAD OF INSERT ON v BEGIN INSERT INTO w VALUES (1); END";
+    let (new, not_compared) = asked(&setup, change);
+    names_one(&new, "g", "v", "cannot modify w because it is a view");
+    assert!(not_compared.is_empty(), "{not_compared:?}");
+    let lines = asked_read_only(&setup, change);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].starts_with("an insert into `v` does not compile"),
+        "{lines:?}"
+    );
+    // Negative: the same trigger writing a table is clean.
+    let clean = "CREATE TRIGGER g INSTEAD OF INSERT ON v BEGIN INSERT INTO h VALUES (1); END";
+    assert_eq!(asked(&setup, clean), (Vec::new(), Vec::new()));
+}
+
+/// Round 3 F1, what is still no failure: a view with no trigger for a write is
+/// refused as a view, and a trigger that fires for one kind of write, or for a
+/// column an update does not set, leaves the others as refused as before.
+#[test]
+fn a_view_is_refused_only_the_writes_no_trigger_of_it_fires() {
+    let view = format!("{TWO}CREATE VIEW v AS SELECT a, b FROM t");
+    let mut bare = file(&view);
+    assert!(resolution(bare.connection()).expect("asked").is_empty());
+    let mut some = file(&format!(
+        "{view}; CREATE TRIGGER g INSTEAD OF UPDATE OF a ON v BEGIN INSERT INTO h VALUES (1); END"
+    ));
+    assert!(resolution(some.connection()).expect("asked").is_empty());
+    let (asked_sql, _) = costs(&mut some);
+    assert!(!asked_sql.is_empty());
+    // A write of a view that has a trigger for it and nothing else is asked, and
+    // the isolation, where something else fails, still asks it with the owner's
+    // own refusal gone.
+    let broken = format!(
+        "{view}; CREATE TRIGGER g INSTEAD OF INSERT ON v BEGIN INSERT INTO gone VALUES (1); END; \
+         CREATE TRIGGER k INSTEAD OF DELETE ON v BEGIN INSERT INTO h VALUES (1); END"
+    );
+    let found = resolution(file(&broken).connection()).expect("asked");
+    let lines = found.failing();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("trigger `g` on `v`"), "{lines:?}");
+}
+
+const PARENT: &str = "PRAGMA foreign_keys = ON; \
+    CREATE TABLE p(a PRIMARY KEY, b); CREATE TABLE c(x REFERENCES p(a) ON UPDATE CASCADE); \
+    CREATE TABLE h(n); \
+    CREATE TRIGGER child AFTER UPDATE ON c BEGIN INSERT INTO gone VALUES (1); END; \
+    CREATE TRIGGER old AFTER UPDATE OF b ON p BEGIN INSERT INTO gone VALUES (1); END; ";
+
+/// Round 3 F2. Updating the parent key `a` fails through the child's broken
+/// trigger even with the parent's triggers gone, and updating `b` fails only
+/// through an old trigger of the parent: a new trigger listing both is asked by
+/// `b`, in whichever order it lists them.
+#[test]
+fn a_trigger_is_asked_by_the_first_write_it_fires_that_compiles_without_the_triggers() {
+    for list in ["a, b", "b, a", "B, A"] {
+        let change = format!(
+            "CREATE TRIGGER fresh AFTER UPDATE OF {list} ON p BEGIN INSERT INTO gone VALUES (2); END"
+        );
+        let (new, not_compared) = asked(PARENT, &change);
+        let mine: Vec<_> = new.iter().filter(|l| l.contains("`fresh`")).collect();
+        assert_eq!(mine.len(), 1, "{list}: {new:?}");
+        assert!(not_compared.is_empty(), "{list}: {not_compared:?}");
+    }
+    // A trigger with no list is asked by any column that compiles.
+    let change = "CREATE TRIGGER fresh AFTER UPDATE ON p BEGIN INSERT INTO gone VALUES (2); END";
+    let (new, not_compared) = asked(PARENT, change);
+    assert_eq!(
+        new.iter().filter(|l| l.contains("`fresh`")).count(),
+        1,
+        "{new:?}"
+    );
+    assert!(not_compared.is_empty(), "{not_compared:?}");
+    // Negative: where no write it fires compiles without the triggers (only the
+    // parent key is listed) it is not compared, and not new.
+    for change in [
+        "CREATE TRIGGER fresh AFTER UPDATE OF a ON p BEGIN INSERT INTO gone VALUES (2); END",
+        "CREATE TRIGGER fresh AFTER UPDATE OF a, a ON p BEGIN INSERT INTO gone VALUES (2); END",
+    ] {
+        let (new, not_compared) = asked(PARENT, change);
+        assert!(new.iter().all(|l| !l.contains("`fresh`")), "{new:?}");
+        assert!(not_compared.is_empty(), "{not_compared:?}");
+        // It is unknown by its name: neither clean nor the plan's.
+        let mut db = file(PARENT);
+        db.connection().execute_batch(change).expect("the plan");
+        let found = resolution(db.connection()).expect("asked");
+        assert!(
+            found.0.iter().any(|item| item.what == "trigger"
+                && item.name == "fresh"
+                && item.detail == Detail::Unknown),
+            "{found:?}"
+        );
+    }
+    let only_key = "PRAGMA foreign_keys = ON; \
+        CREATE TABLE p(a PRIMARY KEY); CREATE TABLE c(x REFERENCES p(a) ON UPDATE CASCADE); \
+        CREATE TRIGGER child AFTER UPDATE ON c BEGIN INSERT INTO gone VALUES (1); END";
+    let (new, not_compared) = asked(
+        only_key,
+        "CREATE TRIGGER fresh AFTER UPDATE ON p BEGIN INSERT INTO gone VALUES (2); END",
+    );
+    assert!(new.iter().all(|l| !l.contains("`fresh`")), "{new:?}");
+    assert!(not_compared.is_empty(), "{not_compared:?}");
 }
