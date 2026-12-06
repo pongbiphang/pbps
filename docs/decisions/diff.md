@@ -11376,6 +11376,16 @@ is asked of the renamed table, since the retyped column is named as the declarat
 declared table name still matches the changes that release an object. A partition's own objects are
 read from the base already (`refuse_own_parts`).
 
+**SQLite's quoted column.** SQLite reads a single-quoted run after a qualifier's dot as the column
+(`t.'v'`, `"t".'v'`, `main.t.'v'`, with white space or a comment after the dot): measured on 3.46.1, the
+table with such a check, or a partial index with such a predicate, is created, and `DROP COLUMN v` is
+refused for each. The scan the rule asks, `generation_may_read_column`, skipped every `'…'` run, so the
+plan was accepted. The SQLite dialect now counts a `'…'` run directly after a dot as a read of that
+column (`lexis::names_or_qualified_quotes`); a string anywhere else, `'v'` or `'t.v'`, stays one. The
+only other callers are generated columns, which SQLite refuses to qualify (`the "." operator prohibited
+in generated columns`, measured), so their answers do not change. PostgreSQL and SQL Server refuse
+`t.'v'` as a syntax error (measured on 18.6 and the pinned SQL Server image), so they have no such form.
+
 **Not changed.** A retype is still stated for an exclusion alone: the engine rebuilds an index or a
 check over a retyped column in place and says so, and no object is lost. The rule is the dialect's
 scan, with no dialect gate: where an engine refuses the column drop itself (the statement fails and
@@ -11388,5 +11398,7 @@ Pinned by `a_column_drop_is_refused_by_name_under_the_tables_own_index_or_check`
 `a_drop_of_another_tables_object_releases_nothing_and_another_tables_object_is_not_asked` and
 `a_parents_column_drop_is_refused_by_name_under_a_partitions_own_check`,
 `a_drop_that_frees_a_name_for_a_rename_asks_the_objects_before_the_rename` and
-`only_a_table_whose_column_is_dropped_or_retyped_is_asked_for_its_holders`, and on 16 and 18 by
+`only_a_table_whose_column_is_dropped_or_retyped_is_asked_for_its_holders`, on SQLite by
+`a_single_quoted_run_is_a_column_exactly_after_a_qualifiers_dot` and
+`a_column_read_as_a_qualified_single_quoted_name_is_refused_by_name_and_a_string_is_not`, and on 16 and 18 by
 `support/column_holders3272.rs`.

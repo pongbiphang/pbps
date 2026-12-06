@@ -519,6 +519,45 @@ pub fn names_or_quotes(text: &str, name: &str, same: impl Fn(&str, &str) -> bool
     named(text, name, same, true)
 }
 
+/// [`names`], and a `'…'` run directly after a qualifier's dot (`t.'v'`,
+/// `"t".'v'`, `main.t.'v'`, a space or a comment between the dot and the run).
+/// SQLite reads such a run as the column, where a string cannot stand, and
+/// refuses to drop it (measured on 3.46.1, for a check and for a partial index).
+/// A `'…'` run anywhere else stays a string: `'v'` and `'t.v'` name nothing.
+#[must_use]
+pub fn names_or_qualified_quotes(
+    text: &str,
+    name: &str,
+    same: impl Fn(&str, &str) -> bool,
+) -> bool {
+    if named(text, name, &same, false) {
+        return true;
+    }
+    let mut after_dot = false;
+    for piece in pieces(text) {
+        match piece {
+            Piece::Code(code) => {
+                // White space between the dot and the run does not end the qualifier.
+                let code = code.trim_end_matches(is_space);
+                if !code.is_empty() {
+                    after_dot = code.ends_with('.');
+                }
+            }
+            Piece::Comment(_) => {}
+            Piece::Quoted(run) => {
+                if after_dot
+                    && run.starts_with('\'')
+                    && unquote(run).is_some_and(|inner| same(&inner, name))
+                {
+                    return true;
+                }
+                after_dot = false;
+            }
+        }
+    }
+    false
+}
+
 /// Whether the code of `text` holds a `*`: a result or an argument that takes
 /// every column there is (`SELECT *`, `t.*`), or a multiplication, which the
 /// scan cannot tell from it without the grammar.
@@ -598,6 +637,49 @@ mod tests {
                 has_second_statement(body),
                 runs,
                 "has_second_statement on {body:?}"
+            );
+        }
+    }
+
+    /// A single-quoted run after a qualifier's dot is a column, anywhere else a
+    /// string, and the scan says what the engine does: `DROP COLUMN b` is refused
+    /// exactly where the scan finds the name (DEC-3272.1). Measured on 3.46.1.
+    #[test]
+    fn a_single_quoted_run_is_a_column_exactly_after_a_qualifiers_dot() {
+        let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
+        for (check, reads) in [
+            ("t.'b' > 'a'", true),
+            ("\"t\".'b' > 'a'", true),
+            ("main.t.'b' > 'a'", true),
+            ("t . 'b' > 'a'", true),
+            ("t.\n'b' > 'a'", true),
+            ("t. /* c */ 'b' > 'a'", true),
+            ("[t].'b' > 'a'", true),
+            ("t.'B' > 'a'", true),
+            ("t.\"b\" > 'a'", true),
+            ("b > 'a'", true),
+            // Negatives: a string, and a qualified spelling inside one.
+            ("a <> 'b'", false),
+            ("a <> 't.b'", false),
+            ("a <> 'x' || 'b'", false),
+            ("a <> '.' || 'b'", false),
+        ] {
+            let mut fresh = Fresh::memory();
+            let c = fresh.connection();
+            c.execute_batch(&format!(
+                "CREATE TABLE t(a integer, b text, CONSTRAINT k CHECK ({check}))"
+            ))
+            .unwrap_or_else(|e| panic!("{check}: {e}"));
+            let engine_refuses = c.execute_batch("ALTER TABLE t DROP COLUMN b").is_err();
+            // `t.'bb'` is no column of `t`: the engine refuses the table, not the drop.
+            assert_eq!(
+                names_or_qualified_quotes(check, "b", same),
+                reads,
+                "{check}"
+            );
+            assert!(
+                engine_refuses == reads || !reads,
+                "the engine on {check}: refuses {engine_refuses}"
             );
         }
     }

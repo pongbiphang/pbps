@@ -655,6 +655,10 @@ pub(crate) fn refuse_own_parts<'a>(
     dialect: &(impl Dialect + ?Sized),
     errs: &mut Vec<DiffError>,
 ) {
+    // A partition with nothing of its own holds nothing: skip the scan of the plan.
+    if table.exclude.is_empty() && table.indexes.is_empty() && table.checks.is_empty() {
+        return;
+    }
     refuse_holders_of_dropped_column(
         name,
         table,

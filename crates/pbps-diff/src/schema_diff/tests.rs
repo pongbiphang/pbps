@@ -4587,6 +4587,46 @@ fn the_objects_a_table_releases_are_gathered_once_by_kind() {
     assert!(other.checks.is_empty() && other.exclusions.is_empty());
 }
 
+/// A partition with no index, check or exclusion of its own holds nothing a parent's
+/// column drop can take, so the plan's changes are not read for it at all; one with an
+/// object of its own reads them (DEC-3272.1).
+#[test]
+fn a_partition_with_nothing_of_its_own_does_not_read_the_plans_changes() {
+    let parent: TableName = "app.booking".parse().unwrap();
+    let leaf: TableName = "app.booking_1".parse().unwrap();
+    let drop = Change::Column(ColumnChange::DropColumn {
+        uid: "c_aaaaaa".parse().unwrap(),
+        column: parent.column("c"),
+    });
+    let changes = [drop.clone(), drop];
+    let read = |table: &Table| {
+        let seen = std::cell::Cell::new(0);
+        let mut errs = Vec::new();
+        refuse_own_parts(
+            &leaf,
+            table,
+            &parent.column("c"),
+            changes.iter().inspect(|_| seen.set(seen.get() + 1)),
+            &MinimalDialect,
+            &mut errs,
+        );
+        (seen.get(), errs.len())
+    };
+    assert_eq!(read(&Table::default()), (0, 0));
+    // Negative: an own object that holds the column reads the changes and is refused.
+    let own = partition_with_own_parts(
+        &[],
+        &[("own", own_index(pbps_model::IndexKey::Column("c".into())))],
+    );
+    assert_eq!(read(&own.tables[&leaf]), (2, 1));
+    // Negative: an own object of another column reads them and is not refused.
+    let other = partition_with_own_parts(
+        &[],
+        &[("own", own_index(pbps_model::IndexKey::Column("b".into())))],
+    );
+    assert_eq!(read(&other.tables[&leaf]), (2, 0));
+}
+
 /// A rename with no drop plans no refusal, whatever object follows the column
 /// (DEC-3272.1).
 #[test]

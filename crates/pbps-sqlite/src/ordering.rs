@@ -76,6 +76,12 @@ pub(crate) fn may_name(text: &str, name: &str) -> bool {
     lexis::names(text, name, ident::same)
 }
 
+/// Whether `text` may read the column `column`: [`may_name`], and a single-quoted
+/// name after a qualifier's dot, which SQLite reads as one (`t.'v'`, DEC-3272.1).
+pub(crate) fn may_read_column(text: &str, column: &str) -> bool {
+    lexis::names_or_qualified_quotes(text, column, ident::same)
+}
+
 fn of_kind(schema: &Schema, kind: ModuleKind) -> impl Iterator<Item = (&ModuleId, &Module)> {
     schema
         .modules
