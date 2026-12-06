@@ -2000,21 +2000,28 @@ plain `pbps fmt` (the line follows DEC-3342.1's quoting). A file the rename does
 not change is not asked to be canonical. Each rendered file is read back and must
 load as the intended model before anything is written (`rename.unreadable-result`).
 
-Every file is staged beside its target before the first one is replaced, the
-target of a link is what is replaced, and the file's mode is kept: the staged
-file is born within the owner bits of the original's mode, so it is never open
-to someone the original is closed to, and then given exactly that mode. A staged
-name that turns out to be another writer's file is left to it.
+A declaration is written in place, through the function `pbps fmt` writes its
+files with (`write_declaration`), so the file keeps its owner, group, mode, ACLs,
+hard links and the link that points at it: they are kept by construction, and no
+rule of this command has to restore them. The identity files stay staged beside
+their targets.
 
-**The boundary of the recheck.** One pass runs after the last file is staged and
-before the first is replaced, over the declarations only, and asks two things of
-each: that its path still resolves to the file that was staged (a link may have
-been retargeted), and that this file still holds the bytes the rename read. If
-either fails, nothing is replaced and the same command is run again. What
-remains is anything that changes after that pass, before or during the renames:
-no rename compares first, so a save in that window is lost. The pass narrows the
+**The boundary of the recheck.** One pass runs before the first write, over the
+declarations only, and asks of each that the path still holds the bytes the
+rename read (`still_holds`). If one does not, nothing is written and the same
+command is run again. What remains is any save made after that pass, before or
+during the writes: no write compares first, so it is lost. The pass narrows the
 window and does not close it, and a finding of that kind is answered by this
 paragraph.
+
+**What in place gives up.** The atomic replace. A write that is killed, or
+runs out of room, in the middle of a file leaves that file cut short; it holds
+the user's own edit of the key, which is the one thing a rerun cannot rebuild.
+On a write error the command writes the original bytes back once and says in
+`rename.write-failed` whether it did; if not, the file is restored from git and
+the key edited again. A cut-short file may still load, as a smaller declaration:
+`fmt` has the same exposure. A reader (an editor, a watcher) can see the file
+half written for the length of the write.
 
 The identity files are written last. A run that stops between two files leaves
 the rename unrecorded and some names already carried; carrying is a no-op on

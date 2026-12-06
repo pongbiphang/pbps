@@ -23,7 +23,6 @@ use pbps_model::name_slots::{self, Dangling, Holder};
 use pbps_model::object_ref::{ObjectDeps, Registry, Root};
 use pbps_model::{ColumnRef, IdsFile, Intent, ModuleId, Schema, Table, TableName};
 
-use crate::ids_store::Staged;
 use crate::{FmtInput, Found, output, report};
 
 /// More files than this and the remedy is plain `pbps fmt`: a command nobody
@@ -243,23 +242,18 @@ pub(crate) fn plan_rewrite(
     ))
 }
 
-/// Writes the declarations. Every file is staged beside its name before the
-/// first one is replaced, so running out of room writes nothing; a failure
-/// between two renames leaves a project the same command finishes.
+/// Writes the declarations in place, the way `fmt` does, and no identity file:
+/// those are written after, so a run that stops part-way is finished by the same
+/// command (DEC-3325.3).
 pub(crate) fn apply_rewrite(rewrite: Rewrite) -> anyhow::Result<Report> {
     if !rewrite.refused.is_empty() {
         eprint!("{}", output::human(&rewrite.refused));
         return Err(Found::new("nothing was written").into());
     }
-    let mut staged = Staged::default();
     let mut written = Vec::new();
-    match replace(&rewrite.files, &mut staged, &mut written) {
-        Ok(()) => {
-            staged.commit();
-            Ok(rewrite.report)
-        }
+    match replace(&rewrite.files, &mut written) {
+        Ok(()) => Ok(rewrite.report),
         Err((path, error)) => {
-            let error = staged.settle::<()>(Err(error)).expect_err("an error stays");
             let before = if written.is_empty() {
                 "no declaration was written".to_owned()
             } else {
@@ -282,65 +276,24 @@ pub(crate) fn apply_rewrite(rewrite: Rewrite) -> anyhow::Result<Report> {
     }
 }
 
-fn replace(
-    files: &[Carried],
-    staged: &mut Staged,
-    written: &mut Vec<PathBuf>,
-) -> Result<(), (PathBuf, anyhow::Error)> {
-    let (mut pending, mut reserved) = (Vec::new(), BTreeSet::new());
+fn replace(files: &[Carried], written: &mut Vec<PathBuf>) -> Result<(), (PathBuf, anyhow::Error)> {
+    // Once, before the first write: what changed meanwhile is refused, nothing
+    // written. It narrows the window and cannot close it (DEC-3325.3).
     for file in files {
-        let beside = stage_beside(file, staged, &mut reserved);
-        pending.push((file, beside.map_err(|e| (file.path.clone(), e))?));
+        crate::still_holds(&file.path, &file.original).map_err(|e| (file.path.clone(), e))?;
     }
-    // Once, after the last file is staged and before the first is replaced:
-    // what changed meanwhile is refused, nothing written. It narrows the window
-    // and cannot close it (DEC-3325.3).
-    for (file, (_, target)) in &pending {
-        let unchanged = || -> anyhow::Result<()> {
-            let now = std::fs::canonicalize(&file.path).context("cannot resolve it again")?;
-            anyhow::ensure!(now == *target, "it now resolves to another file");
-            let now = std::fs::read_to_string(target).context("cannot read it again")?;
-            anyhow::ensure!(now == file.original, "it changed after it was read");
-            Ok(())
-        };
-        unchanged().map_err(|e| (file.path.clone(), e))?;
-    }
-    for (file, (tmp, target)) in pending {
-        std::fs::rename(&tmp, &target)
-            .context("cannot replace the file")
-            .map_err(|e| (file.path.clone(), e))?;
-        staged.placed(&tmp);
+    for file in files {
+        if let Err(error) = crate::write_declaration(&file.path, &file.text) {
+            // Once, best effort: a write that failed may have cut the file short.
+            let put = match crate::write_declaration(&file.path, &file.original) {
+                Ok(()) => "its original was put back",
+                Err(_) => "its original could not be put back, so restore it from git",
+            };
+            return Err((file.path.clone(), anyhow::anyhow!("{error:#}; {put}")));
+        }
         written.push(file.path.clone());
     }
     Ok(())
-}
-
-/// Stages `file`'s new text beside what it replaces: its temp and its target.
-fn stage_beside(
-    file: &Carried,
-    staged: &mut Staged,
-    reserved: &mut BTreeSet<String>,
-) -> anyhow::Result<(PathBuf, PathBuf)> {
-    // A link stays a link: what it points at is replaced.
-    let target = std::fs::canonicalize(&file.path).context("cannot resolve the file")?;
-    let mode = std::fs::metadata(&target)
-        .context("cannot inspect the file")?
-        .permissions();
-    let tmp = crate::ids_cmd::unused_sibling(&target, "tmp", "", reserved, Default::default())?;
-    // Recorded before the write, which can create the file and then fail.
-    staged.temp(&tmp);
-    match crate::ids_cmd::create_exclusive(&tmp, &file.text, Some(&mode)) {
-        Ok(()) => {}
-        Err(e) => {
-            // Not this write's file: the undo must leave it.
-            if e.kind() == std::io::ErrorKind::AlreadyExists {
-                staged.not_ours(&tmp);
-            }
-            return Err(e).context("cannot write beside it");
-        }
-    }
-    std::fs::set_permissions(&tmp, mode).context("cannot keep the file's mode")?;
-    Ok((tmp, target))
 }
 
 /// The tables, roles and modules one file declares, and its `depends_on:` list.
@@ -750,7 +703,6 @@ fn shown_root(root: &Root) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ids_store::tests::on_name_judged_free;
 
     /// A directory holding each of `names` as it was read, and the rewrite that
     /// replaces each with `<name> rewritten`.
@@ -824,56 +776,47 @@ mod tests {
         assert_eq!(entries(&dir), ["a.yml", "b.yml"]);
     }
 
-    #[test]
-    fn a_staging_name_another_writer_took_is_not_removed() {
-        let (dir, rewrite) = rewrite("taken", &["a.yml", "b.yml"]);
-        on_name_judged_free(|name| std::fs::write(name, "another writer's file").unwrap());
-        assert!(apply_rewrite(rewrite).is_err());
-        let extra: Vec<String> = entries(&dir)
-            .into_iter()
-            .filter(|n| n != "a.yml" && n != "b.yml")
-            .collect();
-        assert_eq!(extra.len(), 1, "{extra:?}");
-        assert_eq!(read(&dir, &extra[0]), "another writer's file");
-        assert_eq!(read(&dir, "a.yml"), "a.yml as read");
-        assert_eq!(read(&dir, "b.yml"), "b.yml as read");
-    }
-
-    /// `rewrite` with its first file standing behind a link to `one.yml`.
+    /// What stays true of a file written in place, and would not of a new one
+    /// beside it: its inode (so owner, group, ACLs), its hard links and a link.
     #[cfg(unix)]
-    fn behind_a_link(tag: &str) -> (PathBuf, PathBuf, Rewrite) {
-        let (dir, mut rewrite) = rewrite(tag, &["one.yml", "two.yml", "b.yml"]);
+    #[test]
+    fn a_file_keeps_its_inode_its_hard_links_and_a_link_to_it() {
+        use std::os::unix::fs::MetadataExt as _;
+        let (dir, mut rewrite) = rewrite("inode", &["a.yml", "b.yml"]);
+        let inode = std::fs::metadata(dir.join("a.yml")).unwrap().ino();
+        std::fs::hard_link(dir.join("a.yml"), dir.join("hard.yml")).unwrap();
         let link = dir.join("link.yml");
-        std::os::unix::fs::symlink(dir.join("one.yml"), &link).unwrap();
-        rewrite.files[0].path.clone_from(&link);
-        (dir, link, rewrite)
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_link_retargeted_after_it_was_resolved_is_not_replaced() {
-        let (dir, link, rewrite) = behind_a_link("retargeted");
-        // The project now loads `two.yml` through the link; `one.yml` is what
-        // the rename resolved, staged beside and read again.
-        let two = dir.join("two.yml");
-        on_name_judged_free(move |_| {
-            std::fs::remove_file(&link).unwrap();
-            std::os::unix::fs::symlink(two, &link).unwrap();
-        });
-        assert!(apply_rewrite(rewrite).is_err());
-        for name in ["one.yml", "two.yml", "b.yml"] {
-            assert_eq!(read(&dir, name), format!("{name} as read"));
-        }
-        assert_eq!(entries(&dir), ["b.yml", "link.yml", "one.yml", "two.yml"]);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_link_that_still_resolves_to_the_staged_file_is_replaced_through() {
-        let (dir, link, rewrite) = behind_a_link("steady");
+        std::os::unix::fs::symlink(dir.join("b.yml"), &link).unwrap();
+        rewrite.files[1].path = link.clone();
         apply_rewrite(rewrite).unwrap();
+        assert_eq!(std::fs::metadata(dir.join("a.yml")).unwrap().ino(), inode);
+        assert_eq!(read(&dir, "hard.yml"), "a.yml rewritten");
         assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
-        assert_eq!(read(&dir, "one.yml"), "one.yml rewritten");
-        assert_eq!(read(&dir, "two.yml"), "two.yml rewritten");
+        assert_eq!(read(&dir, "b.yml"), "b.yml rewritten");
+        assert_eq!(entries(&dir), ["a.yml", "b.yml", "hard.yml", "link.yml"]);
+    }
+
+    /// A write that fails after another file was written says which, and whether
+    /// the original was put back. It cannot be made to fail midway here: a
+    /// read-only file refuses both the write and the write back, so only the
+    /// arm that says the original could not be put back is exercised.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_write_says_what_was_written_and_what_could_not_be_put_back() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (dir, rewrite) = rewrite("failed", &["a.yml", "b.yml"]);
+        let shut = dir.join("b.yml");
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o444)).unwrap();
+        if std::fs::OpenOptions::new().write(true).open(&shut).is_ok() {
+            return; // root: no file is closed to it
+        }
+        let mut written = Vec::new();
+        let (path, error) = replace(&rewrite.files, &mut written).unwrap_err();
+        assert_eq!(path, shut);
+        assert_eq!(written, [dir.join("a.yml")]);
+        let error = format!("{error:#}");
+        assert!(error.contains("could not be put back"), "{error}");
+        assert_eq!(read(&dir, "a.yml"), "a.yml rewritten");
+        assert_eq!(read(&dir, "b.yml"), "b.yml as read");
     }
 }

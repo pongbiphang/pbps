@@ -459,24 +459,37 @@ fn a_failed_write_leaves_the_intent_pending_and_a_rerun_finishes() {
     std::fs::rename(p.path("child.yml"), p.path("sub/child.yml")).unwrap();
     p.edit("parent.yml", "\n  code:\n", "\n  label:\n");
     let mode = |bits| {
-        std::fs::set_permissions(p.path("sub"), std::fs::Permissions::from_mode(bits)).unwrap();
+        std::fs::set_permissions(
+            p.path("sub/child.yml"),
+            std::fs::Permissions::from_mode(bits),
+        )
+        .unwrap();
     };
-    mode(0o555);
+    mode(0o444);
     // A superuser writes there anyway, and then there is no failure to test.
-    if std::fs::write(p.path("sub/probe"), "").is_ok() {
-        mode(0o755);
+    if std::fs::OpenOptions::new()
+        .write(true)
+        .open(p.path("sub/child.yml"))
+        .is_ok()
+    {
+        mode(0o644);
         return;
     }
-    let before = p.snapshot();
+    let child = p.read("sub/child.yml");
     let o = p.run(&["rename", "app.parent.code", "label"]);
-    mode(0o755);
+    mode(0o644);
     assert_eq!(code(&o), 1, "{}", text(&o));
     let said = text(&o);
     assert!(said.contains("schema/sub/child.yml"), "{said}");
+    assert!(
+        said.contains("already written: ") && said.contains("schema/parent.yml; the rename"),
+        "{said}"
+    );
     assert!(said.contains("the rename is not recorded"), "{said}");
-    // Staged before the first rename, so nothing changed, and no temporary
-    // file is left beside any declaration.
-    assert_eq!(p.snapshot(), before);
+    // The file that refused is as it was, and no temporary file exists: the
+    // declarations are written in place.
+    assert_eq!(p.read("sub/child.yml"), child);
+    assert!(!p.read("parent.yml").contains("code"));
     p.ok(&["rename", "app.parent.code", "label"]);
     assert!(
         p.read("sub/child.yml")

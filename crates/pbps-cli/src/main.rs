@@ -4506,6 +4506,20 @@ fn fmt_names<'a>(
     declared
 }
 
+/// Writes a declaration file in place: the file keeps its owner, group, mode,
+/// ACLs and links, which a new file beside it would not. `fmt` and `rename` both
+/// write through this, so they cannot disagree (DEC-3325.3).
+fn write_declaration(path: &Path, text: &str) -> anyhow::Result<()> {
+    std::fs::write(path, text).with_context(|| format!("cannot write `{}`", path.display()))
+}
+
+/// The file still holds what was read from it.
+fn still_holds(path: &Path, original: &str) -> anyhow::Result<()> {
+    let now = std::fs::read_to_string(path).context("cannot read it again")?;
+    anyhow::ensure!(now == original, "it changed after it was read");
+    Ok(())
+}
+
 /// A table's file as `fmt` writes it, and the one-shot annotations that
 /// writing drops because the ids file has absorbed them.
 ///
@@ -4840,10 +4854,7 @@ fn cmd_fmt(
         if rendered == original {
             continue;
         }
-        if !check
-            && let Err(error) = std::fs::write(&path, &rendered)
-                .with_context(|| format!("cannot write `{}`", path.display()))
-        {
+        if !check && let Err(error) = write_declaration(&path, &rendered) {
             findings.extend(fmt_change_findings(&changed, false, named));
             if json {
                 findings.insert(
