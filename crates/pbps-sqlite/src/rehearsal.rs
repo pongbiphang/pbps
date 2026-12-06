@@ -280,14 +280,13 @@ fn keyed<'a>(
     before: &'a Resolution,
     renamed: &Renamed,
 ) -> (BTreeMap<Key, &'a Detail>, Unknowns, BTreeSet<About>) {
-    let (mut answers, mut unknowns, mut asked) =
-        (BTreeMap::new(), Unknowns::new(), BTreeSet::new());
-    for item in &before.0 {
+    let (mut answers, mut unknowns) = (BTreeMap::new(), Unknowns::new());
+    let asked = before.asked.iter().map(|part| renamed.after(part).folded());
+    let asked: BTreeSet<About> = asked.collect();
+    for item in &before.found {
         let about = item.about.iter().map(|part| renamed.after(part).folded());
         let about: Vec<About> = about.collect();
-        if item.what == "asked" {
-            asked.extend(about);
-        } else if item.detail == Detail::Unknown {
+        if item.detail == Detail::Unknown {
             let of_kind = unknowns.entry(item.what).or_default();
             of_kind.entry(about.len()).or_default().insert(about);
         } else {
@@ -320,7 +319,14 @@ fn unknown(unknowns: &Unknowns, item: &Unresolved) -> bool {
 
 /// What does not resolve in a database now. Compare two with [`Resolution::new_since`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Resolution(Vec<Unresolved>);
+pub struct Resolution {
+    /// What does not resolve, or could not be asked.
+    found: Vec<Unresolved>,
+    /// The tables, and the names an update of each sets, whose writes were asked,
+    /// whatever the answer: absent from `found` reads as clean only for a write
+    /// that was asked, and a name a plan adds was not.
+    asked: BTreeSet<About>,
+}
 
 /// Selects from every view, evaluates every column default, compiles each write
 /// to every table and view, reads each trigger's `UPDATE OF` list against the
@@ -380,7 +386,7 @@ pub fn resolution(scratch: &Connection) -> Result<Resolution, DbError> {
         .query("PRAGMA query_only", &[])?
         .first()
         .map_or(Ok(true), |row| row.integer(0).map(|only| only == 0))?;
-    writes(
+    let asked = writes(
         scratch,
         &tables,
         &stored,
@@ -470,7 +476,7 @@ pub fn resolution(scratch: &Connection) -> Result<Resolution, DbError> {
             }
         }
     }
-    Ok(Resolution(found))
+    Ok(Resolution { found, asked })
 }
 
 /// One write asked of a table or view: a statement, and what it is called.
@@ -639,7 +645,8 @@ fn writes(
     broken_views: &BTreeSet<String>,
     writable: bool,
     found: &mut Vec<Unresolved>,
-) -> Result<(), DbError> {
+) -> Result<BTreeSet<About>, DbError> {
+    let mut asked = BTreeSet::new();
     // Each owner's triggers once, under one folded name: a trigger's owner is
     // stored as the trigger wrote it, and a view's as the view did.
     let mut owners: BTreeMap<String, Vec<&Stored>> = BTreeMap::new();
@@ -673,19 +680,9 @@ fn writes(
             }
             let columns = Columns::of(scratch, owner)?;
             let asks = asks_of(owner, &columns, !without_rowid.contains(&key));
-            // What was asked, so that a write absent from the answers reads as
-            // clean only if it was: a name the plan adds was not. (`Unknown`
-            // because it says nothing is wrong.)
+            asked.insert(About::Table(owner.clone()));
             let named = asks.iter().filter_map(|ask| ask.name.as_ref());
-            let mut about = vec![About::Table(owner.clone())];
-            about.extend(named.map(|name| About::Column(owner.clone(), name.clone())));
-            found.push(Unresolved {
-                what: "asked",
-                name: owner.clone(),
-                about,
-                detail: Detail::Unknown,
-                event: "",
-            });
+            asked.extend(named.map(|name| About::Column(owner.clone(), name.clone())));
             let mut failing = false;
             // The statements that compile on the schema as it is. One compiles
             // every trigger it fires, so such a trigger is proven to compile.
@@ -738,7 +735,7 @@ fn writes(
             }
         }
     }
-    Ok(())
+    Ok(asked)
 }
 
 /// Each unproven trigger of `owner` alone: every trigger of it is dropped in a
@@ -1142,7 +1139,7 @@ pub(crate) fn quote(name: &str) -> String {
 impl Resolution {
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.0.iter().all(|item| item.detail == Detail::Unknown)
+        self.found.iter().all(|item| item.detail == Detail::Unknown)
     }
 
     /// One line for each thing that does not resolve, as a note and not a
@@ -1151,15 +1148,15 @@ impl Resolution {
     /// with.
     #[must_use]
     pub fn failing(&self) -> Vec<String> {
-        let told = told_by_a_trigger(self.0.iter());
+        let told = told_by_a_trigger(self.found.iter());
         let mut lines: Vec<String> = self
-            .0
+            .found
             .iter()
             .filter(|item| item.what != "write")
             .filter_map(failing_line)
             .collect();
         lines.extend(write_lines(
-            self.0
+            self.found
                 .iter()
                 .filter(|item| item.what == "write" && !told.contains(&write_key(item))),
             "does not compile",
@@ -1209,7 +1206,7 @@ impl Resolution {
         // The trigger lines that stand for a write, new ones for the writes the
         // plan broke and unasked ones for the writes that could not be asked.
         let (mut told_new, mut told_unasked) = (BTreeSet::new(), BTreeSet::new());
-        for item in &self.0 {
+        for item in &self.found {
             if item.detail == Detail::Unknown {
                 continue;
             }
