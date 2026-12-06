@@ -19,6 +19,8 @@ enum Mode {
 pub(in crate::deploy) struct Read<'a> {
     plan: Plan<'a>,
     mode: Mode,
+    /// The type the checkpoint's statement creates, swaps in or alters.
+    step: Option<&'a Uid>,
     retained: Option<&'a dyn pbps_dialect::RetainedComparison>,
     defaults: Cow<'a, BTreeMap<Uid, ManagedType>>,
 }
@@ -35,13 +37,14 @@ impl<'a> Read<'a> {
         Self {
             plan,
             mode,
+            step: None,
             retained: None,
             defaults,
         }
     }
 
     fn staged(
-        plan: Plan<'a>,
+        (plan, step): (Plan<'a>, Option<&'a Uid>),
         read: StagedRead,
         defaults: Cow<'a, BTreeMap<Uid, ManagedType>>,
     ) -> Self {
@@ -50,7 +53,10 @@ impl<'a> Read<'a> {
             StagedRead::Checkpoint { .. } => Mode::StagedWhole,
             StagedRead::Closing { .. } => Mode::StagedClosing,
         };
-        Self::new(plan, mode, defaults)
+        Self {
+            step,
+            ..Self::new(plan, mode, defaults)
+        }
     }
 
     #[cfg(test)]
@@ -80,11 +86,18 @@ impl<'a> Read<'a> {
         &self.defaults
     }
 
-    /// Whether the earlier read of this comparison already stands at the addresses the plan
-    /// ends with: the staged close compares the last checkpoint, not the state before the
-    /// plan. A checkpoint's own earlier read stands where its statement view starts.
-    pub(in crate::deploy) fn earlier_is_the_last_checkpoint(&self) -> bool {
-        matches!(self.mode, Mode::StagedClosing)
+    /// Which statements of the plan lie between the two reads of this comparison: all of
+    /// them for a transactional apply, the one a checkpoint follows, and none at the staged
+    /// close, whose earlier read is the last checkpoint.
+    pub(in crate::deploy) fn between(&self) -> super::Between<'_> {
+        match self.mode {
+            Mode::Transactional => super::Between::Plan,
+            Mode::StagedClosing => super::Between::Close,
+            Mode::StagedMid | Mode::StagedWhole => super::Between::Statement {
+                made: self.step,
+                whole: matches!(self.mode, Mode::StagedWhole),
+            },
+        }
     }
 
     pub(in crate::deploy) fn parts(&self) -> (Plan<'a>, Settled) {
@@ -102,7 +115,7 @@ impl<'a> Read<'a> {
 
 /// Validate once, before executing SQL; statement views preserve this proof
 /// without discovering a new admission error after a statement has committed.
-pub(in crate::deploy) struct Staged<'a>(Plan<'a>);
+pub(in crate::deploy) struct Staged<'a>(Plan<'a>, Option<&'a Uid>);
 
 impl<'a> Staged<'a> {
     pub(in crate::deploy) fn new(plan: Plan<'a>) -> anyhow::Result<Self> {
@@ -111,7 +124,7 @@ impl<'a> Staged<'a> {
             logical == 1,
             "a staged guard requires exactly one logical change; this plan has {logical}"
         );
-        Ok(Self(plan))
+        Ok(Self(plan, None))
     }
 
     pub(in crate::deploy) fn read(
@@ -119,7 +132,7 @@ impl<'a> Staged<'a> {
         read: StagedRead,
         defaults: &'a BTreeMap<Uid, ManagedType>,
     ) -> Read<'a> {
-        Read::staged(self.0, read, Cow::Borrowed(defaults))
+        Read::staged((self.0, self.1), read, Cow::Borrowed(defaults))
     }
 
     #[cfg(test)]
@@ -128,7 +141,8 @@ impl<'a> Staged<'a> {
         read: StagedRead,
         before: &pbps_model::Schema,
     ) -> Read<'a> {
-        Read::staged(self.0, read, Cow::Owned(fixture_defaults(self.0, before)))
+        let defaults = Cow::Owned(fixture_defaults(self.0, before));
+        Read::staged((self.0, self.1), read, defaults)
     }
 
     pub(in crate::deploy) fn statement(
@@ -163,23 +177,29 @@ impl<'a> Staged<'a> {
             ids.types.insert(uid.clone(), emitted.name.clone());
             *to = emitted.name.clone();
         }
-        StatementPlan { changes, ids }
+        let step = statement.declared_type.as_ref().map(|t| t.uid.clone());
+        StatementPlan { changes, ids, step }
     }
 }
 
 pub(in crate::deploy) struct StatementPlan {
     changes: ChangeSet,
     ids: IdsFile,
+    /// The type the statement creates, swaps in or alters.
+    step: Option<Uid>,
 }
 
 impl StatementPlan {
     pub(in crate::deploy) fn staged(&self) -> Staged<'_> {
         // Only `Staged::statement` constructs this owned view, and its sole
         // edit preserves the admitted logical change's kind and identity.
-        Staged(Plan {
-            changes: &self.changes,
-            ids: &self.ids,
-        })
+        Staged(
+            Plan {
+                changes: &self.changes,
+                ids: &self.ids,
+            },
+            self.step.as_ref(),
+        )
     }
 }
 

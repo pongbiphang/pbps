@@ -36,27 +36,36 @@ struct Planned<'a> {
     created: BTreeSet<&'a Uid>,
 }
 
-/// Which two reads are compared.
+/// Which two reads are compared, and which of the plan's statements lie between them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Between {
-    /// A staged checkpoint with statements to run: a text the plan sets may not be written
-    /// yet, and the earlier read may precede what a statement makes.
-    Checkpoint,
-    /// Every statement has run since the earlier read, which precedes the plan: a
-    /// transactional apply's, or the last checkpoint's.
+pub(crate) enum Between<'a> {
+    /// A transactional apply: the earlier read precedes the plan, and every statement lies
+    /// between them.
     Plan,
-    /// The staged close: the earlier read is the last checkpoint, after every statement.
+    /// A staged checkpoint: one statement lies between them. `made` is the type that
+    /// statement creates, swaps in or alters, when it carries one; `whole` is whether it was
+    /// the plan's last, so every text the plan sets has been written.
+    Statement { made: Option<&'a Uid>, whole: bool },
+    /// The staged close: the earlier read is the last checkpoint, and no statement lies
+    /// between them.
     Close,
 }
 
-impl Between {
+impl Between<'_> {
     fn whole(self) -> bool {
-        self != Self::Checkpoint
+        match self {
+            Self::Plan | Self::Close => true,
+            Self::Statement { whole, .. } => whole,
+        }
     }
 
-    /// Whether the plan's statements fall between the reads.
-    fn spans_the_plan(self) -> bool {
-        self != Self::Close
+    /// Whether a statement that makes `uid` anew lies between the reads.
+    fn makes(self, uid: &Uid) -> bool {
+        match self {
+            Self::Plan => true,
+            Self::Statement { made, .. } => made == Some(uid),
+            Self::Close => false,
+        }
     }
 }
 
@@ -106,10 +115,10 @@ pub(crate) fn type_comments(
     changes: &ChangeSet,
     (then, now): (&IdsFile, &IdsFile),
     (before, after): (&Schema, &Schema),
-    between: Between,
+    between: Between<'_>,
     moved: &mut Vec<String>,
 ) {
-    let (whole, spans) = (between.whole(), between.spans_the_plan());
+    let whole = between.whole();
     let planned = Planned::of(changes);
     let said = |name: &TypeRef, check: Option<&ObjectLocalName>| {
         let check = check.map_or_else(String::new, |c| format!(" check `{}`", c.shown()));
@@ -119,7 +128,7 @@ pub(crate) fn type_comments(
         // A type the plan creates is none of the earlier read's, which the identities may
         // still place under the name of the type it replaces: a deferred check's step
         // certifies its holder. What the plan sets on it is held below.
-        if spans && planned.created.contains(uid) {
+        if between.makes(uid) && planned.created.contains(uid) {
             continue;
         }
         // A type that one of the reads does not hold has nothing to be compared.
@@ -159,7 +168,7 @@ pub(crate) fn type_comments(
         };
         for check in checks.keys() {
             // A rebuilt domain's checks and a check a step adds are new objects.
-            let anew = spans && (rebuilt || planned.made.contains(&(uid, check)));
+            let anew = between.makes(uid) && (rebuilt || planned.made.contains(&(uid, check)));
             if !old.contains_key(check) || anew {
                 continue;
             }
@@ -278,25 +287,48 @@ mod tests {
         })
     }
 
+    /// Which reads a test compares, with the uid of this module's type as the one a
+    /// statement makes where it makes one.
+    #[derive(Clone, Copy)]
+    enum Kind {
+        Plan,
+        Close,
+        /// A checkpoint: whether its statement makes the type, and whether it was the last.
+        At {
+            makes: bool,
+            whole: bool,
+        },
+    }
+
+    /// A checkpoint whose statement makes the type, as a swap's does.
+    fn checkpoint(whole: bool) -> Kind {
+        Kind::At { makes: true, whole }
+    }
+
     fn judged(changes: Vec<Change>, before: &Schema, after: &Schema, whole: bool) -> Vec<String> {
-        let between = if whole {
-            Between::Plan
-        } else {
-            Between::Checkpoint
-        };
-        judged_between(changes, before, after, between)
+        let kind = if whole { Kind::Plan } else { checkpoint(false) };
+        judged_between(changes, before, after, kind)
     }
 
     fn judged_between(
         changes: Vec<Change>,
         before: &Schema,
         after: &Schema,
-        between: Between,
+        kind: Kind,
     ) -> Vec<String> {
         let changes = ChangeSet {
             changes: changes.into_iter().map(PlannedChange::new).collect(),
         };
         let ids = ids("app.d");
+        let held = uid();
+        let between = match kind {
+            Kind::Plan => Between::Plan,
+            Kind::Close => Between::Close,
+            Kind::At { makes, whole } => Between::Statement {
+                made: makes.then_some(&held),
+                whole,
+            },
+        };
         let mut moved = Vec::new();
         type_comments(&changes, (&ids, &ids), (before, after), between, &mut moved);
         moved
@@ -411,7 +443,7 @@ mod tests {
         let edited = read("app.d", Some("own"), Some("someone else"));
         let changes = vec![swap(Some("own"))];
         let close =
-            |after: &Schema| judged_between(changes.clone(), &checkpoint, after, Between::Close);
+            |after: &Schema| judged_between(changes.clone(), &checkpoint, after, Kind::Close);
         assert!(close(&checkpoint).is_empty());
         let moved = close(&edited);
         assert_eq!(moved.len(), 1, "{moved:?}");
@@ -419,7 +451,49 @@ mod tests {
         // Before the swap the check is the old type's, and the new one starts bare.
         let old = read("app.d", Some("own"), Some("ops note"));
         let new = read("app.d", Some("own"), None);
-        assert!(judged_between(changes, &old, &new, Between::Plan).is_empty());
+        assert!(judged_between(changes, &old, &new, Kind::Plan).is_empty());
+    }
+
+    /// A rebuilt domain's new check is exempt only at the checkpoint whose statement swaps
+    /// it in. The checkpoints after it hold the same object, so an edit of its comment
+    /// before the plan's own text is written is refused there (#2729). A staged sequence:
+    /// the swap at step k, the edit after it, the declared text at step k+2. Negatives:
+    /// the swap's own checkpoint takes the new check, a transactional apply does, and the
+    /// sequence with no edit applies.
+    #[test]
+    fn a_rebuilt_domains_check_is_compared_at_the_checkpoints_after_its_swap() {
+        let changes = vec![swap(Some("own")), set(Some("c"), Some("declared"))];
+        let old = read("app.d", Some("own"), Some("ops note"));
+        let swapped = read("app.d", Some("own"), None);
+        let edited = read("app.d", Some("own"), Some("someone else"));
+        let written = read("app.d", Some("own"), Some("declared"));
+        let at = |makes, before: &Schema, after: &Schema| {
+            judged_between(
+                changes.clone(),
+                before,
+                after,
+                Kind::At {
+                    makes,
+                    whole: false,
+                },
+            )
+        };
+        // The swap: the check is new, and no comment of the old one is its.
+        assert!(at(true, &old, &swapped).is_empty());
+        // The next statement edits nothing: applies. Then the declared text is written.
+        assert!(at(false, &swapped, &swapped).is_empty());
+        assert!(at(false, &swapped, &written).is_empty());
+        // Another session edits between the swap and the plan's text.
+        let moved = at(false, &swapped, &edited);
+        assert_eq!(moved.len(), 1, "{moved:?}");
+        assert!(moved[0].contains("check `c`"), "{moved:?}");
+        // A checkpoint whose statement is the swap takes any new check, as a transactional
+        // apply does.
+        assert!(at(true, &old, &edited).is_empty());
+        assert!(judged_between(changes.clone(), &old, &written, Kind::Plan).is_empty());
+        // And the close still holds the plan's own text.
+        let moved = judged_between(changes, &old, &edited, Kind::Plan);
+        assert_eq!(moved.len(), 1, "{moved:?}");
     }
 
     /// A check a step adds is compared at the staged close as any other. Negative: a
@@ -452,9 +526,9 @@ mod tests {
             read("app.d", None, Some("ops")),
             read("app.d", None, Some("other")),
         );
-        let moved = judged_between(add.clone(), &had, &edited, Between::Close);
+        let moved = judged_between(add.clone(), &had, &edited, Kind::Close);
         assert_eq!(moved.len(), 1, "{moved:?}");
-        assert!(judged_between(add, &had, &edited, Between::Plan).is_empty());
+        assert!(judged_between(add, &had, &edited, Kind::Plan).is_empty());
     }
 
     /// A same-name replacement whose domain has a deferred check: the identities place the
@@ -514,7 +588,7 @@ mod tests {
             types: [(new_uid.clone(), name.clone())].into(),
             ..Default::default()
         };
-        let check = |changes: &ChangeSet, after: &Schema, between| {
+        let check = |changes: &ChangeSet, after: &Schema, between: Between<'_>| {
             let then = pbps_diff::identity::type_refs::before_changes(&desired, changes);
             // The step that adds the check certifies its holder: the premise.
             assert!(then.types.contains_key(&new_uid));
@@ -531,6 +605,12 @@ mod tests {
         };
         let bare = read("app.d", None, None);
         assert!(check(&plan(None), &bare, Between::Plan).is_empty());
+        // At the checkpoint whose statement creates it, as for the plan as a whole.
+        let creating = Between::Statement {
+            made: Some(&new_uid),
+            whole: true,
+        };
+        assert!(check(&plan(None), &bare, creating).is_empty());
         // A text set on the replacement is held at the close, and the close finds another.
         let set = plan(Some("new"));
         let wrong = read("app.d", Some("other"), None);

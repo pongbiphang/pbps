@@ -2047,11 +2047,16 @@ comment on PostgreSQL.** DEC-2729.1's rules apply: managed only where declared,
   object. Each read finds a type by uid under its own identities (the plan's
   base before the apply, the statement's at a checkpoint, the final ones at a
   staged close), never by name: in a rename chain one name is two types'. What
-  the plan makes anew (a created type, a rebuilt domain's checks, a check a step
-  adds) is no object of a read taken before it, whatever that read holds under
-  the name, so it has no predecessor to be compared with; it is held to what the
-  plan leaves. A read taken after the last statement, the earlier one of a
-  staged close, holds all of it, and the close compares all of it as any other.
+  the plan makes anew (a created type, a rebuilt domain and its checks, a check a
+  step adds) is no object of a read taken before the statement that makes it,
+  whatever that read holds under the name, so it has no predecessor to be
+  compared with; it is held to what the plan leaves. An object is exempt only
+  where that statement lies between the two reads: for a transactional apply the
+  whole plan; for a staged checkpoint the one statement it follows, when that
+  statement creates, swaps in or alters the type; for the staged close none,
+  since its earlier read is the last checkpoint. Every other pair of reads holds
+  the same object and compares it, so an edit made between two checkpoints after
+  the swap is refused.
   At the close the expected text is the last one the plan sets, and else what
   the swap carries: a staged apply's read before may already lack a comment the
   swap was still to write. Intermediate texts are taken only at a checkpoint.

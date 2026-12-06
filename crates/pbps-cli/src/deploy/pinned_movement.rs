@@ -415,8 +415,8 @@ pub(super) fn refuse_pinned_movement(
     };
     let desired_ids = after_changes(&base_ids, changes);
     // The identities the earlier read was taken under, for what is compared by uid.
-    let at_the_staged_close = read.earlier_is_the_last_checkpoint();
-    let earlier_ids = if at_the_staged_close {
+    let between = read.between();
+    let earlier_ids = if between == guard::Between::Close {
         &desired_ids
     } else {
         &base_ids
@@ -1204,11 +1204,7 @@ pub(super) fn refuse_pinned_movement(
         changes,
         (earlier_ids, &desired_ids),
         (before, after),
-        match (at_the_staged_close, settled.whole()) {
-            (true, _) => guard::Between::Close,
-            (false, true) => guard::Between::Plan,
-            (false, false) => guard::Between::Checkpoint,
-        },
+        between,
         &mut moved,
     );
     if settled.whole() {
