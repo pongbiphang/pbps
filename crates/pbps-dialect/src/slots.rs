@@ -37,6 +37,10 @@ pub enum Namespace {
     Types(String),
     /// A schema's routines, where they do not share the tables' namespace.
     Routines(String),
+    /// A schema's triggers, where one namespace holds the names of all of them,
+    /// whichever table or view each is on
+    /// ([`Dialect::trigger_names_are_database_wide`], DEC-3093.8).
+    Triggers(String),
     /// One table's names of one kind, by the table's identity: a table keeps
     /// its columns, its indexes, its constraints and its triggers apart.
     Table(ObjectKey, TableSpace),
@@ -72,6 +76,7 @@ impl std::fmt::Display for SlotKey {
             Namespace::Relations(schema) => write!(f, "{schema}.{}", self.name),
             Namespace::Types(schema) => write!(f, "{schema}.{} (type)", self.name),
             Namespace::Routines(schema) => write!(f, "{schema}.{} (routine)", self.name),
+            Namespace::Triggers(schema) => write!(f, "{schema}.{} (trigger)", self.name),
             Namespace::Table(table, space) => write!(f, "{} ({space:?}) on {table:?}", self.name),
             Namespace::Roles => write!(f, "role {}", self.name),
             Namespace::Extensions => write!(f, "extension {}", self.name),
@@ -309,9 +314,18 @@ pub fn names(
     before: Snapshot<'_>,
     operations: &[Operation],
 ) -> Result<Names, OwnerError> {
-    let mut out = pbps_model::operation::names(op, owners, before)?;
+    let mut out = model_names(dialect, op, owners, before)?;
     out.claims
         .extend(arriving_clones(dialect, op, owners, before, operations)?);
+    // An edit keeps the name it has, so only a create and a drop move one.
+    if let Change::Module(ModuleChange::CreateModule { id, .. }) = op.change() {
+        out.claims
+            .extend(unaddressed_trigger(dialect, id, &out.claims));
+    }
+    if let Change::Module(ModuleChange::DropModule { id, .. }) = op.change() {
+        out.releases
+            .extend(unaddressed_trigger(dialect, id, &out.releases));
+    }
     let named_scope = out
         .claims
         .iter()
@@ -372,6 +386,83 @@ pub fn names(
     Ok(out)
 }
 
+/// The model's names of `op`. The model scopes a trigger's name by its table,
+/// and refuses a create or a drop whose table the table history calls vacant
+/// at that step, whatever the engine. That is what a trigger's view looks like
+/// when a table is about to take the view's name, or a view has taken a table's.
+/// Where trigger names are database-wide the name needs no scope, so such a
+/// step names nothing here and [`unaddressed_trigger`] gives it its name.
+/// Every other answer is still the refusal (DEC-3093.8).
+fn model_names(
+    dialect: &(impl Dialect + ?Sized),
+    op: &Operation,
+    owners: &dyn Owners,
+    before: Snapshot<'_>,
+) -> Result<Names, OwnerError> {
+    match pbps_model::operation::names(op, owners, before) {
+        Err(OwnerError::Vacant { .. })
+            if dialect.trigger_names_are_database_wide()
+                && matches!(
+                    op.change(),
+                    Change::Module(
+                        ModuleChange::CreateModule {
+                            id: ModuleId::Trigger { .. },
+                            ..
+                        } | ModuleChange::DropModule {
+                            id: ModuleId::Trigger { .. },
+                            ..
+                        }
+                    )
+                ) =>
+        {
+            Ok(Names::default())
+        }
+        other => other,
+    }
+}
+
+/// The name of a trigger the model gave no address in `named`, where trigger
+/// names are database-wide. The model scopes a trigger by the table it is on,
+/// and the table history records only tables, so one on a view has no address
+/// there. Where the name is unique in the whole database no table is needed to
+/// say whose it is (DEC-3093.8). Elsewhere the name stays unaddressed.
+fn unaddressed_trigger(
+    dialect: &(impl Dialect + ?Sized),
+    id: &ModuleId,
+    named: &[Named],
+) -> Option<Named> {
+    if !dialect.trigger_names_are_database_wide() {
+        return None;
+    }
+    let holder = ObjectKey::Module(id.clone());
+    let addressed = named
+        .iter()
+        .any(|n| n.holder == holder && n.address.kind == NameKind::Module(ModuleKind::Trigger));
+    if addressed {
+        None
+    } else {
+        tableless_trigger(id)
+    }
+}
+
+/// A trigger's name with no table to scope it, which only a database-wide
+/// trigger namespace can hold.
+fn tableless_trigger(id: &ModuleId) -> Option<Named> {
+    let ModuleId::Trigger { on, name } = id else {
+        return None;
+    };
+    Some(Named {
+        address: Address {
+            kind: NameKind::Module(ModuleKind::Trigger),
+            schema: on.schema.clone(),
+            table: None,
+            name: name.clone(),
+            signature: None,
+        },
+        holder: ObjectKey::Module(id.clone()),
+    })
+}
+
 /// The same companion names seed the replay and identify managed catalog
 /// occupants, so a kept constraint trigger cannot be mistaken for absence.
 pub fn baseline_names(
@@ -387,6 +478,11 @@ pub fn baseline_names(
             }
             ModuleId::Named(_) | ModuleId::Routine(_) => None,
         };
+        // No table scope: the model addressed no name for it. Asking the scope
+        // keeps this from searching every name once per trigger.
+        if dialect.trigger_names_are_database_wide() && scope.is_none() {
+            out.extend(tableless_trigger(id));
+        }
         out.extend(constraint_names(
             dialect,
             id,
@@ -438,6 +534,9 @@ pub fn slots(dialect: &(impl Dialect + ?Sized), address: &Address) -> Vec<SlotKe
         }
         NameKind::Table => vec![schema()],
         NameKind::Module(kind) if dialect.shares_namespace_with_tables(kind) => vec![schema()],
+        NameKind::Module(ModuleKind::Trigger) if dialect.trigger_names_are_database_wide() => {
+            vec![Namespace::Triggers(address.schema.clone())]
+        }
         NameKind::Module(ModuleKind::Trigger) => vec![table(TableSpace::Triggers)],
         NameKind::Module(kind) => {
             if dialect.overloads(kind)

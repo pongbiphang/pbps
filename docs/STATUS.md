@@ -731,7 +731,7 @@ is not read is left out with it.
 <!-- generated:sqlite -->
 | Kind | Today | Tracking |
 |---|---|---|
-| Triggers: a name an undeclared one holds, and rehearsing `UPDATE OF rowid` | partly held | #3062; #3019 |
+| Triggers: rehearsing `UPDATE OF rowid` | partly held | #3017; #3347 |
 | Virtual tables (including FTS and R-Tree) | named |  |
 | Views with a column list | named |  |
 | Objects in `temp` or attached databases | named |  |

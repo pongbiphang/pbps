@@ -3687,34 +3687,39 @@ fn a_column_drop_applies_beside_the_drop_of_the_trigger_that_reads_it() {
     );
 }
 
-/// A trigger's name is the whole database's, and one nobody declares is not
-/// compared when planning: the copy refuses the create, and without the
-/// rehearsal the apply does, changing nothing.
+/// A trigger's name is the whole database's, so one nobody declares holds it
+/// against a trigger on another table. The names check says so before a plan is
+/// written, with the rehearsal off too (#3062). One made after the plan is the
+/// apply's to refuse.
 #[test]
-fn a_trigger_name_nobody_declares_but_the_file_holds_is_refused_by_the_rehearsal_and_else_at_apply()
-{
+fn a_trigger_name_nobody_declares_but_the_file_holds_is_refused_before_a_plan_is_written() {
+    const HOLDER: &str = "CREATE TRIGGER extra AFTER DELETE ON audit BEGIN SELECT 1; END";
     let p = adopted_triggers("trigger-name-held");
-    exec_sqlite(
-        &p.db,
-        "CREATE TRIGGER extra AFTER DELETE ON audit BEGIN SELECT 1; END",
-    );
+    exec_sqlite(&p.db, HOLDER);
     p.write_schema(
         "extra.trigger.yml",
-        "trigger: main.extra\non: main.orders\ndefinition: |-\n  \
+        "trigger: main.Extra\non: main.orders\ndefinition: |-\n  \
          AFTER DELETE ON orders BEGIN SELECT 2; END\n",
     );
     let before = schema_text(&p.db);
     let plan = p.dir.join("held.plan.json");
-    let refused = p.pbps(&["plan", "--db", p.db_str(), "--out", plan.to_str().unwrap()]);
-    let said = format!("{}{}", stdout(&refused), stderr(&refused));
-    assert_eq!(code(&refused), 2, "{said}");
-    assert!(
-        said.contains("extra") && said.contains("already exists"),
-        "{said}"
-    );
-    assert!(!plan.exists(), "{said}");
-    let (unrehearsed, _) = planned(&p, "unrehearsed.plan.json", &["--no-rehearse"]);
-    let applied = apply_saved(&p, &unrehearsed, "");
+    for extra in [&[][..], &["--no-rehearse"][..]] {
+        let mut args = vec!["plan", "--db", p.db_str(), "--out", plan.to_str().unwrap()];
+        args.extend_from_slice(extra);
+        let refused = p.pbps(&args);
+        let said = format!("{}{}", stdout(&refused), stderr(&refused));
+        assert_eq!(code(&refused), 1, "{extra:?}: {said}");
+        assert!(
+            said.contains("`Extra`: SQLite already has trigger `main.extra` on `main.audit`"),
+            "{extra:?}: {said}"
+        );
+        assert!(!plan.exists(), "{extra:?}: {said}");
+    }
+    // Negative: with the name given up, the same declaration is planned.
+    exec_sqlite(&p.db, "DROP TRIGGER extra");
+    let (free, _) = planned(&p, "free.plan.json", &[]);
+    exec_sqlite(&p.db, HOLDER);
+    let applied = apply_saved(&p, &free, "");
     assert_ne!(code(&applied), 0);
     assert!(
         stderr(&applied).contains("already exists"),
@@ -3722,6 +3727,41 @@ fn a_trigger_name_nobody_declares_but_the_file_holds_is_refused_by_the_rehearsal
         stderr(&applied)
     );
     assert_eq!(schema_text(&p.db), before);
+}
+
+/// A view that a table replaces takes its trigger with it, and the trigger's
+/// name is made again on another table. SQLite accepts the order: the trigger
+/// is dropped, then the view, then the table is made and the name is free. The
+/// table history calls the name vacant at the trigger's drop, and the plan must
+/// still release the trigger's name there (#3062).
+#[test]
+fn a_plan_that_swaps_a_view_for_a_table_releases_its_triggers_name() {
+    let p = adopted_triggers("trigger-view-to-table");
+    p.remove_schema("main.open_orders.view.yml");
+    std::fs::remove_file(trigger_file(&p, TRIGGERS[2])).unwrap();
+    p.write_schema(
+        "main.open_orders.yml",
+        "table: main.open_orders\ncolumns:\n  id:\n    type: integer\n    nullable: false\n  \
+         status:\n    type: text\n    nullable: false\n",
+    );
+    p.write_schema(
+        "open_add.trigger.yml",
+        "trigger: main.open_add\non: main.orders\ndefinition: |-\n  \
+         AFTER DELETE ON orders BEGIN SELECT 1; END\n",
+    );
+    // The new table's identity is recorded by a plan made without the file.
+    let local = p.pbps(&["plan"]);
+    assert_eq!(code(&local), 0, "{}", stderr(&local));
+    let (plan, said) = planned(&p, "swap.plan.json", &[]);
+    assert!(said.contains("drop view"), "{said}");
+    applies_and_settles(&p, &plan, "destructive");
+    assert_eq!(
+        names(
+            &p.db,
+            "SELECT tbl_name FROM sqlite_schema WHERE type = 'trigger' AND name = 'open_add'"
+        ),
+        ["orders"]
+    );
 }
 
 /// A view is edited by drop and create, which drops its triggers: the plan
