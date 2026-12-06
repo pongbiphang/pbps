@@ -250,7 +250,7 @@ mod tests {
         assert!(
             broken
                 .iter()
-                .any(|line| line.contains("the trigger `tr` on `t`")),
+                .any(|line| line.contains("an insert into `t`")),
             "{broken:?}"
         );
         assert_eq!(tables, 2, "rolled back");
@@ -259,6 +259,23 @@ mod tests {
         let (broken, tables) = committed(&[orphan, third], "CREATE TABLE u(x)");
         assert_eq!(broken, Vec::<String>::new());
         assert_eq!(tables, 3, "committed");
+    }
+
+    /// PR #3369 round 1, finding 3. The transaction of a rebuild asks with the
+    /// connection `query_only`, where a failing group cannot be told apart by
+    /// trigger: a healthy trigger the plan adds beside an old broken sibling of
+    /// its event is charged with the old one's failure, and a valid plan is refused.
+    #[test]
+    fn a_healthy_trigger_added_beside_a_broken_sibling_in_a_rebuild_is_not_refused() {
+        let setup = [
+            "CREATE TABLE t(x)",
+            "CREATE TABLE h(x)",
+            "CREATE TRIGGER old AFTER INSERT ON t BEGIN INSERT INTO gone VALUES (1); END",
+        ];
+        let plan = "CREATE TRIGGER fresh AFTER INSERT ON t BEGIN INSERT INTO h VALUES (1); END";
+        let (broken, tables) = committed(&setup, plan);
+        assert_eq!(broken, Vec::<String>::new());
+        assert_eq!(tables, 4, "committed");
     }
 
     #[test]
@@ -275,9 +292,7 @@ mod tests {
         // the cascade is compiled, and then it is charged for a write that
         // reaches a trigger it does not own.
         assert!(
-            broken
-                .iter()
-                .any(|line| line.contains("the trigger `pt` on `p`")),
+            broken.iter().any(|line| line.contains("a delete from `p`")),
             "{broken:?}"
         );
         assert_eq!(tables, 5, "rolled back");
