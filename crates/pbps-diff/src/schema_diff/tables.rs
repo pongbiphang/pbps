@@ -47,8 +47,8 @@ pub(super) struct TableFacts<'a> {
     /// The table and column renames of this plan: the dependents of a retyped
     /// column, the foreign keys onto a renamed table and the rename order read them.
     pub(super) renames: Renames,
-    /// The base tables that hold an exclusion, as this plan's renames leave
-    /// them: the exclusion hazards read them.
+    /// The base tables that hold an exclusion, an index or a check, as this
+    /// plan's renames leave them: the column hazards read them (DEC-3272.1).
     pub(super) standing: BTreeMap<TableName, Table>,
     /// The own indexes, keys and exclusions an attach drops because a parent's
     /// might take them: the plan says why (DEC-1671.3).
@@ -705,8 +705,12 @@ fn diff_surviving_table<D: Dialect + ?Sized>(
         &mut errs,
     );
     // Asked of the whole change list below, not of this loop's own: an enum
-    // or domain rebuild retypes a column before this loop runs.
-    if !base_table.exclude.is_empty() {
+    // or domain rebuild retypes a column before this loop runs. Any object that
+    // can name a column is kept, since a drop is asked of each kind.
+    if !(base_table.exclude.is_empty()
+        && base_table.indexes.is_empty()
+        && base_table.checks.is_empty())
+    {
         standing.insert(
             declared_name.clone(),
             renames.apply(base_table, base_name).into_owned(),

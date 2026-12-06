@@ -344,7 +344,7 @@ pub(in super::super) fn rebuild_adoptable_indexes(
 /// is asked. One the declarations no longer hold is not touched, since its drop
 /// is the retirement gate's to allow or refuse.
 ///
-/// It runs after `exclusion_hazards`, whose restatement of a parent's exclusion
+/// It runs after `column_hazards`, whose restatement of a parent's exclusion
 /// around a column change is an addition like any other.
 pub(in super::super) fn rebuild_adoptable_exclusions(
     base: Side<'_>,

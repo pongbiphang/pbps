@@ -4144,7 +4144,7 @@ fn a_column_drop_under_an_exclusion_is_refused_and_a_retype_states_its_rebuild()
     });
     let declared = Some(&held.tables[&table]);
     let mut errs = Vec::new();
-    let stated = exclusion_hazards(
+    let stated = column_hazards(
         &table,
         &held.tables[&table],
         declared,
@@ -4154,7 +4154,7 @@ fn a_column_drop_under_an_exclusion_is_refused_and_a_retype_states_its_rebuild()
     );
     assert!(errs.is_empty() && stated.is_empty(), "{errs:?}");
     // The drop of the constraint beside the retype is the plan's own statement of it.
-    let stated = exclusion_hazards(
+    let stated = column_hazards(
         &table,
         &held.tables[&table],
         declared,
@@ -4164,7 +4164,7 @@ fn a_column_drop_under_an_exclusion_is_refused_and_a_retype_states_its_rebuild()
     );
     assert!(errs.is_empty() && stated.is_empty(), "{errs:?} {stated:?}");
     // A retype alone is stated as the constraint's drop and add, in that order.
-    let stated = exclusion_hazards(
+    let stated = column_hazards(
         &table,
         &held.tables[&table],
         declared,
@@ -4193,7 +4193,7 @@ fn a_column_drop_under_an_exclusion_is_refused_and_a_retype_states_its_rebuild()
     );
     // Negative: a constraint the declarations no longer hold is the retirement gate's
     // to refuse, not restated here.
-    let stated = exclusion_hazards(
+    let stated = column_hazards(
         &table,
         &held.tables[&table],
         Some(&Table::default()),
@@ -4203,7 +4203,7 @@ fn a_column_drop_under_an_exclusion_is_refused_and_a_retype_states_its_rebuild()
     );
     assert!(errs.is_empty() && stated.is_empty());
     // Negative: a column the constraint does not hold states nothing.
-    let stated = exclusion_hazards(
+    let stated = column_hazards(
         &table,
         &held.tables[&table],
         declared,
@@ -4219,7 +4219,7 @@ fn a_column_drop_under_an_exclusion_is_refused_and_a_retype_states_its_rebuild()
     for (held_column, free_column) in [("a", "id"), ("b", "id"), ("c", "id")] {
         let ask = |change: Change| {
             let mut errs = Vec::new();
-            let stated = exclusion_hazards(
+            let stated = column_hazards(
                 &table,
                 &with_filter,
                 Some(&with_filter),
@@ -4251,7 +4251,7 @@ fn a_column_drop_under_an_exclusion_is_refused_and_a_retype_states_its_rebuild()
     }
     // And a table with no exclusion has no hazard at all.
     let mut errs = Vec::new();
-    let stated = exclusion_hazards(
+    let stated = column_hazards(
         &table,
         &Table::default(),
         None,
@@ -4260,6 +4260,275 @@ fn a_column_drop_under_an_exclusion_is_refused_and_a_retype_states_its_rebuild()
         &mut errs,
     );
     assert!(errs.is_empty() && stated.is_empty());
+}
+
+/// `app.booking`, whose own index `ix` and check `ck` are those given: the objects
+/// a column drop can take with it in no statement of the plan (DEC-3272.1).
+fn booking_holding(index: Option<pbps_model::Index>, check: Option<&str>) -> Schema {
+    let mut s = booking(&[]);
+    let t = s
+        .tables
+        .get_mut(&"app.booking".parse::<TableName>().unwrap());
+    let t = t.unwrap();
+    if let Some(index) = index {
+        t.indexes.insert("ix".into(), index);
+    }
+    if let Some(expression) = check {
+        t.checks.insert(
+            "ck".into(),
+            pbps_model::CheckConstraint {
+                expression: expression.to_owned(),
+            },
+        );
+    }
+    s
+}
+
+/// A column drop under the table's own expression index, partial index, `INCLUDE`
+/// index or check is refused by name at planning, as an exclusion's is, since the
+/// engine would take the object with the column in no statement of the plan
+/// (DEC-3272.1). The declarations still hold it: an expression and a predicate are
+/// not parsed. Negatives: the plan drops or replaces the object, which goes ahead of
+/// the column; the name is only inside a string literal; and the object is another
+/// table's, or the column is another one.
+#[test]
+fn a_column_drop_is_refused_by_name_under_the_tables_own_index_or_check() {
+    let refusal = |base: &Schema, column: &str| {
+        exclusion_plan_with(base, &without_parent_column(base, column), |_, _| {})
+            .unwrap_err()
+            .join("\n")
+    };
+    for index in indexes_holding("c") {
+        let said = refusal(&booking_holding(Some(index), None), "c");
+        assert!(
+            said.contains("index `ix` on `app.booking`")
+                && said.contains("column `c` is dropped while the index holds it")
+                && said.contains("drop or replace it in the same plan, or keep the column"),
+            "{said}"
+        );
+    }
+    for check in ["c > 0", "(a < c)", "c IS NOT NULL OR b = 1"] {
+        let said = refusal(&booking_holding(None, Some(check)), "c");
+        assert!(
+            said.contains("check `ck` on `app.booking`")
+                && said.contains("column `c` is dropped while the check holds it")
+                && said.contains("(DEC-3272.1)"),
+            "{check}: {said}"
+        );
+    }
+    // Both kinds at once are both named.
+    let said = refusal(
+        &booking_holding(
+            Some(own_index(pbps_model::IndexKey::Expression(
+                "(c + 1)".into(),
+            ))),
+            Some("c > 0"),
+        ),
+        "c",
+    );
+    assert!(
+        said.contains("index `ix`") && said.contains("check `ck`"),
+        "{said}"
+    );
+    // Negative: the declarations drop the object, and its drop goes ahead of the column's.
+    let held = booking_holding(
+        Some(own_index(pbps_model::IndexKey::Expression(
+            "(c + 1)".into(),
+        ))),
+        Some("c > 0"),
+    );
+    let cs = exclusion_plan_with(
+        &held,
+        &without_parent_column(&booking_holding(None, None), "c"),
+        |_, _| {},
+    )
+    .unwrap();
+    let position = |kind: &str| kinds(&cs).iter().position(|k| k == kind).unwrap();
+    assert_eq!(cs.changes.len(), 3, "{:?}", kinds(&cs));
+    assert!(position("DropIndex") < position("DropColumn"));
+    assert!(position("DropCheck") < position("DropColumn"));
+    // Negative: replaced by definitions that no longer read the column.
+    let replaced = without_parent_column(
+        &booking_holding(
+            Some(own_index(pbps_model::IndexKey::Expression(
+                "(b + 1)".into(),
+            ))),
+            Some("b > 0"),
+        ),
+        "c",
+    );
+    let cs = exclusion_plan_with(&held, &replaced, |_, _| {}).unwrap();
+    let position = |kind: &str| kinds(&cs).iter().position(|k| k == kind).unwrap();
+    assert!(
+        position("DropCheck") < position("DropColumn"),
+        "{:?}",
+        kinds(&cs)
+    );
+    assert!(
+        position("DropIndex") < position("DropColumn"),
+        "{:?}",
+        kinds(&cs)
+    );
+    // Negative: a string literal that spells the column is no use of it.
+    let mut literal = own_index(pbps_model::IndexKey::Column("a".into()));
+    literal.filter = Some("b::text <> 'c'".into());
+    let held = booking_holding(Some(literal), Some("b::text <> 'c'"));
+    let cs = exclusion_plan_with(&held, &without_parent_column(&held, "c"), |_, _| {}).unwrap();
+    assert_eq!(kinds(&cs), ["DropColumn"]);
+    // Negative: the objects hold another column than the one dropped.
+    let held = booking_holding(
+        Some(own_index(pbps_model::IndexKey::Expression(
+            "(b + 1)".into(),
+        ))),
+        Some("b > 0"),
+    );
+    let cs = exclusion_plan_with(&held, &without_parent_column(&held, "c"), |_, _| {}).unwrap();
+    assert_eq!(kinds(&cs), ["DropColumn"]);
+}
+
+/// The drop that releases an object is the plan's drop of that object on that
+/// table: a drop of the same name on another table releases nothing, and an
+/// object of another table that reads a column of the same name is not asked
+/// (DEC-3272.1).
+#[test]
+fn a_drop_of_another_tables_object_releases_nothing_and_another_tables_object_is_not_asked() {
+    let table: TableName = "app.booking".parse().unwrap();
+    let other: TableName = "app.other".parse().unwrap();
+    let held = booking_holding(
+        Some(own_index(pbps_model::IndexKey::Expression(
+            "(c + 1)".into(),
+        ))),
+        Some("c > 0"),
+    );
+    let drop = Change::Column(ColumnChange::DropColumn {
+        uid: "c_aaaaaa".parse().unwrap(),
+        column: table.column("c"),
+    });
+    let elsewhere = [
+        Change::Index(IndexChange::DropIndex {
+            table: other.clone(),
+            name: "ix".into(),
+        }),
+        Change::Constraint(ConstraintChange::DropCheck {
+            table: other.clone(),
+            name: "ck".into(),
+        }),
+    ];
+    let mut errs = Vec::new();
+    let changes: Vec<&Change> = std::iter::once(&drop).chain(&elsewhere).collect();
+    column_hazards(
+        &table,
+        &held.tables[&table],
+        None,
+        changes,
+        &MinimalDialect,
+        &mut errs,
+    );
+    let said: Vec<String> = errs.iter().map(ToString::to_string).collect();
+    assert!(
+        said.len() == 2
+            && said[0].starts_with("index `ix` on `app.booking`")
+            && said[1].starts_with("check `ck` on `app.booking`"),
+        "{said:?}"
+    );
+    // Negative: the same drops on the table itself release both.
+    let here = [
+        Change::Index(IndexChange::DropIndex {
+            table: table.clone(),
+            name: "ix".into(),
+        }),
+        Change::Constraint(ConstraintChange::DropCheck {
+            table: table.clone(),
+            name: "ck".into(),
+        }),
+    ];
+    let mut errs = Vec::new();
+    let changes: Vec<&Change> = std::iter::once(&drop).chain(&here).collect();
+    column_hazards(
+        &table,
+        &held.tables[&table],
+        None,
+        changes,
+        &MinimalDialect,
+        &mut errs,
+    );
+    assert!(errs.is_empty(), "{errs:?}");
+    // Negative: another table's object over a column of the same name is not asked
+    // when this table's column goes.
+    let mut world = booking_holding(None, None);
+    world.tables.insert(
+        other,
+        booking_holding(
+            Some(own_index(pbps_model::IndexKey::Expression(
+                "(c + 1)".into(),
+            ))),
+            Some("c > 0"),
+        )
+        .tables[&table]
+            .clone(),
+    );
+    let cs = exclusion_plan_with(&world, &without_parent_column(&world, "c"), |_, _| {}).unwrap();
+    assert_eq!(kinds(&cs), ["DropColumn"]);
+}
+
+/// A parent's column drop is refused by name under a partition's own check, as
+/// under its own index (DEC-3272.1, #3273): the engine drops the check with the
+/// column, in no statement of the plan. Negatives: the plan drops or replaces the
+/// check, which goes ahead of the column; the name is only inside a literal; the
+/// check reads another column.
+#[test]
+fn a_parents_column_drop_is_refused_by_name_under_a_partitions_own_check() {
+    let leaf: TableName = "app.booking_1".parse().unwrap();
+    let with_check = |expression: Option<&str>| {
+        let mut s = partition_with_own_parts(&[], &[]);
+        if let Some(expression) = expression {
+            s.tables.get_mut(&leaf).unwrap().checks.insert(
+                "ck".into(),
+                pbps_model::CheckConstraint {
+                    expression: expression.to_owned(),
+                },
+            );
+        }
+        s
+    };
+    let held = with_check(Some("c > 0"));
+    let said = exclusion_plan_with(&held, &without_parent_column(&held, "c"), |_, _| {})
+        .unwrap_err()
+        .join("\n");
+    assert!(
+        said.contains("check `ck` on `app.booking_1`")
+            && said.contains("column `c` of its parent app.booking is dropped")
+            && said.contains("drop or replace it in the same plan, or keep the column"),
+        "{said}"
+    );
+    // Dropped: the check goes ahead of the column.
+    let cs = exclusion_plan_with(
+        &held,
+        &without_parent_column(&with_check(None), "c"),
+        |_, _| {},
+    )
+    .unwrap();
+    let position = |kind: &str| kinds(&cs).iter().position(|k| k == kind).unwrap();
+    assert!(
+        position("DropCheck") < position("DropColumn"),
+        "{:?}",
+        kinds(&cs)
+    );
+    // Replaced by a definition that no longer reads the column.
+    let replaced = without_parent_column(&with_check(Some("b > 0")), "c");
+    let cs = exclusion_plan_with(&held, &replaced, |_, _| {}).unwrap();
+    let position = |kind: &str| kinds(&cs).iter().position(|k| k == kind).unwrap();
+    assert!(
+        position("DropCheck") < position("DropColumn"),
+        "{:?}",
+        kinds(&cs)
+    );
+    // Negative: a literal that spells the column, and a check of another column.
+    for expression in ["b::text <> 'c'", "b > 0"] {
+        let held = with_check(Some(expression));
+        let cs = exclusion_plan_with(&held, &without_parent_column(&held, "c"), |_, _| {}).unwrap();
+        assert_eq!(kinds(&cs), ["DropColumn"], "{expression}");
+    }
 }
 
 /// A retype of a column a standing exclusion holds is one plan: the constraint's drop,

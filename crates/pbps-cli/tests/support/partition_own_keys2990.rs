@@ -9,27 +9,27 @@ use super::{
     stdout, succeeds,
 };
 
-fn said(output: &std::process::Output) -> String {
+pub(super) fn said(output: &std::process::Output) -> String {
     format!("{}{}", stdout(output), stderr(output))
 }
 
-const TREE: &str = "CREATE SCHEMA app; \
+pub(super) const TREE: &str = "CREATE SCHEMA app; \
     CREATE TABLE app.ev (k integer NOT NULL, v integer NOT NULL, note text) \
       PARTITION BY RANGE (k); \
     CREATE TABLE app.ev_1 PARTITION OF app.ev FOR VALUES FROM (0) TO (10); \
     CREATE TABLE app.ev_rest PARTITION OF app.ev DEFAULT; \
     INSERT INTO app.ev VALUES (1, 1, 'a'), (2, 2, 'b'), (50, 1, 'c')";
 
-const V: &str = "  v:\n    type: integer\n    nullable: false\n";
+pub(super) const V: &str = "  v:\n    type: integer\n    nullable: false\n";
 
-fn servers(mut check: impl FnMut(&str)) {
+pub(super) fn servers(mut check: impl FnMut(&str)) {
     for variable in ["PBPS_TEST_PG_OLD_DB", "PBPS_TEST_PG_DB"] {
         check(&std::env::var(variable).expect(variable));
     }
 }
 
 /// A project over the database as it stands, with its identities adopted.
-fn adopt(name: &str, connection: &str) -> Demo {
+pub(super) fn adopt(name: &str, connection: &str) -> Demo {
     let d = Demo::new(name);
     succeeds(d.run(&["pull", "--db", connection]));
     d.commit();
@@ -37,7 +37,7 @@ fn adopt(name: &str, connection: &str) -> Demo {
     d
 }
 
-fn edit(d: &Demo, edit: impl FnOnce(&str) -> String) {
+pub(super) fn edit(d: &Demo, edit: impl FnOnce(&str) -> String) {
     let path = d.dir.join("schema/app.ev.yml");
     let held = std::fs::read_to_string(&path).unwrap();
     let edited = edit(&held);
@@ -46,12 +46,12 @@ fn edit(d: &Demo, edit: impl FnOnce(&str) -> String) {
 }
 
 /// The declarations without the parent's column `v`, with the drop recorded.
-fn without_v(d: &Demo) {
+pub(super) fn without_v(d: &Demo) {
     edit(d, |held| held.replacen(V, "", 1));
     succeeds(d.run(&["drop", "app.ev.v", "--reason", "not needed"]));
 }
 
-fn entries(d: &Demo, connection: &str) -> usize {
+pub(super) fn entries(d: &Demo, connection: &str) -> usize {
     let listed = json_output(succeeds(
         d.run(&["state", "list", "--db", connection, "--format", "json"]),
     ));

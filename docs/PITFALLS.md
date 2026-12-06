@@ -2749,3 +2749,16 @@ a partition's record is in its parent's file because the YAML declares the
 partition there (SPEC 5.1). Roles, types and extensions are one file each for
 this reason. Before adding any record that spans declarations, measure two
 branches that each add one.
+
+## A guard that lists the kinds of object a hazard can take
+
+A column drop takes with it every object that holds the column, and the model carries four kinds that
+can: an index, a check, an exclusion constraint and (on a partitioned parent) the same three on each
+partition. #2448 guarded exclusions, #2990 a partition's indexes and exclusions, and each guard kept
+its own list of kinds. An expression index, a predicate and a check pass declaration validation, since
+their text is not parsed, so #3272 and #3273 found the other kinds: the plan was accepted, the engine
+took the object, and a staged apply recorded the database without it.
+
+The fix is one function that lists the kinds (`refuse_holders_of_dropped_column`), asked by both
+callers. When a new kind of object can name a column, add it there, and the table-loop and the
+partition paths both see it (DEC-3272.1).

@@ -1,6 +1,5 @@
 //! Changes to a partitioned table the engine does not carry through its partitions, and why they are refused.
 
-use super::super::exclusions::{exclusion_names, holds_column};
 use super::super::*;
 use super::adoption::referencing_key;
 
@@ -568,12 +567,12 @@ pub(in super::super) fn refuse_partition_changes(
     );
 }
 
-/// A parent's `DROP COLUMN` under a partition's own index or exclusion
-/// constraint that holds the column (DEC-2990.1). The engine drops either with
+/// A parent's `DROP COLUMN` under a partition's own index, check or exclusion
+/// constraint that holds the column (DEC-2990.1, DEC-3272.1). The engine drops each with
 /// the column, in every partition and without a word, where it holds it as a
 /// column or in an index expression or predicate; an exclusion's expression or
 /// predicate makes it refuse the statement instead (measured on 16.15 and
-/// 18.6). `exclusion_hazards` reads one table's changes, so it sees neither.
+/// 18.6). `column_hazards` reads one table's changes, so it sees neither.
 /// Refused by name unless the plan drops that object, which a replacement does
 /// too; its drop is ordered ahead of the column's.
 ///
@@ -644,10 +643,10 @@ pub(in super::super) fn refuse_own_parts_of_dropped_columns(
     }
 }
 
-/// Every index and exclusion constraint of `table`'s own that holds the parent's
-/// `column`, refused by name unless one of `released` drops it. `table` is the
-/// definition before the plan of one that is a partition when the column drops,
-/// and `name` is what the plan's changes to it call it.
+/// Every index, check and exclusion constraint of `table`'s own that holds the
+/// parent's `column`, refused by name unless one of `released` drops it. `table`
+/// is the definition before the plan of one that is a partition when the column
+/// drops, and `name` is what the plan's changes to it call it.
 pub(crate) fn refuse_own_parts<'a>(
     name: &TableName,
     table: &Table,
@@ -656,53 +655,24 @@ pub(crate) fn refuse_own_parts<'a>(
     dialect: &(impl Dialect + ?Sized),
     errs: &mut Vec<DiffError>,
 ) {
-    let why = |object: &str, remedy: &str| {
-        format!(
-            "column `{column}` of its parent {parent} is dropped while this partition's own \
-             {object} holds it: PostgreSQL would drop the {object} with the column in no \
-             statement of the plan, or refuse the column drop; {remedy} in the same plan, or \
-             keep the column",
-            column = column.name.shown(),
-            parent = column.table.shown(),
-        )
-    };
-    for (key, x) in &table.exclude {
-        let released = released.clone().any(|c| {
-            matches!(c, Change::Constraint(ConstraintChange::SetExclusion {
-                table, name: n, to: None, ..
-            }) if table == name && n == key)
-        });
-        if !released && exclusion_names(x, &column.name, dialect) {
-            errs.push(DiffError::ExclusionRefused {
-                table: name.clone(),
-                name: key.clone(),
-                reason: why(
-                    "constraint",
-                    "drop it (`pbps drop-exclusion`) or replace it",
-                ),
-            });
-        }
-    }
-    for (key, index) in &table.indexes {
-        let released = released.clone().any(|c| {
-            matches!(c, Change::Index(IndexChange::DropIndex { table, name: n })
-                if table == name && n == key)
-        });
-        let holds = holds_column(
-            index.columns.iter().map(|c| &c.key),
-            &index.include,
-            index.filter.as_deref(),
-            &column.name,
-            dialect,
-        );
-        if !released && holds {
-            errs.push(DiffError::IndexRefused {
-                table: name.clone(),
-                name: key.clone(),
-                reason: why("index", "drop or replace it"),
-            });
-        }
-    }
+    refuse_holders_of_dropped_column(
+        name,
+        table,
+        &column.name,
+        released,
+        dialect,
+        |object, remedy| {
+            format!(
+                "column `{column}` of its parent {parent} is dropped while this partition's own \
+                 {object} holds it: PostgreSQL would drop the {object} with the column in no \
+                 statement of the plan, or refuse the column drop; {remedy} in the same plan, or \
+                 keep the column",
+                column = column.name.shown(),
+                parent = column.table.shown(),
+            )
+        },
+        errs,
+    );
 }
 
 /// Why a standing parent's index (#1688), key or check change (#1689) cannot

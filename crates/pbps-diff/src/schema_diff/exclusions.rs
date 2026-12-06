@@ -177,29 +177,32 @@ pub(super) fn diff_exclusions(
     }
 }
 
-/// A column change under a standing exclusion constraint (DEC-2448.3, DEC-2448.4,
-/// DEC-2448.5). The engine drops an exclusion silently when a plain key column is
-/// dropped, and silently rebuilds it, under an exclusive lock, when one is
-/// retyped or a generated one has its expression set (measured on 16.15 and
-/// 18.6): a guarantee given up, or a rebuild, that no plan states.
+/// A column change under a standing object that holds it (DEC-2448.3, DEC-2448.4,
+/// DEC-2448.5, DEC-3272.1).
 ///
-/// - A **drop** is allowed where the same plan drops the constraint, which is
-///   the statement the engine would otherwise have made unseen (a pure drop has
-///   passed the retirement gate, a replacement states the drop and the
-///   validation). Alone it is refused by name.
-/// - A **retype** or an **expression** change where the plan does not already
-///   drop or replace the constraint is stated: the constraint's drop and its add
-///   of the declared definition are two changes beside it, as a replacement's
-///   are, in the classes that put the drop before the column change and the add
-///   after it. A conflicting rebuild then fails as one transaction with the old
-///   constraint standing, and the plan shows the `destructive` and `constraint`
-///   risks the engine would have taken unseen. The definition is declared,
-///   because a differing one is a replacement already.
+/// - A **drop** is refused by name where an index, a check or an exclusion
+///   constraint of the table holds the column and the same plan does not drop or
+///   replace it ([`refuse_holders_of_dropped_column`]). The engine would drop the
+///   object with the column in no statement of the plan, or refuse the column
+///   drop (measured on 16.15 and 18.6), and an expression or a predicate is not
+///   parsed, so the declarations can still hold it.
+/// - A **retype** or an **expression** change under an exclusion constraint the
+///   plan does not already drop or replace is stated. The engine silently
+///   rebuilds it, under an exclusive lock, when a column is retyped or a
+///   generated one has its expression set (measured on 16.15 and 18.6): a
+///   rebuild no plan states. The constraint's drop and its add of the declared
+///   definition are two changes beside it, as a replacement's are, in the
+///   classes that put the drop before the column change and the add after it. A
+///   conflicting rebuild then fails as one transaction with the old constraint
+///   standing, and the plan shows the `destructive` and `constraint` risks the
+///   engine would have taken unseen. The definition is declared, because a
+///   differing one is a replacement already.
 ///
-/// A key that is an expression, or a predicate, names its columns in text this
-/// model does not parse, so a column its text mentions counts as one it holds.
+/// A key that is an expression, a predicate or a check, names its columns in
+/// text this model does not parse, so a column its text mentions counts as one it
+/// holds.
 #[allow(clippy::wildcard_enum_match_arm)]
-pub(super) fn exclusion_hazards<'a>(
+pub(super) fn column_hazards<'a>(
     name: &TableName,
     base: &Table,
     declared: Option<&Table>,
@@ -208,16 +211,7 @@ pub(super) fn exclusion_hazards<'a>(
     errs: &mut Vec<DiffError>,
 ) -> Vec<Change> {
     let mut stated = Vec::new();
-    if base.exclude.is_empty() {
-        return stated;
-    }
     let changes: Vec<&Change> = changes.into_iter().collect();
-    let released = |key: &pbps_model::ObjectLocalName| {
-        changes.iter().any(|c| {
-            matches!(c, Change::Constraint(ConstraintChange::SetExclusion { table, name: n, to: None, .. })
-                if table == name && n == key)
-        })
-    };
     let handled = |key: &pbps_model::ObjectLocalName| {
         changes.iter().any(|c| {
             matches!(c, Change::Constraint(ConstraintChange::SetExclusion { table, name: n, .. })
@@ -225,36 +219,39 @@ pub(super) fn exclusion_hazards<'a>(
         })
     };
     for change in changes.iter().copied() {
-        let (column, what) = match change {
-            Change::Column(ColumnChange::DropColumn { column, .. }) => (column, "dropped"),
+        if let Change::Column(ColumnChange::DropColumn { column, .. }) = change {
+            refuse_holders_of_dropped_column(
+                name,
+                base,
+                &column.name,
+                changes.iter().copied(),
+                dialect,
+                |object, remedy| {
+                    format!(
+                        "column `{}` is dropped while the {object} holds it: the engine would \
+                         drop the {object} with the column in no statement of the plan, or \
+                         refuse the column drop; {remedy} in the same plan, or keep the column",
+                        column.name.shown()
+                    )
+                },
+                errs,
+            );
+            continue;
+        }
+        let column = match change {
             Change::Column(ColumnChange::AlterColumnType { column, .. })
-            | Change::Column(ColumnChange::AlterColumnExpression { column, .. }) => {
-                (column, "retyped")
-            }
+            | Change::Column(ColumnChange::AlterColumnExpression { column, .. }) => column,
             Change::TypeValue(TypeValueChange::EnumRebuild {
                 step: pbps_model::EnumRebuildStep::Retype { column, .. },
                 ..
-            }) => (column, "retyped"),
+            }) => column,
             _ => continue,
         };
         for (key, x) in &base.exclude {
-            if !exclusion_names(x, &column.name, dialect) {
-                continue;
-            }
-            if what == "dropped" {
-                if !released(key) {
-                    errs.push(DiffError::ExclusionRefused {
-                        table: name.clone(),
-                        name: key.clone(),
-                        reason: format!(
-                            "column `{}` is dropped while the constraint holds it; drop the \
-                             constraint in the same plan (`pbps drop-exclusion`), or the \
-                             engine would drop it without a plan saying so",
-                            column.name.shown()
-                        ),
-                    });
-                }
-            } else if !handled(key) && !stated.iter().any(|s| exclusion_change_of(s, name, key)) {
+            if exclusion_names(x, &column.name, dialect)
+                && !handled(key)
+                && !stated.iter().any(|s| exclusion_change_of(s, name, key))
+            {
                 // Gone from the declarations is the retirement gate's refusal, not
                 // this one's; a definition that differs is a replacement, and
                 // `handled` has seen it.
@@ -278,6 +275,76 @@ pub(super) fn exclusion_hazards<'a>(
         }
     }
     stated
+}
+
+/// Every exclusion constraint, index and check of `table` that holds `column`,
+/// refused by name unless one of `released` drops it, which a replacement does
+/// too (DEC-2990.1, DEC-3272.1). `table` is the definition before the plan, and
+/// `name` is what the plan's changes to it call it. `reason` is given the
+/// object's noun and the remedy that fits it.
+///
+/// One list for every kind of object, so a kind the engine takes with a column
+/// is not met in one caller and missed in the other: the table's own, and a
+/// partition's under its parent's drop (`refuse_own_parts`).
+pub(crate) fn refuse_holders_of_dropped_column<'a>(
+    name: &TableName,
+    table: &Table,
+    column: &ColumnName,
+    released: impl Iterator<Item = &'a Change> + Clone,
+    dialect: &(impl Dialect + ?Sized),
+    reason: impl Fn(&str, &str) -> String,
+    errs: &mut Vec<DiffError>,
+) {
+    for (key, x) in &table.exclude {
+        let released = released.clone().any(|c| {
+            matches!(c, Change::Constraint(ConstraintChange::SetExclusion {
+                table, name: n, to: None, ..
+            }) if table == name && n == key)
+        });
+        if !released && exclusion_names(x, column, dialect) {
+            errs.push(DiffError::ExclusionRefused {
+                table: name.clone(),
+                name: key.clone(),
+                reason: reason(
+                    "constraint",
+                    "drop it (`pbps drop-exclusion`) or replace it",
+                ),
+            });
+        }
+    }
+    for (key, index) in &table.indexes {
+        let released = released.clone().any(|c| {
+            matches!(c, Change::Index(IndexChange::DropIndex { table, name: n })
+                if table == name && n == key)
+        });
+        let holds = holds_column(
+            index.columns.iter().map(|c| &c.key),
+            &index.include,
+            index.filter.as_deref(),
+            column,
+            dialect,
+        );
+        if !released && holds {
+            errs.push(DiffError::IndexRefused {
+                table: name.clone(),
+                name: key.clone(),
+                reason: reason("index", "drop or replace it"),
+            });
+        }
+    }
+    for (key, check) in &table.checks {
+        let released = released.clone().any(|c| {
+            matches!(c, Change::Constraint(ConstraintChange::DropCheck { table, name: n })
+                if table == name && n == key)
+        });
+        if !released && dialect.generation_may_read_column(&check.expression, column) {
+            errs.push(DiffError::CheckRefused {
+                table: name.clone(),
+                name: key.clone(),
+                reason: reason("check", "drop or replace it"),
+            });
+        }
+    }
 }
 
 fn exclusion_change_of(

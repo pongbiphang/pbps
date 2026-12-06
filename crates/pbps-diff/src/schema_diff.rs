@@ -98,10 +98,11 @@ use dependents::refuse_unjoinable_foreign_keys;
 use dependents::split_tightenings_from_retypes;
 pub use error::DiffError;
 pub use exclusions::adopts_exclusion;
+use exclusions::column_hazards;
 use exclusions::diff_exclusions;
-use exclusions::exclusion_hazards;
 pub use exclusions::holds_key_with_equality;
 pub use exclusions::may_adopt_exclusion;
+use exclusions::refuse_holders_of_dropped_column;
 pub use modules::ModuleDelta;
 use modules::diff_modules;
 pub use modules::module_delta;
@@ -734,7 +735,7 @@ pub(crate) fn diff_partial_rebuilding(
     // Every change is in: whichever pass produced a retype or a drop of a held
     // column is seen, not only the table loop's.
     for (table, held) in &standing {
-        let stated = exclusion_hazards(
+        let stated = column_hazards(
             table,
             held,
             declared.schema.tables.get(table),
