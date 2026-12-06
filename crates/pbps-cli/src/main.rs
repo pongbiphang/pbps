@@ -4510,7 +4510,10 @@ fn fmt_names<'a>(
 /// ACLs and links, which a new file beside it would not. `fmt` and `rename` both
 /// write through this, so they cannot disagree (DEC-3325.3).
 fn write_declaration(path: &Path, text: &str) -> anyhow::Result<()> {
-    std::fs::write(path, text).with_context(|| format!("cannot write `{}`", path.display()))
+    // Escaped: the message is printed as it is, and a file name may hold a line
+    // break (`fmt` printed the raw path before).
+    std::fs::write(path, text)
+        .with_context(|| format!("cannot write `{}`", rename_files::shown(path)))
 }
 
 /// The file still holds what was read from it.

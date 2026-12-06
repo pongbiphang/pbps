@@ -685,7 +685,7 @@ fn fmt_line(project: &Project, files: &[PathBuf]) -> String {
     line
 }
 
-fn shown(path: &Path) -> String {
+pub(crate) fn shown(path: &Path) -> String {
     output::shown_path(&path.display().to_string(), cfg!(windows))
 }
 
@@ -821,7 +821,27 @@ mod tests {
         let error = format!("{error:#}");
         assert!(error.contains("the file is as it was"), "{error}");
         assert!(!error.contains("git"), "{error}");
+        // Negative: a plain name is printed as it is.
+        assert!(error.contains("b.yml") && !error.contains('\\'), "{error}");
         assert_eq!(read(&dir, "a.yml"), "a.yml rewritten");
         assert_eq!(read(&dir, "b.yml"), "b.yml as read");
+    }
+
+    /// The write error is printed as it is, so a file name with a line break
+    /// must not start a line of its own in it.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_name_with_a_line_break_is_escaped_in_the_write_error() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (dir, rewrite) = rewrite("newline", &["a.yml", "b\nc.yml"]);
+        let shut = dir.join("b\nc.yml");
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o444)).unwrap();
+        if std::fs::OpenOptions::new().write(true).open(&shut).is_ok() {
+            return; // root: no file is closed to it
+        }
+        let (_, error) = replace(&rewrite.files, &mut Vec::new()).unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains(r"b\nc.yml"), "{error}");
+        assert!(!error.contains('\n'), "{error}");
     }
 }
