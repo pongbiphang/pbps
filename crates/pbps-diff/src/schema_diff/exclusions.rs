@@ -351,14 +351,15 @@ pub(crate) fn refuse_holders_of_dropped_column(
         }
     }
     for (key, index) in &table.indexes {
-        let holds = holds_column(
-            index.columns.iter().map(|c| &c.key),
-            &index.include,
-            index.filter.as_deref(),
-            column,
-            dialect,
-        );
-        if !released.indexes.contains(key) && holds {
+        if !released.indexes.contains(key)
+            && holds_column(
+                index.columns.iter().map(|c| &c.key),
+                &index.include,
+                index.filter.as_deref(),
+                column,
+                dialect,
+            )
+        {
             errs.push(DiffError::IndexRefused {
                 table: name.clone(),
                 name: key.clone(),

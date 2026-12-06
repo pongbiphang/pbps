@@ -4587,6 +4587,90 @@ fn the_objects_a_table_releases_are_gathered_once_by_kind() {
     assert!(other.checks.is_empty() && other.exclusions.is_empty());
 }
 
+/// A `MinimalDialect` that counts how many texts it is asked to scan for a column.
+struct CountsReads(std::sync::atomic::AtomicUsize);
+
+impl pbps_dialect::Dialect for CountsReads {
+    fn name(&self) -> &'static str {
+        "counts"
+    }
+    fn generation_may_read_column(&self, text: &str, column: &ColumnName) -> bool {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        MinimalDialect.generation_may_read_column(text, column)
+    }
+    fn quote_ident(&self, ident: &str) -> Result<String, pbps_dialect::DialectError> {
+        MinimalDialect.quote_ident(ident)
+    }
+    fn intermediate_tables(
+        &self,
+        change: &Change,
+        strategy: pbps_model::Strategy,
+    ) -> Result<Vec<TableName>, pbps_dialect::DialectError> {
+        MinimalDialect.intermediate_tables(change, strategy)
+    }
+    fn normalize_type(&self, ty: &ColumnType) -> Result<ColumnType, pbps_dialect::DialectError> {
+        MinimalDialect.normalize_type(ty)
+    }
+    fn type_change_risk(&self, from: &ColumnType, to: &ColumnType) -> pbps_dialect::TypeChangeRisk {
+        MinimalDialect.type_change_risk(from, to)
+    }
+    fn fold_ident<'a>(&self, ident: &'a str) -> std::borrow::Cow<'a, str> {
+        MinimalDialect.fold_ident(ident)
+    }
+    fn lexicon(&self) -> pbps_dialect::Lexicon {
+        MinimalDialect.lexicon()
+    }
+    fn validate_table(&self, name: &TableName, table: &Table) -> Vec<pbps_dialect::DialectError> {
+        MinimalDialect.validate_table(name, table)
+    }
+    fn transaction_framing(
+        &self,
+        zone: &pbps_model::SessionZone,
+    ) -> pbps_dialect::TransactionFraming {
+        MinimalDialect.transaction_framing(zone)
+    }
+    fn probe_framing(&self) -> Option<pbps_dialect::TransactionFraming> {
+        MinimalDialect.probe_framing()
+    }
+}
+
+/// An index the plan drops is not scanned for the column at all: its release already
+/// settles it, so only the index the plan keeps costs a scan (DEC-3272.1).
+#[test]
+fn an_index_the_plan_drops_is_not_scanned_for_the_dropped_column() {
+    let name: TableName = "app.booking".parse().unwrap();
+    let expression = |text: &str| own_index(pbps_model::IndexKey::Expression(text.into()));
+    let mut table = Table::default();
+    table.indexes.insert("gone".into(), expression("c + 1"));
+    table.indexes.insert("kept".into(), expression("c + 2"));
+    let drop_ix = |ix: &str| {
+        Change::Index(IndexChange::DropIndex {
+            table: name.clone(),
+            name: ix.into(),
+        })
+    };
+    let run = |changes: &[Change]| {
+        let dialect = CountsReads(std::sync::atomic::AtomicUsize::new(0));
+        let mut errs = Vec::new();
+        exclusions::refuse_holders_of_dropped_column(
+            &name,
+            &table,
+            &"c".into(),
+            &Released::of(&name, changes),
+            &dialect,
+            |object, remedy| format!("{object} {remedy}"),
+            &mut errs,
+        );
+        (dialect.0.into_inner(), errs.len())
+    };
+    // The dropped index is not scanned; the kept one is, and is refused.
+    assert_eq!(run(&[drop_ix("gone")]), (1, 1));
+    // Negatives: with nothing dropped both are scanned and refused, and with both
+    // dropped none is scanned or refused.
+    assert_eq!(run(&[]), (2, 2));
+    assert_eq!(run(&[drop_ix("gone"), drop_ix("kept")]), (0, 0));
+}
+
 /// A partition with no index, check or exclusion of its own holds nothing a parent's
 /// column drop can take, so the plan's changes are not read for it at all; one with an
 /// object of its own reads them (DEC-3272.1).

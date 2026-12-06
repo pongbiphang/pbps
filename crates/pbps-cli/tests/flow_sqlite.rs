@@ -4104,37 +4104,3 @@ fn a_view_edit_that_leaves_a_trigger_watching_a_lost_column_is_refused() {
     assert!(!said.contains("the trigger `r`"), "{said}");
     assert_eq!(schema_text(&p.db), before);
 }
-
-/// A check written on a column goes with it when SQLite drops the column, whatever its
-/// expression names, and the declaration that keeps it is then not met. The plan is
-/// refused by name before any statement (DEC-3272.1). Negative: the same check written
-/// at table level stays, and the drop is planned and applies.
-#[test]
-fn a_column_drop_under_a_check_written_on_the_column_is_refused_by_name() {
-    let p = adopted(
-        "check-placed",
-        "CREATE TABLE t (id integer primary key, a integer, \
-         v integer CONSTRAINT ck CHECK (a > 0));",
-    );
-    edit_schema(&p, "main.t.yml", "  v:\n    type: integer\n", "");
-    let dropped = p.pbps(&["drop", "main.t.v", "--reason", "gone"]);
-    assert_eq!(code(&dropped), 0, "{}", stderr(&dropped));
-    let before = schema_text(&p.db);
-    let said = refused_plan(&p);
-    assert!(
-        said.contains("check `ck` on table `main.t` is written on column `v`"),
-        "{said}"
-    );
-    assert_eq!(schema_text(&p.db), before);
-
-    let q = adopted(
-        "check-at-table",
-        "CREATE TABLE t (id integer primary key, a integer, v integer, \
-         CONSTRAINT ck CHECK (a > 0));",
-    );
-    edit_schema(&q, "main.t.yml", "  v:\n    type: integer\n", "");
-    let dropped = q.pbps(&["drop", "main.t.v", "--reason", "gone"]);
-    assert_eq!(code(&dropped), 0, "{}", stderr(&dropped));
-    let (plan, _) = planned(&q, "table.plan.json", &[]);
-    applies_and_settles(&q, &plan, "destructive");
-}

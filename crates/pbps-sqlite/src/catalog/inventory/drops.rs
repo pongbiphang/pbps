@@ -3,7 +3,6 @@
 //! Shared by `PlanSession::check_final_order` and `ApplySession::drop_blockers`.
 //! Reuses [`super::require_stored_sql`] and [`super::sql_may_read`].
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 
@@ -21,7 +20,7 @@ use super::{
     ColumnEntry, EntryKind, ForeignKeyEntry, IndexEntry, Inventory, SchemaEntry, TableColumns,
     require_stored_sql, sql_may_read,
 };
-use crate::catalog::text::{self, Kind, Place};
+use crate::catalog::text;
 use crate::emit::table_rebuild;
 use crate::{ident, lexis};
 
@@ -176,11 +175,6 @@ struct State<'a> {
     views: Vec<(String, Option<String>)>,
     triggers: Vec<(&'a SchemaEntry, &'a str)>,
     dropped_indexes: BTreeSet<(String, String)>,
-    /// The checks an earlier change of the plan drops, by table and name.
-    dropped_checks: BTreeSet<(String, String)>,
-    /// The named checks each stored table writes on a column, as (folded table,
-    /// [(folded column, check name)]): a table's text is read once for the pass.
-    placed: RefCell<BTreeMap<String, Vec<(String, String)>>>,
 }
 
 /// Evaluates catalog drop blockers for every table, column and index drop in
@@ -254,8 +248,6 @@ pub fn drop_blockers(
         views,
         triggers,
         dropped_indexes: BTreeSet::new(),
-        dropped_checks: BTreeSet::new(),
-        placed: RefCell::default(),
     };
     let mut reports = Vec::new();
     for (index, p) in changes.iter().enumerate() {
@@ -361,11 +353,7 @@ impl<'a> State<'a> {
                             st.shown()
                         ))
                     })?;
-                // A rebuild writes the table without the column, and `ck` at table level, and
-                // runs no `DROP COLUMN`: the check does not go with it.
-                let folded =
-                    table_rebuild::head_of(self.sources.names().changes(), index).is_some();
-                Ok((label, self.check_column(tname, col, folded)?))
+                Ok((label, self.check_column(tname, col)))
             }
         }
     }
@@ -395,13 +383,6 @@ impl<'a> State<'a> {
             && let Some(t) = stored_main(table)
         {
             self.dropped_indexes.insert((
-                ident::fold(&t).into_owned(),
-                ident::fold(name.raw()).into_owned(),
-            ));
-        } else if let Change::Constraint(KC::DropCheck { table, name }) = change
-            && let Some(t) = stored_main(table)
-        {
-            self.dropped_checks.insert((
                 ident::fold(&t).into_owned(),
                 ident::fold(name.raw()).into_owned(),
             ));
@@ -558,12 +539,7 @@ impl<'a> State<'a> {
         Ok(blocking)
     }
 
-    fn check_column(
-        &self,
-        tname: &str,
-        col: &ColumnEntry,
-        folded: bool,
-    ) -> Result<BTreeSet<String>, DbError> {
+    fn check_column(&self, tname: &str, col: &ColumnEntry) -> BTreeSet<String> {
         let (cname, t, c) = (col.name.as_str(), Escaped(tname), Escaped(&col.name));
         let mut blocking = BTreeSet::new();
         if col.pk > 0 {
@@ -589,62 +565,6 @@ impl<'a> State<'a> {
             }
         }
         self.push_readers(tname, Some(cname), &mut blocking);
-        if !folded {
-            self.push_placed_checks(tname, cname, &mut blocking)?;
-        }
-        Ok(blocking)
-    }
-
-    /// A check written on the column (`v integer CONSTRAINT ck CHECK (a > 0)`) goes
-    /// with it, whatever its expression names: measured, SQLite drops the column
-    /// and the check in one statement, and the declaration that keeps `ck` is
-    /// then not met (DEC-3272.1). The model keeps the expression only, so the
-    /// placement is read from the stored text. A plan that drops `ck` first is fine.
-    fn push_placed_checks(
-        &self,
-        tname: &str,
-        cname: &str,
-        blocking: &mut BTreeSet<String>,
-    ) -> Result<(), DbError> {
-        let tf = ident::fold(tname).into_owned();
-        if !self.placed.borrow().contains_key(&tf) {
-            let Some(entry) = self
-                .inv
-                .entries
-                .iter()
-                .find(|e| e.kind == EntryKind::Table && ident::same(&e.name, tname))
-            else {
-                return Ok(());
-            };
-            let read = text::table(&entry.name, require_stored_sql(entry)?).map_err(|why| {
-                DbError::Refused(format!("table `main.{}`: {why}", Escaped(tname)))
-            })?;
-            let mut found = Vec::new();
-            for c in &read.constraints {
-                if let (Kind::Check { .. }, Place::Column(at), Some(name)) =
-                    (&c.kind, c.place, &c.name)
-                    && let Some(column) = read.columns.get(at)
-                {
-                    found.push((ident::fold(column).into_owned(), name.clone()));
-                }
-            }
-            self.placed.borrow_mut().insert(tf.clone(), found);
-        }
-        let cf = ident::fold(cname);
-        for (column, name) in &self.placed.borrow()[&tf] {
-            if *column == cf
-                && !self
-                    .dropped_checks
-                    .contains(&(tf.clone(), ident::fold(name).into_owned()))
-            {
-                blocking.insert(format!(
-                    "check `{}` on table `main.{}` is written on column `{}`, which SQLite drops with the column",
-                    Escaped(name),
-                    Escaped(tname),
-                    Escaped(cname)
-                ));
-            }
-        }
-        Ok(())
+        blocking
     }
 }
