@@ -959,6 +959,9 @@ Pinned by `a_partition_with_a_limitation_takes_its_tree_out` (unit, with a
 limited plain table carried as the negative) and, live on 16 and 18, by
 `a_partition_the_read_cannot_hold_all_of_takes_its_tree_out_of_a_pull`.
 
+*Amended by [DEC-3285.1](#dec-3285-1): a limitation on a partition no longer
+takes its tree out. A partition `validate` refuses still does.*
+
 
 <a id="dec-2179-1"></a>
 
@@ -1957,3 +1960,41 @@ a partitioned parent, and a partition's own where the model holds the kind.
 No format number moves: no release exists (DEC-2412.3). The published
 declaration schema gains `description` on these constraints and the mapping form
 of a check.
+
+<a id="dec-3285-1"></a>
+
+**DEC-3285.1. A part the read cannot hold is left out by name, and the table
+stays, whether it is a plain table or a partition of a tree (#3285).**
+Amends [DEC-2072.1](#dec-2072-1).
+
+A managed tree that gained a hash index on a partition natively lost its
+declarations on the next `pull --force`: the pass of DEC-2072.1 left out the
+parent of any partition holding a limitation, the pull exited 2, and it asked
+for `pbps drop-table` of tables the database still had. A plain table with the
+same index was kept. One part the model cannot hold must not decide whether the
+table is declared, so the rule is the plain table's for every table.
+
+- **Measured on 16.15 and 18.6, at `origin/master` `49add0e9f`.** A plain table
+  holding a hash, GIN-expression, `text_pattern_ops`, `NULLS NOT DISTINCT`,
+  collated-expression or SP-GiST index, or an exclusion or index under a
+  `btree_gist` or `pg_trgm` class (managed or not), is kept; the reader names
+  the part and leaves it out (the unmanaged-package case by
+  `leave_out_unmanaged_providers`, DEC-2447.14). A partition's hash index took
+  the tree out, as a managed tree and as a fresh pull.
+- **Mechanism.** The reader names the part and records a limitation on the
+  relation. `pull` writes the table and every part it holds. The limitation is
+  inside the managed set once the identity file names the table, so `plan`,
+  `baseline` and `snapshot` refuse by name and plan nothing, the index is never
+  planned away, and the fresh pull's `baseline` does not record a schema that
+  hides it. This is the existing mechanism for every plain table; the pass
+  that left a tree out for a limitation is removed, and nothing else changes.
+- **Not changed.** A partition whose own checks, indexes, exclusions or foreign
+  keys `validate` refuses still takes its tree out (DEC-1577.1): the refusal
+  names no single part to leave out. One reachable shape is a partition's own
+  exclusion that the engine takes for its parent's clone (PostgreSQL 18).
+- **Pinned by** `a_partition_with_a_limitation_keeps_its_tree` (unit) and, live
+  on 16 and 18, `a_part_the_read_cannot_hold_leaves_the_part_out_and_keeps_the_table`:
+  a managed tree and plain table gain a hash index and keep their files, the
+  ordinary index stays declared, `plan --db` refuses by name with both indexes
+  still in the database, a fresh pull keeps both and `baseline` refuses by
+  name, and a table with nothing to leave out is written unchanged.
