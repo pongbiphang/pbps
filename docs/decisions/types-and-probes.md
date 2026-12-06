@@ -5064,7 +5064,8 @@ on PostgreSQL 16.15 and 18.6: a table default, a GIN index and the members' own
 dependents stand afterwards, bound by number), and what changes is the schema a
 member is spelled in. A declaration, view body or routine text that spells a
 member with the old schema stops finding it, which pbps does not rewrite (the
-design forbids rewriting declarations), so the label is the honest one. Plan
+design forbids rewriting declarations; amended by DEC-3325.1, which carries
+structured names on a rename and still never SQL text), so the label is the honest one. Plan
 format is **64** (62 belongs to another change); state and ids are unchanged.
 
 Measured on both engines, identically. A package that is not relocatable

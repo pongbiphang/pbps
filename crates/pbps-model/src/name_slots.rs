@@ -124,9 +124,25 @@ impl fmt::Display for Slot<'_> {
     }
 }
 
+/// The declaration a name was found in, so that a caller can say which file.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Holder {
+    /// A partition holds its own places, under its own name.
+    Table(TableName),
+    Role(RoleName),
+    /// A trigger, by the identity it was walked under.
+    Module(ModuleId),
+    /// A `depends_on:` list, by its position among the ones given.
+    Dependencies(usize),
+}
+
+/// One place the walk came to: where it is, the old name, and the declaration
+/// file's own key for it.
+pub type Place = (Holder, Root, String);
+
 /// The places one map entry's rewrite would touch, not yet recorded.
 #[derive(Debug, Default)]
-pub(crate) struct Held(Vec<(Root, String)>);
+pub(crate) struct Held(Vec<Place>);
 
 /// What each name should now be. `None` leaves it as written.
 ///
@@ -192,7 +208,7 @@ fn columns<F: Follow>(f: &mut F, at: Slot<'_>, table: &TableName, names: &mut [C
 fn rekey_entries<F: Follow, K: Ord + Clone, V>(
     f: &mut F,
     entries: Vec<(K, V)>,
-    mut walk: impl FnMut(&mut F, &mut K),
+    mut walk: impl FnMut(&mut F, &mut K, &V),
 ) -> (Vec<(K, V)>, BTreeSet<K>) {
     let taken: BTreeSet<K> = entries.iter().map(|(key, _)| key.clone()).collect();
     let mut wanted: BTreeMap<K, usize> = BTreeMap::new();
@@ -201,7 +217,7 @@ fn rekey_entries<F: Follow, K: Ord + Clone, V>(
         .map(|(old, value)| {
             let mut new = old.clone();
             f.hold();
-            walk(f, &mut new);
+            walk(f, &mut new, &value);
             if new != old {
                 *wanted.entry(new.clone()).or_default() += 1;
             }
@@ -245,7 +261,7 @@ fn rekey<F: Follow, K: Ord + Clone, V>(
         return BTreeSet::new();
     }
     let entries = std::mem::take(map).into_iter().collect();
-    let (placed, left) = rekey_entries(f, entries, walk);
+    let (placed, left) = rekey_entries(f, entries, |f, key, _| walk(f, key));
     map.extend(placed);
     left
 }
@@ -298,9 +314,11 @@ pub fn project_slots(
         roles,
     } = schema;
     for (name, table) in tables {
+        f.within = Holder::Table(name.clone());
         table_slots(name, table, Set::Declared, f);
     }
-    for role in roles.values_mut() {
+    for (name, role) in roles {
+        f.within = Holder::Role(name.clone());
         role_slots(role, f);
     }
 
@@ -309,6 +327,7 @@ pub fn project_slots(
     if triggers {
         let left = rekey(f, modules, false, |f, id| {
             let old = id.clone();
+            f.within = Holder::Module(old.clone());
             module_slots(id, Slot::TriggerOn, f);
             if *id != old {
                 moved.insert(old, id.clone());
@@ -327,10 +346,12 @@ pub fn project_slots(
                 .map(move |(owner, targets)| (owner, (list, targets)))
         })
         .collect();
-    let (owners, _) = rekey_entries(f, owners, |f, owner| {
+    let (owners, _) = rekey_entries(f, owners, |f, owner, (list, _)| {
+        f.within = Holder::Dependencies(*list);
         reference_slots(owner, triggers, modules, &moved, f);
     });
     for (owner, (list, targets)) in owners {
+        f.within = Holder::Dependencies(list);
         // A set: two targets that become equal said the same thing.
         let targets = targets
             .into_iter()
@@ -648,14 +669,17 @@ pub struct Dangling<'a> {
     /// renamed along with its table is the new one.
     columns: BTreeMap<(&'a TableName, &'a ColumnName), &'a ColumnName>,
     roles: BTreeMap<&'a RoleName, &'a RoleName>,
-    /// Every place rewritten, as the old name and the slot it sat in.
-    pub rewritten: BTreeSet<(Root, String)>,
+    /// Every place rewritten.
+    pub rewritten: BTreeSet<Place>,
     /// Every place left holding an old name that is declared again.
-    pub kept: BTreeSet<(Root, String)>,
+    pub kept: BTreeSet<Place>,
     /// Every place left because its new name is taken beside it.
-    pub clashed: BTreeSet<(Root, String)>,
+    pub clashed: BTreeSet<Place>,
     /// The map entry being asked about, if one is.
-    held: Option<Vec<(Root, String)>>,
+    held: Option<Vec<Place>>,
+    /// The declaration being walked: [`project_slots`] sets it before it asks
+    /// about anything, so the value given at the start is never recorded.
+    within: Holder,
 }
 
 impl<'a> Dangling<'a> {
@@ -684,6 +708,7 @@ impl<'a> Dangling<'a> {
             kept: BTreeSet::new(),
             clashed: BTreeSet::new(),
             held: None,
+            within: Holder::Dependencies(0),
         };
         // Sorted, repeats gone: the outcome does not depend on the order given.
         for intent in intents.iter().collect::<BTreeSet<_>>() {
@@ -721,6 +746,22 @@ impl<'a> Dangling<'a> {
             .filter(|_| !self.holds_table(Names::Table, name))
     }
 
+    /// Where a trigger's `on:` should point now, if the table or view it names
+    /// is gone and a rename says where it went. For a caller that has to name a
+    /// trigger the walk left as written.
+    pub fn moved_trigger_table(&self, on: &TableName) -> Option<&'a TableName> {
+        self.tables
+            .get(on)
+            .copied()
+            .filter(|_| !self.holds_table(Names::TableOrView, on))
+    }
+
+    /// Whether `on` is renamed and the declarations hold the name again, so a
+    /// trigger on it may mean either. For a trigger the walk was not asked about.
+    pub fn trigger_table_held_again(&self, on: &TableName) -> bool {
+        self.tables.contains_key(on) && self.holds_table(Names::TableOrView, on)
+    }
+
     /// Whether some declaration a place of this kind can name still has it.
     fn holds_table(&self, names: Names, name: &TableName) -> bool {
         self.declared.tables.contains_key(name)
@@ -745,7 +786,11 @@ impl<'a> Dangling<'a> {
         .unwrap_or(now)
     }
 
-    fn rewrote(&mut self, place: (Root, String)) {
+    fn place(&self, old: Root, slot: String) -> Place {
+        (self.within.clone(), old, slot)
+    }
+
+    fn rewrote(&mut self, place: Place) {
         match &mut self.held {
             Some(held) => held.push(place),
             None => {
@@ -766,7 +811,7 @@ impl<'a> Dangling<'a> {
 impl Follow for Dangling<'_> {
     fn table(&mut self, at: Slot<'_>, name: &TableName) -> Option<TableName> {
         let new = (*self.tables.get(name)?).clone();
-        let place = (Root::Table(name.clone()), at.to_string());
+        let place = self.place(Root::Table(name.clone()), at.to_string());
         if self.holds_table(at.names(), name) {
             self.kept.insert(place);
             return None;
@@ -780,7 +825,7 @@ impl Follow for Dangling<'_> {
         // finding where it went records nothing.
         let owner = self.column_owner(table);
         let new = (*self.columns.get(&(owner, name))?).clone();
-        let place = (
+        let place = self.place(
             Root::Column(ColumnRef::new(owner.clone(), name)),
             at.to_string(),
         );
@@ -794,7 +839,7 @@ impl Follow for Dangling<'_> {
 
     fn role(&mut self, at: Slot<'_>, name: &RoleName) -> Option<RoleName> {
         let new = (*self.roles.get(name)?).clone();
-        let place = (Root::Role(name.clone()), at.to_string());
+        let place = self.place(Root::Role(name.clone()), at.to_string());
         // A policy may name a role pbps does not declare, so absence alone
         // never moves a name: only a rename given for it does, above.
         if self.declared.roles.contains_key(name) {
@@ -807,7 +852,7 @@ impl Follow for Dangling<'_> {
 
     fn follows_trigger(&mut self, on: &TableName) {
         let slot = Slot::DependsOnTrigger.to_string();
-        self.rewrote((Root::Table(on.clone()), slot));
+        self.rewrote(self.place(Root::Table(on.clone()), slot));
     }
 
     fn hold(&mut self) {

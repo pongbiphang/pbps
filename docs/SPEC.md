@@ -1909,6 +1909,47 @@ An invalid, conflicting, or incomplete batch writes nothing; no partial answers
 are saved. The existing single-intent commands use the same path with one
 decision (DEC-1791.1). Compose's existing single-intent input is unchanged.
 
+**A rename carries the declared names.** The user changes the declaration's own
+key (the key under `columns:`, the `table:` or `role:` line) and runs the
+command. Every other place in the declarations that uses the old name as a name
+is rewritten before the identity files record the rename (DEC-3325.1):
+
+- key, unique and foreign key column lists, a foreign key's `references:`,
+  index keys and `include`, exclusion keys, `partition_by` and a partition's
+  `columns`;
+- `system_time` period columns and history table, the column keys of reference
+  rows, `row_policies.*.to`;
+- role grant targets, `depends_on:` owners and references, and on SQL Server a
+  trigger's `on:`.
+
+A name is rewritten only where it dangles: the declarations no longer hold what
+it names. One they hold again is left and reported (DEC-3325.2). pbps never
+rewrites SQL text: views, routine bodies, checks, defaults, filters, expression
+keys, computed and generated expressions, policy predicates. A PostgreSQL or
+SQLite trigger names its table in that text, so its `on:` is left for the user
+to change with it. `pbps.yml` entries that name the old name (a consumer's `uses` and `writes`,
+a suppression's `on`, and `trusted_roles` for a role) are listed, not edited. A type or text search rename carries nothing.
+
+A file the rename has to change must already be in canonical form (4.3):
+otherwise nothing is written, identity files included, and the refusal prints
+the `pbps fmt` command. The identity write is planned before the first declaration
+is written, so a refusal it can make writes nothing. Declarations are written
+first and the identity files last. A run that stops between two files is finished
+by the same command; one cut short inside a file's write leaves that file
+unreadable, and it is restored from git first (DEC-3325.3). A batch `intent` that
+stopped after recording some of its renames is finished by repeating it with only
+the renames not yet recorded: the recorded ones are refused as matching nothing.
+A file the walk left alone is rewritten, and listed, when the renamed names make
+its `depends_on` spell differently (DEC-3325.3).
+
+What the walk leaves as written is listed under its file and the rest is carried
+and recorded, with exit 0: a name the declarations hold again, an entry that
+would have met another (a role granted on both table names, a row holding both
+columns), and a PostgreSQL or SQLite trigger with the `depends_on:` lines that
+name it (DEC-3325.4, DEC-3325.5). The command then prints the errors `validate`
+reports for the project as it now stands, and nothing when there is none.
+Warnings and notes stay with `pbps validate`.
+
 For `drop`, `drop-table`, `drop-role`, `drop-exclusion`, `move-rows` and `rebuild-table`,
 `--reason -` reads UTF-8 from stdin to EOF. Exactly one final LF or CRLF is
 removed; all other characters, including surrounding whitespace and embedded
@@ -3027,7 +3068,7 @@ recorded structure and declared reference data, not lost business rows (14.3).
 | `pbps plan --check` | CI mode: fail only when intent is missing or the identity files are not what `plan` would write (6.2), never prompt, and never connect |
 | `pbps fmt [<path>...]` / `fmt --check [<path>...]` | Canonicalize the declaration format. With paths, write or judge only those declaration files; the whole project is still read (9.8). With none, every declaration file |
 | `pbps partitions extend <table> --every <step> --until <end> [--from <start>]` | Declare a PostgreSQL RANGE-partitioned table's next partitions in its file, from the last declared range to an end the user states; reads no clock and no database, writes no identity (see 4.3) |
-| `pbps rename` / `rename-table` / `rename-role` / `drop` / `drop-table` / `drop-role` / `drop-exclusion` / `move-rows` / `convert` | Record intent into the identity files |
+| `pbps rename` / `rename-table` / `rename-role` / `drop` / `drop-table` / `drop-role` / `drop-exclusion` / `move-rows` / `convert` | Record intent into the identity files; the renames also carry the declared names (6.1) |
 | `pbps ids migrate` | Move a project's identities from the single file `schema.ids.json` into the identity files, replace `ids_file` by `ids_dir` in `pbps.yml` and delete the old file (5.4). It checks that the files read back to the same mapping, stages nothing, and finishes the work if run again after an interruption |
 | `pbps ids fmt` / `ids fmt --check` | Rewrite every identity file to its canonical bytes without changing its meaning; if any file cannot be read, none is rewritten. `--check` lists the files that differ and exits non-zero without writing |
 | `pbps ids resolve` | After the YAML conflicts are resolved, merge the identity files git left unmerged, by uid, and write canonical bytes. It never picks a side, refuses what the resolved YAML cannot decide, and stages nothing (5.3) |
