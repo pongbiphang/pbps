@@ -21,7 +21,7 @@ use pbps_load::LoadedFile;
 use pbps_model::diagnostic::Declaration;
 use pbps_model::name_slots::{self, Dangling, Holder};
 use pbps_model::object_ref::{ObjectDeps, Registry, Root};
-use pbps_model::{ColumnRef, IdsFile, Intent, ModuleId, Schema, TableName};
+use pbps_model::{ColumnRef, IdsFile, Intent, ModuleId, Schema, Table, TableName};
 
 use crate::ids_store::Staged;
 use crate::{FmtInput, Found, output, report};
@@ -50,10 +50,8 @@ pub(crate) struct Rewrite {
 struct Carried {
     /// Its place among the files read, in the order they were read.
     index: usize,
-    /// The path it was read from.
     path: PathBuf,
-    /// What it held then. The rename replaces it only if it still does
-    /// (DEC-3325.3).
+    /// What it held then: replaced only if it still does (DEC-3325.3).
     original: String,
     text: String,
 }
@@ -130,8 +128,8 @@ pub(crate) fn plan_rewrite(
     let (moved, holders) = walk(&mut walked, !trigger_text, &mut rule);
     let mut left = remainder(&staged, &holders, &moved, trigger_text, &rule);
     let mut refused = Vec::new();
-    // Each file the walk changed, as it should now read, by its place among
-    // the files: what asks about one file never searches the rest.
+    // Each file the walk changed, by its place among the files: nothing that
+    // asks about one file searches the rest.
     let changed: BTreeMap<usize, LoadedFile> = walked
         .into_iter()
         .enumerate()
@@ -140,8 +138,9 @@ pub(crate) fn plan_rewrite(
 
     // `fmt`'s own view of the names, before and after: a file is canonical, and
     // is rewritten, exactly as `pbps fmt` would judge it.
-    let names_before = crate::fmt_names(staged.iter().map(|input| &input.loaded));
+    let names_before = crate::fmt_names(Schema::default(), staged.iter().map(|i| &i.loaded));
     let names_after = crate::fmt_names(
+        Schema::default(),
         staged
             .iter()
             .enumerate()
@@ -176,11 +175,11 @@ pub(crate) fn plan_rewrite(
                 &input.path,
                 "it would read back as something else",
             )),
-            Err(errors) => {
-                for error in errors {
-                    refused.push(unreadable_result(&input.path, &error.to_string()));
-                }
-            }
+            Err(errors) => refused.extend(
+                errors
+                    .iter()
+                    .map(|error| unreadable_result(&input.path, &error.to_string())),
+            ),
         }
     }
     if !uncanonical.is_empty() {
@@ -226,7 +225,7 @@ pub(crate) fn plan_rewrite(
                 slots.join(", ")
             ));
         }
-        left.extend(contracts(project, &renamed));
+        left.extend(contracts(project, &before.schema.tables, &renamed));
         old_names.insert(renamed.leaf);
     }
 
@@ -293,11 +292,13 @@ fn replace(
         let beside = stage_beside(file, staged, &mut reserved);
         pending.push((file, beside.map_err(|e| (file.path.clone(), e))?));
     }
-    // Once, for every file, after the last is staged and before the first is
-    // replaced: an edit made while the rename was resolving is refused with
-    // nothing written. It narrows the window and cannot close it (DEC-3325.3).
+    // Once, after the last file is staged and before the first is replaced:
+    // what changed meanwhile is refused, nothing written. It narrows the window
+    // and cannot close it (DEC-3325.3).
     for (file, (_, target)) in &pending {
         let unchanged = || -> anyhow::Result<()> {
+            let now = std::fs::canonicalize(&file.path).context("cannot resolve it again")?;
+            anyhow::ensure!(now == *target, "it now resolves to another file");
             let now = std::fs::read_to_string(target).context("cannot read it again")?;
             anyhow::ensure!(now == file.original, "it changed after it was read");
             Ok(())
@@ -495,12 +496,10 @@ fn remainder(
         let ModuleId::Trigger { on, name } = &m.id else {
             continue;
         };
-        if moved.contains_key(&m.id) {
-            continue;
-        }
         let moved_to = rule.moved_trigger_table(on);
         // Or its old table name is declared again, and it may mean that one.
-        if moved_to.is_none() && !rule.trigger_table_held_again(on) {
+        let stays = moved_to.is_some() || rule.trigger_table_held_again(on);
+        if moved.contains_key(&m.id) || !stays {
             continue;
         }
         let name = pbps_model::escape::Escaped(name);
@@ -608,7 +607,17 @@ impl Renamed {
 
 /// `pbps.yml` names tables and columns too. It is the project's policy, not a
 /// declaration, so it is only listed.
-fn contracts(project: &Project, renamed: &Renamed) -> Vec<output::Finding> {
+fn contracts(
+    project: &Project,
+    tables: &BTreeMap<TableName, Table>,
+    renamed: &Renamed,
+) -> Vec<output::Finding> {
+    // A partition's columns are its root's: an entry may spell either.
+    let root = |table: &TableName| {
+        pbps_model::partitions::ancestor_chain(table, tables)
+            .and_then(|chain| chain.last().map(|(root, _)| (*root).clone()))
+            .unwrap_or_else(|| table.clone())
+    };
     let names_old = |text: &str| match &renamed.root {
         Root::Table(from) => {
             text.parse::<TableName>().is_ok_and(|t| t == *from)
@@ -616,7 +625,7 @@ fn contracts(project: &Project, renamed: &Renamed) -> Vec<output::Finding> {
         }
         Root::Column(column) => text
             .parse::<ColumnRef>()
-            .is_ok_and(|c| c.table == column.table && c.name == column.name),
+            .is_ok_and(|c| c.name == column.name && root(&c.table) == root(&column.table)),
         Root::Role(from) => text.strip_prefix("role ") == Some(from.raw()),
         // `Renamed::of` makes no other kind.
         Root::Type(_) | Root::Module(_) => false,
@@ -830,5 +839,43 @@ mod tests {
         assert_eq!(read(&dir, &extra[0]), "another writer's file");
         assert_eq!(read(&dir, "a.yml"), "a.yml as read");
         assert_eq!(read(&dir, "b.yml"), "b.yml as read");
+    }
+
+    /// `rewrite` with its first file standing behind a link to `one.yml`.
+    #[cfg(unix)]
+    fn behind_a_link(tag: &str) -> (PathBuf, PathBuf, Rewrite) {
+        let (dir, mut rewrite) = rewrite(tag, &["one.yml", "two.yml", "b.yml"]);
+        let link = dir.join("link.yml");
+        std::os::unix::fs::symlink(dir.join("one.yml"), &link).unwrap();
+        rewrite.files[0].path.clone_from(&link);
+        (dir, link, rewrite)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_retargeted_after_it_was_resolved_is_not_replaced() {
+        let (dir, link, rewrite) = behind_a_link("retargeted");
+        // The project now loads `two.yml` through the link; `one.yml` is what
+        // the rename resolved, staged beside and read again.
+        let two = dir.join("two.yml");
+        on_name_judged_free(move |_| {
+            std::fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(two, &link).unwrap();
+        });
+        assert!(apply_rewrite(rewrite).is_err());
+        for name in ["one.yml", "two.yml", "b.yml"] {
+            assert_eq!(read(&dir, name), format!("{name} as read"));
+        }
+        assert_eq!(entries(&dir), ["b.yml", "link.yml", "one.yml", "two.yml"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_still_resolves_to_the_staged_file_is_replaced_through() {
+        let (dir, link, rewrite) = behind_a_link("steady");
+        apply_rewrite(rewrite).unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(read(&dir, "one.yml"), "one.yml rewritten");
+        assert_eq!(read(&dir, "two.yml"), "two.yml rewritten");
     }
 }

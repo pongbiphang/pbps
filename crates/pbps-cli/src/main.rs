@@ -4461,19 +4461,22 @@ pub struct IdentityCounts {
 /// needs: `Registry::parse` asks the schema only whether a module of that name
 /// is declared (DEC-2469.8).
 fn fmt_declared(files: &[PathBuf]) -> Schema {
-    let loaded: Vec<pbps_load::LoadedFile> = files
-        .iter()
-        .filter_map(|path| {
-            let text = std::fs::read_to_string(path).ok()?;
-            pbps_load::load_file_str(path, &text).ok()
-        })
-        .collect();
-    fmt_names(&loaded)
+    let mut declared = Schema::default();
+    // One file at a time: only the names are kept, not every file read.
+    for path in files {
+        let text = std::fs::read_to_string(path).ok();
+        if let Some(loaded) = text.and_then(|text| pbps_load::load_file_str(path, &text).ok()) {
+            declared = fmt_names(declared, [&loaded]);
+        }
+    }
+    declared
 }
 
-/// [`fmt_declared`] over files already read.
-fn fmt_names<'a>(files: impl IntoIterator<Item = &'a pbps_load::LoadedFile>) -> Schema {
-    let mut declared = Schema::default();
+/// [`fmt_declared`] over files already read, added to `declared`.
+fn fmt_names<'a>(
+    mut declared: Schema,
+    files: impl IntoIterator<Item = &'a pbps_load::LoadedFile>,
+) -> Schema {
     for loaded in files {
         match loaded {
             pbps_load::LoadedFile::Table(t) => {
@@ -4816,7 +4819,7 @@ fn cmd_fmt(
 
     // A table's, role's or type's rename source may be declared in another file (#404).
     // Use the staged declarations, never a second read with different contents.
-    let declared = fmt_names(staged.iter().map(|input| &input.loaded));
+    let declared = fmt_names(Schema::default(), staged.iter().map(|input| &input.loaded));
     // Spells every `depends_on:` reference, so a shorthand is written only where
     // the project's own reader reads it back. That needs the modules `declared`
     // now holds, not the partitions it lacks (see `fmt_declared`).

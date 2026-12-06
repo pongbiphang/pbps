@@ -1953,14 +1953,21 @@ Every file is staged beside its target before the first one is replaced, the
 target of a link is what is replaced, and the file's mode is kept: the staged
 file is born within the owner bits of the original's mode, so it is never open
 to someone the original is closed to, and then given exactly that mode. A staged
-name that turns out to be another writer's file is left to it. After the last
-file is staged and before the first is replaced, every target is read again and
-must still hold what the rename read; if not, nothing is replaced and the same
-command is run again. That narrows the window in which an editor's save is lost
-and cannot close it: no rename compares first. The identity files are written
-last. A run that stops between two files leaves the rename
-unrecorded and some names already carried; carrying is a no-op on those, so the
-same command finishes it. The opposite order would record a rename whose
+name that turns out to be another writer's file is left to it.
+
+**The boundary of the recheck.** One pass runs after the last file is staged and
+before the first is replaced, over the declarations only, and asks two things of
+each: that its path still resolves to the file that was staged (a link may have
+been retargeted), and that this file still holds the bytes the rename read. If
+either fails, nothing is replaced and the same command is run again. What
+remains is anything that changes after that pass, before or during the renames:
+no rename compares first, so a save in that window is lost. The pass narrows the
+window and does not close it, and a finding of that kind is answered by this
+paragraph.
+
+The identity files are written last. A run that stops between two files leaves
+the rename unrecorded and some names already carried; carrying is a no-op on
+those, so the same command finishes it. The opposite order would record a rename whose
 references still dangle, with nothing left that would carry them.
 
 <a id="dec-3325-4"></a>
@@ -1989,7 +1996,9 @@ recorded, and a non-zero code would read as nothing having happened.
 
 Of `pbps.yml`, the entries that name a table, a column or a role are listed and
 not rewritten: a consumer's `uses` and `writes`, a suppression's `on`, and
-`trusted_roles`. A resolver's `standard.public.grants[].to` is not: it names a
+`trusted_roles`. A partition's columns are its root's, so an entry that spells a
+root's column through a leaf (`app.leaf.old`) is listed too; the root is found
+the way the rest of the model finds it (`partitions::ancestor_chain`). A resolver's `standard.public.grants[].to` is not: it names a
 role of the scratch server, which a rename of a declared role says nothing about.
 
 <a id="dec-3325-5"></a>
