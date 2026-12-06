@@ -5247,8 +5247,8 @@ fn a_partitioned_parents_serial_round_trips_without_partition_drift() {
         assert!(!text.contains("serial"), "{text}");
         on_server(src, "DROP TABLE app.other");
 
-        // These are each a partition's own default, so its limitation must
-        // still take the whole tree out of the pull (DEC-2072.1).
+        // These are each a partition's own default, so the read leaves it out
+        // and names it, and the tree stays (DEC-3285.1).
         on_server(src, "CREATE SEQUENCE app.another_seq");
         for (slug, sql) in [
             (
@@ -5269,7 +5269,7 @@ fn a_partitioned_parents_serial_round_trips_without_partition_drift() {
             let limited = Demo::new(slug);
             let output = succeeds(limited.run(&["pull", "--db", src]));
             assert!(stderr(&output).contains("sequence"), "{}", stderr(&output));
-            assert!(!limited.dir.join("schema/app.p.yml").exists());
+            assert!(limited.dir.join("schema/app.p.yml").exists());
         }
         on_server(
             src,
@@ -12024,66 +12024,123 @@ fn pg_partman_parent_is_pulled_with_external_partitions(server: &str, k: usize) 
     assert!(!reader.dir.join("schema/app.ev.yml").exists());
 }
 
-/// A partition the read cannot take all of its own in, a `DEFERRABLE`
-/// foreign key of its own or a hash index of its own, takes its whole tree
-/// out of a pull, named: written without that object it would be a managed
-/// relation with a limitation every later command refuses, where a tree is
-/// read whole or not at all (#2072). Negative: a tree with no such partition
-/// is written, and a plain table with the same key is carried as before.
+/// A part the read cannot hold, a hash index here, is left out by name and the
+/// table stays, on a plain table and on a partition of a tree alike (#3285,
+/// DEC-3285.1). A partition used to take its whole tree out of the pull, so a
+/// managed tree that gained a hash index natively lost its declarations and
+/// `pull` asked for a `drop-table`. Nothing is dropped from the database: the
+/// limitation on the kept table refuses `plan` and `baseline` by name.
+/// Negative: a table with nothing to leave out is written the same on a second
+/// pull.
 #[test]
 #[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB"]
-fn a_partition_the_read_cannot_hold_all_of_takes_its_tree_out_of_a_pull() {
+fn a_part_the_read_cannot_hold_leaves_the_part_out_and_keeps_the_table() {
     let old_server = std::env::var("PBPS_TEST_PG_OLD_DB").expect("PBPS_TEST_PG_OLD_DB");
     for (k, server) in [old_server, server()].iter().enumerate() {
-        let own = OwnDatabase::new(server, &format!("partition_limit2072_{k}"));
+        let own = OwnDatabase::new(server, &format!("part_left_out3285_{k}"));
         let connection = own.connection();
+        let hash_indexes = || {
+            scalar(
+                connection,
+                "SELECT count(*) FROM pg_indexes WHERE indexname LIKE '%\\_hash'",
+            )
+        };
         on_server(
             connection,
             "CREATE SCHEMA app;
-             CREATE TABLE app.r (id int PRIMARY KEY);
-             CREATE TABLE app.a (id int NOT NULL, r int) PARTITION BY RANGE (id);
-             CREATE TABLE app.a_1 PARTITION OF app.a FOR VALUES FROM (0) TO (10);
-             ALTER TABLE app.a_1 ADD CONSTRAINT a_1_r FOREIGN KEY (r)
-                 REFERENCES app.r (id) DEFERRABLE;
-             CREATE TABLE app.c (id int NOT NULL, r int) PARTITION BY RANGE (id);
-             CREATE TABLE app.c_1 PARTITION OF app.c FOR VALUES FROM (0) TO (10);
-             CREATE INDEX c_1_hash ON app.c_1 USING hash (r);
-             CREATE TABLE app.b (id int NOT NULL, r int) PARTITION BY RANGE (id);
-             CREATE TABLE app.b_1 PARTITION OF app.b FOR VALUES FROM (0) TO (10);
-             CREATE TABLE app.p (id int, r int);
-             ALTER TABLE app.p ADD CONSTRAINT p_r FOREIGN KEY (r)
-                 REFERENCES app.r (id) DEFERRABLE;",
+             CREATE TABLE app.plain (id int PRIMARY KEY, v text);
+             CREATE INDEX plain_ok ON app.plain (v);
+             CREATE TABLE app.tree (id int NOT NULL, d date NOT NULL, v text)
+                 PARTITION BY RANGE (d);
+             CREATE TABLE app.tree_1 PARTITION OF app.tree
+                 FOR VALUES FROM ('2024-01-01') TO ('2025-01-01');
+             CREATE INDEX tree_1_ok ON app.tree_1 (v);
+             CREATE TABLE app.clean (id int PRIMARY KEY, v text);
+             CREATE INDEX clean_ok ON app.clean (v);",
         );
-        let d = Demo::new(&format!("partition-limit2072-{k}"));
-        let o = succeeds(d.run(&["pull", "--db", connection]));
+
+        // A managed project: pulled, committed and baselined with nothing to
+        // leave out.
+        let d = Demo::new(&format!("part-left-out3285-managed-{k}"));
+        succeeds(d.run(&["pull", "--db", connection]));
+        d.commit();
+        succeeds(d.run(&["baseline", "--db", connection, "--reason", "adopted"]));
+        let clean = std::fs::read_to_string(d.dir.join("schema/app.clean.yml")).unwrap();
+
+        // The tables then gain an index the model cannot hold, natively.
+        on_server(
+            connection,
+            "CREATE INDEX plain_hash ON app.plain USING hash (v);
+             CREATE INDEX tree_1_hash ON app.tree_1 USING hash (id);",
+        );
+        let o = succeeds(d.run(&["pull", "--db", connection, "--force"]));
         let said = format!("{}{}", stdout(&o), stderr(&o));
-        for (parent, partition) in [("app.a", "app.a_1"), ("app.c", "app.c_1")] {
+        for named in ["plain_hash", "tree_1_hash"] {
             assert!(
-                said.contains(&format!(
-                    "table `{parent}` was left out with its partitions: pbps cannot read all \
-                     of its partition `{partition}`"
-                )),
+                said.contains(&format!("index `{named}`")),
                 "{server}: {said}"
             );
-            assert!(
-                !d.dir.join(format!("schema/{parent}.yml")).exists(),
-                "{server}: {parent}"
-            );
-        }
-        for kept in ["app.b", "app.p", "app.r"] {
-            assert!(
-                d.dir.join(format!("schema/{kept}.yml")).exists(),
-                "{server}: {kept}: {said}"
-            );
         }
         assert!(
-            !said.contains("table `app.b` was left out"),
+            !said.contains("drop-table") && !said.contains("was left out"),
             "{server}: {said}"
         );
+        for file in ["plain", "tree", "clean"] {
+            assert!(
+                d.dir.join(format!("schema/app.{file}.yml")).exists(),
+                "{server}: app.{file} lost: {said}"
+            );
+        }
+        for (file, kept, left) in [
+            ("plain", "plain_ok", "plain_hash"),
+            ("tree", "tree_1_ok", "tree_1_hash"),
+        ] {
+            let text =
+                std::fs::read_to_string(d.dir.join(format!("schema/app.{file}.yml"))).unwrap();
+            assert!(
+                text.contains(kept) && !text.contains(left),
+                "{server}: {text}"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(d.dir.join("schema/app.clean.yml")).unwrap(),
+            clean,
+            "{server}: a table with nothing to leave out is written as before"
+        );
+        // The index the declarations do not hold is refused by name, never
+        // planned away.
+        let o = d.run(&["plan", "--db", connection]);
+        assert_ne!(code(&o), 0, "{server}: {}", stdout(&o));
+        for named in ["plain_hash", "tree_1_hash"] {
+            assert!(stderr(&o).contains(named), "{server}: {}", stderr(&o));
+        }
+        assert_eq!(hash_indexes(), 2, "{server}");
+
+        // A fresh pull of the same database keeps both tables and names both
+        // parts, and `baseline` refuses by name as it does for a plain table.
+        let fresh = Demo::new(&format!("part-left-out3285-fresh-{k}"));
+        let o = succeeds(fresh.run(&["pull", "--db", connection]));
+        let said = format!("{}{}", stdout(&o), stderr(&o));
+        for named in ["plain_hash", "tree_1_hash"] {
+            assert!(
+                said.contains(&format!("index `{named}`")),
+                "{server}: {said}"
+            );
+        }
+        for file in ["plain", "tree", "clean"] {
+            assert!(
+                fresh.dir.join(format!("schema/app.{file}.yml")).exists(),
+                "{server}: app.{file} left out: {said}"
+            );
+        }
+        let o = fresh.run(&["baseline", "--db", connection, "--reason", "adopted"]);
+        assert_ne!(code(&o), 0, "{server}: {}", stdout(&o));
         assert!(
-            !said.contains("table `app.p` was left out"),
-            "{server}: {said}"
+            stderr(&o).contains("tree_1_hash"),
+            "{server}: {}",
+            stderr(&o)
         );
+        assert_eq!(hash_indexes(), 2, "{server}");
     }
 }
 
