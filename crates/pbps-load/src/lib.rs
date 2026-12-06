@@ -279,6 +279,20 @@ pub fn load_schema_files(files: &[(std::path::PathBuf, String)]) -> Result<Loade
     )
 }
 
+/// [`load_schema_files`] for declarations already parsed, the files of one read
+/// that a caller has judged and may have changed: the same cross-file checks run,
+/// and nothing is parsed again.
+pub fn load_schema_parsed<'a>(
+    files: impl IntoIterator<Item = (&'a Path, &'a LoadedFile)>,
+) -> Result<Loaded, Vec<LoadError>> {
+    // Sorted, as the other forms list them, so diagnostics keep one order.
+    let parsed: std::collections::BTreeMap<&Path, &LoadedFile> = files.into_iter().collect();
+    collect_files(
+        parsed.keys().map(|path| (*path).to_owned()).collect(),
+        |path| Ok(parsed[path].clone()),
+    )
+}
+
 fn collect_schema_dir(
     dir: &Path,
     load: impl FnMut(&Path) -> Result<LoadedFile, Vec<LoadError>>,
@@ -1979,6 +1993,40 @@ indexes:
             render_role(&r.name, &r.role, &[], &Default::default()),
             "role: app_reader\n"
         );
+    }
+
+    /// Files already parsed load as the same project as their texts do, with the
+    /// same cross-file refusals.
+    #[test]
+    fn parsed_files_load_as_their_texts_do_and_a_duplicate_is_still_refused() {
+        let texts = [
+            ("a.yml", "table: app.a\ncolumns:\n  id: {type: integer}\n"),
+            ("b.yml", "table: app.b\ncolumns:\n  id: {type: integer}\n"),
+        ];
+        let parsed = |texts: &[(&str, &str)]| -> Vec<(std::path::PathBuf, LoadedFile)> {
+            texts
+                .iter()
+                .map(|(name, text)| {
+                    let path = std::path::PathBuf::from(name);
+                    let file = load_file_str(&path, text).unwrap();
+                    (path, file)
+                })
+                .collect()
+        };
+        let from_texts = load_schema_files(
+            &texts.map(|(name, text)| (std::path::PathBuf::from(name), text.to_owned())),
+        )
+        .unwrap();
+        let files = parsed(&texts);
+        let from_parsed =
+            load_schema_parsed(files.iter().map(|(path, file)| (path.as_path(), file))).unwrap();
+        assert_eq!(from_parsed.schema, from_texts.schema);
+        assert_eq!(from_parsed.sources, from_texts.sources);
+
+        let twice = parsed(&[texts[0], ("c.yml", texts[0].1)]);
+        let refused = load_schema_parsed(twice.iter().map(|(path, file)| (path.as_path(), file)))
+            .unwrap_err();
+        assert!(refused[0].to_string().contains("already declared"));
     }
 
     /// A `sequence:` file is told by its leading key, loads into `Schema.sequences` with its
