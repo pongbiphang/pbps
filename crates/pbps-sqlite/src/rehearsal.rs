@@ -572,19 +572,41 @@ fn asks_of(owner: &str, columns: &Columns, rowid: bool) -> Vec<Ask> {
     asks
 }
 
-/// What the engine says of a write to a view that has no trigger for it. Not a
-/// failure of ours: a view takes a write only through an `INSTEAD OF` trigger.
-fn refused_as_view(error: &DbError) -> bool {
-    error.to_string().contains("because it is a view")
+/// Whether `error` is the engine's refusal of a write to the view `owner` itself,
+/// which takes a write only through an `INSTEAD OF` trigger. The words name the
+/// relation they refuse, so a refusal of another view (a trigger's body writing a
+/// read-only view) is not this one, whatever the owner is.
+fn refused_as_view(error: &DbError, owner: &str) -> bool {
+    error.to_string().to_ascii_lowercase().contains(&format!(
+        "cannot modify {} because it is a view",
+        owner.to_ascii_lowercase()
+    ))
+}
+
+/// Whether the trigger with `head` is fired by `ask`: the same kind of write, and
+/// for an update one of the names it lists, or any column but no name of the
+/// rowid where it lists none (a rowid name fires only a trigger that lists it).
+fn fires(head: &catalog::text::TriggerHead, ask: &Ask) -> bool {
+    head.event == ask.kind
+        && (ask.kind != "update"
+            || if head.update_of.is_empty() {
+                !ask.rowid
+            } else {
+                head.update_of.iter().any(|listed| {
+                    ask.name
+                        .as_deref()
+                        .is_some_and(|name| ident::same(name, listed))
+                })
+            })
 }
 
 /// A statement of the questions of this module, compiled and not run: the
-/// engine's refusal, if there is one, and none for a write a view does not take.
-/// Counted in a test, which pins what a healthy database costs.
+/// engine's refusal, if there is one. Counted in a test, which pins what a
+/// healthy database costs.
 fn compile(scratch: &Connection, sql: &str) -> Option<DbError> {
     #[cfg(test)]
     COMPILED.with(|asked| asked.borrow_mut().push(sql.to_owned()));
-    scratch.prepares(sql).err().filter(|e| !refused_as_view(e))
+    scratch.prepares(sql).err()
 }
 
 /// **What a write does to a database is two kinds of fact, and nothing else is
@@ -657,10 +679,27 @@ fn writes(
             let asks = asks_of(owner, &columns, !without_rowid.contains(&key));
             let mut failing = false;
             for ask in &asks {
-                if let Some(error) = compile(scratch, &ask.sql) {
-                    found.push(ask.finding(owner, &error));
-                    failing = true;
+                let Some(error) = compile(scratch, &ask.sql) else {
+                    continue;
+                };
+                // The view's own refusal is no failure, and **it is decided from
+                // what is known and not from the engine's words alone**: those say
+                // the same of a table whose trigger writes a read-only view, which
+                // a plan can cause. It needs a view, no trigger of it fired by the
+                // write, and the owner named. A trigger whose head is not read may
+                // be fired, so the write is unknown: neither a failure nor a pass.
+                let fired =
+                    |trigger: &&Stored| trigger.head.as_ref().is_some_and(|h| fires(h, ask));
+                if kind == "view" && refused_as_view(&error, owner) && !triggers.iter().any(fired) {
+                    if triggers.iter().any(|trigger| trigger.head.is_none()) {
+                        let mut unsure = ask.finding(owner, &error);
+                        unsure.detail = Detail::Unknown;
+                        found.push(unsure);
+                    }
+                    continue;
                 }
+                found.push(ask.finding(owner, &error));
+                failing = true;
             }
             found.extend(
                 triggers
@@ -669,35 +708,11 @@ fn writes(
                     .map(|trigger| not_asked(trigger)),
             );
             if failing && writable {
-                isolate(scratch, owner, &triggers, &asks, found)?;
+                isolate(scratch, owner, kind == "view", &triggers, &asks, found)?;
             }
         }
     }
     Ok(())
-}
-
-/// The write that fires `trigger` and no other kind, one name it lists being
-/// enough to fire it, or `None` where there is none: a list of names it can
-/// never fire for (missing, or generated, or the rowid's of a `WITHOUT ROWID`
-/// table), which `watched` reports, and an update trigger with no list on a
-/// relation with no column to set. An update trigger with no list is fired by
-/// any column, so the first is asked.
-fn fired_by<'a>(head: &catalog::text::TriggerHead, asks: &'a [Ask]) -> Option<&'a Ask> {
-    match head.event {
-        "insert" | "delete" => asks.iter().find(|ask| ask.kind == head.event),
-        _ if head.update_of.is_empty() => {
-            asks.iter().find(|ask| ask.kind == "update" && !ask.rowid)
-        }
-        _ => head.update_of.iter().find_map(|listed| {
-            asks.iter().find(|ask| {
-                ask.kind == "update"
-                    && ask
-                        .name
-                        .as_deref()
-                        .is_some_and(|name| ident::same(name, listed))
-            })
-        }),
-    }
 }
 
 /// Each trigger of `owner` alone: every trigger of it is dropped in a savepoint,
@@ -720,6 +735,7 @@ fn fired_by<'a>(head: &catalog::text::TriggerHead, asks: &'a [Ask]) -> Option<&'
 fn isolate(
     scratch: &Connection,
     owner: &str,
+    view: bool,
     triggers: &[&Stored],
     asks: &[Ask],
     found: &mut Vec<Unresolved>,
@@ -728,26 +744,44 @@ fn isolate(
     for trigger in triggers {
         issue(scratch, &drop_trigger(trigger))?;
     }
-    let fired: Vec<(&Stored, &Ask)> = triggers
-        .iter()
-        .filter_map(|trigger| Some((*trigger, fired_by(trigger.head.as_ref()?, asks)?)))
-        .collect();
     // With none of the owner's triggers: the statements that fail for their own
-    // reasons, asked once each.
+    // reasons, asked once each, and no refusal of the view itself among them.
+    // A trigger is asked by the first write that fires it and compiles with none
+    // of the owner's triggers, so that the verdict does not depend on the order
+    // of its `UPDATE OF` list; where no write that fires it does, it cannot be
+    // judged. A trigger that no write fires (a list of names it can never fire
+    // for, which `watched` reports) is not asked.
     let mut bare: BTreeMap<&str, bool> = BTreeMap::new();
-    for (_, ask) in &fired {
-        bare.entry(&ask.sql)
-            .or_insert_with(|| compile(scratch, &ask.sql).is_none());
+    let mut fired: Vec<(&Stored, &Ask)> = Vec::new();
+    for trigger in triggers {
+        let Some(head) = trigger.head.as_ref() else {
+            continue;
+        };
+        let mut candidates = asks.iter().filter(|ask| fires(head, ask)).peekable();
+        if candidates.peek().is_none() {
+            continue;
+        }
+        match candidates.find(|ask| {
+            *bare.entry(&ask.sql).or_insert_with(|| {
+                compile(scratch, &ask.sql)
+                    .is_none_or(|error| view && refused_as_view(&error, owner))
+            })
+        }) {
+            Some(ask) => fired.push((trigger, ask)),
+            None => found.push(not_asked(trigger)),
+        }
     }
     for (trigger, ask) in fired {
         let Some(sql) = &trigger.sql else {
             found.push(not_asked(trigger));
             continue;
         };
-        if !bare[ask.sql.as_str()] || issue(scratch, sql).is_err() {
+        if issue(scratch, sql).is_err() {
             found.push(not_asked(trigger));
             continue;
         }
+        // The trigger is made and fires this write: the owner's own refusal as a
+        // view is gone, and any other is the trigger's body.
         let answer = compile(scratch, &ask.sql);
         issue(scratch, &drop_trigger(trigger))?;
         if let Some(error) = answer {
