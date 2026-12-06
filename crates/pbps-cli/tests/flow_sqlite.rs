@@ -3104,9 +3104,12 @@ const TRIGGERS: [(&str, &str); 3] = [
 ];
 
 fn trigger_file(p: &SqliteProject, (on, name): (&str, &str)) -> PathBuf {
-    p.root
-        .join("schema")
-        .join(format!("main.{on}%2E{name}.trigger.yml"))
+    p.root.join("schema").join(trigger_name((on, name)))
+}
+
+/// The name of the file a trigger is declared in.
+fn trigger_name((on, name): (&str, &str)) -> String {
+    format!("main.{on}%2E{name}.trigger.yml")
 }
 
 /// [`TRIGGERED_FILE`], pulled into a project and adopted.
@@ -3422,7 +3425,7 @@ fn a_trigger_the_differ_cannot_judge_is_refused_by_the_rehearsal() {
     assert_eq!(code(&out), 2, "{said}");
     assert!(!plan.exists(), "{said}");
     assert!(
-        said.contains("a trigger does not compile for the write `orders (insert)`"),
+        said.contains("the trigger `order_added` on `orders` does not compile after the plan"),
         "{said}"
     );
     assert_eq!(schema_text(&p.db), before);
@@ -3444,6 +3447,66 @@ fn adopted_behind(tag: &str) -> SqliteProject {
     let p = adopted(tag, BEHIND_FILE);
     exec_sqlite(&p.db, "CREATE TABLE extra (x integer)");
     p
+}
+
+/// A database with a trigger already broken (it writes a table that does not
+/// exist) and another of the same table and the same write that works until a
+/// column goes.
+const HIDDEN_FILE: &str = "\
+CREATE TABLE orders (id integer);
+CREATE TABLE log (id integer);
+CREATE TABLE audit (id integer, kept integer);
+CREATE TRIGGER a_old AFTER INSERT ON orders BEGIN INSERT INTO ghost VALUES (new.id); END;
+CREATE TRIGGER b_added AFTER INSERT ON orders BEGIN INSERT INTO audit VALUES (new.id, 1); END;
+";
+
+/// One trigger broken before the plan hid every other trigger of its write that
+/// the plan breaks (#3347): the rehearsal compared the write, and the write
+/// failed before as it fails after. The plan mends `a_old` and drops the column
+/// `b_added` writes without naming it, and is refused by `b_added`'s name; the
+/// trigger the plan mended is not charged to it.
+#[test]
+fn a_broken_trigger_does_not_hide_the_one_a_plan_breaks() {
+    let p = adopted("trigger-hidden", HIDDEN_FILE);
+    edit_schema(&p, "main.audit.yml", "  kept:\n    type: integer\n", "");
+    let dropped = p.pbps(&["drop", "main.audit.kept", "--reason", "gone"]);
+    assert_eq!(code(&dropped), 0, "{}", stderr(&dropped));
+    edit_schema(
+        &p,
+        &trigger_name(("orders", "a_old")),
+        "INTO ghost",
+        "INTO log",
+    );
+    let before = schema_text(&p.db);
+    let plan = p.dir.join("hidden.plan.json");
+    let out = p.pbps(&["plan", "--db", p.db_str(), "--out", plan.to_str().unwrap()]);
+    let said = format!("{}{}", stdout(&out), stderr(&out));
+    assert_eq!(code(&out), 2, "{said}");
+    assert!(!plan.exists(), "{said}");
+    assert!(
+        said.contains("the trigger `b_added` on `orders` does not compile after the plan"),
+        "{said}"
+    );
+    // `a_old` was broken before the plan: a note, and not charged to the plan.
+    assert!(
+        said.contains(
+            "pre-existing unresolved object on scratch copy: trigger `a_old` on `orders`"
+        ),
+        "{said}"
+    );
+    assert!(
+        !said.contains("the trigger `a_old` on `orders` does not compile"),
+        "{said}"
+    );
+    assert_eq!(schema_text(&p.db), before);
+    // Negative: with `b_added` updated too, the plan is written.
+    edit_schema(
+        &p,
+        &trigger_name(("orders", "b_added")),
+        "INSERT INTO audit VALUES (new.id, 1)",
+        "INSERT INTO audit VALUES (new.id)",
+    );
+    planned(&p, "ok.plan.json", &[]);
 }
 
 /// A trigger that may mean the column the plan drops for good is not made again
@@ -3561,7 +3624,7 @@ fn a_rename_a_kept_trigger_did_not_follow_is_refused_by_the_rehearsal() {
     let said = format!("{}{}", stdout(&out), stderr(&out));
     assert_eq!(code(&out), 2, "{said}");
     assert!(
-        said.contains("a trigger does not compile for the write `audit (insert)`")
+        said.contains("the trigger `reads` on `audit` does not compile after the plan")
             && said.contains("no such column: orders.kept"),
         "{said}"
     );
