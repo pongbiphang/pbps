@@ -497,39 +497,49 @@ fn a_run_that_stopped_between_two_files_is_finished_by_the_same_command() {
     p.ok(&["validate"]);
 }
 
+/// `trg.yml`, a trigger `trg` on `on`, in the form the engine reads it (on
+/// PostgreSQL with the function it runs). Gives its text.
+fn write_trigger(p: &Project, engine: Engine, on: &str) -> String {
+    let s = engine.schema;
+    let trigger = match engine.dialect {
+        "mssql" => {
+            format!("trigger: {s}.trg\non: {s}.{on}\ndefinition: |-\n  AFTER INSERT AS SELECT 1\n")
+        }
+        "postgres" => format!(
+            "trigger: {s}.trg\non: {s}.{on}\ndefinition: |-\n  AFTER INSERT ON {s}.{on} \
+             FOR EACH ROW EXECUTE FUNCTION {s}.f()\n"
+        ),
+        _ => format!(
+            "trigger: {s}.trg\non: {s}.{on}\ndefinition: |-\n  AFTER INSERT ON {on} BEGIN \
+             SELECT 1; END\n"
+        ),
+    };
+    if engine.dialect == "postgres" {
+        p.write(
+            "f.yml",
+            "function: app.f()\ndefinition: |-\n  RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN RETURN NEW; END $$\n",
+        );
+    }
+    p.write("trg.yml", &trigger);
+    trigger
+}
+
+/// A view whose `depends_on:` names the trigger `trg` on `on`.
+fn view_on_trigger(engine: Engine, on: &str) -> String {
+    let s = engine.schema;
+    format!(
+        "view: {s}.w\ndepends_on: ['module::{s}.{on}.trg']\ndefinition: |-\n  SELECT 1 AS one\n"
+    )
+}
+
 #[test]
 fn a_trigger_file_is_listed_on_pg_and_sqlite_and_rewritten_on_sql_server() {
     for engine in ENGINES {
         let p = Project::standard(engine);
         let s = engine.schema;
-        let trigger = match engine.dialect {
-            "mssql" => format!(
-                "trigger: {s}.trg\non: {s}.parent\ndefinition: |-\n  AFTER INSERT AS SELECT 1\n"
-            ),
-            "postgres" => format!(
-                "trigger: {s}.trg\non: {s}.parent\ndefinition: |-\n  AFTER INSERT ON {s}.parent \
-                 FOR EACH ROW EXECUTE FUNCTION {s}.f()\n"
-            ),
-            _ => format!(
-                "trigger: {s}.trg\non: {s}.parent\ndefinition: |-\n  AFTER INSERT ON parent BEGIN \
-                 SELECT 1; END\n"
-            ),
-        };
-        if engine.dialect == "postgres" {
-            p.write(
-                "f.yml",
-                "function: app.f()\ndefinition: |-\n  RETURNS trigger LANGUAGE plpgsql AS \
-                 $$ BEGIN RETURN NEW; END $$\n",
-            );
-        }
-        p.write("trg.yml", &trigger);
-        p.write(
-            "w.yml",
-            &format!(
-                "view: {s}.w\ndepends_on: ['module::{s}.parent.trg']\ndefinition: |-\n  \
-                 SELECT 1 AS one\n"
-            ),
-        );
+        write_trigger(&p, engine, "parent");
+        p.write("w.yml", &view_on_trigger(engine, "parent"));
         p.record();
         let trigger = p.read("trg.yml");
         let view = p.read("w.yml");
@@ -557,6 +567,9 @@ fn a_trigger_file_is_listed_on_pg_and_sqlite_and_rewritten_on_sql_server() {
             p.ok(&["validate"]);
         } else {
             assert_eq!(p.read("trg.yml"), trigger);
+            // Negative: the old name is not declared again, so the trigger
+            // is not said to be held.
+            assert!(!said.contains("the declarations have it again"), "{said}");
             assert!(said.contains("schema/trg.yml"), "{said}");
             assert!(said.contains("`ON` clause together"), "{said}");
             // The line reads correctly until the user changes the trigger, so
@@ -856,5 +869,154 @@ fn a_name_held_again_is_listed_though_validate_has_nothing_to_say() {
         "{said}"
     );
     assert!(!said.contains("`validate` still reports"), "{said}");
+    p.ok(&["validate"]);
+}
+
+#[test]
+fn a_trigger_on_a_table_name_declared_again_is_listed_on_every_engine() {
+    for engine in ENGINES {
+        let p = Project::new(engine);
+        let s = engine.schema;
+        let table = format!(
+            "table: {s}.old\ncolumns:\n  id: {{type: {}, nullable: false}}\n",
+            engine.int
+        );
+        p.write("old.yml", &table);
+        write_trigger(&p, engine, "old");
+        p.write("w.yml", &view_on_trigger(engine, "old"));
+        p.record();
+        let (trigger, view) = (p.read("trg.yml"), p.read("w.yml"));
+        p.edit(
+            "old.yml",
+            &format!("table: {s}.old\n"),
+            &format!("table: {s}.new\n"),
+        );
+        // A view keeps the old name, so the trigger may mean that one. (A second
+        // table cannot: identity would then not read this as a rename.)
+        p.write(
+            "again.yml",
+            &format!("view: {s}.old\ndefinition: |-\n  SELECT 1 AS one\n"),
+        );
+        p.ok(&["fmt"]);
+        let said = p.ok(&["rename-table", &format!("{s}.old"), &format!("{s}.new")]);
+        assert_eq!(p.read("trg.yml"), trigger);
+        assert_eq!(p.read("w.yml"), view);
+        assert!(
+            said.contains(&format!(
+                "`{s}.old` in `on` is left as written: the declarations have it again"
+            )),
+            "{said}"
+        );
+        assert!(said.contains("schema/trg.yml"), "{said}");
+        assert!(
+            said.contains(&format!(
+                "`depends_on` names trigger `{s}.old.trg`, which is left as written"
+            )),
+            "{said}"
+        );
+        assert!(said.contains("schema/w.yml"), "{said}");
+    }
+}
+
+#[test]
+fn a_trusted_role_that_names_the_old_role_is_listed_and_not_rewritten() {
+    let config = |roles: &str| format!("dialect: postgres\ntrusted_roles: [{roles}]\n");
+    let rename_role = |roles: &str| {
+        let p = Project::standard(POSTGRES);
+        std::fs::write(p.dir.join("pbps.yml"), config(roles)).unwrap();
+        p.edit("reader.yml", "role: reader\n", "role: auditor\n");
+        let said = p.ok(&["rename-role", "reader", "auditor"]);
+        let after = std::fs::read_to_string(p.dir.join("pbps.yml")).unwrap();
+        assert_eq!(after, config(roles), "the entry is listed, not rewritten");
+        said
+    };
+    let said = rename_role("reader, other");
+    assert!(
+        said.contains("`trusted_roles` still names `reader`; edit it by hand"),
+        "{said}"
+    );
+    // Negative: another role in the set is none of this rename's business.
+    let said = rename_role("other");
+    assert!(!said.contains("trusted_roles"), "{said}");
+    // Negative: so is a rename of a column, whatever the set holds.
+    let p = Project::standard(POSTGRES);
+    std::fs::write(p.dir.join("pbps.yml"), config("reader")).unwrap();
+    p.edit("parent.yml", "\n  code:\n", "\n  label:\n");
+    let said = p.ok(&["rename", "app.parent.code", "label"]);
+    assert!(!said.contains("trusted_roles"), "{said}");
+}
+
+/// DEC-3325.3 keeps the mode, and nothing pinned it.
+#[cfg(unix)]
+#[test]
+fn a_rename_keeps_the_mode_of_every_file_it_rewrites_and_leaves_no_temp() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let p = Project::standard(POSTGRES);
+    p.edit("parent.yml", "\n  code:\n", "\n  label:\n");
+    let modes = [("parent.yml", 0o600), ("child.yml", 0o640)];
+    for (name, bits) in modes {
+        std::fs::set_permissions(p.path(name), std::fs::Permissions::from_mode(bits)).unwrap();
+    }
+    p.ok(&["rename", "app.parent.code", "label"]);
+    for (name, bits) in modes {
+        let mode = std::fs::metadata(p.path(name))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, bits, "{name}");
+    }
+    let left: Vec<String> = std::fs::read_dir(p.path(""))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(".pbps"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// Files that change are told apart from files that do not by their place, so
+/// what is written to one must not depend on which of its neighbours changed.
+#[test]
+fn a_rewrite_is_the_same_whatever_files_it_changes() {
+    let p = Project::new(POSTGRES);
+    p.write(
+        "parent.yml",
+        "table: app.parent\ncolumns:\n  code: {type: integer, nullable: false}\n\
+         primary_key: [code]\n",
+    );
+    let files = 30;
+    let refers = |n: usize| n.is_multiple_of(3);
+    for n in 0..files {
+        let fk = if refers(n) {
+            format!(
+                "foreign_keys:\n  fk{n:02}:\n    columns: [p]\n    references: app.parent(code)\n"
+            )
+        } else {
+            String::new()
+        };
+        p.write(
+            &format!("c{n:02}.yml"),
+            &format!("table: app.c{n:02}\ncolumns:\n  p: {{type: integer}}\n{fk}"),
+        );
+    }
+    p.record();
+    p.edit("parent.yml", "\n  code:\n", "\n  label:\n");
+    p.edit("parent.yml", "primary_key: [code]", "primary_key: [label]");
+    let before: Vec<String> = (0..files)
+        .map(|n| p.read(&format!("c{n:02}.yml")))
+        .collect();
+    p.ok(&["rename", "app.parent.code", "label"]);
+    for (n, before) in before.iter().enumerate() {
+        let after = p.read(&format!("c{n:02}.yml"));
+        if refers(n) {
+            assert_eq!(
+                *after,
+                before.replace("parent(code)", "parent(label)"),
+                "c{n:02}"
+            );
+        } else {
+            // Negative: a file the rename does not touch is not rewritten.
+            assert_eq!(after, *before, "c{n:02}");
+        }
+    }
     p.ok(&["validate"]);
 }

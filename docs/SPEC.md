@@ -1911,8 +1911,8 @@ it names. One they hold again is left and reported (DEC-3325.2). pbps never
 rewrites SQL text: views, routine bodies, checks, defaults, filters, expression
 keys, computed and generated expressions, policy predicates. A PostgreSQL or
 SQLite trigger names its table in that text, so its `on:` is left for the user
-to change with it. `pbps.yml` entries that name the old name are listed, not
-edited. A type or text search rename carries nothing.
+to change with it. `pbps.yml` entries that name the old name (a consumer's `uses` and `writes`,
+a suppression's `on`, and `trusted_roles` for a role) are listed, not edited. A type or text search rename carries nothing.
 
 A file the rename has to change must already be in canonical form (4.3):
 otherwise nothing is written, identity files included, and the refusal prints

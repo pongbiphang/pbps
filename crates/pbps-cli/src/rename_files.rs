@@ -35,30 +35,27 @@ const FMT_NAMES_AT_MOST: usize = 20;
 /// A type or a text search object is renamed without carrying: its references
 /// are not walked yet.
 pub(crate) fn carries(intents: &[Intent]) -> bool {
-    intents.iter().any(|intent| match intent {
-        Intent::RenameColumn { .. } | Intent::RenameTable { .. } | Intent::RenameRole { .. } => {
-            true
-        }
-        Intent::RenameType { .. }
-        | Intent::RenameSearch { .. }
-        | Intent::DropType { .. }
-        | Intent::DropTable { .. }
-        | Intent::DropColumn { .. }
-        | Intent::DropRole { .. }
-        | Intent::DropExtension { .. }
-        | Intent::DropSearch { .. }
-        | Intent::DropExclusion { .. }
-        | Intent::MoveRows { .. } => false,
-    })
+    intents.iter().any(|intent| Renamed::of(intent).is_some())
 }
 
 /// What a rename will write, decided and checked, not yet written.
 pub(crate) struct Rewrite {
-    /// New contents, by the path the declaration was read from.
-    files: Vec<(PathBuf, String)>,
+    files: Vec<Carried>,
     /// Why nothing may be written, if anything says so.
     refused: Vec<output::Finding>,
     report: Report,
+}
+
+/// One declaration file to replace.
+struct Carried {
+    /// Its place among the files read, in the order they were read.
+    index: usize,
+    /// The path it was read from.
+    path: PathBuf,
+    /// What it held then. The rename replaces it only if it still does
+    /// (DEC-3325.3).
+    original: String,
+    text: String,
 }
 
 /// What the user is told once the rename is recorded.
@@ -130,11 +127,12 @@ pub(crate) fn plan_rewrite(
     let mut rule = Dangling::new(&before.schema, intents);
     let trigger_text = dialect.trigger_table_is_in_text();
     let mut walked: Vec<LoadedFile> = staged.iter().map(|input| input.loaded.clone()).collect();
-    let moved = walk(&mut walked, !trigger_text, &mut rule);
-    let mut left = remainder(&staged, &moved, trigger_text, &rule);
+    let (moved, holders) = walk(&mut walked, !trigger_text, &mut rule);
+    let mut left = remainder(&staged, &holders, &moved, trigger_text, &rule);
     let mut refused = Vec::new();
-    // Each file the walk changed, as it should now read.
-    let changed: Vec<(usize, LoadedFile)> = walked
+    // Each file the walk changed, as it should now read, by its place among
+    // the files: what asks about one file never searches the rest.
+    let changed: BTreeMap<usize, LoadedFile> = walked
         .into_iter()
         .enumerate()
         .filter(|(index, walked)| *walked != staged[*index].loaded)
@@ -143,12 +141,12 @@ pub(crate) fn plan_rewrite(
     // `fmt`'s own view of the names, before and after: a file is canonical, and
     // is rewritten, exactly as `pbps fmt` would judge it.
     let names_before = crate::fmt_names(staged.iter().map(|input| &input.loaded));
-    let names_after = crate::fmt_names(staged.iter().enumerate().map(|(index, input)| {
-        changed
+    let names_after = crate::fmt_names(
+        staged
             .iter()
-            .find(|(at, _)| *at == index)
-            .map_or(&input.loaded, |(_, walked)| walked)
-    }));
+            .enumerate()
+            .map(|(index, input)| changed.get(&index).unwrap_or(&input.loaded)),
+    );
     let registry_before = Registry::new(&names_before);
     let registry_after = Registry::new(&names_after);
 
@@ -168,7 +166,12 @@ pub(crate) fn plan_rewrite(
         // Read back before writing: the file must say what was meant, whatever
         // the renderer or a name's spelling does.
         match pbps_load::load_file_str(&input.path, &rendered) {
-            Ok(read) if read == *walked => files.push((input.path.clone(), rendered)),
+            Ok(read) if read == *walked => files.push(Carried {
+                index: *index,
+                path: input.path.clone(),
+                original: input.original.clone(),
+                text: rendered,
+            }),
             Ok(_) => refused.push(unreadable_result(
                 &input.path,
                 "it would read back as something else",
@@ -187,16 +190,14 @@ pub(crate) fn plan_rewrite(
     let after = if files.is_empty() {
         before.clone()
     } else {
+        // `originals` is in the order of `staged`, which `index` counts in.
         let mut texts = originals;
-        for (path, text) in &files {
-            if let Some(entry) = texts.iter_mut().find(|(p, _)| p == path) {
-                entry.1.clone_from(text);
-            }
+        for file in &files {
+            texts[file.index].1.clone_from(&file.text);
         }
         crate::load_texts(project, dialect, &texts)?
     };
 
-    let holders = holders(staged.iter().map(|input| &input.loaded));
     let mut changes = Vec::new();
     let mut old_names = BTreeSet::new();
     for intent in intents {
@@ -225,7 +226,7 @@ pub(crate) fn plan_rewrite(
                 slots.join(", ")
             ));
         }
-        left.extend(contracts(project, intent, &renamed));
+        left.extend(contracts(project, &renamed));
         old_names.insert(renamed.leaf);
     }
 
@@ -283,38 +284,62 @@ pub(crate) fn apply_rewrite(rewrite: Rewrite) -> anyhow::Result<Report> {
 }
 
 fn replace(
-    files: &[(PathBuf, String)],
+    files: &[Carried],
     staged: &mut Staged,
     written: &mut Vec<PathBuf>,
 ) -> Result<(), (PathBuf, anyhow::Error)> {
-    let mut pending = Vec::new();
-    let mut reserved = BTreeSet::new();
-    for (path, text) in files {
-        let stage = |staged: &mut Staged, reserved: &mut BTreeSet<String>| -> anyhow::Result<_> {
-            // A link stays a link: what it points at is replaced.
-            let target = std::fs::canonicalize(path).context("cannot resolve the file")?;
-            let mode = std::fs::metadata(&target)
-                .context("cannot inspect the file")?
-                .permissions();
-            let tmp =
-                crate::ids_cmd::unused_sibling(&target, "tmp", "", reserved, Default::default())?;
-            // Recorded before the write, which can create the file and then fail.
-            staged.temp(&tmp);
-            crate::ids_cmd::create_exclusive(&tmp, text).context("cannot write beside it")?;
-            std::fs::set_permissions(&tmp, mode).context("cannot keep the file's mode")?;
-            Ok((tmp, target))
-        };
-        let (tmp, target) = stage(staged, &mut reserved).map_err(|e| (path.clone(), e))?;
-        pending.push((path, tmp, target));
+    let (mut pending, mut reserved) = (Vec::new(), BTreeSet::new());
+    for file in files {
+        let beside = stage_beside(file, staged, &mut reserved);
+        pending.push((file, beside.map_err(|e| (file.path.clone(), e))?));
     }
-    for (path, tmp, target) in pending {
+    // Once, for every file, after the last is staged and before the first is
+    // replaced: an edit made while the rename was resolving is refused with
+    // nothing written. It narrows the window and cannot close it (DEC-3325.3).
+    for (file, (_, target)) in &pending {
+        let unchanged = || -> anyhow::Result<()> {
+            let now = std::fs::read_to_string(target).context("cannot read it again")?;
+            anyhow::ensure!(now == file.original, "it changed after it was read");
+            Ok(())
+        };
+        unchanged().map_err(|e| (file.path.clone(), e))?;
+    }
+    for (file, (tmp, target)) in pending {
         std::fs::rename(&tmp, &target)
             .context("cannot replace the file")
-            .map_err(|e| (path.clone(), e))?;
+            .map_err(|e| (file.path.clone(), e))?;
         staged.placed(&tmp);
-        written.push(path.clone());
+        written.push(file.path.clone());
     }
     Ok(())
+}
+
+/// Stages `file`'s new text beside what it replaces: its temp and its target.
+fn stage_beside(
+    file: &Carried,
+    staged: &mut Staged,
+    reserved: &mut BTreeSet<String>,
+) -> anyhow::Result<(PathBuf, PathBuf)> {
+    // A link stays a link: what it points at is replaced.
+    let target = std::fs::canonicalize(&file.path).context("cannot resolve the file")?;
+    let mode = std::fs::metadata(&target)
+        .context("cannot inspect the file")?
+        .permissions();
+    let tmp = crate::ids_cmd::unused_sibling(&target, "tmp", "", reserved, Default::default())?;
+    // Recorded before the write, which can create the file and then fail.
+    staged.temp(&tmp);
+    match crate::ids_cmd::create_exclusive(&tmp, &file.text, Some(&mode)) {
+        Ok(()) => {}
+        Err(e) => {
+            // Not this write's file: the undo must leave it.
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                staged.not_ours(&tmp);
+            }
+            return Err(e).context("cannot write beside it");
+        }
+    }
+    std::fs::set_permissions(&tmp, mode).context("cannot keep the file's mode")?;
+    Ok((tmp, target))
 }
 
 /// The tables, roles and modules one file declares, and its `depends_on:` list.
@@ -332,59 +357,35 @@ fn depends_on(loaded: &mut LoadedFile) -> Option<&mut ObjectDeps> {
     }
 }
 
-/// The file each [`Holder`] is in. A list's position counts the files that have
-/// one, in order, as [`walk`] gives them to the walk.
-fn holders<'a>(files: impl Iterator<Item = &'a LoadedFile>) -> BTreeMap<Holder, usize> {
-    let mut holders = BTreeMap::new();
-    let mut lists = 0;
-    for (index, loaded) in files.enumerate() {
-        match loaded {
-            LoadedFile::Table(t) => {
-                holders.insert(Holder::Table(t.name.clone()), index);
-                for (child, _) in &t.partitions {
-                    holders.insert(Holder::Table(child.clone()), index);
-                }
-            }
-            LoadedFile::Role(r) => {
-                holders.insert(Holder::Role(r.name.clone()), index);
-            }
-            LoadedFile::Module(m) => {
-                holders.insert(Holder::Module(m.id.clone()), index);
-            }
-            LoadedFile::Type(_) => {}
-            LoadedFile::Extension(_)
-            | LoadedFile::Dependency(_)
-            | LoadedFile::Search(_)
-            | LoadedFile::Sequence(_) => continue,
-        }
-        holders.insert(Holder::Dependencies(lists), index);
-        lists += 1;
-    }
-    holders
-}
-
 /// Walks every file's names in one call, so that two triggers in two files that
 /// would meet are seen. The walk gets the files' own objects, not the loaded
-/// project's: loading adds grants no file wrote. Gives the modules that moved.
+/// project's: loading adds grants no file wrote. Gives the modules that moved,
+/// and the file each [`Holder`] is in (a list's position counts the files that
+/// have one, in order, as the walk is given them).
 fn walk(
     files: &mut [LoadedFile],
     triggers: bool,
     rule: &mut Dangling<'_>,
-) -> BTreeMap<ModuleId, ModuleId> {
+) -> (BTreeMap<ModuleId, ModuleId>, BTreeMap<Holder, usize>) {
     let mut schema = Schema::default();
-    for loaded in files.iter() {
+    let mut holders = BTreeMap::new();
+    for (index, loaded) in files.iter().enumerate() {
         match loaded {
             LoadedFile::Table(t) => {
                 schema.tables.insert(t.name.clone(), t.table.clone());
+                holders.insert(Holder::Table(t.name.clone()), index);
                 for (child, table) in &t.partitions {
                     schema.tables.insert(child.clone(), table.clone());
+                    holders.insert(Holder::Table(child.clone()), index);
                 }
             }
             LoadedFile::Role(r) => {
                 schema.roles.insert(r.name.clone(), r.role.clone());
+                holders.insert(Holder::Role(r.name.clone()), index);
             }
             LoadedFile::Module(m) => {
                 schema.modules.insert(m.id.clone(), m.module.clone());
+                holders.insert(Holder::Module(m.id.clone()), index);
             }
             LoadedFile::Type(_)
             | LoadedFile::Extension(_)
@@ -393,7 +394,16 @@ fn walk(
             | LoadedFile::Sequence(_) => {}
         }
     }
-    let mut lists: Vec<&mut ObjectDeps> = files.iter_mut().filter_map(depends_on).collect();
+    let (at, mut lists): (Vec<usize>, Vec<&mut ObjectDeps>) = files
+        .iter_mut()
+        .enumerate()
+        .filter_map(|(index, loaded)| Some((index, depends_on(loaded)?)))
+        .unzip();
+    holders.extend(
+        at.into_iter()
+            .enumerate()
+            .map(|(list, index)| (Holder::Dependencies(list), index)),
+    );
     let moved = name_slots::project_slots(&mut schema, &mut lists, triggers, rule);
     for list in lists {
         // The loader's order, so the read-back compares like with like.
@@ -428,7 +438,7 @@ fn walk(
             | LoadedFile::Sequence(_) => {}
         }
     }
-    moved
+    (moved, holders)
 }
 
 /// Everything the walk left as written, file by file: a name the declarations
@@ -436,11 +446,11 @@ fn walk(
 /// its table, and the `depends_on:` lists that name a trigger left behind.
 fn remainder(
     staged: &[FmtInput],
+    holders: &BTreeMap<Holder, usize>,
     moved: &BTreeMap<ModuleId, ModuleId>,
     trigger_text: bool,
     rule: &Dangling<'_>,
 ) -> Vec<output::Finding> {
-    let holders = holders(staged.iter().map(|input| &input.loaded));
     // A place is told once for each file, however many objects there hold it.
     let in_files = |places: &BTreeSet<name_slots::Place>| -> BTreeSet<(usize, Root, String)> {
         places
@@ -451,35 +461,33 @@ fn remainder(
             .collect()
     };
     let mut left = Vec::new();
-    for (index, old, slot) in in_files(&rule.kept) {
-        left.push(
-            output::Finding::warning(
-                "rename.name-kept",
-                format!(
-                    "`{}` in `{slot}` is left as written: the declarations have it again",
-                    shown_root(&old)
-                ),
-            )
-            .at(&staged[index].path, None),
-        );
-    }
-    for (index, old, slot) in in_files(&rule.clashed) {
-        left.push(
-            output::Finding::warning(
-                "rename.entry-left",
-                format!(
-                    "`{}` in `{slot}` is left as written: another entry there has, or would get, \
-                     the same name",
-                    shown_root(&old)
-                ),
-            )
-            .at(&staged[index].path, None),
-        );
+    let line = |path: &PathBuf, code, name: String, slot: &str, why: &str| {
+        let what = format!("`{name}` in `{slot}` is left as written: {why}");
+        output::Finding::warning(code, what).at(path, None)
+    };
+    let again = "the declarations have it again";
+    for (places, code, why) in [
+        (&rule.kept, "rename.name-kept", again),
+        (
+            &rule.clashed,
+            "rename.entry-left",
+            "another entry there has, or would get, the same name",
+        ),
+    ] {
+        for (index, old, slot) in in_files(places) {
+            left.push(line(
+                &staged[index].path,
+                code,
+                shown_root(&old),
+                &slot,
+                why,
+            ));
+        }
     }
     // A trigger still on a table that moved is the user's to change, and so is
     // whatever names it in a `depends_on:`: those lines read correctly until
     // then, so nothing else would mention them.
-    let mut behind = Vec::new();
+    let mut behind: BTreeMap<&ModuleId, String> = BTreeMap::new();
     for input in staged {
         let LoadedFile::Module(m) = &input.loaded else {
             continue;
@@ -490,15 +498,17 @@ fn remainder(
         if moved.contains_key(&m.id) {
             continue;
         }
-        let Some(new) = rule.moved_trigger_table(on) else {
+        let moved_to = rule.moved_trigger_table(on);
+        // Or its old table name is declared again, and it may mean that one.
+        if moved_to.is_none() && !rule.trigger_table_held_again(on) {
             continue;
-        };
+        }
         let name = pbps_model::escape::Escaped(name);
-        behind.push((&m.id, format!("{}.{name}", on.shown())));
-        // One left because its new identity is taken is already listed above.
+        behind.insert(&m.id, format!("{}.{name}", on.shown()));
+        // Where the walk was asked about the trigger, it listed what it left.
         if trigger_text {
-            left.push(
-                output::Finding::warning(
+            left.push(match moved_to {
+                Some(new) => output::Finding::warning(
                     "rename.trigger-table",
                     format!(
                         "trigger `{name}` is on `{}`, now `{}`; its definition names the table \
@@ -508,7 +518,14 @@ fn remainder(
                     ),
                 )
                 .at(&input.path, None),
-            );
+                None => line(
+                    &input.path,
+                    "rename.name-kept",
+                    on.shown().to_string(),
+                    "on",
+                    again,
+                ),
+            });
         }
     }
     for input in staged {
@@ -521,10 +538,7 @@ fn remainder(
             .iter()
             .flat_map(|(owner, targets)| std::iter::once(owner).chain(targets))
             .filter_map(|reference| match &reference.root {
-                Root::Module(id) => behind
-                    .iter()
-                    .find(|(left, _)| *left == id)
-                    .map(|(_, shown)| shown.as_str()),
+                Root::Module(id) => behind.get(id).map(String::as_str),
                 Root::Table(_) | Root::Column(_) | Root::Role(_) | Root::Type(_) => None,
             })
             .collect();
@@ -594,28 +608,25 @@ impl Renamed {
 
 /// `pbps.yml` names tables and columns too. It is the project's policy, not a
 /// declaration, so it is only listed.
-fn contracts(project: &Project, intent: &Intent, renamed: &Renamed) -> Vec<output::Finding> {
-    let names_old = |text: &str| match intent {
-        Intent::RenameTable { from, .. } => {
+fn contracts(project: &Project, renamed: &Renamed) -> Vec<output::Finding> {
+    let names_old = |text: &str| match &renamed.root {
+        Root::Table(from) => {
             text.parse::<TableName>().is_ok_and(|t| t == *from)
                 || text.parse::<ColumnRef>().is_ok_and(|c| c.table == *from)
         }
-        Intent::RenameColumn { table, from, .. } => text
+        Root::Column(column) => text
             .parse::<ColumnRef>()
-            .is_ok_and(|c| c.table == *table && c.name == *from),
-        Intent::RenameRole { from, .. } => text.strip_prefix("role ") == Some(from.raw()),
-        Intent::RenameType { .. }
-        | Intent::RenameSearch { .. }
-        | Intent::DropType { .. }
-        | Intent::DropTable { .. }
-        | Intent::DropColumn { .. }
-        | Intent::DropRole { .. }
-        | Intent::DropExtension { .. }
-        | Intent::DropSearch { .. }
-        | Intent::DropExclusion { .. }
-        | Intent::MoveRows { .. } => false,
+            .is_ok_and(|c| c.table == column.table && c.name == column.name),
+        Root::Role(from) => text.strip_prefix("role ") == Some(from.raw()),
+        // `Renamed::of` makes no other kind.
+        Root::Type(_) | Root::Module(_) => false,
     };
     let mut at = Vec::new();
+    if let Root::Role(role) = &renamed.root
+        && project.config.trusted_roles.contains(role)
+    {
+        at.push("trusted_roles".to_owned());
+    }
     for (name, consumer) in &project.config.consumers {
         for (key, entries) in [("uses", &consumer.uses), ("writes", &consumer.writes)] {
             if entries.iter().any(|entry| names_old(entry)) {
@@ -726,5 +737,98 @@ fn shown_root(root: &Root) -> String {
         Root::Role(role) => role.shown().to_string(),
         // The walk records only the three kinds it renames.
         Root::Type(_) | Root::Module(_) => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ids_store::tests::on_name_judged_free;
+
+    /// A directory holding each of `names` as it was read, and the rewrite that
+    /// replaces each with `<name> rewritten`.
+    fn rewrite(tag: &str, names: &[&str]) -> (PathBuf, Rewrite) {
+        let dir =
+            std::env::temp_dir().join(format!("pbps-rename-files-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| {
+                let path = dir.join(name);
+                std::fs::write(&path, format!("{name} as read")).unwrap();
+                Carried {
+                    index,
+                    path,
+                    original: format!("{name} as read"),
+                    text: format!("{name} rewritten"),
+                }
+            })
+            .collect();
+        let report = Report {
+            changes: Vec::new(),
+            left: Vec::new(),
+            old_names: BTreeSet::new(),
+        };
+        let refused = Vec::new();
+        (
+            dir.clone(),
+            Rewrite {
+                files,
+                refused,
+                report,
+            },
+        )
+    }
+
+    fn read(dir: &Path, name: &str) -> String {
+        std::fs::read_to_string(dir.join(name)).unwrap()
+    }
+
+    fn entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_file_edited_after_it_was_read_is_not_replaced() {
+        let (dir, rewrite) = rewrite("edited", &["a.yml", "b.yml"]);
+        std::fs::write(dir.join("b.yml"), "b edited by hand").unwrap();
+        assert!(apply_rewrite(rewrite).is_err());
+        // Nothing was written, not even the file that had not changed.
+        assert_eq!(read(&dir, "a.yml"), "a.yml as read");
+        assert_eq!(read(&dir, "b.yml"), "b edited by hand");
+        assert_eq!(entries(&dir), ["a.yml", "b.yml"]);
+    }
+
+    #[test]
+    fn a_file_that_still_holds_what_was_read_is_replaced_and_leaves_no_temp() {
+        let (dir, rewrite) = rewrite("unchanged", &["a.yml", "b.yml"]);
+        // Saved again with the same bytes: nothing was lost.
+        std::fs::write(dir.join("b.yml"), "b.yml as read").unwrap();
+        apply_rewrite(rewrite).unwrap();
+        assert_eq!(read(&dir, "a.yml"), "a.yml rewritten");
+        assert_eq!(read(&dir, "b.yml"), "b.yml rewritten");
+        assert_eq!(entries(&dir), ["a.yml", "b.yml"]);
+    }
+
+    #[test]
+    fn a_staging_name_another_writer_took_is_not_removed() {
+        let (dir, rewrite) = rewrite("taken", &["a.yml", "b.yml"]);
+        on_name_judged_free(|name| std::fs::write(name, "another writer's file").unwrap());
+        assert!(apply_rewrite(rewrite).is_err());
+        let extra: Vec<String> = entries(&dir)
+            .into_iter()
+            .filter(|n| n != "a.yml" && n != "b.yml")
+            .collect();
+        assert_eq!(extra.len(), 1, "{extra:?}");
+        assert_eq!(read(&dir, &extra[0]), "another writer's file");
+        assert_eq!(read(&dir, "a.yml"), "a.yml as read");
+        assert_eq!(read(&dir, "b.yml"), "b.yml as read");
     }
 }

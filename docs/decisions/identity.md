@@ -1950,8 +1950,15 @@ not change is not asked to be canonical. Each rendered file is read back and mus
 load as the intended model before anything is written (`rename.unreadable-result`).
 
 Every file is staged beside its target before the first one is replaced, the
-target of a link is what is replaced, and the file's mode is kept. The identity
-files are written last. A run that stops between two files leaves the rename
+target of a link is what is replaced, and the file's mode is kept: the staged
+file is born within the owner bits of the original's mode, so it is never open
+to someone the original is closed to, and then given exactly that mode. A staged
+name that turns out to be another writer's file is left to it. After the last
+file is staged and before the first is replaced, every target is read again and
+must still hold what the rename read; if not, nothing is replaced and the same
+command is run again. That narrows the window in which an editor's save is lost
+and cannot close it: no rename compares first. The identity files are written
+last. A run that stops between two files leaves the rename
 unrecorded and some names already carried; carrying is a no-op on those, so the
 same command finishes it. The opposite order would record a rename whose
 references still dangle, with nothing left that would carry them.
@@ -1980,6 +1987,11 @@ prints nothing when there is none: `validate` does not check every slot, so
 "valid" would claim more than was asked. The exit code stays 0: the rename is
 recorded, and a non-zero code would read as nothing having happened.
 
+Of `pbps.yml`, the entries that name a table, a column or a role are listed and
+not rewritten: a consumer's `uses` and `writes`, a suppression's `on`, and
+`trusted_roles`. A resolver's `standard.public.grants[].to` is not: it names a
+role of the scratch server, which a rename of a declared role says nothing about.
+
 <a id="dec-3325-5"></a>
 
 **DEC-3325.5. A trigger left behind takes its `depends_on:` lines into the list
@@ -1991,6 +2003,9 @@ identity is taken, is the user's to change. A `depends_on:` that names it keeps
 reading correctly until then and then stops, so `validate` shows it only in a
 second round. The command lists the trigger (`rename.trigger-table` for the first
 reason, the left-entry line for the second) and each file whose `depends_on:`
-names it (`rename.trigger-reference`). This closes the two names DEC-3325.2 says
-the walk does not record. It is the command's, not the walk's: the walk would be
+names it (`rename.trigger-reference`). A trigger declared on a table or view
+whose old name the declarations hold again is the same case: on a text engine
+the walk is not asked about it, so the command lists it (`rename.name-kept`)
+and the `depends_on:` lines that name it, as the walk does where it is asked.
+This closes the two names DEC-3325.2 says the walk does not record. It is the command's, not the walk's: the walk would be
 recording names nothing is yet wrong with.

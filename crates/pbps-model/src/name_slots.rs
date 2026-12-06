@@ -756,6 +756,12 @@ impl<'a> Dangling<'a> {
             .filter(|_| !self.holds_table(Names::TableOrView, on))
     }
 
+    /// Whether `on` is renamed and the declarations hold the name again, so a
+    /// trigger on it may mean either. For a trigger the walk was not asked about.
+    pub fn trigger_table_held_again(&self, on: &TableName) -> bool {
+        self.tables.contains_key(on) && self.holds_table(Names::TableOrView, on)
+    }
+
     /// Whether some declaration a place of this kind can name still has it.
     fn holds_table(&self, names: Names, name: &TableName) -> bool {
         self.declared.tables.contains_key(name)

@@ -861,10 +861,10 @@ fn redirected(path: &Path, asides: &[(PathBuf, PathBuf)], key: PathKey) -> PathB
 fn write_staged(tmp: &Path, text: &str) -> std::io::Result<()> {
     #[cfg(test)]
     if tests::fault_now() {
-        crate::ids_cmd::create_exclusive(tmp, &text[..text.len() / 2])?;
+        crate::ids_cmd::create_exclusive(tmp, &text[..text.len() / 2], None)?;
         return Err(std::io::Error::other("injected: no space left on device"));
     }
-    crate::ids_cmd::create_exclusive(tmp, text)
+    crate::ids_cmd::create_exclusive(tmp, text, None)
 }
 
 /// The device a path is on: `st_dev` on Unix. Elsewhere the volume (drive or
@@ -943,7 +943,7 @@ impl Staged {
     }
 
     /// `tmp` is a file this write did not create: the undo leaves it.
-    fn not_ours(&mut self, tmp: &Path) {
+    pub(crate) fn not_ours(&mut self, tmp: &Path) {
         self.temps.retain(|t| t != tmp);
     }
 

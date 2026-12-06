@@ -208,13 +208,25 @@ fn name_digest(path: &Path, kind: &str) -> String {
 
 /// Creates `path` and fails if it exists. A plain write would truncate another
 /// writer's temp; the token makes a shared name impossible, this is the backstop.
-pub(crate) fn create_exclusive(path: &Path, text: &str) -> std::io::Result<()> {
+///
+/// A file that stands in for another is born with no more than the owner bits
+/// of `within`, so it is never open to someone the original is closed to.
+pub(crate) fn create_exclusive(
+    path: &Path,
+    text: &str,
+    within: Option<&std::fs::Permissions>,
+) -> std::io::Result<()> {
     use std::io::Write as _;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)?
-        .write_all(text.as_bytes())
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if let Some(within) = within {
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+        options.mode(within.mode() & 0o700);
+    }
+    #[cfg(not(unix))]
+    let _ = within;
+    options.open(path)?.write_all(text.as_bytes())
 }
 
 /// Writes through a temporary name in the same directory, so a crash leaves
@@ -223,7 +235,7 @@ pub(crate) fn write_atomic(path: &Path, text: &str) -> anyhow::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir).with_context(|| format!("cannot create `{}`", dir.display()))?;
     let tmp = unused_sibling(path, "tmp", "", &mut BTreeSet::new(), Default::default())?;
-    let written = create_exclusive(&tmp, text);
+    let written = create_exclusive(&tmp, text, None);
     // Not this call's file: refuse, and leave it for its owner.
     if let Err(taken) = &written
         && taken.kind() == std::io::ErrorKind::AlreadyExists
