@@ -3729,6 +3729,41 @@ fn a_trigger_name_nobody_declares_but_the_file_holds_is_refused_before_a_plan_is
     assert_eq!(schema_text(&p.db), before);
 }
 
+/// A view that a table replaces takes its trigger with it, and the trigger's
+/// name is made again on another table. SQLite accepts the order: the trigger
+/// is dropped, then the view, then the table is made and the name is free. The
+/// table history calls the name vacant at the trigger's drop, and the plan must
+/// still release the trigger's name there (#3062).
+#[test]
+fn a_plan_that_swaps_a_view_for_a_table_releases_its_triggers_name() {
+    let p = adopted_triggers("trigger-view-to-table");
+    p.remove_schema("main.open_orders.view.yml");
+    std::fs::remove_file(trigger_file(&p, TRIGGERS[2])).unwrap();
+    p.write_schema(
+        "main.open_orders.yml",
+        "table: main.open_orders\ncolumns:\n  id:\n    type: integer\n    nullable: false\n  \
+         status:\n    type: text\n    nullable: false\n",
+    );
+    p.write_schema(
+        "open_add.trigger.yml",
+        "trigger: main.open_add\non: main.orders\ndefinition: |-\n  \
+         AFTER DELETE ON orders BEGIN SELECT 1; END\n",
+    );
+    // The new table's identity is recorded by a plan made without the file.
+    let local = p.pbps(&["plan"]);
+    assert_eq!(code(&local), 0, "{}", stderr(&local));
+    let (plan, said) = planned(&p, "swap.plan.json", &[]);
+    assert!(said.contains("drop view"), "{said}");
+    applies_and_settles(&p, &plan, "destructive");
+    assert_eq!(
+        names(
+            &p.db,
+            "SELECT tbl_name FROM sqlite_schema WHERE type = 'trigger' AND name = 'open_add'"
+        ),
+        ["orders"]
+    );
+}
+
 /// A view is edited by drop and create, which drops its triggers: the plan
 /// makes them again, and refuses where it cannot.
 #[test]

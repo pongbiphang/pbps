@@ -314,7 +314,7 @@ pub fn names(
     before: Snapshot<'_>,
     operations: &[Operation],
 ) -> Result<Names, OwnerError> {
-    let mut out = pbps_model::operation::names(op, owners, before)?;
+    let mut out = model_names(dialect, op, owners, before)?;
     out.claims
         .extend(arriving_clones(dialect, op, owners, before, operations)?);
     // An edit keeps the name it has, so only a create and a drop move one.
@@ -384,6 +384,41 @@ pub fn names(
         )?);
     }
     Ok(out)
+}
+
+/// The model's names of `op`. The model scopes a trigger's name by its table,
+/// and refuses a create or a drop whose table the table history calls vacant
+/// at that step, whatever the engine. That is what a trigger's view looks like
+/// when a table is about to take the view's name, or a view has taken a table's.
+/// Where trigger names are database-wide the name needs no scope, so such a
+/// step names nothing here and [`unaddressed_trigger`] gives it its name.
+/// Every other answer is still the refusal (DEC-3093.8).
+fn model_names(
+    dialect: &(impl Dialect + ?Sized),
+    op: &Operation,
+    owners: &dyn Owners,
+    before: Snapshot<'_>,
+) -> Result<Names, OwnerError> {
+    match pbps_model::operation::names(op, owners, before) {
+        Err(OwnerError::Vacant { .. })
+            if dialect.trigger_names_are_database_wide()
+                && matches!(
+                    op.change(),
+                    Change::Module(
+                        ModuleChange::CreateModule {
+                            id: ModuleId::Trigger { .. },
+                            ..
+                        } | ModuleChange::DropModule {
+                            id: ModuleId::Trigger { .. },
+                            ..
+                        }
+                    )
+                ) =>
+        {
+            Ok(Names::default())
+        }
+        other => other,
+    }
 }
 
 /// The name of a trigger the model gave no address in `named`, where trigger

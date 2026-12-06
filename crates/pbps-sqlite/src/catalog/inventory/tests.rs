@@ -2979,6 +2979,23 @@ fn names_check(
     desired: &Schema,
     changes: Vec<Change>,
 ) -> Result<(), String> {
+    names_check_with(
+        triggers,
+        base,
+        desired,
+        identity_of(&["t", "u", "TR"]),
+        changes,
+    )
+}
+
+/// [`names_check`] for a plan whose desired side records other tables.
+fn names_check_with(
+    triggers: &str,
+    base: &[(&str, &str)],
+    desired: &Schema,
+    desired_ids: IdsFile,
+    changes: Vec<Change>,
+) -> Result<(), String> {
     let mut db = Fresh::file();
     let c = db.connection();
     c.execute_batch(&format!(
@@ -2989,7 +3006,6 @@ fn names_check(
     let inventory = read(c, &[]).expect("read");
     let base = with_triggers(base);
     let base_ids = identity_of(&["t", "u"]);
-    let desired_ids = identity_of(&["t", "u", "TR"]);
     let changes = ChangeSet {
         changes: changes.into_iter().map(PlannedChange::new).collect(),
     };
@@ -3187,4 +3203,160 @@ fn a_trigger_on_a_view_takes_a_name_only_where_trigger_names_are_database_wide()
         found.sort_by(|a, b| b.2.cmp(&a.2));
         assert_eq!(found, held);
     }
+}
+
+/// The plan of a view that a table replaces: the trigger on the view goes,
+/// the view goes, the table takes its name, and the trigger's name is made
+/// again on another table.
+fn a_table_replaces_a_view(first: Change, last: Change) -> Vec<Change> {
+    vec![
+        first,
+        Change::Module(ModuleChange::DropModule {
+            id: ModuleId::Named(TableName::new("main", "v")),
+            kind: ModuleKind::View,
+        }),
+        Change::Table(TableChange::CreateTable {
+            uid: uid(UidKind::Table, "main.v"),
+            name: TableName::new("main", "v"),
+            table: Box::new(plain_table(&["a"])),
+            beside_default: None,
+            moves_at_most: None,
+        }),
+        last,
+    ]
+}
+
+/// The table history says a name is vacant until its table is made, and a
+/// trigger's target may be a view of that name, so a trigger dropped or made
+/// at that moment is still released or claimed by its name (DEC-3093.8).
+#[test]
+fn a_trigger_on_a_view_a_table_replaces_is_released_and_claimed_by_its_name() {
+    let base = with_triggers(&[("g", "v")]);
+    let before_ids = identity_of(&["t", "u"]);
+    let after_ids = identity_of(&["t", "u", "v"]);
+    let slots_named = |named: &[pbps_model::operation::Named]| {
+        named
+            .iter()
+            .filter(|n| n.address.kind == NameKind::Module(ModuleKind::Trigger))
+            .flat_map(|n| slots(&Sqlite::default(), &n.address))
+            .map(|slot| (matches!(slot.namespace, Namespace::Triggers(_)), slot.name))
+            .collect::<Vec<_>>()
+    };
+    // The trigger is dropped while the view stands, and its name is made
+    // again once the table is there.
+    let plan = a_table_replaces_a_view(drops("g", "v"), creates("g", "t"));
+    let changes: Vec<PlannedChange> = plan.into_iter().map(PlannedChange::new).collect();
+    let names = PlanNames::of(&changes, &after_ids).expect("names");
+    let owners = PlanOwners::new(names, &before_ids, &after_ids);
+    let ops = Operations::of_plan(&changes, ModuleEdits::Rebuilt);
+    let before = Snapshot {
+        schema: &base,
+        ids: &before_ids,
+    };
+    let of = |at: usize| {
+        pbps_dialect::slots::names(
+            &Sqlite::default(),
+            &ops.as_slice()[at],
+            &owners,
+            before,
+            ops.as_slice(),
+        )
+    };
+    let dropped = of(0).expect("the drop of a trigger on a view that a table replaces");
+    assert_eq!(slots_named(&dropped.releases), [(true, "g".to_owned())]);
+    let made = of(3).expect("the create on a table");
+    assert_eq!(slots_named(&made.claims), [(true, "g".to_owned())]);
+    // Negative: where trigger names are per table the model's refusal stands.
+    let refused = pbps_dialect::slots::names(
+        &pbps_dialect::MinimalDialect,
+        &ops.as_slice()[0],
+        &owners,
+        before,
+        ops.as_slice(),
+    );
+    assert!(
+        matches!(
+            refused,
+            Err(pbps_model::operation::OwnerError::Vacant { .. })
+        ),
+        "{refused:?}"
+    );
+}
+
+/// The whole check, as `plan` runs it: SQLite accepts the plan, so it is not
+/// refused, and the name stays held until the trigger is gone.
+#[test]
+fn a_trigger_name_is_made_again_while_a_table_replaces_its_view() {
+    let mut desired = with_triggers(&[("g", "t")]);
+    desired
+        .modules
+        .remove(&ModuleId::Named(TableName::new("main", "v")));
+    desired
+        .tables
+        .insert(TableName::new("main", "v"), plain_table(&["a"]));
+    let check = |changes: Vec<Change>| {
+        names_check_with(
+            &format!("CREATE TRIGGER g {}", on("v")),
+            &[("g", "v")],
+            &desired,
+            identity_of(&["t", "u", "v"]),
+            changes,
+        )
+    };
+    check(a_table_replaces_a_view(drops("g", "v"), creates("g", "t")))
+        .expect("the name is free once the trigger is dropped");
+    // Negative: made before the trigger that holds it is dropped.
+    let said = check(vec![creates("g", "t"), drops("g", "v")]).expect_err("still held");
+    assert!(said.to_ascii_lowercase().contains("`g`"), "{said}");
+}
+
+/// The other way round: a view replaces a table and a trigger is made on it,
+/// while the table history still says the name is vacant.
+#[test]
+fn a_trigger_made_on_a_view_that_replaced_a_table_claims_its_name() {
+    let mut base = with_triggers(&[]);
+    base.modules
+        .remove(&ModuleId::Named(TableName::new("main", "v")));
+    base.tables
+        .insert(TableName::new("main", "v"), plain_table(&["a"]));
+    let before_ids = identity_of(&["t", "u", "v"]);
+    let after_ids = identity_of(&["t", "u"]);
+    let changes: Vec<PlannedChange> = [
+        Change::Table(TableChange::DropTable {
+            uid: uid(UidKind::Table, "main.v"),
+            name: TableName::new("main", "v"),
+            detach_from: None,
+        }),
+        Change::Module(ModuleChange::CreateModule {
+            id: ModuleId::Named(TableName::new("main", "v")),
+            module: Box::new(a_module(ModuleKind::View, "SELECT a FROM t")),
+        }),
+        creates("g", "v"),
+    ]
+    .into_iter()
+    .map(PlannedChange::new)
+    .collect();
+    let names = PlanNames::of(&changes, &after_ids).expect("names");
+    let owners = PlanOwners::new(names, &before_ids, &after_ids);
+    let ops = Operations::of_plan(&changes, ModuleEdits::Rebuilt);
+    let before = Snapshot {
+        schema: &base,
+        ids: &before_ids,
+    };
+    let made = pbps_dialect::slots::names(
+        &Sqlite::default(),
+        &ops.as_slice()[2],
+        &owners,
+        before,
+        ops.as_slice(),
+    )
+    .expect("a trigger made on a view the table's name now holds");
+    let claimed: Vec<_> = made
+        .claims
+        .iter()
+        .filter(|n| n.address.kind == NameKind::Module(ModuleKind::Trigger))
+        .flat_map(|n| slots(&Sqlite::default(), &n.address))
+        .map(|slot| (matches!(slot.namespace, Namespace::Triggers(_)), slot.name))
+        .collect();
+    assert_eq!(claimed, [(true, "g".to_owned())]);
 }
