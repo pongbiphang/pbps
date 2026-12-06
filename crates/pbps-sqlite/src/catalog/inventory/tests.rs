@@ -1783,6 +1783,90 @@ fn drop_blockers_allows_unreferenced_drops_and_self_fks_and_clears_earlier_plan_
     );
 }
 
+/// A check written on a column goes with it, whatever its expression names
+/// (measured on SQLite 3.46.1 and in process: the drop succeeds and `ck` is gone), so a
+/// plan that drops the column and keeps `ck` is blocked by name; the same expression
+/// written at table level, or on another column, stays (DEC-3272.1).
+#[test]
+fn drop_blockers_names_a_check_written_on_the_dropped_column() {
+    use pbps_model::ConstraintChange;
+
+    let mut db = Fresh::file();
+    let c = db.connection();
+    c.execute_batch(
+        "CREATE TABLE placed (id INTEGER PRIMARY KEY, a INTEGER, v INTEGER CONSTRAINT ck CHECK (a > 0)); \
+         CREATE TABLE at_table (id INTEGER PRIMARY KEY, a INTEGER, v INTEGER, CONSTRAINT ck CHECK (a > 0)); \
+         CREATE TABLE on_other (id INTEGER PRIMARY KEY, a INTEGER CONSTRAINT ck CHECK (a > 0), v INTEGER); \
+         CREATE TABLE on_itself (id INTEGER PRIMARY KEY, a INTEGER, v INTEGER CONSTRAINT ck CHECK (v > 0))",
+    )
+    .expect("setup");
+    let (stored, stored_ids) = seed_stored(&[
+        ("placed", &["id", "a", "v"]),
+        ("at_table", &["id", "a", "v"]),
+        ("on_other", &["id", "a", "v"]),
+        ("on_itself", &["id", "a", "v"]),
+    ]);
+    let blocking = |changes: Vec<Change>| -> Vec<String> {
+        drop_eval(c, &stored, &stored_ids, changes)
+            .expect("evaluated")
+            .into_iter()
+            .flat_map(|r| r.blocking)
+            .collect()
+    };
+    let named = "check `ck` on table `main.placed` is written on column `v`";
+    // The engine drops the check with the column, and only where it is written on it.
+    for (table, gone) in [
+        ("placed", true),
+        ("at_table", false),
+        ("on_other", false),
+        ("on_itself", true),
+    ] {
+        let mut copy = Fresh::file();
+        let engine = copy.connection();
+        engine
+            .execute_batch(&format!(
+                "{}; ALTER TABLE {table} DROP COLUMN v",
+                match table {
+                    "placed" => "CREATE TABLE placed (id INTEGER PRIMARY KEY, a INTEGER, v INTEGER CONSTRAINT ck CHECK (a > 0))",
+                    "at_table" => "CREATE TABLE at_table (id INTEGER PRIMARY KEY, a INTEGER, v INTEGER, CONSTRAINT ck CHECK (a > 0))",
+                    "on_other" => "CREATE TABLE on_other (id INTEGER PRIMARY KEY, a INTEGER CONSTRAINT ck CHECK (a > 0), v INTEGER)",
+                    _ => "CREATE TABLE on_itself (id INTEGER PRIMARY KEY, a INTEGER, v INTEGER CONSTRAINT ck CHECK (v > 0))",
+                }
+            ))
+            .expect("the engine drops the column");
+        let rows = engine
+            .query(
+                &format!("SELECT sql FROM sqlite_schema WHERE name = '{table}'"),
+                &[],
+            )
+            .expect("sql");
+        let left = rows[0].text(0).expect("text").contains("ck");
+        assert_eq!(!left, gone, "the engine on {table}");
+    }
+    let got = blocking(vec![drop_col("placed", "v")]);
+    assert!(got.iter().any(|b| b.contains(named)), "{got:#?}");
+    // Negatives: the same check at table level, or on another column, blocks nothing.
+    assert!(blocking(vec![drop_col("at_table", "v")]).is_empty());
+    assert!(blocking(vec![drop_col("on_other", "v")]).is_empty());
+    // The check on the column itself is named too (its expression reads it as well).
+    let own = blocking(vec![drop_col("on_itself", "v")]);
+    assert!(
+        own.iter().any(|b| b.contains("`main.on_itself`")),
+        "{own:#?}"
+    );
+    // Negative: a plan that drops `ck` first is not blocked, and another table's `ck`
+    // dropped first does not release this one.
+    let drop_ck = |table: &str| {
+        Change::Constraint(ConstraintChange::DropCheck {
+            table: TableName::new("main", table),
+            name: "ck".into(),
+        })
+    };
+    assert!(blocking(vec![drop_ck("placed"), drop_col("placed", "v")]).is_empty());
+    let other = blocking(vec![drop_ck("at_table"), drop_col("placed", "v")]);
+    assert!(other.iter().any(|b| b.contains(named)), "{other:#?}");
+}
+
 #[test]
 fn drop_blockers_catches_every_permitted_but_broken_blocker_wrong_order_and_renamed_targets() {
     let mut db = Fresh::file();

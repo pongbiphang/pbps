@@ -20,7 +20,7 @@ use super::{
     ColumnEntry, EntryKind, ForeignKeyEntry, IndexEntry, Inventory, SchemaEntry, TableColumns,
     require_stored_sql, sql_may_read,
 };
-use crate::catalog::text;
+use crate::catalog::text::{self, Kind, Place};
 use crate::emit::table_rebuild;
 use crate::{ident, lexis};
 
@@ -175,6 +175,8 @@ struct State<'a> {
     views: Vec<(String, Option<String>)>,
     triggers: Vec<(&'a SchemaEntry, &'a str)>,
     dropped_indexes: BTreeSet<(String, String)>,
+    /// The checks an earlier change of the plan drops, by table and name.
+    dropped_checks: BTreeSet<(String, String)>,
 }
 
 /// Evaluates catalog drop blockers for every table, column and index drop in
@@ -248,6 +250,7 @@ pub fn drop_blockers(
         views,
         triggers,
         dropped_indexes: BTreeSet::new(),
+        dropped_checks: BTreeSet::new(),
     };
     let mut reports = Vec::new();
     for (index, p) in changes.iter().enumerate() {
@@ -353,7 +356,7 @@ impl<'a> State<'a> {
                             st.shown()
                         ))
                     })?;
-                Ok((label, self.check_column(tname, col)))
+                Ok((label, self.check_column(tname, col)?))
             }
         }
     }
@@ -383,6 +386,13 @@ impl<'a> State<'a> {
             && let Some(t) = stored_main(table)
         {
             self.dropped_indexes.insert((
+                ident::fold(&t).into_owned(),
+                ident::fold(name.raw()).into_owned(),
+            ));
+        } else if let Change::Constraint(KC::DropCheck { table, name }) = change
+            && let Some(t) = stored_main(table)
+        {
+            self.dropped_checks.insert((
                 ident::fold(&t).into_owned(),
                 ident::fold(name.raw()).into_owned(),
             ));
@@ -539,7 +549,7 @@ impl<'a> State<'a> {
         Ok(blocking)
     }
 
-    fn check_column(&self, tname: &str, col: &ColumnEntry) -> BTreeSet<String> {
+    fn check_column(&self, tname: &str, col: &ColumnEntry) -> Result<BTreeSet<String>, DbError> {
         let (cname, t, c) = (col.name.as_str(), Escaped(tname), Escaped(&col.name));
         let mut blocking = BTreeSet::new();
         if col.pk > 0 {
@@ -565,6 +575,47 @@ impl<'a> State<'a> {
             }
         }
         self.push_readers(tname, Some(cname), &mut blocking);
-        blocking
+        self.push_placed_checks(tname, cname, &mut blocking)?;
+        Ok(blocking)
+    }
+
+    /// A check written on the column (`v integer CONSTRAINT ck CHECK (a > 0)`) goes
+    /// with it, whatever its expression names: measured, SQLite drops the column
+    /// and the check in one statement, and the declaration that keeps `ck` is
+    /// then not met (DEC-3272.1). The model keeps the expression only, so the
+    /// placement is read from the stored text. A plan that drops `ck` first is fine.
+    fn push_placed_checks(
+        &self,
+        tname: &str,
+        cname: &str,
+        blocking: &mut BTreeSet<String>,
+    ) -> Result<(), DbError> {
+        let Some(entry) = self
+            .inv
+            .entries
+            .iter()
+            .find(|e| e.kind == EntryKind::Table && ident::same(&e.name, tname))
+        else {
+            return Ok(());
+        };
+        let read = text::table(&entry.name, require_stored_sql(entry)?)
+            .map_err(|why| DbError::Refused(format!("table `main.{}`: {why}", Escaped(tname))))?;
+        let tf = ident::fold(tname).into_owned();
+        for c in &read.constraints {
+            if let (Kind::Check { .. }, Place::Column(at), Some(name)) = (&c.kind, c.place, &c.name)
+                && read.columns.get(at).is_some_and(|n| ident::same(n, cname))
+                && !self
+                    .dropped_checks
+                    .contains(&(tf.clone(), ident::fold(name).into_owned()))
+            {
+                blocking.insert(format!(
+                    "check `{}` on table `main.{}` is written on column `{}`, which SQLite drops with the column",
+                    Escaped(name),
+                    Escaped(tname),
+                    Escaped(cname)
+                ));
+            }
+        }
+        Ok(())
     }
 }

@@ -11396,6 +11396,20 @@ The generated-column caller cannot hold a qualifier (`the "." operator prohibite
 measured), so its answers do not change. PostgreSQL and SQL Server refuse `t.'v'` as a syntax error
 (measured on 18.6 and the pinned SQL Server image), so they have no such form.
 
+**A SQLite check written on the column.** `v integer CONSTRAINT ck CHECK (a > 0)` is dropped with `v`
+whatever its expression names (measured on 3.46.1 and 3.54.1), and the declaration that keeps `ck` is
+then not met. The name scan cannot see it: the model keeps the expression, not where it was written.
+pbps itself writes checks at table level only, so such a check comes from a file made elsewhere and
+pulled (an unnamed one leaves its table out of the pull). Measured before the fix, on `origin/master`
+and on this head: `plan` was refused by the in-process rehearsal ("declared but the plan did not create
+it"), and with `--no-rehearse` the apply was refused by the read-back and rolled back, with a message
+that blamed another session. Nothing was lost or recorded wrongly. SQLite's drop-blocker read of the
+stored catalog now names it (`drops::push_placed_checks`): a check the stored text writes on the dropped
+column blocks the drop, unless an earlier change of the plan drops that check. The same expression at
+table level, or on another column, is not asked. The other inline kinds need nothing: SQLite refuses to
+drop a `UNIQUE` or `PRIMARY KEY` column, an inline `REFERENCES` names the column in the declaration, and
+a `COLLATE` is part of the column.
+
 **Not changed.** A retype is still stated for an exclusion alone: the engine rebuilds an index or a
 check over a retyped column in place and says so, and no object is lost. The rule is the dialect's
 scan, with no dialect gate: where an engine refuses the column drop itself (the statement fails and
@@ -11412,5 +11426,7 @@ Pinned by `a_column_drop_is_refused_by_name_under_the_tables_own_index_or_check`
 `the_scan_agrees_with_the_engine_on_every_spelling_both_ways`,
 `only_what_sqlite_skips_between_tokens_may_stand_between_a_dot_and_a_name`,
 `a_column_read_as_a_qualified_single_quoted_name_is_refused_by_name_and_a_string_is_not` and
-`the_prefix_of_a_blob_literal_is_no_use_of_the_column_it_spells`, and on 16 and 18 by
+`the_prefix_of_a_blob_literal_is_no_use_of_the_column_it_spells`,
+`drop_blockers_names_a_check_written_on_the_dropped_column` and
+`a_column_drop_under_a_check_written_on_the_column_is_refused_by_name`, and on 16 and 18 by
 `support/column_holders3272.rs`.
