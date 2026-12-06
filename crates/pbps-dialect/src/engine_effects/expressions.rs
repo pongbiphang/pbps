@@ -5,8 +5,8 @@ use crate::Lexicon;
 use pbps_model::module::{CodeToken, code_tokens};
 use pbps_model::operation::{
     Address, Binding, BindingRead, Effects, Facet, Incarnation, Lifetime, NameKind, Named,
-    OpeningBindings, Operation, OwnerError, Owners, Requirement, Snapshot, Spelling, Version,
-    column_key, expression_key, table_key,
+    OpeningBindings, Operation, OwnerError, Owners, Snapshot, Spelling, Version, column_key,
+    expression_key, table_key,
 };
 use pbps_model::{
     Change, Column, ColumnChange, ColumnName, ColumnRef, Table, TableChange, TableName, Uid,
@@ -307,8 +307,8 @@ impl Install<'_> {
         let Some(inputs) = proved_inputs(self.lex, text, table, owner)? else {
             return Ok(());
         };
-        // See `reads_a_retyped_input`: this covers a consumer the step
-        // creates, whose inputs are read in the step's own spelling.
+        // See `leaves`: this covers a consumer the step creates, whose
+        // inputs are read in the step's own spelling.
         let opening = |uid: &Uid| kept(self.before, self.after, uid);
         let fresh = |uid: &Uid| column(self.before, uid).is_none();
         if !inputs.iter().all(|(_, uid)| opening(uid) || fresh(uid)) {
@@ -320,12 +320,7 @@ impl Install<'_> {
         // text equal to it cannot start the definition twice: once at
         // `CREATE TABLE` and again at the `SET EXPRESSION` that follows.
         fx.lifetimes.push(Lifetime::Starts(consumer.clone()));
-        let table = table_key(&owners.table(name, scope)?);
-        let inline = matches!(
-            self.op.change(),
-            Change::Table(TableChange::CreateTable { .. })
-        );
-        for (name, uid) in inputs {
+        for (_, uid) in inputs {
             let input = shape(
                 &uid,
                 if opening(&uid) {
@@ -334,18 +329,6 @@ impl Install<'_> {
                     Incarnation::Final
                 },
             );
-            if !inline {
-                fx.requires.push(Requirement::Holds(Named {
-                    holder: input.object.clone(),
-                    address: Address {
-                        kind: NameKind::Column,
-                        schema: address.schema.clone(),
-                        table: Some(table.clone()),
-                        name: name.into_raw(),
-                        signature: None,
-                    },
-                }));
-            }
             fx.lifetimes.push(Lifetime::Binds(Binding {
                 consumer: consumer.clone(),
                 input,
@@ -353,6 +336,54 @@ impl Install<'_> {
         }
         Ok(())
     }
+}
+
+/// The column names a step's generated expression reads, for slot replay
+/// (`Dialect::expression_reads`): each operand of a proved text, owned by the
+/// step's own spelling. An expression the step installs inside its own
+/// `CREATE TABLE` reads names the same statement makes, so it needs none.
+pub fn name_reads(
+    lex: Lexicon,
+    op: &Operation,
+    owners: &dyn Owners,
+) -> Result<Vec<Named>, OwnerError> {
+    let (table, text) =
+        if let Change::Column(ColumnChange::AlterColumnExpression { column, to, .. }) = op.change()
+        {
+            (&column.table, to.as_str())
+        } else if let Change::Column(ColumnChange::AddColumn { table, column, .. }) = op.change()
+            && let Some(text) = expression(column)
+        {
+            (table, text)
+        } else {
+            return Ok(Vec::new());
+        };
+    let owners = op.input_owners(owners);
+    if owners.address_qualified() {
+        return Ok(Vec::new());
+    }
+    let scope = if let at @ Spelling::Input(_) = op.origin().spelling() {
+        at
+    } else {
+        Spelling::Final
+    };
+    let mut out = Vec::new();
+    for name in operands(lex, text).unwrap_or_default() {
+        let Some(uid) = own_uid(owners.column(&table.column(&name), scope))? else {
+            continue;
+        };
+        out.push(Named {
+            holder: column_key(&uid),
+            address: Address {
+                kind: NameKind::Column,
+                schema: table.schema.clone(),
+                table: Some(table_key(&owners.table(table, scope)?)),
+                name: name.into_raw(),
+                signature: None,
+            },
+        });
+    }
+    Ok(out)
 }
 
 pub fn generated_effects(

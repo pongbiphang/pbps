@@ -3835,6 +3835,19 @@ pub trait Dialect {
         Ok(pbps_model::operation::Effects::default())
     }
 
+    /// Names a step's own expression text reads that the portable
+    /// description does not list. Slot replay and the order's name edges read
+    /// these with the portable reads, so a step that installs text naming a
+    /// column waits for that name's claim and is refused before it. The
+    /// default reads nothing beyond the portable description.
+    fn expression_reads(
+        &self,
+        _op: &pbps_model::operation::Operation,
+        _owners: &dyn pbps_model::operation::Owners,
+    ) -> Result<Vec<pbps_model::operation::Named>, pbps_model::operation::OwnerError> {
+        Ok(Vec::new())
+    }
+
     /// Project opening expression inputs for the operations' retirement scope,
     /// and for every consumer they bind to or unbind from an opening input. A
     /// consumer left out is one that holds nothing. An unread entry blocks a

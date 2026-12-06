@@ -369,6 +369,7 @@ pub fn names(
             preceding(operations, op),
         )?);
     }
+    out.reads.extend(dialect.expression_reads(op, owners)?);
     Ok(out)
 }
 
