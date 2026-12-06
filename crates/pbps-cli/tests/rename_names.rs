@@ -946,6 +946,37 @@ fn a_trusted_role_that_names_the_old_role_is_listed_and_not_rewritten() {
     assert!(!said.contains("trusted_roles"), "{said}");
 }
 
+/// A partition has no column of its own: `app.ev_rest.ts` is `app.ev.ts`, and the
+/// consumer binding reads it so, so the contract is listed whichever it spells.
+#[test]
+fn a_contract_naming_a_partition_root_column_through_a_leaf_is_listed() {
+    let config = "dialect: postgres\nconsumers:\n  report:\n    uses: [app.ev_rest.ts]\n  \
+                  other:\n    uses: [app.ev_rest.id]\npolicies:\n  suppress:\n    - rule: \
+                  naming.table\n      on: app.ev_rest.ts\n      reason: kept\n";
+    let p = Project::new(POSTGRES);
+    std::fs::write(p.dir.join("pbps.yml"), config).unwrap();
+    p.write(
+        "ev.yml",
+        "table: app.ev\ncolumns:\n  id: {type: integer, nullable: false}\n  \
+         ts: {type: date, nullable: false}\nprimary_key: [id, ts]\npartition_by: [ts]\n\
+         partitions:\n  ev_rest: default\n",
+    );
+    p.record();
+    let recorded = std::fs::read_to_string(p.dir.join("pbps.yml")).unwrap();
+    p.edit("ev.yml", "\n  ts:\n", "\n  at:\n");
+    let said = p.ok(&["rename", "app.ev.ts", "at"]);
+    for at in ["consumers.report.uses", "policies.suppress `naming.table`"] {
+        let line = format!("`{at}` still names `app.ev.ts`; edit it by hand");
+        assert!(said.contains(&line), "{said}");
+    }
+    // Negative: another column of the same leaf is none of this rename's business.
+    assert!(!said.contains("consumers.other"), "{said}");
+    assert_eq!(
+        std::fs::read_to_string(p.dir.join("pbps.yml")).unwrap(),
+        recorded
+    );
+}
+
 /// DEC-3325.3 keeps the mode, and nothing pinned it.
 #[cfg(unix)]
 #[test]
