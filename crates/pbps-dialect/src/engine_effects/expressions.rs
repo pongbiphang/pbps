@@ -165,19 +165,23 @@ fn leaves(
     let Some(text) = table.columns.get(&address.name).and_then(expression) else {
         return Ok(false);
     };
-    // A name the desired side no longer has is read by its opening owner on
-    // the consumer's opening table: a kept `a + 1` whose `a` the plan drops
-    // reads the dropped column. A name the desired side reuses resolves to
-    // its new owner first, so it is never mistaken for the old column.
-    let opening = before.ids.columns.get(uid).map(|at| &at.table);
-    let last = read_by(lex, text, |column| {
-        match own_uid(owners.column(&address.table.column(column), Spelling::Final))? {
-            Some(uid) => Ok(Some(uid)),
-            None => opening.map_or(Ok(None), |table| {
-                own_uid(owners.column(&table.column(column), Spelling::Base))
-            }),
-        }
-    })?;
+    // An expression the plan keeps goes on reading the columns it read
+    // before, whatever the plan does to their names: the engine binds it by
+    // column, not by name. So a kept `a + 1` whose `a` the plan drops reads
+    // the dropped column even when another column takes the name `a`. Only
+    // a replaced expression reads by its final names. "Kept" is decided as
+    // the differ decides it, by the declared texts, so no expression step
+    // and a kept expression always coincide.
+    let opening = table_of(before, uid)
+        .and_then(|(at, table)| Some((at, table.columns.get(&at.name).and_then(expression)?)));
+    let last = match opening {
+        Some((at, old)) if old == text => read_by(lex, text, |column| {
+            own_uid(owners.column(&at.table.column(column), Spelling::Base))
+        })?,
+        _ => read_by(lex, text, |column| {
+            own_uid(owners.column(&address.table.column(column), Spelling::Final))
+        })?,
+    };
     Ok(last
         .iter()
         .any(|input| column(before, input).is_some() && !kept(before, after, input)))
