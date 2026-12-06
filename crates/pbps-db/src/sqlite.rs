@@ -824,6 +824,18 @@ impl Connection {
         Ok(out)
     }
 
+    /// Compiles one statement and does not run it: whether the engine accepts
+    /// it, and its words where it does not.
+    ///
+    /// Preparing is all the engine needs to refuse a write that fires a trigger
+    /// it cannot compile (measured: the same words as `EXPLAIN` of it). `EXPLAIN`
+    /// compiles the same program and then returns it a row for each opcode, which
+    /// grows with the columns of a table the statement rewrites, so a question
+    /// asked of every column of a wide table cost the square of its width.
+    pub fn prepares(&self, sql: &str) -> Result<(), DbError> {
+        self.inner()?.prepare(sql).map(drop).map_err(driver_error)
+    }
+
     /// The bytes of the file `main` was opened from, empty for a database with
     /// none (in memory, or a temporary one).
     ///
@@ -1923,6 +1935,43 @@ mod tests {
             .join()
             .expect("join");
         assert_eq!(n, 42);
+    }
+
+    #[test]
+    fn prepares_compiles_a_statement_runs_nothing_and_says_what_the_engine_says() {
+        let dir = dir();
+        let path = dir.path().join("prepares.db");
+        let c = Connection::open(&path, OpenMode::CreateIfMissing).expect("open");
+        c.execute_batch(
+            "CREATE TABLE t(a, b);
+             CREATE TRIGGER g AFTER UPDATE OF a ON t BEGIN INSERT INTO gone VALUES (1); END;",
+        )
+        .expect("setup");
+        // A statement that compiles is accepted and changes nothing.
+        let rows = |c: &Connection| {
+            let rows = c.query("SELECT count(*) FROM t", &[]).expect("count");
+            rows[0].integer(0).expect("n")
+        };
+        c.prepares("INSERT INTO main.t DEFAULT VALUES")
+            .expect("compiles");
+        assert_eq!(rows(&c), 0, "an insert that compiled made no row");
+        c.execute_batch("INSERT INTO t VALUES (1, 2)")
+            .expect("a row");
+        c.prepares("DELETE FROM main.t").expect("compiles");
+        assert_eq!(rows(&c), 1, "a delete that compiled took no row");
+        // The engine's words, for a table that is not there and for a trigger the
+        // statement fires and cannot compile (the same words `EXPLAIN` gives).
+        let missing = c.prepares("DELETE FROM main.nowhere").expect_err("refused");
+        assert!(missing.to_string().contains("no such table"), "{missing}");
+        let fired = c
+            .prepares("UPDATE main.t SET a = a")
+            .expect_err("the trigger does not compile");
+        let explained = c
+            .query("EXPLAIN UPDATE main.t SET a = a", &[])
+            .expect_err("the same");
+        assert_eq!(fired.to_string(), explained.to_string());
+        // Negative: a write that fires no broken trigger compiles.
+        c.prepares("UPDATE main.t SET b = b").expect("compiles");
     }
 
     #[test]
