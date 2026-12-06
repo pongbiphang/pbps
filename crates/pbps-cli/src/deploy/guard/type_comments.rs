@@ -2,15 +2,20 @@
 //!
 //! Held as a table's are (DEC-2729.1): kept between the reads unless this plan sets one,
 //! and where it sets one the close holds that text. A rebuild's swap writes a type's
-//! comment back, so the close holds that text where the plan sets none. A new object has
-//! no predecessor to be compared with: a rebuilt domain's checks, and a check a step
-//! adds again.
+//! comment back, so the close holds that text where the plan sets none.
+//!
+//! One rule says which reads an object is compared across: an object is compared between
+//! two reads when both hold the same object. What the plan makes anew (a created type, a
+//! rebuilt domain's checks, a check a step adds) is no object of a read taken before it,
+//! whatever that read finds under its name, and is held to what the plan leaves alone. A
+//! read taken after the plan's last statement, the staged close's earlier one, holds all
+//! of it, and compares all of it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use pbps_model::{
     Change, ChangeSet, CommentTarget, EnumRebuildStep, IdsFile, ManagedType, ObjectLocalName,
-    Schema, TablePropertyChange, Text, TypeRef, TypeValueChange, Uid,
+    Schema, TablePropertyChange, Text, TypeChange, TypeRef, TypeValueChange, Uid,
 };
 
 /// A comment as the engine holds it: an empty text is none.
@@ -27,6 +32,32 @@ struct Planned<'a> {
     carried: BTreeMap<&'a Uid, Option<&'a str>>,
     /// Domain checks a step makes anew.
     made: BTreeSet<(&'a Uid, &'a ObjectLocalName)>,
+    /// Types the plan creates.
+    created: BTreeSet<&'a Uid>,
+}
+
+/// Which two reads are compared.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Between {
+    /// A staged checkpoint with statements to run: a text the plan sets may not be written
+    /// yet, and the earlier read may precede what a statement makes.
+    Checkpoint,
+    /// Every statement has run since the earlier read, which precedes the plan: a
+    /// transactional apply's, or the last checkpoint's.
+    Plan,
+    /// The staged close: the earlier read is the last checkpoint, after every statement.
+    Close,
+}
+
+impl Between {
+    fn whole(self) -> bool {
+        self != Self::Checkpoint
+    }
+
+    /// Whether the plan's statements fall between the reads.
+    fn spans_the_plan(self) -> bool {
+        self != Self::Close
+    }
 }
 
 impl<'a> Planned<'a> {
@@ -37,6 +68,9 @@ impl<'a> Planned<'a> {
         for planned in &changes.changes {
             out.made.extend(pbps_diff::added_checks(&planned.change));
             match &planned.change {
+                Change::Type(TypeChange::CreateType { uid, .. }) => {
+                    out.created.insert(uid);
+                }
                 Change::TableProperty(TablePropertyChange::SetComment { target, text }) => {
                     let check = match target {
                         CommentTarget::Type { .. } => None,
@@ -66,21 +100,28 @@ impl<'a> Planned<'a> {
 /// Refusals for the type comments that are neither as the earlier read had them nor as
 /// this plan leaves them. `then` and `now` are the identities the earlier and the later read
 /// were taken under: a type is found by its uid's address there, never by looking for a
-/// name, which in a rename chain is another type's in the other read. `whole` is false at a
-/// staged checkpoint, where a statement the plan still has to run has not set its text.
+/// name, which in a rename chain is another type's in the other read. At a staged
+/// checkpoint a statement the plan still has to run has not set its text.
 pub(crate) fn type_comments(
     changes: &ChangeSet,
     (then, now): (&IdsFile, &IdsFile),
     (before, after): (&Schema, &Schema),
-    whole: bool,
+    between: Between,
     moved: &mut Vec<String>,
 ) {
+    let (whole, spans) = (between.whole(), between.spans_the_plan());
     let planned = Planned::of(changes);
     let said = |name: &TypeRef, check: Option<&ObjectLocalName>| {
         let check = check.map_or_else(String::new, |c| format!(" check `{}`", c.shown()));
         format!("type `{}`{check}", name.shown())
     };
     for (uid, now_at) in &now.types {
+        // A type the plan creates is none of the earlier read's, which the identities may
+        // still place under the name of the type it replaces: a deferred check's step
+        // certifies its holder. What the plan sets on it is held below.
+        if spans && planned.created.contains(uid) {
+            continue;
+        }
         // A type that one of the reads does not hold has nothing to be compared.
         let Some(was_at) = then.types.get(uid) else {
             continue;
@@ -117,7 +158,9 @@ pub(crate) fn type_comments(
             continue;
         };
         for check in checks.keys() {
-            if !old.contains_key(check) || rebuilt || planned.made.contains(&(uid, check)) {
+            // A rebuilt domain's checks and a check a step adds are new objects.
+            let anew = spans && (rebuilt || planned.made.contains(&(uid, check)));
+            if !old.contains_key(check) || anew {
                 continue;
             }
             let had = held(was.and_then(|t| t.checks.get(check)));
@@ -236,12 +279,26 @@ mod tests {
     }
 
     fn judged(changes: Vec<Change>, before: &Schema, after: &Schema, whole: bool) -> Vec<String> {
+        let between = if whole {
+            Between::Plan
+        } else {
+            Between::Checkpoint
+        };
+        judged_between(changes, before, after, between)
+    }
+
+    fn judged_between(
+        changes: Vec<Change>,
+        before: &Schema,
+        after: &Schema,
+        between: Between,
+    ) -> Vec<String> {
         let changes = ChangeSet {
             changes: changes.into_iter().map(PlannedChange::new).collect(),
         };
         let ids = ids("app.d");
         let mut moved = Vec::new();
-        type_comments(&changes, (&ids, &ids), (before, after), whole, &mut moved);
+        type_comments(&changes, (&ids, &ids), (before, after), between, &mut moved);
         moved
     }
 
@@ -335,12 +392,150 @@ mod tests {
                 &ChangeSet::default(),
                 (&base, &desired),
                 (&before, after),
-                true,
+                Between::Plan,
                 &mut moved,
             );
             moved
         };
         assert!(run(&kept).is_empty());
         assert_eq!(run(&lost).len(), 1);
+    }
+
+    /// The staged close compares the last checkpoint, which already holds a rebuilt domain
+    /// and its new checks, so a check comment another session changed since is refused
+    /// there; a read before the swap holds none of them (#2729). Negatives: the same close
+    /// with no edit, and a read before the swap.
+    #[test]
+    fn a_rebuilt_domains_checks_are_compared_at_the_staged_close() {
+        let checkpoint = read("app.d", Some("own"), Some("ops note"));
+        let edited = read("app.d", Some("own"), Some("someone else"));
+        let changes = vec![swap(Some("own"))];
+        let close =
+            |after: &Schema| judged_between(changes.clone(), &checkpoint, after, Between::Close);
+        assert!(close(&checkpoint).is_empty());
+        let moved = close(&edited);
+        assert_eq!(moved.len(), 1, "{moved:?}");
+        assert!(moved[0].contains("check `c`"), "{moved:?}");
+        // Before the swap the check is the old type's, and the new one starts bare.
+        let old = read("app.d", Some("own"), Some("ops note"));
+        let new = read("app.d", Some("own"), None);
+        assert!(judged_between(changes, &old, &new, Between::Plan).is_empty());
+    }
+
+    /// A check a step adds is compared at the staged close as any other. Negative: a
+    /// transactional apply's earlier read has no such check to be compared with.
+    #[test]
+    fn a_check_a_step_adds_is_compared_at_the_staged_close() {
+        use pbps_model::{DomainHalf, TypeValueChange};
+        let bare = ManagedType::Domain {
+            base: "int".parse().unwrap(),
+            not_null: false,
+            default: None,
+            checks: Default::default(),
+            collation: None,
+        };
+        let full = ManagedType::Domain {
+            base: "int".parse().unwrap(),
+            not_null: false,
+            default: None,
+            checks: [("c".into(), "VALUE > 0".into())].into(),
+            collation: None,
+        };
+        let add = vec![Change::TypeValue(TypeValueChange::AlterDomain {
+            uid: uid(),
+            name: "app.d".parse().unwrap(),
+            from: Box::new(bare),
+            to: Box::new(full),
+            half: DomainHalf::Tighten,
+        })];
+        let (had, edited) = (
+            read("app.d", None, Some("ops")),
+            read("app.d", None, Some("other")),
+        );
+        let moved = judged_between(add.clone(), &had, &edited, Between::Close);
+        assert_eq!(moved.len(), 1, "{moved:?}");
+        assert!(judged_between(add, &had, &edited, Between::Plan).is_empty());
+    }
+
+    /// A same-name replacement whose domain has a deferred check: the identities place the
+    /// new uid in the earlier read under the name the retired type held, and its comment is
+    /// not the new type's predecessor (#2729). Negatives: a text the plan sets on the
+    /// replacement is still held, and the close of a staged apply compares it.
+    #[test]
+    fn a_replacement_is_not_compared_with_the_type_it_retires() {
+        use pbps_model::{DomainHalf, TypeChange, TypeValueChange};
+        let (old_uid, new_uid) = (uid(), "y_000002".parse::<Uid>().unwrap());
+        let name: TypeRef = "app.d".parse().unwrap();
+        let domain = |checks: &[&str]| ManagedType::Domain {
+            base: "int".parse().unwrap(),
+            not_null: false,
+            default: None,
+            checks: checks
+                .iter()
+                .map(|c| ((*c).into(), "VALUE > 0".into()))
+                .collect(),
+            collation: None,
+        };
+        let plan = |set: Option<&str>| {
+            let mut changes = vec![
+                Change::Type(TypeChange::DropType {
+                    uid: old_uid.clone(),
+                    name: name.clone(),
+                    definition: Box::new(domain(&["c"])),
+                }),
+                Change::Type(TypeChange::CreateType {
+                    uid: new_uid.clone(),
+                    name: name.clone(),
+                    definition: Box::new(domain(&[])),
+                }),
+                Change::TypeValue(TypeValueChange::AlterDomain {
+                    uid: new_uid.clone(),
+                    name: name.clone(),
+                    from: Box::new(domain(&[])),
+                    to: Box::new(domain(&["c"])),
+                    half: DomainHalf::Tighten,
+                }),
+            ];
+            if let Some(text) = set {
+                let target = CommentTarget::Type {
+                    uid: new_uid.clone(),
+                    name: name.clone(),
+                };
+                changes.push(Change::TableProperty(TablePropertyChange::SetComment {
+                    target,
+                    text: Some(text.into()),
+                }));
+            }
+            ChangeSet {
+                changes: changes.into_iter().map(PlannedChange::new).collect(),
+            }
+        };
+        let desired = IdsFile {
+            types: [(new_uid.clone(), name.clone())].into(),
+            ..Default::default()
+        };
+        let check = |changes: &ChangeSet, after: &Schema, between| {
+            let then = pbps_diff::identity::type_refs::before_changes(&desired, changes);
+            // The step that adds the check certifies its holder: the premise.
+            assert!(then.types.contains_key(&new_uid));
+            let mut moved = Vec::new();
+            let before = read("app.d", Some("old"), Some("ck"));
+            type_comments(
+                changes,
+                (&then, &desired),
+                (&before, after),
+                between,
+                &mut moved,
+            );
+            moved
+        };
+        let bare = read("app.d", None, None);
+        assert!(check(&plan(None), &bare, Between::Plan).is_empty());
+        // A text set on the replacement is held at the close, and the close finds another.
+        let set = plan(Some("new"));
+        let wrong = read("app.d", Some("other"), None);
+        let moved = check(&set, &wrong, Between::Plan);
+        assert_eq!(moved.len(), 1, "{moved:?}");
+        assert!(check(&set, &read("app.d", Some("new"), None), Between::Plan).is_empty());
     }
 }
