@@ -881,6 +881,22 @@ mod lifetime_tests {
             !opening.contains_key(&opening_definition("c_aaaaab")),
             "{opening:?}"
         );
+        // The same for a dropped input: `a` has no final name to read by.
+        let (_, opening) = plan_facts(
+            &[
+                ("c_aaaaaa", "a", "integer", None),
+                ("c_aaaaab", "g", "integer", Some("a + 1")),
+            ],
+            &[("c_aaaaab", "g", "integer", Some("a + 1"))],
+            vec![Change::Column(ColumnChange::DropColumn {
+                uid: "c_aaaaaa".parse().unwrap(),
+                column: "app.t".parse::<TableName>().unwrap().column("a"),
+            })],
+        );
+        assert!(
+            !opening.contains_key(&opening_definition("c_aaaaab")),
+            "{opening:?}"
+        );
         // Negative: a retype of a column `g` does not read keeps its read.
         let (_, opening) = plan_facts(
             &[
