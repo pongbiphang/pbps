@@ -1903,13 +1903,10 @@ fn the_verdict_of_a_plan_keys_the_findings_from_before_it_once() {
     ));
     let c = db.connection();
     let before = resolution(c).expect("before");
-    let parts: usize = before
-        .found
-        .iter()
-        .map(|item| item.about.len())
-        .sum::<usize>()
-        + before.asked.len();
-    assert!(parts > 0, "{before:?}");
+    // Only the findings are named: nothing here is a failed write, so what was
+    // asked is not (round 8: a healthy plan renaming many columns paid for it).
+    let parts: usize = before.found.iter().map(|item| item.about.len()).sum();
+    assert!(parts > 0 && !before.asked.is_empty(), "{before:?}");
     let named = || super::RENAMED_PARTS.with(std::cell::Cell::get);
     let start = named();
     let compared = compare(c, &before, &ChangeSet::default()).expect("compared");
@@ -2273,12 +2270,7 @@ fn the_findings_before_a_plan_are_keyed_once_however_many_are_compared() {
         let before = resolution(c).expect("before");
         c.execute_batch(change).expect("changed");
         let after = resolution(c).expect("after");
-        let parts: usize = before
-            .found
-            .iter()
-            .map(|item| item.about.len())
-            .sum::<usize>()
-            + before.asked.len();
+        let parts: usize = before.found.iter().map(|item| item.about.len()).sum();
         let named = || super::RENAMED_PARTS.with(std::cell::Cell::get);
         let renamed = Renamed::default();
 
@@ -4309,6 +4301,124 @@ fn a_read_only_virtual_table_refuses_by_its_kind_and_a_trigger_that_writes_it_fa
     assert!(
         new.iter()
             .any(|line| line.contains("table v may not be modified")),
+        "{new:?}"
+    );
+}
+
+/// Round 8 D1: what was asked is named after the plan only for a write that
+/// fails and has no answer from before, and then once for the verdict. A healthy
+/// plan, whatever it renames, names none of it (measured: 500 tables of 30
+/// columns with 1,000 renamed columns took 135 ms in debug for nothing).
+#[test]
+fn what_was_asked_is_named_after_a_plan_only_for_a_write_that_needs_it() {
+    let mut db = file("CREATE TABLE t(a, b); CREATE TABLE audit(id)");
+    let c = db.connection();
+    let before = resolution(c).expect("before");
+    assert!(before.found.is_empty() && !before.asked.is_empty());
+    let named = || super::RENAMED_PARTS.with(std::cell::Cell::get);
+    let mut renamed = Renamed::default();
+    for i in 0..50 {
+        renamed
+            .columns
+            .push(("t".into(), format!("z{i}"), format!("y{i}")));
+    }
+    let start = named();
+    assert!(
+        resolution(c)
+            .expect("same")
+            .new_since(&before, &renamed)
+            .is_empty()
+    );
+    assert_eq!(named() - start, 0, "a healthy plan names nothing it asked");
+    // Negative: a trigger the plan breaks needs the baseline of its write.
+    c.execute_batch("CREATE TRIGGER g AFTER UPDATE ON t BEGIN INSERT INTO gone VALUES (1); END")
+        .expect("plan");
+    let after = resolution(c).expect("after");
+    let start = named();
+    let new = after.new_since(&before, &renamed);
+    assert!(new.iter().any(|line| line.contains("`g`")), "{new:?}");
+    assert_eq!(named() - start, before.asked.len(), "once, and all of it");
+}
+
+/// Round 8 C: columns of one table share a line only when the engine gave the
+/// same reason. Two unique parent columns, each cascading into a child whose
+/// trigger names another missing table, fail for two reasons.
+#[test]
+fn updates_that_fail_for_different_reasons_are_told_each_with_its_own() {
+    let schema = "CREATE TABLE p(a UNIQUE, b UNIQUE, c); \
+        CREATE TABLE c1(x REFERENCES p(a) ON UPDATE CASCADE); \
+        CREATE TABLE c2(y REFERENCES p(b) ON UPDATE CASCADE)";
+    let broken = "CREATE TRIGGER ga AFTER UPDATE ON c1 BEGIN INSERT INTO nogA VALUES (1); END; \
+                  CREATE TRIGGER gb AFTER UPDATE ON c2 BEGIN INSERT INTO nogB VALUES (1); END";
+    let mut db = file(schema);
+    let c = db.connection();
+    let before = resolution(c).expect("before");
+    c.execute_batch(broken).expect("plan");
+    let after = resolution(c).expect("after");
+    let only_p = |lines: Vec<String>| -> Vec<String> {
+        lines
+            .into_iter()
+            .filter(|line| line.contains("update of `p`"))
+            .collect()
+    };
+    for lines in [
+        only_p(after.failing()),
+        only_p(after.new_since(&before, &Renamed::default())),
+    ] {
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(
+            lines[0].contains("(setting `a`)") && lines[0].contains("nogA"),
+            "{lines:?}"
+        );
+        assert!(
+            lines[1].contains("(setting `b`)") && lines[1].contains("nogB"),
+            "{lines:?}"
+        );
+    }
+    // Negative: one reason for both is still one line naming both, in the order
+    // the columns were asked.
+    let mut db = file(
+        "CREATE TABLE p(a UNIQUE, b UNIQUE, c); \
+         CREATE TABLE c1(x REFERENCES p(a) ON UPDATE CASCADE, y REFERENCES p(b) ON UPDATE CASCADE); \
+         CREATE TRIGGER ga AFTER UPDATE ON c1 BEGIN INSERT INTO nogA VALUES (1); END",
+    );
+    let lines = only_p(resolution(db.connection()).expect("same").failing());
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("(setting `a`, `b`)"), "{lines:?}");
+}
+
+/// Round 8 C: a trigger's line stands for a write only in the trigger's own
+/// words. A table with two reasons and one new trigger that explains one of
+/// them keeps the line of the other.
+#[test]
+fn a_new_trigger_stands_in_only_for_the_write_failing_in_its_words() {
+    let schema = "CREATE TABLE t(a UNIQUE, b); \
+        CREATE TABLE c1(x REFERENCES t(a) ON UPDATE CASCADE)";
+    let mut db = file(schema);
+    let c = db.connection();
+    let before = resolution(c).expect("before");
+    c.execute_batch(
+        "CREATE TRIGGER ga AFTER UPDATE ON c1 BEGIN INSERT INTO nogA VALUES (1); END; \
+         CREATE TRIGGER gb AFTER UPDATE OF b ON t BEGIN INSERT INTO nogB VALUES (1); END",
+    )
+    .expect("plan");
+    let new = resolution(c)
+        .expect("after")
+        .new_since(&before, &Renamed::default());
+    let of_t: Vec<_> = new
+        .iter()
+        .filter(|line| line.contains("update of `t`"))
+        .collect();
+    // `b` fails in the words of `gb`, which its own line tells; `a` fails in the
+    // words of `ga`, a trigger of another table, and keeps its line.
+    assert_eq!(of_t.len(), 1, "{new:?}");
+    assert!(
+        of_t[0].contains("(setting `a`)") && of_t[0].contains("nogA"),
+        "{new:?}"
+    );
+    assert!(
+        new.iter()
+            .any(|line| line.contains("the trigger `gb` on `t`")),
         "{new:?}"
     );
 }

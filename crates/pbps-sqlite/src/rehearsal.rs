@@ -276,13 +276,11 @@ type Unknowns = BTreeMap<&'static str, BTreeMap<usize, BTreeSet<Vec<About>>>>;
 /// answer about each key, and apart from those the unknowns. Looked up and never
 /// searched: one trigger's list makes a finding for each missing name, so a
 /// search of them all for each later finding grew with the square of the list.
-fn keyed<'a>(
-    before: &'a Resolution,
-    renamed: &Renamed,
-) -> (BTreeMap<Key, &'a Detail>, Unknowns, BTreeSet<About>) {
+/// What was asked is not mapped here: only a write that fails and is not in the
+/// answers needs it, and a plan that renames many columns paid for every table
+/// and column it asked for the whole schema, on a healthy plan too.
+fn keyed<'a>(before: &'a Resolution, renamed: &Renamed) -> (BTreeMap<Key, &'a Detail>, Unknowns) {
     let (mut answers, mut unknowns) = (BTreeMap::new(), Unknowns::new());
-    let asked = before.asked.iter().map(|part| renamed.after(part).folded());
-    let asked: BTreeSet<About> = asked.collect();
     for item in &before.found {
         let about = item.about.iter().map(|part| renamed.after(part).folded());
         let about: Vec<About> = about.collect();
@@ -293,7 +291,7 @@ fn keyed<'a>(
             answers.entry((item.what, about)).or_insert(&item.detail);
         }
     }
-    (answers, unknowns, asked)
+    (answers, unknowns)
 }
 
 fn key_of(item: &Unresolved) -> Key {
@@ -1263,7 +1261,11 @@ impl Resolution {
     /// ([`Resolution::new_since`], whose words these are). One pass, so the
     /// answers from before are keyed once however the verdict is asked.
     fn classified(&self, before: &Resolution, renamed: &Renamed) -> (Vec<String>, Vec<String>) {
-        let (before, unknowns, asked) = keyed(before, renamed);
+        let (answers, unknowns) = keyed(before, renamed);
+        let asked = std::cell::LazyCell::new(|| -> BTreeSet<About> {
+            let parts = before.asked.iter();
+            parts.map(|part| renamed.after(part).folded()).collect()
+        });
         let (mut not_compared, mut lines) = (Vec::new(), Vec::new());
         // Writes are told after the loop, one line for a table and a kind of
         // write: an update of each column of a table is one question each.
@@ -1287,7 +1289,7 @@ impl Resolution {
                 }
                 continue;
             }
-            match (&item.detail, before.get(&key_of(item)).copied()) {
+            match (&item.detail, answers.get(&key_of(item)).copied()) {
                 (Detail::Failed(_), Some(Detail::Failed(_))) => {}
                 // A name the plan adds was not asked, so nothing worked before it.
                 (Detail::Failed(_), _) if item.what == "write" => {
@@ -1375,29 +1377,43 @@ fn write_phrase(kind: &str) -> &'static str {
     }
 }
 
-/// What a finding about a write is told by, in the table (folded) and the kind.
-fn write_key(item: &Unresolved) -> (String, &'static str) {
-    (ident::fold(&item.name).into_owned(), item.event)
+/// A line's key: the table (folded), the kind of write and **the engine's words**:
+/// two columns of one table can fail for different reasons, and one line naming
+/// both under the first reason tells the second wrong.
+type WriteKey = (String, &'static str, String);
+
+/// What a finding about a write is told by, or a failing trigger tells it by.
+fn write_key(item: &Unresolved) -> WriteKey {
+    let words = match &item.detail {
+        Detail::Failed(words) => words.clone(),
+        Detail::Rows(_) | Detail::Unknown => String::new(),
+    };
+    (ident::fold(&item.name).into_owned(), item.event, words)
 }
 
-/// The tables and kinds of write that `triggers`, findings about a trigger that
-/// fail, already tell.
-fn told_by_a_trigger<'a>(
-    triggers: impl Iterator<Item = &'a Unresolved>,
-) -> BTreeSet<(String, &'static str)> {
+/// The writes that `triggers`, findings about a trigger that fail, already tell:
+/// its table, kind of write and words. A write that fails for another reason
+/// keeps its line.
+fn told_by_a_trigger<'a>(triggers: impl Iterator<Item = &'a Unresolved>) -> BTreeSet<WriteKey> {
     triggers
-        .filter(|item| item.what == "trigger" && matches!(item.detail, Detail::Failed(_)))
-        .map(|item| (ident::fold(owner_of(item)).into_owned(), item.event))
+        .filter(|item| item.what == "trigger")
+        .filter_map(|item| match &item.detail {
+            Detail::Failed(words) => {
+                let owner = ident::fold(owner_of(item)).into_owned();
+                Some((owner, item.event, words.clone()))
+            }
+            Detail::Rows(_) | Detail::Unknown => None,
+        })
         .collect()
 }
 
-/// One line for each table and kind of write among `items`, which are findings
-/// about a write that fail: the columns an update sets, and the names of the
-/// rowid it sets, are listed in the one line. The engine's words are the first
-/// item's, and name no trigger.
+/// One line for each table, kind of write and reason among `items`, which are
+/// findings about a write that fail, in the order each first comes: the columns
+/// an update sets, and the names of the rowid it sets, are listed in the one
+/// line. The engine's words are the group's, and name no trigger.
 fn write_lines<'a>(items: impl Iterator<Item = &'a Unresolved>, what: &str) -> Vec<String> {
     let mut lines: Vec<(&Unresolved, Vec<&str>)> = Vec::new();
-    let mut index: BTreeMap<(String, &'static str), usize> = BTreeMap::new();
+    let mut index: BTreeMap<WriteKey, usize> = BTreeMap::new();
     for item in items {
         let Detail::Failed(_) = &item.detail else {
             continue;
