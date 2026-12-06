@@ -2017,9 +2017,10 @@ paragraph.
 **What in place gives up.** The atomic replace. A write that is killed, or
 runs out of room, in the middle of a file leaves that file cut short; it holds
 the user's own edit of the key, which is the one thing a rerun cannot rebuild.
-On a write error the command writes the original bytes back once and says in
-`rename.write-failed` whether it did; if not, the file is restored from git and
-the key edited again. A cut-short file may still load, as a smaller declaration:
+On a write error `rename.write-failed` says one of three things: the file is as
+it was (it could not be opened, the commonest case, and nothing is written back),
+or its original was written back once, or that could not be done and the file is
+restored from git and the key edited again. A cut-short file may still load, as a smaller declaration:
 `fmt` has the same exposure. A reader (an editor, a watcher) can see the file
 half written for the length of the write.
 

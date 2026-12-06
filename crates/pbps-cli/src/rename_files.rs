@@ -284,10 +284,14 @@ fn replace(files: &[Carried], written: &mut Vec<PathBuf>) -> Result<(), (PathBuf
     }
     for file in files {
         if let Err(error) = crate::write_declaration(&file.path, &file.text) {
-            // Once, best effort: a write that failed may have cut the file short.
-            let put = match crate::write_declaration(&file.path, &file.original) {
-                Ok(()) => "its original was put back",
-                Err(_) => "its original could not be put back, so restore it from git",
+            // A file that could not be opened is as it was. Only one that holds
+            // something else may be cut short: its original is written back once.
+            let put = if crate::still_holds(&file.path, &file.original).is_ok() {
+                "the file is as it was"
+            } else if crate::write_declaration(&file.path, &file.original).is_ok() {
+                "its original was put back"
+            } else {
+                "its original could not be put back, so restore it from git"
             };
             return Err((file.path.clone(), anyhow::anyhow!("{error:#}; {put}")));
         }
@@ -796,13 +800,13 @@ mod tests {
         assert_eq!(entries(&dir), ["a.yml", "b.yml", "hard.yml", "link.yml"]);
     }
 
-    /// A write that fails after another file was written says which, and whether
-    /// the original was put back. It cannot be made to fail midway here: a
-    /// read-only file refuses both the write and the write back, so only the
-    /// arm that says the original could not be put back is exercised.
+    /// The commonest failure is a file that cannot be opened. Nothing of it was
+    /// written, so it is said to be as it was, not to need `git`. The two arms
+    /// for a file cut short (put back, could not be) need a write that fails
+    /// midway, which no test makes without a hook larger than the fix.
     #[cfg(unix)]
     #[test]
-    fn a_failed_write_says_what_was_written_and_what_could_not_be_put_back() {
+    fn a_read_only_file_is_reported_as_unchanged_and_not_as_needing_git() {
         use std::os::unix::fs::PermissionsExt as _;
         let (dir, rewrite) = rewrite("failed", &["a.yml", "b.yml"]);
         let shut = dir.join("b.yml");
@@ -815,7 +819,8 @@ mod tests {
         assert_eq!(path, shut);
         assert_eq!(written, [dir.join("a.yml")]);
         let error = format!("{error:#}");
-        assert!(error.contains("could not be put back"), "{error}");
+        assert!(error.contains("the file is as it was"), "{error}");
+        assert!(!error.contains("git"), "{error}");
         assert_eq!(read(&dir, "a.yml"), "a.yml rewritten");
         assert_eq!(read(&dir, "b.yml"), "b.yml as read");
     }
