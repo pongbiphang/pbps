@@ -944,6 +944,7 @@ fn a_column_read_as_a_qualified_single_quoted_name_is_refused_by_name_and_a_stri
         "main.t.'b' > 'a'",
         "t . 'b' > 'a'",
         "t.\n'b' > 'a'",
+        "t.\u{feff}'b' > 'a'",
         "t. /* c */ 'b' > 'a'",
         "[t].'b' > 'a'",
     ] {

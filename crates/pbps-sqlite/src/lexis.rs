@@ -91,6 +91,18 @@ pub fn is_space(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\n' | '\x0c' | '\r')
 }
 
+/// What separates two tokens: [`is_space`], and U+FEFF. SQLite reads U+FEFF as
+/// white space where a token starts, and as a part of the name it stands in or
+/// ends (measured on 3.46.1 over every code point: after a dot, exactly tab, line
+/// feed, form feed, carriage return, space and U+FEFF let a name follow, and
+/// vertical tab does not). So it is not [`is_space`], which what does not know
+/// whether a token has started must use, but it is skipped wherever a token is
+/// about to start.
+#[must_use]
+pub fn is_token_space(c: char) -> bool {
+    is_space(c) || c == '\u{feff}'
+}
+
 /// The definition with strings and comments blanked to spaces of the same
 /// length, and names kept: the text a dependency scan reads. A blob prefix `x`
 /// goes with its string, as a name that happened to be `x` would otherwise
@@ -538,7 +550,7 @@ pub fn names_or_qualified_quotes(
         match piece {
             Piece::Code(code) => {
                 // White space between the dot and the run does not end the qualifier.
-                let code = code.trim_end_matches(is_space);
+                let code = code.trim_end_matches(is_token_space);
                 if !code.is_empty() {
                     after_dot = code.ends_with('.');
                 }
@@ -653,6 +665,8 @@ mod tests {
             ("main.t.'b' > 'a'", true),
             ("t . 'b' > 'a'", true),
             ("t.\n'b' > 'a'", true),
+            ("t.\u{feff}'b' > 'a'", true),
+            ("t. \u{feff} \t\r\u{c}'b' > 'a'", true),
             ("t. /* c */ 'b' > 'a'", true),
             ("[t].'b' > 'a'", true),
             ("t.'B' > 'a'", true),
@@ -682,6 +696,62 @@ mod tests {
                 "the engine on {check}: refuses {engine_refuses}"
             );
         }
+    }
+
+    /// What may stand between a qualifier's dot and the quoted name is what the
+    /// engine skips between tokens, and nothing else: derived by asking it, for
+    /// every character the scan could be given (DEC-3272.1). U+FEFF is white
+    /// space there, and a part of a name in one.
+    #[test]
+    fn only_what_sqlite_skips_between_tokens_may_stand_between_a_dot_and_a_quoted_name() {
+        let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
+        let engine = |check: &str, drop: &str, table: &str| {
+            let mut fresh = Fresh::memory();
+            let c = fresh.connection();
+            c.execute_batch(&format!(
+                "CREATE TABLE t({table}, CONSTRAINT k CHECK ({check}))"
+            ))
+            .ok()?;
+            Some(c.execute_batch(drop).is_err())
+        };
+        for c in [
+            '\u{0}', '\t', '\n', '\u{b}', '\u{c}', '\r', ' ', '\u{a0}', '\u{85}', '\u{1680}',
+            '\u{2003}', '\u{200b}', '\u{2028}', '\u{3000}', '\u{feff}', '\u{fffe}', 'x',
+        ] {
+            let check = format!("t.{c}'b' > 'a'");
+            // The engine either refuses the table, or takes it and refuses the drop where
+            // the character is skipped; the scan reads the same.
+            let skipped = engine(
+                &check,
+                "ALTER TABLE t DROP COLUMN b",
+                "a integer, b integer",
+            ) == Some(true);
+            assert_eq!(skipped, is_token_space(c) && c != '\u{0}', "{c:?}");
+            assert_eq!(
+                names_or_qualified_quotes(&check, "b", same),
+                skipped,
+                "{check:?}"
+            );
+        }
+        // Negative: U+FEFF inside a quoted name is part of it, in the string and in the
+        // column's own name, and is no separator there.
+        assert!(!names_or_qualified_quotes("t.'\u{feff}b'", "b", same));
+        assert!(names_or_qualified_quotes(
+            "t.'\u{feff}b'",
+            "\u{feff}b",
+            same
+        ));
+        let held = "t.'\u{feff}b' > 'a'";
+        assert_eq!(
+            engine(
+                held,
+                "ALTER TABLE t DROP COLUMN \"\u{feff}b\"",
+                "a integer, \"\u{feff}b\" integer"
+            ),
+            Some(true)
+        );
+        // Negative: a U+FEFF that ends an identifier is part of it, not a gap before a string.
+        assert!(!names_or_qualified_quotes("x\u{feff}'b'", "b", same));
     }
 
     /// The reason this module exists. The shared scanner nests block comments,

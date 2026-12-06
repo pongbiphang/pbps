@@ -11383,7 +11383,7 @@ refused for each. The scan the rule asks, `generation_may_read_column`, skipped 
 plan was accepted. The SQLite dialect now counts a `'…'` run directly after a dot as a read of that
 column (`lexis::names_or_qualified_quotes`); a string anywhere else, `'v'` or `'t.v'`, stays one. The
 only other callers are generated columns, which SQLite refuses to qualify (`the "." operator prohibited
-in generated columns`, measured), so their answers do not change. PostgreSQL and SQL Server refuse
+in generated columns`, measured), so their answers do not change. What may stand between the dot and the run is what the engine skips between tokens, measured over every code point on 3.46.1: tab, line feed, form feed, carriage return, space and U+FEFF (not vertical tab); `lexis::is_token_space` is that set, shared with the catalog's token reader, and `is_space` stays without U+FEFF, which is part of a name it stands in. PostgreSQL and SQL Server refuse
 `t.'v'` as a syntax error (measured on 18.6 and the pinned SQL Server image), so they have no such form.
 
 **Not changed.** A retype is still stated for an exclusion alone: the engine rebuilds an index or a
