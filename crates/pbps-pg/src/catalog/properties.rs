@@ -139,6 +139,9 @@ pub(super) struct Found {
     pub(super) notices: Vec<String>,
     pub(super) constraint_comments: Vec<RawConstraintComment>,
     pub(super) type_comments: Vec<RawTypeComment>,
+    /// The identities of the other comments this model does not hold, by object type. Not
+    /// yet a notice: the assembly names the ones it left out as well, one line per type.
+    pub(super) comments: BTreeMap<String, Vec<String>>,
 }
 
 /// The notice for the comments on `ty` that the pull does not hold. `None` for none.
@@ -177,6 +180,7 @@ pub(super) fn notices(rows: &[Value]) -> Result<Found, DbError> {
     let mut out = Vec::new();
     let mut constraint_comments = Vec::new();
     let mut type_comments = Vec::new();
+    let mut comments: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut grouped: BTreeMap<(&'static str, String), Vec<String>> = BTreeMap::new();
     for row in rows {
         // Every field is decoded for every row: an unreadable row is never an
@@ -233,10 +237,9 @@ pub(super) fn notices(rows: &[Value]) -> Result<Found, DbError> {
                     })
                 };
                 match (table_oid, part_kind, part_name, type_schema, type_name) {
-                    (None, None, None, None, None) => grouped
-                        .entry(("comment", ty))
-                        .or_default()
-                        .push(identity.clone()),
+                    (None, None, None, None, None) => {
+                        comments.entry(ty).or_default().push(identity.clone());
+                    }
                     (Some(table_oid), Some(part_kind), Some(name), None, None) => {
                         constraint_comments.push(RawConstraintComment {
                             table_oid,
@@ -291,6 +294,7 @@ pub(super) fn notices(rows: &[Value]) -> Result<Found, DbError> {
         notices: out,
         constraint_comments,
         type_comments,
+        comments,
     })
 }
 
@@ -348,8 +352,12 @@ mod tests {
                 on_type(None, "type", "app.d"),
             ]
         );
-        assert_eq!(found.notices.len(), 1, "{found:?}");
-        assert!(found.notices[0].contains("`app.composite`"), "{found:?}");
+        // Not yet a notice either: the assembly names what it leaves out of a type too.
+        assert!(found.notices.is_empty(), "{found:?}");
+        assert_eq!(
+            found.comments,
+            [("type".to_owned(), vec!["app.composite".to_owned()])].into()
+        );
         for (whole, keys) in [
             (&of_table, &["table_oid", "part_kind", "part_name"][..]),
             (
@@ -411,18 +419,18 @@ mod tests {
             .map(|n| row("comment", "table", &format!("app.t{n}"), None))
             .chain([row("security label", "table", "app.t0", Some("selinux"))])
             .collect();
-        let found = notices(&rows).unwrap().notices;
-        assert_eq!(found.len(), 2, "{found:?}");
+        let found = notices(&rows).unwrap();
+        assert_eq!(found.notices.len(), 1, "{found:?}");
         assert!(
-            found.iter().any(|m| m.contains("5 comment(s) on table")
-                && m.contains("`app.t0`, `app.t1`, `app.t2` and 2 more")
-                && m.contains("#2729")),
+            found.notices[0].contains("1 security label(s) on table"),
             "{found:?}"
         );
+        let comment = comment_notice("table", found.comments["table"].clone()).unwrap();
         assert!(
-            found
-                .iter()
-                .any(|m| m.contains("1 security label(s) on table"))
+            comment.contains("5 comment(s) on table")
+                && comment.contains("`app.t0`, `app.t1`, `app.t2` and 2 more")
+                && comment.contains("#2729"),
+            "{comment}"
         );
     }
 
@@ -579,8 +587,10 @@ mod tests {
                  CREATE DOMAIN app.s15_d AS int CONSTRAINT s15_ck CHECK (VALUE > 0);
                  COMMENT ON DOMAIN app.s15_d IS 'held';
                  COMMENT ON CONSTRAINT s15_ck ON DOMAIN app.s15_d IS 'held';
-                 CREATE TYPE app.s15_c AS (a int); COMMENT ON TYPE app.s15_c IS 'composite'",
-                "1 comment(s) on type: `app.s15_c`",
+                 CREATE TYPE app.s15_c AS (a int); COMMENT ON TYPE app.s15_c IS 'composite';
+                 CREATE TYPE app._s15_legacy AS ENUM ('a');
+                 COMMENT ON TYPE app._s15_legacy IS 'an enum the model cannot hold'",
+                "2 comment(s) on type: `app._s15_legacy`, `app.s15_c`",
                 None,
             ),
         ];

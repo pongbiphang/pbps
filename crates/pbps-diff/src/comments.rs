@@ -16,6 +16,7 @@
 use crate::schema_diff::Side;
 use pbps_model::ColumnChange;
 use pbps_model::ConstraintChange;
+use pbps_model::IdsIndex;
 use pbps_model::IndexChange;
 use pbps_model::IndexPart;
 use pbps_model::PartitionChange;
@@ -151,15 +152,19 @@ fn remade_types(planned: &[Change]) -> RemadeTypes<'_> {
 }
 
 /// The `SetComment` changes the declared types and domain checks need.
-fn type_changes(base: Side<'_>, declared: Side<'_>, planned: &[Change], out: &mut Vec<Change>) {
+fn type_changes(
+    base: Side<'_>,
+    (declared, declared_ids): (Side<'_>, &IdsIndex<'_>),
+    planned: &[Change],
+    out: &mut Vec<Change>,
+) {
     if declared.schema.type_descriptions.is_empty() {
         return;
     }
     let remade = remade_types(planned);
-    let declared_ids = declared.ids.type_index();
     for (name, wanted) in &declared.schema.type_descriptions {
-        let (Some(&uid), Some(definition)) =
-            (declared_ids.get(name), declared.schema.types.get(name))
+        let (Some(uid), Some(definition)) =
+            (declared_ids.type_uid(name), declared.schema.types.get(name))
         else {
             continue;
         };
@@ -355,7 +360,7 @@ pub(crate) fn changes(base: Side<'_>, declared: Side<'_>, planned: &[Change]) ->
             }
         }
     }
-    type_changes(base, declared, planned, &mut out);
+    type_changes(base, (declared, &declared_ids), planned, &mut out);
     out
 }
 

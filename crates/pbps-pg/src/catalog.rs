@@ -1767,6 +1767,7 @@ fn decode_batch(batch: &CatalogBatch) -> Result<CatalogRead, DbError> {
         catalog_notices: notices.objects,
         constraint_comments: properties.constraint_comments,
         type_comments: properties.type_comments,
+        unheld_comments: properties.comments,
         extension_notices: notices.extensions,
         ..RawCatalog::default()
     };

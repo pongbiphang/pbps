@@ -102,7 +102,11 @@ impl Schema {
         definition: crate::ManagedType,
         descriptions: TypeDescriptions,
     ) {
-        if !descriptions.is_empty() {
+        // Whatever an earlier type of this name held goes with it; `""` is a comment
+        // and is kept, absent is none.
+        if descriptions.is_empty() {
+            self.type_descriptions.remove(&name);
+        } else {
             self.type_descriptions.insert(name.clone(), descriptions);
         }
         self.types.insert(name, definition);
@@ -3088,5 +3092,34 @@ mod tests {
         assert!(serde_json::from_str::<TypeDescriptions>(r#"{"comment":"x"}"#).is_err());
         schema.clear_descriptions();
         assert!(schema.type_descriptions.is_empty() && schema.types.len() == 1);
+    }
+
+    /// A type put over another of its name takes that one's comments with it: an undescribed
+    /// replacement leaves none, as a git baseline holding two declarations of one type must
+    /// not mix them (#2729). Negative: a replacement with `""` holds a managed empty one,
+    /// and a type of another name keeps its own.
+    #[test]
+    fn a_type_put_over_another_does_not_keep_its_comments() {
+        let name: crate::TypeRef = "app.e".parse().unwrap();
+        let other: crate::TypeRef = "app.o".parse().unwrap();
+        let enumeration = crate::ManagedType::Enum { values: vec![] };
+        let text = |text: &str| TypeDescriptions {
+            description: Some(text.into()),
+            checks: [("c".into(), "check".into())].into(),
+        };
+        let mut schema = Schema::default();
+        schema.insert_type(other.clone(), enumeration.clone(), text("kept"));
+        schema.insert_type(name.clone(), enumeration.clone(), text("first"));
+        schema.insert_type(name.clone(), enumeration.clone(), Default::default());
+        assert!(!schema.type_descriptions.contains_key(&name));
+        assert!(schema.type_descriptions.contains_key(&other));
+
+        schema.insert_type(name.clone(), enumeration.clone(), text("first"));
+        let empty = TypeDescriptions {
+            description: Some("".into()),
+            ..Default::default()
+        };
+        schema.insert_type(name.clone(), enumeration, empty.clone());
+        assert_eq!(schema.type_descriptions.get(&name), Some(&empty));
     }
 }

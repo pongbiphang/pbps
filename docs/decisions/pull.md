@@ -1973,7 +1973,8 @@ comment on PostgreSQL.** DEC-2729.1's rules apply: managed only where declared,
 - **Not held.** A domain's `NOT NULL` constraint, which PostgreSQL 18 holds with
   a comment of its own and 16 does not have; composite, range and other types
   the model does not hold; the types the pull leaves out. The assembly names
-  every one it does not write (#3305).
+  every one it does not write (#3305), with the comments on kinds the model
+  holds none of, in one line per object type.
 - **Measured on 16.15 and 18.6.** `COMMENT ON TYPE` takes a domain, and
   `COMMENT ON DOMAIN` refuses an enum, so one spelling serves both. `ADD VALUE`,
   `RENAME VALUE`, a type's or domain's rename and schema move, a domain's
