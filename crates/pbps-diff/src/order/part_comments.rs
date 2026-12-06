@@ -16,7 +16,7 @@ use pbps_model::{
 
 use super::Source;
 use super::expand::{Added, Addition, Anchor, Expansion, Order, Rewrite, Step};
-use crate::comments::{added_part, part_target};
+use crate::comments::{added_checks, added_part, part_target};
 
 pub struct PartComments<'a> {
     pub declared: &'a Schema,
@@ -58,7 +58,7 @@ fn commented(change: &Change) -> Option<Lost> {
     };
     let (part, name) = target.table_part()?;
     Some(Lost {
-        table: target.table().clone(),
+        table: target.table()?.clone(),
         part,
         name: name.cloned(),
     })
@@ -166,6 +166,31 @@ impl Expansion for PartComments<'_> {
             };
             // After the last add of it, where an earlier pass moved one.
             if let Some(&add) = last.get(&on) {
+                out.push(Order {
+                    before: Step::Plan(add),
+                    after: Step::Plan(at),
+                    source: Source::Effect,
+                    reason: OrderReason::Restoration,
+                });
+            }
+        }
+        // A domain's check has no key of its own for the operation graph to order on, and
+        // a pass may move the step that adds one: its comment follows that step.
+        let mut checks = BTreeMap::new();
+        for (at, p) in plan.iter().enumerate() {
+            for check in added_checks(&p.change) {
+                checks.insert(check, at);
+            }
+        }
+        for (at, p) in plan.iter().enumerate() {
+            let Change::TableProperty(TablePropertyChange::SetComment {
+                target: pbps_model::CommentTarget::DomainConstraint { uid, name, .. },
+                ..
+            }) = &p.change
+            else {
+                continue;
+            };
+            if let Some(&add) = checks.get(&(uid, name)) {
                 out.push(Order {
                     before: Step::Plan(add),
                     after: Step::Plan(at),

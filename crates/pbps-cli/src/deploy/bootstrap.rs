@@ -102,6 +102,8 @@ pub(super) fn refuse_unidentified_bootstrap_objects(
         modules: _,
         roles,
         extensions,
+        // A type's comment is no object of its own.
+        type_descriptions: _,
     } = schema;
     let unidentified: Vec<String> = extensions
         .keys()
@@ -210,6 +212,7 @@ pub(super) fn occupied_names(
         modules,
         roles,
         extensions,
+        type_descriptions: _,
     } = schema;
     tables
         .keys()

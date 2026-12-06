@@ -374,6 +374,7 @@ impl Schema {
         let Schema {
             tables,
             types,
+            type_descriptions,
             search,
             sequences,
             extensions,
@@ -384,6 +385,7 @@ impl Schema {
             plannable: Schema {
                 tables,
                 types,
+                type_descriptions,
                 search: BTreeMap::new(),
                 sequences: BTreeMap::new(),
                 extensions,
@@ -400,6 +402,7 @@ impl Schema {
         let Schema {
             tables: _,
             types: _,
+            type_descriptions: _,
             search,
             sequences,
             extensions: _,

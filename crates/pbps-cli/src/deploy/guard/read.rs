@@ -80,6 +80,13 @@ impl<'a> Read<'a> {
         &self.defaults
     }
 
+    /// Whether the earlier read of this comparison already stands at the addresses the plan
+    /// ends with: the staged close compares the last checkpoint, not the state before the
+    /// plan. A checkpoint's own earlier read stands where its statement view starts.
+    pub(in crate::deploy) fn earlier_is_the_last_checkpoint(&self) -> bool {
+        matches!(self.mode, Mode::StagedClosing)
+    }
+
     pub(in crate::deploy) fn parts(&self) -> (Plan<'a>, Settled) {
         // A transactional read, like the staged closing read, is scoped by
         // the plan alone. Its omitted default cells therefore mean something

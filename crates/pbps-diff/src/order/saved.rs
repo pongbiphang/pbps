@@ -289,7 +289,23 @@ pub fn logical_changes(cs: &pbps_model::ChangeSet) -> usize {
         }
     }
     // The steps of one enum's rebuild are one change: a staged plan runs them
-    // statement by statement and resumes among them (DEC-1635.7).
+    // statement by statement and resumes among them (DEC-1635.7). So are the
+    // comments it writes on what the rebuild made anew (DEC-2729.4).
+    let remade: std::collections::BTreeSet<_> = cs
+        .changes
+        .iter()
+        .filter_map(|planned| {
+            if let pbps_model::Change::TypeValue(pbps_model::TypeValueChange::EnumRebuild {
+                uid,
+                ..
+            }) = &planned.change
+            {
+                Some(uid)
+            } else {
+                None
+            }
+        })
+        .collect();
     let mut rebuilt = std::collections::BTreeSet::new();
     cs.changes
         .iter()
@@ -305,6 +321,12 @@ pub fn logical_changes(cs: &pbps_model::ChangeSet) -> usize {
             ) = &planned.change
             {
                 rebuilt.insert(uid)
+            } else if let pbps_model::Change::TableProperty(
+                pbps_model::TablePropertyChange::SetComment { target, .. },
+            ) = &planned.change
+                && target.type_name().is_some()
+            {
+                !remade.contains(target.uid())
             } else {
                 true
             }

@@ -347,7 +347,8 @@ impl<'a> PartChanges<'a> {
                 &change.change
                 && let Some((part, name)) = target.table_part()
                 && let Some(slot) = Slot::commented(part, name)
-                && let Some(table) = final_table(names, target.table(), At::Before(i))
+                && let Some(on) = target.table()
+                && let Some(table) = final_table(names, on, At::Before(i))
             {
                 let text = text.as_ref().filter(|t| !t.is_empty());
                 tables

@@ -2071,6 +2071,14 @@
           "description": "What must be created first, where the identifier scan cannot see the\ndependency: a list of references this declaration follows, or a map from\na part of it (`default::app.t.x`) to the references that part follows.\nA bare name is a module; `table::`, `type::` and the other prefixes name\nthe rest. Persistent, like `strategy:`: `fmt` keeps it.",
           "$ref": "#/$defs/DependsOn"
         },
+        "description": {
+          "description": "The type's comment in the database (#2729): absent is unmanaged, `\"\"` is\nmanaged as no comment.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
         "values": {
           "type": "array",
           "items": {
@@ -2132,6 +2140,14 @@
           "description": "What must be created first, where the identifier scan cannot see the\ndependency: a list of references this declaration follows, or a map from\na part of it (`default::app.t.x`) to the references that part follows.\nA bare name is a module; `table::`, `type::` and the other prefixes name\nthe rest. Persistent, like `strategy:`: `fmt` keeps it.",
           "$ref": "#/$defs/DependsOn"
         },
+        "description": {
+          "description": "The domain's comment in the database (#2729): absent is unmanaged, `\"\"` is\nmanaged as no comment.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
         "type": {
           "type": "string"
         },
@@ -2149,9 +2165,8 @@
         "checks": {
           "type": "object",
           "additionalProperties": {
-            "type": "string"
-          },
-          "default": {}
+            "$ref": "#/$defs/CheckDto"
+          }
         },
         "collation": {
           "type": [

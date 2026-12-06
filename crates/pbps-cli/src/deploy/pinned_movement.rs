@@ -414,6 +414,13 @@ pub(super) fn refuse_pinned_movement(
         expected
     };
     let desired_ids = after_changes(&base_ids, changes);
+    // The identities the earlier read was taken under, for what is compared by uid.
+    let at_the_staged_close = read.earlier_is_the_last_checkpoint();
+    let earlier_ids = if at_the_staged_close {
+        &desired_ids
+    } else {
+        &base_ids
+    };
     let resolver = TypeResolver::new(&base_ids, &desired_ids);
     let renames = pbps_pg::type_refs::renames::TypeRenames::resolved(&base_ids, &desired_ids);
     let mut named_after = sequences_named(dialect, after);
@@ -1193,6 +1200,17 @@ pub(super) fn refuse_pinned_movement(
     // with no grants has nothing *but* its name, so without this a
     // `CREATE ROLE` another session undid was recorded as success
     // (DECISIONS 161).
+    guard::type_comments(
+        changes,
+        (earlier_ids, &desired_ids),
+        (before, after),
+        match (at_the_staged_close, settled.whole()) {
+            (true, _) => guard::Between::Close,
+            (false, true) => guard::Between::Plan,
+            (false, false) => guard::Between::Checkpoint,
+        },
+        &mut moved,
+    );
     if settled.whole() {
         let mut expected_roles: BTreeMap<&pbps_model::RoleName, pbps_model::Presence> =
             BTreeMap::new();

@@ -1147,7 +1147,7 @@ fn parse_reference(
 }
 
 /// A table's checks, or a partition's own: the same entry under either.
-fn convert_checks(
+pub(crate) fn convert_checks(
     dtos: std::collections::BTreeMap<pbps_model::ObjectLocalName, crate::dto::CheckDto>,
     descriptions: &mut std::collections::BTreeMap<pbps_model::ObjectLocalName, pbps_model::Text>,
 ) -> std::collections::BTreeMap<pbps_model::ObjectLocalName, CheckConstraint> {

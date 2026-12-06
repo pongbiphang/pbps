@@ -388,6 +388,19 @@ fn identity_change(step: usize, change: &Change) -> IdentityChange {
             Transition::new(step, uid, Some(table.clone()), Some(table.clone())),
             ColumnLife::Keep,
         ),
+        Change::TableProperty(TablePropertyChange::SetComment {
+            target:
+                crate::CommentTarget::Type { uid, name }
+                | crate::CommentTarget::DomainConstraint {
+                    uid, domain: name, ..
+                },
+            ..
+        }) => Type(Transition::new(
+            step,
+            uid,
+            Some(name.clone()),
+            Some(name.clone()),
+        )),
         Change::Role(RoleChange::CreateRole { uid, name }) => {
             Role(Transition::new(step, uid, None, Some(name.clone())))
         }

@@ -1957,3 +1957,65 @@ a partitioned parent, and a partition's own where the model holds the kind.
 No format number moves: no release exists (DEC-2412.3). The published
 declaration schema gains `description` on these constraints and the mapping form
 of a check.
+
+<a id="dec-2729-4"></a>
+
+**DEC-2729.4. An enum's, a domain's and a domain check's `description` is its
+comment on PostgreSQL.** DEC-2729.1's rules apply: managed only where declared,
+`""` is no comment, never drift, and held by the closing guard.
+
+- **Beside the definition.** `Schema::type_descriptions`, keyed by the type's
+  name: the type's own text and one per domain check. A definition's equality
+  decides a rebuild, so a text inside it would rebuild a type to edit a comment.
+- **Declaration.** `description:` on an `enum:` or a `domain:` file. A domain's
+  check is its expression, or `{expression:, description:}`, as a table's
+  (DEC-2729.3). An enum's label has no comment.
+- **Not held.** A domain's `NOT NULL` constraint, which PostgreSQL 18 holds with
+  a comment of its own and 16 does not have; composite, range and other types
+  the model does not hold; the types the pull leaves out. The assembly names
+  every one it does not write (#3305), with the comments on kinds the model
+  holds none of, in one line per object type.
+- **Measured on 16.15 and 18.6.** `COMMENT ON TYPE` takes a domain, and
+  `COMMENT ON DOMAIN` refuses an enum, so one spelling serves both. `ADD VALUE`,
+  `RENAME VALUE`, a type's or domain's rename and schema move, a domain's
+  default and `NOT NULL` changes, `RENAME CONSTRAINT` and `VALIDATE CONSTRAINT`
+  keep the comments; dropping and adding a domain check loses its comment; the
+  empty string clears one.
+- **Written again.** A rebuild (DEC-1635.7, DEC-1635.9) renames a new object
+  over the old one. Its swap carries the old type's comment as the connected
+  plan read it, and no domain check's. So the plan writes the declared text
+  after it even where the base holds the same one: an offline script has not
+  read what the swap carries. A comment nothing declares is therefore kept on a
+  rebuilt type and lost on its checks, and the plan's note about undeclared
+  comments, which does not say which objects are made again, stays as it is.
+- **One logical change.** Those statements are part of their rebuild for
+  `--staged` and its admission; without that, describing a type would make its
+  rebuild unstageable.
+- **Statement:** `COMMENT ON TYPE "schema"."name"` and
+  `COMMENT ON CONSTRAINT "check" ON DOMAIN "schema"."name"`. A type's is class
+  10; a domain check's is class 13, after the step that adds the check
+  (`order::part_comments`).
+- **Saved plans:** no admission of their own. A saved plan carries no declared
+  description as evidence, so a missing comment statement on a rebuilt type is
+  covered as one on a re-added index is: by the checksum a person approves.
+- **Closing guard:** a comment is kept between the reads unless the plan sets it
+  or a rebuild's swap carries it. One rule says which reads an object is
+  compared across: an object is compared between two reads when both hold that
+  object. Each read finds a type by uid under its own identities (the plan's
+  base before the apply, the statement's at a checkpoint, the final ones at a
+  staged close), never by name: in a rename chain one name is two types'. What
+  the plan makes anew (a created type, a rebuilt domain's checks, a check a step
+  adds) is no object of a read taken before it, whatever that read holds under
+  the name, so it has no predecessor to be compared with; it is held to what the
+  plan leaves. A read taken after the last statement, the earlier one of a
+  staged close, holds all of it, and the close compares all of it as any other.
+  At the close the expected text is the last one the plan sets, and else what
+  the swap carries: a staged apply's read before may already lack a comment the
+  swap was still to write. Intermediate texts are taken only at a checkpoint.
+- **The note's count** matches a live type with its declaration by identity, so
+  a renamed type's undeclared comments are counted.
+
+No format number moves: no release exists (DEC-2412.3), and a state or plan with
+no type comment serialises as before. The published declaration schema gains
+`description` on a type and the mapping form of a domain check.
+
