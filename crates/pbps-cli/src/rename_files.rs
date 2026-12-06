@@ -41,9 +41,8 @@ pub(crate) fn carries(intents: &[Intent]) -> bool {
 /// What a rename will write, decided and checked, not yet written.
 pub(crate) struct Rewrite {
     files: Vec<Carried>,
-    /// Every declaration the decision was made from, as it was read, in the
-    /// order [`Carried::index`] counts. All are rechecked before the first write
-    /// (DEC-3325.3).
+    /// Every declaration the decision was made from, as read, in [`Carried::index`]
+    /// order; all are rechecked before the first write (DEC-3325.3).
     inputs: Vec<(PathBuf, String)>,
     /// Why nothing may be written, if anything says so.
     refused: Vec<output::Finding>,
@@ -56,9 +55,9 @@ struct Carried {
     index: usize,
     path: PathBuf,
     text: String,
-    /// What `text` reads back as. The project the rename leaves is made of this,
-    /// not of the walked file: the two are equal as edges, but only this one
-    /// holds the spellings `text` has, which the cross-file check reads.
+    /// What `text` reads back as; the project the rename leaves is made of it. It
+    /// equals the walked file as edges, but only it holds the spellings `text`
+    /// has, which the cross-file check reads.
     read: LoadedFile,
 }
 
@@ -147,8 +146,7 @@ pub(crate) fn plan_rewrite(
 
     let mut files = Vec::new();
     let mut uncanonical = Vec::new();
-    // Nothing is rendered, so nothing is built to render with, when the walk
-    // changed no file (a column nothing refers to).
+    // Nothing to render with is built when the walk changed no file.
     if !changed.is_empty() {
         // `fmt`'s own view of the names, before and after: a file is canonical, and
         // is rewritten, exactly as `pbps fmt` would judge it.
@@ -163,22 +161,32 @@ pub(crate) fn plan_rewrite(
         let registry_before = Registry::new(&names_before);
         let registry_after = Registry::new(&names_after);
 
-        for (index, walked) in &changed {
-            let input = &staged[*index];
-            // A rewrite renders the whole file, so a comment or a layout `fmt`
-            // would change must be the user's to give up, by running `fmt`.
+        for (index, input) in staged.iter().enumerate() {
+            // What decides a rewrite is the file's text under the names the rename
+            // leaves (DEC-3325.3), not the walk: a moved name can change how a
+            // `depends_on` is spelled in a file the walk left alone.
+            let walked_here = changed.contains_key(&index);
+            if !walked_here && input.loaded.depends_on().spelled.is_empty() {
+                continue;
+            }
+            let walked = changed.get(&index).unwrap_or(&input.loaded);
             let as_written =
                 crate::canonical_file(&input.loaded, ids, &names_before, &registry_before).0;
+            let rendered = crate::canonical_file(walked, ids, &names_after, &registry_after).0;
+            if !walked_here && rendered == as_written {
+                continue;
+            }
+            // A rewrite renders the whole file, so a comment or a layout `fmt`
+            // would change must be the user's to give up, by running `fmt`.
             if as_written != input.original {
                 uncanonical.push(input.path.clone());
                 continue;
             }
-            let rendered = crate::canonical_file(walked, ids, &names_after, &registry_after).0;
             // Read back before writing: the file must say what was meant, whatever
             // the renderer or a name's spelling does.
             match pbps_load::load_file_str(&input.path, &rendered) {
                 Ok(read) if read == *walked => files.push(Carried {
-                    index: *index,
+                    index,
                     path: input.path.clone(),
                     text: rendered,
                     read,
@@ -234,9 +242,12 @@ pub(crate) fn plan_rewrite(
         left.extend(contracts(project, &before.schema.tables, &renamed));
         old_names.insert(renamed.leaf);
     }
+    for file in files.iter().filter(|f| !changed.contains_key(&f.index)) {
+        let shown = shown_in(project, &file.path);
+        changes.push(format!("{shown}: `depends_on` respelled"));
+    }
 
-    // The files the walk changed and the writer will replace, as they read back:
-    // the loaded project is the one those files would then say.
+    // The project those files would then say: the rewritten ones as they read back.
     let after = if files.is_empty() {
         before
     } else {

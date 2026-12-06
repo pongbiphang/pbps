@@ -1946,7 +1946,20 @@ that `pbps fmt` would change would be lost. A file that has to change and is not
 canonical refuses the whole command (`rename.not-canonical`), identity files
 included, and prints the `pbps fmt` line for exactly those files; above 20 it is
 plain `pbps fmt` (the line follows DEC-3342.1's quoting). A file the rename does
-not change is not asked to be canonical. Each rendered file is read back and must
+not change is not asked to be canonical.
+
+**What decides that a file is rewritten** is its text, not the walk: a file is
+rewritten if and only if what `pbps fmt` would write for it under the names the
+rename leaves differs from what it would write under the names before. The walk
+changes a file's edges; the names change how a `depends_on` is spelled (a moved
+trigger can make a typed spelling ambiguous, and the renderer then writes
+`object::`), so a file the walk left alone is rewritten, and listed
+(`<file>: depends_on respelled`), when its text changes. Only a file that holds a
+`depends_on` can change that way, so only those are rendered a second time, and
+none when the walk changed nothing. Such a file that is not canonical, and whose
+text would not change, is left as it is and is no reason to refuse.
+
+Each rendered file is read back and must
 load as the intended model before anything is written (`rename.unreadable-result`).
 
 A declaration is written in place, through the function `pbps fmt` writes its
@@ -1982,8 +1995,13 @@ The identity tree is planned before the first declaration is written, from the
 declarations as they will stand, and that plan is applied last: a refusal the plan
 can make (two declarations that map to one identity file, a linked ids
 directory) writes nothing at all. The identity files are written last. A run that
-stops between two files leaves the rename unrecorded and some names already carried; carrying is a no-op on
-those, so the same command finishes it. The opposite order would record a rename whose
+stops between two declaration files leaves the rename unrecorded and some names
+already carried; carrying is a no-op on those, so the same command finishes it. A
+stop inside the identity tree's placement leaves some renames of a batch recorded,
+and the same batch is then refused for them (a current decision is never
+absorbed, #973): the retry names only the renames not yet recorded. A kill inside
+one declaration's in-place write leaves a cut-short file; restore it from git,
+then run the command again. The opposite order would record a rename whose
 references still dangle, with nothing left that would carry them.
 
 <a id="dec-3325-4"></a>
