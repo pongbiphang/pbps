@@ -1955,13 +1955,18 @@ hard links and the link that points at it: they are kept by construction, and no
 rule of this command has to restore them. The identity files stay staged beside
 their targets.
 
-**The boundary of the recheck.** One pass runs before the first write, over the
-declarations only, and asks of each that the path still holds the bytes the
-rename read (`still_holds`). If one does not, nothing is written and the same
-command is run again. What remains is any save made after that pass, before or
-during the writes: no write compares first, so it is lost. The pass narrows the
-window and does not close it, and a finding of that kind is answered by this
-paragraph.
+**The boundary of the recheck.** One pass runs before the first write over every
+declaration file the command read, not only those it rewrites (the `table:` edit
+a rename was decided from may need no rewrite), and asks of each that the path
+still holds the bytes read (`still_holds`). If one does not, or cannot be read
+again, nothing is written and the same command is run again. Not checked, once:
+a declaration file that appeared after the read; `pbps.yml`, read once at the
+start (it gives the dialect and the lists the command prints); and the identity
+files, read once at the start, which the identity writer then writes as a
+difference against the tree on disk at that moment. What remains is any save
+made after the pass, before or during the writes: no write compares first, so it
+is lost. The pass narrows the window and does not close it, and a finding of
+that kind is answered by this paragraph.
 
 **What in place gives up.** The atomic replace. A write that is killed, or
 runs out of room, in the middle of a file leaves that file cut short; it holds
