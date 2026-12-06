@@ -10,8 +10,15 @@
 //! join properties, and the operator families it is a member of, because an update that
 //! changes any of them changes the exclusion under the plan that approved it.
 //!
+//! Which of the overloads is one a constraint stands on is the engine's to say
+//! (`pg_constraint.conexclop`), and a pin holds each such one by its OID, so that an update
+//! that drops an overload nothing uses leaves it (DEC-2447.15). That is [`used`]'s question,
+//! asked when a plan is sealed and by none of the reads an apply repeats.
+//!
 //! Read as a class is: the whole set twice and compared, so an operator that changed between
 //! the queries comes back unreadable and never as one that never existed.
+
+use std::collections::BTreeSet;
 
 use pbps_db::{Conn, DbError, Param};
 use pbps_model::escape::Escaped;
@@ -37,8 +44,8 @@ impl Wanted {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Operator {
     pub wanted: Wanted,
-    /// The lowest OID of the overloads, which the pin records.
-    pub oid: i64,
+    /// Every overload, by OID.
+    pub overloads: BTreeSet<i64>,
     /// The package every overload belongs to; `None` when one belongs to none.
     pub extension: Option<(String, String)>,
     /// Overloads that belong to different packages, or to a package and to none.
@@ -124,6 +131,25 @@ const LOOKUP: &str = "
        AND o.oprname::pg_catalog.text = $2
      ORDER BY o.oid";
 
+/// The overloads of the name that an exclusion constraint of the database uses, by OID.
+const USED: &str = "
+    SELECT o.oid::pg_catalog.int8 AS oid
+      FROM pg_catalog.pg_operator o
+      JOIN pg_catalog.pg_namespace n ON n.oid = o.oprnamespace
+     WHERE n.nspname::pg_catalog.text = $1
+       AND o.oprname::pg_catalog.text = $2
+       AND o.oid IN (SELECT pg_catalog.unnest(c.conexclop)
+                       FROM pg_catalog.pg_constraint c
+                      WHERE c.contype = 'x')
+     ORDER BY o.oid";
+
+/// [`USED`] for one operator. Its cost grows with the constraints of the whole database.
+pub(crate) async fn used(conn: &mut Conn, wanted: &Wanted) -> Result<Vec<i64>, DbError> {
+    let params = [Param::Str(&wanted.schema), Param::Str(&wanted.symbol)];
+    let rows = conn.query_with(USED, &params).await?;
+    rows.iter().map(|row| need::<i64>(row, "oid")).collect()
+}
+
 async fn read_one(conn: &mut Conn, wanted: &Wanted) -> Result<OperatorRead, DbError> {
     let rows = conn
         .query_with(
@@ -136,7 +162,7 @@ async fn read_one(conn: &mut Conn, wanted: &Wanted) -> Result<OperatorRead, DbEr
     }
     let mut extensions = Vec::new();
     let mut facts = Sha256::new();
-    let mut oid = i64::MAX;
+    let mut overloads = BTreeSet::new();
     for row in &rows {
         if !need::<bool>(row, "schema_usage")? {
             return Ok(OperatorRead::Unreadable(format!(
@@ -144,7 +170,7 @@ async fn read_one(conn: &mut Conn, wanted: &Wanted) -> Result<OperatorRead, DbEr
                 Escaped(&wanted.schema)
             )));
         }
-        oid = oid.min(need::<i64>(row, "oid")?);
+        overloads.insert(need::<i64>(row, "oid")?);
         extensions.push(
             row.try_get::<&str>("extension")?
                 .map(str::to_owned)
@@ -159,7 +185,7 @@ async fn read_one(conn: &mut Conn, wanted: &Wanted) -> Result<OperatorRead, DbEr
         .any(|e| e.as_ref().map(|e| &e.0) != first.as_ref().map(|e| &e.0));
     Ok(OperatorRead::Present(Box::new(Operator {
         wanted: wanted.clone(),
-        oid,
+        overloads,
         extension: first,
         mixed,
         digest: hex(&facts.finalize()),
@@ -207,11 +233,19 @@ mod tests {
                 schema: "ext".into(),
                 symbol: "%".into(),
             },
-            oid: 1,
+            overloads: BTreeSet::from([1]),
             extension: extension.map(|(a, b)| (a.into(), b.into())),
             mixed,
             digest: "d".into(),
         }))
+    }
+
+    /// Constraints are asked about by the read a seal adds, and not by the one every apply
+    /// repeats.
+    #[test]
+    fn only_the_read_a_seal_adds_asks_about_constraints() {
+        assert!(!LOOKUP.contains("pg_constraint") && !LOOKUP.contains("conexclop"));
+        assert!(USED.contains("pg_constraint") && USED.contains("conexclop"));
     }
 
     #[test]

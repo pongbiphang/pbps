@@ -9,7 +9,7 @@
 //! an empty list.
 
 use pbps_db::transport::QueryConnection;
-use pbps_db::{DbError, Row};
+use pbps_db::{DbError, Param, Row};
 use pbps_model::escape::Escaped;
 use pbps_model::{Extension, ExtensionDropFacts, ExtensionProvider, ProviderMember};
 use std::collections::{BTreeMap, BTreeSet};
@@ -24,6 +24,29 @@ pub(crate) const INSTALLED: &str = "SELECT e.extname::text AS name, n.nspname::t
 /// installation script (measured: PG 18 pgcrypto lists 1.0 paths and refuses
 /// `CREATE EXTENSION ... VERSION '1.0'`).
 const AVAILABLE: &str = "SELECT name::text AS name, version::text AS version, installed::text AS installed, superuser::text AS superuser, trusted::text AS trusted, relocatable::text AS relocatable, schema::text AS schema, pg_catalog.array_to_json(requires)::text AS requires FROM pg_catalog.pg_available_extension_versions";
+
+/// What a package owns: its direct members (`e` edges) and their internal and
+/// automatic subsidiaries. One text for the manifest and for the member
+/// routines' OIDs, so that the two cannot cover different sets. `seed` narrows
+/// the direct members the walk starts from.
+macro_rules! members {
+    ($seed:literal) => {
+        concat!(
+            "WITH RECURSIVE members(ext, classid, objid, objsubid) AS (
+    SELECT d.refobjid, d.classid, d.objid, d.objsubid
+      FROM pg_catalog.pg_depend d
+     WHERE d.refclassid = 'pg_catalog.pg_extension'::regclass AND d.deptype = 'e'",
+            $seed,
+            "
+    UNION
+    SELECT m.ext, d.classid, d.objid, d.objsubid
+      FROM members m JOIN pg_catalog.pg_depend d
+        ON d.refclassid = m.classid AND d.refobjid = m.objid AND d.deptype IN ('i', 'a')
+)
+"
+        )
+    };
+}
 
 /// Direct members (`e` edges) and their internal and automatic subsidiaries,
 /// the same closure the census projects out of independent declarations. An
@@ -40,17 +63,9 @@ const AVAILABLE: &str = "SELECT name::text AS name, version::text AS version, in
 /// install. The logical owner stays a member, and it is the owner that decides
 /// whether storage exists. They are found by what they are (`relkind = 't'`, or
 /// an index on such a relation), not by the shape of their names.
-const PROVIDERS: &str = "\
-WITH RECURSIVE members(ext, classid, objid, objsubid) AS (
-    SELECT d.refobjid, d.classid, d.objid, d.objsubid
-      FROM pg_catalog.pg_depend d
-     WHERE d.refclassid = 'pg_catalog.pg_extension'::regclass AND d.deptype = 'e'
-    UNION
-    SELECT m.ext, d.classid, d.objid, d.objsubid
-      FROM members m JOIN pg_catalog.pg_depend d
-        ON d.refclassid = m.classid AND d.refobjid = m.objid AND d.deptype IN ('i', 'a')
-)
-SELECT 'extension' AS kind, e.extname::text AS name, n.nspname::text AS one,
+const PROVIDERS: &str = concat!(
+    members!(""),
+    "SELECT 'extension' AS kind, e.extname::text AS name, n.nspname::text AS one,
        e.extversion::text AS two, NULL::text AS three
   FROM pg_catalog.pg_extension e LEFT JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace
 UNION ALL
@@ -72,7 +87,8 @@ SELECT 'member', e.extname::text, a.type, pg_catalog.array_to_json(a.object_name
             AND (c.relkind = 't' OR EXISTS (
                  SELECT 1 FROM pg_catalog.pg_index x
                    JOIN pg_catalog.pg_class t ON t.oid = x.indrelid
-                  WHERE x.indexrelid = c.oid AND t.relkind = 't'))))";
+                  WHERE x.indexrelid = c.oid AND t.relkind = 't'))))"
+);
 
 /// Everything `DROP EXTENSION` would delete or be blocked by, per package
 /// (DEC-2447.8): the objects reachable from the package through the dependency
@@ -516,6 +532,47 @@ pub async fn providers(
         }
     }
     Ok(out)
+}
+
+/// [`member_routines`]'s read, which walks only the one package's dependencies.
+const MEMBER_ROUTINES: &str = concat!(
+    members!(
+        " AND d.refobjid = (SELECT x.oid FROM pg_catalog.pg_extension x \
+         WHERE x.extname::pg_catalog.text = $1)"
+    ),
+    "SELECT m.objid::pg_catalog.int8 AS oid, a.type AS class, \
+     pg_catalog.array_to_json(a.object_names)::pg_catalog.text AS names, \
+     pg_catalog.array_to_json(a.object_args)::pg_catalog.text AS args \
+     FROM members m \
+     LEFT JOIN LATERAL \
+     pg_catalog.pg_identify_object_as_address(m.classid, m.objid, m.objsubid) a ON true \
+     WHERE m.classid = 'pg_catalog.pg_proc'::pg_catalog.regclass"
+);
+
+/// Every routine the manifest of `package` would list now, by OID, each as it
+/// spells it. Empty is a package with no routine or a package that is not
+/// there; the caller has read which. A member the engine can no longer name is
+/// an error.
+pub async fn member_routines(
+    conn: &mut pbps_db::Conn,
+    package: &str,
+) -> Result<BTreeMap<i64, ProviderMember>, DbError> {
+    let rows = conn
+        .query_with(MEMBER_ROUTINES, &[Param::Str(package)])
+        .await?;
+    rows.iter()
+        .map(|row| {
+            let oid = row
+                .try_get::<i64>("oid")?
+                .ok_or_else(|| DbError::BadRow("a routine's OID is NULL".into()))?;
+            let member = ProviderMember {
+                class: text(row, "class")?,
+                names: names(row.try_get::<&str>("names")?, "a routine's names")?,
+                args: names(row.try_get::<&str>("args")?, "a routine's arguments")?,
+            };
+            Ok((oid, member))
+        })
+        .collect()
 }
 
 fn kind(row: &Row) -> Option<&str> {
@@ -1032,12 +1089,18 @@ pub fn relocated_members(
         .iter()
         .filter_map(|(name, (from, to))| {
             let provider = all.get(name)?;
+            // Compared with what the destination holds, as the engine names it.
+            let spelled = if crate::types::bare_to_the_engine(&to.schema) {
+                to.schema.clone()
+            } else {
+                format!("\"{}\"", to.schema.replace('"', "\"\""))
+            };
             Some((
                 name.clone(),
                 provider
                     .members
                     .iter()
-                    .map(|m| m.relocated(&from.schema, &to.schema))
+                    .map(|m| m.relocated_spelled(&from.schema, &to.schema, &spelled))
                     .collect(),
             ))
         })
@@ -1210,6 +1273,16 @@ pub async fn vet(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The member routines of one package are read by walking from that package
+    /// alone; the inventory, which reports every package, walks from all.
+    #[test]
+    fn only_the_asked_package_seeds_the_walk_for_its_member_routines() {
+        let seed = |query: &str| query.split("UNION").next().unwrap().contains("$1");
+        assert!(seed(MEMBER_ROUTINES), "{MEMBER_ROUTINES}");
+        assert_eq!(MEMBER_ROUTINES.matches("$1").count(), 1);
+        assert!(!seed(PROVIDERS) && !PROVIDERS.contains("$1"), "{PROVIDERS}");
+    }
 
     fn control(schema: Option<&str>, requires: &[&str]) -> Control {
         Control {
@@ -2066,6 +2139,122 @@ mod tests {
         assert_eq!(member.relocated("other", "x"), member);
     }
 
+    /// Which part is the schema goes by the member's class, not by what a part
+    /// says: a local name equal to a schema, or holding a dot, stays, and so does
+    /// an argument that names no type. The engine quotes a keyword schema in
+    /// front of a rendered name only (measured on 16.15 and 18.6).
+    #[test]
+    fn a_relocated_member_keeps_every_local_name() {
+        let member = |class: &str, names: &[&str], args: &[&str]| ProviderMember {
+            class: class.into(),
+            names: names.iter().map(|n| (*n).to_owned()).collect(),
+            args: args.iter().map(|a| (*a).to_owned()).collect(),
+        };
+        for (before, from, to, spelled, after) in [
+            (
+                member("function", &["ext", "f"], &["ext.f", "f.x"]),
+                "ext",
+                "f",
+                "f",
+                member("function", &["f", "f"], &["f.f", "f.x"]),
+            ),
+            (
+                member("function", &["f", "f"], &["f.f"]),
+                "f",
+                "ext",
+                "ext",
+                member("function", &["ext", "f"], &["ext.f"]),
+            ),
+            (
+                member("operator class", &["btree", "btree", "ext"], &[]),
+                "btree",
+                "ext",
+                "ext",
+                member("operator class", &["btree", "ext", "ext"], &[]),
+            ),
+            (
+                member("table column", &["ext", "ext", "ext.a"], &[]),
+                "ext",
+                "order",
+                "\"order\"",
+                member("table column", &["order", "ext", "ext.a"], &[]),
+            ),
+            (
+                member("function", &["order", "g"], &["\"order\".t[]"]),
+                "order",
+                "ext",
+                "ext",
+                member("function", &["ext", "g"], &["ext.t[]"]),
+            ),
+            (
+                member("type", &["ext.t"], &[]),
+                "ext",
+                "order",
+                "\"order\"",
+                member("type", &["\"order\".t"], &[]),
+            ),
+            (
+                member("domain constraint", &["ext.d"], &["ext.positive"]),
+                "ext",
+                "moved",
+                "moved",
+                member("domain constraint", &["moved.d"], &["ext.positive"]),
+            ),
+            // A name of no schema is not one, save where the member is a schema.
+            (
+                member("language", &["ext"], &[]),
+                "ext",
+                "moved",
+                "moved",
+                member("language", &["ext"], &[]),
+            ),
+            (
+                member("schema", &["ext"], &[]),
+                "ext",
+                "moved",
+                "moved",
+                member("schema", &["moved"], &[]),
+            ),
+        ] {
+            assert_eq!(
+                before.relocated_spelled(from, to, spelled),
+                after,
+                "{before}"
+            );
+        }
+    }
+
+    /// What a moved package's members collide with is read as the engine names
+    /// it, so they are predicted that way too.
+    #[test]
+    fn a_member_moved_into_a_keyword_schema_is_predicted_as_the_engine_names_it() {
+        let definition = |schema: &str| Extension {
+            schema: schema.into(),
+            version: "1.0".into(),
+        };
+        let provider = ExtensionProvider {
+            definition: definition("ext"),
+            requires: BTreeSet::new(),
+            members: [ProviderMember {
+                class: "type".into(),
+                names: vec!["ext.t".into()],
+                args: Vec::new(),
+            }]
+            .into(),
+        };
+        for (to, spelled) in [("order", "\"order\".t"), ("moved", "moved.t")] {
+            let moved = relocated_members(
+                &[("alpha".to_owned(), provider.clone())].into(),
+                &[("alpha".to_owned(), (definition("ext"), definition(to)))].into(),
+            );
+            let names: Vec<_> = moved["alpha"]
+                .iter()
+                .flat_map(|m| m.names.clone())
+                .collect();
+            assert_eq!(names, [spelled]);
+        }
+    }
+
     /// What may update a package follows the control file of the version it
     /// goes to, the same rule as an install (measured on 16.15 and 18.6).
     /// An update is held to the prerequisites of every version it walks, not
@@ -2644,6 +2833,7 @@ mod tests {
                 definition: all[name].definition.clone(),
                 manifest: all[name].clone(),
                 outside: facts.remove(name).unwrap().outside,
+                routines: Default::default(),
             };
             let all = providers(&mut conn).await.unwrap();
             let mut facts = drop_facts(&mut conn, &all).await.unwrap();
@@ -2864,6 +3054,7 @@ mod tests {
             path,
             before,
             after,
+            routines: Default::default(),
         }
     }
 
@@ -2898,6 +3089,46 @@ mod tests {
                 let want = want.map(|v| v.into_iter().map(str::to_owned).collect::<Vec<_>>());
                 assert_eq!(got, want, "{variable} {name} {from} -> {to}");
             }
+            discard(admin, db, conn).await;
+        }
+    }
+
+    /// The routines a plan seals by OID are the ones its manifest lists,
+    /// constructors that are members through their type alone included
+    /// (`ADD TYPE` records no edge of their own), and no routine beside the
+    /// package.
+    #[tokio::test]
+    #[ignore = "needs both live PostgreSQL versions; PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
+    async fn the_routines_read_by_oid_are_the_ones_the_manifest_lists() {
+        for variable in ["PBPS_TEST_PG_OLD_DB", "PBPS_TEST_PG_DB"] {
+            let (admin, db, mut conn) = fresh(variable, "oids").await;
+            for sql in [
+                "CREATE EXTENSION upd2447 SCHEMA public",
+                "CREATE TYPE public.span AS RANGE (subtype = integer)",
+                "ALTER EXTENSION upd2447 ADD TYPE public.span",
+                "CREATE FUNCTION public.beside() RETURNS integer LANGUAGE sql AS 'SELECT 1'",
+            ] {
+                conn.execute(sql).await.unwrap();
+            }
+            let manifest = providers(&mut conn).await.unwrap().remove("upd2447");
+            let listed: BTreeSet<ProviderMember> = manifest
+                .unwrap()
+                .members
+                .into_iter()
+                .filter(|m| matches!(m.class.as_str(), "function" | "procedure" | "aggregate"))
+                .collect();
+            let read = member_routines(&mut conn, "upd2447").await.unwrap();
+            let named: BTreeSet<ProviderMember> = read.values().cloned().collect();
+            assert_eq!(named, listed, "{variable}");
+            assert_eq!(read.len(), listed.len(), "{variable}");
+            let has = |name: &str| named.iter().any(|m| m.names.last().unwrap() == name);
+            assert!(has("span") && !has("beside"), "{variable}: {named:?}");
+            assert!(
+                member_routines(&mut conn, "nosuch")
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
             discard(admin, db, conn).await;
         }
     }
@@ -3373,6 +3604,7 @@ mod tests {
                 path: Vec::new(),
                 before: before.clone(),
                 after: after.clone(),
+                routines: Default::default(),
             };
             // The relocated names are the ones the engine gives the members.
             let predicted: BTreeSet<ProviderMember> = before
@@ -3487,6 +3719,45 @@ mod tests {
                 .collect();
             assert_eq!(predicted, moved.members, "{variable}");
             conn.execute("DROP EXTENSION citext").await.unwrap();
+
+            // The prediction holds, there and back, into a schema the engine
+            // quotes and one named as a member of the package is (DEC-2447.15).
+            for (package, destination, spelled) in [
+                ("citext", "order", "\"order\""),
+                ("citext", "citext", "citext"),
+                ("hstore", "akeys", "akeys"),
+                ("hstore", "order", "\"order\""),
+            ] {
+                conn.execute(&format!(
+                    "BEGIN; CREATE SCHEMA IF NOT EXISTS \"{destination}\"; \
+                     CREATE EXTENSION {package} SCHEMA ext"
+                ))
+                .await
+                .unwrap();
+                let there = providers(&mut conn).await.unwrap()[package].clone();
+                conn.execute(&format!(
+                    "ALTER EXTENSION {package} SET SCHEMA \"{destination}\""
+                ))
+                .await
+                .unwrap();
+                let moved = providers(&mut conn).await.unwrap()[package].clone();
+                conn.execute("ROLLBACK").await.unwrap();
+                let predicted: BTreeSet<ProviderMember> = there
+                    .members
+                    .iter()
+                    .map(|m| m.relocated_spelled("ext", destination, spelled))
+                    .collect();
+                assert_eq!(
+                    predicted, moved.members,
+                    "{variable} {package} {destination}"
+                );
+                let back: BTreeSet<ProviderMember> = moved
+                    .members
+                    .iter()
+                    .map(|m| m.relocated_spelled(destination, "ext", "ext"))
+                    .collect();
+                assert_eq!(back, there.members, "{variable} {package} {destination}");
+            }
 
             // The destination's occupants, of every class a package comes in.
             conn.execute(

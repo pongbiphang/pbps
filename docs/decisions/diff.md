@@ -11311,14 +11311,14 @@ pinned, and a recorded conversion that calls a reviewed member before the drop.
 
 **Rule.** A pin leaves a comparison only when all of these hold, and is compared otherwise:
 
-- the plan drops a package whose sealed manifest lists the routine;
+- the plan drops a package that held the routine when the plan was made, by the
+  routine's OID as the drop pin seals it
+  ([DEC-2447.15](types-and-probes.md#dec-2447-15); at first by its signature in
+  the sealed manifest, which two routines can share);
 - the database no longer holds that package;
 - no routine has the pinned OID.
 
-A failed read is an error. The manifest spells argument types as `pg_identify_object_as_address`
-does; without the `pg_catalog.` prefix that is the spelling a pin is read in (compared on 16.15 and
-18.6 for every routine of the contrib packages tried). No format moves: the manifest and the pins are
-what the plan already seals.
+A failed read is an error.
 
 **Types.** The type pin of a package's domain or composite records no package, so the skip of
 DEC-2448.9, which read the pin's provider, did not reach it, and a plan that dropped the last table
@@ -11327,5 +11327,5 @@ pin is now skipped when the sealed manifest of a package the plan drops lists it
 and the database no longer holds the package. The name is compared as the engine spells it, which
 quotes keywords. No contrib package holds an enum; the manifest lists one the same way.
 
-This covers drops. A routine or a type that an `ALTER EXTENSION ... UPDATE` of the plan removes is
-still held to its pin (#2447's G4).
+This covers drops. What an `ALTER EXTENSION ... UPDATE` of the plan removes or replaces is
+[DEC-2447.15](types-and-probes.md#dec-2447-15)'s.

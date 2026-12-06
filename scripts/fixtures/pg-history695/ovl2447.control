@@ -1,0 +1,4 @@
+comment = 'updates that drop an operator overload an exclusion constraint uses or does not (#2447)'
+default_version = '1.0'
+relocatable = true
+trusted = true

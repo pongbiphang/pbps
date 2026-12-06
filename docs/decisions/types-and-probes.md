@@ -5264,6 +5264,8 @@ move: a column of a provided type is an ordinary type reference (state 29), a
 provided type has no uid, and no published schema carries a type pin (checked by
 regenerating the set).
 
+*Partly replaced by [DEC-2447.15](#dec-2447-15): an update beside a use that already stands is planned.*
+
 <a id="dec-2563-5"></a>
 
 **DEC-2563.5. Index expressions, policies and created domains are judged by the same predicate at the same three moments (PostgreSQL).**
@@ -5561,6 +5563,8 @@ qualified operator an older build cannot parse). A plan with no provider class
 serialises as before.
 
 *Partly replaced by [DEC-2448.10](diff.md#dec-2448-10): under GiST and GIN a package's default class is written by name.*
+
+*Partly replaced by [DEC-2447.15](#dec-2447-15): an update beside a use that already stands is planned.*
 
 <a id="dec-2563-9"></a>
 
@@ -6311,3 +6315,153 @@ Rejected:
 - **Shared key comparison.** Every line of it is spelling, so sharing it means building SQL from fragments, which DEC-2988.1 decided against for the ledger's statements.
 - **A shared walk and dispatch.** It would turn `AsStored` into a trait to save about forty lines an engine.
 - **A hook for quoting.** The callers already hold quoted text, and a hook is one more thing an engine can answer wrongly.
+
+<a id="dec-2447-15"></a>
+
+**DEC-2447.15. A package is updated beside a use that already stands: the use is held to the version the target holds until the update runs, and to what the rehearsal proved after it.**
+
+(#2447, G4.) DEC-2447.12 and DEC-2447.14 told the user to update in a plan of its
+own, and that plan was refused as well: the rule that the installed version is
+the declared one was asked of every use, standing or added. Measured on 16.15 and
+18.6, identically: `pg_trgm` 1.5 to 1.6 beside a GiST index or an exclusion on
+`gist_trgm_ops`, and `hstore` 1.7 to 1.8 beside an `hstore` column, had no plan.
+The routine pins (DEC-319.1) were a second wall behind it. A pin's input holds the
+extension's version, and the members of a package that a role short of a
+superuser installed are pinned, so such a package could not be updated even with
+no use of it.
+
+**Standing and added.** A use stands when no change of the plan names the object,
+the project manages the package, and the plan's update starts from the version
+the target holds. A use the plan adds keeps DEC-2447.12's rule and is refused by
+name, with the two-plan remedy and not as a version mismatch. That holds whether
+the target has the object or the plan holds a placeholder for it: a name where
+the same plan moves the package, and a member the update brings, read as absent
+and are added all the same. The review made before a plan exists asks only that
+the package is managed: which version a use may stand at is the plan's to say,
+and the plan's seal asks.
+
+**Types, classes and operators.** Before the update runs, the pin is compared as
+sealed. The sealed manifest the rehearsal read after the update must list the
+member, so a standing object the update takes out of its package is refused at
+plan. Once the database holds the version the update goes to, the pin's digest
+and provider version are not compared; its schema, name, OID, kind and package
+are. An operator is named by schema and symbol, so the OID a pin holds is that of
+the overload an exclusion constraint uses (`pg_constraint.conexclop`, any
+constraint of the database), one pin for each, and the oldest overload's only
+when none is used. Read again, the symbol must still have that OID among its
+overloads, and every overload must still be one package's: an overload nothing
+uses may be dropped or added. Holding the oldest overload alone refused a valid
+update that dropped it (measured on 16.15 and 18.6). Which overloads are used is
+asked when the plan is sealed, not by the review before it nor by any read an
+apply repeats: that query grows with the database's constraints, and a pin read again is compared by the
+overloads alone. A class or operator read again must also still be one a plan would admit,
+since its pin holds less than admission asks: an update script can take one
+overload of an operator, or a class's family, out of the package and leave the
+pin matching (measured on 16.15 and 18.6). Such a plan is made, because the use
+stands, and its apply is refused after the statement and rolled back.
+
+An update can take a used overload in one shape (measured on 16.15 and 18.6).
+The engine refuses `DROP OPERATOR` while the operator is in the family of an
+index's class, and `CASCADE` takes the index, which the update's dependency
+check refuses. One that is a loose member of a family of the engine's own drops
+without `CASCADE` and leaves the constraint pointing at nothing. A plain apply
+then fails on its own read of the catalog and rolls back. A staged apply reads
+that only after the statement has committed: holding the oldest overload let it
+commit the broken constraint, and the used OID refuses it before the commit.
+
+**Beside a move.** An update and a move in one plan (DEC-2447.11) prove a
+standing type where the plan leaves it: the manifest after the change lists it in
+the destination. An index key on a class of the package is read as the move reads
+it (DEC-2447.14): the recorded key is spelled in the destination before the seal,
+so its pin is a placeholder, proved by that manifest and not compared before the
+statements. A placeholder of a package this plan updates is read once the package
+stands at the version and in the schema the pin names, which is after both
+statements: it has no digest, and is held to what a plan would admit and to the
+package at that version. Without this a class whose operator family the update
+took out was applied (measured on 16.15 and 18.6). A type keeps the pin read in
+the old schema and is held through that one. The update runs before the move, and
+the checks run between them (see **Pinned routines**). Measured with `hstore` 1.7
+to 1.8 moved, beside a column and a GIN index, and with the package installed by
+a role short of a superuser, on 16.15 and 18.6; a standing operator in that
+position was not measured. Such a plan is two logical changes, so `--staged`
+refuses it.
+
+**Pinned routines.** A routine is identified by its OID, never by how it prints.
+The change pin seals the OID of every routine the package held when the plan was
+made. While the database does not hold the new version, every pin is held as
+sealed, which also shows those OIDs still are what they were. Once it does:
+
+- a routine that is a member of the package now **and** is listed in the sealed
+  manifest after the change is left out of the comparison, changed or added. The
+  live member and the manifest's are compared part by part, as
+  `pg_identify_object_as_address` names both;
+- between an update and a move of one plan the members are not yet named as the
+  manifest names them, and membership alone leaves them out. The checks after the
+  move hold them to the manifest, and so does the move's own check of the whole
+  package;
+- a pinned routine whose OID the package held and no routine has may be absent.
+  Only the pinned routines the package held are asked about, and nothing is when
+  there are none;
+- every other routine is held as before. A failed read is an error.
+
+In both of the first two, a pinned routine is left out only if the package held
+it when the plan was made. An update can rename a routine of no package and take
+it in under the address the rehearsal's new member has; left out by what it is
+afterwards alone, that apply committed (measured on 16.15 and 18.6). A routine
+the update really adds has no pin.
+
+This is DEC-2448.11's idea for an update, and a drop of a package releases by the
+same sealed OIDs.
+
+Measured on 16.15 and 18.6: an update keeps the OID of a function, procedure or
+aggregate it replaces with `CREATE OR REPLACE`, of one it renames, and of one
+whose argument type it renames or alters; `SET SCHEMA` keeps every OID; a
+routine dropped and made again gets a new one, which reads as the old one gone
+and a member arrived.
+
+Rejected:
+
+- **Matching printed signatures.** Two routines print alike (`ext."a.b"()` and
+  `"ext.a".b()`), so an update that took the unrelated one was applied. Between
+  an update and a move a printed signature has to be translated, and a type of a
+  prerequisite that stays in the destination was translated with the rest, so a
+  valid plan was refused.
+- **Reading the membership at apply, before the update.** A `--staged --resume`
+  after the update committed can no longer read it, and the removed member would
+  stay refused with nothing to put back.
+
+**Reviewed routines** (DEC-2181.2) are compared as before. No plan that updates a
+package was found to reach a review: a conversion beside an update is the
+resolver's refusal, and a base type's input function is not one a review admits.
+
+**Names across schemas.** The engine writes a member's schema two ways: bare as a
+part of its own, and in front of a rendered type name, where it is quoted if it
+is a keyword. A type is proved by its parsed parts, not by its spelling. Where a
+move's manifest is translated to predict a collision, that goes by each member's
+class, never by what a part says, since a routine may be named as a schema is.
+The release of pinned routines translates nothing. Measured on 16.15 and 18.6: the translation, there and back, agrees with
+the engine's names for every relocatable package the images ship.
+
+**Limits.**
+
+- What an update made of a member is not compared afterwards: for a routine, a
+  type, a class or an operator, only that it is the member the rehearsal listed.
+  A change by its owner after the update statement, before the commit or between
+  staged steps, is not seen. Comparing it needs the plan to seal which members
+  the update changes and what they become, which is a format change and was not
+  taken.
+- A member the update detaches from its package without dropping it stays
+  strictly compared, so such a plan is refused after the statements.
+- A pin held as a placeholder, for an update beside a move, holds no OID: which
+  overload of an operator a standing constraint uses is not compared there.
+- A package's own domain or composite records no package in its pin, so it is
+  compared exactly. Whether an update changes one is unmeasured.
+- A use is added when a change of the plan names it. A new partition under a
+  standing partitioned index gets an index that no change names.
+- A move **alone** of a package whose members are pinned is still refused after
+  the statement: a pin's digest holds the routine's schema, and a move releases
+  nothing (DEC-319.1; measured on 16.15 and 18.6).
+
+A change pin and a drop pin each seal one new field, the package's routine OIDs.
+The plan format number does not move before the first release (DEC-2412.2); the
+format fingerprint tells an earlier build's plan apart.

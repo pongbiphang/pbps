@@ -1,0 +1,4 @@
+comment = 'a member whose printed name another routine shares (#2447)'
+default_version = '1.0'
+relocatable = true
+trusted = true

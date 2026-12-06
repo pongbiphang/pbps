@@ -1,0 +1,4 @@
+comment = 'a type another package takes as an argument (#2447)'
+default_version = '1.0'
+relocatable = true
+trusted = true

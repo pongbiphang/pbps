@@ -1,0 +1,4 @@
+comment = 'an update that takes over a routine of no package (#2447)'
+default_version = '1.0'
+relocatable = true
+trusted = true

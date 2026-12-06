@@ -472,6 +472,7 @@ fn drop_plan() -> SavedPlan {
                 members: Default::default(),
             },
             outside: Default::default(),
+            routines: Default::default(),
         })
         .collect();
     plan
@@ -603,6 +604,7 @@ fn update_plan() -> SavedPlan {
         path: ["1.1", "1.2", "1.3"].map(str::to_owned).to_vec(),
         before: manifest("1.1"),
         after: manifest("1.3"),
+        routines: Default::default(),
     }];
     plan
 }
@@ -763,6 +765,7 @@ fn move_plan(with_update: bool) -> SavedPlan {
         },
         before: manifest("ext", first),
         after: manifest("app", last),
+        routines: Default::default(),
     }];
     plan
 }

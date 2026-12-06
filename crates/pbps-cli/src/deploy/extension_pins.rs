@@ -334,6 +334,7 @@ pub(crate) async fn extension_change_pins(
             })?,
             None => Vec::new(),
         };
+        let routines = member_oids(conn, name).await?;
         pins.push(pbps_model::ExtensionChangePin {
             uid: uid.clone(),
             name: name.clone(),
@@ -342,9 +343,20 @@ pub(crate) async fn extension_change_pins(
             path,
             before: before.clone(),
             after: after.clone(),
+            routines,
         });
     }
     Ok(pins)
+}
+
+/// The routines `package` holds on the target, by OID, for the pin of its
+/// change or drop.
+async fn member_oids(
+    conn: &mut pbps_db::Conn,
+    package: &pbps_model::ObjectLocalName,
+) -> anyhow::Result<BTreeSet<i64>> {
+    let members = pbps_pg::extension_provider::member_routines(conn, package.raw()).await?;
+    Ok(members.into_keys().collect())
 }
 
 /// The packages a recorded intent retires, by name: held by the target, no
@@ -418,7 +430,7 @@ pub(crate) async fn extension_drop_pins(
     }
     let all = pbps_pg::extension_provider::providers(conn).await?;
     let mut facts = pbps_pg::extension_provider::drop_facts(conn, &all).await?;
-    drops
+    let mut pins = drops
         .into_iter()
         .map(|(uid, name, definition)| {
             let manifest = all.get(name.raw()).filter(|m| m.definition == *definition);
@@ -433,10 +445,15 @@ pub(crate) async fn extension_drop_pins(
                 name: name.clone(),
                 definition: definition.clone(),
                 manifest: manifest.clone(),
+                routines: BTreeSet::new(),
                 outside: facts.remove(name.raw()).unwrap_or_default().outside,
             })
         })
-        .collect()
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    for pin in &mut pins {
+        pin.routines = member_oids(conn, &pin.name).await?;
+    }
+    Ok(pins)
 }
 
 /// The sealed evidence of each create: the manifest the rehearsal read, after

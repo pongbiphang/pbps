@@ -1,0 +1,1 @@
+CREATE TYPE pre2447_t AS ENUM ('a');

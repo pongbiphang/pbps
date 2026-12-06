@@ -1,0 +1,4 @@
+comment = 'updates that take part of a class or an operator out of the package (#2447)'
+default_version = '1.0'
+relocatable = true
+trusted = true
