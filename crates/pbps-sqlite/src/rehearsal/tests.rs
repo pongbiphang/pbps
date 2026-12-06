@@ -3059,8 +3059,16 @@ fn a_connection_that_may_not_write_asks_the_writes_only_and_changes_nothing() {
         lines[0].starts_with("an update of `t` (setting `a`) does not compile"),
         "{lines:?}"
     );
+    // No trigger is asked alone, and none is dropped without a word: each the writes
+    // do not prove is unknown by its name (neither failing nor new).
+    let triggers: Vec<_> = found
+        .found
+        .iter()
+        .filter(|item| item.what == "trigger")
+        .collect();
     assert!(
-        found.found.iter().all(|item| item.what != "trigger"),
+        triggers.iter().all(|item| item.detail == Detail::Unknown)
+            && triggers.iter().any(|item| item.name == "old"),
         "{found:?}"
     );
     assert_eq!(issued(), before, "no schema statement was issued");
@@ -4148,4 +4156,159 @@ fn resolved(found: Vec<Unresolved>) -> Resolution {
         found,
         ..Resolution::default()
     }
+}
+
+/// Round 7 P1: a trigger on a shadow table of an FTS5 table fires when the table
+/// is written, and a plan that breaks its body must be refused. A write to the
+/// virtual table compiles none of its triggers (measured: it fails only when run),
+/// so the shadow table is asked by a direct write.
+#[test]
+fn a_trigger_on_a_shadow_table_is_rehearsed_like_any_other() {
+    let setup = "CREATE VIRTUAL TABLE ft USING fts5(body); CREATE TABLE audit(id); \
+                 CREATE TRIGGER g AFTER INSERT ON ft_content BEGIN INSERT INTO audit VALUES (new.id); END";
+    let mut db = file(setup);
+    let c = db.connection();
+    let before = resolution(c).expect("before");
+    assert!(before.failing().is_empty(), "{:?}", before.failing());
+    c.execute_batch("ALTER TABLE audit ADD COLUMN n")
+        .expect("the plan");
+    let after = resolution(c).expect("after");
+    let new = after.new_since(&before, &Renamed::default());
+    names_one(
+        &new,
+        "g",
+        "ft_content",
+        "has 2 columns but 1 values were supplied",
+    );
+    // Negative: a plan that leaves `audit` as it is breaks nothing, and the virtual
+    // table's own writes are asked and compile.
+    let same = resolution(c).expect("same");
+    assert!(same.new_since(&after, &Renamed::default()).is_empty());
+    assert!(after.failing().iter().all(|line| !line.contains("`ft`")));
+}
+
+/// plan-r7 (3): no stored trigger vanishes. A trigger with a broken body, on an
+/// owner of every kind that can own one, for every event, on a connection that may
+/// write and on one that may not, is a finding or recorded unknown by its name.
+#[test]
+fn no_stored_trigger_is_dropped_without_a_record() {
+    // (setup, owner, a column of it, whether a rowid name exists, instead-of)
+    let owners: [(&str, &str, &str, bool, bool); 5] = [
+        ("CREATE TABLE o(a, b)", "o", "a", true, false),
+        (
+            "CREATE TABLE b0(a, b); CREATE VIEW o AS SELECT a, b FROM b0",
+            "o",
+            "a",
+            true,
+            true,
+        ),
+        (
+            "CREATE TABLE o(a PRIMARY KEY, b) WITHOUT ROWID",
+            "o",
+            "a",
+            false,
+            false,
+        ),
+        (
+            "CREATE VIRTUAL TABLE ft USING fts5(x)",
+            "ft_content",
+            "c0",
+            true,
+            false,
+        ),
+        (
+            "CREATE VIRTUAL TABLE rt USING rtree(id, lo, hi)",
+            "rt_node",
+            "data",
+            true,
+            false,
+        ),
+    ];
+    let mut dropped = Vec::new();
+    for (setup, owner, column, rowid, instead) in owners {
+        let timing = if instead { "INSTEAD OF" } else { "AFTER" };
+        let mut events = vec![
+            "INSERT".to_owned(),
+            "DELETE".to_owned(),
+            "UPDATE".to_owned(),
+            format!("UPDATE OF {column}"),
+            "UPDATE OF nope".to_owned(),
+        ];
+        if rowid {
+            events.push("UPDATE OF rowid".to_owned());
+        }
+        for event in &events {
+            for only in [false, true] {
+                let trigger = format!(
+                    "CREATE TRIGGER g {timing} {event} ON {owner} BEGIN INSERT INTO gone VALUES (1); END"
+                );
+                let mut db = file(&format!("{setup}; {trigger}"));
+                if only {
+                    db.connection()
+                        .execute_batch("PRAGMA query_only = ON")
+                        .expect("read only");
+                }
+                let found = resolution(db.connection()).expect("asked");
+                if !found.found.iter().any(|item| item.name == "g") {
+                    dropped.push(format!("{owner} {event} query_only={only}"));
+                }
+            }
+        }
+    }
+    assert!(dropped.is_empty(), "silently dropped: {dropped:#?}");
+}
+
+/// plan-r7: a relation of the listing that cannot be asked is recorded by its
+/// name, and not passed as clean: a virtual table whose module is missing has no
+/// columns to read.
+#[test]
+fn a_relation_whose_columns_cannot_be_read_is_recorded_unknown_by_its_name() {
+    let mut db = file("CREATE TABLE t(a)");
+    let c = db.connection();
+    let version = c.query("PRAGMA schema_version", &[]).expect("version")[0]
+        .integer(0)
+        .expect("a number");
+    c.execute_batch(&format!(
+        "PRAGMA writable_schema = ON; \
+         INSERT INTO sqlite_schema(type, name, tbl_name, rootpage, sql) \
+         VALUES ('table', 'vx', 'vx', 0, 'CREATE VIRTUAL TABLE vx USING nomodule(a)'); \
+         PRAGMA schema_version = {}; PRAGMA writable_schema = OFF",
+        version + 1
+    ))
+    .expect("a relation of a module that is not there");
+    let found = resolution(c).expect("asked");
+    assert!(
+        found
+            .found
+            .iter()
+            .any(|item| item.name == "vx" && item.detail == Detail::Unknown),
+        "{found:?}"
+    );
+}
+
+/// plan-r7: a module with no way to write refuses every write to its table, and
+/// that is the kind's answer and not a failure; a trigger of another table that
+/// writes it is one, and its words name the table it refuses.
+#[test]
+fn a_read_only_virtual_table_refuses_by_its_kind_and_a_trigger_that_writes_it_fails() {
+    let setup = "CREATE TABLE t(a); CREATE VIRTUAL TABLE ft USING fts5(body); \
+                 CREATE VIRTUAL TABLE v USING fts5vocab(ft, 'row')";
+    let mut db = file(setup);
+    let c = db.connection();
+    let before = resolution(c).expect("before");
+    assert!(
+        before.is_empty() && before.failing().is_empty(),
+        "{before:?}"
+    );
+    c.execute_batch(
+        "CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO v VALUES ('x', 1, 1); END",
+    )
+    .expect("the plan");
+    let after = resolution(c).expect("after");
+    let new = after.new_since(&before, &Renamed::default());
+    assert!(
+        new.iter()
+            .any(|line| line.contains("table v may not be modified")),
+        "{new:?}"
+    );
 }

@@ -605,6 +605,17 @@ fn fires(head: &catalog::text::TriggerHead, ask: &Ask) -> bool {
             }))
 }
 
+/// Whether `error` is the refusal of a write to the shadow or virtual table
+/// `owner` itself (a module with no way to write, `fts5vocab`; a shadow table on a
+/// defensive connection): by the kind and the whole text, which names the table
+/// it refuses, so a trigger of another table that writes one is a failure.
+fn refused_as_unwritable(error: &DbError, kind: &str, owner: &str) -> bool {
+    matches!(kind, "shadow" | "virtual")
+        && error
+            .to_string()
+            .eq_ignore_ascii_case(&format!("table {owner} may not be modified"))
+}
+
 /// A statement of the questions of this module, compiled and not run: the
 /// engine's refusal, if there is one. Counted in a test, which pins what a
 /// healthy database costs.
@@ -654,91 +665,107 @@ fn writes(
         let key = ident::fold(&trigger.owner).into_owned();
         owners.entry(key).or_default().push(trigger);
     }
-    for kind in ["table", "view"] {
-        for owner in &listed(tables, kind)? {
-            // The engine's own tables take no write of a user's.
-            if owner
-                .get(..7)
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("sqlite_"))
-            {
-                continue;
+    // Every relation of the listing, whatever its kind: a kind decides how an
+    // answer is read, never whether it is asked.
+    for row in tables {
+        let kind = row.text(table_list::KIND)?;
+        let owner = &row.text(table_list::NAME)?.to_owned();
+        // The engine's own tables take no write of a user's, and no trigger.
+        if ident::has_reserved_prefix(owner) {
+            continue;
+        }
+        let key = ident::fold(owner).into_owned();
+        let triggers = owners.remove(&key).unwrap_or_default();
+        // No column to read (a view that does not resolve; a virtual table whose
+        // module is not there, by its kind, so any other error stays one): its
+        // writes and its triggers are unknown, each by name.
+        let columns = if broken_views.contains(&key) {
+            None
+        } else {
+            match Columns::of(scratch, owner) {
+                Err(_) if kind == "virtual" => None,
+                columns => Some(columns?),
             }
-            let key = ident::fold(owner).into_owned();
-            let triggers = owners.remove(&key).unwrap_or_default();
-            if broken_views.contains(&key) {
-                // No column to read: every write of it is the one question that
-                // could not be put.
-                found.push(Unresolved {
-                    what: "write",
-                    name: owner.clone(),
-                    about: vec![About::Table(owner.clone())],
-                    detail: Detail::Unknown,
-                    event: "",
-                });
-                found.extend(triggers.iter().map(|trigger| not_asked(trigger)));
+        };
+        let Some(columns) = columns else {
+            found.push(Unresolved {
+                what: "write",
+                name: owner.clone(),
+                about: vec![About::Table(owner.clone())],
+                detail: Detail::Unknown,
+                event: "",
+            });
+            found.extend(triggers.iter().map(|trigger| not_asked(trigger)));
+            continue;
+        };
+        let asks = asks_of(owner, &columns, !without_rowid.contains(&key));
+        asked.insert(About::Table(owner.clone()));
+        let named = asks.iter().filter_map(|ask| ask.name.as_ref());
+        asked.extend(named.map(|name| About::Column(owner.clone(), name.clone())));
+        let (mut failing, mut refused) = (false, false);
+        // The statements that compile on the schema as it is. One compiles
+        // every trigger it fires, so such a trigger is proven to compile.
+        let mut compiled: BTreeSet<&str> = BTreeSet::new();
+        for ask in &asks {
+            let Some(error) = compile(scratch, &ask.sql) else {
+                compiled.insert(&ask.sql);
                 continue;
-            }
-            let columns = Columns::of(scratch, owner)?;
-            let asks = asks_of(owner, &columns, !without_rowid.contains(&key));
-            asked.insert(About::Table(owner.clone()));
-            let named = asks.iter().filter_map(|ask| ask.name.as_ref());
-            asked.extend(named.map(|name| About::Column(owner.clone(), name.clone())));
-            let mut failing = false;
-            // The statements that compile on the schema as it is. One compiles
-            // every trigger it fires, so such a trigger is proven to compile.
-            let mut compiled: BTreeSet<&str> = BTreeSet::new();
-            for ask in &asks {
-                let Some(error) = compile(scratch, &ask.sql) else {
-                    compiled.insert(&ask.sql);
-                    continue;
-                };
-                // The view's own refusal is no failure, and **it is decided from
-                // what is known and not from the engine's words alone**: those say
-                // the same of a table whose trigger writes a read-only view, which
-                // a plan can cause. It needs a view, no trigger of it fired by the
-                // write, and the owner named. A trigger whose head is not read may
-                // be fired, so the write is unknown: neither a failure nor a pass.
-                let fired =
-                    |trigger: &&Stored| trigger.head.as_ref().is_some_and(|h| fires(h, ask));
-                if kind == "view" && refused_as_view(&error, owner) && !triggers.iter().any(fired) {
-                    if triggers.iter().any(|trigger| trigger.head.is_none()) {
-                        let mut unsure = ask.finding(owner, &error);
-                        unsure.detail = Detail::Unknown;
-                        found.push(unsure);
-                    }
-                    continue;
+            };
+            // The view's own refusal is no failure, and **it is decided from
+            // what is known and not from the engine's words alone**: those say
+            // the same of a table whose trigger writes a read-only view, which
+            // a plan can cause. It needs a view, no trigger of it fired by the
+            // write, and the owner named. A trigger whose head is not read may
+            // be fired, so the write is unknown: neither a failure nor a pass.
+            let fired = |trigger: &&Stored| trigger.head.as_ref().is_some_and(|h| fires(h, ask));
+            if kind == "view" && refused_as_view(&error, owner) && !triggers.iter().any(fired) {
+                if triggers.iter().any(|trigger| trigger.head.is_none()) {
+                    let mut unsure = ask.finding(owner, &error);
+                    unsure.detail = Detail::Unknown;
+                    found.push(unsure);
                 }
-                found.push(ask.finding(owner, &error));
-                failing = true;
-            }
-            found.extend(
-                triggers
-                    .iter()
-                    .filter(|trigger| trigger.head.is_none())
-                    .map(|trigger| not_asked(trigger)),
-            );
-            // Only a trigger none of whose writes compiled is asked alone, and
-            // only where it can be: a healthy owner, or a connection that may not
-            // write, does not look at which write fires which trigger.
-            if !failing || !writable {
                 continue;
             }
-            let unproven: Vec<&Stored> = triggers
-                .iter()
-                .copied()
-                .filter(|trigger| {
-                    let mut fired = asks
-                        .iter()
-                        .filter(|ask| trigger.head.as_ref().is_some_and(|head| fires(head, ask)))
-                        .peekable();
-                    fired.peek().is_some() && !fired.any(|ask| compiled.contains(ask.sql.as_str()))
-                })
-                .collect();
-            if !unproven.is_empty() {
-                isolate(scratch, owner, &unproven, &asks, found)?;
+            if refused_as_unwritable(&error, kind, owner) {
+                refused = true;
+                continue;
             }
+            found.push(ask.finding(owner, &error));
+            failing = true;
+        }
+        found.extend(
+            triggers
+                .iter()
+                .filter(|trigger| trigger.head.is_none())
+                .map(|trigger| not_asked(trigger)),
+        );
+        // Only a trigger none of whose writes compiled is asked alone, and a
+        // healthy owner does not look at which write fires which trigger.
+        if !failing && !refused {
+            continue;
+        }
+        let unproven: Vec<&Stored> = triggers
+            .iter()
+            .copied()
+            .filter(|trigger| {
+                let mut fired = asks
+                    .iter()
+                    .filter(|ask| trigger.head.as_ref().is_some_and(|head| fires(head, ask)))
+                    .peekable();
+                fired.peek().is_some() && !fired.any(|ask| compiled.contains(ask.sql.as_str()))
+            })
+            .collect();
+        // Not asked alone where the connection may not write or the relation
+        // refuses the write: each is unknown by its name.
+        if !writable || refused {
+            found.extend(unproven.iter().map(|trigger| not_asked(trigger)));
+        } else if !unproven.is_empty() {
+            isolate(scratch, owner, &unproven, &asks, found)?;
         }
     }
+    // **No stored trigger leaves unrecorded**: one that no relation of the listing
+    // owns is unknown by its name.
+    found.extend(owners.values().flatten().map(|trigger| not_asked(trigger)));
     Ok(asked)
 }
 
