@@ -1746,6 +1746,92 @@ fn a_rowid_name_watched_on_a_without_rowid_table_is_a_finding() {
     assert!(error.contains("no such column: rowid"), "{error}");
 }
 
+/// SQLite keeps a list as it was written and compares its names without case,
+/// so one lost column listed in two spellings is one thing lost, not two.
+#[test]
+fn a_name_listed_in_two_cases_is_one_finding_under_its_first_spelling() {
+    const VIEW: &str =
+        "CREATE TABLE t(a, c); CREATE VIEW v AS SELECT a, c AS gone, c AS Other FROM t";
+    let trigger = |list: &str| {
+        format!("CREATE TRIGGER g INSTEAD OF UPDATE OF {list} ON v BEGIN SELECT 1; END")
+    };
+    // The view edited as a plan edits one: dropped and made again, with its
+    // trigger, and without two of its columns.
+    let edit = |list: &str| {
+        format!(
+            "DROP TRIGGER g; DROP VIEW v; CREATE VIEW v AS SELECT a FROM t; {}",
+            trigger(list)
+        )
+    };
+    // What the engine stores is the list as written, both spellings.
+    let mut db = file(&format!("{VIEW}; {}", trigger("a, gone, GONE")));
+    let stored = db
+        .connection()
+        .query("SELECT sql FROM sqlite_schema WHERE type = 'trigger'", &[])
+        .expect("read");
+    assert!(
+        stored[0].text(0).expect("text").contains("a, gone, GONE"),
+        "{stored:?}"
+    );
+    let lines = broke(
+        &format!("{VIEW}; {}", trigger("a, gone, GONE")),
+        &edit("a, gone, GONE"),
+    );
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("`UPDATE OF gone`"), "{lines:?}");
+    // Negative: two names that differ by more than case are two findings, each
+    // under the spelling it was first written in.
+    let list = "a, gone, Other, OTHER";
+    let lines = broke(&format!("{VIEW}; {}", trigger(list)), &edit(list));
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines.iter().any(|line| line.contains("`UPDATE OF gone`")));
+    assert!(lines.iter().any(|line| line.contains("`UPDATE OF Other`")));
+}
+
+/// One resolution reads each stored trigger's head once, for every check that
+/// needs it: the tokenizer walks the whole statement, body included.
+#[test]
+fn a_triggers_head_is_read_once_for_all_the_checks_of_a_resolution() {
+    let mut db = file(
+        "CREATE TABLE t(a); CREATE VIEW v AS SELECT a FROM t; \
+         CREATE TRIGGER g INSTEAD OF UPDATE OF a ON v BEGIN SELECT 1; END; \
+         CREATE TRIGGER k INSTEAD OF INSERT ON v BEGIN SELECT 1; END; \
+         CREATE TRIGGER h AFTER INSERT ON t BEGIN SELECT 1; END",
+    );
+    let heads = || super::STORED_HEADS.with(std::cell::Cell::get);
+    let start = heads();
+    resolution(db.connection()).expect("asked");
+    assert_eq!(heads() - start, 3);
+    // Negative: no trigger, no head to read.
+    let mut db = file("CREATE TABLE t(a); CREATE VIEW v AS SELECT a FROM t");
+    let start = heads();
+    resolution(db.connection()).expect("asked");
+    assert_eq!(heads() - start, 0);
+}
+
+/// A plan's verdict keys the findings from before it once, whichever of its
+/// parts is asked: the work is the production call sequence's and not each
+/// method's.
+#[test]
+fn the_verdict_of_a_plan_keys_the_findings_from_before_it_once() {
+    let list: Vec<String> = (0..200).map(|i| format!("x{i}")).collect();
+    let mut db = file(&format!(
+        "CREATE TABLE t(a); CREATE VIEW v AS SELECT a FROM t; \
+         CREATE TRIGGER g INSTEAD OF UPDATE OF a, {} ON v BEGIN SELECT 1; END",
+        list.join(", ")
+    ));
+    let c = db.connection();
+    let before = resolution(c).expect("before");
+    let parts: usize = before.0.iter().map(|item| item.about.len()).sum();
+    assert!(parts > 0, "{before:?}");
+    let named = || super::RENAMED_PARTS.with(std::cell::Cell::get);
+    let start = named();
+    let compared = compare(c, &before, &ChangeSet::default()).expect("compared");
+    assert_eq!(named() - start, parts);
+    assert_eq!(compared.already.len(), 200, "{compared:?}");
+    assert!(compared.broken.is_empty() && compared.not_compared.is_empty());
+}
+
 #[test]
 fn a_watched_name_that_is_there_and_a_trigger_with_no_list_are_not_findings() {
     for setup in [
@@ -2120,11 +2206,12 @@ fn the_findings_before_a_plan_are_keyed_once_however_many_are_compared() {
     let looked = || super::FRONT_PARTS.with(std::cell::Cell::get);
     for (unchecked, new_since, not_compared) in [
         ("", 0, 0),
-        // The unchecked table's own unknown is asked about too, there.
+        // An answer that could not be asked is not looked up in either: it
+        // says nothing as a line.
         (
             "CREATE TABLE e(x); CREATE TABLE d(y REFERENCES e(x));",
             1,
-            2,
+            1,
         ),
     ] {
         let mut db = file(&format!(
