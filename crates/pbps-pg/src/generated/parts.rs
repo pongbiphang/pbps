@@ -897,6 +897,36 @@ mod lifetime_tests {
             !opening.contains_key(&opening_definition("c_aaaaab")),
             "{opening:?}"
         );
+        // And when another column takes the dropped input's name: the kept
+        // expression still reads the dropped column, not its namesake.
+        let (_, opening) = plan_facts(
+            &[
+                ("c_aaaaaa", "a", "integer", None),
+                ("c_aaaaac", "b", "integer", None),
+                ("c_aaaaab", "g", "integer", Some("a + 1")),
+            ],
+            &[
+                ("c_aaaaac", "a", "integer", None),
+                ("c_aaaaab", "g", "integer", Some("a + 1")),
+            ],
+            vec![
+                Change::Column(ColumnChange::DropColumn {
+                    uid: "c_aaaaaa".parse().unwrap(),
+                    column: "app.t".parse::<TableName>().unwrap().column("a"),
+                }),
+                Change::Column(ColumnChange::RenameColumn {
+                    uid: "c_aaaaac".parse().unwrap(),
+                    table: "app.t".parse().unwrap(),
+                    from: "b".into(),
+                    to: "a".into(),
+                    table_was: None,
+                }),
+            ],
+        );
+        assert!(
+            !opening.contains_key(&opening_definition("c_aaaaab")),
+            "{opening:?}"
+        );
         // Negative: a retype of a column `g` does not read keeps its read.
         let (_, opening) = plan_facts(
             &[
