@@ -224,13 +224,14 @@ pub(super) fn column_hazards<'a>(
                 if table == name && n == key)
         })
     };
+    let released = Released::of(name, changes.iter().copied());
     for change in changes.iter().copied() {
         if let Change::Column(ColumnChange::DropColumn { column, .. }) = change {
             refuse_holders_of_dropped_column(
                 name,
                 before,
                 &column.name,
-                changes.iter().copied(),
+                &released,
                 dialect,
                 |object, remedy| {
                     format!(
@@ -277,8 +278,50 @@ pub(super) fn column_hazards<'a>(
     stated
 }
 
+/// The objects of one table that a plan's changes drop, by kind: a pure drop and
+/// a replacement's drop half alike. Built once from the table's changes, so each
+/// holder of each dropped column is a lookup and not another search of the list
+/// (DEC-3272.1). A name is of one kind only: an index and a check of one name
+/// release nothing of each other.
+#[derive(Default)]
+pub(crate) struct Released<'a> {
+    pub(super) exclusions: BTreeSet<&'a pbps_model::ObjectLocalName>,
+    pub(super) indexes: BTreeSet<&'a pbps_model::ObjectLocalName>,
+    pub(super) checks: BTreeSet<&'a pbps_model::ObjectLocalName>,
+}
+
+impl<'a> Released<'a> {
+    /// What `changes` drop of `table`; a change to another table releases nothing.
+    #[allow(clippy::wildcard_enum_match_arm)]
+    pub(crate) fn of(table: &TableName, changes: impl IntoIterator<Item = &'a Change>) -> Self {
+        let mut released = Self::default();
+        for change in changes {
+            match change {
+                Change::Constraint(ConstraintChange::SetExclusion {
+                    table: t,
+                    name,
+                    to: None,
+                    ..
+                }) if t == table => {
+                    released.exclusions.insert(name);
+                }
+                Change::Index(IndexChange::DropIndex { table: t, name }) if t == table => {
+                    released.indexes.insert(name);
+                }
+                Change::Constraint(ConstraintChange::DropCheck { table: t, name })
+                    if t == table =>
+                {
+                    released.checks.insert(name);
+                }
+                _ => {}
+            }
+        }
+        released
+    }
+}
+
 /// Every exclusion constraint, index and check of `table` that holds `column`,
-/// refused by name unless one of `released` drops it, which a replacement does
+/// refused by name unless `released` drops it, which a replacement does
 /// too (DEC-2990.1, DEC-3272.1). `table` is the definition before the plan, and
 /// `name` is what the plan's changes to it call it. `reason` is given the
 /// object's noun and the remedy that fits it.
@@ -286,22 +329,17 @@ pub(super) fn column_hazards<'a>(
 /// One list for every kind of object, so a kind the engine takes with a column
 /// is not met in one caller and missed in the other: the table's own, and a
 /// partition's under its parent's drop (`refuse_own_parts`).
-pub(crate) fn refuse_holders_of_dropped_column<'a>(
+pub(crate) fn refuse_holders_of_dropped_column(
     name: &TableName,
     table: &Table,
     column: &ColumnName,
-    released: impl Iterator<Item = &'a Change> + Clone,
+    released: &Released<'_>,
     dialect: &(impl Dialect + ?Sized),
     reason: impl Fn(&str, &str) -> String,
     errs: &mut Vec<DiffError>,
 ) {
     for (key, x) in &table.exclude {
-        let released = released.clone().any(|c| {
-            matches!(c, Change::Constraint(ConstraintChange::SetExclusion {
-                table, name: n, to: None, ..
-            }) if table == name && n == key)
-        });
-        if !released && exclusion_names(x, column, dialect) {
+        if !released.exclusions.contains(key) && exclusion_names(x, column, dialect) {
             errs.push(DiffError::ExclusionRefused {
                 table: name.clone(),
                 name: key.clone(),
@@ -313,10 +351,6 @@ pub(crate) fn refuse_holders_of_dropped_column<'a>(
         }
     }
     for (key, index) in &table.indexes {
-        let released = released.clone().any(|c| {
-            matches!(c, Change::Index(IndexChange::DropIndex { table, name: n })
-                if table == name && n == key)
-        });
         let holds = holds_column(
             index.columns.iter().map(|c| &c.key),
             &index.include,
@@ -324,7 +358,7 @@ pub(crate) fn refuse_holders_of_dropped_column<'a>(
             column,
             dialect,
         );
-        if !released && holds {
+        if !released.indexes.contains(key) && holds {
             errs.push(DiffError::IndexRefused {
                 table: name.clone(),
                 name: key.clone(),
@@ -333,11 +367,9 @@ pub(crate) fn refuse_holders_of_dropped_column<'a>(
         }
     }
     for (key, check) in &table.checks {
-        let released = released.clone().any(|c| {
-            matches!(c, Change::Constraint(ConstraintChange::DropCheck { table, name: n })
-                if table == name && n == key)
-        });
-        if !released && dialect.generation_may_read_column(&check.expression, column) {
+        if !released.checks.contains(key)
+            && dialect.generation_may_read_column(&check.expression, column)
+        {
             errs.push(DiffError::CheckRefused {
                 table: name.clone(),
                 name: key.clone(),

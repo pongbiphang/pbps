@@ -4536,6 +4536,57 @@ fn only_a_table_whose_column_is_dropped_or_retyped_is_asked_for_its_holders() {
     assert!(asked_tables(&[drop(&other)], &standing).is_empty());
 }
 
+/// What a table's changes release is gathered once, by kind: a drop of an index, a
+/// check or an exclusion constraint of that table, and a replacement's drop half.
+/// Negatives: another table's drop, an addition, and a drop of another kind under the
+/// same name release nothing (DEC-3272.1).
+#[test]
+fn the_objects_a_table_releases_are_gathered_once_by_kind() {
+    let one: TableName = "app.one".parse().unwrap();
+    let two: TableName = "app.two".parse().unwrap();
+    let exclusion_change = |t: &TableName, name: &str, dropped: bool| {
+        Change::Constraint(ConstraintChange::SetExclusion {
+            table: t.clone(),
+            name: name.into(),
+            from: None,
+            to: (!dropped).then(|| Box::new(exclusion("a", "="))),
+            rehearsal: None,
+        })
+    };
+    let changes = [
+        Change::Index(IndexChange::DropIndex {
+            table: one.clone(),
+            name: "ix".into(),
+        }),
+        Change::Constraint(ConstraintChange::DropCheck {
+            table: one.clone(),
+            name: "ck".into(),
+        }),
+        exclusion_change(&one, "ex", true),
+        // Negatives: the same names on another table, an addition, and the other kinds.
+        Change::Index(IndexChange::DropIndex {
+            table: two.clone(),
+            name: "other_ix".into(),
+        }),
+        exclusion_change(&one, "added", false),
+        Change::Constraint(ConstraintChange::DropCheck {
+            table: one.clone(),
+            name: "same".into(),
+        }),
+    ];
+    let released = Released::of(&one, &changes);
+    let names = |set: &BTreeSet<&pbps_model::ObjectLocalName>| {
+        set.iter().map(|n| n.raw().to_owned()).collect::<Vec<_>>()
+    };
+    assert_eq!(names(&released.indexes), ["ix"]);
+    assert_eq!(names(&released.checks), ["ck", "same"]);
+    assert_eq!(names(&released.exclusions), ["ex"]);
+    // Another table's changes are none of this one's.
+    let other = Released::of(&two, &changes);
+    assert_eq!(names(&other.indexes), ["other_ix"]);
+    assert!(other.checks.is_empty() && other.exclusions.is_empty());
+}
+
 /// A rename with no drop plans no refusal, whatever object follows the column
 /// (DEC-3272.1).
 #[test]

@@ -659,7 +659,7 @@ pub(crate) fn refuse_own_parts<'a>(
         name,
         table,
         &column.name,
-        released,
+        &Released::of(name, released),
         dialect,
         |object, remedy| {
             format!(
