@@ -3662,7 +3662,7 @@ fn a_trigger_is_asked_by_the_first_write_it_fires_that_compiles_without_the_trig
         );
     }
     let only_key = "PRAGMA foreign_keys = ON; \
-        CREATE TABLE p(a PRIMARY KEY); CREATE TABLE c(x REFERENCES p(a) ON UPDATE CASCADE); \
+        CREATE TABLE p(a PRIMARY KEY) WITHOUT ROWID; CREATE TABLE c(x REFERENCES p(a) ON UPDATE CASCADE); \
         CREATE TRIGGER child AFTER UPDATE ON c BEGIN INSERT INTO gone VALUES (1); END";
     let (new, not_compared) = asked(
         only_key,
@@ -3670,4 +3670,164 @@ fn a_trigger_is_asked_by_the_first_write_it_fires_that_compiles_without_the_trig
     );
     assert!(new.iter().all(|l| !l.contains("`fresh`")), "{new:?}");
     assert!(not_compared.is_empty(), "{not_compared:?}");
+}
+
+/// Round 4 F1. A name of the rowid fires a trigger that has no `OF` list, as every
+/// other column does, and fires a trigger that lists it and none that lists other
+/// names (measured on the bundled engine, on a table and on a view).
+#[test]
+fn a_name_of_the_rowid_fires_a_trigger_with_no_list_and_one_that_lists_it() {
+    let broken = |on: &str, head: &str| {
+        let kind = if on == "v" { "INSTEAD OF" } else { "AFTER" };
+        format!(
+            "CREATE TABLE t(a); CREATE VIEW v AS SELECT a FROM t; \
+             CREATE TRIGGER g {kind} UPDATE {head} ON {on} BEGIN INSERT INTO gone VALUES (1); END"
+        )
+    };
+    for on in ["t", "v"] {
+        let set = |name: &str| {
+            format!(
+                "UPDATE main.{on} SET {name} = {}",
+                if on == "v" { "NULL" } else { "rowid" }
+            )
+        };
+        let mut none = file(&broken(on, ""));
+        for name in ["a", "rowid", "_rowid_", "oid"] {
+            let sql = if name == "a" {
+                format!("UPDATE main.{on} SET a = a")
+            } else {
+                set(name)
+            };
+            assert!(
+                engine_says(&mut none, &sql).is_some_and(|words| words.contains("gone")),
+                "{on}: no list: {sql}"
+            );
+        }
+        // Negatives: a list of another name fires for neither the rowid nor, with
+        // the rowid's name, a column.
+        let mut other = file(&broken(on, "OF a"));
+        assert!(
+            engine_says(&mut other, &set("rowid")).is_none_or(|words| !words.contains("gone")),
+            "{on}: OF a"
+        );
+        let mut rowid = file(&broken(on, "OF rowid"));
+        assert!(
+            engine_says(&mut rowid, &format!("UPDATE main.{on} SET a = a"))
+                .is_none_or(|words| !words.contains("gone")),
+            "{on}: OF rowid"
+        );
+    }
+}
+
+/// Round 4 F1, the reviewer's case. Every column update of the parent and the
+/// update of its key fail already, through an old broken trigger with no list; a
+/// new one with no list is asked by a name of the rowid, the only write that
+/// compiles without the triggers.
+#[test]
+fn a_new_trigger_with_no_list_is_asked_by_a_name_of_the_rowid_when_no_column_will_do() {
+    let setup = "PRAGMA foreign_keys = ON; \
+        CREATE TABLE p(a UNIQUE); CREATE TABLE c(x REFERENCES p(a) ON UPDATE CASCADE); \
+        CREATE TRIGGER child AFTER UPDATE ON c BEGIN INSERT INTO gone VALUES (1); END; \
+        CREATE TRIGGER old AFTER UPDATE ON p BEGIN INSERT INTO gone VALUES (1); END";
+    let change = "CREATE TRIGGER fresh AFTER UPDATE ON p BEGIN INSERT INTO gone VALUES (2); END";
+    let (new, not_compared) = asked(setup, change);
+    names_one(&new, "fresh", "p", "gone");
+    assert!(not_compared.is_empty(), "{not_compared:?}");
+    // Negative: a healthy one is clean.
+    let healthy = "CREATE TRIGGER fresh AFTER UPDATE ON p BEGIN INSERT INTO c VALUES (2); END";
+    assert_eq!(asked(setup, healthy), (Vec::new(), Vec::new()));
+}
+
+const GUARDED: &str = "CREATE TABLE t(a, b); CREATE TABLE h(n); \
+    CREATE VIEW v AS SELECT a, b FROM t; \
+    CREATE TRIGGER gu INSTEAD OF UPDATE ON v BEGIN INSERT INTO h VALUES (1); END; \
+    CREATE TRIGGER gd INSTEAD OF DELETE ON v BEGIN INSERT INTO gone VALUES (1); END; ";
+
+/// Round 4 F2 (fact A). A write that compiled on the schema as it is proves every
+/// trigger it fires: the trigger is never asked alone, and so loses no sibling it
+/// needs. The reviewer's case: an old broken `DELETE` trigger, and a new `INSERT`
+/// trigger whose body updates the view through its `UPDATE` trigger.
+#[test]
+fn a_trigger_a_compiled_write_fires_is_not_asked_alone_and_loses_no_sibling() {
+    let change = "CREATE TRIGGER gi INSTEAD OF INSERT ON v BEGIN UPDATE v SET a = 1; END";
+    assert_eq!(asked(GUARDED, change), (Vec::new(), Vec::new()));
+    // It is proved by the insert that compiled, so it is not even unknown.
+    let mut db = file(GUARDED);
+    db.connection().execute_batch(change).expect("the plan");
+    let found = resolution(db.connection()).expect("asked");
+    assert!(found.0.iter().all(|item| item.name != "gi"), "{found:?}");
+    // Negative: the same trigger with a body that does not compile is the plan's.
+    let broken = "CREATE TRIGGER gi INSTEAD OF INSERT ON v BEGIN INSERT INTO gone VALUES (1); END";
+    names_one(&asked(GUARDED, broken).0, "gi", "v", "gone");
+}
+
+/// Round 4 F2 (fact B). Removing a view's triggers can add one failure: its own
+/// refusal, which a body that writes the view meets once the trigger it needs
+/// is gone. Where every write that fires a trigger fails on the schema as it is,
+/// the trigger is asked alone, and that answer is the removal's: not compared.
+#[test]
+fn the_owners_own_refusal_after_the_removal_is_charged_to_no_trigger() {
+    // The insert fails already, through an old broken insert trigger, so the new
+    // one cannot be proved; alone, its body finds the update trigger gone.
+    let setup = format!(
+        "{GUARDED}CREATE TRIGGER gb INSTEAD OF INSERT ON v BEGIN INSERT INTO gone VALUES (1); END"
+    );
+    let change = "CREATE TRIGGER gi INSTEAD OF INSERT ON v BEGIN UPDATE v SET a = 1; END";
+    let (new, not_compared) = asked(&setup, change);
+    assert_eq!((new, not_compared), (Vec::new(), Vec::new()));
+    let mut db = file(&setup);
+    db.connection().execute_batch(change).expect("the plan");
+    let found = resolution(db.connection()).expect("asked");
+    assert!(
+        found.0.iter().any(|item| item.what == "trigger"
+            && item.name == "gi"
+            && item.detail == Detail::Unknown),
+        "{found:?}"
+    );
+    // Negative: the owner's refusal in the answer of a body that has no trigger
+    // to find at all (no update trigger in the schema) is a failing write, told.
+    let bare = "CREATE TABLE t(a, b); CREATE VIEW v AS SELECT a, b FROM t; \
+                CREATE TRIGGER gb INSTEAD OF INSERT ON v BEGIN INSERT INTO gone VALUES (1); END";
+    let (new, _) = asked(bare, change);
+    assert!(new.iter().all(|line| !line.contains("`gi`")), "{new:?}");
+}
+
+/// Round 4 F2: a failing owner asks alone only the triggers none of whose writes
+/// compiled. A table with a broken insert trigger and three healthy update
+/// triggers asks the one.
+#[test]
+fn a_failing_owner_isolates_only_the_triggers_no_compiled_write_proves() {
+    let mut setup = String::from(
+        "CREATE TABLE t(a); CREATE TABLE h(n); \
+         CREATE TRIGGER bad AFTER INSERT ON t BEGIN INSERT INTO gone VALUES (1); END; ",
+    );
+    for i in 0..3 {
+        setup.push_str(&format!(
+            "CREATE TRIGGER u{i} AFTER UPDATE ON t BEGIN INSERT INTO h VALUES ({i}); END; "
+        ));
+    }
+    let mut db = file(&setup);
+    let (asked, changed) = costs(&mut db);
+    // t: 2 + 1 + 3, h: 2 + 1 + 3, then the insert once with none and once with
+    // the broken trigger; no healthy trigger is asked.
+    assert_eq!(asked.len(), 12 + 2, "{asked:?}");
+    // The savepoint, four drops, the one made and dropped, the rollback.
+    assert_eq!(changed, 1 + 4 + 2 + 1);
+    let found = resolution(db.connection()).expect("asked");
+    assert_eq!(found.failing().len(), 1, "{:?}", found.failing());
+    // Negative: an owner whose writes fail for a reason of their own and whose
+    // only trigger no write fires (it lists a name the table has not) has
+    // nothing to ask alone, and makes no schema statement.
+    let mut none = file(
+        "PRAGMA foreign_keys = ON; CREATE TABLE c(x REFERENCES nowhere(id)); \
+         CREATE TRIGGER never AFTER UPDATE OF nope ON c BEGIN SELECT 1; END",
+    );
+    let (_, changed) = costs(&mut none);
+    assert_eq!(changed, 0);
+    assert!(
+        !resolution(none.connection())
+            .expect("asked")
+            .failing()
+            .is_empty()
+    );
 }
