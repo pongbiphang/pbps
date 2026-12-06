@@ -11405,7 +11405,7 @@ and on this head: `plan` was refused by the in-process rehearsal ("declared but 
 it"), and with `--no-rehearse` the apply was refused by the read-back and rolled back, with a message
 that blamed another session. Nothing was lost or recorded wrongly. SQLite's drop-blocker read of the
 stored catalog now names it (`drops::push_placed_checks`): a check the stored text writes on the dropped
-column blocks the drop, unless an earlier change of the plan drops that check. The same expression at
+column blocks the drop, unless an earlier change of the plan drops that check. A drop a table rebuild folds is not asked (a rebuild writes `ck` at table level and runs no `DROP COLUMN`; no command plans one yet, measured), and a table's text is read once for the pass. The same expression at
 table level, or on another column, is not asked. The other inline kinds need nothing: SQLite refuses to
 drop a `UNIQUE` or `PRIMARY KEY` column, an inline `REFERENCES` names the column in the declaration, and
 a `COLLATE` is part of the column.
@@ -11427,6 +11427,7 @@ Pinned by `a_column_drop_is_refused_by_name_under_the_tables_own_index_or_check`
 `only_what_sqlite_skips_between_tokens_may_stand_between_a_dot_and_a_name`,
 `a_column_read_as_a_qualified_single_quoted_name_is_refused_by_name_and_a_string_is_not` and
 `the_prefix_of_a_blob_literal_is_no_use_of_the_column_it_spells`,
-`drop_blockers_names_a_check_written_on_the_dropped_column` and
+`drop_blockers_names_a_check_written_on_the_dropped_column`,
+`drop_blockers_reads_each_stored_table_once_for_its_placed_checks` and
 `a_column_drop_under_a_check_written_on_the_column_is_refused_by_name`, and on 16 and 18 by
 `support/column_holders3272.rs`.

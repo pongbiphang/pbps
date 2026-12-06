@@ -1865,6 +1865,55 @@ fn drop_blockers_names_a_check_written_on_the_dropped_column() {
     assert!(blocking(vec![drop_ck("placed"), drop_col("placed", "v")]).is_empty());
     let other = blocking(vec![drop_ck("at_table"), drop_col("placed", "v")]);
     assert!(other.iter().any(|b| b.contains(named)), "{other:#?}");
+    // A rebuild writes `ck` at table level and runs no `DROP COLUMN`, so the drop it
+    // folds does not take the check; the same drop in place does.
+    let folded = blocking(vec![rebuild_of("placed"), drop_col("placed", "v")]);
+    assert!(folded.is_empty(), "{folded:#?}");
+    let in_place = blocking(vec![drop_col("placed", "v")]);
+    assert!(in_place.iter().any(|b| b.contains(named)), "{in_place:#?}");
+}
+
+/// The stored text of a table is read once for the whole pass, however many of its
+/// columns the plan drops, and again only for another table.
+#[test]
+fn drop_blockers_reads_each_stored_table_once_for_its_placed_checks() {
+    let mut db = Fresh::file();
+    let c = db.connection();
+    c.execute_batch(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, v INTEGER CONSTRAINT ck CHECK (a > 0), \
+           w INTEGER CONSTRAINT ck2 CHECK (a > 1), x INTEGER); \
+         CREATE TABLE u (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER)",
+    )
+    .expect("setup");
+    let (stored, stored_ids) =
+        seed_stored(&[("t", &["id", "a", "v", "w", "x"]), ("u", &["id", "a", "b"])]);
+    let length = |table: &str| -> usize {
+        let rows = c
+            .query(
+                &format!(
+                    "SELECT length(CAST(sql AS BLOB)) FROM sqlite_schema WHERE name = '{table}'"
+                ),
+                &[],
+            )
+            .expect("length");
+        usize::try_from(rows[0].integer(0).expect("a length")).expect("a size")
+    };
+    let lexed = |changes: Vec<Change>| -> (usize, usize) {
+        let start = crate::catalog::text::lexed_bytes();
+        let reports = drop_eval(c, &stored, &stored_ids, changes).expect("evaluated");
+        let blocked = reports.iter().map(|r| r.blocking.len()).sum();
+        (crate::catalog::text::lexed_bytes() - start, blocked)
+    };
+    // Three drops from `t`: one read, and both placed checks named.
+    let (bytes, blocked) = lexed(vec![
+        drop_col("t", "v"),
+        drop_col("t", "w"),
+        drop_col("t", "x"),
+    ]);
+    assert_eq!((bytes, blocked), (length("t"), 2));
+    // Negative: a second table is a second read, and a table with no check blocks nothing.
+    let (bytes, blocked) = lexed(vec![drop_col("t", "v"), drop_col("u", "b")]);
+    assert_eq!((bytes, blocked), (length("t") + length("u"), 1));
 }
 
 #[test]
