@@ -3867,6 +3867,7 @@ pub trait Dialect {
         &self,
         _operations: &[pbps_model::operation::Operation],
         _before: pbps_model::operation::Snapshot<'_>,
+        _after: pbps_model::operation::Snapshot<'_>,
         _owners: &dyn pbps_model::operation::Owners,
         evidence: Option<&pbps_model::operation::OpeningBindings>,
     ) -> Result<pbps_model::operation::OpeningBindings, pbps_model::operation::BindingReadError>

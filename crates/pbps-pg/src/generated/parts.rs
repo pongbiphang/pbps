@@ -649,7 +649,7 @@ mod lifetime_tests {
             .engine_effects(op, &owners, before, after, None, &Default::default())
             .unwrap();
         let opening = pg
-            .opening_bindings(ops.as_slice(), before, &owners, None)
+            .opening_bindings(ops.as_slice(), before, after, &owners, None)
             .unwrap();
         let opening_definition = pbps_model::operation::Version {
             object: expression_key(&generated),
@@ -786,7 +786,7 @@ mod lifetime_tests {
             })
             .collect();
         let opening = pg
-            .opening_bindings(ops.as_slice(), before, &owners, None)
+            .opening_bindings(ops.as_slice(), before, after, &owners, None)
             .unwrap();
         (facts, opening)
     }
@@ -997,6 +997,72 @@ mod lifetime_tests {
         assert_eq!(
             name_violations(&before, &after, vec![rename(), expression()]),
             0
+        );
+    }
+
+    #[test]
+    fn both_sides_agree_on_an_input_whose_declared_type_text_changes_without_a_retype() {
+        // `b`'s domain is renamed, so its declared type text changes while
+        // the differ emits no type change; `g` moves from `a + 1` to `b + 1`
+        // and `a` goes. Both sides decide from the same two snapshots, so
+        // they agree: either both keep `g` or both leave it. A side that
+        // read the plan's steps instead kept `g -> a` while the step stated
+        // no release, and the valid drop of `a` waited on a held binding.
+        let t: TableName = "app.t".parse().unwrap();
+        let (facts, opening) = plan_facts(
+            &[
+                ("c_aaaaaa", "a", "integer", None),
+                ("c_aaaaac", "b", "app.d1", None),
+                ("c_aaaaab", "g", "integer", Some("a + 1")),
+            ],
+            &[
+                ("c_aaaaac", "b", "app.d2", None),
+                ("c_aaaaab", "g", "integer", Some("b + 1")),
+            ],
+            vec![
+                Change::Column(ColumnChange::AlterColumnExpression {
+                    uid: "c_aaaaab".parse().unwrap(),
+                    column: t.column("g"),
+                    from: "a + 1".into(),
+                    to: "b + 1".into(),
+                }),
+                Change::Column(ColumnChange::DropColumn {
+                    uid: "c_aaaaaa".parse().unwrap(),
+                    column: t.column("a"),
+                }),
+            ],
+        );
+        let released = facts[0].contains(&Lifetime::Ends(opening_definition("c_aaaaab")));
+        let read = opening.contains_key(&opening_definition("c_aaaaab"));
+        assert_eq!(released, read, "{facts:?} {opening:?}");
+        // Negative: with the type text unchanged, both sides keep `g`.
+        let (facts, opening) = plan_facts(
+            &[
+                ("c_aaaaaa", "a", "integer", None),
+                ("c_aaaaac", "b", "app.d1", None),
+                ("c_aaaaab", "g", "integer", Some("a + 1")),
+            ],
+            &[
+                ("c_aaaaac", "b", "app.d1", None),
+                ("c_aaaaab", "g", "integer", Some("b + 1")),
+            ],
+            vec![
+                Change::Column(ColumnChange::AlterColumnExpression {
+                    uid: "c_aaaaab".parse().unwrap(),
+                    column: t.column("g"),
+                    from: "a + 1".into(),
+                    to: "b + 1".into(),
+                }),
+                Change::Column(ColumnChange::DropColumn {
+                    uid: "c_aaaaaa".parse().unwrap(),
+                    column: t.column("a"),
+                }),
+            ],
+        );
+        assert!(facts[0].contains(&Lifetime::Ends(opening_definition("c_aaaaab"))));
+        assert!(
+            opening.contains_key(&opening_definition("c_aaaaab")),
+            "{opening:?}"
         );
     }
 }

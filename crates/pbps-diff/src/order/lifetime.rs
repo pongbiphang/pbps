@@ -154,6 +154,7 @@ impl<'a> OpeningEvidence<'a> {
         operations: &[Operation],
         effects: &[Effects],
         before: Snapshot<'_>,
+        after: Snapshot<'_>,
         owners: &dyn Owners,
     ) -> Result<Option<OpeningBindings>, BindingReadError> {
         if effects.iter().all(|fx| fx.lifetimes.is_empty()) {
@@ -161,7 +162,7 @@ impl<'a> OpeningEvidence<'a> {
         }
         if self.read.is_none() {
             self.read =
-                Some(dialect.opening_bindings(operations, before, owners, self.supplied)?);
+                Some(dialect.opening_bindings(operations, before, after, owners, self.supplied)?);
         }
         Ok(self.read.clone())
     }

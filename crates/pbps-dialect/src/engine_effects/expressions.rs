@@ -132,9 +132,9 @@ fn read_by(
     Ok(out)
 }
 
-/// Whether the producer leaves a consumer to the existing reader: its last
-/// expression (the new one, or the opening one when the plan keeps it)
-/// reads a column the plan retypes or drops.
+/// Whether the producer leaves the consumer `uid` to the existing reader:
+/// its last expression (the one the plan leaves in place) reads a column the
+/// plan retypes or drops.
 ///
 /// PostgreSQL refuses to retype or drop a column a generated expression
 /// still reads. DEC-1391.1 refuses each such plan by name at `plan --db`,
@@ -145,22 +145,39 @@ fn read_by(
 /// Until one judge explains every refusal (#3350), the producer states
 /// nothing about such a consumer: no release, no binding, no opening read
 /// (DEC-2993.14). A consumer whose last expression stops reading the column
-/// keeps its facts, so its release still orders the retype or drop after
-/// it. Both sides decide with this one rule, the step side from the
-/// declarations and the opening side from the plan, and both read the last
-/// expression by its final names, so they agree.
+/// keeps its facts, so its release still orders the retype or drop after it.
+///
+/// The step side and the opening side both ask this one function about the
+/// same two snapshots. A decision either side drew from other evidence (the
+/// plan's steps, a step's own text) could disagree with the other's, and
+/// either disagreement refuses a valid plan: a held binding no step
+/// releases, or a binding to a shape no step changes.
 fn leaves(
-    last: &BTreeSet<Uid>,
-    retyped: impl Fn(&Uid) -> bool,
-    dropped: impl Fn(&Uid) -> bool,
-) -> bool {
-    last.iter().any(|uid| retyped(uid) || dropped(uid))
+    lex: Lexicon,
+    before: Snapshot<'_>,
+    after: Snapshot<'_>,
+    owners: &dyn Owners,
+    uid: &Uid,
+) -> Result<bool, OwnerError> {
+    let Some((address, table)) = table_of(after, uid) else {
+        return Ok(false);
+    };
+    let Some(text) = table.columns.get(&address.name).and_then(expression) else {
+        return Ok(false);
+    };
+    let last = read_by(lex, text, |column| {
+        own_uid(owners.column(&address.table.column(column), Spelling::Final))
+    })?;
+    Ok(last
+        .iter()
+        .any(|input| column(before, input).is_some() && !kept(before, after, input)))
 }
 
 pub fn generated_opening(
     lex: Lexicon,
     operations: &[Operation],
     before: Snapshot<'_>,
+    after: Snapshot<'_>,
     owners: &dyn Owners,
 ) -> Result<OpeningBindings, OwnerError> {
     let tables: BTreeSet<_> = operations
@@ -178,41 +195,6 @@ pub fn generated_opening(
             }
         })
         .collect();
-    // The opening side sees the plan, not the declarations: a column is
-    // retyped when a step changes its type or collation and dropped when a
-    // step drops it, and a consumer's last expression is the text its
-    // expression step installs, read by its final names.
-    let retyped: BTreeSet<&Uid> = operations
-        .iter()
-        .filter_map(|op| {
-            let Change::Column(ColumnChange::AlterColumnType {
-                uid,
-                from,
-                to,
-                from_collation,
-                to_collation,
-                ..
-            }) = op.change()
-            else {
-                return None;
-            };
-            (from != to || from_collation != to_collation).then_some(uid)
-        })
-        .collect();
-    let mut dropped = BTreeSet::new();
-    let mut replaced = std::collections::BTreeMap::new();
-    for op in operations {
-        if let Change::Column(change) = op.change() {
-            if let ColumnChange::DropColumn { uid, .. } = change {
-                dropped.insert(uid);
-            } else if let ColumnChange::AlterColumnExpression {
-                uid, column, to, ..
-            } = change
-            {
-                replaced.insert(uid, (&column.table, to.as_str()));
-            }
-        }
-    }
     let mut result = OpeningBindings::new();
     for name in tables {
         let Some(table) = before.schema.tables.get(name) else {
@@ -227,20 +209,7 @@ pub fn generated_opening(
             let Some(uid) = owner(name)? else {
                 continue;
             };
-            let last = if let Some((table, to)) = replaced.get(&uid) {
-                read_by(lex, to, |column| {
-                    own_uid(owners.column(&table.column(column), Spelling::Final))
-                })?
-            } else if dropped.contains(&uid) {
-                BTreeSet::new()
-            } else {
-                read_by(lex, text, owner)?
-            };
-            if leaves(
-                &last,
-                |input| retyped.contains(input),
-                |input| dropped.contains(input),
-            ) {
+            if leaves(lex, before, after, owners, &uid)? {
                 continue;
             }
             if let Some(inputs) = proved_inputs(lex, text, table, owner)? {
@@ -444,17 +413,7 @@ pub fn generated_effects(
             ..
         } = step
         {
-            let last = read_by(lex, to, |column| {
-                own_uid(owners.column(&address.table.column(column), Spelling::Final))
-            })?;
-            let exists = |side: Snapshot<'_>, input: &Uid| column(side, input).is_some();
-            if leaves(
-                &last,
-                |input| {
-                    exists(before, input) && exists(after, input) && !kept(before, after, input)
-                },
-                |input| exists(before, input) && !exists(after, input),
-            ) {
+            if leaves(lex, before, after, owners, uid)? {
                 return Ok(());
             }
             if column(before, uid).and_then(expression).is_some() {
