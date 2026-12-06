@@ -73,9 +73,7 @@ impl Project {
             format!("dialect: {}\n", engine.dialect),
         )
         .unwrap();
-        let p = Self {
-            dir: std::fs::canonicalize(dir).unwrap(),
-        };
+        let p = Self { dir };
         p.git(&["init", "-q"]);
         p.git(&["config", "user.email", "d@e.f"]);
         p.git(&["config", "user.name", "demo"]);
