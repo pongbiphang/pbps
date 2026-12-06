@@ -717,7 +717,12 @@ fn writes(
                     .filter(|trigger| trigger.head.is_none())
                     .map(|trigger| not_asked(trigger)),
             );
-            // Only a trigger none of whose writes compiled is asked alone.
+            // Only a trigger none of whose writes compiled is asked alone, and
+            // only where it can be: a healthy owner, or a connection that may not
+            // write, does not look at which write fires which trigger.
+            if !failing || !writable {
+                continue;
+            }
             let unproven: Vec<&Stored> = triggers
                 .iter()
                 .copied()
@@ -729,89 +734,98 @@ fn writes(
                     fired.peek().is_some() && !fired.any(|ask| compiled.contains(ask.sql.as_str()))
                 })
                 .collect();
-            if failing && writable && !unproven.is_empty() {
-                let view = kind == "view";
-                isolate(scratch, owner, view, &triggers, &unproven, &asks, found)?;
+            if !unproven.is_empty() {
+                isolate(scratch, owner, &unproven, &asks, found)?;
             }
         }
     }
     Ok(asked)
 }
 
-/// Each unproven trigger of `owner` alone: every trigger of it is dropped in a
-/// savepoint, then each unproven one is made again from its stored text, asked with the write that fires
-/// it, and dropped, and the savepoint is rolled back. `CREATE TRIGGER` does not
-/// compile the body (the reason a broken trigger is accepted at all), so making
-/// it again asks nothing it should not.
+/// Each unproven trigger of `owner` alone: in a savepoint, each is replaced by a
+/// twin that does nothing, then asked by the write that fires it with its own
+/// text made again, and put back as a twin; the savepoint is rolled back.
+/// `CREATE TRIGGER` does not compile the body (the reason a broken trigger is
+/// accepted at all), so making it again asks nothing it should not.
 ///
 /// There is no way to ask one trigger without this: the engine compiles all that
 /// a write fires and names none in its answer (measured, with the other ways
 /// tried: a `SET` of a name only one lists, `writable_schema`, and finding the
-/// set by removal, which costs more).
+/// set by removal).
+///
+/// **A sibling is silenced, never removed.** Removing it also removes what it
+/// makes possible (a view takes only the writes its triggers serve), and three
+/// rounds of review each found a case where an answer could not be told from the
+/// removal's. A twin has the sibling's name, timing, event and `UPDATE OF` list
+/// on its relation, no `WHEN` and no body: it fires for what the sibling fired
+/// for and cannot fail. A trigger a compiled write fires is proven, cannot fail
+/// and is left as it is, as is one whose head is not read (it may fail, and then
+/// the base state fails and the trigger is unknown).
 ///
 /// **A trigger that fails alone is the finding, and that is all that is proved.**
-/// A write that fails with every trigger of the table gone fails for a reason
-/// that is not one of its triggers, so a trigger whose statement fails there too
-/// is unknown, and not named (a default that calls a missing function, a foreign
-/// key to a table that is gone). A write that fails only with the triggers
-/// together is the write's own finding, which is already made.
+/// A write that fails with every asked trigger silent fails for a reason that is
+/// not one of them, so a trigger whose statement fails there too is unknown, and
+/// not named (a default that calls a missing function, a foreign key to a table
+/// that is gone). A write that fails only with the triggers together is the
+/// write's own finding, which is already made.
 fn isolate(
     scratch: &Connection,
     owner: &str,
-    view: bool,
-    triggers: &[&Stored],
     unproven: &[&Stored],
     asks: &[Ask],
     found: &mut Vec<Unresolved>,
 ) -> Result<(), DbError> {
     let savepoint = Savepoint::open(scratch)?;
-    for trigger in triggers {
+    // Each trigger no compiled write proves does nothing, and still fires for
+    // what it fired for. The others are proven, so they cannot fail, and stay as
+    // they are: so does what they make possible, a view's writes among it.
+    let twins: Vec<(&Stored, String)> = unproven
+        .iter()
+        .map(|trigger| {
+            (
+                *trigger,
+                silent(trigger).expect("an unproven trigger has a head"),
+            )
+        })
+        .collect();
+    for (trigger, twin) in &twins {
         issue(scratch, &drop_trigger(trigger))?;
+        issue(scratch, twin)?;
     }
-    // With none of the owner's triggers (a view's own refusal is no failure of
-    // them): a trigger is asked by the first write it fires that compiles, so the
-    // order of its `UPDATE OF` list changes nothing; where none does, it cannot be
-    // judged.
+    // A trigger is asked by the first write it fires that compiles with all of
+    // them silent, so the order of its `UPDATE OF` list changes nothing; where
+    // none does, it cannot be judged.
     let mut bare: BTreeMap<&str, bool> = BTreeMap::new();
-    let mut fired: Vec<(&Stored, &Ask)> = Vec::new();
-    for trigger in unproven {
+    let mut fired: Vec<(&Stored, &str, &Ask)> = Vec::new();
+    for (trigger, twin) in &twins {
         let head = trigger
             .head
             .as_ref()
             .expect("an unproven trigger has a head");
-        match asks.iter().filter(|ask| fires(head, ask)).find(|ask| {
-            *bare.entry(&ask.sql).or_insert_with(|| {
-                compile(scratch, &ask.sql)
-                    .is_none_or(|error| view && refused_as_view(&error, owner))
-            })
-        }) {
-            Some(ask) => fired.push((*trigger, ask)),
+        let ask = asks.iter().filter(|ask| fires(head, ask)).find(|ask| {
+            *bare
+                .entry(&ask.sql)
+                .or_insert_with(|| compile(scratch, &ask.sql).is_none())
+        });
+        match ask {
+            Some(ask) => fired.push((*trigger, twin, ask)),
             None => found.push(not_asked(trigger)),
         }
     }
-    for (trigger, ask) in fired {
+    for (trigger, twin, ask) in fired {
         let Some(sql) = &trigger.sql else {
             found.push(not_asked(trigger));
             continue;
         };
+        issue(scratch, &drop_trigger(trigger))?;
         if issue(scratch, sql).is_err() {
             found.push(not_asked(trigger));
-            continue;
+        } else {
+            let answer = compile(scratch, &ask.sql);
+            issue(scratch, &drop_trigger(trigger))?;
+            found.extend(answer.map(|error| trigger_finding(owner, trigger, &error)));
         }
-        // The trigger is made and fires this write: the owner's own refusal as a
-        // view is gone, and any other is the trigger's body.
-        let answer = compile(scratch, &ask.sql);
-        issue(scratch, &drop_trigger(trigger))?;
-        match answer {
-            // Dropping a view's triggers can add one failure: the owner's own
-            // refusal, which a body that writes the view meets when the trigger
-            // it needs is gone. That is the removal's, and nobody's to charge.
-            Some(error) if view && refused_as_view(&error, owner) => {
-                found.push(not_asked(trigger));
-            }
-            Some(error) => found.push(trigger_finding(owner, trigger, &error)),
-            None => {}
-        }
+        issue(scratch, twin)?;
     }
     savepoint.rollback()
 }
@@ -828,6 +842,30 @@ fn trigger_finding(owner: &str, trigger: &Stored, error: &DbError) -> Unresolved
     );
     found.event = trigger.head.as_ref().map_or("", |head| head.event);
     found
+}
+
+/// The trigger as it stood, with nothing to do: the same name, timing, event and
+/// `UPDATE OF` list on the same relation, and no `WHEN`. `None` where the head
+/// is not read.
+fn silent(trigger: &Stored) -> Option<String> {
+    let head = trigger.head.as_ref()?;
+    let timing = match head.timing {
+        catalog::text::Timing::Before => "BEFORE",
+        catalog::text::Timing::After => "AFTER",
+        catalog::text::Timing::InsteadOf => "INSTEAD OF",
+    };
+    let list: Vec<String> = head.update_of.iter().map(|name| quote(name)).collect();
+    let of = if list.is_empty() {
+        String::new()
+    } else {
+        format!(" OF {}", list.join(", "))
+    };
+    Some(format!(
+        "CREATE TRIGGER main.{} {timing} {}{of} ON main.{} BEGIN SELECT 1; END",
+        quote(&trigger.name),
+        head.event.to_uppercase(),
+        quote(&trigger.owner),
+    ))
 }
 
 fn drop_trigger(trigger: &Stored) -> String {

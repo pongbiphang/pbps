@@ -2819,12 +2819,12 @@ fn a_wide_table_asks_each_column_and_reads_no_explain_output() {
     assert_eq!(count(db.connection(), "SELECT count(*) FROM big"), 0);
 }
 
-/// A failing owner asks each of its triggers alone: the savepoint, every trigger
-/// dropped, the writes the triggers choose asked with none present, then each
-/// made, asked and dropped, and the rollback. No trigger is asked where the
-/// writes compile.
+/// A failing owner asks each of its unproven triggers alone: the savepoint, each
+/// made to do nothing, the writes the triggers choose asked with all of them so,
+/// then each made again as it was, asked, and made to do nothing again, and the
+/// rollback. No trigger is asked where the writes compile.
 #[test]
-fn a_failing_owner_asks_each_trigger_once_with_none_present() {
+fn a_failing_owner_asks_each_trigger_once_with_every_asked_trigger_silent() {
     for n in [1usize, 3, 6] {
         let mut setup = String::from("CREATE TABLE t(a); CREATE TABLE h(n); ");
         for i in 0..n {
@@ -2836,10 +2836,11 @@ fn a_failing_owner_asks_each_trigger_once_with_none_present() {
         let mut db = file(&setup);
         let (asked, changed) = costs(&mut db);
         // The writes of both tables (t: 2 + 1 + 3, h: 2 + 1 + 3), then the one insert
-        // statement, once with none present, and once for each trigger.
+        // statement, once with all silent, and once for each trigger.
         assert_eq!(asked.len(), 12 + 1 + n, "{n} triggers: {asked:?}");
-        // The savepoint, the drops, a make and a drop for each, the rollback.
-        assert_eq!(changed, 1 + n + 2 * n + 1, "{n} triggers");
+        // The savepoint, a drop and a twin for each, then for each a drop of the
+        // twin, the make, the drop and the twin again, the rollback: 2 + 6n.
+        assert_eq!(changed, 1 + 2 * n + 4 * n + 1, "{n} triggers");
         let found = resolution(db.connection()).expect("asked");
         assert_eq!(found.failing().len(), 1, "{:?}", found.failing());
     }
@@ -3631,11 +3632,11 @@ const PARENT: &str = "PRAGMA foreign_keys = ON; \
     CREATE TRIGGER old AFTER UPDATE OF b ON p BEGIN INSERT INTO gone VALUES (1); END; ";
 
 /// Round 3 F2. Updating the parent key `a` fails through the child's broken
-/// trigger even with the parent's triggers gone, and updating `b` fails only
-/// through an old trigger of the parent: a new trigger listing both is asked by
-/// `b`, in whichever order it lists them.
+/// trigger even with every asked trigger of the parent silent, and updating `b`
+/// fails only through an old trigger of the parent: a new trigger listing both is
+/// asked by `b`, in whichever order it lists them.
 #[test]
-fn a_trigger_is_asked_by_the_first_write_it_fires_that_compiles_without_the_triggers() {
+fn a_trigger_is_asked_by_the_first_write_it_fires_that_compiles_with_every_asked_trigger_silent() {
     for list in ["a, b", "b, a", "B, A"] {
         let change = format!(
             "CREATE TRIGGER fresh AFTER UPDATE OF {list} ON p BEGIN INSERT INTO gone VALUES (2); END"
@@ -3654,7 +3655,7 @@ fn a_trigger_is_asked_by_the_first_write_it_fires_that_compiles_without_the_trig
         "{new:?}"
     );
     assert!(not_compared.is_empty(), "{not_compared:?}");
-    // Negative: where no write it fires compiles without the triggers (only the
+    // Negative: where no write it fires compiles with every asked trigger silent (only the
     // parent key is listed) it is not compared, and not new.
     for change in [
         "CREATE TRIGGER fresh AFTER UPDATE OF a ON p BEGIN INSERT INTO gone VALUES (2); END",
@@ -3777,14 +3778,14 @@ fn a_trigger_a_compiled_write_fires_is_not_asked_alone_and_loses_no_sibling() {
     names_one(&asked(GUARDED, broken).0, "gi", "v", "gone");
 }
 
-/// Round 4 F2 (fact B). Removing a view's triggers can add one failure: its own
-/// refusal, which a body that writes the view meets once the trigger it needs
-/// is gone. Where every write that fires a trigger fails on the schema as it is,
-/// the trigger is asked alone, and that answer is the removal's: not compared.
+/// Round 4 F2, as silencing reads it. Where every write that fires a trigger
+/// fails on the schema as it is, the trigger is asked alone with its siblings
+/// still doing what they did, so a body that writes the view finds the trigger
+/// it needs and is clean; with none to find, the refusal is the trigger's.
 #[test]
-fn the_owners_own_refusal_after_the_removal_is_charged_to_no_trigger() {
+fn a_view_trigger_that_finds_the_sibling_it_needs_is_clean_beside_an_old_break() {
     // The insert fails already, through an old broken insert trigger, so the new
-    // one cannot be proved; alone, its body finds the update trigger gone.
+    // one cannot be proved; its body updates the view, and `gu` serves that.
     let setup = format!(
         "{GUARDED}CREATE TRIGGER gb INSTEAD OF INSERT ON v BEGIN INSERT INTO gone VALUES (1); END"
     );
@@ -3795,17 +3796,96 @@ fn the_owners_own_refusal_after_the_removal_is_charged_to_no_trigger() {
     db.connection().execute_batch(change).expect("the plan");
     let found = resolution(db.connection()).expect("asked");
     assert!(
-        found.found.iter().any(|item| item.what == "trigger"
-            && item.name == "gi"
-            && item.detail == Detail::Unknown),
+        found.found.iter().all(|item| item.name != "gi"),
         "{found:?}"
     );
-    // Negative: the owner's refusal in the answer of a body that has no trigger
-    // to find at all (no update trigger in the schema) is a failing write, told.
+    // The old break is still told, as the trigger it is.
+    assert!(
+        found.found.iter().any(|item| item.what == "trigger"
+            && item.name == "gb"
+            && item.detail != Detail::Unknown),
+        "{found:?}"
+    );
+    // Negative: with no update trigger at all, the refusal is the body's, and the
+    // trigger is told.
     let bare = "CREATE TABLE t(a, b); CREATE VIEW v AS SELECT a, b FROM t; \
                 CREATE TRIGGER gb INSTEAD OF INSERT ON v BEGIN INSERT INTO gone VALUES (1); END";
-    let (new, _) = asked(bare, change);
-    assert!(new.iter().all(|line| !line.contains("`gi`")), "{new:?}");
+    names_one(
+        &asked(bare, change).0,
+        "gi",
+        "v",
+        "cannot modify v because it is a view",
+    );
+}
+
+/// Round 6 P1: a view's only trigger, new, whose body deletes from the view with
+/// no `INSTEAD OF DELETE` anywhere, is the engine's refusal and the trigger's own:
+/// nothing was removed, so the answer is its.
+#[test]
+fn a_new_only_trigger_of_a_view_whose_body_needs_a_delete_trigger_is_the_plans_break() {
+    let setup = "CREATE TABLE t(a, b); CREATE VIEW v AS SELECT a FROM t";
+    let change = "DROP VIEW v; CREATE VIEW v AS SELECT a, b FROM t; \
+                  CREATE TRIGGER x INSTEAD OF UPDATE OF b ON v BEGIN DELETE FROM v; END";
+    let (new, _) = asked(setup, change);
+    names_one(&new, "x", "v", "cannot modify v because it is a view");
+    // Negative: beside a healthy `INSTEAD OF DELETE` the body compiles, and
+    // beside a broken one the trigger is not the one that fails.
+    let healthy = format!(
+        "{change}; CREATE TABLE h(n); \
+         CREATE TRIGGER d INSTEAD OF DELETE ON v BEGIN INSERT INTO h VALUES (1); END"
+    );
+    let (new, not_compared) = asked(setup, &healthy);
+    assert!(new.is_empty(), "{new:?}");
+    assert!(
+        not_compared.iter().all(|line| !line.contains("`x`")),
+        "{not_compared:?}"
+    );
+    let broken = format!(
+        "{change}; CREATE TRIGGER d INSTEAD OF DELETE ON v BEGIN INSERT INTO gone VALUES (1); END"
+    );
+    let (new, _) = asked(setup, &broken);
+    assert!(new.iter().all(|line| !line.contains("`x`")), "{new:?}");
+}
+
+/// Round 6: the refusal is the trigger's also when a sibling is there and does not
+/// serve the body. A rule "a sibling was removed, so it is the removal's" would
+/// pass this plan.
+#[test]
+fn a_new_trigger_of_a_view_is_refused_beside_a_sibling_that_does_not_serve_its_body() {
+    let setup = "CREATE TABLE t(a, b); CREATE TABLE h(n); CREATE VIEW v AS SELECT a FROM t; \
+                 CREATE TRIGGER s INSTEAD OF INSERT ON v BEGIN INSERT INTO h VALUES (1); END";
+    let change = "DROP VIEW v; CREATE VIEW v AS SELECT a, b FROM t; \
+                  CREATE TRIGGER s INSTEAD OF INSERT ON v BEGIN INSERT INTO h VALUES (1); END; \
+                  CREATE TRIGGER x INSTEAD OF UPDATE OF b ON v BEGIN DELETE FROM v; END";
+    let (new, _) = asked(setup, change);
+    names_one(&new, "x", "v", "cannot modify v because it is a view");
+}
+
+/// What a silenced sibling makes possible is exactly what it did, its `UPDATE OF`
+/// list included: one that lists `a` does not serve a write of `b`. (The sibling
+/// is itself broken, so it is the one that is silenced.)
+#[test]
+fn a_silenced_sibling_serves_only_the_names_it_listed() {
+    let setup = "CREATE TABLE t(a, b); CREATE TABLE h(n); CREATE VIEW v AS SELECT a, b FROM t; \
+                 CREATE TRIGGER s INSTEAD OF UPDATE OF a ON v BEGIN INSERT INTO gone VALUES (1); END";
+    let change = |list: &str| {
+        format!(
+            "DROP TRIGGER s; \
+             CREATE TRIGGER s INSTEAD OF UPDATE {list} ON v BEGIN INSERT INTO gone VALUES (1); END; \
+             CREATE TRIGGER x INSTEAD OF INSERT ON v BEGIN UPDATE v SET b = 1; END"
+        )
+    };
+    let (new, _) = asked(setup, &change("OF a"));
+    names_one(&new, "x", "v", "cannot modify v because it is a view");
+    // Negative: a sibling that lists `b`, or no name, serves it, and the trigger is
+    // not the one named (the old broken sibling now reaches the writes, told as such).
+    for list in ["OF a, b", ""] {
+        let (new, _) = asked(setup, &change(list));
+        assert!(
+            new.iter().all(|line| !line.contains("`x`")),
+            "{list}: {new:?}"
+        );
+    }
 }
 
 /// Round 4 F2: a failing owner asks alone only the triggers none of whose writes
@@ -3827,8 +3907,10 @@ fn a_failing_owner_isolates_only_the_triggers_no_compiled_write_proves() {
     // t: 2 + 1 + 3, h: 2 + 1 + 3, then the insert once with none and once with
     // the broken trigger; no healthy trigger is asked.
     assert_eq!(asked.len(), 12 + 2, "{asked:?}");
-    // The savepoint, four drops, the one made and dropped, the rollback.
-    assert_eq!(changed, 1 + 4 + 2 + 1);
+    // The savepoint, the one trigger no write proves made to do nothing, then
+    // made again, dropped and made to do nothing again, the rollback: the three
+    // healthy ones are left as they are.
+    assert_eq!(changed, 1 + 2 + 4 + 1);
     let found = resolution(db.connection()).expect("asked");
     assert_eq!(found.failing().len(), 1, "{:?}", found.failing());
     // Negative: an owner whose writes fail for a reason of their own and whose
