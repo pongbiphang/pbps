@@ -3687,34 +3687,39 @@ fn a_column_drop_applies_beside_the_drop_of_the_trigger_that_reads_it() {
     );
 }
 
-/// A trigger's name is the whole database's, and one nobody declares is not
-/// compared when planning: the copy refuses the create, and without the
-/// rehearsal the apply does, changing nothing.
+/// A trigger's name is the whole database's, so one nobody declares holds it
+/// against a trigger on another table. The names check says so before a plan is
+/// written, with the rehearsal off too (#3062). One made after the plan is the
+/// apply's to refuse.
 #[test]
-fn a_trigger_name_nobody_declares_but_the_file_holds_is_refused_by_the_rehearsal_and_else_at_apply()
-{
+fn a_trigger_name_nobody_declares_but_the_file_holds_is_refused_before_a_plan_is_written() {
+    const HOLDER: &str = "CREATE TRIGGER extra AFTER DELETE ON audit BEGIN SELECT 1; END";
     let p = adopted_triggers("trigger-name-held");
-    exec_sqlite(
-        &p.db,
-        "CREATE TRIGGER extra AFTER DELETE ON audit BEGIN SELECT 1; END",
-    );
+    exec_sqlite(&p.db, HOLDER);
     p.write_schema(
         "extra.trigger.yml",
-        "trigger: main.extra\non: main.orders\ndefinition: |-\n  \
+        "trigger: main.Extra\non: main.orders\ndefinition: |-\n  \
          AFTER DELETE ON orders BEGIN SELECT 2; END\n",
     );
     let before = schema_text(&p.db);
     let plan = p.dir.join("held.plan.json");
-    let refused = p.pbps(&["plan", "--db", p.db_str(), "--out", plan.to_str().unwrap()]);
-    let said = format!("{}{}", stdout(&refused), stderr(&refused));
-    assert_eq!(code(&refused), 2, "{said}");
-    assert!(
-        said.contains("extra") && said.contains("already exists"),
-        "{said}"
-    );
-    assert!(!plan.exists(), "{said}");
-    let (unrehearsed, _) = planned(&p, "unrehearsed.plan.json", &["--no-rehearse"]);
-    let applied = apply_saved(&p, &unrehearsed, "");
+    for extra in [&[][..], &["--no-rehearse"][..]] {
+        let mut args = vec!["plan", "--db", p.db_str(), "--out", plan.to_str().unwrap()];
+        args.extend_from_slice(extra);
+        let refused = p.pbps(&args);
+        let said = format!("{}{}", stdout(&refused), stderr(&refused));
+        assert_eq!(code(&refused), 1, "{extra:?}: {said}");
+        assert!(
+            said.contains("`Extra`: SQLite already has trigger `main.extra` on `main.audit`"),
+            "{extra:?}: {said}"
+        );
+        assert!(!plan.exists(), "{extra:?}: {said}");
+    }
+    // Negative: with the name given up, the same declaration is planned.
+    exec_sqlite(&p.db, "DROP TRIGGER extra");
+    let (free, _) = planned(&p, "free.plan.json", &[]);
+    exec_sqlite(&p.db, HOLDER);
+    let applied = apply_saved(&p, &free, "");
     assert_ne!(code(&applied), 0);
     assert!(
         stderr(&applied).contains("already exists"),

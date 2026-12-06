@@ -2621,6 +2621,8 @@ Rejected:
 
 Pinned by `a_trigger_is_created_dropped_and_edited_on_the_engine_and_reads_back_as_declared`, `a_trigger_drop_is_destructive_and_a_restated_one_is_not`, `a_dialect_that_does_not_restate_triggers_keeps_a_remade_triggers_drop_destructive`, `a_created_triggers_line_says_it_runs_on_writes_and_no_other_line_does`, `a_staged_run_refuses_a_trigger_made_again_under_another_identity`, `a_trigger_is_edited_dropped_and_created_through_the_gate` and `a_trigger_name_nobody_declares_but_the_file_holds_is_refused_by_the_rehearsal_and_else_at_apply`.
 
+*Amended by [DEC-3093.8](#dec-3093-8): the names check now compares a name an undeclared trigger holds, and the last test named here is replaced by `a_trigger_name_nobody_declares_but_the_file_holds_is_refused_before_a_plan_is_written`.*
+
 <a id="dec-3093-5"></a>
 
 **DEC-3093.5. A trigger is made again around a change where a measurement shows the engine drops it, rewrites it or refuses the change over its old text; only for a refusal is an unedited one naming what the plan drops for good left standing (#3093).** The differ's schema-bound teardown holds the rules, and the create that follows states the declared text. The order among the module classes is the one every engine has: a trigger is created after its table and after the views it is on or names, and dropped before them.
@@ -2854,3 +2856,19 @@ Pinned by `an_expansion_keeps_what_a_sorted_list_would_and_holds_no_more_than_it
 - **The opener as a gap's end.** When the remover that opens a gap also makes the object again, it was offered as the gap's end. The builder then dropped both of the gap's edges. The replay still refuses a step that runs while the object is present, so no wrong order was accepted, but a settlement was spent. The step that currently opens the gap is no longer offered as its end; once another remover opens it, that step may end it.
 
 Pinned by `a_candidate_that_did_not_settle_is_offered_no_reader_choice` and `the_step_that_opens_a_gap_is_never_offered_as_its_end`.
+
+<a id="dec-3093-8"></a>
+
+**DEC-3093.8. Where trigger names are database-wide, a plan's name slots keep them in one namespace, and triggers nobody declares occupy it (#3093, #3062).** SQLite refuses `CREATE TRIGGER` for a name any trigger of the database holds, ASCII case ignored, while a table may take that name (measured). A name slot kept per table never contests a claim on another table, so an undeclared holder was found by the rehearsal in the engine's words, and with `--no-rehearse` by the apply.
+
+- `Namespace::Triggers(schema)` is used only where `Dialect::trigger_names_are_database_wide` says so, which is SQLite alone. Every other engine keeps a trigger's name per table.
+- The model gives a trigger on a view no address, since it scopes a trigger by a table of the identity file. Where names are database-wide none is needed, so `pbps_dialect::slots` adds the claim, the release and the baseline name there, and only there. Without them a declared view trigger would claim nothing, and its own catalog row would stand against every other plan of its name. `pbps-model` is unchanged.
+- A catalog trigger is a declared one when the baseline declares a trigger of its name, whatever it is on. The differ skips an occupant whose slot the baseline holds, so a rule that also asked the table would not be kept to. A declared trigger moved to another table outside the tool is drift, which `plan` refuses before this check (measured). Which table such a row belongs to is #3168's question.
+- A trigger made after the plan is still the apply's to refuse.
+
+Rejected:
+
+- Keeping triggers among tables, views and indexes. A table may take a trigger's name.
+- A per-table slot with undeclared occupants. It never contests a claim on another table.
+
+Pinned by `a_trigger_name_an_unmanaged_trigger_holds_is_refused_whatever_its_case_or_table`, `a_table_may_take_an_unmanaged_triggers_name`, `an_edit_of_a_managed_trigger_does_not_collide_with_its_own_row`, `a_managed_trigger_name_moves_between_tables_views_and_cases`, `a_trigger_on_a_view_takes_a_name_only_where_trigger_names_are_database_wide` and `a_trigger_name_nobody_declares_but_the_file_holds_is_refused_before_a_plan_is_written`.

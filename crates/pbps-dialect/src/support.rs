@@ -315,9 +315,9 @@ pub const RECORDS: &[Record] = &[
     // SQLite: what the pull names and leaves out; `validate` refuses what is not built yet.
     issue(
         Sqlite,
-        "Triggers: a name an undeclared one holds, and rehearsing `UPDATE OF rowid`",
+        "Triggers: rehearsing `UPDATE OF rowid`",
         Partly,
-        "#3062; #3019",
+        "#3017; #3347",
     ),
     issue(
         Sqlite,
