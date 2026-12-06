@@ -668,6 +668,13 @@ depends_on:
   holds for a table the plan attaches ahead of the column drop. A partition the
   plan drops, whose own exclusion holds the column, is dropped before it
   (DEC-2990.1). SQL Server has no such constraint.
+- **A column drop is refused by name under an index or a check that holds the
+  column**, as under an exclusion: an index with the column as a key, in
+  `include:`, or named in an expression or `where:`, and a check whose
+  expression names it, of the table or of a partition under its parent's drop.
+  The engine takes the object with the column in no statement of the plan, or
+  refuses the drop. Allowed where the same plan drops or replaces the object,
+  whose drop comes first (DEC-3272.1).
 - **A stored generated column is `generated: {expression: "a * 2", stored:
   true}`** (PostgreSQL): computed on every write, never a default, and its
   kind always said. Its expression changes in place on PostgreSQL 17 and

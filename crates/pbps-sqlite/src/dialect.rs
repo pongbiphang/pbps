@@ -16,6 +16,7 @@ use pbps_model::{
     Change, ColumnType, Module, ModuleId, ModuleKind, Role, SessionZone, Strategy, Table, TableName,
 };
 
+use crate::catalog::text::{self, Strings};
 use crate::{DEFAULT_VERSION_FLOOR, TRANSACTION, Version, ident, lexis, types, validate};
 use crate::{emit, ordering, stale};
 
@@ -74,13 +75,21 @@ impl Dialect for Sqlite {
         ordering::may_name(text, name)
     }
 
+    /// A column an expression, a predicate or a check reads: the name in code,
+    /// and a single-quoted name after a qualifier's dot, which the engine reads
+    /// as a column (`t.'v'`). A generated column cannot hold a qualifier (the
+    /// engine refuses it), so its inputs are what [`Self::may_name`] says.
+    fn generation_may_read_column(&self, text: &str, column: &pbps_model::ColumnName) -> bool {
+        ordering::may_read_column(text, column.raw())
+    }
+
     /// SQLite has the one schema, `main`: a name qualified with it is the name.
     fn may_name_qualified(&self, text: &str, schema: &str, name: &str) -> bool {
         schema == validate::SCHEMA && ordering::may_name(text, name)
     }
 
     fn may_name_qualified_exact(&self, text: &str, schema: &str, name: &str) -> bool {
-        schema == validate::SCHEMA && lexis::names(text, name, |a, b| a == b)
+        schema == validate::SCHEMA && text::names(text, name, |a, b| a == b, Strings::Never)
     }
 
     /// SQLite has no module that is called by a two-part name (no functions or
@@ -917,6 +926,15 @@ mod tests {
         assert!(d.may_name("a /* /* */ b", "b"));
         assert!(d.may_name("A", "a") && d.may_name("\"a\"", "a") && d.may_name("[a]", "a"));
         assert!(!d.may_name("a /* b */", "b") && !d.may_name("'b'", "b") && !d.may_name("bb", "b"));
+        // The column scan also reads a single-quoted name after a qualifier's dot, as the
+        // engine does, and a string stays a string (DEC-3272.1).
+        let b = pbps_model::ColumnName::from("b");
+        assert!(
+            d.generation_may_read_column("t.'b' > 0", &b) && d.generation_may_read_column("b", &b)
+        );
+        assert!(!d.generation_may_read_column("a <> 'b'", &b));
+        assert!(!d.generation_may_read_column("a <> 't.b'", &b));
+        assert!(!d.may_name("t.'b' > 0", "b"));
         assert!(d.may_name_qualified("main.t", "main", "t"));
         assert!(d.may_name_qualified("T", "main", "t"));
         assert!(!d.may_name_qualified("T", "other", "t"));

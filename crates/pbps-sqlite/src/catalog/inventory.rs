@@ -911,15 +911,15 @@ fn require_stored_sql(entry: &SchemaEntry) -> Result<&str, DbError> {
     }
 }
 
-/// Conservative lexical match against stored SQLite DDL (`lexis::names_or_quotes`
-/// with `ident::same`, as `crate::ordering` uses). Because this scans all
+/// Conservative lexical match against stored SQLite DDL (`text::names` with
+/// `Strings::Always` and `ident::same`, as `crate::ordering` uses). Because this scans all
 /// identifier and quoted tokens without parsing `FROM`/`JOIN` clauses, a view
 /// or trigger that merely names a column, alias or string literal like the
 /// target view is reported as a reader. A trigger's statement is scanned
 /// whole, so a trigger that is itself named like the view is reported too.
 /// Reading the `FROM` and `JOIN` targets is the way to narrow this.
 fn sql_may_read(sql: &str, view_name: &str) -> bool {
-    lexis::names_or_quotes(sql, view_name, ident::same)
+    text::names(sql, view_name, ident::same, text::Strings::Always)
 }
 
 fn drop_order(

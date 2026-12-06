@@ -242,6 +242,8 @@ mod adds1671;
 mod adoption1671;
 #[path = "support/adoption_class2961.rs"]
 mod adoption_class2961;
+#[path = "support/column_holders3272.rs"]
+mod column_holders3272;
 #[path = "support/comments2729.rs"]
 mod comments2729;
 #[path = "support/crossed_detach3142.rs"]

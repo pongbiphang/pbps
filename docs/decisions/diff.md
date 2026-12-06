@@ -11329,3 +11329,92 @@ quotes keywords. No contrib package holds an enum; the manifest lists one the sa
 
 This covers drops. What an `ALTER EXTENSION ... UPDATE` of the plan removes or replaces is
 [DEC-2447.15](types-and-probes.md#dec-2447-15)'s.
+
+<a id="dec-3272-1"></a>
+
+**DEC-3272.1. A column drop is refused by name under any index, check or exclusion constraint of the table that holds the column (#3272, #3273).**
+
+DEC-2448.5's hazard check asked exclusions alone, and DEC-2990.1's refusal asked a partition's own
+indexes and exclusions alone. An index expression, an index predicate and a check are not parsed, so
+the declarations stay valid with one of them over a column the plan drops. Measured through pbps on
+16.15 and 18.6, for `DROP COLUMN v` with the declaration still holding the object, on an ordinary
+table, on a partitioned parent and, for a check, on a partition's own:
+
+| Object over `v` | Plan | Ordinary apply | `--staged` apply |
+|---|---|---|---|
+| Expression index `((v + 1))`, partial index `WHERE v > 0`, check `CHECK (v > 0)` | accepted, showing only the column drop | the read-back refuses and rolls back, blaming `index ev_x is not as the plan left it` | the checkpoint records the database without the object; the ledger reads `failed` |
+
+No case was refused before. A parent's check is cloned into every partition, and the engine drops
+the clones with the parent's column too.
+
+**Rule.** For each `DropColumn`, every exclusion constraint, index and check of that table, as the
+base holds it, that holds the column is refused by name (`ExclusionRefused`, `IndexRefused`, and
+`CheckRefused`, new) unless the plan drops it, which a replacement does too: a drop of that name on
+that table, in any change of the list. A drop of the same name on another table releases nothing. What
+"holds" means is `holds_column` (DEC-2990.1): column keys, `INCLUDE`, and the dialect's column scan
+over an expression key and a predicate, which leaves string literals out and over-approximates. A
+check is asked of the same scan. The remedy is to drop or replace the object in the same plan, or to
+keep the column. Their drops are class 2, ahead of the column drop, so the accepted plans need no new
+ordering (measured: each applies on both engines).
+
+**One list.** `refuse_holders_of_dropped_column` is the single place that lists the kinds an object can
+be: `column_hazards` (the former `exclusion_hazards`) asks it of the table's own base definition, and
+`refuse_own_parts` asks it of a partition's own, under its parent's drop. A kind added to one is
+added to both. This is #3273's fix at no extra cost: a partition's own check is refused by name, with
+the same exemptions as its index (a partition the plan drops, a detached one still declaring the
+column, and a check the plan drops or replaces).
+
+**Which tables.** The table loop records, by declared name, the base name of every table that holds an
+exclusion, an index or a check (`standing`). The rule is asked after every pass has made its changes, so
+a drop made by a rebuild counts, and only for a table the plan drops or retypes a column of
+(`asked_tables`, one pass over the list): a plan with neither clones no definition and asks no table.
+
+**Renames.** A drop is asked of the table as the base holds it, since the dropped column is the base's:
+a plan that drops `note` and renames `label` into its name (DEC-474) leaves the index on `label` alone,
+and it is asked of the table with the plan's column renames applied it would read as `note`. A retype
+is asked of the renamed table, since the retyped column is named as the declarations name it. The
+declared table name still matches the changes that release an object. A partition's own objects are
+read from the base already (`refuse_own_parts`).
+
+**SQLite's name scan follows its tokenizer.** The dialect's column scan (`generation_may_read_column`, and
+`may_name` for the view and module scans) is read from the tokens SQLite's tokenizer makes, the one the
+catalog's text reader uses (`catalog::text::names`), and no longer from a split of the code on non-name
+characters. Each class was measured on 3.46.1 and 3.54.1 against `DROP COLUMN`:
+
+- an identifier, or a `"…"`, `` `…` `` or `[…]` name, is a read;
+- a `'…'` run is a read only directly after a `.` (`t.'v'`, `"t".'v'`, `main.t.'v'`: the table is created
+  and the drop is refused, for a check and for a partial index), and a string anywhere else is one;
+- what separates tokens is what the engine skips: tab, line feed, form feed, carriage return, space and
+  U+FEFF (derived over every code point; not vertical tab), `lexis::is_token_space`, and U+FEFF inside a
+  word is part of the name, so `t.<U+FEFF>b` reads `b` and `a<U+FEFF>b` does not;
+- the `x` of a blob literal `x'CAFE'` is no name, and a number (`1e5`, `1.e5`, `0x1F`) is one token, so
+  neither reads a column `x`, `e5` or `x1F`;
+- a comment, and a variable (`:v`, `@v`, `$v`, which SQLite refuses in a check), read nothing;
+- text the tokenizer cannot read (an unclosed quote or comment) may name anything.
+
+The generated-column caller cannot hold a qualifier (`the "." operator prohibited in generated columns`,
+measured), so its answers do not change. PostgreSQL and SQL Server refuse `t.'v'` as a syntax error
+(measured on 18.6 and the pinned SQL Server image), so they have no such form.
+
+**A SQLite check written on the column.** `v integer CONSTRAINT ck CHECK (a > 0)` is dropped with `v`
+whatever its expression names, and the name scan cannot see it; the plan is refused by the rehearsal or the
+read-back, with a message that does not name the check. Naming it in the plan is #3372.
+
+**Not changed.** A retype is still stated for an exclusion alone: the engine rebuilds an index or a
+check over a retyped column in place and says so, and no object is lost. The rule is the dialect's
+scan, with no dialect gate: where an engine refuses the column drop itself (the statement fails and
+rolls back), the plan is now refused by name before it; no SQL Server or SQLite run was made for this
+entry.
+
+Formats: none. The refusal adds no change kind and no plan field.
+
+Pinned by `a_column_drop_is_refused_by_name_under_the_tables_own_index_or_check`,
+`a_drop_of_another_tables_object_releases_nothing_and_another_tables_object_is_not_asked` and
+`a_parents_column_drop_is_refused_by_name_under_a_partitions_own_check`,
+`a_drop_that_frees_a_name_for_a_rename_asks_the_objects_before_the_rename` and
+`only_a_table_whose_column_is_dropped_or_retyped_is_asked_for_its_holders`, on SQLite by
+`the_scan_agrees_with_the_engine_on_every_spelling_both_ways`,
+`only_what_sqlite_skips_between_tokens_may_stand_between_a_dot_and_a_name`,
+`a_column_read_as_a_qualified_single_quoted_name_is_refused_by_name_and_a_string_is_not` and
+`the_prefix_of_a_blob_literal_is_no_use_of_the_column_it_spells`, and on 16 and 18 by
+`support/column_holders3272.rs`.
