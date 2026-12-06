@@ -328,7 +328,8 @@ pub struct Resolution(Vec<Unresolved>);
 /// tables", so everything resolves.
 pub fn resolution(scratch: &Connection) -> Result<Resolution, DbError> {
     let mut found = Vec::new();
-    let mut broken_views: Vec<String> = Vec::new();
+    // Folded once, for every check that asks whether a view resolves.
+    let mut broken_views: BTreeSet<String> = BTreeSet::new();
     // Read once: the pragma walks the whole schema, asked for one name too (the
     // bundled library), and nothing here changes what it answers.
     let tables = pragma::by_name(pragma::tables(scratch)?, table_list::NAME)?;
@@ -341,7 +342,7 @@ pub fn resolution(scratch: &Connection) -> Result<Resolution, DbError> {
                 vec![About::Table(name.to_owned())],
                 &error,
             ));
-            broken_views.push(name.to_owned());
+            broken_views.insert(ident::fold(name).into_owned());
         }
     }
     // A virtual table's columns are not asked of (its module may be missing), nor
@@ -480,8 +481,6 @@ struct Ask {
     /// The column an update sets, or the rowid's name it sets; none for an insert
     /// or a delete.
     name: Option<String>,
-    /// Whether `name` is a name of the rowid.
-    rowid: bool,
     sql: String,
 }
 
@@ -539,13 +538,11 @@ fn asks_of(owner: &str, columns: &Columns, rowid: bool) -> Vec<Ask> {
         Ask {
             kind: "insert",
             name: None,
-            rowid: false,
             sql: insert_sql(owner),
         },
         Ask {
             kind: "delete",
             name: None,
-            rowid: false,
             sql: delete_sql(owner),
         },
     ];
@@ -553,7 +550,6 @@ fn asks_of(owner: &str, columns: &Columns, rowid: bool) -> Vec<Ask> {
         asks.push(Ask {
             kind: "update",
             name: Some(column.clone()),
-            rowid: false,
             sql: update_sql(owner, &quote(column), &quote(column)),
         });
     }
@@ -563,7 +559,6 @@ fn asks_of(owner: &str, columns: &Columns, rowid: bool) -> Vec<Ask> {
                 asks.push(Ask {
                     kind: "update",
                     name: Some(name.to_owned()),
-                    rowid: true,
                     sql: update_sql(owner, name, "NULL"),
                 });
             }
@@ -584,20 +579,18 @@ fn refused_as_view(error: &DbError, owner: &str) -> bool {
 }
 
 /// Whether the trigger with `head` is fired by `ask`: the same kind of write, and
-/// for an update one of the names it lists, or any column but no name of the
-/// rowid where it lists none (a rowid name fires only a trigger that lists it).
+/// for an update one of the names it lists, or any name where it lists none, a
+/// name of the rowid included (measured, on a table and on a view). A name of the
+/// rowid fires a trigger that lists that name and no trigger that lists others.
 fn fires(head: &catalog::text::TriggerHead, ask: &Ask) -> bool {
     head.event == ask.kind
         && (ask.kind != "update"
-            || if head.update_of.is_empty() {
-                !ask.rowid
-            } else {
-                head.update_of.iter().any(|listed| {
-                    ask.name
-                        .as_deref()
-                        .is_some_and(|name| ident::same(name, listed))
-                })
-            })
+            || head.update_of.is_empty()
+            || head.update_of.iter().any(|listed| {
+                ask.name
+                    .as_deref()
+                    .is_some_and(|name| ident::same(name, listed))
+            }))
 }
 
 /// A statement of the questions of this module, compiled and not run: the
@@ -637,7 +630,7 @@ fn writes(
     tables: &[Record],
     stored: &[Stored],
     without_rowid: &BTreeSet<String>,
-    broken_views: &[String],
+    broken_views: &BTreeSet<String>,
     writable: bool,
     found: &mut Vec<Unresolved>,
 ) -> Result<(), DbError> {
@@ -659,10 +652,7 @@ fn writes(
             }
             let key = ident::fold(owner).into_owned();
             let triggers = owners.remove(&key).unwrap_or_default();
-            if broken_views
-                .iter()
-                .any(|view| ident::fold(view).as_ref() == key.as_str())
-            {
+            if broken_views.contains(&key) {
                 // No column to read: every write of it is the one question that
                 // could not be put.
                 found.push(Unresolved {
@@ -678,8 +668,12 @@ fn writes(
             let columns = Columns::of(scratch, owner)?;
             let asks = asks_of(owner, &columns, !without_rowid.contains(&key));
             let mut failing = false;
+            // The statements that compile on the schema as it is. One compiles
+            // every trigger it fires, so such a trigger is proven to compile.
+            let mut compiled: BTreeSet<&str> = BTreeSet::new();
             for ask in &asks {
                 let Some(error) = compile(scratch, &ask.sql) else {
+                    compiled.insert(&ask.sql);
                     continue;
                 };
                 // The view's own refusal is no failure, and **it is decided from
@@ -707,16 +701,29 @@ fn writes(
                     .filter(|trigger| trigger.head.is_none())
                     .map(|trigger| not_asked(trigger)),
             );
-            if failing && writable {
-                isolate(scratch, owner, kind == "view", &triggers, &asks, found)?;
+            // Only a trigger none of whose writes compiled is asked alone.
+            let unproven: Vec<&Stored> = triggers
+                .iter()
+                .copied()
+                .filter(|trigger| {
+                    let mut fired = asks
+                        .iter()
+                        .filter(|ask| trigger.head.as_ref().is_some_and(|head| fires(head, ask)))
+                        .peekable();
+                    fired.peek().is_some() && !fired.any(|ask| compiled.contains(ask.sql.as_str()))
+                })
+                .collect();
+            if failing && writable && !unproven.is_empty() {
+                let view = kind == "view";
+                isolate(scratch, owner, view, &triggers, &unproven, &asks, found)?;
             }
         }
     }
     Ok(())
 }
 
-/// Each trigger of `owner` alone: every trigger of it is dropped in a savepoint,
-/// then each is made again from its stored text, asked with the write that fires
+/// Each unproven trigger of `owner` alone: every trigger of it is dropped in a
+/// savepoint, then each unproven one is made again from its stored text, asked with the write that fires
 /// it, and dropped, and the savepoint is rolled back. `CREATE TRIGGER` does not
 /// compile the body (the reason a broken trigger is accepted at all), so making
 /// it again asks nothing it should not.
@@ -737,6 +744,7 @@ fn isolate(
     owner: &str,
     view: bool,
     triggers: &[&Stored],
+    unproven: &[&Stored],
     asks: &[Ask],
     found: &mut Vec<Unresolved>,
 ) -> Result<(), DbError> {
@@ -744,30 +752,24 @@ fn isolate(
     for trigger in triggers {
         issue(scratch, &drop_trigger(trigger))?;
     }
-    // With none of the owner's triggers: the statements that fail for their own
-    // reasons, asked once each, and no refusal of the view itself among them.
-    // A trigger is asked by the first write that fires it and compiles with none
-    // of the owner's triggers, so that the verdict does not depend on the order
-    // of its `UPDATE OF` list; where no write that fires it does, it cannot be
-    // judged. A trigger that no write fires (a list of names it can never fire
-    // for, which `watched` reports) is not asked.
+    // With none of the owner's triggers (a view's own refusal is no failure of
+    // them): a trigger is asked by the first write it fires that compiles, so the
+    // order of its `UPDATE OF` list changes nothing; where none does, it cannot be
+    // judged.
     let mut bare: BTreeMap<&str, bool> = BTreeMap::new();
     let mut fired: Vec<(&Stored, &Ask)> = Vec::new();
-    for trigger in triggers {
-        let Some(head) = trigger.head.as_ref() else {
-            continue;
-        };
-        let mut candidates = asks.iter().filter(|ask| fires(head, ask)).peekable();
-        if candidates.peek().is_none() {
-            continue;
-        }
-        match candidates.find(|ask| {
+    for trigger in unproven {
+        let head = trigger
+            .head
+            .as_ref()
+            .expect("an unproven trigger has a head");
+        match asks.iter().filter(|ask| fires(head, ask)).find(|ask| {
             *bare.entry(&ask.sql).or_insert_with(|| {
                 compile(scratch, &ask.sql)
                     .is_none_or(|error| view && refused_as_view(&error, owner))
             })
         }) {
-            Some(ask) => fired.push((trigger, ask)),
+            Some(ask) => fired.push((*trigger, ask)),
             None => found.push(not_asked(trigger)),
         }
     }
@@ -784,8 +786,15 @@ fn isolate(
         // view is gone, and any other is the trigger's body.
         let answer = compile(scratch, &ask.sql);
         issue(scratch, &drop_trigger(trigger))?;
-        if let Some(error) = answer {
-            found.push(trigger_finding(owner, trigger, &error));
+        match answer {
+            // Dropping a view's triggers can add one failure: the owner's own
+            // refusal, which a body that writes the view meets when the trigger
+            // it needs is gone. That is the removal's, and nobody's to charge.
+            Some(error) if view && refused_as_view(&error, owner) => {
+                found.push(not_asked(trigger));
+            }
+            Some(error) => found.push(trigger_finding(owner, trigger, &error)),
+            None => {}
         }
     }
     savepoint.rollback()
@@ -891,10 +900,9 @@ fn watched(
     scratch: &Connection,
     stored: &[Stored],
     without_rowid: &BTreeSet<String>,
-    broken_views: &[String],
+    broken_views: &BTreeSet<String>,
     found: &mut Vec<Unresolved>,
 ) -> Result<(), DbError> {
-    let broken: BTreeSet<_> = broken_views.iter().map(|view| ident::fold(view)).collect();
     // One reading of each table or view for all the triggers on it, however
     // each spells it.
     let mut owners: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -932,7 +940,7 @@ fn watched(
         if update_of.is_empty() {
             continue;
         }
-        if broken.contains(&ident::fold(owner)) {
+        if broken_views.contains(ident::fold(owner).as_ref()) {
             for column in update_of {
                 found.push(said(of_column(column), Detail::Unknown));
             }
