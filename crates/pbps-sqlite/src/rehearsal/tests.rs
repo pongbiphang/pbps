@@ -558,8 +558,7 @@ fn what_failed_before_a_rename_is_not_new_under_the_new_name() {
     // Negative: without the plan's renames every one of them reads as new, and
     // a rename the plan did not make does not excuse a finding.
     let unknown = after.new_since(&before, &Renamed::default());
-    let answers = before.0.iter().filter(|item| item.what != "asked");
-    assert_eq!(unknown.len(), answers.count(), "{unknown:?}");
+    assert_eq!(unknown.len(), before.found.len(), "{unknown:?}");
     let other = Renamed {
         tables: vec![("p".into(), "elsewhere".into())],
         columns: Vec::new(),
@@ -642,13 +641,8 @@ fn orphan_rows_of_another_key_to_the_same_parent_are_new_though_as_many() {
     // Negative: the same key with the same rows is not new, and a key that
     // names no parent column is its own, apart from one that names it.
     assert!(before.new_since(&before, &Renamed::default()).is_empty());
-    let answers: Vec<_> = before
-        .0
-        .iter()
-        .filter(|item| item.what != "asked")
-        .collect();
-    assert_eq!(answers.len(), 1);
-    assert_eq!(answers[0].name, "c(y) -> p(x)");
+    assert_eq!(before.found.len(), 1);
+    assert_eq!(before.found[0].name, "c(y) -> p(x)");
 }
 
 #[test]
@@ -831,14 +825,14 @@ fn a_view_trigger_whose_head_is_not_read_asks_no_write_on_a_guess() {
     // The writes the trigger may fire for are unknown: neither failing nor passed.
     assert!(
         found
-            .0
+            .found
             .iter()
             .any(|item| item.what == "write" && item.detail == Detail::Unknown),
         "{found:?}"
     );
     // It is unknown as a trigger, whatever write it is for.
     assert!(
-        found.0.iter().any(|item| item.what == "trigger"
+        found.found.iter().any(|item| item.what == "trigger"
             && item.name == "g"
             && item.detail == Detail::Unknown),
         "{found:?}"
@@ -1033,7 +1027,7 @@ fn an_update_a_broken_view_could_not_be_asked_is_not_new_when_the_plan_mends_the
 #[test]
 fn foreign_key_rows_count_only_the_ones_the_plan_added() {
     let rows = |n: u64| {
-        Resolution(vec![Unresolved {
+        resolved(vec![Unresolved {
             what: "foreign key",
             name: "c -> p".into(),
             about: vec![About::Table("c".into()), About::Table("p".into())],
@@ -1724,7 +1718,10 @@ fn a_name_of_the_rowid_in_a_list_is_not_a_missing_column() {
             let c = db.connection();
             let found = resolution(c).expect("asked");
             assert!(
-                found.0.iter().all(|u| u.what != "update list of trigger"),
+                found
+                    .found
+                    .iter()
+                    .all(|u| u.what != "update list of trigger"),
                 "{setup}: {found:?}"
             );
             let written = name.trim_matches('"');
@@ -1906,7 +1903,12 @@ fn the_verdict_of_a_plan_keys_the_findings_from_before_it_once() {
     ));
     let c = db.connection();
     let before = resolution(c).expect("before");
-    let parts: usize = before.0.iter().map(|item| item.about.len()).sum();
+    let parts: usize = before
+        .found
+        .iter()
+        .map(|item| item.about.len())
+        .sum::<usize>()
+        + before.asked.len();
     assert!(parts > 0, "{before:?}");
     let named = || super::RENAMED_PARTS.with(std::cell::Cell::get);
     let start = named();
@@ -1932,7 +1934,7 @@ fn a_watched_name_that_is_there_and_a_trigger_with_no_list_are_not_findings() {
     ] {
         let mut db = file(setup);
         let resolved = resolution(db.connection()).expect("asked");
-        assert!(resolved.is_empty(), "{setup}: {resolved:?}");
+        assert!(resolved.found.is_empty(), "{setup}: {resolved:?}");
     }
 }
 
@@ -2211,8 +2213,8 @@ fn an_earlier_finding_is_found_by_everything_it_is_about() {
             0,
         ),
     ] {
-        let before = Resolution(vec![said(was, answer)]);
-        let after = Resolution(vec![said(&now, failed())]);
+        let before = resolved(vec![said(was, answer)]);
+        let after = resolved(vec![said(&now, failed())]);
         let found = (
             after.new_since(&before, &renamed).len(),
             after.not_compared(&before, &renamed).len(),
@@ -2221,21 +2223,21 @@ fn an_earlier_finding_is_found_by_everything_it_is_about() {
     }
     // An unknown about a thing stands whatever else was said of it.
     for answers in [[failed(), Detail::Unknown], [Detail::Unknown, failed()]] {
-        let before = Resolution(answers.map(|detail| said(&whole, detail)).to_vec());
-        let after = Resolution(vec![said(&[table("p2"), trigger("g")], failed())]);
+        let before = resolved(answers.map(|detail| said(&whole, detail)).to_vec());
+        let after = resolved(vec![said(&[table("p2"), trigger("g")], failed())]);
         assert_eq!(after.not_compared(&before, &renamed).len(), 1, "{before:?}");
         assert!(after.new_since(&before, &renamed).is_empty(), "{before:?}");
     }
     // Nothing shorter than an unknown lies under it.
-    let before = Resolution(vec![said(&one, Detail::Unknown)]);
-    let after = Resolution(vec![said(&[table("p2"), trigger("g")], failed())]);
+    let before = resolved(vec![said(&one, Detail::Unknown)]);
+    let after = resolved(vec![said(&[table("p2"), trigger("g")], failed())]);
     assert_eq!(after.new_since(&before, &renamed).len(), 1);
     // Of two answers about the same things the first is the earlier one.
-    let before = Resolution(vec![
+    let before = resolved(vec![
         said(&whole, Detail::Rows(1)),
         said(&whole, Detail::Rows(5)),
     ]);
-    let after = Resolution(vec![said(&[table("p2"), trigger("g")], Detail::Rows(3))]);
+    let after = resolved(vec![said(&[table("p2"), trigger("g")], Detail::Rows(3))]);
     let new = after.new_since(&before, &renamed);
     assert!(new[0].starts_with("2 more row(s)"), "{new:?}");
 }
@@ -2271,7 +2273,12 @@ fn the_findings_before_a_plan_are_keyed_once_however_many_are_compared() {
         let before = resolution(c).expect("before");
         c.execute_batch(change).expect("changed");
         let after = resolution(c).expect("after");
-        let parts: usize = before.0.iter().map(|item| item.about.len()).sum();
+        let parts: usize = before
+            .found
+            .iter()
+            .map(|item| item.about.len())
+            .sum::<usize>()
+            + before.asked.len();
         let named = || super::RENAMED_PARTS.with(std::cell::Cell::get);
         let renamed = Renamed::default();
 
@@ -2306,7 +2313,7 @@ fn the_findings_before_a_plan_are_keyed_once_however_many_are_compared() {
         ));
         let before = resolution(db.connection()).expect("before");
         assert!(
-            before.0.iter().any(|item| item.about.len() == 66),
+            before.found.iter().any(|item| item.about.len() == 66),
             "{before:?}"
         );
         let renamed = Renamed::default();
@@ -2338,11 +2345,11 @@ fn unknowns_of_two_lengths_of_one_kind_both_excuse() {
         }
     };
     let failed = || Detail::Failed("no".to_owned());
-    let before = Resolution(vec![
+    let before = resolved(vec![
         said("g", None, Detail::Unknown),
         said("h", Some("x"), Detail::Unknown),
     ]);
-    let after = Resolution(vec![
+    let after = resolved(vec![
         said("g", Some("y"), failed()),
         said("h", Some("x"), failed()),
         said("h", Some("y"), failed()),
@@ -2537,7 +2544,7 @@ fn a_view_the_plan_mends_excuses_only_the_triggers_it_had() {
     let mut db = file(&broken("INSERT"));
     let found = resolution(db.connection()).expect("asked");
     assert!(
-        found.0.iter().any(|item| item.what == "trigger"
+        found.found.iter().any(|item| item.what == "trigger"
             && item.name == "bv_old"
             && item.detail == Detail::Unknown),
         "{found:?}"
@@ -2997,7 +3004,7 @@ fn the_writes_of_a_view_that_does_not_resolve_are_unknown_and_not_new_once_it_do
     let found = resolution(db.connection()).expect("asked");
     assert!(
         found
-            .0
+            .found
             .iter()
             .any(|item| item.what == "write" && item.detail == Detail::Unknown),
         "{found:?}"
@@ -3005,7 +3012,7 @@ fn the_writes_of_a_view_that_does_not_resolve_are_unknown_and_not_new_once_it_do
     // Negative: no write of it is a failure (no question could be put).
     assert!(
         found
-            .0
+            .found
             .iter()
             .all(|item| item.what != "write" || item.detail == Detail::Unknown),
         "{found:?}"
@@ -3052,7 +3059,7 @@ fn a_connection_that_may_not_write_asks_the_writes_only_and_changes_nothing() {
         "{lines:?}"
     );
     assert!(
-        found.0.iter().all(|item| item.what != "trigger"),
+        found.found.iter().all(|item| item.what != "trigger"),
         "{found:?}"
     );
     assert_eq!(issued(), before, "no schema statement was issued");
@@ -3195,7 +3202,7 @@ fn the_writes_make_no_refusal_of_their_own_for_any_kind_of_key() {
         let mut db = file(&format!("PRAGMA foreign_keys = ON; {setup}"));
         let found = resolution(db.connection()).expect("asked");
         assert!(
-            found.0.iter().all(|item| item.what != "write"),
+            found.found.iter().all(|item| item.what != "write"),
             "{setup}: {:?}",
             found.failing()
         );
@@ -3209,7 +3216,7 @@ fn the_writes_make_no_refusal_of_their_own_for_any_kind_of_key() {
     let found = resolution(db.connection()).expect("asked");
     assert!(
         found
-            .0
+            .found
             .iter()
             .filter(|item| item.what == "write")
             .all(|item| item.name == "c"),
@@ -3258,7 +3265,7 @@ fn a_cascade_failure_blames_no_healthy_parent_trigger_and_a_broken_one_is_named(
         found.failing()
     );
     assert!(
-        found.0.iter().all(|item| !(item.what == "trigger"
+        found.found.iter().all(|item| !(item.what == "trigger"
             && item.name == "pd"
             && matches!(item.detail, Detail::Failed(_)))),
         "a trigger that compiles with its siblings gone is not at fault: {found:?}"
@@ -3267,7 +3274,7 @@ fn a_cascade_failure_blames_no_healthy_parent_trigger_and_a_broken_one_is_named(
     // cannot be judged: unknown, and not named.
     assert!(
         found
-            .0
+            .found
             .iter()
             .any(|item| item.name == "pd" && item.detail == Detail::Unknown),
         "{found:?}"
@@ -3661,7 +3668,7 @@ fn a_trigger_is_asked_by_the_first_write_it_fires_that_compiles_without_the_trig
         db.connection().execute_batch(change).expect("the plan");
         let found = resolution(db.connection()).expect("asked");
         assert!(
-            found.0.iter().any(|item| item.what == "trigger"
+            found.found.iter().any(|item| item.what == "trigger"
                 && item.name == "fresh"
                 && item.detail == Detail::Unknown),
             "{found:?}"
@@ -3761,7 +3768,10 @@ fn a_trigger_a_compiled_write_fires_is_not_asked_alone_and_loses_no_sibling() {
     let mut db = file(GUARDED);
     db.connection().execute_batch(change).expect("the plan");
     let found = resolution(db.connection()).expect("asked");
-    assert!(found.0.iter().all(|item| item.name != "gi"), "{found:?}");
+    assert!(
+        found.found.iter().all(|item| item.name != "gi"),
+        "{found:?}"
+    );
     // Negative: the same trigger with a body that does not compile is the plan's.
     let broken = "CREATE TRIGGER gi INSTEAD OF INSERT ON v BEGIN INSERT INTO gone VALUES (1); END";
     names_one(&asked(GUARDED, broken).0, "gi", "v", "gone");
@@ -3785,7 +3795,7 @@ fn the_owners_own_refusal_after_the_removal_is_charged_to_no_trigger() {
     db.connection().execute_batch(change).expect("the plan");
     let found = resolution(db.connection()).expect("asked");
     assert!(
-        found.0.iter().any(|item| item.what == "trigger"
+        found.found.iter().any(|item| item.what == "trigger"
             && item.name == "gi"
             && item.detail == Detail::Unknown),
         "{found:?}"
@@ -4048,4 +4058,12 @@ fn a_renamed_column_was_asked_under_its_old_name() {
     let not_compared = after.not_compared(&before, &Renamed::default());
     assert_eq!(not_compared.len(), 1, "{not_compared:?}");
     assert!(after.new_since(&before, &Renamed::default()).is_empty());
+}
+
+/// A resolution holding `found` and nothing asked.
+fn resolved(found: Vec<Unresolved>) -> Resolution {
+    Resolution {
+        found,
+        ..Resolution::default()
+    }
 }
