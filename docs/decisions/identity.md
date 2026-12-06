@@ -1978,8 +1978,11 @@ restored from git and the key edited again. A cut-short file may still load, as 
 `fmt` has the same exposure. A reader (an editor, a watcher) can see the file
 half written for the length of the write.
 
-The identity files are written last. A run that stops between two files leaves
-the rename unrecorded and some names already carried; carrying is a no-op on
+The identity tree is planned before the first declaration is written, from the
+declarations as they will stand, and that plan is applied last: a refusal the plan
+can make (two declarations that map to one identity file, a linked ids
+directory) writes nothing at all. The identity files are written last. A run that
+stops between two files leaves the rename unrecorded and some names already carried; carrying is a no-op on
 those, so the same command finishes it. The opposite order would record a rename whose
 references still dangle, with nothing left that would carry them.
 

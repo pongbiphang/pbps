@@ -5,8 +5,9 @@
 //! rewritten here, before the identity files record the rename.
 //!
 //! Nothing is written until the whole answer is known: the caller resolves
-//! identity on what [`plan_rewrite`] returns, and only then calls
-//! [`apply_rewrite`].
+//! identity on what [`plan_rewrite`] returns, plans the identity write from the
+//! project that returns, and only then calls [`apply_rewrite`]; the identity
+//! files are written after it.
 //!
 //! Only the safety of the write can refuse it: a file that is not canonical, or
 //! one that would not read back. What the walk leaves as written is listed, and
@@ -55,6 +56,10 @@ struct Carried {
     index: usize,
     path: PathBuf,
     text: String,
+    /// What `text` reads back as. The project the rename leaves is made of this,
+    /// not of the walked file: the two are equal as edges, but only this one
+    /// holds the spellings `text` has, which the cross-file check reads.
+    read: LoadedFile,
 }
 
 /// What the user is told once the rename is recorded.
@@ -176,6 +181,7 @@ pub(crate) fn plan_rewrite(
                     index: *index,
                     path: input.path.clone(),
                     text: rendered,
+                    read,
                 }),
                 Ok(_) => refused.push(unreadable_result(
                     &input.path,
@@ -234,16 +240,13 @@ pub(crate) fn plan_rewrite(
     let after = if files.is_empty() {
         before
     } else {
-        let written: BTreeSet<usize> = files.iter().map(|file| file.index).collect();
+        let read: BTreeMap<usize, &LoadedFile> =
+            files.iter().map(|file| (file.index, &file.read)).collect();
         crate::load_parsed(
             project,
             dialect,
             staged.iter().enumerate().map(|(index, input)| {
-                let loaded = if written.contains(&index) {
-                    &changed[&index]
-                } else {
-                    &input.loaded
-                };
+                let loaded = read.get(&index).copied().unwrap_or(&input.loaded);
                 (input.path.as_path(), loaded)
             }),
         )?
@@ -759,6 +762,7 @@ mod tests {
                 index,
                 path: path.clone(),
                 text: format!("{} rewritten", names[index]),
+                read: pbps_load::load_file_str(path, "role: reader\n").unwrap(),
             })
             .collect();
         let report = Report {
