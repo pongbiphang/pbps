@@ -1999,14 +1999,19 @@ comment on PostgreSQL.** DEC-2729.1's rules apply: managed only where declared,
   description as evidence, so a missing comment statement on a rebuilt type is
   covered as one on a re-added index is: by the checksum a person approves.
 - **Closing guard:** a comment is kept between the reads unless the plan sets it
-  or a rebuild's swap carries it; a rebuilt domain's checks and a check a step
-  adds are not compared with their predecessors. At the close the expected text
-  is the last one the plan sets, and else what the swap carries: a staged
-  apply's read before may already lack a comment the swap was still to write.
-  Intermediate texts are taken only at a checkpoint. Each read finds a type by
-  uid under its own identities (the plan's base before the apply, the
-  statement's at a checkpoint, the final ones at a staged close): in a rename
-  chain one name is two types'.
+  or a rebuild's swap carries it. One rule says which reads an object is
+  compared across: an object is compared between two reads when both hold that
+  object. Each read finds a type by uid under its own identities (the plan's
+  base before the apply, the statement's at a checkpoint, the final ones at a
+  staged close), never by name: in a rename chain one name is two types'. What
+  the plan makes anew (a created type, a rebuilt domain's checks, a check a step
+  adds) is no object of a read taken before it, whatever that read holds under
+  the name, so it has no predecessor to be compared with; it is held to what the
+  plan leaves. A read taken after the last statement, the earlier one of a
+  staged close, holds all of it, and the close compares all of it as any other.
+  At the close the expected text is the last one the plan sets, and else what
+  the swap carries: a staged apply's read before may already lack a comment the
+  swap was still to write. Intermediate texts are taken only at a checkpoint.
 - **The note's count** matches a live type with its declaration by identity, so
   a renamed type's undeclared comments are counted.
 
