@@ -2682,3 +2682,40 @@ fn a_rename_chain_keeps_each_objects_own_comments() {
         );
     });
 }
+
+/// A baseline revision that declares one type twice is read as its last declaration, comments
+/// and all: the first one's comment is not kept beside the second's definition (#2729). The
+/// working tree refuses such a pair; a committed revision may hold one. Negative: the revision
+/// before the second file, which holds the comment, plans nothing.
+#[test]
+fn a_baseline_revision_with_two_declarations_of_a_type_does_not_mix_their_comments() {
+    let d = Demo::new("comments-type-duplicate");
+    let first = schema_file(&d, "a.type.yml");
+    std::fs::write(&first, "enum: app.e\ndescription: first\nvalues: [a]\n").unwrap();
+    succeeds(d.run(&["plan", "--no-dev"]));
+    d.commit();
+    let head = |d: &Demo| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&d.dir)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        stdout(&out).trim().to_owned()
+    };
+    let described = head(&d);
+    let second = schema_file(&d, "b.type.yml");
+    std::fs::write(&second, "enum: app.e\nvalues: [a]\n").unwrap();
+    d.commit();
+    let twice = head(&d);
+    std::fs::remove_file(&second).unwrap();
+    d.commit();
+    let out = succeeds(d.run(&["plan", "--no-dev", "--since", &twice]));
+    assert!(
+        stdout(&out).contains("comment -> \"first\""),
+        "{}",
+        said(&out)
+    );
+    let out = succeeds(d.run(&["plan", "--no-dev", "--since", &described]));
+    assert!(stdout(&out).contains("No changes"), "{}", said(&out));
+}

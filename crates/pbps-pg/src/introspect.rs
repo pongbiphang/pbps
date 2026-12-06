@@ -473,6 +473,9 @@ pub struct RawCatalog {
     pub constraint_comments: Vec<RawConstraintComment>,
     /// Likewise every enum's, domain's and domain constraint's.
     pub type_comments: Vec<RawTypeComment>,
+    /// The comments on objects the model holds none of, by object type: [`assemble`] adds the
+    /// ones it left out of a type it holds, and names them together.
+    pub unheld_comments: BTreeMap<String, Vec<String>>,
     /// Extension census objects, classified against managed ids by the caller.
     pub extension_notices: BTreeMap<pbps_model::ObjectLocalName, String>,
     pub types: BTreeMap<pbps_model::TypeRef, pbps_model::ManagedType>,
@@ -1314,7 +1317,11 @@ pub fn assemble(raw: &RawCatalog) -> Pulled {
                 .contains(&(c.type_schema.as_str(), c.type_name.as_str(), check))
         })
         .map(|c| (c.object_type.as_str(), c.identity.clone()));
-    let mut by_type: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    let mut by_type: BTreeMap<&str, Vec<String>> = raw
+        .unheld_comments
+        .iter()
+        .map(|(ty, identities)| (ty.as_str(), identities.clone()))
+        .collect();
     for (ty, identity) in unheld.chain(unheld_on_types) {
         by_type.entry(ty).or_default().push(identity);
     }
@@ -7580,6 +7587,46 @@ mod tests {
         assert_eq!(said(&domain.description).as_deref(), Some("the domain"));
         assert_eq!(domain.checks.len(), 1);
         assert_eq!(domain.checks["d_ck"].raw(), "the domain's check");
+    }
+
+    /// The comments the pull holds none of are one notice per object type, whichever way they
+    /// came to be named: a kind the model has no declaration of, and an enum it cannot hold
+    /// (#2729). Negatives: either alone is a notice with its own count, and a type of
+    /// another kind keeps its own line.
+    #[test]
+    fn comments_left_out_of_a_type_are_named_in_one_notice() {
+        let omitted = |name: &str| RawTypeComment {
+            type_schema: "app".into(),
+            type_name: name.into(),
+            constraint: None,
+            object_type: "type".into(),
+            identity: format!("app.{name}"),
+        };
+        let composite = |ty: &str| -> BTreeMap<String, Vec<String>> {
+            [(ty.to_owned(), vec!["app.comp".to_owned()])].into()
+        };
+        let notices = |raw: RawCatalog| assemble(&raw).catalog_notices;
+        let both = notices(RawCatalog {
+            unheld_comments: composite("type"),
+            type_comments: vec![omitted("_legacy")],
+            ..RawCatalog::default()
+        });
+        assert_eq!(both.len(), 1, "{both:?}");
+        assert!(
+            both[0].starts_with("2 comment(s) on type: `app._legacy`, `app.comp`"),
+            "{both:?}"
+        );
+        let one = notices(RawCatalog {
+            unheld_comments: composite("type"),
+            ..RawCatalog::default()
+        });
+        assert!(one[0].starts_with("1 comment(s) on type:"), "{one:?}");
+        let other = notices(RawCatalog {
+            unheld_comments: composite("index"),
+            type_comments: vec![omitted("_legacy")],
+            ..RawCatalog::default()
+        });
+        assert_eq!(other.len(), 2, "{other:?}");
     }
 
     /// A partition's own default that uses a sequence names the sequence, as
