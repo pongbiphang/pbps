@@ -452,8 +452,15 @@ mod lifetime_tests {
     use pbps_model::plan_names::PlanNames;
     use pbps_model::{Column, Generated, PlannedChange, Schema, Table, TableName, Uid};
 
-    #[test]
-    fn the_generated_placeholder_leaves_final_to_set_expression() {
+    /// The facts of a complete-table creation whose generated `g` takes
+    /// `text` through the placeholder recipe, and the order's violations.
+    fn placeholder_facts(
+        text: &str,
+    ) -> (
+        Vec<pbps_model::operation::Effects>,
+        pbps_model::operation::ObjectKey,
+        usize,
+    ) {
         let name: TableName = "app.t".parse().unwrap();
         let uid: Uid = "t_aaaaaa".parse().unwrap();
         let generated: Uid = "c_aaaaab".parse().unwrap();
@@ -464,7 +471,7 @@ mod lifetime_tests {
             "g".into(),
             Column {
                 value_source: ValueSource::Generated(Generated {
-                    expression: "a + 1".into(),
+                    expression: text.into(),
                     stored: true,
                 }),
                 ..input
@@ -488,7 +495,7 @@ mod lifetime_tests {
             .unwrap()
             .unwrap();
         assert!(
-            matches!(parts.as_slice(), [Change::Table(TableChange::CreateTable { .. }), Change::Column(ColumnChange::AlterColumnExpression { from, to, .. })] if from != to && to == "a + 1")
+            matches!(parts.as_slice(), [Change::Table(TableChange::CreateTable { .. }), Change::Column(ColumnChange::AlterColumnExpression { from, to, .. })] if to == text)
         );
         let steps: Vec<_> = parts.into_iter().map(PlannedChange::new).collect();
         let ops = Operations::of_plan(&steps, ModuleEdits::Rebuilt);
@@ -513,7 +520,16 @@ mod lifetime_tests {
                 effects(op, &owners, before, after).unwrap().merged(engine)
             })
             .collect();
-        let expression = expression_key(&generated);
+        let baseline = pbps_diff::order::Baseline::of(before, &owners).unwrap();
+        let violations =
+            pbps_diff::order::verify(ops.as_slice(), &facts, &baseline, &Default::default());
+        (facts, expression_key(&generated), violations.len())
+    }
+
+    #[test]
+    fn the_generated_placeholder_leaves_final_to_set_expression() {
+        let (facts, expression, violations) = placeholder_facts("a + 1");
+        assert_eq!(violations, 0);
         let starts_final = |fact: &Lifetime| matches!(fact, Lifetime::Starts(v) if v.object == expression && v.incarnation == Incarnation::Final);
         assert!(!facts[0].lifetimes.iter().any(starts_final));
         assert!(
@@ -535,10 +551,21 @@ mod lifetime_tests {
                 .iter()
                 .any(|fact| matches!(fact, Lifetime::Binds(b) if b.consumer.object == expression))
         );
-        let baseline = pbps_diff::order::Baseline::of(before, &owners).unwrap();
-        let violations =
-            pbps_diff::order::verify(ops.as_slice(), &facts, &baseline, &Default::default());
-        assert!(violations.is_empty(), "{violations:?}");
+    }
+
+    #[test]
+    fn a_declared_text_equal_to_the_placeholder_starts_its_definition_at_most_once() {
+        // The recipe restates the declared text at `SET EXPRESSION` even
+        // when it equals the placeholder. Started at `CREATE TABLE` too, the
+        // definition would start twice and the split plan be refused.
+        let (facts, expression, violations) = placeholder_facts("NULL::integer");
+        assert_eq!(violations, 0);
+        let starts = facts
+            .iter()
+            .flat_map(|fx| &fx.lifetimes)
+            .filter(|fact| matches!(fact, Lifetime::Starts(v) if v.object == expression))
+            .count();
+        assert!(starts <= 1, "{facts:?}");
     }
 
     /// The facts and the opening read for one step that changes `app.t.g`
@@ -702,5 +729,175 @@ mod lifetime_tests {
             "{facts:?}"
         );
         assert!(opening.contains_key(&definition), "{opening:?}");
+    }
+
+    /// The facts of each step and the opening read for a plan over `app.t`.
+    /// Each side lists its columns as (uid, name, type, generated text).
+    fn plan_facts(
+        before: &[(&str, &str, &str, Option<&str>)],
+        after: &[(&str, &str, &str, Option<&str>)],
+        changes: Vec<Change>,
+    ) -> (Vec<Vec<Lifetime>>, pbps_model::operation::OpeningBindings) {
+        let name: TableName = "app.t".parse().unwrap();
+        let side = |columns: &[(&str, &str, &str, Option<&str>)]| {
+            let mut table = Table::default();
+            let mut ids = IdsFile::default();
+            ids.tables.insert("t_aaaaaa".parse().unwrap(), name.clone());
+            for (uid, column, ty, text) in columns {
+                let mut value = Column::new(ty.parse().unwrap());
+                if let Some(text) = text {
+                    value.value_source = ValueSource::Generated(Generated {
+                        expression: (*text).into(),
+                        stored: true,
+                    });
+                }
+                table.columns.insert((*column).into(), value);
+                ids.columns
+                    .insert(uid.parse().unwrap(), name.column(*column));
+            }
+            let mut schema = Schema::default();
+            schema.tables.insert(name.clone(), table);
+            (schema, ids)
+        };
+        let (old, old_ids) = side(before);
+        let (new, new_ids) = side(after);
+        let steps: Vec<_> = changes.into_iter().map(PlannedChange::new).collect();
+        let ops = Operations::of_plan(&steps, ModuleEdits::Rebuilt);
+        let before = Snapshot {
+            schema: &old,
+            ids: &old_ids,
+        };
+        let after = Snapshot {
+            schema: &new,
+            ids: &new_ids,
+        };
+        let owners = PlanOwners::new(
+            PlanNames::of(&steps, &new_ids).unwrap(),
+            before.ids,
+            after.ids,
+        );
+        let pg = crate::Postgres::new();
+        let facts = ops
+            .iter()
+            .map(|op| {
+                pg.engine_effects(op, &owners, before, after, None, &Default::default())
+                    .unwrap()
+                    .lifetimes
+            })
+            .collect();
+        let opening = pg
+            .opening_bindings(ops.as_slice(), before, &owners, None)
+            .unwrap();
+        (facts, opening)
+    }
+
+    fn opening_definition(uid: &str) -> pbps_model::operation::Version {
+        pbps_model::operation::Version {
+            object: expression_key(&uid.parse().unwrap()),
+            facet: pbps_model::operation::Facet::Definition,
+            incarnation: Incarnation::Base,
+        }
+    }
+
+    fn retype(uid: &str, column: &str, from: &str, to: &str) -> Change {
+        Change::Column(ColumnChange::AlterColumnType {
+            uid: uid.parse().unwrap(),
+            column: "app.t".parse::<TableName>().unwrap().column(column),
+            from: from.parse().unwrap(),
+            to: to.parse().unwrap(),
+            from_nullable: true,
+            to_nullable: true,
+            from_collation: None,
+            to_collation: None,
+            through_external_partitions: false,
+            using: None,
+        })
+    }
+
+    #[test]
+    fn both_sides_read_a_renamed_input_of_a_new_expression_by_its_final_name() {
+        // `g` moves from `a` to `x + 1`, where `x` is `b` renamed and
+        // retyped, and `a` goes. The new expression reads a retyped column,
+        // so the producer leaves `g` to the existing reader on both sides.
+        // Read by its opening names, `x` resolves to nothing, and the opening
+        // side would keep `g -> a` while the step stated no release, so the
+        // drop of `a` would wait on a binding nothing ends.
+        let t: TableName = "app.t".parse().unwrap();
+        let (facts, opening) = plan_facts(
+            &[
+                ("c_aaaaaa", "a", "integer", None),
+                ("c_aaaaac", "b", "integer", None),
+                ("c_aaaaab", "g", "integer", Some("a")),
+            ],
+            &[
+                ("c_aaaaac", "x", "bigint", None),
+                ("c_aaaaab", "g", "integer", Some("x + 1")),
+            ],
+            vec![
+                Change::Column(ColumnChange::RenameColumn {
+                    uid: "c_aaaaac".parse().unwrap(),
+                    table: t.clone(),
+                    from: "b".into(),
+                    to: "x".into(),
+                    table_was: None,
+                }),
+                retype("c_aaaaac", "x", "integer", "bigint"),
+                Change::Column(ColumnChange::AlterColumnExpression {
+                    uid: "c_aaaaab".parse().unwrap(),
+                    column: t.column("g"),
+                    from: "a".into(),
+                    to: "x + 1".into(),
+                }),
+                Change::Column(ColumnChange::DropColumn {
+                    uid: "c_aaaaaa".parse().unwrap(),
+                    column: t.column("a"),
+                }),
+            ],
+        );
+        assert!(
+            !opening.contains_key(&opening_definition("c_aaaaab")),
+            "{opening:?}"
+        );
+        assert!(facts[2].is_empty(), "{:?}", facts[2]);
+    }
+
+    #[test]
+    fn a_kept_expression_whose_input_the_plan_retypes_is_left_to_the_existing_reader() {
+        // `g` keeps `a + 1` while `a` is retyped. PostgreSQL refuses that
+        // retype and DEC-1391.1 refuses the plan by name at `plan --db`; an
+        // opening read of `g -> a` would refuse it offline as held instead.
+        let (_, opening) = plan_facts(
+            &[
+                ("c_aaaaaa", "a", "integer", None),
+                ("c_aaaaab", "g", "integer", Some("a + 1")),
+            ],
+            &[
+                ("c_aaaaaa", "a", "bigint", None),
+                ("c_aaaaab", "g", "integer", Some("a + 1")),
+            ],
+            vec![retype("c_aaaaaa", "a", "integer", "bigint")],
+        );
+        assert!(
+            !opening.contains_key(&opening_definition("c_aaaaab")),
+            "{opening:?}"
+        );
+        // Negative: a retype of a column `g` does not read keeps its read.
+        let (_, opening) = plan_facts(
+            &[
+                ("c_aaaaaa", "a", "integer", None),
+                ("c_aaaaac", "b", "integer", None),
+                ("c_aaaaab", "g", "integer", Some("a + 1")),
+            ],
+            &[
+                ("c_aaaaaa", "a", "integer", None),
+                ("c_aaaaac", "b", "bigint", None),
+                ("c_aaaaab", "g", "integer", Some("a + 1")),
+            ],
+            vec![retype("c_aaaaac", "b", "integer", "bigint")],
+        );
+        assert!(
+            opening.contains_key(&opening_definition("c_aaaaab")),
+            "{opening:?}"
+        );
     }
 }
