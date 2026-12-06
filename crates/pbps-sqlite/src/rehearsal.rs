@@ -24,9 +24,13 @@
 //! gone, a default calling a function that does not exist, a trigger that names
 //! what is gone, a foreign key to a column that is no key. SQLite accepts them when they are declared and refuses
 //! them when they are used, so a plan that leaves one behind runs every statement
-//! and ends with a database that fails later. Asked before the plan and again
-//! after it on the copy, so only what the plan broke is the plan's.
+//! and ends with a database that fails later. A trigger `UPDATE OF` a column
+//! that is gone is accepted too and never fails: it stops firing for it. Asked
+//! before the plan and again after it on the copy, so only what the plan broke
+//! is the plan's.
 
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use pbps_db::DbError;
@@ -34,9 +38,9 @@ use pbps_db::sqlite::{Connection, Record};
 use pbps_model::escape::Escaped;
 use pbps_model::{Change, ChangeSet, ColumnChange, TableChange};
 
-use crate::lexis;
 use crate::pragma::{self, foreign_key_list, table_list, table_xinfo};
 use crate::state::{BUSY_WAIT, waiting};
+use crate::{catalog, ident};
 
 /// The most a copy may take, in bytes: 512 MiB. A larger database is refused, and
 /// the rehearsal is turned off by the operator, never skipped by the tool.
@@ -140,7 +144,7 @@ struct Unresolved {
 }
 
 /// One part of what a finding is about.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum About {
     /// A table or a view.
     Table(String),
@@ -148,6 +152,8 @@ enum About {
     Column(String, String),
     /// Which write of a trigger's owner.
     Write(&'static str),
+    /// A trigger, by its name, which is one namespace for the database.
+    Trigger(String),
 }
 
 /// The names a plan changes, so that what failed before it under one name is
@@ -194,6 +200,8 @@ impl Renamed {
 
     /// `about`, a part of a finding from before the plan, under the plan's names.
     fn after(&self, about: &About) -> About {
+        #[cfg(test)]
+        RENAMED_PARTS.with(|count| count.set(count.get() + 1));
         match about {
             About::Table(table) => About::Table(self.table(table)),
             About::Column(table, column) => {
@@ -208,21 +216,83 @@ impl Renamed {
                 About::Column(table, column)
             }
             About::Write(kind) => About::Write(kind),
+            About::Trigger(name) => About::Trigger(name.clone()),
         }
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often this thread named a part of an earlier finding after a plan.
+    static RENAMED_PARTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many parts it handed to lookups among the unknowns.
+    static FRONT_PARTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many stored trigger heads this thread tokenized.
+    static STORED_HEADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl About {
-    fn same(&self, other: &About) -> bool {
-        match (self, other) {
-            (About::Table(a), About::Table(b)) => a.eq_ignore_ascii_case(b),
-            (About::Column(a, x), About::Column(b, y)) => {
-                a.eq_ignore_ascii_case(b) && x.eq_ignore_ascii_case(y)
+    /// This part as a key: names without ASCII case, as SQLite compares them.
+    fn folded(mut self) -> Self {
+        match &mut self {
+            About::Table(name) | About::Trigger(name) => name.make_ascii_lowercase(),
+            About::Column(table, column) => {
+                table.make_ascii_lowercase();
+                column.make_ascii_lowercase();
             }
-            (About::Write(a), About::Write(b)) => a == b,
-            _ => false,
+            About::Write(_) => {}
+        }
+        self
+    }
+}
+
+/// A finding's kind and what it is about.
+type Key = (&'static str, Vec<About>);
+
+/// The unknowns from before a plan, by kind and then by how many parts each is
+/// about: only fronts of those lengths are looked up. A foreign key's finding is
+/// about every column on both sides, and looking up each of its fronts grew with
+/// the square of the key's width.
+type Unknowns = BTreeMap<&'static str, BTreeMap<usize, BTreeSet<Vec<About>>>>;
+
+/// The findings from before a plan, under the names the plan gave: the first
+/// answer about each key, and apart from those the unknowns. Looked up and never
+/// searched: one trigger's list makes a finding for each missing name, so a
+/// search of them all for each later finding grew with the square of the list.
+fn keyed<'a>(before: &'a Resolution, renamed: &Renamed) -> (BTreeMap<Key, &'a Detail>, Unknowns) {
+    let (mut answers, mut unknowns) = (BTreeMap::new(), Unknowns::new());
+    for item in &before.0 {
+        let about = item.about.iter().map(|part| renamed.after(part).folded());
+        let about: Vec<About> = about.collect();
+        if item.detail == Detail::Unknown {
+            let of_kind = unknowns.entry(item.what).or_default();
+            of_kind.entry(about.len()).or_default().insert(about);
+        } else {
+            answers.entry((item.what, about)).or_insert(&item.detail);
         }
     }
+    (answers, unknowns)
+}
+
+fn key_of(item: &Unresolved) -> Key {
+    let about = item.about.iter().cloned().map(About::folded);
+    (item.what, about.collect())
+}
+
+/// Whether `item`'s question could not be put before the plan: an unknown of the
+/// same kind about the same things, or about the first of them (every key of a
+/// table at once).
+fn unknown(unknowns: &Unknowns, item: &Unresolved) -> bool {
+    unknowns.get(item.what).is_some_and(|of_kind| {
+        let (_, about) = key_of(item);
+        of_kind.iter().any(|(&length, known)| {
+            about.get(..length).is_some_and(|front| {
+                #[cfg(test)]
+                FRONT_PARTS.with(|count| count.set(count.get() + length));
+                known.contains(front)
+            })
+        })
+    })
 }
 
 /// What does not resolve in a database now. Compare two with [`Resolution::new_since`].
@@ -230,8 +300,9 @@ impl About {
 pub struct Resolution(Vec<Unresolved>);
 
 /// Selects from every view, evaluates every column default, compiles a write to
-/// everything that has a trigger and checks each table's foreign keys, on
-/// `scratch`. Nothing is written. An engine refusal is a finding, not an
+/// everything that has a trigger, reads each trigger's `UPDATE OF` list against
+/// the columns it is over and checks each table's foreign keys, on `scratch`.
+/// Nothing is written. An engine refusal is a finding, not an
 /// error: it is the thing being asked.
 ///
 /// What there is to ask of is read with the catalog's pragmas as statements
@@ -241,7 +312,10 @@ pub struct Resolution(Vec<Unresolved>);
 pub fn resolution(scratch: &Connection) -> Result<Resolution, DbError> {
     let mut found = Vec::new();
     let mut broken_views: Vec<String> = Vec::new();
-    for name in &listed(scratch, "view")? {
+    // Read once: the pragma walks the whole schema, asked for one name too (the
+    // bundled library), and nothing here changes what it answers.
+    let tables = pragma::by_name(pragma::tables(scratch)?, table_list::NAME)?;
+    for name in &listed(&tables, "view")? {
         let sql = format!("SELECT * FROM main.{} LIMIT 0", quote(name));
         if let Err(error) = scratch.query(&sql, &[]) {
             found.push(failed(
@@ -255,7 +329,7 @@ pub fn resolution(scratch: &Connection) -> Result<Resolution, DbError> {
     }
     // A virtual table's columns are not asked of (its module may be missing), nor
     // a shadow table's; a generated column has no default.
-    for table in &listed(scratch, "table")? {
+    for table in &listed(&tables, "table")? {
         for column in &visible_columns(scratch, table)? {
             let name = column.text(table_xinfo::NAME)?;
             let Some(default) = column.optional_text(table_xinfo::DEFAULT)? else {
@@ -273,11 +347,14 @@ pub fn resolution(scratch: &Connection) -> Result<Resolution, DbError> {
             }
         }
     }
-    triggers(scratch, &broken_views, &mut found)?;
+    // Read and tokenized once, for every check that asks of a trigger's head.
+    let stored = stored_triggers(scratch)?;
+    triggers(scratch, &stored, &broken_views, &mut found)?;
+    watched(scratch, &stored, &tables, &broken_views, &mut found)?;
     // Asked table by table: a key the engine cannot check (a parent column that
     // is no key) fails the whole pragma, and one answer for the database would
     // hide a second such table behind the first.
-    for table in &listed(scratch, "table")? {
+    for table in &listed(&tables, "table")? {
         let keys = pragma::foreign_keys(scratch, table)?;
         if keys.is_empty() {
             continue;
@@ -366,20 +443,30 @@ pub fn resolution(scratch: &Connection) -> Result<Resolution, DbError> {
 /// broken view fails, and that view is a finding already.
 fn triggers(
     scratch: &Connection,
+    stored: &[Stored],
     broken_views: &[String],
     found: &mut Vec<Unresolved>,
 ) -> Result<(), DbError> {
-    let owners = scratch.query(
-        "SELECT DISTINCT tbl_name FROM sqlite_schema WHERE type = 'trigger' ORDER BY tbl_name",
-        &[],
-    )?;
-    for owner in &owners {
-        let owner = owner.text(0)?;
+    // Each owner once, in the order the engine sorts names.
+    let owners: BTreeSet<&str> = stored
+        .iter()
+        .map(|trigger| trigger.owner.as_str())
+        .collect();
+    for owner in owners {
         // A view takes a write only of a kind it has an `INSTEAD OF` trigger for
         // (measured: the others are refused as writes to a view, with no trigger
         // at fault), so only those are asked of it. A table takes every kind.
-        let asked = view_writes(scratch, owner)?;
-        let asks = |kind: &str| asked.as_ref().is_none_or(|kinds| kinds.contains(kind));
+        let asked = view_writes(scratch, stored, owner)?;
+        let asks = |kind: &str| asked.as_ref().is_none_or(|view| view.kinds.contains(kind));
+        // A trigger whose head is not read may fire for any other write: those
+        // are unknown, neither asked on a guess nor passed as clean.
+        if asked.as_ref().is_some_and(|view| view.unread) {
+            for kind in ["insert", "delete", "update"] {
+                if !asks(kind) {
+                    found.push(unasked(owner, kind));
+                }
+            }
+        }
         let mut writes = Vec::new();
         for kind in ["insert", "delete"] {
             if asks(kind) {
@@ -392,12 +479,7 @@ fn triggers(
             .iter()
             .any(|view| view.eq_ignore_ascii_case(owner));
         if asks("update") && broken {
-            found.push(Unresolved {
-                what: "trigger",
-                name: format!("{owner} (update)"),
-                about: vec![About::Table(owner.to_owned()), About::Write("update")],
-                detail: Detail::Unknown,
-            });
+            found.push(unasked(owner, "update"));
         }
         if asks("update") && !broken {
             writes.extend(write(scratch, owner, "update")?.map(|sql| ("update", sql)));
@@ -414,6 +496,112 @@ fn triggers(
         }
     }
     Ok(())
+}
+
+/// A name in a trigger's `UPDATE OF` list that what the trigger is on does not
+/// have. SQLite takes such a trigger and never fires it for that name, so no
+/// compile of a write says it (#3017). `validate` refuses one of a declared
+/// trigger on a table (#3158); a view's columns are not in the model, and are
+/// read here.
+///
+/// Neither a head that cannot be read nor a view whose columns cannot be is a
+/// trigger with no list: both are [`Detail::Unknown`]. An unread head is unknown
+/// for the whole trigger. Of an unresolved view the head is read, and each name
+/// it lists is unknown, so that a name a plan adds is still the plan's.
+fn watched(
+    scratch: &Connection,
+    stored: &[Stored],
+    tables: &[Record],
+    broken_views: &[String],
+    found: &mut Vec<Unresolved>,
+) -> Result<(), DbError> {
+    let broken: BTreeSet<_> = broken_views.iter().map(|view| ident::fold(view)).collect();
+    let mut without_rowid = BTreeSet::new();
+    for row in tables {
+        if row.integer(table_list::WITHOUT_ROWID)? != 0 {
+            without_rowid.insert(ident::fold(row.text(table_list::NAME)?).into_owned());
+        }
+    }
+    // One reading of each table or view for all the triggers on it, however
+    // each spells it.
+    let mut owners: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for trigger in stored {
+        let (name, owner) = (trigger.name.as_str(), trigger.owner.as_str());
+        let about = vec![
+            About::Table(owner.to_owned()),
+            About::Trigger(name.to_owned()),
+        ];
+        let said = |about: Vec<About>, detail| Unresolved {
+            what: "update list of trigger",
+            name: name.to_owned(),
+            about,
+            detail,
+        };
+        let of_column = |column: &str| {
+            let mut about = about.clone();
+            about.push(About::Column(owner.to_owned(), column.to_owned()));
+            about
+        };
+        let Some(head) = &trigger.head else {
+            found.push(said(about, Detail::Unknown));
+            continue;
+        };
+        // The engine keeps a list as it was written and compares its names
+        // without case, so a name listed in two cases is one name, and the
+        // first spelling stands for it.
+        let mut seen = BTreeSet::new();
+        let update_of: Vec<&String> = head
+            .update_of
+            .iter()
+            .filter(|column| seen.insert(ident::fold(column).into_owned()))
+            .collect();
+        if update_of.is_empty() {
+            continue;
+        }
+        if broken.contains(&ident::fold(owner)) {
+            for column in update_of {
+                found.push(said(of_column(column), Detail::Unknown));
+            }
+            continue;
+        }
+        let listable = match owners.entry(ident::fold(owner).into_owned()) {
+            Entry::Occupied(read) => read.into_mut(),
+            Entry::Vacant(new) => {
+                let rowid = !without_rowid.contains(new.key());
+                new.insert(listable(scratch, owner, rowid)?)
+            }
+        };
+        for column in update_of {
+            if listable.contains(ident::fold(column).as_ref()) {
+                continue;
+            }
+            let why = format!(
+                "it is `UPDATE OF {column}` and `{owner}` has no such column, so SQLite \
+                 never fires it for that name"
+            );
+            found.push(said(of_column(column), Detail::Failed(why)));
+        }
+    }
+    Ok(())
+}
+
+/// Every name a trigger on `owner` can list and fire for, folded: its columns,
+/// and the three names of the rowid. **A rowid name is not a missing column**:
+/// `UPDATE OF` fires for it where no column takes it, on a view too, whose rowid
+/// can be written and not read (measured). A `WITHOUT ROWID` table has none,
+/// which is where `rowid` is false.
+///
+/// That the update of [`write`] sets the columns only, and so never compiles a
+/// trigger `OF` a rowid name, is another matter (#3347).
+fn listable(scratch: &Connection, owner: &str, rowid: bool) -> Result<BTreeSet<String>, DbError> {
+    let mut names = BTreeSet::new();
+    for column in &pragma::columns(scratch, owner)? {
+        names.insert(ident::fold(column.text(table_xinfo::NAME)?).into_owned());
+    }
+    if rowid {
+        names.extend(["rowid", "_rowid_", "oid"].map(str::to_owned));
+    }
+    Ok(names)
 }
 
 /// One write of `kind` (`insert`, `delete` or `update`) to the table or view
@@ -443,12 +631,30 @@ pub(crate) fn write(
     })
 }
 
-/// The kinds of write the view `owner` has a trigger for, or `None` when
+/// A trigger's write that was not asked: no finding, and not clean either.
+fn unasked(owner: &str, kind: &'static str) -> Unresolved {
+    Unresolved {
+        what: "trigger",
+        name: format!("{owner} ({kind})"),
+        about: vec![About::Table(owner.to_owned()), About::Write(kind)],
+        detail: Detail::Unknown,
+    }
+}
+
+/// What the triggers of one view are fired by.
+struct ViewWrites {
+    kinds: BTreeSet<&'static str>,
+    /// Whether one of them has a head that is not read.
+    unread: bool,
+}
+
+/// The writes the view `owner` has a trigger for, or `None` when
 /// `owner` is a table (which takes every kind).
 fn view_writes(
     scratch: &Connection,
+    stored: &[Stored],
     owner: &str,
-) -> Result<Option<std::collections::BTreeSet<&'static str>>, DbError> {
+) -> Result<Option<ViewWrites>, DbError> {
     let name = [pbps_db::sqlite::Value::Text(owner.to_owned())];
     let views = scratch.query(
         "SELECT 1 FROM sqlite_schema WHERE type = 'view' AND name = ?1 COLLATE NOCASE",
@@ -457,45 +663,60 @@ fn view_writes(
     if views.is_empty() {
         return Ok(None);
     }
-    let triggers = scratch.query(
-        "SELECT sql FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = ?1 COLLATE NOCASE",
-        &name,
-    )?;
-    let mut kinds = std::collections::BTreeSet::new();
-    for trigger in &triggers {
-        match trigger_event(trigger.text(0)?) {
-            Some(kind) => {
-                kinds.insert(kind);
+    let mut view = ViewWrites {
+        kinds: BTreeSet::new(),
+        unread: false,
+    };
+    for trigger in stored
+        .iter()
+        .filter(|trigger| trigger.owner.eq_ignore_ascii_case(owner))
+    {
+        match &trigger.head {
+            Some(head) => {
+                view.kinds.insert(head.event);
             }
-            // A definition this cannot read: every kind is asked, as of a table,
-            // and none is skipped on a guess.
-            None => return Ok(None),
+            None => view.unread = true,
         }
     }
-    Ok(Some(kinds))
+    Ok(Some(view))
 }
 
-/// The event of a `CREATE TRIGGER` definition: the first of `DELETE`, `INSERT`
-/// and `UPDATE` as a bare word in its code. The three are reserved, so none can
-/// be the trigger's unquoted name, and a quoted name or a comment is not code.
-pub(crate) fn trigger_event(definition: &str) -> Option<&'static str> {
-    for piece in lexis::pieces(definition) {
-        let lexis::Piece::Code(code) = piece else {
-            continue;
-        };
-        for word in code.split(|c| !crate::ident::identifier_continues(c)) {
-            for (event, kind) in [
-                ("DELETE", "delete"),
-                ("INSERT", "insert"),
-                ("UPDATE", "update"),
-            ] {
-                if word.eq_ignore_ascii_case(event) {
-                    return Some(kind);
-                }
-            }
-        }
+/// A trigger as `sqlite_schema` stores it, with its head read once: the tokenizer
+/// walks the whole statement, body included, so each check of a resolution that
+/// asks of a head is handed this one and does not read it again.
+struct Stored {
+    name: String,
+    owner: String,
+    /// `None` where the head is not read.
+    head: Option<catalog::text::TriggerHead>,
+}
+
+/// Every trigger of the database, by name.
+fn stored_triggers(scratch: &Connection) -> Result<Vec<Stored>, DbError> {
+    let rows = scratch.query(
+        "SELECT name, tbl_name, sql FROM sqlite_schema WHERE type = 'trigger' ORDER BY name",
+        &[],
+    )?;
+    let mut stored = Vec::new();
+    for row in &rows {
+        let name = row.text(0)?;
+        stored.push(Stored {
+            name: name.to_owned(),
+            owner: row.text(1)?.to_owned(),
+            head: stored_head(name, row.optional_text(2)?),
+        });
     }
-    None
+    Ok(stored)
+}
+
+/// The head of a trigger as `sqlite_schema` stores it, read by the tokenizer the
+/// catalog is read with, in one pass over the stored statement. No second scan
+/// of the text: one would differ from it on where a word starts, and take a word
+/// of the body for the event.
+fn stored_head(name: &str, sql: Option<&str>) -> Option<catalog::text::TriggerHead> {
+    #[cfg(test)]
+    STORED_HEADS.with(|count| count.set(count.get() + 1));
+    sql.and_then(|sql| catalog::text::stored_trigger_head(name, sql))
 }
 
 fn failed(what: &'static str, name: String, about: Vec<About>, error: &DbError) -> Unresolved {
@@ -507,10 +728,11 @@ fn failed(what: &'static str, name: String, about: Vec<About>, error: &DbError) 
     }
 }
 
-/// The names `main` lists under one kind (`table` or `view`), in name order.
-fn listed(scratch: &Connection, kind: &str) -> Result<Vec<String>, DbError> {
+/// The names `tables`, a [`pragma::tables`] reading, holds under one kind
+/// (`table` or `view`), in its order.
+fn listed(tables: &[Record], kind: &str) -> Result<Vec<String>, DbError> {
     let mut names = Vec::new();
-    for row in pragma::by_name(pragma::tables(scratch)?, table_list::NAME)? {
+    for row in tables {
         if row.text(table_list::KIND)? == kind {
             names.push(row.text(table_list::NAME)?.to_owned());
         }
@@ -548,23 +770,7 @@ impl Resolution {
     /// with.
     #[must_use]
     pub fn failing(&self) -> Vec<String> {
-        self.0
-            .iter()
-            .filter_map(|item| match &item.detail {
-                Detail::Failed(words) => Some(format!(
-                    "{} `{}` does not resolve: {}",
-                    item.what,
-                    Escaped(&item.name),
-                    Escaped(words)
-                )),
-                Detail::Rows(rows) => Some(format!(
-                    "{rows} row(s) have no parent in `{}`",
-                    Escaped(&item.name)
-                )),
-                // What stands in its way is a line of its own.
-                Detail::Unknown => None,
-            })
-            .collect()
+        self.0.iter().filter_map(failing_line).collect()
     }
 
     /// One line for each thing that fails now and could not be asked before the
@@ -572,29 +778,7 @@ impl Resolution {
     /// to be older than it either. A note beside [`Resolution::failing`].
     #[must_use]
     pub fn not_compared(&self, before: &Resolution, renamed: &Renamed) -> Vec<String> {
-        let now = Resolution(
-            self.0
-                .iter()
-                .filter(|item| before.unknown(item, renamed))
-                .cloned()
-                .collect(),
-        );
-        now.failing()
-    }
-
-    /// Whether `item`'s question could not be put when `self` was asked: an
-    /// unknown of the same kind about the same things, or about the first of
-    /// them (every key of a table at once).
-    fn unknown(&self, item: &Unresolved, renamed: &Renamed) -> bool {
-        self.0.iter().any(|b| {
-            b.detail == Detail::Unknown
-                && b.what == item.what
-                && b.about.len() <= item.about.len()
-                && b.about
-                    .iter()
-                    .zip(&item.about)
-                    .all(|(was, now)| renamed.after(was).same(now))
-        })
+        self.classified(before, renamed).0
     }
 
     /// One line for each thing that fails now and did not fail before: what the
@@ -615,22 +799,32 @@ impl Resolution {
     /// new rows without a parent in `p2` when the plan only renamed the table.
     #[must_use]
     pub fn new_since(&self, before: &Resolution, renamed: &Renamed) -> Vec<String> {
-        let mut lines = Vec::new();
+        self.classified(before, renamed).1
+    }
+
+    /// Each answer once, against `before`: what failed now and could not be
+    /// asked then ([`Resolution::not_compared`]), and what the plan broke
+    /// ([`Resolution::new_since`], whose words these are). One pass, so the
+    /// answers from before are keyed once however the verdict is asked.
+    fn classified(&self, before: &Resolution, renamed: &Renamed) -> (Vec<String>, Vec<String>) {
+        let (before, unknowns) = keyed(before, renamed);
+        let (mut not_compared, mut lines) = (Vec::new(), Vec::new());
         for item in &self.0 {
-            if item.detail == Detail::Unknown || before.unknown(item, renamed) {
+            if item.detail == Detail::Unknown {
                 continue;
             }
-            let earlier = before.0.iter().find(|b| {
-                b.what == item.what
-                    && b.about.len() == item.about.len()
-                    && b.about
-                        .iter()
-                        .zip(&item.about)
-                        .all(|(was, now)| renamed.after(was).same(now))
-            });
-            match (&item.detail, earlier.map(|b| &b.detail)) {
+            if unknown(&unknowns, item) {
+                not_compared.extend(failing_line(item));
+                continue;
+            }
+            match (&item.detail, before.get(&key_of(item)).copied()) {
                 (Detail::Failed(_), Some(Detail::Failed(_))) => {}
                 (Detail::Failed(now), _) => lines.push(match item.what {
+                    "update list of trigger" => format!(
+                        "the trigger `{}` does not fire for all it lists after the plan: {}",
+                        Escaped(&item.name),
+                        Escaped(now)
+                    ),
                     "view" => format!(
                         "the view `{}` cannot be selected from after the plan: {}",
                         Escaped(&item.name),
@@ -668,7 +862,25 @@ impl Resolution {
                 }
             }
         }
-        lines
+        (not_compared, lines)
+    }
+}
+
+/// How [`Resolution::failing`] words one answer; none for one that could not
+/// be asked, which is a line of its own where what stands in its way is said.
+fn failing_line(item: &Unresolved) -> Option<String> {
+    match &item.detail {
+        Detail::Failed(words) => Some(format!(
+            "{} `{}` does not resolve: {}",
+            item.what,
+            Escaped(&item.name),
+            Escaped(words)
+        )),
+        Detail::Rows(rows) => Some(format!(
+            "{rows} row(s) have no parent in `{}`",
+            Escaped(&item.name)
+        )),
+        Detail::Unknown => None,
     }
 }
 
@@ -703,11 +915,11 @@ pub fn compare(
     plan: &ChangeSet,
 ) -> Result<Compared, DbError> {
     let after = resolution(database)?;
-    let renamed = Renamed::of(plan);
+    let (not_compared, broken) = after.classified(before, &Renamed::of(plan));
     Ok(Compared {
         already: before.failing(),
-        not_compared: after.not_compared(before, &renamed),
-        broken: after.new_since(before, &renamed),
+        not_compared,
+        broken,
     })
 }
 

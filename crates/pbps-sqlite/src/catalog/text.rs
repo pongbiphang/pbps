@@ -296,6 +296,18 @@ impl std::fmt::Display for TriggerOn {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many bytes of text this thread handed to the tokenizer.
+    static LEXED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The bytes this thread has handed to the tokenizer: what a test measures the work by.
+#[cfg(test)]
+pub(crate) fn lexed_bytes() -> usize {
+    LEXED_BYTES.with(std::cell::Cell::get)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Class {
     Word,
@@ -320,6 +332,8 @@ struct Tok<'a> {
 /// reads, and neither is a `;`, which would start another statement, unless
 /// the caller says that `semicolons` belong to the statement (a trigger's body).
 fn lex(sql: &str, semicolons: bool) -> Result<Vec<Tok<'_>>, &'static str> {
+    #[cfg(test)]
+    LEXED_BYTES.with(|count| count.set(count.get() + sql.len()));
     let mut out = Vec::new();
     let mut at = 0;
     for piece in lexis::pieces(sql) {
@@ -365,7 +379,11 @@ fn lex_code<'a>(
     let mut i = 0;
     while i < chars.len() {
         let (start, c) = chars[i];
-        if lexis::is_space(c) {
+        // SQLite reads U+FEFF as white space where a token starts, and as a
+        // part of the name it stands in or ends (measured). So it is skipped
+        // here, where a token starts, and `lexis::is_space` does not take it:
+        // what asks that one does not know whether a token has started.
+        if lexis::is_space(c) || c == '\u{feff}' {
             i += 1;
             continue;
         }
@@ -1286,6 +1304,8 @@ pub(crate) enum Timing {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TriggerHead {
     pub timing: Timing,
+    /// The write that fires it: `insert`, `update` or `delete`.
+    pub event: &'static str,
     /// The columns of `UPDATE OF`, unquoted; empty without that clause.
     pub update_of: Vec<String>,
 }
@@ -1293,7 +1313,24 @@ pub(crate) struct TriggerHead {
 /// The head of a trigger's definition, up to its `ON`. `None` for a text that
 /// does not start that way, which the engine refuses too.
 pub(crate) fn trigger_head(definition: &str) -> Option<TriggerHead> {
-    let mut p = Parser::lexed("", definition, true).ok()?;
+    head(&mut Parser::lexed("", definition, true).ok()?)
+}
+
+/// What [`trigger`] and then [`trigger_head`] of its definition give, from one
+/// tokenizing of the statement as `sqlite_schema` stores it: the pair reads the
+/// statement, copies what follows the name and reads that again. `None` where
+/// the pair gives `None`.
+pub(crate) fn stored_trigger_head(object: &str, sql: &str) -> Option<TriggerHead> {
+    let mut p = Parser::lexed(object, sql, true).ok()?;
+    trigger_name(&mut p).ok()?;
+    let head = head(&mut p)?;
+    // A statement with no table after its `ON` is no trigger, as for `trigger`.
+    on_target(&mut p)?;
+    Some(head)
+}
+
+/// [`trigger_head`] from the parser's cursor.
+fn head(p: &mut Parser<'_>) -> Option<TriggerHead> {
     let timing = if p.eat_word("after") {
         Timing::After
     } else if p.eat_word("instead") {
@@ -1304,7 +1341,7 @@ pub(crate) fn trigger_head(definition: &str) -> Option<TriggerHead> {
         Timing::Before
     };
     let mut update_of = Vec::new();
-    if p.eat_word("update") {
+    let event = if p.eat_word("update") {
         if p.eat_word("of") {
             loop {
                 update_of.push(p.name("a column's name").ok()?);
@@ -1313,11 +1350,20 @@ pub(crate) fn trigger_head(definition: &str) -> Option<TriggerHead> {
                 }
             }
         }
-    } else if !(p.eat_word("insert") || p.eat_word("delete")) {
+        "update"
+    } else if p.eat_word("insert") {
+        "insert"
+    } else if p.eat_word("delete") {
+        "delete"
+    } else {
         return None;
-    }
+    };
     p.expect_word("on").ok()?;
-    Some(TriggerHead { timing, update_of })
+    Some(TriggerHead {
+        timing,
+        event,
+        update_of,
+    })
 }
 
 /// [`trigger_on`] from the parser's cursor.
@@ -1330,27 +1376,31 @@ fn on_clause(p: &mut Parser<'_>) -> Option<TriggerOn> {
             depth = depth.saturating_sub(1);
         } else if depth == 0 && Parser::word_is(Some(tok), "on") {
             p.at += 1;
-            let first = p.name("a table's name").ok()?;
-            return Some(if p.eat_punct('.') {
-                TriggerOn {
-                    schema: Some(first),
-                    table: p.name("a table's name").ok()?,
-                }
-            } else {
-                TriggerOn {
-                    schema: None,
-                    table: first,
-                }
-            });
+            return on_target(p);
         }
         p.at += 1;
     }
     None
 }
 
-/// The tokenizer's result for the text of a trigger.
-pub(crate) fn trigger(object: &str, sql: &str) -> Result<TriggerText, Unread> {
-    let mut p = Parser::lexed(object, sql, true)?;
+/// The table after an `ON`, with its schema when the text gives one.
+fn on_target(p: &mut Parser<'_>) -> Option<TriggerOn> {
+    let first = p.name("a table's name").ok()?;
+    Some(if p.eat_punct('.') {
+        TriggerOn {
+            schema: Some(first),
+            table: p.name("a table's name").ok()?,
+        }
+    } else {
+        TriggerOn {
+            schema: None,
+            table: first,
+        }
+    })
+}
+
+/// `CREATE TRIGGER name` of a stored statement, and the name.
+fn trigger_name(p: &mut Parser<'_>) -> Result<String, Unread> {
     p.expect_word("create")?;
     if p.at_word("temp") || p.at_word("temporary") {
         return Err(p.fail("a temporary trigger, which is not in the file"));
@@ -1360,6 +1410,13 @@ pub(crate) fn trigger(object: &str, sql: &str) -> Result<TriggerText, Unread> {
     if p.at_punct('.') {
         return Err(p.fail("a schema-qualified name"));
     }
+    Ok(name)
+}
+
+/// The tokenizer's result for the text of a trigger.
+pub(crate) fn trigger(object: &str, sql: &str) -> Result<TriggerText, Unread> {
+    let mut p = Parser::lexed(object, sql, true)?;
+    let name = trigger_name(&mut p)?;
     // Everything the engine stored after the name, comments included
     // (measured), with only the white space at the two ends removed.
     let from = p.toks.get(p.at - 1).map_or(0, |t| t.end);

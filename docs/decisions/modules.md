@@ -2872,3 +2872,21 @@ Rejected:
 - A per-table slot with undeclared occupants. It never contests a claim on another table.
 
 Pinned by `a_trigger_name_an_unmanaged_trigger_holds_is_refused_whatever_its_case_or_table`, `a_table_may_take_an_unmanaged_triggers_name`, `an_edit_of_a_managed_trigger_does_not_collide_with_its_own_row`, `a_managed_trigger_name_moves_between_tables_views_and_cases`, `a_trigger_on_a_view_takes_a_name_only_where_trigger_names_are_database_wide`, `a_trigger_on_a_view_a_table_replaces_is_released_and_claimed_by_its_name`, `a_trigger_made_on_a_view_that_replaced_a_table_claims_its_name`, `a_trigger_name_is_made_again_while_a_table_replaces_its_view` (the names check) and `a_plan_that_swaps_a_view_for_a_table_releases_its_triggers_name` (the CLI plan) and `a_trigger_name_nobody_declares_but_the_file_holds_is_refused_before_a_plan_is_written`.
+
+<a id="dec-3093-10"></a>
+
+**DEC-3093.10. A trigger `UPDATE OF` a name that what it is on does not have is a finding of the rehearsal (#3093, #3017).** SQLite keeps such a trigger, creates it without a word and never fires it for that name, so no compile of a write says it. `validate` refuses one of a declared trigger on a table (DEC-3093.7) but has no view's columns: a view edit that renamed a listed column applied, and the next update of the view failed.
+
+- The resolution reads the list of each stored trigger with the parsers the reader and `validate` use, and asks the columns of its table or view. `rowid`, `_rowid_` and `oid` count as there on a table and on a view, and absent on a `WITHOUT ROWID` table unless a column takes the name. A view's rowid cannot be read (`SELECT rowid FROM v` fails) and can be written: `UPDATE v SET rowid = 1` fires `INSTEAD OF UPDATE OF rowid` (measured).
+- The rehearsal's update sets the columns only, so the body of a trigger `UPDATE OF` a rowid name is still not compiled, and a view whose only update trigger lists one is still answered `cannot modify`. [#3347](https://github.com/pongbiphang/pbps/issues/3347) holds that with the comparison key it needs: one finding for a write hides, behind a trigger broken before the plan, another the plan breaks.
+- A name listed in two cases is one name: the engine keeps the list as written and compares without case, so it is one finding, under the spelling first written. Each stored trigger is read once for all the checks of a resolution, and a plan's verdict classifies each answer once.
+- As every finding of the resolution, only one new after the plan refuses it, under the names the plan renames. One that was there before is a note. A finding is known by its trigger, so one that was inert excuses no other.
+- `trigger:` stays `partly held` on SQLite in the support table: the bodies of triggers `UPDATE OF` a rowid name are not rehearsed (#3017, #3347). The names undeclared triggers hold, the other gap that row named, are [DEC-3093.8](#dec-3093-8)'s.
+- A head that cannot be read makes the trigger's list unknown, whole. A view that does not resolve makes unknown each name its triggers' lists hold, and no other: a name a plan adds while it mends the view is new. What is unknown is neither clean nor new once it can be read.
+- The limit: with `--no-rehearse`, and in a plan made offline, no view's list is read this way. What DEC-3171.1 refuses of a kept trigger stands.
+
+Rejected:
+
+- Holding the check to views. The one loop answers for a table too, and a table trigger nobody declares is not `validate`'s.
+
+Pinned by `a_view_trigger_left_watching_a_column_the_view_lost_is_a_finding`, `a_rowid_name_watched_on_a_without_rowid_table_is_a_finding`, `a_watched_name_that_is_there_and_a_trigger_with_no_list_are_not_findings`, `a_name_of_the_rowid_in_a_list_is_not_a_missing_column`, `a_trigger_inert_before_the_plan_is_not_charged_to_it`, `the_list_of_a_trigger_on_a_broken_view_is_not_read_as_clean`, `only_the_names_listed_while_the_view_was_broken_are_unknown`, `the_resolution_reports_a_trigger_made_again_with_a_stale_name`, `a_name_listed_in_two_cases_is_one_finding_under_its_first_spelling`, `a_triggers_head_is_read_once_for_all_the_checks_of_a_resolution`, `the_verdict_of_a_plan_keys_the_findings_from_before_it_once` and `a_view_edit_that_leaves_a_trigger_watching_a_lost_column_is_refused`.
