@@ -410,6 +410,51 @@ fn refresh_replaces_the_handle_and_expiry_requires_another_preview() {
     assert!(store.confirm(&fourth.candidate_id, now).is_err());
 }
 
+/// A second table that names the renamed column, committed in canonical form
+/// with `lead` before it.
+fn with_a_referencing_table(name: &str, lead: &str) -> Repository {
+    let repo = Repository::new(name, "");
+    let child = repo.project.join("schema/c.yml");
+    fs::write(
+        &child,
+        "table: dbo.c\ncolumns:\n  p: {type: int}\nforeign_keys:\n  fk:\n    \
+         columns: [p]\n    references: dbo.t(id)\n",
+    )
+    .unwrap();
+    checked(repo.cli(&["fmt", child.to_str().unwrap()]));
+    let canonical = fs::read_to_string(&child).unwrap();
+    fs::write(&child, format!("{lead}{canonical}")).unwrap();
+    checked(repo.cli(&["plan"]));
+    repo.commit();
+    repo
+}
+
+#[test]
+fn the_candidate_holds_the_names_a_rename_carried_and_the_source_does_not() {
+    let repo = with_a_referencing_table("carried", "");
+    repo.table(RENAMED);
+    let child = fs::read(repo.project.join("schema/c.yml")).unwrap();
+    let before = repo.preserved();
+    let preview = repo.store().preview(request(), SystemTime::now()).unwrap();
+    assert!(
+        preview.diff.contains("+    references: dbo.t(ident)"),
+        "{}",
+        preview.diff
+    );
+    assert_eq!(repo.preserved(), before);
+    assert_eq!(fs::read(repo.project.join("schema/c.yml")).unwrap(), child);
+}
+
+#[test]
+fn a_rename_that_would_rewrite_a_non_canonical_file_makes_no_candidate() {
+    let repo = with_a_referencing_table("not-canonical", "# kept by hand\n");
+    repo.table(RENAMED);
+    let before = repo.preserved();
+    let refused = repo.store().preview(request(), SystemTime::now());
+    assert!(refused.is_err());
+    assert_eq!(repo.preserved(), before);
+}
+
 #[test]
 fn new_deleted_recreated_paths_and_modes_are_part_of_the_candidate() {
     let repo = Repository::new("membership", "");

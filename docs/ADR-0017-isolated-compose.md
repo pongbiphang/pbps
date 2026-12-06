@@ -41,6 +41,11 @@ the browser does not parse or interpret YAML. Any future form that itself
 creates such an annotation must expose the same edit through the CLI first,
 rather than add a second schema writer inside `pbps-ui`.
 
+A rename may rewrite other declarations in the candidate (SPEC 6.1,
+DEC-3325.1): those edits are in the reviewed diff and not in the source
+checkout, and a file that would have to change and is not canonical refuses the
+preview.
+
 The source-preservation guarantee describes writes performed by compose; it
 cannot freeze a concurrent editor or another Git command. An operation does not
 claim that a filesystem-wide snapshot was captured at a single instant. It

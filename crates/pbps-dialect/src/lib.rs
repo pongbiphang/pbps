@@ -3308,6 +3308,16 @@ pub trait Dialect {
         self.validate_module(id, module)
     }
 
+    /// Whether a trigger's definition text names the table it is on.
+    ///
+    /// Where it does, a rename of the table cannot move the declared `on:` by
+    /// itself: the text has to change with it, and pbps does not edit SQL text
+    /// (DEC-3325.5). The default is `true`, which leaves the trigger to the
+    /// user; a dialect that composes the `ON` clause itself says `false`.
+    fn trigger_table_is_in_text(&self) -> bool {
+        true
+    }
+
     /// Whether this engine keeps modules of `kind` in the same namespace as
     /// tables, so that a table and a module may not share a name.
     ///

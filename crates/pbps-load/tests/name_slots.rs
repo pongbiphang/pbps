@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 
 use std::collections::BTreeSet;
 
-use pbps_model::name_slots::{self, Dangling};
-use pbps_model::object_ref::Root;
+use pbps_model::name_slots::{self, Dangling, Holder, Place};
+use pbps_model::object_ref::{ObjectDeps, ObjectRef, Root};
 use pbps_model::{ColumnName, Intent, ModuleId, RoleName, Schema, TableName};
 
 fn table(name: &str) -> TableName {
@@ -64,9 +64,14 @@ fn walk(loaded: &mut pbps_load::Loaded, rule: &mut Dangling<'_>) {
     );
 }
 
-fn lines(places: &BTreeSet<(Root, String)>) -> Vec<String> {
+/// The places as `<name> <slot>`, whichever declaration holds each: one test
+/// below pins that.
+fn lines(places: &BTreeSet<Place>) -> Vec<String> {
     places
         .iter()
+        .map(|(_, old, slot)| (old, slot))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
         .map(|(old, slot)| {
             let old = match old {
                 Root::Table(t) => t.shown().to_string(),
@@ -1139,4 +1144,82 @@ fn sql_text_and_constraint_names_are_byte_for_byte_the_same() {
         after.unique.keys().collect::<Vec<_>>(),
         before.unique.keys().collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn every_record_names_the_declaration_it_was_found_in() {
+    let mut loaded = load(&[
+        ("parent.yml", PARENT),
+        ("child.yml", CHILD),
+        ("reader.yml", READER),
+        ("trg.yml", TRIGGER),
+    ]);
+    move_table(&mut loaded, "app.parent", "app.master");
+    let declared = loaded.schema.clone();
+    let intents = [renamed_table("app.parent", "app.master")];
+    let mut rule = Dangling::new(&declared, &intents);
+    let reference = |text: &str| text.parse::<ObjectRef>().unwrap();
+    // An owner that is renamed, in the second list.
+    let mut second = ObjectDeps(vec![(
+        reference("table::app.parent"),
+        [reference("table::app.child")].into(),
+    )]);
+    name_slots::project_slots(
+        &mut loaded.schema,
+        &mut [&mut loaded.hints.annotations.declared, &mut second],
+        true,
+        &mut rule,
+    );
+    let found: BTreeSet<(Holder, &str)> = rule
+        .rewritten
+        .iter()
+        .map(|(holder, _, slot)| (holder.clone(), slot.as_str()))
+        .collect();
+    let trigger: ModuleId = "app.parent.trg".parse().unwrap();
+    for expected in [
+        (
+            Holder::Table(table("app.child")),
+            "foreign_keys.fk.references",
+        ),
+        (Holder::Role("reader".into()), "grants"),
+        // The identity it was walked under, which is the one the file has.
+        (Holder::Module(trigger), "on"),
+        (Holder::Dependencies(0), "depends_on"),
+        (Holder::Dependencies(1), "depends_on"),
+    ] {
+        assert!(found.contains(&expected), "{expected:?} in {found:?}");
+    }
+}
+
+#[test]
+fn a_left_entry_names_its_declaration_too() {
+    let both = "role: auditor\ngrants:\n  app.master: [update]\n  app.parent: [select]\n";
+    let mut loaded = load(&[("parent.yml", PARENT), ("auditor.yml", both)]);
+    move_table(&mut loaded, "app.parent", "app.master");
+    let declared = loaded.schema.clone();
+    let intents = [renamed_table("app.parent", "app.master")];
+    let mut rule = Dangling::new(&declared, &intents);
+    walk(&mut loaded, &mut rule);
+    let left: Vec<&Holder> = rule.clashed.iter().map(|(holder, ..)| holder).collect();
+    assert_eq!(left, [&Holder::Role("auditor".into())]);
+}
+
+#[test]
+fn a_trigger_on_a_view_that_holds_the_old_name_is_not_said_to_have_moved() {
+    let view = "view: app.old\ndefinition: |-\n  SELECT 1 AS one\n";
+    let intents = [renamed_table("app.old", "app.new")];
+    let on = table("app.old");
+
+    let with_view = load(&[("new.yml", NEW), ("view.yml", view), ("a.yml", AUDIT_OLD)]);
+    let declared = with_view.schema.clone();
+    let rule = Dangling::new(&declared, &intents);
+    assert_eq!(rule.moved_trigger_table(&on), None);
+
+    // Negative: with nothing declared under the old name the trigger is behind.
+    let without = load(&[("new.yml", NEW), ("a.yml", AUDIT_OLD)]);
+    let declared = without.schema.clone();
+    let rule = Dangling::new(&declared, &intents);
+    assert_eq!(rule.moved_trigger_table(&on), Some(&table("app.new")));
+    // And a table that is not renamed is not moved either.
+    assert_eq!(rule.moved_trigger_table(&table("app.other")), None);
 }

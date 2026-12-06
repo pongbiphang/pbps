@@ -43,6 +43,7 @@ mod prompt;
 mod publication;
 mod reason_input;
 mod rehearsal;
+mod rename_files;
 mod report;
 mod resolution;
 mod retirements;
@@ -3674,13 +3675,34 @@ pub(crate) fn routine_ids_as_the_dialect_spells_them(
 /// since an argument list is part of neither answer; its grant scope, which
 /// is keyed by routine identity, runs it (#566).
 fn load(project: &Project, dialect: &dyn Dialect) -> anyhow::Result<pbps_load::Loaded> {
-    let mut loaded = load_quiet(project).map_err(|errs| {
-        let count = errs.len();
-        for e in errs {
-            print_load_error(e);
-        }
-        anyhow::anyhow!("the declarations have {count} problem(s)")
-    })?;
+    let loaded = load_quiet(project).map_err(load_failed)?;
+    spelled_by(loaded, dialect)
+}
+
+fn load_failed(errs: Vec<pbps_load::LoadError>) -> anyhow::Error {
+    let count = errs.len();
+    for e in errs {
+        print_load_error(e);
+    }
+    anyhow::anyhow!("the declarations have {count} problem(s)")
+}
+
+/// [`load`] over file contents the caller holds, which may not be on disk yet.
+fn load_texts(
+    project: &Project,
+    dialect: &dyn Dialect,
+    files: &[(PathBuf, String)],
+) -> anyhow::Result<pbps_load::Loaded> {
+    let mut loaded = pbps_load::load_schema_files(files).map_err(load_failed)?;
+    dialect_for(project.config.dialect).implied_grants(&mut loaded.schema);
+    spelled_by(loaded, dialect)
+}
+
+/// The routine-identity pass every loaded project goes through.
+fn spelled_by(
+    mut loaded: pbps_load::Loaded,
+    dialect: &dyn Dialect,
+) -> anyhow::Result<pbps_load::Loaded> {
     loaded.sources = loaded
         .sources
         .into_iter()
@@ -4435,34 +4457,47 @@ pub struct IdentityCounts {
 /// needs: `Registry::parse` asks the schema only whether a module of that name
 /// is declared (DEC-2469.8).
 fn fmt_declared(files: &[PathBuf]) -> Schema {
+    let loaded: Vec<pbps_load::LoadedFile> = files
+        .iter()
+        .filter_map(|path| {
+            let text = std::fs::read_to_string(path).ok()?;
+            pbps_load::load_file_str(path, &text).ok()
+        })
+        .collect();
+    fmt_names(&loaded)
+}
+
+/// [`fmt_declared`] over files already read.
+fn fmt_names<'a>(files: impl IntoIterator<Item = &'a pbps_load::LoadedFile>) -> Schema {
     let mut declared = Schema::default();
-    for path in files {
-        let Ok(text) = std::fs::read_to_string(path) else {
-            continue;
-        };
-        match pbps_load::load_file_str(path, &text) {
-            Ok(pbps_load::LoadedFile::Table(t)) => {
-                declared.tables.insert(t.name, t.table);
+    for loaded in files {
+        match loaded {
+            pbps_load::LoadedFile::Table(t) => {
+                declared.tables.insert(t.name.clone(), t.table.clone());
             }
-            Ok(pbps_load::LoadedFile::Role(r)) => {
-                declared.roles.insert(r.name, r.role);
+            pbps_load::LoadedFile::Role(r) => {
+                declared.roles.insert(r.name.clone(), r.role.clone());
             }
-            Ok(pbps_load::LoadedFile::Extension(e)) => {
-                declared.extensions.insert(e.name, e.definition);
+            pbps_load::LoadedFile::Extension(e) => {
+                declared
+                    .extensions
+                    .insert(e.name.clone(), e.definition.clone());
             }
-            Ok(pbps_load::LoadedFile::Type(t)) => {
-                declared.insert_type(t.name, t.definition, t.descriptions);
+            pbps_load::LoadedFile::Type(t) => {
+                declared.insert_type(t.name.clone(), t.definition.clone(), t.descriptions.clone());
             }
-            Ok(pbps_load::LoadedFile::Search(s)) => {
-                declared.search.insert(s.name, s.definition);
+            pbps_load::LoadedFile::Search(s) => {
+                declared.search.insert(s.name.clone(), s.definition.clone());
             }
-            Ok(pbps_load::LoadedFile::Sequence(s)) => {
-                declared.sequences.insert(s.name, s.definition);
+            pbps_load::LoadedFile::Sequence(s) => {
+                declared
+                    .sequences
+                    .insert(s.name.clone(), s.definition.clone());
             }
-            Ok(pbps_load::LoadedFile::Module(m)) => {
-                declared.modules.insert(m.id, m.module);
+            pbps_load::LoadedFile::Module(m) => {
+                declared.modules.insert(m.id.clone(), m.module.clone());
             }
-            Ok(pbps_load::LoadedFile::Dependency(_)) | Err(_) => {}
+            pbps_load::LoadedFile::Dependency(_) => {}
         }
     }
     declared
@@ -4504,6 +4539,98 @@ fn canonical_table(
         ),
         absorbed,
     )
+}
+
+/// One file as `fmt` writes it, and the one-shot annotations that writing
+/// drops because the ids file has absorbed them.
+///
+/// Every command that rewrites a declaration renders through here: one that
+/// rendered its own way would leave a file `fmt --check` then refuses.
+fn canonical_file(
+    loaded: &pbps_load::LoadedFile,
+    ids: &IdsFile,
+    declared: &Schema,
+    registry: &pbps_model::object_ref::Registry<'_>,
+) -> (String, Vec<Intent>) {
+    match loaded {
+        pbps_load::LoadedFile::Dependency(d) => (
+            pbps_load::render_dependency(&d.name, &d.declaration),
+            Vec::new(),
+        ),
+        pbps_load::LoadedFile::Extension(e) => (
+            pbps_load::render_extension(&e.name, &e.definition),
+            Vec::new(),
+        ),
+        pbps_load::LoadedFile::Type(t) => {
+            let intents = t.renamed_from.iter().map(|from| Intent::RenameType {
+                from: from.clone(),
+                to: t.name.clone(),
+            });
+            let (pending, absorbed): (Vec<Intent>, Vec<Intent>) = intents.partition(|intent| {
+                !pbps_diff::intent_is_absorbed(intent, ids, RenameSource::of(intent, declared))
+            });
+            (
+                pbps_load::render_type_with_value_renames(
+                    &t.name,
+                    &t.definition,
+                    &pending,
+                    &t.value_renames,
+                    &pbps_load::SpelledDeps::new(registry, &t.depends_on.deps),
+                    &t.descriptions,
+                ),
+                absorbed,
+            )
+        }
+        // A text search object's `renamed_from:` is partitioned as a type's is: kept
+        // while pending, stripped once the identity file holds it (DEC-2728.5). A
+        // sequence carries none (#2721): a rename is recorded intent with the part
+        // that adds it.
+        pbps_load::LoadedFile::Search(s) => {
+            let intents = s.renamed_from.iter().map(|from| Intent::RenameSearch {
+                from: from.clone(),
+                to: s.name.clone(),
+            });
+            let (pending, absorbed): (Vec<Intent>, Vec<Intent>) = intents.partition(|intent| {
+                !pbps_diff::intent_is_absorbed(intent, ids, RenameSource::of(intent, declared))
+            });
+            (
+                pbps_load::render_search(&s.name, &s.definition, &pending),
+                absorbed,
+            )
+        }
+        pbps_load::LoadedFile::Sequence(s) => (
+            pbps_load::render_sequence(&s.name, &s.definition),
+            Vec::new(),
+        ),
+        pbps_load::LoadedFile::Module(m) => (
+            // A module has no one-shot annotations to absorb: it carries no
+            // identity, so there is no rename intent to record (ADR-0002).
+            pbps_load::render_module(
+                &m.id,
+                &m.module,
+                &pbps_load::SpelledDeps::new(registry, &m.depends_on.deps),
+                m.public_execute,
+                m.revalidate_skip.as_deref(),
+            ),
+            Vec::new(),
+        ),
+        pbps_load::LoadedFile::Table(t) => canonical_table(t, ids, declared, registry),
+        pbps_load::LoadedFile::Role(r) => {
+            let (pending, absorbed): (Vec<Intent>, Vec<Intent>) =
+                r.intents.iter().cloned().partition(|i| {
+                    !pbps_diff::intent_is_absorbed(i, ids, RenameSource::of(i, declared))
+                });
+            (
+                pbps_load::render_role(
+                    &r.name,
+                    &r.role,
+                    &pending,
+                    &pbps_load::SpelledDeps::new(registry, &r.depends_on.deps),
+                ),
+                absorbed,
+            )
+        }
+    }
 }
 
 struct FmtInput {
@@ -4687,38 +4814,7 @@ fn cmd_fmt(
 
     // A table's, role's or type's rename source may be declared in another file (#404).
     // Use the staged declarations, never a second read with different contents.
-    let mut declared = Schema::default();
-    for input in &staged {
-        match &input.loaded {
-            pbps_load::LoadedFile::Table(t) => {
-                declared.tables.insert(t.name.clone(), t.table.clone());
-            }
-            pbps_load::LoadedFile::Role(r) => {
-                declared.roles.insert(r.name.clone(), r.role.clone());
-            }
-            pbps_load::LoadedFile::Extension(e) => {
-                declared
-                    .extensions
-                    .insert(e.name.clone(), e.definition.clone());
-            }
-            pbps_load::LoadedFile::Type(t) => {
-                let (name, definition) = (t.name.clone(), t.definition.clone());
-                declared.insert_type(name, definition, t.descriptions.clone());
-            }
-            pbps_load::LoadedFile::Search(s) => {
-                declared.search.insert(s.name.clone(), s.definition.clone());
-            }
-            pbps_load::LoadedFile::Sequence(s) => {
-                declared
-                    .sequences
-                    .insert(s.name.clone(), s.definition.clone());
-            }
-            pbps_load::LoadedFile::Module(m) => {
-                declared.modules.insert(m.id.clone(), m.module.clone());
-            }
-            pbps_load::LoadedFile::Dependency(_) => {}
-        }
-    }
+    let declared = fmt_names(staged.iter().map(|input| &input.loaded));
     // Spells every `depends_on:` reference, so a shorthand is written only where
     // the project's own reader reads it back. That needs the modules `declared`
     // now holds, not the partitions it lacks (see `fmt_declared`).
@@ -4737,93 +4833,7 @@ fn cmd_fmt(
         {
             continue;
         }
-        let (rendered, absorbed): (String, Vec<Intent>) = match loaded {
-            pbps_load::LoadedFile::Dependency(d) => (
-                pbps_load::render_dependency(&d.name, &d.declaration),
-                Vec::new(),
-            ),
-            pbps_load::LoadedFile::Extension(e) => (
-                pbps_load::render_extension(&e.name, &e.definition),
-                Vec::new(),
-            ),
-            pbps_load::LoadedFile::Type(t) => {
-                let intents = t.renamed_from.into_iter().map(|from| Intent::RenameType {
-                    from,
-                    to: t.name.clone(),
-                });
-                let (pending, absorbed): (Vec<Intent>, Vec<Intent>) = intents.partition(|intent| {
-                    !pbps_diff::intent_is_absorbed(
-                        intent,
-                        &ids,
-                        RenameSource::of(intent, &declared),
-                    )
-                });
-                (
-                    pbps_load::render_type_with_value_renames(
-                        &t.name,
-                        &t.definition,
-                        &pending,
-                        &t.value_renames,
-                        &pbps_load::SpelledDeps::new(&registry, &t.depends_on.deps),
-                        &t.descriptions,
-                    ),
-                    absorbed,
-                )
-            }
-            // A text search object's `renamed_from:` is partitioned as a type's is: kept
-            // while pending, stripped once the identity file holds it (DEC-2728.5). A
-            // sequence carries none (#2721): a rename is recorded intent with the part
-            // that adds it.
-            pbps_load::LoadedFile::Search(s) => {
-                let intents = s.renamed_from.into_iter().map(|from| Intent::RenameSearch {
-                    from,
-                    to: s.name.clone(),
-                });
-                let (pending, absorbed): (Vec<Intent>, Vec<Intent>) = intents.partition(|intent| {
-                    !pbps_diff::intent_is_absorbed(
-                        intent,
-                        &ids,
-                        RenameSource::of(intent, &declared),
-                    )
-                });
-                (
-                    pbps_load::render_search(&s.name, &s.definition, &pending),
-                    absorbed,
-                )
-            }
-            pbps_load::LoadedFile::Sequence(s) => (
-                pbps_load::render_sequence(&s.name, &s.definition),
-                Vec::new(),
-            ),
-            pbps_load::LoadedFile::Module(m) => (
-                // A module has no one-shot annotations to absorb: it carries no
-                // identity, so there is no rename intent to record (ADR-0002).
-                pbps_load::render_module(
-                    &m.id,
-                    &m.module,
-                    &pbps_load::SpelledDeps::new(&registry, &m.depends_on.deps),
-                    m.public_execute,
-                    m.revalidate_skip.as_deref(),
-                ),
-                Vec::new(),
-            ),
-            pbps_load::LoadedFile::Table(t) => canonical_table(&t, &ids, &declared, &registry),
-            pbps_load::LoadedFile::Role(r) => {
-                let (pending, absorbed): (Vec<Intent>, Vec<Intent>) =
-                    r.intents.iter().cloned().partition(|i| {
-                        !pbps_diff::intent_is_absorbed(i, &ids, RenameSource::of(i, &declared))
-                    });
-                (
-                    pbps_load::render_role(
-                        &r.name,
-                        &r.role,
-                        &pending,
-                        &pbps_load::SpelledDeps::new(&registry, &r.depends_on.deps),
-                    ),
-                    absorbed,
-                )
-            }
-        };
+        let (rendered, absorbed) = canonical_file(&loaded, &ids, &declared, &registry);
         if rendered == original {
             continue;
         }
@@ -5185,8 +5195,15 @@ fn cmd_intent_with(
 ) -> anyhow::Result<()> {
     let supplied = batch.into_vec();
     refuse_unsupported_intents(db::driver_for(project.config.dialect), &supplied)?;
-    let loaded = load(project, dialect(project)?.as_ref())?;
     let ids = read_ids(project)?;
+    // A rename the walk can carry reads and rewrites the declarations; every
+    // other intent only reads them, as before.
+    let (loaded, rewrite) = if rename_files::carries(&supplied) {
+        let (loaded, rewrite) = rename_files::plan_rewrite(project, &ids, &supplied)?;
+        (loaded, Some(rewrite))
+    } else {
+        (load(project, dialect(project)?.as_ref())?, None)
+    };
     let annotation_count = loaded.intents.len();
     let mut intents = loaded.intents;
     intents.extend(supplied.iter().cloned());
@@ -5207,8 +5224,17 @@ fn cmd_intent_with(
                 );
                 return Ok(());
             }
+            // Declarations first, identity last: a run that stops between the
+            // two leaves the rename pending, and the same command finishes it.
+            let report = rewrite.map(rename_files::apply_rewrite).transpose()?;
             write_ids(project, &res.ids)?;
+            if let Some(report) = &report {
+                report.print_changes();
+            }
             println!("updated {}", project.ids_dir().display());
+            if let Some(report) = &report {
+                report.print_remainder(project)?;
+            }
             Ok(())
         }
         Err(blockers) => {

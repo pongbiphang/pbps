@@ -922,7 +922,7 @@ impl Staged {
 
     /// `tmp` has been renamed to its destination: it is no longer pending, and
     /// what was made before it stays.
-    fn placed(&mut self, tmp: &Path) {
+    pub(crate) fn placed(&mut self, tmp: &Path) {
         // Raw is right: `tmp` is this very generated path, not a spelling of it.
         self.temps.retain(|t| t != tmp);
         self.kept_created = self.created.len();
