@@ -40,6 +40,10 @@ pub(crate) fn carries(intents: &[Intent]) -> bool {
 /// What a rename will write, decided and checked, not yet written.
 pub(crate) struct Rewrite {
     files: Vec<Carried>,
+    /// Every declaration the decision was made from, as it was read, in the
+    /// order [`Carried::index`] counts. All are rechecked before the first write
+    /// (DEC-3325.3).
+    inputs: Vec<(PathBuf, String)>,
     /// Why nothing may be written, if anything says so.
     refused: Vec<output::Finding>,
     report: Report,
@@ -50,8 +54,6 @@ struct Carried {
     /// Its place among the files read, in the order they were read.
     index: usize,
     path: PathBuf,
-    /// What it held then: replaced only if it still does (DEC-3325.3).
-    original: String,
     text: String,
 }
 
@@ -167,7 +169,6 @@ pub(crate) fn plan_rewrite(
             Ok(read) if read == *walked => files.push(Carried {
                 index: *index,
                 path: input.path.clone(),
-                original: input.original.clone(),
                 text: rendered,
             }),
             Ok(_) => refused.push(unreadable_result(
@@ -196,6 +197,18 @@ pub(crate) fn plan_rewrite(
         crate::load_texts(project, dialect, &texts)?
     };
 
+    // What each old name rewrote, by file, grouped once for every rename.
+    let mut places: BTreeMap<&Root, BTreeMap<usize, BTreeSet<&str>>> = BTreeMap::new();
+    for (holder, old, slot) in &rule.rewritten {
+        if let Some(index) = holders.get(holder) {
+            places
+                .entry(old)
+                .or_default()
+                .entry(*index)
+                .or_default()
+                .insert(slot);
+        }
+    }
     let mut changes = Vec::new();
     let mut old_names = BTreeSet::new();
     for intent in intents {
@@ -208,19 +221,11 @@ pub(crate) fn plan_rewrite(
             .map(|path| format!(" (already in {})", shown_in(project, path)))
             .unwrap_or_default();
         changes.push(format!("{} -> {}{declared_in}", renamed.old, renamed.new));
-        let mut places: BTreeMap<usize, BTreeSet<&str>> = BTreeMap::new();
-        for (holder, old, slot) in &rule.rewritten {
-            if *old == renamed.root
-                && let Some(index) = holders.get(holder)
-            {
-                places.entry(*index).or_default().insert(slot);
-            }
-        }
-        for (index, slots) in places {
-            let slots: Vec<&str> = slots.into_iter().collect();
+        for (index, slots) in places.get(&renamed.root).into_iter().flatten() {
+            let slots: Vec<&str> = slots.iter().copied().collect();
             changes.push(format!(
                 "  {}: {}",
-                shown_in(project, &staged[index].path),
+                shown_in(project, &staged[*index].path),
                 slots.join(", ")
             ));
         }
@@ -232,6 +237,8 @@ pub(crate) fn plan_rewrite(
         after,
         Rewrite {
             files,
+            // Moved, not copied: the texts `staged` already owns.
+            inputs: staged.into_iter().map(|i| (i.path, i.original)).collect(),
             refused,
             report: Report {
                 changes,
@@ -251,7 +258,7 @@ pub(crate) fn apply_rewrite(rewrite: Rewrite) -> anyhow::Result<Report> {
         return Err(Found::new("nothing was written").into());
     }
     let mut written = Vec::new();
-    match replace(&rewrite.files, &mut written) {
+    match replace(&rewrite.files, &rewrite.inputs, &mut written) {
         Ok(()) => Ok(rewrite.report),
         Err((path, error)) => {
             let before = if written.is_empty() {
@@ -276,19 +283,25 @@ pub(crate) fn apply_rewrite(rewrite: Rewrite) -> anyhow::Result<Report> {
     }
 }
 
-fn replace(files: &[Carried], written: &mut Vec<PathBuf>) -> Result<(), (PathBuf, anyhow::Error)> {
-    // Once, before the first write: what changed meanwhile is refused, nothing
-    // written. It narrows the window and cannot close it (DEC-3325.3).
-    for file in files {
-        crate::still_holds(&file.path, &file.original).map_err(|e| (file.path.clone(), e))?;
+fn replace(
+    files: &[Carried],
+    inputs: &[(PathBuf, String)],
+    written: &mut Vec<PathBuf>,
+) -> Result<(), (PathBuf, anyhow::Error)> {
+    // Once, before the first write, over every declaration the decision was made
+    // from: what changed meanwhile is refused, nothing written. It narrows the
+    // window and cannot close it (DEC-3325.3).
+    for (path, original) in inputs {
+        crate::still_holds(path, original).map_err(|e| (path.clone(), e))?;
     }
     for file in files {
+        let original = &inputs[file.index].1;
         if let Err(error) = crate::write_declaration(&file.path, &file.text) {
             // A file that could not be opened is as it was. Only one that holds
             // something else may be cut short: its original is written back once.
-            let put = if crate::still_holds(&file.path, &file.original).is_ok() {
+            let put = if crate::still_holds(&file.path, original).is_ok() {
                 "the file is as it was"
-            } else if crate::write_declaration(&file.path, &file.original).is_ok() {
+            } else if crate::write_declaration(&file.path, original).is_ok() {
                 "its original was put back"
             } else {
                 "its original could not be put back, so restore it from git"
@@ -715,18 +728,21 @@ mod tests {
             std::env::temp_dir().join(format!("pbps-rename-files-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let files = names
+        let inputs: Vec<(PathBuf, String)> = names
             .iter()
-            .enumerate()
-            .map(|(index, name)| {
+            .map(|name| {
                 let path = dir.join(name);
                 std::fs::write(&path, format!("{name} as read")).unwrap();
-                Carried {
-                    index,
-                    path,
-                    original: format!("{name} as read"),
-                    text: format!("{name} rewritten"),
-                }
+                (path, format!("{name} as read"))
+            })
+            .collect();
+        let files = inputs
+            .iter()
+            .enumerate()
+            .map(|(index, (path, _))| Carried {
+                index,
+                path: path.clone(),
+                text: format!("{} rewritten", names[index]),
             })
             .collect();
         let report = Report {
@@ -739,6 +755,7 @@ mod tests {
             dir.clone(),
             Rewrite {
                 files,
+                inputs,
                 refused,
                 report,
             },
@@ -767,6 +784,18 @@ mod tests {
         assert_eq!(read(&dir, "a.yml"), "a.yml as read");
         assert_eq!(read(&dir, "b.yml"), "b edited by hand");
         assert_eq!(entries(&dir), ["a.yml", "b.yml"]);
+    }
+
+    /// The decision was made from every declaration read, not only those that are
+    /// rewritten: `b.yml` holds the user's `table:` edit and needs no rewrite.
+    #[test]
+    fn a_declaration_that_is_read_and_not_rewritten_is_rechecked_too() {
+        let (dir, mut rewrite) = rewrite("input", &["a.yml", "b.yml"]);
+        rewrite.files.truncate(1);
+        std::fs::write(dir.join("b.yml"), "b edited back").unwrap();
+        assert!(apply_rewrite(rewrite).is_err());
+        assert_eq!(read(&dir, "a.yml"), "a.yml as read");
+        assert_eq!(read(&dir, "b.yml"), "b edited back");
     }
 
     #[test]
@@ -815,7 +844,7 @@ mod tests {
             return; // root: no file is closed to it
         }
         let mut written = Vec::new();
-        let (path, error) = replace(&rewrite.files, &mut written).unwrap_err();
+        let (path, error) = replace(&rewrite.files, &rewrite.inputs, &mut written).unwrap_err();
         assert_eq!(path, shut);
         assert_eq!(written, [dir.join("a.yml")]);
         let error = format!("{error:#}");
@@ -839,7 +868,7 @@ mod tests {
         if std::fs::OpenOptions::new().write(true).open(&shut).is_ok() {
             return; // root: no file is closed to it
         }
-        let (_, error) = replace(&rewrite.files, &mut Vec::new()).unwrap_err();
+        let (_, error) = replace(&rewrite.files, &rewrite.inputs, &mut Vec::new()).unwrap_err();
         let error = format!("{error:#}");
         assert!(error.contains(r"b\nc.yml"), "{error}");
         assert!(!error.contains('\n'), "{error}");
