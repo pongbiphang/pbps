@@ -710,13 +710,13 @@ fn stored_triggers(scratch: &Connection) -> Result<Vec<Stored>, DbError> {
 }
 
 /// The head of a trigger as `sqlite_schema` stores it, read by the tokenizer the
-/// catalog is read with. No second scan of the text: one would differ from it on
-/// where a word starts, and take a word of the body for the event.
+/// catalog is read with, in one pass over the stored statement. No second scan
+/// of the text: one would differ from it on where a word starts, and take a word
+/// of the body for the event.
 fn stored_head(name: &str, sql: Option<&str>) -> Option<catalog::text::TriggerHead> {
     #[cfg(test)]
     STORED_HEADS.with(|count| count.set(count.get() + 1));
-    sql.and_then(|sql| catalog::text::trigger(name, sql).ok())
-        .and_then(|text| catalog::text::trigger_head(&text.definition))
+    sql.and_then(|sql| catalog::text::stored_trigger_head(name, sql))
 }
 
 fn failed(what: &'static str, name: String, about: Vec<About>, error: &DbError) -> Unresolved {

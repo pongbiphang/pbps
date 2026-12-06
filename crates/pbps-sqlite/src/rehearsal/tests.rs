@@ -1809,6 +1809,43 @@ fn a_triggers_head_is_read_once_for_all_the_checks_of_a_resolution() {
     assert_eq!(heads() - start, 0);
 }
 
+/// A stored trigger's statement is given to the tokenizer once for all the
+/// checks of a resolution, body and all. Measured by the bytes the tokenizer is
+/// given, not by how often a function is called: a function that read the
+/// statement and then its definition again would call it once too.
+#[test]
+fn the_tokenizer_is_given_each_stored_trigger_statement_once() {
+    let lexed = |body: &str| {
+        let mut db = file(&format!(
+            "CREATE TABLE t(a); CREATE VIEW v AS SELECT a FROM t; \
+             CREATE TRIGGER g INSTEAD OF UPDATE OF a ON v BEGIN {body} END; \
+             CREATE TRIGGER h AFTER INSERT ON t BEGIN {body} END"
+        ));
+        let stored: usize = db
+            .connection()
+            .query(
+                "SELECT length(CAST(sql AS BLOB)) FROM sqlite_schema WHERE type = 'trigger'",
+                &[],
+            )
+            .expect("triggers")
+            .iter()
+            .map(|row| usize::try_from(row.integer(0).expect("a length")).expect("a size"))
+            .sum();
+        let start = crate::catalog::text::lexed_bytes();
+        resolution(db.connection()).expect("asked");
+        (crate::catalog::text::lexed_bytes() - start, stored)
+    };
+    let (bytes, stored) = lexed(&"SELECT 1; ".repeat(10_000));
+    // Two statements of about 100 KB each.
+    assert!(stored > 200_000, "{stored}");
+    assert_eq!(bytes, stored, "the statements were tokenized {bytes} bytes");
+    // Negative: with no body to speak of the count is the length all the same,
+    // so it is not a count that is always large.
+    let (bytes, stored) = lexed("SELECT 1;");
+    assert!(0 < stored && stored < 500, "{stored}");
+    assert_eq!(bytes, stored);
+}
+
 /// A plan's verdict keys the findings from before it once, whichever of its
 /// parts is asked: the work is the production call sequence's and not each
 /// method's.

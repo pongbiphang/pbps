@@ -3,7 +3,7 @@
 
 use super::super::{
     Conflict, Constraint, Deferral, Kind, Marked, Marker, Place, Reaction, TableText, Target,
-    Timing, index, qualifies, table, trigger_head, view,
+    Timing, index, qualifies, stored_trigger_head, table, trigger, trigger_head, view,
 };
 use super::facts::stored;
 use crate::tests::Fresh;
@@ -726,5 +726,152 @@ fn a_triggers_head_gives_its_timing_and_the_columns_of_update_of() {
                 .is_err(),
             "{definition}"
         );
+    }
+}
+
+/// A statement as the engine stores it, with its head read from the front only:
+/// what follows `ON`, a body or a `WHEN` of any shape, never decides it. Each is
+/// taken by the engine and read back from `sqlite_schema` (measured), and the
+/// head is the one the engine fires it by.
+#[test]
+fn a_stored_triggers_head_is_what_precedes_its_on_whatever_follows_it() {
+    let mut fresh = Fresh::memory();
+    let c = fresh.connection();
+    c.execute_batch(
+        "CREATE TABLE t(a, b, \"on\"); CREATE TABLE \"begin\"(x); CREATE TABLE l(n); \
+         CREATE VIEW v AS SELECT a FROM t",
+    )
+    .expect("tables");
+    // (the statement after `CREATE TRIGGER g`, the event, the columns of OF)
+    let cases: [(&str, &str, &[&str]); 8] = [
+        // `UPDATE OF` in a string and a comment of the body is not the head's.
+        (
+            "AFTER INSERT ON t BEGIN INSERT INTO l VALUES ('UPDATE OF zz'); /* UPDATE OF a */ END",
+            "insert",
+            &[],
+        ),
+        // `BEGIN` in a string, and as a quoted table name.
+        (
+            "AFTER UPDATE OF a ON t WHEN new.a <> 'BEGIN' BEGIN INSERT INTO l VALUES ('BEGIN'); END",
+            "update",
+            &["a"],
+        ),
+        (
+            "AFTER DELETE ON \"begin\" BEGIN SELECT 1; END",
+            "delete",
+            &[],
+        ),
+        // A comment before `BEGIN`, of either kind, and one holding the word.
+        (
+            "AFTER INSERT ON t /* BEGIN */ BEGIN SELECT 1; END",
+            "insert",
+            &[],
+        ),
+        (
+            "AFTER INSERT ON t -- BEGIN\n BEGIN SELECT 1; END",
+            "insert",
+            &[],
+        ),
+        // A `WHEN` with a `CASE ... END` before `BEGIN`.
+        (
+            "AFTER UPDATE OF b ON t WHEN CASE WHEN new.b > 0 THEN 1 ELSE 0 END BEGIN SELECT 1; END",
+            "update",
+            &["b"],
+        ),
+        // A quoted `on` in the list is a name, and ends nothing.
+        (
+            "AFTER UPDATE OF \"on\", a ON t BEGIN SELECT 1; END",
+            "update",
+            &["on", "a"],
+        ),
+        (
+            "INSTEAD OF UPDATE OF a ON v BEGIN SELECT 1; END",
+            "update",
+            &["a"],
+        ),
+    ];
+    for (n, (definition, _, _)) in cases.into_iter().enumerate() {
+        c.execute_batch(&format!("CREATE TRIGGER g{n} {definition}"))
+            .unwrap_or_else(|e| panic!("{definition}: {e}"));
+    }
+    let triggers = stored(c, "trigger");
+    assert_eq!(triggers.len(), cases.len());
+    for ((name, sql), (definition, event, columns)) in triggers.iter().zip(cases) {
+        let head = stored_trigger_head(name, sql).unwrap_or_else(|| panic!("{definition}"));
+        assert_eq!(
+            (head.event, head.update_of),
+            (event, names(columns)),
+            "{sql}"
+        );
+        // The same as the whole statement read and its definition read again.
+        let whole = trigger(name, sql).expect("read");
+        assert_eq!(
+            trigger_head(&whole.definition),
+            stored_trigger_head(name, sql)
+        );
+    }
+    // What `UPDATE OF` in a body means to the engine: nothing. A trigger `AFTER
+    // INSERT` whose body says it fires on an insert and not on an update.
+    c.execute_batch("INSERT INTO t(a) VALUES (1)")
+        .expect("insert");
+    c.execute_batch("UPDATE t SET a = 2").expect("update");
+    let fired = c
+        .query("SELECT n FROM l WHERE n = 'UPDATE OF zz'", &[])
+        .expect("log");
+    assert_eq!(fired.len(), 1);
+    // Negative: a statement that is not a trigger's, or whose head is not one.
+    for sql in [
+        "CREATE TEMP TRIGGER g AFTER INSERT ON t BEGIN SELECT 1; END",
+        "CREATE TRIGGER main.g AFTER INSERT ON t BEGIN SELECT 1; END",
+        "CREATE TABLE g(a)",
+        "CREATE TRIGGER g AFTER TRUNCATE ON t BEGIN SELECT 1; END",
+        "CREATE TRIGGER g AFTER INSERT",
+        "CREATE TRIGGER g AFTER INSERT ON",
+        "CREATE TRIGGER g AFTER INSERT ON main.",
+        "CREATE TRIGGER g AFTER UPDATE OF a, ON t BEGIN SELECT 1; END",
+        // A statement the tokenizer cannot read whole stays unread, whatever
+        // its head is.
+        "CREATE TRIGGER g AFTER INSERT ON t BEGIN SELECT 'x; END",
+        "CREATE TRIGGER g AFTER INSERT ON t BEGIN SELECT 1; /* END",
+    ] {
+        assert_eq!(stored_trigger_head("g", sql), None, "{sql}");
+    }
+}
+
+/// One tokenizing gives what two gave: the statement read, and what follows its
+/// name read again. Compared on statements of every kind of outcome, so a case
+/// in which they differ is a failure here.
+#[test]
+fn a_stored_triggers_head_is_what_the_statement_then_its_definition_gave() {
+    let pair = |name: &str, sql: &str| {
+        trigger(name, sql)
+            .ok()
+            .and_then(|text| trigger_head(&text.definition))
+    };
+    for sql in [
+        "CREATE TRIGGER g AFTER INSERT ON t BEGIN SELECT 1; END",
+        "CREATE TRIGGER g AFTER UPDATE OF a, b ON main.t FOR EACH ROW BEGIN SELECT 1; END",
+        "CREATE TRIGGER \"g\" INSTEAD OF DELETE ON v BEGIN SELECT 1; END",
+        "CREATE /* c */ TRIGGER g -- c\n BEFORE UPDATE OF \"on\" ON t BEGIN SELECT 1; END",
+        "CREATE TRIGGER g AFTER UPDATE OF on ON t BEGIN SELECT 1; END",
+        "CREATE TRIGGER g AFTER UPDATE ON t WHEN new.a IN (1, 2) BEGIN SELECT 1; END",
+        "CREATE TRIGGER g AFTER UPDATE OF a ON t WHEN 'ON x' = 'ON x' BEGIN SELECT 1; END",
+        "CREATE TRIGGER \u{feff}g AFTER INSERT ON t BEGIN SELECT 1; END",
+        "CREATE TRIGGER g AFTER INSERT ON \"t BEGIN SELECT 1; END",
+        "CREATE TRIGGER g AFTER INSERT ON t BEGIN SELECT 'x; END",
+        "CREATE TRIGGER g AFTER INSERT ON t BEGIN SELECT [x; END",
+        "CREATE TRIGGER g AFTER INSERT ON t BEGIN SELECT 1; /* END",
+        "CREATE TRIGGER g AFTER INSERT ON",
+        "CREATE TRIGGER g AFTER INSERT ON main. BEGIN SELECT 1; END",
+        "CREATE TRIGGER g",
+        "CREATE TRIGGER",
+        "CREATE TEMP TRIGGER g AFTER INSERT ON t BEGIN SELECT 1; END",
+        "CREATE TRIGGER main.g AFTER INSERT ON t BEGIN SELECT 1; END",
+        "CREATE TRIGGER g AFTER TRUNCATE ON t BEGIN SELECT 1; END",
+        "CREATE TRIGGER g AFTER UPDATE OF a, ON t BEGIN SELECT 1; END",
+        "CREATE VIEW g AS SELECT 1",
+        "",
+    ] {
+        assert_eq!(stored_trigger_head("g", sql), pair("g", sql), "{sql}");
     }
 }
