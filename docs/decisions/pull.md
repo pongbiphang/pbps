@@ -1976,10 +1976,12 @@ table is declared, so the rule is the plain table's for every table.
 
 - **Measured on 16.15 and 18.6, at `origin/master` `49add0e9f`.** A plain table
   holding a hash, GIN-expression, `text_pattern_ops`, `NULLS NOT DISTINCT`,
-  collated-expression or SP-GiST index, or an exclusion or index under a
-  `btree_gist` or `pg_trgm` class (managed or not), is kept; the reader names
-  the part and leaves it out (the unmanaged-package case by
-  `leave_out_unmanaged_providers`, DEC-2447.14). A partition's hash index took
+  collated-expression or SP-GiST index is kept; the reader names the part,
+  leaves it out and records a limitation. An exclusion or index under a class
+  from a package is a different case: with the package managed
+  (`--extension`) it is held, and `plan --db` says `No changes.`; unmanaged, it
+  is left out with a warning by `leave_out_unmanaged_providers`
+  (DEC-2447.14), which records no limitation. A partition's hash index took
   the tree out, as a managed tree and as a fresh pull.
 - **Mechanism.** The reader names the part and records a limitation on the
   relation. `pull` writes the table and every part it holds. The limitation is
