@@ -728,6 +728,118 @@ fn the_renderers_spelling_is_what_the_cross_file_check_reads() {
     p.ok(&["validate"]);
 }
 
+/// What decides that a file is rewritten is whether its text changes under the
+/// names the rename leaves (DEC-3325.3), not whether the walk changed its edges.
+/// A view the walk leaves alone holds `column::app.new.c`; a trigger moved onto
+/// the table `column::app.new` makes its legacy name the same text, so the
+/// renderer spells the reference `object::` and the view must be rewritten and
+/// listed, or the cross-file check refuses the project the rename leaves.
+#[test]
+fn a_file_the_walk_left_is_rewritten_when_a_moved_name_changes_its_spelling() {
+    let p = Project::new(MSSQL);
+    p.write(
+        "n.yml",
+        "table: app.new\ncolumns:\n  c: {type: int, nullable: false}\n",
+    );
+    p.write(
+        "old.yml",
+        "table: dbo.old\ncolumns:\n  id: {type: int, nullable: false}\n",
+    );
+    p.write(
+        "trg.yml",
+        "trigger: dbo.c\non: dbo.old\ndefinition: |-\n  AFTER INSERT AS SELECT 1\n",
+    );
+    p.write(
+        "w.yml",
+        "view: dbo.w\ndepends_on: ['column::app.new.c']\ndefinition: |-\n  SELECT 1 AS one\n",
+    );
+    p.record();
+    p.edit("old.yml", "table: dbo.old\n", "table: column::app.new\n");
+    let said = p.ok(&["rename-table", "dbo.old", "column::app.new"]);
+    let view = p.read("w.yml");
+    assert!(view.contains("object::"), "{view}\n{said}");
+    assert!(
+        said.contains(&format!(
+            "{}: `depends_on` respelled\n",
+            native("schema/w.yml")
+        )),
+        "{said}"
+    );
+    p.ok(&["validate"]);
+}
+
+/// The natural shape of the same file: no name holds `::`, so nothing the
+/// renderer spells changes and the view is neither rewritten nor listed.
+#[test]
+fn a_file_whose_spelling_does_not_change_is_not_rewritten_or_listed() {
+    let p = Project::new(MSSQL);
+    p.write(
+        "t.yml",
+        "table: dbo.cust\ncolumns:\n  c: {type: int, nullable: false}\n",
+    );
+    p.write(
+        "old.yml",
+        "table: dbo.old\ncolumns:\n  id: {type: int, nullable: false}\n",
+    );
+    p.write(
+        "trg.yml",
+        "trigger: dbo.c\non: dbo.old\ndefinition: |-\n  AFTER INSERT AS SELECT 1\n",
+    );
+    p.record();
+    // After `record`, which formats: the view stays as the user wrote it.
+    p.write(
+        "w.yml",
+        "view: dbo.w\ndepends_on: ['column::dbo.cust.c']\ndefinition: |-\n  SELECT 1 AS one\n",
+    );
+    let before = p.read("w.yml");
+    p.edit("old.yml", "table: dbo.old\n", "table: dbo.cust2\n");
+    let said = p.ok(&["rename-table", "dbo.old", "dbo.cust2"]);
+    assert_eq!(p.read("w.yml"), before);
+    assert!(!said.contains("w.yml"), "{said}");
+    p.ok(&["validate"]);
+}
+
+/// A file outside the rename that holds a `depends_on` and is not canonical
+/// (a comment `fmt` would drop) is no obstacle while its text would not change:
+/// it is neither rewritten nor a reason to refuse.
+#[test]
+fn an_unrelated_uncanonical_file_with_a_depends_on_is_neither_rewritten_nor_a_refusal() {
+    let p = Project::standard(POSTGRES);
+    p.write(
+        "other.yml",
+        "table: app.other\ncolumns:\n  id: {type: integer, nullable: false}\n",
+    );
+    p.record();
+    let view = "# kept by hand\nview: app.u\ndepends_on: ['table::app.other']\n\
+                definition: |-\n  SELECT 1 AS one\n";
+    p.write("u.yml", view);
+    p.edit("parent.yml", "\n  code:\n", "\n  label:\n");
+    let said = p.ok(&["rename", "app.parent.code", "label"]);
+    assert_eq!(p.read("u.yml"), view);
+    assert!(!said.contains("u.yml"), "{said}");
+    assert!(!said.contains("not canonical"), "{said}");
+}
+
+/// Nothing the walk changed means no name moved: the same file is left alone
+/// and the rename is recorded.
+#[test]
+fn a_rename_the_walk_changes_nothing_for_leaves_an_uncanonical_depends_on_file_alone() {
+    let p = Project::standard(POSTGRES);
+    p.write(
+        "other.yml",
+        "table: app.other\ncolumns:\n  id: {type: integer, nullable: false}\n  \
+         extra: {type: integer}\n",
+    );
+    p.record();
+    let view = "# kept by hand\nview: app.u\ndepends_on: ['table::app.other']\n\
+                definition: |-\n  SELECT 1 AS one\n";
+    p.write("u.yml", view);
+    p.edit("other.yml", "\n  extra:", "\n  more:");
+    let said = p.ok(&["rename", "app.other.extra", "more"]);
+    assert_eq!(p.read("u.yml"), view);
+    assert!(!said.contains("not canonical"), "{said}");
+}
+
 #[test]
 fn a_policy_role_list_follows_a_role_rename() {
     let p = Project::new(POSTGRES);

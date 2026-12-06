@@ -1921,8 +1921,13 @@ A file the rename has to change must already be in canonical form (4.3):
 otherwise nothing is written, identity files included, and the refusal prints
 the `pbps fmt` command. The identity write is planned before the first declaration
 is written, so a refusal it can make writes nothing. Declarations are written
-first and the identity files last, so a run that stops part-way is finished by the
-same command (DEC-3325.3).
+first and the identity files last. A run that stops between two files is finished
+by the same command; one cut short inside a file's write leaves that file
+unreadable, and it is restored from git first (DEC-3325.3). A batch `intent` that
+stopped after recording some of its renames is finished by repeating it with only
+the renames not yet recorded: the recorded ones are refused as matching nothing.
+A file the walk left alone is rewritten, and listed, when the renamed names make
+its `depends_on` spell differently (DEC-3325.3).
 
 What the walk leaves as written is listed under its file and the rest is carried
 and recorded, with exit 0: a name the declarations hold again, an entry that

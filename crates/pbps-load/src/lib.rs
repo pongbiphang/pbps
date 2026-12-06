@@ -279,9 +279,8 @@ pub fn load_schema_files(files: &[(std::path::PathBuf, String)]) -> Result<Loade
     )
 }
 
-/// [`load_schema_files`] for declarations already parsed, the files of one read
-/// that a caller has judged and may have changed: the same cross-file checks run,
-/// and nothing is parsed again.
+/// [`load_schema_files`] for declarations already parsed, which a caller may have
+/// changed: the same cross-file checks run, and nothing is parsed again.
 pub fn load_schema_parsed<'a>(
     files: impl IntoIterator<Item = (&'a Path, &'a LoadedFile)>,
 ) -> Result<Loaded, Vec<LoadError>> {
