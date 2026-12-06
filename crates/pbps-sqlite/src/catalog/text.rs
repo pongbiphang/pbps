@@ -433,6 +433,75 @@ fn lex_code<'a>(
     Ok(())
 }
 
+/// Which `'…'` runs a name scan counts as a name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Strings {
+    /// None: a string is a string (a view's or a module's name scan).
+    Never,
+    /// Those directly after a `.`, where SQLite reads one as the column
+    /// (`t.'v'`, measured on 3.46.1; DEC-3272.1).
+    AfterDot,
+    /// Every one: SQLite reads a string as a name wherever a string cannot stand
+    /// (`FROM 't'`), and only the grammar knows where, so a scan that must not
+    /// miss a name counts them all.
+    Always,
+}
+
+/// Whether the code of `text` may name `name`, read as SQLite's tokenizer reads
+/// it (the one [`lex`] is): a bare word or a quoted name that `same` calls the
+/// name, and the `'…'` runs `strings` says. Never a comment, a number (`1.e5`
+/// is one token, not a column `e5`), a variable, or the `x` of a blob literal
+/// (`x'CAFE'`). A word that starts with U+FEFF is the word after it, as SQLite
+/// reads it. An over-approximation on purpose, as every dependency scan is: a
+/// double-quoted word SQLite falls back to reading as a string counts as a
+/// name, a column of another table with the same name counts too, and text the
+/// tokenizer cannot read (an unclosed quote) may name anything. A false yes
+/// costs a view torn down and built again, or a refusal by name; a false no
+/// costs an apply the engine refuses.
+pub(crate) fn names(
+    text: &str,
+    name: &str,
+    same: impl Fn(&str, &str) -> bool,
+    strings: Strings,
+) -> bool {
+    let Ok(toks) = lex(text, true) else {
+        return true;
+    };
+    let mut skip = false;
+    toks.iter().enumerate().any(|(i, tok)| {
+        if std::mem::take(&mut skip) {
+            return false;
+        }
+        let next = toks.get(i + 1);
+        let glued = next.is_some_and(|n| n.start == tok.end);
+        match tok.class {
+            // `x'CAFE'` is a blob, `:v` and `@v` are variables: the word is no name.
+            Class::Word
+                if matches!(tok.text, "x" | "X")
+                    && glued
+                    && next.is_some_and(|n| n.class == Class::Str) =>
+            {
+                skip = true;
+                false
+            }
+            Class::Word if tok.text.starts_with('$') => false,
+            Class::Word => same(tok.text, name),
+            Class::Punct if matches!(tok.text, ":" | "@") && glued => {
+                skip = true;
+                false
+            }
+            Class::Name => lexis::unquote(tok.text).is_some_and(|n| same(&n, name)),
+            Class::Str => {
+                let after_dot =
+                    i > 0 && toks[i - 1].class == Class::Punct && toks[i - 1].text == ".";
+                (strings == Strings::Always || (strings == Strings::AfterDot && after_dot))
+                    && lexis::unquote(tok.text).is_some_and(|n| same(&n, name))
+            }
+            Class::Number | Class::Punct => false,
+        }
+    })
+}
+
 struct Parser<'a> {
     object: &'a str,
     sql: &'a str,

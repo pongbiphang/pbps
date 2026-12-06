@@ -945,6 +945,7 @@ fn a_column_read_as_a_qualified_single_quoted_name_is_refused_by_name_and_a_stri
         "t . 'b' > 'a'",
         "t.\n'b' > 'a'",
         "t.\u{feff}'b' > 'a'",
+        "t.\u{feff}b > 'a'",
         "t. /* c */ 'b' > 'a'",
         "[t].'b' > 'a'",
     ] {
@@ -1016,4 +1017,67 @@ fn a_column_read_as_a_qualified_single_quoted_name_is_refused_by_name_and_a_stri
             "{literal}: {out:#?}"
         );
     }
+}
+
+/// The `x` of a blob literal is no use of a column named `x` (measured on 3.46.1: the
+/// check and the partial index are kept and the drop of `x` applies), so the plan
+/// is not refused for it; a use of `x` alone is (DEC-3272.1).
+#[test]
+fn the_prefix_of_a_blob_literal_is_no_use_of_the_column_it_spells() {
+    let with_x = |expression: &str| {
+        let mut t = ab();
+        let column = t.columns.shift_remove("b").expect("b");
+        t.columns.insert("x".into(), column);
+        t.checks.insert(
+            ObjectLocalName::new("k"),
+            CheckConstraint {
+                expression: expression.into(),
+            },
+        );
+        t.indexes.insert(
+            ObjectLocalName::new("i"),
+            index(&["a"], false, Some(expression)),
+        );
+        t
+    };
+    let sql = |columns: &str, expression: &str| {
+        format!(
+            "CREATE TABLE t({columns}, CONSTRAINT k CHECK ({expression})); \
+             CREATE INDEX i ON t(a) WHERE {expression}"
+        )
+    };
+    let drop_x = |expression: &str| {
+        let (mut declared_t, base_t) = (with_x(expression), with_x(expression));
+        declared_t.columns.shift_remove("x");
+        let (base, declared) = (
+            schema(&[("t", base_t)], &[]),
+            schema(&[("t", declared_t)], &[]),
+        );
+        let (bi, di) = (ids(&base, &[]), ids(&declared, &[]));
+        (base, bi, declared, di)
+    };
+    for blob in ["a <> x'CAFE'", "a <> X'cafe'", "a <> \u{feff}x'CA'"] {
+        let (base, bi, declared, di) = drop_x(blob);
+        let out = scenario(
+            (&base, &bi, &sql("a integer, x text", blob)),
+            (&declared, &di, &sql("a integer", blob)),
+        );
+        assert!(
+            out.iter().any(|s| s.contains("DROP COLUMN")),
+            "{blob}: {out:#?}"
+        );
+    }
+    // Negative: the word `x` on its own is a use, and the engine refuses the drop.
+    let used = "a <> x";
+    assert!(
+        bare_refusal(
+            &sql("a integer, x text", used),
+            "ALTER TABLE t DROP COLUMN x"
+        )
+        .contains("no such column"),
+        "the engine on {used}"
+    );
+    let (base, bi, declared, di) = drop_x(used);
+    let refusal = plan((&base, &bi), (&declared, &di), &Sqlite::default()).expect_err(used);
+    assert!(refusal.contains("column `x` is dropped"), "{refusal}");
 }

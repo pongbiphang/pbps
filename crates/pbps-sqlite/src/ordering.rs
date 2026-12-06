@@ -68,18 +68,19 @@ use pbps_model::{
     Change, ColumnChange, Module, ModuleChange, ModuleId, ModuleKind, Schema, TableName,
 };
 
+use crate::catalog::text::{self, Strings};
 use crate::dialect::Sqlite;
 use crate::{ident, lexis};
 
 /// Whether `text` may name `name` (ASCII case ignored, non-ASCII exact).
 pub(crate) fn may_name(text: &str, name: &str) -> bool {
-    lexis::names(text, name, ident::same)
+    text::names(text, name, ident::same, Strings::Never)
 }
 
 /// Whether `text` may read the column `column`: [`may_name`], and a single-quoted
 /// name after a qualifier's dot, which SQLite reads as one (`t.'v'`, DEC-3272.1).
 pub(crate) fn may_read_column(text: &str, column: &str) -> bool {
-    lexis::names_or_qualified_quotes(text, column, ident::same)
+    text::names(text, column, ident::same, Strings::AfterDot)
 }
 
 fn of_kind(schema: &Schema, kind: ModuleKind) -> impl Iterator<Item = (&ModuleId, &Module)> {
@@ -97,7 +98,7 @@ fn views(schema: &Schema) -> impl Iterator<Item = (&ModuleId, &Module)> {
 /// [`may_name`]: a single-quoted run counts, since SQLite reads one as a name
 /// where a string cannot stand (`FROM 't'`, `t.'b'`).
 fn may_read(text: &str, name: &str) -> bool {
-    lexis::names_or_quotes(text, name, ident::same)
+    text::names(text, name, ident::same, Strings::Always)
 }
 
 /// The views of `base` that may read `name`, other than `but`.

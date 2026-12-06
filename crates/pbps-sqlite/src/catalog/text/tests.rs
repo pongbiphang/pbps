@@ -12,6 +12,7 @@ pub(in crate::catalog) mod closure;
 pub(in crate::catalog) mod corpus;
 mod facts;
 mod mutations;
+mod names;
 mod oracles;
 mod refusals;
 mod robust;

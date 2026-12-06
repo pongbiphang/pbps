@@ -510,66 +510,6 @@ pub fn canonical(text: &str) -> String {
     out
 }
 
-/// Whether the code of `text` may name `name`: as a bare word, or as a quoted
-/// name (`"…"`, `` `…` `` or `[…]`, quotes undoubled), never in a comment or a
-/// `'…'` string. `same` says when two spellings are one name. An
-/// over-approximation on purpose, as every dependency scan is: a double-quoted
-/// word SQLite falls back to reading as a string counts as a name, and a column
-/// of another table with the same name counts too. A false yes costs a view
-/// torn down and built again; a false no costs an apply the engine refuses.
-#[must_use]
-pub fn names(text: &str, name: &str, same: impl Fn(&str, &str) -> bool) -> bool {
-    named(text, name, same, false)
-}
-
-/// [`names`], and a `'…'` run too. SQLite reads a single-quoted run as a name
-/// wherever a string cannot stand (`FROM 't'`, `t.'b'`), and only the grammar
-/// knows which those places are, so a scan that must not miss a name counts
-/// every one: a string that happens to spell the name is one more false yes.
-#[must_use]
-pub fn names_or_quotes(text: &str, name: &str, same: impl Fn(&str, &str) -> bool) -> bool {
-    named(text, name, same, true)
-}
-
-/// [`names`], and a `'…'` run directly after a qualifier's dot (`t.'v'`,
-/// `"t".'v'`, `main.t.'v'`, a space or a comment between the dot and the run).
-/// SQLite reads such a run as the column, where a string cannot stand, and
-/// refuses to drop it (measured on 3.46.1, for a check and for a partial index).
-/// A `'…'` run anywhere else stays a string: `'v'` and `'t.v'` name nothing.
-#[must_use]
-pub fn names_or_qualified_quotes(
-    text: &str,
-    name: &str,
-    same: impl Fn(&str, &str) -> bool,
-) -> bool {
-    if named(text, name, &same, false) {
-        return true;
-    }
-    let mut after_dot = false;
-    for piece in pieces(text) {
-        match piece {
-            Piece::Code(code) => {
-                // White space between the dot and the run does not end the qualifier.
-                let code = code.trim_end_matches(is_token_space);
-                if !code.is_empty() {
-                    after_dot = code.ends_with('.');
-                }
-            }
-            Piece::Comment(_) => {}
-            Piece::Quoted(run) => {
-                if after_dot
-                    && run.starts_with('\'')
-                    && unquote(run).is_some_and(|inner| same(&inner, name))
-                {
-                    return true;
-                }
-                after_dot = false;
-            }
-        }
-    }
-    false
-}
-
 /// Whether the code of `text` holds a `*`: a result or an argument that takes
 /// every column there is (`SELECT *`, `t.*`), or a multiplication, which the
 /// scan cannot tell from it without the grammar.
@@ -578,26 +518,6 @@ pub fn has_star(text: &str) -> bool {
     pieces(text)
         .iter()
         .any(|piece| matches!(piece, Piece::Code(code) if code.contains('*')))
-}
-
-fn named(text: &str, name: &str, same: impl Fn(&str, &str) -> bool, strings: bool) -> bool {
-    pieces(text).iter().any(|piece| match piece {
-        Piece::Code(code) => code
-            .split(|c| !crate::ident::identifier_continues(c))
-            .any(|word| !word.is_empty() && same(word, name)),
-        Piece::Quoted(run) => match run.chars().next() {
-            Some(q @ ('"' | '`' | '\'')) if q != '\'' || strings => {
-                let inner = run[1..].strip_suffix(q).unwrap_or(&run[1..]);
-                same(
-                    &inner.replace(&[q, q].iter().collect::<String>(), &q.to_string()),
-                    name,
-                )
-            }
-            Some('[') => same(run[1..].strip_suffix(']').unwrap_or(&run[1..]), name),
-            _ => false,
-        },
-        Piece::Comment(_) => false,
-    })
 }
 
 #[cfg(test)]
@@ -651,107 +571,6 @@ mod tests {
                 "has_second_statement on {body:?}"
             );
         }
-    }
-
-    /// A single-quoted run after a qualifier's dot is a column, anywhere else a
-    /// string, and the scan says what the engine does: `DROP COLUMN b` is refused
-    /// exactly where the scan finds the name (DEC-3272.1). Measured on 3.46.1.
-    #[test]
-    fn a_single_quoted_run_is_a_column_exactly_after_a_qualifiers_dot() {
-        let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
-        for (check, reads) in [
-            ("t.'b' > 'a'", true),
-            ("\"t\".'b' > 'a'", true),
-            ("main.t.'b' > 'a'", true),
-            ("t . 'b' > 'a'", true),
-            ("t.\n'b' > 'a'", true),
-            ("t.\u{feff}'b' > 'a'", true),
-            ("t. \u{feff} \t\r\u{c}'b' > 'a'", true),
-            ("t. /* c */ 'b' > 'a'", true),
-            ("[t].'b' > 'a'", true),
-            ("t.'B' > 'a'", true),
-            ("t.\"b\" > 'a'", true),
-            ("b > 'a'", true),
-            // Negatives: a string, and a qualified spelling inside one.
-            ("a <> 'b'", false),
-            ("a <> 't.b'", false),
-            ("a <> 'x' || 'b'", false),
-            ("a <> '.' || 'b'", false),
-        ] {
-            let mut fresh = Fresh::memory();
-            let c = fresh.connection();
-            c.execute_batch(&format!(
-                "CREATE TABLE t(a integer, b text, CONSTRAINT k CHECK ({check}))"
-            ))
-            .unwrap_or_else(|e| panic!("{check}: {e}"));
-            let engine_refuses = c.execute_batch("ALTER TABLE t DROP COLUMN b").is_err();
-            // `t.'bb'` is no column of `t`: the engine refuses the table, not the drop.
-            assert_eq!(
-                names_or_qualified_quotes(check, "b", same),
-                reads,
-                "{check}"
-            );
-            assert!(
-                engine_refuses == reads || !reads,
-                "the engine on {check}: refuses {engine_refuses}"
-            );
-        }
-    }
-
-    /// What may stand between a qualifier's dot and the quoted name is what the
-    /// engine skips between tokens, and nothing else: derived by asking it, for
-    /// every character the scan could be given (DEC-3272.1). U+FEFF is white
-    /// space there, and a part of a name in one.
-    #[test]
-    fn only_what_sqlite_skips_between_tokens_may_stand_between_a_dot_and_a_quoted_name() {
-        let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
-        let engine = |check: &str, drop: &str, table: &str| {
-            let mut fresh = Fresh::memory();
-            let c = fresh.connection();
-            c.execute_batch(&format!(
-                "CREATE TABLE t({table}, CONSTRAINT k CHECK ({check}))"
-            ))
-            .ok()?;
-            Some(c.execute_batch(drop).is_err())
-        };
-        for c in [
-            '\u{0}', '\t', '\n', '\u{b}', '\u{c}', '\r', ' ', '\u{a0}', '\u{85}', '\u{1680}',
-            '\u{2003}', '\u{200b}', '\u{2028}', '\u{3000}', '\u{feff}', '\u{fffe}', 'x',
-        ] {
-            let check = format!("t.{c}'b' > 'a'");
-            // The engine either refuses the table, or takes it and refuses the drop where
-            // the character is skipped; the scan reads the same.
-            let skipped = engine(
-                &check,
-                "ALTER TABLE t DROP COLUMN b",
-                "a integer, b integer",
-            ) == Some(true);
-            assert_eq!(skipped, is_token_space(c) && c != '\u{0}', "{c:?}");
-            assert_eq!(
-                names_or_qualified_quotes(&check, "b", same),
-                skipped,
-                "{check:?}"
-            );
-        }
-        // Negative: U+FEFF inside a quoted name is part of it, in the string and in the
-        // column's own name, and is no separator there.
-        assert!(!names_or_qualified_quotes("t.'\u{feff}b'", "b", same));
-        assert!(names_or_qualified_quotes(
-            "t.'\u{feff}b'",
-            "\u{feff}b",
-            same
-        ));
-        let held = "t.'\u{feff}b' > 'a'";
-        assert_eq!(
-            engine(
-                held,
-                "ALTER TABLE t DROP COLUMN \"\u{feff}b\"",
-                "a integer, \"\u{feff}b\" integer"
-            ),
-            Some(true)
-        );
-        // Negative: a U+FEFF that ends an identifier is part of it, not a gap before a string.
-        assert!(!names_or_qualified_quotes("x\u{feff}'b'", "b", same));
     }
 
     /// The reason this module exists. The shared scanner nests block comments,

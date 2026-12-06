@@ -11376,15 +11376,25 @@ is asked of the renamed table, since the retyped column is named as the declarat
 declared table name still matches the changes that release an object. A partition's own objects are
 read from the base already (`refuse_own_parts`).
 
-**SQLite's quoted column.** SQLite reads a single-quoted run after a qualifier's dot as the column
-(`t.'v'`, `"t".'v'`, `main.t.'v'`, with white space or a comment after the dot): measured on 3.46.1, the
-table with such a check, or a partial index with such a predicate, is created, and `DROP COLUMN v` is
-refused for each. The scan the rule asks, `generation_may_read_column`, skipped every `'…'` run, so the
-plan was accepted. The SQLite dialect now counts a `'…'` run directly after a dot as a read of that
-column (`lexis::names_or_qualified_quotes`); a string anywhere else, `'v'` or `'t.v'`, stays one. The
-only other callers are generated columns, which SQLite refuses to qualify (`the "." operator prohibited
-in generated columns`, measured), so their answers do not change. What may stand between the dot and the run is what the engine skips between tokens, measured over every code point on 3.46.1: tab, line feed, form feed, carriage return, space and U+FEFF (not vertical tab); `lexis::is_token_space` is that set, shared with the catalog's token reader, and `is_space` stays without U+FEFF, which is part of a name it stands in. PostgreSQL and SQL Server refuse
-`t.'v'` as a syntax error (measured on 18.6 and the pinned SQL Server image), so they have no such form.
+**SQLite's name scan follows its tokenizer.** The dialect's column scan (`generation_may_read_column`, and
+`may_name` for the view and module scans) is read from the tokens SQLite's tokenizer makes, the one the
+catalog's text reader uses (`catalog::text::names`), and no longer from a split of the code on non-name
+characters. Each class was measured on 3.46.1 and 3.54.1 against `DROP COLUMN`:
+
+- an identifier, or a `"…"`, `` `…` `` or `[…]` name, is a read;
+- a `'…'` run is a read only directly after a `.` (`t.'v'`, `"t".'v'`, `main.t.'v'`: the table is created
+  and the drop is refused, for a check and for a partial index), and a string anywhere else is one;
+- what separates tokens is what the engine skips: tab, line feed, form feed, carriage return, space and
+  U+FEFF (derived over every code point; not vertical tab), `lexis::is_token_space`, and U+FEFF inside a
+  word is part of the name, so `t.<U+FEFF>b` reads `b` and `a<U+FEFF>b` does not;
+- the `x` of a blob literal `x'CAFE'` is no name, and a number (`1e5`, `1.e5`, `0x1F`) is one token, so
+  neither reads a column `x`, `e5` or `x1F`;
+- a comment, and a variable (`:v`, `@v`, `$v`, which SQLite refuses in a check), read nothing;
+- text the tokenizer cannot read (an unclosed quote or comment) may name anything.
+
+The generated-column caller cannot hold a qualifier (`the "." operator prohibited in generated columns`,
+measured), so its answers do not change. PostgreSQL and SQL Server refuse `t.'v'` as a syntax error
+(measured on 18.6 and the pinned SQL Server image), so they have no such form.
 
 **Not changed.** A retype is still stated for an exclusion alone: the engine rebuilds an index or a
 check over a retyped column in place and says so, and no object is lost. The rule is the dialect's
@@ -11399,6 +11409,8 @@ Pinned by `a_column_drop_is_refused_by_name_under_the_tables_own_index_or_check`
 `a_parents_column_drop_is_refused_by_name_under_a_partitions_own_check`,
 `a_drop_that_frees_a_name_for_a_rename_asks_the_objects_before_the_rename` and
 `only_a_table_whose_column_is_dropped_or_retyped_is_asked_for_its_holders`, on SQLite by
-`a_single_quoted_run_is_a_column_exactly_after_a_qualifiers_dot` and
-`a_column_read_as_a_qualified_single_quoted_name_is_refused_by_name_and_a_string_is_not`, and on 16 and 18 by
+`the_scan_agrees_with_the_engine_on_every_spelling_both_ways`,
+`only_what_sqlite_skips_between_tokens_may_stand_between_a_dot_and_a_name`,
+`a_column_read_as_a_qualified_single_quoted_name_is_refused_by_name_and_a_string_is_not` and
+`the_prefix_of_a_blob_literal_is_no_use_of_the_column_it_spells`, and on 16 and 18 by
 `support/column_holders3272.rs`.

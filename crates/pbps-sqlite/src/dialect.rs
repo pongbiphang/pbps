@@ -16,6 +16,7 @@ use pbps_model::{
     Change, ColumnType, Module, ModuleId, ModuleKind, Role, SessionZone, Strategy, Table, TableName,
 };
 
+use crate::catalog::text::{self, Strings};
 use crate::{DEFAULT_VERSION_FLOOR, TRANSACTION, Version, ident, lexis, types, validate};
 use crate::{emit, ordering, stale};
 
@@ -88,7 +89,7 @@ impl Dialect for Sqlite {
     }
 
     fn may_name_qualified_exact(&self, text: &str, schema: &str, name: &str) -> bool {
-        schema == validate::SCHEMA && lexis::names(text, name, |a, b| a == b)
+        schema == validate::SCHEMA && text::names(text, name, |a, b| a == b, Strings::Never)
     }
 
     /// SQLite has no module that is called by a two-part name (no functions or
