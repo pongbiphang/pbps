@@ -39,6 +39,21 @@ struct Refused {
     copy: Connection,
 }
 
+/// What a note or a refusal says apart from the writes it breaks: with
+/// enforcement on, a key the engine cannot use makes it refuse every write of the
+/// tables it names, and each of those is a line of its own, told once for a table
+/// and a kind of write.
+fn not_writes(lines: Vec<String>) -> Vec<String> {
+    lines
+        .into_iter()
+        .filter(|line| {
+            !["an insert into", "a delete from", "an update of"]
+                .iter()
+                .any(|phrase| line.starts_with(phrase))
+        })
+        .collect()
+}
+
 /// A rehearsal that ran to its end.
 struct Ran {
     statements: Vec<Statement>,
@@ -402,7 +417,7 @@ fn an_object_named_like_a_pragma_function_hides_nothing_from_the_resolution() {
     )
     .expect("the engine takes it");
     let after = resolution(&copy).expect("asked beside the namesakes");
-    let new = after.new_since(&before, &Renamed::default());
+    let new = not_writes(after.new_since(&before, &Renamed::default()));
     assert_eq!(new.len(), 2, "{new:?}");
     assert!(
         new.iter()
@@ -637,12 +652,12 @@ fn a_key_that_could_not_be_checked_before_a_rename_is_not_the_plans_after_it() {
     let mut db = file("CREATE TABLE p(x, w); CREATE TABLE c(y REFERENCES p(w))");
     let copy = scratch(db.connection(), SCRATCH_LIMIT).expect("copied");
     let before = resolution(&copy).expect("asked");
-    let was = before.failing();
+    let was = not_writes(before.failing());
     assert_eq!(was.len(), 1, "{was:?}");
     copy.execute_batch("ALTER TABLE p RENAME TO p2")
         .expect("the rename");
     let after = resolution(&copy).expect("asked");
-    let now = after.failing();
+    let now = not_writes(after.failing());
     assert_eq!(now.len(), 1, "{now:?}");
     assert_ne!(was, now, "the sentence follows the name, which is the case");
     let renamed = Renamed {
@@ -827,7 +842,7 @@ fn a_parent_that_is_gone_is_found_though_the_child_has_no_row() {
     copy.execute_batch("PRAGMA foreign_keys = OFF; DROP TABLE p; PRAGMA foreign_keys = ON")
         .expect("the engine takes it");
     let after = resolution(&copy).expect("asked");
-    let new = after.new_since(&before, &Renamed::default());
+    let new = not_writes(after.new_since(&before, &Renamed::default()));
     assert_eq!(new.len(), 1, "{new:?}");
     assert!(new[0].contains("foreign keys of `c`"), "{new:?}");
     assert!(new[0].contains("no such table"), "{new:?}");
@@ -943,7 +958,12 @@ fn rows_an_uncheckable_key_hid_are_not_new_when_the_plan_takes_that_key_away() {
         .expect("an orphan the check cannot reach");
     let copy = scratch(db.connection(), SCRATCH_LIMIT).expect("copied");
     let before = resolution(&copy).expect("asked");
-    assert_eq!(before.failing().len(), 1, "{:?}", before.failing());
+    assert_eq!(
+        not_writes(before.failing()).len(),
+        1,
+        "{:?}",
+        before.failing()
+    );
     assert!(!before.is_empty());
     copy.execute_batch(
         "PRAGMA foreign_keys = OFF; CREATE TABLE c_new(a, b REFERENCES q(x)); \
@@ -952,7 +972,7 @@ fn rows_an_uncheckable_key_hid_are_not_new_when_the_plan_takes_that_key_away() {
     )
     .expect("the uncheckable key is gone, and another table gains an orphan");
     let after = resolution(&copy).expect("asked");
-    let new = after.new_since(&before, &Renamed::default());
+    let new = not_writes(after.new_since(&before, &Renamed::default()));
     // Negative: the unknown about `c` excuses nothing about `d`.
     assert_eq!(new.len(), 1, "{new:?}");
     assert!(new[0].contains("`d(b) -> q(x)`"), "{new:?}");
@@ -1004,6 +1024,7 @@ fn foreign_key_rows_count_only_the_ones_the_plan_added() {
             name: "c -> p".into(),
             about: vec![About::Table("c".into()), About::Table("p".into())],
             detail: Detail::Rows(n),
+            event: "",
         }])
     };
     assert!(rows(2).new_since(&rows(2), &Renamed::default()).is_empty());
@@ -1326,9 +1347,11 @@ fn a_key_the_engine_cannot_check_is_found_table_by_table() {
     assert!(!before.is_empty(), "the file's own unusable key is seen");
     copy.execute_batch("CREATE TABLE b_new(r REFERENCES p(z))")
         .expect("the engine takes it");
-    let lines = resolution(&copy)
-        .expect("asked")
-        .new_since(&before, &Renamed::default());
+    let lines = not_writes(
+        resolution(&copy)
+            .expect("asked")
+            .new_since(&before, &Renamed::default()),
+    );
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(
         lines[0].contains("foreign keys of `b_new`") && lines[0].contains("mismatch"),
@@ -1490,9 +1513,12 @@ fn documented_limits_of_compare_what_each_setting_of_enforcement_leaves_unsaid()
         ),
         (mismatched.as_str(), "DROP INDEX pu", None, None),
     ] {
-        let said = |compared: &Compared, expected: Option<&str>| match expected {
-            Some(expected) => compared.broken.len() == 1 && compared.broken[0].contains(expected),
-            None => compared.broken.is_empty(),
+        let said = |compared: &Compared, expected: Option<&str>| {
+            let broken = not_writes(compared.broken.clone());
+            match expected {
+                Some(expected) => broken.len() == 1 && broken[0].contains(expected),
+                None => broken.is_empty(),
+            }
         };
         let off = judged(setup, body);
         assert!(said(&off, said_off), "{setup}; {body}: {off:?}");
@@ -2107,6 +2133,7 @@ fn an_earlier_finding_is_found_by_everything_it_is_about() {
         name: "g".to_owned(),
         about: about.to_vec(),
         detail,
+        event: "",
     };
     let table = |name: &str| About::Table(name.to_owned());
     let trigger = |name: &str| About::Trigger(name.to_owned());
@@ -2293,6 +2320,7 @@ fn unknowns_of_two_lengths_of_one_kind_both_excuse() {
             name: trigger.to_owned(),
             about,
             detail,
+            event: "",
         }
     };
     let failed = || Detail::Failed("no".to_owned());
@@ -2672,51 +2700,110 @@ fn a_trigger_whose_body_writes_a_table_with_a_broken_trigger_is_blamed_with_it()
     );
 }
 
-fn statements() -> usize {
-    super::TRIGGER_STATEMENTS.with(std::cell::Cell::get)
+// ---- #3347: what a write does is two kinds of fact, and nothing else is inferred ----
+//
+// The tests above are the rows of the issue and of its comments. What follows is
+// the rest of the design: the statements asked, what they cost, the two states a
+// fact can lack, the connection that may not write, and the reproductions of
+// the reviews of PR #3369 (rounds 1 and 2), each a row of the table in DEC-3347.1.
+
+/// What the engine says of one statement, run on the database as it is.
+fn engine_says(db: &mut Fresh, sql: &str) -> Option<String> {
+    db.connection().query(sql, &[]).err().map(|e| e.to_string())
 }
 
-/// A database with no broken trigger costs a statement for each kind of write
-/// its triggers answer to, and none is asked alone.
-#[test]
-fn a_database_without_a_broken_trigger_asks_no_trigger_alone() {
-    let mut db = file(&format!(
-        "{TWO}CREATE TRIGGER i AFTER INSERT ON t BEGIN INSERT INTO h VALUES (1); END; \
-         CREATE TRIGGER d AFTER DELETE ON t BEGIN INSERT INTO h VALUES (1); END; \
-         CREATE TRIGGER u AFTER UPDATE OF a ON t BEGIN INSERT INTO h VALUES (1); END"
-    ));
-    let start = statements();
-    let found = resolution(db.connection()).expect("asked");
-    assert!(found.is_empty());
-    assert_eq!(
-        statements() - start,
-        3,
-        "insert, delete, update of the columns"
-    );
-    // A trigger that lists a rowid name asks one statement more, once.
-    db.connection()
-        .execute_batch(
-            "CREATE TRIGGER r1 AFTER UPDATE OF rowid ON t BEGIN INSERT INTO h VALUES (1); END; \
-             CREATE TRIGGER r2 AFTER UPDATE OF oid ON t BEGIN INSERT INTO h VALUES (1); END",
-        )
-        .expect("made");
-    let start = statements();
+/// The writes this thread has compiled so far.
+fn compiled() -> Vec<String> {
+    super::COMPILED.with(|asked| asked.borrow().clone())
+}
+
+/// The statements that changed a schema on this thread so far.
+fn issued() -> usize {
+    super::ISSUED.with(std::cell::Cell::get)
+}
+
+/// Resolves `db` and returns the writes compiled and the schema statements issued
+/// by it.
+fn costs(db: &mut Fresh) -> (Vec<String>, usize) {
+    let (before, issued_before) = (compiled().len(), issued());
     resolution(db.connection()).expect("asked");
-    assert_eq!(statements() - start, 4);
-    // Negative: a table with no trigger asks nothing.
-    let mut bare = file("CREATE TABLE t(a)");
-    let start = statements();
-    resolution(bare.connection()).expect("asked");
-    assert_eq!(statements(), start);
+    (compiled().split_off(before), issued() - issued_before)
 }
 
-/// A group that fails is asked trigger by trigger: a savepoint, the group's
-/// triggers dropped, the write asked with all of them gone (what is left is not
-/// theirs), then each made, asked and dropped, and the rollback: four a trigger
-/// and three, and the one that said the group fails. Triggers found clean beside
-/// a failing sibling their statement fires directly are not asked again.
+/// The set of writes is made of the columns alone: for every table and view an
+/// insert, a delete, an update of each column and an update of each name of the
+/// rowid it has, and no trigger is asked alone on a database where nothing fails.
+/// Whatever triggers exist changes nothing about it.
 #[test]
-fn a_failing_group_costs_four_statements_a_trigger_and_four() {
+fn a_database_with_no_broken_trigger_asks_each_write_once_and_no_trigger_alone() {
+    // t(a, b): 2 + 2 + 3; h(n): 2 + 1 + 3.
+    let tables = TWO;
+    let mut bare = file(tables);
+    let (asked, changed) = costs(&mut bare);
+    assert_eq!((asked.len(), changed), (13, 0), "{asked:?}");
+    // The same with a trigger of every event: not one statement more.
+    let mut triggered = file(&format!(
+        "{tables}CREATE TRIGGER i AFTER INSERT ON t BEGIN INSERT INTO h VALUES (1); END; \
+         CREATE TRIGGER d AFTER DELETE ON t BEGIN INSERT INTO h VALUES (1); END; \
+         CREATE TRIGGER u AFTER UPDATE OF a ON t BEGIN INSERT INTO h VALUES (1); END; \
+         CREATE TRIGGER r AFTER UPDATE OF rowid ON t BEGIN INSERT INTO h VALUES (1); END"
+    ));
+    let (asked, changed) = costs(&mut triggered);
+    assert_eq!((asked.len(), changed), (13, 0), "{asked:?}");
+    // A table with no rowid has no name of it, and a column that takes the name
+    // keeps it: `WITHOUT ROWID` 2 + 2; a generated `rowid` shadows the alias (and
+    // is not set) so 2 + 1 + 2.
+    let mut shapes = file(
+        "CREATE TABLE w(a PRIMARY KEY, b) WITHOUT ROWID; \
+         CREATE TABLE s(a, rowid AS (a + 1))",
+    );
+    let (asked, _) = costs(&mut shapes);
+    assert_eq!(asked.len(), 4 + 5, "{asked:?}");
+    // A view is asked all of them as well, so that the first trigger a plan gives
+    // it has a baseline: refused as a view is not a failure.
+    let mut view = file(&format!("{tables}CREATE VIEW v AS SELECT a, b FROM t"));
+    let (asked, changed) = costs(&mut view);
+    assert_eq!((asked.len(), changed), (13 + 7, 0), "{asked:?}");
+    assert!(resolution(view.connection()).expect("asked").is_empty());
+    // Negatives: the engine's own tables are not asked (`sqlite_sequence` takes no
+    // write of a user's), and nothing is asked by `EXPLAIN`.
+    let mut sequence = file("CREATE TABLE q(id INTEGER PRIMARY KEY AUTOINCREMENT, a)");
+    let (asked, _) = costs(&mut sequence);
+    assert_eq!(asked.len(), 2 + 2 + 3, "{asked:?}");
+    assert!(asked.iter().all(|sql| !sql.contains("sqlite_sequence")));
+    assert!(
+        asked
+            .iter()
+            .all(|sql| !sql.to_uppercase().contains("EXPLAIN"))
+    );
+    assert!(resolution(sequence.connection()).expect("asked").is_empty());
+}
+
+/// A wide table is asked an update of each column, which is the one cost that
+/// grows with the square of its width. It does not read the engine's `EXPLAIN`
+/// rows, which are one for each column of every statement: the writes are
+/// compiled and not run, and no statement is a `EXPLAIN`.
+#[test]
+fn a_wide_table_asks_each_column_and_reads_no_explain_output() {
+    let columns: Vec<String> = (0..2000).map(|i| format!("c{i}")).collect();
+    let mut db = file(&format!("CREATE TABLE big({})", columns.join(", ")));
+    let (asked, changed) = costs(&mut db);
+    assert_eq!((asked.len(), changed), (2 + 2000 + 3, 0));
+    assert!(
+        asked
+            .iter()
+            .all(|sql| !sql.to_uppercase().contains("EXPLAIN"))
+    );
+    // Negative: and a statement compiled is not run: no row was made.
+    assert_eq!(count(db.connection(), "SELECT count(*) FROM big"), 0);
+}
+
+/// A failing owner asks each of its triggers alone: the savepoint, every trigger
+/// dropped, the writes the triggers choose asked with none present, then each
+/// made, asked and dropped, and the rollback. No trigger is asked where the
+/// writes compile.
+#[test]
+fn a_failing_owner_asks_each_trigger_once_with_none_present() {
     for n in [1usize, 3, 6] {
         let mut setup = String::from("CREATE TABLE t(a); CREATE TABLE h(n); ");
         for i in 0..n {
@@ -2726,12 +2813,462 @@ fn a_failing_group_costs_four_statements_a_trigger_and_four() {
             ));
         }
         let mut db = file(&setup);
-        let start = statements();
+        let (asked, changed) = costs(&mut db);
+        // The writes of both tables (t: 2 + 1 + 3, h: 2 + 1 + 3), then the one insert
+        // statement, once with none present, and once for each trigger.
+        assert_eq!(asked.len(), 12 + 1 + n, "{n} triggers: {asked:?}");
+        // The savepoint, the drops, a make and a drop for each, the rollback.
+        assert_eq!(changed, 1 + n + 2 * n + 1, "{n} triggers");
         let found = resolution(db.connection()).expect("asked");
-        assert_eq!(statements() - start, 1 + 4 * n + 3, "{n} triggers");
         assert_eq!(found.failing().len(), 1, "{:?}", found.failing());
     }
 }
+
+/// The words the engine gives a write to a view that has no trigger for it. A
+/// refusal of this kind is no failure of ours, so a library that changed them
+/// would make a note of every view: the test is the alarm.
+#[test]
+fn a_write_to_a_view_with_no_trigger_is_refused_in_the_words_the_probe_reads() {
+    let mut db = file(&format!("{TWO}CREATE VIEW v AS SELECT a, b FROM t"));
+    for sql in [
+        "INSERT INTO main.v DEFAULT VALUES",
+        "DELETE FROM main.v",
+        "UPDATE main.v SET a = a",
+    ] {
+        let error = db.connection().prepares(sql).expect_err("refused");
+        assert!(super::refused_as_view(&error), "{sql}: {error}");
+    }
+    // Negative: a write that fails for another reason is not that.
+    let error = db
+        .connection()
+        .prepares("DELETE FROM main.nowhere")
+        .expect_err("no table");
+    assert!(!super::refused_as_view(&error), "{error}");
+    assert!(resolution(db.connection()).expect("asked").is_empty());
+}
+
+/// Round 1 F1, and the shape that has no trigger to name: a new `OF a` trigger
+/// whose body updates `b` fires the old broken `OF b` trigger, so `UPDATE … SET a`
+/// compiled before and does not now. Told as the write, with the engine's words,
+/// and naming no trigger.
+#[test]
+fn a_new_trigger_whose_body_fires_an_old_broken_sibling_is_told_as_the_write() {
+    let setup = "CREATE TABLE t(a, b); \
+                 CREATE TRIGGER old AFTER UPDATE OF b ON t BEGIN INSERT INTO gone VALUES (1); END";
+    let change = "CREATE TRIGGER fresh AFTER UPDATE OF a ON t BEGIN UPDATE t SET b = 1; END";
+    let write = "UPDATE main.t SET a = a";
+    let mut db = file(setup);
+    assert_eq!(engine_says(&mut db, write), None, "worked before the plan");
+    let (new, _) = asked(setup, change);
+    assert_eq!(new.len(), 1, "{new:?}");
+    assert!(
+        new[0].contains("an update of `t` (setting `a`)")
+            && new[0].contains("did not fail before it")
+            && new[0].contains("main.gone")
+            && !new[0].contains("fresh")
+            && !new[0].contains("old"),
+        "{new:?}"
+    );
+}
+
+/// A new trigger's line stands for its write's, and that is all it does: it is
+/// never the only line that keeps a plan from passing. The same table and kind
+/// only: a write of another kind that fails in the same plan is still told.
+#[test]
+fn a_new_trigger_stands_for_its_write_of_the_same_table_and_kind_and_only_that() {
+    // A broken trigger of each kind: one line each, the trigger's, never the
+    // trigger's and its write's.
+    for (event, write) in [
+        ("INSERT", "an insert into"),
+        ("DELETE", "a delete from"),
+        ("UPDATE OF a", "an update of"),
+    ] {
+        let change = format!(
+            "CREATE TRIGGER fresh AFTER {event} ON t BEGIN INSERT INTO gone VALUES (1); END"
+        );
+        let (new, _) = asked(TWO, &change);
+        names_one(&new, "fresh", "t", "main.gone");
+        assert!(!new[0].contains(write), "{new:?}");
+    }
+    // Another kind of the same table: the new broken insert trigger is told, and so
+    // is the update that a new trigger breaks by firing an old broken one.
+    let setup = "CREATE TABLE t(a, b); \
+                 CREATE TRIGGER old AFTER UPDATE OF b ON t BEGIN INSERT INTO gone VALUES (1); END";
+    let change = "CREATE TRIGGER i AFTER INSERT ON t BEGIN INSERT INTO gone VALUES (1); END; \
+                  CREATE TRIGGER fresh AFTER UPDATE OF a ON t BEGIN UPDATE t SET b = 1; END";
+    let (new, _) = asked(setup, change);
+    assert_eq!(new.len(), 2, "{new:?}");
+    assert!(
+        new.iter()
+            .any(|line| line.contains("the trigger `i` on `t`"))
+    );
+    assert!(
+        new.iter()
+            .any(|line| line.contains("an update of `t` (setting `a`)"))
+    );
+    // The old trigger's line stands for its write in the notes as well.
+    let mut db = file(setup);
+    let lines = resolution(db.connection()).expect("asked").failing();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("trigger `old` on `t`"), "{lines:?}");
+}
+
+/// A write that failed before the plan, under the names the plan gave, is old.
+#[test]
+fn a_write_that_failed_before_is_old_under_the_names_the_plan_gave() {
+    let setup = "CREATE TABLE t(a DEFAULT (missing_function(1)), b)";
+    let mut db = file(setup);
+    let c = db.connection();
+    let before = resolution(c).expect("before");
+    c.execute_batch("ALTER TABLE t RENAME TO t2; ALTER TABLE t2 RENAME COLUMN b TO b2")
+        .expect("the plan");
+    let after = resolution(c).expect("after");
+    let renamed = Renamed {
+        tables: vec![("t".to_owned(), "t2".to_owned())],
+        columns: vec![("t2".to_owned(), "b".to_owned(), "b2".to_owned())],
+    };
+    assert!(after.new_since(&before, &renamed).is_empty());
+    // Negative: told nothing of the renames, the same statements are new, and
+    // are one line for each kind of write of the table.
+    let new = after.new_since(&before, &Renamed::default());
+    assert!(
+        new.iter()
+            .any(|line| line.contains("an insert into `t2` does not compile after the plan")),
+        "{new:?}"
+    );
+}
+
+/// Hole 1 of the plan of round 2: a trigger whose statement fails with none of
+/// its table's triggers cannot be judged. A child of a parent that is not there
+/// has every write refused with enforcement on, a broken trigger hidden behind
+/// it; the plan makes the parent and the trigger appears. It is neither new nor
+/// clean: it is not compared.
+#[test]
+fn a_trigger_that_could_not_be_asked_before_is_not_compared_and_not_new() {
+    let setup = "PRAGMA foreign_keys = ON; \
+                 CREATE TABLE c(p REFERENCES p(id) ON DELETE CASCADE); \
+                 CREATE TRIGGER cd AFTER DELETE ON c BEGIN INSERT INTO gone VALUES (1); END";
+    let (new, not_compared) = asked(setup, "CREATE TABLE p(id integer PRIMARY KEY)");
+    assert!(
+        new.iter().all(|line| !line.contains("the trigger `cd`")),
+        "{new:?}"
+    );
+    assert!(
+        not_compared.iter().any(|line| line.contains("`cd` on `c`")),
+        "{not_compared:?}"
+    );
+    // Negative: the trigger that was asked and clean before, and is broken by the
+    // plan, is new.
+    let (new, _) = asked(
+        "CREATE TABLE c(p); CREATE TABLE h(n); \
+         CREATE TRIGGER cd AFTER DELETE ON c BEGIN INSERT INTO h VALUES (1); END",
+        "DROP TABLE h",
+    );
+    names_one(&new, "cd", "c", "main.h");
+}
+
+/// Hole 2: the writes of a view that does not resolve have no columns to ask. They
+/// are unknown, which is not clean: once the plan mends the view, what fails is
+/// not the plan's, and is said as not compared.
+#[test]
+fn the_writes_of_a_view_that_does_not_resolve_are_unknown_and_not_new_once_it_does() {
+    let setup = "CREATE TABLE src(x, y); CREATE VIEW bv AS SELECT x, y FROM src; \
+                 CREATE TABLE h(n); \
+                 CREATE TRIGGER bv_old INSTEAD OF INSERT ON bv BEGIN INSERT INTO missing VALUES (1); END; \
+                 DROP TABLE src";
+    let mut db = file(setup);
+    let found = resolution(db.connection()).expect("asked");
+    assert!(
+        found
+            .0
+            .iter()
+            .any(|item| item.what == "write" && item.detail == Detail::Unknown),
+        "{found:?}"
+    );
+    // Negative: no write of it is a failure (no question could be put).
+    assert!(
+        found
+            .0
+            .iter()
+            .all(|item| item.what != "write" || item.detail == Detail::Unknown),
+        "{found:?}"
+    );
+    // Mended and nothing else: what is broken is the trigger, which could not be
+    // asked, and its line stands for the write of its kind.
+    let (new, not_compared) = asked(setup, "CREATE TABLE src(x, y)");
+    assert!(new.is_empty(), "{new:?}");
+    assert_eq!(not_compared.len(), 1, "{not_compared:?}");
+    assert!(
+        not_compared[0].contains("`bv_old` on `bv`"),
+        "{not_compared:?}"
+    );
+    // Mended, and a write no trigger tells (a view with a trigger of another kind
+    // that fails): the write could not be asked before, and is said as that.
+    let setup = "CREATE TABLE src(x, y); CREATE VIEW bv AS SELECT x, y FROM src; \
+                 CREATE TABLE h(n); \
+                 CREATE TRIGGER bv_old INSTEAD OF DELETE ON bv BEGIN INSERT INTO h VALUES (1); END; \
+                 DROP TABLE src";
+    let (new, not_compared) = asked(
+        setup,
+        "CREATE TABLE src(x, y); \
+         CREATE TRIGGER bv_new INSTEAD OF INSERT ON bv BEGIN INSERT INTO missing VALUES (1); END",
+    );
+    names_one(&new, "bv_new", "bv", "main.missing");
+    assert!(not_compared.is_empty(), "{not_compared:?}");
+}
+
+/// A connection that may not write (the apply's, which only asks, DEC-2950.25)
+/// cannot ask a trigger alone, and must not try: it keeps the writes, naming no
+/// trigger, and changes nothing.
+#[test]
+fn a_connection_that_may_not_write_asks_the_writes_only_and_changes_nothing() {
+    let mut db = file(&format!("{TWO}{OLD_UPDATE}{OTHER_UPDATE}"));
+    let c = db.connection();
+    c.execute_batch("PRAGMA query_only = ON")
+        .expect("read only");
+    let before = issued();
+    let found = resolution(c).expect("asked");
+    let lines = found.failing();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].starts_with("an update of `t` (setting `a`) does not compile"),
+        "{lines:?}"
+    );
+    assert!(
+        found.0.iter().all(|item| item.what != "trigger"),
+        "{found:?}"
+    );
+    assert_eq!(issued(), before, "no schema statement was issued");
+    assert_eq!(
+        count(
+            c,
+            "SELECT count(*) FROM sqlite_schema WHERE type = 'trigger'"
+        ),
+        2
+    );
+    // Negative: where the writes compile nothing is charged, writing or not.
+    let mut clean = file(&format!("{TWO}{OTHER_UPDATE}"));
+    clean
+        .connection()
+        .execute_batch("PRAGMA query_only = ON")
+        .expect("read only");
+    assert!(resolution(clean.connection()).expect("asked").is_empty());
+}
+
+/// `asked` on a connection that may not write when it is asked: the changes are
+/// made writable, the answers read-only, as an apply's transaction does.
+fn asked_read_only(setup: &str, change: &str) -> Vec<String> {
+    let mut db = file(setup);
+    let c = db.connection();
+    c.execute_batch("PRAGMA query_only = ON")
+        .expect("read only");
+    let before = resolution(c).expect("before");
+    c.execute_batch("PRAGMA query_only = OFF")
+        .expect("writable");
+    c.execute_batch(change).expect("the plan");
+    c.execute_batch("PRAGMA query_only = ON")
+        .expect("read only");
+    resolution(c)
+        .expect("after")
+        .new_since(&before, &Renamed::default())
+}
+
+/// Round 1 F3. A healthy trigger added beside an old broken one of the same write
+/// is not the plan's on a connection that may not write: the write failed before
+/// and fails after.
+#[test]
+fn a_read_only_connection_does_not_charge_a_healthy_trigger_for_an_old_break() {
+    let setup =
+        format!("{TWO}CREATE TRIGGER old AFTER INSERT ON t BEGIN INSERT INTO gone VALUES (1); END");
+    let healthy = "CREATE TRIGGER fresh AFTER INSERT ON t BEGIN INSERT INTO h VALUES (1); END";
+    assert_eq!(asked_read_only(&setup, healthy), Vec::<String>::new());
+    // Negative: the write was clean and the plan breaks it.
+    let new = asked_read_only(
+        TWO,
+        "CREATE TRIGGER fresh AFTER INSERT ON t BEGIN INSERT INTO gone VALUES (1); END",
+    );
+    assert_eq!(new.len(), 1, "{new:?}");
+    assert!(
+        new[0].starts_with("an insert into `t` does not compile"),
+        "{new:?}"
+    );
+}
+
+/// The stated limit of that path, which is also master's: with no trigger asked
+/// alone, a second broken trigger of a write that already fails is not told. It
+/// is told on every connection that may write.
+#[test]
+fn a_read_only_connection_cannot_tell_a_second_broken_trigger_of_one_write() {
+    let setup =
+        format!("{TWO}CREATE TRIGGER old AFTER INSERT ON t BEGIN INSERT INTO gone VALUES (1); END");
+    let second = "CREATE TRIGGER fresh AFTER INSERT ON t BEGIN INSERT INTO missing VALUES (1); END";
+    assert!(asked_read_only(&setup, second).is_empty());
+    names_one(&asked(&setup, second).0, "fresh", "t", "main.missing");
+}
+
+/// What a cascade does to a parent's write, told as the parent's write: the
+/// action compiles the child's trigger, and the engine names none of it. The key
+/// is the statement, so a key of any kind, generated or not, is the update of
+/// whatever column moves it.
+#[test]
+fn an_update_or_set_null_action_that_reaches_a_broken_child_trigger_is_reported() {
+    let parent = "PRAGMA foreign_keys = ON; CREATE TABLE p(id integer PRIMARY KEY, x); ";
+    let child = |action: &str, event: &str| {
+        format!(
+            "CREATE TABLE c(p REFERENCES p(id) {action}); \
+             CREATE TRIGGER cu AFTER {event} ON c BEGIN INSERT INTO gone VALUES (1); END"
+        )
+    };
+    let remake = |action: &str, event: &str| format!("DROP TABLE c; {}", child(action, event));
+    for (before_action, after_action, event, write) in [
+        (
+            "",
+            "ON UPDATE CASCADE",
+            "UPDATE",
+            "an update of `p` (setting `id`",
+        ),
+        ("", "ON DELETE SET NULL", "UPDATE", "a delete from `p`"),
+        ("", "ON DELETE CASCADE", "DELETE", "a delete from `p`"),
+    ] {
+        let setup = format!("{parent}{}", child(before_action, event));
+        let new = asked(&setup, &remake(after_action, event)).0;
+        assert_eq!(new.len(), 1, "{after_action}: {new:?}");
+        assert!(
+            new[0].contains(write) && !new[0].contains("trigger `cu`"),
+            "{new:?}"
+        );
+    }
+    // Negatives: an action that compiles nothing of the child's, and a healthy child.
+    for action in ["ON DELETE RESTRICT", "ON UPDATE NO ACTION", ""] {
+        let setup = format!("{parent}{}", child("", "DELETE"));
+        assert!(
+            asked(&setup, &remake(action, "DELETE")).0.is_empty(),
+            "{action}"
+        );
+    }
+    let healthy = format!(
+        "{parent}CREATE TABLE c(p REFERENCES p(id)); CREATE TABLE h(n); \
+         CREATE TRIGGER cu AFTER DELETE ON c BEGIN INSERT INTO h VALUES (1); END"
+    );
+    let remade = "DROP TABLE c; CREATE TABLE c(p REFERENCES p(id) ON DELETE CASCADE ON UPDATE CASCADE); \
+                  CREATE TRIGGER cu AFTER DELETE ON c BEGIN INSERT INTO h VALUES (1); END";
+    assert!(asked(&healthy, remade).0.is_empty());
+}
+
+/// A key that no statement can set, or that names no parent, asks nothing of its
+/// own and is no refusal: a table with no rowid, a primary key named by omission,
+/// a generated key, a key to nothing, and a name that needs quoting.
+#[test]
+fn the_writes_make_no_refusal_of_their_own_for_any_kind_of_key() {
+    let actions = "ON DELETE CASCADE ON UPDATE CASCADE";
+    for setup in [
+        format!(
+            "CREATE TABLE p(id integer PRIMARY KEY, v) WITHOUT ROWID; CREATE TABLE c(p REFERENCES p(id) {actions})"
+        ),
+        format!(
+            "CREATE TABLE p(id integer PRIMARY KEY, v) WITHOUT ROWID; CREATE TABLE c(p REFERENCES p {actions})"
+        ),
+        format!(
+            "CREATE TABLE p(a, k AS (a + 1) STORED UNIQUE); CREATE TABLE c(p REFERENCES p(k) {actions})"
+        ),
+        format!(
+            "CREATE TABLE p(id integer PRIMARY KEY, v); CREATE TABLE \"C d\"(p REFERENCES p(id) {actions})"
+        ),
+    ] {
+        let mut db = file(&format!("PRAGMA foreign_keys = ON; {setup}"));
+        let found = resolution(db.connection()).expect("asked");
+        assert!(
+            found.0.iter().all(|item| item.what != "write"),
+            "{setup}: {:?}",
+            found.failing()
+        );
+    }
+    // A key to nothing is the engine's refusal of each write of the child (with
+    // enforcement on), told for the child alone and never for a parent that is
+    // not there.
+    let mut db = file(&format!(
+        "PRAGMA foreign_keys = ON; CREATE TABLE c(p REFERENCES nowhere(id) {actions})"
+    ));
+    let found = resolution(db.connection()).expect("asked");
+    assert!(
+        found
+            .0
+            .iter()
+            .filter(|item| item.what == "write")
+            .all(|item| item.name == "c"),
+        "{found:?}"
+    );
+    // Negative: with a broken child trigger the delete is told on the generated-key
+    // parent, and so is the update of the column the key is made of.
+    let mut db = file(&format!(
+        "PRAGMA foreign_keys = ON; CREATE TABLE p(a, k AS (a + 1) STORED UNIQUE); \
+         CREATE TABLE c(p REFERENCES p(k) {actions}); \
+         CREATE TRIGGER cd AFTER DELETE ON c BEGIN INSERT INTO gone VALUES (1); END; \
+         CREATE TRIGGER cu AFTER UPDATE ON c BEGIN INSERT INTO gone VALUES (1); END"
+    ));
+    let lines = resolution(db.connection()).expect("asked").failing();
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("a delete from `p`")),
+        "{lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("an update of `p` (setting `a`)")),
+        "{lines:?}"
+    );
+}
+
+/// A parent's own healthy trigger is not blamed for a failure that comes from the
+/// child, and a parent's own broken trigger is named: it fails alone.
+#[test]
+fn a_cascade_failure_blames_no_healthy_parent_trigger_and_a_broken_one_is_named() {
+    let cascade = "PRAGMA foreign_keys = ON; CREATE TABLE p(id integer PRIMARY KEY); CREATE TABLE h(n); \
+                   CREATE TABLE c(p REFERENCES p(id) ON DELETE CASCADE); \
+                   CREATE TRIGGER cd AFTER DELETE ON c BEGIN INSERT INTO gone VALUES (1); END; ";
+    let mut db = file(&format!(
+        "{cascade}CREATE TRIGGER pd AFTER DELETE ON p BEGIN INSERT INTO h VALUES (1); END"
+    ));
+    let found = resolution(db.connection()).expect("asked");
+    assert!(
+        found
+            .failing()
+            .iter()
+            .any(|line| line.starts_with("a delete from `p`")),
+        "{:?}",
+        found.failing()
+    );
+    assert!(
+        found.0.iter().all(|item| !(item.what == "trigger"
+            && item.name == "pd"
+            && matches!(item.detail, Detail::Failed(_)))),
+        "a trigger that compiles with its siblings gone is not at fault: {found:?}"
+    );
+    // Its statement fails with none of its table's triggers (the child's), so it
+    // cannot be judged: unknown, and not named.
+    assert!(
+        found
+            .0
+            .iter()
+            .any(|item| item.name == "pd" && item.detail == Detail::Unknown),
+        "{found:?}"
+    );
+    // Negative: its own delete trigger is broken and nothing cascades: one line, the
+    // trigger's, and it stands for the write.
+    let mut db = file(
+        "CREATE TABLE p(id integer PRIMARY KEY); CREATE TABLE h(n); \
+         CREATE TRIGGER pd AFTER DELETE ON p BEGIN INSERT INTO gone VALUES (1); END",
+    );
+    let lines = resolution(db.connection()).expect("asked").failing();
+    assert!(
+        lines.len() == 1 && lines[0].starts_with("trigger `pd` on `p`"),
+        "{lines:?}"
+    );
+}
+
+// Kept from the rounds of PR #3369: each is a row of the table of DEC-3347.1.
 
 /// The isolation changes the schema of the connection it is given, which may be
 /// the database's own inside an apply's transaction: afterwards the schema, its
@@ -2804,78 +3341,6 @@ fn an_error_while_isolating_still_rolls_the_savepoint_back() {
     assert_eq!(names(c), 2);
 }
 
-/// A connection that may not write (the apply's, which only asks, DEC-2950.25)
-/// cannot ask a trigger alone, and must not try: a failing group is the write's
-/// finding, naming no trigger, and nothing is changed.
-#[test]
-fn a_connection_that_may_not_write_keys_a_failing_group_by_its_write_and_changes_nothing() {
-    let mut db = file(&format!("{TWO}{OLD_UPDATE}{OTHER_UPDATE}"));
-    let c = db.connection();
-    c.execute_batch("PRAGMA query_only = ON")
-        .expect("read only");
-    let found = resolution(c).expect("asked");
-    let lines = found.failing();
-    assert_eq!(lines.len(), 1, "{lines:?}");
-    assert!(
-        lines[0].contains("an update of `t` does not compile")
-            && lines[0].contains("may not ask them alone"),
-        "{lines:?}"
-    );
-    assert!(
-        found.0.iter().all(|item| item.what != "trigger"),
-        "{found:?}"
-    );
-    assert_eq!(
-        count(
-            c,
-            "SELECT count(*) FROM sqlite_schema WHERE type = 'trigger'"
-        ),
-        2
-    );
-    // Negative: where the group is clean nothing is charged, writing or not.
-    let mut clean = file(&format!("{TWO}{OTHER_UPDATE}"));
-    clean
-        .connection()
-        .execute_batch("PRAGMA query_only = ON")
-        .expect("read only");
-    assert!(resolution(clean.connection()).expect("asked").is_empty());
-}
-
-// PR #3369, round 1: the findings, reproduced. Each of these fails on the
-// head `88ee89652`; they are the specification of the fix, not part of it.
-
-/// What the engine says of one statement, run on the database as it is.
-fn engine_says(db: &mut Fresh, sql: &str) -> Option<String> {
-    db.connection().query(sql, &[]).err().map(|e| e.to_string())
-}
-
-/// Finding 1. The statement of a new trigger `UPDATE OF a` fires, through its
-/// body, an old trigger `UPDATE OF b` that was never going to fire for `a`:
-/// isolation drops that sibling, so the new trigger compiles alone and the break
-/// that goes through the sibling is not seen.
-#[test]
-fn a_new_trigger_whose_body_fires_an_old_broken_sibling_is_the_plans_break() {
-    let setup = "CREATE TABLE t(a, b); \
-                 CREATE TRIGGER old AFTER UPDATE OF b ON t BEGIN INSERT INTO gone VALUES (1); END";
-    let change = "CREATE TRIGGER fresh AFTER UPDATE OF a ON t BEGIN UPDATE t SET b = 1; END";
-    let write = "EXPLAIN UPDATE main.t SET a = a";
-    let mut db = file(setup);
-    assert_eq!(engine_says(&mut db, write), None, "worked before the plan");
-    let before = resolution(db.connection()).expect("before");
-    db.connection().execute_batch(change).expect("the plan");
-    assert!(
-        engine_says(&mut db, write).is_some_and(|said| said.contains("gone")),
-        "fails after the plan, through `old`"
-    );
-    let new = resolution(db.connection())
-        .expect("after")
-        .new_since(&before, &Renamed::default());
-    assert!(
-        new.iter().any(|line| line.contains("fresh")),
-        "the new trigger is blamed, as the nested limit blames the trigger whose write fails: {new:?}"
-    );
-}
-
 /// Finding 2. A write that has no trigger of its own reaches one through a
 /// foreign-key action: the plan makes the key `ON DELETE CASCADE`, and a delete
 /// from the parent, which compiled, now compiles the child's broken trigger.
@@ -2938,10 +3403,9 @@ fn a_trigger_listing_a_generated_column_named_rowid_and_a_real_one_is_asked_by_t
     assert!(asked(setup, broken).0.iter().any(|line| line.contains('g')));
 }
 
-/// Control for finding 1 (passes on `88ee89652`, and on master): where the old
-/// broken trigger is of **another event**, isolation does not drop it, so a new
-/// trigger whose body fires it is blamed. Only a sibling of the same event is
-/// dropped, and only that one hides.
+/// Control for round 1 F1: where the old broken trigger is of **another event**,
+/// the new trigger whose body fires it is told all the same, as the write that
+/// fails: the statement is the key, whatever the triggers are.
 #[test]
 fn a_new_trigger_whose_body_fires_an_old_broken_trigger_of_another_event_is_the_plans_break() {
     let setup = "CREATE TABLE t(a, b); \
@@ -2949,247 +3413,10 @@ fn a_new_trigger_whose_body_fires_an_old_broken_trigger_of_another_event_is_the_
     let change =
         "CREATE TRIGGER fresh AFTER UPDATE OF a ON t BEGIN INSERT INTO t VALUES (1, 2); END";
     let new = asked(setup, change).0;
-    assert!(new.iter().any(|line| line.contains("fresh")), "{new:?}");
-}
-
-// PR #3369, round 1: what the fixes add.
-
-/// `asked` on a connection that may not write when it is asked: the changes are
-/// made writable, the answers read-only, as an apply's transaction does.
-fn asked_read_only(setup: &str, change: &str) -> Vec<String> {
-    let mut db = file(setup);
-    let c = db.connection();
-    c.execute_batch("PRAGMA query_only = ON")
-        .expect("read only");
-    let before = resolution(c).expect("before");
-    c.execute_batch("PRAGMA query_only = OFF")
-        .expect("writable");
-    c.execute_batch(change).expect("the plan");
-    c.execute_batch("PRAGMA query_only = ON")
-        .expect("read only");
-    resolution(c)
-        .expect("after")
-        .new_since(&before, &Renamed::default())
-}
-
-/// Finding 3: a group broken before the plan is old whatever else joins it, so
-/// a healthy trigger added beside the broken one is not the plan's; and a group
-/// the plan breaks is, still, on this path.
-#[test]
-fn a_read_only_group_that_failed_before_is_old_and_one_the_plan_breaks_is_new() {
-    let setup =
-        format!("{TWO}CREATE TRIGGER old AFTER INSERT ON t BEGIN INSERT INTO gone VALUES (1); END");
-    let healthy = "CREATE TRIGGER fresh AFTER INSERT ON t BEGIN INSERT INTO h VALUES (1); END";
-    assert_eq!(asked_read_only(&setup, healthy), Vec::<String>::new());
-    // Negative: the group was clean and the plan breaks it.
-    let new = asked_read_only(
-        TWO,
-        "CREATE TRIGGER fresh AFTER INSERT ON t BEGIN INSERT INTO gone VALUES (1); END",
-    );
     assert_eq!(new.len(), 1, "{new:?}");
     assert!(
-        new[0].contains("an insert into `t` does not compile"),
+        new[0].starts_with("an update of `t` (setting `a`)") && !new[0].contains("fresh"),
         "{new:?}"
-    );
-}
-
-/// Finding 1, the directly fired sibling: both list `a`, so the new trigger's own
-/// statement fires the old one, and the write fails for the old one's reason.
-#[test]
-fn a_new_healthy_trigger_is_not_blamed_for_a_broken_sibling_its_statement_fires() {
-    for (list, name) in [("OF a", "listing the same name"), ("", "with no list")] {
-        let setup = format!(
-            "CREATE TABLE t(a, b); CREATE TABLE h(n); \
-             CREATE TRIGGER old AFTER UPDATE {list} ON t BEGIN INSERT INTO gone VALUES (1); END"
-        );
-        let change =
-            "CREATE TRIGGER fresh AFTER UPDATE OF a ON t BEGIN INSERT INTO h VALUES (1); END";
-        let (new, not_compared) = asked(&setup, change);
-        assert!(new.is_empty() && not_compared.is_empty(), "{name}: {new:?}");
-    }
-    // Negative: one that lists another name is not fired, and a healthy new
-    // trigger beside it is as clean as it was.
-    let setup = "CREATE TABLE t(a, b); CREATE TABLE h(n); \
-                 CREATE TRIGGER old AFTER UPDATE OF b ON t BEGIN INSERT INTO gone VALUES (1); END";
-    let change = "CREATE TRIGGER fresh AFTER UPDATE OF a ON t BEGIN INSERT INTO h VALUES (1); END";
-    assert!(asked(setup, change).0.is_empty());
-}
-
-/// Finding 1, an unread head counts as firing directly: it may fire for any
-/// write, so a failing write proves nothing about the new trigger.
-#[test]
-fn an_unread_sibling_counts_as_firing_directly() {
-    let mut db = file(&format!(
-        "{TWO}CREATE TRIGGER old AFTER UPDATE OF a ON t BEGIN INSERT INTO gone VALUES (1); END"
-    ));
-    // A text the engine loads and the reader does not: `IF NOT EXISTS`.
-    db.connection()
-        .execute_batch(
-            "PRAGMA writable_schema = ON; \
-             UPDATE sqlite_schema SET sql = replace(sql, 'TRIGGER old', 'TRIGGER IF NOT EXISTS old') \
-             WHERE name = 'old'; PRAGMA writable_schema = RESET",
-        )
-        .expect("rewritten");
-    db.reopen();
-    let c = db.connection();
-    let before = resolution(c).expect("before");
-    c.execute_batch(
-        "CREATE TRIGGER fresh AFTER UPDATE OF a ON t BEGIN INSERT INTO h VALUES (1); END",
-    )
-    .expect("the plan");
-    let new = resolution(c)
-        .expect("after")
-        .new_since(&before, &Renamed::default());
-    assert!(new.is_empty(), "{new:?}");
-    // Negative: the same body that does not compile is the new trigger's.
-    c.execute_batch("DROP TRIGGER fresh; CREATE TRIGGER fresh AFTER UPDATE OF a ON t BEGIN INSERT INTO gone VALUES (1); END")
-        .expect("broken");
-    let new = resolution(c)
-        .expect("after")
-        .new_since(&before, &Renamed::default());
-    assert!(new.iter().any(|line| line.contains("fresh")), "{new:?}");
-}
-
-/// Finding 2, the other actions: `ON UPDATE CASCADE` reaches a child's update
-/// trigger through the key column; `SET NULL` reaches it from a delete.
-#[test]
-fn an_update_or_set_null_action_that_reaches_a_broken_child_trigger_is_reported() {
-    let parent = "PRAGMA foreign_keys = ON; CREATE TABLE p(id integer PRIMARY KEY, x); ";
-    let child = |action: &str, event: &str| {
-        format!(
-            "CREATE TABLE c(p REFERENCES p(id) {action}); \
-             CREATE TRIGGER cu AFTER {event} ON c BEGIN INSERT INTO gone VALUES (1); END"
-        )
-    };
-    let remake = |action: &str, event: &str| format!("DROP TABLE c; {}", child(action, event));
-    for (before_action, after_action, event, write) in [
-        ("", "ON UPDATE CASCADE", "UPDATE", "an update of `p`"),
-        ("", "ON DELETE SET NULL", "UPDATE", "a delete from `p`"),
-        ("", "ON DELETE CASCADE", "DELETE", "a delete from `p`"),
-    ] {
-        let setup = format!("{parent}{}", child(before_action, event));
-        let new = asked(&setup, &remake(after_action, event)).0;
-        assert_eq!(new.len(), 1, "{after_action}: {new:?}");
-        assert!(
-            new[0].contains(write) && new[0].contains("foreign-key action"),
-            "{new:?}"
-        );
-    }
-    // Negatives: an action that compiles nothing of the child's, and a healthy child.
-    for action in ["ON DELETE RESTRICT", "ON UPDATE NO ACTION", ""] {
-        let setup = format!("{parent}{}", child("", "DELETE"));
-        assert!(
-            asked(&setup, &remake(action, "DELETE")).0.is_empty(),
-            "{action}"
-        );
-    }
-    let healthy = format!(
-        "{parent}CREATE TABLE c(p REFERENCES p(id)); CREATE TABLE h(n); \
-         CREATE TRIGGER cu AFTER DELETE ON c BEGIN INSERT INTO h VALUES (1); END"
-    );
-    let remade = "DROP TABLE c; CREATE TABLE c(p REFERENCES p(id) ON DELETE CASCADE ON UPDATE CASCADE); \
-                  CREATE TRIGGER cu AFTER DELETE ON c BEGIN INSERT INTO h VALUES (1); END";
-    assert!(asked(&healthy, remade).0.is_empty());
-}
-
-/// Finding 2: the probe's own statement is no refusal. A parent with no rowid, a
-/// key that is a generated column, a key to a table that is not there, and a key
-/// that names the primary key by omission, all resolve clean.
-#[test]
-fn the_cascade_probe_makes_no_refusal_of_its_own() {
-    let actions = "ON DELETE CASCADE ON UPDATE CASCADE";
-    for setup in [
-        format!(
-            "CREATE TABLE p(id integer PRIMARY KEY, v) WITHOUT ROWID; CREATE TABLE c(p REFERENCES p(id) {actions})"
-        ),
-        format!(
-            "CREATE TABLE p(id integer PRIMARY KEY, v) WITHOUT ROWID; CREATE TABLE c(p REFERENCES p {actions})"
-        ),
-        format!(
-            "CREATE TABLE p(a, k AS (a + 1) STORED UNIQUE); CREATE TABLE c(p REFERENCES p(k) {actions})"
-        ),
-        format!("CREATE TABLE c(p REFERENCES nowhere(id) {actions})"),
-        format!(
-            "CREATE TABLE p(id integer PRIMARY KEY, v); CREATE TABLE \"C d\"(p REFERENCES p(id) {actions})"
-        ),
-    ] {
-        let mut db = file(&format!("PRAGMA foreign_keys = ON; {setup}"));
-        let found = resolution(db.connection()).expect("asked");
-        assert!(
-            found.0.iter().all(|item| item.what != "write"),
-            "{setup}: {:?}",
-            found.failing()
-        );
-    }
-    // Negative: with a broken child trigger the delete is still reported on the
-    // generated-key parent, and the update, which has no key to set, is not.
-    let mut db = file(&format!(
-        "PRAGMA foreign_keys = ON; CREATE TABLE p(a, k AS (a + 1) STORED UNIQUE); \
-         CREATE TABLE c(p REFERENCES p(k) {actions}); \
-         CREATE TRIGGER cd AFTER DELETE ON c BEGIN INSERT INTO gone VALUES (1); END"
-    ));
-    let found = resolution(db.connection()).expect("asked");
-    let writes: Vec<_> = found.0.iter().filter(|item| item.what == "write").collect();
-    assert_eq!(writes.len(), 1, "{found:?}");
-    assert!(
-        writes[0].about.contains(&About::Write("delete")),
-        "{writes:?}"
-    );
-}
-
-/// Finding 2: a write that the parent's own triggers already fail is told by
-/// them, and not a second time; and a healthy trigger of the parent is not blamed
-/// for a failure that comes from the child.
-#[test]
-fn a_cascade_failure_is_not_told_twice_and_blames_no_healthy_parent_trigger() {
-    let cascade = "PRAGMA foreign_keys = ON; CREATE TABLE p(id integer PRIMARY KEY); CREATE TABLE h(n); \
-                   CREATE TABLE c(p REFERENCES p(id) ON DELETE CASCADE); \
-                   CREATE TRIGGER cd AFTER DELETE ON c BEGIN INSERT INTO gone VALUES (1); END; ";
-    // The parent's own delete trigger is healthy: the write is the finding.
-    let mut db = file(&format!(
-        "{cascade}CREATE TRIGGER pd AFTER DELETE ON p BEGIN INSERT INTO h VALUES (1); END"
-    ));
-    let found = resolution(db.connection()).expect("asked");
-    let lines = found.failing();
-    assert!(
-        lines.iter().any(|line| line.contains("a delete from `p`")),
-        "{lines:?}"
-    );
-    assert_eq!(
-        found.0.iter().filter(|item| item.what == "write").count(),
-        1,
-        "told once: {found:?}"
-    );
-    assert!(
-        found
-            .0
-            .iter()
-            .all(|item| !(item.what == "trigger" && item.name == "pd")),
-        "a trigger that compiles with its siblings gone is not at fault: {found:?}"
-    );
-    // Negative: its own delete trigger is broken and nothing cascades into a
-    // broken child: one finding, the trigger's.
-    let mut db = file(
-        "CREATE TABLE p(id integer PRIMARY KEY); CREATE TABLE h(n); \
-         CREATE TRIGGER pd AFTER DELETE ON p BEGIN INSERT INTO gone VALUES (1); END",
-    );
-    let found = resolution(db.connection()).expect("asked");
-    assert!(
-        found.0.len() == 1 && found.0[0].what == "trigger" && found.0[0].name == "pd",
-        "{found:?}"
-    );
-    // The limit: with both, the write is told and the parent's own trigger is not
-    // named, since a write that fails with its triggers gone proves nothing of them.
-    let mut db = file(&format!(
-        "{cascade}CREATE TRIGGER pd AFTER DELETE ON p BEGIN INSERT INTO gone VALUES (1); END"
-    ));
-    let found = resolution(db.connection()).expect("asked");
-    assert!(
-        found
-            .0
-            .iter()
-            .all(|item| !(item.what == "trigger" && item.name == "pd")),
-        "{found:?}"
     );
 }
 
@@ -3218,29 +3445,75 @@ fn a_shadowed_rowid_name_in_a_list_is_skipped_for_the_next_name() {
     );
 }
 
-/// Finding 5: a table with many triggers without a list builds its all-column
-/// update once, as the previous rehearsal did, and not once for each.
+/// Round 2, P1 1. A generated parent key moves when its inputs are set, and the
+/// cascade then compiles the child's trigger: the probe sets the key itself,
+/// which a generated column cannot be, and asks nothing.
 #[test]
-fn the_all_column_update_is_built_once_for_a_table_however_many_triggers_it_has() {
-    let mut setup = String::from("CREATE TABLE t(a, b, c); CREATE TABLE h(n); ");
-    for i in 0..8 {
-        setup.push_str(&format!(
-            "CREATE TRIGGER u{i} AFTER UPDATE ON t BEGIN INSERT INTO h VALUES ({i}); END; "
-        ));
-    }
-    let mut db = file(&setup);
-    let start = super::EVERY_BUILDS.with(std::cell::Cell::get);
-    resolution(db.connection()).expect("asked");
-    assert_eq!(super::EVERY_BUILDS.with(std::cell::Cell::get) - start, 1);
-    // Negative: a failing group builds it once more, for the write asked with its
-    // triggers gone, and not once for each trigger: each one's own statement sets
-    // one column.
-    db.connection()
-        .execute_batch(
-            "CREATE TRIGGER bad AFTER UPDATE ON t BEGIN INSERT INTO gone VALUES (1); END",
-        )
-        .expect("one more");
-    let start = super::EVERY_BUILDS.with(std::cell::Cell::get);
-    resolution(db.connection()).expect("asked");
-    assert_eq!(super::EVERY_BUILDS.with(std::cell::Cell::get) - start, 2);
+fn a_cascade_through_a_generated_parent_key_is_reported_by_the_update_of_its_input() {
+    let setup = "PRAGMA foreign_keys = ON; CREATE TABLE p(x, k AS (x + 1) UNIQUE); \
+                 CREATE TABLE c(p REFERENCES p(k)); \
+                 CREATE TRIGGER cu AFTER UPDATE ON c BEGIN INSERT INTO gone VALUES (1); END";
+    let change = "DROP TABLE c; CREATE TABLE c(p REFERENCES p(k) ON UPDATE CASCADE); \
+                  CREATE TRIGGER cu AFTER UPDATE ON c BEGIN INSERT INTO gone VALUES (1); END";
+    let write = "EXPLAIN UPDATE main.p SET x = 1";
+    let mut db = file(setup);
+    assert_eq!(engine_says(&mut db, write), None, "worked before the plan");
+    let before = resolution(db.connection()).expect("before");
+    db.connection().execute_batch(change).expect("the plan");
+    assert!(
+        engine_says(&mut db, write).is_some_and(|said| said.contains("gone")),
+        "fails after the plan, through the cascade"
+    );
+    let new = resolution(db.connection())
+        .expect("after")
+        .new_since(&before, &Renamed::default());
+    assert!(new.iter().any(|line| line.contains("`p`")), "{new:?}");
+}
+
+/// Round 2, P1 2. `UPDATE t SET a` fails before the plan and after it, through
+/// the old `OF a` trigger's body and the broken `OF b` trigger: a healthy trigger
+/// added `OF a` changes no write, and is not the plan's break.
+#[test]
+fn a_healthy_trigger_is_not_blamed_for_a_failure_that_goes_through_an_old_sibling() {
+    let setup = "CREATE TABLE t(a, b); CREATE TABLE h(n); \
+                 CREATE TRIGGER ta AFTER UPDATE OF a ON t BEGIN UPDATE t SET b = 1; END; \
+                 CREATE TRIGGER tb AFTER UPDATE OF b ON t BEGIN INSERT INTO gone VALUES (1); END";
+    let change = "CREATE TRIGGER fresh AFTER UPDATE OF a ON t BEGIN INSERT INTO h VALUES (1); END";
+    let write = "EXPLAIN UPDATE main.t SET a = a";
+    let mut db = file(setup);
+    assert!(
+        engine_says(&mut db, write).is_some(),
+        "failed before the plan"
+    );
+    let before = resolution(db.connection()).expect("before");
+    db.connection().execute_batch(change).expect("the plan");
+    assert!(engine_says(&mut db, write).is_some(), "and fails after it");
+    let new = resolution(db.connection())
+        .expect("after")
+        .new_since(&before, &Renamed::default());
+    assert!(new.is_empty(), "{new:?}");
+}
+
+/// Round 2, P2 3. A write that fails for a reason of its own (a default calling a
+/// missing function) fails before and after: a trigger added of another event
+/// makes the table's insert asked for the first time, and the baseline is not a
+/// clean answer.
+#[test]
+fn a_write_that_never_compiled_is_not_new_because_a_trigger_made_it_asked() {
+    let setup = "CREATE TABLE t(a DEFAULT (missing_function(1)), b); CREATE TABLE h(n); \
+                 CREATE TRIGGER d AFTER DELETE ON t BEGIN INSERT INTO h VALUES (1); END";
+    let change = "CREATE TRIGGER i AFTER INSERT ON t BEGIN INSERT INTO h VALUES (1); END";
+    let write = "EXPLAIN INSERT INTO main.t DEFAULT VALUES";
+    let mut db = file(setup);
+    assert!(
+        engine_says(&mut db, write).is_some(),
+        "failed before the plan"
+    );
+    let before = resolution(db.connection()).expect("before");
+    db.connection().execute_batch(change).expect("the plan");
+    assert!(engine_says(&mut db, write).is_some(), "and fails after it");
+    let new = resolution(db.connection())
+        .expect("after")
+        .new_since(&before, &Renamed::default());
+    assert!(new.is_empty(), "{new:?}");
 }
