@@ -527,13 +527,11 @@ fn remainder(
             });
         }
     }
+    if behind.is_empty() {
+        return left;
+    }
     for input in staged {
-        let mut loaded = input.loaded.clone();
-        let Some(deps) = depends_on(&mut loaded) else {
-            continue;
-        };
-        let named: BTreeSet<&str> = deps
-            .0
+        let named: BTreeSet<&str> = (input.loaded.depends_on().deps.0)
             .iter()
             .flat_map(|(owner, targets)| std::iter::once(owner).chain(targets))
             .filter_map(|reference| match &reference.root {
