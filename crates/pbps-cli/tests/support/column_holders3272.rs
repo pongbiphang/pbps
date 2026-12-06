@@ -271,3 +271,51 @@ fn a_column_drop_beside_an_object_that_does_not_read_it_is_planned() {
         assert_eq!(scalar(connection, INDEX_COUNT), 1);
     });
 }
+
+/// A deploy that skipped a revision: `note` is dropped in one, `label` is renamed into
+/// its name in the next (DEC-474). The index on `label` follows the column, so the drop
+/// takes nothing the plan does not say, and the plan applies (DEC-3272.1).
+#[test]
+#[ignore = "needs PostgreSQL 18 and 16; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
+fn a_drop_that_frees_a_name_for_a_rename_is_not_refused_for_the_index_that_follows_the_column() {
+    let _ = server();
+    servers(|url| {
+        let own = OwnDatabase::new(url, "frees-name");
+        let connection = own.connection();
+        on_server(
+            connection,
+            "CREATE SCHEMA app; CREATE TABLE app.s (id integer PRIMARY KEY, \
+             label text NOT NULL, note text NOT NULL); CREATE INDEX s_ix ON app.s (label)",
+        );
+        let d = adopt("frees-name", connection);
+        let file = d.dir.join("schema/app.s.yml");
+        let held = std::fs::read_to_string(&file).unwrap();
+        let note = "  note:\n    type: text\n    nullable: false\n";
+        assert!(held.contains(note) && held.contains("label"), "{held}");
+        std::fs::write(&file, held.replacen(note, "", 1)).unwrap();
+        succeeds(d.run(&["drop", "app.s.note", "--reason", "not needed"]));
+        d.commit();
+        let dropped = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, dropped.replace("label", "note")).unwrap();
+        succeeds(d.run(&["rename", "app.s.label", "note"]));
+        d.commit();
+        let plan = d.dir.join("plan.json");
+        succeeds(d.run(&["plan", "--db", connection, "--out", plan.to_str().unwrap()]));
+        succeeds(approved_apply(
+            &d,
+            connection,
+            &plan,
+            &["--allow", "destructive,rename"],
+        ));
+        succeeds(d.run(&["verify", "--db", connection]));
+        assert_eq!(
+            scalar(
+                connection,
+                "SELECT count(*) FROM pg_index i JOIN pg_attribute a ON a.attrelid = i.indrelid \
+                 AND a.attnum = i.indkey[0] WHERE i.indrelid = 'app.s'::regclass \
+                 AND a.attname = 'note' AND NOT i.indisprimary"
+            ),
+            1
+        );
+    });
+}

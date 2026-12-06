@@ -201,10 +201,16 @@ pub(super) fn diff_exclusions(
 /// A key that is an expression, a predicate or a check, names its columns in
 /// text this model does not parse, so a column its text mentions counts as one it
 /// holds.
-#[allow(clippy::wildcard_enum_match_arm)]
+///
+/// `before` is the table as the base holds it, which a drop is asked of: the
+/// column dropped is the base's, and a plan that renames another column into its
+/// name (DEC-474) has not moved an object over the one that stays. `renamed` is
+/// the same with the plan's column renames applied, which a retype is asked of:
+/// the retyped column is named as the declarations name it.
 pub(super) fn column_hazards<'a>(
     name: &TableName,
-    base: &Table,
+    before: &Table,
+    renamed: &Table,
     declared: Option<&Table>,
     changes: impl IntoIterator<Item = &'a Change>,
     dialect: &(impl Dialect + ?Sized),
@@ -222,7 +228,7 @@ pub(super) fn column_hazards<'a>(
         if let Change::Column(ColumnChange::DropColumn { column, .. }) = change {
             refuse_holders_of_dropped_column(
                 name,
-                base,
+                before,
                 &column.name,
                 changes.iter().copied(),
                 dialect,
@@ -238,16 +244,10 @@ pub(super) fn column_hazards<'a>(
             );
             continue;
         }
-        let column = match change {
-            Change::Column(ColumnChange::AlterColumnType { column, .. })
-            | Change::Column(ColumnChange::AlterColumnExpression { column, .. }) => column,
-            Change::TypeValue(TypeValueChange::EnumRebuild {
-                step: pbps_model::EnumRebuildStep::Retype { column, .. },
-                ..
-            }) => column,
-            _ => continue,
+        let Some(column) = retyped_column(change) else {
+            continue;
         };
-        for (key, x) in &base.exclude {
+        for (key, x) in &renamed.exclude {
             if exclusion_names(x, &column.name, dialect)
                 && !handled(key)
                 && !stated.iter().any(|s| exclusion_change_of(s, name, key))
@@ -345,6 +345,49 @@ pub(crate) fn refuse_holders_of_dropped_column<'a>(
             });
         }
     }
+}
+
+/// The column a change retypes or sets the expression of, which the engine
+/// rebuilds an exclusion over.
+#[allow(clippy::wildcard_enum_match_arm)]
+fn retyped_column(change: &Change) -> Option<&ColumnRef> {
+    match change {
+        Change::Column(ColumnChange::AlterColumnType { column, .. })
+        | Change::Column(ColumnChange::AlterColumnExpression { column, .. }) => Some(column),
+        Change::TypeValue(TypeValueChange::EnumRebuild {
+            step: pbps_model::EnumRebuildStep::Retype { column, .. },
+            ..
+        }) => Some(column),
+        _ => None,
+    }
+}
+
+/// The tables [`column_hazards`] has anything to ask of, each with all of its
+/// changes: those of `standing` (declared name to base name) that the plan drops
+/// or retypes a column of. Gathered in one pass over the list, so a plan with
+/// neither asks no table and costs one scan.
+pub(super) fn asked_tables<'a>(
+    changes: &'a [Change],
+    standing: &BTreeMap<TableName, TableName>,
+) -> BTreeMap<&'a TableName, Vec<&'a Change>> {
+    let drops_or_retypes = |c: &Change| {
+        matches!(c, Change::Column(ColumnChange::DropColumn { .. })) || retyped_column(c).is_some()
+    };
+    let asked: BTreeSet<&TableName> = changes
+        .iter()
+        .filter(|c| drops_or_retypes(c))
+        .filter_map(Change::table)
+        .filter(|t| standing.contains_key(*t))
+        .collect();
+    let mut own: BTreeMap<&TableName, Vec<&Change>> = BTreeMap::new();
+    if !asked.is_empty() {
+        for c in changes {
+            if let Some(t) = c.table().filter(|t| asked.contains(t)) {
+                own.entry(t).or_default().push(c);
+            }
+        }
+    }
+    own
 }
 
 fn exclusion_change_of(

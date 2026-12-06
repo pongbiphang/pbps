@@ -4147,6 +4147,7 @@ fn a_column_drop_under_an_exclusion_is_refused_and_a_retype_states_its_rebuild()
     let stated = column_hazards(
         &table,
         &held.tables[&table],
+        &held.tables[&table],
         declared,
         &[drop("a"), released.clone()],
         &MinimalDialect,
@@ -4157,6 +4158,7 @@ fn a_column_drop_under_an_exclusion_is_refused_and_a_retype_states_its_rebuild()
     let stated = column_hazards(
         &table,
         &held.tables[&table],
+        &held.tables[&table],
         declared,
         &[retype("a"), released],
         &MinimalDialect,
@@ -4166,6 +4168,7 @@ fn a_column_drop_under_an_exclusion_is_refused_and_a_retype_states_its_rebuild()
     // A retype alone is stated as the constraint's drop and add, in that order.
     let stated = column_hazards(
         &table,
+        &held.tables[&table],
         &held.tables[&table],
         declared,
         &[retype("a")],
@@ -4196,6 +4199,7 @@ fn a_column_drop_under_an_exclusion_is_refused_and_a_retype_states_its_rebuild()
     let stated = column_hazards(
         &table,
         &held.tables[&table],
+        &held.tables[&table],
         Some(&Table::default()),
         &[retype("a")],
         &MinimalDialect,
@@ -4205,6 +4209,7 @@ fn a_column_drop_under_an_exclusion_is_refused_and_a_retype_states_its_rebuild()
     // Negative: a column the constraint does not hold states nothing.
     let stated = column_hazards(
         &table,
+        &held.tables[&table],
         &held.tables[&table],
         declared,
         &[retype("id")],
@@ -4221,6 +4226,7 @@ fn a_column_drop_under_an_exclusion_is_refused_and_a_retype_states_its_rebuild()
             let mut errs = Vec::new();
             let stated = column_hazards(
                 &table,
+                &with_filter,
                 &with_filter,
                 Some(&with_filter),
                 &[change],
@@ -4253,6 +4259,7 @@ fn a_column_drop_under_an_exclusion_is_refused_and_a_retype_states_its_rebuild()
     let mut errs = Vec::new();
     let stated = column_hazards(
         &table,
+        &Table::default(),
         &Table::default(),
         None,
         &[drop("a")],
@@ -4386,6 +4393,196 @@ fn a_column_drop_is_refused_by_name_under_the_tables_own_index_or_check() {
     assert_eq!(kinds(&cs), ["DropColumn"]);
 }
 
+/// The plan between `base` and `declared` over `app.booking`, through the revision
+/// `between` that `drops` and the one that renames `renames`, as a deploy that
+/// skipped one reads them: `Ok` with its changes, or the refusals, as strings.
+fn skipped_revision_plan(
+    base: &Schema,
+    between: &Schema,
+    declared: &Schema,
+    drops: &str,
+    renames: (&str, &str),
+) -> Result<ChangeSet, Vec<String>> {
+    let table: TableName = "app.booking".parse().unwrap();
+    let base_ids = crate::resolve(base, &IdsFile::default(), &[], &ctx())
+        .unwrap()
+        .ids;
+    let between_ids = crate::resolve(
+        between,
+        &base_ids,
+        &[Intent::DropColumn {
+            column: table.column(drops),
+            reason: "not needed".parse().unwrap(),
+        }],
+        &ctx(),
+    )
+    .unwrap()
+    .ids;
+    let declared_ids = crate::resolve(
+        declared,
+        &between_ids,
+        &[Intent::RenameColumn {
+            table: table.clone(),
+            from: renames.0.into(),
+            to: renames.1.into(),
+        }],
+        &ctx(),
+    )
+    .unwrap()
+    .ids;
+    diff(
+        Side {
+            schema: base,
+            ids: &base_ids,
+        },
+        Side {
+            schema: declared,
+            ids: &declared_ids,
+        },
+        &MinimalDialect,
+        &Hints::default(),
+    )
+    .map(|plan| plan.changes().clone())
+    .map_err(|errs| errs.iter().map(ToString::to_string).collect())
+}
+
+/// The column a plan drops frees its name for the column renamed into it
+/// (DEC-474), so an object over the surviving column is not one the drop takes: the
+/// holders are asked of the definition before the plan's renames, whose key `a` is
+/// the dropped column's. Negative: an object over the dropped column itself is
+/// still refused (DEC-3272.1).
+#[test]
+fn a_drop_that_frees_a_name_for_a_rename_asks_the_objects_before_the_rename() {
+    let table: TableName = "app.booking".parse().unwrap();
+    let over = |column: &str| {
+        booking_holding(
+            Some(own_index(pbps_model::IndexKey::Column(column.into()))),
+            Some(&format!("{column} > 0")),
+        )
+    };
+    // `a` goes in one revision and `b` is renamed into its name in the next.
+    let without = |mut s: Schema, name: &str| {
+        s.tables.get_mut(&table).unwrap().columns.shift_remove(name);
+        s
+    };
+    let renamed = |mut s: Schema| {
+        let t = s.tables.get_mut(&table).unwrap();
+        let b = t.columns.shift_remove("b").unwrap();
+        t.columns.insert("a".into(), b);
+        s
+    };
+    // The objects are over `b`, and follow it to its new name.
+    let held = over("b");
+    let between = without(held.clone(), "a");
+    let declared = renamed(without(over("a"), "a"));
+    let cs = skipped_revision_plan(&held, &between, &declared, "a", ("b", "a")).unwrap();
+    assert!(
+        kinds(&cs).contains(&"DropColumn".to_owned()),
+        "{:?}",
+        kinds(&cs)
+    );
+    assert!(
+        kinds(&cs).contains(&"RenameColumn".to_owned()),
+        "{:?}",
+        kinds(&cs)
+    );
+    // Negative: the objects are over the dropped `a` itself, and the declarations keep
+    // them under that name for the column that took it.
+    let held = over("a");
+    let between = without(held.clone(), "a");
+    let said = skipped_revision_plan(&held, &between, &declared, "a", ("b", "a"))
+        .unwrap_err()
+        .join("\n");
+    assert!(
+        said.contains("index `ix` on `app.booking`")
+            && said.contains("check `ck` on `app.booking`"),
+        "{said}"
+    );
+}
+
+/// Only a table whose column the plan drops or retypes is asked the hazards of a
+/// column change, with every change of its own and none of another's; a plan with
+/// neither asks no table at all (DEC-3272.1).
+#[test]
+fn only_a_table_whose_column_is_dropped_or_retyped_is_asked_for_its_holders() {
+    let one: TableName = "app.one".parse().unwrap();
+    let two: TableName = "app.two".parse().unwrap();
+    let standing: BTreeMap<TableName, TableName> = [one.clone(), two.clone()]
+        .into_iter()
+        .map(|t| (t.clone(), t))
+        .collect();
+    let drop = |t: &TableName| {
+        Change::Column(ColumnChange::DropColumn {
+            uid: "c_aaaaaa".parse().unwrap(),
+            column: t.column("v"),
+        })
+    };
+    let index = |t: &TableName| {
+        Change::Index(IndexChange::DropIndex {
+            table: t.clone(),
+            name: "ix".into(),
+        })
+    };
+    // Negative: indexes dropped on both tables and no column change ask no table.
+    let changes = [index(&one), index(&two)];
+    assert!(asked_tables(&changes, &standing).is_empty());
+    // A drop asks its table, with that table's changes alone.
+    let changes = [index(&one), index(&two), drop(&two)];
+    let asked = asked_tables(&changes, &standing);
+    assert_eq!(asked.keys().copied().collect::<Vec<_>>(), [&two]);
+    assert_eq!(asked[&two].len(), 2);
+    // Negative: a table the standing map does not hold is not asked.
+    let other: TableName = "app.other".parse().unwrap();
+    assert!(asked_tables(&[drop(&other)], &standing).is_empty());
+}
+
+/// A rename with no drop plans no refusal, whatever object follows the column
+/// (DEC-3272.1).
+#[test]
+fn a_rename_with_no_drop_is_not_asked_of_the_objects_over_the_column() {
+    let table: TableName = "app.booking".parse().unwrap();
+    let held = booking_holding(
+        Some(own_index(pbps_model::IndexKey::Column("b".into()))),
+        Some("b > 0"),
+    );
+    let mut moved = booking_holding(
+        Some(own_index(pbps_model::IndexKey::Column("b2".into()))),
+        Some("b2 > 0"),
+    );
+    let t = moved.tables.get_mut(&table).unwrap();
+    let b = t.columns.shift_remove("b").unwrap();
+    t.columns.insert("b2".into(), b);
+    let base_ids = crate::resolve(&held, &IdsFile::default(), &[], &ctx())
+        .unwrap()
+        .ids;
+    let rename = [Intent::RenameColumn {
+        table: table.clone(),
+        from: "b".into(),
+        to: "b2".into(),
+    }];
+    let declared_ids = crate::resolve(&moved, &base_ids, &rename, &ctx())
+        .unwrap()
+        .ids;
+    let plan = diff(
+        Side {
+            schema: &held,
+            ids: &base_ids,
+        },
+        Side {
+            schema: &moved,
+            ids: &declared_ids,
+        },
+        &MinimalDialect,
+        &Hints::default(),
+    )
+    .unwrap();
+    assert!(
+        !kinds(plan.changes()).contains(&"DropColumn".to_owned()),
+        "{:?}",
+        kinds(plan.changes())
+    );
+}
+
 /// The drop that releases an object is the plan's drop of that object on that
 /// table: a drop of the same name on another table releases nothing, and an
 /// object of another table that reads a column of the same name is not asked
@@ -4419,6 +4616,7 @@ fn a_drop_of_another_tables_object_releases_nothing_and_another_tables_object_is
     column_hazards(
         &table,
         &held.tables[&table],
+        &held.tables[&table],
         None,
         changes,
         &MinimalDialect,
@@ -4446,6 +4644,7 @@ fn a_drop_of_another_tables_object_releases_nothing_and_another_tables_object_is
     let changes: Vec<&Change> = std::iter::once(&drop).chain(&here).collect();
     column_hazards(
         &table,
+        &held.tables[&table],
         &held.tables[&table],
         None,
         changes,

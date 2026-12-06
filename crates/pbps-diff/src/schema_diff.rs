@@ -98,6 +98,7 @@ use dependents::refuse_unjoinable_foreign_keys;
 use dependents::split_tightenings_from_retypes;
 pub use error::DiffError;
 pub use exclusions::adopts_exclusion;
+use exclusions::asked_tables;
 use exclusions::column_hazards;
 use exclusions::diff_exclusions;
 pub use exclusions::holds_key_with_equality;
@@ -734,17 +735,27 @@ pub(crate) fn diff_partial_rebuilding(
     // declared parameters (#1483 review).
     // Every change is in: whichever pass produced a retype or a drop of a held
     // column is seen, not only the table loop's.
-    for (table, held) in &standing {
-        let stated = column_hazards(
+    // Only a table the plan drops or retypes a column of is read, so a plan with
+    // none clones no definition and asks nothing (DEC-3272.1).
+    let mut hazards = Vec::new();
+    for (table, own_changes) in asked_tables(&changes, &standing) {
+        let Some(base_name) = standing.get(table) else {
+            continue;
+        };
+        let Some(before) = base.schema.tables.get(base_name) else {
+            continue;
+        };
+        hazards.extend(column_hazards(
             table,
-            held,
+            before,
+            &renames.apply(before, base_name),
             declared.schema.tables.get(table),
-            changes.iter().filter(|c| c.table() == Some(table)),
+            own_changes,
             dialect,
             &mut errs,
-        );
-        changes.extend(stated);
+        ));
     }
+    changes.extend(hazards);
     // After the hazards, whose restatement of a parent's exclusion can take a
     // partition's own as any addition can.
     rebuild_adoptable_exclusions(

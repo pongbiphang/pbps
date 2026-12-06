@@ -11364,10 +11364,17 @@ added to both. This is #3273's fix at no extra cost: a partition's own check is 
 the same exemptions as its index (a partition the plan drops, a detached one still declaring the
 column, and a check the plan drops or replaces).
 
-**Which tables.** The table loop keeps the base definition of every table that holds an exclusion, an
-index or a check, as the plan's renames leave it (`standing`), where it kept only those with an
-exclusion. The rule is asked after every pass has made its changes, so a drop made by a rebuild
-counts.
+**Which tables.** The table loop records, by declared name, the base name of every table that holds an
+exclusion, an index or a check (`standing`). The rule is asked after every pass has made its changes, so
+a drop made by a rebuild counts, and only for a table the plan drops or retypes a column of
+(`asked_tables`, one pass over the list): a plan with neither clones no definition and asks no table.
+
+**Renames.** A drop is asked of the table as the base holds it, since the dropped column is the base's:
+a plan that drops `note` and renames `label` into its name (DEC-474) leaves the index on `label` alone,
+and it is asked of the table with the plan's column renames applied it would read as `note`. A retype
+is asked of the renamed table, since the retyped column is named as the declarations name it. The
+declared table name still matches the changes that release an object. A partition's own objects are
+read from the base already (`refuse_own_parts`).
 
 **Not changed.** A retype is still stated for an exclusion alone: the engine rebuilds an index or a
 check over a retyped column in place and says so, and no object is lost. The rule is the dialect's
@@ -11379,5 +11386,7 @@ Formats: none. The refusal adds no change kind and no plan field.
 
 Pinned by `a_column_drop_is_refused_by_name_under_the_tables_own_index_or_check`,
 `a_drop_of_another_tables_object_releases_nothing_and_another_tables_object_is_not_asked` and
-`a_parents_column_drop_is_refused_by_name_under_a_partitions_own_check`, and on 16 and 18 by
+`a_parents_column_drop_is_refused_by_name_under_a_partitions_own_check`,
+`a_drop_that_frees_a_name_for_a_rename_asks_the_objects_before_the_rename` and
+`only_a_table_whose_column_is_dropped_or_retyped_is_asked_for_its_holders`, and on 16 and 18 by
 `support/column_holders3272.rs`.

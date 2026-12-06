@@ -47,9 +47,11 @@ pub(super) struct TableFacts<'a> {
     /// The table and column renames of this plan: the dependents of a retyped
     /// column, the foreign keys onto a renamed table and the rename order read them.
     pub(super) renames: Renames,
-    /// The base tables that hold an exclusion, an index or a check, as this
-    /// plan's renames leave them: the column hazards read them (DEC-3272.1).
-    pub(super) standing: BTreeMap<TableName, Table>,
+    /// The tables that hold an exclusion, an index or a check, by the declared
+    /// name, to the name the base gives them: the column hazards read their
+    /// definitions only for a table the plan drops or retypes a column of
+    /// (DEC-3272.1).
+    pub(super) standing: BTreeMap<TableName, TableName>,
     /// The own indexes, keys and exclusions an attach drops because a parent's
     /// might take them: the plan says why (DEC-1671.3).
     pub(super) loose: Vec<Loose>,
@@ -238,7 +240,7 @@ pub(super) fn diff_tables<'a>(
     // Table present on both sides: possibly renamed, and its contents must be
     // compared.
     let renames = renames_of(base, declared);
-    let mut standing: BTreeMap<TableName, Table> = BTreeMap::new();
+    let mut standing: BTreeMap<TableName, TableName> = BTreeMap::new();
     let mut loose = Vec::new();
     for (name, table) in &declared.schema.tables {
         if table.unlogged {
@@ -333,7 +335,7 @@ fn diff_surviving_table<D: Dialect + ?Sized>(
     ctx: &TableCtx<'_, D>,
     uid: &Uid,
     declared_name: &TableName,
-    standing: &mut BTreeMap<TableName, Table>,
+    standing: &mut BTreeMap<TableName, TableName>,
     loose: &mut Vec<Loose>,
     mut changes: &mut Vec<Change>,
     mut errs: &mut Vec<DiffError>,
@@ -711,10 +713,7 @@ fn diff_surviving_table<D: Dialect + ?Sized>(
         && base_table.indexes.is_empty()
         && base_table.checks.is_empty())
     {
-        standing.insert(
-            declared_name.clone(),
-            renames.apply(base_table, base_name).into_owned(),
-        );
+        standing.insert(declared_name.clone(), base_name.clone());
     }
     diff_filegroups(declared_name, base_table, declared_table, &mut errs);
     diff_constraints(
