@@ -117,11 +117,14 @@ pub(crate) fn plan_rewrite(
     let paths = pbps_load::schema_files(&dir)
         .with_context(|| format!("cannot list `{}`", dir.display()))?;
     let staged = crate::stage_fmt_inputs(&paths).map_err(crate::load_failed)?;
-    let originals: Vec<(PathBuf, String)> = staged
-        .iter()
-        .map(|input| (input.path.clone(), input.original.clone()))
-        .collect();
-    let before = crate::load_texts(project, dialect, &originals)?;
+    // From the files as parsed, not read and parsed again.
+    let before = crate::load_parsed(
+        project,
+        dialect,
+        staged
+            .iter()
+            .map(|input| (input.path.as_path(), &input.loaded)),
+    )?;
 
     let mut rule = Dangling::new(&before.schema, intents);
     let trigger_text = dialect.trigger_table_is_in_text();
@@ -137,65 +140,58 @@ pub(crate) fn plan_rewrite(
         .filter(|(index, walked)| *walked != staged[*index].loaded)
         .collect();
 
-    // `fmt`'s own view of the names, before and after: a file is canonical, and
-    // is rewritten, exactly as `pbps fmt` would judge it.
-    let names_before = crate::fmt_names(Schema::default(), staged.iter().map(|i| &i.loaded));
-    let names_after = crate::fmt_names(
-        Schema::default(),
-        staged
-            .iter()
-            .enumerate()
-            .map(|(index, input)| changed.get(&index).unwrap_or(&input.loaded)),
-    );
-    let registry_before = Registry::new(&names_before);
-    let registry_after = Registry::new(&names_after);
-
     let mut files = Vec::new();
     let mut uncanonical = Vec::new();
-    for (index, walked) in &changed {
-        let input = &staged[*index];
-        // A rewrite renders the whole file, so a comment or a layout `fmt`
-        // would change must be the user's to give up, by running `fmt`.
-        let as_written =
-            crate::canonical_file(&input.loaded, ids, &names_before, &registry_before).0;
-        if as_written != input.original {
-            uncanonical.push(input.path.clone());
-            continue;
-        }
-        let rendered = crate::canonical_file(walked, ids, &names_after, &registry_after).0;
-        // Read back before writing: the file must say what was meant, whatever
-        // the renderer or a name's spelling does.
-        match pbps_load::load_file_str(&input.path, &rendered) {
-            Ok(read) if read == *walked => files.push(Carried {
-                index: *index,
-                path: input.path.clone(),
-                text: rendered,
-            }),
-            Ok(_) => refused.push(unreadable_result(
-                &input.path,
-                "it would read back as something else",
-            )),
-            Err(errors) => refused.extend(
-                errors
-                    .iter()
-                    .map(|error| unreadable_result(&input.path, &error.to_string())),
-            ),
+    // Nothing is rendered, so nothing is built to render with, when the walk
+    // changed no file (a column nothing refers to).
+    if !changed.is_empty() {
+        // `fmt`'s own view of the names, before and after: a file is canonical, and
+        // is rewritten, exactly as `pbps fmt` would judge it.
+        let names_before = crate::fmt_names(Schema::default(), staged.iter().map(|i| &i.loaded));
+        let names_after = crate::fmt_names(
+            Schema::default(),
+            staged
+                .iter()
+                .enumerate()
+                .map(|(index, input)| changed.get(&index).unwrap_or(&input.loaded)),
+        );
+        let registry_before = Registry::new(&names_before);
+        let registry_after = Registry::new(&names_after);
+
+        for (index, walked) in &changed {
+            let input = &staged[*index];
+            // A rewrite renders the whole file, so a comment or a layout `fmt`
+            // would change must be the user's to give up, by running `fmt`.
+            let as_written =
+                crate::canonical_file(&input.loaded, ids, &names_before, &registry_before).0;
+            if as_written != input.original {
+                uncanonical.push(input.path.clone());
+                continue;
+            }
+            let rendered = crate::canonical_file(walked, ids, &names_after, &registry_after).0;
+            // Read back before writing: the file must say what was meant, whatever
+            // the renderer or a name's spelling does.
+            match pbps_load::load_file_str(&input.path, &rendered) {
+                Ok(read) if read == *walked => files.push(Carried {
+                    index: *index,
+                    path: input.path.clone(),
+                    text: rendered,
+                }),
+                Ok(_) => refused.push(unreadable_result(
+                    &input.path,
+                    "it would read back as something else",
+                )),
+                Err(errors) => refused.extend(
+                    errors
+                        .iter()
+                        .map(|error| unreadable_result(&input.path, &error.to_string())),
+                ),
+            }
         }
     }
     if !uncanonical.is_empty() {
         refused.push(not_canonical(project, &uncanonical));
     }
-
-    let after = if files.is_empty() {
-        before.clone()
-    } else {
-        // `originals` is in the order of `staged`, which `index` counts in.
-        let mut texts = originals;
-        for file in &files {
-            texts[file.index].1.clone_from(&file.text);
-        }
-        crate::load_texts(project, dialect, &texts)?
-    };
 
     // What each old name rewrote, by file, grouped once for every rename.
     let mut places: BTreeMap<&Root, BTreeMap<usize, BTreeSet<&str>>> = BTreeMap::new();
@@ -232,6 +228,26 @@ pub(crate) fn plan_rewrite(
         left.extend(contracts(project, &before.schema.tables, &renamed));
         old_names.insert(renamed.leaf);
     }
+
+    // The files the walk changed and the writer will replace, as they read back:
+    // the loaded project is the one those files would then say.
+    let after = if files.is_empty() {
+        before
+    } else {
+        let written: BTreeSet<usize> = files.iter().map(|file| file.index).collect();
+        crate::load_parsed(
+            project,
+            dialect,
+            staged.iter().enumerate().map(|(index, input)| {
+                let loaded = if written.contains(&index) {
+                    &changed[&index]
+                } else {
+                    &input.loaded
+                };
+                (input.path.as_path(), loaded)
+            }),
+        )?
+    };
 
     Ok((
         after,

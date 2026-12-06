@@ -3687,13 +3687,13 @@ fn load_failed(errs: Vec<pbps_load::LoadError>) -> anyhow::Error {
     anyhow::anyhow!("the declarations have {count} problem(s)")
 }
 
-/// [`load`] over file contents the caller holds, which may not be on disk yet.
-fn load_texts(
+/// [`load`] over declarations the caller has parsed, which may not be on disk yet.
+fn load_parsed<'a>(
     project: &Project,
     dialect: &dyn Dialect,
-    files: &[(PathBuf, String)],
+    files: impl IntoIterator<Item = (&'a Path, &'a pbps_load::LoadedFile)>,
 ) -> anyhow::Result<pbps_load::Loaded> {
-    let mut loaded = pbps_load::load_schema_files(files).map_err(load_failed)?;
+    let mut loaded = pbps_load::load_schema_parsed(files).map_err(load_failed)?;
     dialect_for(project.config.dialect).implied_grants(&mut loaded.schema);
     spelled_by(loaded, dialect)
 }
