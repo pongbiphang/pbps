@@ -2944,6 +2944,16 @@ impl Dialect for Postgres {
         Ok(fx)
     }
 
+    /// The operands of a proved generated expression the step installs
+    /// (DEC-2993.14), so replay orders the step after their names' claims.
+    fn expression_reads(
+        &self,
+        op: &pbps_model::operation::Operation,
+        owners: &dyn pbps_model::operation::Owners,
+    ) -> Result<Vec<pbps_model::operation::Named>, pbps_model::operation::OwnerError> {
+        pbps_dialect::engine_effects::expressions::name_reads(LEXICON, op, owners)
+    }
+
     /// The opening inputs of the generated expressions the plan retires,
     /// read from the baseline model. Evidence a caller supplies wins: a
     /// rehearsal or a recorded plan carries the read it was proved against.

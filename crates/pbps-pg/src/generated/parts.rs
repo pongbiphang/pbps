@@ -900,4 +900,103 @@ mod lifetime_tests {
             "{opening:?}"
         );
     }
+
+    /// The name violations slot replay finds in `changes`, in this order.
+    fn name_violations(
+        before: &[(&str, &str, &str, Option<&str>)],
+        after: &[(&str, &str, &str, Option<&str>)],
+        changes: Vec<Change>,
+    ) -> usize {
+        let name: TableName = "app.t".parse().unwrap();
+        let side = |columns: &[(&str, &str, &str, Option<&str>)]| {
+            let mut table = Table::default();
+            let mut ids = IdsFile::default();
+            ids.tables.insert("t_aaaaaa".parse().unwrap(), name.clone());
+            for (uid, column, ty, text) in columns {
+                let mut value = Column::new(ty.parse().unwrap());
+                if let Some(text) = text {
+                    value.value_source = ValueSource::Generated(Generated {
+                        expression: (*text).into(),
+                        stored: true,
+                    });
+                }
+                table.columns.insert((*column).into(), value);
+                ids.columns
+                    .insert(uid.parse().unwrap(), name.column(*column));
+            }
+            let mut schema = Schema::default();
+            schema.tables.insert(name.clone(), table);
+            (schema, ids)
+        };
+        let (old, old_ids) = side(before);
+        let (_, new_ids) = side(after);
+        let steps: Vec<_> = changes.into_iter().map(PlannedChange::new).collect();
+        let ops = Operations::of_plan(&steps, ModuleEdits::Rebuilt);
+        let before = Snapshot {
+            schema: &old,
+            ids: &old_ids,
+        };
+        let owners = PlanOwners::new(
+            PlanNames::of(&steps, &new_ids).unwrap(),
+            before.ids,
+            &new_ids,
+        );
+        let pg = crate::Postgres::new();
+        let slots = pbps_diff::order::slots::analyse(ops.as_slice(), &owners, before, &pg);
+        let (names, skipped) = pbps_diff::order::slots::verify(
+            ops.as_slice(),
+            &slots,
+            &pg,
+            None,
+            &owners,
+            before,
+            pbps_diff::order::slots::Unknowns::Listed,
+        )
+        .unwrap();
+        assert!(skipped.is_empty(), "{skipped:?}");
+        names.len()
+    }
+
+    #[test]
+    fn an_expression_naming_a_renamed_column_waits_for_the_rename_in_replay() {
+        // `g` moves to `x + 1` where `x` is `a` renamed. The shape of `a`
+        // stands before and after the rename, so only the name tells the two
+        // orders apart; replay reads the proved operand and refuses the
+        // expression before the rename.
+        let t: TableName = "app.t".parse().unwrap();
+        let rename = || {
+            Change::Column(ColumnChange::RenameColumn {
+                uid: "c_aaaaaa".parse().unwrap(),
+                table: t.clone(),
+                from: "a".into(),
+                to: "x".into(),
+                table_was: None,
+            })
+        };
+        let expression = || {
+            Change::Column(ColumnChange::AlterColumnExpression {
+                uid: "c_aaaaab".parse().unwrap(),
+                column: t.column("g"),
+                from: "a + 1".into(),
+                to: "x + 1".into(),
+            })
+        };
+        let before = [
+            ("c_aaaaaa", "a", "integer", None),
+            ("c_aaaaab", "g", "integer", Some("a + 1")),
+        ];
+        let after = [
+            ("c_aaaaaa", "x", "integer", None),
+            ("c_aaaaab", "g", "integer", Some("x + 1")),
+        ];
+        assert_ne!(
+            name_violations(&before, &after, vec![expression(), rename()]),
+            0
+        );
+        // Negative: the rename first is a valid order.
+        assert_eq!(
+            name_violations(&before, &after, vec![rename(), expression()]),
+            0
+        );
+    }
 }
