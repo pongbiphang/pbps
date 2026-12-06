@@ -2961,6 +2961,7 @@ impl Dialect for Postgres {
         &self,
         operations: &[pbps_model::operation::Operation],
         before: pbps_model::operation::Snapshot<'_>,
+        after: pbps_model::operation::Snapshot<'_>,
         owners: &dyn pbps_model::operation::Owners,
         evidence: Option<&pbps_model::operation::OpeningBindings>,
     ) -> Result<pbps_model::operation::OpeningBindings, pbps_model::operation::BindingReadError>
@@ -2969,7 +2970,7 @@ impl Dialect for Postgres {
             Some(evidence) => Ok(evidence.clone()),
             None => Ok(
                 pbps_dialect::engine_effects::expressions::generated_opening(
-                    LEXICON, operations, before, owners,
+                    LEXICON, operations, before, after, owners,
                 )?,
             ),
         }

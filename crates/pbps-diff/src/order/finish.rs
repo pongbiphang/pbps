@@ -514,7 +514,7 @@ pub(super) fn check<S>(
         })?;
     let mut baseline = baseline.with_symbolic(analysis.symbolic.clone());
     if let Some(opening) = evidence
-        .read(dialect, ops, effects, before, &owners)
+        .read(dialect, ops, effects, before, after, &owners)
         .map_err(|cause| FinishError::BindingRead {
             subject: "the opening snapshot".into(),
             cause,
@@ -1234,6 +1234,7 @@ pub(super) mod tests {
             &self,
             _operations: &[pbps_model::operation::Operation],
             _before: Snapshot<'_>,
+            _after: Snapshot<'_>,
             _owners: &dyn pbps_model::operation::Owners,
             evidence: Option<&pbps_model::operation::OpeningBindings>,
         ) -> Result<pbps_model::operation::OpeningBindings, BindingReadError> {
@@ -1336,11 +1337,12 @@ pub(super) mod tests {
             &self,
             operations: &[pbps_model::operation::Operation],
             before: Snapshot<'_>,
+            after: Snapshot<'_>,
             owners: &dyn pbps_model::operation::Owners,
             evidence: Option<&OpeningBindings>,
         ) -> Result<OpeningBindings, BindingReadError> {
             self.reads.fetch_add(1, Ordering::Relaxed);
-            MinimalDialect.opening_bindings(operations, before, owners, evidence)
+            MinimalDialect.opening_bindings(operations, before, after, owners, evidence)
         }
     }
 

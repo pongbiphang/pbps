@@ -293,6 +293,7 @@ impl Dialect for Retirement {
         &self,
         operations: &[Operation],
         before: Snapshot<'_>,
+        after: Snapshot<'_>,
         owners: &dyn Owners,
         evidence: Option<&OpeningBindings>,
     ) -> Result<OpeningBindings, BindingReadError> {
@@ -301,7 +302,7 @@ impl Dialect for Retirement {
             return Err(BindingReadError::NotRead);
         }
         if evidence.is_some() {
-            return MinimalDialect.opening_bindings(operations, before, owners, evidence);
+            return MinimalDialect.opening_bindings(operations, before, after, owners, evidence);
         }
         let view = Version {
             object: ObjectKey::Module("app.reader".parse().unwrap()),
