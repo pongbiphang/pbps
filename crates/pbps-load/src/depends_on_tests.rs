@@ -153,6 +153,13 @@ fn a_typed_spelling_naming_a_declared_module_is_refused_as_ambiguous() {
         "{}",
         problems(&errors)
     );
+    // The message says how to keep what the entry names, with the spelling that
+    // reads the same under any names.
+    assert!(
+        problems(&errors).contains("to keep what it names, write `object::{"),
+        "{}",
+        problems(&errors)
+    );
     // The `module::` escape and the structured form say which was meant.
     for target in [
         "module::table::app.t",
@@ -359,4 +366,20 @@ fn fmt_spells_a_reference_the_way_the_project_reads_it_back() {
             assert!(text.contains("table::app.t"), "{name}\n{text}");
         }
     }
+}
+
+/// An entry that names nothing (it does not parse) is refused as it always was,
+/// and is not filtered out: there is only no spelling to keep.
+#[test]
+fn a_refused_entry_that_names_nothing_is_still_reported_without_a_spelling_to_write() {
+    let schema = Schema::default();
+    let registry = Registry::new(&schema);
+    let written = Written {
+        spelled: vec!["table::".to_owned()],
+        ..Default::default()
+    };
+    let said = refused_spellings(&registry, &Default::default(), &written);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("`table::`"), "{said:?}");
+    assert!(!said[0].contains("to keep what it names"), "{said:?}");
 }

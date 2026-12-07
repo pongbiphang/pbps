@@ -728,14 +728,13 @@ fn the_renderers_spelling_is_what_the_cross_file_check_reads() {
     p.ok(&["validate"]);
 }
 
-/// What decides that a file is rewritten is whether its text changes under the
-/// names the rename leaves (DEC-3325.3), not whether the walk changed its edges.
-/// A view the walk leaves alone holds `column::app.new.c`; a trigger moved onto
-/// the table `column::app.new` makes its legacy name the same text, so the
-/// renderer spells the reference `object::` and the view must be rewritten and
-/// listed, or the cross-file check refuses the project the rename leaves.
-#[test]
-fn a_file_the_walk_left_is_rewritten_when_a_moved_name_changes_its_spelling() {
+/// A moved name can change how an entry of a file the walk leaves alone must be
+/// spelled: the trigger moved onto the table `column::app.new` is also called
+/// `column::app.new.c`, the typed spelling a view holds for the column. That is
+/// a shape almost nobody has, and nothing writes the view for the user, so the
+/// rename stops at the load error of the project it would leave, before any
+/// file is written, and the message says what to write (DEC-3325.3).
+fn moved_trigger_project(view: &str) -> Project {
     let p = Project::new(MSSQL);
     p.write(
         "n.yml",
@@ -749,27 +748,119 @@ fn a_file_the_walk_left_is_rewritten_when_a_moved_name_changes_its_spelling() {
         "trg.yml",
         "trigger: dbo.c\non: dbo.old\ndefinition: |-\n  AFTER INSERT AS SELECT 1\n",
     );
-    p.write(
-        "w.yml",
-        "view: dbo.w\ndepends_on: ['column::app.new.c']\ndefinition: |-\n  SELECT 1 AS one\n",
-    );
+    p.write("w.yml", &format!("view: dbo.w\n{view}"));
     p.record();
     p.edit("old.yml", "table: dbo.old\n", "table: column::app.new\n");
-    let said = p.ok(&["rename-table", "dbo.old", "column::app.new"]);
-    let view = p.read("w.yml");
-    assert!(view.contains("object::"), "{view}\n{said}");
-    assert!(
-        said.contains(&format!(
-            "{}: `depends_on` respelled\n",
-            native("schema/w.yml")
-        )),
-        "{said}"
-    );
-    p.ok(&["validate"]);
+    p
 }
 
-/// The natural shape of the same file: no name holds `::`, so nothing the
-/// renderer spells changes and the view is neither rewritten nor listed.
+const AMBIGUOUS_VIEW: &str =
+    "depends_on: ['column::app.new.c']\ndefinition: |-\n  SELECT 1 AS one\n";
+const REMEDY: &str = r#"object::{"root":{"column":"app.new.c"},"part":"whole"}"#;
+
+/// A message as one line: the report breaks lines and draws a margin.
+fn flat(o: &Output) -> String {
+    text(o)
+        .replace('│', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The load error, naming the file, the entry and the spelling to write, with
+/// every file's bytes (declarations and identity files) as they were.
+fn assert_the_load_error(p: &Project) {
+    let before = p.snapshot();
+    let o = p.run(&["rename-table", "dbo.old", "column::app.new"]);
+    let said = flat(&o);
+    assert_eq!(code(&o), 1, "{said}");
+    assert!(
+        said.contains("schema/w.yml") || said.contains("schema\\w.yml"),
+        "{said}"
+    );
+    assert!(
+        said.contains("`depends_on` item `column::app.new.c`"),
+        "{said}"
+    );
+    assert!(said.contains("ambiguous"), "{said}");
+    assert!(said.contains(&format!("write `{REMEDY}`")), "{said}");
+    assert_eq!(p.snapshot(), before, "nothing is written");
+}
+
+#[test]
+fn a_spelling_a_moved_name_makes_ambiguous_is_a_load_error_that_says_what_to_write() {
+    assert_the_load_error(&moved_trigger_project(AMBIGUOUS_VIEW));
+}
+
+/// A comment in the view changes nothing: the view is not a file the rename has
+/// to change, so no hint about canonical form can stand in for the message.
+#[test]
+fn a_comment_in_the_view_changes_neither_the_error_nor_the_files() {
+    let p = moved_trigger_project(AMBIGUOUS_VIEW);
+    // After `record`, which formats: the comment is there at the rename.
+    let canonical = p.read("w.yml");
+    p.write("w.yml", &format!("# kept\n{canonical}"));
+    assert!(p.read("w.yml").starts_with("# kept\n"));
+    assert_the_load_error(&p);
+}
+
+/// What the message asks for is enough: the rename then succeeds, leaves the
+/// view as the user wrote it, and the project validates. `fmt` before the
+/// rename would write the short spelling back, so none runs here.
+#[test]
+fn the_spelling_the_message_asks_for_lets_the_rename_succeed() {
+    for comment in ["", "# kept\n"] {
+        let p = moved_trigger_project(AMBIGUOUS_VIEW);
+        p.write(
+            "w.yml",
+            &format!("{comment}view: dbo.w\ndepends_on: ['{REMEDY}']\ndefinition: |-\n  SELECT 1 AS one\n"),
+        );
+        let view = p.read("w.yml");
+        p.ok(&["rename-table", "dbo.old", "column::app.new"]);
+        assert_eq!(p.read("w.yml"), view);
+        p.ok(&["validate"]);
+    }
+}
+
+/// The same message outside any rename: `validate` of a project that holds the
+/// shape (the trigger already on the table `column::app.new`).
+fn the_shape_on_disk(entry: &str) -> Project {
+    let p = Project::new(MSSQL);
+    p.write(
+        "n.yml",
+        "table: app.new\ncolumns:\n  c: {type: int, nullable: false}\n",
+    );
+    p.write(
+        "old.yml",
+        "table: column::app.new\ncolumns:\n  id: {type: int, nullable: false}\n",
+    );
+    p.write(
+        "trg.yml",
+        "trigger: column::app.c\non: \"column::app.new\"\ndefinition: |-\n  AFTER INSERT AS SELECT 1\n",
+    );
+    p.write(
+        "w.yml",
+        &format!("view: dbo.w\ndepends_on: ['{entry}']\ndefinition: |-\n  SELECT 1 AS one\n"),
+    );
+    p
+}
+
+#[test]
+fn validate_says_what_to_write_for_an_ambiguous_entry() {
+    let o = the_shape_on_disk("column::app.new.c").run(&["validate"]);
+    let said = flat(&o);
+    assert!(
+        said.contains("`depends_on` item `column::app.new.c`"),
+        "{said}"
+    );
+    assert!(
+        said.contains(&format!("to keep what it names, write `{REMEDY}`")),
+        "{said}"
+    );
+}
+
+/// The natural shape of the same file: no name holds `::`, so no entry changes
+/// meaning and the view is neither refused nor rewritten.
 #[test]
 fn a_file_whose_spelling_does_not_change_is_not_rewritten_or_listed() {
     let p = Project::new(MSSQL);

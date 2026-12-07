@@ -1999,16 +1999,39 @@ included, and prints the `pbps fmt` line for exactly those files; above 20 it is
 plain `pbps fmt` (the line follows DEC-3342.1's quoting). A file the rename does
 not change is not asked to be canonical.
 
-**What decides that a file is rewritten** is its text, not the walk: a file is
-rewritten if and only if what `pbps fmt` would write for it under the names the
-rename leaves differs from what it would write under the names before. The walk
-changes a file's edges; the names change how a `depends_on` is spelled (a moved
-trigger can make a typed spelling ambiguous, and the renderer then writes
-`object::`), so a file the walk left alone is rewritten, and listed
-(`<file>: depends_on respelled`), when its text changes. Only a file that holds a
-`depends_on` can change that way, so only those are rendered a second time, and
-none when the walk changed nothing. Such a file that is not canonical, and whose
-text would not change, is left as it is and is no reason to refuse.
+**A file the walk leaves alone is never written.** Nobody writes it but the user,
+so its `depends_on` entries stay as written. A moved name can still change what an
+entry means: a trigger moved onto the table `column::app.new` is also called
+`column::app.new.c`, which makes the typed spelling `column::app.new.c` in a
+view ambiguous. The project the rename would leave is loaded before anything is
+written, so that shape is refused as the load error of that project, naming the
+file and the entry, exit 1, every file as it was. The message says what to write
+(`pbps-load`'s `refused_spellings`, through `Registry::spell`, so `pbps validate`
+says it too): the `object::` spelling, which reads the same under any names. An
+entry that does not parse names nothing, and gets no spelling.
+
+The remedy has a limit that cannot be removed from here: `pbps fmt` writes the
+shortest spelling that parses, so before the rename it writes the typed one back
+over the `object::` form. No spelling survives `fmt` both before and after the
+rename. Write the entry, then run the rename with no `fmt` in between. A file the
+walk does change is rewritten by the renderer, which spells each entry for the
+names after; the same shape in such a file is respelled there, and is not refused.
+
+Round 8 made this rename succeed: it rewrote the unchanged file too, and listed
+it. Round 9 found that a run that stopped after the trigger's file left a state
+the retry's first load refuses, that a view that was not canonical turned the
+refusal into a dependency error, and that refusing from a comparison of two
+renders would refuse for ever once the user had written the remedy. The
+maintainer decided to take the automatic form out (2026-12-07): the shape is a
+schema or table name holding `::`, which almost nobody has, and every failure came
+from writing a file nobody asked to change. The reviewer's round 8 request, that
+this rename succeed with no edit by the user, is therefore not met. What is kept
+is the property that matters: nothing is written, and the user is told what to
+write. A run that stops between two files is finished by the same command, since
+every file written is one the walk changed. The exception is the same shape in a
+file the walk did change (it holds such an entry itself): a stop after the
+trigger's file leaves an entry the retry's first load refuses by name, and it is
+written as `object::` by hand.
 
 Each rendered file is read back and must
 load as the intended model before anything is written (`rename.unreadable-result`).
@@ -2051,8 +2074,9 @@ already carried; carrying is a no-op on those, so the same command finishes it. 
 stop inside the identity tree's placement leaves some renames of a batch recorded,
 and the same batch is then refused for them (a current decision is never
 absorbed, #973): the retry names only the renames not yet recorded. A kill inside
-one declaration's in-place write leaves a cut-short file; restore it from git,
-then run the command again. The opposite order would record a rename whose
+one declaration's in-place write leaves a cut-short file that may still parse, as
+a smaller declaration: compare it with git and restore it, with the edit of the
+key, before running the command again. The opposite order would record a rename whose
 references still dangle, with nothing left that would carry them.
 
 <a id="dec-3325-4"></a>

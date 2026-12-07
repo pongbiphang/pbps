@@ -161,32 +161,22 @@ pub(crate) fn plan_rewrite(
         let registry_before = Registry::new(&names_before);
         let registry_after = Registry::new(&names_after);
 
-        for (index, input) in staged.iter().enumerate() {
-            // What decides a rewrite is the file's text under the names the rename
-            // leaves (DEC-3325.3), not the walk: a moved name can change how a
-            // `depends_on` is spelled in a file the walk left alone.
-            let walked_here = changed.contains_key(&index);
-            if !walked_here && input.loaded.depends_on().spelled.is_empty() {
-                continue;
-            }
-            let walked = changed.get(&index).unwrap_or(&input.loaded);
-            let as_written =
-                crate::canonical_file(&input.loaded, ids, &names_before, &registry_before).0;
-            let rendered = crate::canonical_file(walked, ids, &names_after, &registry_after).0;
-            if !walked_here && rendered == as_written {
-                continue;
-            }
+        for (index, walked) in &changed {
+            let input = &staged[*index];
             // A rewrite renders the whole file, so a comment or a layout `fmt`
             // would change must be the user's to give up, by running `fmt`.
+            let as_written =
+                crate::canonical_file(&input.loaded, ids, &names_before, &registry_before).0;
             if as_written != input.original {
                 uncanonical.push(input.path.clone());
                 continue;
             }
+            let rendered = crate::canonical_file(walked, ids, &names_after, &registry_after).0;
             // Read back before writing: the file must say what was meant, whatever
             // the renderer or a name's spelling does.
             match pbps_load::load_file_str(&input.path, &rendered) {
                 Ok(read) if read == *walked => files.push(Carried {
-                    index,
+                    index: *index,
                     path: input.path.clone(),
                     text: rendered,
                     read,
@@ -241,10 +231,6 @@ pub(crate) fn plan_rewrite(
         }
         left.extend(contracts(project, &before.schema.tables, &renamed));
         old_names.insert(renamed.leaf);
-    }
-    for file in files.iter().filter(|f| !changed.contains_key(&f.index)) {
-        let shown = shown_in(project, &file.path);
-        changes.push(format!("{shown}: `depends_on` respelled"));
     }
 
     // The project those files would then say: the rewritten ones as they read back.

@@ -1922,12 +1922,16 @@ otherwise nothing is written, identity files included, and the refusal prints
 the `pbps fmt` command. The identity write is planned before the first declaration
 is written, so a refusal it can make writes nothing. Declarations are written
 first and the identity files last. A run that stops between two files is finished
-by the same command; one cut short inside a file's write leaves that file
-unreadable, and it is restored from git first (DEC-3325.3). A batch `intent` that
+by the same command; one cut short inside a file's write leaves that file as it
+was cut, which may still parse as a smaller declaration: compare it with git and
+restore it, with your edit of the key, before running again (DEC-3325.3). A batch `intent` that
 stopped after recording some of its renames is finished by repeating it with only
 the renames not yet recorded: the recorded ones are refused as matching nothing.
-A file the walk left alone is rewritten, and listed, when the renamed names make
-its `depends_on` spell differently (DEC-3325.3).
+A file the walk leaves alone is never rewritten: when the renamed names would make
+one of its `depends_on` entries ambiguous, the command stops before writing
+anything with the load error of the project it would leave, which names the file,
+the entry and the `object::` spelling to write there. Run no `pbps fmt` between
+that edit and the command: `fmt` writes the short spelling back (DEC-3325.3).
 
 What the walk leaves as written is listed under its file and the rest is carried
 and recorded, with exit 0: a name the declarations hold again, an entry that

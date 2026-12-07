@@ -629,7 +629,15 @@ pub fn refused_spellings(
         .iter()
         .filter_map(|spelling| {
             let message = registry.parse(spelling, external).err()?;
-            Some(format!("`depends_on` item `{spelling}`: {message}"))
+            // What the entry names when read as written: the spelling that says
+            // so under these names, which is `object::` where a typed one is refused.
+            let named = spelling.parse::<pbps_model::object_ref::ObjectRef>();
+            let remedy =
+                named.map(|r| format!("; to keep what it names, write `{}`", registry.spell(&r)));
+            Some(format!(
+                "`depends_on` item `{spelling}`: {message}{}",
+                remedy.unwrap_or_default()
+            ))
         })
         .collect()
 }
