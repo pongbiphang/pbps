@@ -567,7 +567,8 @@ fn named_at(
     let (table, part) = match holds {
         // A domain renamed by this plan is named as it is at `at`, through
         // its uid (#3383 review); one the plan does not track keeps the
-        // catalog's name.
+        // catalog's name. Unreadable type history proves neither, so the
+        // step is not placed by spelling (#3383 review).
         Holds::DomainCheck { domain, name } => {
             let names = sources.names();
             let here = match names.type_holder(domain, At::Start) {
@@ -575,8 +576,8 @@ fn named_at(
                 Ok(
                     pbps_model::plan_names::Holder::Unmanaged
                     | pbps_model::plan_names::Holder::Vacant,
-                )
-                | Err(_) => domain.clone(),
+                ) => domain.clone(),
+                Err(_) => return None,
             };
             return Some(Holds::DomainCheck {
                 domain: here,

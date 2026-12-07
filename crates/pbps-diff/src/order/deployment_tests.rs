@@ -699,3 +699,52 @@ fn an_undeclared_or_unidentified_domain_check_is_not_put_back() {
     );
     assert!(!d("label_check").managed(&declared));
 }
+
+/// A domain check is named through the type history at each step. When that
+/// history cannot be read, the catalog's spelling proves nothing about which
+/// domain holds the name there, so the check is not placed (#3383 review);
+/// a domain the plan does not track keeps the catalog's name.
+#[test]
+fn a_domain_check_under_unreadable_type_history_is_not_named() {
+    let uid: pbps_model::Uid = "y_aaaaaa".parse().unwrap();
+    let domain = pbps_model::TypeRef::new("app", "d").unwrap();
+    let changes = vec![PlannedChange::new(Change::Type(
+        pbps_model::TypeChange::CreateType {
+            uid,
+            name: domain.clone(),
+            definition: Box::new(pbps_model::ManagedType::Domain {
+                base: "text".parse().unwrap(),
+                not_null: false,
+                default: None,
+                checks: Default::default(),
+                collation: None,
+            }),
+        },
+    ))];
+    let ids = IdsFile::default();
+    let before = Schema::default();
+    let sources = Sources {
+        before: crate::Side {
+            schema: &before,
+            ids: &ids,
+        },
+        after: &ids,
+    };
+    let view = sources.project(&changes).unwrap();
+    assert!(view.names().type_holder(&domain, At::Start).is_err());
+    let check = |domain: &pbps_model::TypeRef| Holds::DomainCheck {
+        domain: domain.clone(),
+        name: "c".into(),
+    };
+    assert_eq!(
+        named_at(&view, At::End, &check(&domain), Intent::Restore),
+        None
+    );
+    // Negative: under a readable history, a domain the plan does not track
+    // keeps its catalog name.
+    let readable = sources.project(&[]).unwrap();
+    assert_eq!(
+        named_at(&readable, At::End, &check(&domain), Intent::Restore),
+        Some(check(&domain))
+    );
+}

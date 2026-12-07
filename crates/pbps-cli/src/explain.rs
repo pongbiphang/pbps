@@ -361,7 +361,7 @@ fn explain(
                     format!(
                         "{}  {}",
                         Escaped(&p.change.subject()),
-                        report::describe(&p.change)
+                        report::describe_planned(p)
                     )
                 })
                 .collect(),

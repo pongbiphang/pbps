@@ -58,8 +58,9 @@ pub(super) async fn domain_check_not_valid_warnings<D: crate::engine::PlanSessio
                 pbps_model::escape::Escaped(&found.check),
                 found.domain.shown(),
             );
-            // Quoted names are valid SQL but not inert text (#3383 review).
-            let remedy = pbps_model::escape::Escaped(&found.remedy);
+            // Already spelled to run as printed and to print inertly
+            // (`pbps_pg::quote_shown`, #3383 review).
+            let remedy = &found.remedy;
             if !json {
                 eprintln!("warning: {message}\n  Run `{remedy}` by hand.");
             }

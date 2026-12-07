@@ -6523,6 +6523,13 @@ carries. It is now read as its expression, equal to its declaration, with a
 warning that names `ALTER TABLE … VALIDATE CONSTRAINT` as the remedy, as
 DEC-1635.8 does for a domain check. `NOT VALID` foreign keys stay refused.
 
+The remedy is SQL a person copies, and it is printed in a message, so it must
+run as printed and print inertly. A name with a character a message would
+escape is spelled as a Unicode-escaped identifier, `U&"…"`, in both remedies.
+Display escaping would not do: `\n` inside `"…"` is two characters of another
+name. Measured on PostgreSQL 18.6, the `U&` spelling names the same constraint
+under either `standard_conforming_strings` setting.
+
 *Why not refuse.* `revalidate: skip` (DEC-2563.13) leaves exactly this state on
 purpose, and refusing it would make the next plan unusable.
 

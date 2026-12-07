@@ -1490,7 +1490,7 @@ fn changes_with_remedy(cs: &ChangeSet, remedy: Option<&str>) -> String {
         // Why the loose rule drops an own index, on its step's line
         // (DEC-1671.3).
         let loose: String = p.remarks.iter().filter_map(loose_clause).collect();
-        out.push_str(&format!("    {}{loose}{}\n", describe(&p.change), risks));
+        out.push_str(&format!("    {}{loose}{}\n", describe_planned(p), risks));
         for line in p
             .remarks
             .iter()
@@ -1887,6 +1887,17 @@ fn changed_parts(before: &pbps_model::SearchObject, after: &pbps_model::SearchOb
 }
 
 pub fn describe(c: &Change) -> String {
+    describe_step(c, pbps_model::Revalidate::Rows)
+}
+
+/// A step as the plan lists it: a domain check put back under
+/// `revalidate: skip` is added `NOT VALID` and validates no row (#3383
+/// review), so its line must not say it does.
+pub fn describe_planned(p: &pbps_model::PlannedChange) -> String {
+    describe_step(&p.change, p.strategy.revalidate)
+}
+
+fn describe_step(c: &Change, revalidate: pbps_model::Revalidate) -> String {
     match c {
         Change::Partition(PartitionChange::RebuildPartitionedTable(_))
         | Change::Index(IndexChange::BuildPartitionedIndex(_))
@@ -1949,11 +1960,14 @@ pub fn describe(c: &Change) -> String {
                         if delta.set_not_null {
                             parts.push("set NOT NULL".to_owned());
                         }
+                        let validation = match revalidate {
+                            pbps_model::Revalidate::Rows => "validated over every existing row",
+                            pbps_model::Revalidate::Skip => {
+                                "NOT VALID: the existing rows are not checked"
+                            }
+                        };
                         parts.extend(delta.add_checks.iter().map(|(check, _)| {
-                            format!(
-                                "add check {}, validated over every existing row",
-                                check.shown()
-                            )
+                            format!("add check {}, {validation}", check.shown())
                         }));
                     }
                 }

@@ -85,6 +85,14 @@ fn write_inert(f: &mut fmt::Formatter<'_>, text: &str) -> fmt::Result {
 /// visible character in valid text, as the emoji presentation selector U+FE0F
 /// does in `❤️` and an ideographic variation selector does in a CJK name, so
 /// escaping them would rewrite names that are valid (DEC-2032.1).
+/// Whether `c` is shown as itself in a message: the complement of what
+/// [`Escaped`] rewrites. A dialect that prints runnable SQL uses it to spell
+/// such a character in the engine's own escape instead (#3383 review).
+#[must_use]
+pub fn shown_as_is(c: char) -> bool {
+    !hides_or_moves(c)
+}
+
 fn hides_or_moves(c: char) -> bool {
     c.is_control()
         || matches!(

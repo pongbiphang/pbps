@@ -19,6 +19,10 @@ pub struct Tightened {
     /// For each domain, the tables whose columns it or a domain built on it
     /// types: the tables `VALIDATE` scans under a lock held to commit.
     pub scans: Vec<(TypeRef, Vec<String>)>,
+    /// Domains whose new checks are added `NOT VALID` under
+    /// `revalidate: skip` (DEC-2563.13), with no NOT NULL to set: the engine
+    /// reads no row of them.
+    pub unscanned: Vec<TypeRef>,
 }
 
 /// The domain, its descendants, and every array or composite that holds one;
@@ -111,7 +115,15 @@ pub async fn census(
                 first = blocked[0],
             )));
         }
-        out.scans.push((live.clone(), scans));
+        // A check added `NOT VALID` reads no row; NOT NULL always does
+        // (#3383 review). The array and composite refusal above still holds.
+        let reads = planned.strategy.revalidate == pbps_model::Revalidate::Rows
+            || DomainDelta::of(from, to).is_some_and(|delta| delta.set_not_null);
+        if reads {
+            out.scans.push((live.clone(), scans));
+        } else {
+            out.unscanned.push(live.clone());
+        }
     }
     Ok(out)
 }
@@ -173,10 +185,15 @@ pub async fn not_valid(conn: &mut Conn) -> Result<Vec<NotValid>, DbError> {
         let Ok(domain) = TypeRef::new(schema, name) else {
             continue;
         };
+        // Printed for a person to run, so spelled to run as printed and to
+        // print inertly (#3383 review).
+        let shown =
+            |ident: &str| crate::quote_shown(ident).map_err(|e| DbError::Refused(e.to_string()));
         let remedy = format!(
-            "ALTER DOMAIN {} VALIDATE CONSTRAINT {};",
-            quoted(&domain)?,
-            crate::quote(check).map_err(|e| DbError::Refused(e.to_string()))?
+            "ALTER DOMAIN {}.{} VALIDATE CONSTRAINT {};",
+            shown(domain.schema())?,
+            shown(domain.name())?,
+            shown(check)?
         );
         out.push(NotValid {
             domain,

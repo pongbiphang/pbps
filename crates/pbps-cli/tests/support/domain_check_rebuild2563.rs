@@ -267,11 +267,13 @@ fn a_not_valid_check_with_a_line_break_in_its_name_is_shown_inertly() {
     let d = Demo::new("not-valid-line-break");
     let pulled = succeeds(d.run(&["pull", "--db", c]));
     let err = stderr(&pulled);
-    assert!(
-        err.contains(r#"VALIDATE CONSTRAINT "v\nfake: line";"#),
-        "{err}"
-    );
+    let remedy = r#"ALTER TABLE "app"."t" VALIDATE CONSTRAINT U&"v\000Afake: line";"#;
+    assert!(err.contains(remedy), "{err}");
     assert!(!err.lines().any(|l| l.starts_with("fake: line")), "{err}");
+    // And it runs as printed: the remedy validates that very check (#3383
+    // review).
+    on_server(c, remedy);
+    assert_eq!(validated(c, "v\nfake: line"), 1);
 }
 
 /// A table check and a domain check that both call `app.ok(text)`, adopted,
@@ -353,6 +355,16 @@ fn revalidate_skip_puts_both_checks_back_not_valid_with_the_reason() {
         "the reason beside each check: {}",
         stdout(&shown)
     );
+    // Nothing claims the skipped domain check reads rows: neither its step
+    // line nor the domain-validation check (#3383 review).
+    let all = format!("{}{}", stdout(&shown), stderr(&shown));
+    assert!(!all.contains("validated over every existing row"), "{all}");
+    assert!(!all.contains("validates every row"), "{all}");
+    assert!(
+        all.contains("NOT VALID: the existing rows are not checked"),
+        "{all}"
+    );
+    assert!(all.contains("validates no row"), "{all}");
     // Negative: a skipped check is not also offered the skip.
     assert!(
         !stdout(&shown).contains("would add it NOT VALID"),
@@ -461,6 +473,46 @@ fn a_check_over_two_rebuilt_routines_skips_only_when_both_do() {
     edit("app.ok2%28text%29.function.yml", "\ndefinition:", skip);
     let (_, script) = connected_plan(&d, c);
     assert!(script.contains(") NOT VALID;"), "both skip: {script}");
+}
+
+/// A plan that rebuilds the routine one domain check calls and also removes
+/// another check from that domain (#3383 review): the plan's loosening and
+/// the weave's removal each leave the domain as the other found it.
+#[test]
+#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB"]
+fn a_rebuild_and_a_removed_check_on_one_domain_apply_together() {
+    let own = OwnDatabase::new(&server(), "rebuild-and-removed-domain-check");
+    let c = own.connection();
+    on_server(
+        c,
+        "CREATE SCHEMA app; \
+         CREATE FUNCTION app.ok(t text) RETURNS boolean LANGUAGE sql IMMUTABLE \
+           SET search_path = pg_catalog AS $$ SELECT length(t) > 0 $$; \
+         CREATE DOMAIN app.label AS text CONSTRAINT label_check CHECK (app.ok(VALUE)) \
+           CONSTRAINT label_old CHECK (length(VALUE) < 1000); \
+         CREATE TABLE app.t (id integer PRIMARY KEY, v app.label); \
+         INSERT INTO app.t VALUES (1, 'abc')",
+    );
+    let d = Demo::new("rebuild-and-removed-domain-check");
+    succeeds(d.run(&["pull", "--db", c]));
+    d.commit();
+    succeeds(d.run(&["baseline", "--db", c, "--reason", "adopt"]));
+    change_rule(&d, "length(t) > 1");
+    let file = d.dir.join("schema/app.label.type.yml");
+    let text = std::fs::read_to_string(&file).unwrap();
+    let edited: String = text
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("label_old:"))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    assert_ne!(edited, text, "{text}");
+    std::fs::write(&file, edited).unwrap();
+    let (plan, script) = connected_plan(&d, c);
+    let applied = approved_apply(&d, c, &plan, &["--allow", "constraint"]);
+    assert!(applied.status.success(), "{}\n{script}", stderr(&applied));
+    assert_eq!(label_check_validated(c), 1);
+    let next = succeeds(d.run(&["plan", "--db", c]));
+    assert!(stdout(&next).contains("No changes"), "{}", stdout(&next));
 }
 
 /// A check over two rebuilt routines where one calls the other, so the outer

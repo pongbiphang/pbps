@@ -3442,26 +3442,19 @@ fn add_constraint(
             if !raw.validated {
                 // SQL for a person to run, so each name is quoted, not shown.
                 let check = raw.name.raw();
-                let remedy = crate::quote(parts.name.schema.as_str())
+                // Spelled to run as printed and to print inertly (#3383
+                // review).
+                let remedy = crate::quote_shown(parts.name.schema.as_str())
                     .and_then(|schema| {
                         Ok(format!(
                             "ALTER TABLE {schema}.{} VALIDATE CONSTRAINT {};",
-                            crate::quote(parts.name.name.as_str())?,
-                            crate::quote(check)?
+                            crate::quote_shown(parts.name.name.as_str())?,
+                            crate::quote_shown(check)?
                         ))
                     })
                     .map_or_else(
                         |_| String::new(),
-                        // Quoting makes the names valid SQL, not inert text:
-                        // a quoted name keeps its newlines and controls, so the
-                        // line is escaped like any name in a message (#3383
-                        // review).
-                        |sql| {
-                            format!(
-                                " Run `{}` to validate them.",
-                                pbps_model::escape::Escaped(&sql)
-                            )
-                        },
+                        |sql| format!(" Run `{sql}` to validate them."),
                     );
                 pulled.warnings.push(format!(
                     "check constraint `{}` on `{}` is `NOT VALID`: it holds for new rows and \
