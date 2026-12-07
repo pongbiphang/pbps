@@ -136,13 +136,24 @@ pub(super) async fn apply_staged_under_lock<D: crate::engine::ApplySession>(
             &scopes_at(plan, at_checkpoint),
             &mut watching,
         );
-        let live = pbps_model::drift_checksum(&scoped.schema, at_checkpoint);
-        let checkpoint = pbps_model::drift_checksum(&entry.snapshot.schema, at_checkpoint);
+        // The whole read, comments included: no statement of the plan ran between the
+        // checkpoint and this read, so nothing is exempt, not even the text a statement still
+        // to run is to write (DEC-3377.1). The checksum that keeps comments is the one a
+        // plan's approvals use; it leaves out what no read holds steadily (a sequence's
+        // counter) and what the project does not manage, as the drift check does.
+        let live = pbps_model::state_checksum(&scoped.schema, at_checkpoint);
+        let checkpoint = pbps_model::state_checksum(&entry.snapshot.schema, at_checkpoint);
         if live != checkpoint {
+            let comments = entry.snapshot.schema.comment_differences(&scoped.schema);
+            let named = if comments.is_empty() {
+                String::new()
+            } else {
+                format!("changed since then: {}\n", comments.join("; "))
+            };
             bail!(
                 "`{}` has moved since the checkpoint at entry #{}.\n\
                  checkpoint: {checkpoint}\n\
-                 database:   {live}\n\
+                 database:   {live}\n{named}\
                  Either something changed while this deployment was half-finished, or the \
                  statement after the checkpoint committed and the checkpoint for it could not \
                  be written (a lost connection between the two). `pbps verify` shows which: if \
@@ -198,27 +209,8 @@ pub(super) async fn apply_staged_under_lock<D: crate::engine::ApplySession>(
                 statements.len()
             );
         }
-        // The checkpoint, not a fresh read, is what the checkpoints to come are measured
-        // against; a fresh one is held to it first, a comment included, which the checksum
-        // above leaves out (DEC-3377.1).
-        let mut moved = Vec::new();
-        guard::type_comments(
-            &plan.changes,
-            (&at_checkpoint.types, &at_checkpoint.types),
-            (&entry.snapshot.schema, &scoped.schema),
-            guard::Between::Resume,
-            &mut moved,
-        );
-        if !moved.is_empty() {
-            bail!(
-                "`{}` has moved since the checkpoint at entry #{}: {}.\n\
-                 Take the database as it stands with `pbps baseline --reason ...` and plan the \
-                 rest from there.",
-                pbps_model::escape::Escaped(&target.label),
-                entry.id,
-                moved.join("; ")
-            );
-        }
+        // The checkpoint, which the read above equals, is what the checkpoints to come are
+        // measured against.
         (progress.completed, entry.snapshot.schema.clone())
     } else {
         if entry.snapshot.staged.is_some() {

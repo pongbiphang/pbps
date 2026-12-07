@@ -48,17 +48,11 @@ pub(crate) enum Between {
     Statement { whole: bool },
     /// The staged close: none, its earlier read is the last checkpoint.
     Close,
-    /// A resume's fresh read against its checkpoint: none ran, so nothing is exempt and a
-    /// comment is kept exactly, even one set to the text the plan still has to write.
-    Resume,
 }
 
 impl Between {
     fn whole(self) -> bool {
-        matches!(
-            self,
-            Self::Plan | Self::Close | Self::Statement { whole: true }
-        )
+        !matches!(self, Self::Statement { whole: false })
     }
 }
 
@@ -167,7 +161,6 @@ pub(crate) fn type_comments(
         let judged_at_the_close = whole && (set.is_some() || rebuilt);
         let kept = has == had
             || (!whole
-                && between != Between::Resume
                 && (set == Some(&has)
                     || planned.carried.get(uid) == Some(&has)
                     // Between the swap's rename and its comment.
@@ -192,15 +185,14 @@ pub(crate) fn type_comments(
                 Between::Statement { .. } => {
                     rebuilt && was_at != now_at && planned.tmp.get(uid) == Some(&now_at)
                 }
-                Between::Close | Between::Resume => false,
+                Between::Close => false,
             };
             if !old.contains_key(check) || anew {
                 continue;
             }
             let had = held(was.and_then(|t| t.checks.get(check)));
             let has = held(is.and_then(|t| t.checks.get(check)));
-            let planned_text = planned.set.get(&(uid, Some(check))) == Some(&has);
-            if has != had && (between == Between::Resume || !planned_text) {
+            if has != had && planned.set.get(&(uid, Some(check))) != Some(&has) {
                 moved.push(format!(
                     "{} has a comment other than the one this plan leaves",
                     said(now_at, Some(check))
@@ -315,8 +307,6 @@ mod tests {
     enum Kind {
         Plan,
         Close,
-        /// A resume's fresh read against its checkpoint.
-        Resume,
         /// A checkpoint: where the type stood before its statement and where it stands
         /// after, and whether the statement was the last.
         At {
@@ -324,10 +314,6 @@ mod tests {
             to: &'static str,
             whole: bool,
         },
-    }
-
-    fn checkpoint_at() -> Kind {
-        checkpoint(false)
     }
 
     /// A checkpoint whose statement leaves the type where it was.
@@ -366,7 +352,6 @@ mod tests {
         let (between, then, now) = match kind {
             Kind::Plan => (Between::Plan, ids("app.d"), ids("app.d")),
             Kind::Close => (Between::Close, ids("app.d"), ids("app.d")),
-            Kind::Resume => (Between::Resume, ids("app.d"), ids("app.d")),
             Kind::At { from, to, whole } => (Between::Statement { whole }, ids(from), ids(to)),
         };
         let mut moved = Vec::new();
@@ -408,33 +393,6 @@ mod tests {
         assert_eq!(moved.len(), 1, "{moved:?}");
         let cleared = read("app.d", None, None);
         assert!(judged(vec![set(None, None)], &before, &cleared, true).is_empty());
-    }
-
-    /// A resume holds the fresh read to the checkpoint exactly: a comment set by hand to the
-    /// text the plan still has to write is a change, where a checkpoint after one of the
-    /// plan's statements takes it. Negatives: the same reads at a checkpoint, and a resume
-    /// that finds the checkpoint's own comments.
-    #[test]
-    fn a_resume_takes_no_comment_but_the_checkpoints() {
-        let checkpoint = read("app.d", Some("own"), None);
-        let by_hand = read("app.d", Some("planned"), Some("planned check"));
-        let changes = vec![
-            set(None, Some("planned")),
-            set(Some("c"), Some("planned check")),
-        ];
-        assert!(judged_between(changes.clone(), &checkpoint, &by_hand, checkpoint_at()).is_empty());
-        let moved = judged_between(changes.clone(), &checkpoint, &by_hand, Kind::Resume);
-        assert_eq!(moved.len(), 2, "{moved:?}");
-        assert!(moved.iter().any(|m| m.contains("check `c`")), "{moved:?}");
-        assert!(judged_between(changes, &checkpoint, &checkpoint, Kind::Resume).is_empty());
-        // The carried text of a swap is no exemption either.
-        let bare = read("app.d", None, None);
-        let carried = read("app.d", Some("own"), None);
-        let swapped = vec![swap(Some("own"))];
-        assert_eq!(
-            judged_between(swapped, &bare, &carried, Kind::Resume).len(),
-            1
-        );
     }
 
     /// A rebuild keeps what its swap carries, and its checks are new objects. Negatives:

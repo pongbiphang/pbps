@@ -5,8 +5,8 @@
 //! statement under the final name; a partition's comment is its own; the closing guard refuses
 //! another session's edit of a comment the plan wrote. Each case runs on both pinned engines.
 use super::{
-    Demo, OwnDatabase, approved_apply, code, connected_artifact, on_server, scalar, server, stderr,
-    stdout, succeeds, text_of,
+    Demo, OwnDatabase, approved_apply, code, connected_artifact, latest_snapshot, on_server,
+    scalar, server, stderr, stdout, succeeds, text_of,
 };
 
 fn servers(mut check: impl FnMut(&str)) {
@@ -2815,9 +2815,14 @@ fn a_resume_refuses_a_check_comment_set_by_hand_to_the_text_the_plan_will_write(
             )
         };
         let held = scalar_check_comment(connection, &tmp);
+        let completed = latest_snapshot(connection).staged.unwrap().completed;
         comment("'planned'");
         let refused = resumed(&d, connection, &plan);
         assert_ne!(code(&refused), 0, "{}", said(&refused));
+        assert_eq!(
+            latest_snapshot(connection).staged.unwrap().completed,
+            completed
+        );
         assert!(
             said(&refused).contains(&format!("type `app.{tmp}` check `pos_ck`")),
             "{}",
@@ -2838,6 +2843,94 @@ fn scalar_check_comment(connection: &str, domain: &str) -> String {
          WHERE t.typname = '{domain}' AND c.conname = 'pos_ck'"
     );
     text_of(connection, &sql)
+}
+
+/// A comment of any object, changed while a staged apply is paused, is a difference from its
+/// checkpoint: nothing of the plan ran between, so the resume holds the whole read to it. It is
+/// refused naming the comment, before the next statement, so the completed count stays where it
+/// was. Negative: the comment put back, the resume applies (DEC-3377.1).
+#[test]
+#[ignore = "needs PostgreSQL 18 and 16; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
+fn a_comment_changed_while_a_staged_apply_is_paused_refuses_the_resume_before_a_statement() {
+    let _ = server();
+    servers(|url| {
+        for (name, edit, undo, label) in [
+            (
+                "table",
+                "COMMENT ON TABLE app.t IS 'edited'",
+                "COMMENT ON TABLE app.t IS NULL",
+                "table `app.t` comment",
+            ),
+            (
+                "column",
+                "COMMENT ON COLUMN app.t.id IS 'edited'",
+                "COMMENT ON COLUMN app.t.id IS NULL",
+                "column `app.t.id` comment",
+            ),
+            (
+                "index",
+                "COMMENT ON INDEX app.t_ix IS 'edited'",
+                "COMMENT ON INDEX app.t_ix IS NULL",
+                "index `t_ix` of `app.t` comment",
+            ),
+        ] {
+            let own = OwnDatabase::new(url, &format!("comments-resume-{name}"));
+            let connection = own.connection();
+            on_server(
+                connection,
+                "CREATE SCHEMA app; CREATE TABLE app.t (id integer); \
+                 CREATE INDEX t_ix ON app.t (id)",
+            );
+            let d = adopted(connection, &format!("comments-resume-{name}"));
+            // A new table with an index: one logical change, two statements.
+            let text = read(&d, "app.t.yml");
+            assert!(text.contains("t_ix"), "{text}");
+            std::fs::write(
+                schema_file(&d, "app.n.yml"),
+                text.replace("app.t", "app.n").replace("t_ix", "n_ix"),
+            )
+            .unwrap();
+            succeeds(d.run(&["plan", "--no-dev"]));
+            d.commit();
+            // The index's statement fails: the table is there when it runs.
+            let plan = d.dir.join("paused.json");
+            let stopped = stopped_staged(
+                &d,
+                connection,
+                &plan,
+                "CREATE FUNCTION public.pbps_stop() RETURNS event_trigger LANGUAGE plpgsql AS $$ \
+                 BEGIN RAISE EXCEPTION 'stopped'; END $$; \
+                 CREATE EVENT TRIGGER pbps_stop ON ddl_command_start WHEN TAG IN ('CREATE INDEX') \
+                 EXECUTE FUNCTION public.pbps_stop()",
+            );
+            assert!(
+                stopped.contains("statement 1 of 2 done"),
+                "{name}: {stopped}"
+            );
+            let completed = || latest_snapshot(connection).staged.unwrap().completed;
+            assert_eq!(completed(), 1, "{name}");
+            on_server(connection, edit);
+            let refused = resumed(&d, connection, &plan);
+            assert_ne!(code(&refused), 0, "{name}: {}", said(&refused));
+            assert!(said(&refused).contains(label), "{name}: {}", said(&refused));
+            assert!(
+                !said(&refused).contains("done (checkpoint"),
+                "{}",
+                said(&refused)
+            );
+            assert_eq!(completed(), 1, "{name}: the next statement ran");
+            on_server(connection, undo);
+            succeeds(resumed(&d, connection, &plan));
+            assert_eq!(
+                scalar(
+                    connection,
+                    "SELECT count(*) FROM pg_indexes WHERE indexname = 'n_ix'"
+                ),
+                1
+            );
+            no_changes(&d, connection);
+        }
+    });
 }
 
 /// A domain check whose `depends_on:` names a function the same plan creates is added after

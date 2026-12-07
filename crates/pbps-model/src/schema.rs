@@ -127,6 +127,67 @@ impl Schema {
         self.type_descriptions.clear();
     }
 
+    /// Where this schema and `other` hold a different comment, one label for each, in the
+    /// words a refusal uses (`table `app.t` comment`, `column `app.t.c` comment`, `type
+    /// `app.d` check `ck` comment`). An empty text and none are the same comment.
+    pub fn comment_differences(&self, other: &Schema) -> Vec<String> {
+        let labelled = |schema: &Schema| {
+            let mut out = BTreeMap::new();
+            let mut put = |label: String, text: &crate::Text| {
+                if !text.is_empty() {
+                    out.insert(label, text.raw().to_owned());
+                }
+            };
+            for (name, table) in &schema.tables {
+                let at = name.shown();
+                if let Some(text) = &table.description {
+                    put(format!("table `{at}` comment"), text);
+                }
+                for (column, held) in &table.columns {
+                    if let Some(text) = &held.description {
+                        put(format!("column `{at}.{}` comment", column.shown()), text);
+                    }
+                }
+                let parts = &table.part_descriptions;
+                if let Some(text) = &parts.primary_key {
+                    put(format!("table `{at}` primary key comment"), text);
+                }
+                for (kind, held) in [
+                    ("unique constraint", &parts.unique),
+                    ("foreign key", &parts.foreign_keys),
+                    ("check", &parts.checks),
+                    ("exclusion constraint", &parts.exclude),
+                    ("index", &parts.indexes),
+                ] {
+                    for (part, text) in held {
+                        put(format!("{kind} `{}` of `{at}` comment", part.shown()), text);
+                    }
+                }
+            }
+            for (name, held) in &schema.type_descriptions {
+                if let Some(text) = &held.description {
+                    put(format!("type `{}` comment", name.shown()), text);
+                }
+                for (check, text) in &held.checks {
+                    put(
+                        format!("type `{}` check `{}` comment", name.shown(), check.shown()),
+                        text,
+                    );
+                }
+            }
+            out
+        };
+        let (here, there) = (labelled(self), labelled(other));
+        let mut labels: Vec<_> = here.keys().chain(there.keys()).collect();
+        labels.sort();
+        labels.dedup();
+        labels
+            .into_iter()
+            .filter(|label| here.get(*label) != there.get(*label))
+            .cloned()
+            .collect()
+    }
+
     pub fn get(&self, name: &TableName) -> Option<&Table> {
         self.tables.get(name)
     }
@@ -3121,5 +3182,47 @@ mod tests {
         };
         schema.insert_type(name.clone(), enumeration, empty.clone());
         assert_eq!(schema.type_descriptions.get(&name), Some(&empty));
+    }
+
+    /// Every place a comment is held is compared, and each difference is named once.
+    /// Negatives: an empty text and none are one comment, and equal schemas differ nowhere.
+    #[test]
+    fn comment_differences_name_each_place_a_comment_differs() {
+        let name = TableName::new("app", "t");
+        let mut table = Table::default();
+        table
+            .columns
+            .insert("id".into(), Column::new("int".parse().unwrap()));
+        let mut held = Schema::default();
+        held.tables.insert(name.clone(), table);
+        let mut other = held.clone();
+        assert!(held.comment_differences(&other).is_empty());
+
+        let at = other.tables.get_mut(&name).unwrap();
+        at.description = Some("t".into());
+        at.columns["id"].description = Some("c".into());
+        at.part_descriptions.indexes.insert("ix".into(), "i".into());
+        at.part_descriptions.primary_key = Some("".into());
+        let domain: crate::TypeRef = "app.d".parse().unwrap();
+        other.type_descriptions.insert(
+            domain,
+            TypeDescriptions {
+                description: Some("d".into()),
+                checks: [("ck".into(), "k".into())].into(),
+            },
+        );
+        let mut labels = held.comment_differences(&other);
+        assert_eq!(labels, other.comment_differences(&held));
+        labels.sort();
+        assert_eq!(
+            labels,
+            [
+                "column `app.t.id` comment",
+                "index `ix` of `app.t` comment",
+                "table `app.t` comment",
+                "type `app.d` check `ck` comment",
+                "type `app.d` comment",
+            ]
+        );
     }
 }
