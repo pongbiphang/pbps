@@ -118,3 +118,73 @@ fn a_rebuilt_function_that_rejects_a_stored_row_fails_at_validation_and_rolls_ba
         "the old rule stands"
     );
 }
+
+/// A table check that calls the rebuilt routine is put back by one
+/// `ADD CONSTRAINT ... CHECK` in a transactional plan, which keeps the plan
+/// atomic. The connected plan states what that costs: the table is held
+/// `ACCESS EXCLUSIVE` while every row is read, and how many rows there are
+/// (or that the table was never analyzed, which is not the same as empty).
+#[test]
+#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB"]
+fn a_put_back_table_check_states_its_lock_and_its_rows() {
+    let name = "table-check-put-back-cost";
+    let own = OwnDatabase::new(&server(), name);
+    let connection = own.connection();
+    on_server(
+        connection,
+        "CREATE SCHEMA app; \
+         CREATE FUNCTION app.ok(t text) RETURNS boolean LANGUAGE sql IMMUTABLE \
+           SET search_path = pg_catalog AS $$ SELECT length(t) > 0 $$; \
+         CREATE TABLE app.t (id integer PRIMARY KEY, v text CONSTRAINT v_ok CHECK (app.ok(v))); \
+         INSERT INTO app.t VALUES (1, 'abc'), (2, 'hello')",
+    );
+    let d = Demo::new(name);
+    succeeds(d.run(&["pull", "--db", connection]));
+    d.commit();
+    succeeds(d.run(&["baseline", "--db", connection, "--reason", "adopt"]));
+    change_rule(&d, "length(t) > 1");
+    succeeds(d.run(&["plan"]));
+    d.commit();
+    let put_back_cost = |analyzed: bool| {
+        let artifact = d.dir.join(format!("plan-{analyzed}.json"));
+        let out = succeeds(d.run(&[
+            "plan",
+            "--db",
+            connection,
+            "--format",
+            "json",
+            "--out",
+            artifact.to_str().unwrap(),
+        ]));
+        let report: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+        let saved: pbps_model::SavedPlan =
+            serde_json::from_str(&std::fs::read_to_string(&artifact).unwrap()).unwrap();
+        let at = saved
+            .changes
+            .changes
+            .iter()
+            .position(|p| {
+                matches!(&p.change, pbps_model::Change::Constraint(
+                    pbps_model::ConstraintChange::AddCheck { name, .. }) if name.raw() == "v_ok")
+            })
+            .expect("the check is put back");
+        let created = saved
+            .changes
+            .changes
+            .iter()
+            .rposition(|p| matches!(&p.change, pbps_model::Change::Module(_)))
+            .expect("the routine is rebuilt");
+        assert!(created < at, "put back after the create");
+        report["data"]["cost"]["changes"][at].clone()
+    };
+    let never = put_back_cost(false);
+    assert_eq!(never["lock"], "AccessExclusiveLock", "{never}");
+    assert_eq!(never["blocks"], "reads and writes", "{never}");
+    assert_eq!(never["reads"]["value"], "every_row", "{never}");
+    // Negative: a table nobody analyzed is not reported as holding no rows.
+    assert_eq!(never["rows"]["status"], "never_analyzed", "{never}");
+    on_server(connection, "ANALYZE app.t");
+    let analyzed = put_back_cost(true);
+    assert_eq!(analyzed["rows"]["status"], "estimated", "{analyzed}");
+    assert_eq!(analyzed["rows"]["count"], 2, "{analyzed}");
+}
