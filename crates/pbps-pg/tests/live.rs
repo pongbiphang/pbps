@@ -2539,10 +2539,10 @@ async fn what_the_model_cannot_hold_is_named_and_never_silently_dropped() {
         // a wider type than the column's), which this model cannot hold
         // (#1631). A cache, bounds or a cycle are held since #1921.
         "serialised`.`id` defaults from the sequence",
-        // A check the rows already there were never checked against, and a
-        // foreign key likewise — the constraint's own name, because `NOT
-        // VALID` on its own is satisfied by either of them.
-        "check constraint `odd_ck`",
+        // A foreign key the rows already there were never checked against —
+        // the constraint's own name, because `NOT VALID` on its own could be
+        // satisfied by another object. A `NOT VALID` check is carried instead
+        // (DEC-2563.12), asserted below.
         "foreign key `unchecked_fk` on",
         // Measured: a generated column's expression is in `pg_attrdef`, where
         // an ordinary default lives, so the warning has to name it — the
@@ -2716,6 +2716,20 @@ async fn what_the_model_cannot_hold_is_named_and_never_silently_dropped() {
         "a deferrable key is a property of the object, so the object is left out: {:?}",
         restricted.unique
     );
+    // A `NOT VALID` check is carried and warned about, with its remedy, and
+    // is never also named as something the model cannot hold (DEC-2563.12).
+    let odd = &pulled.schema.tables[&pbps_model::TableName::new(&s, "odd")];
+    assert!(odd.checks.contains_key("odd_ck"), "{:?}", odd.checks);
+    assert!(
+        pulled
+            .warnings
+            .iter()
+            .any(|w| w.contains("check constraint `odd_ck`")
+                && w.contains("VALIDATE CONSTRAINT \"odd_ck\";")),
+        "{:?}",
+        pulled.warnings
+    );
+    assert!(!all.contains("check constraint `odd_ck`"), "{all}");
     // And the other side of that line: `NOT VALID` is about the rows already
     // there, not about the key, so the key is carried and the fact is named.
     let unchecked = &pulled.schema.tables[&pbps_model::TableName::new(&s, "unchecked")];
