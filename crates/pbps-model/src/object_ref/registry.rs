@@ -32,6 +32,20 @@ pub enum Problem {
     },
 }
 
+/// Why [`Registry::parse`] refused an entry. The variant, not the message, says
+/// whether writing the entry another way can fix it: only `Declared(Ambiguous)`
+/// is fixed by a spelling, because the entry names a real object and the
+/// declarations make two readings of it. `Declared(OutsideDatabase)` names an
+/// object that is not here and no spelling brings it, and `Unparsed` names
+/// nothing.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ParseRefusal {
+    #[error("{0}")]
+    Declared(Problem),
+    #[error("{0}")]
+    Unparsed(String),
+}
+
 impl std::fmt::Display for Problem {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let (reference, reason) = match self {
@@ -529,7 +543,7 @@ impl<'a> Registry<'a> {
         &self,
         input: &str,
         external: &crate::dependency::Dependencies,
-    ) -> Result<ObjectRef, String> {
+    ) -> Result<ObjectRef, ParseRefusal> {
         let typed = input.split_once("::");
         if let Some((kind, value)) = typed {
             if kind != "module"
@@ -537,7 +551,7 @@ impl<'a> Registry<'a> {
                 && let Ok(module) = ObjectRef::legacy(input)
                 && self.entry(&module).is_ok()
             {
-                return Err(Problem::Ambiguous(module).to_string());
+                return Err(ParseRefusal::Declared(Problem::Ambiguous(module)));
             }
             if matches!(kind, "table" | "module" | "type")
                 && !input
@@ -547,10 +561,14 @@ impl<'a> Registry<'a> {
                     .parse::<crate::dependency::DependencyName>()
                     .is_ok_and(|n| external.contains_key(&n))
             {
-                return Err(Problem::OutsideDatabase(value.into()).to_string());
+                return Err(ParseRefusal::Declared(Problem::OutsideDatabase(
+                    value.into(),
+                )));
             }
         }
-        input.parse::<ObjectRef>().map_err(|e| e.to_string())
+        input
+            .parse::<ObjectRef>()
+            .map_err(|e| ParseRefusal::Unparsed(e.to_string()))
     }
 
     /// Owners supplies Base/Final or Origin spelling through PlanNames; a missing

@@ -234,7 +234,9 @@ pub(crate) fn plan_rewrite(
     }
 
     // The project those files would then say: the rewritten ones as they read back.
-    let after = if files.is_empty() {
+    // Not built while a refusal is pending: it would mix files rewritten with
+    // files that are not, and its load error would hide the refusal the user can act on.
+    let after = if files.is_empty() || !refused.is_empty() {
         before
     } else {
         let read: BTreeMap<usize, &LoadedFile> =

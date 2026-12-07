@@ -628,16 +628,23 @@ pub fn refused_spellings(
         .spelled
         .iter()
         .filter_map(|spelling| {
-            let message = registry.parse(spelling, external).err()?;
-            // What the entry names when read as written: the spelling that says
-            // so under these names, which is `object::` where a typed one is refused.
-            let named = spelling.parse::<pbps_model::object_ref::ObjectRef>();
-            let remedy =
-                named.map(|r| format!("; to keep what it names, write `{}`", registry.spell(&r)));
-            Some(format!(
-                "`depends_on` item `{spelling}`: {message}{}",
-                remedy.unwrap_or_default()
-            ))
+            use pbps_model::object_ref::{ObjectRef, ParseRefusal, Problem};
+            let refusal = registry.parse(spelling, external).err()?;
+            // A spelling fixes only an ambiguity: the entry names a real object
+            // that two readings share, and `object::` says which. Decided from
+            // the variant, never from the words. An object outside the database
+            // is not brought here by any spelling, and an unparsed entry names
+            // nothing.
+            let remedy = match (&refusal, spelling.parse::<ObjectRef>()) {
+                (ParseRefusal::Declared(Problem::Ambiguous(_)), Ok(named)) => {
+                    format!(
+                        "; to keep what it names, write `{}`",
+                        registry.spell(&named)
+                    )
+                }
+                _ => String::new(),
+            };
+            Some(format!("`depends_on` item `{spelling}`: {refusal}{remedy}"))
         })
         .collect()
 }

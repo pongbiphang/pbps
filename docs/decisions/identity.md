@@ -2007,8 +2007,17 @@ view ambiguous. The project the rename would leave is loaded before anything is
 written, so that shape is refused as the load error of that project, naming the
 file and the entry, exit 1, every file as it was. The message says what to write
 (`pbps-load`'s `refused_spellings`, through `Registry::spell`, so `pbps validate`
-says it too): the `object::` spelling, which reads the same under any names. An
-entry that does not parse names nothing, and gets no spelling.
+and the baseline reader say it too): the `object::` spelling, which reads the same
+under any names. It is offered for an ambiguity only, decided from the variant of
+`Registry::parse`'s refusal (`ParseRefusal`) and never from its words. An entry
+that names an object in another database gets none, since no spelling brings that
+object here and a local name would replace the prerequisite with a missing target;
+an entry that does not parse names nothing, and gets none.
+
+The project the rename would leave is not built while a refusal is pending
+(`rename.not-canonical`, an unreadable result): it would mix files rewritten with
+files that are not, and the load error of that mixture, an ambiguity the formatted
+file would not have, would hide the refusal the user can act on first.
 
 The remedy has a limit that cannot be removed from here: `pbps fmt` writes the
 shortest spelling that parses, so before the rename it writes the typed one back
@@ -2030,8 +2039,9 @@ is the property that matters: nothing is written, and the user is told what to
 write. A run that stops between two files is finished by the same command, since
 every file written is one the walk changed. The exception is the same shape in a
 file the walk did change (it holds such an entry itself): a stop after the
-trigger's file leaves an entry the retry's first load refuses by name, and it is
-written as `object::` by hand.
+trigger's file and before that file leaves a project the retry cannot load, though
+neither file is cut short; the entry is written as the `object::` spelling the load
+error gives, and the command is run again (SPEC 6.1).
 
 Each rendered file is read back and must
 load as the intended model before anything is written (`rename.unreadable-result`).

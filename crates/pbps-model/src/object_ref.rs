@@ -3,7 +3,7 @@
 mod edges;
 mod registry;
 pub use edges::{ObjectEdge, ObjectEdges};
-pub use registry::{Annotations, BoundRoot, ObjectDeps, Problem, Registry};
+pub use registry::{Annotations, BoundRoot, ObjectDeps, ParseRefusal, Problem, Registry};
 
 use crate::operation::PartKey;
 use crate::{ColumnRef, ModuleId, RoleName, TableName, TypeRef};

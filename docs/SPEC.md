@@ -1922,10 +1922,14 @@ otherwise nothing is written, identity files included, and the refusal prints
 the `pbps fmt` command. The identity write is planned before the first declaration
 is written, so a refusal it can make writes nothing. Declarations are written
 first and the identity files last. A run that stops between two files is finished
-by the same command; one cut short inside a file's write leaves that file as it
-was cut, which may still parse as a smaller declaration: compare it with git and
-restore it, with your edit of the key, before running again (DEC-3325.3). A batch `intent` that
-stopped after recording some of its renames is finished by repeating it with only
+by the same command, with one exception: a stop after a moved trigger's file and
+before another changed file that holds a typed `depends_on` entry the move has made
+ambiguous leaves a project the retry cannot load. Neither file is cut short, and the
+same command alone does not finish it: write the entry as the `object::` spelling the
+load error gives, then run the command again (DEC-3325.3). One cut short inside a
+file's write leaves that file as it was cut, which may still parse as a smaller
+declaration: compare it with git and restore it, with your edit of the key, before
+running again (DEC-3325.3). A batch `intent` that stopped after recording some of its renames is finished by repeating it with only
 the renames not yet recorded: the recorded ones are refused as matching nothing.
 A file the walk leaves alone is never rewritten: when the renamed names would make
 one of its `depends_on` entries ambiguous, the command stops before writing

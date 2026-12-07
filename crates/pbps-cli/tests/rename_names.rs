@@ -804,6 +804,36 @@ fn a_comment_in_the_view_changes_neither_the_error_nor_the_files() {
     assert_the_load_error(&p);
 }
 
+/// A view the walk DOES change (it holds `table::dbo.old`, which follows the
+/// rename) and that also holds the entry the move makes ambiguous, with a comment
+/// in it, so it is not canonical. Two things are wrong with it and the one the
+/// user can act on first is the `fmt` line: formatting it is enough, the renderer
+/// then spells both entries for the names after. The load error of the half-written
+/// project must not be what is read (DEC-3325.3).
+#[test]
+fn a_changed_view_that_is_not_canonical_gets_the_fmt_line_not_the_ambiguity() {
+    let view =
+        "depends_on: ['table::dbo.old', 'column::app.new.c']\ndefinition: |-\n  SELECT 1 AS one\n";
+    let p = moved_trigger_project(view);
+    let canonical = p.read("w.yml");
+    p.write("w.yml", &format!("# kept\n{canonical}"));
+    let before = p.snapshot();
+    let o = p.run(&["rename-table", "dbo.old", "column::app.new"]);
+    let said = flat(&o);
+    assert_eq!(code(&o), 2, "{said}");
+    assert!(said.contains("not in canonical form"), "{said}");
+    assert!(said.contains("fmt"), "{said}");
+    assert!(said.contains("nothing was written"), "{said}");
+    assert!(!said.contains("ambiguous"), "{said}");
+    assert_eq!(p.snapshot(), before, "nothing is written");
+    // The line it prints, run, lets the retry succeed: both entries are spelled
+    // for the names after, and the project validates.
+    p.ok(&["fmt", &p.dir.join("schema/w.yml").display().to_string()]);
+    p.ok(&["rename-table", "dbo.old", "column::app.new"]);
+    assert!(p.read("w.yml").contains("table::column::app.new"));
+    p.ok(&["validate"]);
+}
+
 /// What the message asks for is enough: the rename then succeeds, leaves the
 /// view as the user wrote it, and the project validates. `fmt` before the
 /// rename would write the short spelling back, so none runs here.
