@@ -503,7 +503,10 @@ where
         // A parent addition's record (DEC-1671.3), which no captured plan
         // carries, and what the report says of a step, which no file holds.
         .replace(", rehearsal: None", "")
-        .replace(", remarks: []", "");
+        .replace(", remarks: []", "")
+        // How a put-back check is revalidated (DEC-2563.13), the default on
+        // every captured step.
+        .replace(", revalidate: Rows", "");
     let outputs = [
         ("schema.json", serde_json::to_string(&schema).unwrap()),
         (
