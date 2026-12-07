@@ -259,6 +259,35 @@ fn physical_default(
     }
 }
 
+/// Whether `step` makes a rebuilt enum's replacement: the first statement of its uid, at
+/// the temporary name. The old type stands under its own name until the swap, so this
+/// moves no label of any type and renames nothing; the swap's statements that follow do.
+fn enum_replacement_creation<'a>(
+    seen: &mut std::collections::BTreeSet<&'a pbps_model::Uid>,
+    step: &'a pbps_dialect::DeclaredTypeStatement,
+    rebuilt_tmp: &std::collections::BTreeMap<TypeRef, TypeRef>,
+) -> bool {
+    seen.insert(&step.uid)
+        && rebuilt_tmp.contains_key(&step.name)
+        && matches!(step.definition, Some(ManagedType::Enum { .. }))
+}
+
+/// Whether a statement run so far certified an enum, which is how the engine comes to spell
+/// the labels a domain's default and checks name.
+fn enum_statement_moved_a_label(
+    executed: &[pbps_dialect::Statement],
+    rebuilt_tmp: &std::collections::BTreeMap<TypeRef, TypeRef>,
+) -> bool {
+    let mut seen = std::collections::BTreeSet::new();
+    executed
+        .iter()
+        .filter_map(|s| s.declared_type.as_ref())
+        .any(|t| {
+            !enum_replacement_creation(&mut seen, t, rebuilt_tmp)
+                && matches!(t.definition, Some(ManagedType::Enum { .. }))
+        })
+}
+
 fn check_definitions(
     live: &Schema,
     pins: &[DeclaredTypePin],
@@ -268,17 +297,6 @@ fn check_definitions(
 ) -> Result<(Vec<TypeRef>, Vec<TypeRef>), DbError> {
     let physical = after(live, pins, changes, executed);
     let (base, desired) = identities(pins, changes);
-    let mut positioned = base.clone();
-    for step in executed.iter().filter_map(|s| s.declared_type.as_ref()) {
-        if step.definition.is_some() {
-            positioned.types.insert(step.uid.clone(), step.name.clone());
-        } else {
-            positioned.types.remove(&step.uid);
-        }
-    }
-    let resolver = TypeResolver::new(&base, &positioned);
-    let desired_resolver = TypeResolver::new(&desired, &positioned);
-    let renames = super::renames::TypeRenames::resolved(&base, &positioned);
     // The replacement each rebuilt type holds until its swap (DEC-1635.7).
     let rebuilt_tmp: std::collections::BTreeMap<TypeRef, TypeRef> = changes
         .changes
@@ -297,6 +315,27 @@ fn check_definitions(
             }
         })
         .collect();
+    let mut positioned = base.clone();
+    // Where a name was moved to, for the text that names it: the same, less a rebuilt enum's
+    // replacement, which renames nothing while the old type stands under its name.
+    let mut renamed = base.clone();
+    let mut seen = std::collections::BTreeSet::new();
+    for step in executed.iter().filter_map(|s| s.declared_type.as_ref()) {
+        let replacement = enum_replacement_creation(&mut seen, step, &rebuilt_tmp);
+        for (ids, skip) in [(&mut positioned, false), (&mut renamed, replacement)] {
+            if skip {
+                continue;
+            }
+            if step.definition.is_some() {
+                ids.types.insert(step.uid.clone(), step.name.clone());
+            } else {
+                ids.types.remove(&step.uid);
+            }
+        }
+    }
+    let resolver = TypeResolver::new(&base, &positioned);
+    let desired_resolver = TypeResolver::new(&desired, &positioned);
+    let renames = super::renames::TypeRenames::resolved(&base, &renamed);
     let mut present = Vec::new();
     let mut absent = Vec::new();
     for pin in pins {
@@ -319,11 +358,7 @@ fn check_definitions(
                 .iter()
                 .filter_map(|s| s.declared_type.as_ref())
                 .any(|s| s.uid == pin.uid && s.altered)
-                && executed.iter().any(|s| {
-                    s.declared_type
-                        .as_ref()
-                        .is_some_and(|t| matches!(t.definition, Some(ManagedType::Enum { .. })))
-                })
+                && enum_statement_moved_a_label(executed, &rebuilt_tmp)
                 && changes.changes.iter().any(|p| {
                     matches!(&p.change, pbps_model::Change::TypeValue(pbps_model::TypeValueChange::AlterDomain { uid, .. }) if uid == &pin.uid)
                 });
@@ -1675,5 +1710,44 @@ mod label_tests {
         );
         let rogue = live(&[(&name, enumeration(&["rogue"]))]);
         assert!(check_definitions(&rogue, pins, false, &none, &[]).is_err());
+    }
+
+    /// A rebuilt enum's replacement, once made, moves no label a domain names; a label added
+    /// or renamed does, and so does the swap that follows the replacement. Negative: nothing
+    /// run, and a statement that certifies no enum.
+    #[test]
+    fn a_rebuilds_replacement_is_not_a_moved_label() {
+        let typed = |uid: &str, name: &str, definition: Option<ManagedType>| {
+            let mut statement = pbps_dialect::Statement::new("x");
+            statement.declared_type = Some(pbps_dialect::DeclaredTypeStatement {
+                uid: uid.parse().unwrap(),
+                name: name.parse().unwrap(),
+                definition,
+                altered: false,
+                after_vet: None,
+            });
+            statement
+        };
+        let enumeration = Some(ManagedType::Enum { values: vec![] });
+        let tmp: TypeRef = "app.tmp".parse().unwrap();
+        let rebuilt = [(tmp.clone(), "app.e".parse().unwrap())].into();
+        let made = typed("y_000001", "app.tmp", enumeration.clone());
+        assert!(!enum_statement_moved_a_label(&[], &rebuilt));
+        assert!(!enum_statement_moved_a_label(
+            std::slice::from_ref(&made),
+            &rebuilt
+        ));
+        assert!(!enum_statement_moved_a_label(
+            &[pbps_dialect::Statement::new("retype")],
+            &rebuilt
+        ));
+        // The swap's drop certifies the replacement again: the labels have moved by then.
+        assert!(enum_statement_moved_a_label(
+            &[made.clone(), made],
+            &rebuilt
+        ));
+        // A label added to an enum the plan does not rebuild.
+        let added = typed("y_000002", "app.other", enumeration);
+        assert!(enum_statement_moved_a_label(&[added], &rebuilt));
     }
 }

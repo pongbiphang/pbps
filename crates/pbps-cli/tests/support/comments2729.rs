@@ -2835,6 +2835,70 @@ fn a_resume_refuses_a_check_comment_set_by_hand_to_the_text_the_plan_will_write(
     });
 }
 
+/// A staged enum rebuild paused after its replacement is made, before the column is retyped:
+/// the checkpoint records the replacement at its temporary name, so a comment changed on it
+/// while paused is a difference from the checkpoint, and the resume is refused before a
+/// statement runs. Negative: with the comment as it was, the resume applies.
+#[test]
+#[ignore = "needs PostgreSQL 18 and 16; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
+fn a_comment_changed_on_a_staged_enum_replacement_while_paused_refuses_the_resume() {
+    let _ = server();
+    servers(|url| {
+        let own = OwnDatabase::new(url, "comments-resume-enum");
+        let connection = own.connection();
+        on_server(
+            connection,
+            "CREATE SCHEMA app; CREATE TYPE app.mood AS ENUM ('sad', 'ok', 'happy'); \
+             CREATE TABLE app.t (id integer, m app.mood)",
+        );
+        let d = adopted(connection, "comments-resume-enum");
+        let text = read(&d, "app.mood.type.yml");
+        assert!(text.contains("happy"), "{text}");
+        std::fs::write(
+            schema_file(&d, "app.mood.type.yml"),
+            text.replacen(", happy", "", 1),
+        )
+        .unwrap();
+        d.commit();
+        // The column's retype is the second statement, and it fails: the replacement is there.
+        let plan = d.dir.join("enum.json");
+        let stopped = stopped_staged(
+            &d,
+            connection,
+            &plan,
+            "CREATE FUNCTION public.pbps_stop() RETURNS event_trigger LANGUAGE plpgsql AS $$ \
+             BEGIN RAISE EXCEPTION 'stopped'; END $$; \
+             CREATE EVENT TRIGGER pbps_stop ON ddl_command_start WHEN TAG IN ('ALTER TABLE') \
+             EXECUTE FUNCTION public.pbps_stop()",
+        );
+        assert!(stopped.contains("statement 1 of"), "{stopped}");
+        let tmp = text_of(
+            connection,
+            "SELECT typname FROM pg_type WHERE typtype = 'e' AND typname LIKE 'pbps_rebuild_%'",
+        );
+        let completed = latest_snapshot(connection).staged.unwrap().completed;
+        assert_eq!(completed, 1);
+        on_server(
+            connection,
+            &format!("COMMENT ON TYPE app.{tmp} IS 'edited while stopped'"),
+        );
+        let refused = resumed(&d, connection, &plan);
+        assert_ne!(code(&refused), 0, "{}", said(&refused));
+        assert!(
+            said(&refused).contains(&format!("type `app.{tmp}` comment")),
+            "{}",
+            said(&refused)
+        );
+        assert_eq!(
+            latest_snapshot(connection).staged.unwrap().completed,
+            completed
+        );
+        on_server(connection, &format!("COMMENT ON TYPE app.{tmp} IS NULL"));
+        succeeds(resumed(&d, connection, &plan));
+        no_changes(&d, connection);
+    });
+}
+
 /// The comment on a replacement's check, as SQL text for `COMMENT ... IS`.
 fn scalar_check_comment(connection: &str, domain: &str) -> String {
     let sql = format!(

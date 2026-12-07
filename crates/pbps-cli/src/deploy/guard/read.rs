@@ -208,12 +208,18 @@ pub(in crate::deploy) struct Step<'a> {
 }
 
 /// Moves `types` by what `statement` did to one (a create, a swap, a rename or a drop). Gives
-/// where they stood before it, and only when it moved one: no other statement costs a copy.
+/// where they stood before it, and only when it moved one: a statement that certifies a type
+/// where it already stands, and any other, costs no copy.
 pub(in crate::deploy) fn advance_types(
     types: &mut Types,
     statement: &pbps_dialect::Statement,
 ) -> Option<Types> {
     let typed = statement.declared_type.as_ref()?;
+    // A label added or renamed, an in-place alter: the statement certifies the type where it
+    // stands, and moves nothing.
+    if typed.definition.is_some() && types.get(&typed.uid) == Some(&typed.name) {
+        return None;
+    }
     let before = types.clone();
     match typed.definition {
         Some(_) => types.insert(typed.uid.clone(), typed.name.clone()),
@@ -657,22 +663,25 @@ mod tests {
             (other.clone(), "app.o".parse().unwrap()),
         ]
         .into();
-        // A rebuild's creation, three retypes, the drop and the rename, then a plain statement.
+        // A rebuild's creation, three retypes, the drop (which certifies the replacement where
+        // it stands) and the rename, a plain statement, and an ADD VALUE on the other type,
+        // which certifies it where it stands. Only the creation and the rename move one.
         let run = [
-            typed("y_000001", "app.tmp", true),
-            pbps_dialect::Statement::new("retype"),
-            pbps_dialect::Statement::new("retype"),
-            pbps_dialect::Statement::new("retype"),
-            typed("y_000001", "app.tmp", true),
-            typed("y_000001", "app.d", true),
-            pbps_dialect::Statement::new("comment"),
+            (typed("y_000001", "app.tmp", true), true),
+            (pbps_dialect::Statement::new("retype"), false),
+            (pbps_dialect::Statement::new("retype"), false),
+            (pbps_dialect::Statement::new("retype"), false),
+            (typed("y_000001", "app.tmp", true), false),
+            (typed("y_000001", "app.d", true), true),
+            (pbps_dialect::Statement::new("comment"), false),
+            (typed("y_000002", "app.o", true), false),
         ];
         let mut copies = 0;
         let mut seen = Vec::new();
-        for statement in &run {
+        for (statement, moves) in &run {
             let before = types.clone();
             let then = advance_types(&mut types, statement);
-            assert_eq!(then.is_some(), statement.declared_type.is_some());
+            assert_eq!(then.is_some(), *moves);
             match then {
                 Some(then) => {
                     copies += 1;
@@ -683,11 +692,11 @@ mod tests {
             seen.push(types[&d].shown().to_string());
             assert_eq!(types[&other].shown().to_string(), "app.o");
         }
-        assert_eq!(copies, 3);
+        assert_eq!(copies, 2);
         assert_eq!(
             seen,
             [
-                "app.tmp", "app.tmp", "app.tmp", "app.tmp", "app.tmp", "app.d", "app.d"
+                "app.tmp", "app.tmp", "app.tmp", "app.tmp", "app.tmp", "app.d", "app.d", "app.d"
             ]
         );
         // A drop takes the type out.

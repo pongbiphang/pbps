@@ -425,8 +425,11 @@ mod declared_type_emission_tests {
             create[0].sql,
             "CREATE TYPE \"app\".\"pbps_rebuild_y_000001\" AS ENUM ('it''s', 'ok');"
         );
-        // The old type still stands: no uid is certified by its creation.
-        assert!(create[0].declared_type.is_none());
+        // The replacement stands at its temporary name until the swap: its creation
+        // certifies the uid there, as a rebuilt domain's does (DEC-3377.1).
+        let created = create[0].declared_type.as_ref().expect("certified");
+        assert_eq!((&created.uid, &created.name), (&uid, &tmp));
+        assert_eq!(created.definition.as_ref(), Some(&*definition));
         let table = pbps_model::TableName::new("app", "t");
         for (array, brackets) in [(false, ""), (true, "[]")] {
             let moved = sql(&step(Step::Retype {
@@ -4366,15 +4369,21 @@ fn emit_enum_rebuild(
         Step::Create {
             definition, over, ..
         } => match definition.as_ref() {
-            pbps_model::ManagedType::Enum { values } => unscoped(format!(
-                "CREATE TYPE {} AS ENUM ({});",
-                ty(tmp)?,
-                values
-                    .iter()
-                    .map(|v| literal(v))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )),
+            // The replacement stands at its temporary name from here to the swap, and a
+            // checkpoint records it there, as a rebuilt domain's (DEC-3377.1).
+            pbps_model::ManagedType::Enum { values } => Ok(vec![certifying(
+                format!(
+                    "CREATE TYPE {} AS ENUM ({});",
+                    ty(tmp)?,
+                    values
+                        .iter()
+                        .map(|v| literal(v))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                tmp,
+                definition,
+            )]),
             pbps_model::ManagedType::Domain { .. } => {
                 // Over the base's replacement when that is rebuilt too: the
                 // old base is dropped with the swap.
