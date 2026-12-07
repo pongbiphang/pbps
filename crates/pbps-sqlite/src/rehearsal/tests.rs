@@ -4041,16 +4041,26 @@ fn the_rowid_names_a_rebuild_adds_are_not_writes_that_worked_before() {
 }
 
 /// Round 5 F1, what a connection that may not write cannot do: the trigger of a
-/// column the plan adds is not named, since no trigger is asked alone, and its
-/// write is noted and not new. The writable connection names it. Master keyed the
-/// finding by the table and the kind, and refused the plan.
+/// column the plan adds is not named, since no trigger is asked alone. The
+/// writable connection names it. **Round 9 changed the rest**: this was a stated
+/// limit (the write was noted, not new), and master refused the plan. A write of
+/// the same kind (an update of `a`) worked before the plan, so a new name that
+/// fails is the plan's (rule R), and that needs no connection that can write: the
+/// write is refused there too, on its own words.
 #[test]
-fn on_a_connection_that_may_not_write_a_new_column_with_a_new_broken_trigger_is_only_noted() {
+fn on_a_connection_that_may_not_write_a_new_column_with_a_new_broken_trigger_is_refused_by_its_write()
+ {
     let setup = "CREATE TABLE t(a); CREATE TABLE h(n); \
         CREATE TRIGGER fine AFTER UPDATE OF a ON t BEGIN INSERT INTO h VALUES (1); END";
     let change = "ALTER TABLE t ADD COLUMN b; \
         CREATE TRIGGER nb AFTER UPDATE OF b ON t BEGIN INSERT INTO gone VALUES (2); END";
-    assert_eq!(asked_read_only(setup, change), Vec::<String>::new());
+    let read_only = asked_read_only(setup, change);
+    assert_eq!(read_only.len(), 1, "{read_only:?}");
+    assert!(
+        read_only[0].starts_with("an update of `t` (setting `b`)")
+            && !read_only[0].contains("`nb`"),
+        "{read_only:?}"
+    );
     names_one(&asked(setup, change).0, "nb", "t", "gone");
     // Negative: a new broken trigger of a column that was asked before is new on
     // either connection.
@@ -4136,10 +4146,13 @@ fn a_renamed_column_was_asked_under_its_old_name() {
         new[0].starts_with("an update of `t` (setting `b`)"),
         "{new:?}"
     );
-    // Negative: the same plan not saying it renames asks nothing of before.
-    let not_compared = after.not_compared(&before, &Renamed::default());
-    assert_eq!(not_compared.len(), 1, "{not_compared:?}");
-    assert!(after.new_since(&before, &Renamed::default()).is_empty());
+    // Negative: the same plan not saying it renames asks nothing of `b` before. **Round
+    // 9 changed what that means**: the write was a note, and now the update of `t`
+    // worked before the plan (its column `a`), so a new name `b` that fails is the
+    // plan's, whether or not it was a rename.
+    assert!(after.not_compared(&before, &Renamed::default()).is_empty());
+    let unsaid = after.new_since(&before, &Renamed::default());
+    assert_eq!(unsaid.len(), 1, "{unsaid:?}");
 }
 
 /// A resolution holding `found` and nothing asked.
@@ -4421,4 +4434,262 @@ fn a_new_trigger_stands_in_only_for_the_write_failing_in_its_words() {
             .any(|line| line.contains("the trigger `gb` on `t`")),
         "{new:?}"
     );
+}
+
+/// Round 9 (#3347), rule R. **A failing write of a name the plan adds is the plan's
+/// when a write of the same kind on the same table worked before the plan**: the
+/// answer of before is the pair (table, kind) under the plan's names, and it
+/// "worked" when no write of that kind on that table failed or could not be asked.
+/// Otherwise the write is a note, as before. A name that did not exist can only
+/// fail for something that mentions it, and if every other update compiled, that
+/// is not an old trigger without a list (it breaks every name).
+const OLD_INSERT: &str = "CREATE TABLE t(a); \
+    CREATE TRIGGER old AFTER INSERT ON t BEGIN INSERT INTO gone VALUES (1); END";
+
+/// Round 9 P1: the isolation silences the old sibling (same relation), so the new
+/// trigger reads clean, and the update of the new column was only a note. The line
+/// names the write and the engine's words and claims no trigger.
+#[test]
+fn a_new_column_whose_update_a_new_trigger_routes_into_an_old_break_is_the_plans() {
+    let change = "ALTER TABLE t ADD COLUMN b; \
+        CREATE TRIGGER n AFTER UPDATE OF b ON t BEGIN INSERT INTO t(a) VALUES (1); END";
+    let (new, not_compared) = asked(OLD_INSERT, change);
+    assert_eq!(
+        new,
+        [
+            "an update of `t` (setting `b`) does not compile after the plan, though it did not fail \
+          before it: no such table: main.gone"
+        ],
+        "{not_compared:?}"
+    );
+    assert!(not_compared.is_empty() && !new[0].contains("trigger"));
+    // Negative: where updates of the table already failed (an old trigger without a
+    // list breaks every name), the new name is not told as the plan's.
+    let (new, not_compared) = asked(BROKEN_NO_LIST, "ALTER TABLE t ADD COLUMN b");
+    assert!(
+        new.is_empty() && not_compared.len() == 1,
+        "{new:?} {not_compared:?}"
+    );
+}
+
+/// Two new triggers of the new column each reach the break: one line, the write.
+/// A column with no trigger of it is clean: nothing fails.
+#[test]
+fn two_new_triggers_into_an_old_break_are_one_refusal_and_no_trigger_is_clean() {
+    let (new, _) = asked(
+        OLD_INSERT,
+        "ALTER TABLE t ADD COLUMN b; \
+         CREATE TRIGGER n1 AFTER UPDATE OF b ON t BEGIN INSERT INTO t(a) VALUES (1); END; \
+         CREATE TRIGGER n2 AFTER UPDATE OF b ON t BEGIN INSERT INTO t(a) VALUES (2); END",
+    );
+    assert_eq!(new.len(), 1, "{new:?}");
+    assert!(
+        new[0].starts_with("an update of `t` (setting `b`)"),
+        "{new:?}"
+    );
+    let (new, not_compared) = asked(OLD_INSERT, "ALTER TABLE t ADD COLUMN b");
+    assert!(
+        new.is_empty() && not_compared.is_empty(),
+        "{new:?} {not_compared:?}"
+    );
+}
+
+/// A healthy trigger of a column that is not there yet (SQLite allows it) is woken
+/// by the plan that adds the column, and routes the new write into the old break.
+#[test]
+fn a_dormant_trigger_the_new_column_wakes_is_the_plans() {
+    let setup = format!(
+        "{OLD_INSERT}; CREATE TRIGGER c AFTER UPDATE OF b ON t BEGIN INSERT INTO t(a) VALUES (1); END"
+    );
+    let (new, _) = asked(&setup, "ALTER TABLE t ADD COLUMN b");
+    assert_eq!(new.len(), 1, "{new:?}");
+    assert!(
+        new[0].starts_with("an update of `t` (setting `b`)"),
+        "{new:?}"
+    );
+    // Negative: the same dormant trigger writing a healthy table wakes nothing.
+    let (new, not_compared) = asked(
+        "CREATE TABLE t(a); CREATE TABLE h(n); \
+         CREATE TRIGGER c AFTER UPDATE OF b ON t BEGIN INSERT INTO h VALUES (1); END",
+        "ALTER TABLE t ADD COLUMN b",
+    );
+    assert!(
+        new.is_empty() && not_compared.is_empty(),
+        "{new:?} {not_compared:?}"
+    );
+}
+
+/// A foreign key with a cascade that the plan adds from a child whose update
+/// trigger is broken: the new column's update reaches the child through the key.
+#[test]
+fn a_cascade_the_plan_adds_into_an_old_broken_trigger_is_the_plans() {
+    let setup = "CREATE TABLE p(a UNIQUE); CREATE TABLE c2(y); \
+        CREATE TRIGGER old AFTER UPDATE ON c2 BEGIN INSERT INTO gone VALUES (1); END";
+    let child = "CREATE TABLE c2(y REFERENCES p(b) ON UPDATE CASCADE)";
+    let old = "CREATE TRIGGER old AFTER UPDATE ON c2 BEGIN INSERT INTO gone VALUES (1); END";
+    let (new, _) = asked(
+        setup,
+        &format!(
+            "DROP TABLE c2; {child}; {old}; ALTER TABLE p ADD COLUMN b; CREATE UNIQUE INDEX pb ON p(b)"
+        ),
+    );
+    assert_eq!(new.len(), 1, "{new:?}");
+    assert!(
+        new[0].starts_with("an update of `p` (setting `b`)"),
+        "{new:?}"
+    );
+    // Negative: with no cascade the child is not reached.
+    let (new, not_compared) = asked(
+        setup,
+        &format!(
+            "DROP TABLE c2; CREATE TABLE c2(y); {old}; ALTER TABLE p ADD COLUMN b; \
+             CREATE UNIQUE INDEX pb ON p(b)"
+        ),
+    );
+    assert!(
+        new.is_empty() && not_compared.is_empty(),
+        "{new:?} {not_compared:?}"
+    );
+}
+
+/// **Stated limits (DEC-3347.1): where the kind already failed on some name, a new
+/// name's failure is a note, whatever new trigger routes into the old break.** The
+/// write failed before and fails through one more path, which is not told again,
+/// as for an existing name; master said nothing here either.
+#[test]
+fn a_new_name_beside_a_kind_that_already_failed_is_a_note_and_a_stated_limit() {
+    let noted = |setup: &str, change: &str| {
+        let (new, not_compared) = asked(setup, change);
+        assert!(new.is_empty(), "{new:?}");
+        assert_eq!(not_compared.len(), 1, "{not_compared:?}");
+    };
+    // S13: an old break on `UPDATE OF a`, and a new trigger of `b` that updates `a`.
+    noted(
+        "CREATE TABLE t(a); \
+         CREATE TRIGGER old AFTER UPDATE OF a ON t BEGIN INSERT INTO gone VALUES (1); END",
+        "ALTER TABLE t ADD COLUMN b; \
+         CREATE TRIGGER n AFTER UPDATE OF b ON t BEGIN UPDATE t SET a = a; END",
+    );
+    // S9: a second old break that fails every update anyway.
+    noted(
+        &format!(
+            "{OLD_INSERT}; CREATE TRIGGER old2 AFTER UPDATE ON t BEGIN INSERT INTO gone2 VALUES (1); END"
+        ),
+        "ALTER TABLE t ADD COLUMN b; \
+         CREATE TRIGGER n AFTER UPDATE OF b ON t BEGIN INSERT INTO t(a) VALUES (1); END",
+    );
+    // S8b: a trigger of a chain that already broke the updates, rewritten.
+    noted(
+        &format!(
+            "{OLD_INSERT}; CREATE TRIGGER c AFTER UPDATE ON t BEGIN INSERT INTO t(a) VALUES (1); END"
+        ),
+        "ALTER TABLE t ADD COLUMN b; DROP TRIGGER c; \
+         CREATE TRIGGER c AFTER UPDATE ON t BEGIN INSERT INTO t(a) VALUES (2); END",
+    );
+    // The kind is the unit: the same old break on the insert leaves the update
+    // worked, so there the new name is the plan's (the first test above).
+}
+
+/// What "worked before" is, for a view whose writes are refused as a view (a state,
+/// not a failure): the kind did not fail, so a new name that fails is the plan's.
+/// A table that could not be asked before stays a note: nothing is known of it.
+#[test]
+fn a_kind_refused_as_a_view_worked_and_a_table_that_could_not_be_asked_did_not() {
+    let view = "CREATE TABLE t(a); CREATE VIEW v AS SELECT a FROM t; \
+        CREATE TRIGGER old INSTEAD OF INSERT ON v BEGIN INSERT INTO gone VALUES (1); END";
+    let remade = "ALTER TABLE t ADD COLUMN b; DROP VIEW v; CREATE VIEW v AS SELECT a, b FROM t; \
+        CREATE TRIGGER old INSTEAD OF INSERT ON v BEGIN INSERT INTO gone VALUES (1); END; \
+        CREATE TRIGGER n INSTEAD OF UPDATE OF b ON v BEGIN INSERT INTO v(a) VALUES (1); END";
+    let (new, _) = asked(view, remade);
+    assert_eq!(new.len(), 1, "{new:?}");
+    assert!(
+        new[0].starts_with("an update of `v` (setting `b`)"),
+        "{new:?}"
+    );
+    // Could not be asked before (the view does not resolve): a note, as before.
+    let mut db = file(
+        "CREATE TABLE t(a); CREATE VIEW v AS SELECT a FROM t; \
+         CREATE TRIGGER g INSTEAD OF UPDATE ON v BEGIN INSERT INTO gone VALUES (1); END",
+    );
+    db.connection()
+        .execute_batch(
+            "PRAGMA writable_schema = ON; \
+             UPDATE sqlite_schema SET sql = 'CREATE VIEW v AS SELECT a FROM nowhere' \
+             WHERE name = 'v'; PRAGMA writable_schema = RESET",
+        )
+        .expect("a view over a table that is not there");
+    let c = db.connection();
+    let before = resolution(c).expect("before");
+    c.execute_batch(
+        "CREATE TABLE nowhere(a, b); DROP VIEW v; CREATE VIEW v AS SELECT a, b FROM nowhere; \
+         CREATE TRIGGER g INSTEAD OF UPDATE ON v BEGIN INSERT INTO gone VALUES (1); END",
+    )
+    .expect("mended");
+    let after = resolution(c).expect("after");
+    let renamed = Renamed::default();
+    assert!(after.new_since(&before, &renamed).is_empty());
+    assert!(!after.not_compared(&before, &renamed).is_empty());
+}
+
+/// The kind asked under a renamed table: the answer of `t` is the answer of `t2`.
+#[test]
+fn the_kind_of_a_table_the_plan_renames_is_read_under_its_new_name() {
+    let renamed = Renamed {
+        tables: vec![("t".into(), "t2".into())],
+        columns: Vec::new(),
+    };
+    let to = "ALTER TABLE t RENAME TO t2; ALTER TABLE t2 ADD COLUMN b; ";
+    // Worked under `t` (only its insert failed): the new name of `t2` is the plan's.
+    let (new, _) = asked_renamed(
+        OLD_INSERT,
+        &format!(
+            "DROP TRIGGER old; {to}\
+             CREATE TRIGGER old AFTER INSERT ON t2 BEGIN INSERT INTO gone VALUES (1); END; \
+             CREATE TRIGGER n AFTER UPDATE OF b ON t2 BEGIN INSERT INTO t2(a) VALUES (1); END"
+        ),
+        &renamed,
+    );
+    assert_eq!(new.len(), 1, "{new:?}");
+    assert!(
+        new[0].starts_with("an update of `t2` (setting `b`)"),
+        "{new:?}"
+    );
+    // Failed under `t`: a note under `t2`.
+    let (new, not_compared) = asked_renamed(
+        BROKEN_NO_LIST,
+        &format!(
+            "DROP TRIGGER old; {to}\
+             CREATE TRIGGER old AFTER UPDATE ON t2 BEGIN INSERT INTO gone VALUES (1); END"
+        ),
+        &renamed,
+    );
+    assert!(
+        new.is_empty() && not_compared.len() == 1,
+        "{new:?} {not_compared:?}"
+    );
+    // Negative: with no rename given, `t2` is a table the plan makes: all the plan's.
+    let (new, _) = asked_renamed(
+        BROKEN_NO_LIST,
+        &format!(
+            "DROP TRIGGER old; {to}\
+             CREATE TRIGGER old AFTER UPDATE ON t2 BEGIN INSERT INTO gone VALUES (1); END"
+        ),
+        &Renamed::default(),
+    );
+    assert!(!new.is_empty(), "{new:?}");
+}
+
+/// A connection that may not write asks no trigger alone, and R needs none: the
+/// same plan is refused there too (it was a note: master refused it).
+#[test]
+fn on_a_connection_that_may_not_write_a_new_column_routed_into_an_old_break_is_refused() {
+    let change = "ALTER TABLE t ADD COLUMN b; \
+        CREATE TRIGGER n AFTER UPDATE OF b ON t BEGIN INSERT INTO t(a) VALUES (1); END";
+    let new = asked_read_only(OLD_INSERT, change);
+    assert_eq!(new.len(), 1, "{new:?}");
+    assert!(
+        new[0].starts_with("an update of `t` (setting `b`)"),
+        "{new:?}"
+    );
+    assert!(asked_read_only(BROKEN_NO_LIST, "ALTER TABLE t ADD COLUMN b").is_empty());
 }

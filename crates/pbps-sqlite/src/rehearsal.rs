@@ -1266,6 +1266,16 @@ impl Resolution {
             let parts = before.asked.iter();
             parts.map(|part| renamed.after(part).folded()).collect()
         });
+        // The tables and kinds of write that failed before the plan, under the
+        // plan's names: where one worked, a new name that fails is the plan's.
+        let failed_kinds = std::cell::LazyCell::new(|| -> BTreeSet<(String, &'static str)> {
+            let writes = before.found.iter().filter(|item| item.what == "write");
+            let failed = writes.filter(|item| matches!(item.detail, Detail::Failed(_)));
+            let named = failed.map(|item| (renamed.table(&item.name), item.event));
+            named
+                .map(|(table, kind)| (ident::fold(&table).into_owned(), kind))
+                .collect()
+        });
         let (mut not_compared, mut lines) = (Vec::new(), Vec::new());
         // Writes are told after the loop, one line for a table and a kind of
         // write: an update of each column of a table is one question each.
@@ -1294,7 +1304,11 @@ impl Resolution {
                 // A name the plan adds was not asked, so nothing worked before it.
                 (Detail::Failed(_), _) if item.what == "write" => {
                     let new = item.about.get(2).is_some_and(|name| !asked.contains(&name.clone().folded()));
-                    if new && asked.contains(&About::Table(item.name.clone()).folded()) {
+                    let table = ident::fold(&item.name).into_owned();
+                    if new
+                        && asked.contains(&About::Table(item.name.clone()).folded())
+                        && failed_kinds.contains(&(table, item.event))
+                    {
                         unasked.push(item);
                     } else {
                         writes.push(item);
