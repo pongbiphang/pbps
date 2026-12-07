@@ -440,3 +440,675 @@ fn parts_in(
     demand.inline.check(&parts, "postgres")?;
     Ok(Some(parts))
 }
+
+#[cfg(test)]
+mod lifetime_tests {
+    use super::*;
+    use pbps_dialect::Dialect;
+    use pbps_model::operation::{
+        Incarnation, Lifetime, ModuleEdits, Operations, PlanOwners, Snapshot, effects,
+        expression_key,
+    };
+    use pbps_model::plan_names::PlanNames;
+    use pbps_model::{Column, Generated, PlannedChange, Schema, Table, TableName, Uid};
+
+    /// The facts of a complete-table creation whose generated `g` takes
+    /// `text` through the placeholder recipe, and the order's violations.
+    fn placeholder_facts(
+        text: &str,
+    ) -> (
+        Vec<pbps_model::operation::Effects>,
+        pbps_model::operation::ObjectKey,
+        usize,
+    ) {
+        let name: TableName = "app.t".parse().unwrap();
+        let uid: Uid = "t_aaaaaa".parse().unwrap();
+        let generated: Uid = "c_aaaaab".parse().unwrap();
+        let mut table = Table::default();
+        let input = Column::new("integer".parse().unwrap());
+        table.columns.insert("a".into(), input.clone());
+        table.columns.insert(
+            "g".into(),
+            Column {
+                value_source: ValueSource::Generated(Generated {
+                    expression: text.into(),
+                    stored: true,
+                }),
+                ..input
+            },
+        );
+        let mut ids = IdsFile::default();
+        ids.tables.insert(uid.clone(), name.clone());
+        ids.columns
+            .insert("c_aaaaaa".parse().unwrap(), name.column("a"));
+        ids.columns.insert(generated.clone(), name.column("g"));
+        let create = Change::Table(TableChange::CreateTable {
+            uid,
+            name: name.clone(),
+            table: Box::new(table.clone()),
+            beside_default: None,
+            moves_at_most: None,
+        });
+        let mut demand = pbps_dialect::creation::Demand::default();
+        demand.generation.insert("g".into());
+        let parts = demanded(&create, &ids, &[], true, Some(180_000), &mut demand)
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(parts.as_slice(), [Change::Table(TableChange::CreateTable { .. }), Change::Column(ColumnChange::AlterColumnExpression { from, to, .. })] if to == text)
+        );
+        let steps: Vec<_> = parts.into_iter().map(PlannedChange::new).collect();
+        let ops = Operations::of_plan(&steps, ModuleEdits::Rebuilt);
+        let mut schema = Schema::default();
+        schema.tables.insert(name, table);
+        let before = Snapshot {
+            schema: &Default::default(),
+            ids: &Default::default(),
+        };
+        let after = Snapshot {
+            schema: &schema,
+            ids: &ids,
+        };
+        let owners = PlanOwners::new(PlanNames::of(&steps, &ids).unwrap(), before.ids, after.ids);
+        let pg = crate::Postgres::new();
+        let facts: Vec<_> = ops
+            .iter()
+            .map(|op| {
+                let engine = pg
+                    .engine_effects(op, &owners, before, after, None, &Default::default())
+                    .unwrap();
+                effects(op, &owners, before, after).unwrap().merged(engine)
+            })
+            .collect();
+        let baseline = pbps_diff::order::Baseline::of(before, &owners).unwrap();
+        let violations =
+            pbps_diff::order::verify(ops.as_slice(), &facts, &baseline, &Default::default());
+        (facts, expression_key(&generated), violations.len())
+    }
+
+    #[test]
+    fn the_generated_placeholder_leaves_final_to_set_expression() {
+        let (facts, expression, violations) = placeholder_facts("a + 1");
+        assert_eq!(violations, 0);
+        let starts_final = |fact: &Lifetime| matches!(fact, Lifetime::Starts(v) if v.object == expression && v.incarnation == Incarnation::Final);
+        assert!(!facts[0].lifetimes.iter().any(starts_final));
+        assert!(
+            !facts[0]
+                .lifetimes
+                .iter()
+                .any(|fact| matches!(fact, Lifetime::Binds(_)))
+        );
+        assert!(facts[1].lifetimes.iter().any(starts_final));
+        assert!(
+            !facts[1]
+                .lifetimes
+                .iter()
+                .any(|fact| matches!(fact, Lifetime::Ends(_)))
+        );
+        assert!(
+            facts[1]
+                .lifetimes
+                .iter()
+                .any(|fact| matches!(fact, Lifetime::Binds(b) if b.consumer.object == expression))
+        );
+    }
+
+    #[test]
+    fn a_declared_text_equal_to_the_placeholder_starts_its_definition_at_most_once() {
+        // The recipe restates the declared text at `SET EXPRESSION` even
+        // when it equals the placeholder. Started at `CREATE TABLE` too, the
+        // definition would start twice and the split plan be refused.
+        let (facts, expression, violations) = placeholder_facts("NULL::integer");
+        assert_eq!(violations, 0);
+        let starts = facts
+            .iter()
+            .flat_map(|fx| &fx.lifetimes)
+            .filter(|fact| matches!(fact, Lifetime::Starts(v) if v.object == expression))
+            .count();
+        assert!(starts <= 1, "{facts:?}");
+    }
+
+    /// The facts and the opening read for one step that changes `app.t.g`
+    /// from `from` to `to`, where `a` is a plain column, retyped to `bigint`
+    /// by the same plan when `retyped`.
+    fn expression_change(
+        from: &str,
+        to: &str,
+        retyped: bool,
+    ) -> (
+        Vec<Lifetime>,
+        pbps_model::operation::OpeningBindings,
+        pbps_model::operation::Version,
+    ) {
+        let name: TableName = "app.t".parse().unwrap();
+        let input: Uid = "c_aaaaaa".parse().unwrap();
+        let generated: Uid = "c_aaaaab".parse().unwrap();
+        let table = |text: &str, a: &str| {
+            let mut table = Table::default();
+            let plain = Column::new("integer".parse().unwrap());
+            table
+                .columns
+                .insert("a".into(), Column::new(a.parse().unwrap()));
+            table.columns.insert(
+                "g".into(),
+                Column {
+                    value_source: ValueSource::Generated(Generated {
+                        expression: text.into(),
+                        stored: true,
+                    }),
+                    ..plain
+                },
+            );
+            table
+        };
+        let mut ids = IdsFile::default();
+        ids.tables.insert("t_aaaaaa".parse().unwrap(), name.clone());
+        ids.columns.insert(input.clone(), name.column("a"));
+        ids.columns.insert(generated.clone(), name.column("g"));
+        let (mut old, mut new) = (Schema::default(), Schema::default());
+        old.tables.insert(name.clone(), table(from, "integer"));
+        let a = if retyped { "bigint" } else { "integer" };
+        new.tables.insert(name.clone(), table(to, a));
+        let mut steps = vec![PlannedChange::new(Change::Column(
+            ColumnChange::AlterColumnExpression {
+                uid: generated.clone(),
+                column: name.column("g"),
+                from: from.into(),
+                to: to.into(),
+            },
+        ))];
+        if retyped {
+            steps.push(PlannedChange::new(Change::Column(
+                ColumnChange::AlterColumnType {
+                    uid: input.clone(),
+                    column: name.column("a"),
+                    from: "integer".parse().unwrap(),
+                    to: "bigint".parse().unwrap(),
+                    from_nullable: true,
+                    to_nullable: true,
+                    from_collation: None,
+                    to_collation: None,
+                    through_external_partitions: false,
+                    using: None,
+                },
+            )));
+        }
+        let ops = Operations::of_plan(&steps, ModuleEdits::Rebuilt);
+        let before = Snapshot {
+            schema: &old,
+            ids: &ids,
+        };
+        let after = Snapshot {
+            schema: &new,
+            ids: &ids,
+        };
+        let owners = PlanOwners::new(PlanNames::of(&steps, &ids).unwrap(), before.ids, after.ids);
+        let pg = crate::Postgres::new();
+        let op = &ops.as_slice()[0];
+        let engine = pg
+            .engine_effects(op, &owners, before, after, None, &Default::default())
+            .unwrap();
+        let opening = pg
+            .opening_bindings(ops.as_slice(), before, after, &owners, None)
+            .unwrap();
+        let opening_definition = pbps_model::operation::Version {
+            object: expression_key(&generated),
+            facet: pbps_model::operation::Facet::Definition,
+            incarnation: Incarnation::Base,
+        };
+        (engine.lifetimes, opening, opening_definition)
+    }
+
+    #[test]
+    fn a_proved_expression_change_rebinds_its_input_and_the_opening_read_names_it() {
+        let (facts, opening, definition) = expression_change("a + 1", "(a * 2)", false);
+        assert!(
+            facts.contains(&Lifetime::Ends(definition.clone())),
+            "{facts:?}"
+        );
+        let binds: Vec<_> = facts
+            .iter()
+            .filter_map(|fact| match fact {
+                Lifetime::Binds(binding) => Some(binding),
+                Lifetime::Starts(_)
+                | Lifetime::Ends(_)
+                | Lifetime::Needs(_)
+                | Lifetime::Unbinds(_) => None,
+            })
+            .collect();
+        assert_eq!(binds.len(), 1, "{facts:?}");
+        assert_eq!(binds[0].consumer.incarnation, Incarnation::Final);
+        // The opening definition reads the same column, so it is observed
+        // with one binding.
+        let read = opening.get(&definition).cloned();
+        assert!(
+            matches!(&read, Some(Ok(pbps_model::operation::BindingRead::Observed(b))) if b.len() == 1),
+            "{read:?}"
+        );
+    }
+
+    #[test]
+    fn an_expression_the_producer_cannot_prove_states_no_binding_and_is_not_read() {
+        // A call, a cast or a qualified name keeps its inputs to the existing
+        // reader: no binding is stated, and the opening read leaves the
+        // consumer out rather than calling it unread, so nothing is refused
+        // for it (#2993 PR 1b).
+        for (from, to) in [("abs(a)", "abs(a) + 1"), ("a::bigint", "a + 1.5")] {
+            let (facts, opening, definition) = expression_change(from, to, false);
+            assert!(
+                !facts.iter().any(|fact| matches!(fact, Lifetime::Binds(_))),
+                "{from} -> {to}: {facts:?}"
+            );
+            assert!(!opening.contains_key(&definition), "{from}: {opening:?}");
+        }
+    }
+
+    #[test]
+    fn a_new_expression_reading_an_input_the_plan_retypes_states_nothing_about_it() {
+        // PostgreSQL refuses to retype a column a generated expression reads,
+        // so no order runs `a + 1` beside `a`'s retype; DEC-1391.1 refuses
+        // the plan by name at `plan --db`. A binding to `a`'s new shape is an
+        // unnamed cycle, and releasing only the opening binding asks for an
+        // order the catalog passes forbid, so the producer states nothing
+        // about `g`: no release, no binding, no opening read (DEC-2993.14).
+        let (facts, opening, definition) = expression_change("a * 2", "a + 1", true);
+        assert!(facts.is_empty(), "{facts:?}");
+        assert!(!opening.contains_key(&definition), "{opening:?}");
+        // Negative: a new expression that stops reading `a` still releases
+        // the opening binding, which orders the retype after it.
+        let (facts, opening, definition) = expression_change("a * 2", "1 + 2", true);
+        assert!(
+            facts.contains(&Lifetime::Ends(definition.clone())),
+            "{facts:?}"
+        );
+        assert!(opening.contains_key(&definition), "{opening:?}");
+        // Negative: the same change with `a` keeping its type binds it.
+        let (facts, opening, definition) = expression_change("a * 2", "a + 1", false);
+        assert!(
+            facts.iter().any(|fact| matches!(fact, Lifetime::Binds(_))),
+            "{facts:?}"
+        );
+        assert!(opening.contains_key(&definition), "{opening:?}");
+    }
+
+    /// The facts of each step and the opening read for a plan over `app.t`.
+    /// Each side lists its columns as (uid, name, type, generated text).
+    fn plan_facts(
+        before: &[(&str, &str, &str, Option<&str>)],
+        after: &[(&str, &str, &str, Option<&str>)],
+        changes: Vec<Change>,
+    ) -> (Vec<Vec<Lifetime>>, pbps_model::operation::OpeningBindings) {
+        let name: TableName = "app.t".parse().unwrap();
+        let side = |columns: &[(&str, &str, &str, Option<&str>)]| {
+            let mut table = Table::default();
+            let mut ids = IdsFile::default();
+            ids.tables.insert("t_aaaaaa".parse().unwrap(), name.clone());
+            for (uid, column, ty, text) in columns {
+                let mut value = Column::new(ty.parse().unwrap());
+                if let Some(text) = text {
+                    value.value_source = ValueSource::Generated(Generated {
+                        expression: (*text).into(),
+                        stored: true,
+                    });
+                }
+                table.columns.insert((*column).into(), value);
+                ids.columns
+                    .insert(uid.parse().unwrap(), name.column(*column));
+            }
+            let mut schema = Schema::default();
+            schema.tables.insert(name.clone(), table);
+            (schema, ids)
+        };
+        let (old, old_ids) = side(before);
+        let (new, new_ids) = side(after);
+        let steps: Vec<_> = changes.into_iter().map(PlannedChange::new).collect();
+        let ops = Operations::of_plan(&steps, ModuleEdits::Rebuilt);
+        let before = Snapshot {
+            schema: &old,
+            ids: &old_ids,
+        };
+        let after = Snapshot {
+            schema: &new,
+            ids: &new_ids,
+        };
+        let owners = PlanOwners::new(
+            PlanNames::of(&steps, &new_ids).unwrap(),
+            before.ids,
+            after.ids,
+        );
+        let pg = crate::Postgres::new();
+        let facts = ops
+            .iter()
+            .map(|op| {
+                pg.engine_effects(op, &owners, before, after, None, &Default::default())
+                    .unwrap()
+                    .lifetimes
+            })
+            .collect();
+        let opening = pg
+            .opening_bindings(ops.as_slice(), before, after, &owners, None)
+            .unwrap();
+        (facts, opening)
+    }
+
+    fn opening_definition(uid: &str) -> pbps_model::operation::Version {
+        pbps_model::operation::Version {
+            object: expression_key(&uid.parse().unwrap()),
+            facet: pbps_model::operation::Facet::Definition,
+            incarnation: Incarnation::Base,
+        }
+    }
+
+    fn retype(uid: &str, column: &str, from: &str, to: &str) -> Change {
+        Change::Column(ColumnChange::AlterColumnType {
+            uid: uid.parse().unwrap(),
+            column: "app.t".parse::<TableName>().unwrap().column(column),
+            from: from.parse().unwrap(),
+            to: to.parse().unwrap(),
+            from_nullable: true,
+            to_nullable: true,
+            from_collation: None,
+            to_collation: None,
+            through_external_partitions: false,
+            using: None,
+        })
+    }
+
+    #[test]
+    fn both_sides_read_a_renamed_input_of_a_new_expression_by_its_final_name() {
+        // `g` moves from `a` to `x + 1`, where `x` is `b` renamed and
+        // retyped, and `a` goes. The new expression reads a retyped column,
+        // so the producer leaves `g` to the existing reader on both sides.
+        // Read by its opening names, `x` resolves to nothing, and the opening
+        // side would keep `g -> a` while the step stated no release, so the
+        // drop of `a` would wait on a binding nothing ends.
+        let t: TableName = "app.t".parse().unwrap();
+        let (facts, opening) = plan_facts(
+            &[
+                ("c_aaaaaa", "a", "integer", None),
+                ("c_aaaaac", "b", "integer", None),
+                ("c_aaaaab", "g", "integer", Some("a")),
+            ],
+            &[
+                ("c_aaaaac", "x", "bigint", None),
+                ("c_aaaaab", "g", "integer", Some("x + 1")),
+            ],
+            vec![
+                Change::Column(ColumnChange::RenameColumn {
+                    uid: "c_aaaaac".parse().unwrap(),
+                    table: t.clone(),
+                    from: "b".into(),
+                    to: "x".into(),
+                    table_was: None,
+                }),
+                retype("c_aaaaac", "x", "integer", "bigint"),
+                Change::Column(ColumnChange::AlterColumnExpression {
+                    uid: "c_aaaaab".parse().unwrap(),
+                    column: t.column("g"),
+                    from: "a".into(),
+                    to: "x + 1".into(),
+                }),
+                Change::Column(ColumnChange::DropColumn {
+                    uid: "c_aaaaaa".parse().unwrap(),
+                    column: t.column("a"),
+                }),
+            ],
+        );
+        assert!(
+            !opening.contains_key(&opening_definition("c_aaaaab")),
+            "{opening:?}"
+        );
+        assert!(facts[2].is_empty(), "{:?}", facts[2]);
+    }
+
+    #[test]
+    fn a_kept_expression_whose_input_the_plan_retypes_is_left_to_the_existing_reader() {
+        // `g` keeps `a + 1` while `a` is retyped. PostgreSQL refuses that
+        // retype and DEC-1391.1 refuses the plan by name at `plan --db`; an
+        // opening read of `g -> a` would refuse it offline as held instead.
+        let (_, opening) = plan_facts(
+            &[
+                ("c_aaaaaa", "a", "integer", None),
+                ("c_aaaaab", "g", "integer", Some("a + 1")),
+            ],
+            &[
+                ("c_aaaaaa", "a", "bigint", None),
+                ("c_aaaaab", "g", "integer", Some("a + 1")),
+            ],
+            vec![retype("c_aaaaaa", "a", "integer", "bigint")],
+        );
+        assert!(
+            !opening.contains_key(&opening_definition("c_aaaaab")),
+            "{opening:?}"
+        );
+        // The same for a dropped input: `a` has no final name to read by.
+        let (_, opening) = plan_facts(
+            &[
+                ("c_aaaaaa", "a", "integer", None),
+                ("c_aaaaab", "g", "integer", Some("a + 1")),
+            ],
+            &[("c_aaaaab", "g", "integer", Some("a + 1"))],
+            vec![Change::Column(ColumnChange::DropColumn {
+                uid: "c_aaaaaa".parse().unwrap(),
+                column: "app.t".parse::<TableName>().unwrap().column("a"),
+            })],
+        );
+        assert!(
+            !opening.contains_key(&opening_definition("c_aaaaab")),
+            "{opening:?}"
+        );
+        // And when another column takes the dropped input's name: the kept
+        // expression still reads the dropped column, not its namesake.
+        let (_, opening) = plan_facts(
+            &[
+                ("c_aaaaaa", "a", "integer", None),
+                ("c_aaaaac", "b", "integer", None),
+                ("c_aaaaab", "g", "integer", Some("a + 1")),
+            ],
+            &[
+                ("c_aaaaac", "a", "integer", None),
+                ("c_aaaaab", "g", "integer", Some("a + 1")),
+            ],
+            vec![
+                Change::Column(ColumnChange::DropColumn {
+                    uid: "c_aaaaaa".parse().unwrap(),
+                    column: "app.t".parse::<TableName>().unwrap().column("a"),
+                }),
+                Change::Column(ColumnChange::RenameColumn {
+                    uid: "c_aaaaac".parse().unwrap(),
+                    table: "app.t".parse().unwrap(),
+                    from: "b".into(),
+                    to: "a".into(),
+                    table_was: None,
+                }),
+            ],
+        );
+        assert!(
+            !opening.contains_key(&opening_definition("c_aaaaab")),
+            "{opening:?}"
+        );
+        // Negative: a retype of a column `g` does not read keeps its read.
+        let (_, opening) = plan_facts(
+            &[
+                ("c_aaaaaa", "a", "integer", None),
+                ("c_aaaaac", "b", "integer", None),
+                ("c_aaaaab", "g", "integer", Some("a + 1")),
+            ],
+            &[
+                ("c_aaaaaa", "a", "integer", None),
+                ("c_aaaaac", "b", "bigint", None),
+                ("c_aaaaab", "g", "integer", Some("a + 1")),
+            ],
+            vec![retype("c_aaaaac", "b", "integer", "bigint")],
+        );
+        assert!(
+            opening.contains_key(&opening_definition("c_aaaaab")),
+            "{opening:?}"
+        );
+    }
+
+    /// The name violations slot replay finds in `changes`, in this order.
+    fn name_violations(
+        before: &[(&str, &str, &str, Option<&str>)],
+        after: &[(&str, &str, &str, Option<&str>)],
+        changes: Vec<Change>,
+    ) -> usize {
+        let name: TableName = "app.t".parse().unwrap();
+        let side = |columns: &[(&str, &str, &str, Option<&str>)]| {
+            let mut table = Table::default();
+            let mut ids = IdsFile::default();
+            ids.tables.insert("t_aaaaaa".parse().unwrap(), name.clone());
+            for (uid, column, ty, text) in columns {
+                let mut value = Column::new(ty.parse().unwrap());
+                if let Some(text) = text {
+                    value.value_source = ValueSource::Generated(Generated {
+                        expression: (*text).into(),
+                        stored: true,
+                    });
+                }
+                table.columns.insert((*column).into(), value);
+                ids.columns
+                    .insert(uid.parse().unwrap(), name.column(*column));
+            }
+            let mut schema = Schema::default();
+            schema.tables.insert(name.clone(), table);
+            (schema, ids)
+        };
+        let (old, old_ids) = side(before);
+        let (_, new_ids) = side(after);
+        let steps: Vec<_> = changes.into_iter().map(PlannedChange::new).collect();
+        let ops = Operations::of_plan(&steps, ModuleEdits::Rebuilt);
+        let before = Snapshot {
+            schema: &old,
+            ids: &old_ids,
+        };
+        let owners = PlanOwners::new(
+            PlanNames::of(&steps, &new_ids).unwrap(),
+            before.ids,
+            &new_ids,
+        );
+        let pg = crate::Postgres::new();
+        let slots = pbps_diff::order::slots::analyse(ops.as_slice(), &owners, before, &pg);
+        let (names, skipped) = pbps_diff::order::slots::verify(
+            ops.as_slice(),
+            &slots,
+            &pg,
+            None,
+            &owners,
+            before,
+            pbps_diff::order::slots::Unknowns::Listed,
+        )
+        .unwrap();
+        assert!(skipped.is_empty(), "{skipped:?}");
+        names.len()
+    }
+
+    #[test]
+    fn an_expression_naming_a_renamed_column_waits_for_the_rename_in_replay() {
+        // `g` moves to `x + 1` where `x` is `a` renamed. The shape of `a`
+        // stands before and after the rename, so only the name tells the two
+        // orders apart; replay reads the proved operand and refuses the
+        // expression before the rename.
+        let t: TableName = "app.t".parse().unwrap();
+        let rename = || {
+            Change::Column(ColumnChange::RenameColumn {
+                uid: "c_aaaaaa".parse().unwrap(),
+                table: t.clone(),
+                from: "a".into(),
+                to: "x".into(),
+                table_was: None,
+            })
+        };
+        let expression = || {
+            Change::Column(ColumnChange::AlterColumnExpression {
+                uid: "c_aaaaab".parse().unwrap(),
+                column: t.column("g"),
+                from: "a + 1".into(),
+                to: "x + 1".into(),
+            })
+        };
+        let before = [
+            ("c_aaaaaa", "a", "integer", None),
+            ("c_aaaaab", "g", "integer", Some("a + 1")),
+        ];
+        let after = [
+            ("c_aaaaaa", "x", "integer", None),
+            ("c_aaaaab", "g", "integer", Some("x + 1")),
+        ];
+        assert_ne!(
+            name_violations(&before, &after, vec![expression(), rename()]),
+            0
+        );
+        // Negative: the rename first is a valid order.
+        assert_eq!(
+            name_violations(&before, &after, vec![rename(), expression()]),
+            0
+        );
+    }
+
+    #[test]
+    fn both_sides_agree_on_an_input_whose_declared_type_text_changes_without_a_retype() {
+        // `b`'s domain is renamed, so its declared type text changes while
+        // the differ emits no type change; `g` moves from `a + 1` to `b + 1`
+        // and `a` goes. Both sides decide from the same two snapshots, so
+        // they agree: either both keep `g` or both leave it. A side that
+        // read the plan's steps instead kept `g -> a` while the step stated
+        // no release, and the valid drop of `a` waited on a held binding.
+        let t: TableName = "app.t".parse().unwrap();
+        let (facts, opening) = plan_facts(
+            &[
+                ("c_aaaaaa", "a", "integer", None),
+                ("c_aaaaac", "b", "app.d1", None),
+                ("c_aaaaab", "g", "integer", Some("a + 1")),
+            ],
+            &[
+                ("c_aaaaac", "b", "app.d2", None),
+                ("c_aaaaab", "g", "integer", Some("b + 1")),
+            ],
+            vec![
+                Change::Column(ColumnChange::AlterColumnExpression {
+                    uid: "c_aaaaab".parse().unwrap(),
+                    column: t.column("g"),
+                    from: "a + 1".into(),
+                    to: "b + 1".into(),
+                }),
+                Change::Column(ColumnChange::DropColumn {
+                    uid: "c_aaaaaa".parse().unwrap(),
+                    column: t.column("a"),
+                }),
+            ],
+        );
+        let released = facts[0].contains(&Lifetime::Ends(opening_definition("c_aaaaab")));
+        let read = opening.contains_key(&opening_definition("c_aaaaab"));
+        assert_eq!(released, read, "{facts:?} {opening:?}");
+        // Negative: with the type text unchanged, both sides keep `g`.
+        let (facts, opening) = plan_facts(
+            &[
+                ("c_aaaaaa", "a", "integer", None),
+                ("c_aaaaac", "b", "app.d1", None),
+                ("c_aaaaab", "g", "integer", Some("a + 1")),
+            ],
+            &[
+                ("c_aaaaac", "b", "app.d1", None),
+                ("c_aaaaab", "g", "integer", Some("b + 1")),
+            ],
+            vec![
+                Change::Column(ColumnChange::AlterColumnExpression {
+                    uid: "c_aaaaab".parse().unwrap(),
+                    column: t.column("g"),
+                    from: "a + 1".into(),
+                    to: "b + 1".into(),
+                }),
+                Change::Column(ColumnChange::DropColumn {
+                    uid: "c_aaaaaa".parse().unwrap(),
+                    column: t.column("a"),
+                }),
+            ],
+        );
+        assert!(facts[0].contains(&Lifetime::Ends(opening_definition("c_aaaaab"))));
+        assert!(
+            opening.contains_key(&opening_definition("c_aaaaab")),
+            "{opening:?}"
+        );
+    }
+}

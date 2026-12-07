@@ -2900,6 +2900,11 @@ impl Dialect for Postgres {
                 .merged(pbps_dialect::engine_effects::retype_blockers(
                     self, op, owners, before, after,
                 )?);
+        // Exact lifetimes for the local generated expressions the producer
+        // can prove (#2993 slice 3 PR 1b).
+        pbps_dialect::engine_effects::expressions::generated_effects(
+            LEXICON, &mut fx, op, owners, before, after,
+        )?;
         if let Change::Table(TableChange::RenameTable { from, to, .. }) = op.change()
             && from.schema != to.schema
             && let Some(base) = base_table(op, owners, before, from)?
@@ -2937,6 +2942,38 @@ impl Dialect for Postgres {
             ));
         }
         Ok(fx)
+    }
+
+    /// The operands of a proved generated expression the step installs
+    /// (DEC-2993.14), so replay orders the step after their names' claims.
+    fn expression_reads(
+        &self,
+        op: &pbps_model::operation::Operation,
+        owners: &dyn pbps_model::operation::Owners,
+    ) -> Result<Vec<pbps_model::operation::Named>, pbps_model::operation::OwnerError> {
+        pbps_dialect::engine_effects::expressions::name_reads(LEXICON, op, owners)
+    }
+
+    /// The opening inputs of the generated expressions the plan retires,
+    /// read from the baseline model. Evidence a caller supplies wins: a
+    /// rehearsal or a recorded plan carries the read it was proved against.
+    fn opening_bindings(
+        &self,
+        operations: &[pbps_model::operation::Operation],
+        before: pbps_model::operation::Snapshot<'_>,
+        after: pbps_model::operation::Snapshot<'_>,
+        owners: &dyn pbps_model::operation::Owners,
+        evidence: Option<&pbps_model::operation::OpeningBindings>,
+    ) -> Result<pbps_model::operation::OpeningBindings, pbps_model::operation::BindingReadError>
+    {
+        match evidence {
+            Some(evidence) => Ok(evidence.clone()),
+            None => Ok(
+                pbps_dialect::engine_effects::expressions::generated_opening(
+                    LEXICON, operations, before, after, owners,
+                )?,
+            ),
+        }
     }
 
     /// **Yes, and it is the reason this method exists.** Measured on 18.6: a

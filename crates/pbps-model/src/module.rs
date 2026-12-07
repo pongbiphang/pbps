@@ -1213,6 +1213,9 @@ pub enum CodeToken {
     Name(String, bool),
     Dot,
     Open,
+    Close,
+    Integer,
+    Arithmetic,
     Other,
 }
 
@@ -1237,18 +1240,31 @@ pub fn code_tokens(
         if let Some(&(_, close)) = quoted.iter().find(|(open, _)| *open == c) {
             // A delimited name doubles its closing delimiter.
             let mut name = String::new();
+            let mut closed = false;
             while let Some(n) = chars.next() {
                 if n == close && chars.next_if_eq(&close).is_none() {
+                    closed = true;
                     break;
                 }
                 name.push(n);
             }
-            tokens.push(CodeToken::Name(name, true));
+            tokens.push(if closed {
+                CodeToken::Name(name, true)
+            } else {
+                CodeToken::Other
+            });
         } else if c.is_ascii_digit() || c == '$' {
             // A number or a money literal, `1.5e0` or `$1.5`, dot and all:
             // a bare name never starts with either (#1668 review).
-            while chars.next_if(|n| continues(*n) || *n == '.').is_some() {}
-            tokens.push(CodeToken::Other);
+            let mut integer = c.is_ascii_digit();
+            while let Some(n) = chars.next_if(|n| continues(*n) || *n == '.') {
+                integer &= n.is_ascii_digit();
+            }
+            tokens.push(if integer {
+                CodeToken::Integer
+            } else {
+                CodeToken::Other
+            });
         } else if continues(c) {
             let mut name = String::from(c);
             while let Some(n) = chars.next_if(|n| continues(*n)) {
@@ -1259,6 +1275,10 @@ pub fn code_tokens(
             tokens.push(CodeToken::Dot);
         } else if c == '(' {
             tokens.push(CodeToken::Open);
+        } else if c == ')' {
+            tokens.push(CodeToken::Close);
+        } else if matches!(c, '+' | '-' | '*' | '/' | '%') {
+            tokens.push(CodeToken::Arithmetic);
         } else if !c.is_whitespace() {
             // `f(a).b` is not `a.b`.
             tokens.push(CodeToken::Other);

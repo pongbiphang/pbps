@@ -126,9 +126,20 @@ impl Rule<'_> {
             schema: self.input.before.schema,
             ids: self.input.before.ids,
         };
+        let after = Snapshot {
+            schema: self.input.desired.schema,
+            ids: &self.prepared.target,
+        };
         let (effects, mut baseline) = self.facts(ops)?;
         if let Some(opening) = order::lifetime::OpeningEvidence::new(self.input.opening)
-            .read(self.dialect, ops.as_slice(), &effects, before, &owners)
+            .read(
+                self.dialect,
+                ops.as_slice(),
+                &effects,
+                before,
+                after,
+                &owners,
+            )
             .map_err(|e| format!("cannot read the opening bindings: {e}"))?
         {
             let ids = [before.ids, &self.prepared.target];

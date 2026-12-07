@@ -746,13 +746,13 @@ fn the_default_hook_refuses_to_answer_without_supplied_evidence() {
     let owners = PlanOwners::new(PlanNames::of(&[], &ids).unwrap(), &ids, &ids);
     let dialect = pbps_dialect::MinimalDialect;
     assert_eq!(
-        dialect.opening_bindings(&[], before, &owners, None),
+        dialect.opening_bindings(&[], before, before, &owners, None),
         Err(BindingReadError::NotRead)
     );
     let supplied: pbps_model::operation::OpeningBindings =
         [(reader, Ok(BindingRead::Observed(BTreeSet::new())))].into();
     assert_eq!(
-        dialect.opening_bindings(&[], before, &owners, Some(&supplied)),
+        dialect.opening_bindings(&[], before, before, &owners, Some(&supplied)),
         Ok(supplied)
     );
 }
