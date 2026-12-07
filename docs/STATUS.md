@@ -534,8 +534,14 @@ On PostgreSQL a `role:` is `partly held` because a plan grants to the role and
 never creates it. An `extension:` and the two text search declarations are
 `partly held` as the tables below say. On SQLite a `trigger:` is `managed`:
 `pull` writes it, a plan compares it, a plan creates, changes and drops it
-(#3093), and the rehearsal compiles every write a trigger answers to and names
-the trigger that does not (#3347).
+(#3093), and the rehearsal compiles one statement of each kind of write of
+every table, view, virtual and shadow table (an insert, a delete, an update of
+each writable column and of each name of the rowid) and reports each that does
+not compile. It names a trigger only where that trigger fails alone with the
+others silenced, on a connection that may write; otherwise it tells the write
+and names none. Where a kind of write already failed before the plan, a column
+the plan adds is a note and not a refusal, and `TEMP` triggers are not read
+(#3347, DEC-3347.1).
 
 ## PostgreSQL objects and properties pbps does not hold
 
