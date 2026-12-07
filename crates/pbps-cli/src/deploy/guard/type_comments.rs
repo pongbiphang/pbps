@@ -11,9 +11,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use pbps_model::{
-    Change, ChangeSet, CommentTarget, EnumRebuildStep, IdsFile, ManagedType, ObjectLocalName,
-    Schema, TablePropertyChange, Text, TypeChange, TypeRef, TypeValueChange, Uid,
+    Change, ChangeSet, CommentTarget, EnumRebuildStep, ManagedType, ObjectLocalName, Schema,
+    TablePropertyChange, Text, TypeChange, TypeRef, TypeValueChange, Uid,
 };
+
+use super::read::Types;
 
 /// A comment as the engine holds it: an empty text is none.
 fn held(text: Option<&Text>) -> Option<&str> {
@@ -27,37 +29,30 @@ struct Planned<'a> {
     set: BTreeMap<(&'a Uid, Option<&'a ObjectLocalName>), Option<&'a str>>,
     /// What a rebuild's swap writes back over the replacement, by the uids it rebuilds.
     carried: BTreeMap<&'a Uid, Option<&'a str>>,
-    /// Domain checks a step makes anew.
+    /// Domain checks a step makes anew, which only a transactional apply cannot tell apart.
     made: BTreeSet<(&'a Uid, &'a ObjectLocalName)>,
     /// Types the plan creates.
     created: BTreeSet<&'a Uid>,
+    /// Every type the plan changes.
+    touched: BTreeSet<&'a Uid>,
     /// The temporary name each rebuilt type's replacement stands at until the swap.
     tmp: BTreeMap<&'a Uid, &'a TypeRef>,
 }
 
 /// Which statements of the plan lie between the two reads.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Between<'a> {
+pub(crate) enum Between {
     /// A transactional apply: all of them.
     Plan,
-    /// A checkpoint: one. `made` is the type it creates or alters; `whole`, whether it was last.
-    Statement { made: Option<&'a Uid>, whole: bool },
+    /// A checkpoint: one. `whole` is whether it was the plan's last.
+    Statement { whole: bool },
     /// The staged close: none, its earlier read is the last checkpoint.
     Close,
 }
 
-impl Between<'_> {
+impl Between {
     fn whole(self) -> bool {
-        !matches!(self, Self::Statement { whole: false, .. })
-    }
-
-    /// Whether a statement that makes `uid` anew lies between the reads.
-    fn makes(self, uid: &Uid) -> bool {
-        match self {
-            Self::Plan => true,
-            Self::Statement { made, .. } => made == Some(uid),
-            Self::Close => false,
-        }
+        !matches!(self, Self::Statement { whole: false })
     }
 }
 
@@ -68,6 +63,20 @@ impl<'a> Planned<'a> {
         let mut out = Self::default();
         for planned in &changes.changes {
             out.made.extend(pbps_diff::added_checks(&planned.change));
+            if let Change::Type(
+                TypeChange::CreateType { uid, .. }
+                | TypeChange::DropType { uid, .. }
+                | TypeChange::RenameType { uid, .. },
+            )
+            | Change::TypeValue(
+                TypeValueChange::AddEnumValue { uid, .. }
+                | TypeValueChange::RenameEnumValue { uid, .. }
+                | TypeValueChange::AlterDomain { uid, .. }
+                | TypeValueChange::EnumRebuild { uid, .. },
+            ) = &planned.change
+            {
+                out.touched.insert(uid);
+            }
             match &planned.change {
                 Change::Type(TypeChange::CreateType { uid, .. }) => {
                     out.created.insert(uid);
@@ -98,15 +107,15 @@ impl<'a> Planned<'a> {
 }
 
 /// Refusals for the type comments that are neither as the earlier read had them nor as
-/// this plan leaves them. `then` and `now` are the identities the earlier and the later read
-/// were taken under: a type is found by its uid's address there, never by looking for a
-/// name, which in a rename chain is another type's in the other read. At a staged
-/// checkpoint a statement the plan still has to run has not set its text.
+/// this plan leaves them. `then` and `now` say where each type stood in the earlier and the
+/// later read: a type is found by its uid's address there, never by looking for a name,
+/// which in a rename chain is another type's in the other read. At a staged checkpoint a
+/// statement the plan still has to run has not set its text.
 pub(crate) fn type_comments(
     changes: &ChangeSet,
-    (then, now): (&IdsFile, &IdsFile),
+    (then, now): (&Types, &Types),
     (before, after): (&Schema, &Schema),
-    between: Between<'_>,
+    between: Between,
     moved: &mut Vec<String>,
 ) {
     let whole = between.whole();
@@ -115,19 +124,20 @@ pub(crate) fn type_comments(
         let check = check.map_or_else(String::new, |c| format!(" check `{}`", c.shown()));
         format!("type `{}`{check}", name.shown())
     };
-    for (uid, now_at) in &now.types {
-        // A type the plan creates is none of the earlier read's, though the identities may
-        // place it under the name it replaces. What the plan sets on it is held below.
-        if between.makes(uid) && planned.created.contains(uid) {
+    for (uid, now_at) in now {
+        // A transactional apply's identities may place a type the plan creates under the
+        // name it replaces. What the plan sets on it is held below.
+        if between == Between::Plan && planned.created.contains(uid) {
             continue;
         }
         // A type that one of the reads does not hold has nothing to be compared.
-        let Some(was_at) = then.types.get(uid) else {
+        let Some(was_at) = then.get(uid) else {
             continue;
         };
         let Some(old) = before.types.get(was_at) else {
-            // A moved type stands where the checkpoint before left it: unread, not absent.
-            if matches!(between, Between::Statement { .. }) && was_at != now_at {
+            // Where the map says a type the plan changes stands, and the read has none, it
+            // was not read: not absent.
+            if between != Between::Plan && planned.touched.contains(uid) {
                 moved.push(format!(
                     "{} was not read at the checkpoint before",
                     said(was_at, None)
@@ -168,16 +178,15 @@ pub(crate) fn type_comments(
         };
         for check in checks.keys() {
             // A rebuilt domain's checks are made where the replacement is (its move onto
-            // the temporary name); its rename makes none. A step's added check, there.
-            let replaced = match between {
-                Between::Plan => true,
+            // the temporary name); its rename makes none. Between checkpoints a check a
+            // step adds is not in the earlier read, which skips it below.
+            let anew = match between {
+                Between::Plan => rebuilt || planned.made.contains(&(uid, check)),
                 Between::Statement { .. } => {
-                    was_at != now_at && planned.tmp.get(uid) == Some(&now_at)
+                    rebuilt && was_at != now_at && planned.tmp.get(uid) == Some(&now_at)
                 }
                 Between::Close => false,
             };
-            let anew = (rebuilt && replaced)
-                || (between.makes(uid) && planned.made.contains(&(uid, check)));
             if !old.contains_key(check) || anew {
                 continue;
             }
@@ -203,7 +212,7 @@ pub(crate) fn type_comments(
         .collect();
     leaves.extend(planned.set);
     for ((uid, check), text) in &leaves {
-        let Some(name) = now.types.get(*uid) else {
+        let Some(name) = now.get(*uid) else {
             continue;
         };
         // A type that is not there is reported by what creates or keeps it.
@@ -227,7 +236,7 @@ pub(crate) fn type_comments(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pbps_model::{PlannedChange, TypeDescriptions};
+    use pbps_model::{IdsFile, PlannedChange, TypeDescriptions};
 
     const UID: &str = "y_000001";
 
@@ -235,11 +244,8 @@ mod tests {
         UID.parse().unwrap()
     }
 
-    fn ids(name: &str) -> IdsFile {
-        IdsFile {
-            types: [(uid(), name.parse().unwrap())].into(),
-            ..Default::default()
-        }
+    fn ids(name: &str) -> Types {
+        [(uid(), name.parse().unwrap())].into()
     }
 
     /// A domain with checks `c`, under `name`, holding these comments.
@@ -296,28 +302,25 @@ mod tests {
         })
     }
 
-    /// Which reads a test compares, with the uid of this module's type as the one a
-    /// statement makes where it makes one.
+    /// Which reads a test compares.
     #[derive(Clone, Copy)]
     enum Kind {
         Plan,
         Close,
         /// A checkpoint: where the type stood before its statement and where it stands
-        /// after, whether the statement makes it, and whether it was the last.
+        /// after, and whether the statement was the last.
         At {
             from: &'static str,
             to: &'static str,
-            makes: bool,
             whole: bool,
         },
     }
 
-    /// A checkpoint whose statement makes the type in place, as a created type's does.
+    /// A checkpoint whose statement leaves the type where it was.
     fn checkpoint(whole: bool) -> Kind {
         Kind::At {
             from: "app.d",
             to: "app.d",
-            makes: true,
             whole,
         }
     }
@@ -328,7 +331,6 @@ mod tests {
         Kind::At {
             from,
             to,
-            makes: true,
             whole: false,
         }
     }
@@ -347,23 +349,10 @@ mod tests {
         let changes = ChangeSet {
             changes: changes.into_iter().map(PlannedChange::new).collect(),
         };
-        let held = uid();
         let (between, then, now) = match kind {
             Kind::Plan => (Between::Plan, ids("app.d"), ids("app.d")),
             Kind::Close => (Between::Close, ids("app.d"), ids("app.d")),
-            Kind::At {
-                from,
-                to,
-                makes,
-                whole,
-            } => (
-                Between::Statement {
-                    made: makes.then_some(&held),
-                    whole,
-                },
-                ids(from),
-                ids(to),
-            ),
+            Kind::At { from, to, whole } => (Between::Statement { whole }, ids(from), ids(to)),
         };
         let mut moved = Vec::new();
         type_comments(
@@ -535,8 +524,14 @@ mod tests {
         let moved = at(rename, &old, &renamed);
         assert_eq!(moved.len(), 1, "{moved:?}");
         assert!(moved[0].contains("was not read"), "{moved:?}");
-        // A plain statement with no move has nothing to be unread.
-        assert!(at(held, &old, &old).is_empty());
+        // The map says where the replacement stands, whether or not the statement moved it.
+        let moved = at(held, &old, &old);
+        assert_eq!(moved.len(), 1, "{moved:?}");
+        // A transactional apply's earlier read precedes the plan: it has no replacement to
+        // read there, and the check is skipped as before.
+        assert!(judged_between(vec![swap(None)], &made, &renamed, Kind::Plan).is_empty());
+        // A type the plan does not change is not asked to be read.
+        assert!(judged_between(vec![], &old, &old, held).is_empty());
     }
 
     /// A check a step adds is compared at the staged close as any other. Negative: a
@@ -631,15 +626,16 @@ mod tests {
             types: [(new_uid.clone(), name.clone())].into(),
             ..Default::default()
         };
-        let check = |changes: &ChangeSet, after: &Schema, between: Between<'_>| {
-            let then = pbps_diff::identity::type_refs::before_changes(&desired, changes);
-            // The step that adds the check certifies its holder: the premise.
-            assert!(then.types.contains_key(&new_uid));
-            let mut moved = Vec::new();
+        let check = |changes: &ChangeSet, after: &Schema| {
             let before = read("app.d", Some("old"), Some("ck"));
+            let then = pbps_diff::identity::type_refs::before_changes(&desired, changes).types;
+            // The step that adds the check certifies its holder: the premise.
+            assert!(then.contains_key(&new_uid));
+            let mut moved = Vec::new();
+            let between = Between::Plan;
             type_comments(
                 changes,
-                (&then, &desired),
+                (&then, &desired.types),
                 (&before, after),
                 between,
                 &mut moved,
@@ -647,18 +643,11 @@ mod tests {
             moved
         };
         let bare = read("app.d", None, None);
-        assert!(check(&plan(None), &bare, Between::Plan).is_empty());
-        // At the checkpoint whose statement creates it, as for the plan as a whole.
-        let creating = Between::Statement {
-            made: Some(&new_uid),
-            whole: true,
-        };
-        assert!(check(&plan(None), &bare, creating).is_empty());
+        assert!(check(&plan(None), &bare).is_empty());
         // A text set on the replacement is held at the close, and the close finds another.
         let set = plan(Some("new"));
-        let wrong = read("app.d", Some("other"), None);
-        let moved = check(&set, &wrong, Between::Plan);
+        let moved = check(&set, &read("app.d", Some("other"), None));
         assert_eq!(moved.len(), 1, "{moved:?}");
-        assert!(check(&set, &read("app.d", Some("new"), None), Between::Plan).is_empty());
+        assert!(check(&set, &read("app.d", Some("new"), None)).is_empty());
     }
 }

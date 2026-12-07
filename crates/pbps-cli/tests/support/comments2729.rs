@@ -6,7 +6,7 @@
 //! another session's edit of a comment the plan wrote. Each case runs on both pinned engines.
 use super::{
     Demo, OwnDatabase, approved_apply, code, connected_artifact, on_server, scalar, server, stderr,
-    stdout, succeeds,
+    stdout, succeeds, text_of,
 };
 
 fn servers(mut check: impl FnMut(&str)) {
@@ -2600,6 +2600,163 @@ fn a_comment_set_on_a_staged_replacement_before_its_rename_is_refused() {
             "{}",
             said(&refused)
         );
+    });
+}
+
+const STAGED_ALLOW: [&str; 3] = [
+    "--allow",
+    "destructive,rename,constraint,narrowing,revoke,type-rebuild",
+    "--staged",
+];
+
+/// Plans `--staged` with `trigger` armed (it stops the run where it fires), applies, and
+/// removes the trigger: what the stopped apply printed.
+fn stopped_staged(d: &Demo, connection: &str, plan: &std::path::Path, trigger: &str) -> String {
+    on_server(connection, trigger);
+    succeeds(d.run(&[
+        "plan",
+        "--db",
+        connection,
+        "--staged",
+        "--out",
+        plan.to_str().unwrap(),
+    ]));
+    let stopped = approved_apply(d, connection, plan, &STAGED_ALLOW);
+    on_server(
+        connection,
+        "DROP EVENT TRIGGER IF EXISTS pbps_stop; DROP FUNCTION IF EXISTS public.pbps_stop()",
+    );
+    format!("{}{}", stdout(&stopped), stderr(&stopped))
+}
+
+/// The same plan, resumed: a staged apply stopped between two statements holds what it finds
+/// to what the persisted checkpoint recorded, a comment included, which the checksum leaves
+/// out, and under the checkpoint's own addresses (#2729, DEC-3377.1).
+fn resumed(d: &Demo, connection: &str, plan: &std::path::Path) -> std::process::Output {
+    let mut args = STAGED_ALLOW.to_vec();
+    args.push("--resume");
+    approved_apply(d, connection, plan, &args)
+}
+
+/// A comment on an untouched managed domain check changes while a staged apply is stopped after
+/// its last statement: the closing-only resume refuses it, naming the check, where a resume
+/// that compared a fresh read with itself recorded it. Negative: the same resume with the
+/// comment as it was applies.
+#[test]
+#[ignore = "needs PostgreSQL 18 and 16; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
+fn a_closing_only_resume_holds_a_domain_check_comment_to_the_checkpoint() {
+    let _ = server();
+    servers(|url| {
+        let own = OwnDatabase::new(url, "comments-resume-closing");
+        let connection = own.connection();
+        on_server(
+            connection,
+            "CREATE SCHEMA app; CREATE TABLE app.t (id integer); \
+             CREATE DOMAIN app.pos AS integer CONSTRAINT pos_ck CHECK (VALUE > 0); \
+             COMMENT ON CONSTRAINT pos_ck ON DOMAIN app.pos IS 'ops'",
+        );
+        let d = adopted(connection, "comments-resume-closing");
+        let text = read(&d, "app.t.yml");
+        std::fs::write(
+            schema_file(&d, "app.t.yml"),
+            text.replacen("columns:\n", "columns:\n  extra:\n    type: text\n", 1),
+        )
+        .unwrap();
+        succeeds(d.run(&["plan", "--no-dev"]));
+        d.commit();
+        // Someone comments the table as the last statement runs: the apply stops there.
+        let plan = d.dir.join("closing.json");
+        let stopped = stopped_staged(
+            &d,
+            connection,
+            &plan,
+            "CREATE FUNCTION public.pbps_stop() RETURNS event_trigger LANGUAGE plpgsql AS $$ \
+             BEGIN COMMENT ON TABLE app.t IS 'by someone'; END $$; \
+             CREATE EVENT TRIGGER pbps_stop ON ddl_command_end WHEN TAG IN ('ALTER TABLE') \
+             EXECUTE FUNCTION public.pbps_stop()",
+        );
+        assert!(stopped.contains("statement 1 of 1 done"), "{stopped}");
+        let check = |text: &str| {
+            on_server(
+                connection,
+                &format!("COMMENT ON CONSTRAINT pos_ck ON DOMAIN app.pos IS '{text}'"),
+            )
+        };
+        check("edited while stopped");
+        let refused = resumed(&d, connection, &plan);
+        assert_ne!(code(&refused), 0, "{}", said(&refused));
+        assert!(
+            said(&refused).contains("type `app.pos` check `pos_ck`"),
+            "{}",
+            said(&refused)
+        );
+        check("ops");
+        succeeds(resumed(&d, connection, &plan));
+        assert!(check_comment(connection, "app.pos", "pos_ck", "ops"));
+    });
+}
+
+/// A staged domain rebuild stopped after its replacement is made, before the dependent column
+/// is retyped: the checkpoint records the replacement at its temporary name, and the resume
+/// compares its check comment there. Negative: the same resume with no comment applies.
+#[test]
+#[ignore = "needs PostgreSQL 18 and 16; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
+fn a_resume_between_a_replacement_and_its_rename_reads_it_at_its_temporary_name() {
+    let _ = server();
+    servers(|url| {
+        let own = OwnDatabase::new(url, "comments-resume-replacement");
+        let connection = own.connection();
+        on_server(
+            connection,
+            "CREATE SCHEMA app; \
+             CREATE DOMAIN app.pos AS integer CONSTRAINT pos_ck CHECK (VALUE > 0); \
+             CREATE TABLE app.t (id integer, v app.pos)",
+        );
+        let d = adopted(connection, "comments-resume-replacement");
+        let text = read(&d, "app.pos.type.yml");
+        assert!(text.contains("type: integer"), "{text}");
+        std::fs::write(
+            schema_file(&d, "app.pos.type.yml"),
+            text.replacen("type: integer", "type: bigint", 1),
+        )
+        .unwrap();
+        d.commit();
+        // The old domain's drop is the third statement, and it fails: the column holds the
+        // replacement by then, which still stands at its temporary name.
+        let plan = d.dir.join("replacement.json");
+        let stopped = stopped_staged(
+            &d,
+            connection,
+            &plan,
+            "CREATE FUNCTION public.pbps_stop() RETURNS event_trigger LANGUAGE plpgsql AS $$ \
+             BEGIN IF (SELECT atttypid::regtype::text FROM pg_attribute \
+               WHERE attrelid = 'app.t'::regclass AND attname = 'v') LIKE '%pbps_rebuild_%' THEN \
+               RAISE EXCEPTION 'stopped'; END IF; END $$; \
+             CREATE EVENT TRIGGER pbps_stop ON ddl_command_start WHEN TAG IN ('DROP DOMAIN') \
+             EXECUTE FUNCTION public.pbps_stop()",
+        );
+        assert!(stopped.contains("stopped"), "{stopped}");
+        let tmp = text_of(
+            connection,
+            "SELECT typname FROM pg_type WHERE typtype = 'd' AND typname LIKE 'pbps_rebuild_%'",
+        );
+        let comment = |text: &str| {
+            on_server(
+                connection,
+                &format!("COMMENT ON CONSTRAINT pos_ck ON DOMAIN app.{tmp} IS {text}"),
+            )
+        };
+        comment("'edited while stopped'");
+        let refused = resumed(&d, connection, &plan);
+        assert_ne!(code(&refused), 0, "{}", said(&refused));
+        assert!(
+            said(&refused).contains(&format!("type `app.{tmp}` check `pos_ck`")),
+            "{}",
+            said(&refused)
+        );
+        comment("NULL");
+        succeeds(resumed(&d, connection, &plan));
+        no_changes(&d, connection);
     });
 }
 

@@ -1422,3 +1422,18 @@ Rejected:
 Rejected:
 - **A separate identifier for "no ledger, objects present".** It would let automation tell the two apart, but it is a new value every consumer has to learn, for a state no command proceeds on.
 - **Keeping today's wording when the declarations cannot be loaded.** That would call a database whose ledger was removed new whenever a declaration is broken.
+
+<a id="dec-3377-1"></a>
+
+**DEC-3377.1. A staged checkpoint records where each managed type stands, and the type-comment guard reads under that map (#3377).** (#2729, PR B3.) A rebuilt domain stands at a temporary name from its creation to its rename, and a guard that took the plan's final names looked for it at an address the catalog did not hold, so it skipped a comparison it owed.
+- **The record is the snapshot's `ids.types`**, uid to qualified name, temporary names included. It is the identity map a checkpoint already persists, so no format number moves; what changes is what it holds.
+- **It starts at the plan's base** (`before_changes` of the plan's identities) on a fresh run, and at the persisted checkpoint's own map on a `--resume`. It does not start at the final names.
+- **It advances incrementally.** Only a statement that carries a `declared_type` (create, swap, rename, drop) changes it, and then only that uid; the map before the statement is kept for the statement's own guard. A plan of N statements does O(N) map work. The per-statement replay of every earlier statement and the clone of the whole plan's identities per checkpoint are gone.
+- **One map serves the checkpoint's catalog read, the comment comparison and `live_ids.types`.**
+- **A resume** takes the persisted checkpoint, not a fresh read, as the earlier read of the checkpoints to come. A fresh read is first held to it under the checkpoint's map with the type comments, which `drift_checksum` leaves out; a difference refuses the resume and names the check.
+- **An address the map says the plan touched and the read does not hold is an error**, not a skip.
+- **The type definition guard is not read through this map.** It is name-based (the replacement may stand at its temporary name under any definition, DEC-1635.7) and does not compare a comment; feeding it the map would make every checkpoint look like a rename of the rebuilt domain.
+
+Rejected:
+- **A second persisted field for the addresses.** The identity map already is that record.
+- **Replaying the statements so far at each checkpoint.** It gives the same map at O(N) a checkpoint and keeps no state a resume can trust.

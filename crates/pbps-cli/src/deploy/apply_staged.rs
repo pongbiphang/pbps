@@ -198,7 +198,28 @@ pub(super) async fn apply_staged_under_lock<D: crate::engine::ApplySession>(
                 statements.len()
             );
         }
-        (progress.completed, watching)
+        // The checkpoint, not a fresh read, is what the checkpoints to come are measured
+        // against; a fresh one is held to it first, a comment included, which the checksum
+        // above leaves out (DEC-3377.1).
+        let mut moved = Vec::new();
+        guard::type_comments(
+            &plan.changes,
+            (&at_checkpoint.types, &at_checkpoint.types),
+            (&entry.snapshot.schema, &scoped.schema),
+            guard::Between::Statement { whole: false },
+            &mut moved,
+        );
+        if !moved.is_empty() {
+            bail!(
+                "`{}` has moved since the checkpoint at entry #{}: {}.\n\
+                 Take the database as it stands with `pbps baseline --reason ...` and plan the \
+                 rest from there.",
+                pbps_model::escape::Escaped(&target.label),
+                entry.id,
+                moved.join("; ")
+            );
+        }
+        (progress.completed, entry.snapshot.schema.clone())
     } else {
         if entry.snapshot.staged.is_some() {
             bail!(
@@ -348,9 +369,13 @@ pub(super) async fn apply_staged_under_lock<D: crate::engine::ApplySession>(
     // on a resume — and each statement moves it, using what the emitter said
     // that statement does (`Statement::renames`).
     let mut live_ids = entry.snapshot.ids.clone();
-    // Include adopted types missing from the older state. Each lifecycle
-    // statement updates its uid below before the checkpoint is read.
-    live_ids.types = plan.ids.types.clone();
+    // The types stand where the plan's base has them, adopted ones missing from the older
+    // state included, and each statement that moves one moves it below, before its checkpoint
+    // is read. A resume keeps the checkpoint's own addresses, a replacement's temporary name
+    // among them (DEC-3377.1).
+    if !resume {
+        live_ids.types = staged.base_types();
+    }
     if !dialect.manages_roles() {
         live_ids.roles = plan.ids.roles.clone();
     }
@@ -567,15 +592,7 @@ pub(super) async fn apply_staged_under_lock<D: crate::engine::ApplySession>(
         for (from, to) in &stmt.role_renames {
             live_ids.rename_role(from, to);
         }
-        if let Some(type_statement) = &stmt.declared_type {
-            if type_statement.definition.is_some() {
-                live_ids
-                    .types
-                    .insert(type_statement.uid.clone(), type_statement.name.clone());
-            } else {
-                live_ids.types.remove(&type_statement.uid);
-            }
-        }
+        let types_then = guard::advance_types(&mut live_ids.types, stmt);
         if let Some(search) = &stmt.search {
             if search.created {
                 live_ids
@@ -717,7 +734,11 @@ pub(super) async fn apply_staged_under_lock<D: crate::engine::ApplySession>(
         // true — refusing before writing it would lose the record of a
         // statement that has already committed, which is what checkpoints are
         // for. Stopping is the whole remedy a staged run has.
-        let statement_plan = staged.statement(&statements[..=i]);
+        let statement_plan = staged.statement(
+            stmt,
+            statements.get(i.wrapping_sub(1)),
+            (types_then, &live_ids.types),
+        );
         staged_pinned_movement(
             dialect,
             statement_plan.staged(),

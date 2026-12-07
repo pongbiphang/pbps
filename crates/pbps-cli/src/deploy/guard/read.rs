@@ -87,20 +87,20 @@ impl<'a> Read<'a> {
     }
 
     /// Which statements of the plan lie between the two reads of this comparison.
-    pub(in crate::deploy) fn between(&self) -> super::Between<'_> {
+    pub(in crate::deploy) fn between(&self) -> super::Between {
         match self.mode {
             Mode::Transactional => super::Between::Plan,
             Mode::StagedClosing => super::Between::Close,
             Mode::StagedMid | Mode::StagedWhole => super::Between::Statement {
-                made: self.step.and_then(|s| s.made.as_ref()),
                 whole: matches!(self.mode, Mode::StagedWhole),
             },
         }
     }
 
-    /// The identities the earlier checkpoint and this one were read under (DEC-2729.4).
-    pub(in crate::deploy) fn type_addresses(&self) -> Option<(&IdsFile, &IdsFile)> {
-        self.step.map(|s| (&s.then, &s.now))
+    /// Where each type stood at the earlier checkpoint and stands at this one (DEC-3377.1).
+    pub(in crate::deploy) fn type_addresses(&self) -> Option<(&Types, &Types)> {
+        self.step
+            .map(|s| (s.then.as_ref().unwrap_or(&s.now), &s.now))
     }
 
     pub(in crate::deploy) fn parts(&self) -> (Plan<'a>, Settled) {
@@ -130,6 +130,13 @@ impl<'a> Staged<'a> {
         Ok(Self(plan, None))
     }
 
+    /// Where the types stand before the plan's first statement: its base. A created type is
+    /// not there: a deferred check's step would put it back, but a plan that creates a type
+    /// and then alters it is two logical changes, and none is staged (#3370).
+    pub(in crate::deploy) fn base_types(&self) -> Types {
+        pbps_diff::identity::type_refs::before_changes(self.0.ids, self.0.changes).types
+    }
+
     pub(in crate::deploy) fn read(
         &self,
         read: StagedRead,
@@ -148,10 +155,14 @@ impl<'a> Staged<'a> {
         Read::staged((self.0, self.1), read, defaults)
     }
 
-    /// The view of the last of `done`, the statements run so far.
-    pub(in crate::deploy) fn statement(&self, done: &[pbps_dialect::Statement]) -> StatementPlan {
-        let (statement, before) = done.split_last().expect("a statement has run");
-        let previous = before.last();
+    /// The view of `statement`, which ran after `previous`. `then` is where the types stood
+    /// before it, given only when it moved one, and `now` where they stand.
+    pub(in crate::deploy) fn statement(
+        &self,
+        statement: &pbps_dialect::Statement,
+        previous: Option<&pbps_dialect::Statement>,
+        (then, now): (Option<Types>, &Types),
+    ) -> StatementPlan {
         let mut changes = self.0.changes.clone();
         let mut ids = self.0.ids.clone();
         // One logical rename can emit a schema transfer followed by a rename.
@@ -180,37 +191,38 @@ impl<'a> Staged<'a> {
             *to = emitted.name.clone();
         }
         let step = Step {
-            made: statement.declared_type.as_ref().map(|t| t.uid.clone()),
-            then: standing((&ids, &changes), before),
-            now: standing((&ids, &changes), done),
+            then,
+            now: now.clone(),
         };
         StatementPlan { changes, ids, step }
     }
 }
 
-/// What a checkpoint's statement did to the types: the one it makes, and the identities
-/// before it and after it.
+/// Where each managed type stands: uid to name, a replacement's temporary one included. It is
+/// the one map the checkpoint's catalog read, the comment comparison and a resume use
+/// (DEC-3377.1).
+pub(in crate::deploy) type Types = BTreeMap<Uid, pbps_model::TypeRef>;
+
+/// What a checkpoint's statement did to the types.
 pub(in crate::deploy) struct Step {
-    made: Option<Uid>,
-    then: IdsFile,
-    now: IdsFile,
+    /// Where they stood before it, when it moved one.
+    then: Option<Types>,
+    now: Types,
 }
 
-/// Where each type stands once `done` has run: the plan's base, moved by the statements. A
-/// rebuilt domain stands at its temporary name until the swap renames it.
-fn standing((ids, changes): (&IdsFile, &ChangeSet), done: &[pbps_dialect::Statement]) -> IdsFile {
-    let types = pbps_diff::identity::type_refs::before_changes(ids, changes).types;
-    let mut at = IdsFile {
-        types,
-        ..IdsFile::default()
+/// Moves `types` by what `statement` did to one (a create, a swap, a rename or a drop). Gives
+/// where they stood before it, and only when it moved one: no other statement costs a copy.
+pub(in crate::deploy) fn advance_types(
+    types: &mut Types,
+    statement: &pbps_dialect::Statement,
+) -> Option<Types> {
+    let typed = statement.declared_type.as_ref()?;
+    let before = types.clone();
+    match typed.definition {
+        Some(_) => types.insert(typed.uid.clone(), typed.name.clone()),
+        None => types.remove(&typed.uid),
     };
-    for typed in done.iter().filter_map(|s| s.declared_type.as_ref()) {
-        match typed.definition {
-            Some(_) => at.types.insert(typed.uid.clone(), typed.name.clone()),
-            None => at.types.remove(&typed.uid),
-        };
-    }
-    at
+    Some(before)
 }
 
 pub(in crate::deploy) struct StatementPlan {
@@ -508,7 +520,11 @@ mod tests {
         let mut before = baseline;
         for (i, statement) in statements.iter().enumerate() {
             let emitted = statement.declared_type.as_ref().unwrap();
-            let at_statement = staged.statement(&statements[..=i]);
+            let at_statement = staged.statement(
+                statement,
+                statements.get(i.wrapping_sub(1)),
+                (None, &BTreeMap::new()),
+            );
             assert_eq!(at_statement.ids.types[&uid], emitted.name);
             let mut after = before.clone();
             after.types.clear();
@@ -572,7 +588,11 @@ mod tests {
             assert_eq!(statements.len(), 2, "a transfer and a rename");
             let mut before = baseline.clone();
             for (i, statement) in statements.iter().enumerate() {
-                let at_statement = staged.statement(&statements[..=i]);
+                let at_statement = staged.statement(
+                    statement,
+                    statements.get(i.wrapping_sub(1)),
+                    (None, &BTreeMap::new()),
+                );
                 let [(.., address)] = statement.renames.as_slice() else {
                     panic!("emitted rename metadata")
                 };
@@ -611,5 +631,66 @@ mod tests {
             )
             .expect("the closing read keeps the full logical plan");
         }
+    }
+
+    /// The map moves only on a statement that creates, swaps in, renames or drops a type, and
+    /// gives where the types stood only then: a plan of N statements copies it at most once
+    /// each, and a retype that moves none costs nothing (DEC-3377.1). Negative: the map holds
+    /// every other type as it was.
+    #[test]
+    fn the_map_advances_only_on_statements_that_move_a_type() {
+        let typed = |uid: &str, name: &str, present: bool| {
+            let mut statement = pbps_dialect::Statement::new("x");
+            statement.declared_type = Some(pbps_dialect::DeclaredTypeStatement {
+                uid: uid.parse().unwrap(),
+                name: name.parse().unwrap(),
+                definition: present.then(|| ManagedType::Enum { values: vec![] }),
+                altered: false,
+                after_vet: None,
+            });
+            statement
+        };
+        let (d, other): (Uid, Uid) = ("y_000001".parse().unwrap(), "y_000002".parse().unwrap());
+        let mut types: Types = [
+            (d.clone(), "app.d".parse().unwrap()),
+            (other.clone(), "app.o".parse().unwrap()),
+        ]
+        .into();
+        // A rebuild's creation, three retypes, the drop and the rename, then a plain statement.
+        let run = [
+            typed("y_000001", "app.tmp", true),
+            pbps_dialect::Statement::new("retype"),
+            pbps_dialect::Statement::new("retype"),
+            pbps_dialect::Statement::new("retype"),
+            typed("y_000001", "app.tmp", true),
+            typed("y_000001", "app.d", true),
+            pbps_dialect::Statement::new("comment"),
+        ];
+        let mut copies = 0;
+        let mut seen = Vec::new();
+        for statement in &run {
+            let before = types.clone();
+            let then = advance_types(&mut types, statement);
+            assert_eq!(then.is_some(), statement.declared_type.is_some());
+            match then {
+                Some(then) => {
+                    copies += 1;
+                    assert_eq!(then, before);
+                }
+                None => assert_eq!(types, before),
+            }
+            seen.push(types[&d].shown().to_string());
+            assert_eq!(types[&other].shown().to_string(), "app.o");
+        }
+        assert_eq!(copies, 3);
+        assert_eq!(
+            seen,
+            [
+                "app.tmp", "app.tmp", "app.tmp", "app.tmp", "app.tmp", "app.d", "app.d"
+            ]
+        );
+        // A drop takes the type out.
+        advance_types(&mut types, &typed("y_000001", "app.d", false));
+        assert!(!types.contains_key(&d));
     }
 }

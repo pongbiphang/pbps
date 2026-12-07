@@ -15,7 +15,7 @@ pub(super) use check::{
 pub(super) use created::CreatedChanges;
 pub(super) use expect::{ColumnChanges, OwnNames, TableChanges};
 pub(super) use parts::PartChanges;
-pub(super) use read::{Read, Staged};
+pub(super) use read::{Read, Staged, advance_types};
 pub(super) use tables::Tables;
 pub(super) use type_comments::{Between, type_comments};
 
