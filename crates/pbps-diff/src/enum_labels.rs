@@ -1336,6 +1336,65 @@ pub(crate) fn unsafe_uses(
 /// Replay label payloads against approved before-definitions. A saved artifact
 /// cannot substitute a final definition for an intermediate check.
 #[allow(clippy::wildcard_enum_match_arm)]
+/// One step of taking a declared domain's checks off and putting them back
+/// (#2563 slice 3), or `None` when the step is not one. It starts where the
+/// last such step left the domain (at first its sealed final definition), and
+/// it only removes checks (`Loosen`) or adds back checks the final definition
+/// holds, with its text (`Tighten`); nothing else about the domain moves. A
+/// declaration's own alteration starts from the before-definition, which
+/// differs from the final one, so it never reads as one of these.
+fn put_back_step(
+    current: &ManagedType,
+    sealed: &ManagedType,
+    from: &ManagedType,
+    to: &ManagedType,
+    half: pbps_model::DomainHalf,
+) -> Option<ManagedType> {
+    let (
+        ManagedType::Domain {
+            base,
+            not_null,
+            default,
+            checks: from_checks,
+            collation,
+        },
+        ManagedType::Domain {
+            base: to_base,
+            not_null: to_not_null,
+            default: to_default,
+            checks: to_checks,
+            collation: to_collation,
+        },
+        ManagedType::Domain {
+            checks: sealed_checks,
+            ..
+        },
+    ) = (from, to, sealed)
+    else {
+        return None;
+    };
+    if from != current
+        || (base, not_null, default, collation) != (to_base, to_not_null, to_default, to_collation)
+        || from_checks == to_checks
+    {
+        return None;
+    }
+    let shape = match half {
+        pbps_model::DomainHalf::Loosen => to_checks
+            .iter()
+            .all(|(name, text)| from_checks.get(name) == Some(text)),
+        pbps_model::DomainHalf::Tighten => {
+            from_checks
+                .iter()
+                .all(|(name, text)| to_checks.get(name) == Some(text))
+                && to_checks
+                    .iter()
+                    .all(|(name, text)| sealed_checks.get(name) == Some(text))
+        }
+    };
+    shape.then(|| to.clone())
+}
+
 pub fn valid_steps(changes: &ChangeSet, pins: &[pbps_model::DeclaredTypePin]) -> bool {
     let mut definitions: BTreeMap<_, _> = pins
         .iter()
@@ -1349,6 +1408,10 @@ pub fn valid_steps(changes: &ChangeSet, pins: &[pbps_model::DeclaredTypePin]) ->
     let mut replacements: BTreeMap<Uid, ManagedType> = BTreeMap::new();
     let mut rebuilt_domains: BTreeSet<Uid> = BTreeSet::new();
     let mut created_domains: BTreeSet<Uid> = BTreeSet::new();
+    // Checks taken off a declared domain around a rebuilt routine and put
+    // back after it (#2563 slice 3): the domain as each such step leaves it,
+    // starting from its sealed final definition.
+    let mut put_back: BTreeMap<Uid, ManagedType> = BTreeMap::new();
     for step in &changes.changes {
         match &step.change {
             Change::Type(TypeChange::CreateType {
@@ -1377,6 +1440,19 @@ pub fn valid_steps(changes: &ChangeSet, pins: &[pbps_model::DeclaredTypePin]) ->
                 // Replay their existing half against the installed definition;
                 // the final pin below still certifies every installed facet.
                 // Standing domain alterations retain their before-anchor checks.
+                if !created_domains.contains(uid)
+                    && let Some(pin) = pins.iter().find(|p| &p.uid == uid && &p.name == name)
+                    && let Some(next) = put_back_step(
+                        put_back.get(uid).unwrap_or(&pin.definition),
+                        &pin.definition,
+                        from,
+                        to,
+                        *half,
+                    )
+                {
+                    put_back.insert(uid.clone(), next);
+                    continue;
+                }
                 if created_domains.contains(uid) {
                     if !pins
                         .iter()
@@ -1578,6 +1654,9 @@ pub fn valid_steps(changes: &ChangeSet, pins: &[pbps_model::DeclaredTypePin]) ->
         }
     }
     replacements.is_empty()
+        && put_back
+            .iter()
+            .all(|(uid, left)| pins.iter().any(|p| &p.uid == uid && &p.definition == left))
         && pins.iter().all(|p| {
             !(matches!(p.definition, ManagedType::Enum { .. })
                 || rebuilt_domains.contains(&p.uid)
@@ -2529,6 +2608,87 @@ mod tests {
             ..pin
         };
         assert!(!valid_steps(&plan(whole()), &[enum_pin]));
+    }
+
+    /// #2563 slice 3: a check taken off a standing domain around a rebuilt
+    /// routine and put back after it replays from the sealed definition and
+    /// must end there; it cannot carry any other change to the domain.
+    #[test]
+    fn a_domain_check_taken_off_and_put_back_replays_from_the_sealed_definition() {
+        use pbps_model::DomainHalf::{Loosen, Tighten};
+        let uid: Uid = "y_000002".parse().unwrap();
+        let name: TypeRef = "app.d".parse().unwrap();
+        let sealed = code(
+            true,
+            None,
+            &[("c1", "app.ok(VALUE)"), ("c2", "VALUE <> ''")],
+        );
+        let pin = DeclaredTypePin {
+            uid: uid.clone(),
+            name: name.clone(),
+            definition: sealed.clone(),
+            before: Some(DeclaredTypeBefore {
+                name: name.clone(),
+                // The catalog's spelling, which the put-back never compares.
+                definition: code(
+                    true,
+                    None,
+                    &[("c1", "app.ok(VALUE)"), ("c2", "(VALUE <> '')")],
+                ),
+            }),
+        };
+        let step = |from: &ManagedType, to: &ManagedType, half| {
+            PlannedChange::new(Change::TypeValue(TypeValueChange::AlterDomain {
+                uid: uid.clone(),
+                name: name.clone(),
+                from: Box::new(from.clone()),
+                to: Box::new(to.clone()),
+                half,
+            }))
+        };
+        let valid = |steps: Vec<PlannedChange>| {
+            valid_steps(&ChangeSet { changes: steps }, std::slice::from_ref(&pin))
+        };
+        let off = code(true, None, &[("c2", "VALUE <> ''")]);
+        assert!(valid(vec![
+            step(&sealed, &off, Loosen),
+            step(&off, &sealed, Tighten)
+        ]));
+        // Negatives. Taken off and never put back:
+        assert!(!valid(vec![step(&sealed, &off, Loosen)]));
+        // put back with another text than the sealed one:
+        let other = code(
+            true,
+            None,
+            &[("c1", "app.other(VALUE)"), ("c2", "VALUE <> ''")],
+        );
+        assert!(!valid(vec![
+            step(&sealed, &off, Loosen),
+            step(&off, &other, Tighten)
+        ]));
+        // a loosening that also drops NOT NULL:
+        let nullable = code(false, None, &[("c2", "VALUE <> ''")]);
+        assert!(!valid(vec![
+            step(&sealed, &nullable, Loosen),
+            step(&nullable, &sealed, Tighten)
+        ]));
+        // a step that does not start where the last one left the domain:
+        assert!(!valid(vec![
+            step(&sealed, &off, Loosen),
+            step(&sealed, &sealed, Tighten)
+        ]));
+        // the halves the wrong way round:
+        assert!(!valid(vec![
+            step(&sealed, &off, Tighten),
+            step(&off, &sealed, Loosen)
+        ]));
+        // and no pin at all.
+        assert!(!valid_steps(
+            &ChangeSet {
+                changes: vec![step(&sealed, &off, Loosen), step(&off, &sealed, Tighten)]
+            },
+            &[]
+        ));
     }
 
     #[test]

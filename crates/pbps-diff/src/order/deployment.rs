@@ -178,7 +178,9 @@ pub fn untouched_module_dependents(
         .flat_map(|(root, deps)| {
             deps.iter().filter_map(move |d| match &d.holds {
                 Holds::Module(x) => Some((root, x)),
-                Holds::TablePart { .. } | Holds::Unrepresentable(_) => None,
+                Holds::TablePart { .. } | Holds::DomainCheck { .. } | Holds::Unrepresentable(_) => {
+                    None
+                }
             })
         })
         .filter(|(root, x)| {
@@ -188,7 +190,9 @@ pub fn untouched_module_dependents(
                 .flatten()
                 .any(|m| match &m.holds {
                     Holds::Module(m) => m != *x && touched(m) && under(m, x),
-                    Holds::TablePart { .. } | Holds::Unrepresentable(_) => false,
+                    Holds::TablePart { .. }
+                    | Holds::DomainCheck { .. }
+                    | Holds::Unrepresentable(_) => false,
                 })
         })
         .map(|(_, x)| x)
@@ -204,7 +208,10 @@ pub fn untouched_module_dependents(
             {
                 Some(x.clone())
             }
-            Holds::Module(_) | Holds::TablePart { .. } | Holds::Unrepresentable(_) => None,
+            Holds::Module(_)
+            | Holds::TablePart { .. }
+            | Holds::DomainCheck { .. }
+            | Holds::Unrepresentable(_) => None,
         })
         .collect()
 }
@@ -245,6 +252,13 @@ fn span(changes: &[PlannedChange], root: &ModuleId) -> Option<Span> {
 fn exact_dependent(part: &DependencyPart<'_>, holds: &Holds) -> bool {
     match (part, holds) {
         (DependencyPart::Module { id, .. }, Holds::Module(module)) => *id == module,
+        (
+            DependencyPart::DomainCheck { domain, name },
+            Holds::DomainCheck {
+                domain: target,
+                name: target_name,
+            },
+        ) => *domain == target && *name == target_name.raw(),
         (
             DependencyPart::PrimaryKey(table),
             Holds::TablePart {
@@ -827,10 +841,56 @@ fn parent_default(declared: &Schema, table: &TableName, column: &str) -> Option<
     }
 }
 
+/// The two halves that take a domain's check off around a module and put it
+/// back (#2563 slice 3): loosening from the declared domain to the domain
+/// without the check, and tightening back. Tightening adds the check
+/// `NOT VALID`, vets it and validates it (DEC-1635.8), so the rows the changed
+/// routine judges are checked again. Only a declared domain that declares the
+/// check reaches here (`Dependent::managed`).
+fn domain_check_halves(
+    d: &Dependent,
+    declared: &Schema,
+    ids: &IdsFile,
+    domain: &pbps_model::TypeRef,
+    name: &pbps_model::ObjectLocalName,
+) -> Result<(Change, Change), String> {
+    let unsupported = || {
+        format!(
+            "{}: the declarations hold it, but not in a form pbps can restore",
+            pbps_model::escape::Escaped(&d.described)
+        )
+    };
+    let full = declared.types.get(domain).ok_or_else(unsupported)?;
+    let mut less = full.clone();
+    let pbps_model::ManagedType::Domain { checks, .. } = &mut less else {
+        return Err(unsupported());
+    };
+    checks.remove(name).ok_or_else(unsupported)?;
+    let uid = ids
+        .types
+        .iter()
+        .find_map(|(uid, at)| (at == domain).then(|| uid.clone()))
+        .ok_or_else(unsupported)?;
+    let half = |from: &pbps_model::ManagedType, to: &pbps_model::ManagedType, half| {
+        Change::TypeValue(pbps_model::TypeValueChange::AlterDomain {
+            uid: uid.clone(),
+            name: domain.clone(),
+            from: Box::new(from.clone()),
+            to: Box::new(to.clone()),
+            half,
+        })
+    };
+    Ok((
+        half(full, &less, pbps_model::DomainHalf::Loosen),
+        half(&less, full, pbps_model::DomainHalf::Tighten),
+    ))
+}
+
 /// The change that removes a dependent the plan does not remove yet.
 pub(super) fn removal_of(
     d: &Dependent,
     declared: &Schema,
+    ids: &IdsFile,
     located: Option<ColumnAt>,
 ) -> Result<Change, String> {
     match &d.holds {
@@ -848,6 +908,9 @@ pub(super) fn removal_of(
                 id: x.clone(),
                 kind,
             }))
+        }
+        Holds::DomainCheck { domain, name } => {
+            domain_check_halves(d, declared, ids, domain, name).map(|(loosen, _)| loosen)
         }
         Holds::TablePart { table, part } => Ok(match part {
             Part::PrimaryKey(from) => Change::Constraint(ConstraintChange::SetPrimaryKey {
@@ -939,6 +1002,7 @@ pub(super) fn removal_of(
 pub(super) fn restoration_of(
     d: &Dependent,
     declared: &Schema,
+    ids: &IdsFile,
     located: Option<ColumnAt>,
 ) -> Result<Change, String> {
     let unsupported = || {
@@ -954,6 +1018,9 @@ pub(super) fn restoration_of(
                 id: x.clone(),
                 module: Box::new(module.clone()),
             }))
+        }
+        Holds::DomainCheck { domain, name } => {
+            domain_check_halves(d, declared, ids, domain, name).map(|(_, tighten)| tighten)
         }
         Holds::TablePart { table, part } => {
             let t = declared.tables.get(table).ok_or_else(unsupported)?;
@@ -1570,6 +1637,7 @@ impl Expansion for Weave<'_> {
                         let change = removal_of(
                             &final_name,
                             self.declared,
+                            self.sources.after,
                             template_location(
                                 &view,
                                 &d.holds,
@@ -1637,6 +1705,7 @@ impl Expansion for Weave<'_> {
                         let change = restoration_of(
                             &kept,
                             self.declared,
+                            self.sources.after,
                             template_location(&view, &d.holds, here_at, Intent::Restore),
                         )?;
                         let mut added = planned(change, dialect);
@@ -1720,7 +1789,9 @@ impl Expansion for Weave<'_> {
                         ..
                     } => find(&view, &parts, &d.holds, partitions, REMOVES)
                         .or_else(|| find(&view, &parts, &d.holds, partitions, REMOVES_WITH_OWNER)),
-                    Holds::TablePart { .. } | Holds::Unrepresentable(_) => None,
+                    Holds::TablePart { .. }
+                    | Holds::DomainCheck { .. }
+                    | Holds::Unrepresentable(_) => None,
                 };
                 if let Some(i) = release.filter(|i| *i != at.drop_at) {
                     edges.push(catalog(
@@ -3819,7 +3890,7 @@ mod policy_message_tests {
                 },
             };
             assert_eq!(
-                removal_of(&dependent, &Schema::default(), None).unwrap_err(),
+                removal_of(&dependent, &Schema::default(), &IdsFile::default(), None).unwrap_err(),
                 format!(
                     "{shown}: explicitly remove or replace the dependent policy in the declarations"
                 )
@@ -3836,7 +3907,7 @@ mod policy_message_tests {
                 },
             };
             assert_eq!(
-                removal_of(&check, &Schema::default(), None).unwrap(),
+                removal_of(&check, &Schema::default(), &IdsFile::default(), None).unwrap(),
                 Change::Constraint(ConstraintChange::DropCheck {
                     table,
                     name: raw.into()

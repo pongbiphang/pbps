@@ -395,6 +395,7 @@ fn constraint_owner(holds: &Holds) -> Option<String> {
             .strip_prefix("a constraint on domain ")
             .and_then(|rest| rest.split_once(" rather than on a table"))
             .map(|(domain, _)| domain.to_owned()),
+        Holds::DomainCheck { domain, .. } => Some(format!("{}.{}", domain.schema(), domain.name())),
         Holds::Module(_) | Holds::TablePart { .. } => None,
     }
 }
@@ -645,6 +646,14 @@ fn verdict(
             }
             Part::PrimaryKey(_) | Part::Unique(_) | Part::ForeignKey(_) => Verdict::Fine,
         },
+        // A type rebuild does not take a domain's check off and put it back
+        // (only a module rebuild does, #2563 slice 3), so it refuses here as it
+        // did when the reader could not name the check.
+        Holds::DomainCheck { domain, .. } => Verdict::Refuse(format!(
+            "a constraint on domain {}.{} rather than on a table, which this model does not hold",
+            domain.schema(),
+            domain.name()
+        )),
         Holds::Unrepresentable(why) => {
             // Keys, unique and exclusion constraints and extended statistics
             // are rebuilt by the engine itself; a foreign key is declared and

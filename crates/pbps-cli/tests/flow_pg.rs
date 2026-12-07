@@ -162,6 +162,8 @@ on_both_servers! {
     a_mention_the_engine_did_not_bind_is_not_rebuilt => |pg| rebinding2987::a_mention_the_engine_did_not_bind_is_not_rebuilt(&pg.url()),
 }
 
+#[path = "support/domain_check_rebuild2563.rs"]
+mod domain_check_rebuild2563;
 #[path = "support/existing_expressions2563.rs"]
 mod existing_expressions2563;
 #[path = "support/table_expressions2563.rs"]

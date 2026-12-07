@@ -249,3 +249,95 @@ fn a_computed_column_creates_and_removes_its_column_and_generated_parts() {
         );
     }
 }
+
+/// #2563 slice 3: a domain's halves, drop and create state the checks they
+/// take off and put on, so the weave can tell a plan's own domain change from
+/// one it must add around a rebuilt routine.
+#[test]
+fn domain_changes_state_the_checks_they_remove_and_create() {
+    let domain = pbps_model::TypeRef::new("app", "label").unwrap();
+    let definition = |checks: &[(&str, &str)]| pbps_model::ManagedType::Domain {
+        base: "text".parse().unwrap(),
+        not_null: false,
+        default: None,
+        checks: checks
+            .iter()
+            .map(|(n, t)| ((*n).into(), (*t).to_owned()))
+            .collect(),
+        collation: None,
+    };
+    let from = definition(&[
+        ("kept", "VALUE <> ''"),
+        ("changed", "f(VALUE)"),
+        ("gone", "g(VALUE)"),
+    ]);
+    let to = definition(&[
+        ("kept", "VALUE <> ''"),
+        ("changed", "h(VALUE)"),
+        ("new", "n(VALUE)"),
+    ]);
+    let half = |half| {
+        pbps_model::Change::TypeValue(pbps_model::TypeValueChange::AlterDomain {
+            uid: "y_aaaaaa".parse().unwrap(),
+            name: domain.clone(),
+            from: Box::new(from.clone()),
+            to: Box::new(to.clone()),
+            half,
+        })
+    };
+    let named = |change: &pbps_model::Change, effect| -> BTreeSet<String> {
+        change
+            .part_effects()
+            .into_iter()
+            .filter(|e| e.effect == effect && e.origin == Origin::Direct)
+            .map(|e| match e.part {
+                Part::DomainCheck { domain: d, name } => {
+                    assert_eq!(d, &domain);
+                    name.to_owned()
+                }
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    };
+    let set = |names: &[&str]| {
+        names
+            .iter()
+            .map(|n| (*n).to_owned())
+            .collect::<BTreeSet<_>>()
+    };
+    let loosen = half(pbps_model::DomainHalf::Loosen);
+    let tighten = half(pbps_model::DomainHalf::Tighten);
+    assert_eq!(named(&loosen, Effect::Removed), set(&["changed", "gone"]));
+    assert_eq!(named(&tighten, Effect::Created), set(&["changed", "new"]));
+    // Negative: an unchanged check is neither removed nor created, and each
+    // half states only its own direction.
+    assert!(named(&loosen, Effect::Created).is_empty());
+    assert!(named(&tighten, Effect::Removed).is_empty());
+    let drop = pbps_model::Change::Type(pbps_model::TypeChange::DropType {
+        uid: "y_aaaaaa".parse().unwrap(),
+        name: domain.clone(),
+        definition: Box::new(from.clone()),
+    });
+    assert_eq!(
+        named(&drop, Effect::Removed),
+        set(&["kept", "changed", "gone"])
+    );
+    let create = pbps_model::Change::Type(pbps_model::TypeChange::CreateType {
+        uid: "y_aaaaaa".parse().unwrap(),
+        name: domain.clone(),
+        definition: Box::new(to.clone()),
+    });
+    assert_eq!(
+        named(&create, Effect::Created),
+        set(&["kept", "changed", "new"])
+    );
+    // Negative: an enum holds no checks.
+    let enum_drop = pbps_model::Change::Type(pbps_model::TypeChange::DropType {
+        uid: "y_aaaaaa".parse().unwrap(),
+        name: domain.clone(),
+        definition: Box::new(pbps_model::ManagedType::Enum {
+            values: vec!["a".into()],
+        }),
+    });
+    assert!(enum_drop.part_effects().is_empty());
+}

@@ -17531,15 +17531,36 @@ async fn every_kind_of_dependent_blocks_the_rebuild_and_the_refusal_names_it() {
         vec!["constraint checked_check"],
         "a constraint an arm's own join drops is as absent as one with no arm"
     );
+    // A domain's check is named as one (#2563 slice 3): the weave takes it off
+    // and puts it back when the domain declares it, and refuses otherwise.
     assert!(
-        matches!(&behind_a_domain[0].holds, pbps_pg::modules::Holds::Unrepresentable(why)
-                 if why.contains("domain")),
-        "a domain constraint is something this project cannot put back, not nothing: {:?}",
+        matches!(&behind_a_domain[0].holds, pbps_pg::modules::Holds::DomainCheck { domain, name }
+                 if domain.schema() == s && domain.name() == "checked" && name.raw() == "checked_check"),
+        "a domain constraint is named as the domain's check, not nothing: {:?}",
         behind_a_domain[0].holds
     );
     let domain_refusal = pbps_pg::modules::unmanaged_refusal(&ok, &behind_a_domain, &nothing)
-        .expect("a dependent this project cannot recreate refuses");
+        .expect("a domain check the project does not declare refuses");
     assert!(domain_refusal.contains("checked_check"), "{domain_refusal}");
+    let declared_domain = Schema {
+        types: [(
+            pbps_model::TypeRef::new(s.as_str(), "checked").expect("a domain name"),
+            pbps_model::ManagedType::Domain {
+                base: "text".parse().expect("a column type"),
+                not_null: false,
+                default: None,
+                checks: [("checked_check".into(), format!("{s}.ok(VALUE)"))].into(),
+                collation: None,
+            },
+        )]
+        .into(),
+        ..Schema::default()
+    };
+    assert_eq!(
+        pbps_pg::modules::unmanaged_refusal(&ok, &behind_a_domain, &declared_domain),
+        None,
+        "a declared domain check is put back, so nothing refuses"
+    );
     let engine_agrees_again = conn
         .execute(&format!("DROP FUNCTION {s}.ok(text)"))
         .await

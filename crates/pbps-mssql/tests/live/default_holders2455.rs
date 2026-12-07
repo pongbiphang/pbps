@@ -33,7 +33,10 @@ async fn default_holder_capture_is_complete_deduplicated_and_never_hides_unreada
                 assert_eq!(table, &TableName::new("app", "t"));
                 column.raw()
             }
-            Holds::Module(_) | Holds::TablePart { .. } | Holds::Unrepresentable(_) => {
+            Holds::Module(_)
+            | Holds::TablePart { .. }
+            | Holds::DomainCheck { .. }
+            | Holds::Unrepresentable(_) => {
                 panic!("not an ordinary DEFAULT: {d:?}")
             }
         })

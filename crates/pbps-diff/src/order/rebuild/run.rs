@@ -174,6 +174,7 @@ impl Rule<'_> {
         let change = order::deployment::removal_of(
             d,
             self.input.before.schema,
+            self.input.before.ids,
             order::deployment::default_location(&view, &d.holds, pbps_model::plan_names::At::Start),
         )?;
         let origin = match spelling {

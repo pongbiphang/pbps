@@ -233,7 +233,9 @@ pub(crate) fn untouched_module_dependents(
         .flat_map(|(root, deps)| {
             deps.iter().filter_map(move |d| match &d.holds {
                 Holds::Module(x) => Some((root, x)),
-                Holds::TablePart { .. } | Holds::Unrepresentable(_) => None,
+                Holds::TablePart { .. } | Holds::DomainCheck { .. } | Holds::Unrepresentable(_) => {
+                    None
+                }
             })
         })
         .filter(|(root, x)| {
@@ -243,7 +245,9 @@ pub(crate) fn untouched_module_dependents(
                 .flatten()
                 .any(|m| match &m.holds {
                     Holds::Module(m) => m != *x && touched(m) && under(m, x),
-                    Holds::TablePart { .. } | Holds::Unrepresentable(_) => false,
+                    Holds::TablePart { .. }
+                    | Holds::DomainCheck { .. }
+                    | Holds::Unrepresentable(_) => false,
                 })
         })
         .map(|(_, x)| x)
@@ -259,7 +263,10 @@ pub(crate) fn untouched_module_dependents(
             {
                 Some(x.clone())
             }
-            Holds::Module(_) | Holds::TablePart { .. } | Holds::Unrepresentable(_) => None,
+            Holds::Module(_)
+            | Holds::TablePart { .. }
+            | Holds::DomainCheck { .. }
+            | Holds::Unrepresentable(_) => None,
         })
         .collect()
 }
@@ -874,6 +881,12 @@ fn removal_of(
                 ));
             }
         }),
+        // This test copy predates domain checks; the production weave puts
+        // them back (`pbps_diff::order::deployment`, #2563 slice 3).
+        Holds::DomainCheck { .. } => Err(format!(
+            "{}: a domain check is woven by the production weave only",
+            pbps_model::escape::Escaped(&d.described)
+        )),
         Holds::Unrepresentable(why) => Err(format!(
             "{} — {why}",
             pbps_model::escape::Escaped(&d.described)
@@ -895,6 +908,8 @@ fn restoration_of(
         )
     };
     match &d.holds {
+        // See the removal copy above.
+        Holds::DomainCheck { .. } => Err(unsupported()),
         Holds::Module(x) => {
             let module = declared.modules.get(x).ok_or_else(unsupported)?;
             Ok(Change::Module(ModuleChange::CreateModule {
@@ -1590,7 +1605,9 @@ impl Expansion for Weave<'_> {
                     } => find(&view, &parts, &d.holds, partitions, removes).or_else(|| {
                         find(&view, &parts, &d.holds, partitions, removes_with_its_owner)
                     }),
-                    Holds::TablePart { .. } | Holds::Unrepresentable(_) => None,
+                    Holds::TablePart { .. }
+                    | Holds::DomainCheck { .. }
+                    | Holds::Unrepresentable(_) => None,
                 };
                 if let Some(i) = release.filter(|i| *i != at.drop_at) {
                     edges.push(catalog(
