@@ -445,9 +445,75 @@ fn a_check_over_two_rebuilt_routines_skips_only_when_both_do() {
         !script.contains(") NOT VALID;"),
         "one routine still asks: {script}"
     );
+    // The hint names only the routine still without the answer (#3383
+    // review): following it must change the plan.
+    let shown = stdout(&succeeds(d.run(&["plan", "--db", c])));
+    let hint = shown
+        .split("`revalidate: skip` on ")
+        .nth(1)
+        .unwrap_or_else(|| panic!("no hint in:\n{shown}"));
+    let hint = hint.split(" would").next().unwrap();
+    assert!(hint.contains("ok2"), "{shown}");
+    assert!(
+        !hint.contains("app.ok(") && !hint.contains("app\".\"ok\"("),
+        "{shown}"
+    );
     edit("app.ok2%28text%29.function.yml", "\ndefinition:", skip);
     let (_, script) = connected_plan(&d, c);
     assert!(script.contains(") NOT VALID;"), "both skip: {script}");
+}
+
+/// A check over two rebuilt routines where one calls the other, so the outer
+/// one's drop and create enclose the inner one's (#3383 review). The check is
+/// already put back after both creates when the inner routine is woven, yet
+/// that routine's answer still counts: one `skip` is not enough, whichever of
+/// the two carries it.
+#[test]
+#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB"]
+fn a_check_over_nested_rebuilt_routines_skips_only_when_both_do() {
+    for skipping in [
+        "app.ok%28text%29.function.yml",
+        "app.ok2%28text%29.function.yml",
+    ] {
+        let name = format!("nested-rebuilt-{}", skipping.len());
+        let own = OwnDatabase::new(&server(), &name);
+        let c = own.connection();
+        on_server(
+            c,
+            "CREATE SCHEMA app; \
+             CREATE FUNCTION app.ok2(t text) RETURNS boolean LANGUAGE sql IMMUTABLE \
+               BEGIN ATOMIC SELECT length(t) < 100; END; \
+             CREATE FUNCTION app.ok(t text) RETURNS boolean LANGUAGE sql IMMUTABLE \
+               BEGIN ATOMIC SELECT length(t) > 0 AND app.ok2(t); END; \
+             CREATE TABLE app.t (id integer PRIMARY KEY, \
+               v text CONSTRAINT v_ok CHECK (app.ok(v) AND app.ok2(v))); \
+             INSERT INTO app.t VALUES (1, 'abc')",
+        );
+        let d = Demo::new(&name);
+        succeeds(d.run(&["pull", "--db", c]));
+        d.commit();
+        succeeds(d.run(&["baseline", "--db", c, "--reason", "adopt"]));
+        let edit = |file: &str, from: &str, to: &str| {
+            let path = d.dir.join("schema").join(file);
+            let text = std::fs::read_to_string(&path).unwrap();
+            let edited = text.replacen(from, to, 1);
+            assert_ne!(edited, text, "{file}: {text}");
+            std::fs::write(&path, edited).unwrap();
+        };
+        edit("app.ok2%28text%29.function.yml", "< 100", "< 50");
+        edit("app.ok%28text%29.function.yml", "> 0", "> 1");
+        edit(
+            skipping,
+            "\ndefinition:",
+            "\nrevalidate:\n  skip: grandfathered\ndefinition:",
+        );
+        let (_, script) = connected_plan(&d, c);
+        assert!(script.contains("ADD CONSTRAINT \"v_ok\""), "{script}");
+        assert!(
+            !script.contains(") NOT VALID;"),
+            "only {skipping} skips: {script}"
+        );
+    }
 }
 
 /// A domain renamed in the plan that rebuilds the routine its check calls

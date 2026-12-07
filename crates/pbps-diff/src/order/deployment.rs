@@ -1487,31 +1487,17 @@ impl std::fmt::Display for Named {
 }
 
 impl Weave<'_> {
-    /// Marks a check put back around `root` (#2563 slice 3) for the plan's
-    /// report, and, when the routine's declaration says `revalidate: skip`,
-    /// has the emitter add it `NOT VALID` (DEC-2563.13). Only a check judges
+    /// Marks a check put back around the routines the plan rebuilds (#2563
+    /// slice 3) for the plan's report and, when every one of them says
+    /// `revalidate: skip`, has the emitter add it `NOT VALID` (DEC-2563.13).
+    /// Decided from every rebuilt routine whose dependents include the check
+    /// (`catalog`, as the catalog names it), not from the one whose
+    /// obligation happened to weave it (#3383 review). Only a check judges
     /// rows; an index or a default put back the same way has nothing to
     /// revalidate.
-    /// A check put back for one rebuilt routine and also calling `root`, a
-    /// second one the plan rebuilds (#3383 review): it is validated unless
-    /// every routine it calls says `revalidate: skip`. The restoration is
-    /// woven once, by whichever root comes first, so the later root's answer
-    /// is folded in here rather than lost.
-    fn also_put_back(&self, moved: &mut PlannedChange, root: &ModuleId) {
-        if self.skips.contains_key(root) {
-            return;
-        }
-        for remark in &mut moved.remarks {
-            if let pbps_model::adoption::Remark::PutBack { skipped, .. } = remark {
-                *skipped = None;
-                moved.strategy.revalidate = pbps_model::Revalidate::Rows;
-            }
-        }
-    }
-
-    fn put_back(&self, added: &mut PlannedChange, holds: &Holds, root: &ModuleId) {
+    fn put_back(&self, added: &mut PlannedChange, catalog: &Holds, declared: &Holds) {
         let check = matches!(
-            holds,
+            declared,
             Holds::DomainCheck { .. }
                 | Holds::TablePart {
                     part: Part::Check(_),
@@ -1521,14 +1507,17 @@ impl Weave<'_> {
         if !check {
             return;
         }
-        let skipped = self.skips.get(root).cloned();
-        if skipped.is_some() {
+        let roots: Vec<(ModuleId, Option<String>)> = self
+            .found
+            .roots_of(catalog)
+            .map(|root| (root.clone(), self.skips.get(root).cloned()))
+            .collect();
+        if !roots.is_empty() && roots.iter().all(|(_, skip)| skip.is_some()) {
             added.strategy.revalidate = pbps_model::Revalidate::Skip;
         }
-        added.remarks.push(pbps_model::adoption::Remark::PutBack {
-            root: root.clone(),
-            skipped,
-        });
+        added
+            .remarks
+            .push(pbps_model::adoption::Remark::PutBack { roots });
     }
 
     /// The dependents of `root`, in the order they are answered: a
@@ -1813,7 +1802,6 @@ impl Expansion for Weave<'_> {
                             Intent::Restore,
                             dialect,
                         )?;
-                        self.also_put_back(&mut moved, root);
                         Ok(Rewrite::Add {
                             added: Vec::new(),
                             respelled: vec![(j, moved)],
@@ -1840,7 +1828,7 @@ impl Expansion for Weave<'_> {
                         )?;
                         let mut added = planned(change, dialect);
                         respell(&mut added, &here, dialect);
-                        self.put_back(&mut added, &kept.holds, root);
+                        self.put_back(&mut added, &d.holds, &kept.holds);
                         Ok(Rewrite::Add {
                             added: vec![Added::Restoration(Addition {
                                 of: after,

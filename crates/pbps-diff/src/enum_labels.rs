@@ -1412,7 +1412,25 @@ pub fn valid_steps(changes: &ChangeSet, pins: &[pbps_model::DeclaredTypePin]) ->
     // back after it (#2563 slice 3): the domain as each such step leaves it,
     // starting from its sealed final definition.
     let mut put_back: BTreeMap<Uid, ManagedType> = BTreeMap::new();
+    // The name each pinned type has at the step being replayed: a put-back
+    // half is named as the domain is where it runs, which is the rename's
+    // `from` before a rename the plan makes (#3383 review).
+    let mut names: BTreeMap<Uid, pbps_model::TypeRef> = pins
+        .iter()
+        .map(|p| (p.uid.clone(), p.name.clone()))
+        .collect();
+    let mut renamed: BTreeSet<Uid> = BTreeSet::new();
     for step in &changes.changes {
+        if let Change::Type(TypeChange::RenameType { uid, from, .. }) = &step.change
+            && renamed.insert(uid.clone())
+        {
+            names.insert(uid.clone(), from.clone());
+        }
+    }
+    for step in &changes.changes {
+        if let Change::Type(TypeChange::RenameType { uid, to, .. }) = &step.change {
+            names.insert(uid.clone(), to.clone());
+        }
         match &step.change {
             Change::Type(TypeChange::CreateType {
                 uid, definition, ..
@@ -1441,7 +1459,8 @@ pub fn valid_steps(changes: &ChangeSet, pins: &[pbps_model::DeclaredTypePin]) ->
                 // the final pin below still certifies every installed facet.
                 // Standing domain alterations retain their before-anchor checks.
                 if !created_domains.contains(uid)
-                    && let Some(pin) = pins.iter().find(|p| &p.uid == uid && &p.name == name)
+                    && names.get(uid) == Some(name)
+                    && let Some(pin) = pins.iter().find(|p| &p.uid == uid)
                     && let Some(next) = put_back_step(
                         put_back.get(uid).unwrap_or(&pin.definition),
                         &pin.definition,
@@ -2613,6 +2632,60 @@ mod tests {
     /// #2563 slice 3: a check taken off a standing domain around a rebuilt
     /// routine and put back after it replays from the sealed definition and
     /// must end there; it cannot carry any other change to the domain.
+    #[test]
+    fn a_put_back_half_before_the_domains_rename_is_named_as_it_is_there() {
+        use pbps_model::DomainHalf::{Loosen, Tighten};
+        let uid: Uid = "y_000002".parse().unwrap();
+        let old: TypeRef = "app.d".parse().unwrap();
+        let new: TypeRef = "app.e".parse().unwrap();
+        let sealed = code(true, None, &[("c1", "app.ok(VALUE)")]);
+        let off = code(true, None, &[]);
+        let pin = DeclaredTypePin {
+            uid: uid.clone(),
+            name: new.clone(),
+            definition: sealed.clone(),
+            before: Some(DeclaredTypeBefore {
+                name: old.clone(),
+                definition: sealed.clone(),
+            }),
+        };
+        let step = |name: &TypeRef, from: &ManagedType, to: &ManagedType, half| {
+            PlannedChange::new(Change::TypeValue(TypeValueChange::AlterDomain {
+                uid: uid.clone(),
+                name: name.clone(),
+                from: Box::new(from.clone()),
+                to: Box::new(to.clone()),
+                half,
+            }))
+        };
+        let rename = PlannedChange::new(Change::Type(TypeChange::RenameType {
+            uid: uid.clone(),
+            from: old.clone(),
+            to: new.clone(),
+            definition: Box::new(sealed.clone()),
+        }));
+        let valid = |steps: Vec<PlannedChange>| {
+            valid_steps(&ChangeSet { changes: steps }, std::slice::from_ref(&pin))
+        };
+        // Taken off under the old name, renamed, put back under the new one.
+        assert!(valid(vec![
+            step(&old, &sealed, &off, Loosen),
+            rename.clone(),
+            step(&new, &off, &sealed, Tighten),
+        ]));
+        // Negatives: the old name after the rename, the new one before it.
+        assert!(!valid(vec![
+            step(&old, &sealed, &off, Loosen),
+            rename.clone(),
+            step(&old, &off, &sealed, Tighten),
+        ]));
+        assert!(!valid(vec![
+            step(&new, &sealed, &off, Loosen),
+            rename,
+            step(&new, &off, &sealed, Tighten),
+        ]));
+    }
+
     #[test]
     fn a_domain_check_taken_off_and_put_back_replays_from_the_sealed_definition() {
         use pbps_model::DomainHalf::{Loosen, Tighten};

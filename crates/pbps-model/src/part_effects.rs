@@ -333,13 +333,29 @@ Change::Partition(PartitionChange::RebuildPartitionedTable(_)) | Change::Partiti
             Change::TypeValue(TypeValueChange::AlterDomain {
                 name, from, to, half, ..
             }) => {
-                let (gone, effect) = match half {
-                    crate::DomainHalf::Loosen => ((&**from, &**to), Effect::Removed),
-                    crate::DomainHalf::Tighten => ((&**to, &**from), Effect::Created),
+                // The emitter's own delta, keyed, so the effects and the SQL
+                // agree on which check is changed (#3383 review).
+                let Some(delta) = crate::DomainDelta::of(from, to) else {
+                    return Vec::new();
                 };
-                domain_checks(gone.0)
-                    .filter(|(check, text)| !domain_checks(gone.1).any(|kept| kept == (*check, *text)))
-                    .map(|(check, _)| direct(Part::DomainCheck { domain: name, name: check }, effect))
+                let (checks, effect): (Vec<_>, _) = match half {
+                    crate::DomainHalf::Loosen => (delta.drop_checks, Effect::Removed),
+                    crate::DomainHalf::Tighten => (
+                        delta.add_checks.into_iter().map(|(check, _)| check).collect(),
+                        Effect::Created,
+                    ),
+                };
+                checks
+                    .into_iter()
+                    .map(|check| {
+                        direct(
+                            Part::DomainCheck {
+                                domain: name,
+                                name: check.raw(),
+                            },
+                            effect,
+                        )
+                    })
                     .collect()
             }
             Change::Type(TypeChange::DropType { name, definition, .. }) => domain_checks(definition)

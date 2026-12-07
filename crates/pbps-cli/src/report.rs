@@ -1571,9 +1571,34 @@ fn loose_clause(remark: &Remark) -> Option<String> {
 /// whether that is acceptable, so the line names the one way to avoid it
 /// (DEC-2563.11). Skipped, it shows the reason given (DEC-2563.13).
 fn put_back_line(remark: &Remark, change: &Change) -> Option<String> {
-    let Remark::PutBack { root, skipped } = remark else {
+    let Remark::PutBack { roots } = remark else {
         return None;
     };
+    let named = |roots: &mut dyn Iterator<Item = &pbps_model::ModuleId>| {
+        roots
+            .map(|root| format!("`{}`", root.shown()))
+            .collect::<Vec<_>>()
+            .join(" and ")
+    };
+    let missing: Vec<_> = roots
+        .iter()
+        .filter(|(_, skip)| skip.is_none())
+        .map(|(root, _)| root)
+        .collect();
+    if missing.is_empty() {
+        let reasons = roots
+            .iter()
+            .filter_map(|(root, skip)| {
+                skip.as_ref()
+                    .map(|reason| format!("on `{}`: {}", root.shown(), Escaped(reason)))
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Some(format!(
+            "left NOT VALID, as `revalidate: skip` asks {reasons}. New rows are checked; the \
+             rows already there are not"
+        ));
+    }
     // A domain's check is validated against every column of the domain, and
     // the cost estimate holds no row for that scan (#3383 review).
     let scan = if matches!(change, Change::TypeValue(_)) {
@@ -1582,21 +1607,15 @@ fn put_back_line(remark: &Remark, change: &Change) -> Option<String> {
     } else {
         "which holds its lock for the whole scan (see the cost estimate)"
     };
-    Some(match skipped {
-        Some(reason) => format!(
-            "left NOT VALID, as `revalidate: skip` on `{}` asks: {}. New rows are checked; the \
-             rows already there are not",
-            root.shown(),
-            Escaped(reason)
-        ),
-        None => format!(
-            "put back around `{}` and validated against the rows already there inside this \
-             transaction, {scan}. `revalidate: skip` on `{}` would add it NOT VALID instead and \
-             leave `VALIDATE` to you",
-            root.shown(),
-            root.shown()
-        ),
-    })
+    // Name only the routines still without the answer: the check is left
+    // unvalidated when every one it calls has it (#3383 review).
+    Some(format!(
+        "put back around {} and validated against the rows already there inside this \
+         transaction, {scan}. `revalidate: skip` on {} would add it NOT VALID instead and leave \
+         `VALIDATE` to you",
+        named(&mut roots.iter().map(|(root, _)| root)),
+        named(&mut missing.into_iter())
+    ))
 }
 
 /// The line under a step whose resolver rehearsal gave no answer.
