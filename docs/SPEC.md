@@ -1152,9 +1152,11 @@ ordinary dependency weave. A declared domain check that calls a rebuilt routine
 is loosened off before the drop and tightened back after the create, so apply
 vets it and validates it against the rows already there; a table check is put
 back with a plain `ADD`, whose scan and `ACCESS EXCLUSIVE` lock the plan's cost
-estimate states (DEC-2563.11). Both need `--allow constraint`. A routine
-declaration's `revalidate: skip` leaves those checks `NOT VALID` instead, and
-the plan shows its reason beside each (DEC-2563.13). Undeclared routines and routine state the rebuild
+estimate states (DEC-2563.11). Both need `--allow constraint`, and the apply
+stays atomic. Each put-back check's line in the plan names the way to keep its
+lock brief: a routine declaration's `revalidate: skip` leaves those checks
+`NOT VALID` instead, for a person to validate later, and the plan shows its
+reason beside each (DEC-2563.13). Undeclared routines and routine state the rebuild
 cannot restore, including owner and ACL state, still refuse by name; module
 rebuilds require a transaction and refuse staged planning. A policy, generated
 column, materialized view, publication, composite attribute, domain, range or

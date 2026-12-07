@@ -9089,7 +9089,7 @@ fn an_attach_releases_the_tables_keys_where_the_parent_holds_both_kinds_over_the
                         Remark::Loose { by, .. } => {
                             Some(by.iter().map(|n| n.shown().to_string()).collect())
                         }
-                        Remark::NotRehearsed { .. } | Remark::RevalidateSkipped { .. } => None,
+                        Remark::NotRehearsed { .. } | Remark::PutBack { .. } => None,
                     })
                     .expect("a drop says why");
                 Some((name, by))

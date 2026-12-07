@@ -6481,13 +6481,32 @@ definition. A table check is put back with a single `ADD CONSTRAINT … CHECK`;
 the plan's cost estimate already states its `ACCESS EXCLUSIVE` lock and its
 rows read (estimated, or never analysed). Both carry the `constraint` risk.
 
-*Why not `NOT VALID` then `VALIDATE` for a table check.* In one transaction the
-`ADD`'s lock is held to the commit, so splitting buys nothing. The staged form
-the decision on #2563 named has no plan to run in: PostgreSQL module rebuilds
-refuse staged planning (ADR-0009 §3), so no staged plan rebuilds a routine and
-puts a check back. A failure leaves nothing applied; the live test
+The validation holds the check's lock for the whole scan: on a large table,
+reads and writes wait for it. The plan says so beside each put-back check and
+names the one way to keep the lock brief, the routine's `revalidate: skip`
+(DEC-2563.13), after which a person runs `VALIDATE`, which blocks neither.
+Whether a table is large enough for that is the user's call, made in the
+declaration and recorded by git; the default stays atomic. A failure leaves
+nothing applied; the live test
 `a_rebuilt_function_that_rejects_a_stored_row_fails_at_validation_and_rolls_back`
 measures that.
+
+*Why not `NOT VALID` then `VALIDATE` inside the transaction.* The `ADD`'s lock
+is held to the commit, so splitting buys nothing (DEC-1638.1).
+
+*Why not in a staged plan.* PostgreSQL module rebuilds refuse staged planning
+(ADR-0009 §3), so no staged plan rebuilds a routine and puts a check back. The
+staged form proposed on #2563 has no plan to run in.
+
+*Why not validate after the commit.* A transactional apply that commits the
+rebuild and then runs `VALIDATE` on its own would have a third outcome,
+committed but not validated. A user who chose a transactional apply relies on
+all or nothing, and a nonzero exit after a commit reads as a rollback; the
+maintainer judged that unacceptable as a default. The brief lock stays an
+explicit choice.
+
+*Open.* `revalidate: skip` stays in the declaration and applies to every later
+rebuild of the routine, not only the one it was written for (#3382).
 
 <a id="dec-2563-12"></a>
 

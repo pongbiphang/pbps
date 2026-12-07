@@ -1409,11 +1409,11 @@ impl std::fmt::Display for Named {
 }
 
 impl Weave<'_> {
-    /// Marks a check put back around `root` when the routine's declaration
-    /// says `revalidate: skip` (#2563 slice 3): the emitter adds it
-    /// `NOT VALID`, and the plan shows the reason beside it. Only a check
-    /// judges rows; an index or a default put back the same way has nothing
-    /// to revalidate.
+    /// Marks a check put back around `root` (#2563 slice 3) for the plan's
+    /// report, and, when the routine's declaration says `revalidate: skip`,
+    /// has the emitter add it `NOT VALID` (DEC-2563.13). Only a check judges
+    /// rows; an index or a default put back the same way has nothing to
+    /// revalidate.
     fn put_back(&self, added: &mut PlannedChange, holds: &Holds, root: &ModuleId) {
         let check = matches!(
             holds,
@@ -1423,16 +1423,17 @@ impl Weave<'_> {
                     ..
                 }
         );
-        let Some(reason) = self.skips.get(root).filter(|_| check) else {
+        if !check {
             return;
-        };
-        added.strategy.revalidate = pbps_model::Revalidate::Skip;
-        added
-            .remarks
-            .push(pbps_model::adoption::Remark::RevalidateSkipped {
-                root: root.clone(),
-                reason: reason.clone(),
-            });
+        }
+        let skipped = self.skips.get(root).cloned();
+        if skipped.is_some() {
+            added.strategy.revalidate = pbps_model::Revalidate::Skip;
+        }
+        added.remarks.push(pbps_model::adoption::Remark::PutBack {
+            root: root.clone(),
+            skipped,
+        });
     }
 
     /// The dependents of `root`, in the order they are answered: a

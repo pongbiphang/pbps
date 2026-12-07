@@ -258,11 +258,11 @@ pub enum Remark {
         partitions: Vec<TableName>,
         why: Skipped,
     },
-    /// A check put back `NOT VALID` around a routine the plan rebuilds, with
-    /// the reason the routine's `revalidate: skip` gives (#2563 slice 3).
-    RevalidateSkipped {
+    /// A check put back around a routine the plan rebuilds (#2563 slice 3),
+    /// with the reason of the routine's `revalidate: skip` when it has one.
+    PutBack {
         root: crate::ModuleId,
-        reason: String,
+        skipped: Option<String>,
     },
 }
 

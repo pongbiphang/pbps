@@ -187,10 +187,16 @@ fn a_put_back_table_check_states_its_lock_and_its_rows() {
     let analyzed = put_back_cost(true);
     assert_eq!(analyzed["rows"]["status"], "estimated", "{analyzed}");
     assert_eq!(analyzed["rows"]["count"], 2, "{analyzed}");
+    // The human plan names the one way to keep the lock brief (DEC-2563.11).
+    let shown = stdout(&succeeds(d.run(&["plan", "--db", connection])));
+    assert!(
+        shown.contains("`revalidate: skip` on `app.ok(text)` would add it NOT VALID"),
+        "{shown}"
+    );
 }
 
-/// A table check left `NOT VALID` (a staged put-back whose `VALIDATE`
-/// failed, `revalidate: skip`, or a person's own `ADD ... NOT VALID`) is a fact
+/// A table check left `NOT VALID` (by `revalidate: skip`, or a person's own
+/// `ADD ... NOT VALID`) is a fact
 /// about the rows already there. It is carried, as a domain's is (DECISIONS
 /// 251, DEC-1635.8): the check compares equal to its declaration, plans and
 /// verification go on, and each says how to validate it. Before #2563 slice 3
@@ -313,6 +319,12 @@ fn revalidate_skip_puts_both_checks_back_not_valid_with_the_reason() {
             .count(),
         2,
         "the reason beside each check: {}",
+        stdout(&shown)
+    );
+    // Negative: a skipped check is not also offered the skip.
+    assert!(
+        !stdout(&shown).contains("would add it NOT VALID"),
+        "{}",
         stdout(&shown)
     );
     succeeds(approved_apply(&d, c, &plan, &["--allow", "constraint"]));

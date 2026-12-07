@@ -1565,18 +1565,31 @@ fn loose_clause(remark: &Remark) -> Option<String> {
     ))
 }
 
-/// The line under a check put back `NOT VALID` around a routine the plan
-/// rebuilds, with the reason its `revalidate: skip` gives (#2563 slice 3).
+/// The line under a check put back around a routine the plan rebuilds
+/// (#2563 slice 3). Validated in the plan's transaction, the check holds its
+/// lock for the whole scan, and only the person who knows the table can say
+/// whether that is acceptable, so the line names the one way to avoid it
+/// (DEC-2563.11). Skipped, it shows the reason given (DEC-2563.13).
 fn put_back_line(remark: &Remark) -> Option<String> {
-    let Remark::RevalidateSkipped { root, reason } = remark else {
+    let Remark::PutBack { root, skipped } = remark else {
         return None;
     };
-    Some(format!(
-        "left NOT VALID, as `revalidate: skip` on `{}` asks: {}. New rows are checked; the \
-         rows already there are not",
-        root.shown(),
-        Escaped(reason)
-    ))
+    Some(match skipped {
+        Some(reason) => format!(
+            "left NOT VALID, as `revalidate: skip` on `{}` asks: {}. New rows are checked; the \
+             rows already there are not",
+            root.shown(),
+            Escaped(reason)
+        ),
+        None => format!(
+            "put back around `{}` and validated against the rows already there inside this \
+             transaction, which holds its lock for the whole scan (see the cost estimate). \
+             `revalidate: skip` on `{}` would add it NOT VALID instead and leave `VALIDATE` \
+             to you",
+            root.shown(),
+            root.shown()
+        ),
+    })
 }
 
 /// The line under a step whose resolver rehearsal gave no answer.
