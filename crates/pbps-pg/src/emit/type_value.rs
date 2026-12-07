@@ -3,7 +3,7 @@
 // The moved arms use the parent emitter's private helpers, which stay there.
 use super::*;
 
-pub(super) fn emit(pg: &Postgres, type_value: &TypeValueChange) -> Sql {
+pub(super) fn emit(pg: &Postgres, type_value: &TypeValueChange, strategy: Strategy) -> Sql {
     match type_value {
         TypeValueChange::AddEnumValue {
             uid,
@@ -48,7 +48,7 @@ pub(super) fn emit(pg: &Postgres, type_value: &TypeValueChange) -> Sql {
             from,
             to,
             half,
-        } => alter_domain(pg, uid, name, (from, to), *half),
+        } => alter_domain(pg, uid, name, (from, to), *half, strategy.revalidate),
         TypeValueChange::RenameEnumValue {
             uid,
             name,

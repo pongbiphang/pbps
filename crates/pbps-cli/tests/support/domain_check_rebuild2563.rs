@@ -188,3 +188,136 @@ fn a_put_back_table_check_states_its_lock_and_its_rows() {
     assert_eq!(analyzed["rows"]["status"], "estimated", "{analyzed}");
     assert_eq!(analyzed["rows"]["count"], 2, "{analyzed}");
 }
+
+/// A table check left `NOT VALID` (a staged put-back whose `VALIDATE`
+/// failed, `revalidate: skip`, or a person's own `ADD ... NOT VALID`) is a fact
+/// about the rows already there. It is carried, as a domain's is (DECISIONS
+/// 251, DEC-1635.8): the check compares equal to its declaration, plans and
+/// verification go on, and each says how to validate it. Before #2563 slice 3
+/// it was refused as unrepresentable, which left the project with no plan.
+#[test]
+#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB"]
+fn a_not_valid_table_check_is_carried_with_its_remedy() {
+    let name = "table-check-not-valid";
+    let own = OwnDatabase::new(&server(), name);
+    let c = own.connection();
+    on_server(
+        c,
+        "CREATE SCHEMA app; \
+         CREATE TABLE app.t (id integer PRIMARY KEY, v text CONSTRAINT v_ok CHECK (length(v) > 0)); \
+         INSERT INTO app.t VALUES (1, 'abc')",
+    );
+    let d = Demo::new(name);
+    succeeds(d.run(&["pull", "--db", c]));
+    d.commit();
+    succeeds(d.run(&["baseline", "--db", c, "--reason", "adopt"]));
+    let remedy = r#"ALTER TABLE "app"."t" VALIDATE CONSTRAINT "v_ok";"#;
+    // Negative: a validated check says nothing of validation.
+    let validated = succeeds(d.run(&["plan", "--db", c]));
+    assert!(
+        !stderr(&validated).contains("NOT VALID"),
+        "{}",
+        stderr(&validated)
+    );
+    on_server(
+        c,
+        "ALTER TABLE app.t DROP CONSTRAINT v_ok; \
+         ALTER TABLE app.t ADD CONSTRAINT v_ok CHECK (length(v) > 0) NOT VALID",
+    );
+    let plan = succeeds(d.run(&["plan", "--db", c]));
+    assert!(stdout(&plan).contains("No changes"), "{}", stdout(&plan));
+    assert!(stderr(&plan).contains(remedy), "{}", stderr(&plan));
+    let verify = succeeds(d.run(&["verify", "--db", c]));
+    assert!(stdout(&verify).contains("No drift"), "{}", stdout(&verify));
+    assert!(stderr(&verify).contains(remedy), "{}", stderr(&verify));
+    // Running the remedy ends the warning.
+    on_server(c, remedy);
+    let after = succeeds(d.run(&["plan", "--db", c]));
+    assert!(!stderr(&after).contains("NOT VALID"), "{}", stderr(&after));
+}
+
+/// A table check and a domain check that both call `app.ok(text)`, adopted,
+/// with two rows the current rule accepts.
+fn adopted_checks(name: &str) -> (OwnDatabase, Demo) {
+    let own = OwnDatabase::new(&server(), name);
+    on_server(
+        own.connection(),
+        "CREATE SCHEMA app; \
+         CREATE FUNCTION app.ok(t text) RETURNS boolean LANGUAGE sql IMMUTABLE \
+           SET search_path = pg_catalog AS $$ SELECT length(t) > 0 $$; \
+         CREATE DOMAIN app.label AS text CONSTRAINT label_check CHECK (app.ok(VALUE)); \
+         CREATE TABLE app.t (id integer PRIMARY KEY, \
+           v text CONSTRAINT v_ok CHECK (app.ok(v)), w app.label); \
+         INSERT INTO app.t VALUES (1, 'abc', 'abc'), (2, 'hello', 'hello')",
+    );
+    let d = Demo::new(name);
+    succeeds(d.run(&["pull", "--db", own.connection()]));
+    d.commit();
+    succeeds(d.run(&["baseline", "--db", own.connection(), "--reason", "adopt"]));
+    (own, d)
+}
+
+fn validated(connection: &str, check: &str) -> i64 {
+    scalar(
+        connection,
+        &format!(
+            "SELECT count(*) FROM pg_catalog.pg_constraint \
+              WHERE conname = '{check}' AND convalidated"
+        ),
+    )
+}
+
+/// `revalidate: skip` with a reason on the routine: both checks are put back
+/// `NOT VALID`, so a new rule that rejects stored rows still applies, and the
+/// plan shows the reason beside each check. New rows are checked.
+#[test]
+#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB"]
+fn revalidate_skip_puts_both_checks_back_not_valid_with_the_reason() {
+    let (own, d) = adopted_checks("put-back-skip");
+    let c = own.connection();
+    change_rule(&d, "length(t) > 3");
+    let function = d.dir.join("schema/app.ok%28text%29.function.yml");
+    let text = std::fs::read_to_string(&function).unwrap();
+    std::fs::write(
+        &function,
+        text.replacen(
+            "\ndefinition:",
+            "\nrevalidate:\n  skip: old labels are grandfathered\ndefinition:",
+            1,
+        ),
+    )
+    .unwrap();
+    succeeds(d.run(&["fmt"]));
+    assert!(
+        std::fs::read_to_string(&function)
+            .unwrap()
+            .contains("skip: old labels are grandfathered"),
+        "fmt keeps the answer"
+    );
+    let (plan, script) = connected_plan(&d, c);
+    // The table's check and the domain's, each added `NOT VALID`.
+    assert!(
+        script.contains(r#"ADD CONSTRAINT "v_ok" CHECK"#),
+        "{script}"
+    );
+    assert!(
+        script.contains(r#"ADD CONSTRAINT "label_check" CHECK"#),
+        "{script}"
+    );
+    assert_eq!(script.matches(") NOT VALID;").count(), 2, "{script}");
+    assert!(!script.contains("VALIDATE CONSTRAINT"), "{script}");
+    let shown = succeeds(d.run(&["plan", "--db", c]));
+    assert_eq!(
+        stdout(&shown)
+            .matches("old labels are grandfathered")
+            .count(),
+        2,
+        "the reason beside each check: {}",
+        stdout(&shown)
+    );
+    succeeds(approved_apply(&d, c, &plan, &["--allow", "constraint"]));
+    assert_eq!(validated(c, "v_ok"), 0);
+    assert_eq!(validated(c, "label_check"), 0);
+    let next = succeeds(d.run(&["plan", "--db", c]));
+    assert!(stdout(&next).contains("No changes"), "{}", stdout(&next));
+}

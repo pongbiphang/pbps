@@ -363,6 +363,7 @@ async fn true_refusals_render_every_pending_declaration_on_both_majors() {
                                 ),
                             ),
                             false,
+                            None,
                         )
                     }
                     Change::Table(TableChange::CreateTable { name, table, .. }) => {

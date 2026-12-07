@@ -570,9 +570,13 @@ async fn new_table_online_indexes_are_transactional(target: &mut Conn) {
     desired.tables.insert(name.clone(), table);
     let after_ids = ids(&desired, &before_ids);
     let mut hints = Hints::default();
-    hints
-        .strategies
-        .insert(name, pbps_model::Strategy { online: true });
+    hints.strategies.insert(
+        name,
+        pbps_model::Strategy {
+            online: true,
+            ..Default::default()
+        },
+    );
     let before = pbps_diff::Side {
         schema: &empty,
         ids: &before_ids,

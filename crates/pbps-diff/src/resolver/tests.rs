@@ -596,9 +596,13 @@ fn independent_table_changes_can_cross_the_old_name_order_without_a_false_cycle(
         ids: &wanted_ids,
     };
     let mut hints = Hints::default();
-    hints
-        .strategies
-        .insert(column.table.clone(), Strategy { online: true });
+    hints.strategies.insert(
+        column.table.clone(),
+        Strategy {
+            online: true,
+            ..Default::default()
+        },
+    );
     let mut observations = vec![
         observation(
             Surface::Default(column.clone()),
@@ -631,7 +635,13 @@ fn independent_table_changes_can_cross_the_old_name_order_without_a_false_cycle(
         &|c| matches!(c, Change::Column(ColumnChange::AddColumn { table, name, .. }) if table == &column.table && name == &column.name),
     );
     assert!(input_at < routine_at && routine_at < default_at);
-    assert_eq!(steps[default_at].strategy, Strategy { online: true });
+    assert_eq!(
+        steps[default_at].strategy,
+        Strategy {
+            online: true,
+            ..Default::default()
+        }
+    );
     assert!(
         matches!(&steps[default_at].change, Change::Column(ColumnChange::AddColumn { column, .. }) if column.value_source == pbps_model::ValueSource::Default("app.f()".into()))
     );
@@ -1267,7 +1277,13 @@ fn new_table_indexes_are_offline_while_existing_table_indexes_keep_the_requested
                         filegroup: None,
                     },
                 );
-                hints.strategies.insert(name.clone(), Strategy { online });
+                hints.strategies.insert(
+                    name.clone(),
+                    Strategy {
+                        online,
+                        ..Strategy::default()
+                    },
+                );
             }
             let after_ids = ids(&desired, &before_ids);
             let ordered = plan(

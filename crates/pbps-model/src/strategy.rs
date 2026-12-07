@@ -44,6 +44,35 @@ pub struct Strategy {
     /// edition (ADR-0003 decision 3).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub online: bool,
+
+    /// Whether a check the plan puts back around a routine it rebuilds is
+    /// checked against the rows already there (#2563 slice 3). Set by the plan
+    /// on the check it adds back, from the routine's `revalidate: skip`; never
+    /// declared on a table, whose `strategy:` block has its own shape
+    /// (`StrategyDto`).
+    #[serde(default, skip_serializing_if = "Revalidate::is_rows")]
+    pub revalidate: Revalidate,
+}
+
+/// See [`Strategy::revalidate`].
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Revalidate {
+    /// The check is validated against the rows already there, as any is.
+    #[default]
+    Rows,
+    /// The check is added `NOT VALID`, as the rebuilt routine's
+    /// `revalidate: skip` asks: new rows are checked, the rows already there
+    /// are not.
+    Skip,
+}
+
+impl Revalidate {
+    pub fn is_rows(&self) -> bool {
+        *self == Revalidate::Rows
+    }
 }
 
 impl Strategy {
@@ -68,14 +97,24 @@ mod tests {
     #[test]
     fn the_default_strategy_is_recognisable_as_such() {
         assert!(Strategy::default().is_default());
-        assert!(!Strategy { online: true }.is_default());
+        assert!(
+            !Strategy {
+                online: true,
+                ..Default::default()
+            }
+            .is_default()
+        );
     }
 
     #[test]
     fn a_default_strategy_serializes_to_nothing() {
         assert_eq!(serde_json::to_string(&Strategy::default()).unwrap(), "{}");
         assert_eq!(
-            serde_json::to_string(&Strategy { online: true }).unwrap(),
+            serde_json::to_string(&Strategy {
+                online: true,
+                ..Default::default()
+            })
+            .unwrap(),
             r#"{"online":true}"#
         );
     }

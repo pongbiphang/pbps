@@ -150,6 +150,11 @@ pub struct Annotations {
     pub declared: ObjectDeps,
     /// What the state recorded when the baseline was last written.
     pub recorded: ObjectDeps,
+    /// The reason each module declaration that says `revalidate: skip` gives
+    /// (#2563 slice 3): the checks put back around its rebuild stay
+    /// `NOT VALID`. Declared, never recorded: it says how the next plan puts
+    /// a check back, not what the database holds.
+    pub revalidate_skips: BTreeMap<crate::ModuleId, String>,
 }
 
 impl Annotations {
@@ -186,9 +191,12 @@ impl Annotations {
                 None => declared.0.push((owner.clone(), targets.clone())),
             }
         }
+        // The base is what the database holds; how the next plan puts a
+        // check back is the declarations' alone.
         Self {
             declared,
             recorded: self.recorded.clone(),
+            revalidate_skips: BTreeMap::new(),
         }
     }
 

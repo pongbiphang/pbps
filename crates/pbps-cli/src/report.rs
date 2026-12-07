@@ -1491,7 +1491,12 @@ fn changes_with_remedy(cs: &ChangeSet, remedy: Option<&str>) -> String {
         // (DEC-1671.3).
         let loose: String = p.remarks.iter().filter_map(loose_clause).collect();
         out.push_str(&format!("    {}{loose}{}\n", describe(&p.change), risks));
-        for line in p.remarks.iter().filter_map(unrehearsed_line) {
+        for line in p
+            .remarks
+            .iter()
+            .filter_map(unrehearsed_line)
+            .chain(p.remarks.iter().filter_map(put_back_line))
+        {
             out.push_str(&format!("      {line}\n"));
         }
         if let Some(guard) = &p.drop_guard {
@@ -1557,6 +1562,20 @@ fn loose_clause(remark: &Remark) -> Option<String> {
         } else {
             ""
         },
+    ))
+}
+
+/// The line under a check put back `NOT VALID` around a routine the plan
+/// rebuilds, with the reason its `revalidate: skip` gives (#2563 slice 3).
+fn put_back_line(remark: &Remark) -> Option<String> {
+    let Remark::RevalidateSkipped { root, reason } = remark else {
+        return None;
+    };
+    Some(format!(
+        "left NOT VALID, as `revalidate: skip` on `{}` asks: {}. New rows are checked; the \
+         rows already there are not",
+        root.shown(),
+        Escaped(reason)
     ))
 }
 

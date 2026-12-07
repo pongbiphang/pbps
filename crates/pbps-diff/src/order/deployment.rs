@@ -1209,6 +1209,7 @@ pub fn weave(
     declared: &Schema,
     sources: Sources<'_>,
     dialect: &dyn Dialect,
+    skips: &BTreeMap<ModuleId, String>,
 ) -> Result<usize, String> {
     let roots = dropped_modules(cs);
     let mut refused: Vec<String> = Vec::new();
@@ -1304,6 +1305,7 @@ pub fn weave(
         dialect,
         partitions,
         parents: cs.boundaries.parents(),
+        skips,
     };
     let given = crate::order::take(cs);
 
@@ -1337,6 +1339,8 @@ fn module_order(
         dialect,
         partitions: standing_partitions(declared, cs),
         parents: cs.boundaries.parents(),
+        // Orders only; it adds no check to put back.
+        skips: &BTreeMap::new(),
     }
     .order(&cs.changes)
 }
@@ -1354,6 +1358,9 @@ struct Weave<'a> {
     dialect: &'a dyn Dialect,
     parents: BTreeSet<pbps_model::Uid>,
     partitions: Partitions,
+    /// The `revalidate: skip` reason of each declared module that has one
+    /// (#2563 slice 3).
+    skips: &'a BTreeMap<ModuleId, String>,
 }
 
 /// What a dependent of a dropped module still needs.
@@ -1402,6 +1409,32 @@ impl std::fmt::Display for Named {
 }
 
 impl Weave<'_> {
+    /// Marks a check put back around `root` when the routine's declaration
+    /// says `revalidate: skip` (#2563 slice 3): the emitter adds it
+    /// `NOT VALID`, and the plan shows the reason beside it. Only a check
+    /// judges rows; an index or a default put back the same way has nothing
+    /// to revalidate.
+    fn put_back(&self, added: &mut PlannedChange, holds: &Holds, root: &ModuleId) {
+        let check = matches!(
+            holds,
+            Holds::DomainCheck { .. }
+                | Holds::TablePart {
+                    part: Part::Check(_),
+                    ..
+                }
+        );
+        let Some(reason) = self.skips.get(root).filter(|_| check) else {
+            return;
+        };
+        added.strategy.revalidate = pbps_model::Revalidate::Skip;
+        added
+            .remarks
+            .push(pbps_model::adoption::Remark::RevalidateSkipped {
+                root: root.clone(),
+                reason: reason.clone(),
+            });
+    }
+
     /// The dependents of `root`, in the order they are answered: a
     /// partitioned parent's index last, so that it is restored first. Each
     /// restoration is placed right after the module's create, ahead of the
@@ -1710,6 +1743,7 @@ impl Expansion for Weave<'_> {
                         )?;
                         let mut added = planned(change, dialect);
                         respell(&mut added, &here, dialect);
+                        self.put_back(&mut added, &kept.holds, root);
                         Ok(Rewrite::Add {
                             added: vec![Added::Restoration(Addition {
                                 of: after,

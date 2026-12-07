@@ -3,7 +3,12 @@
 // The moved arms use the parent emitter's private helpers, which stay there.
 use super::*;
 
-pub(super) fn emit(pg: &Postgres, change: &Change, constraint: &ConstraintChange) -> Sql {
+pub(super) fn emit(
+    pg: &Postgres,
+    change: &Change,
+    constraint: &ConstraintChange,
+    strategy: Strategy,
+) -> Sql {
     match constraint {
         ConstraintChange::SetPrimaryKey {
             table,
@@ -72,10 +77,16 @@ pub(super) fn emit(pg: &Postgres, change: &Change, constraint: &ConstraintChange
             pg,
             table,
             format!(
-                "ALTER TABLE {} ADD CONSTRAINT {} CHECK ({});",
+                "ALTER TABLE {} ADD CONSTRAINT {} CHECK ({}){};",
                 qualified(table)?,
                 quote(name.raw())?,
-                verbatim(&constraint.expression)
+                verbatim(&constraint.expression),
+                // `revalidate: skip` on the rebuilt routine (#2563 slice 3).
+                if strategy.revalidate == pbps_model::Revalidate::Skip {
+                    " NOT VALID"
+                } else {
+                    ""
+                }
             ),
         ),
         ConstraintChange::SetExclusion {

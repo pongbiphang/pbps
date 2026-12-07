@@ -253,6 +253,7 @@ fn missing_source_and_unaccounted_descriptions_are_shown_once() {
         dialect: &pbps_dialect::MinimalDialect,
         partitions: Partitions::default(),
         parents: BTreeSet::new(),
+        skips: &BTreeMap::new(),
     };
     let named = Named {
         need: Need::Removed {

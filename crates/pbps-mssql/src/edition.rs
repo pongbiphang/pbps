@@ -216,7 +216,10 @@ mod tests {
     }
 
     fn online(c: pbps_model::PlannedChange) -> pbps_model::PlannedChange {
-        c.with_strategy(pbps_model::Strategy { online: true })
+        c.with_strategy(pbps_model::Strategy {
+            online: true,
+            ..Default::default()
+        })
     }
 
     #[test]

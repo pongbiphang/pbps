@@ -433,8 +433,15 @@ fn scheduled<S: crate::order::RouteState<D>, D: Dialect + ?Sized>(
         let decisions = take_public_execution(&mut cs);
         match facts.module_dependents {
             Some(found) => {
-                added += weave(&mut cs, found, declared.schema, declared.sources, dialect)
-                    .map_err(Refusal::module_passes)?;
+                added += weave(
+                    &mut cs,
+                    found,
+                    declared.schema,
+                    declared.sources,
+                    dialect,
+                    &declared.annotations.revalidate_skips,
+                )
+                .map_err(Refusal::module_passes)?;
             }
             // Nothing to weave without a module drop; with one, its
             // dependents are the catalog's to name.
@@ -567,8 +574,15 @@ fn scheduled<S: crate::order::RouteState<D>, D: Dialect + ?Sized>(
         if let Some(found) = facts.module_dependents {
             // Explicit SQL Server routine drops and SQLite view edits/drops
             // weave their catalog dependents through the shared pass.
-            added += weave(&mut cs, found, declared.schema, declared.sources, dialect)
-                .map_err(|why| Refusal::module_passes_for(dialect, why))?;
+            added += weave(
+                &mut cs,
+                found,
+                declared.schema,
+                declared.sources,
+                dialect,
+                &declared.annotations.revalidate_skips,
+            )
+            .map_err(|why| Refusal::module_passes_for(dialect, why))?;
             // Normalization invalidates positional proof. Restore the weave's
             // edges together with the requirements of its restored holders:
             // moving a DEFAULT without its consumers can silently write NULL.

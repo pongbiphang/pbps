@@ -4540,6 +4540,7 @@ fn weave(
             after: sources.after,
         },
         dialect,
+        &Default::default(),
     );
     assert_eq!(actual, old, "relocated weave refusal/count");
     if actual.is_ok() {

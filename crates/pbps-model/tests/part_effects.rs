@@ -290,12 +290,12 @@ fn domain_changes_state_the_checks_they_remove_and_create() {
             .part_effects()
             .into_iter()
             .filter(|e| e.effect == effect && e.origin == Origin::Direct)
-            .map(|e| match e.part {
-                Part::DomainCheck { domain: d, name } => {
-                    assert_eq!(d, &domain);
-                    name.to_owned()
-                }
-                other => panic!("{other:?}"),
+            .map(|e| {
+                let Part::DomainCheck { domain: d, name } = e.part else {
+                    panic!("{:?}", e.part);
+                };
+                assert_eq!(d, &domain);
+                name.to_owned()
             })
             .collect()
     };

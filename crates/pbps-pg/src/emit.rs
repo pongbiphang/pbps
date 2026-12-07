@@ -3969,6 +3969,7 @@ fn alter_domain(
     name: &pbps_model::TypeRef,
     (from, to): (&pbps_model::ManagedType, &pbps_model::ManagedType),
     half: pbps_model::DomainHalf,
+    revalidate: pbps_model::Revalidate,
 ) -> Sql {
     let Some(delta) = pbps_model::DomainDelta::of(from, to) else {
         return Err(invalid(format!(
@@ -4007,10 +4008,14 @@ fn alter_domain(
                     quote(check.raw())?,
                     verbatim(text)
                 )));
-                validate.push(alter(format!(
-                    "VALIDATE CONSTRAINT {}",
-                    quote(check.raw())?
-                )));
+                // `revalidate: skip` on the rebuilt routine leaves a check
+                // put back around it unvalidated (#2563 slice 3).
+                if revalidate == pbps_model::Revalidate::Rows {
+                    validate.push(alter(format!(
+                        "VALIDATE CONSTRAINT {}",
+                        quote(check.raw())?
+                    )));
+                }
             }
             to.clone()
         }
@@ -4087,13 +4092,13 @@ fn emit_statements(
         Change::TableProperty(table_property) => table_property::emit(pg, table_property),
         Change::Partition(partition) => partition::emit(pg, change, partition),
         Change::Column(column) => column::emit(pg, change, column),
-        Change::Constraint(constraint) => constraint::emit(pg, change, constraint),
+        Change::Constraint(constraint) => constraint::emit(pg, change, constraint, strategy),
         Change::Index(index) => index::emit(pg, change, index, strategy),
         Change::Policy(policy) => policy::emit(pg, policy),
         Change::Row(row) => row::emit(pg, row, row_defaults),
         Change::Module(module) => module::emit(pg, module),
         Change::Permission(permission) => permission::emit(pg, permission),
-        Change::TypeValue(type_value) => type_value::emit(pg, type_value),
+        Change::TypeValue(type_value) => type_value::emit(pg, type_value, strategy),
         Change::Role(role) => role::emit(role),
         Change::Type(r#type) => r#type::emit(pg, r#type),
         Change::Search(search) => search::emit(search),
@@ -10233,13 +10238,25 @@ mod tests {
             sql.contains("(lower(email) -- why\n) DESC, \"id\" ASC)"),
             "{sql}"
         );
-        assert!(!built_concurrently(&index, Strategy { online: true }));
+        assert!(!built_concurrently(
+            &index,
+            Strategy {
+                online: true,
+                ..Default::default()
+            }
+        ));
         // Negative: the same index over columns alone is built concurrently.
         let plain = Index {
             columns: vec![IndexColumn::column("id")],
             ..index
         };
-        assert!(built_concurrently(&plain, Strategy { online: true }));
+        assert!(built_concurrently(
+            &plain,
+            Strategy {
+                online: true,
+                ..Default::default()
+            }
+        ));
     }
 
     /// A generated column is created `STORED`, always spelled, since no kind
@@ -10760,7 +10777,13 @@ mod tests {
             "{offline}"
         );
         let online = Postgres::new()
-            .fixture_emit(&change, Strategy { online: true })
+            .fixture_emit(
+                &change,
+                Strategy {
+                    online: true,
+                    ..Default::default()
+                },
+            )
             .expect("emit")
             .remove(0);
         assert_eq!(

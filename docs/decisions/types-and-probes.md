@@ -6465,3 +6465,60 @@ the engine's names for every relocatable package the images ship.
 A change pin and a drop pin each seal one new field, the package's routine OIDs.
 The plan format number does not move before the first release (DEC-2412.2); the
 format fingerprint tells an earlier build's plan apart.
+
+<a id="dec-2563-11"></a>
+
+**DEC-2563.11. A check that calls a routine the plan rebuilds is put back and validated in the same transaction (PostgreSQL).**
+
+#2563 slice 3. A table or domain check calling a declared routine that a plan
+drops and recreates used to refuse the plan (a domain check) or be put back by
+the weave without saying what that costs (a table check). A domain check is now
+a dependent the weave holds by name (`Holds::DomainCheck`): it is loosened off
+by an `AlterDomain` before the drop and tightened back after the create, so the
+existing vet-then-validate of DEC-1635.8 checks the stored rows against the new
+routine. The saved plan's step check replays the pair from the pinned sealed
+definition. A table check is put back with a single `ADD CONSTRAINT … CHECK`;
+the plan's cost estimate already states its `ACCESS EXCLUSIVE` lock and its
+rows read (estimated, or never analysed). Both carry the `constraint` risk.
+
+*Why not `NOT VALID` then `VALIDATE` for a table check.* In one transaction the
+`ADD`'s lock is held to the commit, so splitting buys nothing. The staged form
+the decision on #2563 named has no plan to run in: PostgreSQL module rebuilds
+refuse staged planning (ADR-0009 §3), so no staged plan rebuilds a routine and
+puts a check back. A failure leaves nothing applied; the live test
+`a_rebuilt_function_that_rejects_a_stored_row_fails_at_validation_and_rolls_back`
+measures that.
+
+<a id="dec-2563-12"></a>
+
+**DEC-2563.12. A standing `NOT VALID` table check is carried with its remedy (PostgreSQL).**
+
+It used to be an unrepresentable fact: `plan --db` refused the whole managed
+set and `verify` reported drift. A check holds for every new row whether or not
+it is validated, so the model's expression is still true of the table; what
+`NOT VALID` adds is a fact about the rows already there, which DECISIONS 251
+carries. It is now read as its expression, equal to its declaration, with a
+warning that names `ALTER TABLE … VALIDATE CONSTRAINT` as the remedy, as
+DEC-1635.8 does for a domain check. `NOT VALID` foreign keys stay refused.
+
+*Why not refuse.* `revalidate: skip` (DEC-2563.13) leaves exactly this state on
+purpose, and refusing it would make the next plan unusable.
+
+<a id="dec-2563-13"></a>
+
+**DEC-2563.13. `revalidate: skip` with a reason leaves a put-back check `NOT VALID`.**
+
+A routine declaration may say `revalidate: {skip: <reason>}`. The checks the
+plan puts back around that routine's rebuild are added `NOT VALID` (a table
+check) or tightened without a `VALIDATE` (a domain check); they read no rows,
+and the cost estimate says so. The plan prints the reason beside each check.
+The reason is required and non-empty; the key is refused on a view or a
+trigger; `fmt` writes it back. It is an annotation, held beside the module and
+not in it, so the module still equals the catalog's. The saved plan seals it
+as `strategy.revalidate: skip` on the change, which is what apply emits from;
+the reason is a report remark and, like every remark, is not sealed. The plan
+format number does not move before the first release (DEC-2412.2), and
+the format fingerprint tells an earlier build's plan apart.
+
+*Why not a plan flag.* The answer belongs to the routine and stays true across
+plans, like `public_execute:`; git records who gave it.

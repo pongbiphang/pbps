@@ -1333,9 +1333,6 @@ pub(crate) fn unsafe_uses(
     errors
 }
 
-/// Replay label payloads against approved before-definitions. A saved artifact
-/// cannot substitute a final definition for an intermediate check.
-#[allow(clippy::wildcard_enum_match_arm)]
 /// One step of taking a declared domain's checks off and putting them back
 /// (#2563 slice 3), or `None` when the step is not one. It starts where the
 /// last such step left the domain (at first its sealed final definition), and
@@ -1395,6 +1392,9 @@ fn put_back_step(
     shape.then(|| to.clone())
 }
 
+/// Replay label payloads against approved before-definitions. A saved artifact
+/// cannot substitute a final definition for an intermediate check.
+#[allow(clippy::wildcard_enum_match_arm)]
 pub fn valid_steps(changes: &ChangeSet, pins: &[pbps_model::DeclaredTypePin]) -> bool {
     let mut definitions: BTreeMap<_, _> = pins
         .iter()

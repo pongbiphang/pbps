@@ -382,7 +382,10 @@ mod tests {
             name: TableName::new("main", "t"),
             detach_from: None,
         }));
-        online_change.strategy = Strategy { online: true };
+        online_change.strategy = Strategy {
+            online: true,
+            ..Default::default()
+        };
         let online_plan = saved(vec![online_change], IdsFile::default());
         let refused = now(dialect.preflight_limits(&mut conn, &online_plan)).unwrap_err();
         let msg = refused.to_string();

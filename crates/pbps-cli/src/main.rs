@@ -4805,6 +4805,7 @@ fn cmd_fmt(
                     &m.module,
                     &pbps_load::SpelledDeps::new(&registry, &m.depends_on.deps),
                     m.public_execute,
+                    m.revalidate_skip.as_deref(),
                 ),
                 Vec::new(),
             ),

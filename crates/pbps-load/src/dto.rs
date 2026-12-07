@@ -511,6 +511,24 @@ pub struct ModuleDto {
     #[serde(default)]
     #[schemars(with = "Option<bool>")]
     pub public_execute: Option<Spanned<bool>>,
+
+    /// `revalidate: {skip: <reason>}` on a routine: the checks put back around
+    /// its rebuild stay `NOT VALID` rather than being checked against the rows
+    /// already there (#2563 slice 3). The reason is required and the plan
+    /// shows it beside each check. Persistent, like `public_execute:`, and
+    /// preserved by `fmt`.
+    #[serde(default)]
+    pub revalidate: Option<RevalidateDto>,
+}
+
+/// `revalidate:` on a routine (#2563 slice 3). One key for now, so that a
+/// later way to revalidate has somewhere to go.
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RevalidateDto {
+    /// Why the rows already there need not be checked again.
+    #[schemars(with = "String")]
+    pub skip: Spanned<String>,
 }
 
 /// `system_time:` on a SQL Server table (#1176).

@@ -10077,7 +10077,10 @@ async fn an_online_index_is_built_concurrently_and_says_it_leaves_the_transactio
         ..plain.clone()
     };
 
-    let online = Strategy { online: true };
+    let online = Strategy {
+        online: true,
+        ..Default::default()
+    };
     let add = |name: &str, index: &Index| {
         pbps_model::Change::Index(pbps_model::IndexChange::AddIndex {
             table: table.clone(),
@@ -36469,7 +36472,10 @@ async fn concurrent_build_recovery_preserves_existing_objects_and_quotes_its_own
                     clustered: false,
                     rehearsal: None,
                 }),
-                Strategy { online },
+                Strategy {
+                    online,
+                    ..Strategy::default()
+                },
             )
             .unwrap()
             .remove(0)

@@ -464,7 +464,10 @@ mod tests {
             uid: "r_bbbbbb".parse().unwrap(),
             name: "x".into(),
         }));
-        online.strategy = Strategy { online: true };
+        online.strategy = Strategy {
+            online: true,
+            ..Default::default()
+        };
         let ops = Operations::of_plan(
             &[
                 PlannedChange::new(Change::Table(TableChange::RenameTable {
