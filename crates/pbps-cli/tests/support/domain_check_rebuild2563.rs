@@ -69,6 +69,14 @@ fn a_domain_check_calling_a_rebuilt_function_is_put_back_and_validated() {
         script[put_back..validated].contains("NOT VALID"),
         "the check is added unvalidated, then validated: {script}"
     );
+    // The cost estimate holds no row for a domain's scan, so the plan's line
+    // says so rather than pointing at it (#3383 review).
+    let shown = stdout(&succeeds(d.run(&["plan", "--db", connection])));
+    assert!(
+        shown.contains("that scan is not in the cost estimate"),
+        "{shown}"
+    );
+    assert!(!shown.contains("(see the cost estimate)"), "{shown}");
     // Putting the check back validates stored rows against the new routine,
     // a constraint risk the plan states and the gate holds until approved.
     let unapproved = approved_apply(&d, connection, &plan, &[]);
@@ -240,6 +248,30 @@ fn a_not_valid_table_check_is_carried_with_its_remedy() {
     on_server(c, remedy);
     let after = succeeds(d.run(&["plan", "--db", c]));
     assert!(!stderr(&after).contains("NOT VALID"), "{}", stderr(&after));
+}
+
+/// The remedy is SQL for a person to copy, but it is still printed text: a
+/// check whose name holds a line break must not break the warning's line
+/// (#3383 review). The quoted name is escaped like any name in a message.
+#[test]
+#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB"]
+fn a_not_valid_check_with_a_line_break_in_its_name_is_shown_inertly() {
+    let own = OwnDatabase::new(&server(), "not-valid-line-break");
+    let c = own.connection();
+    on_server(
+        c,
+        "CREATE SCHEMA app; \
+         CREATE TABLE app.t (id integer PRIMARY KEY, v text); \
+         ALTER TABLE app.t ADD CONSTRAINT \"v\nfake: line\" CHECK (length(v) > 0) NOT VALID",
+    );
+    let d = Demo::new("not-valid-line-break");
+    let pulled = succeeds(d.run(&["pull", "--db", c]));
+    let err = stderr(&pulled);
+    assert!(
+        err.contains(r#"VALIDATE CONSTRAINT "v\nfake: line";"#),
+        "{err}"
+    );
+    assert!(!err.lines().any(|l| l.starts_with("fake: line")), "{err}");
 }
 
 /// A table check and a domain check that both call `app.ok(text)`, adopted,
