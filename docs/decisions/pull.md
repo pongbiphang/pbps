@@ -2050,7 +2050,8 @@ comment on PostgreSQL.** DEC-2729.1's rules apply: managed only where declared,
   the plan's base before a transactional apply, the checkpoint's map
   (DEC-3377.1) at a checkpoint, and the final ones at a staged close; a
   `--resume` holds a fresh read to the persisted checkpoint under that map,
-  comments included, before it takes it as the earlier read. What the plan makes
+  comments included and exactly (no statement ran between, so not even the text
+  the plan is still to write is taken), before it takes it as the earlier read. What the plan makes
   anew (a created type, a rebuilt domain and its checks, a check a step adds) is
   no object of a read taken before the statement that makes it, so it has no
   predecessor to be compared with; it is held to what the plan leaves. That

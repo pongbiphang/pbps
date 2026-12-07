@@ -20,7 +20,7 @@ pub(in crate::deploy) struct Read<'a> {
     plan: Plan<'a>,
     mode: Mode,
     /// What the checkpoint's own statement did to the types.
-    step: Option<&'a Step>,
+    step: Option<&'a Step<'a>>,
     retained: Option<&'a dyn pbps_dialect::RetainedComparison>,
     defaults: Cow<'a, BTreeMap<Uid, ManagedType>>,
 }
@@ -44,7 +44,7 @@ impl<'a> Read<'a> {
     }
 
     fn staged(
-        (plan, step): (Plan<'a>, Option<&'a Step>),
+        (plan, step): (Plan<'a>, Option<&'a Step<'a>>),
         read: StagedRead,
         defaults: Cow<'a, BTreeMap<Uid, ManagedType>>,
     ) -> Self {
@@ -99,8 +99,7 @@ impl<'a> Read<'a> {
 
     /// Where each type stood at the earlier checkpoint and stands at this one (DEC-3377.1).
     pub(in crate::deploy) fn type_addresses(&self) -> Option<(&Types, &Types)> {
-        self.step
-            .map(|s| (s.then.as_ref().unwrap_or(&s.now), &s.now))
+        self.step.map(|s| (s.then.as_ref().unwrap_or(s.now), s.now))
     }
 
     pub(in crate::deploy) fn parts(&self) -> (Plan<'a>, Settled) {
@@ -118,7 +117,7 @@ impl<'a> Read<'a> {
 
 /// Validate once, before executing SQL; statement views preserve this proof
 /// without discovering a new admission error after a statement has committed.
-pub(in crate::deploy) struct Staged<'a>(Plan<'a>, Option<&'a Step>);
+pub(in crate::deploy) struct Staged<'a>(Plan<'a>, Option<&'a Step<'a>>);
 
 impl<'a> Staged<'a> {
     pub(in crate::deploy) fn new(plan: Plan<'a>) -> anyhow::Result<Self> {
@@ -157,12 +156,12 @@ impl<'a> Staged<'a> {
 
     /// The view of `statement`, which ran after `previous`. `then` is where the types stood
     /// before it, given only when it moved one, and `now` where they stand.
-    pub(in crate::deploy) fn statement(
+    pub(in crate::deploy) fn statement<'t>(
         &self,
         statement: &pbps_dialect::Statement,
         previous: Option<&pbps_dialect::Statement>,
-        (then, now): (Option<Types>, &Types),
-    ) -> StatementPlan {
+        (then, now): (Option<Types>, &'t Types),
+    ) -> StatementPlan<'t> {
         let mut changes = self.0.changes.clone();
         let mut ids = self.0.ids.clone();
         // One logical rename can emit a schema transfer followed by a rename.
@@ -190,10 +189,7 @@ impl<'a> Staged<'a> {
             ids.types.insert(uid.clone(), emitted.name.clone());
             *to = emitted.name.clone();
         }
-        let step = Step {
-            then,
-            now: now.clone(),
-        };
+        let step = Step { then, now };
         StatementPlan { changes, ids, step }
     }
 }
@@ -204,10 +200,11 @@ impl<'a> Staged<'a> {
 pub(in crate::deploy) type Types = BTreeMap<Uid, pbps_model::TypeRef>;
 
 /// What a checkpoint's statement did to the types.
-pub(in crate::deploy) struct Step {
+pub(in crate::deploy) struct Step<'a> {
     /// Where they stood before it, when it moved one.
     then: Option<Types>,
-    now: Types,
+    /// Where they stand: the apply's own map, borrowed.
+    now: &'a Types,
 }
 
 /// Moves `types` by what `statement` did to one (a create, a swap, a rename or a drop). Gives
@@ -225,13 +222,13 @@ pub(in crate::deploy) fn advance_types(
     Some(before)
 }
 
-pub(in crate::deploy) struct StatementPlan {
+pub(in crate::deploy) struct StatementPlan<'a> {
     changes: ChangeSet,
     ids: IdsFile,
-    step: Step,
+    step: Step<'a>,
 }
 
-impl StatementPlan {
+impl StatementPlan<'_> {
     pub(in crate::deploy) fn staged(&self) -> Staged<'_> {
         // Only `Staged::statement` constructs this owned view, and its sole
         // edit preserves the admitted logical change's kind and identity.
@@ -518,13 +515,16 @@ mod tests {
             .unwrap();
         assert_eq!(statements.len(), 2);
         let mut before = baseline;
+        let standing = Types::new();
         for (i, statement) in statements.iter().enumerate() {
             let emitted = statement.declared_type.as_ref().unwrap();
             let at_statement = staged.statement(
                 statement,
                 statements.get(i.wrapping_sub(1)),
-                (None, &BTreeMap::new()),
+                (None, &standing),
             );
+            // The view borrows the apply's map: a statement costs no copy of it.
+            assert!(std::ptr::eq(at_statement.step.now, &standing));
             assert_eq!(at_statement.ids.types[&uid], emitted.name);
             let mut after = before.clone();
             after.types.clear();
@@ -587,11 +587,12 @@ mod tests {
                 .unwrap();
             assert_eq!(statements.len(), 2, "a transfer and a rename");
             let mut before = baseline.clone();
+            let standing = Types::new();
             for (i, statement) in statements.iter().enumerate() {
                 let at_statement = staged.statement(
                     statement,
                     statements.get(i.wrapping_sub(1)),
-                    (None, &BTreeMap::new()),
+                    (None, &standing),
                 );
                 let [(.., address)] = statement.renames.as_slice() else {
                     panic!("emitted rename metadata")

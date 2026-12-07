@@ -206,7 +206,7 @@ pub(super) async fn apply_staged_under_lock<D: crate::engine::ApplySession>(
             &plan.changes,
             (&at_checkpoint.types, &at_checkpoint.types),
             (&entry.snapshot.schema, &scoped.schema),
-            guard::Between::Statement { whole: false },
+            guard::Between::Resume,
             &mut moved,
         );
         if !moved.is_empty() {

@@ -2760,6 +2760,86 @@ fn a_resume_between_a_replacement_and_its_rename_reads_it_at_its_temporary_name(
     });
 }
 
+/// The same stopped rebuild, with the check's comment declared: while it is stopped, before the
+/// plan has written that comment, someone sets it by hand to the text the plan is to write. The
+/// resume is no statement of the plan, so it takes nothing but the checkpoint's own comment and
+/// refuses. Negative: the resume with the checkpoint's comment applies and writes the plan's.
+#[test]
+#[ignore = "needs PostgreSQL 18 and 16; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
+fn a_resume_refuses_a_check_comment_set_by_hand_to_the_text_the_plan_will_write() {
+    let _ = server();
+    servers(|url| {
+        let own = OwnDatabase::new(url, "comments-resume-planned-text");
+        let connection = own.connection();
+        on_server(
+            connection,
+            "CREATE SCHEMA app; \
+             CREATE DOMAIN app.pos AS integer CONSTRAINT pos_ck CHECK (VALUE > 0); \
+             COMMENT ON CONSTRAINT pos_ck ON DOMAIN app.pos IS 'old'; \
+             CREATE TABLE app.t (id integer, v app.pos)",
+        );
+        let d = adopted(connection, "comments-resume-planned-text");
+        let text = read(&d, "app.pos.type.yml");
+        assert!(text.contains("description: old"), "{text}");
+        std::fs::write(
+            schema_file(&d, "app.pos.type.yml"),
+            text.replacen("type: integer", "type: bigint", 1).replacen(
+                "description: old",
+                "description: planned",
+                1,
+            ),
+        )
+        .unwrap();
+        d.commit();
+        let plan = d.dir.join("planned-text.json");
+        let stopped = stopped_staged(
+            &d,
+            connection,
+            &plan,
+            "CREATE FUNCTION public.pbps_stop() RETURNS event_trigger LANGUAGE plpgsql AS $$ \
+             BEGIN IF (SELECT atttypid::regtype::text FROM pg_attribute \
+               WHERE attrelid = 'app.t'::regclass AND attname = 'v') LIKE '%pbps_rebuild_%' THEN \
+               RAISE EXCEPTION 'stopped'; END IF; END $$; \
+             CREATE EVENT TRIGGER pbps_stop ON ddl_command_start WHEN TAG IN ('DROP DOMAIN') \
+             EXECUTE FUNCTION public.pbps_stop()",
+        );
+        assert!(stopped.contains("stopped"), "{stopped}");
+        let tmp = text_of(
+            connection,
+            "SELECT typname FROM pg_type WHERE typtype = 'd' AND typname LIKE 'pbps_rebuild_%'",
+        );
+        let comment = |text: &str| {
+            on_server(
+                connection,
+                &format!("COMMENT ON CONSTRAINT pos_ck ON DOMAIN app.{tmp} IS {text}"),
+            )
+        };
+        let held = scalar_check_comment(connection, &tmp);
+        comment("'planned'");
+        let refused = resumed(&d, connection, &plan);
+        assert_ne!(code(&refused), 0, "{}", said(&refused));
+        assert!(
+            said(&refused).contains(&format!("type `app.{tmp}` check `pos_ck`")),
+            "{}",
+            said(&refused)
+        );
+        comment(&held);
+        succeeds(resumed(&d, connection, &plan));
+        assert!(check_comment(connection, "app.pos", "pos_ck", "planned"));
+        no_changes(&d, connection);
+    });
+}
+
+/// The comment on a replacement's check, as SQL text for `COMMENT ... IS`.
+fn scalar_check_comment(connection: &str, domain: &str) -> String {
+    let sql = format!(
+        "SELECT coalesce(quote_literal(obj_description(c.oid, 'pg_constraint')), 'NULL') \
+         FROM pg_constraint c JOIN pg_type t ON t.oid = c.contypid \
+         WHERE t.typname = '{domain}' AND c.conname = 'pos_ck'"
+    );
+    text_of(connection, &sql)
+}
+
 /// A domain check whose `depends_on:` names a function the same plan creates is added after
 /// the function, and its comment after the check (#2729). The plan only: applying such a plan
 /// is refused with or without a comment, which is not this part's.
