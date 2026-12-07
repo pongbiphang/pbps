@@ -3452,7 +3452,16 @@ fn add_constraint(
                     })
                     .map_or_else(
                         |_| String::new(),
-                        |sql| format!(" Run `{sql}` to validate them."),
+                        // Quoting makes the names valid SQL, not inert text:
+                        // a quoted name keeps its newlines and controls, so the
+                        // line is escaped like any name in a message (#3383
+                        // review).
+                        |sql| {
+                            format!(
+                                " Run `{}` to validate them.",
+                                pbps_model::escape::Escaped(&sql)
+                            )
+                        },
                     );
                 pulled.warnings.push(format!(
                     "check constraint `{}` on `{}` is `NOT VALID`: it holds for new rows and \

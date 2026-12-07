@@ -3601,6 +3601,13 @@ pub(crate) fn routine_ids_as_the_dialect_spells_them(
     // already named that pair, and saying it twice tells a reader nothing
     // new.
     hints.public_execute = hints.public_execute.iter().map(&spell).collect();
+    // And for the same reason the skips: left in the file's spelling, a
+    // `revalidate: skip` would match no rebuilt routine and its checks would
+    // be validated after all (#3383 review).
+    hints.annotations.revalidate_skips = std::mem::take(&mut hints.annotations.revalidate_skips)
+        .into_iter()
+        .map(|(id, reason)| (spell(&id), reason))
+        .collect();
     for (name, role) in schema.roles.iter_mut() {
         // Two targets that spell one routine are reported, as two modules
         // are: a map that kept the later permission set would drop the
@@ -7537,6 +7544,10 @@ mod tests {
         hints.public_execute.insert(written.clone());
         hints
             .annotations
+            .revalidate_skips
+            .insert(written.clone(), "grandfathered".to_owned());
+        hints
+            .annotations
             .declare_module(written.clone(), [helper.clone()].into_iter().collect());
 
         let collisions =
@@ -7554,6 +7565,15 @@ mod tests {
             hints.public_execute
         );
         assert!(!hints.public_execute.contains(&written));
+        assert_eq!(
+            hints
+                .annotations
+                .revalidate_skips
+                .get(&spelled)
+                .map(String::as_str),
+            Some("grandfathered")
+        );
+        assert!(!hints.annotations.revalidate_skips.contains_key(&written));
         assert_eq!(
             hints
                 .annotations

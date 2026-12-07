@@ -1495,7 +1495,7 @@ fn changes_with_remedy(cs: &ChangeSet, remedy: Option<&str>) -> String {
             .remarks
             .iter()
             .filter_map(unrehearsed_line)
-            .chain(p.remarks.iter().filter_map(put_back_line))
+            .chain(p.remarks.iter().filter_map(|r| put_back_line(r, &p.change)))
         {
             out.push_str(&format!("      {line}\n"));
         }
@@ -1570,9 +1570,17 @@ fn loose_clause(remark: &Remark) -> Option<String> {
 /// lock for the whole scan, and only the person who knows the table can say
 /// whether that is acceptable, so the line names the one way to avoid it
 /// (DEC-2563.11). Skipped, it shows the reason given (DEC-2563.13).
-fn put_back_line(remark: &Remark) -> Option<String> {
+fn put_back_line(remark: &Remark, change: &Change) -> Option<String> {
     let Remark::PutBack { root, skipped } = remark else {
         return None;
+    };
+    // A domain's check is validated against every column of the domain, and
+    // the cost estimate holds no row for that scan (#3383 review).
+    let scan = if matches!(change, Change::TypeValue(_)) {
+        "which scans every column of the domain and holds its locks until the commit; \
+         that scan is not in the cost estimate"
+    } else {
+        "which holds its lock for the whole scan (see the cost estimate)"
     };
     Some(match skipped {
         Some(reason) => format!(
@@ -1583,9 +1591,8 @@ fn put_back_line(remark: &Remark) -> Option<String> {
         ),
         None => format!(
             "put back around `{}` and validated against the rows already there inside this \
-             transaction, which holds its lock for the whole scan (see the cost estimate). \
-             `revalidate: skip` on `{}` would add it NOT VALID instead and leave `VALIDATE` \
-             to you",
+             transaction, {scan}. `revalidate: skip` on `{}` would add it NOT VALID instead and \
+             leave `VALIDATE` to you",
             root.shown(),
             root.shown()
         ),

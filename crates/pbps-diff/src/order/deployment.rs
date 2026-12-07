@@ -564,8 +564,27 @@ fn named_at(
     holds: &Holds,
     intent: Intent,
 ) -> Option<Holds> {
-    let Holds::TablePart { table, part } = holds else {
-        return Some(holds.clone());
+    let (table, part) = match holds {
+        // A domain renamed by this plan is named as it is at `at`, through
+        // its uid (#3383 review); one the plan does not track keeps the
+        // catalog's name.
+        Holds::DomainCheck { domain, name } => {
+            let names = sources.names();
+            let here = match names.type_holder(domain, At::Start) {
+                Ok(pbps_model::plan_names::Holder::Tracked(uid)) => names.type_at(uid, at)?.clone(),
+                Ok(
+                    pbps_model::plan_names::Holder::Unmanaged
+                    | pbps_model::plan_names::Holder::Vacant,
+                )
+                | Err(_) => domain.clone(),
+            };
+            return Some(Holds::DomainCheck {
+                domain: here,
+                name: name.clone(),
+            });
+        }
+        Holds::TablePart { table, part } => (table, part),
+        Holds::Module(_) | Holds::Unrepresentable(_) => return Some(holds.clone()),
     };
     let (table, part) = match part {
         Part::Default(column) | Part::Generated(column) => {
@@ -606,6 +625,16 @@ fn named_at(
 /// declared while their table follows the physical source at insertion.
 #[allow(clippy::wildcard_enum_match_arm)]
 fn respell(p: &mut PlannedChange, holds: &Holds, dialect: &dyn Dialect) {
+    if let (
+        Holds::DomainCheck { domain, .. },
+        Change::TypeValue(pbps_model::TypeValueChange::AlterDomain { name, .. }),
+    ) = (holds, &mut p.change)
+    {
+        // The declaration's name for the payload, the one the domain has
+        // where the step runs for the statement (#3383 review).
+        *name = domain.clone();
+        return;
+    }
     let Holds::TablePart { table, .. } = holds else {
         return;
     };
@@ -1318,7 +1347,56 @@ pub fn weave(
     // it subsumes is removed after the driver, which cannot remove a logical
     // change (DEC-1958.4).
     crate::order::normalize(cs);
+    // Definitions only: no step moves, appears or changes its identity.
+    chain_domain_put_backs(&mut cs.payload.changes);
     Ok(added)
+}
+
+/// Chains the halves that take checks off one domain and put them back
+/// (#2563 slice 3, #3383 review). Each half is built from the declaration
+/// alone, as if it were the only one, but two checks of one domain over the
+/// same rebuilt routine are two removals in a row: the second starts where
+/// the first left the domain. Apply vets each half's definition against the
+/// live domain, and the saved plan replays them in order, so each is rewritten
+/// to start from the domain as the halves before it left it, keeping only its
+/// own delta: the checks it drops, or the checks it adds back.
+fn chain_domain_put_backs(changes: &mut [PlannedChange]) {
+    let mut current: BTreeMap<pbps_model::Uid, pbps_model::ManagedType> = BTreeMap::new();
+    for p in changes {
+        // Only the weave's own halves: a domain alteration the declaration
+        // asks for is the differ's, and starts from the before-definition.
+        if p.provenance.as_ref().map(|o| o.rule) != Some("weave") {
+            continue;
+        }
+        let Change::TypeValue(pbps_model::TypeValueChange::AlterDomain { uid, from, to, .. }) =
+            &mut p.change
+        else {
+            continue;
+        };
+        let (
+            pbps_model::ManagedType::Domain { checks: gone, .. },
+            pbps_model::ManagedType::Domain { checks: kept, .. },
+        ) = (from.as_ref(), to.as_ref())
+        else {
+            continue;
+        };
+        let start = current
+            .entry(uid.clone())
+            .or_insert_with(|| (**from).clone())
+            .clone();
+        let mut next = start.clone();
+        if let pbps_model::ManagedType::Domain { checks, .. } = &mut next {
+            for name in gone.keys().filter(|name| !kept.contains_key(*name)) {
+                checks.remove(name);
+            }
+            for (name, text) in kept.iter().filter(|(name, _)| !gone.contains_key(*name)) {
+                checks.insert(name.clone(), text.clone());
+            }
+        }
+        **from = start;
+        **to = next.clone();
+        current.insert(uid.clone(), next);
+    }
 }
 
 fn module_order(
@@ -1414,6 +1492,23 @@ impl Weave<'_> {
     /// has the emitter add it `NOT VALID` (DEC-2563.13). Only a check judges
     /// rows; an index or a default put back the same way has nothing to
     /// revalidate.
+    /// A check put back for one rebuilt routine and also calling `root`, a
+    /// second one the plan rebuilds (#3383 review): it is validated unless
+    /// every routine it calls says `revalidate: skip`. The restoration is
+    /// woven once, by whichever root comes first, so the later root's answer
+    /// is folded in here rather than lost.
+    fn also_put_back(&self, moved: &mut PlannedChange, root: &ModuleId) {
+        if self.skips.contains_key(root) {
+            return;
+        }
+        for remark in &mut moved.remarks {
+            if let pbps_model::adoption::Remark::PutBack { skipped, .. } = remark {
+                *skipped = None;
+                moved.strategy.revalidate = pbps_model::Revalidate::Rows;
+            }
+        }
+    }
+
     fn put_back(&self, added: &mut PlannedChange, holds: &Holds, root: &ModuleId) {
         let check = matches!(
             holds,
@@ -1718,6 +1813,7 @@ impl Expansion for Weave<'_> {
                             Intent::Restore,
                             dialect,
                         )?;
+                        self.also_put_back(&mut moved, root);
                         Ok(Rewrite::Add {
                             added: Vec::new(),
                             respelled: vec![(j, moved)],

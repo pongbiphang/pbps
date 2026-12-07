@@ -6477,7 +6477,10 @@ a dependent the weave holds by name (`Holds::DomainCheck`): it is loosened off
 by an `AlterDomain` before the drop and tightened back after the create, so the
 existing vet-then-validate of DEC-1635.8 checks the stored rows against the new
 routine. The saved plan's step check replays the pair from the pinned sealed
-definition. A table check is put back with a single `ADD CONSTRAINT … CHECK`;
+definition. Two checks of one domain are taken off and put back in turn, each
+half starting where the one before left the domain, and a domain the plan
+renames is named at each half as it is there, through its uid. A table check is
+put back with a single `ADD CONSTRAINT … CHECK`;
 the plan's cost estimate already states its `ACCESS EXCLUSIVE` lock and its
 rows read (estimated, or never analysed). Both carry the `constraint` risk.
 
@@ -6531,6 +6534,9 @@ A routine declaration may say `revalidate: {skip: <reason>}`. The checks the
 plan puts back around that routine's rebuild are added `NOT VALID` (a table
 check) or tightened without a `VALIDATE` (a domain check); they read no rows,
 and the cost estimate says so. The plan prints the reason beside each check.
+A check that calls several routines the plan rebuilds is left `NOT VALID` only
+when every one of them says `revalidate: skip`; one that does not is a routine
+whose change the stored rows have not been checked against.
 The reason is required and non-empty; the key is refused on a view or a
 trigger; `fmt` writes it back. It is an annotation, held beside the module and
 not in it, so the module still equals the catalog's. The saved plan seals it

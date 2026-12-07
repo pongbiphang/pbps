@@ -333,3 +333,137 @@ fn revalidate_skip_puts_both_checks_back_not_valid_with_the_reason() {
     let next = succeeds(d.run(&["plan", "--db", c]));
     assert!(stdout(&next).contains("No changes"), "{}", stdout(&next));
 }
+
+/// Two checks of one domain over the same rebuilt routine (#3383 review): the
+/// second removal starts where the first left the domain, and so does each
+/// put-back, so apply's vet and the saved plan's replay both agree with the
+/// live domain at every step.
+#[test]
+#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB"]
+fn two_checks_of_one_domain_are_taken_off_and_put_back_in_turn() {
+    let own = OwnDatabase::new(&server(), "two-domain-checks");
+    let c = own.connection();
+    on_server(
+        c,
+        "CREATE SCHEMA app; \
+         CREATE FUNCTION app.ok(t text) RETURNS boolean LANGUAGE sql IMMUTABLE \
+           SET search_path = pg_catalog AS $$ SELECT length(t) > 0 $$; \
+         CREATE DOMAIN app.label AS text CONSTRAINT label_check CHECK (app.ok(VALUE)) \
+           CONSTRAINT label_also CHECK (app.ok(VALUE || 'x')); \
+         CREATE TABLE app.t (id integer PRIMARY KEY, v app.label); \
+         INSERT INTO app.t VALUES (1, 'abc'), (2, 'hello')",
+    );
+    let d = Demo::new("two-domain-checks");
+    succeeds(d.run(&["pull", "--db", c]));
+    d.commit();
+    succeeds(d.run(&["baseline", "--db", c, "--reason", "adopt"]));
+    change_rule(&d, "length(t) > 1");
+    let (plan, script) = connected_plan(&d, c);
+    assert_eq!(
+        script.matches("VALIDATE CONSTRAINT").count(),
+        2,
+        "each check validated once: {script}"
+    );
+    succeeds(approved_apply(&d, c, &plan, &["--allow", "constraint"]));
+    assert_eq!(label_check_validated(c), 1);
+    assert_eq!(validated(c, "label_also"), 1);
+    let next = succeeds(d.run(&["plan", "--db", c]));
+    assert!(stdout(&next).contains("No changes"), "{}", stdout(&next));
+}
+
+/// A table check over two routines the plan rebuilds (#3383 review): it is
+/// validated unless both say `revalidate: skip`, whichever is woven first.
+#[test]
+#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB"]
+fn a_check_over_two_rebuilt_routines_skips_only_when_both_do() {
+    let own = OwnDatabase::new(&server(), "two-rebuilt-routines");
+    let c = own.connection();
+    on_server(
+        c,
+        "CREATE SCHEMA app; \
+         CREATE FUNCTION app.ok(t text) RETURNS boolean LANGUAGE sql IMMUTABLE \
+           SET search_path = pg_catalog AS $$ SELECT length(t) > 0 $$; \
+         CREATE FUNCTION app.ok2(t text) RETURNS boolean LANGUAGE sql IMMUTABLE \
+           SET search_path = pg_catalog AS $$ SELECT length(t) < 100 $$; \
+         CREATE TABLE app.t (id integer PRIMARY KEY, \
+           v text CONSTRAINT v_ok CHECK (app.ok(v) AND app.ok2(v))); \
+         INSERT INTO app.t VALUES (1, 'abc')",
+    );
+    let d = Demo::new("two-rebuilt-routines");
+    succeeds(d.run(&["pull", "--db", c]));
+    d.commit();
+    succeeds(d.run(&["baseline", "--db", c, "--reason", "adopt"]));
+    let edit = |file: &str, from: &str, to: &str| {
+        let path = d.dir.join("schema").join(file);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let edited = text.replacen(from, to, 1);
+        assert_ne!(edited, text, "{text}");
+        std::fs::write(&path, edited).unwrap();
+    };
+    let skip = "\nrevalidate:\n  skip: grandfathered\ndefinition:";
+    change_rule(&d, "length(t) > 1");
+    edit(
+        "app.ok2%28text%29.function.yml",
+        "length(t) < 100",
+        "length(t) < 50",
+    );
+    edit("app.ok%28text%29.function.yml", "\ndefinition:", skip);
+    let (_, script) = connected_plan(&d, c);
+    assert!(
+        !script.contains(") NOT VALID;"),
+        "one routine still asks: {script}"
+    );
+    edit("app.ok2%28text%29.function.yml", "\ndefinition:", skip);
+    let (_, script) = connected_plan(&d, c);
+    assert!(script.contains(") NOT VALID;"), "both skip: {script}");
+}
+
+/// A domain renamed in the plan that rebuilds the routine its check calls
+/// (#3383 review): the check is found under the domain's declared name and
+/// each half names the domain as it is where that half runs.
+#[test]
+#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB"]
+fn a_renamed_domain_keeps_its_check_across_the_rebuild() {
+    let (own, d) = adopted_domain("renamed-domain-check");
+    let c = own.connection();
+    let schema = d.dir.join("schema");
+    let old = schema.join("app.label.type.yml");
+    let text = std::fs::read_to_string(&old).unwrap_or_else(|e| {
+        panic!(
+            "{e}: {:?}",
+            std::fs::read_dir(&schema).unwrap().collect::<Vec<_>>()
+        )
+    });
+    std::fs::remove_file(&old).unwrap();
+    std::fs::write(
+        schema.join("app.tag.type.yml"),
+        text.replacen(
+            "domain: app.label",
+            "domain: app.tag\nrenamed_from: app.label",
+            1,
+        ),
+    )
+    .unwrap();
+    let table = schema.join("app.t.yml");
+    let t = std::fs::read_to_string(&table).unwrap();
+    std::fs::write(&table, t.replace("app.label", "app.tag")).unwrap();
+    change_rule(&d, "length(t) > 1");
+    let (plan, script) = connected_plan(&d, c);
+    succeeds(approved_apply(
+        &d,
+        c,
+        &plan,
+        &["--allow", "constraint", "--allow", "rename"],
+    ));
+    assert_eq!(
+        scalar(
+            c,
+            "SELECT count(*) FROM pg_catalog.pg_constraint \
+              WHERE conname = 'label_check' AND contypid = 'app.tag'::regtype AND convalidated"
+        ),
+        1,
+        "{script}"
+    );
+    let next = succeeds(d.run(&["plan", "--db", c]));
+    assert!(stdout(&next).contains("No changes"), "{}", stdout(&next));
+}
