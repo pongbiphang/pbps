@@ -1863,6 +1863,17 @@
             "null"
           ],
           "default": null
+        },
+        "revalidate": {
+          "description": "`revalidate: {skip: <reason>}` on a routine: the checks put back around\nits rebuild stay `NOT VALID` rather than being checked against the rows\nalready there (#2563 slice 3). The reason is required and the plan\nshows it beside each check. Persistent, like `public_execute:`, and\npreserved by `fmt`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RevalidateDto"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "additionalProperties": false,
@@ -1986,6 +1997,20 @@
             "on"
           ]
         }
+      ]
+    },
+    "RevalidateDto": {
+      "description": "`revalidate:` on a routine (#2563 slice 3). One key for now, so that a\nlater way to revalidate has somewhere to go.",
+      "type": "object",
+      "properties": {
+        "skip": {
+          "description": "Why the rows already there need not be checked again.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "skip"
       ]
     },
     "RoleDto": {
