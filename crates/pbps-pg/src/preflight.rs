@@ -3520,6 +3520,14 @@ fn relabel_arrays(change: &Change, plan: &PlanNames<'_>) -> usize {
 ///
 /// A probe that cannot be built is reported as unchecked, keeping it distinct
 /// from a change that needs no data question at all.
+fn adds_check_unvalidated(p: &pbps_model::PlannedChange) -> bool {
+    p.strategy.revalidate == pbps_model::Revalidate::Skip
+        && matches!(
+            p.change,
+            Change::Constraint(ConstraintChange::AddCheck { .. })
+        )
+}
+
 pub(crate) fn probes(
     plan_names: &PlanNames<'_>,
     partitions: &pbps_model::Partitions,
@@ -3560,6 +3568,11 @@ pub(crate) fn probes(
             .and_then(|result| result.as_ref().ok())
             .map(Vec::as_slice);
         let built = match sources.as_ref() {
+            // A check added `NOT VALID` under `revalidate: skip` reads no
+            // stored row, so its rows are not counted either (#3383 review):
+            // a row a previous skip grandfathered must not refuse the plan,
+            // and the user asked for no scan.
+            _ if adds_check_unvalidated(p) => Ok(Vec::new()),
             Some(Err(error)) => Err(DialectError::Invalid {
                 dialect: "postgres",
                 message: error.to_string(),
@@ -5746,6 +5759,27 @@ mod tests {
             after_types: BTreeMap::new(),
             key_type: None,
         })
+    }
+
+    #[test]
+    fn a_check_added_not_valid_counts_no_rows() {
+        let check = Change::Constraint(ConstraintChange::AddCheck {
+            table: "app.t".parse().unwrap(),
+            name: "ck".into(),
+            constraint: pbps_model::CheckConstraint {
+                expression: "v > 0".into(),
+            },
+        });
+        let mut skipped = planned(check.clone());
+        skipped.strategy.revalidate = pbps_model::Revalidate::Skip;
+        let report = preflight(&ChangeSet {
+            changes: vec![skipped],
+        });
+        assert!(report.probes.is_empty(), "{report:#?}");
+        assert!(report.unchecked.is_empty(), "{report:#?}");
+        // Negative: the same check validated is counted.
+        let report = preflight(&set(vec![check]));
+        assert_eq!(report.probes.len(), 1, "{report:#?}");
     }
 
     fn set(changes: Vec<Change>) -> ChangeSet {

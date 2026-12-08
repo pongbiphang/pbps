@@ -515,6 +515,91 @@ fn a_rebuild_and_a_removed_check_on_one_domain_apply_together() {
     assert!(stdout(&next).contains("No changes"), "{}", stdout(&next));
 }
 
+/// A table check over a function that reads a view the plan also rebuilds
+/// (#3383 review): only routines answer `revalidate: skip`, so the view,
+/// which cannot carry the answer, does not overrule the function's.
+#[test]
+#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB"]
+fn a_rebuilt_view_under_a_skipping_function_does_not_overrule_it() {
+    let own = OwnDatabase::new(&server(), "skip-over-rebuilt-view");
+    let c = own.connection();
+    on_server(
+        c,
+        "CREATE SCHEMA app; \
+         CREATE VIEW app.limits AS SELECT 100 AS most; \
+         CREATE FUNCTION app.ok(t text) RETURNS boolean LANGUAGE sql STABLE \
+           BEGIN ATOMIC SELECT length(t) < (SELECT most FROM app.limits); END; \
+         CREATE TABLE app.t (id integer PRIMARY KEY, v text CONSTRAINT v_ok CHECK (app.ok(v))); \
+         INSERT INTO app.t VALUES (1, 'abc')",
+    );
+    let d = Demo::new("skip-over-rebuilt-view");
+    succeeds(d.run(&["pull", "--db", c]));
+    d.commit();
+    succeeds(d.run(&["baseline", "--db", c, "--reason", "adopt"]));
+    let edit = |file: &str, from: &str, to: &str| {
+        let path = d.dir.join("schema").join(file);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let edited = text.replacen(from, to, 1);
+        assert_ne!(edited, text, "{file}: {text}");
+        std::fs::write(&path, edited).unwrap();
+    };
+    edit("app.limits.view.yml", "100", "50");
+    edit(
+        "app.ok%28text%29.function.yml",
+        "\ndefinition:",
+        "\nrevalidate:\n  skip: grandfathered\ndefinition:",
+    );
+    let (_, script) = connected_plan(&d, c);
+    assert!(script.contains("ADD CONSTRAINT \"v_ok\""), "{script}");
+    assert!(script.contains(") NOT VALID;"), "{script}");
+    let shown = stdout(&succeeds(d.run(&["plan", "--db", c])));
+    assert!(!shown.contains("app.limits` would"), "{shown}");
+}
+
+/// Two rebuilds in a row under `revalidate: skip` (#3383 review): the first
+/// leaves a row the new rule rejects, on purpose, and the second must neither
+/// count it nor scan for it before its `NOT VALID` add.
+#[test]
+#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB"]
+fn a_second_skipped_rebuild_does_not_count_a_grandfathered_row() {
+    let own = OwnDatabase::new(&server(), "skip-twice");
+    let c = own.connection();
+    on_server(
+        c,
+        "CREATE SCHEMA app; \
+         CREATE FUNCTION app.ok(t text) RETURNS boolean LANGUAGE sql IMMUTABLE \
+           SET search_path = pg_catalog AS $$ SELECT length(t) > 0 $$; \
+         CREATE TABLE app.t (id integer PRIMARY KEY, v text CONSTRAINT v_ok CHECK (app.ok(v))); \
+         INSERT INTO app.t VALUES (1, 'abc')",
+    );
+    let d = Demo::new("skip-twice");
+    succeeds(d.run(&["pull", "--db", c]));
+    d.commit();
+    succeeds(d.run(&["baseline", "--db", c, "--reason", "adopt"]));
+    let function = d.dir.join("schema/app.ok%28text%29.function.yml");
+    let text = std::fs::read_to_string(&function).unwrap();
+    std::fs::write(
+        &function,
+        text.replacen(
+            "\ndefinition:",
+            "\nrevalidate:\n  skip: grandfathered\ndefinition:",
+            1,
+        )
+        .replace("length(t) > 0", "length(t) > 3"),
+    )
+    .unwrap();
+    let (plan, _) = connected_plan(&d, c);
+    succeeds(approved_apply(&d, c, &plan, &["--allow", "constraint"]));
+    assert_eq!(validated(c, "v_ok"), 0);
+    // 'abc' now fails the installed rule; a second skipped rebuild applies.
+    let text = std::fs::read_to_string(&function).unwrap();
+    std::fs::write(&function, text.replace("length(t) > 3", "length(t) > 4")).unwrap();
+    let (plan, script) = connected_plan(&d, c);
+    let applied = approved_apply(&d, c, &plan, &["--allow", "constraint"]);
+    assert!(applied.status.success(), "{}\n{script}", stderr(&applied));
+    assert_eq!(validated(c, "v_ok"), 0);
+}
+
 /// A check over two rebuilt routines where one calls the other, so the outer
 /// one's drop and create enclose the inner one's (#3383 review). The check is
 /// already put back after both creates when the inner routine is woven, yet
@@ -568,12 +653,13 @@ fn a_check_over_nested_rebuilt_routines_skips_only_when_both_do() {
     }
 }
 
-/// A domain renamed in the plan that rebuilds the routine its check calls
-/// (#3383 review): the check is found under the domain's declared name and
-/// each half names the domain as it is where that half runs.
+/// A domain renamed in the plan that rebuilds the routine its check calls is
+/// refused, with two plans as the way through (#3383 review, #3390): until
+/// one replay of the domain per step exists, the rename's statement would not
+/// carry the domain as it stands between the two halves.
 #[test]
 #[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB"]
-fn a_renamed_domain_keeps_its_check_across_the_rebuild() {
+fn a_domain_renamed_while_its_check_is_put_back_is_refused() {
     let (own, d) = adopted_domain("renamed-domain-check");
     let c = own.connection();
     let schema = d.dir.join("schema");
@@ -598,22 +684,21 @@ fn a_renamed_domain_keeps_its_check_across_the_rebuild() {
     let t = std::fs::read_to_string(&table).unwrap();
     std::fs::write(&table, t.replace("app.label", "app.tag")).unwrap();
     change_rule(&d, "length(t) > 1");
-    let (plan, script) = connected_plan(&d, c);
-    succeeds(approved_apply(
-        &d,
-        c,
-        &plan,
-        &["--allow", "constraint", "--allow", "rename"],
-    ));
-    assert_eq!(
-        scalar(
-            c,
-            "SELECT count(*) FROM pg_catalog.pg_constraint \
-              WHERE conname = 'label_check' AND contypid = 'app.tag'::regtype AND convalidated"
-        ),
-        1,
-        "{script}"
+    succeeds(d.run(&["plan"]));
+    d.commit();
+    let refused = d.run(&["plan", "--db", c]);
+    assert!(!refused.status.success(), "{}", stdout(&refused));
+    let err = stderr(&refused);
+    assert!(
+        err.contains("rename the domain and rebuild in separate plans"),
+        "{err}"
     );
-    let next = succeeds(d.run(&["plan", "--db", c]));
-    assert!(stdout(&next).contains("No changes"), "{}", stdout(&next));
+    assert!(err.contains("label_check"), "{err}");
+    // Negative: the rename alone, with the routine left as it is, plans.
+    let function = d.dir.join("schema/app.ok%28text%29.function.yml");
+    let body = std::fs::read_to_string(&function).unwrap();
+    std::fs::write(&function, body.replace("length(t) > 1", "length(t) > 0")).unwrap();
+    succeeds(d.run(&["plan"]));
+    d.commit();
+    succeeds(d.run(&["plan", "--db", c]));
 }

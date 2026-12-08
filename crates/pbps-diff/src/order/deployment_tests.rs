@@ -254,6 +254,7 @@ fn missing_source_and_unaccounted_descriptions_are_shown_once() {
         partitions: Partitions::default(),
         parents: BTreeSet::new(),
         skips: &BTreeMap::new(),
+        rebuilt_routines: BTreeSet::new(),
     };
     let named = Named {
         need: Need::Removed {

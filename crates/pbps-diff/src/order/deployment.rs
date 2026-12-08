@@ -93,6 +93,34 @@ use pbps_model::{
     PlannedChange, Schema, TableName,
 };
 
+/// The functions and procedures the plan drops and creates again: an
+/// `AlterModule`, or a `DropModule` with a `CreateModule` of the same id.
+fn rebuilt_routines(changes: &ChangeSet) -> BTreeSet<ModuleId> {
+    let created: BTreeSet<&ModuleId> = changes
+        .changes
+        .iter()
+        .filter_map(|p| {
+            let Change::Module(ModuleChange::CreateModule { id, .. }) = &p.change else {
+                return None;
+            };
+            Some(id)
+        })
+        .collect();
+    let routine = |kind: ModuleKind| matches!(kind, ModuleKind::Function | ModuleKind::Procedure);
+    dropped_modules(changes)
+        .into_iter()
+        .filter(|(id, kind)| {
+            routine(*kind)
+                && (created.contains(id)
+                    || changes.changes.iter().any(|p| {
+                        matches!(&p.change,
+                            Change::Module(ModuleChange::AlterModule { id: altered, .. }) if altered == id)
+                    }))
+        })
+        .map(|(id, _)| id)
+        .collect()
+}
+
 /// Every module this plan drops, rebuilt or not, in plan order: an
 /// `AlterModule` (emitted as a drop and a create in one step) and a
 /// `DropModule` (alone, or paired with a `CreateModule` of the same id).
@@ -1322,6 +1350,36 @@ pub fn weave(
             }
         }
     }
+    // A domain the plan renames while one of its checks is taken off and put
+    // back around a rebuilt routine: the rename's statement would carry a
+    // definition of the domain that is not the one standing between the two
+    // halves, and apply's vet would refuse it. One replay of the domain per
+    // step lifts this (#3390); until then, two plans (#3383 review).
+    for (root, _) in &roots {
+        let Some(deps) = found.get(root) else {
+            continue;
+        };
+        for d in deps {
+            let Holds::DomainCheck { domain, name } = &d.holds else {
+                continue;
+            };
+            let renamed = cs.changes.iter().any(|p| {
+                matches!(
+                    &p.change,
+                    Change::Type(pbps_model::TypeChange::RenameType { from, .. }) if from == domain
+                )
+            });
+            if renamed {
+                refused.push(format!(
+                    "`{root}` is rebuilt while this plan renames domain {domain}, whose check \
+                     `{check}` calls it; rename the domain and rebuild in separate plans (#3390)",
+                    root = root.shown(),
+                    domain = domain.shown(),
+                    check = name.shown(),
+                ));
+            }
+        }
+    }
     if !refused.is_empty() {
         return Err(refused.join("\n\n"));
     }
@@ -1336,6 +1394,7 @@ pub fn weave(
         partitions,
         parents: cs.boundaries.parents(),
         skips,
+        rebuilt_routines: rebuilt_routines(cs),
     };
     let given = crate::order::take(cs);
 
@@ -1420,6 +1479,7 @@ fn module_order(
         parents: cs.boundaries.parents(),
         // Orders only; it adds no check to put back.
         skips: &BTreeMap::new(),
+        rebuilt_routines: BTreeSet::new(),
     }
     .order(&cs.changes)
 }
@@ -1440,6 +1500,10 @@ struct Weave<'a> {
     /// The `revalidate: skip` reason of each declared module that has one
     /// (#2563 slice 3).
     skips: &'a BTreeMap<ModuleId, String>,
+    /// The functions and procedures the plan drops and creates again: the
+    /// only modules whose `revalidate: skip` answers for a check put back
+    /// around them. A view cannot carry the answer (#3383 review).
+    rebuilt_routines: BTreeSet<ModuleId>,
 }
 
 /// What a dependent of a dropped module still needs.
@@ -1511,6 +1575,7 @@ impl Weave<'_> {
         let roots: Vec<(ModuleId, Option<String>)> = self
             .found
             .roots_of(catalog)
+            .filter(|root| self.rebuilt_routines.contains(*root))
             .map(|root| (root.clone(), self.skips.get(root).cloned()))
             .collect();
         if !roots.is_empty() && roots.iter().all(|(_, skip)| skip.is_some()) {

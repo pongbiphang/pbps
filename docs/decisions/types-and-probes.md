@@ -6478,8 +6478,12 @@ by an `AlterDomain` before the drop and tightened back after the create, so the
 existing vet-then-validate of DEC-1635.8 checks the stored rows against the new
 routine. The saved plan's step check replays the pair from the pinned sealed
 definition. Two checks of one domain are taken off and put back in turn, each
-half starting where the one before left the domain, and a domain the plan
-renames is named at each half as it is there, through its uid. A table check is
+half starting where the one before left the domain. A plan that renames the
+domain while it puts one of its checks back is refused, with two plans as the
+way through: the rename's statement would carry a definition that is not the
+one standing between the halves, and three places (the weave, the saved plan's
+step check, apply's vet) each compute that definition on their own. One replay
+of the domain per step is #3390, which lifts the refusal. A table check is
 put back with a single `ADD CONSTRAINT … CHECK`;
 the plan's cost estimate already states its `ACCESS EXCLUSIVE` lock and its
 rows read (estimated, or never analysed). Both carry the `constraint` risk.
@@ -6543,7 +6547,11 @@ check) or tightened without a `VALIDATE` (a domain check); they read no rows,
 and the cost estimate says so. The plan prints the reason beside each check.
 A check that calls several routines the plan rebuilds is left `NOT VALID` only
 when every one of them says `revalidate: skip`; one that does not is a routine
-whose change the stored rows have not been checked against.
+whose change the stored rows have not been checked against. Only functions and
+procedures answer: a view the plan rebuilds under such a function cannot carry
+the key, so it does not overrule it. A check added `NOT VALID` also gets no row
+count before apply, since the rows it would count are the ones the skip leaves
+unjudged.
 The reason is required and non-empty; the key is refused on a view or a
 trigger; `fmt` writes it back. It is an annotation, held beside the module and
 not in it, so the module still equals the catalog's. The saved plan seals it
