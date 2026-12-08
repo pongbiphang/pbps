@@ -106,13 +106,12 @@ pub(super) async fn apply_staged_under_lock<D: crate::engine::ApplySession>(
         // paused would pass unseen into the closing entry.
         let after_modules = modules_after(&entry.snapshot, &plan.changes, Settled::SoFar);
         let at_checkpoint = &entry.snapshot.ids;
-        // The state the checkpoints to come are measured against comes out of
-        // *this* read — the one the comparison below validates — and not out
-        // of a second one taken after these checks (DECISIONS 174).
-        let (scoped, mut watching, unrevocable) = staged_baseline(
+        // One read, the checked cut alone: the checkpoints to come are measured against the
+        // checkpoint itself, which the comparison below holds this read to, so no watch
+        // projection is built for them (DECISIONS 174, DEC-3377.1).
+        let (scoped, unrevocable) = checkpoint_baseline(
             conn,
             at_checkpoint,
-            &after_modules,
             &after_modules,
             &externals_under(&externals, at_checkpoint),
             target
@@ -120,22 +119,9 @@ pub(super) async fn apply_staged_under_lock<D: crate::engine::ApplySession>(
                 .applying(&plan.ids),
             &entry.snapshot.schema.data_scopes(),
             &entry.snapshot.schema,
-            &held_before_the_plan(
-                plan,
-                &entry.snapshot.schema,
-                at_checkpoint,
-                &scopes_at(plan, at_checkpoint),
-            ),
             CatalogWarnings::for_progress(d.progress),
         )
         .await?;
-
-        trim_to_the_planned_scope(
-            plan,
-            at_checkpoint,
-            &scopes_at(plan, at_checkpoint),
-            &mut watching,
-        );
         // The whole read, comments included: no statement of the plan ran between the
         // checkpoint and this read, so nothing is exempt, not even the text a statement still
         // to run is to write (DEC-3377.1). The checksum that keeps comments is the one a

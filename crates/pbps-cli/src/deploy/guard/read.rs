@@ -186,32 +186,43 @@ impl<'a> Staged<'a> {
     where
         'a: 't,
     {
-        let mut changes = self.0.changes.clone();
-        let mut ids = self.0.ids.clone();
+        // Borrowed unless this statement renames what the plan names: only then is a copy
+        // edited, so a statement that moves nothing clones none of the plan.
+        let mut changes = Cow::Borrowed(self.0.changes);
+        let mut ids = Cow::Borrowed(self.0.ids);
         // One logical rename can emit a schema transfer followed by a rename.
         // Its checkpoint must use the emitter's actual endpoints, including
         // the intermediate address absent from the plan (DECISIONS 436).
         // Move the pinned UID with the same adapter; observations never choose
         // either its identity or its spelling.
-        if let [change] = changes.changes.as_mut_slice()
-            && let Change::Table(TableChange::RenameTable { from, to, .. }) = &mut change.change
+        if let [planned] = self.0.changes.changes.as_slice()
+            && let Change::Table(TableChange::RenameTable { to, .. }) = &planned.change
             && let [(statement_from, statement_to)] = statement.renames.as_slice()
         {
-            ids.rename_table(to, statement_to);
-            *from = statement_from.clone();
-            *to = statement_to.clone();
+            ids.to_mut().rename_table(to, statement_to);
+            if let [change] = changes.to_mut().changes.as_mut_slice()
+                && let Change::Table(TableChange::RenameTable { from, to, .. }) = &mut change.change
+            {
+                *from = statement_from.clone();
+                *to = statement_to.clone();
+            }
         }
-        if let [change] = changes.changes.as_mut_slice()
-            && let Change::Type(TypeChange::RenameType { uid, from, to, .. }) = &mut change.change
+        if let [planned] = self.0.changes.changes.as_slice()
+            && let Change::Type(TypeChange::RenameType { uid, .. }) = &planned.change
             && let Some(emitted) = &statement.declared_type
         {
-            if let Some(before) = previous.and_then(|s| s.declared_type.as_ref())
-                && before.uid == *uid
+            let earlier = previous
+                .and_then(|s| s.declared_type.as_ref())
+                .filter(|before| before.uid == *uid);
+            ids.to_mut().types.insert(uid.clone(), emitted.name.clone());
+            if let [change] = changes.to_mut().changes.as_mut_slice()
+                && let Change::Type(TypeChange::RenameType { from, to, .. }) = &mut change.change
             {
-                *from = before.name.clone();
+                if let Some(before) = earlier {
+                    *from = before.name.clone();
+                }
+                *to = emitted.name.clone();
             }
-            ids.types.insert(uid.clone(), emitted.name.clone());
-            *to = emitted.name.clone();
         }
         let step = Step { then, now };
         StatementPlan {
@@ -258,8 +269,8 @@ pub(in crate::deploy) fn advance_types(
 }
 
 pub(in crate::deploy) struct StatementPlan<'a> {
-    changes: ChangeSet,
-    ids: IdsFile,
+    changes: Cow<'a, ChangeSet>,
+    ids: Cow<'a, IdsFile>,
     step: Step<'a>,
     /// The plan's, not this statement's: the same for every statement.
     planned: Rc<Planned<'a>>,
@@ -554,6 +565,15 @@ mod tests {
         assert_eq!(statements.len(), 2);
         let mut before = baseline;
         let standing = Types::new();
+        // A statement that renames nothing the plan names edits nothing, so it copies none of
+        // the plan or its identities; a rename of the type copies them to edit (DEC-3377.1).
+        let silent = staged.statement(&pbps_dialect::Statement::new("x"), None, (None, &standing));
+        assert!(matches!(silent.changes, Cow::Borrowed(_)));
+        assert!(matches!(silent.ids, Cow::Borrowed(_)));
+        assert!(std::ptr::eq(&*silent.changes, &planned));
+        let renaming = staged.statement(&statements[0], None, (None, &standing));
+        assert!(matches!(renaming.changes, Cow::Owned(_)));
+        assert!(matches!(renaming.ids, Cow::Owned(_)));
         for (i, statement) in statements.iter().enumerate() {
             let emitted = statement.declared_type.as_ref().unwrap();
             let at_statement = staged.statement(

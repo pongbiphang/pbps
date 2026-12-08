@@ -326,6 +326,77 @@ pub(super) async fn baseline_state(
     Ok((scoped, comparable, managed.unrevocable))
 }
 
+/// What a staged read starts with, whichever cuts it goes on to take: the catalog, its
+/// diagnostics, the refusal of a limitation and the checked cut.
+///
+/// The limitation is refused over the *watched* set, which contains the checked one: a
+/// module this plan is about to write that the catalog cannot read back is a limitation, and
+/// it is only in the wider set. The two reads this replaced each refused over their own set,
+/// so refusing over the union is what keeps that (491edd9, DECISIONS 174).
+async fn checked_cut(
+    conn: &mut Conn,
+    ids: &IdsFile,
+    (checked, watched): (&BTreeSet<ModuleId>, &BTreeSet<ModuleId>),
+    external: &BTreeSet<TableName>,
+    unmanaged: db::CatalogPolicy<'_>,
+    warnings: CatalogWarnings<'_>,
+) -> anyhow::Result<(
+    pbps_db::catalog::Pulled,
+    Vec<(pbps_db::catalog::LimitationTarget, String)>,
+    pbps_diff::Scoped,
+)> {
+    let pulled = pull(conn, crate::engine::Read::Snapshot).await?;
+    warnings.emit(
+        pulled
+            .warnings
+            .iter()
+            .map(|message| crate::output::Finding::warning("catalog.warning", message)),
+    );
+    let unreadable = unreadable_objects(&pulled);
+    debug_assert!(checked.is_subset(watched));
+    refuse_managed_limitations(&managed_limitations(&pulled, ids, watched, external))?;
+    let scoped = cut_report(
+        &pulled,
+        ids,
+        checked,
+        external,
+        &unreadable,
+        unmanaged,
+        warnings,
+    )?;
+    Ok((pulled, unreadable, scoped))
+}
+
+/// What a resume compares with its checkpoint: the checked cut alone, with its rows. It has
+/// no use for the watch projection, which only the checkpoints to come are measured against
+/// and which a resume takes from the checkpoint itself, so none is built (DEC-3377.1).
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn checkpoint_baseline(
+    conn: &mut Conn,
+    ids: &IdsFile,
+    checked: &BTreeSet<ModuleId>,
+    external: &BTreeSet<TableName>,
+    unmanaged: db::CatalogPolicy<'_>,
+    checked_scopes: &DataScopes,
+    recorded: &Schema,
+    warnings: CatalogWarnings<'_>,
+) -> anyhow::Result<(pbps_diff::Scoped, Vec<pbps_db::catalog::Unrevocable>)> {
+    let (pulled, _, mut scoped) =
+        checked_cut(conn, ids, (checked, checked), external, unmanaged, warnings).await?;
+    let rows = crate::engine::read_rows(
+        conn,
+        &scoped.schema,
+        &rows_to_read(checked_scopes),
+        crate::engine::Read::Snapshot,
+    )
+    .await
+    .context("cannot read the declared rows back")?;
+    scoped.schema = scoped
+        .schema
+        .with_observed_rows(&rows, checked_scopes, recorded)?;
+    Ok((scoped, pulled.unrevocable.clone()))
+}
+
 /// The same two projections for a staged apply, which needs a third
 /// difference: a checkpoint watches every module the plan *names*, including
 /// ones it has yet to create (DECISIONS 164), while the checksum has to be
@@ -357,31 +428,8 @@ pub(super) async fn staged_baseline(
     Schema,
     Vec<pbps_db::catalog::Unrevocable>,
 )> {
-    let pulled = pull(conn, crate::engine::Read::Snapshot).await?;
-    warnings.emit(
-        pulled
-            .warnings
-            .iter()
-            .map(|message| crate::output::Finding::warning("catalog.warning", message)),
-    );
-    let unreadable = unreadable_objects(&pulled);
-    // Over the *watched* set, which contains the checked one: a module this
-    // plan is about to write that the catalog cannot read back is a
-    // limitation, and it is only in the wider set. The two reads this
-    // replaces each refused over their own set, so refusing over the union is
-    // what keeps that (491edd9, DECISIONS 174).
-    debug_assert!(checked.is_subset(watched));
-    refuse_managed_limitations(&managed_limitations(&pulled, ids, watched, external))?;
-
-    let mut scoped = cut_report(
-        &pulled,
-        ids,
-        checked,
-        external,
-        &unreadable,
-        unmanaged,
-        warnings,
-    )?;
+    let (pulled, unreadable, mut scoped) =
+        checked_cut(conn, ids, (checked, watched), external, unmanaged, warnings).await?;
     // The watch cut is the one the row read is taken against, because it is
     // the wider of the two: a module the plan creates is in it and not in the
     // checksum's, and no table is in either alone. `Unmanaged::Ignore`
