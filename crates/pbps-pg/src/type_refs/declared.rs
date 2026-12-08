@@ -259,16 +259,24 @@ fn physical_default(
     }
 }
 
-/// Whether `step` makes a rebuilt enum's replacement: the first statement of its uid, at
-/// the temporary name. The old type stands under its own name until the swap, so this
-/// moves no label of any type and renames nothing; the swap's statements that follow do.
+/// Whether `step` makes a rebuilt type's replacement: the first statement of its uid, at the
+/// temporary name. The old type stands under its own name until the swap's drop.
+fn replacement_creation<'a>(
+    seen: &mut std::collections::BTreeSet<&'a pbps_model::Uid>,
+    step: &'a pbps_dialect::DeclaredTypeStatement,
+    rebuilt_tmp: &std::collections::BTreeMap<TypeRef, TypeRef>,
+) -> bool {
+    seen.insert(&step.uid) && rebuilt_tmp.contains_key(&step.name)
+}
+
+/// A rebuilt enum's replacement: it moves no label of any type and renames nothing, while the
+/// swap's statements that follow do.
 fn enum_replacement_creation<'a>(
     seen: &mut std::collections::BTreeSet<&'a pbps_model::Uid>,
     step: &'a pbps_dialect::DeclaredTypeStatement,
     rebuilt_tmp: &std::collections::BTreeMap<TypeRef, TypeRef>,
 ) -> bool {
-    seen.insert(&step.uid)
-        && rebuilt_tmp.contains_key(&step.name)
+    replacement_creation(seen, step, rebuilt_tmp)
         && matches!(step.definition, Some(ManagedType::Enum { .. }))
 }
 
@@ -336,15 +344,42 @@ fn check_definitions(
     let resolver = TypeResolver::new(&base, &positioned);
     let desired_resolver = TypeResolver::new(&desired, &positioned);
     let renames = super::renames::TypeRenames::resolved(&base, &renamed);
+    // A rebuilt type whose replacement exists and whose old type has not been dropped yet
+    // (the swap's drop is the uid's next statement): the old one still stands under its own
+    // name and is held to what was approved, beside the replacement (DEC-3377.1).
+    let mut statements: std::collections::BTreeMap<&pbps_model::Uid, usize> = Default::default();
+    let mut replaced = std::collections::BTreeSet::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for step in executed.iter().filter_map(|s| s.declared_type.as_ref()) {
+        *statements.entry(&step.uid).or_default() += 1;
+        if replacement_creation(&mut seen, step, &rebuilt_tmp) {
+            replaced.insert(&step.uid);
+        }
+    }
+    let subjects: Vec<(&DeclaredTypePin, Option<&TypeRef>)> = pins
+        .iter()
+        .flat_map(|pin| {
+            let source = (replaced.contains(&pin.uid) && statements[&pin.uid] == 1)
+                .then(|| pin.before.as_ref().map(|before| &before.name))
+                .flatten();
+            [(pin, None)]
+                .into_iter()
+                .chain(source.map(|name| (pin, Some(name))))
+        })
+        .collect();
     let mut present = Vec::new();
     let mut absent = Vec::new();
-    for pin in pins {
-        if let Some(name) = resolver.name(TypeSide::Desired, &pin.uid) {
+    for (pin, source) in subjects {
+        let resolved = match source {
+            Some(name) => Some(name),
+            None => resolver.name(TypeSide::Desired, &pin.uid),
+        };
+        if let Some(name) = resolved {
             let latest = executed
                 .iter()
                 .filter_map(|s| s.declared_type.as_ref())
                 .rev()
-                .find(|s| s.uid == pin.uid);
+                .find(|s| s.uid == pin.uid && source.is_none());
             // A domain the plan has yet to alter, once a label of an enum has
             // been renamed or added: the engine now spells the labels its
             // default and checks name as they stand, so their text no longer

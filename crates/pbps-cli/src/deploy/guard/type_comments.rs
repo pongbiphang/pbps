@@ -22,9 +22,10 @@ fn held(text: Option<&Text>) -> Option<&str> {
     text.filter(|t| !t.is_empty()).map(Text::raw)
 }
 
-/// What the plan itself does to type comments, read once.
+/// What the plan itself does to type comments, read once for the whole apply: only the
+/// addresses and the reads change from one checkpoint to the next.
 #[derive(Default)]
-struct Planned<'a> {
+pub(in crate::deploy) struct Planned<'a> {
     /// The text each `SetComment` leaves, by type uid and, for a check, its name.
     set: BTreeMap<(&'a Uid, Option<&'a ObjectLocalName>), Option<&'a str>>,
     /// What a rebuild's swap writes back over the replacement, by the uids it rebuilds.
@@ -59,7 +60,7 @@ impl Between {
 impl<'a> Planned<'a> {
     // The complement touches no type's comment.
     #[allow(clippy::wildcard_enum_match_arm)]
-    fn of(changes: &'a ChangeSet) -> Self {
+    pub(in crate::deploy) fn of(changes: &'a ChangeSet) -> Self {
         let mut out = Self::default();
         for planned in &changes.changes {
             out.made.extend(pbps_diff::added_checks(&planned.change));
@@ -112,14 +113,13 @@ impl<'a> Planned<'a> {
 /// which in a rename chain is another type's in the other read. At a staged checkpoint a
 /// statement the plan still has to run has not set its text.
 pub(crate) fn type_comments(
-    changes: &ChangeSet,
+    planned: &Planned<'_>,
     (then, now): (&Types, &Types),
     (before, after): (&Schema, &Schema),
     between: Between,
     moved: &mut Vec<String>,
 ) {
     let whole = between.whole();
-    let planned = Planned::of(changes);
     let said = |name: &TypeRef, check: Option<&ObjectLocalName>| {
         let check = check.map_or_else(String::new, |c| format!(" check `{}`", c.shown()));
         format!("type `{}`{check}", name.shown())
@@ -210,7 +210,7 @@ pub(crate) fn type_comments(
         .iter()
         .map(|(uid, text)| ((*uid, None), *text))
         .collect();
-    leaves.extend(planned.set);
+    leaves.extend(planned.set.iter().map(|(key, text)| (*key, *text)));
     for ((uid, check), text) in &leaves {
         let Some(name) = now.get(*uid) else {
             continue;
@@ -356,7 +356,7 @@ mod tests {
         };
         let mut moved = Vec::new();
         type_comments(
-            &changes,
+            &Planned::of(&changes),
             (&then, &now),
             (before, after),
             between,
@@ -454,7 +454,7 @@ mod tests {
             let mut moved = Vec::new();
             let (base, desired) = (ids("app.d"), ids("app.e"));
             type_comments(
-                &ChangeSet::default(),
+                &Planned::of(&ChangeSet::default()),
                 (&base, &desired),
                 (&before, after),
                 Between::Plan,
@@ -634,7 +634,7 @@ mod tests {
             let mut moved = Vec::new();
             let between = Between::Plan;
             type_comments(
-                changes,
+                &Planned::of(changes),
                 (&then, &desired.types),
                 (&before, after),
                 between,

@@ -1204,7 +1204,7 @@ pub(super) fn refuse_pinned_movement(
     let types = read
         .type_addresses()
         .unwrap_or((&earlier_ids.types, &desired_ids.types));
-    guard::type_comments(changes, types, (before, after), between, &mut moved);
+    guard::type_comments(read.planned(), types, (before, after), between, &mut moved);
     if settled.whole() {
         let mut expected_roles: BTreeMap<&pbps_model::RoleName, pbps_model::Presence> =
             BTreeMap::new();

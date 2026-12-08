@@ -1009,6 +1009,7 @@
         "comments2729::a_resume_refuses_a_check_comment_set_by_hand_to_the_text_the_plan_will_write",
         "comments2729::a_comment_changed_while_a_staged_apply_is_paused_refuses_the_resume_before_a_statement",
         "comments2729::a_comment_changed_on_a_staged_enum_replacement_while_paused_refuses_the_resume",
+        "comments2729::a_source_type_changed_while_its_rebuild_is_paused_refuses_the_resume",
         "comments2729::a_pulled_projects_type_comments_are_in_sync_and_rebuild_the_same",
         "comments2729::type_comments_are_set_changed_cleared_and_kept",
         "comments2729::a_rebuilt_type_keeps_its_declared_comments",

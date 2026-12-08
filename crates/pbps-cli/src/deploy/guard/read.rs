@@ -4,7 +4,9 @@ use pbps_model::{Change, ChangeSet, IdsFile};
 use pbps_model::{ManagedType, Uid};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
+use super::type_comments::Planned;
 use super::{super::Settled, super::StagedRead, Plan};
 
 enum Mode {
@@ -21,6 +23,8 @@ pub(in crate::deploy) struct Read<'a> {
     mode: Mode,
     /// What the checkpoint's own statement did to the types.
     step: Option<&'a Step<'a>>,
+    /// What the plan does to type comments, built once for the apply.
+    planned: Rc<Planned<'a>>,
     retained: Option<&'a dyn pbps_dialect::RetainedComparison>,
     defaults: Cow<'a, BTreeMap<Uid, ManagedType>>,
 }
@@ -30,21 +34,28 @@ impl<'a> Read<'a> {
         plan: Plan<'a>,
         defaults: &'a BTreeMap<Uid, ManagedType>,
     ) -> Self {
-        Self::new(plan, Mode::Transactional, Cow::Borrowed(defaults))
+        let planned = Rc::new(Planned::of(plan.changes));
+        Self::new(plan, Mode::Transactional, Cow::Borrowed(defaults), planned)
     }
 
-    fn new(plan: Plan<'a>, mode: Mode, defaults: Cow<'a, BTreeMap<Uid, ManagedType>>) -> Self {
+    fn new(
+        plan: Plan<'a>,
+        mode: Mode,
+        defaults: Cow<'a, BTreeMap<Uid, ManagedType>>,
+        planned: Rc<Planned<'a>>,
+    ) -> Self {
         Self {
             plan,
             mode,
             step: None,
+            planned,
             retained: None,
             defaults,
         }
     }
 
     fn staged(
-        (plan, step): (Plan<'a>, Option<&'a Step<'a>>),
+        (plan, step, planned): (Plan<'a>, Option<&'a Step<'a>>, Rc<Planned<'a>>),
         read: StagedRead,
         defaults: Cow<'a, BTreeMap<Uid, ManagedType>>,
     ) -> Self {
@@ -55,7 +66,7 @@ impl<'a> Read<'a> {
         };
         Self {
             step,
-            ..Self::new(plan, mode, defaults)
+            ..Self::new(plan, mode, defaults, planned)
         }
     }
 
@@ -64,10 +75,12 @@ impl<'a> Read<'a> {
         plan: Plan<'a>,
         before: &pbps_model::Schema,
     ) -> Self {
+        let planned = Rc::new(Planned::of(plan.changes));
         Self::new(
             plan,
             Mode::Transactional,
             Cow::Owned(fixture_defaults(plan, before)),
+            planned,
         )
     }
 
@@ -102,6 +115,10 @@ impl<'a> Read<'a> {
         self.step.map(|s| (s.then.as_ref().unwrap_or(s.now), s.now))
     }
 
+    pub(in crate::deploy) fn planned(&self) -> &Planned<'a> {
+        &self.planned
+    }
+
     pub(in crate::deploy) fn parts(&self) -> (Plan<'a>, Settled) {
         // A transactional read, like the staged closing read, is scoped by
         // the plan alone. Its omitted default cells therefore mean something
@@ -117,7 +134,7 @@ impl<'a> Read<'a> {
 
 /// Validate once, before executing SQL; statement views preserve this proof
 /// without discovering a new admission error after a statement has committed.
-pub(in crate::deploy) struct Staged<'a>(Plan<'a>, Option<&'a Step<'a>>);
+pub(in crate::deploy) struct Staged<'a>(Plan<'a>, Option<&'a Step<'a>>, Rc<Planned<'a>>);
 
 impl<'a> Staged<'a> {
     pub(in crate::deploy) fn new(plan: Plan<'a>) -> anyhow::Result<Self> {
@@ -126,7 +143,7 @@ impl<'a> Staged<'a> {
             logical == 1,
             "a staged guard requires exactly one logical change; this plan has {logical}"
         );
-        Ok(Self(plan, None))
+        Ok(Self(plan, None, Rc::new(Planned::of(plan.changes))))
     }
 
     /// Where the types stand before the plan's first statement: its base. A created type is
@@ -141,7 +158,11 @@ impl<'a> Staged<'a> {
         read: StagedRead,
         defaults: &'a BTreeMap<Uid, ManagedType>,
     ) -> Read<'a> {
-        Read::staged((self.0, self.1), read, Cow::Borrowed(defaults))
+        Read::staged(
+            (self.0, self.1, Rc::clone(&self.2)),
+            read,
+            Cow::Borrowed(defaults),
+        )
     }
 
     #[cfg(test)]
@@ -151,7 +172,7 @@ impl<'a> Staged<'a> {
         before: &pbps_model::Schema,
     ) -> Read<'a> {
         let defaults = Cow::Owned(fixture_defaults(self.0, before));
-        Read::staged((self.0, self.1), read, defaults)
+        Read::staged((self.0, self.1, Rc::clone(&self.2)), read, defaults)
     }
 
     /// The view of `statement`, which ran after `previous`. `then` is where the types stood
@@ -161,7 +182,10 @@ impl<'a> Staged<'a> {
         statement: &pbps_dialect::Statement,
         previous: Option<&pbps_dialect::Statement>,
         (then, now): (Option<Types>, &'t Types),
-    ) -> StatementPlan<'t> {
+    ) -> StatementPlan<'t>
+    where
+        'a: 't,
+    {
         let mut changes = self.0.changes.clone();
         let mut ids = self.0.ids.clone();
         // One logical rename can emit a schema transfer followed by a rename.
@@ -190,7 +214,12 @@ impl<'a> Staged<'a> {
             *to = emitted.name.clone();
         }
         let step = Step { then, now };
-        StatementPlan { changes, ids, step }
+        StatementPlan {
+            changes,
+            ids,
+            step,
+            planned: Rc::clone(&self.2),
+        }
     }
 }
 
@@ -232,6 +261,8 @@ pub(in crate::deploy) struct StatementPlan<'a> {
     changes: ChangeSet,
     ids: IdsFile,
     step: Step<'a>,
+    /// The plan's, not this statement's: the same for every statement.
+    planned: Rc<Planned<'a>>,
 }
 
 impl StatementPlan<'_> {
@@ -244,6 +275,7 @@ impl StatementPlan<'_> {
                 ids: &self.ids,
             },
             Some(&self.step),
+            Rc::clone(&self.planned),
         )
     }
 }
@@ -531,6 +563,22 @@ mod tests {
             );
             // The view borrows the apply's map: a statement costs no copy of it.
             assert!(std::ptr::eq(at_statement.step.now, &standing));
+            // And what the plan does to type comments is the one summary built for the apply,
+            // not one per checkpoint (DEC-3377.1).
+            assert!(Rc::ptr_eq(&at_statement.planned, &staged.2));
+            assert!(std::ptr::eq(
+                at_statement
+                    .staged()
+                    .read(
+                        StagedRead::Checkpoint {
+                            completed: i + 1,
+                            total: statements.len()
+                        },
+                        &BTreeMap::new()
+                    )
+                    .planned(),
+                &*staged.2
+            ));
             assert_eq!(at_statement.ids.types[&uid], emitted.name);
             let mut after = before.clone();
             after.types.clear();

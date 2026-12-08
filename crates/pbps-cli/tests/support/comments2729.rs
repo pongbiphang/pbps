@@ -2899,6 +2899,96 @@ fn a_comment_changed_on_a_staged_enum_replacement_while_paused_refuses_the_resum
     });
 }
 
+/// The type a staged rebuild replaces still stands under its own name until the swap's drop,
+/// and the resume holds it to what was approved beside its replacement: a label added to the
+/// source enum, or a check to the source domain, while the apply is paused before the column
+/// is retyped is refused before a statement runs and the completed count stays. Negative: with
+/// no edit the resume applies (DEC-3377.1).
+#[test]
+#[ignore = "needs PostgreSQL 18 and 16; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
+fn a_source_type_changed_while_its_rebuild_is_paused_refuses_the_resume() {
+    let _ = server();
+    servers(|url| {
+        for (kind, setup, file, edit, undo, named) in [
+            (
+                "enum",
+                "CREATE TYPE app.mood AS ENUM ('sad', 'ok', 'happy'); \
+                 CREATE TABLE app.t (id integer, m app.mood)",
+                "app.mood.type.yml",
+                Some("ALTER TYPE app.mood ADD VALUE 'new'"),
+                None,
+                "declared type `app.mood` changed since planning",
+            ),
+            (
+                "domain",
+                "CREATE DOMAIN app.pos AS integer CONSTRAINT pos_ck CHECK (VALUE > 0); \
+                 CREATE TABLE app.t (id integer, v app.pos)",
+                "app.pos.type.yml",
+                Some("ALTER DOMAIN app.pos ADD CONSTRAINT extra CHECK (VALUE < 1000000)"),
+                Some("ALTER DOMAIN app.pos DROP CONSTRAINT extra"),
+                "declared type `app.pos` changed since planning",
+            ),
+        ] {
+            // An enum label cannot be taken back: its negative runs on a database of its own.
+            for edited in [true, false] {
+                let slug = format!("comments-resume-source-{kind}-{edited}");
+                let own = OwnDatabase::new(url, &slug);
+                let connection = own.connection();
+                on_server(connection, &format!("CREATE SCHEMA app; {setup}"));
+                let d = adopted(connection, &slug);
+                let text = read(&d, file);
+                let to = if kind == "enum" {
+                    text.replacen(", happy", "", 1)
+                } else {
+                    text.replacen("type: integer", "type: bigint", 1)
+                };
+                assert_ne!(to, text, "{kind}: {text}");
+                std::fs::write(schema_file(&d, file), to).unwrap();
+                d.commit();
+                // The column's retype is the next ALTER TABLE, and it fails: the replacement is
+                // there, and the source stands beside it.
+                let plan = d.dir.join("source.json");
+                let stopped = stopped_staged(
+                    &d,
+                    connection,
+                    &plan,
+                    "CREATE FUNCTION public.pbps_stop() RETURNS event_trigger LANGUAGE plpgsql AS $$ \
+                     BEGIN RAISE EXCEPTION 'stopped'; END $$; \
+                     CREATE EVENT TRIGGER pbps_stop ON ddl_command_start WHEN TAG IN ('ALTER TABLE') \
+                     EXECUTE FUNCTION public.pbps_stop()",
+                );
+                assert!(stopped.contains("statement 1 of"), "{kind}: {stopped}");
+                let completed = latest_snapshot(connection).staged.unwrap().completed;
+                assert_eq!(completed, 1, "{kind}");
+                if edited {
+                    on_server(connection, edit.unwrap());
+                    let refused = resumed(&d, connection, &plan);
+                    assert_ne!(code(&refused), 0, "{kind}: {}", said(&refused));
+                    assert!(said(&refused).contains(named), "{kind}: {}", said(&refused));
+                    assert!(
+                        !said(&refused).contains("done (checkpoint"),
+                        "{}",
+                        said(&refused)
+                    );
+                    assert_eq!(
+                        latest_snapshot(connection).staged.unwrap().completed,
+                        completed,
+                        "{kind}: a statement ran"
+                    );
+                    if let Some(undo) = undo {
+                        on_server(connection, undo);
+                        succeeds(resumed(&d, connection, &plan));
+                        no_changes(&d, connection);
+                    }
+                } else {
+                    succeeds(resumed(&d, connection, &plan));
+                    no_changes(&d, connection);
+                }
+            }
+        }
+    });
+}
+
 /// The comment on a replacement's check, as SQL text for `COMMENT ... IS`.
 fn scalar_check_comment(connection: &str, domain: &str) -> String {
     let sql = format!(
