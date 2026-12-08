@@ -6479,7 +6479,8 @@ existing vet-then-validate of DEC-1635.8 checks the stored rows against the new
 routine. The saved plan's step check replays the pair from the pinned sealed
 definition. Two checks of one domain are taken off and put back in turn, each
 half starting where the one before left the domain. A plan that renames the
-domain while it puts one of its checks back is refused, with two plans as the
+domain while it puts back a check the declarations keep is refused, with two
+plans as the
 way through: the rename's statement would carry a definition that is not the
 one standing between the halves, and three places (the weave, the saved plan's
 step check, apply's vet) each compute that definition on their own. One replay
@@ -6551,7 +6552,9 @@ whose change the stored rows have not been checked against. Only functions and
 procedures answer: a view the plan rebuilds under such a function cannot carry
 the key, so it does not overrule it. A check added `NOT VALID` also gets no row
 count before apply, since the rows it would count are the ones the skip leaves
-unjudged.
+unjudged. Nor does a check over a routine an earlier step rebuilds: the count
+would run the routine still installed, and a row an earlier skip left can fail
+that one and pass the new. Its rows are judged when the check is added.
 The reason is required and non-empty; the key is refused on a view or a
 trigger; `fmt` writes it back. It is an annotation, held beside the module and
 not in it, so the module still equals the catalog's. The saved plan seals it

@@ -3520,6 +3520,28 @@ fn relabel_arrays(change: &Change, plan: &PlanNames<'_>) -> usize {
 ///
 /// A probe that cannot be built is reported as unchecked, keeping it distinct
 /// from a change that needs no data question at all.
+/// Whether the check added at `step` names a function or procedure that an
+/// earlier step alters or creates. By its unqualified name, case folded: a
+/// name that only looks like a call makes the count unchecked, never wrong.
+fn calls_a_routine_rebuilt_before(changes: &[pbps_model::PlannedChange], step: usize) -> bool {
+    let Change::Constraint(ConstraintChange::AddCheck { constraint, .. }) = &changes[step].change
+    else {
+        return false;
+    };
+    let expression = constraint.expression.to_lowercase();
+    changes[..step].iter().any(|p| {
+        let (Change::Module(ModuleChange::AlterModule { id, module })
+        | Change::Module(ModuleChange::CreateModule { id, module })) = &p.change
+        else {
+            return false;
+        };
+        matches!(
+            module.kind,
+            pbps_model::ModuleKind::Function | pbps_model::ModuleKind::Procedure
+        ) && expression.contains(&id.name().to_lowercase())
+    })
+}
+
 fn adds_check_unvalidated(p: &pbps_model::PlannedChange) -> bool {
     p.strategy.revalidate == pbps_model::Revalidate::Skip
         && matches!(
@@ -3573,6 +3595,20 @@ pub(crate) fn probes(
             // a row a previous skip grandfathered must not refuse the plan,
             // and the user asked for no scan.
             _ if adds_check_unvalidated(p) => Ok(Vec::new()),
+            // A check put back around a routine this plan rebuilds would be
+            // counted with the routine still installed, which is not the one
+            // it will judge rows by: a row an earlier skip grandfathered can
+            // fail the old routine and pass the new (#3383 review). The
+            // transactional `ADD` validates with the new one.
+            // Read from the sealed steps: apply has no provenance to go by.
+            _ if calls_a_routine_rebuilt_before(plan_names.changes(), step) => {
+                Err(DialectError::Invalid {
+                    dialect: "postgres",
+                    message: "a routine this check calls is rebuilt earlier in this plan, so \
+                              its rows are judged when the check is added, by the new routine"
+                        .to_owned(),
+                })
+            }
             Some(Err(error)) => Err(DialectError::Invalid {
                 dialect: "postgres",
                 message: error.to_string(),
@@ -5778,7 +5814,40 @@ mod tests {
         assert!(report.probes.is_empty(), "{report:#?}");
         assert!(report.unchecked.is_empty(), "{report:#?}");
         // Negative: the same check validated is counted.
-        let report = preflight(&set(vec![check]));
+        let report = preflight(&set(vec![check.clone()]));
+        assert_eq!(report.probes.len(), 1, "{report:#?}");
+    }
+
+    /// A check over a routine an earlier step rebuilds would be counted with
+    /// the routine still installed: unchecked instead (#3383 review).
+    #[test]
+    fn a_check_over_a_routine_rebuilt_before_it_is_not_counted() {
+        let check = |expression: &str| {
+            Change::Constraint(ConstraintChange::AddCheck {
+                table: "app.t".parse().unwrap(),
+                name: "ck".into(),
+                constraint: pbps_model::CheckConstraint {
+                    expression: expression.into(),
+                },
+            })
+        };
+        let rebuilt = Change::Module(ModuleChange::AlterModule {
+            id: "app.ok(text)".parse().unwrap(),
+            module: Box::new(pbps_model::Module {
+                kind: pbps_model::ModuleKind::Function,
+                description: None,
+                definition: "SELECT true".into(),
+                options: Default::default(),
+            }),
+        });
+        let report = preflight(&set(vec![rebuilt.clone(), check("app.ok(v)")]));
+        assert!(report.probes.is_empty(), "{report:#?}");
+        assert_eq!(report.unchecked.len(), 1, "{report:#?}");
+        // Negatives: a check over another routine, and one added before the
+        // rebuild, are counted as ever.
+        let report = preflight(&set(vec![rebuilt.clone(), check("length(v) > 0")]));
+        assert_eq!(report.probes.len(), 1, "{report:#?}");
+        let report = preflight(&set(vec![check("app.ok(v)"), rebuilt]));
         assert_eq!(report.probes.len(), 1, "{report:#?}");
     }
 

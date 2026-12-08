@@ -598,6 +598,21 @@ fn a_second_skipped_rebuild_does_not_count_a_grandfathered_row() {
     let applied = approved_apply(&d, c, &plan, &["--allow", "constraint"]);
     assert!(applied.status.success(), "{}\n{script}", stderr(&applied));
     assert_eq!(validated(c, "v_ok"), 0);
+    // Then the skip is removed and the rule relaxed so 'abc' passes again:
+    // the check is put back validated, judged by the new routine and not
+    // counted beforehand against the installed one, which 'abc' fails
+    // (#3383 review).
+    let text = std::fs::read_to_string(&function).unwrap();
+    std::fs::write(
+        &function,
+        text.replace("\nrevalidate:\n  skip: grandfathered", "")
+            .replace("length(t) > 4", "length(t) > 0"),
+    )
+    .unwrap();
+    let (plan, script) = connected_plan(&d, c);
+    let applied = approved_apply(&d, c, &plan, &["--allow", "constraint"]);
+    assert!(applied.status.success(), "{}\n{script}", stderr(&applied));
+    assert_eq!(validated(c, "v_ok"), 1);
 }
 
 /// A check over two rebuilt routines where one calls the other, so the outer
@@ -694,7 +709,22 @@ fn a_domain_renamed_while_its_check_is_put_back_is_refused() {
         "{err}"
     );
     assert!(err.contains("label_check"), "{err}");
-    // Negative: the rename alone, with the routine left as it is, plans.
+    // Negative: the same rename and rebuild, with the check dropped from the
+    // declaration, has nothing to put back and plans (#3383 review).
+    let tag = schema.join("app.tag.type.yml");
+    let declared = std::fs::read_to_string(&tag).unwrap();
+    let kept: String = declared
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("label_check:"))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    assert_ne!(kept, declared, "{declared}");
+    std::fs::write(&tag, &kept).unwrap();
+    succeeds(d.run(&["plan"]));
+    d.commit();
+    succeeds(d.run(&["plan", "--db", c]));
+    // And the rename alone, with the check kept and the routine as it is.
+    std::fs::write(&tag, &declared).unwrap();
     let function = d.dir.join("schema/app.ok%28text%29.function.yml");
     let body = std::fs::read_to_string(&function).unwrap();
     std::fs::write(&function, body.replace("length(t) > 1", "length(t) > 0")).unwrap();

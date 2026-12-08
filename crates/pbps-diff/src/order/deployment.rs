@@ -1369,7 +1369,9 @@ pub fn weave(
                     Change::Type(pbps_model::TypeChange::RenameType { from, .. }) if from == domain
                 )
             });
-            if renamed {
+            // Only a check the declarations keep is put back; one they drop
+            // needs no halves, and its rename is the differ's alone.
+            if renamed && as_declared(&view, d).is_some_and(|d| d.managed(declared)) {
                 refused.push(format!(
                     "`{root}` is rebuilt while this plan renames domain {domain}, whose check \
                      `{check}` calls it; rename the domain and rebuild in separate plans (#3390)",

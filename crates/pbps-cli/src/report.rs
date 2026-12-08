@@ -1495,7 +1495,7 @@ fn changes_with_remedy(cs: &ChangeSet, remedy: Option<&str>) -> String {
             .remarks
             .iter()
             .filter_map(unrehearsed_line)
-            .chain(p.remarks.iter().filter_map(|r| put_back_line(r, &p.change)))
+            .chain(p.remarks.iter().filter_map(|r| put_back_line(r, p)))
         {
             out.push_str(&format!("      {line}\n"));
         }
@@ -1570,10 +1570,11 @@ fn loose_clause(remark: &Remark) -> Option<String> {
 /// lock for the whole scan, and only the person who knows the table can say
 /// whether that is acceptable, so the line names the one way to avoid it
 /// (DEC-2563.11). Skipped, it shows the reason given (DEC-2563.13).
-fn put_back_line(remark: &Remark, change: &Change) -> Option<String> {
+fn put_back_line(remark: &Remark, p: &pbps_model::PlannedChange) -> Option<String> {
     let Remark::PutBack { roots } = remark else {
         return None;
     };
+    let change = &p.change;
     let named = |roots: &mut dyn Iterator<Item = &pbps_model::ModuleId>| {
         roots
             .map(|root| format!("`{}`", root.shown()))
@@ -1585,7 +1586,10 @@ fn put_back_line(remark: &Remark, change: &Change) -> Option<String> {
         .filter(|(_, skip)| skip.is_none())
         .map(|(root, _)| root)
         .collect();
-    if missing.is_empty() {
+    // What the step does is its strategy's to say; the routines only explain
+    // it. A check no rebuilt routine answers for (one over a rebuilt view) is
+    // validated, with no routine to offer the skip on (#3383 review).
+    if p.strategy.revalidate == pbps_model::Revalidate::Skip {
         let reasons = roots
             .iter()
             .filter_map(|(root, skip)| {
@@ -1607,6 +1611,12 @@ fn put_back_line(remark: &Remark, change: &Change) -> Option<String> {
     } else {
         "which holds its lock for the whole scan (see the cost estimate)"
     };
+    if missing.is_empty() {
+        return Some(format!(
+            "put back and validated against the rows already there inside this transaction, \
+             {scan}"
+        ));
+    }
     // Name only the routines still without the answer: the check is left
     // unvalidated when every one it calls has it (#3383 review).
     Some(format!(
@@ -2872,6 +2882,46 @@ fn sequence_options(options: &pbps_model::SequenceOptions) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// The put-back line says what the step does, from its strategy, and
+    /// offers the skip only on routines still without it (#3383 review).
+    #[test]
+    fn a_put_back_line_follows_the_steps_strategy() {
+        use pbps_model::adoption::Remark;
+        use pbps_model::{Change, ConstraintChange, PlannedChange, Revalidate};
+        let f: pbps_model::ModuleId = "app.f(text)".parse().unwrap();
+        let g: pbps_model::ModuleId = "app.g(text)".parse().unwrap();
+        let line = |roots: Vec<(pbps_model::ModuleId, Option<String>)>, revalidate| {
+            let mut p = PlannedChange::new(Change::Constraint(ConstraintChange::AddCheck {
+                table: "app.t".parse().unwrap(),
+                name: "ck".into(),
+                constraint: pbps_model::CheckConstraint {
+                    expression: "app.f(v)".into(),
+                },
+            }));
+            p.strategy.revalidate = revalidate;
+            super::put_back_line(&Remark::PutBack { roots }, &p).unwrap()
+        };
+        // No rebuilt routine answers for it (a check over a rebuilt view):
+        // validated, and no skip offered.
+        let none = line(Vec::new(), Revalidate::Rows);
+        assert!(none.contains("validated"), "{none}");
+        assert!(!none.contains("NOT VALID"), "{none}");
+        // One routine skips, one does not: validated, the hint names `g`.
+        let one = line(
+            vec![(f.clone(), Some("why".into())), (g.clone(), None)],
+            Revalidate::Rows,
+        );
+        let hint = one.split("`revalidate: skip` on ").nth(1).unwrap();
+        assert!(hint.contains("app.g") && !hint.contains("app.f"), "{one}");
+        // Both skip: left NOT VALID with both reasons.
+        let both = line(
+            vec![(f, Some("why".into())), (g, Some("because".into()))],
+            Revalidate::Skip,
+        );
+        assert!(both.starts_with("left NOT VALID"), "{both}");
+        assert!(both.contains("why") && both.contains("because"), "{both}");
+    }
+
     #[test]
     fn each_drift_subject_has_the_same_three_ways_out_and_clean_reports_have_none() {
         let mut report = pbps_model::DriftReport {

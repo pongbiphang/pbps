@@ -1897,6 +1897,9 @@
             },
             "on": {
               "type": "null"
+            },
+            "revalidate": {
+              "type": "null"
             }
           },
           "required": [
@@ -1990,6 +1993,9 @@
             },
             "clustered": {
               "type": "null"
+            },
+            "revalidate": {
+              "type": "null"
             }
           },
           "required": [
@@ -2004,8 +2010,9 @@
       "type": "object",
       "properties": {
         "skip": {
-          "description": "Why the rows already there need not be checked again.",
-          "type": "string"
+          "description": "Why the rows already there need not be checked again. Not blank: the\nloader trims it and refuses what is left empty.",
+          "type": "string",
+          "pattern": "[^\t\n\u000b\f\r                  　]"
         }
       },
       "additionalProperties": false,

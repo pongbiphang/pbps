@@ -459,6 +459,41 @@ mod tests {
         assert_eq!(parsed(&silent).unwrap().environments["prod"].rehearse, None);
     }
 
+    /// `revalidate:` is a routine's key and needs a reason, in the schema an
+    /// editor reads as in the loader (#3383 review, SPEC 14.1).
+    #[test]
+    fn revalidate_is_a_routines_key_with_a_reason_in_schema_and_loader() {
+        let validator = jsonschema::validator_for(&schema(SchemaKind::Declaration)).unwrap();
+        let with = |head: serde_json::Value, reason: &str| {
+            let mut module = head;
+            module["definition"] = "SELECT 1".into();
+            module["revalidate"] = serde_json::json!({"skip": reason});
+            module
+        };
+        let function = serde_json::json!({"function": "app.f(integer)"});
+        let procedure = serde_json::json!({"procedure": "app.p(integer)"});
+        for routine in [&function, &procedure] {
+            let ok = with(routine.clone(), "old rows are grandfathered");
+            assert!(validator.is_valid(&ok), "{ok}");
+            // Negatives: a reason that is empty or only blank.
+            for blank in ["", "  ", "\t\n"] {
+                let refused = with(routine.clone(), blank);
+                assert!(!validator.is_valid(&refused), "{refused}");
+            }
+        }
+        // Negatives: the key on a view or a trigger.
+        for head in [
+            serde_json::json!({"view": "app.v"}),
+            serde_json::json!({"trigger": "app.tr", "on": "app.t"}),
+        ] {
+            let refused = with(head.clone(), "why");
+            assert!(!validator.is_valid(&refused), "{refused}");
+            let mut plain = head;
+            plain["definition"] = "SELECT 1".into();
+            assert!(validator.is_valid(&plain), "{plain}");
+        }
+    }
+
     #[test]
     fn dev_schema_permits_one_shared_or_anonymous_source() {
         let document = schema(SchemaKind::Config);
