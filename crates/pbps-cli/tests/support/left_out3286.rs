@@ -1,0 +1,228 @@
+//! An index or an exclusion `pull` leaves out for a package the project does not
+//! manage stays out of every later read of that database: the state never holds
+//! it, so no plan proposes to drop what nobody declared (#3286, DEC-3286.1).
+
+use super::{
+    Demo, OwnDatabase, Pg, code, latest_snapshot, on_server, plan_checksum, scalar, stderr, stdout,
+    succeeds,
+};
+use std::process::Output;
+
+fn said(output: &Output) -> String {
+    format!("{}{}", stdout(output), stderr(output))
+}
+
+/// `pg_trgm` installed and declared by nobody, with every way a table can use
+/// it: an index, an exclusion, a partitioned index and a partition's own. The
+/// `_plain` indexes are the ones the project holds.
+const SETUP: &str = "CREATE SCHEMA ext; CREATE EXTENSION pg_trgm SCHEMA ext; CREATE SCHEMA app;
+    CREATE TABLE app.docs (id integer PRIMARY KEY, body text, title text, n integer,
+        CONSTRAINT docs_title_excl EXCLUDE USING gist
+            (title ext.gist_trgm_ops WITH OPERATOR(ext.%)));
+    CREATE INDEX docs_fuzzy ON app.docs USING gist (body ext.gist_trgm_ops);
+    CREATE INDEX docs_plain ON app.docs (n);
+    CREATE TABLE app.parts (id integer NOT NULL, body text, n integer) PARTITION BY RANGE (id);
+    CREATE TABLE app.parts_low PARTITION OF app.parts FOR VALUES FROM (0) TO (10);
+    CREATE INDEX parts_fuzzy ON app.parts USING gin (body ext.gin_trgm_ops);
+    CREATE INDEX parts_plain ON app.parts (n);
+    CREATE INDEX parts_low_own ON app.parts_low USING gist (body ext.gist_trgm_ops)";
+
+const LEFT_OUT: [(&str, &str); 4] = [
+    ("docs_fuzzy", "app.docs"),
+    ("docs_title_excl", "app.docs"),
+    ("parts_fuzzy", "app.parts"),
+    ("parts_low_own", "app.parts_low"),
+];
+
+fn names_what_is_left_out(output: &Output) {
+    for (name, table) in LEFT_OUT {
+        let line = format!("index `{name}` on `{table}` was left out");
+        assert!(said(output).contains(&line), "{line}:\n{}", said(output));
+    }
+}
+
+/// The indexes and exclusions the newest state entry holds, as `table/name`.
+fn recorded(connection: &str) -> Vec<String> {
+    latest_snapshot(connection)
+        .schema
+        .tables
+        .iter()
+        .flat_map(|(table, held)| {
+            held.indexes
+                .keys()
+                .chain(held.exclude.keys())
+                .map(move |name| format!("{}/{}", table.shown(), name.shown()))
+        })
+        .collect()
+}
+
+const HELD: [&str; 2] = ["app.docs/docs_plain", "app.parts/parts_plain"];
+
+fn standing(connection: &str) -> i64 {
+    scalar(
+        connection,
+        "SELECT count(*) FROM pg_class WHERE relkind IN ('i', 'I') AND relname IN \
+         ('docs_fuzzy', 'docs_title_excl', 'parts_fuzzy', 'parts_low_own')",
+    )
+}
+
+fn no_changes(d: &Demo, connection: &str) {
+    let plan = d.run(&["plan", "--db", connection]);
+    assert_eq!(code(&plan), 0, "{}", said(&plan));
+    assert!(stdout(&plan).contains("No changes"), "{}", said(&plan));
+}
+
+/// A column added to `app.docs`, planned and applied, ordinary or staged. The
+/// apply reads the database back and compares it with what it planned.
+fn applies_a_column(d: &Demo, connection: &str, column: &str, staged: bool) {
+    let path = d.dir.join("schema/app.docs.yml");
+    let table = std::fs::read_to_string(&path).unwrap();
+    let added = format!("columns:\n  {column}:\n    type: text\n");
+    std::fs::write(&path, table.replacen("columns:\n", &added, 1)).unwrap();
+    succeeds(d.run(&["plan"]));
+    d.commit();
+    let plan = d.dir.join(format!("{column}.json"));
+    let plan_path = plan.to_str().unwrap();
+    let mut planning = vec!["plan", "--db", connection, "--out", plan_path];
+    if staged {
+        planning.push("--staged");
+    }
+    succeeds(d.run(&planning));
+    let checksum = plan_checksum(&plan);
+    let mut applying = vec![
+        "apply",
+        "--db",
+        connection,
+        "--plan",
+        plan_path,
+        "--checksum",
+        &checksum,
+    ];
+    if staged {
+        applying.push("--staged");
+    }
+    succeeds(d.run(&applying));
+}
+
+fn what_pull_leaves_out_for_a_package_no_later_read_holds(pg: Pg) {
+    pg.run(|server, slug| {
+        let own = OwnDatabase::new(server, &format!("left3286-{slug}"));
+        let connection = own.connection();
+        on_server(connection, SETUP);
+        let d = Demo::new(&format!("left3286-{slug}"));
+        let environment = "environments:\n  prod:\n    url_env: PBPS_TEST_LEFT3286\n";
+        std::fs::write(
+            d.dir.join("pbps.yml"),
+            format!("dialect: postgres\n{environment}"),
+        )
+        .unwrap();
+
+        names_what_is_left_out(&succeeds(d.run(&["pull", "--db", connection])));
+        d.commit();
+        let baselined = succeeds(d.run(&[
+            "baseline",
+            "--db",
+            connection,
+            "--reason",
+            "adopt as pulled",
+        ]));
+        assert_eq!(recorded(connection), HELD);
+        names_what_is_left_out(&baselined);
+
+        no_changes(&d, connection);
+        succeeds(d.run(&["verify", "--db", connection]));
+        succeeds(d.run(&["snapshot", "--db", connection]));
+        assert_eq!(recorded(connection), HELD);
+        let status = d.run_with_env(
+            &["status", "--format", "json"],
+            &[("PBPS_TEST_LEFT3286", connection)],
+        );
+        assert_eq!(code(&status), 0, "{}", said(&status));
+        assert!(
+            stdout(&status).contains("\"state\": \"ok\""),
+            "{}",
+            said(&status)
+        );
+
+        // An apply's read-back, and a staged apply's checkpoints.
+        applies_a_column(&d, connection, "added", false);
+        applies_a_column(&d, connection, "staged", true);
+        no_changes(&d, connection);
+        assert_eq!(recorded(connection), HELD);
+        assert_eq!(standing(connection), 4);
+
+        // One made by hand after the baseline is outside the managed set too.
+        on_server(
+            connection,
+            "CREATE INDEX docs_later ON app.docs USING gist (title ext.gist_trgm_ops)",
+        );
+        succeeds(d.run(&["verify", "--db", connection]));
+
+        // Negative: a held index is still compared. Gone, or replaced by one of
+        // the package's under its name, it is drift.
+        for by_hand in [
+            "DROP INDEX app.docs_plain",
+            "CREATE INDEX docs_plain ON app.docs USING gist (body ext.gist_trgm_ops)",
+        ] {
+            on_server(connection, by_hand);
+            let drifted = d.run(&["verify", "--db", connection]);
+            assert_eq!(code(&drifted), 2, "{by_hand}: {}", said(&drifted));
+            assert!(said(&drifted).contains("docs_plain"), "{}", said(&drifted));
+        }
+        on_server(
+            connection,
+            "DROP INDEX app.docs_plain, app.docs_later; CREATE INDEX docs_plain ON app.docs (n)",
+        );
+        succeeds(d.run(&["verify", "--db", connection]));
+
+        // Negative: a declaration cannot take the name of one left out.
+        let path = d.dir.join("schema/app.docs.yml");
+        let table = std::fs::read_to_string(&path).unwrap();
+        let index = table.replacen(
+            "indexes:\n",
+            "indexes:\n  docs_fuzzy:\n    columns: [n]\n",
+            1,
+        );
+        let exclusion = format!(
+            "{table}\nexclude:\n  docs_title_excl:\n    method: btree\n    keys:\n      \
+             - {{column: n, operator: \"=\"}}\n"
+        );
+        for (name, declared) in [("docs_fuzzy", index), ("docs_title_excl", exclusion)] {
+            std::fs::write(&path, declared).unwrap();
+            succeeds(d.run(&["plan"]));
+            let taken = d.run(&["plan", "--db", connection]);
+            assert_eq!(code(&taken), 1, "{name}: {}", said(&taken));
+            let named = format!("already has index `app.{name}`");
+            assert!(said(&taken).contains(&named), "{}", said(&taken));
+        }
+        std::fs::write(&path, table).unwrap();
+
+        // Negative: with the package managed, the same baseline records them all.
+        succeeds(d.run(&[
+            "pull",
+            "--force",
+            "--extension",
+            "pg_trgm",
+            "--db",
+            connection,
+        ]));
+        d.commit();
+        succeeds(d.run(&["baseline", "--db", connection, "--reason", "manage pg_trgm"]));
+        assert_eq!(
+            recorded(connection),
+            [
+                "app.docs/docs_fuzzy",
+                "app.docs/docs_plain",
+                "app.docs/docs_title_excl",
+                "app.parts/parts_fuzzy",
+                "app.parts/parts_plain",
+                "app.parts_low/parts_low_own",
+            ]
+        );
+        no_changes(&d, connection);
+    });
+}
+
+on_both_servers! {
+    what_pull_leaves_out_for_a_package_no_later_read_holds => what_pull_leaves_out_for_a_package_no_later_read_holds,
+}

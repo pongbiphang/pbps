@@ -1913,6 +1913,8 @@
         "state_history_diffs_omit_unrecorded_public_execution_policy_and_report_the_limit",
         "state_history_preserves_recorded_partition_move_limits_in_json_and_human_output",
         "a_part_the_read_cannot_hold_leaves_the_part_out_and_keeps_the_table",
+        "left_out3286::what_pull_leaves_out_for_a_package_no_later_read_holds::pg16",
+        "left_out3286::what_pull_leaves_out_for_a_package_no_later_read_holds::pg18",
         "step5_connected_drift_and_ledger_refusals_show_each_name_once",
         "step5_connected_role_refusals_and_by_hand_sql_preserve_identity",
         "step5_connected_module_rebuild_refusals_show_each_name_once",

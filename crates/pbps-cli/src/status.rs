@@ -340,13 +340,16 @@ async fn one(
     // The drift verdict is the checksum, computed exactly as `verify` computes
     // it. Two commands that disagreed about whether an environment has drifted
     // would be worse than one of them not existing.
-    let pulled = match crate::engine::introspect(&mut conn, crate::engine::Read::Snapshot).await {
+    let mut pulled = match crate::engine::introspect(&mut conn, crate::engine::Read::Snapshot).await
+    {
         Ok(p) => p,
         Err(e) => {
             record_unreachable(&mut row, operator_detail(e));
             return row;
         }
     };
+    // As `verify` reads it (DEC-3286.1).
+    crate::adopt::leave_out_unmanaged_classes_held_by(&mut pulled, &recorded_ids);
     // Scoped by what was recorded, exactly as `verify` scopes it: two commands
     // that disagreed about which objects are managed would disagree about
     // whether an environment has drifted.

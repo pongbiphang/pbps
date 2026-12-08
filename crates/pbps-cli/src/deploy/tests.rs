@@ -3642,6 +3642,59 @@ fn an_index_the_plan_creates_meets_held_and_carried_names() {
     refused(vec![set_key(None)], &pkey).unwrap();
 }
 
+/// An exclusion builds an index under its own name, so adding one claims that
+/// name and dropping one frees it (#3286).
+#[test]
+fn an_exclusion_claims_its_index_name_and_its_drop_frees_it() {
+    use pbps_model::ConstraintChange;
+    use pbps_model::{Change, ChangeSet, PlannedChange};
+    use pbps_pg::catalog::NameOccupant;
+    let t = TableName::new("app", "t");
+    let constraint: Box<pbps_model::ExclusionConstraint> =
+        Box::new(pbps_model::ExclusionConstraint {
+            method: pbps_model::IndexMethod::Gist,
+            keys: vec![],
+            include: vec![],
+            filter: None,
+            storage_parameters: Default::default(),
+            timing: pbps_model::ExclusionTiming::Immediate,
+        });
+    let exclusion = |from, to| {
+        PlannedChange::new(Change::Constraint(ConstraintChange::SetExclusion {
+            table: t.clone(),
+            name: "x".into(),
+            from,
+            to,
+            rehearsal: None,
+        }))
+    };
+    let add = exclusion(None, Some(constraint.clone()));
+    let held = NameOccupant {
+        name: TableName::new("app", "x"),
+        kind: "index",
+        owner: Some(t.clone()),
+        owner_column: None,
+    };
+    let refused = |changes: Vec<PlannedChange>| {
+        refuse_uninventoried_occupants(
+            &ChangeSet { changes },
+            std::slice::from_ref(&held),
+            &[],
+            "prod",
+            &Default::default(),
+        )
+        .map_err(|e| e.to_string())
+    };
+
+    let e = refused(vec![add.clone()]).unwrap_err();
+    assert!(
+        e.contains("`app.x`: the database already has index `app.x` on `app.t`"),
+        "{e}"
+    );
+    // Negative: a replacement drops the holder first.
+    refused(vec![exclusion(Some(constraint), None), add]).unwrap();
+}
+
 /// #1723: a change names a table as it is at that point of the plan,
 /// and `rename_order` puts a drop before a rename or after it, so each
 /// occupant is followed through the renames in the plan's order. With

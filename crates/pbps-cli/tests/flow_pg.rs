@@ -280,6 +280,8 @@ mod index_brin2449;
 mod index_brin2449_classes;
 #[path = "support/index_gist2448.rs"]
 mod index_gist2448;
+#[path = "support/left_out3286.rs"]
+mod left_out3286;
 #[path = "support/loose_drop1671.rs"]
 mod loose_drop1671;
 #[path = "support/mixed_keys3100.rs"]

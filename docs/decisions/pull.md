@@ -2076,3 +2076,54 @@ No format number moves: no release exists (DEC-2412.3), and a state or plan with
 no type comment serialises as before. The published declaration schema gains
 `description` on a type and the mapping form of a domain check.
 
+<a id="dec-3286-1"></a>
+
+**DEC-3286.1. What `pull` leaves out for an unmanaged package, every read of a
+managed database leaves out too (#3286).**
+
+With `pg_trgm` installed and not declared, `pull` left a GiST index and an
+exclusion out by name. `baseline` recorded both, and the next `plan --db` asked
+for a `drop-exclusion` and would have dropped an index nobody declared (measured
+on 16.15 and 18.6). `baseline` reads the database, not the declarations; the
+leave-out was `pull`'s alone, and the managed set is cut by table identity, so a
+held table brought every index with it.
+
+- **Mechanism.** The one function `pull` uses (DEC-2447.14) also runs on the
+  catalog read behind `baseline`, `snapshot`, `verify`, `plan --db`, `apply`
+  (staged too) and `bootstrap`, and in `status`. `baseline` alone would not do:
+  the next command reads the database again and would call the state drifted.
+- **Which.** The package is managed when the identity file in use names it (the
+  recorded one where the comparison is with the record). Only a table that file
+  holds is read this way, so what an external partition holds of its own is
+  still refused (#1533).
+- **What it means.** Such an index or exclusion is outside the managed set: not
+  recorded, not compared, never the subject of a change. One made by hand later
+  is not drift. Every read names it with the command that manages the package;
+  after that `pull` and a new `baseline` record it. A declaration that takes its
+  name is refused at `plan --db` by the relation-name check.
+- **An exclusion's name is a relation name.** That check read the names of added
+  indexes, unique constraints and primary keys, and not of exclusions, so
+  `plan --db` offered an exclusion under a held name and only the apply failed
+  (measured on 16.15 and 18.6, with an unmanaged index as the holder). It now
+  reads an exclusion's too: adding one claims the name and dropping one frees
+  it, so a replacement at one name is still planned.
+- **Not kept by name.** Keeping one whose name the declarations or the record
+  hold would pass that list through every read. Without it, a held index
+  replaced by hand with one of these reads as removed, which is still drift, and
+  creating over it is refused by name.
+- **Not a limitation.** A part the model cannot hold refuses `baseline` and
+  `plan` (DEC-3285.1). This one the model can hold; the project does not manage
+  its package.
+- **Limit.** PostgreSQL removes the indexes and exclusion constraints of a
+  dropped column without `CASCADE`, multi-column ones included (measured on
+  16.15 and 18.6). A plan that drops the column takes a left-out one with it.
+  The plan marks the column drop `destructive` and the read names the index, but
+  no change line does.
+- **Not changed.** A grant `pull` leaves out because `validate` refuses it is
+  still recorded: what a permission the declarations cannot hold does to a
+  managed role is a rule of its own (DECISIONS 95, 176).
+- **Pinned by**
+  `a_managed_read_leaves_out_unmanaged_classes_only_on_tables_it_holds` and
+  `an_exclusion_claims_its_index_name_and_its_drop_frees_it` (unit) and, live
+  on 16 and 18,
+  `what_pull_leaves_out_for_a_package_no_later_read_holds`.

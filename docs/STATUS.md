@@ -28,8 +28,9 @@ package prerequisites without lifecycle DDL (DEC-2447.2); SQL replay checks
 exact package metadata before DDL. Installed extension members remain excluded; unheld packages remain census
 advisories. An index or exclusion key may name a managed package's operator
 class, and an exclusion its operator (#2447 PR F and #2448; DEC-2447.14,
-DEC-2448.10). A package's functions in a default or CHECK are admitted by the one
-admission predicate (DEC-2563.2). A package is updated beside a use that already
+DEC-2448.10). One under a package the project does not manage stays out of the
+pull and of every later read of the database (DEC-3286.1). A package's functions
+in a default or CHECK are admitted by the one admission predicate (DEC-2563.2). A package is updated beside a use that already
 stands, not beside one the same plan adds (DEC-2447.15).
 
 

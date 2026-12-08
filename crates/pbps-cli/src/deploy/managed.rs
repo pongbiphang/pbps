@@ -345,7 +345,7 @@ async fn checked_cut(
     Vec<(pbps_db::catalog::LimitationTarget, String)>,
     pbps_diff::Scoped,
 )> {
-    let pulled = pull(conn, crate::engine::Read::Snapshot).await?;
+    let pulled = pull(conn, crate::engine::Read::Snapshot, ids).await?;
     warnings.emit(
         pulled
             .warnings
@@ -492,7 +492,7 @@ pub(super) async fn managed_state_full(
     warnings: CatalogWarnings<'_>,
     wanted: &BTreeSet<TableName>,
 ) -> anyhow::Result<Managed> {
-    let (pulled, relations) = pull_wanting(conn, read, wanted).await?;
+    let (pulled, relations) = pull_wanting(conn, read, wanted, ids).await?;
     warnings.emit(
         pulled
             .warnings
@@ -714,7 +714,7 @@ pub(super) fn without_comments(recorded: &mut Schema, live: &mut Schema) {
     live.clear_descriptions();
 }
 
-/// The catalog, read once.
+/// The catalog, read once, as the project that holds `ids` manages it.
 ///
 /// Split out so a caller that needs two *cuts* of one database state can take
 /// them from one read. Two reads would ask the engine the same thing twice
@@ -723,8 +723,9 @@ pub(super) fn without_comments(recorded: &mut Schema, live: &mut Schema) {
 pub(super) async fn pull(
     conn: &mut Conn,
     read: crate::engine::Read,
+    ids: &IdsFile,
 ) -> anyhow::Result<pbps_db::catalog::Pulled> {
-    Ok(pull_wanting(conn, read, &BTreeSet::new()).await?.0)
+    Ok(pull_wanting(conn, read, &BTreeSet::new(), ids).await?.0)
 }
 
 /// [`pull`] with the relations an attach rehearsal asks about.
@@ -732,8 +733,13 @@ async fn pull_wanting(
     conn: &mut Conn,
     read: crate::engine::Read,
     wanted: &BTreeSet<TableName>,
+    ids: &IdsFile,
 ) -> anyhow::Result<(pbps_db::catalog::Pulled, pbps_model::adoption::Relations)> {
-    crate::engine::introspect_wanting(conn, read, wanted)
+    let (mut pulled, relations) = crate::engine::introspect_wanting(conn, read, wanted)
         .await
-        .context("cannot read the database catalog")
+        .context("cannot read the database catalog")?;
+    // Here, so that no command that records, compares or plans can hold what
+    // `pull` leaves out (DEC-3286.1).
+    crate::adopt::leave_out_unmanaged_classes_held_by(&mut pulled, ids);
+    Ok((pulled, relations))
 }

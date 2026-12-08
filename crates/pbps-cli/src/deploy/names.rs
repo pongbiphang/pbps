@@ -124,11 +124,12 @@ pub(super) fn created_index_names(cs: &pbps_model::ChangeSet) -> Vec<TableName> 
 }
 
 /// The index names a change creates, each in its table's schema (#1355):
-/// an added index, the index behind an added unique constraint or a named
-/// primary key, which PostgreSQL names after the constraint, and those a
-/// created table declares. An index shares the relation namespace with
-/// tables, views and sequences, so `CREATE INDEX` at a held name fails with
-/// 42P07. An unnamed key's `<table>_pkey` is not here: PostgreSQL gives it a
+/// an added index, the index behind an added unique constraint, exclusion
+/// constraint or named primary key, which PostgreSQL names after the
+/// constraint, and those a created table declares. A created table's
+/// exclusions are additions of their own (DEC-2448.3). An index shares the
+/// relation namespace with tables, views and sequences, so `CREATE INDEX` at
+/// a held name fails with 42P07. An unnamed key's `<table>_pkey` is not here: PostgreSQL gives it a
 /// fallback when that is held (DEC-465.1). Changes on a renamed table carry
 /// its new name, which is the schema the index is created in.
 // The complement is every change that creates no index.
@@ -142,7 +143,14 @@ pub(super) fn index_names_created(change: &pbps_model::Change) -> Vec<TableName>
     let in_schema = |t: &TableName, name: &str| TableName::new(t.schema.clone(), name);
     match change {
         Change::Index(IndexChange::AddIndex { table, name, .. })
-        | Change::Constraint(ConstraintChange::AddUnique { table, name, .. }) => {
+        | Change::Constraint(ConstraintChange::AddUnique { table, name, .. })
+        | Change::Constraint(ConstraintChange::SetExclusion {
+            table,
+            name,
+            from: None,
+            to: Some(_),
+            ..
+        }) => {
             vec![in_schema(table, name.raw())]
         }
         Change::Constraint(ConstraintChange::SetPrimaryKey {
@@ -943,10 +951,10 @@ impl<'a> Occupant<'a> {
         present
     }
 
-    /// Whether `change` takes it away: an index it drops, a unique
-    /// constraint's or a primary key's it drops, and what a table or a
-    /// column it drops owns. Anything else, a dropped column's indexes among
-    /// them, is kept, which can refuse a plan the engine would take and
+    /// Whether `change` takes it away: an index it drops, a unique or
+    /// exclusion constraint's or a primary key's it drops, and what a table
+    /// or a column it drops owns. Anything else, a dropped column's indexes
+    /// among them, is kept, which can refuse a plan the engine would take and
     /// never takes one it would refuse.
     // The complement is every change that frees no occupant.
     #[allow(clippy::wildcard_enum_match_arm)]
@@ -961,9 +969,13 @@ impl<'a> Occupant<'a> {
         let at = |t: &TableName, name: &str| self.name.schema == t.schema && self.name.name == name;
         match change {
             Change::Index(IndexChange::DropIndex { table, name })
-            | Change::Constraint(ConstraintChange::DropUnique { table, name }) => {
-                at(table, name.raw())
-            }
+            | Change::Constraint(ConstraintChange::DropUnique { table, name })
+            | Change::Constraint(ConstraintChange::SetExclusion {
+                table,
+                name,
+                to: None,
+                ..
+            }) => at(table, name.raw()),
             // A connected plan reads each key with the name its index has,
             // a numbered `<table>_pkey1` included (measured, #1723). An
             // unnamed one's is named after its table as the catalog read it,
