@@ -1580,8 +1580,12 @@ impl Weave<'_> {
             .filter(|root| self.rebuilt_routines.contains(*root))
             .map(|root| (root.clone(), self.skips.get(root).cloned()))
             .collect();
-        if !roots.is_empty() && roots.iter().all(|(_, skip)| skip.is_some()) {
-            added.strategy.revalidate = pbps_model::Revalidate::Skip;
+        if !roots.is_empty() {
+            added.strategy.revalidate = if roots.iter().all(|(_, skip)| skip.is_some()) {
+                pbps_model::Revalidate::Skip
+            } else {
+                pbps_model::Revalidate::Rebuilt
+            };
         }
         added
             .remarks

@@ -1971,7 +1971,9 @@ fn describe_step(c: &Change, revalidate: pbps_model::Revalidate) -> String {
                             parts.push("set NOT NULL".to_owned());
                         }
                         let validation = match revalidate {
-                            pbps_model::Revalidate::Rows => "validated over every existing row",
+                            pbps_model::Revalidate::Rows | pbps_model::Revalidate::Rebuilt => {
+                                "validated over every existing row"
+                            }
                             pbps_model::Revalidate::Skip => {
                                 "NOT VALID: the existing rows are not checked"
                             }

@@ -6554,7 +6554,10 @@ the key, so it does not overrule it. A check added `NOT VALID` also gets no row
 count before apply, since the rows it would count are the ones the skip leaves
 unjudged. Nor does a check over a routine an earlier step rebuilds: the count
 would run the routine still installed, and a row an earlier skip left can fail
-that one and pass the new. Its rows are judged when the check is added.
+that one and pass the new. Its rows are judged when the check is added. The
+planner seals such a check as `strategy.revalidate: rebuilt`, from the
+dependency evidence it has; matching routine names in the check's text was
+rejected, since a quoted name or a string literal fools it either way.
 The reason is required and non-empty; the key is refused on a view or a
 trigger; `fmt` writes it back. It is an annotation, held beside the module and
 not in it, so the module still equals the catalog's. The saved plan seals it

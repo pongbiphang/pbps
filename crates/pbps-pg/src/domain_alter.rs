@@ -117,7 +117,7 @@ pub async fn census(
         }
         // A check added `NOT VALID` reads no row; NOT NULL always does
         // (#3383 review). The array and composite refusal above still holds.
-        let reads = planned.strategy.revalidate == pbps_model::Revalidate::Rows
+        let reads = planned.strategy.revalidate.reads_rows()
             || DomainDelta::of(from, to).is_some_and(|delta| delta.set_not_null);
         if reads {
             out.scans.push((live.clone(), scans));

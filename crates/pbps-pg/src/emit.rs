@@ -4010,7 +4010,7 @@ fn alter_domain(
                 )));
                 // `revalidate: skip` on the rebuilt routine leaves a check
                 // put back around it unvalidated (#2563 slice 3).
-                if revalidate == pbps_model::Revalidate::Rows {
+                if revalidate.reads_rows() {
                     validate.push(alter(format!(
                         "VALIDATE CONSTRAINT {}",
                         quote(check.raw())?

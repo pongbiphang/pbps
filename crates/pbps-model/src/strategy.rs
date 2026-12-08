@@ -67,11 +67,22 @@ pub enum Revalidate {
     /// `revalidate: skip` asks: new rows are checked, the rows already there
     /// are not.
     Skip,
+    /// Validated as [`Revalidate::Rows`] is, by routines an earlier step of
+    /// the plan rebuilds. The planner, which has the dependency evidence,
+    /// seals it, so that apply does not count the check's violations
+    /// beforehand: that count would run the routines still installed
+    /// (#3383 review).
+    Rebuilt,
 }
 
 impl Revalidate {
     pub fn is_rows(&self) -> bool {
         *self == Revalidate::Rows
+    }
+
+    /// Whether the check is validated against the rows already there.
+    pub fn reads_rows(&self) -> bool {
+        *self != Revalidate::Skip
     }
 }
 
