@@ -286,11 +286,12 @@ pub fn project_slots(
     f: &mut Dangling<'_>,
 ) -> BTreeMap<ModuleId, ModuleId> {
     // The keys of these maps are the declarations' own names, never references,
-    // and no type, search object, sequence or extension holds a table's, a
+    // and no type, type comment, search object, sequence or extension holds a table's, a
     // column's or a role's name outside SQL text.
     let Schema {
         tables,
         types: _,
+        type_descriptions: _,
         search: _,
         sequences: _,
         extensions: _,

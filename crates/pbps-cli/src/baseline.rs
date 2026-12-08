@@ -435,7 +435,7 @@ fn load_from_git(
                 count += 1;
             }
             Ok(pbps_load::LoadedFile::Type(t)) => {
-                schema.types.insert(t.name, t.definition);
+                schema.insert_type(t.name, t.definition, t.descriptions);
                 count += 1;
             }
             Ok(pbps_load::LoadedFile::Search(s)) => {
@@ -666,11 +666,12 @@ pub fn changed_subjects(
         }
     }
     for (name, definition) in &now_schema.types {
-        let was = now_names
+        let old_name = now_names
             .type_uid(name)
-            .and_then(|uid| before.types.get(uid))
-            .and_then(|old_name| before_schema.types.get(old_name));
-        if was != Some(definition) {
+            .and_then(|uid| before.types.get(uid));
+        let was = old_name.and_then(|old| before_schema.types.get(old));
+        let described = old_name.and_then(|old| before_schema.type_descriptions.get(old));
+        if was != Some(definition) || described != now_schema.type_descriptions.get(name) {
             // Raw grouping key, never diagnostic prose.
             let mut key = String::from("type ");
             key.push_str(&name.raw().to_string());
@@ -892,6 +893,30 @@ mod tests {
             [format!("app.{part}")].into()
         );
         assert!(changed_subjects(&columns, &columns, &schema, &schema).is_empty());
+    }
+
+    /// A revision that changed only a type's `description` touched the type (#2729).
+    /// Negative: the same description on both sides.
+    #[test]
+    fn a_type_changed_in_its_description_only_is_a_changed_subject() {
+        let mut ids = IdsFile::default();
+        ids.types
+            .insert("y_000001".parse().unwrap(), "app.e".parse().unwrap());
+        let described = |text: &str| {
+            let mut schema = Schema::default();
+            schema.insert_type(
+                "app.e".parse().unwrap(),
+                pbps_model::ManagedType::Enum { values: vec![] },
+                pbps_model::TypeDescriptions {
+                    description: Some(text.into()),
+                    ..Default::default()
+                },
+            );
+            schema
+        };
+        let changed = changed_subjects(&ids, &ids, &described("a"), &described("b"));
+        assert_eq!(changed.into_iter().collect::<Vec<_>>(), ["type app.e"]);
+        assert!(changed_subjects(&ids, &ids, &described("a"), &described("a")).is_empty());
     }
 
     /// A path an old revision configured, as git names it. The `..` case is

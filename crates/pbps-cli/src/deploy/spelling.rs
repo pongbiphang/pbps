@@ -361,6 +361,8 @@ pub(crate) fn schemas_declared(schema: &Schema) -> BTreeMap<String, String> {
         modules,
         roles,
         extensions,
+        // Keyed by the types' names, which `types` spells.
+        type_descriptions: _,
     } = schema;
     let mut out: BTreeMap<String, String> = BTreeMap::new();
     for name in search.keys() {

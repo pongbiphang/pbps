@@ -1219,6 +1219,10 @@ impl Cx<'_> {
                         super::comment_part(target)
                             .expect("an index or a constraint is a table part"),
                     ),
+                    crate::CommentTarget::Type { uid, .. }
+                    | crate::CommentTarget::DomainConstraint { uid, .. } => {
+                        ObjectKey::Type(Recorded(uid.clone()))
+                    }
                 };
                 self.requires(Requirement::Is(key, Incarnation::Final));
             }

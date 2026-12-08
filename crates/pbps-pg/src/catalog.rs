@@ -1462,7 +1462,7 @@ fn batch_query(identity: &str) -> String {
         (
             "object_descriptions",
             OBJECT_DESCRIPTIONS.to_owned(),
-            "kind, table_oid, name",
+            "kind, table_oid, type_schema, type_name, name",
         ),
         ("constraints", constraints_query(), "table_oid, name"),
         ("indexes", indexes_query(), "table_oid, name"),
@@ -1507,11 +1507,13 @@ const DESCRIPTIONS: &str = "SELECT d.objoid::int8 AS table_oid, d.objsubid::int4
        FROM pg_catalog.pg_description d JOIN pbps_read_tables t ON t.oid = d.objoid::int8
       WHERE d.classoid = 'pg_catalog.pg_class'::regclass";
 
-/// The comments of the held tables' parts (#2729), one arm per kind of part, tagged by
-/// `kind`: `i` is an index, and a table constraint's is its `contype`. A constraint's comment
-/// is its own, not its backing index's: that index is not a declared one, and the assembly
-/// gives its comment to nothing, as it does a clone's, which no table declares.
+/// The comments of the held tables' parts and of types (#2729), one arm per kind of object,
+/// tagged by `kind`: `i` is an index, a table constraint's is its `contype`, `t` an enum or a
+/// domain and `d` a domain's check. A constraint's comment is its own, not its backing
+/// index's: that index is not a declared one, and the assembly gives its comment to nothing,
+/// as it does a clone's, which no table declares, and one of a type the pull does not hold.
 const OBJECT_DESCRIPTIONS: &str = "SELECT 'i'::text AS kind, i.indrelid::int8 AS table_oid,
+            ''::text AS type_schema, ''::text AS type_name,
             c.relname::text AS name, d.description::text AS description
        FROM pg_catalog.pg_description d
        JOIN pg_catalog.pg_index i ON i.indexrelid = d.objoid
@@ -1519,12 +1521,27 @@ const OBJECT_DESCRIPTIONS: &str = "SELECT 'i'::text AS kind, i.indrelid::int8 AS
        JOIN pbps_read_tables t ON t.oid = i.indrelid::int8
       WHERE d.classoid = 'pg_catalog.pg_class'::regclass AND d.objsubid = 0
      UNION ALL
-     SELECT k.contype::text, k.conrelid::int8, k.conname::text, d.description::text
+     SELECT k.contype::text, k.conrelid::int8, '', '', k.conname::text, d.description::text
        FROM pg_catalog.pg_description d
        JOIN pg_catalog.pg_constraint k ON k.oid = d.objoid
        JOIN pbps_read_tables t ON t.oid = k.conrelid::int8
       WHERE d.classoid = 'pg_catalog.pg_constraint'::regclass
-        AND k.contype IN ('p', 'u', 'f', 'c', 'x')";
+        AND k.contype IN ('p', 'u', 'f', 'c', 'x')
+     UNION ALL
+     SELECT 't', 0::int8, n.nspname::text, y.typname::text, '', d.description::text
+       FROM pg_catalog.pg_description d
+       JOIN pg_catalog.pg_type y ON y.oid = d.objoid
+       JOIN pg_catalog.pg_namespace n ON n.oid = y.typnamespace
+      WHERE d.classoid = 'pg_catalog.pg_type'::regclass
+        AND y.typtype IN ('e', 'd') AND y.oid >= 16384
+     UNION ALL
+     SELECT 'd', 0::int8, n.nspname::text, y.typname::text, k.conname::text, d.description::text
+       FROM pg_catalog.pg_description d
+       JOIN pg_catalog.pg_constraint k ON k.oid = d.objoid
+       JOIN pg_catalog.pg_type y ON y.oid = k.contypid
+       JOIN pg_catalog.pg_namespace n ON n.oid = y.typnamespace
+      WHERE d.classoid = 'pg_catalog.pg_constraint'::regclass
+        AND k.contype = 'c' AND y.oid >= 16384";
 
 /// Direct catalog access is deliberate: pg_policies can still answer after
 /// pg_policy SELECT was revoked. An unreadable part must fail the whole batch.
@@ -1749,6 +1766,8 @@ fn decode_batch(batch: &CatalogBatch) -> Result<CatalogRead, DbError> {
     let mut raw = RawCatalog {
         catalog_notices: notices.objects,
         constraint_comments: properties.constraint_comments,
+        type_comments: properties.type_comments,
+        unheld_comments: properties.comments,
         extension_notices: notices.extensions,
         ..RawCatalog::default()
     };
@@ -1805,6 +1824,8 @@ fn decode_batch(batch: &CatalogBatch) -> Result<CatalogRead, DbError> {
             kind: first_char(&text(row, "kind")?)
                 .ok_or_else(|| DbError::BadRow("a comment on an object of no kind".into()))?,
             table_oid: number(row, "table_oid")?,
+            type_schema: text(row, "type_schema")?,
+            type_name: text(row, "type_name")?,
             name: text(row, "name")?,
             text: text(row, "description")?,
         });
@@ -5691,9 +5712,10 @@ mod tests {
         batch.remove("descriptions");
         assert!(decode_batch(&batch).is_err());
 
-        // A table part's, by the same rule.
+        // A table part's or a type's, by the same rule.
         let row = serde_json::json!({
-            "kind": "i", "table_oid": 7, "name": "ix", "description": "an index"
+            "kind": "i", "table_oid": 7, "type_schema": "", "type_name": "",
+            "name": "ix", "description": "an index"
         });
         let mut batch = empty_catalog_batch();
         batch.insert("object_descriptions".into(), vec![row.clone()]);
@@ -5710,7 +5732,14 @@ mod tests {
             ),
             ('i', 7, "ix", "an index")
         );
-        for column in ["kind", "table_oid", "name", "description"] {
+        for column in [
+            "kind",
+            "table_oid",
+            "type_schema",
+            "type_name",
+            "name",
+            "description",
+        ] {
             let mut broken = row.clone();
             broken.as_object_mut().unwrap().remove(column);
             let mut batch = empty_catalog_batch();

@@ -788,13 +788,22 @@ pub(super) fn pinned_managed(
     // still refuse, rather than erase a baseline reference from admission.
     let mut references = crate::pins::external_references(&recorded.schema, &base_ids);
     // A column a staged rebuild has already moved holds the replacement, which
-    // is the declared type's own until the swap names it back (DEC-1635.7).
+    // is the declared type's own until the swap names it back (DEC-1635.7). A column it
+    // has not moved yet still holds the old type under its own name, which the checkpoint
+    // no longer records (it records the replacement for the uid): it is the same declared
+    // type, not an external one (DEC-3377.1).
     for planned in &changes.changes {
         if let pbps_model::Change::TypeValue(pbps_model::TypeValueChange::EnumRebuild {
-            tmp, ..
+            uid,
+            name,
+            tmp,
+            ..
         }) = &planned.change
         {
             references.remove(tmp);
+            if recorded.ids.types.get(uid) == Some(tmp) {
+                references.remove(name);
+            }
         }
     }
     crate::pins::Managed {

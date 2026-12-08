@@ -477,6 +477,9 @@ fn a_rebuilt_trees_declared_comments_are_written_on_its_replacements_before_the_
                             let name = name.map_or("", |n| n.raw());
                             [table.name.as_str(), "#constraint ", name].concat()
                         }
+                        CommentTarget::Type { .. } | CommentTarget::DomainConstraint { .. } => {
+                            panic!("a rebuilt table writes no type's comment: {target:?}")
+                        }
                     },
                     text.as_ref().map(|t| t.raw().to_owned()),
                 )

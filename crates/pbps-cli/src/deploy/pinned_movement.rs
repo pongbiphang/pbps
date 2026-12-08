@@ -414,6 +414,13 @@ pub(super) fn refuse_pinned_movement(
         expected
     };
     let desired_ids = after_changes(&base_ids, changes);
+    // The identities the earlier read was taken under, for what is compared by uid.
+    let between = read.between();
+    let earlier_ids = if between == guard::Between::Close {
+        &desired_ids
+    } else {
+        &base_ids
+    };
     let resolver = TypeResolver::new(&base_ids, &desired_ids);
     let renames = pbps_pg::type_refs::renames::TypeRenames::resolved(&base_ids, &desired_ids);
     let mut named_after = sequences_named(dialect, after);
@@ -1193,6 +1200,11 @@ pub(super) fn refuse_pinned_movement(
     // with no grants has nothing *but* its name, so without this a
     // `CREATE ROLE` another session undid was recorded as success
     // (DECISIONS 161).
+    // A checkpoint's types are read where its statements left them (DEC-2729.4).
+    let types = read
+        .type_addresses()
+        .unwrap_or((&earlier_ids.types, &desired_ids.types));
+    guard::type_comments(read.planned(), types, (before, after), between, &mut moved);
     if settled.whole() {
         let mut expected_roles: BTreeMap<&pbps_model::RoleName, pbps_model::Presence> =
             BTreeMap::new();

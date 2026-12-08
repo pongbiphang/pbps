@@ -138,7 +138,12 @@ pub fn scope(
     let mut unmanaged_types = Vec::new();
     for (name, definition) in &schema.types {
         if ids.type_uid(name).is_some() {
-            scoped.types.insert(name.clone(), definition.clone());
+            let descriptions = schema.type_descriptions.get(name).cloned();
+            scoped.insert_type(
+                name.clone(),
+                definition.clone(),
+                descriptions.unwrap_or_default(),
+            );
         } else {
             unmanaged_types.push(name.clone());
         }

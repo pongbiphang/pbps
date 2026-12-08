@@ -1780,7 +1780,7 @@ fn server_files_note(definition: &pbps_model::SearchObject) -> String {
     )
 }
 
-/// What a comment change is on, under the table the line is listed for.
+/// What a comment change is on, under the table or type the line is listed for.
 fn comment_subject(target: &pbps_model::CommentTarget) -> String {
     use pbps_model::{CommentTarget, CommentedConstraint};
     let named =
@@ -1796,6 +1796,8 @@ fn comment_subject(target: &pbps_model::CommentTarget) -> String {
             CommentedConstraint::Check { name } => named("check", name),
             CommentedConstraint::Exclusion { name } => named("exclusion constraint", name),
         },
+        CommentTarget::Type { .. } => "comment".to_owned(),
+        CommentTarget::DomainConstraint { name, .. } => named("check", name),
     }
 }
 

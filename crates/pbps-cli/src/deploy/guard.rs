@@ -6,6 +6,7 @@ mod expect;
 mod parts;
 mod read;
 mod tables;
+mod type_comments;
 
 pub(super) use check::{
     Fields, columns, columns_after, comments, created_place, declared_column, implied, own,
@@ -14,8 +15,9 @@ pub(super) use check::{
 pub(super) use created::CreatedChanges;
 pub(super) use expect::{ColumnChanges, OwnNames, TableChanges};
 pub(super) use parts::PartChanges;
-pub(super) use read::{Read, Staged};
+pub(super) use read::{Read, Staged, advance_types};
 pub(super) use tables::Tables;
+pub(super) use type_comments::{Between, type_comments};
 
 /// Kept readings compare exactly; only a field the plan changes can be
 /// unpromised between statements (SPEC 7.6). The two planned forms preserve

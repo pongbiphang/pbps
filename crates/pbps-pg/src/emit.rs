@@ -425,8 +425,11 @@ mod declared_type_emission_tests {
             create[0].sql,
             "CREATE TYPE \"app\".\"pbps_rebuild_y_000001\" AS ENUM ('it''s', 'ok');"
         );
-        // The old type still stands: no uid is certified by its creation.
-        assert!(create[0].declared_type.is_none());
+        // The replacement stands at its temporary name until the swap: its creation
+        // certifies the uid there, as a rebuilt domain's does (DEC-3377.1).
+        let created = create[0].declared_type.as_ref().expect("certified");
+        assert_eq!((&created.uid, &created.name), (&uid, &tmp));
+        assert_eq!(created.definition.as_ref(), Some(&*definition));
         let table = pbps_model::TableName::new("app", "t");
         for (array, brackets) in [(false, ""), (true, "[]")] {
             let moved = sql(&step(Step::Retype {
@@ -4366,15 +4369,21 @@ fn emit_enum_rebuild(
         Step::Create {
             definition, over, ..
         } => match definition.as_ref() {
-            pbps_model::ManagedType::Enum { values } => unscoped(format!(
-                "CREATE TYPE {} AS ENUM ({});",
-                ty(tmp)?,
-                values
-                    .iter()
-                    .map(|v| literal(v))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )),
+            // The replacement stands at its temporary name from here to the swap, and a
+            // checkpoint records it there, as a rebuilt domain's (DEC-3377.1).
+            pbps_model::ManagedType::Enum { values } => Ok(vec![certifying(
+                format!(
+                    "CREATE TYPE {} AS ENUM ({});",
+                    ty(tmp)?,
+                    values
+                        .iter()
+                        .map(|v| literal(v))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                tmp,
+                definition,
+            )]),
             pbps_model::ManagedType::Domain { .. } => {
                 // Over the base's replacement when that is rebuilt too: the
                 // old base is dropped with the swap.
@@ -5225,7 +5234,17 @@ fn comment_on(
 ) -> Result<String, DialectError> {
     use pbps_model::{CommentTarget, CommentedConstraint};
     let value = text.map_or_else(|| "NULL".to_owned(), |t| value_literal(t.raw()));
+    let ty = |t: &pbps_model::TypeRef| -> Result<String, DialectError> {
+        Ok(format!("{}.{}", quote(t.schema())?, quote(t.name())?))
+    };
     let object = match target {
+        // `TYPE` takes a domain too (measured on 16 and 18).
+        CommentTarget::Type { name, .. } => format!("TYPE {}", ty(name)?),
+        CommentTarget::DomainConstraint { domain, name, .. } => format!(
+            "CONSTRAINT {} ON DOMAIN {}",
+            quote(name.raw())?,
+            ty(domain)?
+        ),
         CommentTarget::Table { table, .. } => format!("TABLE {}", qualified(table)?),
         CommentTarget::Column { column, .. } => format!(
             "COLUMN {}.{}",
@@ -7980,6 +7999,49 @@ mod tests {
             comment(CommentedConstraint::PrimaryKey { name: None }, None)[0]
                 .contains(", pk, NULL);")
         );
+    }
+
+    /// A type's comment is `ON TYPE`, a domain's too, and a domain check's is on that
+    /// domain, every name quoted; `None` is `IS NULL` (#2729, DEC-2729.4). Negative: no
+    /// statement names a table.
+    #[test]
+    fn a_type_or_domain_check_comment_names_it_on_its_type() {
+        use pbps_model::CommentTarget;
+        let pg = Postgres::new();
+        let ty = pbps_model::TypeRef::new("A \"b\"", "d \"e\" %s").unwrap();
+        let spelled = "\"A \"\"b\"\"\".\"d \"\"e\"\" %s\"";
+        let uid: pbps_model::Uid = "y_000001".parse().unwrap();
+        let own = CommentTarget::Type {
+            uid: uid.clone(),
+            name: ty.clone(),
+        };
+        let check = CommentTarget::DomainConstraint {
+            uid,
+            domain: ty,
+            name: "ck \"y\" 'z'".into(),
+        };
+        for (target, object) in [
+            (own, format!("TYPE {spelled}")),
+            (
+                check,
+                format!("CONSTRAINT \"ck \"\"y\"\" 'z'\" ON DOMAIN {spelled}"),
+            ),
+        ] {
+            let comment = |text: Option<&str>| {
+                sql_of(
+                    &pg,
+                    &Change::TableProperty(TablePropertyChange::SetComment {
+                        target: target.clone(),
+                        text: text.map(Into::into),
+                    }),
+                )
+            };
+            assert_eq!(
+                comment(Some("it's \\ here")),
+                [format!("COMMENT ON {object} IS E'it''s \\\\ here';")]
+            );
+            assert_eq!(comment(None), [format!("COMMENT ON {object} IS NULL;")]);
+        }
     }
 
     #[test]

@@ -20,13 +20,16 @@ pub(super) fn emit(table_property: &TablePropertyChange) -> Sql {
         // This engine does not hold descriptions (`holds_descriptions`), so no plan
         // carries one here; a change that does came from somewhere else and has no
         // statement. `MS_Description` follows in its own issue (#2729).
-        TablePropertyChange::SetComment { target, .. } => Err(DialectError::Unsupported {
-            dialect: DIALECT,
-            feature: format!(
-                "a comment on `{table}`, which this engine does not hold yet",
-                table = target.table().shown()
-            ),
-        }),
+        TablePropertyChange::SetComment { target, .. } => {
+            let table = target.table().map(|t| t.shown().to_string());
+            let object = table
+                .or_else(|| target.type_name().map(|n| n.shown().to_string()))
+                .unwrap_or_default();
+            Err(DialectError::Unsupported {
+                dialect: DIALECT,
+                feature: format!("a comment on `{object}`, which this engine does not hold yet"),
+            })
+        }
         TablePropertyChange::SetReplicaIdentity { table, .. } => Err(DialectError::Unsupported {
             dialect: DIALECT,
             feature: format!(

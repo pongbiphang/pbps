@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 
 use pbps_db::{Conn, DbError};
+use pbps_dialect::DeclaredTypeStatement;
 use pbps_model::{DeclaredTypePin, IdsFile, ManagedType, Schema, TypeRef};
 
 use super::{failed, input_routines};
@@ -259,6 +260,74 @@ fn physical_default(
     }
 }
 
+/// What the statements run so far did to the declared types, read once.
+struct Replay<'a> {
+    /// Where each type stands, for resolving a uid.
+    positioned: IdsFile,
+    /// Where a name was moved to, for the text that names it: the same, less a rebuilt enum's
+    /// replacement, which renames nothing while the old type stands under its name.
+    renamed: IdsFile,
+    /// Whether a statement certified an enum's labels, which is how the engine comes to spell
+    /// the labels a domain's default and checks name. A rebuilt enum's replacement, made
+    /// empty-handed beside the old type, moves none.
+    moved_a_label: bool,
+    /// The rebuilt types whose replacement stands and whose old type has not been dropped:
+    /// each with the last statement that ran on the old type, if any ran.
+    sources: std::collections::BTreeMap<&'a pbps_model::Uid, Option<&'a DeclaredTypeStatement>>,
+}
+
+/// A rebuilt type's replacement is the first statement of its uid *at the temporary address*,
+/// whatever ran on the uid before (a label renamed, say); the swap's drop is the second.
+fn replay<'a>(
+    base: &IdsFile,
+    executed: &'a [pbps_dialect::Statement],
+    rebuilt_tmp: &std::collections::BTreeMap<TypeRef, TypeRef>,
+) -> Replay<'a> {
+    let mut replay = Replay {
+        positioned: base.clone(),
+        renamed: base.clone(),
+        moved_a_label: false,
+        sources: Default::default(),
+    };
+    let mut replaced = std::collections::BTreeSet::new();
+    let mut standing: std::collections::BTreeMap<&pbps_model::Uid, &DeclaredTypeStatement> =
+        Default::default();
+    for step in executed.iter().filter_map(|s| s.declared_type.as_ref()) {
+        let at_tmp = rebuilt_tmp.contains_key(&step.name);
+        let creation = at_tmp && replaced.insert(&step.uid);
+        if creation {
+            replay
+                .sources
+                .insert(&step.uid, standing.get(&step.uid).copied());
+        } else if at_tmp {
+            replay.sources.remove(&step.uid);
+        } else if !replaced.contains(&step.uid) {
+            standing.insert(&step.uid, step);
+        }
+        let enum_made = creation && matches!(step.definition, Some(ManagedType::Enum { .. }));
+        replay.moved_a_label |=
+            !enum_made && matches!(step.definition, Some(ManagedType::Enum { .. }));
+        for (ids, skip) in [
+            (&mut replay.positioned, false),
+            (&mut replay.renamed, enum_made),
+        ] {
+            if skip {
+                continue;
+            }
+            if step.definition.is_some() {
+                ids.types.insert(step.uid.clone(), step.name.clone());
+            } else {
+                ids.types.remove(&step.uid);
+            }
+        }
+    }
+    replay
+}
+
+/// A rebuilt type's old type, standing beside its replacement: its name, and the last
+/// statement that ran on it, if any did.
+type Source<'a> = Option<(&'a TypeRef, Option<&'a DeclaredTypeStatement>)>;
+
 fn check_definitions(
     live: &Schema,
     pins: &[DeclaredTypePin],
@@ -268,17 +337,6 @@ fn check_definitions(
 ) -> Result<(Vec<TypeRef>, Vec<TypeRef>), DbError> {
     let physical = after(live, pins, changes, executed);
     let (base, desired) = identities(pins, changes);
-    let mut positioned = base.clone();
-    for step in executed.iter().filter_map(|s| s.declared_type.as_ref()) {
-        if step.definition.is_some() {
-            positioned.types.insert(step.uid.clone(), step.name.clone());
-        } else {
-            positioned.types.remove(&step.uid);
-        }
-    }
-    let resolver = TypeResolver::new(&base, &positioned);
-    let desired_resolver = TypeResolver::new(&desired, &positioned);
-    let renames = super::renames::TypeRenames::resolved(&base, &positioned);
     // The replacement each rebuilt type holds until its swap (DEC-1635.7).
     let rebuilt_tmp: std::collections::BTreeMap<TypeRef, TypeRef> = changes
         .changes
@@ -297,15 +355,45 @@ fn check_definitions(
             }
         })
         .collect();
+    let replay = replay(&base, executed, &rebuilt_tmp);
+    let resolver = TypeResolver::new(&base, &replay.positioned);
+    let desired_resolver = TypeResolver::new(&desired, &replay.positioned);
+    let renames = super::renames::TypeRenames::resolved(&base, &replay.renamed);
+    // A rebuilt type whose replacement exists and whose old type has not been dropped yet
+    // still stands under its own name, and is held to what the statements before the
+    // replacement left of it (what was approved, if none ran), beside the replacement
+    // (DEC-3377.1).
+    let subjects: Vec<(&DeclaredTypePin, Source<'_>)> = pins
+        .iter()
+        .flat_map(|pin| {
+            let source = replay
+                .sources
+                .get(&pin.uid)
+                .and_then(|standing| match standing {
+                    Some(step) => Some((&step.name, Some(*step))),
+                    None => pin.before.as_ref().map(|before| (&before.name, None)),
+                });
+            [(pin, None)]
+                .into_iter()
+                .chain(source.map(|source| (pin, Some(source))))
+        })
+        .collect();
     let mut present = Vec::new();
     let mut absent = Vec::new();
-    for pin in pins {
-        if let Some(name) = resolver.name(TypeSide::Desired, &pin.uid) {
-            let latest = executed
-                .iter()
-                .filter_map(|s| s.declared_type.as_ref())
-                .rev()
-                .find(|s| s.uid == pin.uid);
+    for (pin, source) in subjects {
+        let resolved = match source {
+            Some((name, _)) => Some(name),
+            None => resolver.name(TypeSide::Desired, &pin.uid),
+        };
+        if let Some(name) = resolved {
+            let latest = match source {
+                Some((_, standing)) => standing,
+                None => executed
+                    .iter()
+                    .filter_map(|s| s.declared_type.as_ref())
+                    .rev()
+                    .find(|s| s.uid == pin.uid),
+            };
             // A domain the plan has yet to alter, once a label of an enum has
             // been renamed or added: the engine now spells the labels its
             // default and checks name as they stand, so their text no longer
@@ -319,11 +407,7 @@ fn check_definitions(
                 .iter()
                 .filter_map(|s| s.declared_type.as_ref())
                 .any(|s| s.uid == pin.uid && s.altered)
-                && executed.iter().any(|s| {
-                    s.declared_type
-                        .as_ref()
-                        .is_some_and(|t| matches!(t.definition, Some(ManagedType::Enum { .. })))
-                })
+                && replay.moved_a_label
                 && changes.changes.iter().any(|p| {
                     matches!(&p.change, pbps_model::Change::TypeValue(pbps_model::TypeValueChange::AlterDomain { uid, .. }) if uid == &pin.uid)
                 });
@@ -476,7 +560,7 @@ pub async fn check(
 /// statement and before the creating transaction can commit.
 pub async fn vet(
     conn: &mut Conn,
-    statement: &pbps_dialect::DeclaredTypeStatement,
+    statement: &DeclaredTypeStatement,
     admission: &Admission,
     pins: &[DeclaredTypePin],
     changes: &pbps_model::ChangeSet,
@@ -572,7 +656,7 @@ mod tests {
 
     fn wrote(pin: &DeclaredTypePin, name: &str) -> pbps_dialect::Statement {
         let mut statement = pbps_dialect::Statement::new("unused");
-        statement.declared_type = Some(pbps_dialect::DeclaredTypeStatement {
+        statement.declared_type = Some(DeclaredTypeStatement {
             uid: pin.uid.clone(),
             name: name.parse().unwrap(),
             definition: Some(pin.definition.clone()),
@@ -880,7 +964,7 @@ mod tests {
         };
         let statement = |definition: ManagedType, altered: bool| {
             let mut statement = pbps_dialect::Statement::new("unused");
-            statement.declared_type = Some(pbps_dialect::DeclaredTypeStatement {
+            statement.declared_type = Some(DeclaredTypeStatement {
                 uid: pin.uid.clone(),
                 name: "app.d".parse().unwrap(),
                 definition: Some(definition),
@@ -977,7 +1061,7 @@ mod tests {
         };
         let renamed_label = {
             let mut statement = pbps_dialect::Statement::new("unused");
-            statement.declared_type = Some(pbps_dialect::DeclaredTypeStatement {
+            statement.declared_type = Some(DeclaredTypeStatement {
                 uid: pbps_model::Uid::derived(pbps_model::UidKind::Type, "enum", 0),
                 name: "app.e".parse().unwrap(),
                 definition: Some(ManagedType::Enum {
@@ -1061,7 +1145,7 @@ mod tests {
         };
         let statement = |uid: &pbps_model::Uid, name: &str, definition: ManagedType, altered| {
             let mut statement = pbps_dialect::Statement::new("unused");
-            statement.declared_type = Some(pbps_dialect::DeclaredTypeStatement {
+            statement.declared_type = Some(DeclaredTypeStatement {
                 uid: uid.clone(),
                 name: name.parse().unwrap(),
                 definition: Some(definition),
@@ -1572,7 +1656,7 @@ mod label_tests {
                 "unexecuted step {i}"
             );
             let mut statement = pbps_dialect::Statement::new("metadata only");
-            statement.declared_type = Some(pbps_dialect::DeclaredTypeStatement {
+            statement.declared_type = Some(DeclaredTypeStatement {
                 uid: pin.uid.clone(),
                 name: name.clone(),
                 definition: Some(definition.clone()),
@@ -1629,7 +1713,7 @@ mod label_tests {
         let none = pbps_model::ChangeSet::default();
         let certify = |at: &TypeRef| {
             let mut statement = pbps_dialect::Statement::new("metadata only");
-            statement.declared_type = Some(pbps_dialect::DeclaredTypeStatement {
+            statement.declared_type = Some(DeclaredTypeStatement {
                 uid: uid.clone(),
                 name: at.clone(),
                 definition: Some(pin.definition.clone()),
@@ -1675,5 +1759,120 @@ mod label_tests {
         );
         let rogue = live(&[(&name, enumeration(&["rogue"]))]);
         assert!(check_definitions(&rogue, pins, false, &none, &[]).is_err());
+    }
+
+    /// A rebuilt enum's replacement, once made, moves no label a domain names; a label added
+    /// or renamed does, and so does the swap that follows the replacement. Negative: nothing
+    /// run, and a statement that certifies no enum.
+    #[test]
+    fn a_rebuilds_source_is_held_after_a_label_rename_ran_before_the_replacement() {
+        let labels = |values: &[&str]| ManagedType::Enum {
+            values: values.iter().map(|v| (*v).into()).collect(),
+        };
+        let uid = pbps_model::Uid::derived(pbps_model::UidKind::Type, "e2729", 0);
+        let pin = DeclaredTypePin {
+            uid: uid.clone(),
+            name: "app.e".parse().unwrap(),
+            definition: labels(&["a2"]),
+            before: Some(DeclaredTypeBefore {
+                name: "app.e".parse().unwrap(),
+                definition: labels(&["a", "b"]),
+            }),
+        };
+        let changes = pbps_model::ChangeSet {
+            changes: vec![pbps_model::PlannedChange::new(
+                pbps_model::Change::TypeValue(pbps_model::TypeValueChange::EnumRebuild {
+                    uid: uid.clone(),
+                    name: "app.e".parse().unwrap(),
+                    tmp: "app.tmp".parse().unwrap(),
+                    step: pbps_model::EnumRebuildStep::Create {
+                        definition: Box::new(labels(&["a2"])),
+                        removed: vec!["b".into()],
+                        ordinal: 0,
+                        over: None,
+                        why: None,
+                    },
+                }),
+            )],
+        };
+        let wrote = |name: &str, definition: ManagedType| {
+            let mut statement = pbps_dialect::Statement::new("x");
+            statement.declared_type = Some(DeclaredTypeStatement {
+                uid: uid.clone(),
+                name: name.parse().unwrap(),
+                definition: Some(definition),
+                altered: false,
+                after_vet: None,
+            });
+            statement
+        };
+        // A label renamed first, which certifies the type in place, then the replacement.
+        let executed = [
+            wrote("app.e", labels(&["a2", "b"])),
+            wrote("app.tmp", labels(&["a2"])),
+        ];
+        let live = |source: ManagedType| Schema {
+            types: [
+                ("app.e".parse().unwrap(), source),
+                ("app.tmp".parse().unwrap(), labels(&["a2"])),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let pins = [pin];
+        check_definitions(
+            &live(labels(&["a2", "b"])),
+            &pins,
+            false,
+            &changes,
+            &executed,
+        )
+        .unwrap();
+        // The source is held to what the rename left, not to the labels it began with.
+        for hand_made in [labels(&["a2", "b", "c"]), labels(&["a", "b"])] {
+            let error = check_definitions(&live(hand_made), &pins, false, &changes, &executed)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("`app.e` changed since planning"), "{error}");
+        }
+        // Once the swap's drop has run the source is gone, and nothing holds it.
+        let dropped = [
+            executed[0].clone(),
+            executed[1].clone(),
+            wrote("app.tmp", labels(&["a2"])),
+        ];
+        let mut after = live(labels(&["a2", "b", "c"]));
+        after.types.remove(&"app.e".parse().unwrap());
+        check_definitions(&after, &pins, false, &changes, &dropped).unwrap();
+    }
+
+    #[test]
+    fn a_rebuilds_replacement_is_not_a_moved_label() {
+        let typed = |uid: &str, name: &str, definition: Option<ManagedType>| {
+            let mut statement = pbps_dialect::Statement::new("x");
+            statement.declared_type = Some(DeclaredTypeStatement {
+                uid: uid.parse().unwrap(),
+                name: name.parse().unwrap(),
+                definition,
+                altered: false,
+                after_vet: None,
+            });
+            statement
+        };
+        let enumeration = Some(ManagedType::Enum { values: vec![] });
+        let tmp: TypeRef = "app.tmp".parse().unwrap();
+        let rebuilt = [(tmp.clone(), "app.e".parse().unwrap())].into();
+        let made = typed("y_000001", "app.tmp", enumeration.clone());
+        let moved = |executed: &[pbps_dialect::Statement], rebuilt: &_| {
+            replay(&IdsFile::default(), executed, rebuilt).moved_a_label
+        };
+        assert!(!moved(&[], &rebuilt));
+        assert!(!moved(std::slice::from_ref(&made), &rebuilt));
+        assert!(!moved(&[pbps_dialect::Statement::new("retype")], &rebuilt));
+        // The swap's drop certifies the replacement again: the labels have moved by then.
+        assert!(moved(&[made.clone(), made], &rebuilt));
+        // A label added to an enum the plan does not rebuild.
+        let added = typed("y_000002", "app.other", enumeration);
+        assert!(moved(&[added], &rebuilt));
     }
 }

@@ -882,20 +882,32 @@ fn render_foreign_keys(s: &mut String, table: &Table, pad: &str, lead: &str) {
     }
 }
 
+/// One entry of a table's or a domain's `checks:`: the expression alone, or the
+/// mapping once there is a `description:`.
+pub(crate) fn render_check(
+    s: &mut String,
+    pad: &str,
+    name: &pbps_model::ObjectLocalName,
+    expression: &str,
+    description: Option<&pbps_model::Text>,
+) {
+    let (name, expression) = (scalar(name.raw()), scalar(expression));
+    let _ = match description {
+        None => writeln!(s, "{pad}  {name}: {expression}"),
+        Some(d) => writeln!(
+            s,
+            "{pad}  {name}:\n{pad}    expression: {expression}\n{pad}    description: {}",
+            scalar(d.raw())
+        ),
+    };
+}
+
 fn render_checks_and_indexes(s: &mut String, table: &Table, pad: &str, lead: &str) {
     if !table.checks.is_empty() {
         let _ = writeln!(s, "{lead}{pad}checks:");
         for (n, c) in &table.checks {
-            let (name, expression) = (scalar(n.raw()), scalar(&c.expression));
-            // The expression alone, or the mapping once there is a `description:`.
-            let _ = match table.part_descriptions.checks.get(n) {
-                None => writeln!(s, "{pad}  {name}: {expression}"),
-                Some(d) => writeln!(
-                    s,
-                    "{pad}  {name}:\n{pad}    expression: {expression}\n{pad}    description: {}",
-                    scalar(d.raw())
-                ),
-            };
+            let description = table.part_descriptions.checks.get(n);
+            render_check(s, pad, n, &c.expression, description);
         }
     }
 

@@ -791,6 +791,13 @@ impl Operation {
                 table: recorded(uid),
                 part: comment_part(target).expect("an index or a constraint is a table part"),
             },
+            // A domain check has no key of its own: its comment is the domain's.
+            Change::TableProperty(TablePropertyChange::SetComment {
+                target:
+                    crate::CommentTarget::Type { uid, .. }
+                    | crate::CommentTarget::DomainConstraint { uid, .. },
+                ..
+            }) => ObjectKey::Type(recorded(uid)),
             Change::Column(ColumnChange::AlterColumnDefault { uid, .. })
             | Change::Column(ColumnChange::AlterColumnExpression { uid, .. }) => {
                 ObjectKey::Default(ColumnKey::Recorded(recorded(uid)))

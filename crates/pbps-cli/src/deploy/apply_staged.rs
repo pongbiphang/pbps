@@ -106,13 +106,12 @@ pub(super) async fn apply_staged_under_lock<D: crate::engine::ApplySession>(
         // paused would pass unseen into the closing entry.
         let after_modules = modules_after(&entry.snapshot, &plan.changes, Settled::SoFar);
         let at_checkpoint = &entry.snapshot.ids;
-        // The state the checkpoints to come are measured against comes out of
-        // *this* read — the one the comparison below validates — and not out
-        // of a second one taken after these checks (DECISIONS 174).
-        let (scoped, mut watching, unrevocable) = staged_baseline(
+        // One read, the checked cut alone: the checkpoints to come are measured against the
+        // checkpoint itself, which the comparison below holds this read to, so no watch
+        // projection is built for them (DECISIONS 174, DEC-3377.1).
+        let (scoped, unrevocable) = checkpoint_baseline(
             conn,
             at_checkpoint,
-            &after_modules,
             &after_modules,
             &externals_under(&externals, at_checkpoint),
             target
@@ -120,29 +119,27 @@ pub(super) async fn apply_staged_under_lock<D: crate::engine::ApplySession>(
                 .applying(&plan.ids),
             &entry.snapshot.schema.data_scopes(),
             &entry.snapshot.schema,
-            &held_before_the_plan(
-                plan,
-                &entry.snapshot.schema,
-                at_checkpoint,
-                &scopes_at(plan, at_checkpoint),
-            ),
             CatalogWarnings::for_progress(d.progress),
         )
         .await?;
-
-        trim_to_the_planned_scope(
-            plan,
-            at_checkpoint,
-            &scopes_at(plan, at_checkpoint),
-            &mut watching,
-        );
-        let live = pbps_model::drift_checksum(&scoped.schema, at_checkpoint);
-        let checkpoint = pbps_model::drift_checksum(&entry.snapshot.schema, at_checkpoint);
+        // The whole read, comments included: no statement of the plan ran between the
+        // checkpoint and this read, so nothing is exempt, not even the text a statement still
+        // to run is to write (DEC-3377.1). The checksum that keeps comments is the one a
+        // plan's approvals use; it leaves out what no read holds steadily (a sequence's
+        // counter) and what the project does not manage, as the drift check does.
+        let live = pbps_model::state_checksum(&scoped.schema, at_checkpoint);
+        let checkpoint = pbps_model::state_checksum(&entry.snapshot.schema, at_checkpoint);
         if live != checkpoint {
+            let comments = entry.snapshot.schema.comment_differences(&scoped.schema);
+            let named = if comments.is_empty() {
+                String::new()
+            } else {
+                format!("changed since then: {}\n", comments.join("; "))
+            };
             bail!(
                 "`{}` has moved since the checkpoint at entry #{}.\n\
                  checkpoint: {checkpoint}\n\
-                 database:   {live}\n\
+                 database:   {live}\n{named}\
                  Either something changed while this deployment was half-finished, or the \
                  statement after the checkpoint committed and the checkpoint for it could not \
                  be written (a lost connection between the two). `pbps verify` shows which: if \
@@ -198,7 +195,9 @@ pub(super) async fn apply_staged_under_lock<D: crate::engine::ApplySession>(
                 statements.len()
             );
         }
-        (progress.completed, watching)
+        // The checkpoint, which the read above equals, is what the checkpoints to come are
+        // measured against.
+        (progress.completed, entry.snapshot.schema.clone())
     } else {
         if entry.snapshot.staged.is_some() {
             bail!(
@@ -348,9 +347,13 @@ pub(super) async fn apply_staged_under_lock<D: crate::engine::ApplySession>(
     // on a resume — and each statement moves it, using what the emitter said
     // that statement does (`Statement::renames`).
     let mut live_ids = entry.snapshot.ids.clone();
-    // Include adopted types missing from the older state. Each lifecycle
-    // statement updates its uid below before the checkpoint is read.
-    live_ids.types = plan.ids.types.clone();
+    // The types stand where the plan's base has them, adopted ones missing from the older
+    // state included, and each statement that moves one moves it below, before its checkpoint
+    // is read. A resume keeps the checkpoint's own addresses, a replacement's temporary name
+    // among them (DEC-3377.1).
+    if !resume {
+        live_ids.types = staged.base_types();
+    }
     if !dialect.manages_roles() {
         live_ids.roles = plan.ids.roles.clone();
     }
@@ -567,15 +570,7 @@ pub(super) async fn apply_staged_under_lock<D: crate::engine::ApplySession>(
         for (from, to) in &stmt.role_renames {
             live_ids.rename_role(from, to);
         }
-        if let Some(type_statement) = &stmt.declared_type {
-            if type_statement.definition.is_some() {
-                live_ids
-                    .types
-                    .insert(type_statement.uid.clone(), type_statement.name.clone());
-            } else {
-                live_ids.types.remove(&type_statement.uid);
-            }
-        }
+        let types_then = guard::advance_types(&mut live_ids.types, stmt);
         if let Some(search) = &stmt.search {
             if search.created {
                 live_ids
@@ -717,7 +712,11 @@ pub(super) async fn apply_staged_under_lock<D: crate::engine::ApplySession>(
         // true — refusing before writing it would lose the record of a
         // statement that has already committed, which is what checkpoints are
         // for. Stopping is the whole remedy a staged run has.
-        let statement_plan = staged.statement(stmt, statements.get(i.wrapping_sub(1)));
+        let statement_plan = staged.statement(
+            stmt,
+            statements.get(i.wrapping_sub(1)),
+            (types_then, &live_ids.types),
+        );
         staged_pinned_movement(
             dialect,
             statement_plan.staged(),
