@@ -167,9 +167,14 @@ pub(crate) fn leave_out_unmanaged_providers(
 /// partition another tool made has none either, and what it holds of its own
 /// must still reach the cut that refuses it (#1533).
 pub(crate) fn leave_out_unmanaged_classes_held_by(pulled: &mut Pulled, ids: &pbps_model::IdsFile) {
+    if pulled.provided_classes.is_empty() {
+        return;
+    }
+    // Once: every managed read comes here, each staged checkpoint's included.
+    let held: BTreeSet<&pbps_model::TableName> = ids.tables.values().collect();
     pulled
         .provided_classes
-        .retain(|(table, _), _| ids.tables.values().any(|held| held == table));
+        .retain(|(table, _), _| held.contains(table));
     leave_out_unmanaged_classes(pulled, &ids.extensions.values().cloned().collect());
 }
 
@@ -200,6 +205,10 @@ fn leave_out_unmanaged_classes(
         if !removed {
             continue;
         }
+        // Its comment is held beside the definition, and would otherwise be
+        // recorded for a part the record does not have.
+        held.part_descriptions.indexes.remove(&name);
+        held.part_descriptions.exclude.remove(&name);
         // Every unmanaged package, so one pull with all of them manages the index.
         let arguments: Vec<_> = missing
             .iter()
@@ -1196,10 +1205,11 @@ mod tests {
     fn a_managed_read_leaves_out_unmanaged_classes_only_on_tables_it_holds() {
         use pbps_model::{ExclusionConstraint, ExclusionTiming, IdsFile};
         let docs = TableName::new("app", "docs");
+        let more = TableName::new("app", "more");
         let other = TableName::new("app", "other");
         let build = || {
             let mut pulled = Pulled::default();
-            for name in [&docs, &other] {
+            for name in [&docs, &more, &other] {
                 let mut table = Table::default();
                 for index in ["fuzzy", "plain"] {
                     table.indexes.insert(
@@ -1226,6 +1236,14 @@ mod tests {
                         timing: ExclusionTiming::Immediate,
                     },
                 );
+                for index in ["fuzzy", "plain"] {
+                    let descriptions = &mut table.part_descriptions.indexes;
+                    descriptions.insert(index.into(), index.into());
+                }
+                table
+                    .part_descriptions
+                    .exclude
+                    .insert("ex".into(), "ex".into());
                 pulled.schema.tables.insert(name.clone(), table);
                 for part in ["fuzzy", "ex"] {
                     pulled.provided_classes.insert(
@@ -1238,19 +1256,26 @@ mod tests {
         };
         let mut ids = IdsFile::default();
         ids.tables.insert("t_aaaaaa".parse().unwrap(), docs.clone());
+        ids.tables.insert("t_bbbbbb".parse().unwrap(), more.clone());
 
         let mut pulled = build();
         leave_out_unmanaged_classes_held_by(&mut pulled, &ids);
-        let held = &pulled.schema.tables[&docs];
-        assert!(held.indexes.contains_key("plain") && !held.indexes.contains_key("fuzzy"));
-        assert!(held.exclude.is_empty());
+        for name in [&docs, &more] {
+            let held = &pulled.schema.tables[name];
+            assert!(held.indexes.contains_key("plain") && !held.indexes.contains_key("fuzzy"));
+            assert!(held.exclude.is_empty());
+            // A part's comment leaves with it; a held part's stays.
+            let described: Vec<_> = held.part_descriptions.indexes.keys().collect();
+            assert_eq!(described, [&pbps_model::ObjectLocalName::from("plain")]);
+            assert!(held.part_descriptions.exclude.is_empty());
+        }
         assert_eq!(pulled.schema.tables[&other], build().schema.tables[&other]);
-        assert_eq!(pulled.warnings.len(), 2, "{:?}", pulled.warnings);
+        assert_eq!(pulled.warnings.len(), 4, "{:?}", pulled.warnings);
         assert!(
             pulled
                 .warnings
                 .iter()
-                .all(|w| w.contains("`app.docs`") && w.contains("--extension pg_trgm")),
+                .all(|w| !w.contains("`app.other`") && w.contains("--extension pg_trgm")),
             "{:?}",
             pulled.warnings
         );

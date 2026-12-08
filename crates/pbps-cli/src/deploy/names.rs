@@ -188,6 +188,55 @@ pub(super) fn index_names_created(change: &pbps_model::Change) -> Vec<TableName>
     }
 }
 
+/// The constraint name a change creates that no index claims: a `CHECK`'s,
+/// which PostgreSQL also copies to every partition below the table (`true`),
+/// and a foreign key's, whose copies take free names (measured on 16 and 18).
+/// A key, a unique and an exclusion constraint claim theirs as index names.
+// The complement is every change that creates no such constraint.
+#[allow(clippy::wildcard_enum_match_arm)]
+fn constraint_name_claimed(
+    change: &pbps_model::Change,
+) -> Option<(&TableName, &pbps_model::ObjectLocalName, bool)> {
+    use pbps_model::{Change, ConstraintChange};
+    match change {
+        Change::Constraint(ConstraintChange::AddCheck { table, name, .. }) => {
+            Some((table, name, true))
+        }
+        Change::Constraint(ConstraintChange::AddForeignKey { table, name, .. }) => {
+            Some((table, name, false))
+        }
+        _ => None,
+    }
+}
+
+/// Each [`constraint_name_claimed`] for the occupant query, with the table's
+/// name before this plan's rename, which is the one the catalog has.
+pub(crate) fn constraint_claims(
+    cs: &pbps_model::ChangeSet,
+) -> Vec<(TableName, pbps_model::ObjectLocalName)> {
+    use pbps_model::{Change, TableChange};
+    let renamed: BTreeMap<&TableName, &TableName> = cs
+        .changes
+        .iter()
+        .filter_map(|p| {
+            if let Change::Table(TableChange::RenameTable { from, to, .. }) = &p.change {
+                Some((to, from))
+            } else {
+                None
+            }
+        })
+        .collect();
+    cs.changes
+        .iter()
+        .filter_map(|p| constraint_name_claimed(&p.change))
+        .flat_map(|(table, name, _)| {
+            std::iter::once(table)
+                .chain(renamed.get(table).copied())
+                .map(|table| (table.clone(), name.clone()))
+        })
+        .collect()
+}
+
 /// Refuses a name this plan creates that a sequence, an index or a composite
 /// type already holds (#951), the relation-namespace entries the catalog
 /// inventory behind [`refuse_occupied_names`] does not report. One this plan
@@ -227,15 +276,16 @@ pub(crate) fn refuse_uninventoried_occupants(
          Free that name in a plan of its own first (another partition's clone: detach that \
          partition first), or declare another name (DEC-1565.1)."
     } else {
-        "Each `CREATE`, sequence rename, or the `SET SCHEMA` of each cross-schema rename would be \
-         refused at apply. \
+        "Each `CREATE`, `ADD CONSTRAINT`, sequence rename, or the `SET SCHEMA` of each \
+         cross-schema rename would be refused at apply. \
          Rename the declaration, or drop or rename the object in the database. Where a later \
          rename in this plan moves the holder away, apply that rename in a plan of its own \
          first."
     };
     bail!(
         "`{label}` already uses {} name(s) this plan would create or move an object onto, for \
-         objects that share PostgreSQL's relation namespace with tables and views:\n  {}\n{remedy}",
+         objects that share PostgreSQL's relation namespace with tables and views, or a table's \
+         constraint names:\n  {}\n{remedy}",
         taken.len(),
         taken.join("\n  "),
         label = pbps_model::escape::Escaped(label),
@@ -747,6 +797,27 @@ pub(super) fn name_clashes(
                 ),
             ));
         }
+        if let Some((table, name, copied_down)) = constraint_name_claimed(&p.change) {
+            taken.extend(
+                present
+                    .iter()
+                    .filter(|o| o.holds_constraint(table, name.raw(), copied_down))
+                    .map(|o| {
+                        (
+                            None,
+                            format!(
+                                "constraint `{}` on `{}`: the database already has a constraint \
+                                 of that name on `{}`, behind {} `{}`",
+                                name.shown(),
+                                table.shown(),
+                                o.owner.as_ref().unwrap_or(table).shown(),
+                                o.found.kind,
+                                o.found.name.shown()
+                            ),
+                        )
+                    }),
+            );
+        }
         for name in relation_names_created(&p.change) {
             if let Some(column) = sequences.get(&name) {
                 taken.push((
@@ -915,6 +986,10 @@ pub(super) struct Occupant<'a> {
     /// The cross-schema rename that last carried it, by its two names.
     carried: Option<(TableName, TableName)>,
     detached_by: Option<pbps_model::Uid>,
+    /// The partitioned tables above its owner, where its name is a
+    /// constraint's too, under the names the changes replayed so far give
+    /// them. A detach leaves them, which can only refuse more.
+    above: Vec<TableName>,
 }
 
 impl<'a> Occupant<'a> {
@@ -929,6 +1004,7 @@ impl<'a> Occupant<'a> {
                 owner_column: found.owner_column.clone(),
                 carried: None,
                 detached_by: None,
+                above: found.constraint_above.clone().unwrap_or_default(),
             })
             .collect()
     }
@@ -1024,6 +1100,15 @@ impl<'a> Occupant<'a> {
         }
     }
 
+    /// Whether it denies a constraint `name` added to `table`: it is behind a
+    /// constraint of that name there, or, where the engine copies the new
+    /// constraint down, on a partition below it.
+    fn holds_constraint(&self, table: &TableName, name: &str, copied_down: bool) -> bool {
+        self.found.constraint_above.is_some()
+            && self.name.name == name
+            && (self.owner.as_ref() == Some(table) || (copied_down && self.above.contains(table)))
+    }
+
     /// Follows the rename of its owning column.
     fn column_renamed(
         &mut self,
@@ -1040,6 +1125,9 @@ impl<'a> Occupant<'a> {
     /// move to another schema takes it along under its own name. Whether
     /// this rename carried it into another schema.
     fn moved(&mut self, from: &TableName, to: &TableName) -> bool {
+        for table in self.above.iter_mut().filter(|table| *table == from) {
+            table.clone_from(to);
+        }
         if self.owner.as_ref() != Some(from) {
             return false;
         }

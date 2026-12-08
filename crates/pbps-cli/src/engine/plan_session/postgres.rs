@@ -636,6 +636,7 @@ mod tests {
                     kind: "sequence",
                     owner: None,
                     owner_column: None,
+                    constraint_above: None,
                 }],
                 relations: Vec::new(),
                 detach_releases: Default::default(),

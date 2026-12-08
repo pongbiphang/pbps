@@ -75,6 +75,13 @@ pub struct EnvStatus {
     #[serde(skip)]
     #[schemars(skip)]
     issues: Vec<StatusIssue>,
+
+    /// What the drift verdict did not compare, because it belongs to a
+    /// package the project does not manage (DEC-3286.1). Not a state: the
+    /// environment is as recorded. In `findings` and in the human view.
+    #[serde(skip)]
+    #[schemars(skip)]
+    left_out: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -115,6 +122,7 @@ impl EnvStatus {
             lock_unknown: None,
             checked_at: checked_at.to_owned(),
             issues: Vec::new(),
+            left_out: Vec::new(),
         }
     }
 }
@@ -311,6 +319,7 @@ async fn one(
         lock_unknown,
         checked_at: checked_at.to_owned(),
         issues: Vec::new(),
+        left_out: Vec::new(),
     };
 
     if entry.snapshot.kind == pbps_model::StateKind::Failed {
@@ -349,7 +358,9 @@ async fn one(
         }
     };
     // As `verify` reads it (DEC-3286.1).
+    let read_warnings = pulled.warnings.len();
     crate::adopt::leave_out_unmanaged_classes_held_by(&mut pulled, &recorded_ids);
+    row.left_out = pulled.warnings.split_off(read_warnings);
     // Scoped by what was recorded, exactly as `verify` scopes it: two commands
     // that disagreed about which objects are managed would disagree about
     // whether an environment has drifted.
@@ -735,6 +746,9 @@ fn render(rows: &[EnvStatus]) -> String {
         if let Some(detail) = &r.detail {
             out.push_str(&format!("\n  {}: {detail}\n", r.environment));
         }
+        for omitted in &r.left_out {
+            out.push_str(&format!("\n  {}: {omitted}\n", r.environment));
+        }
         if let Some(lock) = &r.locked_by {
             // A lock is either an apply in flight or one that died. Both are
             // things an operator wants to know before they start typing.
@@ -773,6 +787,12 @@ fn findings(rows: &[EnvStatus]) -> Vec<output::Finding> {
                 &r.environment,
                 issue.state,
                 Some(&issue.detail),
+            ));
+        }
+        for omitted in &r.left_out {
+            out.push(output::Finding::warning(
+                "state.left-out",
+                format!("{}: {omitted}", r.environment),
             ));
         }
     }
@@ -999,6 +1019,7 @@ mod tests {
             lock_unknown: None,
             checked_at: "2026-08-31T09:20:00Z".into(),
             issues: Vec::new(),
+            left_out: Vec::new(),
         }
     }
 
@@ -1547,6 +1568,21 @@ mod tests {
         assert_eq!(f.len(), 1, "{f:?}");
         assert_eq!(f[0].id, "state.lock-unknown");
         assert!(f[0].message.contains("permission denied"), "{f:?}");
+    }
+
+    /// What the verdict did not compare is said in both views, and leaves the
+    /// state `ok` (DEC-3286.1).
+    #[test]
+    fn a_left_out_part_is_named_in_both_views_and_is_not_drift() {
+        let mut r = row("prod", "ok");
+        r.left_out = vec!["index `fuzzy` on `app.docs` was left out".into()];
+        let found = findings(std::slice::from_ref(&r));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].id, "state.left-out");
+        assert_eq!(found[0].severity, output::Severity::Warning);
+        assert!(found[0].message.contains("`fuzzy`"), "{found:?}");
+        assert_eq!(r.state, "ok");
+        assert!(render(&[r]).contains("prod: index `fuzzy` on `app.docs`"));
     }
 
     /// The negative case: a healthy, unlocked environment produces nothing.

@@ -13,8 +13,8 @@ fn said(output: &Output) -> String {
 }
 
 /// `pg_trgm` installed and declared by nobody, with every way a table can use
-/// it: an index, an exclusion, a partitioned index and a partition's own. The
-/// `_plain` indexes are the ones the project holds.
+/// it: an index, an exclusion, a partitioned index and a partition's own index
+/// and exclusion. The `_plain` indexes are the ones the project holds.
 const SETUP: &str = "CREATE SCHEMA ext; CREATE EXTENSION pg_trgm SCHEMA ext; CREATE SCHEMA app;
     CREATE TABLE app.docs (id integer PRIMARY KEY, body text, title text, n integer,
         CONSTRAINT docs_title_excl EXCLUDE USING gist
@@ -25,12 +25,18 @@ const SETUP: &str = "CREATE SCHEMA ext; CREATE EXTENSION pg_trgm SCHEMA ext; CRE
     CREATE TABLE app.parts_low PARTITION OF app.parts FOR VALUES FROM (0) TO (10);
     CREATE INDEX parts_fuzzy ON app.parts USING gin (body ext.gin_trgm_ops);
     CREATE INDEX parts_plain ON app.parts (n);
-    CREATE INDEX parts_low_own ON app.parts_low USING gist (body ext.gist_trgm_ops)";
+    CREATE INDEX parts_low_own ON app.parts_low USING gist (body ext.gist_trgm_ops);
+    ALTER TABLE app.parts_low ADD CONSTRAINT parts_low_excl EXCLUDE USING gist
+        (body ext.gist_trgm_ops WITH OPERATOR(ext.%));
+    COMMENT ON INDEX app.docs_fuzzy IS 'left out';
+    COMMENT ON CONSTRAINT docs_title_excl ON app.docs IS 'left out';
+    COMMENT ON INDEX app.docs_plain IS 'held'";
 
-const LEFT_OUT: [(&str, &str); 4] = [
+const LEFT_OUT: [(&str, &str); 5] = [
     ("docs_fuzzy", "app.docs"),
     ("docs_title_excl", "app.docs"),
     ("parts_fuzzy", "app.parts"),
+    ("parts_low_excl", "app.parts_low"),
     ("parts_low_own", "app.parts_low"),
 ];
 
@@ -58,11 +64,101 @@ fn recorded(connection: &str) -> Vec<String> {
 
 const HELD: [&str; 2] = ["app.docs/docs_plain", "app.parts/parts_plain"];
 
+/// The indexes and exclusions the newest state entry holds a comment for.
+fn described(connection: &str) -> Vec<String> {
+    latest_snapshot(connection)
+        .schema
+        .tables
+        .iter()
+        .flat_map(|(table, held)| {
+            held.part_descriptions
+                .indexes
+                .keys()
+                .chain(held.part_descriptions.exclude.keys())
+                .map(move |name| format!("{}/{}", table.shown(), name.shown()))
+        })
+        .collect()
+}
+
+/// `status` names everything left out, as warnings beside a state of `ok`.
+fn status_names_what_is_left_out(d: &Demo, connection: &str) {
+    let env = [("PBPS_TEST_LEFT3286", connection)];
+    let status = d.run_with_env(&["status", "--format", "json"], &env);
+    assert_eq!(code(&status), 0, "{}", said(&status));
+    let report: serde_json::Value = serde_json::from_str(&stdout(&status)).unwrap();
+    assert_eq!(report["data"][0]["state"], "ok", "{report}");
+    let findings = report["findings"].as_array().unwrap();
+    assert!(
+        findings.iter().all(|f| f["id"] == "state.left-out"),
+        "{report}"
+    );
+    assert_eq!(findings.len(), LEFT_OUT.len(), "{report}");
+    let text = succeeds(d.run_with_env(&["status"], &env));
+    for (name, table) in LEFT_OUT {
+        let line = format!("index `{name}` on `{table}` was left out");
+        assert!(
+            findings
+                .iter()
+                .any(|f| f["message"].as_str().unwrap().contains(&line)),
+            "{line}: {report}"
+        );
+        assert!(stdout(&text).contains(&line), "{line}: {}", said(&text));
+    }
+}
+
+/// A constraint's name stays its table's: a `CHECK` or a foreign key cannot
+/// take a left-out exclusion's there, nor a `CHECK` above its partition, which
+/// the engine copies down. Another table takes the name, and the apply with it.
+fn a_left_out_exclusion_keeps_its_constraint_name(d: &Demo, connection: &str) {
+    let docs = d.dir.join("schema/app.docs.yml");
+    let parts = d.dir.join("schema/app.parts.yml");
+    let docs_was = std::fs::read_to_string(&docs).unwrap();
+    let parts_was = std::fs::read_to_string(&parts).unwrap();
+    let check = |name: &str| format!("\nchecks:\n  {name}:\n    expression: n > 0\n");
+    let key =
+        "\nforeign_keys:\n  docs_title_excl:\n    columns: [n]\n    references: app.docs(id)\n";
+    for (path, was, declared, holder) in [
+        (&docs, &docs_was, check("docs_title_excl"), "app.docs"),
+        (&docs, &docs_was, key.to_owned(), "app.docs"),
+        (&parts, &parts_was, check("parts_low_excl"), "app.parts_low"),
+    ] {
+        std::fs::write(path, format!("{was}{declared}")).unwrap();
+        succeeds(d.run(&["plan"]));
+        let taken = d.run(&["plan", "--db", connection]);
+        assert_eq!(code(&taken), 1, "{declared}: {}", said(&taken));
+        let named = format!("already has a constraint of that name on `{holder}`");
+        assert!(said(&taken).contains(&named), "{}", said(&taken));
+        std::fs::write(path, was).unwrap();
+    }
+
+    // Negative: the same name on a table that holds no constraint of it.
+    std::fs::write(&parts, format!("{parts_was}{}", check("docs_title_excl"))).unwrap();
+    succeeds(d.run(&["plan"]));
+    d.commit();
+    let plan = d.dir.join("elsewhere.json");
+    let plan_path = plan.to_str().unwrap();
+    succeeds(d.run(&["plan", "--db", connection, "--out", plan_path]));
+    let checksum = plan_checksum(&plan);
+    succeeds(d.run(&[
+        "apply",
+        "--db",
+        connection,
+        "--plan",
+        plan_path,
+        "--checksum",
+        &checksum,
+        "--allow",
+        "constraint",
+    ]));
+    no_changes(d, connection);
+}
+
 fn standing(connection: &str) -> i64 {
     scalar(
         connection,
         "SELECT count(*) FROM pg_class WHERE relkind IN ('i', 'I') AND relname IN \
-         ('docs_fuzzy', 'docs_title_excl', 'parts_fuzzy', 'parts_low_own')",
+         ('docs_fuzzy', 'docs_title_excl', 'parts_fuzzy', 'parts_low_excl', \
+         'parts_low_own')",
     )
 }
 
@@ -127,29 +223,21 @@ fn what_pull_leaves_out_for_a_package_no_later_read_holds(pg: Pg) {
             "adopt as pulled",
         ]));
         assert_eq!(recorded(connection), HELD);
+        assert_eq!(described(connection), ["app.docs/docs_plain"]);
         names_what_is_left_out(&baselined);
 
         no_changes(&d, connection);
         succeeds(d.run(&["verify", "--db", connection]));
         succeeds(d.run(&["snapshot", "--db", connection]));
         assert_eq!(recorded(connection), HELD);
-        let status = d.run_with_env(
-            &["status", "--format", "json"],
-            &[("PBPS_TEST_LEFT3286", connection)],
-        );
-        assert_eq!(code(&status), 0, "{}", said(&status));
-        assert!(
-            stdout(&status).contains("\"state\": \"ok\""),
-            "{}",
-            said(&status)
-        );
+        status_names_what_is_left_out(&d, connection);
 
         // An apply's read-back, and a staged apply's checkpoints.
         applies_a_column(&d, connection, "added", false);
         applies_a_column(&d, connection, "staged", true);
         no_changes(&d, connection);
         assert_eq!(recorded(connection), HELD);
-        assert_eq!(standing(connection), 4);
+        assert_eq!(standing(connection), 5);
 
         // One made by hand after the baseline is outside the managed set too.
         on_server(
@@ -196,6 +284,7 @@ fn what_pull_leaves_out_for_a_package_no_later_read_holds(pg: Pg) {
             assert!(said(&taken).contains(&named), "{}", said(&taken));
         }
         std::fs::write(&path, table).unwrap();
+        a_left_out_exclusion_keeps_its_constraint_name(&d, connection);
 
         // Negative: with the package managed, the same baseline records them all.
         succeeds(d.run(&[
@@ -217,6 +306,15 @@ fn what_pull_leaves_out_for_a_package_no_later_read_holds(pg: Pg) {
                 "app.parts/parts_fuzzy",
                 "app.parts/parts_plain",
                 "app.parts_low/parts_low_own",
+                "app.parts_low/parts_low_excl",
+            ]
+        );
+        assert_eq!(
+            described(connection),
+            [
+                "app.docs/docs_fuzzy",
+                "app.docs/docs_plain",
+                "app.docs/docs_title_excl",
             ]
         );
         no_changes(&d, connection);

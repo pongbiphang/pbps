@@ -2092,6 +2092,8 @@ held table brought every index with it.
   catalog read behind `baseline`, `snapshot`, `verify`, `plan --db`, `apply`
   (staged too) and `bootstrap`, and in `status`. `baseline` alone would not do:
   the next command reads the database again and would call the state drifted.
+  The part's comment leaves with it. `status` reports each one as a
+  `state.left-out` warning and keeps the state it would have had.
 - **Which.** The package is managed when the identity file in use names it (the
   recorded one where the comparison is with the record). Only a table that file
   holds is read this way, so what an external partition holds of its own is
@@ -2107,6 +2109,17 @@ held table brought every index with it.
   (measured on 16.15 and 18.6, with an unmanaged index as the holder). It now
   reads an exclusion's too: adding one claims the name and dropping one frees
   it, so a replacement at one name is still planned.
+- **So is its name among the table's constraints.** A `CHECK` or foreign key
+  under a standing exclusion's name on its table passed `plan --db` and failed
+  at apply. A `CHECK` added to a partitioned table fails the same way for a
+  partition's exclusion below it, while a foreign key's copy takes a free name
+  (all measured on 16.15 and 18.6). The same occupant check reads which indexes
+  are behind a constraint, and above which tables, and refuses at `plan --db`.
+  Another table takes the name. Not seen: a table the same plan attaches below
+  the one that gains the `CHECK`.
+- **Replica identity.** `pull` leaves the whole table out when its identity
+  names a left-out index. On a table already managed, setting such an identity
+  by hand is drift, and the next plan proposes the declared one (measured).
 - **Not kept by name.** Keeping one whose name the declarations or the record
   hold would pass that list through every read. Without it, a held index
   replaced by hand with one of these reads as removed, which is still drift, and
@@ -2123,7 +2136,9 @@ held table brought every index with it.
   still recorded: what a permission the declarations cannot hold does to a
   managed role is a rule of its own (DECISIONS 95, 176).
 - **Pinned by**
-  `a_managed_read_leaves_out_unmanaged_classes_only_on_tables_it_holds` and
-  `an_exclusion_claims_its_index_name_and_its_drop_frees_it` (unit) and, live
-  on 16 and 18,
-  `what_pull_leaves_out_for_a_package_no_later_read_holds`.
+  `a_managed_read_leaves_out_unmanaged_classes_only_on_tables_it_holds`,
+  `an_exclusion_claims_its_index_name_and_its_drop_frees_it`,
+  `a_constraint_name_a_standing_index_holds_is_refused_where_the_engine_refuses_it`
+  and `a_left_out_part_is_named_in_both_views_and_is_not_drift` (unit), the
+  live `relation_name_occupants_name_each_kind_and_its_owner` and, live on 16
+  and 18, `what_pull_leaves_out_for_a_package_no_later_read_holds`.

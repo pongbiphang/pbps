@@ -31994,6 +31994,7 @@ async fn relation_name_occupants_name_each_kind_and_its_owner() {
             name("t"),
         ],
         &[],
+        &[],
     )
     .await
     .expect("the read");
@@ -32025,7 +32026,7 @@ async fn relation_name_occupants_name_each_kind_and_its_owner() {
         "a table and a free name are not occupants here"
     );
     // By owner (#1084): what `t` owns, and nothing that stands on its own.
-    let mut owned = relation_name_occupants(&mut conn, &[], &[name("t")])
+    let mut owned = relation_name_occupants(&mut conn, &[], &[name("t")], &[])
         .await
         .expect("the owner read");
     owned.sort_by(|a, b| a.name.cmp(&b.name));
@@ -32037,10 +32038,42 @@ async fn relation_name_occupants_name_each_kind_and_its_owner() {
         [("ix", "index"), ("t_n_seq", "sequence")]
     );
     assert!(
-        relation_name_occupants(&mut conn, &[], &[name("free")])
+        relation_name_occupants(&mut conn, &[], &[name("free")], &[])
             .await
             .expect("an owner the catalog does not have")
             .is_empty()
+    );
+    // By constraint name (#3286): the index behind a constraint, asked of its
+    // table or of the partitioned table above it.
+    conn.execute(&format!(
+        "CREATE TABLE {s}.p (id integer, n integer) PARTITION BY RANGE (id);
+         CREATE TABLE {s}.low PARTITION OF {s}.p FOR VALUES FROM (0) TO (10);
+         ALTER TABLE {s}.low ADD CONSTRAINT ex EXCLUDE USING btree (n WITH =)"
+    ))
+    .await
+    .expect("the constraint");
+    for table in ["low", "p"] {
+        let held = relation_name_occupants(&mut conn, &[], &[], &[(name(table), "ex".into())])
+            .await
+            .expect("the constraint read");
+        let [held] = held.as_slice() else {
+            panic!("one holder: {held:?}");
+        };
+        assert_eq!(held.owner, Some(name("low")));
+        assert_eq!(held.constraint_above, Some(vec![name("p")]));
+    }
+    // Negative: a plain index holds no constraint name, and another table's
+    // constraint is not this one's.
+    assert!(
+        relation_name_occupants(
+            &mut conn,
+            &[],
+            &[],
+            &[(name("t"), "ix".into()), (name("t"), "ex".into())]
+        )
+        .await
+        .expect("no holder")
+        .is_empty()
     );
     conn.execute(&format!("DROP SCHEMA {s} CASCADE"))
         .await

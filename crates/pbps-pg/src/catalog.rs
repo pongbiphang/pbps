@@ -4108,6 +4108,12 @@ pub struct NameOccupant {
     pub owner: Option<TableName>,
     /// The column that owns a sequence, which dropping frees its name.
     pub owner_column: Option<pbps_model::ColumnName>,
+    /// `Some` for an index behind a key, unique or exclusion constraint,
+    /// which holds the same name among its table's constraints too: the
+    /// partitioned tables above `owner`, whose `CHECK` of that name the
+    /// engine copies down and refuses (#3286). `None` for an entry that
+    /// holds no constraint name.
+    pub constraint_above: Option<Vec<TableName>>,
 }
 
 /// An attached index clone, including an index behind a key or unique
@@ -4269,39 +4275,57 @@ pub async fn crossed_detach_keys(
     Ok(crossed)
 }
 
-/// The [`NameOccupant`]s at `names`, and those `owners` own (their indexes
-/// and owned sequences), read in the caller's transaction. The owners' are
-/// what a cross-schema rename carries into its destination (#1084).
+/// The [`NameOccupant`]s at `names`, those `owners` own (their indexes and
+/// owned sequences), and those holding one of `constraints`, a constraint name
+/// on a table or on a partition below it, read in the caller's transaction.
+/// The owners' are what a cross-schema rename carries into its destination
+/// (#1084).
 pub async fn relation_name_occupants(
     conn: &mut Conn,
     names: &[TableName],
     owners: &[TableName],
+    constraints: &[(TableName, pbps_model::ObjectLocalName)],
 ) -> Result<Vec<NameOccupant>, DbError> {
-    if names.is_empty() && owners.is_empty() {
+    if names.is_empty() && owners.is_empty() && constraints.is_empty() {
         return Ok(Vec::new());
     }
     let params: Vec<Param<'_>> = names
         .iter()
         .chain(owners)
         .flat_map(|n| [Param::Str(n.schema.as_str()), Param::Str(n.name.as_str())])
+        .chain(constraints.iter().flat_map(|(table, constraint)| {
+            [
+                Param::Str(table.schema.as_str()),
+                Param::Str(table.name.as_str()),
+                Param::Str(constraint.raw()),
+            ]
+        }))
         .collect();
     // `VALUES` cannot be empty: an empty list is a query of no rows.
-    let values = |from: usize, count: usize| {
-        if count == 0 {
-            return "SELECT NULL::text, NULL::text WHERE false".to_owned();
+    let values = |first: usize, rows: usize, width: usize| {
+        if rows == 0 {
+            let nulls = vec!["NULL::text"; width].join(", ");
+            return format!("SELECT {nulls} WHERE false");
         }
-        let rows: Vec<String> = (from..from + count)
-            .map(|i| format!("(${}::text, ${}::text)", 2 * i + 1, 2 * i + 2))
+        let rows: Vec<String> = (0..rows)
+            .map(|row| {
+                let columns: Vec<String> = (0..width)
+                    .map(|column| format!("${}::text", first + row * width + column + 1))
+                    .collect();
+                format!("({})", columns.join(", "))
+            })
             .collect();
         format!("VALUES {}", rows.join(", "))
     };
     let sql = format!(
         "WITH wanted(schema_name, relation_name) AS ({}),\n     \
-              owners(schema_name, table_name) AS ({})\n\
+              owners(schema_name, table_name) AS ({}),\n     \
+              claimed(schema_name, table_name, constraint_name) AS ({})\n\
          SELECT n.nspname AS schema_name, c.relname AS relation_name,\n       \
                 c.relkind::text AS relkind,\n       \
                 ownns.nspname AS owner_schema, own.relname AS owner_name,\n       \
-                att.attname AS owner_column\n  \
+                att.attname AS owner_column, con.contype::text AS contype,\n       \
+                upns.nspname AS above_schema, up.relname AS above_name\n  \
            FROM pg_catalog.pg_class c\n  \
            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace\n  \
            LEFT JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid\n  \
@@ -4315,16 +4339,33 @@ pub async fn relation_name_occupants(
              ON own.oid = COALESCE(i.indrelid, d.refobjid)\n  \
            LEFT JOIN pg_catalog.pg_namespace ownns ON ownns.oid = own.relnamespace\n  \
            LEFT JOIN pg_catalog.pg_attribute att\n    \
-             ON att.attrelid = d.refobjid AND att.attnum = d.refobjsubid AND d.refobjsubid > 0\n \
+             ON att.attrelid = d.refobjid AND att.attnum = d.refobjsubid AND d.refobjsubid > 0\n  \
+           LEFT JOIN pg_catalog.pg_constraint con\n    \
+             ON con.conindid = c.oid AND con.conrelid = i.indrelid\n   \
+            AND con.contype IN ('p', 'u', 'x')\n  \
+           LEFT JOIN LATERAL pg_catalog.pg_partition_ancestors(con.conrelid) AS a(relid)\n    \
+             ON a.relid <> con.conrelid\n  \
+           LEFT JOIN pg_catalog.pg_class up ON up.oid = a.relid\n  \
+           LEFT JOIN pg_catalog.pg_namespace upns ON upns.oid = up.relnamespace\n \
           WHERE c.relkind IN ('S', 'i', 'I', 'c')\n   \
             AND (EXISTS (SELECT 1 FROM wanted w\n                  \
                           WHERE w.schema_name = n.nspname AND w.relation_name = c.relname)\n        \
                  OR EXISTS (SELECT 1 FROM owners o\n                     \
-                             WHERE o.schema_name = ownns.nspname AND o.table_name = own.relname))",
-        values(0, names.len()),
-        values(names.len(), owners.len())
+                             WHERE o.schema_name = ownns.nspname AND o.table_name = own.relname)\n        \
+                 OR EXISTS (SELECT 1 FROM claimed k\n                     \
+                             WHERE k.constraint_name = con.conname\n                       \
+                               AND (k.schema_name = ownns.nspname AND k.table_name = own.relname\n \
+                                    OR EXISTS (SELECT 1\n  \
+                                         FROM pg_catalog.pg_partition_ancestors(con.conrelid) AS b(relid)\n  \
+                                         JOIN pg_catalog.pg_class bc ON bc.oid = b.relid\n  \
+                                         JOIN pg_catalog.pg_namespace bn ON bn.oid = bc.relnamespace\n \
+                                        WHERE bn.nspname = k.schema_name AND bc.relname = k.table_name))))\n \
+          ORDER BY n.nspname, c.relname",
+        values(0, names.len(), 2),
+        values(2 * names.len(), owners.len(), 2),
+        values(2 * (names.len() + owners.len()), constraints.len(), 3)
     );
-    let mut out = Vec::new();
+    let mut out: Vec<NameOccupant> = Vec::new();
     for row in &conn.query_with(&sql, &params).await? {
         let text = |column: &str| -> Result<String, DbError> {
             row.try_get::<&str>(column)?
@@ -4351,11 +4392,29 @@ pub async fn relation_name_occupants(
             (Some(schema), Some(name)) => Some(TableName::new(schema, name)),
             _ => None,
         };
+        let above = match (
+            row.try_get::<&str>("above_schema")?,
+            row.try_get::<&str>("above_name")?,
+        ) {
+            (Some(schema), Some(name)) => Some(TableName::new(schema, name)),
+            _ => None,
+        };
+        let name = TableName::new(text("schema_name")?, text("relation_name")?);
+        // One row for each table above the owner, together by the ordering.
+        if let Some(held) = out.last_mut().filter(|held| held.name == name) {
+            if let Some(tables) = &mut held.constraint_above {
+                tables.extend(above);
+            }
+            continue;
+        }
         out.push(NameOccupant {
-            name: TableName::new(text("schema_name")?, text("relation_name")?),
+            name,
             kind,
             owner,
             owner_column: row.try_get::<&str>("owner_column")?.map(Into::into),
+            constraint_above: row
+                .try_get::<&str>("contype")?
+                .map(|_| above.into_iter().collect()),
         });
     }
     Ok(out)
