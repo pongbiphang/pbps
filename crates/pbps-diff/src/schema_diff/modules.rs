@@ -193,34 +193,8 @@ pub(super) fn rebind_modules(
         .collect();
     let changed: BTreeSet<ModuleId> = changes
         .iter()
-        .filter_map(|change| match change {
-            Change::Partition(PartitionChange::RebuildPartitionedTable(_))
-            | Change::Index(IndexChange::BuildPartitionedIndex(_))
-            | Change::Partition(PartitionChange::CopyTableRows(_))
-            | Change::Partition(PartitionChange::AnalyzeTableTree(_)) => None,
-            Change::Module(ModuleChange::CreateModule { id, .. })
-            | Change::Module(ModuleChange::AlterModule { id, .. })
-            | Change::Module(ModuleChange::DropModule { id, .. }) => Some(id.clone()),
-            Change::Table(_)
-            | Change::Partition(PartitionChange::DetachPartition { .. })
-            | Change::Partition(PartitionChange::AttachPartition { .. })
-            | Change::Column(_)
-            | Change::TableProperty(_)
-            | Change::Constraint(_)
-            | Change::Index(IndexChange::SetIndexStorageParameters { .. })
-            | Change::Partition(PartitionChange::SetPartitionDefault { .. })
-            | Change::Partition(PartitionChange::SetPartitionNotNull { .. })
-            | Change::Policy(_)
-            | Change::Index(IndexChange::AddIndex { .. })
-            | Change::Index(IndexChange::DropIndex { .. })
-            | Change::Row(_)
-            | Change::TypeValue(_)
-            | Change::Role(_)
-            | Change::Type(_)
-            | Change::Search(_)
-            | Change::Extension(_)
-            | Change::Permission(_) => None,
-        })
+        .filter_map(Change::module_id)
+        .cloned()
         .collect();
     // One set, so a module both the dialect and the caller ask for is rebuilt
     // once.
