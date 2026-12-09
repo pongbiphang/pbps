@@ -380,7 +380,9 @@ pub fn cmd_snapshot(project: &Project, target: &Target, force: bool) -> anyhow::
                 &ids,
                 &declared_modules,
                 &pbps_diff::external_parents(&loaded.schema),
-                target.catalog_policy(project.config.unmanaged),
+                target
+                    .catalog_policy(project.config.unmanaged)
+                    .declaring(&loaded.schema),
                 &declared_data,
                 &compared_as,
                 crate::engine::Read::Snapshot,
@@ -669,7 +671,9 @@ pub fn cmd_baseline(
                     &ids,
                     &declared_modules,
                     &pbps_diff::external_parents(&loaded.schema),
-                    target.catalog_policy(project.config.unmanaged),
+                    target
+                        .catalog_policy(project.config.unmanaged)
+                        .declaring(&loaded.schema),
                     &declared_data,
                     &loaded.schema,
                     read,

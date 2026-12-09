@@ -17,9 +17,11 @@ pub(super) fn cut_report(
     warnings.emit(permissions.into_iter().map(|message| {
         crate::output::Finding::warning("catalog.unexpressible-permission", message)
     }));
-    // No sequence is judged here: no caller passes this read its list of
-    // sequences yet (#3124), and with none, calling every one of them
-    // unmanaged would refuse a valid apply (see `unmanaged_objects`).
+    // A sequence is judged only where the caller named the project's own
+    // (`CatalogPolicy::declaring`). An apply names none, and none is judged.
+    let sequences = unmanaged
+        .sequences
+        .map(|own| own.keys().collect::<BTreeSet<_>>());
     let planned;
     let owned = match unmanaged.planned {
         Some(plan) => {
@@ -33,7 +35,7 @@ pub(super) fn cut_report(
         unreadable,
         owned,
         modules,
-        None,
+        sequences.as_ref(),
         unmanaged.unmanaged,
     )?;
     Ok(scoped)
