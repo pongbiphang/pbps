@@ -97,10 +97,10 @@ pub(in crate::engine) fn filegroup_problems(
 }
 
 /// The planner's half of #314 on SQL Server, where a connected plan is
-/// scheduled: DEFAULT holders for explicit routine drops, which is all that
-/// SQL Server's `CREATE OR ALTER` leaves to schedule, along with the members
-/// of the roles the plan drops. It never plans again, so it has no use for
-/// `_rediff`.
+/// scheduled: the DEFAULT and CHECK holders of the functions the plan changes
+/// or drops, which are all that SQL Server's `CREATE OR ALTER` leaves to
+/// schedule, along with the members of the roles the plan drops. It never
+/// plans again, so it has no use for `_rediff`.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::engine) async fn account_for_module_dependents<
     S: pbps_diff::order::RouteState<D>,
@@ -130,10 +130,10 @@ pub(in crate::engine) async fn account_for_module_dependents<
                 "not_applicable"
             },
             message: if found.is_empty() {
-                "SQL Server uses CREATE OR ALTER, so a module change drops nothing that depends on it".into()
+                "no DEFAULT or CHECK calls a function this plan changes or drops".into()
             } else {
                 format!(
-                    "{} DEFAULT holder(s) of {} dropped routine(s) accounted for; {} change(s) added",
+                    "{} DEFAULT or CHECK holder(s) of {} changed or dropped function(s) accounted for; {} change(s) added",
                     found.values().map(Vec::len).sum::<usize>(),
                     found.len(),
                     scheduled.added
@@ -143,30 +143,21 @@ pub(in crate::engine) async fn account_for_module_dependents<
     ))
 }
 
-/// Every dependent of every module this plan drops, read inside the caller's
-/// transaction. SQL Server captures DEFAULT holders only for explicit routine
-/// drops (DEC-2455.1).
+/// Every DEFAULT and CHECK holder of every function this plan changes or
+/// drops, read inside the caller's transaction (DEC-2455.1, DEC-2563.14).
 pub(in crate::engine) async fn module_dependents(
     conn: &mut Conn,
     changes: &ChangeSet,
 ) -> anyhow::Result<BTreeMap<pbps_model::ModuleId, Vec<pbps_pg::modules::Dependent>>> {
-    // CREATE OR ALTER does not drop a routine; only explicit teardown does.
-    let roots = changes
-        .changes
-        .iter()
-        .filter_map(|p| {
-            if let pbps_model::Change::Module(pbps_model::ModuleChange::DropModule {
-                id,
-                kind: pbps_model::ModuleKind::Function,
-            }) = &p.change
-            {
-                Some(id.clone())
-            } else {
-                None
-            }
-        })
+    // An in-place `CREATE OR ALTER` is blocked by a holder exactly as a drop
+    // is (3729), so both are roots; the weave already takes an `AlterModule`
+    // as a drop and a create in one step.
+    let roots = pbps_diff::order::deployment::dropped_modules(changes)
+        .into_iter()
+        .filter(|(_, kind)| *kind == pbps_model::ModuleKind::Function)
+        .map(|(id, _)| id)
         .collect::<Vec<_>>();
-    Ok(pbps_mssql::catalog::module_default_dependents(conn, &roots).await?)
+    Ok(pbps_mssql::catalog::module_table_dependents(conn, &roots).await?)
 }
 
 /// Predicts existing table, column and key `DROP` dependencies in the caller's

@@ -3623,6 +3623,19 @@ pub(crate) fn routine_ids_as_the_dialect_spells_them(
         .into_iter()
         .map(|(id, reason)| (spell(&id), reason))
         .collect();
+    // Where a plan has no way to put a check back without validating it, the
+    // key would be read and then ignored, and the checks validated after all,
+    // so it is refused by name instead (DEC-2563.14, #3397).
+    if !dialect.puts_checks_back_unvalidated() {
+        for id in hints.annotations.revalidate_skips.keys() {
+            problems.push(format!(
+                "`{}` declares `revalidate: skip`, which only PostgreSQL supports: {} validates \
+                 every check it puts back; remove the key",
+                id.shown(),
+                dialect.name()
+            ));
+        }
+    }
     for (name, role) in schema.roles.iter_mut() {
         // Two targets that spell one routine are reported, as two modules
         // are: a map that kept the later permission set would drop the
@@ -7830,6 +7843,37 @@ mod tests {
                 .map(|d| d.iter().collect::<Vec<_>>()),
             Some(vec![&helper_spelled])
         );
+    }
+
+    #[test]
+    fn revalidate_skip_is_refused_by_name_where_only_postgresql_honours_it() {
+        let f: pbps_model::ModuleId = "app.f".parse().unwrap();
+        for (name, refused) in [
+            (DialectName::Postgres, false),
+            (DialectName::Mssql, true),
+            (DialectName::Sqlite, true),
+        ] {
+            let dialect = dialect_for(name);
+            let mut schema = pbps_model::Schema::default();
+            let mut hints = pbps_model::Hints::default();
+            hints
+                .annotations
+                .revalidate_skips
+                .insert(f.clone(), "measured".to_owned());
+            let problems =
+                routine_ids_as_the_dialect_spells_them(&mut schema, &mut hints, dialect.as_ref());
+            assert_eq!(!problems.is_empty(), refused, "{name:?}: {problems:?}");
+            if refused {
+                assert!(problems[0].contains("app.f"), "{problems:?}");
+                assert!(problems[0].contains("revalidate: skip"), "{problems:?}");
+            }
+            // Negative: no skip, nothing to refuse on any engine.
+            let mut hints = pbps_model::Hints::default();
+            assert!(
+                routine_ids_as_the_dialect_spells_them(&mut schema, &mut hints, dialect.as_ref())
+                    .is_empty()
+            );
+        }
     }
 
     #[test]

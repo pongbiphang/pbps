@@ -1698,9 +1698,14 @@ impl Weave<'_> {
                 pbps_model::Revalidate::Rebuilt
             };
         }
-        added
-            .remarks
-            .push(pbps_model::adoption::Remark::PutBack { roots });
+        // The remark's line exists to offer `revalidate: skip` or show its
+        // reason; where the engine has no such form, the step and its cost
+        // estimate say all there is (DEC-2563.14).
+        if self.dialect.puts_checks_back_unvalidated() {
+            added
+                .remarks
+                .push(pbps_model::adoption::Remark::PutBack { roots });
+        }
     }
 
     /// The dependents of `root`, in the order they are answered: a

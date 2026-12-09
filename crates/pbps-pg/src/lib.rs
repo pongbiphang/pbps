@@ -2847,6 +2847,12 @@ impl Dialect for Postgres {
         true
     }
 
+    /// **Yes.** A table check is added `NOT VALID` and a domain's tightened
+    /// without `VALIDATE` (DEC-2563.13).
+    fn puts_checks_back_unvalidated(&self) -> bool {
+        true
+    }
+
     /// **Yes.** `ALTER TABLE ... ENABLE ROW LEVEL SECURITY` and `CREATE
     /// POLICY`; a policy depends on the columns it names, which the catalog's
     /// `pg_depend` reports.

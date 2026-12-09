@@ -41,6 +41,9 @@ use demo::{
     envelope_matches_schema, envelope_schema, plan_checksum, stderr, stdout, write_plan,
 };
 
+#[path = "support/check_holders2563.rs"]
+mod check_holders2563;
+
 #[path = "support/default_holders2455.rs"]
 mod default_holders2455;
 

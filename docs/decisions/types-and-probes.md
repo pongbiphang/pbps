@@ -6583,3 +6583,45 @@ What forces the decision is the same in both: a new kind does not compile at the
 The rule for a new top-level kind: add it to `Schema` and to `schema_kinds!`, then answer every destructure the compiler lists, and read the list of the sites that do not fail (`declaration_file::Files` and the walks of DEC-2878.1) as before. The destructures are the sites of the census's class "remembered"; the sites that ask about one facet (names claimed, SQL expressions, type references) or about particular kinds by nature (grants, one relation between kinds) are not converted: a kind without the facet has no answer to give, and a kind with it is a facet's question, which DEC-2878.2 leaves where it is. The identity family and the schema-name family keep the typed per-kind answer the maintainer decided on 2026-12-04, in the PRs after this one.
 
 Behaviour is unchanged: the change moves no saved byte, message or order. Where writing a reason showed a kind a site should answer for and does not, the site keeps what it did, its reason says it is not asked there today, and whether it should be is a separate issue. The throwaway-kind count (`cargo check` with one added field, per crate in dependency order) is recorded per PR: the measure is the number of errors a new kind produces, and it only grows.
+
+<a id="dec-2563-14"></a>
+
+**DEC-2563.14. SQL Server puts a CHECK or DEFAULT back around a function the plan changes, validated in the same transaction.**
+
+Measured on SQL Server 2025 (17.0.4075.5), one table per holder: a CHECK, a
+DEFAULT or a computed column that calls a function blocks `ALTER FUNCTION`,
+`CREATE OR ALTER FUNCTION` and `DROP FUNCTION` with 3729, whether or not the
+function is schema-bound; `sys.sql_expression_dependencies` holds the
+constraint's edge with `is_schema_bound_reference = 1`. So nothing goes stale
+silently there, but a plan that changed such a function failed at apply.
+
+The SQL Server read of DEC-2455.1 now covers CHECK constraints as well as
+DEFAULTs, and every function the plan changes in place as well as those it
+drops: an in-place `CREATE OR ALTER` is blocked as a drop is, and the shared
+weave already takes an `AlterModule` as a drop and a create in one step. The
+weave takes each holder off before the change and puts it back after, as it
+does on PostgreSQL. A CHECK goes back with a plain `ADD CONSTRAINT ... CHECK`,
+whose default `WITH CHECK` validates the stored rows against the new function
+inside the plan's transaction: a row the new function rejects fails the apply
+(547) and rolls back the whole plan, function change included.
+
+Measured on the same server, that `ADD` takes Sch-M on the table and holds it
+to the end of the transaction, and another session's `SELECT` waits for it.
+The cost estimate now states that for every added check on an existing
+SQL Server table, with the table's row count. As on PostgreSQL, the planner
+seals a check put back after a changed function as `strategy.revalidate:
+rebuilt`, and preflight does not count its rows with the old function.
+
+`revalidate: skip` is refused by name on SQL Server (and SQLite): these plans
+have no way to put a check back unvalidated, so the key would be read and
+then ignored. A dialect says whether it has one
+(`puts_checks_back_unvalidated`); only where it does is the put-back line,
+which offers the key or shows its reason, added to the step.
+
+*Why not `WITH NOCHECK` and `WITH CHECK CHECK CONSTRAINT`.* In one
+transaction the Sch-M lock is held to the commit either way, so the two
+statements would shorten nothing (the same reasoning as DEC-2563.11 on
+PostgreSQL), and a constraint left not trusted is one `pull` cannot represent
+today. *Not here:* computed columns stay refused (#1421, #2892), and which
+functions a CHECK or DEFAULT may call at all (the counterpart of tier 1
+through `SCHEMABINDING`) is later work.

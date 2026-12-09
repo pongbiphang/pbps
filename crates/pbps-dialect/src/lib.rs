@@ -3816,6 +3816,18 @@ pub trait Dialect {
         false
     }
 
+    /// Whether a plan on this engine can put a check back around a rebuilt
+    /// routine without validating the rows already there, as
+    /// `revalidate: skip` asks (DEC-2563.13).
+    ///
+    /// The default answers `false`: neutral code then refuses the key by name
+    /// rather than reading it and validating anyway, and the plan does not
+    /// offer it beside a put-back check (DEC-2563.14). Where it answers
+    /// `true`, the emitter adds such a check unvalidated.
+    fn puts_checks_back_unvalidated(&self) -> bool {
+        false
+    }
+
     /// Whether this engine can hold a dependency on an object in another
     /// database, which the files declare under `dependencies:`.
     ///

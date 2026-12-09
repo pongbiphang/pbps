@@ -104,6 +104,18 @@ pub fn probes(plan_names: &PlanNames<'_>) -> Preflight {
             }
             names
         });
+        // A check put back around a function this plan changes would be
+        // counted with the old function still installed, which is not the one
+        // the `ADD` judges its rows by; the transactional `ADD` validates with
+        // the new one (DEC-2563.14, as on PostgreSQL).
+        if p.strategy.revalidate == pbps_model::Revalidate::Rebuilt {
+            report.unchecked.push(Unchecked::for_change(
+                &p.change,
+                "a function this check calls is changed earlier in this plan, so its rows are \
+                 judged when the check is added, by the new function",
+            ));
+            continue;
+        }
         match build(&p.change, &names, &mut report.unchecked) {
             Ok(probes) => report.probes.extend(probes),
             Err(error) => report
@@ -2652,6 +2664,31 @@ mod tests {
             sql,
             ["SELECT COUNT(*) AS n FROM [dbo].[customer] WHERE NOT ([amount] >= 0\n);"]
         );
+    }
+
+    #[test]
+    fn a_check_sealed_as_judged_by_a_changed_function_is_not_counted() {
+        let check = Change::Constraint(ConstraintChange::AddCheck {
+            table: tname("dbo.customer"),
+            name: "ck_customer_amount".into(),
+            constraint: CheckConstraint {
+                expression: "[dbo].[ok]([amount]) > 0".into(),
+            },
+        });
+        let mut sealed = PlannedChange::new(check.clone());
+        sealed.strategy.revalidate = pbps_model::Revalidate::Rebuilt;
+        let report = crate::Mssql.fixture_preflight(&ChangeSet {
+            changes: vec![sealed],
+        });
+        assert!(report.probes.is_empty(), "{:?}", report.probes);
+        assert_eq!(report.unchecked.len(), 1, "{:?}", report.unchecked);
+        assert!(
+            report.unchecked[0].reason.contains("by the new function"),
+            "{:?}",
+            report.unchecked
+        );
+        // Negative: the same check, not sealed, is counted as before.
+        assert_eq!(sql_of(&check).len(), 1);
     }
 
     #[test]

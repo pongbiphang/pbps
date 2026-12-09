@@ -139,6 +139,11 @@ enum Work {
     /// the mirror of the build: new partition ids for the heap and each
     /// nonclustered index, under Sch-M.
     MaybeClusteredDrop(Option<pbps_model::ObjectLocalName>),
+    /// Adding a CHECK `WITH CHECK`, the default: every stored row is read to
+    /// validate it, nothing is rewritten. Measured on 17.0 (DEC-2563.14): the
+    /// `ADD` takes Sch-M on the table and holds it to the end of the
+    /// transaction, and another session's `SELECT` waits for it.
+    CheckScan,
 }
 
 impl Estimate {
@@ -209,6 +214,11 @@ pub fn planned_estimates(names: &PlanNames<'_>) -> Vec<(usize, Estimate)> {
                     Work::MaybeClusteredDrop(Some(name.clone())),
                     format!("dropping `{name}`", name = name.shown(),),
                 ),
+                Change::Constraint(ConstraintChange::AddCheck { table, name, .. }) => (
+                    table,
+                    Work::CheckScan,
+                    format!("adding the check `{name}`", name = name.shown(),),
+                ),
                 Change::Table(_)
                 | Change::Column(_)
                 | Change::TableProperty(_)
@@ -219,7 +229,6 @@ pub fn planned_estimates(names: &PlanNames<'_>) -> Vec<(usize, Estimate)> {
                 | Change::Constraint(ConstraintChange::SetExclusion { .. })
                 | Change::Constraint(ConstraintChange::AddForeignKey { .. })
                 | Change::Constraint(ConstraintChange::DropForeignKey { .. })
-                | Change::Constraint(ConstraintChange::AddCheck { .. })
                 | Change::Constraint(ConstraintChange::DropCheck { .. })
                 | Change::Index(IndexChange::AddIndex { .. })
                 | Change::Row(_)
@@ -532,7 +541,7 @@ async fn against_layout(conn: &mut Conn, estimate: &mut Estimate) -> Result<(), 
     };
     let dropped = match &estimate.work {
         Work::MaybeClusteredDrop(name) => name.clone(),
-        Work::Column { .. } | Work::ClusteredBuild => None,
+        Work::Column { .. } | Work::ClusteredBuild | Work::CheckScan => None,
     };
     let rows = conn
         .query_with(
@@ -578,6 +587,9 @@ async fn against_layout(conn: &mut Conn, estimate: &mut Estimate) -> Result<(), 
     };
     match why {
         Some(why) => estimate.unknown(why),
+        None if matches!(estimate.work, Work::CheckScan) => {
+            (estimate.rewrite, estimate.reads) = (Rewrite::No, Reads::EveryRow);
+        }
         None => {
             (estimate.rewrite, estimate.reads) = (Rewrite::Yes, Reads::EveryRow);
             estimate.about.push_str(match estimate.work {
@@ -589,6 +601,7 @@ async fn against_layout(conn: &mut Conn, estimate: &mut Estimate) -> Result<(), 
                     " (the rows are rewritten in its order and every nonclustered index is \
                      rebuilt)"
                 }
+                Work::CheckScan => "",
             });
         }
     }
