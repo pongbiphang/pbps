@@ -153,6 +153,57 @@ fn a_left_out_exclusion_keeps_its_constraint_name(d: &Demo, connection: &str) {
     no_changes(d, connection);
 }
 
+/// A retype rebuilds an exclusion that holds the column, which the plan states
+/// for a managed one. A left-out one has no definition to restate, so the plan
+/// is refused and names it; an index is rebuilt silently for a managed one too.
+fn a_left_out_exclusion_refuses_a_retype_of_its_column(d: &Demo, connection: &str) {
+    let retype = |file: &str, column: &str, to: &str| {
+        let path = d.dir.join(file);
+        let was = std::fs::read_to_string(&path).unwrap();
+        // `n` is a YAML boolean, so the loader writes it quoted.
+        let from = ["", "\""]
+            .map(|quote| format!("\n  {quote}{column}{quote}:\n    type: "))
+            .into_iter()
+            .find(|from| was.contains(from.as_str()))
+            .expect("the column");
+        let at = was.find(&from).unwrap() + from.len();
+        let end = at + was[at..].find('\n').unwrap();
+        std::fs::write(&path, format!("{}{to}{}", &was[..at], &was[end..])).unwrap();
+        succeeds(d.run(&["plan"]));
+        let planned = d.run(&["plan", "--db", connection]);
+        std::fs::write(&path, was).unwrap();
+        planned
+    };
+    // On the table, and on a partition below the table that is retyped.
+    for (file, column, exclusion, holder) in [
+        (
+            "schema/app.docs.yml",
+            "title",
+            "docs_title_excl",
+            "app.docs",
+        ),
+        (
+            "schema/app.parts.yml",
+            "body",
+            "parts_low_excl",
+            "app.parts_low",
+        ),
+    ] {
+        let planned = retype(file, column, "varchar(100)");
+        assert_eq!(code(&planned), 1, "{column}: {}", said(&planned));
+        let named = format!("exclusion constraint `{exclusion}` on `{holder}` holds column");
+        assert!(said(&planned).contains(&named), "{}", said(&planned));
+    }
+    // Negative: a column only a left-out index holds is planned as a managed
+    // index's is, and so is one no left-out part holds.
+    for (column, to) in [("body", "varchar(100)"), ("n", "bigint")] {
+        let planned = retype("schema/app.docs.yml", column, to);
+        assert_eq!(code(&planned), 0, "{column}: {}", said(&planned));
+        let changing = format!("app.docs.{column}");
+        assert!(said(&planned).contains(&changing), "{}", said(&planned));
+    }
+}
+
 fn standing(connection: &str) -> i64 {
     scalar(
         connection,
@@ -285,6 +336,7 @@ fn what_pull_leaves_out_for_a_package_no_later_read_holds(pg: Pg) {
         }
         std::fs::write(&path, table).unwrap();
         a_left_out_exclusion_keeps_its_constraint_name(&d, connection);
+        a_left_out_exclusion_refuses_a_retype_of_its_column(&d, connection);
 
         // Negative: with the package managed, the same baseline records them all.
         succeeds(d.run(&[

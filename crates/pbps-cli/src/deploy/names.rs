@@ -190,20 +190,40 @@ pub(super) fn index_names_created(change: &pbps_model::Change) -> Vec<TableName>
 
 /// The constraint name a change creates that no index claims: a `CHECK`'s,
 /// which PostgreSQL also copies to every partition below the table (`true`),
-/// and a foreign key's, whose copies take free names (measured on 16 and 18).
-/// A key, a unique and an exclusion constraint claim theirs as index names.
+/// a foreign key's, whose copies take free names, and a constraint trigger's,
+/// which is copied down when it fires for each row (measured on 16 and 18;
+/// DEC-2100.1). A key, a unique and an exclusion constraint claim theirs as
+/// index names. An ordinary trigger has a constraint row of no name.
 // The complement is every change that creates no such constraint.
 #[allow(clippy::wildcard_enum_match_arm)]
 fn constraint_name_claimed(
     change: &pbps_model::Change,
-) -> Option<(&TableName, &pbps_model::ObjectLocalName, bool)> {
-    use pbps_model::{Change, ConstraintChange};
+) -> Option<(&TableName, pbps_model::ObjectLocalName, bool)> {
+    use pbps_dialect::Dialect;
+    use pbps_model::{Change, ConstraintChange, ModuleChange};
     match change {
         Change::Constraint(ConstraintChange::AddCheck { table, name, .. }) => {
-            Some((table, name, true))
+            Some((table, name.clone(), true))
         }
         Change::Constraint(ConstraintChange::AddForeignKey { table, name, .. }) => {
-            Some((table, name, false))
+            Some((table, name.clone(), false))
+        }
+        // A re-stated one is no new claim where it was a constraint trigger
+        // already: its name is its own, and no exclusion holds it.
+        Change::Module(
+            ModuleChange::CreateModule { id, module } | ModuleChange::AlterModule { id, module },
+        ) => {
+            let ModuleId::Trigger { on, name } = id else {
+                return None;
+            };
+            let dialect = pbps_pg::Postgres::new();
+            dialect.declares_a_constraint(module).then(|| {
+                (
+                    on,
+                    name.as_str().into(),
+                    dialect.clones_to_partitions(module),
+                )
+            })
         }
         _ => None,
     }
@@ -241,7 +261,7 @@ pub(crate) fn constraint_claims(
             std::iter::once(table)
                 .chain(below)
                 .flat_map(|table| std::iter::once(table).chain(renamed.get(table).copied()))
-                .map(|table| (table.clone(), name.clone()))
+                .map(move |table| (table.clone(), name.clone()))
         })
         .collect()
 }
@@ -1002,6 +1022,10 @@ pub(super) struct Occupant<'a> {
     /// constraint's too, as the changes replayed so far leave the tree and
     /// name its tables.
     above: Vec<TableName>,
+    /// The partitioned parent's constraint it is a clone of, while it is one:
+    /// that constraint's drop takes it along under its own name, and a detach
+    /// leaves it standing on its own.
+    parent: Option<(TableName, String)>,
 }
 
 impl<'a> Occupant<'a> {
@@ -1017,6 +1041,7 @@ impl<'a> Occupant<'a> {
                 carried: None,
                 detached_by: None,
                 above: found.constraint_above.clone().unwrap_or_default(),
+                parent: found.constraint_parent.clone(),
             })
             .collect()
     }
@@ -1055,6 +1080,9 @@ impl<'a> Occupant<'a> {
         use pbps_model::TableChange;
         let owned_by = |t: &TableName| self.owner.as_ref() == Some(t);
         let at = |t: &TableName, name: &str| self.name.schema == t.schema && self.name.name == name;
+        if self.parents_constraint_dropped_by(change) {
+            return true;
+        }
         match change {
             Change::Index(IndexChange::DropIndex { table, name })
             | Change::Constraint(ConstraintChange::DropUnique { table, name })
@@ -1112,6 +1140,39 @@ impl<'a> Occupant<'a> {
         }
     }
 
+    /// Whether `change` drops the constraint of the partitioned parent that
+    /// this is a clone of, which takes the clone along under a name of its own
+    /// (DEC-2448.6). A key's unnamed constraint is named after its table.
+    // The complement is every change that drops no constraint of a parent.
+    #[allow(clippy::wildcard_enum_match_arm)]
+    fn parents_constraint_dropped_by(&self, change: &pbps_model::Change) -> bool {
+        use pbps_model::{Change, ConstraintChange};
+        let Some((parent, constraint)) = &self.parent else {
+            return false;
+        };
+        match change {
+            Change::Constraint(ConstraintChange::DropUnique { table, name })
+            | Change::Constraint(ConstraintChange::SetExclusion {
+                table,
+                name,
+                to: None,
+                ..
+            }) => table == parent && name.raw() == constraint,
+            Change::Constraint(ConstraintChange::SetPrimaryKey {
+                table,
+                from: Some(key),
+                ..
+            }) => {
+                table == parent
+                    && match &key.name {
+                        Some(name) => name.raw() == constraint,
+                        None => *constraint == pbps_pg::implicit_primary_key_name(&parent.name),
+                    }
+            }
+            _ => false,
+        }
+    }
+
     /// Follows its table out of a partitioned parent or into one: the engine
     /// copies a later `CHECK` down the tree as it then stands. One level: pbps
     /// holds no partitioned partition.
@@ -1124,6 +1185,7 @@ impl<'a> Occupant<'a> {
                 if self.owner.as_ref() == Some(table) =>
             {
                 self.above.retain(|above| above != parent);
+                self.parent = None;
             }
             Change::Partition(PartitionChange::AttachPartition { table, parent, .. })
                 if self.owner.as_ref() == Some(table) =>
@@ -1160,6 +1222,9 @@ impl<'a> Occupant<'a> {
     /// this rename carried it into another schema.
     fn moved(&mut self, from: &TableName, to: &TableName) -> bool {
         for table in self.above.iter_mut().filter(|table| *table == from) {
+            table.clone_from(to);
+        }
+        if let Some((table, _)) = self.parent.as_mut().filter(|(table, _)| table == from) {
             table.clone_from(to);
         }
         if self.owner.as_ref() != Some(from) {

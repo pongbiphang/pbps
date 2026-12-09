@@ -105,6 +105,7 @@ use exclusions::diff_exclusions;
 pub use exclusions::holds_key_with_equality;
 pub use exclusions::may_adopt_exclusion;
 use exclusions::refuse_holders_of_dropped_column;
+pub use exclusions::retyped_column;
 pub use modules::ModuleDelta;
 use modules::diff_modules;
 pub use modules::module_delta;

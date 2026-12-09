@@ -381,9 +381,10 @@ pub(crate) fn refuse_holders_of_dropped_column(
 }
 
 /// The column a change retypes or sets the expression of, which the engine
-/// rebuilds an exclusion over.
+/// rebuilds an exclusion over. Public for the connected check of what a managed
+/// read leaves out, which [`column_hazards`] cannot see (DEC-3286.1).
 #[allow(clippy::wildcard_enum_match_arm)]
-fn retyped_column(change: &Change) -> Option<&ColumnRef> {
+pub fn retyped_column(change: &Change) -> Option<&ColumnRef> {
     match change {
         Change::Column(ColumnChange::AlterColumnType { column, .. })
         | Change::Column(ColumnChange::AlterColumnExpression { column, .. }) => Some(column),

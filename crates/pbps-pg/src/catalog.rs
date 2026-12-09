@@ -4114,6 +4114,10 @@ pub struct NameOccupant {
     /// engine copies down and refuses (#3286). `None` for an entry that
     /// holds no constraint name.
     pub constraint_above: Option<Vec<TableName>>,
+    /// `Some` for such an index that is a partitioned parent's clone: the
+    /// parent's constraint, whose drop takes the clone with it under a name
+    /// of its own (DEC-2448.6, #3286). `None` for an independent one.
+    pub constraint_parent: Option<(TableName, String)>,
 }
 
 /// An attached index clone, including an index behind a key or unique
@@ -4275,6 +4279,89 @@ pub async fn crossed_detach_keys(
     Ok(crossed)
 }
 
+/// An exclusion constraint a retype of a column rebuilds, found by
+/// [`exclusions_over_columns`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExclusionOverColumn {
+    /// The table that holds it, a partition below the one asked about included.
+    pub table: TableName,
+    pub name: String,
+    pub column: pbps_model::ColumnName,
+}
+
+/// The exclusion constraints on `columns`, and on the same column of each
+/// partition below its table, as the catalog records the dependency: a plain
+/// key or `INCLUDE` column on the constraint, a column of an expression or of
+/// the predicate on its index (measured on 16 and 18). A partition's clone of
+/// its parent's is the parent's to name, and is not read. The engine rebuilds
+/// each in place when the column is retyped or its generation expression is set
+/// (DEC-2448.4), a rebuild a managed read that left the constraint out cannot
+/// state (DEC-3286.1).
+pub async fn exclusions_over_columns(
+    conn: &mut Conn,
+    columns: &[(TableName, pbps_model::ColumnName)],
+) -> Result<Vec<ExclusionOverColumn>, DbError> {
+    if columns.is_empty() {
+        return Ok(Vec::new());
+    }
+    let asked = serde_json::to_string(
+        &columns
+            .iter()
+            .map(|(table, column)| [table.schema.as_str(), table.name.as_str(), column.raw()])
+            .collect::<Vec<_>>(),
+    )
+    .expect("names serialize as JSON");
+    let rows = conn
+        .query_with(
+            "WITH asked(schema_name, table_name, column_name) AS MATERIALIZED (
+                 SELECT v ->> 0, v ->> 1, v ->> 2
+                   FROM pg_catalog.jsonb_array_elements($1::text::jsonb) AS e(v))
+             SELECT DISTINCT tn.nspname AS schema_name, tc.relname AS table_name,
+                    con.conname AS constraint_name, k.column_name AS column_name
+               FROM asked k
+               JOIN pg_catalog.pg_namespace n ON n.nspname = k.schema_name
+               JOIN pg_catalog.pg_class t ON t.relnamespace = n.oid AND t.relname = k.table_name
+              CROSS JOIN LATERAL (
+                    SELECT t.oid AS relid
+                    UNION ALL
+                    SELECT p.relid FROM pg_catalog.pg_partition_tree(t.oid) AS p
+                     WHERE p.level > 0) AS below
+               JOIN pg_catalog.pg_class tc ON tc.oid = below.relid
+               JOIN pg_catalog.pg_namespace tn ON tn.oid = tc.relnamespace
+               JOIN pg_catalog.pg_attribute a
+                 ON a.attrelid = tc.oid AND a.attname = k.column_name
+                AND a.attnum > 0 AND NOT a.attisdropped
+               JOIN pg_catalog.pg_constraint con
+                 ON con.conrelid = tc.oid AND con.contype = 'x' AND con.conparentid = 0
+              WHERE EXISTS (SELECT 1 FROM pg_catalog.pg_depend d
+                             WHERE d.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass
+                               AND d.refobjid = tc.oid AND d.refobjsubid = a.attnum
+                               AND ((d.classid = 'pg_catalog.pg_constraint'::pg_catalog.regclass
+                                     AND d.objid = con.oid)
+                                 OR (d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass
+                                     AND d.objid = con.conindid)))
+              ORDER BY 1, 2, 3, 4",
+            &[Param::Str(&asked)],
+        )
+        .await?;
+    let mut out = Vec::new();
+    for row in &rows {
+        let text = |column: &str| -> Result<String, DbError> {
+            row.try_get::<&str>(column)?
+                .map(str::to_owned)
+                .ok_or_else(|| {
+                    DbError::BadRow(format!("the exclusion query returned a NULL {column}"))
+                })
+        };
+        out.push(ExclusionOverColumn {
+            table: TableName::new(text("schema_name")?, text("table_name")?),
+            name: text("constraint_name")?,
+            column: text("column_name")?.into(),
+        });
+    }
+    Ok(out)
+}
+
 /// [`relation_name_occupants`]'s statement. `$1` to `$3` are
 /// [`occupant_params`]'.
 ///
@@ -4309,7 +4396,9 @@ const OCCUPANTS: &str = "\
            c.relkind::text AS relkind,
            ownns.nspname AS owner_schema, own.relname AS owner_name,
            att.attname AS owner_column, con.contype::text AS contype,
-           upns.nspname AS above_schema, up.relname AS above_name
+           upns.nspname AS above_schema, up.relname AS above_name,
+           pcns.nspname AS parent_schema, pcrel.relname AS parent_table,
+           pcon.conname AS parent_constraint
       FROM pg_catalog.pg_class c
       JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
       LEFT JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid
@@ -4331,6 +4420,9 @@ const OCCUPANTS: &str = "\
         ON a.relid <> con.conrelid
       LEFT JOIN pg_catalog.pg_class up ON up.oid = a.relid
       LEFT JOIN pg_catalog.pg_namespace upns ON upns.oid = up.relnamespace
+      LEFT JOIN pg_catalog.pg_constraint pcon ON pcon.oid = con.conparentid
+      LEFT JOIN pg_catalog.pg_class pcrel ON pcrel.oid = pcon.conrelid
+      LEFT JOIN pg_catalog.pg_namespace pcns ON pcns.oid = pcrel.relnamespace
      WHERE c.relkind IN ('S', 'i', 'I', 'c')
        AND (EXISTS (SELECT 1 FROM wanted w
                      WHERE w.schema_name = n.nspname AND w.relation_name = c.relname)
@@ -4435,6 +4527,16 @@ pub async fn relation_name_occupants(
             constraint_above: row
                 .try_get::<&str>("contype")?
                 .map(|_| above.into_iter().collect()),
+            constraint_parent: match (
+                row.try_get::<&str>("parent_schema")?,
+                row.try_get::<&str>("parent_table")?,
+                row.try_get::<&str>("parent_constraint")?,
+            ) {
+                (Some(schema), Some(table), Some(constraint)) => {
+                    Some((TableName::new(schema, table), constraint.to_owned()))
+                }
+                _ => None,
+            },
         });
     }
     Ok(out)

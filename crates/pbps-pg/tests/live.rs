@@ -32061,6 +32061,47 @@ async fn relation_name_occupants_name_each_kind_and_its_owner() {
         };
         assert_eq!(held.owner, Some(name("low")));
         assert_eq!(held.constraint_above, Some(vec![name("p")]));
+        assert_eq!(held.constraint_parent, None, "a leaf's own, not a clone");
+    }
+    // A partitioned exclusion exists from 17: its clones name the parent's
+    // constraint, whose drop takes them under names of their own (#3286).
+    if server_version_num(&mut conn).await >= 170_000 {
+        conn.execute(&format!(
+            "CREATE TABLE {s}.q (id integer NOT NULL) PARTITION BY RANGE (id);
+             CREATE TABLE {s}.q1 PARTITION OF {s}.q FOR VALUES FROM (0) TO (10);
+             CREATE TABLE {s}.q2 PARTITION OF {s}.q FOR VALUES FROM (10) TO (20);
+             ALTER TABLE {s}.q ADD CONSTRAINT qx EXCLUDE USING btree (id WITH =)"
+        ))
+        .await
+        .expect("the partitioned exclusion");
+        // The engine names a clone after its leaf, so a `CHECK` meets the
+        // clone by that name and not by the parent's.
+        let held = relation_name_occupants(
+            &mut conn,
+            &[],
+            &[],
+            &[
+                (name("q"), "qx".into()),
+                (name("q"), "q1_id_excl".into()),
+                (name("q"), "q2_id_excl".into()),
+            ],
+        )
+        .await
+        .expect("the clone read");
+        let seen: Vec<_> = held
+            .iter()
+            .map(|o| {
+                (
+                    o.owner.as_ref().map(|t| t.name.clone()),
+                    o.constraint_parent.clone(),
+                )
+            })
+            .collect();
+        let parent = Some((name("q"), "qx".to_owned()));
+        assert_eq!(held.len(), 3, "{held:?}");
+        for (owner, clone_of) in [("q", None), ("q1", parent.clone()), ("q2", parent)] {
+            assert!(seen.contains(&(Some(owner.into()), clone_of)), "{seen:?}");
+        }
     }
     // A table outside any tree, and more claims than the engine takes
     // parameters.
@@ -32094,6 +32135,79 @@ async fn relation_name_occupants_name_each_kind_and_its_owner() {
         .await
         .expect("no holder")
         .is_empty()
+    );
+    conn.execute(&format!("DROP SCHEMA {s} CASCADE"))
+        .await
+        .expect("drop");
+}
+
+/// #3286: the exclusion constraints a retype of a column rebuilds, where the
+/// engine records the column: on the constraint for a key or `INCLUDE` column,
+/// on its index for a column of an expression or of the predicate. A leaf's own
+/// is found through the partitioned table asked about; a clone of a parent's
+/// is the parent's to name.
+#[tokio::test]
+#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
+async fn exclusions_over_columns_find_what_a_retype_rebuilds() {
+    use pbps_pg::catalog::exclusions_over_columns;
+    let mut conn = connect().await;
+    let s = probe_schema_9("exclover");
+    fresh(&mut conn, &s).await;
+    conn.execute(&format!(
+        "CREATE TABLE {s}.t (id integer PRIMARY KEY, a integer, b integer, c text, d integer,
+             e integer,
+             CONSTRAINT x_plain EXCLUDE USING btree (a WITH =) INCLUDE (b),
+             CONSTRAINT x_expr EXCLUDE USING btree ((lower(c)) WITH =) WHERE (d > 0));
+         CREATE INDEX plain_index ON {s}.t (e);
+         CREATE TABLE {s}.p (id integer NOT NULL, n integer) PARTITION BY RANGE (id);
+         CREATE TABLE {s}.low PARTITION OF {s}.p FOR VALUES FROM (0) TO (10);
+         ALTER TABLE {s}.low ADD CONSTRAINT lx EXCLUDE USING btree (n WITH =)"
+    ))
+    .await
+    .expect("the constraints");
+    let table = |n: &str| TableName::new(&s, n);
+    let ask = |t: &str, c: &str| (table(t), pbps_model::ColumnName::from(c));
+    let mut seen = Vec::new();
+    for (t, c) in [
+        ("t", "a"),
+        ("t", "b"),
+        ("t", "c"),
+        ("t", "d"),
+        ("t", "e"),
+        ("t", "id"),
+        ("p", "n"),
+        ("p", "id"),
+        ("gone", "a"),
+        ("t", "gone"),
+    ] {
+        for found in exclusions_over_columns(&mut conn, &[ask(t, c)])
+            .await
+            .expect("the read")
+        {
+            seen.push((c, found.table.name, found.name));
+        }
+    }
+    let seen: Vec<(&str, &str, &str)> = seen
+        .iter()
+        .map(|(c, t, n)| (*c, t.as_str(), n.as_str()))
+        .collect();
+    // Negative: a column an index or a key holds, one no constraint holds, and
+    // a table or column the catalog does not have find nothing.
+    assert_eq!(
+        seen,
+        [
+            ("a", "t", "x_plain"),
+            ("b", "t", "x_plain"),
+            ("c", "t", "x_expr"),
+            ("d", "t", "x_expr"),
+            ("n", "low", "lx"),
+        ]
+    );
+    assert!(
+        exclusions_over_columns(&mut conn, &[])
+            .await
+            .expect("none asked")
+            .is_empty()
     );
     conn.execute(&format!("DROP SCHEMA {s} CASCADE"))
         .await
