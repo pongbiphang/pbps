@@ -3705,6 +3705,7 @@ fn an_exclusion_claims_its_index_name_and_its_drop_frees_it() {
 /// partition below (#3286). A foreign key's copies take free names.
 #[test]
 fn a_constraint_name_a_standing_index_holds_is_refused_where_the_engine_refuses_it() {
+    use pbps_model::PartitionChange;
     use pbps_model::{Change, ChangeSet, ConstraintChange, PlannedChange, TableChange};
     use pbps_pg::catalog::NameOccupant;
     let [parent, low, other] = ["p", "low", "other"].map(|t| TableName::new("app", t));
@@ -3777,6 +3778,38 @@ fn a_constraint_name_a_standing_index_holds_is_refused_where_the_engine_refuses_
         [(renamed, "x".into()), (parent.clone(), "x".into())]
     );
     assert!(refused(plan, constrained()).is_err());
+
+    // The tree as each statement finds it: out of the parent before the
+    // `CHECK`, and the name is free there; into it, and it is not.
+    let detach = PlannedChange::new(Change::Partition(PartitionChange::DetachPartition {
+        uid: pbps_model::Uid::derived(pbps_model::UidKind::Table, "app.low", 0),
+        table: low.clone(),
+        parent: parent.clone(),
+        names: Vec::new(),
+        shape: Box::default(),
+    }));
+    refused(vec![detach.clone(), check(&parent)], constrained()).unwrap();
+    // Negative: before the detach it is still copied down, and the detached
+    // table keeps its own name.
+    assert!(refused(vec![check(&parent), detach.clone()], constrained()).is_err());
+    assert!(refused(vec![detach, check(&low)], constrained()).is_err());
+    let attach = PlannedChange::new(Change::Partition(PartitionChange::AttachPartition {
+        uid: pbps_model::Uid::derived(pbps_model::UidKind::Table, "app.low", 0),
+        table: low.clone(),
+        parent: other.clone(),
+        bound: pbps_model::PartitionBound::Default,
+        key: Vec::new(),
+        shape: Box::default(),
+        rehearsal: None,
+    }));
+    let plan = vec![attach, check(&other)];
+    assert_eq!(
+        constraint_claims(&ChangeSet {
+            changes: plan.clone()
+        }),
+        [(other.clone(), "x".into()), (low.clone(), "x".into())]
+    );
+    assert!(refused(plan, held(Some(Vec::new()))).is_err());
 }
 
 /// #1723: a change names a table as it is at that point of the plan,

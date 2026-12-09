@@ -32062,6 +32062,26 @@ async fn relation_name_occupants_name_each_kind_and_its_owner() {
         assert_eq!(held.owner, Some(name("low")));
         assert_eq!(held.constraint_above, Some(vec![name("p")]));
     }
+    // A table outside any tree, and more claims than the engine takes
+    // parameters.
+    conn.execute(&format!(
+        "ALTER TABLE {s}.t ADD CONSTRAINT plain EXCLUDE USING btree (id WITH =)"
+    ))
+    .await
+    .expect("the plain table's constraint");
+    let many: Vec<_> = (0..30_000)
+        .map(|i| (name("t"), format!("ck_{i}").into()))
+        .chain([(name("t"), "plain".into())])
+        .collect();
+    let held = relation_name_occupants(&mut conn, &[], &[], &many)
+        .await
+        .expect("a large claim set");
+    assert_eq!(
+        held.iter()
+            .map(|o| o.name.name.as_str())
+            .collect::<Vec<_>>(),
+        ["plain"]
+    );
     // Negative: a plain index holds no constraint name, and another table's
     // constraint is not this one's.
     assert!(

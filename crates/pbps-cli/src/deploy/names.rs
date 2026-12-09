@@ -210,28 +210,37 @@ fn constraint_name_claimed(
 }
 
 /// Each [`constraint_name_claimed`] for the occupant query, with the table's
-/// name before this plan's rename, which is the one the catalog has.
+/// name before this plan's rename, which is the one the catalog has. A `CHECK`
+/// is asked of the tables this plan attaches below its table too, which the
+/// catalog does not have there yet.
 pub(crate) fn constraint_claims(
     cs: &pbps_model::ChangeSet,
 ) -> Vec<(TableName, pbps_model::ObjectLocalName)> {
-    use pbps_model::{Change, TableChange};
-    let renamed: BTreeMap<&TableName, &TableName> = cs
-        .changes
-        .iter()
-        .filter_map(|p| {
-            if let Change::Table(TableChange::RenameTable { from, to, .. }) = &p.change {
-                Some((to, from))
-            } else {
-                None
-            }
-        })
-        .collect();
+    use pbps_model::{Change, PartitionChange, TableChange};
+    let mut renamed: BTreeMap<&TableName, &TableName> = BTreeMap::new();
+    let mut attached: BTreeMap<&TableName, Vec<&TableName>> = BTreeMap::new();
+    for p in &cs.changes {
+        if let Change::Table(TableChange::RenameTable { from, to, .. }) = &p.change {
+            renamed.insert(to, from);
+        }
+        if let Change::Partition(PartitionChange::AttachPartition { table, parent, .. }) = &p.change
+        {
+            attached.entry(parent).or_default().push(table);
+        }
+    }
     cs.changes
         .iter()
         .filter_map(|p| constraint_name_claimed(&p.change))
-        .flat_map(|(table, name, _)| {
+        .flat_map(|(table, name, copied_down)| {
+            let below = attached
+                .get(table)
+                .filter(|_| copied_down)
+                .into_iter()
+                .flatten()
+                .copied();
             std::iter::once(table)
-                .chain(renamed.get(table).copied())
+                .chain(below)
+                .flat_map(|table| std::iter::once(table).chain(renamed.get(table).copied()))
                 .map(|table| (table.clone(), name.clone()))
         })
         .collect()
@@ -683,6 +692,9 @@ pub(super) fn name_clashes(
     for (at, p) in changes.iter().enumerate() {
         present.retain(|o| !o.freed_by(&p.change));
         held.retain(|(name, _)| !relation_freed_by(&p.change, name));
+        for o in &mut present {
+            o.reparented(&p.change);
+        }
         if let pbps_model::Change::Column(pbps_model::ColumnChange::RenameColumn {
             table,
             from,
@@ -987,8 +999,8 @@ pub(super) struct Occupant<'a> {
     carried: Option<(TableName, TableName)>,
     detached_by: Option<pbps_model::Uid>,
     /// The partitioned tables above its owner, where its name is a
-    /// constraint's too, under the names the changes replayed so far give
-    /// them. A detach leaves them, which can only refuse more.
+    /// constraint's too, as the changes replayed so far leave the tree and
+    /// name its tables.
     above: Vec<TableName>,
 }
 
@@ -1097,6 +1109,28 @@ impl<'a> Occupant<'a> {
                 frees && owned_by(&column.table) && self.owner_column.as_ref() == Some(&column.name)
             }
             _ => false,
+        }
+    }
+
+    /// Follows its table out of a partitioned parent or into one: the engine
+    /// copies a later `CHECK` down the tree as it then stands. One level: pbps
+    /// holds no partitioned partition.
+    // The complement is every change that moves no table in a tree.
+    #[allow(clippy::wildcard_enum_match_arm)]
+    fn reparented(&mut self, change: &pbps_model::Change) {
+        use pbps_model::{Change, PartitionChange};
+        match change {
+            Change::Partition(PartitionChange::DetachPartition { table, parent, .. })
+                if self.owner.as_ref() == Some(table) =>
+            {
+                self.above.retain(|above| above != parent);
+            }
+            Change::Partition(PartitionChange::AttachPartition { table, parent, .. })
+                if self.owner.as_ref() == Some(table) =>
+            {
+                self.above.push(parent.clone());
+            }
+            _ => {}
         }
     }
 

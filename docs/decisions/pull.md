@@ -2115,8 +2115,10 @@ held table brought every index with it.
   partition's exclusion below it, while a foreign key's copy takes a free name
   (all measured on 16.15 and 18.6). The same occupant check reads which indexes
   are behind a constraint, and above which tables, and refuses at `plan --db`.
-  Another table takes the name. Not seen: a table the same plan attaches below
-  the one that gains the `CHECK`.
+  Another table takes the name. The tree is followed through the plan's detaches
+  and attaches; today a plan that does either and changes that parent is refused
+  before this check (#2296). The names asked about travel as one JSON parameter
+  per list, since one parameter per value passed the engine's 65,535.
 - **Replica identity.** `pull` leaves the whole table out when its identity
   names a left-out index. On a table already managed, setting such an identity
   by hand is drift, and the next plan proposes the declared one (measured).
@@ -2138,7 +2140,8 @@ held table brought every index with it.
 - **Pinned by**
   `a_managed_read_leaves_out_unmanaged_classes_only_on_tables_it_holds`,
   `an_exclusion_claims_its_index_name_and_its_drop_frees_it`,
-  `a_constraint_name_a_standing_index_holds_is_refused_where_the_engine_refuses_it`
-  and `a_left_out_part_is_named_in_both_views_and_is_not_drift` (unit), the
+  `a_constraint_name_a_standing_index_holds_is_refused_where_the_engine_refuses_it`,
+  `a_left_out_part_is_named_in_both_views_and_is_not_drift` and
+  `the_occupant_read_binds_one_parameter_per_list_however_long` (unit), the
   live `relation_name_occupants_name_each_kind_and_its_owner` and, live on 16
   and 18, `what_pull_leaves_out_for_a_package_no_later_read_holds`.

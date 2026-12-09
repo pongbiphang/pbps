@@ -613,7 +613,9 @@ depends_on:
   never left out; only an engine default is (DEC-2448.10). An index or exclusion
   under a class or operator of a package the project does not manage is left out
   and named by `pull` and by every later read of the database: it is not
-  recorded, compared or changed (DEC-3286.1).
+  recorded or compared, and no change targets it. That does not preserve it: a
+  plan that drops a column also drops the left-out indexes and exclusions on
+  that column, with no line of their own (DEC-3286.1).
   What each method may do and what
   changing one of its parameters costs is one table per method, not a rule per
   dialect (DEC-2448.1). `method: gist` is held over `tsvector`/`tsquery`
