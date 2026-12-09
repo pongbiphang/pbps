@@ -19026,8 +19026,9 @@ fn bootstrap_holds_an_undeclared_standalone_sequence_to_the_unmanaged_policy() {
     };
     const OURS: &str = "sequence app.loose_no";
     // No plan creates a standalone sequence yet (DEC-2721.1), so the object
-    // bootstrap builds here, and must not call unmanaged, is the table.
-    const BUILT: &str = "table app.t";
+    // bootstrap builds here, and must not call unmanaged, is the table. The
+    // list names a table by its bare name.
+    const BUILT: &str = "app.t";
 
     policy("error");
     let refused = d.run(&["bootstrap", "--db", connection]);
@@ -19049,7 +19050,12 @@ fn bootstrap_holds_an_undeclared_standalone_sequence_to_the_unmanaged_policy() {
         .collect();
     assert!(warnings.len() >= 2, "{message}");
     assert!(warnings.iter().all(|line| line.contains(OURS)), "{message}");
-    assert!(!message.contains(BUILT), "{message}");
+    assert!(
+        warnings
+            .iter()
+            .all(|line| line.split([' ', ',']).all(|word| word != BUILT)),
+        "{message}"
+    );
 }
 
 /// #1723: each relation-namespace occupant follows its table through the
