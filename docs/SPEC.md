@@ -614,8 +614,8 @@ depends_on:
   under a class or operator of a package the project does not manage is left out
   and named by `pull` and by every later read of the database: it is not
   recorded or compared, and no change targets it. That does not preserve it: a
-  plan that drops a column also drops the left-out indexes and exclusions on
-  that column, with no line of their own, and a plan that retypes a column a
+  plan that drops a column also drops the left-out indexes on that column,
+  with no line of their own, while a plan that retypes or drops a column a
   left-out exclusion holds is refused, naming it (DEC-3286.1).
   What each method may do and what
   changing one of its parameters costs is one table per method, not a rule per

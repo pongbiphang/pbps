@@ -367,9 +367,10 @@ impl PlanSession for pbps_pg::Postgres {
             .await?,
         );
         // What the managed read left out cannot be restated when a column it
-        // holds is retyped, so the plan is refused (DEC-3286.1).
-        let retyped = crate::deploy::retyped_columns(changes, frame.written.ids)?;
-        let found = pbps_pg::catalog::exclusions_over_columns(conn, &retyped).await?;
+        // holds is retyped, and a drop takes it unseen, so the plan is refused
+        // (DEC-3286.1).
+        let changed = crate::deploy::changed_columns(changes, frame.written.ids)?;
+        let found = pbps_pg::catalog::exclusions_over_columns(conn, &changed).await?;
         crate::deploy::refuse_left_out_exclusions(&found, frame.recorded.schema, frame.label)?;
         features::unlogged_relations::refuse(self, conn, changes, frame.written.ids, staged)
             .await?;

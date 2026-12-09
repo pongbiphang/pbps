@@ -4295,8 +4295,8 @@ pub struct ExclusionOverColumn {
 /// the predicate on its index (measured on 16 and 18). A partition's clone of
 /// its parent's is the parent's to name, and is not read. The engine rebuilds
 /// each in place when the column is retyped or its generation expression is set
-/// (DEC-2448.4), a rebuild a managed read that left the constraint out cannot
-/// state (DEC-3286.1).
+/// (DEC-2448.4), and takes it with the column when that is dropped: a change a
+/// managed read that left the constraint out cannot state (DEC-3286.1).
 pub async fn exclusions_over_columns(
     conn: &mut Conn,
     columns: &[(TableName, pbps_model::ColumnName)],

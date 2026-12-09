@@ -4027,16 +4027,56 @@ fn a_retype_under_an_exclusion_the_recorded_state_does_not_hold_is_refused() {
         ],
     };
     assert_eq!(
-        retyped_columns(&plan, &ids).unwrap(),
+        changed_columns(&plan, &ids).unwrap(),
         [
             (docs.clone(), "body".into()),
             (docs.clone(), "title".into())
         ]
     );
     assert!(
-        retyped_columns(&ChangeSet::default(), &ids)
+        changed_columns(&ChangeSet::default(), &ids)
             .unwrap()
             .is_empty()
+    );
+
+    // A column dropped is asked as a retyped one is.
+    let dropped = ChangeSet {
+        changes: vec![PlannedChange::new(Change::Column(
+            ColumnChange::DropColumn {
+                uid: "c_aaaaaa".parse().unwrap(),
+                column: ColumnRef::new(docs.clone(), "title"),
+            },
+        ))],
+    };
+    // The identities after the plan no longer hold it.
+    let mut after = ids.clone();
+    after.columns.remove(&"c_aaaaaa".parse().unwrap());
+    assert_eq!(
+        changed_columns(&dropped, &after).unwrap(),
+        [(docs.clone(), "title".into())]
+    );
+    // Each change names its column as it is when it runs: `a` is renamed to
+    // `b`, retyped, and renamed to `c`, and the catalog has `a` (#3286).
+    let rename = |from: &str, to: &str| {
+        PlannedChange::new(Change::Column(ColumnChange::RenameColumn {
+            uid: "c_cccccc".parse().unwrap(),
+            table: docs.clone(),
+            from: from.into(),
+            to: to.into(),
+            table_was: None,
+        }))
+    };
+    let mut renamed = ids.clone();
+    renamed.columns.insert(
+        "c_cccccc".parse().unwrap(),
+        ColumnRef::new(docs.clone(), "c"),
+    );
+    let through = ChangeSet {
+        changes: vec![rename("a", "b"), alter("c_cccccc", "b"), rename("b", "c")],
+    };
+    assert_eq!(
+        changed_columns(&through, &renamed).unwrap(),
+        [(docs.clone(), "a".into())]
     );
 
     let found = [ExclusionOverColumn {

@@ -202,6 +202,71 @@ fn a_left_out_exclusion_refuses_a_retype_of_its_column(d: &Demo, connection: &st
         let changing = format!("app.docs.{column}");
         assert!(said(&planned).contains(&changing), "{}", said(&planned));
     }
+
+    // A drop takes the exclusion with the column, in no statement of the plan.
+    // The drop's recorded reason is the identity file's change, put back after.
+    let drop = |file: &str, table: &str, column: &str| {
+        let path = d.dir.join(file);
+        let was = std::fs::read_to_string(&path).unwrap();
+        let ids = d.dir.join(".pbps/ids");
+        let kept: Vec<_> = std::fs::read_dir(&ids)
+            .unwrap()
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                let text = std::fs::read(&path).unwrap();
+                (path, text)
+            })
+            .collect();
+        let mut skipping = false;
+        let declared: Vec<&str> = was
+            .lines()
+            .filter(|line| {
+                let key = line.trim_start_matches([' ', '"']);
+                if line.starts_with("  ") && !line.starts_with("   ") {
+                    skipping =
+                        key.starts_with(column) && key[column.len()..].starts_with(['"', ':']);
+                }
+                !skipping
+            })
+            .collect();
+        std::fs::write(&path, declared.join("\n") + "\n").unwrap();
+        succeeds(d.run(&["drop", &format!("{table}.{column}"), "--reason", "left out"]));
+        let planned = d.run(&["plan", "--db", connection]);
+        std::fs::write(&path, was).unwrap();
+        for (path, text) in kept {
+            std::fs::write(path, text).unwrap();
+        }
+        planned
+    };
+    for (file, table, column, exclusion, holder) in [
+        (
+            "schema/app.docs.yml",
+            "app.docs",
+            "title",
+            "docs_title_excl",
+            "app.docs",
+        ),
+        (
+            "schema/app.parts.yml",
+            "app.parts",
+            "body",
+            "parts_low_excl",
+            "app.parts_low",
+        ),
+    ] {
+        let planned = drop(file, table, column);
+        assert_eq!(code(&planned), 1, "{column}: {}", said(&planned));
+        let named = format!("exclusion constraint `{exclusion}` on `{holder}` holds column");
+        assert!(said(&planned).contains(&named), "{}", said(&planned));
+    }
+    // Negative: a column only a left-out index holds still drops.
+    let planned = drop("schema/app.docs.yml", "app.docs", "body");
+    assert_eq!(code(&planned), 0, "{}", said(&planned));
+    assert!(
+        said(&planned).contains("drop column body"),
+        "{}",
+        said(&planned)
+    );
 }
 
 fn standing(connection: &str) -> i64 {
