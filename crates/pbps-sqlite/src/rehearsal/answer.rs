@@ -279,14 +279,14 @@ impl Book {
     /// this write only, so a plan that breaks nothing asks nothing of them.
     pub(super) fn answer(
         &self,
-        renamed: &Renamed,
+        renamed: &Backward,
         table: &str,
         kind: &'static str,
         name: Option<&str>,
     ) -> Before {
         #[cfg(test)]
         ANSWERED.with(|count| count.set(count.get() + 1));
-        let Some(was) = renamed.before_table(table) else {
+        let Some(was) = renamed.table(table) else {
             return Before::NoSuchRelation;
         };
         let Some(at) = self.index.get(ident::fold(&was).as_ref()) else {
@@ -299,7 +299,7 @@ impl Book {
         let Some(name) = name else {
             return Before::Was(relation.written(kind, None));
         };
-        let Some(was) = renamed.before_column(table, name) else {
+        let Some(was) = renamed.column(table, name) else {
             return Before::NameNotAsked(relation.kind_was(kind));
         };
         if relation.names.contains(ident::fold(&was).as_ref()) {
@@ -310,40 +310,83 @@ impl Book {
     }
 }
 
-impl Renamed {
+/// The plan's renames, indexed once for the backward lookup of a write that fails
+/// after the plan: a name that is the `to` of a rename reads as its `from`, a name
+/// that is the `from` of one was renamed away (so what bears it now is a new
+/// thing), and any other name is itself. **Names are compared as SQLite compares
+/// them**, without ASCII case: the keys are `ident::fold`ed, which is the same
+/// comparison as the `eq_ignore_ascii_case` the forward mapping uses. Where two
+/// renames share a `to`, the first one wins, as the linear search it replaces did.
+///
+/// It is built on the first write that fails, so a plan that breaks nothing builds
+/// nothing, and a plan that breaks many pays the renames once and a lookup in a
+/// map for each write, not a scan of the renames for each.
+#[derive(Debug, Default)]
+pub(super) struct Backward {
+    /// A table's folded name after the plan, and its name before.
+    tables_to: BTreeMap<String, String>,
+    /// The folded names a table rename moved away from.
+    tables_from: BTreeSet<String>,
+    /// A column's folded table and name after the plan, and its name before.
+    columns_to: BTreeMap<(String, String), String>,
+    /// The folded table and name a column rename moved away from.
+    columns_from: BTreeSet<(String, String)>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread indexed the renames of a plan.
+    pub(super) static BACKWARD_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many rename entries it visited to do so.
+    pub(super) static RENAMES_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl Backward {
+    pub(super) fn of(renamed: &Renamed) -> Self {
+        #[cfg(test)]
+        {
+            BACKWARD_BUILT.with(|count| count.set(count.get() + 1));
+            let entries = renamed.tables.len() + renamed.columns.len();
+            RENAMES_VISITED.with(|count| count.set(count.get() + entries));
+        }
+        let mut index = Self::default();
+        for (from, to) in &renamed.tables {
+            let to = ident::fold(to).into_owned();
+            index.tables_to.entry(to).or_insert_with(|| from.clone());
+            index.tables_from.insert(ident::fold(from).into_owned());
+        }
+        for (table, from, to) in &renamed.columns {
+            let table = ident::fold(table).into_owned();
+            let key = (table.clone(), ident::fold(to).into_owned());
+            index.columns_to.entry(key).or_insert_with(|| from.clone());
+            index
+                .columns_from
+                .insert((table, ident::fold(from).into_owned()));
+        }
+        index
+    }
+
     /// The name `after` had before the plan, or none where the plan renamed
     /// another table away from it: **a name the plan took over is a new thing**,
     /// and reading the old table's answer under it would be wrong.
-    fn before_table(&self, after: &str) -> Option<String> {
-        let renamed_to = self
-            .tables
-            .iter()
-            .find(|(_, to)| to.eq_ignore_ascii_case(after));
-        if let Some((from, _)) = renamed_to {
+    fn table(&self, after: &str) -> Option<String> {
+        let after = ident::fold(after);
+        if let Some(from) = self.tables_to.get(after.as_ref()) {
             return Some(from.clone());
         }
-        let renamed_away = self
-            .tables
-            .iter()
-            .any(|(from, _)| from.eq_ignore_ascii_case(after));
-        (!renamed_away).then(|| after.to_owned())
+        (!self.tables_from.contains(after.as_ref())).then(|| after.into_owned())
     }
 
     /// The same for a column of `table`, which is the table as the plan leaves it
     /// named.
-    fn before_column(&self, table: &str, after: &str) -> Option<String> {
-        let of = |of: &str| of.eq_ignore_ascii_case(table);
-        let renamed_to = self
-            .columns
-            .iter()
-            .find(|(table, _, to)| of(table) && to.eq_ignore_ascii_case(after));
-        if let Some((_, from, _)) = renamed_to {
+    fn column(&self, table: &str, after: &str) -> Option<String> {
+        let key = (
+            ident::fold(table).into_owned(),
+            ident::fold(after).into_owned(),
+        );
+        if let Some(from) = self.columns_to.get(&key) {
             return Some(from.clone());
         }
-        let renamed_away = self
-            .columns
-            .iter()
-            .any(|(table, from, _)| of(table) && from.eq_ignore_ascii_case(after));
-        (!renamed_away).then(|| after.to_owned())
+        (!self.columns_from.contains(&key)).then(|| after.to_owned())
     }
 }

@@ -44,7 +44,7 @@ use crate::{catalog, ident};
 
 mod answer;
 
-use answer::{Book, Failure, Relation, Told, Written, verdict};
+use answer::{Backward, Book, Failure, Relation, Told, Written, verdict};
 
 /// The most a copy may take, in bytes: 512 MiB. A larger database is refused, and
 /// the rehearsal is turned off by the operator, never skipped by the tool.
@@ -1296,10 +1296,11 @@ impl Resolution {
         // Each write that fails now is looked up as it was before the plan, by
         // its own name and backwards through the renames, so a plan that breaks
         // nothing looks up nothing.
+        let backward = std::cell::LazyCell::new(|| Backward::of(renamed));
         for failure in self.relations.failures() {
             let was = before
                 .relations
-                .answer(renamed, failure.table, failure.kind, failure.name);
+                .answer(&backward, failure.table, failure.kind, failure.name);
             match verdict(&was, failure.written) {
                 Told::ThePlans => writes.push(failure),
                 Told::NotCompared => unasked.push(failure),

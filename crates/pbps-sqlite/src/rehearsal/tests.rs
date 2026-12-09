@@ -13,7 +13,7 @@ use pbps_db::{Conn, DbError, Driver};
 use pbps_dialect::Statement;
 use pbps_model::{ChangeSet, CheckConstraint, IdsFile, Schema};
 
-use super::answer::{Before, KindWas, Told, Written, verdict};
+use super::answer::{Backward, Before, KindWas, Told, Written, verdict};
 use super::{
     About, Compared, Detail, Renamed, Resolution, SCRATCH_LIMIT, Unresolved, compare, explain_copy,
     resolution, scratch, scratch_within,
@@ -77,7 +77,8 @@ fn file(sql: &str) -> Fresh {
 
 /// What the write was, as the resolution recorded it (no renames).
 fn answer_of(r: &Resolution, table: &str, kind: &'static str, name: Option<&str>) -> Before {
-    r.relations.answer(&Renamed::default(), table, kind, name)
+    let none = Backward::of(&Renamed::default());
+    r.relations.answer(&none, table, kind, name)
 }
 
 /// Runs the plan from the file's own schema to `declared` on a copy of the file,
@@ -5045,10 +5046,11 @@ fn a_relation_the_plan_renames_is_looked_up_under_its_old_name_and_one_it_takes_
         tables: vec![("t".into(), "u".into())],
         columns: vec![("u".into(), "a".into(), "c".into())],
     };
+    let backward = Backward::of(&renamed);
     let was = |table, name| {
         before
             .relations
-            .answer(&renamed, table, "update", Some(name))
+            .answer(&backward, table, "update", Some(name))
     };
     assert_eq!(was("u", "c"), Before::Was(Written::Compiled), "u.c was t.a");
     assert_eq!(was("u", "b"), Before::Was(Written::Compiled));
@@ -5056,8 +5058,25 @@ fn a_relation_the_plan_renames_is_looked_up_under_its_old_name_and_one_it_takes_
     // so is a column `a` of `u`, which was renamed away to `c`.
     assert_eq!(was("t", "a"), Before::NoSuchRelation, "{renamed:?}");
     assert_eq!(was("u", "a"), Before::NameNotAsked(KindWas::AllWorked));
+    // Names are compared without ASCII case, as SQLite does, in all three rules.
+    assert_eq!(was("U", "C"), Before::Was(Written::Compiled));
+    assert_eq!(was("T", "A"), Before::NoSuchRelation);
+    assert_eq!(was("U", "A"), Before::NameNotAsked(KindWas::AllWorked));
+    // Where two renames end in one name the first is the one it was before, as
+    // the linear search this index replaced said.
+    let twice = Renamed {
+        tables: vec![("t".into(), "u".into()), ("w".into(), "U".into())],
+        columns: Vec::new(),
+    };
+    let twice = Backward::of(&twice);
+    let first = before.relations.answer(&twice, "u", "insert", None);
+    assert_eq!(
+        first,
+        Before::Was(Written::Compiled),
+        "u was t, which was asked"
+    );
     // Negative: without the plan's renames the names are themselves.
-    let none = Renamed::default();
+    let none = Backward::of(&Renamed::default());
     assert_eq!(
         before.relations.answer(&none, "t", "update", Some("a")),
         Before::Was(Written::Compiled)
@@ -5378,6 +5397,63 @@ fn a_healthy_plan_looks_nothing_up_however_many_renames_it_has() {
     let (start, looked) = (named(), answered());
     assert_eq!(after.new_since(&before, &renamed).len(), 1);
     assert_eq!((named() - start, answered() - looked), (0, 33));
+}
+
+/// The renames are indexed once, on the first write that fails, however many
+/// writes fail and however many renames there are (round 2 of #3405: a scan of
+/// the renames for each failing write cost `writes x renames`; measured with
+/// 500 tables of 30 columns, all failing before and after, and 1,000 renames, it
+/// was 45 ms in debug with no renames and 181 ms with them, and the code it
+/// replaced paid the same). Counted and not timed: the entries visited are the
+/// number of renames, once, and a healthy plan visits none.
+#[test]
+fn the_renames_are_indexed_once_however_many_writes_fail() {
+    let mut setup = String::new();
+    for i in 0..50 {
+        let columns: Vec<String> = (0..30).map(|j| format!("c{j}")).collect();
+        setup.push_str(&format!(
+            "CREATE TABLE t{i}({}); CREATE TRIGGER g{i} AFTER UPDATE ON t{i} {BROKEN_BODY}; ",
+            columns.join(", ")
+        ));
+    }
+    let mut db = file(&setup);
+    let c = db.connection();
+    // A connection that may not write asks no trigger alone, so each write fails.
+    c.execute_batch("PRAGMA query_only = ON")
+        .expect("read only");
+    let before = resolution(c).expect("before");
+    let after = resolution(c).expect("after");
+    let mut renamed = Renamed::default();
+    for i in 0..200 {
+        let table = format!("t{}", i % 50);
+        renamed
+            .columns
+            .push((table, format!("old{i}"), format!("new{i}")));
+    }
+    let built = || super::answer::BACKWARD_BUILT.with(std::cell::Cell::get);
+    let visited = || super::answer::RENAMES_VISITED.with(std::cell::Cell::get);
+    let answered = || super::answer::ANSWERED.with(std::cell::Cell::get);
+    let (b, v, a) = (built(), visited(), answered());
+    assert!(after.new_since(&before, &renamed).is_empty());
+    assert_eq!(answered() - a, 50 * 33, "every failing write is looked up");
+    assert_eq!(built() - b, 1, "the renames are indexed once");
+    assert_eq!(
+        visited() - v,
+        200,
+        "and each entry is visited once, not once a write"
+    );
+    // Negative: a plan that breaks nothing indexes nothing.
+    let mut healthy = file("CREATE TABLE t(a)");
+    let c = healthy.connection();
+    let before = resolution(c).expect("before");
+    let (b, v) = (built(), visited());
+    assert!(
+        resolution(c)
+            .expect("same")
+            .new_since(&before, &renamed)
+            .is_empty()
+    );
+    assert_eq!((built() - b, visited() - v), (0, 0));
 }
 
 /// A plan that **edits** a view's trigger so that it no longer serves a name says
