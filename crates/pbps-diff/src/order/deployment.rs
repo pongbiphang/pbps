@@ -1416,7 +1416,7 @@ pub fn weave(
     crate::order::normalize(cs);
     // Definitions only: no step moves, appears or changes its identity.
     chain_domain_put_backs(&mut cs.payload.changes);
-    weave.seal_rebuilt(&mut cs.payload.changes)?;
+    weave.seal_rebuilt(&mut cs.payload.changes);
     Ok(added)
 }
 
@@ -1559,6 +1559,36 @@ impl std::fmt::Display for Named {
     }
 }
 
+/// The table checks added after `earliest`: without the plan's projection,
+/// every one a rebuilt routine could judge (#3383 review).
+fn sealed_after(changes: &[PlannedChange], earliest: Option<usize>) -> Vec<usize> {
+    let Some(earliest) = earliest else {
+        return Vec::new();
+    };
+    changes
+        .iter()
+        .enumerate()
+        .skip(earliest + 1)
+        .filter(|(_, p)| {
+            matches!(
+                p.change,
+                Change::Constraint(ConstraintChange::AddCheck { .. })
+            )
+        })
+        .map(|(j, _)| j)
+        .collect()
+}
+
+/// Marks the steps `rebuilt`; a `skip` stays as the user wrote it.
+fn seal(changes: &mut [PlannedChange], steps: Vec<usize>) {
+    for j in steps {
+        let revalidate = &mut changes[j].strategy.revalidate;
+        if revalidate.is_rows() {
+            *revalidate = pbps_model::Revalidate::Rebuilt;
+        }
+    }
+}
+
 impl Weave<'_> {
     /// Marks a check put back around the routines the plan rebuilds (#2563
     /// slice 3) for the plan's report and, when every one of them says
@@ -1574,7 +1604,7 @@ impl Weave<'_> {
     /// validated by the new routine, and a count before apply would run the
     /// old one (#3383 review). A `skip` is never widened to such a step: an
     /// edited predicate is a new judgement, validated in full.
-    fn seal_rebuilt(&self, changes: &mut [PlannedChange]) -> Result<(), String> {
+    fn seal_rebuilt(&self, changes: &mut [PlannedChange]) {
         let is_check = |d: &&Dependent| {
             matches!(
                 d.holds,
@@ -1593,17 +1623,8 @@ impl Weave<'_> {
                 .flatten()
                 .any(|d| is_check(&d))
         }) {
-            return Ok(());
+            return;
         }
-        let view = Projection::of(
-            &self.sources,
-            changes,
-            self.declared,
-            self.found.dependents(),
-            &self.parents,
-        )?;
-        let parts = projected_parts(changes);
-        let mut sealed = Vec::new();
         // Where each module is last created or altered, in one pass rather
         // than one search per routine (#3383 review).
         let mut last_built: BTreeMap<&ModuleId, usize> = BTreeMap::new();
@@ -1615,6 +1636,28 @@ impl Weave<'_> {
                 last_built.insert(id, i);
             }
         }
+        let Ok(view) = Projection::of(
+            &self.sources,
+            changes,
+            self.declared,
+            self.found.dependents(),
+            &self.parents,
+        ) else {
+            // The seal only gives up an early count, so a projection it
+            // cannot build must not refuse a plan the weave has ordered
+            // (#3383 review). Without one it cannot tell which check a
+            // routine judges, so it seals every check added after the
+            // earliest rebuild: each is still validated by its `ADD`.
+            let earliest = self
+                .rebuilt_routines
+                .iter()
+                .filter_map(|root| last_built.get(root).copied())
+                .min();
+            seal(changes, sealed_after(changes, earliest));
+            return;
+        };
+        let parts = projected_parts(changes);
+        let mut sealed = Vec::new();
         for root in &self.rebuilt_routines {
             let Some(&rebuilt_at) = last_built.get(root) else {
                 continue;
@@ -1627,13 +1670,7 @@ impl Weave<'_> {
                 }
             }
         }
-        for j in sealed {
-            let revalidate = &mut changes[j].strategy.revalidate;
-            if revalidate.is_rows() {
-                *revalidate = pbps_model::Revalidate::Rebuilt;
-            }
-        }
-        Ok(())
+        seal(changes, sealed);
     }
 
     fn put_back(&self, added: &mut PlannedChange, catalog: &Holds, declared: &Holds) {

@@ -749,3 +749,48 @@ fn a_domain_check_under_unreadable_type_history_is_not_named() {
         Some(check(&domain))
     );
 }
+
+/// A plan the weave ordered is never refused because the seal could not
+/// project it: without the projection every check added after the earliest
+/// rebuild is sealed, a `skip` is kept, and a check before it is left to
+/// its count (#3383 review).
+#[test]
+fn without_a_projection_the_seal_covers_every_later_check_and_keeps_a_skip() {
+    use pbps_model::{CheckConstraint, Module, ModuleKind, Revalidate};
+    let check = |name: &str| {
+        PlannedChange::new(Change::Constraint(ConstraintChange::AddCheck {
+            table: "app.t".parse().unwrap(),
+            name: name.into(),
+            constraint: CheckConstraint {
+                expression: "app.ok(v)".into(),
+            },
+        }))
+    };
+    let rebuild = PlannedChange::new(Change::Module(ModuleChange::CreateModule {
+        id: "app.ok(integer)".parse().unwrap(),
+        module: Box::new(Module {
+            kind: ModuleKind::Function,
+            definition: "(integer) RETURNS boolean LANGUAGE sql IMMUTABLE RETURN $1 > 0".into(),
+            description: None,
+            options: Default::default(),
+        }),
+    }));
+    let mut skipped = check("c_skip");
+    skipped.strategy.revalidate = Revalidate::Skip;
+    let mut changes = vec![check("c_before"), rebuild, check("c_after"), skipped];
+
+    let steps = super::sealed_after(&changes, Some(1));
+    assert_eq!(steps, [2, 3]);
+    super::seal(&mut changes, steps);
+    let marks: Vec<_> = changes.iter().map(|p| p.strategy.revalidate).collect();
+    assert_eq!(
+        marks[0],
+        Revalidate::Rows,
+        "a check before the rebuild keeps its count"
+    );
+    assert_eq!(marks[2], Revalidate::Rebuilt);
+    assert_eq!(marks[3], Revalidate::Skip, "a skip is never widened");
+
+    // Negative: no rebuild found, nothing is sealed.
+    assert!(super::sealed_after(&changes, None).is_empty());
+}
