@@ -1570,6 +1570,26 @@ impl Weave<'_> {
     /// old one (#3383 review). A `skip` is never widened to such a step: an
     /// edited predicate is a new judgement, validated in full.
     fn seal_rebuilt(&self, changes: &mut [PlannedChange]) -> Result<(), String> {
+        let is_check = |d: &&Dependent| {
+            matches!(
+                d.holds,
+                Holds::TablePart {
+                    part: Part::Check(_),
+                    ..
+                }
+            )
+        };
+        // Most plans rebuild no routine with a table check over it; they
+        // should not pay for a projection of the whole plan (#3383 review).
+        if !self.rebuilt_routines.iter().any(|root| {
+            self.found
+                .get(root)
+                .into_iter()
+                .flatten()
+                .any(|d| is_check(&d))
+        }) {
+            return Ok(());
+        }
         let view = Projection::of(
             &self.sources,
             changes,
@@ -1587,16 +1607,7 @@ impl Weave<'_> {
             }) else {
                 continue;
             };
-            for d in self.found.get(root).into_iter().flatten() {
-                if !matches!(
-                    d.holds,
-                    Holds::TablePart {
-                        part: Part::Check(_),
-                        ..
-                    }
-                ) {
-                    continue;
-                }
+            for d in self.found.get(root).into_iter().flatten().filter(is_check) {
                 if let Some(j) = find(&view, &parts, &d.holds, &self.partitions, RESTORES)
                     .filter(|j| *j > rebuilt_at)
                 {
