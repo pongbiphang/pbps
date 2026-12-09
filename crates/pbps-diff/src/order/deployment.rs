@@ -1604,12 +1604,19 @@ impl Weave<'_> {
         )?;
         let parts = projected_parts(changes);
         let mut sealed = Vec::new();
+        // Where each module is last created or altered, in one pass rather
+        // than one search per routine (#3383 review).
+        let mut last_built: BTreeMap<&ModuleId, usize> = BTreeMap::new();
+        for (i, p) in changes.iter().enumerate() {
+            if let Change::Module(
+                ModuleChange::AlterModule { id, .. } | ModuleChange::CreateModule { id, .. },
+            ) = &p.change
+            {
+                last_built.insert(id, i);
+            }
+        }
         for root in &self.rebuilt_routines {
-            let Some(rebuilt_at) = changes.iter().rposition(|p| {
-                matches!(&p.change,
-                    Change::Module(ModuleChange::AlterModule { id, .. }
-                        | ModuleChange::CreateModule { id, .. }) if id == root)
-            }) else {
+            let Some(&rebuilt_at) = last_built.get(root) else {
                 continue;
             };
             for d in self.found.get(root).into_iter().flatten().filter(is_check) {
