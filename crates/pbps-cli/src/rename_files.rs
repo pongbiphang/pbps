@@ -13,6 +13,7 @@
 //! one that would not read back. What the walk leaves as written is listed, and
 //! whether the result is valid is `validate`'s to say (DEC-3325.4).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -150,13 +151,16 @@ pub(crate) fn plan_rewrite(
     if !changed.is_empty() {
         // `fmt`'s own view of the names, before and after: a file is canonical, and
         // is rewritten, exactly as `pbps fmt` would judge it.
-        let names_before = crate::fmt_names(Schema::default(), staged.iter().map(|i| &i.loaded));
+        let names_before = crate::fmt_names(
+            Schema::default(),
+            staged.iter().map(|i| Cow::Borrowed(&i.loaded)),
+        );
         let names_after = crate::fmt_names(
             Schema::default(),
             staged
                 .iter()
                 .enumerate()
-                .map(|(index, input)| changed.get(&index).unwrap_or(&input.loaded)),
+                .map(|(index, input)| Cow::Borrowed(changed.get(&index).unwrap_or(&input.loaded))),
         );
         let registry_before = Registry::new(&names_before);
         let registry_after = Registry::new(&names_after);

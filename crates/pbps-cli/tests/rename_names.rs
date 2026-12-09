@@ -767,8 +767,7 @@ fn flat(o: &Output) -> String {
         .join(" ")
 }
 
-/// The load error, naming the file, the entry and the spelling to write, with
-/// every file's bytes (declarations and identity files) as they were.
+/// The load error, naming the file and the entry, with every file's bytes (declarations and identity files) as they were.
 fn assert_the_load_error(p: &Project) {
     let before = p.snapshot();
     let o = p.run(&["rename-table", "dbo.old", "column::app.new"]);
@@ -783,12 +782,11 @@ fn assert_the_load_error(p: &Project) {
         "{said}"
     );
     assert!(said.contains("ambiguous"), "{said}");
-    assert!(said.contains(&format!("write `{REMEDY}`")), "{said}");
     assert_eq!(p.snapshot(), before, "nothing is written");
 }
 
 #[test]
-fn a_spelling_a_moved_name_makes_ambiguous_is_a_load_error_that_says_what_to_write() {
+fn a_spelling_a_moved_name_makes_ambiguous_is_a_load_error_before_any_write() {
     assert_the_load_error(&moved_trigger_project(AMBIGUOUS_VIEW));
 }
 
@@ -834,11 +832,11 @@ fn a_changed_view_that_is_not_canonical_gets_the_fmt_line_not_the_ambiguity() {
     p.ok(&["validate"]);
 }
 
-/// What the message asks for is enough: the rename then succeeds, leaves the
-/// view as the user wrote it, and the project validates. `fmt` before the
-/// rename would write the short spelling back, so none runs here.
+/// The entry written as `object::` by hand is enough: the rename then succeeds,
+/// leaves the view as the user wrote it, and the project validates. `fmt` before
+/// the rename would write the short spelling back, so none runs here.
 #[test]
-fn the_spelling_the_message_asks_for_lets_the_rename_succeed() {
+fn an_entry_written_as_object_by_hand_lets_the_rename_succeed() {
     for comment in ["", "# kept\n"] {
         let p = moved_trigger_project(AMBIGUOUS_VIEW);
         p.write(
@@ -852,8 +850,8 @@ fn the_spelling_the_message_asks_for_lets_the_rename_succeed() {
     }
 }
 
-/// The same message outside any rename: `validate` of a project that holds the
-/// shape (the trigger already on the table `column::app.new`).
+/// The shape already on disk (the trigger on the table `column::app.new`), for
+/// `validate` outside any rename.
 fn the_shape_on_disk(entry: &str) -> Project {
     let p = Project::new(MSSQL);
     p.write(
@@ -875,18 +873,18 @@ fn the_shape_on_disk(entry: &str) -> Project {
     p
 }
 
+/// `validate` refuses the typed spelling of the shape and accepts the `object::`
+/// one, which is what the docs tell the user to write.
 #[test]
-fn validate_says_what_to_write_for_an_ambiguous_entry() {
+fn validate_refuses_the_ambiguous_entry_and_accepts_the_object_form() {
     let o = the_shape_on_disk("column::app.new.c").run(&["validate"]);
     let said = flat(&o);
     assert!(
         said.contains("`depends_on` item `column::app.new.c`"),
         "{said}"
     );
-    assert!(
-        said.contains(&format!("to keep what it names, write `{REMEDY}`")),
-        "{said}"
-    );
+    assert!(said.contains("ambiguous"), "{said}");
+    the_shape_on_disk(REMEDY).ok(&["validate"]);
 }
 
 /// The natural shape of the same file: no name holds `::`, so no entry changes

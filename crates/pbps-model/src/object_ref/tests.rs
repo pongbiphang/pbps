@@ -404,12 +404,12 @@ fn typed_collisions_and_external_assumptions_never_become_guessed_local_targets(
         },
     )]
     .into();
-    let refusal = registry.parse("table::app.t", &external).unwrap_err();
-    assert!(matches!(
-        refusal,
-        ParseRefusal::Declared(Problem::Ambiguous(_))
-    ));
-    assert!(refusal.to_string().contains("ambiguous"));
+    assert!(
+        registry
+            .parse("table::app.t", &external)
+            .unwrap_err()
+            .contains("ambiguous")
+    );
     assert_eq!(
         registry.parse("module::table::app.t", &external).unwrap(),
         reference("module::table::app.t")
@@ -428,11 +428,6 @@ fn typed_collisions_and_external_assumptions_never_become_guessed_local_targets(
     let error = registry
         .parse("table::otherdb.dbo.t", &external)
         .unwrap_err();
-    assert!(matches!(
-        error,
-        ParseRefusal::Declared(Problem::OutsideDatabase(_))
-    ));
-    let error = error.to_string();
     assert!(error.contains("in another database"), "{error}");
     assert!(
         error.contains("deploy its prerequisite there first"),
@@ -442,7 +437,6 @@ fn typed_collisions_and_external_assumptions_never_become_guessed_local_targets(
         registry
             .parse("module::otherdb.dbo.t", &external)
             .unwrap_err()
-            .to_string()
             .contains("in another database")
     );
     // The three components of a local column or trigger are not database qualification.
@@ -454,9 +448,12 @@ fn typed_collisions_and_external_assumptions_never_become_guessed_local_targets(
         registry.parse("module::app.t.tr", &external).unwrap(),
         reference("app.t.tr")
     );
-    let refusal = registry.parse("unknown::app.v", &external).unwrap_err();
-    assert!(matches!(refusal, ParseRefusal::Unparsed(_)));
-    assert!(refusal.to_string().contains("unknown reference prefix"));
+    assert!(
+        registry
+            .parse("unknown::app.v", &external)
+            .unwrap_err()
+            .contains("unknown reference prefix")
+    );
 }
 
 /// One rule writes a reference, and `render` only adds the declaration check:

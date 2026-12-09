@@ -835,34 +835,6 @@ fn a_baseline_revision_with_an_ambiguous_typed_spelling_is_refused() {
     since("module::table::app.t").unwrap();
 }
 
-/// The other refusal the baseline reader makes: an entry that names an object in
-/// another database. No spelling brings that object here, so none is offered
-/// (the entry names a real prerequisite, and writing a local name would replace it).
-#[test]
-fn a_baseline_revision_naming_another_database_is_refused_without_a_spelling() {
-    // Cross-database dependencies exist on SQL Server only.
-    let p = Project::new("mssql");
-    p.file(
-        "dep.yml",
-        "dependency: otherdb.dbo.t\nkind: table\ncolumns:\n  id: {type: int}\n",
-    );
-    let owner = |dependency: &str| format!("view: dbo.v\n{dependency}definition: SELECT 1 AS n\n");
-    p.file("v.yml", &owner(""));
-    p.plan().unwrap();
-    p.git(&["add", "-A"]);
-    p.git(&["commit", "-qm", "base"]);
-    p.file("v.yml", &owner("depends_on: [\"module::otherdb.dbo.t\"]\n"));
-    p.git(&["commit", "-qam", "annotated"]);
-    p.file("v.yml", &owner(""));
-    let refusal = p.plan().unwrap_err();
-    assert!(
-        refusal.contains("the baseline version itself is broken"),
-        "{refusal}"
-    );
-    assert!(refusal.contains("in another database"), "{refusal}");
-    assert!(!refusal.contains("to keep what it names"), "{refusal}");
-}
-
 const RECREATED_TYPES: [(&str, &str); 2] = [
     ("app.positive", "domain: app.positive\n{dep}type: int\n"),
     ("app.mood", "enum: app.mood\n{dep}values: [a, b]\n"),

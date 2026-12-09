@@ -1925,17 +1925,19 @@ first and the identity files last. A run that stops between two files is finishe
 by the same command, with one exception: a stop after a moved trigger's file and
 before another changed file that holds a typed `depends_on` entry the move has made
 ambiguous leaves a project the retry cannot load. Neither file is cut short, and the
-same command alone does not finish it: write the entry as the `object::` spelling the
-load error gives, then run the command again (DEC-3325.3). One cut short inside a
+same command alone does not finish it: write the entry in the `object::` form, then
+run the command again (DEC-3325.3). One cut short inside a
 file's write leaves that file as it was cut, which may still parse as a smaller
 declaration: compare it with git and restore it, with your edit of the key, before
 running again (DEC-3325.3). A batch `intent` that stopped after recording some of its renames is finished by repeating it with only
 the renames not yet recorded: the recorded ones are refused as matching nothing.
 A file the walk leaves alone is never rewritten: when the renamed names would make
 one of its `depends_on` entries ambiguous, the command stops before writing
-anything with the load error of the project it would leave, which names the file,
-the entry and the `object::` spelling to write there. Run no `pbps fmt` between
-that edit and the command: `fmt` writes the short spelling back (DEC-3325.3).
+anything with the load error of the project it would leave, which names the file
+and the entry. Write the entry in the `object::` form (for a column `app.new.c`:
+`object::{"root":{"column":"app.new.c"},"part":"whole"}`, see 4.2) and run the
+command again, with no `pbps fmt` between: `fmt` writes the short spelling back
+(DEC-3325.3).
 
 What the walk leaves as written is listed under its file and the rest is carried
 and recorded, with exit 0: a name the declarations hold again, an entry that

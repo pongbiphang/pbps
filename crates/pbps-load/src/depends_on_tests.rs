@@ -153,13 +153,6 @@ fn a_typed_spelling_naming_a_declared_module_is_refused_as_ambiguous() {
         "{}",
         problems(&errors)
     );
-    // The message says how to keep what the entry names, with the spelling that
-    // reads the same under any names.
-    assert!(
-        problems(&errors).contains("to keep what it names, write `object::{"),
-        "{}",
-        problems(&errors)
-    );
     // The `module::` escape and the structured form say which was meant.
     for target in [
         "module::table::app.t",
@@ -366,53 +359,4 @@ fn fmt_spells_a_reference_the_way_the_project_reads_it_back() {
             assert!(text.contains("table::app.t"), "{name}\n{text}");
         }
     }
-}
-
-/// An entry that names nothing (it does not parse) is refused as it always was,
-/// and is not filtered out: there is only no spelling to keep.
-#[test]
-fn a_refused_entry_that_names_nothing_is_still_reported_without_a_spelling_to_write() {
-    let schema = Schema::default();
-    let registry = Registry::new(&schema);
-    let written = Written {
-        spelled: vec!["table::".to_owned()],
-        ..Default::default()
-    };
-    let said = refused_spellings(&registry, &Default::default(), &written);
-    assert_eq!(said.len(), 1, "{said:?}");
-    assert!(said[0].contains("`table::`"), "{said:?}");
-    assert!(!said[0].contains("to keep what it names"), "{said:?}");
-}
-
-/// Every refusal `Registry::parse` can make, and whether a spelling is offered:
-/// an ambiguity (a typed spelling that is also a declared module's legacy name)
-/// is the only one a spelling fixes. An object in another database is not brought
-/// here by any spelling, so naming one would replace the real prerequisite with a
-/// missing local target; an entry that does not parse names nothing. The three
-/// are told apart by the refusal's variant (`pbps-model`'s `ParseRefusal`).
-#[test]
-fn a_spelling_is_offered_only_for_an_ambiguity_never_for_another_database() {
-    let dependency =
-        "dependency: otherdb.dbo.t\nkind: table\ncolumns:\n  id: {type: int, nullable: false}\n";
-    let table = "table: app.t\ncolumns:\n  x: {type: int}\n";
-    let module = "view: table::app.t\ndefinition: SELECT 1\n";
-    let view =
-        |entry: &str| format!("view: app.v\ndepends_on: ['{entry}']\ndefinition: SELECT 1\n");
-    let refused = |files: &[(&str, &str)], entry: &str| {
-        let mut all: Vec<(&str, String)> = files.iter().map(|(n, t)| (*n, t.to_string())).collect();
-        all.push(("v.yml", view(entry)));
-        problems(&project(&all).unwrap_err())
-    };
-    let tail = "to keep what it names";
-    // Ambiguous: offered.
-    let said = refused(&[("m.yml", module), ("t.yml", table)], "table::app.t");
-    assert!(said.contains("ambiguous") && said.contains(tail), "{said}");
-    // Another database: refused as it was, and no spelling.
-    let said = refused(&[("d.yml", dependency)], "module::otherdb.dbo.t");
-    assert!(said.contains("in another database"), "{said}");
-    assert!(!said.contains(tail), "{said}");
-    // Not parsed: reported as it was, and no spelling.
-    let said = refused(&[("t.yml", table)], "unknown::app.t");
-    assert!(said.contains("unknown reference prefix"), "{said}");
-    assert!(!said.contains(tail), "{said}");
 }

@@ -2005,14 +2005,17 @@ entry means: a trigger moved onto the table `column::app.new` is also called
 `column::app.new.c`, which makes the typed spelling `column::app.new.c` in a
 view ambiguous. The project the rename would leave is loaded before anything is
 written, so that shape is refused as the load error of that project, naming the
-file and the entry, exit 1, every file as it was. The message says what to write
-(`pbps-load`'s `refused_spellings`, through `Registry::spell`, so `pbps validate`
-and the baseline reader say it too): the `object::` spelling, which reads the same
-under any names. It is offered for an ambiguity only, decided from the variant of
-`Registry::parse`'s refusal (`ParseRefusal`) and never from its words. An entry
-that names an object in another database gets none, since no spelling brings that
-object here and a local name would replace the prerequisite with a missing target;
-an entry that does not parse names nothing, and gets none.
+file and the entry, exit 1, every file as it was. The message is the loader's own,
+the one `pbps validate` and the baseline reader print for the same entry: it says
+the dependency is ambiguous and offers no remedy. A sentence naming one was built
+three times and aimed wrong each time (round 9 for every refusal, round 10 for an
+object in another database, round 11 for a view that shares the name), always for a
+name that itself holds `::`, so it was taken out with the typed refusal it needed.
+What the user does is written here and in SPEC 6.1: write the entry in the
+`object::` form, for the example
+`object::{"root":{"column":"app.new.c"},"part":"whole"}` (the syntax is in SPEC 4.2,
+"`object::<canonical JSON>` is the lossless escape"; `pbps fmt` writes it itself
+where a typed spelling would be ambiguous), and run the command again.
 
 The project the rename would leave is not built while a refusal is pending
 (`rename.not-canonical`, an unreadable result): it would mix files rewritten with
@@ -2035,13 +2038,13 @@ maintainer decided to take the automatic form out (2026-12-07): the shape is a
 schema or table name holding `::`, which almost nobody has, and every failure came
 from writing a file nobody asked to change. The reviewer's round 8 request, that
 this rename succeed with no edit by the user, is therefore not met. What is kept
-is the property that matters: nothing is written, and the user is told what to
-write. A run that stops between two files is finished by the same command, since
+is the property that matters: nothing is written, and the load error names the
+file and the entry. A run that stops between two files is finished by the same command, since
 every file written is one the walk changed. The exception is the same shape in a
 file the walk did change (it holds such an entry itself): a stop after the
 trigger's file and before that file leaves a project the retry cannot load, though
-neither file is cut short; the entry is written as the `object::` spelling the load
-error gives, and the command is run again (SPEC 6.1).
+neither file is cut short; the entry is written in the `object::` form and the
+command is run again (SPEC 6.1).
 
 Each rendered file is read back and must
 load as the intended model before anything is written (`rename.unreadable-result`).

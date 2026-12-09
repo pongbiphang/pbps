@@ -150,6 +150,7 @@ impl Unexpressible {
 /// The exit code for [`Found`].
 const EXIT_FINDING: i32 = 2;
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, bail};
@@ -4462,43 +4463,42 @@ fn fmt_declared(files: &[PathBuf]) -> Schema {
     for path in files {
         let text = std::fs::read_to_string(path).ok();
         if let Some(loaded) = text.and_then(|text| pbps_load::load_file_str(path, &text).ok()) {
-            declared = fmt_names(declared, [&loaded]);
+            declared = fmt_names(declared, [Cow::Owned(loaded)]);
         }
     }
     declared
 }
 
-/// [`fmt_declared`] over files already read, added to `declared`.
+/// [`fmt_declared`] over files already read, added to `declared`. A file the
+/// caller owns is moved into the schema; one it keeps is cloned once, so a
+/// caller that drops its files (`partitions extend`) never holds a second copy of
+/// a large definition, such as a table's reference rows.
 fn fmt_names<'a>(
     mut declared: Schema,
-    files: impl IntoIterator<Item = &'a pbps_load::LoadedFile>,
+    files: impl IntoIterator<Item = Cow<'a, pbps_load::LoadedFile>>,
 ) -> Schema {
     for loaded in files {
-        match loaded {
+        match loaded.into_owned() {
             pbps_load::LoadedFile::Table(t) => {
-                declared.tables.insert(t.name.clone(), t.table.clone());
+                declared.tables.insert(t.name, t.table);
             }
             pbps_load::LoadedFile::Role(r) => {
-                declared.roles.insert(r.name.clone(), r.role.clone());
+                declared.roles.insert(r.name, r.role);
             }
             pbps_load::LoadedFile::Extension(e) => {
-                declared
-                    .extensions
-                    .insert(e.name.clone(), e.definition.clone());
+                declared.extensions.insert(e.name, e.definition);
             }
             pbps_load::LoadedFile::Type(t) => {
-                declared.insert_type(t.name.clone(), t.definition.clone(), t.descriptions.clone());
+                declared.insert_type(t.name, t.definition, t.descriptions);
             }
             pbps_load::LoadedFile::Search(s) => {
-                declared.search.insert(s.name.clone(), s.definition.clone());
+                declared.search.insert(s.name, s.definition);
             }
             pbps_load::LoadedFile::Sequence(s) => {
-                declared
-                    .sequences
-                    .insert(s.name.clone(), s.definition.clone());
+                declared.sequences.insert(s.name, s.definition);
             }
             pbps_load::LoadedFile::Module(m) => {
-                declared.modules.insert(m.id.clone(), m.module.clone());
+                declared.modules.insert(m.id, m.module);
             }
             pbps_load::LoadedFile::Dependency(_) => {}
         }
@@ -4834,7 +4834,10 @@ fn cmd_fmt(
 
     // A table's, role's or type's rename source may be declared in another file (#404).
     // Use the staged declarations, never a second read with different contents.
-    let declared = fmt_names(Schema::default(), staged.iter().map(|input| &input.loaded));
+    let declared = fmt_names(
+        Schema::default(),
+        staged.iter().map(|input| Cow::Borrowed(&input.loaded)),
+    );
     // Spells every `depends_on:` reference, so a shorthand is written only where
     // the project's own reader reads it back. That needs the modules `declared`
     // now holds, not the partitions it lacks (see `fmt_declared`).
@@ -6913,6 +6916,55 @@ pub(crate) fn test_planning<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Where the one text value of the declared table's one reference row lives.
+    fn row_text(file: &pbps_load::LoadedFile) -> *const u8 {
+        let pbps_load::LoadedFile::Table(t) = file else {
+            panic!("a table file");
+        };
+        let rows = &t.table.data.as_ref().expect("reference rows").rows;
+        match rows.values().next().and_then(|row| row.0.values().next()) {
+            Some(pbps_model::Value::Text(text)) => text.as_ptr(),
+            other => panic!("a text value, not {other:?}"),
+        }
+    }
+
+    /// `partitions extend` reads each file, takes its names and drops it: it must
+    /// not hold a second copy of a large definition, so an owned file is moved into
+    /// the names. A file the caller keeps is cloned, as `fmt` and `rename` need.
+    #[test]
+    fn fmt_names_moves_an_owned_file_and_clones_one_the_caller_keeps() {
+        let text = "table: app.t\ncolumns:\n  id: {type: int, nullable: false}\n  label: {type: text}\n\
+                    primary_key: [id]\ndata:\n  mode: ensure\n  rows:\n    a: {label: kept}\n";
+        let file = pbps_load::load_file_str(Path::new("t.yml"), text).unwrap();
+        let name: TableName = "app.t".parse().unwrap();
+        let held = row_text(&file);
+
+        let kept = fmt_names(Schema::default(), [Cow::Borrowed(&file)]);
+        assert_ne!(held, schema_text(&kept, &name), "a retained file is cloned");
+        assert_eq!(held, row_text(&file), "and still holds its own");
+
+        let moved = fmt_names(Schema::default(), [Cow::Owned(file)]);
+        assert_eq!(held, schema_text(&moved, &name), "an owned file is moved");
+        // Negative: a file of no name to keep leaves the schema empty either way.
+        let dependency = pbps_load::load_file_str(
+            Path::new("d.yml"),
+            "dependency: otherdb.dbo.t\nkind: table\ncolumns:\n  id: {type: int}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            fmt_names(Schema::default(), [Cow::Owned(dependency)]),
+            Schema::default()
+        );
+    }
+
+    fn schema_text(schema: &Schema, name: &TableName) -> *const u8 {
+        let rows = &schema.tables[name].data.as_ref().unwrap().rows;
+        match rows.values().next().and_then(|row| row.0.values().next()) {
+            Some(pbps_model::Value::Text(text)) => text.as_ptr(),
+            other => panic!("a text value, not {other:?}"),
+        }
+    }
 
     #[test]
     fn cli_worker_has_stack_headroom_from_a_one_mib_caller() {
