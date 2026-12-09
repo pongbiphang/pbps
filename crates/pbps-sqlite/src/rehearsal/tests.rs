@@ -13,6 +13,7 @@ use pbps_db::{Conn, DbError, Driver};
 use pbps_dialect::Statement;
 use pbps_model::{ChangeSet, CheckConstraint, IdsFile, Schema};
 
+use super::answer::{Before, Written};
 use super::{
     About, Compared, Detail, Renamed, Resolution, SCRATCH_LIMIT, Unresolved, compare, explain_copy,
     resolution, scratch, scratch_within,
@@ -72,6 +73,11 @@ fn file(sql: &str) -> Fresh {
     let mut fresh = Fresh::file();
     fresh.connection().execute_batch(sql).expect("a database");
     fresh
+}
+
+/// What the write was, as the resolution recorded it (no renames).
+fn answer_of(r: &Resolution, table: &str, kind: &'static str, name: Option<&str>) -> Before {
+    r.relations.answer(&Renamed::default(), table, kind, name)
 }
 
 /// Runs the plan from the file's own schema to `declared` on a copy of the file,
@@ -558,7 +564,8 @@ fn what_failed_before_a_rename_is_not_new_under_the_new_name() {
     // Negative: without the plan's renames every one of them reads as new, and
     // a rename the plan did not make does not excuse a finding.
     let unknown = after.new_since(&before, &Renamed::default());
-    assert_eq!(unknown.len(), before.found.len(), "{unknown:?}");
+    let findings = before.found.len() + before.relations.failures().count();
+    assert_eq!(unknown.len(), findings, "{unknown:?}");
     let other = Renamed {
         tables: vec![("p".into(), "elsewhere".into())],
         columns: Vec::new(),
@@ -798,8 +805,13 @@ fn a_view_is_asked_the_event_of_the_head_and_not_a_word_of_the_body() {
     assert!(found[0].contains("the trigger `g` on `v`"), "{found:?}");
 }
 
-/// Of a view with a trigger whose head is not read, no write is guessed: what no
-/// read head names is unknown, and no finding.
+/// Of a view with a trigger whose head is not read, no write is guessed, and no
+/// finding is made. **What this pins changed with #3379 (DEC-3379.1)**: it pinned
+/// that the writes the unread trigger might serve were recorded as unknown. They
+/// are not: the engine refuses a view's insert and delete as the view's own only
+/// where no trigger serves them, so they are `RefusedAsView` whatever the heads
+/// are, and the update the trigger does serve compiles. The trigger itself stays
+/// unknown by its name.
 #[test]
 fn a_view_trigger_whose_head_is_not_read_asks_no_write_on_a_guess() {
     let mut db = file(
@@ -822,14 +834,12 @@ fn a_view_trigger_whose_head_is_not_read_asks_no_write_on_a_guess() {
         .expect("the engine still has the trigger");
     let found = resolution(c).expect("asked");
     assert!(found.failing().is_empty(), "{:?}", found.failing());
-    // The writes the trigger may fire for are unknown: neither failing nor passed.
-    assert!(
-        found
-            .found
-            .iter()
-            .any(|item| item.what == "write" && item.detail == Detail::Unknown),
-        "{found:?}"
-    );
+    // What no trigger serves is the view's own refusal, and what the unread
+    // trigger serves compiled: neither is a failure.
+    let was = |kind, name| answer_of(&found, "v", kind, name);
+    assert_eq!(was("insert", None), Before::Was(Written::RefusedAsView));
+    assert_eq!(was("delete", None), Before::Was(Written::RefusedAsView));
+    assert_eq!(was("update", Some("a")), Before::Was(Written::Compiled));
     // It is unknown as a trigger, whatever write it is for.
     assert!(
         found.found.iter().any(|item| item.what == "trigger"
@@ -1906,7 +1916,10 @@ fn the_verdict_of_a_plan_keys_the_findings_from_before_it_once() {
     // Only the findings are named: nothing here is a failed write, so what was
     // asked is not (round 8: a healthy plan renaming many columns paid for it).
     let parts: usize = before.found.iter().map(|item| item.about.len()).sum();
-    assert!(parts > 0 && !before.asked.is_empty(), "{before:?}");
+    assert!(
+        parts > 0 && before.relations != Default::default(),
+        "{before:?}"
+    );
     let named = || super::RENAMED_PARTS.with(std::cell::Cell::get);
     let start = named();
     let compared = compare(c, &before, &ChangeSet::default()).expect("compared");
@@ -2995,21 +3008,13 @@ fn the_writes_of_a_view_that_does_not_resolve_are_unknown_and_not_new_once_it_do
                  DROP TABLE src";
     let mut db = file(setup);
     let found = resolution(db.connection()).expect("asked");
-    assert!(
-        found
-            .found
-            .iter()
-            .any(|item| item.what == "write" && item.detail == Detail::Unknown),
+    assert_eq!(
+        answer_of(&found, "bv", "insert", None),
+        Before::Was(Written::RelationUnreadable),
         "{found:?}"
     );
     // Negative: no write of it is a failure (no question could be put).
-    assert!(
-        found
-            .found
-            .iter()
-            .all(|item| item.what != "write" || item.detail == Detail::Unknown),
-        "{found:?}"
-    );
+    assert!(found.relations.failures().next().is_none(), "{found:?}");
     // Mended and nothing else: what is broken is the trigger, which could not be
     // asked, and its line stands for the write of its kind.
     let (new, not_compared) = asked(setup, "CREATE TABLE src(x, y)");
@@ -3203,7 +3208,7 @@ fn the_writes_make_no_refusal_of_their_own_for_any_kind_of_key() {
         let mut db = file(&format!("PRAGMA foreign_keys = ON; {setup}"));
         let found = resolution(db.connection()).expect("asked");
         assert!(
-            found.found.iter().all(|item| item.what != "write"),
+            found.relations.failures().next().is_none(),
             "{setup}: {:?}",
             found.failing()
         );
@@ -3217,10 +3222,9 @@ fn the_writes_make_no_refusal_of_their_own_for_any_kind_of_key() {
     let found = resolution(db.connection()).expect("asked");
     assert!(
         found
-            .found
-            .iter()
-            .filter(|item| item.what == "write")
-            .all(|item| item.name == "c"),
+            .relations
+            .failures()
+            .all(|failure| failure.table == "c"),
         "{found:?}"
     );
     // Negative: with a broken child trigger the delete is told on the generated-key
@@ -4282,11 +4286,9 @@ fn a_relation_whose_columns_cannot_be_read_is_recorded_unknown_by_its_name() {
     ))
     .expect("a relation of a module that is not there");
     let found = resolution(c).expect("asked");
-    assert!(
-        found
-            .found
-            .iter()
-            .any(|item| item.name == "vx" && item.detail == Detail::Unknown),
+    assert_eq!(
+        answer_of(&found, "vx", "insert", None),
+        Before::Was(Written::RelationUnreadable),
         "{found:?}"
     );
 }
@@ -4318,24 +4320,27 @@ fn a_read_only_virtual_table_refuses_by_its_kind_and_a_trigger_that_writes_it_fa
     );
 }
 
-/// Round 8 D1: what was asked is named after the plan only for a write that
-/// fails and has no answer from before, and then once for the verdict. A healthy
-/// plan, whatever it renames, names none of it (measured: 500 tables of 30
-/// columns with 1,000 renamed columns took 135 ms in debug for nothing).
+/// Round 8 D1, as #3379 keeps it: a write is looked up as it was before the plan
+/// only if it fails after it, and then **backwards** through the renames, for that
+/// write alone. A healthy plan, whatever it renames, looks up nothing and names
+/// nothing forward (measured: 500 tables of 30 columns with 1,000 renamed columns
+/// took 135 ms in debug for nothing, and 64 ms for one broken table, which named
+/// 17,000 parts).
 #[test]
 fn what_was_asked_is_named_after_a_plan_only_for_a_write_that_needs_it() {
     let mut db = file("CREATE TABLE t(a, b); CREATE TABLE audit(id)");
     let c = db.connection();
     let before = resolution(c).expect("before");
-    assert!(before.found.is_empty() && !before.asked.is_empty());
+    assert!(before.found.is_empty() && before.relations != Default::default());
     let named = || super::RENAMED_PARTS.with(std::cell::Cell::get);
+    let answered = || super::answer::ANSWERED.with(std::cell::Cell::get);
     let mut renamed = Renamed::default();
     for i in 0..50 {
         renamed
             .columns
             .push(("t".into(), format!("z{i}"), format!("y{i}")));
     }
-    let start = named();
+    let (start, looked) = (named(), answered());
     assert!(
         resolution(c)
             .expect("same")
@@ -4343,14 +4348,24 @@ fn what_was_asked_is_named_after_a_plan_only_for_a_write_that_needs_it() {
             .is_empty()
     );
     assert_eq!(named() - start, 0, "a healthy plan names nothing it asked");
+    assert_eq!(answered() - looked, 0, "and looks nothing up");
     // Negative: a trigger the plan breaks needs the baseline of its write.
     c.execute_batch("CREATE TRIGGER g AFTER UPDATE ON t BEGIN INSERT INTO gone VALUES (1); END")
         .expect("plan");
     let after = resolution(c).expect("after");
-    let start = named();
+    let (start, looked) = (named(), answered());
     let new = after.new_since(&before, &renamed);
     assert!(new.iter().any(|line| line.contains("`g`")), "{new:?}");
-    assert_eq!(named() - start, before.asked.len(), "once, and all of it");
+    // The expectation of this count changed with the form (it was the whole of
+    // what was asked, once): now only the writes that fail are looked up, each
+    // once, and nothing is mapped forward.
+    assert_eq!(named() - start, 0, "nothing is mapped forward");
+    assert_eq!(answered() - looked, after.relations.failures().count());
+    assert_eq!(
+        answered() - looked,
+        5,
+        "the update of a, b and the three rowid names"
+    );
 }
 
 /// Round 8 C: columns of one table share a line only when the engine gave the
