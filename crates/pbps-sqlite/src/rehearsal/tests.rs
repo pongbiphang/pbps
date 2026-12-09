@@ -5379,3 +5379,50 @@ fn a_healthy_plan_looks_nothing_up_however_many_renames_it_has() {
     assert_eq!(after.new_since(&before, &renamed).len(), 1);
     assert_eq!((named() - start, answered() - looked), (0, 33));
 }
+
+/// A plan that **edits** a view's trigger so that it no longer serves a name says
+/// nothing of that name, as one that drops the trigger does (the maintainer's
+/// cell M5): the edit is the user's declaration. Measured on the engine: with
+/// `INSTEAD OF UPDATE OF a, b` cut to `OF a`, the update of `b` compiled before
+/// and is refused as the view's own after, which is no failure, and `origin/master`
+/// says nothing of it either.
+#[test]
+fn a_view_trigger_the_plan_edits_so_it_no_longer_serves_a_write_leaves_that_write_silent() {
+    let setup = "CREATE TABLE t(a, b); CREATE VIEW v AS SELECT a, b FROM t; \
+                 CREATE TRIGGER g INSTEAD OF UPDATE OF a, b ON v BEGIN UPDATE t SET a = 1; END";
+    let edit = "DROP TRIGGER g; \
+                CREATE TRIGGER g INSTEAD OF UPDATE OF a ON v BEGIN UPDATE t SET a = 1; END";
+    let mut db = file(setup);
+    let c = db.connection();
+    let before = resolution(c).expect("before");
+    c.execute_batch(edit).expect("plan");
+    let after = resolution(c).expect("after");
+    let was = |r: &Resolution, name| answer_of(r, "v", "update", Some(name));
+    assert_eq!(was(&before, "b"), Before::Was(Written::Compiled));
+    assert_eq!(was(&after, "b"), Before::Was(Written::RefusedAsView));
+    // The name it still serves is untouched.
+    assert_eq!(was(&after, "a"), Before::Was(Written::Compiled));
+    let none = Renamed::default();
+    for only in [false, true] {
+        assert_eq!(
+            told(setup, &[], edit, &none, only),
+            (vec![], vec![]),
+            "{only}"
+        );
+    }
+    // Negative: the edited trigger still serves `a`, and a broken body there is
+    // the plan's, on a connection that isolates and on one that does not.
+    let broken = "DROP TRIGGER g; CREATE TRIGGER g INSTEAD OF UPDATE OF a ON v BEGIN INSERT INTO gone VALUES (1); END";
+    let (new, notes) = told(setup, &[], broken, &none, false);
+    assert!(notes.is_empty(), "{notes:?}");
+    assert!(
+        new.len() == 1 && new[0].starts_with("the trigger `g` on `v`"),
+        "{new:?}"
+    );
+    let (new, notes) = told(setup, &[], broken, &none, true);
+    assert!(notes.is_empty(), "{notes:?}");
+    assert!(
+        new.len() == 1 && new[0].starts_with("an update of `v` (setting `a`)"),
+        "{new:?}"
+    );
+}

@@ -121,9 +121,10 @@ pub(super) fn verdict(before: &Before, after: &Written) -> Told {
         },
         // A write that compiles says nothing, a mended failure included.
         Written::Compiled => Told::Silent,
-        // A view that cannot be written is no failure, **and a plan that drops the
-        // only trigger that served a write is declared**: the drop is what the
-        // user asked for, so a write that worked and is now refused is silent.
+        // A view that cannot be written is no failure, **and a plan that drops a
+        // trigger, or changes it so that it no longer serves the write, is
+        // declared**: the drop or the edit is what the user asked for, so a write
+        // that worked and is now refused as the view's own is silent.
         Written::RefusedAsView => Told::Silent,
         Written::RefusedUnwritable => Told::Silent,
         // The relation's own finding says it (a view that cannot be selected from).
@@ -179,6 +180,8 @@ pub(super) struct Relation {
     /// `false`: its columns could not be read, and none of its writes was asked.
     readable: bool,
     /// The names an update was asked of, folded. A name not here was not asked.
+    /// It is a membership test and has no order: the order a line lists names in
+    /// is that of `answers`.
     names: BTreeSet<String>,
     /// Every write that did not simply compile, **in the order it was asked**:
     /// the order is the one a line lists its names in.
