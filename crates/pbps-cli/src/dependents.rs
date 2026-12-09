@@ -4544,7 +4544,32 @@ fn weave(
     );
     assert_eq!(actual, old, "relocated weave refusal/count");
     if actual.is_ok() {
-        split_oracle::same_plan(cs, &expected, dialect);
+        // The frozen weave predates the `rebuilt` seal (DEC-2563.13), which
+        // only marks how a step is validated: its SQL is the same as `rows`.
+        // So the seal is compared away here, and pinned instead to the steps
+        // it may sit on: a check added after the routine it calls.
+        // A plan woven again carries the seal into both sides.
+        let unsealed = |plan: &ChangeSet| {
+            let mut plan = plan.clone();
+            for p in &mut plan.changes {
+                if p.strategy.revalidate == pbps_model::Revalidate::Rebuilt {
+                    assert!(
+                        matches!(
+                            p.change,
+                            Change::Constraint(ConstraintChange::AddCheck { .. })
+                        ),
+                        "{p:?}"
+                    );
+                    p.strategy.revalidate = pbps_model::Revalidate::Rows;
+                }
+            }
+            plan
+        };
+        split_oracle::same_plan(
+            &unsealed(cs.changes()),
+            &unsealed(expected.changes()),
+            dialect,
+        );
     }
     actual
 }
