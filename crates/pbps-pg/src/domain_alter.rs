@@ -25,6 +25,20 @@ pub struct Tightened {
     pub unscanned: Vec<TypeRef>,
 }
 
+impl Tightened {
+    /// Per domain, not per step: a domain one of whose steps scans is not
+    /// also said to validate no row, as when two of its checks call
+    /// different rebuilt routines and only one skips (#3383 review).
+    fn settled(mut self) -> Self {
+        let scans = &self.scans;
+        self.unscanned
+            .retain(|domain| !scans.iter().any(|(scanned, _)| scanned == domain));
+        self.unscanned.sort();
+        self.unscanned.dedup();
+        self
+    }
+}
+
 /// The domain, its descendants, and every array or composite that holds one;
 /// then the columns of tables that use either. `direct` marks the domains.
 const STANDING: &str = "WITH RECURSIVE reach(oid, direct) AS (
@@ -125,7 +139,7 @@ pub async fn census(
             out.unscanned.push(live.clone());
         }
     }
-    Ok(out)
+    Ok(out.settled())
 }
 
 /// The domains, by uid, that an array or a composite holds as a column of a
@@ -202,4 +216,23 @@ pub async fn not_valid(conn: &mut Conn) -> Result<Vec<NotValid>, DbError> {
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_domain_one_step_scans_is_not_also_said_to_validate_no_row() {
+        let label = TypeRef::new("app", "label").unwrap();
+        let other = TypeRef::new("app", "other").unwrap();
+        let settled = Tightened {
+            scans: vec![(label.clone(), vec!["app.t".to_owned()])],
+            unscanned: vec![label.clone(), other.clone(), other.clone()],
+        }
+        .settled();
+        assert_eq!(settled.scans.len(), 1);
+        // Negative: a domain no step scans is still listed, once.
+        assert_eq!(settled.unscanned, vec![other]);
+    }
 }

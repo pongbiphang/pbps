@@ -106,17 +106,22 @@ fn rebuilt_routines(changes: &ChangeSet) -> BTreeSet<ModuleId> {
             Some(id)
         })
         .collect();
+    // Collected once, so that a plan altering many routines does not scan
+    // itself once per routine (#3383 review).
+    let altered: BTreeSet<&ModuleId> = changes
+        .changes
+        .iter()
+        .filter_map(|p| {
+            let Change::Module(ModuleChange::AlterModule { id, .. }) = &p.change else {
+                return None;
+            };
+            Some(id)
+        })
+        .collect();
     let routine = |kind: ModuleKind| matches!(kind, ModuleKind::Function | ModuleKind::Procedure);
     dropped_modules(changes)
         .into_iter()
-        .filter(|(id, kind)| {
-            routine(*kind)
-                && (created.contains(id)
-                    || changes.changes.iter().any(|p| {
-                        matches!(&p.change,
-                            Change::Module(ModuleChange::AlterModule { id: altered, .. }) if altered == id)
-                    }))
-        })
+        .filter(|(id, kind)| routine(*kind) && (created.contains(id) || altered.contains(id)))
         .map(|(id, _)| id)
         .collect()
 }
