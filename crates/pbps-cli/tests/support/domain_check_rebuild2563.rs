@@ -615,6 +615,76 @@ fn a_second_skipped_rebuild_does_not_count_a_grandfathered_row() {
     assert_eq!(validated(c, "v_ok"), 1);
 }
 
+/// The skip removed, the rule relaxed and the check edited in one plan
+/// (#3383 review): the differ's own `ADD` of the edited check is judged by
+/// the new routine, so it is not counted beforehand against the installed
+/// one, which the grandfathered row fails.
+#[test]
+#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB"]
+fn an_edited_check_over_a_relaxed_routine_is_not_counted_by_the_old_one() {
+    let own = OwnDatabase::new(&server(), "edit-relaxed");
+    let c = own.connection();
+    on_server(
+        c,
+        "CREATE SCHEMA app; \
+         CREATE FUNCTION app.ok(t text) RETURNS boolean LANGUAGE sql IMMUTABLE \
+           SET search_path = pg_catalog AS $$ SELECT length(t) > 0 $$; \
+         CREATE TABLE app.t (id integer PRIMARY KEY, v text CONSTRAINT v_ok CHECK (app.ok(v))); \
+         INSERT INTO app.t VALUES (1, 'abc')",
+    );
+    let d = Demo::new("edit-relaxed");
+    succeeds(d.run(&["pull", "--db", c]));
+    d.commit();
+    succeeds(d.run(&["baseline", "--db", c, "--reason", "adopt"]));
+    let function = d.dir.join("schema/app.ok%28text%29.function.yml");
+    let text = std::fs::read_to_string(&function).unwrap();
+    std::fs::write(
+        &function,
+        text.replacen(
+            "\ndefinition:",
+            "\nrevalidate:\n  skip: grandfathered\ndefinition:",
+            1,
+        )
+        .replace("length(t) > 0", "length(t) > 3"),
+    )
+    .unwrap();
+    let (plan, _) = connected_plan(&d, c);
+    succeeds(approved_apply(&d, c, &plan, &["--allow", "constraint"]));
+    let table = d.dir.join("schema/app.t.yml");
+    let declared = std::fs::read_to_string(&table).unwrap();
+    let edited = declared.replace("app.ok(v)", "app.ok(v) AND id > 0");
+    assert_ne!(edited, declared, "{declared}");
+    let text = std::fs::read_to_string(&function).unwrap();
+    std::fs::write(
+        &function,
+        text.replace("\nrevalidate:\n  skip: grandfathered", "")
+            .replace("length(t) > 3", "length(t) > 0"),
+    )
+    .unwrap();
+    std::fs::write(&table, &edited).unwrap();
+    let (plan, script) = connected_plan(&d, c);
+    let applied = approved_apply(&d, c, &plan, &["--allow", "constraint"]);
+    assert!(applied.status.success(), "{}\n{script}", stderr(&applied));
+    assert_eq!(validated(c, "v_ok"), 1);
+    // Negative: a row the new rule rejects still fails at the `ADD`, inside
+    // the transaction, and nothing changes.
+    on_server(
+        c,
+        "ALTER TABLE app.t DROP CONSTRAINT v_ok; INSERT INTO app.t VALUES (2, '')",
+    );
+    on_server(
+        c,
+        "ALTER TABLE app.t ADD CONSTRAINT v_ok CHECK (app.ok(v) AND id > 0) NOT VALID",
+    );
+    let text = std::fs::read_to_string(&function).unwrap();
+    std::fs::write(&function, text.replace("length(t) > 0", "length(t) > 1")).unwrap();
+    std::fs::write(&table, &declared).unwrap();
+    let (plan, script) = connected_plan(&d, c);
+    let applied = approved_apply(&d, c, &plan, &["--allow", "constraint"]);
+    assert!(!applied.status.success(), "{script}");
+    assert_eq!(validated(c, "v_ok"), 0);
+}
+
 /// A check over two rebuilt routines where one calls the other, so the outer
 /// one's drop and create enclose the inner one's (#3383 review). The check is
 /// already put back after both creates when the inner routine is woven, yet

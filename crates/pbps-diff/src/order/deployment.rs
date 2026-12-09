@@ -1411,6 +1411,7 @@ pub fn weave(
     crate::order::normalize(cs);
     // Definitions only: no step moves, appears or changes its identity.
     chain_domain_put_backs(&mut cs.payload.changes);
+    weave.seal_rebuilt(&mut cs.payload.changes)?;
     Ok(added)
 }
 
@@ -1562,6 +1563,56 @@ impl Weave<'_> {
     /// obligation happened to weave it (#3383 review). Only a check judges
     /// rows; an index or a default put back the same way has nothing to
     /// revalidate.
+    /// Seals every table check added after a routine it calls is rebuilt
+    /// as `Rebuilt`, whoever placed it: the weave's own restoration, or the
+    /// differ's step for an edited check, moved or already in place. Each is
+    /// validated by the new routine, and a count before apply would run the
+    /// old one (#3383 review). A `skip` is never widened to such a step: an
+    /// edited predicate is a new judgement, validated in full.
+    fn seal_rebuilt(&self, changes: &mut [PlannedChange]) -> Result<(), String> {
+        let view = Projection::of(
+            &self.sources,
+            changes,
+            self.declared,
+            self.found.dependents(),
+            &self.parents,
+        )?;
+        let parts = projected_parts(changes);
+        let mut sealed = Vec::new();
+        for root in &self.rebuilt_routines {
+            let Some(rebuilt_at) = changes.iter().rposition(|p| {
+                matches!(&p.change,
+                    Change::Module(ModuleChange::AlterModule { id, .. }
+                        | ModuleChange::CreateModule { id, .. }) if id == root)
+            }) else {
+                continue;
+            };
+            for d in self.found.get(root).into_iter().flatten() {
+                if !matches!(
+                    d.holds,
+                    Holds::TablePart {
+                        part: Part::Check(_),
+                        ..
+                    }
+                ) {
+                    continue;
+                }
+                if let Some(j) = find(&view, &parts, &d.holds, &self.partitions, RESTORES)
+                    .filter(|j| *j > rebuilt_at)
+                {
+                    sealed.push(j);
+                }
+            }
+        }
+        for j in sealed {
+            let revalidate = &mut changes[j].strategy.revalidate;
+            if revalidate.is_rows() {
+                *revalidate = pbps_model::Revalidate::Rebuilt;
+            }
+        }
+        Ok(())
+    }
+
     fn put_back(&self, added: &mut PlannedChange, catalog: &Holds, declared: &Holds) {
         let check = matches!(
             declared,

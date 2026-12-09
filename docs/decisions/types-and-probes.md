@@ -6556,7 +6556,9 @@ unjudged. Nor does a check over a routine an earlier step rebuilds: the count
 would run the routine still installed, and a row an earlier skip left can fail
 that one and pass the new. Its rows are judged when the check is added. The
 planner seals such a check as `strategy.revalidate: rebuilt`, from the
-dependency evidence it has; matching routine names in the check's text was
+dependency evidence it has, whether the weave puts it back or the differ adds
+it edited; a `skip` never reaches the differ's step, whose edited predicate is
+a new judgement; matching routine names in the check's text was
 rejected, since a quoted name or a string literal fools it either way.
 The reason is required and non-empty; the key is refused on a view or a
 trigger; `fmt` writes it back. It is an annotation, held beside the module and
