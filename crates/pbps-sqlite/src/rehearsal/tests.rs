@@ -13,7 +13,7 @@ use pbps_db::{Conn, DbError, Driver};
 use pbps_dialect::Statement;
 use pbps_model::{ChangeSet, CheckConstraint, IdsFile, Schema};
 
-use super::answer::{Before, Written};
+use super::answer::{Before, KindWas, Told, Written, verdict};
 use super::{
     About, Compared, Detail, Renamed, Resolution, SCRATCH_LIMIT, Unresolved, compare, explain_copy,
     resolution, scratch, scratch_within,
@@ -4707,4 +4707,675 @@ fn on_a_connection_that_may_not_write_a_new_column_routed_into_an_old_break_is_r
         "{new:?}"
     );
     assert!(asked_read_only(BROKEN_NO_LIST, "ALTER TABLE t ADD COLUMN b").is_empty());
+}
+
+// ---- #3379: one answer for a write (DEC-3379.1) ----
+
+const RECORD: &str = include_str!("../../../../docs/decisions/modules.md");
+
+/// Every answer a write can make, in the order of the table's columns. A new
+/// variant of `Written` is a compile error in `written_label`; adding it here too
+/// is what makes the table cover it.
+fn all_written() -> [Written; 5] {
+    [
+        Written::Failed("the engine's words".to_owned()),
+        Written::Compiled,
+        Written::RefusedAsView,
+        Written::RefusedUnwritable,
+        Written::RelationUnreadable,
+    ]
+}
+
+fn written_label(written: &Written) -> &'static str {
+    match written {
+        Written::Compiled => "Compiled",
+        Written::Failed(_) => "Failed",
+        Written::RefusedAsView => "RefusedAsView",
+        Written::RefusedUnwritable => "RefusedUnwritable",
+        Written::RelationUnreadable => "RelationUnreadable",
+    }
+}
+
+/// The rows of the table: every answer before. Each row is named by an
+/// exhaustive match, so a new variant of `Before` does not compile until it is.
+fn row_label(before: &Before) -> &'static str {
+    match before {
+        Before::Was(Written::Compiled) => "Was(Compiled)",
+        Before::Was(Written::Failed(_)) => "Was(Failed)",
+        Before::Was(Written::RefusedAsView) => "Was(RefusedAsView)",
+        Before::Was(Written::RefusedUnwritable) => "Was(RefusedUnwritable)",
+        Before::Was(Written::RelationUnreadable) => "Was(RelationUnreadable)",
+        Before::NameNotAsked(KindWas::AllWorked) => "NameNotAsked(AllWorked)",
+        Before::NameNotAsked(KindWas::SomeFailed) => "NameNotAsked(SomeFailed)",
+        Before::NoSuchRelation => "NoSuchRelation",
+    }
+}
+
+fn all_before() -> Vec<Before> {
+    let was = all_written().into_iter().map(Before::Was);
+    let names = [KindWas::AllWorked, KindWas::SomeFailed].map(Before::NameNotAsked);
+    was.chain(names).chain([Before::NoSuchRelation]).collect()
+}
+
+fn letter(told: Told) -> &'static str {
+    match told {
+        Told::Old => "O",
+        Told::ThePlans => "P",
+        Told::NotCompared => "N",
+        Told::Silent => "S",
+    }
+}
+
+/// Where the cells of `grid` (the block after the marker in the decision record)
+/// differ from `verdict`, one line each. Nothing here repeats the `match`: the
+/// table is the record's, the rows and columns are named by the labels above.
+fn grid_disagreements(record: &str) -> Vec<String> {
+    assert_eq!(
+        record.matches("<!-- verdict-grid -->").count(),
+        1,
+        "one marker"
+    );
+    let after = record
+        .split("<!-- verdict-grid -->")
+        .nth(1)
+        .expect("a marker");
+    let block = after.split("```text\n").nth(1).expect("a block");
+    let block = block.split("```").next().expect("its end");
+    let mut lines = block.lines().filter(|line| !line.trim().is_empty());
+    let header: Vec<&str> = lines.next().expect("a header").split_whitespace().collect();
+    let mut found = Vec::new();
+    let after = all_written();
+    let columns: Vec<&str> = after.iter().map(written_label).collect();
+    if header[1..] != columns[..] {
+        found.push(format!("columns {:?} are not {columns:?}", &header[1..]));
+    }
+    let before = all_before();
+    let rows: Vec<Vec<&str>> = lines
+        .map(|line| line.split_whitespace().collect())
+        .collect();
+    let labels: Vec<&str> = before.iter().map(row_label).collect();
+    let read: Vec<&str> = rows.iter().map(|row| row[0]).collect();
+    if read != labels {
+        found.push(format!("rows {read:?} are not {labels:?}"));
+        return found;
+    }
+    for (was, row) in before.iter().zip(&rows) {
+        for (now, cell) in after.iter().zip(&row[1..]) {
+            let told = letter(verdict(was, now));
+            if told != *cell {
+                let (r, c) = (row_label(was), written_label(now));
+                found.push(format!(
+                    "{r} x {c}: the record says {cell}, the code {told}"
+                ));
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn the_verdict_is_the_table_of_the_decision_record() {
+    let wrong = grid_disagreements(RECORD);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn a_table_that_differs_from_the_verdict_is_found() {
+    // Negative: one cell changed, a row dropped and a column renamed are each
+    // found, so the product test cannot pass on a table that has drifted.
+    let edit = |start: &str, from: &str, to: &str| {
+        let line = RECORD
+            .lines()
+            .find(|line| line.starts_with(start))
+            .expect(start);
+        RECORD.replacen(line, &line.replacen(from, to, 1), 1)
+    };
+    let cell = grid_disagreements(&edit("Was(Failed)", "O", "P"));
+    assert_eq!(cell.len(), 1, "{cell:?}");
+    assert!(
+        !grid_disagreements(&edit("NoSuchRelation", "NoSuchRelation", "NoSuchRelationX"))
+            .is_empty()
+    );
+    assert!(!grid_disagreements(&edit("before/after", "Failed", "Broken")).is_empty());
+}
+
+/// The answer a database gives for one write, as it was before a plan.
+fn state(
+    setup: &str,
+    unread: &[&str],
+    table: &str,
+    kind: &'static str,
+    name: Option<&str>,
+) -> Before {
+    let mut db = file(setup);
+    unread_heads(&mut db, unread);
+    answer_of(
+        &resolution(db.connection()).expect("asked"),
+        table,
+        kind,
+        name,
+    )
+}
+
+/// A text the engine loads and the reader does not: `IF NOT EXISTS`, which the
+/// engine never stores itself.
+fn unread_heads(db: &mut Fresh, names: &[&str]) {
+    for name in names {
+        db.connection()
+            .execute_batch(&format!(
+                "PRAGMA writable_schema = ON; \
+                 UPDATE sqlite_schema SET sql = replace(sql, 'TRIGGER {name}', \
+                 'TRIGGER IF NOT EXISTS {name}') WHERE name = '{name}'; \
+                 PRAGMA writable_schema = RESET"
+            ))
+            .expect("rewritten");
+    }
+    if !names.is_empty() {
+        db.reopen();
+    }
+}
+
+const BROKEN_BODY: &str = "BEGIN INSERT INTO gone VALUES (1); END";
+
+fn failed_words(before: &Before) -> Option<&str> {
+    match before {
+        Before::Was(Written::Failed(words)) => Some(words),
+        Before::Was(
+            Written::Compiled
+            | Written::RefusedAsView
+            | Written::RefusedUnwritable
+            | Written::RelationUnreadable,
+        )
+        | Before::NameNotAsked(_)
+        | Before::NoSuchRelation => None,
+    }
+}
+
+#[test]
+fn a_write_that_compiled_is_answered_compiled() {
+    let setup = "CREATE TABLE t(a)";
+    for (kind, name) in [
+        ("insert", None),
+        ("delete", None),
+        ("update", Some("a")),
+        ("update", Some("ROWID")),
+    ] {
+        assert_eq!(
+            state(setup, &[], "t", kind, name),
+            Before::Was(Written::Compiled),
+            "{kind} {name:?}"
+        );
+    }
+    // Negative: what was never asked is not "compiled".
+    assert_eq!(
+        state(setup, &[], "t", "update", Some("zz")),
+        Before::NameNotAsked(KindWas::AllWorked)
+    );
+    assert_eq!(
+        state(setup, &[], "u", "insert", None),
+        Before::NoSuchRelation
+    );
+}
+
+#[test]
+fn a_write_that_failed_is_answered_with_the_engines_words() {
+    let setup = format!("CREATE TABLE t(a); CREATE TRIGGER g AFTER UPDATE ON t {BROKEN_BODY}");
+    let was = state(&setup, &[], "t", "update", Some("a"));
+    assert!(
+        failed_words(&was).is_some_and(|words| words.contains("main.gone")),
+        "{was:?}"
+    );
+    // Negative: the kinds that do not fire it compiled.
+    assert_eq!(
+        state(&setup, &[], "t", "insert", None),
+        Before::Was(Written::Compiled)
+    );
+}
+
+#[test]
+fn a_view_write_no_trigger_serves_is_answered_refused_as_a_view() {
+    let setup = "CREATE TABLE t(a); CREATE VIEW v AS SELECT a FROM t; \
+                 CREATE TRIGGER g INSTEAD OF DELETE ON v BEGIN DELETE FROM t; END";
+    assert_eq!(
+        state(setup, &[], "v", "insert", None),
+        Before::Was(Written::RefusedAsView)
+    );
+    assert_eq!(
+        state(setup, &[], "v", "update", Some("a")),
+        Before::Was(Written::RefusedAsView)
+    );
+    // Negative: the write a trigger serves is not refused.
+    assert_eq!(
+        state(setup, &[], "v", "delete", None),
+        Before::Was(Written::Compiled)
+    );
+}
+
+/// The two measurements DEC-3379.1 gives for collapsing the unread head: it
+/// leaves a write that no trigger serves refused as the view's own, and a trigger
+/// that serves a write does not refuse it, read or not.
+#[test]
+fn an_unread_head_changes_neither_the_refusal_nor_the_failure() {
+    let beside = "CREATE TABLE t(a); CREATE VIEW v AS SELECT a FROM t; \
+                  CREATE TRIGGER dg INSTEAD OF UPDATE OF b ON v BEGIN DELETE FROM t; END";
+    assert_eq!(
+        state(beside, &["dg"], "v", "update", Some("a")),
+        Before::Was(Written::RefusedAsView)
+    );
+    // Negative: an unread trigger with no list serves every update, and its
+    // broken body shows as a failure of the update of every name.
+    let serving = format!(
+        "CREATE TABLE t(a); CREATE VIEW v AS SELECT a FROM t; \
+         CREATE TRIGGER dg INSTEAD OF UPDATE ON v {BROKEN_BODY}"
+    );
+    let was = state(&serving, &["dg"], "v", "update", Some("a"));
+    assert!(failed_words(&was).is_some(), "{was:?}");
+}
+
+#[test]
+fn a_write_to_an_unwritable_module_is_answered_refused_as_unwritable() {
+    let setup = "CREATE VIRTUAL TABLE ft USING fts5(body); CREATE VIRTUAL TABLE x USING fts5vocab(ft, 'row')";
+    assert_eq!(
+        state(setup, &[], "x", "insert", None),
+        Before::Was(Written::RefusedUnwritable)
+    );
+    // Negative: the table the module is over takes its writes.
+    assert_eq!(
+        state(setup, &[], "ft", "insert", None),
+        Before::Was(Written::Compiled)
+    );
+}
+
+#[test]
+fn the_writes_of_a_relation_that_cannot_be_read_are_answered_unreadable() {
+    let setup = "CREATE TABLE t(a); CREATE VIEW v AS SELECT * FROM missing";
+    for (kind, name) in [("insert", None), ("update", Some("anything"))] {
+        assert_eq!(
+            state(setup, &[], "v", kind, name),
+            Before::Was(Written::RelationUnreadable)
+        );
+    }
+    // Negative: its neighbour is read.
+    assert_eq!(
+        state(setup, &[], "t", "insert", None),
+        Before::Was(Written::Compiled)
+    );
+}
+
+#[test]
+fn a_name_that_was_not_asked_carries_what_its_kind_did() {
+    let worked = "CREATE TABLE t(a); CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO gone VALUES (1); END";
+    assert_eq!(
+        state(worked, &[], "t", "update", Some("b")),
+        Before::NameNotAsked(KindWas::AllWorked)
+    );
+    let failed = format!("CREATE TABLE t(a); CREATE TRIGGER g AFTER UPDATE ON t {BROKEN_BODY}");
+    assert_eq!(
+        state(&failed, &[], "t", "update", Some("b")),
+        Before::NameNotAsked(KindWas::SomeFailed)
+    );
+    // Negative: another kind's failure is not this kind's.
+    assert_eq!(
+        state(&failed, &[], "t", "insert", None),
+        Before::Was(Written::Compiled)
+    );
+}
+
+/// A generated column cannot be set, so it was not asked, and a plan that makes it
+/// ordinary adds a name like any other (the maintainer's decision, DEC-3379.1).
+#[test]
+fn a_generated_column_was_not_asked_and_reads_as_a_new_name() {
+    let setup = "CREATE TABLE t(a, g AS (a + 1))";
+    assert_eq!(
+        state(setup, &[], "t", "update", Some("g")),
+        Before::NameNotAsked(KindWas::AllWorked)
+    );
+    // Negative: the column beside it was asked.
+    assert_eq!(
+        state(setup, &[], "t", "update", Some("a")),
+        Before::Was(Written::Compiled)
+    );
+}
+
+#[test]
+fn a_relation_the_plan_renames_is_looked_up_under_its_old_name_and_one_it_takes_over_is_new() {
+    let mut db = file("CREATE TABLE t(a, b)");
+    let before = resolution(db.connection()).expect("asked");
+    let renamed = Renamed {
+        tables: vec![("t".into(), "u".into())],
+        columns: vec![("u".into(), "a".into(), "c".into())],
+    };
+    let was = |table, name| {
+        before
+            .relations
+            .answer(&renamed, table, "update", Some(name))
+    };
+    assert_eq!(was("u", "c"), Before::Was(Written::Compiled), "u.c was t.a");
+    assert_eq!(was("u", "b"), Before::Was(Written::Compiled));
+    // The name `t` was renamed away: a table of that name now is the plan's, and
+    // so is a column `a` of `u`, which was renamed away to `c`.
+    assert_eq!(was("t", "a"), Before::NoSuchRelation, "{renamed:?}");
+    assert_eq!(was("u", "a"), Before::NameNotAsked(KindWas::AllWorked));
+    // Negative: without the plan's renames the names are themselves.
+    let none = Renamed::default();
+    assert_eq!(
+        before.relations.answer(&none, "t", "update", Some("a")),
+        Before::Was(Written::Compiled)
+    );
+    assert_eq!(
+        before.relations.answer(&none, "u", "update", Some("a")),
+        Before::NoSuchRelation
+    );
+}
+
+/// What `plan` tells of a plan, on a connection that may write or one that may not
+/// (the rebuild's transaction), as the notes and the refusals.
+fn told(
+    setup: &str,
+    unread: &[&str],
+    plan: &str,
+    renamed: &Renamed,
+    read_only: bool,
+) -> (Vec<String>, Vec<String>) {
+    let mut db = file(setup);
+    unread_heads(&mut db, unread);
+    let c = db.connection();
+    let set = |only: bool| {
+        let pragma = if only { "ON" } else { "OFF" };
+        c.execute_batch(&format!("PRAGMA query_only = {pragma}"))
+            .expect("pragma");
+    };
+    set(read_only);
+    let before = resolution(c).expect("before");
+    set(false);
+    c.execute_batch(plan)
+        .unwrap_or_else(|e| panic!("{plan}: {e}"));
+    set(read_only);
+    let after = resolution(c).expect("after");
+    (
+        after.new_since(&before, renamed),
+        after.not_compared(&before, renamed),
+    )
+}
+
+const UNREAD_VIEW: &str = "CREATE TABLE t(a); CREATE VIEW v AS SELECT * FROM t; \
+    CREATE TRIGGER dg INSTEAD OF DELETE ON v BEGIN DELETE FROM t; END";
+
+/// The decided cell (M1): a write refused as the view's own before the plan, whose
+/// view had a trigger the reader cannot parse, and that fails after it, is the
+/// plan's on every connection. It was a note inside a rebuild's transaction.
+#[test]
+fn a_view_write_refused_beside_an_unread_head_is_the_plans_when_it_fails_after() {
+    let plan = format!("CREATE TRIGGER g INSTEAD OF UPDATE ON v {BROKEN_BODY}");
+    let none = Renamed::default();
+    let (new, notes) = told(UNREAD_VIEW, &["dg"], &plan, &none, true);
+    assert!(notes.is_empty(), "{notes:?}");
+    assert_eq!(new.len(), 1, "{new:?}");
+    assert!(
+        new[0].starts_with("an update of `v` (setting `a`"),
+        "{new:?}"
+    );
+    assert!(
+        new[0].contains("after the plan, though it did not fail before it"),
+        "{new:?}"
+    );
+    // Where a trigger can be asked alone, the trigger's line stands for the write's.
+    let (new, notes) = told(UNREAD_VIEW, &["dg"], &plan, &none, false);
+    assert!(notes.is_empty(), "{notes:?}");
+    assert_eq!(new.len(), 1, "{new:?}");
+    assert!(
+        new[0].starts_with("the trigger `g` on `v` does not compile after the plan"),
+        "{new:?}"
+    );
+    // Negative: a healthy trigger breaks nothing, on either connection.
+    for only in [true, false] {
+        let healthy = "CREATE TRIGGER g INSTEAD OF UPDATE ON v BEGIN DELETE FROM t; END";
+        assert_eq!(
+            told(UNREAD_VIEW, &["dg"], healthy, &none, only),
+            (vec![], vec![]),
+            "{only}"
+        );
+    }
+}
+
+/// The round 10 case: an unread trigger head beside a broken insert trigger, and a
+/// plan that adds a column and an `INSTEAD OF UPDATE OF` trigger of it that inserts
+/// into the view. It is refused, on every connection, and the reason is that the
+/// update was refused as the view's own before the plan, so nothing could break it.
+#[test]
+fn the_round_10_case_is_refused_on_every_connection() {
+    let setup = "CREATE TABLE t(a); CREATE VIEW v AS SELECT * FROM t; \
+                 CREATE TRIGGER dg INSTEAD OF DELETE ON v BEGIN DELETE FROM t; END; \
+                 CREATE TRIGGER ig INSTEAD OF INSERT ON v BEGIN INSERT INTO gone VALUES (1); END";
+    let plan = "ALTER TABLE t ADD COLUMN b; CREATE TRIGGER n INSTEAD OF UPDATE OF b ON v \
+                BEGIN INSERT INTO v(a) VALUES (1); END";
+    let none = Renamed::default();
+    for only in [true, false] {
+        let (new, notes) = told(setup, &["dg"], plan, &none, only);
+        assert!(notes.is_empty(), "{only}: {notes:?}");
+        assert_eq!(new.len(), 1, "{only}: {new:?}");
+        assert!(
+            new[0].starts_with("an update of `v` (setting `b`)"),
+            "{only}: {new:?}"
+        );
+    }
+    // Negative: the column alone, with no trigger of it, breaks nothing.
+    let (new, notes) = told(setup, &["dg"], "ALTER TABLE t ADD COLUMN b", &none, false);
+    assert!(new.is_empty() && notes.is_empty(), "{new:?} {notes:?}");
+}
+
+/// The decided cell (M2): a table put in place of an unwritable module's table is
+/// the plan's own, and what fails on it is the plan's.
+#[test]
+fn a_table_that_replaces_an_unwritable_module_is_the_plans_own() {
+    let setup = "CREATE VIRTUAL TABLE ft USING fts5(body); CREATE VIRTUAL TABLE x USING fts5vocab(ft, 'row')";
+    let plan = format!(
+        "DROP TABLE x; CREATE TABLE x(term, doc, cnt); CREATE TRIGGER g AFTER INSERT ON x {BROKEN_BODY}"
+    );
+    let none = Renamed::default();
+    let (new, notes) = told(setup, &[], &plan, &none, false);
+    assert!(notes.is_empty(), "{notes:?}");
+    assert_eq!(new.len(), 1, "{new:?}");
+    assert!(
+        new[0].starts_with("the trigger `g` on `x` does not compile after the plan"),
+        "{new:?}"
+    );
+    let (new, _) = told(setup, &[], &plan, &none, true);
+    assert!(
+        new.iter()
+            .any(|line| line.starts_with("an insert into `x`")),
+        "{new:?}"
+    );
+    // Negative: a healthy table in its place breaks nothing.
+    let healthy = "DROP TABLE x; CREATE TABLE x(term, doc, cnt)";
+    assert_eq!(told(setup, &[], healthy, &none, false), (vec![], vec![]));
+}
+
+/// The decided cell (M4): a generated column the plan makes ordinary is a new name,
+/// a note beside a kind that failed and the plan's beside one that worked.
+#[test]
+fn a_generated_column_made_ordinary_is_a_new_name() {
+    let broken = format!("CREATE TRIGGER old AFTER UPDATE ON t {BROKEN_BODY}");
+    let remake = "ALTER TABLE t DROP COLUMN g; ALTER TABLE t ADD COLUMN g";
+    let none = Renamed::default();
+    let failed = format!("CREATE TABLE t(a, g AS (a + 1)); {broken}");
+    let plan = format!("DROP TRIGGER old; {remake}; {broken}");
+    let (new, notes) = told(&failed, &[], &plan, &none, false);
+    assert!(new.is_empty(), "{new:?}");
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(
+        notes[0].starts_with("an update of `t` (setting `g`)"),
+        "{notes:?}"
+    );
+    let worked = format!(
+        "CREATE TABLE t(a, g AS (a + 1)); CREATE TRIGGER ig AFTER INSERT ON t {BROKEN_BODY}"
+    );
+    let plan = format!(
+        "DROP TRIGGER ig; {remake}; CREATE TRIGGER ig AFTER INSERT ON t {BROKEN_BODY}; \
+         CREATE TRIGGER n AFTER UPDATE OF g ON t BEGIN INSERT INTO t(a) VALUES (1); END"
+    );
+    let (new, notes) = told(&worked, &[], &plan, &none, false);
+    assert!(notes.is_empty(), "{notes:?}");
+    assert_eq!(new.len(), 1, "{new:?}");
+    assert!(
+        new[0].starts_with("an update of `t` (setting `g`)"),
+        "{new:?}"
+    );
+}
+
+/// A name the plan renamed away and another thing takes over is new: the old
+/// thing's answer is not read for it (the rule of the backward mapping).
+#[test]
+fn a_name_renamed_away_and_taken_over_is_a_new_thing() {
+    let setup = format!("CREATE TABLE t(a); CREATE TRIGGER g AFTER UPDATE ON t {BROKEN_BODY}");
+    let rename = format!(
+        "DROP TRIGGER g; ALTER TABLE t RENAME TO u; CREATE TRIGGER g AFTER UPDATE ON u {BROKEN_BODY}"
+    );
+    let renamed = Renamed {
+        tables: vec![("t".into(), "u".into())],
+        columns: Vec::new(),
+    };
+    // Negative: the rename alone leaves the old break old.
+    assert_eq!(
+        told(&setup, &[], &rename, &renamed, false),
+        (vec![], vec![])
+    );
+    // A new table takes the name `t` and breaks: the plan's, not the old `t`'s.
+    let taken =
+        format!("{rename}; CREATE TABLE t(a); CREATE TRIGGER g2 AFTER UPDATE ON t {BROKEN_BODY}");
+    let (new, notes) = told(&setup, &[], &taken, &renamed, false);
+    assert!(notes.is_empty(), "{notes:?}");
+    assert_eq!(new.len(), 1, "{new:?}");
+    assert!(new[0].starts_with("the trigger `g2` on `t`"), "{new:?}");
+    // The same for a column: `a` was renamed to `c`, and a new column `a` is a new
+    // name beside a kind that failed, which is a note.
+    let columns = Renamed {
+        tables: Vec::new(),
+        columns: vec![("t".into(), "a".into(), "c".into())],
+    };
+    let renamed_column = format!(
+        "DROP TRIGGER g; ALTER TABLE t RENAME COLUMN a TO c; CREATE TRIGGER g AFTER UPDATE ON t {BROKEN_BODY}"
+    );
+    assert_eq!(
+        told(&setup, &[], &renamed_column, &columns, false),
+        (vec![], vec![])
+    );
+    let added = format!(
+        "DROP TRIGGER g; ALTER TABLE t RENAME COLUMN a TO c; ALTER TABLE t ADD COLUMN a; CREATE TRIGGER g AFTER UPDATE ON t {BROKEN_BODY}"
+    );
+    let (new, notes) = told(&setup, &[], &added, &columns, false);
+    assert!(new.is_empty(), "{new:?}");
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(
+        notes[0].starts_with("an update of `t` (setting `a`)"),
+        "{notes:?}"
+    );
+}
+
+/// The cells that say nothing (M5 among them): a write that does not fail after the
+/// plan is silent, whatever it was before. A plan that drops the only trigger that
+/// served a view's update leaves the update refused as the view's own: the drop is
+/// what was declared.
+#[test]
+fn a_write_that_does_not_fail_after_the_plan_says_nothing() {
+    let none = Renamed::default();
+    let served = "CREATE TABLE t(a); CREATE VIEW v AS SELECT * FROM t; \
+                  CREATE TRIGGER g INSTEAD OF UPDATE ON v BEGIN UPDATE t SET a = 1; END";
+    assert_eq!(
+        told(served, &[], "DROP TRIGGER g", &none, false),
+        (vec![], vec![])
+    );
+    let broken = format!(
+        "CREATE TABLE t(a); CREATE VIEW v AS SELECT * FROM t; CREATE TRIGGER g INSTEAD OF UPDATE ON v {BROKEN_BODY}"
+    );
+    assert_eq!(
+        told(&broken, &[], "DROP TRIGGER g", &none, false),
+        (vec![], vec![])
+    );
+    // A view the plan makes unreadable is told by its own line and by no write's.
+    let (new, notes) = told(served, &[], "DROP TABLE t", &none, false);
+    assert!(notes.is_empty(), "{notes:?}");
+    assert_eq!(new.len(), 1, "{new:?}");
+    assert!(
+        new[0].starts_with("the view `v` cannot be selected from after the plan"),
+        "{new:?}"
+    );
+    // Negative: a write that worked and fails now is told.
+    let plan = format!("CREATE TRIGGER h AFTER UPDATE ON t {BROKEN_BODY}");
+    assert!(
+        !told("CREATE TABLE t(a)", &[], &plan, &none, false)
+            .0
+            .is_empty()
+    );
+}
+
+/// The order a line lists its names in is the order they were asked, which is
+/// the order of the table's columns and not the sorted one.
+#[test]
+fn the_lines_keep_the_order_things_were_asked_in() {
+    // On a connection that may not write a trigger is not asked alone, so the
+    // lines are the writes' own.
+    let plan = format!(
+        "CREATE TRIGGER gz AFTER UPDATE ON z {BROKEN_BODY}; CREATE TRIGGER gy AFTER UPDATE ON y {BROKEN_BODY}"
+    );
+    let setup = "CREATE TABLE z(b, a); CREATE TABLE y(d, c)";
+    let (lines, _) = told(setup, &[], &plan, &Renamed::default(), true);
+    let pos = |needle: &str| {
+        lines
+            .iter()
+            .position(|line| line.contains(needle))
+            .expect(needle)
+    };
+    assert!(
+        lines[pos("`z`")].contains("(setting `b`, `a`, `rowid`, `_rowid_`, `oid`)"),
+        "{lines:?}"
+    );
+    assert!(
+        lines[pos("`y`")].contains("(setting `d`, `c`, `rowid`, `_rowid_`, `oid`)"),
+        "{lines:?}"
+    );
+    // The relations are told in the order they are visited (by name), and the
+    // names of one in the order of its columns (`b` before `a`): a map keyed by
+    // the name of a column would sort them, and a user reads the table's order.
+    assert!(pos("`y`") < pos("`z`"), "{lines:?}");
+}
+
+/// Acceptance 6 of the issue: a plan that breaks nothing looks nothing up, however
+/// many tables, columns and renames it has, and one broken table looks up its
+/// failing writes and maps nothing forward.
+#[test]
+fn a_healthy_plan_looks_nothing_up_however_many_renames_it_has() {
+    let mut setup = String::new();
+    for i in 0..500 {
+        let columns: Vec<String> = (0..30).map(|j| format!("c{j}")).collect();
+        setup.push_str(&format!("CREATE TABLE t{i}({}); ", columns.join(", ")));
+    }
+    let mut db = file(&setup);
+    let c = db.connection();
+    let before = resolution(c).expect("before");
+    let mut renamed = Renamed::default();
+    for i in 0..1000 {
+        renamed
+            .columns
+            .push(("zz".into(), format!("z{i}"), format!("y{i}")));
+    }
+    let named = || super::RENAMED_PARTS.with(std::cell::Cell::get);
+    let answered = || super::answer::ANSWERED.with(std::cell::Cell::get);
+    let (start, looked) = (named(), answered());
+    let healthy = resolution(c).expect("same").new_since(&before, &renamed);
+    assert!(healthy.is_empty(), "{healthy:?}");
+    assert_eq!(
+        (named() - start, answered() - looked),
+        (0, 0),
+        "nothing is named or looked up"
+    );
+    // Negative: one broken table, and its 30 columns and 3 rowid names are looked up.
+    c.execute_batch(&format!(
+        "CREATE TRIGGER g AFTER UPDATE ON t0 {BROKEN_BODY}"
+    ))
+    .expect("plan");
+    let after = resolution(c).expect("after");
+    let (start, looked) = (named(), answered());
+    assert_eq!(after.new_since(&before, &renamed).len(), 1);
+    assert_eq!((named() - start, answered() - looked), (0, 33));
 }
