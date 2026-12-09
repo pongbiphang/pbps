@@ -258,6 +258,12 @@ pub enum Remark {
         partitions: Vec<TableName>,
         why: Skipped,
     },
+    /// A check put back around the routines the plan rebuilds that it calls
+    /// (#2563 slice 3), each with the reason of its `revalidate: skip` when it
+    /// has one. The check is left `NOT VALID` only when every one has one.
+    PutBack {
+        roots: Vec<(crate::ModuleId, Option<String>)>,
+    },
 }
 
 /// Whether `change` takes the index `index` off `relation`: the forms a plan

@@ -13,6 +13,8 @@ use crate::ModuleChange;
 use crate::PartitionChange;
 use crate::PolicyChange;
 use crate::TableChange;
+use crate::TypeChange;
+use crate::TypeValueChange;
 use crate::{Change, ColumnField, ColumnRef, ModuleId, ModuleKind, TableName, ValueSource};
 
 /// Where a part's creation comes from. A table's inline default is not a separate
@@ -69,6 +71,13 @@ pub enum Part<'a> {
         id: &'a ModuleId,
         kind: ModuleKind,
     },
+    /// A check of a domain, by name: what a module the check calls needs
+    /// taken off before its drop and put back after its create (#2563
+    /// slice 3).
+    DomainCheck {
+        domain: &'a crate::TypeRef,
+        name: &'a str,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,6 +93,18 @@ fn direct(part: Part<'_>, effect: Effect) -> PartEffect<'_> {
         effect,
         origin: Origin::Direct,
     }
+}
+
+/// A domain's checks, by name and text; none for an enum.
+fn domain_checks(definition: &crate::ManagedType) -> impl Iterator<Item = (&str, &str)> {
+    let checks = match definition {
+        crate::ManagedType::Domain { checks, .. } => Some(checks),
+        crate::ManagedType::Enum { .. } => None,
+    };
+    checks
+        .into_iter()
+        .flatten()
+        .map(|(name, text)| (name.raw(), text.as_str()))
 }
 
 fn transition(from: bool, to: bool) -> Effect {
@@ -306,6 +327,43 @@ Change::Partition(PartitionChange::RebuildPartitionedTable(_)) | Change::Partiti
             Change::Module(ModuleChange::DropModule { id, kind }) => {
                 vec![direct(Part::Module { id, kind: *kind }, Effect::Removed)]
             }
+            // Loosening drops the checks the new definition removed or
+            // changed; tightening adds the ones it added or changed
+            // (DEC-1635.8). A domain's drop and create take all of them.
+            Change::TypeValue(TypeValueChange::AlterDomain {
+                name, from, to, half, ..
+            }) => {
+                // The emitter's own delta, keyed, so the effects and the SQL
+                // agree on which check is changed (#3383 review).
+                let Some(delta) = crate::DomainDelta::of(from, to) else {
+                    return Vec::new();
+                };
+                let (checks, effect): (Vec<_>, _) = match half {
+                    crate::DomainHalf::Loosen => (delta.drop_checks, Effect::Removed),
+                    crate::DomainHalf::Tighten => (
+                        delta.add_checks.into_iter().map(|(check, _)| check).collect(),
+                        Effect::Created,
+                    ),
+                };
+                checks
+                    .into_iter()
+                    .map(|check| {
+                        direct(
+                            Part::DomainCheck {
+                                domain: name,
+                                name: check.raw(),
+                            },
+                            effect,
+                        )
+                    })
+                    .collect()
+            }
+            Change::Type(TypeChange::DropType { name, definition, .. }) => domain_checks(definition)
+                .map(|(check, _)| direct(Part::DomainCheck { domain: name, name: check }, Effect::Removed))
+                .collect(),
+            Change::Type(TypeChange::CreateType { name, definition, .. }) => domain_checks(definition)
+                .map(|(check, _)| direct(Part::DomainCheck { domain: name, name: check }, Effect::Created))
+                .collect(),
             // These kinds have no separate dependency-bearing definition in
             // this projection. Column field changes are appended below.
             Change::Partition(PartitionChange::DetachPartition { .. })
@@ -322,8 +380,13 @@ Change::Partition(PartitionChange::RebuildPartitionedTable(_)) | Change::Partiti
             | Change::Partition(PartitionChange::SetPartitionNotNull { .. })
             | Change::Index(IndexChange::SetIndexStorageParameters { .. })
             | Change::Row(_)
-            | Change::TypeValue(_)
-             | Change::Role(_) | Change::Type(_) | Change::Search(_) | Change::Extension(_) | Change::Permission(GrantChange::Grant { .. }) | Change::Permission(GrantChange::Revoke { .. }) | Change::Permission(GrantChange::PublicExecution { .. }) => Vec::new(),
+            | Change::TypeValue(
+                TypeValueChange::AddEnumValue { .. }
+                | TypeValueChange::RenameEnumValue { .. }
+                | TypeValueChange::EnumRebuild { .. },
+            )
+            | Change::Type(TypeChange::RenameType { .. })
+             | Change::Role(_) | Change::Search(_) | Change::Extension(_) | Change::Permission(GrantChange::Grant { .. }) | Change::Permission(GrantChange::Revoke { .. }) | Change::Permission(GrantChange::PublicExecution { .. }) => Vec::new(),
         };
         out.extend(
             self.columns_redefined()

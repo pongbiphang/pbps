@@ -685,6 +685,12 @@ impl<'p> PlanNames<'p> {
             .map_err(String::as_str)
     }
 
+    /// The name a managed type holds at `at`; `None` when the plan's type
+    /// names are unreadable or the uid holds none there.
+    pub fn type_at(&self, uid: &Uid, at: At) -> Option<&crate::TypeRef> {
+        self.types.as_ref().ok()?.name(uid, self.boundary(at))
+    }
+
     pub fn table_at(&self, table: &Uid, at: At) -> Option<&TableName> {
         self.tables.name(table, self.boundary(at))
     }

@@ -73,6 +73,10 @@ pub struct LoadedModule {
     /// (ADR-0010 §5, DECISIONS 371), so a module carrying it would stop
     /// matching the identical module read back from the catalog.
     pub public_execute: bool,
+    /// The reason of `revalidate: skip`, kept out of `module` for the same
+    /// reason: it says how a plan puts a check back, which the catalog does
+    /// not hold (#2563 slice 3).
+    pub revalidate_skip: Option<String>,
 }
 
 /// The result of loading one role declaration (ADR-0005).
@@ -1017,7 +1021,10 @@ pub(crate) fn convert_for_diagnostics(
                     partition_of: None,
                 },
                 intents,
-                strategy: dto.strategy.map(|s| Strategy { online: s.online }),
+                strategy: dto.strategy.map(|s| Strategy {
+                    online: s.online,
+                    ..Strategy::default()
+                }),
                 depends_on,
                 partitions,
             },
@@ -1766,6 +1773,32 @@ pub fn convert_module(src: &SourceFile, dto: ModuleDto) -> Result<LoadedModule, 
         None => false,
     };
 
+    // Only a routine is rebuilt under a check that calls it, and the reason
+    // is what the plan shows beside each check left `NOT VALID`, so an empty
+    // one is refused rather than shown as nothing (#2563 slice 3).
+    let revalidate_skip = match &dto.revalidate {
+        Some(r) if !matches!(kind, ModuleKind::Procedure | ModuleKind::Function) => {
+            errs.push(LoadError::semantic(
+                src,
+                to_span(&r.skip.defined),
+                format!("`revalidate:` is meaningless on a {kind}"),
+                "only a routine's rebuild puts checks back; remove the key",
+            ));
+            None
+        }
+        Some(r) if r.skip.value.trim().is_empty() => {
+            errs.push(LoadError::semantic(
+                src,
+                to_span(&r.skip.defined),
+                "`revalidate: skip` needs a reason",
+                "say why the rows already there need not be checked again",
+            ));
+            None
+        }
+        Some(r) => Some(r.skip.value.clone()),
+        None => None,
+    };
+
     // Refused rather than ignored, like `public_execute:` above: a line a
     // reader takes for a guarantee and the tool takes for nothing is the
     // worst of the readings. A function's header is the user's text, so the
@@ -1825,6 +1858,7 @@ pub fn convert_module(src: &SourceFile, dto: ModuleDto) -> Result<LoadedModule, 
             },
             depends_on,
             public_execute,
+            revalidate_skip,
         }),
         _ => Err(errs),
     }

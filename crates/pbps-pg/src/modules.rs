@@ -1925,6 +1925,17 @@ async fn read_dependents(
                     table: TableName::new(&dep_schema, &dep_name),
                     part: Part::Check(part.clone().into()),
                 },
+                "domain_check" => match pbps_model::TypeRef::new(&dep_schema, &dep_name) {
+                    Ok(domain) => Holds::DomainCheck {
+                        domain,
+                        name: part.clone().into(),
+                    },
+                    Err(_) => Holds::Unrepresentable(format!(
+                        "a check of domain {}.{} whose name this model cannot hold",
+                        pbps_model::escape::Escaped(&dep_schema),
+                        pbps_model::escape::Escaped(&dep_name)
+                    )),
+                },
                 "default" => Holds::TablePart {
                     table: TableName::new(&dep_schema, &dep_name),
                     part: Part::Default(part.clone().into()),
@@ -2009,9 +2020,12 @@ fn dependent_routine_args_query(edge: &str) -> String {
 ///   `constraint label_check depends on function md.ok(text)`;
 /// - `NOT tg.tgisinternal` did the same to a trigger the engine owns.
 ///
-/// Both now come back with a sentence in `unrepresentable` instead, which is
+/// Both came back with a sentence in `unrepresentable` instead, which is
 /// the difference between "there is nothing there" and "there is something
-/// here this project cannot put back". A filter inside an arm turns the second
+/// here this project cannot put back". A domain's check is now named as
+/// `domain_check`, which the weave takes off and puts back by loosening and
+/// tightening the domain (#2563 slice 3); its other constraints keep the
+/// sentence. A filter inside an arm turns the second
 /// into the first, and the first is what makes a plan applyable and
 /// predictably failing (SPEC §7.5).
 ///
@@ -2077,20 +2091,25 @@ fn dependents_query(edge: &str) -> String {
           WHERE {edge} AND d.classid = 'pg_catalog.pg_trigger'::regclass
             AND tg.tgparentid = 0
           UNION ALL
-         SELECT 'check',
+         SELECT CASE WHEN con.conrelid = 0 THEN 'domain_check' ELSE 'check' END,
                 COALESCE(pg_catalog.pg_describe_object('pg_catalog.pg_constraint'::regclass, pcon.oid, 0),
                          pg_catalog.pg_describe_object(d.classid, d.objid, d.objsubid)),
-                COALESCE(pn.nspname, n2.nspname), COALESCE(pt.relname, c2.relname), con.conname,
+                COALESCE(pn.nspname, n2.nspname, dn.nspname), COALESCE(pt.relname, c2.relname, dt.typname),
+                con.conname,
                 0::int8,
-                CASE WHEN con.conrelid = 0
+                -- A domain's check is taken off and put back around the
+                -- module by loosening and tightening the domain (#2563
+                -- slice 3); any other constraint of a domain still cannot be.
+                CASE WHEN con.conrelid = 0 AND con.contype <> 'c'
                      THEN pg_catalog.format('a constraint on domain %s.%s rather than on a table, which this model does not hold',
-                                            (SELECT nspname FROM pg_catalog.pg_namespace WHERE oid = (SELECT typnamespace FROM pg_catalog.pg_type WHERE oid = con.contypid)),
-                                            (SELECT typname FROM pg_catalog.pg_type WHERE oid = con.contypid))
+                                            dn.nspname, dt.typname)
                      WHEN con.contype <> 'c'
                      THEN 'a constraint of a kind that is not a check'
                      ELSE '' END
            FROM pg_catalog.pg_depend d
            JOIN pg_catalog.pg_constraint con ON con.oid = d.objid
+           LEFT JOIN pg_catalog.pg_type dt ON dt.oid = con.contypid AND con.conrelid = 0
+           LEFT JOIN pg_catalog.pg_namespace dn ON dn.oid = dt.typnamespace
            LEFT JOIN pg_catalog.pg_class c2 ON c2.oid = con.conrelid
            LEFT JOIN pg_catalog.pg_namespace n2 ON n2.oid = c2.relnamespace
            -- A partition's clone of its parent's check is the parent's: the

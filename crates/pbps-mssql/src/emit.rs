@@ -301,7 +301,14 @@ fn online(strategy: Strategy) -> &'static str {
 /// else can get into that difference.
 pub fn takes_online(change: &Change) -> bool {
     let sql = |online| {
-        emit(change, Strategy { online }).map(|stmts| {
+        emit(
+            change,
+            Strategy {
+                online,
+                ..Strategy::default()
+            },
+        )
+        .map(|stmts| {
             stmts
                 .into_iter()
                 .map(|s| s.sql)
@@ -2194,11 +2201,17 @@ mod tests {
     }
 
     fn online_sql_of(c: &Change) -> Vec<String> {
-        emit(c, Strategy { online: true })
-            .unwrap()
-            .into_iter()
-            .map(|s| s.sql)
-            .collect()
+        emit(
+            c,
+            Strategy {
+                online: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .into_iter()
+        .map(|s| s.sql)
+        .collect()
     }
 
     #[test]

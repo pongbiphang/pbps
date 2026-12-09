@@ -941,6 +941,33 @@ fn quote(ident: &str) -> Result<String, DialectError> {
     Ok(format!("\"{}\"", ident.replace('"', "\"\"")))
 }
 
+/// Quotes one identifier for SQL that a message shows a person to run: it
+/// must run as printed and print inertly (#3383 review). A name every
+/// character of which shows as itself is quoted as [`quote`] does. Any other
+/// is a Unicode-escaped identifier, `U&"…"`, where each such character is
+/// `\XXXX` or `\+XXXXXX` and a backslash is doubled. Measured on PostgreSQL
+/// 18.6: it names the same constraint under either `standard_conforming_strings`
+/// setting. Display escaping would not: `\n` inside `"…"` is two characters
+/// of another name.
+pub fn quote_shown(ident: &str) -> Result<String, DialectError> {
+    let plain = quote(ident)?;
+    if ident.chars().all(pbps_model::escape::shown_as_is) {
+        return Ok(plain);
+    }
+    let mut out = String::from("U&\"");
+    for c in ident.chars() {
+        match c {
+            '"' => out.push_str("\"\""),
+            '\\' => out.push_str("\\\\"),
+            c if pbps_model::escape::shown_as_is(c) => out.push(c),
+            c if u32::from(c) <= 0xFFFF => out.push_str(&format!("\\{:04X}", u32::from(c))),
+            c => out.push_str(&format!("\\+{:06X}", u32::from(c))),
+        }
+    }
+    out.push('"');
+    Ok(out)
+}
+
 /// The settings every write of this dialect runs under, as one statement.
 ///
 /// Transactional execution, staged/resumed execution and rendered scripts
@@ -3201,6 +3228,26 @@ pub(crate) fn array_type_name(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_shown_identifier_runs_as_printed_and_prints_inertly() {
+        assert_eq!(
+            super::quote_shown("v\nfake: line\\x").unwrap(),
+            r#"U&"v\000Afake: line\\x""#
+        );
+        assert_eq!(
+            super::quote_shown("a\u{1b}\"b").unwrap(),
+            r#"U&"a\001B""b""#
+        );
+        assert_eq!(super::quote_shown("\u{e0001}").unwrap(), r#"U&"\+0E0001""#);
+        // Negatives: an ordinary name, and one with a backslash or a quote but
+        // nothing to hide, keep the plain quoting the emitter writes; and
+        // what cannot be an identifier is still refused.
+        assert_eq!(super::quote_shown("v_ok").unwrap(), r#""v_ok""#);
+        assert_eq!(super::quote_shown(r#"a\b"c"#).unwrap(), r#""a\b""c""#);
+        assert!(super::quote_shown("").is_err());
+        assert!(super::quote_shown("a\0b").is_err());
+    }
+
     /// The array type's first-choice name, as PostgreSQL 16 and 18 made it
     /// for a 63-byte name and for one whose 63 bytes end inside a character.
     #[test]

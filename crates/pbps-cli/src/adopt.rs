@@ -786,6 +786,8 @@ pub(crate) fn write_declarations_with_deps(
                 module,
                 &of(&Declaration::Module(id.clone())),
                 public_execute.contains(id),
+                // A pull reads the catalog, which holds no such answer.
+                None,
             ),
         )
         .with_context(|| format!("cannot write `{}`", path.display()))?;

@@ -6465,3 +6465,108 @@ the engine's names for every relocatable package the images ship.
 A change pin and a drop pin each seal one new field, the package's routine OIDs.
 The plan format number does not move before the first release (DEC-2412.2); the
 format fingerprint tells an earlier build's plan apart.
+
+<a id="dec-2563-11"></a>
+
+**DEC-2563.11. A check that calls a routine the plan rebuilds is put back and validated in the same transaction (PostgreSQL).**
+
+#2563 slice 3. A table or domain check calling a declared routine that a plan
+drops and recreates used to refuse the plan (a domain check) or be put back by
+the weave without saying what that costs (a table check). A domain check is now
+a dependent the weave holds by name (`Holds::DomainCheck`): it is loosened off
+by an `AlterDomain` before the drop and tightened back after the create, so the
+existing vet-then-validate of DEC-1635.8 checks the stored rows against the new
+routine. The saved plan's step check replays the pair from the pinned sealed
+definition. Two checks of one domain are taken off and put back in turn, each
+half starting where the one before left the domain. A plan that renames the
+domain while it puts back a check the declarations keep is refused, with two
+plans as the
+way through: the rename's statement would carry a definition that is not the
+one standing between the halves, and three places (the weave, the saved plan's
+step check, apply's vet) each compute that definition on their own. One replay
+of the domain per step is #3390, which lifts the refusal. A table check is
+put back with a single `ADD CONSTRAINT … CHECK`;
+the plan's cost estimate already states its `ACCESS EXCLUSIVE` lock and its
+rows read (estimated, or never analysed). Both carry the `constraint` risk.
+
+The validation holds the check's lock for the whole scan: on a large table,
+reads and writes wait for it. The plan says so beside each put-back check and
+names the one way to keep the lock brief, the routine's `revalidate: skip`
+(DEC-2563.13), after which a person runs `VALIDATE`, which blocks neither.
+Whether a table is large enough for that is the user's call, made in the
+declaration and recorded by git; the default stays atomic. A failure leaves
+nothing applied; the live test
+`a_rebuilt_function_that_rejects_a_stored_row_fails_at_validation_and_rolls_back`
+measures that.
+
+*Why not `NOT VALID` then `VALIDATE` inside the transaction.* The `ADD`'s lock
+is held to the commit, so splitting buys nothing (DEC-1638.1).
+
+*Why not in a staged plan.* PostgreSQL module rebuilds refuse staged planning
+(ADR-0009 §3), so no staged plan rebuilds a routine and puts a check back. The
+staged form proposed on #2563 has no plan to run in.
+
+*Why not validate after the commit.* A transactional apply that commits the
+rebuild and then runs `VALIDATE` on its own would have a third outcome,
+committed but not validated. A user who chose a transactional apply relies on
+all or nothing, and a nonzero exit after a commit reads as a rollback; the
+maintainer judged that unacceptable as a default. The brief lock stays an
+explicit choice.
+
+*Open.* `revalidate: skip` stays in the declaration and applies to every later
+rebuild of the routine, not only the one it was written for (#3382).
+
+<a id="dec-2563-12"></a>
+
+**DEC-2563.12. A standing `NOT VALID` table check is carried with its remedy (PostgreSQL).**
+
+It used to be an unrepresentable fact: `plan --db` refused the whole managed
+set and `verify` reported drift. A check holds for every new row whether or not
+it is validated, so the model's expression is still true of the table; what
+`NOT VALID` adds is a fact about the rows already there, which DECISIONS 251
+carries. It is now read as its expression, equal to its declaration, with a
+warning that names `ALTER TABLE … VALIDATE CONSTRAINT` as the remedy, as
+DEC-1635.8 does for a domain check. `NOT VALID` foreign keys stay refused.
+
+The remedy is SQL a person copies, and it is printed in a message, so it must
+run as printed and print inertly. A name with a character a message would
+escape is spelled as a Unicode-escaped identifier, `U&"…"`, in both remedies.
+Display escaping would not do: `\n` inside `"…"` is two characters of another
+name. Measured on PostgreSQL 18.6, the `U&` spelling names the same constraint
+under either `standard_conforming_strings` setting.
+
+*Why not refuse.* `revalidate: skip` (DEC-2563.13) leaves exactly this state on
+purpose, and refusing it would make the next plan unusable.
+
+<a id="dec-2563-13"></a>
+
+**DEC-2563.13. `revalidate: skip` with a reason leaves a put-back check `NOT VALID`.**
+
+A routine declaration may say `revalidate: {skip: <reason>}`. The checks the
+plan puts back around that routine's rebuild are added `NOT VALID` (a table
+check) or tightened without a `VALIDATE` (a domain check); they read no rows,
+and the cost estimate says so. The plan prints the reason beside each check.
+A check that calls several routines the plan rebuilds is left `NOT VALID` only
+when every one of them says `revalidate: skip`; one that does not is a routine
+whose change the stored rows have not been checked against. Only functions and
+procedures answer: a view the plan rebuilds under such a function cannot carry
+the key, so it does not overrule it. A check added `NOT VALID` also gets no row
+count before apply, since the rows it would count are the ones the skip leaves
+unjudged. Nor does a check over a routine an earlier step rebuilds: the count
+would run the routine still installed, and a row an earlier skip left can fail
+that one and pass the new. Its rows are judged when the check is added. The
+planner seals such a check as `strategy.revalidate: rebuilt`, from the
+dependency evidence it has, whether the weave puts it back or the differ adds
+it edited; a `skip` never reaches the differ's step, whose edited predicate is
+a new judgement; matching routine names in the check's text was
+rejected, since a quoted name or a string literal fools it either way.
+The reason is required and non-empty; the key is refused on a view or a
+trigger; `fmt` writes it back. It is an annotation, held beside the module and
+not in it, so the module still equals the catalog's. The saved plan seals it
+as `strategy.revalidate: skip` on the change, which is what apply emits from;
+the reason is a report remark and, like every remark, is not sealed. The plan
+format number does not move before the first release (DEC-2412.2), and
+the format fingerprint tells an earlier build's plan apart.
+
+*Why not a plan flag.* The answer belongs to the routine and stays true across
+plans, like `public_execute:`; git records who gave it.

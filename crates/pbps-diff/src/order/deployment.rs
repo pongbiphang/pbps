@@ -93,6 +93,39 @@ use pbps_model::{
     PlannedChange, Schema, TableName,
 };
 
+/// The functions and procedures the plan drops and creates again: an
+/// `AlterModule`, or a `DropModule` with a `CreateModule` of the same id.
+fn rebuilt_routines(changes: &ChangeSet) -> BTreeSet<ModuleId> {
+    let created: BTreeSet<&ModuleId> = changes
+        .changes
+        .iter()
+        .filter_map(|p| {
+            let Change::Module(ModuleChange::CreateModule { id, .. }) = &p.change else {
+                return None;
+            };
+            Some(id)
+        })
+        .collect();
+    // Collected once, so that a plan altering many routines does not scan
+    // itself once per routine (#3383 review).
+    let altered: BTreeSet<&ModuleId> = changes
+        .changes
+        .iter()
+        .filter_map(|p| {
+            let Change::Module(ModuleChange::AlterModule { id, .. }) = &p.change else {
+                return None;
+            };
+            Some(id)
+        })
+        .collect();
+    let routine = |kind: ModuleKind| matches!(kind, ModuleKind::Function | ModuleKind::Procedure);
+    dropped_modules(changes)
+        .into_iter()
+        .filter(|(id, kind)| routine(*kind) && (created.contains(id) || altered.contains(id)))
+        .map(|(id, _)| id)
+        .collect()
+}
+
 /// Every module this plan drops, rebuilt or not, in plan order: an
 /// `AlterModule` (emitted as a drop and a create in one step) and a
 /// `DropModule` (alone, or paired with a `CreateModule` of the same id).
@@ -178,7 +211,9 @@ pub fn untouched_module_dependents(
         .flat_map(|(root, deps)| {
             deps.iter().filter_map(move |d| match &d.holds {
                 Holds::Module(x) => Some((root, x)),
-                Holds::TablePart { .. } | Holds::Unrepresentable(_) => None,
+                Holds::TablePart { .. } | Holds::DomainCheck { .. } | Holds::Unrepresentable(_) => {
+                    None
+                }
             })
         })
         .filter(|(root, x)| {
@@ -188,7 +223,9 @@ pub fn untouched_module_dependents(
                 .flatten()
                 .any(|m| match &m.holds {
                     Holds::Module(m) => m != *x && touched(m) && under(m, x),
-                    Holds::TablePart { .. } | Holds::Unrepresentable(_) => false,
+                    Holds::TablePart { .. }
+                    | Holds::DomainCheck { .. }
+                    | Holds::Unrepresentable(_) => false,
                 })
         })
         .map(|(_, x)| x)
@@ -204,7 +241,10 @@ pub fn untouched_module_dependents(
             {
                 Some(x.clone())
             }
-            Holds::Module(_) | Holds::TablePart { .. } | Holds::Unrepresentable(_) => None,
+            Holds::Module(_)
+            | Holds::TablePart { .. }
+            | Holds::DomainCheck { .. }
+            | Holds::Unrepresentable(_) => None,
         })
         .collect()
 }
@@ -245,6 +285,13 @@ fn span(changes: &[PlannedChange], root: &ModuleId) -> Option<Span> {
 fn exact_dependent(part: &DependencyPart<'_>, holds: &Holds) -> bool {
     match (part, holds) {
         (DependencyPart::Module { id, .. }, Holds::Module(module)) => *id == module,
+        (
+            DependencyPart::DomainCheck { domain, name },
+            Holds::DomainCheck {
+                domain: target,
+                name: target_name,
+            },
+        ) => *domain == target && *name == target_name.raw(),
         (
             DependencyPart::PrimaryKey(table),
             Holds::TablePart {
@@ -550,8 +597,28 @@ fn named_at(
     holds: &Holds,
     intent: Intent,
 ) -> Option<Holds> {
-    let Holds::TablePart { table, part } = holds else {
-        return Some(holds.clone());
+    let (table, part) = match holds {
+        // A domain renamed by this plan is named as it is at `at`, through
+        // its uid (#3383 review); one the plan does not track keeps the
+        // catalog's name. Unreadable type history proves neither, so the
+        // step is not placed by spelling (#3383 review).
+        Holds::DomainCheck { domain, name } => {
+            let names = sources.names();
+            let here = match names.type_holder(domain, At::Start) {
+                Ok(pbps_model::plan_names::Holder::Tracked(uid)) => names.type_at(uid, at)?.clone(),
+                Ok(
+                    pbps_model::plan_names::Holder::Unmanaged
+                    | pbps_model::plan_names::Holder::Vacant,
+                ) => domain.clone(),
+                Err(_) => return None,
+            };
+            return Some(Holds::DomainCheck {
+                domain: here,
+                name: name.clone(),
+            });
+        }
+        Holds::TablePart { table, part } => (table, part),
+        Holds::Module(_) | Holds::Unrepresentable(_) => return Some(holds.clone()),
     };
     let (table, part) = match part {
         Part::Default(column) | Part::Generated(column) => {
@@ -592,6 +659,16 @@ fn named_at(
 /// declared while their table follows the physical source at insertion.
 #[allow(clippy::wildcard_enum_match_arm)]
 fn respell(p: &mut PlannedChange, holds: &Holds, dialect: &dyn Dialect) {
+    if let (
+        Holds::DomainCheck { domain, .. },
+        Change::TypeValue(pbps_model::TypeValueChange::AlterDomain { name, .. }),
+    ) = (holds, &mut p.change)
+    {
+        // The declaration's name for the payload, the one the domain has
+        // where the step runs for the statement (#3383 review).
+        *name = domain.clone();
+        return;
+    }
     let Holds::TablePart { table, .. } = holds else {
         return;
     };
@@ -827,10 +904,56 @@ fn parent_default(declared: &Schema, table: &TableName, column: &str) -> Option<
     }
 }
 
+/// The two halves that take a domain's check off around a module and put it
+/// back (#2563 slice 3): loosening from the declared domain to the domain
+/// without the check, and tightening back. Tightening adds the check
+/// `NOT VALID`, vets it and validates it (DEC-1635.8), so the rows the changed
+/// routine judges are checked again. Only a declared domain that declares the
+/// check reaches here (`Dependent::managed`).
+fn domain_check_halves(
+    d: &Dependent,
+    declared: &Schema,
+    ids: &IdsFile,
+    domain: &pbps_model::TypeRef,
+    name: &pbps_model::ObjectLocalName,
+) -> Result<(Change, Change), String> {
+    let unsupported = || {
+        format!(
+            "{}: the declarations hold it, but not in a form pbps can restore",
+            pbps_model::escape::Escaped(&d.described)
+        )
+    };
+    let full = declared.types.get(domain).ok_or_else(unsupported)?;
+    let mut less = full.clone();
+    let pbps_model::ManagedType::Domain { checks, .. } = &mut less else {
+        return Err(unsupported());
+    };
+    checks.remove(name).ok_or_else(unsupported)?;
+    let uid = ids
+        .types
+        .iter()
+        .find_map(|(uid, at)| (at == domain).then(|| uid.clone()))
+        .ok_or_else(unsupported)?;
+    let half = |from: &pbps_model::ManagedType, to: &pbps_model::ManagedType, half| {
+        Change::TypeValue(pbps_model::TypeValueChange::AlterDomain {
+            uid: uid.clone(),
+            name: domain.clone(),
+            from: Box::new(from.clone()),
+            to: Box::new(to.clone()),
+            half,
+        })
+    };
+    Ok((
+        half(full, &less, pbps_model::DomainHalf::Loosen),
+        half(&less, full, pbps_model::DomainHalf::Tighten),
+    ))
+}
+
 /// The change that removes a dependent the plan does not remove yet.
 pub(super) fn removal_of(
     d: &Dependent,
     declared: &Schema,
+    ids: &IdsFile,
     located: Option<ColumnAt>,
 ) -> Result<Change, String> {
     match &d.holds {
@@ -848,6 +971,9 @@ pub(super) fn removal_of(
                 id: x.clone(),
                 kind,
             }))
+        }
+        Holds::DomainCheck { domain, name } => {
+            domain_check_halves(d, declared, ids, domain, name).map(|(loosen, _)| loosen)
         }
         Holds::TablePart { table, part } => Ok(match part {
             Part::PrimaryKey(from) => Change::Constraint(ConstraintChange::SetPrimaryKey {
@@ -939,6 +1065,7 @@ pub(super) fn removal_of(
 pub(super) fn restoration_of(
     d: &Dependent,
     declared: &Schema,
+    ids: &IdsFile,
     located: Option<ColumnAt>,
 ) -> Result<Change, String> {
     let unsupported = || {
@@ -954,6 +1081,9 @@ pub(super) fn restoration_of(
                 id: x.clone(),
                 module: Box::new(module.clone()),
             }))
+        }
+        Holds::DomainCheck { domain, name } => {
+            domain_check_halves(d, declared, ids, domain, name).map(|(_, tighten)| tighten)
         }
         Holds::TablePart { table, part } => {
             let t = declared.tables.get(table).ok_or_else(unsupported)?;
@@ -1142,6 +1272,7 @@ pub fn weave(
     declared: &Schema,
     sources: Sources<'_>,
     dialect: &dyn Dialect,
+    skips: &BTreeMap<ModuleId, String>,
 ) -> Result<usize, String> {
     let roots = dropped_modules(cs);
     let mut refused: Vec<String> = Vec::new();
@@ -1224,6 +1355,38 @@ pub fn weave(
             }
         }
     }
+    // A domain the plan renames while one of its checks is taken off and put
+    // back around a rebuilt routine: the rename's statement would carry a
+    // definition of the domain that is not the one standing between the two
+    // halves, and apply's vet would refuse it. One replay of the domain per
+    // step lifts this (#3390); until then, two plans (#3383 review).
+    for (root, _) in &roots {
+        let Some(deps) = found.get(root) else {
+            continue;
+        };
+        for d in deps {
+            let Holds::DomainCheck { domain, name } = &d.holds else {
+                continue;
+            };
+            let renamed = cs.changes.iter().any(|p| {
+                matches!(
+                    &p.change,
+                    Change::Type(pbps_model::TypeChange::RenameType { from, .. }) if from == domain
+                )
+            });
+            // Only a check the declarations keep is put back; one they drop
+            // needs no halves, and its rename is the differ's alone.
+            if renamed && as_declared(&view, d).is_some_and(|d| d.managed(declared)) {
+                refused.push(format!(
+                    "`{root}` is rebuilt while this plan renames domain {domain}, whose check \
+                     `{check}` calls it; rename the domain and rebuild in separate plans (#3390)",
+                    root = root.shown(),
+                    domain = domain.shown(),
+                    check = name.shown(),
+                ));
+            }
+        }
+    }
     if !refused.is_empty() {
         return Err(refused.join("\n\n"));
     }
@@ -1237,6 +1400,8 @@ pub fn weave(
         dialect,
         partitions,
         parents: cs.boundaries.parents(),
+        skips,
+        rebuilt_routines: rebuilt_routines(cs),
     };
     let given = crate::order::take(cs);
 
@@ -1249,7 +1414,57 @@ pub fn weave(
     // it subsumes is removed after the driver, which cannot remove a logical
     // change (DEC-1958.4).
     crate::order::normalize(cs);
+    // Definitions only: no step moves, appears or changes its identity.
+    chain_domain_put_backs(&mut cs.payload.changes);
+    weave.seal_rebuilt(&mut cs.payload.changes);
     Ok(added)
+}
+
+/// Chains the halves that take checks off one domain and put them back
+/// (#2563 slice 3, #3383 review). Each half is built from the declaration
+/// alone, as if it were the only one, but two checks of one domain over the
+/// same rebuilt routine are two removals in a row: the second starts where
+/// the first left the domain. Apply vets each half's definition against the
+/// live domain, and the saved plan replays them in order, so each is rewritten
+/// to start from the domain as the halves before it left it, keeping only its
+/// own delta: the checks it drops, or the checks it adds back.
+fn chain_domain_put_backs(changes: &mut [PlannedChange]) {
+    let mut current: BTreeMap<pbps_model::Uid, pbps_model::ManagedType> = BTreeMap::new();
+    for p in changes {
+        // Only the weave's own halves: a domain alteration the declaration
+        // asks for is the differ's, and starts from the before-definition.
+        if p.provenance.as_ref().map(|o| o.rule) != Some("weave") {
+            continue;
+        }
+        let Change::TypeValue(pbps_model::TypeValueChange::AlterDomain { uid, from, to, .. }) =
+            &mut p.change
+        else {
+            continue;
+        };
+        let (
+            pbps_model::ManagedType::Domain { checks: gone, .. },
+            pbps_model::ManagedType::Domain { checks: kept, .. },
+        ) = (from.as_ref(), to.as_ref())
+        else {
+            continue;
+        };
+        let start = current
+            .entry(uid.clone())
+            .or_insert_with(|| (**from).clone())
+            .clone();
+        let mut next = start.clone();
+        if let pbps_model::ManagedType::Domain { checks, .. } = &mut next {
+            for name in gone.keys().filter(|name| !kept.contains_key(*name)) {
+                checks.remove(name);
+            }
+            for (name, text) in kept.iter().filter(|(name, _)| !gone.contains_key(*name)) {
+                checks.insert(name.clone(), text.clone());
+            }
+        }
+        **from = start;
+        **to = next.clone();
+        current.insert(uid.clone(), next);
+    }
 }
 
 fn module_order(
@@ -1270,6 +1485,9 @@ fn module_order(
         dialect,
         partitions: standing_partitions(declared, cs),
         parents: cs.boundaries.parents(),
+        // Orders only; it adds no check to put back.
+        skips: &BTreeMap::new(),
+        rebuilt_routines: BTreeSet::new(),
     }
     .order(&cs.changes)
 }
@@ -1287,6 +1505,13 @@ struct Weave<'a> {
     dialect: &'a dyn Dialect,
     parents: BTreeSet<pbps_model::Uid>,
     partitions: Partitions,
+    /// The `revalidate: skip` reason of each declared module that has one
+    /// (#2563 slice 3).
+    skips: &'a BTreeMap<ModuleId, String>,
+    /// The functions and procedures the plan drops and creates again: the
+    /// only modules whose `revalidate: skip` answers for a check put back
+    /// around them. A view cannot carry the answer (#3383 review).
+    rebuilt_routines: BTreeSet<ModuleId>,
 }
 
 /// What a dependent of a dropped module still needs.
@@ -1334,7 +1559,150 @@ impl std::fmt::Display for Named {
     }
 }
 
+/// The table checks added after `earliest`: without the plan's projection,
+/// every one a rebuilt routine could judge (#3383 review).
+fn sealed_after(changes: &[PlannedChange], earliest: Option<usize>) -> Vec<usize> {
+    let Some(earliest) = earliest else {
+        return Vec::new();
+    };
+    changes
+        .iter()
+        .enumerate()
+        .skip(earliest + 1)
+        .filter(|(_, p)| {
+            matches!(
+                p.change,
+                Change::Constraint(ConstraintChange::AddCheck { .. })
+            )
+        })
+        .map(|(j, _)| j)
+        .collect()
+}
+
+/// Marks the steps `rebuilt`; a `skip` stays as the user wrote it.
+fn seal(changes: &mut [PlannedChange], steps: Vec<usize>) {
+    for j in steps {
+        let revalidate = &mut changes[j].strategy.revalidate;
+        if revalidate.is_rows() {
+            *revalidate = pbps_model::Revalidate::Rebuilt;
+        }
+    }
+}
+
 impl Weave<'_> {
+    /// Marks a check put back around the routines the plan rebuilds (#2563
+    /// slice 3) for the plan's report and, when every one of them says
+    /// `revalidate: skip`, has the emitter add it `NOT VALID` (DEC-2563.13).
+    /// Decided from every rebuilt routine whose dependents include the check
+    /// (`catalog`, as the catalog names it), not from the one whose
+    /// obligation happened to weave it (#3383 review). Only a check judges
+    /// rows; an index or a default put back the same way has nothing to
+    /// revalidate.
+    /// Seals every table check added after a routine it calls is rebuilt
+    /// as `Rebuilt`, whoever placed it: the weave's own restoration, or the
+    /// differ's step for an edited check, moved or already in place. Each is
+    /// validated by the new routine, and a count before apply would run the
+    /// old one (#3383 review). A `skip` is never widened to such a step: an
+    /// edited predicate is a new judgement, validated in full.
+    fn seal_rebuilt(&self, changes: &mut [PlannedChange]) {
+        let is_check = |d: &&Dependent| {
+            matches!(
+                d.holds,
+                Holds::TablePart {
+                    part: Part::Check(_),
+                    ..
+                }
+            )
+        };
+        // Most plans rebuild no routine with a table check over it; they
+        // should not pay for a projection of the whole plan (#3383 review).
+        if !self.rebuilt_routines.iter().any(|root| {
+            self.found
+                .get(root)
+                .into_iter()
+                .flatten()
+                .any(|d| is_check(&d))
+        }) {
+            return;
+        }
+        // Where each module is last created or altered, in one pass rather
+        // than one search per routine (#3383 review).
+        let mut last_built: BTreeMap<&ModuleId, usize> = BTreeMap::new();
+        for (i, p) in changes.iter().enumerate() {
+            if let Change::Module(
+                ModuleChange::AlterModule { id, .. } | ModuleChange::CreateModule { id, .. },
+            ) = &p.change
+            {
+                last_built.insert(id, i);
+            }
+        }
+        let Ok(view) = Projection::of(
+            &self.sources,
+            changes,
+            self.declared,
+            self.found.dependents(),
+            &self.parents,
+        ) else {
+            // The seal only gives up an early count, so a projection it
+            // cannot build must not refuse a plan the weave has ordered
+            // (#3383 review). Without one it cannot tell which check a
+            // routine judges, so it seals every check added after the
+            // earliest rebuild: each is still validated by its `ADD`.
+            let earliest = self
+                .rebuilt_routines
+                .iter()
+                .filter_map(|root| last_built.get(root).copied())
+                .min();
+            seal(changes, sealed_after(changes, earliest));
+            return;
+        };
+        let parts = projected_parts(changes);
+        let mut sealed = Vec::new();
+        for root in &self.rebuilt_routines {
+            let Some(&rebuilt_at) = last_built.get(root) else {
+                continue;
+            };
+            for d in self.found.get(root).into_iter().flatten().filter(is_check) {
+                if let Some(j) = find(&view, &parts, &d.holds, &self.partitions, RESTORES)
+                    .filter(|j| *j > rebuilt_at)
+                {
+                    sealed.push(j);
+                }
+            }
+        }
+        seal(changes, sealed);
+    }
+
+    fn put_back(&self, added: &mut PlannedChange, catalog: &Holds, declared: &Holds) {
+        let check = matches!(
+            declared,
+            Holds::DomainCheck { .. }
+                | Holds::TablePart {
+                    part: Part::Check(_),
+                    ..
+                }
+        );
+        if !check {
+            return;
+        }
+        let roots: Vec<(ModuleId, Option<String>)> = self
+            .found
+            .roots_of(catalog)
+            .filter(|root| self.rebuilt_routines.contains(*root))
+            .map(|root| (root.clone(), self.skips.get(root).cloned()))
+            .collect();
+        if !roots.is_empty() {
+            added.strategy.revalidate = if roots.iter().all(|(_, skip)| skip.is_some()) {
+                pbps_model::Revalidate::Skip
+            } else {
+                pbps_model::Revalidate::Rebuilt
+            };
+        }
+        added
+            .remarks
+            .push(pbps_model::adoption::Remark::PutBack { roots });
+    }
+
     /// The dependents of `root`, in the order they are answered: a
     /// partitioned parent's index last, so that it is restored first. Each
     /// restoration is placed right after the module's create, ahead of the
@@ -1570,6 +1938,7 @@ impl Expansion for Weave<'_> {
                         let change = removal_of(
                             &final_name,
                             self.declared,
+                            self.sources.after,
                             template_location(
                                 &view,
                                 &d.holds,
@@ -1637,10 +2006,12 @@ impl Expansion for Weave<'_> {
                         let change = restoration_of(
                             &kept,
                             self.declared,
+                            self.sources.after,
                             template_location(&view, &d.holds, here_at, Intent::Restore),
                         )?;
                         let mut added = planned(change, dialect);
                         respell(&mut added, &here, dialect);
+                        self.put_back(&mut added, &d.holds, &kept.holds);
                         Ok(Rewrite::Add {
                             added: vec![Added::Restoration(Addition {
                                 of: after,
@@ -1720,7 +2091,9 @@ impl Expansion for Weave<'_> {
                         ..
                     } => find(&view, &parts, &d.holds, partitions, REMOVES)
                         .or_else(|| find(&view, &parts, &d.holds, partitions, REMOVES_WITH_OWNER)),
-                    Holds::TablePart { .. } | Holds::Unrepresentable(_) => None,
+                    Holds::TablePart { .. }
+                    | Holds::DomainCheck { .. }
+                    | Holds::Unrepresentable(_) => None,
                 };
                 if let Some(i) = release.filter(|i| *i != at.drop_at) {
                     edges.push(catalog(
@@ -3819,7 +4192,7 @@ mod policy_message_tests {
                 },
             };
             assert_eq!(
-                removal_of(&dependent, &Schema::default(), None).unwrap_err(),
+                removal_of(&dependent, &Schema::default(), &IdsFile::default(), None).unwrap_err(),
                 format!(
                     "{shown}: explicitly remove or replace the dependent policy in the declarations"
                 )
@@ -3836,7 +4209,7 @@ mod policy_message_tests {
                 },
             };
             assert_eq!(
-                removal_of(&check, &Schema::default(), None).unwrap(),
+                removal_of(&check, &Schema::default(), &IdsFile::default(), None).unwrap(),
                 Change::Constraint(ConstraintChange::DropCheck {
                     table,
                     name: raw.into()

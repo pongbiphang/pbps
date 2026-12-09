@@ -72,7 +72,7 @@ fn key_surfaces_keep_observed_teardown_declared_restoration_and_physical_names()
         let original = d;
         let d = as_declared(&view, &original).unwrap();
         assert!(d.managed(&declared));
-        let removal = removal_of(&d, &declared, None).unwrap();
+        let removal = removal_of(&d, &declared, &IdsFile::default(), None).unwrap();
         if let Change::Constraint(ConstraintChange::SetPrimaryKey { from, .. }) = &removal {
             assert_eq!(from.as_ref(), Some(&observed));
         }
@@ -81,7 +81,7 @@ fn key_surfaces_keep_observed_teardown_declared_restoration_and_physical_names()
             &d.holds,
             &Partitions::default()
         ));
-        let restoration = restoration_of(&d, &declared, None).unwrap();
+        let restoration = restoration_of(&d, &declared, &IdsFile::default(), None).unwrap();
         if let Change::Constraint(ConstraintChange::SetPrimaryKey { to, .. }) = &restoration {
             assert_eq!(to.as_ref(), table.primary_key.as_ref());
         }
@@ -113,7 +113,7 @@ fn key_surfaces_keep_observed_teardown_declared_restoration_and_physical_names()
             );
         }
         assert!(!d.managed(&undeclared));
-        assert!(restoration_of(&d, &undeclared, None).is_err());
+        assert!(restoration_of(&d, &undeclared, &IdsFile::default(), None).is_err());
     }
 }
 
@@ -143,11 +143,11 @@ fn unsupported_descriptions_are_shown_once_and_reasons_stay_rendered() {
             holds,
         };
         assert_eq!(
-            removal_of(&d, &declared, None).unwrap_err(),
+            removal_of(&d, &declared, &IdsFile::default(), None).unwrap_err(),
             format!("{SHOWN_DESCRIPTION}{suffix}")
         );
         assert_eq!(
-            restoration_of(&d, &declared, None).unwrap_err(),
+            restoration_of(&d, &declared, &IdsFile::default(), None).unwrap_err(),
             format!(
                 "{SHOWN_DESCRIPTION}: the declarations hold it, but not in a form pbps can restore"
             )
@@ -169,10 +169,10 @@ fn unsupported_descriptions_are_shown_once_and_reasons_stay_rendered() {
         holds: Holds::Module(module.clone()),
     };
     assert!(
-        matches!(removal_of(&d, &declared, None).unwrap(), Change::Module(ModuleChange::DropModule { id, .. }) if id == module)
+        matches!(removal_of(&d, &declared, &IdsFile::default(), None).unwrap(), Change::Module(ModuleChange::DropModule { id, .. }) if id == module)
     );
     assert!(
-        matches!(restoration_of(&d, &declared, None).unwrap(), Change::Module(ModuleChange::CreateModule { id, .. }) if id == module)
+        matches!(restoration_of(&d, &declared, &IdsFile::default(), None).unwrap(), Change::Module(ModuleChange::CreateModule { id, .. }) if id == module)
     );
 }
 
@@ -253,6 +253,8 @@ fn missing_source_and_unaccounted_descriptions_are_shown_once() {
         dialect: &pbps_dialect::MinimalDialect,
         partitions: Partitions::default(),
         parents: BTreeSet::new(),
+        skips: &BTreeMap::new(),
+        rebuilt_routines: BTreeSet::new(),
     };
     let named = Named {
         need: Need::Removed {
@@ -467,7 +469,7 @@ fn an_exclusion_dependent_is_dropped_as_a_constraint_and_put_back_from_the_decla
     };
     let d = dependent(Part::Exclusion("x".into()));
     assert!(d.managed(&declared));
-    let removal = removal_of(&d, &declared, None).unwrap();
+    let removal = removal_of(&d, &declared, &IdsFile::default(), None).unwrap();
     assert!(
         matches!(&removal, Change::Constraint(ConstraintChange::SetExclusion {
             name, from: Some(from), to: None, ..
@@ -479,7 +481,7 @@ fn an_exclusion_dependent_is_dropped_as_a_constraint_and_put_back_from_the_decla
         &d.holds,
         &Partitions::default()
     ));
-    let restoration = restoration_of(&d, &declared, None).unwrap();
+    let restoration = restoration_of(&d, &declared, &IdsFile::default(), None).unwrap();
     assert!(
         matches!(&restoration, Change::Constraint(ConstraintChange::SetExclusion {
             from: None, to: Some(to), ..
@@ -506,8 +508,8 @@ fn an_exclusion_dependent_is_dropped_as_a_constraint_and_put_back_from_the_decla
     let mut empty = declared.clone();
     empty.tables.get_mut(&table).unwrap().exclude.clear();
     assert!(!d.managed(&empty));
-    assert!(removal_of(&d, &empty, None).is_err());
-    assert!(restoration_of(&d, &empty, None).is_err());
+    assert!(removal_of(&d, &empty, &IdsFile::default(), None).is_err());
+    assert!(restoration_of(&d, &empty, &IdsFile::default(), None).is_err());
     let mut indexed = empty.clone();
     indexed.tables.get_mut(&table).unwrap().indexes.insert(
         "x".into(),
@@ -581,4 +583,214 @@ fn a_restored_exclusion_subsumes_the_parameter_edit_of_its_backing_index() {
     assert_eq!(kept(vec![set("x", true, false), edit("x")]), 2);
     // Negative: another exclusion's restoration is not this one's.
     assert_eq!(kept(vec![edit("x"), set("y", false, true)]), 2);
+}
+
+/// #2563 slice 3: a declared domain's check is taken off by loosening the
+/// domain to the definition without it and put back by tightening it again,
+/// and the two halves state the part they remove and create, so the weave
+/// moves a plan's own domain change instead of adding a second one.
+#[test]
+fn a_declared_domain_check_is_loosened_off_and_tightened_back() {
+    let domain = pbps_model::TypeRef::new("app", "label").unwrap();
+    let full = pbps_model::ManagedType::Domain {
+        base: "text".parse().unwrap(),
+        not_null: true,
+        default: None,
+        checks: [
+            ("label_check".into(), "app.ok(VALUE)".to_string()),
+            ("other".into(), "VALUE <> ''".to_string()),
+        ]
+        .into(),
+        collation: None,
+    };
+    let mut declared = Schema::default();
+    declared.types.insert(domain.clone(), full.clone());
+    let uid: pbps_model::Uid = "y_aaaaaa".parse().unwrap();
+    let mut ids = IdsFile::default();
+    ids.types.insert(uid.clone(), domain.clone());
+    let d = Dependent {
+        described: "constraint label_check".into(),
+        holds: Holds::DomainCheck {
+            domain: domain.clone(),
+            name: "label_check".into(),
+        },
+    };
+    assert!(d.managed(&declared));
+    let removal = removal_of(&d, &declared, &ids, None).unwrap();
+    let restoration = restoration_of(&d, &declared, &ids, None).unwrap();
+    let Change::TypeValue(pbps_model::TypeValueChange::AlterDomain {
+        uid: off_uid,
+        from,
+        to,
+        half: pbps_model::DomainHalf::Loosen,
+        ..
+    }) = &removal
+    else {
+        panic!("{removal:?}");
+    };
+    assert_eq!(off_uid, &uid);
+    assert_eq!(from.as_ref(), &full);
+    let pbps_model::ManagedType::Domain {
+        checks, not_null, ..
+    } = to.as_ref()
+    else {
+        panic!("{to:?}");
+    };
+    // Only that check comes off; the rest of the domain stays as declared.
+    assert_eq!(
+        checks.keys().map(|k| k.raw()).collect::<Vec<_>>(),
+        ["other"]
+    );
+    assert!(*not_null);
+    assert!(matches!(
+        &restoration,
+        Change::TypeValue(pbps_model::TypeValueChange::AlterDomain {
+            from: back_from, to: back_to, half: pbps_model::DomainHalf::Tighten, ..
+        }) if back_from == to && back_to.as_ref() == &full
+    ));
+    let none = Partitions::default();
+    assert!(removes(&removal.part_effects(), &d.holds, &none));
+    assert!(restores(&restoration.part_effects(), &d.holds, &none));
+    // Negative: each half states only its own direction, and only that check.
+    assert!(!restores(&removal.part_effects(), &d.holds, &none));
+    assert!(!removes(&restoration.part_effects(), &d.holds, &none));
+    let other = Holds::DomainCheck {
+        domain: domain.clone(),
+        name: "other".into(),
+    };
+    assert!(!removes(&removal.part_effects(), &other, &none));
+    assert!(!restores(&restoration.part_effects(), &other, &none));
+}
+
+/// Negative cases: a check the project does not declare is not managed, and a
+/// declared domain with no identity cannot be put back, so the weave refuses
+/// rather than writing a change with no uid.
+#[test]
+fn an_undeclared_or_unidentified_domain_check_is_not_put_back() {
+    let domain = pbps_model::TypeRef::new("app", "label").unwrap();
+    let d = |name: &str| Dependent {
+        described: format!("constraint {name}"),
+        holds: Holds::DomainCheck {
+            domain: domain.clone(),
+            name: name.into(),
+        },
+    };
+    let mut declared = Schema::default();
+    assert!(!d("label_check").managed(&declared));
+    declared.types.insert(
+        domain.clone(),
+        pbps_model::ManagedType::Domain {
+            base: "text".parse().unwrap(),
+            not_null: false,
+            default: None,
+            checks: [("label_check".into(), "app.ok(VALUE)".to_string())].into(),
+            collation: None,
+        },
+    );
+    assert!(d("label_check").managed(&declared));
+    assert!(!d("renamed_check").managed(&declared));
+    assert!(removal_of(&d("label_check"), &declared, &IdsFile::default(), None).is_err());
+    assert!(restoration_of(&d("label_check"), &declared, &IdsFile::default(), None).is_err());
+    // An enum of that name holds no checks.
+    declared.types.insert(
+        domain.clone(),
+        pbps_model::ManagedType::Enum {
+            values: vec!["a".into()],
+        },
+    );
+    assert!(!d("label_check").managed(&declared));
+}
+
+/// A domain check is named through the type history at each step. When that
+/// history cannot be read, the catalog's spelling proves nothing about which
+/// domain holds the name there, so the check is not placed (#3383 review);
+/// a domain the plan does not track keeps the catalog's name.
+#[test]
+fn a_domain_check_under_unreadable_type_history_is_not_named() {
+    let uid: pbps_model::Uid = "y_aaaaaa".parse().unwrap();
+    let domain = pbps_model::TypeRef::new("app", "d").unwrap();
+    let changes = vec![PlannedChange::new(Change::Type(
+        pbps_model::TypeChange::CreateType {
+            uid,
+            name: domain.clone(),
+            definition: Box::new(pbps_model::ManagedType::Domain {
+                base: "text".parse().unwrap(),
+                not_null: false,
+                default: None,
+                checks: Default::default(),
+                collation: None,
+            }),
+        },
+    ))];
+    let ids = IdsFile::default();
+    let before = Schema::default();
+    let sources = Sources {
+        before: crate::Side {
+            schema: &before,
+            ids: &ids,
+        },
+        after: &ids,
+    };
+    let view = sources.project(&changes).unwrap();
+    assert!(view.names().type_holder(&domain, At::Start).is_err());
+    let check = |domain: &pbps_model::TypeRef| Holds::DomainCheck {
+        domain: domain.clone(),
+        name: "c".into(),
+    };
+    assert_eq!(
+        named_at(&view, At::End, &check(&domain), Intent::Restore),
+        None
+    );
+    // Negative: under a readable history, a domain the plan does not track
+    // keeps its catalog name.
+    let readable = sources.project(&[]).unwrap();
+    assert_eq!(
+        named_at(&readable, At::End, &check(&domain), Intent::Restore),
+        Some(check(&domain))
+    );
+}
+
+/// A plan the weave ordered is never refused because the seal could not
+/// project it: without the projection every check added after the earliest
+/// rebuild is sealed, a `skip` is kept, and a check before it is left to
+/// its count (#3383 review).
+#[test]
+fn without_a_projection_the_seal_covers_every_later_check_and_keeps_a_skip() {
+    use pbps_model::{CheckConstraint, Module, ModuleKind, Revalidate};
+    let check = |name: &str| {
+        PlannedChange::new(Change::Constraint(ConstraintChange::AddCheck {
+            table: "app.t".parse().unwrap(),
+            name: name.into(),
+            constraint: CheckConstraint {
+                expression: "app.ok(v)".into(),
+            },
+        }))
+    };
+    let rebuild = PlannedChange::new(Change::Module(ModuleChange::CreateModule {
+        id: "app.ok(integer)".parse().unwrap(),
+        module: Box::new(Module {
+            kind: ModuleKind::Function,
+            definition: "(integer) RETURNS boolean LANGUAGE sql IMMUTABLE RETURN $1 > 0".into(),
+            description: None,
+            options: Default::default(),
+        }),
+    }));
+    let mut skipped = check("c_skip");
+    skipped.strategy.revalidate = Revalidate::Skip;
+    let mut changes = vec![check("c_before"), rebuild, check("c_after"), skipped];
+
+    let steps = super::sealed_after(&changes, Some(1));
+    assert_eq!(steps, [2, 3]);
+    super::seal(&mut changes, steps);
+    let marks: Vec<_> = changes.iter().map(|p| p.strategy.revalidate).collect();
+    assert_eq!(
+        marks[0],
+        Revalidate::Rows,
+        "a check before the rebuild keeps its count"
+    );
+    assert_eq!(marks[2], Revalidate::Rebuilt);
+    assert_eq!(marks[3], Revalidate::Skip, "a skip is never widened");
+
+    // Negative: no rebuild found, nothing is sealed.
+    assert!(super::sealed_after(&changes, None).is_empty());
 }

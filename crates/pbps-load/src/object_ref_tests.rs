@@ -23,6 +23,7 @@ fn legacy_module_targets_keep_their_loader_formatter_and_json_bytes() {
             &owner.module,
             &SpelledDeps::alone(&owner.depends_on.deps),
             owner.public_execute,
+            None,
         );
         let again = load_module_str(Path::new("v.yaml"), &rendered).unwrap();
         assert_eq!(owner, again);
@@ -31,7 +32,8 @@ fn legacy_module_targets_keep_their_loader_formatter_and_json_bytes() {
                 &again.id,
                 &again.module,
                 &SpelledDeps::alone(&again.depends_on.deps),
-                again.public_execute
+                again.public_execute,
+                None
             ),
             rendered
         );
@@ -60,6 +62,7 @@ fn a_prefix_names_the_kind_and_a_spelling_with_an_unknown_prefix_is_refused() {
         &escaped.module,
         &SpelledDeps::alone(&escaped.depends_on.deps),
         false,
+        None,
     );
     assert!(
         rendered.contains("depends_on: [\"module::x::y.base\"]")

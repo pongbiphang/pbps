@@ -151,6 +151,7 @@ fn routine_and_module_artifacts_keep_master_bytes_and_filename_components() {
                         ),
                     ),
                     false,
+                    None,
                 )
             })
             .collect::<Vec<_>>()

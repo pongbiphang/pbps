@@ -253,6 +253,7 @@ fn what_pull_writes_for_a_module_reads_back_as_the_same_module() {
             module,
             &Default::default(),
             pulled.public_execute.contains(id),
+            None,
         );
         let loaded = pbps_load::load_module_str(Path::new("pulled.yml"), &yaml)
             .unwrap_or_else(|e| panic!("{id}: pulled YAML does not parse: {e:?}", id = id.shown()));

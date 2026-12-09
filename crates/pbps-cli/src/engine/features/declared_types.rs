@@ -507,6 +507,12 @@ impl Feature<pbps_pg::Postgres> for Postgres {
                     )
                 }
             })
+            .chain(tightened.unscanned.iter().map(|domain| {
+                format!(
+                    "{} validates no row (its checks are added NOT VALID: revalidate: skip)",
+                    domain.shown()
+                )
+            }))
             .collect::<Vec<_>>()
             .join("; ");
         Ok(Some(ConnectedCheck {

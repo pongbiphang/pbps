@@ -122,6 +122,7 @@ fn dependent_meetings_keep_the_reference_pending_default_templates() {
                             after: &s.ids,
                         },
                         &pbps_dialect::MinimalDialect,
+                        &Default::default(),
                     )
                     .unwrap_or_else(|e| panic!("{label}: {e}"));
                     assert!(

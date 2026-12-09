@@ -308,7 +308,10 @@ mod tests {
 
     fn online(change: Change) -> PlannedChange {
         let mut planned = PlannedChange::new(change);
-        planned.strategy = Strategy { online: true };
+        planned.strategy = Strategy {
+            online: true,
+            ..Default::default()
+        };
         planned
     }
 

@@ -436,6 +436,7 @@ pub fn prepare(
             super::deployment::removal_of(
                 &dependent,
                 input.before.schema,
+                input.before.ids,
                 location(&dependent, pbps_model::plan_names::At::Start),
             )?,
             Purpose::Teardown,
@@ -446,6 +447,7 @@ pub fn prepare(
                 super::deployment::restoration_of(
                     &dependent,
                     input.desired.schema,
+                    input.desired.ids,
                     location(&dependent, pbps_model::plan_names::At::End),
                 )?,
                 Purpose::Restoration,
@@ -474,7 +476,7 @@ pub fn prepare(
                 },
             };
             rule.add(
-                super::deployment::restoration_of(&dependent, &at, None)?,
+                super::deployment::restoration_of(&dependent, &at, &IdsFile::default(), None)?,
                 Purpose::Own,
             );
         }
@@ -689,7 +691,7 @@ pub fn recertify(
         {
             continue;
         }
-        let removal = super::deployment::removal_of(d, before.schema, None)?;
+        let removal = super::deployment::removal_of(d, before.schema, before.ids, None)?;
         if !changes.changes.iter().any(|p| p.change == removal) {
             return Err(format!(
                 "{}: the reviewed rebuild does not release {}",

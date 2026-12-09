@@ -3516,18 +3516,37 @@ fn add_constraint(
         },
 
         'c' => {
+            // A fact about the rows already there, so it is carried, not
+            // refused (DECISIONS 251): the check compares equal to its
+            // declaration, as a domain's does (DEC-1635.8), and the reader is
+            // told how to validate it. Refusing would leave a project whose
+            // routine change was put back `NOT VALID` (#2563 slice 3), or a
+            // table a person checked `NOT VALID` on purpose, with no plan at
+            // all. A warning, not a limitation, for that reason.
             if !raw.validated {
-                note(
-                    pulled,
-                    &parts.name,
-                    format!(
-                        "check constraint `{}` on `{}` is `NOT VALID`: it holds for new rows and \
-                         has never been checked against the rows already there. This model holds \
-                         only the expression, so it is read back as an ordinary check.",
-                        raw.name.shown(),
-                        parts.name.shown()
-                    ),
-                );
+                // SQL for a person to run, so each name is quoted, not shown.
+                let check = raw.name.raw();
+                // Spelled to run as printed and to print inertly (#3383
+                // review).
+                let remedy = crate::quote_shown(parts.name.schema.as_str())
+                    .and_then(|schema| {
+                        Ok(format!(
+                            "ALTER TABLE {schema}.{} VALIDATE CONSTRAINT {};",
+                            crate::quote_shown(parts.name.name.as_str())?,
+                            crate::quote_shown(check)?
+                        ))
+                    })
+                    .map_or_else(
+                        |_| String::new(),
+                        |sql| format!(" Run `{sql}` to validate them."),
+                    );
+                pulled.warnings.push(format!(
+                    "check constraint `{}` on `{}` is `NOT VALID`: it holds for new rows and \
+                     has never been checked against the rows already there. This model holds \
+                     only the expression, so it compares equal to its declaration.{remedy}",
+                    raw.name.shown(),
+                    parts.name.shown()
+                ));
             }
             // `pg_get_constraintdef` returns the whole clause — measured,
             // `CHECK ((id > 0))` — and `CheckConstraint::expression` is the

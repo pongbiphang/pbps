@@ -319,6 +319,15 @@ fn grants_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema
     })
 }
 
+/// A string holding something `str::trim` keeps, as `revalidate: skip` needs.
+fn reason_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    let blank = whitespace_class();
+    schemars::json_schema!({
+        "type": "string",
+        "pattern": format!("[^{}", &blank[1..]),
+    })
+}
+
 /// The characters `str::trim` removes, as a regular-expression class.
 ///
 /// Not `\s`. JSON Schema's patterns are ECMA-262, whose `\s` is neither a
@@ -418,6 +427,7 @@ fn spellings_of(word: &str) -> String {
             "view": {"type": "string"},
             "procedure": {"type": "null"}, "function": {"type": "null"},
             "trigger": {"type": "null"}, "on": {"type": "null"},
+            "revalidate": {"type": "null"},
         },
     }),
     serde_json::json!({
@@ -447,6 +457,7 @@ fn spellings_of(word: &str) -> String {
             "view": {"type": "null"}, "procedure": {"type": "null"},
             "function": {"type": "null"}, "schemabinding": {"type": "null"},
             "indexes": {"type": "null"}, "clustered": {"type": "null"},
+            "revalidate": {"type": "null"},
         },
     }),
 ]))]
@@ -519,6 +530,25 @@ pub struct ModuleDto {
     #[serde(default)]
     #[schemars(with = "Option<bool>")]
     pub public_execute: Option<Spanned<bool>>,
+
+    /// `revalidate: {skip: <reason>}` on a routine: the checks put back around
+    /// its rebuild stay `NOT VALID` rather than being checked against the rows
+    /// already there (#2563 slice 3). The reason is required and the plan
+    /// shows it beside each check. Persistent, like `public_execute:`, and
+    /// preserved by `fmt`.
+    #[serde(default)]
+    pub revalidate: Option<RevalidateDto>,
+}
+
+/// `revalidate:` on a routine (#2563 slice 3). One key for now, so that a
+/// later way to revalidate has somewhere to go.
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RevalidateDto {
+    /// Why the rows already there need not be checked again. Not blank: the
+    /// loader trims it and refuses what is left empty.
+    #[schemars(schema_with = "reason_schema")]
+    pub skip: Spanned<String>,
 }
 
 /// `system_time:` on a SQL Server table (#1176).

@@ -2539,10 +2539,10 @@ async fn what_the_model_cannot_hold_is_named_and_never_silently_dropped() {
         // a wider type than the column's), which this model cannot hold
         // (#1631). A cache, bounds or a cycle are held since #1921.
         "serialised`.`id` defaults from the sequence",
-        // A check the rows already there were never checked against, and a
-        // foreign key likewise — the constraint's own name, because `NOT
-        // VALID` on its own is satisfied by either of them.
-        "check constraint `odd_ck`",
+        // A foreign key the rows already there were never checked against —
+        // the constraint's own name, because `NOT VALID` on its own could be
+        // satisfied by another object. A `NOT VALID` check is carried instead
+        // (DEC-2563.12), asserted below.
         "foreign key `unchecked_fk` on",
         // Measured: a generated column's expression is in `pg_attrdef`, where
         // an ordinary default lives, so the warning has to name it — the
@@ -2716,6 +2716,20 @@ async fn what_the_model_cannot_hold_is_named_and_never_silently_dropped() {
         "a deferrable key is a property of the object, so the object is left out: {:?}",
         restricted.unique
     );
+    // A `NOT VALID` check is carried and warned about, with its remedy, and
+    // is never also named as something the model cannot hold (DEC-2563.12).
+    let odd = &pulled.schema.tables[&pbps_model::TableName::new(&s, "odd")];
+    assert!(odd.checks.contains_key("odd_ck"), "{:?}", odd.checks);
+    assert!(
+        pulled
+            .warnings
+            .iter()
+            .any(|w| w.contains("check constraint `odd_ck`")
+                && w.contains("VALIDATE CONSTRAINT \"odd_ck\";")),
+        "{:?}",
+        pulled.warnings
+    );
+    assert!(!all.contains("check constraint `odd_ck`"), "{all}");
     // And the other side of that line: `NOT VALID` is about the rows already
     // there, not about the key, so the key is carried and the fact is named.
     let unchecked = &pulled.schema.tables[&pbps_model::TableName::new(&s, "unchecked")];
@@ -10077,7 +10091,10 @@ async fn an_online_index_is_built_concurrently_and_says_it_leaves_the_transactio
         ..plain.clone()
     };
 
-    let online = Strategy { online: true };
+    let online = Strategy {
+        online: true,
+        ..Default::default()
+    };
     let add = |name: &str, index: &Index| {
         pbps_model::Change::Index(pbps_model::IndexChange::AddIndex {
             table: table.clone(),
@@ -17531,15 +17548,36 @@ async fn every_kind_of_dependent_blocks_the_rebuild_and_the_refusal_names_it() {
         vec!["constraint checked_check"],
         "a constraint an arm's own join drops is as absent as one with no arm"
     );
+    // A domain's check is named as one (#2563 slice 3): the weave takes it off
+    // and puts it back when the domain declares it, and refuses otherwise.
     assert!(
-        matches!(&behind_a_domain[0].holds, pbps_pg::modules::Holds::Unrepresentable(why)
-                 if why.contains("domain")),
-        "a domain constraint is something this project cannot put back, not nothing: {:?}",
+        matches!(&behind_a_domain[0].holds, pbps_pg::modules::Holds::DomainCheck { domain, name }
+                 if domain.schema() == s && domain.name() == "checked" && name.raw() == "checked_check"),
+        "a domain constraint is named as the domain's check, not nothing: {:?}",
         behind_a_domain[0].holds
     );
     let domain_refusal = pbps_pg::modules::unmanaged_refusal(&ok, &behind_a_domain, &nothing)
-        .expect("a dependent this project cannot recreate refuses");
+        .expect("a domain check the project does not declare refuses");
     assert!(domain_refusal.contains("checked_check"), "{domain_refusal}");
+    let declared_domain = Schema {
+        types: [(
+            pbps_model::TypeRef::new(s.as_str(), "checked").expect("a domain name"),
+            pbps_model::ManagedType::Domain {
+                base: "text".parse().expect("a column type"),
+                not_null: false,
+                default: None,
+                checks: [("checked_check".into(), format!("{s}.ok(VALUE)"))].into(),
+                collation: None,
+            },
+        )]
+        .into(),
+        ..Schema::default()
+    };
+    assert_eq!(
+        pbps_pg::modules::unmanaged_refusal(&ok, &behind_a_domain, &declared_domain),
+        None,
+        "a declared domain check is put back, so nothing refuses"
+    );
     let engine_agrees_again = conn
         .execute(&format!("DROP FUNCTION {s}.ok(text)"))
         .await
@@ -36448,7 +36486,10 @@ async fn concurrent_build_recovery_preserves_existing_objects_and_quotes_its_own
                     clustered: false,
                     rehearsal: None,
                 }),
-                Strategy { online },
+                Strategy {
+                    online,
+                    ..Strategy::default()
+                },
             )
             .unwrap()
             .remove(0)

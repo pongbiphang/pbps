@@ -19,6 +19,24 @@ pub struct Tightened {
     /// For each domain, the tables whose columns it or a domain built on it
     /// types: the tables `VALIDATE` scans under a lock held to commit.
     pub scans: Vec<(TypeRef, Vec<String>)>,
+    /// Domains whose new checks are added `NOT VALID` under
+    /// `revalidate: skip` (DEC-2563.13), with no NOT NULL to set: the engine
+    /// reads no row of them.
+    pub unscanned: Vec<TypeRef>,
+}
+
+impl Tightened {
+    /// Per domain, not per step: a domain one of whose steps scans is not
+    /// also said to validate no row, as when two of its checks call
+    /// different rebuilt routines and only one skips (#3383 review).
+    fn settled(mut self) -> Self {
+        let scans = &self.scans;
+        self.unscanned
+            .retain(|domain| !scans.iter().any(|(scanned, _)| scanned == domain));
+        self.unscanned.sort();
+        self.unscanned.dedup();
+        self
+    }
 }
 
 /// The domain, its descendants, and every array or composite that holds one;
@@ -111,9 +129,17 @@ pub async fn census(
                 first = blocked[0],
             )));
         }
-        out.scans.push((live.clone(), scans));
+        // A check added `NOT VALID` reads no row; NOT NULL always does
+        // (#3383 review). The array and composite refusal above still holds.
+        let reads = planned.strategy.revalidate.reads_rows()
+            || DomainDelta::of(from, to).is_some_and(|delta| delta.set_not_null);
+        if reads {
+            out.scans.push((live.clone(), scans));
+        } else {
+            out.unscanned.push(live.clone());
+        }
     }
-    Ok(out)
+    Ok(out.settled())
 }
 
 /// The domains, by uid, that an array or a composite holds as a column of a
@@ -173,10 +199,15 @@ pub async fn not_valid(conn: &mut Conn) -> Result<Vec<NotValid>, DbError> {
         let Ok(domain) = TypeRef::new(schema, name) else {
             continue;
         };
+        // Printed for a person to run, so spelled to run as printed and to
+        // print inertly (#3383 review).
+        let shown =
+            |ident: &str| crate::quote_shown(ident).map_err(|e| DbError::Refused(e.to_string()));
         let remedy = format!(
-            "ALTER DOMAIN {} VALIDATE CONSTRAINT {};",
-            quoted(&domain)?,
-            crate::quote(check).map_err(|e| DbError::Refused(e.to_string()))?
+            "ALTER DOMAIN {}.{} VALIDATE CONSTRAINT {};",
+            shown(domain.schema())?,
+            shown(domain.name())?,
+            shown(check)?
         );
         out.push(NotValid {
             domain,
@@ -185,4 +216,23 @@ pub async fn not_valid(conn: &mut Conn) -> Result<Vec<NotValid>, DbError> {
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_domain_one_step_scans_is_not_also_said_to_validate_no_row() {
+        let label = TypeRef::new("app", "label").unwrap();
+        let other = TypeRef::new("app", "other").unwrap();
+        let settled = Tightened {
+            scans: vec![(label.clone(), vec!["app.t".to_owned()])],
+            unscanned: vec![label.clone(), other.clone(), other.clone()],
+        }
+        .settled();
+        assert_eq!(settled.scans.len(), 1);
+        // Negative: a domain no step scans is still listed, once.
+        assert_eq!(settled.unscanned, vec![other]);
+    }
 }

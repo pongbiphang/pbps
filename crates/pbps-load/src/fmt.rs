@@ -523,6 +523,7 @@ pub fn render_module(
     module: &Module,
     depends_on: &SpelledDeps,
     public_execute: bool,
+    revalidate_skip: Option<&str>,
 ) -> String {
     let mut s = String::new();
     // The file keeps its two lines for a trigger — `trigger: app.audit` and
@@ -553,6 +554,9 @@ pub fn render_module(
     // every view and trigger file in the project, where the loader refuses it.
     if public_execute {
         let _ = writeln!(s, "public_execute: true");
+    }
+    if let Some(reason) = revalidate_skip {
+        let _ = writeln!(s, "revalidate:\n  skip: {}", scalar(reason));
     }
 
     // Same rule as `public_execute:`: `false` is what the absent key means.
@@ -1155,7 +1159,13 @@ mod tests {
             options: Default::default(),
         };
         let name: pbps_model::ObjectName = "dbo.v".parse().unwrap();
-        let out = render_module(&ModuleId::Named(name), &module, &Default::default(), false);
+        let out = render_module(
+            &ModuleId::Named(name),
+            &module,
+            &Default::default(),
+            false,
+            None,
+        );
         assert!(out.contains("SELECT 'first  "), "{out}");
 
         let back = crate::load_module_str(Path::new("dbo.v.yml"), &out)
@@ -1601,7 +1611,7 @@ mod tests {
                 options: Default::default(),
             };
             let id = ModuleId::Named("app.v".parse().unwrap());
-            let out = render_module(&id, &module, &Default::default(), false);
+            let out = render_module(&id, &module, &Default::default(), false, None);
             let back = crate::load_module_str(Path::new("v.yml"), &out).unwrap();
             assert_eq!(back.module, module, "module description: {s:?}");
             assert_eq!(
@@ -1609,7 +1619,8 @@ mod tests {
                     &back.id,
                     &back.module,
                     &SpelledDeps::alone(&back.depends_on.deps),
-                    back.public_execute
+                    back.public_execute,
+                    None
                 ),
                 out
             );
@@ -1696,6 +1707,7 @@ mod tests {
             &a.module,
             &SpelledDeps::alone(&a.depends_on.deps),
             a.public_execute,
+            None,
         );
         let b = crate::load_module_str(Path::new("m.yml"), &out).unwrap_or_else(|e| {
             panic!("the rewritten file does not read back: {e:?}\noutput:\n{out}")
@@ -1709,7 +1721,8 @@ mod tests {
                 &b.id,
                 &b.module,
                 &SpelledDeps::alone(&b.depends_on.deps),
-                b.public_execute
+                b.public_execute,
+                None
             ),
             out,
             "fmt is not idempotent"
@@ -3779,7 +3792,13 @@ mod strategy_tests {
     #[test]
     fn a_strategy_block_is_read_and_kept_out_of_the_model() {
         let t = load(WITH_STRATEGY);
-        assert_eq!(t.strategy, Some(Strategy { online: true }));
+        assert_eq!(
+            t.strategy,
+            Some(Strategy {
+                online: true,
+                ..Default::default()
+            })
+        );
         // The whole point: the table itself is indistinguishable from one
         // declared without a strategy, so Schema equality is unaffected.
         let plain = load("table: dbo.order_line\ncolumns:\n  id: {type: bigint}\n");

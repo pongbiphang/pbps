@@ -57,7 +57,10 @@ fn view() -> (ModuleId, Module) {
     )
 }
 
-const ONLINE: Strategy = Strategy { online: true };
+const ONLINE: Strategy = Strategy {
+    online: true,
+    revalidate: pbps_model::Revalidate::Rows,
+};
 
 /// A move to another schema is `ALTER SCHEMA ... TRANSFER`, then
 /// `sp_rename`: one operation, two statements, and between them the table

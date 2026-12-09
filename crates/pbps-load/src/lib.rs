@@ -516,6 +516,13 @@ fn collect_files(
             }
             LoadedFile::Module(m) => {
                 let m = *m;
+                if let Some(reason) = &m.revalidate_skip {
+                    loaded
+                        .hints
+                        .annotations
+                        .revalidate_skips
+                        .insert(m.id.clone(), reason.clone());
+                }
                 if m.public_execute {
                     loaded.hints.public_execute.insert(m.id.clone());
                 }
@@ -1707,6 +1714,64 @@ indexes:
             "function: app.f(int)\npublic_execute: false\ndefinition: (a integer) RETURNS int AS $$ SELECT 1 $$\n",
         ] {
             assert!(!load_module(text).public_execute, "{text}");
+        }
+    }
+
+    /// `revalidate: skip` on a routine (#2563 slice 3): the reason is held
+    /// beside the module, never in it, so the module still compares equal to
+    /// the one the catalog holds, and `fmt` writes it back as it was.
+    #[test]
+    fn a_routine_may_skip_revalidation_with_a_reason_that_fmt_keeps() {
+        let text = "function: app.ok(text)\nrevalidate:\n  skip: old rows are grandfathered\n\
+                    definition: (t text) RETURNS boolean AS $$ SELECT true $$\n";
+        let m = load_module(text);
+        assert_eq!(
+            m.revalidate_skip.as_deref(),
+            Some("old rows are grandfathered")
+        );
+        let plain = load_module(
+            "function: app.ok(text)\ndefinition: (t text) RETURNS boolean AS $$ SELECT true $$\n",
+        );
+        assert_eq!(plain.revalidate_skip, None);
+        assert_eq!(m.module, plain.module, "not part of what the module is");
+        let rendered = render_module(
+            &m.id,
+            &m.module,
+            &Default::default(),
+            false,
+            m.revalidate_skip.as_deref(),
+        );
+        assert_eq!(load_module(&rendered).revalidate_skip, m.revalidate_skip);
+        assert_eq!(
+            rendered,
+            text.replace("definition: (t", "\ndefinition: |-\n  (t")
+        );
+    }
+
+    /// Negative cases: no reason, an empty one, an unknown key, or a module
+    /// that is not a routine. Each is refused rather than read as nothing.
+    #[test]
+    fn revalidate_needs_a_reason_and_a_routine() {
+        for (text, expected) in [
+            (
+                "function: app.f()\nrevalidate:\n  skip: \"  \"\ndefinition: () RETURNS int AS $$ SELECT 1 $$\n",
+                "needs a reason",
+            ),
+            (
+                "function: app.f()\nrevalidate: {}\ndefinition: () RETURNS int AS $$ SELECT 1 $$\n",
+                "skip",
+            ),
+            (
+                "function: app.f()\nrevalidate:\n  skip: x\n  later: y\ndefinition: () RETURNS int AS $$ SELECT 1 $$\n",
+                "later",
+            ),
+            (
+                "view: app.v\nrevalidate:\n  skip: x\ndefinition: SELECT 1\n",
+                "meaningless on a view",
+            ),
+        ] {
+            let e = load_module_str(Path::new("m.yml"), text).expect_err(text);
+            assert!(render(&e).contains(expected), "{text}: {}", render(&e));
         }
     }
 

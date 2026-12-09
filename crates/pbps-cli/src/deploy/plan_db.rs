@@ -58,11 +58,14 @@ pub(super) async fn domain_check_not_valid_warnings<D: crate::engine::PlanSessio
                 pbps_model::escape::Escaped(&found.check),
                 found.domain.shown(),
             );
+            // Already spelled to run as printed and to print inertly
+            // (`pbps_pg::quote_shown`, #3383 review).
+            let remedy = &found.remedy;
             if !json {
-                eprintln!("warning: {message}\n  Run `{}` by hand.", found.remedy);
+                eprintln!("warning: {message}\n  Run `{remedy}` by hand.");
             }
             crate::output::Finding::warning("plan.domain-check-not-valid", message)
-                .remedy(format!("run `{}`", found.remedy))
+                .remedy(format!("run `{remedy}`"))
         })
         .collect())
 }

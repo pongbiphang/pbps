@@ -13,6 +13,15 @@ pub enum Holds {
     /// Managed when the table declares that part, and dropped and restored
     /// around the rebuild when it is.
     TablePart { table: TableName, part: Part },
+    /// A check constraint of a domain. Managed when the domain declares that
+    /// check: taken off before the module's drop by loosening the domain, and
+    /// put back after its create by tightening it again, which adds it
+    /// `NOT VALID`, vets it and validates it (DEC-1635.8), so the rows the
+    /// changed routine now judges are checked again (#2563 slice 3).
+    DomainCheck {
+        domain: pbps_model::TypeRef,
+        name: pbps_model::ObjectLocalName,
+    },
     /// Something no declaration can hold, whatever this project declares.
     ///
     /// "Managed" means **restorable around the rebuild**, and one of the four
@@ -111,6 +120,10 @@ impl Dependent {
                     Part::Generated(_) | Part::Policy(_) => false,
                 }
             }),
+            Holds::DomainCheck { domain, name } => matches!(
+                declared.types.get(domain),
+                Some(pbps_model::ManagedType::Domain { checks, .. }) if checks.contains_key(name)
+            ),
             Holds::Unrepresentable(_) => false,
         }
     }
@@ -153,7 +166,7 @@ pub fn unmanaged_refusal(
                 pbps_model::escape::Escaped(&d.described),
                 id = id.shown()
             ),
-            Holds::Module(_) | Holds::TablePart { .. } => {
+            Holds::Module(_) | Holds::TablePart { .. } | Holds::DomainCheck { .. } => {
                 format!(
                     "- {} -- this project does not declare it",
                     pbps_model::escape::Escaped(&d.described)

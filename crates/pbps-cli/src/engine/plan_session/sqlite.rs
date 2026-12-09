@@ -1624,7 +1624,10 @@ mod tests {
             name: TableName::new("main", "t"),
             detach_from: None,
         }));
-        online.strategy = Strategy { online: true };
+        online.strategy = Strategy {
+            online: true,
+            ..Default::default()
+        };
         let online_err = now(dialect.server_limits(
             &mut conn,
             &ChangeSet {

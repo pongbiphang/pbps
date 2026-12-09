@@ -176,7 +176,7 @@ pub use search::{SearchCensus, SearchKind, SearchName, SearchObject, SearchRef};
 pub use sequence::Sequence;
 pub use state::{StagedProgress, StateKind, StateSnapshot, Unreadable, check_readable_version};
 pub use stored_layout::{StoredKey, StoredLayout};
-pub use strategy::{Strategies, Strategy};
+pub use strategy::{Revalidate, Strategies, Strategy};
 pub use target_assertion::{AssertionOutcome, TargetAssertion};
 pub use text::Text;
 pub use types::{

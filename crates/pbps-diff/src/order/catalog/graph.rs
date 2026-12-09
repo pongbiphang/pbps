@@ -246,6 +246,13 @@ impl<'a> ModuleAdapter<'a> {
     pub fn dependents(&self) -> impl Iterator<Item = &'a Dependent> {
         self.0.values().flatten()
     }
+    /// Every root one of whose dependents is `holds`, as the catalog names it.
+    pub fn roots_of(&self, holds: &super::Holds) -> impl Iterator<Item = &'a ModuleId> {
+        self.0
+            .iter()
+            .filter(move |(_, deps)| deps.iter().any(|d| &d.holds == holds))
+            .map(|(root, _)| root)
+    }
 }
 
 #[cfg(test)]

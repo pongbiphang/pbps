@@ -6001,9 +6001,13 @@ fn a_partitioned_parents_indexes_change_and_a_partitions_own_is_not_taken() {
             .ids;
         let mut hints = Hints::default();
         if online {
-            hints
-                .strategies
-                .insert(ev.clone(), pbps_model::Strategy { online: true });
+            hints.strategies.insert(
+                ev.clone(),
+                pbps_model::Strategy {
+                    online: true,
+                    ..Default::default()
+                },
+            );
         }
         diff(
             Side {
@@ -6878,9 +6882,13 @@ fn a_partitioned_parents_keys_checks_and_foreign_keys_change() {
             .ids;
         let mut hints = Hints::default();
         if online {
-            hints
-                .strategies
-                .insert(ev.clone(), pbps_model::Strategy { online: true });
+            hints.strategies.insert(
+                ev.clone(),
+                pbps_model::Strategy {
+                    online: true,
+                    ..Default::default()
+                },
+            );
         }
         diff(
             Side {
@@ -9081,7 +9089,7 @@ fn an_attach_releases_the_tables_keys_where_the_parent_holds_both_kinds_over_the
                         Remark::Loose { by, .. } => {
                             Some(by.iter().map(|n| n.shown().to_string()).collect())
                         }
-                        Remark::NotRehearsed { .. } => None,
+                        Remark::NotRehearsed { .. } | Remark::PutBack { .. } => None,
                     })
                     .expect("a drop says why");
                 Some((name, by))

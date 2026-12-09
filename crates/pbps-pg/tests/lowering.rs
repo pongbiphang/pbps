@@ -86,7 +86,10 @@ fn function() -> (ModuleId, Module) {
     )
 }
 
-const ONLINE: Strategy = Strategy { online: true };
+const ONLINE: Strategy = Strategy {
+    online: true,
+    revalidate: pbps_model::Revalidate::Rows,
+};
 
 /// A move to another schema is `SET SCHEMA`, then `RENAME TO`: one
 /// operation, two statements, and between them the table is under a name

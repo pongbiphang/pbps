@@ -1490,8 +1490,13 @@ fn changes_with_remedy(cs: &ChangeSet, remedy: Option<&str>) -> String {
         // Why the loose rule drops an own index, on its step's line
         // (DEC-1671.3).
         let loose: String = p.remarks.iter().filter_map(loose_clause).collect();
-        out.push_str(&format!("    {}{loose}{}\n", describe(&p.change), risks));
-        for line in p.remarks.iter().filter_map(unrehearsed_line) {
+        out.push_str(&format!("    {}{loose}{}\n", describe_planned(p), risks));
+        for line in p
+            .remarks
+            .iter()
+            .filter_map(unrehearsed_line)
+            .chain(p.remarks.iter().filter_map(|r| put_back_line(r, p)))
+        {
             out.push_str(&format!("      {line}\n"));
         }
         if let Some(guard) = &p.drop_guard {
@@ -1557,6 +1562,69 @@ fn loose_clause(remark: &Remark) -> Option<String> {
         } else {
             ""
         },
+    ))
+}
+
+/// The line under a check put back around a routine the plan rebuilds
+/// (#2563 slice 3). Validated in the plan's transaction, the check holds its
+/// lock for the whole scan, and only the person who knows the table can say
+/// whether that is acceptable, so the line names the one way to avoid it
+/// (DEC-2563.11). Skipped, it shows the reason given (DEC-2563.13).
+fn put_back_line(remark: &Remark, p: &pbps_model::PlannedChange) -> Option<String> {
+    let Remark::PutBack { roots } = remark else {
+        return None;
+    };
+    let change = &p.change;
+    let named = |roots: &mut dyn Iterator<Item = &pbps_model::ModuleId>| {
+        roots
+            .map(|root| format!("`{}`", root.shown()))
+            .collect::<Vec<_>>()
+            .join(" and ")
+    };
+    let missing: Vec<_> = roots
+        .iter()
+        .filter(|(_, skip)| skip.is_none())
+        .map(|(root, _)| root)
+        .collect();
+    // What the step does is its strategy's to say; the routines only explain
+    // it. A check no rebuilt routine answers for (one over a rebuilt view) is
+    // validated, with no routine to offer the skip on (#3383 review).
+    if p.strategy.revalidate == pbps_model::Revalidate::Skip {
+        let reasons = roots
+            .iter()
+            .filter_map(|(root, skip)| {
+                skip.as_ref()
+                    .map(|reason| format!("on `{}`: {}", root.shown(), Escaped(reason)))
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Some(format!(
+            "left NOT VALID, as `revalidate: skip` asks {reasons}. New rows are checked; the \
+             rows already there are not"
+        ));
+    }
+    // A domain's check is validated against every column of the domain, and
+    // the cost estimate holds no row for that scan (#3383 review).
+    let scan = if matches!(change, Change::TypeValue(_)) {
+        "which scans every column of the domain and holds its locks until the commit; \
+         that scan is not in the cost estimate"
+    } else {
+        "which holds its lock for the whole scan (see the cost estimate)"
+    };
+    if missing.is_empty() {
+        return Some(format!(
+            "put back and validated against the rows already there inside this transaction, \
+             {scan}"
+        ));
+    }
+    // Name only the routines still without the answer: the check is left
+    // unvalidated when every one it calls has it (#3383 review).
+    Some(format!(
+        "put back around {} and validated against the rows already there inside this \
+         transaction, {scan}. `revalidate: skip` on {} would add it NOT VALID instead and leave \
+         `VALIDATE` to you",
+        named(&mut roots.iter().map(|(root, _)| root)),
+        named(&mut missing.into_iter())
     ))
 }
 
@@ -1831,6 +1899,17 @@ fn changed_parts(before: &pbps_model::SearchObject, after: &pbps_model::SearchOb
 }
 
 pub fn describe(c: &Change) -> String {
+    describe_step(c, pbps_model::Revalidate::Rows)
+}
+
+/// A step as the plan lists it: a domain check put back under
+/// `revalidate: skip` is added `NOT VALID` and validates no row (#3383
+/// review), so its line must not say it does.
+pub fn describe_planned(p: &pbps_model::PlannedChange) -> String {
+    describe_step(&p.change, p.strategy.revalidate)
+}
+
+fn describe_step(c: &Change, revalidate: pbps_model::Revalidate) -> String {
     match c {
         Change::Partition(PartitionChange::RebuildPartitionedTable(_))
         | Change::Index(IndexChange::BuildPartitionedIndex(_))
@@ -1893,11 +1972,16 @@ pub fn describe(c: &Change) -> String {
                         if delta.set_not_null {
                             parts.push("set NOT NULL".to_owned());
                         }
+                        let validation = match revalidate {
+                            pbps_model::Revalidate::Rows | pbps_model::Revalidate::Rebuilt => {
+                                "validated over every existing row"
+                            }
+                            pbps_model::Revalidate::Skip => {
+                                "NOT VALID: the existing rows are not checked"
+                            }
+                        };
                         parts.extend(delta.add_checks.iter().map(|(check, _)| {
-                            format!(
-                                "add check {}, validated over every existing row",
-                                check.shown()
-                            )
+                            format!("add check {}, {validation}", check.shown())
                         }));
                     }
                 }
@@ -2802,6 +2886,46 @@ fn sequence_options(options: &pbps_model::SequenceOptions) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// The put-back line says what the step does, from its strategy, and
+    /// offers the skip only on routines still without it (#3383 review).
+    #[test]
+    fn a_put_back_line_follows_the_steps_strategy() {
+        use pbps_model::adoption::Remark;
+        use pbps_model::{Change, ConstraintChange, PlannedChange, Revalidate};
+        let f: pbps_model::ModuleId = "app.f(text)".parse().unwrap();
+        let g: pbps_model::ModuleId = "app.g(text)".parse().unwrap();
+        let line = |roots: Vec<(pbps_model::ModuleId, Option<String>)>, revalidate| {
+            let mut p = PlannedChange::new(Change::Constraint(ConstraintChange::AddCheck {
+                table: "app.t".parse().unwrap(),
+                name: "ck".into(),
+                constraint: pbps_model::CheckConstraint {
+                    expression: "app.f(v)".into(),
+                },
+            }));
+            p.strategy.revalidate = revalidate;
+            super::put_back_line(&Remark::PutBack { roots }, &p).unwrap()
+        };
+        // No rebuilt routine answers for it (a check over a rebuilt view):
+        // validated, and no skip offered.
+        let none = line(Vec::new(), Revalidate::Rows);
+        assert!(none.contains("validated"), "{none}");
+        assert!(!none.contains("NOT VALID"), "{none}");
+        // One routine skips, one does not: validated, the hint names `g`.
+        let one = line(
+            vec![(f.clone(), Some("why".into())), (g.clone(), None)],
+            Revalidate::Rows,
+        );
+        let hint = one.split("`revalidate: skip` on ").nth(1).unwrap();
+        assert!(hint.contains("app.g") && !hint.contains("app.f"), "{one}");
+        // Both skip: left NOT VALID with both reasons.
+        let both = line(
+            vec![(f, Some("why".into())), (g, Some("because".into()))],
+            Revalidate::Skip,
+        );
+        assert!(both.starts_with("left NOT VALID"), "{both}");
+        assert!(both.contains("why") && both.contains("because"), "{both}");
+    }
+
     #[test]
     fn each_drift_subject_has_the_same_three_ways_out_and_clean_reports_have_none() {
         let mut report = pbps_model::DriftReport {

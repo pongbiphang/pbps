@@ -709,11 +709,17 @@ pub(crate) fn estimate(change: &Change, strategy: Strategy) -> Option<Estimate> 
             Lock::AccessExclusive,
         ),
 
+        // Left `NOT VALID` by `revalidate: skip`, the check reads no row
+        // (#2563 slice 3); otherwise it reads them all.
         Change::Constraint(ConstraintChange::AddCheck { table, name, .. }) => e(
             format!("adding the check {name}", name = name.shown(),),
             table,
             Rewrite::No,
-            Reads::EveryRow,
+            if strategy.revalidate == pbps_model::Revalidate::Skip {
+                Reads::Nothing
+            } else {
+                Reads::EveryRow
+            },
             Lock::AccessExclusive,
         ),
 
@@ -1614,7 +1620,10 @@ mod tests {
                 clustered: false,
                 rehearsal: None,
             }));
-            p.strategy = Strategy { online };
+            p.strategy = Strategy {
+                online,
+                ..Strategy::default()
+            };
             p
         };
         let cs = ChangeSet {
@@ -2385,7 +2394,10 @@ mod tests {
                 rehearsal: None,
             })
         };
-        let online = Strategy { online: true };
+        let online = Strategy {
+            online: true,
+            ..Default::default()
+        };
         let lock = |change: &Change, strategy: Strategy| {
             estimate(change, strategy).expect("an estimate").lock
         };

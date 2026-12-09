@@ -649,7 +649,7 @@ major is supported.
   - `bit` and `money` columns;
   - columns of a referenced range, multirange or user-defined base type.
 - **Constraints**
-  - `NOT VALID` checks and foreign keys;
+  - `NOT VALID` foreign keys;
   - `NO INHERIT` checks;
   - `NOT ENFORCED` checks (PostgreSQL 18);
   - `DEFERRABLE` keys;
@@ -683,7 +683,8 @@ major is supported.
   - default privileges (`ALTER DEFAULT PRIVILEGES`).
 - **Domains**
   - a domain's base type and collation changes (#1635 slice 4b);
-  - a standing `NOT VALID` domain check (#1635 slice 4a warns).
+  - a standing `NOT VALID` domain check (#1635 slice 4a warns), and a
+    standing `NOT VALID` table check, which warns the same way (DEC-2563.12).
 
 ### Not measurable in the pinned images
 
@@ -918,8 +919,7 @@ that is not a `pg_catalog` collation of a column key (DEC-2448.2), a class a
 schema owns that no managed package provides (a package's class is held and
 pinned, DEC-2447.14, and under GiST and GIN its default is written by name,
 DEC-2448.10), a
-null ordering that is not its direction's default, a `NOT VALID`
-check, and an exclusion constraint of a method other than `btree` and `gist`, over
+null ordering that is not its direction's default, and an exclusion constraint of a method other than `btree` and `gist`, over
 a key class the method does not hold, or of an operator no managed package
 provides. An exclusion constraint of a partitioned parent, which PostgreSQL 18
 alone has, and a partition's own are held (DEC-2448.6, DEC-2448.7). A foreign key whose action is `RESTRICT` is held as `restrict`, never as

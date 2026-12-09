@@ -201,6 +201,7 @@ fn format_file(registry: &Registry<'_>, file: &LoadedFile) -> String {
             &m.module,
             &SpelledDeps::new(registry, &m.depends_on.deps),
             m.public_execute,
+            None,
         ),
         LoadedFile::Role(r) => render_role(
             &r.name,

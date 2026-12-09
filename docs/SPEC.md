@@ -853,6 +853,11 @@ Three more rules, all consequences of the model rather than choices:
   holds is never compared, so it says what the plan should *write* rather than
   what the two sides should agree on. The key is refused on a view or a
   trigger, neither of which has an `EXECUTE` privilege.
+- **`revalidate: {skip: <reason>}` is a routine annotation too** (DEC-2563.13).
+  The checks a plan puts back around the routine's rebuild are added
+  `NOT VALID`: new rows are checked, the rows already there are not. The reason
+  is required and shown beside each check in the plan; `fmt` keeps the key.
+  It is refused on a view or a trigger, which no check is put back around.
 - **A PostgreSQL `SECURITY DEFINER` routine pins its own `search_path`,
   with `pg_temp` last** (DEC-322.1). This is the engine manual's safe form. A
   definer body binds unqualified names when a caller runs it, through the
@@ -1144,7 +1149,15 @@ down and go back from the declaration. Declared functions and procedures whose
 arguments, results or argument defaults name a rebuilt enum or domain, scalar
 or array, are dropped before it and recreated after its swap through the module
 rebuild (DEC-2392.1). Their own views, defaults, checks and triggers follow the
-ordinary dependency weave. Undeclared routines and routine state the rebuild
+ordinary dependency weave. A declared domain check that calls a rebuilt routine
+is loosened off before the drop and tightened back after the create, so apply
+vets it and validates it against the rows already there; a table check is put
+back with a plain `ADD`, whose scan and `ACCESS EXCLUSIVE` lock the plan's cost
+estimate states (DEC-2563.11). Both need `--allow constraint`, and the apply
+stays atomic. Each put-back check's line in the plan names the way to keep its
+lock brief: a routine declaration's `revalidate: skip` leaves those checks
+`NOT VALID` instead, for a person to validate later, and the plan shows its
+reason beside each (DEC-2563.13). Undeclared routines and routine state the rebuild
 cannot restore, including owner and ACL state, still refuse by name; module
 rebuilds require a transaction and refuse staged planning. A policy, generated
 column, materialized view, publication, composite attribute, domain, range or
@@ -1199,7 +1212,9 @@ not-null`. A tightening is refused by name, before any SQL, while an array or a
 composite of the domain is a column, because PostgreSQL refuses it there over
 any table. A standing `NOT VALID` domain check equals its declaration and is
 reported as `plan.domain-check-not-valid`, with `ALTER DOMAIN … VALIDATE
-CONSTRAINT` as the remedy for a person to run. A domain's base type or
+CONSTRAINT` as the remedy for a person to run. A standing `NOT VALID` table
+check is carried the same way, as a warning naming `ALTER TABLE … VALIDATE
+CONSTRAINT` (DEC-2563.12). A domain's base type or
 collation, a check or NOT NULL added while an array of the domain is a column,
 and the enum or domain it is built on being rebuilt are the keep-uid rebuild
 (slice 4b, DEC-1635.9): a replacement is created from the final declaration,
