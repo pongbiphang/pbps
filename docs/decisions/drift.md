@@ -266,11 +266,12 @@ nor refused under `unmanaged: error`.
   command: the record for `verify` and `status`, the declarations for `diff`,
   both for `plan --db` (a recorded one the declarations dropped is one the plan
   drops). The policy that runs inside the managed read (`snapshot`,
-  `baseline`, `bootstrap`, `apply`) is passed no list and judges no sequence:
-  passing none is safe, while an empty or wrong list would call every sequence
-  unmanaged and refuse a valid apply, whose closing read holds no declarations.
-  Giving those callers their lists is #3124. Rejected: giving sequences an
-  identity, which is a format change far larger than this gap.
+  `baseline`, `bootstrap`, `apply`) was passed no list here and judged no
+  sequence: passing none is safe, while an empty or wrong list would call every
+  sequence unmanaged and refuse a valid apply, whose closing read holds no
+  declarations. Since DEC-3124.1 `snapshot`, `baseline` and `bootstrap` pass
+  the declarations, and only `apply` passes no list. Rejected: giving sequences
+  an identity, which is a format change far larger than this gap.
 
 <a id="dec-3124-1"></a>
 
