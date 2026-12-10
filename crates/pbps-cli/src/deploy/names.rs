@@ -230,40 +230,48 @@ fn constraint_name_claimed(
 }
 
 /// Each [`constraint_name_claimed`] for the occupant query, with the table's
-/// name before this plan's rename, which is the one the catalog has. A `CHECK`
-/// is asked of the tables this plan attaches below its table too, which the
-/// catalog does not have there yet.
+/// name as it stands before this plan runs, which is the one the catalog has.
+/// The name comes from the plan's own history of the table (`names`), so a table
+/// renamed more than once, or one whose name another table takes in the same
+/// plan, is asked of the catalog under the name it started with and not one
+/// step back. A `CHECK` is asked of the tables this plan attaches below its
+/// table too, which the catalog does not have there yet.
 pub(crate) fn constraint_claims(
     cs: &pbps_model::ChangeSet,
+    names: &pbps_model::plan_names::PlanNames<'_>,
 ) -> Vec<(TableName, pbps_model::ObjectLocalName)> {
-    use pbps_model::{Change, PartitionChange, TableChange};
-    let mut renamed: BTreeMap<&TableName, &TableName> = BTreeMap::new();
-    let mut attached: BTreeMap<&TableName, Vec<&TableName>> = BTreeMap::new();
-    for p in &cs.changes {
-        if let Change::Table(TableChange::RenameTable { from, to, .. }) = &p.change {
-            renamed.insert(to, from);
-        }
+    use pbps_model::plan_names::At;
+    use pbps_model::{Change, PartitionChange};
+    // Each attach with the step that runs it: the partition is named as it is then.
+    let mut attached: BTreeMap<&TableName, Vec<(&TableName, usize)>> = BTreeMap::new();
+    for (at, p) in cs.changes.iter().enumerate() {
         if let Change::Partition(PartitionChange::AttachPartition { table, parent, .. }) = &p.change
         {
-            attached.entry(parent).or_default().push(table);
+            attached.entry(parent).or_default().push((table, at));
         }
     }
-    cs.changes
-        .iter()
-        .filter_map(|p| constraint_name_claimed(&p.change))
-        .flat_map(|(table, name, copied_down)| {
-            let below = attached
-                .get(table)
-                .filter(|_| copied_down)
-                .into_iter()
-                .flatten()
-                .copied();
-            std::iter::once(table)
-                .chain(below)
-                .flat_map(|table| std::iter::once(table).chain(renamed.get(table).copied()))
-                .map(move |table| (table.clone(), name.clone()))
-        })
-        .collect()
+    let mut out = Vec::new();
+    for (at, p) in cs.changes.iter().enumerate() {
+        let Some((table, name, copied_down)) = constraint_name_claimed(&p.change) else {
+            continue;
+        };
+        let below = attached
+            .get(table)
+            .filter(|_| copied_down)
+            .into_iter()
+            .flatten()
+            .copied();
+        for (claimed, step) in std::iter::once((table, at)).chain(below) {
+            out.push((claimed.clone(), name.clone()));
+            if let Some(stored) = names
+                .stored(claimed, At::Before(step))
+                .filter(|stored| stored != claimed)
+            {
+                out.push((stored, name.clone()));
+            }
+        }
+    }
+    out
 }
 
 /// Refuses a name this plan creates that a sequence, an index or a composite

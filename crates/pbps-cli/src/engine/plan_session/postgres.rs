@@ -375,7 +375,15 @@ impl PlanSession for pbps_pg::Postgres {
             .map(|c| (c.table.clone(), c.column.clone()))
             .collect();
         let found = pbps_pg::catalog::parts_over_columns(conn, &asked).await?;
-        crate::deploy::refuse_left_out_parts(&found, &changed, frame.recorded.schema, frame.label)?;
+        let managed: std::collections::BTreeSet<_> =
+            frame.recorded.ids.extensions.values().cloned().collect();
+        crate::deploy::refuse_left_out_parts(
+            &found,
+            &changed,
+            frame.recorded.schema,
+            &managed,
+            frame.label,
+        )?;
         features::unlogged_relations::refuse(self, conn, changes, frame.written.ids, staged)
             .await?;
         Ok(())

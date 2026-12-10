@@ -26,6 +26,9 @@ pub(crate) struct ChangedColumn {
     pub column: pbps_model::ColumnName,
     /// The plan drops it, whatever else it does to it first.
     pub dropped: bool,
+    /// The plan retypes it or sets its generation expression, which rebuilds
+    /// every index with a predicate or an expression key that holds it.
+    pub altered: bool,
     /// A change of the plan makes the engine rebuild the indexes over it
     /// (`pbps_pg::estimate::change_rebuilds_index`): a retype that keeps the
     /// stored bytes and the operator class does not.
@@ -40,7 +43,8 @@ pub(crate) fn changed_columns(
     cs: &pbps_model::ChangeSet,
     ids: &IdsFile,
 ) -> anyhow::Result<Vec<ChangedColumn>> {
-    let mut out: BTreeMap<(TableName, pbps_model::ColumnName), (bool, bool)> = BTreeMap::new();
+    let mut out: BTreeMap<(TableName, pbps_model::ColumnName), (bool, bool, bool)> =
+        BTreeMap::new();
     let mut names = None;
     for (at, p) in cs.changes.iter().enumerate() {
         let dropped = if let Change::Column(ColumnChange::DropColumn { column, .. }) = &p.change {
@@ -58,28 +62,41 @@ pub(crate) fn changed_columns(
         let stored = names
             .stored_column(column, At::Before(at))
             .unwrap_or_else(|| column.clone());
-        let (was_dropped, was_rebuilt) = out.entry((stored.table, stored.name)).or_default();
+        let (was_dropped, was_altered, was_rebuilt) =
+            out.entry((stored.table, stored.name)).or_default();
         *was_dropped |= dropped.is_some();
+        *was_altered |= dropped.is_none();
         *was_rebuilt |= dropped.is_none() && pbps_pg::estimate::change_rebuilds_index(&p.change);
     }
     Ok(out
         .into_iter()
-        .map(|((table, column), (dropped, rebuilt))| ChangedColumn {
-            table,
-            column,
-            dropped,
-            rebuilt,
-        })
+        .map(
+            |((table, column), (dropped, altered, rebuilt))| ChangedColumn {
+                table,
+                column,
+                dropped,
+                altered,
+                rebuilt,
+            },
+        )
         .collect())
 }
 
 /// Refuses a drop of a column that an index or an exclusion constraint the
 /// recorded state does not hold also holds, and a retype that rebuilds the
-/// index of one an exclusion does. `recorded` is the state the plan changes from.
+/// index of one an exclusion does. `recorded` is the state the plan changes
+/// from, and `managed` the packages its identities name.
+///
+/// A part is left out only where the managed read leaves it out: on a table the
+/// recorded identities hold, and under a class or an operator of a package they
+/// do not name. What another tool made, a `partitions: external` partition's own
+/// index, is no part of this project and the engine drops it with its column as
+/// the plan intends (#1533).
 pub(crate) fn refuse_left_out_parts(
     found: &[pbps_pg::catalog::PartOverColumn],
     changed: &[ChangedColumn],
     recorded: &Schema,
+    managed: &BTreeSet<pbps_model::ObjectLocalName>,
     label: &str,
 ) -> anyhow::Result<()> {
     use pbps_pg::catalog::PartKind;
@@ -89,25 +106,43 @@ pub(crate) fn refuse_left_out_parts(
             .any(|c| hits(c) && c.table == x.asked && c.column == x.column)
     };
     let dropped = |x: &_| changed_as(x, |c| c.dropped);
-    let rebuilt = |x: &_| changed_as(x, |c| c.rebuilt);
+    // An index with a predicate or an expression is never reused across a
+    // retype; any other one is when the bytes and the operator class stay.
+    let rebuilt = |x: &pbps_pg::catalog::PartOverColumn| {
+        changed_as(x, |c| c.rebuilt) || (x.rebuilt_by_any_retype && changed_as(x, |c| c.altered))
+    };
+    let mut unmanaged: BTreeSet<&str> = BTreeSet::new();
     let left_out: Vec<String> = found
         .iter()
         .filter(|x| {
-            let held = recorded.tables.get(&x.table);
-            match x.kind {
-                // A retype that keeps the bytes and the operator class leaves
-                // the exclusion's index alone, so its rows cannot refuse it.
-                PartKind::Exclusion => {
-                    (dropped(x) || rebuilt(x))
-                        && !held.is_some_and(|t| t.exclude.keys().any(|name| name.raw() == x.name))
-                }
-                // An index is rebuilt silently by a retype; only a drop takes
-                // it unseen.
-                PartKind::Index => {
-                    dropped(x)
-                        && !held.is_some_and(|t| t.indexes.keys().any(|name| name.raw() == x.name))
-                }
+            let Some(held) = recorded.tables.get(&x.table) else {
+                return false;
+            };
+            let missing: Vec<&str> = x
+                .packages
+                .iter()
+                .map(String::as_str)
+                .filter(|package| !managed.iter().any(|m| m.raw() == *package))
+                .collect();
+            let left = !missing.is_empty()
+                && match x.kind {
+                    // A retype that keeps the bytes and the operator class
+                    // leaves the exclusion's index alone, so its rows cannot
+                    // refuse it.
+                    PartKind::Exclusion => {
+                        (dropped(x) || rebuilt(x))
+                            && !held.exclude.keys().any(|name| name.raw() == x.name)
+                    }
+                    // An index is rebuilt silently by a retype; only a drop
+                    // takes it unseen.
+                    PartKind::Index => {
+                        dropped(x) && !held.indexes.keys().any(|name| name.raw() == x.name)
+                    }
+                };
+            if left {
+                unmanaged.extend(missing);
             }
+            left
         })
         .map(|x| {
             format!(
@@ -131,11 +166,11 @@ pub(crate) fn refuse_left_out_parts(
          also hold: a drop takes each with the column, and a retype rebuilds an exclusion in \
          place under an exclusive lock, failing the statement if its rows refuse it, in no \
          statement of the plan:\n  {list}\nThey use an operator class or operator of an \
-         extension this project does not manage, which `pull` names (DEC-3286.1). Manage the \
-         extension (`pbps pull --extension <name>`) so the part is declared and stated, or \
-         drop it outside this project first.",
+         extension this project does not manage, which `pull` names (DEC-3286.1). Manage it so \
+         the part is declared and stated: {manage}, or drop the part outside this project first.",
         n = left_out.len(),
         list = left_out.join("\n  "),
+        manage = crate::adopt::manage_packages_command(unmanaged.iter().copied()),
         label = pbps_model::escape::Escaped(label),
     );
 }

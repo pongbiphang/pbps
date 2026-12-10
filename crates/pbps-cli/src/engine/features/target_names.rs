@@ -274,7 +274,8 @@ impl Postgres {
                 detach_retained.extend(slots.detach_retained);
             }
         }
-        let constraints = crate::deploy::constraint_claims(cs);
+        let history = pbps_model::plan_names::PlanNames::of(&cs.changes, plan.desired.ids)?;
+        let constraints = crate::deploy::constraint_claims(cs, &history);
         let mut occupants =
             pbps_pg::catalog::relation_name_occupants(conn, &asked, &owners, &constraints).await?;
         // What a cross-schema rename carries lands on names of its own,

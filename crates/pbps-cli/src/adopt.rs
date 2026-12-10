@@ -178,6 +178,25 @@ pub(crate) fn leave_out_unmanaged_classes_held_by(pulled: &mut Pulled, ids: &pbp
     leave_out_unmanaged_classes(pulled, &ids.extensions.values().cloned().collect());
 }
 
+/// The steps that manage `packages` for a part a read leaves out: `pull` opts
+/// them in and `baseline` records the part. Without the second, the next read
+/// still cuts the part by the recorded identities, which do not name them, and
+/// the declaration `pull` wrote reads as an added one (DEC-3286.1).
+pub(crate) fn manage_packages_command<'a>(packages: impl IntoIterator<Item = &'a str>) -> String {
+    let arguments: Vec<String> = packages
+        .into_iter()
+        .map(|extension| {
+            let argument = crate::report::shell_arg(extension)
+                .unwrap_or_else(|| crate::report::placeholder("extension name"));
+            format!("--extension {argument}")
+        })
+        .collect();
+    format!(
+        "pbps pull {}, then record it with `pbps baseline`",
+        arguments.join(" ")
+    )
+}
+
 /// An index, or an exclusion constraint, under a class or operator of a package
 /// that is not among `managed` is left out alone and named: the table stands,
 /// and `plan` would refuse the declaration that names the class (DEC-2447.14).
@@ -214,23 +233,15 @@ fn leave_out_unmanaged_classes(
         held.part_descriptions.indexes.remove(&name);
         held.part_descriptions.exclude.remove(&name);
         // Every unmanaged package, so one pull with all of them manages the index.
-        let arguments: Vec<_> = missing
-            .iter()
-            .map(|extension| {
-                let argument = crate::report::shell_arg(extension.raw())
-                    .unwrap_or_else(|| crate::report::placeholder("extension name"));
-                ["--extension", argument.as_str()].join(" ")
-            })
-            .collect();
+        let command = manage_packages_command(missing.iter().map(|e| e.raw()));
         let packages: Vec<_> = missing.iter().map(|e| format!("`{}`", e.shown())).collect();
         pulled.warnings.push(format!(
             "{kind} `{index}` on `{table}` was left out: it uses an operator class or operator \
              that the extension {packages} provides and this project does not manage. To \
-             manage it: pbps pull {arguments}",
+             manage it: {command}",
             index = name.shown(),
             table = table.shown(),
             packages = packages.join(", "),
-            arguments = arguments.join(" "),
         ));
     }
 }

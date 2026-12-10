@@ -4300,6 +4300,15 @@ pub struct PartOverColumn {
     pub name: String,
     pub column: pbps_model::ColumnName,
     pub kind: PartKind,
+    /// The index has a predicate or an expression key. The engine reuses an
+    /// index across a retype only when `CheckIndexCompatible` says it is
+    /// compatible, and it never does for such an index, so any retype of any
+    /// column it holds rebuilds it, whatever the types are (measured on 16.15 and
+    /// 18.6, DEC-3286.1).
+    pub rebuilt_by_any_retype: bool,
+    /// The extensions that provide an operator class or an operator the part
+    /// uses, by their catalog names, sorted. Empty when no package provides one.
+    pub packages: Vec<String>,
 }
 
 /// The exclusion constraints and the indexes on `columns`, and on the same
@@ -4312,7 +4321,10 @@ pub struct PartOverColumn {
 /// exclusion in place when the column is retyped or its generation expression
 /// is set (DEC-2448.4), and takes either kind with the column when that is
 /// dropped: a change a managed read that left the part out cannot state
-/// (DEC-3286.1). One read, so a drop and a retype ask the catalog once.
+/// (DEC-3286.1). Each part carries the packages behind its classes and
+/// operators, so the caller refuses only what a package it does not manage
+/// provides, and whether its index has a predicate or an expression. One read,
+/// so a drop and a retype ask the catalog once.
 pub async fn parts_over_columns(
     conn: &mut Conn,
     columns: &[(TableName, pbps_model::ColumnName)],
@@ -4351,10 +4363,24 @@ pub async fn parts_over_columns(
                      ON a.attrelid = tc.oid AND a.attname = k.column_name
                     AND a.attnum > 0 AND NOT a.attisdropped)
              SELECT DISTINCT c.schema_name, c.table_name, 'x' AS kind,
-                    con.conname AS part_name, c.column_name, c.ask_schema, c.ask_table
+                    con.conname AS part_name, c.column_name, c.ask_schema, c.ask_table,
+                    (cx.indpred IS NOT NULL OR cx.indexprs IS NOT NULL) AS always_rebuilt,
+                    (SELECT COALESCE(pg_catalog.jsonb_agg(DISTINCT e.extname::pg_catalog.text),
+                                     '[]'::pg_catalog.jsonb)::pg_catalog.text
+                       FROM pg_catalog.pg_depend pd
+                       JOIN pg_catalog.pg_extension e ON e.oid = pd.refobjid
+                      WHERE pd.refclassid = 'pg_catalog.pg_extension'::pg_catalog.regclass
+                        AND pd.deptype = 'e'
+                        AND ((pd.classid = 'pg_catalog.pg_operator'::pg_catalog.regclass
+                              AND pd.objid = ANY (con.conexclop))
+                          OR (pd.classid = 'pg_catalog.pg_opclass'::pg_catalog.regclass
+                              AND pd.objid IN (SELECT cx.indclass[k.n - 1]
+                                                 FROM pg_catalog.generate_series(1, cx.indnkeyatts)
+                                                      AS k(n))))) AS packages
                FROM cols c
                JOIN pg_catalog.pg_constraint con
                  ON con.conrelid = c.relid AND con.contype = 'x' AND con.conparentid = 0
+               JOIN pg_catalog.pg_index cx ON cx.indexrelid = con.conindid
               WHERE EXISTS (SELECT 1 FROM pg_catalog.pg_depend d
                              WHERE d.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass
                                AND d.refobjid = c.relid AND d.refobjsubid = c.attnum
@@ -4364,7 +4390,18 @@ pub async fn parts_over_columns(
                                      AND d.objid = con.conindid)))
              UNION
              SELECT DISTINCT c.schema_name, c.table_name, 'i', ic.relname, c.column_name,
-                    c.ask_schema, c.ask_table
+                    c.ask_schema, c.ask_table,
+                    (ix.indpred IS NOT NULL OR ix.indexprs IS NOT NULL),
+                    (SELECT COALESCE(pg_catalog.jsonb_agg(DISTINCT e.extname::pg_catalog.text),
+                                     '[]'::pg_catalog.jsonb)::pg_catalog.text
+                       FROM pg_catalog.pg_depend pd
+                       JOIN pg_catalog.pg_extension e ON e.oid = pd.refobjid
+                      WHERE pd.refclassid = 'pg_catalog.pg_extension'::pg_catalog.regclass
+                        AND pd.deptype = 'e'
+                        AND pd.classid = 'pg_catalog.pg_opclass'::pg_catalog.regclass
+                        AND pd.objid IN (SELECT ix.indclass[k.n - 1]
+                                           FROM pg_catalog.generate_series(1, ix.indnkeyatts)
+                                                AS k(n)))
                FROM cols c
                JOIN pg_catalog.pg_index ix ON ix.indrelid = c.relid
                JOIN pg_catalog.pg_class ic ON ic.oid = ix.indexrelid AND NOT ic.relispartition
@@ -4399,6 +4436,14 @@ pub async fn parts_over_columns(
             } else {
                 PartKind::Index
             },
+            rebuilt_by_any_retype: row.try_get::<bool>("always_rebuilt")?.ok_or_else(|| {
+                DbError::BadRow("the left-out part query returned a NULL always_rebuilt".to_owned())
+            })?,
+            packages: serde_json::from_str(&text("packages")?).map_err(|e| {
+                DbError::BadRow(format!(
+                    "the left-out part query's packages are not a list: {e}"
+                ))
+            })?,
         });
     }
     Ok(out)

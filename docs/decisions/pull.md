@@ -2101,7 +2101,11 @@ held table brought every index with it.
 - **What it means.** Such an index or exclusion is outside the managed set: not
   recorded, not compared, never the subject of a change. One made by hand later
   is not drift. Every read names it with the command that manages the package;
-  after that `pull` and a new `baseline` record it. A declaration that takes its
+  after that `pull` and a new `baseline` record it. The warning and the refusal
+  name both steps: `pull --extension` alone leaves the recorded identities
+  without the package, so the next `plan --db` still leaves the part out of its
+  read, and the declaration `pull` wrote reads as an added one, which the name
+  check refuses. A declaration that takes its
   name is refused at `plan --db` by the relation-name check.
 - **An exclusion's name is a relation name.** That check read the names of added
   indexes, unique constraints and primary keys, and not of exclusions, so
@@ -2117,7 +2121,9 @@ held table brought every index with it.
   are behind a constraint, and above which tables, and refuses at `plan --db`.
   Another table takes the name. The tree is followed through the plan's detaches
   and attaches; today a plan that does either and changes that parent is refused
-  before this check (#2296). The names asked about travel as one JSON parameter
+  before this check (#2296). A table the plan renames is asked of the catalog
+  under the name it starts the plan with, through the plan's own history of the
+  table (`PlanNames`), however many renames or swaps lead to its name. The names asked about travel as one JSON parameter
   per list, since one parameter per value passed the engine's 65,535.
 - **A constraint trigger claims a constraint name too.** It has a
   `pg_constraint` row under its own name on its table, and on each partition
@@ -2156,12 +2162,24 @@ held table brought every index with it.
   `btree_gist` and a `pg_trgm` exclusion alike, while `integer` to `bigint`, a
   narrower `varchar`, and `cidr` to `inet` (which rewrites no table but changes
   `btree_gist`'s class) rebuilt it (the index's `relfilenode`, measured on 16.15
-  and 18.6). `pbps_pg::estimate::change_rebuilds_index` is that rule, built on
-  the estimate's own measured table of rewriting retypes; a collation, a `USING`
-  expression or a type it cannot judge counts as a rebuild. A
+  and 18.6). That holds for a plain key only: an exclusion with a predicate
+  (`WHERE`) or an expression key was rebuilt by `varchar(10)` to `varchar(40)` of
+  any column it holds, the predicate's included, because the engine reuses an
+  index across a retype only when `CheckIndexCompatible` allows it, and it never
+  does for those (the same on 16.15 and 18.6). The catalog read reports each
+  part's predicate or expression, and a retype of any column it holds counts as a
+  rebuild. `pbps_pg::estimate::change_rebuilds_index` is the rule for a plain key,
+  built on the estimate's own measured table of rewriting retypes; a collation, a
+  `USING` expression or a type it cannot judge counts as a rebuild. A
   drop takes the index with the column, and before this read left it out the
   plan carried a `DropIndex` for it, so the drop is refused, naming each index
-  and exclusion. One catalog read asks for both kinds, each held by a plain
+  and exclusion. Only a part the managed read leaves out is refused: on a table
+  the recorded identities hold, under a class or operator of a package they do
+  not name. The read reports each part's providing packages, and the refusal
+  names them. An index of a `partitions: external` partition is no part of this
+  project and the engine drops it with its column (the managed read refuses such a
+  partition before this check, #1533, so the rule is pinned in the unit test and
+  in the catalog read). One catalog read asks for both kinds, each held by a plain
   column, an expression or a predicate; a key's or unique constraint's index
   and a partition's clone of its parent's are not read. Each change is looked up
   under the column's name when it runs, so a column renamed before or after it
@@ -2199,5 +2217,9 @@ held table brought every index with it.
   `the_occupant_read_binds_one_parameter_per_list_however_long` (unit), the
   live `relation_name_occupants_name_each_kind_and_its_owner`,
   `parts_over_columns_find_what_a_drop_takes_and_a_retype_rebuilds` and, live on
-  16 and 18, `a_renamed_parents_unnamed_key_frees_its_clones_as_the_engine_does` and
-  `what_pull_leaves_out_for_a_package_no_later_read_holds`.
+  16 and 18, `a_renamed_parents_unnamed_key_frees_its_clones_as_the_engine_does`,
+  `a_left_out_part_is_refused_by_what_the_engine_rebuilds_not_by_its_type_pair` and
+  `what_pull_leaves_out_for_a_package_no_later_read_holds`, and the live
+  `parts_over_columns_name_the_packages_that_provide_what_they_use`. A chain or a
+  swap of renames is pinned in
+  `a_constraint_name_a_standing_index_holds_is_refused_where_the_engine_refuses_it`.

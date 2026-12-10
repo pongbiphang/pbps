@@ -186,23 +186,7 @@ fn a_left_out_exclusion_keeps_its_constraint_name(d: &Demo, connection: &str) {
 /// A drop takes a left-out index or exclusion with the column, which no line of
 /// the plan names, so it is refused for either.
 fn a_left_out_exclusion_refuses_a_retype_of_its_column(d: &Demo, connection: &str) {
-    let retype = |file: &str, column: &str, to: &str| {
-        let path = d.dir.join(file);
-        let was = std::fs::read_to_string(&path).unwrap();
-        // `n` is a YAML boolean, so the loader writes it quoted.
-        let from = ["", "\""]
-            .map(|quote| format!("\n  {quote}{column}{quote}:\n    type: "))
-            .into_iter()
-            .find(|from| was.contains(from.as_str()))
-            .expect("the column");
-        let at = was.find(&from).unwrap() + from.len();
-        let end = at + was[at..].find('\n').unwrap();
-        std::fs::write(&path, format!("{}{to}{}", &was[..at], &was[end..])).unwrap();
-        succeeds(d.run(&["plan"]));
-        let planned = d.run(&["plan", "--db", connection]);
-        std::fs::write(&path, was).unwrap();
-        planned
-    };
+    let retype = |file: &str, column: &str, to: &str| retyped_plan(d, connection, file, column, to);
     // On the table, and on a partition below the table that is retyped.
     for (file, column, exclusion, holder) in [
         (
@@ -222,6 +206,13 @@ fn a_left_out_exclusion_refuses_a_retype_of_its_column(d: &Demo, connection: &st
         assert_eq!(code(&planned), 1, "{column}: {}", said(&planned));
         let named = format!("exclusion constraint `{exclusion}` on `{holder}` holds column");
         assert!(said(&planned).contains(&named), "{}", said(&planned));
+        // The remedy names the package and the step that records the part.
+        assert!(
+            said(&planned)
+                .contains("pbps pull --extension pg_trgm, then record it with `pbps baseline`"),
+            "{}",
+            said(&planned)
+        );
     }
     // A retype that keeps the stored bytes and the operator class leaves the
     // exclusion's index alone (measured on 16 and 18), so no row can refuse it
@@ -246,41 +237,8 @@ fn a_left_out_exclusion_refuses_a_retype_of_its_column(d: &Demo, connection: &st
 
     // A drop takes each with the column, in no statement of the plan.
     // The drop's recorded reason is the identity file's change, put back after.
-    let drop = |file: &str, table: &str, column: &str| {
-        let path = d.dir.join(file);
-        let was = std::fs::read_to_string(&path).unwrap();
-        let ids = d.dir.join(".pbps/ids");
-        let kept: Vec<_> = std::fs::read_dir(&ids)
-            .unwrap()
-            .map(|entry| {
-                let path = entry.unwrap().path();
-                let text = std::fs::read(&path).unwrap();
-                (path, text)
-            })
-            .collect();
-        let mut skipping = false;
-        let declared: Vec<&str> = was
-            .lines()
-            .filter(|line| {
-                let key = line.trim_start_matches([' ', '"']);
-                if !line.starts_with(' ') {
-                    skipping = false;
-                } else if line.starts_with("  ") && !line.starts_with("   ") {
-                    skipping =
-                        key.starts_with(column) && key[column.len()..].starts_with(['"', ':']);
-                }
-                !skipping
-            })
-            .collect();
-        std::fs::write(&path, declared.join("\n") + "\n").unwrap();
-        succeeds(d.run(&["drop", &format!("{table}.{column}"), "--reason", "left out"]));
-        let planned = d.run(&["plan", "--db", connection]);
-        std::fs::write(&path, was).unwrap();
-        for (path, text) in kept {
-            std::fs::write(path, text).unwrap();
-        }
-        planned
-    };
+    let drop =
+        |file: &str, table: &str, column: &str| dropped_plan(d, connection, file, table, column);
     for (file, table, column, held) in [
         (
             "schema/app.docs.yml",
@@ -320,6 +278,64 @@ fn a_left_out_exclusion_refuses_a_retype_of_its_column(d: &Demo, connection: &st
         "{}",
         said(&planned)
     );
+}
+
+/// `plan --db` after the column `column` of the table file `file` is declared as
+/// `to`; the file is put back.
+fn retyped_plan(d: &Demo, connection: &str, file: &str, column: &str, to: &str) -> Output {
+    let path = d.dir.join(file);
+    let was = std::fs::read_to_string(&path).unwrap();
+    // `n` is a YAML boolean, so the loader writes it quoted.
+    let from = ["", "\""]
+        .map(|quote| format!("\n  {quote}{column}{quote}:\n    type: "))
+        .into_iter()
+        .find(|from| was.contains(from.as_str()))
+        .expect("the column");
+    let at = was.find(&from).unwrap() + from.len();
+    let end = at + was[at..].find('\n').unwrap();
+    std::fs::write(&path, format!("{}{to}{}", &was[..at], &was[end..])).unwrap();
+    succeeds(d.run(&["plan"]));
+    let planned = d.run(&["plan", "--db", connection]);
+    std::fs::write(&path, was).unwrap();
+    planned
+}
+
+/// `plan --db` after `table.column` is dropped by `pbps drop` and left out of the
+/// declarations. The drop's recorded reason is the identity file's change, put
+/// back after, with the declarations.
+fn dropped_plan(d: &Demo, connection: &str, file: &str, table: &str, column: &str) -> Output {
+    let path = d.dir.join(file);
+    let was = std::fs::read_to_string(&path).unwrap();
+    let ids = d.dir.join(".pbps/ids");
+    let kept: Vec<_> = std::fs::read_dir(&ids)
+        .unwrap()
+        .map(|entry| {
+            let path = entry.unwrap().path();
+            let text = std::fs::read(&path).unwrap();
+            (path, text)
+        })
+        .collect();
+    let mut skipping = false;
+    let declared: Vec<&str> = was
+        .lines()
+        .filter(|line| {
+            let key = line.trim_start_matches([' ', '"']);
+            if !line.starts_with(' ') {
+                skipping = false;
+            } else if line.starts_with("  ") && !line.starts_with("   ") {
+                skipping = key.starts_with(column) && key[column.len()..].starts_with(['"', ':']);
+            }
+            !skipping
+        })
+        .collect();
+    std::fs::write(&path, declared.join("\n") + "\n").unwrap();
+    succeeds(d.run(&["drop", &format!("{table}.{column}"), "--reason", "left out"]));
+    let planned = d.run(&["plan", "--db", connection]);
+    std::fs::write(&path, was).unwrap();
+    for (path, text) in kept {
+        std::fs::write(path, text).unwrap();
+    }
+    planned
 }
 
 fn standing(connection: &str) -> i64 {
@@ -508,6 +524,80 @@ fn what_pull_leaves_out_for_a_package_no_later_read_holds(pg: Pg) {
     });
 }
 
+/// A table with exclusions under `pg_trgm`, one of them with a predicate.
+const REBUILD_SETUP: &str = "CREATE SCHEMA ext; CREATE EXTENSION pg_trgm SCHEMA ext;
+    CREATE SCHEMA app;
+    CREATE TABLE app.rooms (id integer PRIMARY KEY, code varchar(10), plain varchar(10),
+        live boolean NOT NULL DEFAULT true,
+        CONSTRAINT rooms_code_excl EXCLUDE USING gist
+            (code ext.gist_trgm_ops WITH OPERATOR(ext.%)) WHERE (live),
+        CONSTRAINT rooms_plain_excl EXCLUDE USING gist
+            (plain ext.gist_trgm_ops WITH OPERATOR(ext.%)))";
+
+/// A retype refuses by what the engine rebuilds, and a drop only by what the
+/// project left out (#3286). `varchar(10)` to `varchar(40)` keeps the index
+/// file of a plain-key exclusion, and rebuilds one with a predicate or an
+/// expression key (`relfilenode`, measured on 16.15 and 18.6): the second is
+/// refused, the first is not. (An index of an external partition's own is no
+/// left-out part either, and is pinned by the unit test and by the catalog read
+/// live; through the CLI the managed read refuses such a partition first, #1533.)
+fn a_left_out_part_is_refused_by_what_the_engine_rebuilds_not_by_its_type_pair(pg: Pg) {
+    pg.run(|server, slug| {
+        let own = OwnDatabase::new(server, &format!("left3286b-{slug}"));
+        let connection = own.connection();
+        on_server(connection, REBUILD_SETUP);
+        let d = Demo::new(&format!("left3286b-{slug}"));
+        let environment = "environments:\n  prod:\n    url_env: PBPS_TEST_LEFT3286\n";
+        std::fs::write(
+            d.dir.join("pbps.yml"),
+            format!("dialect: postgres\n{environment}"),
+        )
+        .unwrap();
+        succeeds(d.run(&["pull", "--db", connection]));
+        d.commit();
+        succeeds(d.run(&[
+            "baseline",
+            "--db",
+            connection,
+            "--reason",
+            "adopt as pulled",
+        ]));
+        // A predicate: the retype that kept the plain exclusion's file rebuilds
+        // this one's, so it is refused.
+        let rooms = "schema/app.rooms.yml";
+        let planned = retyped_plan(&d, connection, rooms, "code", "varchar(40)");
+        assert_eq!(code(&planned), 1, "{}", said(&planned));
+        assert!(
+            said(&planned).contains("exclusion constraint `rooms_code_excl` on `app.rooms` holds"),
+            "{}",
+            said(&planned)
+        );
+        // Negative: the same retype of a plain key is planned and stated.
+        let planned = retyped_plan(&d, connection, rooms, "plain", "varchar(40)");
+        assert_eq!(code(&planned), 0, "{}", said(&planned));
+        assert!(
+            !said(&planned).contains("holds column"),
+            "{}",
+            said(&planned)
+        );
+        assert!(
+            said(&planned).contains("app.rooms.plain"),
+            "{}",
+            said(&planned)
+        );
+
+        // A left-out exclusion still refuses its column's drop, by name.
+        let planned = dropped_plan(&d, connection, rooms, "app.rooms", "plain");
+        assert_eq!(code(&planned), 1, "{}", said(&planned));
+        assert!(
+            said(&planned).contains("exclusion constraint `rooms_plain_excl` on `app.rooms`"),
+            "{}",
+            said(&planned)
+        );
+    });
+}
+
 on_both_servers! {
     what_pull_leaves_out_for_a_package_no_later_read_holds => what_pull_leaves_out_for_a_package_no_later_read_holds,
+    a_left_out_part_is_refused_by_what_the_engine_rebuilds_not_by_its_type_pair => a_left_out_part_is_refused_by_what_the_engine_rebuilds_not_by_its_type_pair,
 }

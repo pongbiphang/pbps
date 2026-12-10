@@ -32196,12 +32196,20 @@ async fn parts_over_columns_find_what_a_drop_takes_and_a_retype_rebuilds() {
             .expect("the read")
         {
             assert_eq!(found.asked, table(t), "{c}");
-            seen.push((c, found.table.name, found.name, found.kind));
+            // No package provides a class or an operator of these.
+            assert!(found.packages.is_empty(), "{c}: {:?}", found.packages);
+            seen.push((
+                c,
+                found.table.name,
+                found.name,
+                found.kind,
+                found.rebuilt_by_any_retype,
+            ));
         }
     }
-    let seen: Vec<(&str, &str, &str, PartKind)> = seen
+    let seen: Vec<(&str, &str, &str, PartKind, bool)> = seen
         .iter()
-        .map(|(c, t, n, k)| (*c, t.as_str(), n.as_str(), *k))
+        .map(|(c, t, n, k, r)| (*c, t.as_str(), n.as_str(), *k, *r))
         .collect();
     // Negative: a column a key or a unique constraint holds, and a table or
     // column the catalog does not have, find nothing; nor does a partition's
@@ -32209,20 +32217,21 @@ async fn parts_over_columns_find_what_a_drop_takes_and_a_retype_rebuilds() {
     assert_eq!(
         seen,
         [
-            ("a", "t", "x_plain", PartKind::Exclusion),
-            ("b", "t", "x_plain", PartKind::Exclusion),
-            ("c", "t", "x_expr", PartKind::Exclusion),
-            ("d", "t", "x_expr", PartKind::Exclusion),
-            ("e", "t", "expr_index", PartKind::Index),
-            ("e", "t", "multi_index", PartKind::Index),
-            ("e", "t", "plain_index", PartKind::Index),
-            ("f", "t", "expr_index", PartKind::Index),
-            ("f", "t", "multi_index", PartKind::Index),
-            ("h", "t", "multi_index", PartKind::Index),
-            ("n", "low", "low_own", PartKind::Index),
-            ("n", "low", "lx", PartKind::Exclusion),
-            ("m", "low", "low_own", PartKind::Index),
-            ("m", "p", "p_index", PartKind::Index),
+            ("a", "t", "x_plain", PartKind::Exclusion, false),
+            ("b", "t", "x_plain", PartKind::Exclusion, false),
+            // An expression key or a predicate: any retype rebuilds the index.
+            ("c", "t", "x_expr", PartKind::Exclusion, true),
+            ("d", "t", "x_expr", PartKind::Exclusion, true),
+            ("e", "t", "expr_index", PartKind::Index, true),
+            ("e", "t", "multi_index", PartKind::Index, false),
+            ("e", "t", "plain_index", PartKind::Index, false),
+            ("f", "t", "expr_index", PartKind::Index, true),
+            ("f", "t", "multi_index", PartKind::Index, false),
+            ("h", "t", "multi_index", PartKind::Index, false),
+            ("n", "low", "low_own", PartKind::Index, false),
+            ("n", "low", "lx", PartKind::Exclusion, false),
+            ("m", "low", "low_own", PartKind::Index, false),
+            ("m", "p", "p_index", PartKind::Index, false),
         ]
     );
     assert!(
@@ -32234,6 +32243,70 @@ async fn parts_over_columns_find_what_a_drop_takes_and_a_retype_rebuilds() {
     conn.execute(&format!("DROP SCHEMA {s} CASCADE"))
         .await
         .expect("drop");
+}
+
+/// #3286: each part carries the packages that provide a class or an operator it
+/// uses, as the catalog says: an exclusion's operator and the classes of its
+/// index, an index's classes, and none for a plain `btree` key. The package is
+/// named by its catalog name whatever schema it is in.
+#[tokio::test]
+#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
+async fn parts_over_columns_name_the_packages_that_provide_what_they_use() {
+    use pbps_pg::catalog::parts_over_columns;
+    let s = emit_schema("partpkg3286");
+    let mut db = TestDb::create("partpkg3286").await;
+    fresh(&mut db, &s).await;
+    db.execute(&format!(
+        "CREATE EXTENSION pg_trgm WITH SCHEMA {s};
+         CREATE EXTENSION btree_gist WITH SCHEMA {s};
+         CREATE TABLE {s}.t (id integer PRIMARY KEY, a text, b text, c integer, d text, e text,
+             f boolean,
+             CONSTRAINT x_trgm EXCLUDE USING gist (a {s}.gist_trgm_ops WITH OPERATOR({s}.%)),
+             CONSTRAINT x_both EXCLUDE USING gist (b {s}.gist_trgm_ops WITH OPERATOR({s}.%),
+                 c WITH =),
+             CONSTRAINT x_btree EXCLUDE USING gist (c WITH =) WHERE (f));
+         CREATE INDEX i_trgm ON {s}.t USING gist (d {s}.gist_trgm_ops);
+         CREATE INDEX i_plain ON {s}.t (e)"
+    ))
+    .await
+    .expect("the parts");
+    let mut seen = Vec::new();
+    for column in ["a", "b", "c", "d", "e"] {
+        for found in parts_over_columns(
+            &mut db,
+            &[(
+                TableName::new(&s, "t"),
+                pbps_model::ColumnName::from(column),
+            )],
+        )
+        .await
+        .expect("the read")
+        {
+            seen.push((column, found.name, found.packages));
+        }
+    }
+    db.drop().await;
+    let own = |c: &'static str, n: &str, p: &[&str]| {
+        (
+            c,
+            n.to_owned(),
+            p.iter().map(|p| p.to_string()).collect::<Vec<_>>(),
+        )
+    };
+    assert_eq!(
+        seen,
+        [
+            own("a", "x_trgm", &["pg_trgm"]),
+            own("b", "x_both", &["btree_gist", "pg_trgm"]),
+            // An `integer` key of a GiST exclusion is under `btree_gist`'s own
+            // class, which that extension provides.
+            own("c", "x_both", &["btree_gist", "pg_trgm"]),
+            own("c", "x_btree", &["btree_gist"]),
+            own("d", "i_trgm", &["pg_trgm"]),
+            // Negative: an ordinary `btree` index has none.
+            own("e", "i_plain", &[]),
+        ]
+    );
 }
 
 /// #1645: what holds a key's candidate names in a schema, read by prefix:
