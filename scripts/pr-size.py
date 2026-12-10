@@ -13,25 +13,26 @@ Usage: python3 scripts/pr-size.py [BASE]   (default: origin/master)
 Changed lines are additions plus deletions against the merge base. `docs/`
 and Markdown count toward neither budget.
 
-Test regions inside a Rust source file are top-level `#[cfg(test)]` modules
-as rustfmt lays them out: the attribute and `mod name {` at column 0, closed
-by a `}` at column 0. Lines inside string literals (raw ones included) and
-block comments never open a region, so a test fixture that spells out a
-module does not turn the code after it into tests. Attribute and comment lines
-between `#[cfg(test)]` and the module belong to the region; before any other
-item they stay production, as the item does.
+Test regions inside a Rust source file are its `#[cfg(test)]` modules, from
+their first attribute to their closing `}` or `;`. Module declarations are
+read from code tokens: text in string literals and comments never declares a
+module, and comments or line breaks between the tokens change nothing.
+`#[cfg(test)]` on any other item leaves it production.
 
 A whole `.rs` file is tests when the compiler builds it only in tests (#3429):
-every file that mounts it with `mod name;` (by Rust's module path rules or
-through `#[path]`) does so under `#[cfg(test)]`, or is itself tests. A deleted
-file is judged by its parents at the base, any other by its parents at the
-head.
+some module declaration loads it, every one does so under `#[cfg(test)]` or
+from a file that is itself tests, and it is no Cargo target root. Mounts are
+resolved by Rust's module path rules, `#[path]` and inline modules included.
+When unsure, the script answers production: that error leaves a test file
+in the production budget, where the other would hide production code from
+it. A deleted file is judged at the base, any other at the head.
 """
 
 import posixpath
 import re
 import subprocess
 import sys
+import tomllib
 
 TEST_PATH = re.compile(
     r"(^|/)tests?/"
@@ -42,10 +43,16 @@ TEST_PATH = re.compile(
     r"|\.golden$"
     r"|^scripts/[^/]*_test\.py$"
 )
-CFG_TEST = re.compile(r"#\[cfg\((all\()?test\b")
-MOD_OPEN = re.compile(r"(pub(\([^)]*\))? )?mod \w+ \{$")
-MOD_DECL = re.compile(r"(pub(\([^)]*\))? )?mod (\w+);$")
-PATH_ATTR = re.compile(r'#\[path = "([^"]+)"\]$')
+RAW_STRING = re.compile(r'b?r(#*)"')
+CHAR = re.compile(r"'(?:\\(?:u\{[0-9A-Fa-f_]*\}|x[0-9A-Fa-f]{2}|.)|[^\\'\n])'")
+IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+# A Cargo target root by convention, relative to its package's directory.
+# Every file under benches/ and examples/ is booked as a root: a helper there
+# that is not one only loses a test verdict it could never have had.
+ROOT = re.compile(
+    r"(src/(lib|main)\.rs|src/bin/[^/]+\.rs|src/bin/[^/]+/main\.rs|build\.rs"
+    r"|(benches|examples)/.+\.rs)$"
+)
 
 
 def category(path):
@@ -60,126 +67,167 @@ def category(path):
     return "production"
 
 
-def code_starts(text):
-    """For each line, whether it starts outside any string or block comment."""
-    starts = []
-    state = None  # None, '"', ('r', hashes) or ('/*', depth)
-    i, n = 0, len(text)
-    starts.append(True)
+def tokens(text):
+    """Yield (token, line) for the code of a Rust file: identifiers, string
+    literals (a '"' and the body) and single punctuation characters. Comments,
+    whitespace, char literals and lifetimes yield nothing."""
+    i, n, line = 0, len(text), 1
     while i < n:
         c = text[i]
-        if c == "\n":
-            starts.append(state is None)
+        if c.isspace():
+            line += c == "\n"
             i += 1
-            continue
-        if state is None:
-            if text.startswith("//", i):
-                j = text.find("\n", i)
-                i = n if j < 0 else j
-                continue
-            if text.startswith("/*", i):
-                state, i = ("/*", 1), i + 2
-                continue
-            m = re.match(r"b?r(#*)\"", text[i:])
-            if m and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
-                state, i = ("r", len(m.group(1))), i + m.end()
-                continue
-            if c == "'":
-                # A char literal ('"', '\'', 'x') or a lifetime ('a): skip the
-                # literal so its quote cannot open a string.
-                m = re.match(r"'(\\.|[^\\'\n])'", text[i:])
-                i += m.end() if m else 1
-                continue
-            if c == '"':
-                state, i = '"', i + 1
-                continue
-            i += 1
-        elif state == '"':
-            if c == "\\":
-                # A line continuation still ends a line, inside the string.
-                if text.startswith("\n", i + 1):
-                    starts.append(False)
-                i += 2
-                continue
-            if c == '"':
-                state = None
-            i += 1
-        elif state[0] == "r":
-            close = '"' + "#" * state[1]
-            if text.startswith(close, i):
-                state, i = None, i + len(close)
-                continue
-            i += 1
+        elif text.startswith("//", i):
+            j = text.find("\n", i)
+            i = n if j < 0 else j
+        elif text.startswith("/*", i):
+            depth, i = 1, i + 2
+            while i < n and depth:
+                if text.startswith("*/", i):
+                    depth, i = depth - 1, i + 2
+                elif text.startswith("/*", i):
+                    depth, i = depth + 1, i + 2
+                else:
+                    line += text[i] == "\n"
+                    i += 1
+        elif m := RAW_STRING.match(text, i):
+            close = '"' + m.group(1)
+            j = text.find(close, m.end())
+            j = n if j < 0 else j
+            yield '"' + text[m.end():j], line
+            line += text.count("\n", i, j)
+            i = j + len(close)
+        elif c == '"' or text.startswith('b"', i):
+            j = i + 1 + (c == "b")
+            while j < n and text[j] != '"':
+                j += 2 if text[j] == "\\" else 1
+            yield '"' + text[i + 1 + (c == "b"):j], line
+            line += text.count("\n", i, j)
+            i = j + 1
+        elif c == "'":
+            m = CHAR.match(text, i)
+            i = m.end() if m else i + 1
+        elif m := IDENT.match(text, i):
+            yield m.group(), line
+            i = m.end()
         else:
-            if text.startswith("*/", i):
-                depth = state[1] - 1
-                state, i = (None if depth == 0 else ("/*", depth)), i + 2
-                continue
-            if text.startswith("/*", i):
-                state, i = ("/*", state[1] + 1), i + 2
-                continue
+            yield c, line
             i += 1
-    return starts
 
 
-def test_lines(text, starts=None):
-    """The 1-based numbers of the lines inside top-level test modules, and of
-    the top-level `mod name;` declarations under `#[cfg(test)]`. `starts` is
-    `code_starts(text)`, when the caller has it already."""
-    lines = text.split("\n")
-    starts = code_starts(text) if starts is None else starts
-    # `pending` holds the `#[cfg(test)]` line and the attribute and comment
-    # lines after it: they join the region only once a module follows.
-    inside, pending, found = False, [], set()
-    for number, (line, code) in enumerate(zip(lines, starts), 1):
-        if inside:
-            found.add(number)
-            if line == "}" and code:
-                inside = False
+def cfg_test(body):
+    """Whether an attribute's tokens are `cfg(test)` or `cfg(all(.., test, ..))`."""
+    if body[:4] == ["cfg", "(", "test", ")"]:
+        return True
+    if body[:4] != ["cfg", "(", "all", "("]:
+        return False
+    depth = 0
+    for token in body[4:]:
+        if token == ")" and depth == 0:
+            return False
+        depth += {"(": 1, ")": -1}.get(token, 0)
+        if token == "test" and depth == 0:
+            return True
+    return False
+
+
+class Decl:
+    """One `mod name;` or `mod name { ... }` in a file."""
+
+    def __init__(self, name, inline, test, path, within, in_block, first, last):
+        self.name, self.inline, self.test, self.path = name, inline, test, path
+        # The enclosing inline modules, outermost first; `in_block` when a
+        # function or other non-module block encloses it.
+        self.within, self.in_block = within, in_block
+        self.first, self.last = first, last
+
+
+def declarations(text):
+    """The module declarations of a Rust file, and whether its braces
+    balanced: when they do not, no answer drawn from them is trusted."""
+    toks = list(tokens(text))
+    found, stack, attrs, i = [], [], [], 0
+    while i < len(toks):
+        tok, line = toks[i]
+        nxt = [t for t, _ in toks[i + 1:i + 3]] if tok in ("#", "mod") else []
+        if tok == "#" and nxt[:1] in (["["], ["!"]):
+            inner = nxt[0] == "!"
+            j = k = i + 2 + inner
+            depth = 1
+            while k < len(toks) and depth:
+                depth += {"[": 1, "]": -1}.get(toks[k][0], 0)
+                k += 1
+            body = [t for t, _ in toks[j:k - 1]]
+            if not inner:
+                value = body[2][1:] if body[:2] == ["path", "="] and len(body) == 3 else None
+                attrs.append((line, cfg_test(body), value))
+            i = k
             continue
-        if not code:
-            pending = []
-        elif CFG_TEST.match(line):
-            pending.append(number)
-        elif pending and line.startswith(("#[", "//")):
-            pending.append(number)
-        elif pending and (MOD_OPEN.match(line) or MOD_DECL.match(line)):
-            found.update(pending, [number])
-            inside = bool(MOD_OPEN.match(line))
-            pending = []
-        else:
-            pending = []
+        if tok == "mod" and len(nxt) >= 2 and IDENT.fullmatch(nxt[0]) and nxt[1] in (";", "{"):
+            within = tuple(d for d in stack if d)
+            decl = Decl(
+                nxt[0], nxt[1] == "{",
+                any(a[1] for a in attrs) or any(d.test for d in within),
+                next((a[2] for a in reversed(attrs) if a[2]), None),
+                within, None in stack, attrs[0][0] if attrs else line,
+                None if nxt[1] == "{" else toks[i + 2][1],
+            )
+            found.append(decl)
+            if decl.inline:
+                stack.append(decl)
+            attrs, i = [], i + 3
+            continue
+        if tok == "{":
+            stack.append(None)
+        elif tok == "}" and stack:
+            closed = stack.pop()
+            if closed:
+                closed.last = line
+        if tok in ("{", "}", ";"):
+            attrs = []
+        i += 1
+    return found, not stack
+
+
+def regions(decls, balanced):
+    """The 1-based numbers of the lines of the `#[cfg(test)]` modules."""
+    found = set()
+    if balanced:
+        for decl in decls:
+            if decl.test:
+                found.update(range(decl.first, decl.last + 1))
     return found
 
 
-def mounts(parent, text, starts, tests):
-    """Yield (path, in_tests) for each top-level `mod name;` of the file
-    `parent`: the file it mounts and whether it sits under `#[cfg(test)]`.
-    A file without `#[path]` yields both places the module may live.
-    `starts` and `tests` are `code_starts(text)` and `test_lines(text)`."""
+def test_lines(text):
+    return regions(*declarations(text))
+
+
+def mounts(parent, decls, balanced, owns_dir):
+    """Yield (path, via_path, in_tests) for each file the declarations of the
+    file `parent` load, read as Rust does. `owns_dir` is how `parent` itself
+    is loaded: a crate root, a mod.rs or a `#[path]` file keeps its children
+    in its own directory, any other foo.rs in foo/. A file declared without
+    `#[path]` yields both places the module may live."""
     here = posixpath.dirname(parent)
-    stem = posixpath.basename(parent)[: -len(".rs")]
-    # lib.rs, main.rs and mod.rs own their directory; foo.rs owns foo/.
-    own = here if stem in ("lib", "main", "mod") else posixpath.join(here, stem)
-    attr = None
-    lines = text.split("\n")
-    for number, (line, code) in enumerate(zip(lines, starts), 1):
-        decl = MOD_DECL.match(line) if code else None
-        if decl:
-            name = decl.group(3)
-            if attr:
-                # `#[path]` outside an inline module is relative to the
-                # mounting file's directory, whatever kind of file that is.
-                paths = [posixpath.normpath(posixpath.join(here, attr))]
-            else:
-                paths = [f"{own}/{name}.rs", f"{own}/{name}/mod.rs"]
-            for path in paths:
-                yield path, number in tests
-        path_attr = PATH_ATTR.match(line) if code else None
-        if path_attr:
-            attr = path_attr.group(1)
-        elif not (code and line.startswith(("#[", "//"))):
-            attr = None
+    own = here if owns_dir else parent[: -len(".rs")]
+    for decl in decls:
+        if decl.inline:
+            continue
+        inline = own
+        for outer in decl.within:
+            inline = posixpath.join(inline, outer.path or outer.name)
+        # Only a declaration the file balances, outside any function body,
+        # is trusted as a test mount.
+        in_tests = decl.test and balanced and not decl.in_block
+        if decl.path:
+            # Outside inline modules `#[path]` is relative to the file's own
+            # directory, inside them to the inline modules' directory.
+            base = inline if decl.within else here
+            yield posixpath.normpath(posixpath.join(base, decl.path)), True, in_tests
+        elif not decl.in_block:
+            for path in (f"{decl.name}.rs", f"{decl.name}/mod.rs"):
+                yield posixpath.join(inline, path), False, in_tests
 
 
 class Tree:
@@ -188,32 +236,52 @@ class Tree:
     def __init__(self, rev):
         self.rev = rev
         self.files = set(git("ls-tree", "-r", "--name-only", rev).split("\n"))
-        self.parsed = {}
-        self.mounted = {}
-        self.verdicts = {}
-        self.pathed = None
+        self.parsed, self.loaded, self.pathed, self.roots = {}, {}, None, None
+        self.dirs = {}
+        for f in self.files:
+            self.dirs.setdefault(posixpath.dirname(f), []).append(f)
 
     def parse(self, path):
-        """(text, code_starts, test_lines) of `path`. Scanning is the costly
-        step, and a changed file is often a parent too."""
+        """(declarations, balanced, test lines) of `path`."""
         if path not in self.parsed:
-            text = git("show", f"{self.rev}:{path}")
-            starts = code_starts(text)
-            self.parsed[path] = (text, starts, test_lines(text, starts))
+            decls, balanced = declarations(git("show", f"{self.rev}:{path}"))
+            self.parsed[path] = (decls, balanced, regions(decls, balanced))
         return self.parsed[path]
 
-    def mounts_of(self, parent):
-        if parent not in self.mounted:
-            self.mounted[parent] = list(mounts(parent, *self.parse(parent)))
-        return self.mounted[parent]
+    def is_root(self, path):
+        """Whether Cargo builds `path` as a target root, by convention or by
+        a `path` in a [lib], [[bin]], [[bench]] or [[example]] table."""
+        if self.roots is None:
+            self.roots = set()
+            for manifest in (f for f in self.files if posixpath.basename(f) == "Cargo.toml"):
+                package = posixpath.dirname(manifest)
+                self.roots.add(package)
+                try:
+                    table = tomllib.loads(git("show", f"{self.rev}:{manifest}"))
+                except tomllib.TOMLDecodeError:
+                    continue
+                targets = [table.get("lib", {})]
+                for kind in ("bin", "bench", "example"):
+                    targets += table.get(kind, [])
+                for target in targets:
+                    if "path" in target:
+                        self.roots.add(posixpath.normpath(posixpath.join(package, target["path"])))
+        if path in self.roots:
+            return True
+        for package in (r for r in self.roots if not r.endswith(".rs")):
+            prefix = f"{package}/" if package else ""
+            if path.startswith(prefix) and ROOT.match(path[len(prefix):]):
+                return True
+        return False
 
     def path_parents(self, path):
-        """The files whose `#[path]` attribute names `path`. They come from
-        the attribute lines alone, so a large file with many `#[path]`
-        modules is parsed only when one of them names the file judged."""
+        """The files with a `#[path]` attribute whose value ends in the file
+        name of `path`, or whose value the line does not show: only those
+        can load it through `#[path]`. Matching names, not places, keeps a
+        large file with many `#[path]` modules unparsed for any other."""
         if self.pathed is None:
             found = subprocess.run(
-                ["git", "grep", "-F", "#[path = ", self.rev, "--", "*.rs"],
+                ["git", "grep", "-E", r"#\[[[:space:]]*path\b", self.rev, "--", "*.rs"],
                 capture_output=True, text=True,
             )
             if found.returncode not in (0, 1):
@@ -221,39 +289,68 @@ class Tree:
             self.pathed = {}
             for line in found.stdout.split("\n"):
                 parent, _, attr = line[len(self.rev) + 1:].partition(":")
-                value = re.search(r'#\[path = "([^"]+)"\]', attr)
-                if value:
-                    target = posixpath.normpath(
-                        posixpath.join(posixpath.dirname(parent), value.group(1))
-                    )
-                    self.pathed.setdefault(target, set()).add(parent)
-        return self.pathed.get(path, set())
+                value = re.search(r'path\s*=\s*"([^"]*)"', attr)
+                name = posixpath.basename(value.group(1)) if value else None
+                if parent:
+                    self.pathed.setdefault(name, set()).add(parent)
+        return self.pathed.get(posixpath.basename(path), set()) | self.pathed.get(None, set())
+
+    def path_loaded_in(self, directory):
+        """The files in `directory` that some `#[path]` may load. Such a file
+        keeps its children beside it, whatever its name."""
+        self.path_parents("")
+        names = self.pathed
+        return {
+            f for f in self.dirs.get(directory, ())
+            if f.endswith(".rs") and (posixpath.basename(f) in names or None in names)
+        }
+
+
+def loads(tree, path):
+    """Every way the compiler loads the file `path`, as (owns_dir, in_tests)
+    pairs: one for a crate root, one per declaration that loads it."""
+    if path in tree.loaded:
+        return tree.loaded[path]
+    # A module cycle cannot compile; inside one, no further loads are seen.
+    tree.loaded[path] = []
+    ways = [(True, False)] if tree.is_root(path) else []
+    candidates = set(tree.path_parents(path))
+    up = posixpath.dirname(path)
+    while True:
+        # A file can declare a module several directories down through
+        # inline modules, so every ancestor's module files are candidates.
+        if up:
+            candidates.add(f"{up}.rs")
+        candidates |= tree.path_loaded_in(up)
+        candidates.update(f"{up}/{root}" if up else root for root in ("lib.rs", "main.rs", "mod.rs"))
+        if not up:
+            break
+        up = posixpath.dirname(up)
+    for parent in sorted(c for c in candidates if c in tree.files and c != path):
+        decls, balanced, _ = tree.parse(parent)
+        found = {
+            owns_dir: [m for m in mounts(parent, decls, balanced, owns_dir) if m[0] == path]
+            for owns_dir in (True, False)
+        }
+        if not any(found.values()):
+            continue  # Asked how the parent is loaded only when it can load this file.
+        for owns_dir, parent_in_tests in loads(tree, parent):
+            for _, via_path, in_tests in found[owns_dir]:
+                owns = via_path or posixpath.basename(path) == "mod.rs"
+                ways.append((owns, in_tests or parent_in_tests))
+    if category(path) == "tests":
+        # A test file by path is tests however it is loaded; one no
+        # declaration loads (an integration test root) still loads children.
+        ways = [(owns, True) for owns, _ in ways] or [(True, True), (False, True)]
+    tree.loaded[path] = ways
+    return ways
 
 
 def mounted_in_tests(tree, path):
-    """Whether the compiler builds the file `path` only in tests: some file
-    mounts it, and every file that does mounts it under `#[cfg(test)]` or is
-    itself tests. A file no one mounts (a crate root) is not."""
-    if path not in tree.verdicts:
-        # A module cycle cannot compile; reading one as production ends it.
-        tree.verdicts[path] = False
-        owner = posixpath.dirname(path)
-        if posixpath.basename(path) == "mod.rs":
-            owner = posixpath.dirname(owner)
-        candidates = {f"{owner}.rs"} | {
-            f"{owner}/{root}" for root in ("lib.rs", "main.rs", "mod.rs")
-        }
-        candidates = (candidates | tree.path_parents(path)) & (tree.files - {path})
-        verdicts = [
-            in_tests
-            or category(parent) == "tests"
-            or mounted_in_tests(tree, parent)
-            for parent in sorted(candidates)
-            for mounted, in_tests in tree.mounts_of(parent)
-            if mounted == path
-        ]
-        tree.verdicts[path] = bool(verdicts) and all(verdicts)
-    return tree.verdicts[path]
+    """Whether the compiler builds the file `path` only in tests: something
+    loads it, and every load is under `#[cfg(test)]` or from a test file."""
+    ways = loads(tree, path)
+    return bool(ways) and all(in_tests for _, in_tests in ways)
 
 
 def git(*args):

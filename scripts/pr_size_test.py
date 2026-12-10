@@ -126,6 +126,26 @@ class TestLines(unittest.TestCase):
         text = "pub fn real() {}\n#[cfg(test)]\n// Kept apart.\nmod tests;\n"
         self.assertEqual(ps.test_lines(text), {2, 3, 4})
 
+    def test_block_comments_between_cfg_test_and_the_module_stay_in_the_region(self):
+        text = (
+            "#[cfg(test)]\n"
+            "/* why */\n"
+            "/*\n"
+            "mod fake {\n"
+            "*/\n"
+            "mod helper;\n"
+            "pub fn after() {}\n"
+        )
+        self.assertEqual(ps.test_lines(text), set(range(1, 7)))
+
+    def test_a_trailing_comment_keeps_the_declaration(self):
+        text = "#[cfg(test)]\nmod helper; // c\npub fn after() {}\n"
+        self.assertEqual(ps.test_lines(text), {1, 2})
+
+    def test_unbalanced_braces_open_no_region(self):
+        text = "#[cfg(test)]\nmod tests {\n    fn a() {}\n"
+        self.assertEqual(ps.test_lines(text), set())
+
     def test_a_module_spelled_inside_a_raw_string_opens_no_region(self):
         text = (
             'const FIXTURE: &str = r#"\n'
@@ -156,9 +176,13 @@ class TestLines(unittest.TestCase):
         self.assertEqual(ps.test_lines(text), set(range(9, 18)))
 
 
+MANIFEST = '[package]\nname = "t"\n'
+
+
 class MountedInTests(unittest.TestCase):
     def verdicts(self, files, *paths):
-        with repository(files):
+        # A package, so that src/lib.rs and src/main.rs are its roots.
+        with repository({"Cargo.toml": MANIFEST, **files}):
             tree = ps.Tree("HEAD")
             return {path: ps.mounted_in_tests(tree, path) for path in paths}
 
@@ -174,9 +198,10 @@ class MountedInTests(unittest.TestCase):
         )
         self.assertEqual(verdicts, dict.fromkeys(verdicts, True))
 
-    def test_a_file_mounted_under_cfg_test_through_path_counts_as_tests(self):
+    def test_a_path_file_keeps_its_children_in_its_own_directory(self):
         verdicts = self.verdicts(
             {
+                "src/lib.rs": "pub mod order;\n",
                 "src/order/mod.rs": (
                     "#[cfg(test)]\n"
                     "// Shared with the bench.\n"
@@ -184,15 +209,23 @@ class MountedInTests(unittest.TestCase):
                     "mod fake;\n"
                 ),
                 "src/support/fake.rs": "pub mod deep;\n",
-                "src/support/fake/deep.rs": "fn d() {}\n",
+                "src/support/deep.rs": "fn d() {}\n",
+                "src/support/fake/deep.rs": "fn unrelated() {}\n",
             },
-            "src/support/fake.rs", "src/support/fake/deep.rs",
+            "src/support/fake.rs", "src/support/deep.rs",
+            "src/support/fake/deep.rs",
         )
-        self.assertEqual(verdicts, dict.fromkeys(verdicts, True))
+        # rustc loads `deep` beside fake.rs, as it would for a mod.rs.
+        self.assertEqual(
+            verdicts,
+            {"src/support/fake.rs": True, "src/support/deep.rs": True,
+             "src/support/fake/deep.rs": False},
+        )
 
     def test_a_mod_rs_mounted_under_cfg_test_and_its_children_count_as_tests(self):
         verdicts = self.verdicts(
             {
+                "src/lib.rs": "mod engine;\n",
                 "src/engine.rs": "#[cfg(test)]\nmod kit;\n",
                 "src/kit/mod.rs": "mod more;\n",
                 "src/engine/kit/mod.rs": "mod more;\n",
@@ -205,6 +238,106 @@ class MountedInTests(unittest.TestCase):
             verdicts,
             {"src/engine/kit/mod.rs": True, "src/engine/kit/more.rs": True,
              "src/kit/mod.rs": False},
+        )
+
+    def test_a_declaration_inside_an_inline_module_is_a_mount(self):
+        verdicts = self.verdicts(
+            {
+                "src/lib.rs": (
+                    "mod engine;\n"
+                    "mod outer {\n"
+                    "    mod shared;\n"
+                    "}\n"
+                    "#[cfg(test)]\n"
+                    '#[path = "outer/shared.rs"]\n'
+                    "mod again;\n"
+                ),
+                "src/outer/shared.rs": "fn s() {}\n",
+                "src/engine.rs": "#[cfg(test)]\nmod checks {\n    mod helper;\n}\n",
+                "src/engine/checks/helper.rs": "fn h() {}\n",
+            },
+            "src/outer/shared.rs", "src/engine/checks/helper.rs",
+        )
+        # The inline production mount keeps shared.rs production beside its
+        # test-only `#[path]` mount; a mount inside a cfg(test) inline
+        # module is tests, found below the owner's directory.
+        self.assertEqual(
+            verdicts,
+            {"src/outer/shared.rs": False, "src/engine/checks/helper.rs": True},
+        )
+
+    def test_a_cargo_target_root_stays_production(self):
+        verdicts = self.verdicts(
+            {
+                "Cargo.toml": MANIFEST + '[[bin]]\nname = "run"\npath = "tools/run.rs"\n',
+                "src/lib.rs": (
+                    "#[cfg(test)]\n"
+                    '#[path = "bin/tool.rs"]\n'
+                    "mod tool;\n"
+                    "#[cfg(test)]\n"
+                    '#[path = "../tools/run.rs"]\n'
+                    "mod run;\n"
+                    "#[cfg(test)]\n"
+                    '#[path = "../tools/helper.rs"]\n'
+                    "mod helper;\n"
+                ),
+                "src/bin/tool.rs": "fn main() {}\n",
+                "tools/run.rs": "fn main() {}\n",
+                "tools/helper.rs": "fn h() {}\n",
+            },
+            "src/bin/tool.rs", "tools/run.rs", "tools/helper.rs",
+        )
+        self.assertEqual(
+            verdicts,
+            {"src/bin/tool.rs": False, "tools/run.rs": False,
+             "tools/helper.rs": True},
+        )
+
+    def test_block_comments_between_the_tokens_change_nothing(self):
+        verdicts = self.verdicts(
+            {
+                "src/lib.rs": (
+                    "#[cfg(test)]\n"
+                    "/* why */\n"
+                    '#[path = "h.rs"]\n'
+                    "/*\n"
+                    "mod other;\n"
+                    "*/\n"
+                    "mod helper;\n"
+                    "#[cfg(test)] /* one line */ mod near;\n"
+                ),
+                "src/h.rs": "fn h() {}\n",
+                "src/near.rs": "fn n() {}\n",
+                "src/other.rs": "fn o() {}\n",
+            },
+            "src/h.rs", "src/near.rs", "src/other.rs",
+        )
+        # The module named inside the comment is declared by nothing.
+        self.assertEqual(
+            verdicts, {"src/h.rs": True, "src/near.rs": True, "src/other.rs": False}
+        )
+
+    def test_a_trailing_comment_does_not_hide_a_declaration(self):
+        verdicts = self.verdicts(
+            {
+                "src/lib.rs": (
+                    "#[cfg(test)]\n"
+                    "mod helper; // c\n"
+                    "mod plain; // c\n"
+                    "#[cfg(test)]\n"
+                    '#[path = "shared.rs"]\n'
+                    "mod again;\n"
+                ),
+                "src/main.rs": "mod shared; // also the binary's\n",
+                "src/helper.rs": "fn h() {}\n",
+                "src/plain.rs": "fn p() {}\n",
+                "src/shared.rs": "fn s() {}\n",
+            },
+            "src/helper.rs", "src/plain.rs", "src/shared.rs",
+        )
+        self.assertEqual(
+            verdicts,
+            {"src/helper.rs": True, "src/plain.rs": False, "src/shared.rs": False},
         )
 
     def test_a_plain_or_cfg_not_test_mount_stays_production(self):
@@ -254,6 +387,7 @@ class MountedInTests(unittest.TestCase):
 class Measure(unittest.TestCase):
     def test_a_file_is_judged_by_its_parents_at_the_side_that_has_it(self):
         base = {
+            "Cargo.toml": MANIFEST,
             "src/lib.rs": "#[cfg(test)]\nmod gone;\n#[cfg(test)]\nmod flip;\n",
             "src/gone.rs": "pub fn g() {}\n",
             "src/flip.rs": "pub fn f() {}\n",
