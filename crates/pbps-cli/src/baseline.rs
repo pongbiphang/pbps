@@ -62,6 +62,12 @@ pub struct Baseline {
     /// An empty baseline has to be flagged, or "everything is new" reads as a
     /// real plan.
     pub is_empty_fallback: bool,
+    /// A git revision that declares objects but records no identity for any of
+    /// them is, for identities, an empty baseline: every object reads as new
+    /// and a rename recorded since is not followed. It is said, not refused,
+    /// because the ordinary first use is exactly this revision: YAML written
+    /// and committed before the first `plan` (DEC-3406.4).
+    pub records_no_identities: bool,
 }
 
 pub fn load(
@@ -108,6 +114,7 @@ pub fn load(
                 description: format!("baseline file {}", path.display()),
                 git_sha: snap.git_sha,
                 is_empty_fallback: false,
+                records_no_identities: false,
             })
         }
         // Reads use a pinned commit, but every failure must retain the revision
@@ -126,6 +133,7 @@ pub fn load(
             description: "empty baseline".into(),
             git_sha: None,
             is_empty_fallback: true,
+            records_no_identities: false,
         }),
     }
 }
@@ -190,12 +198,12 @@ fn refuse_unknown_revision(root: &Path, rev: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Where this project kept its declarations and its identity file *at* `rev`.
+/// Where this project kept its declarations and its identity tree *at* `rev`.
 ///
-/// A revision that moved `schema_dir` or `ids_file` recorded the move in its
+/// A revision that moved `schema_dir` or `ids_dir` recorded the move in its
 /// own `pbps.yml`, and reading its tree at today's paths looks for the
 /// declarations somewhere they have never been: the listing comes back empty
-/// and the identity file missing, so every object reads as new. `plan` calls
+/// and the identity tree missing, so every object reads as new. `plan` calls
 /// that "the baseline is empty" and warns; `validate --since` calls every
 /// table and role changed, and a gradual-adoption policy then fails
 /// declarations nobody has touched (DECISIONS 155).
@@ -204,12 +212,11 @@ fn refuse_unknown_revision(root: &Path, rev: &str) -> anyhow::Result<()> {
 /// right answer and not a guess: the project did not exist yet, so nothing it
 /// holds is at any path. A `pbps.yml` that is *there* and does not parse is an
 /// error — reading past it would silently be the bug this exists to fix.
-fn paths_at(project: &Project, rev: &str) -> anyhow::Result<(String, String, String)> {
+fn paths_at(project: &Project, rev: &str) -> anyhow::Result<(String, String)> {
     let root = &project.root;
     let here = || {
         Ok::<_, anyhow::Error>((
             relative_to(&project.schema_dir())?,
-            relative_to(&project.ids_file())?,
             under(&relative_to(root)?, &project.config.ids_dir())?,
         ))
     };
@@ -265,15 +272,15 @@ pub(crate) fn config_at(
     Ok(config)
 }
 
-/// The declarations directory, identity file and identity directory `config`
-/// names, as git names them, for the revision `config` was read at. `prefix` is the project root's
+/// The declarations directory and identity directory `config` names, as git
+/// names them, for the revision `config` was read at. `prefix` is the project root's
 /// path inside the repository.
 pub(crate) fn paths_from(
     config: &pbps_config::Config,
     config_rel: &str,
     prefix: &str,
     rev: &str,
-) -> anyhow::Result<(String, String, String)> {
+) -> anyhow::Result<(String, String)> {
     // The config's paths are relative to the project root; git's are relative
     // to the repo root. Composed from the *root's* prefix rather than asked of
     // each path, because a path an old revision used may not exist in the
@@ -297,19 +304,15 @@ pub(crate) fn paths_from(
              subdirectory of the project, such as `schema/` (the default)"
         );
     }
-    Ok((
-        schema,
-        under(prefix, &config.ids_file)?,
-        under(prefix, &config.ids_dir())?,
-    ))
+    Ok((schema, under(prefix, &config.ids_dir())?))
 }
 
 /// A path the config states, relative to the project root, as the path git
 /// wants: relative to the repository root, with `/` separators.
 ///
 /// `.` is the project root itself, which is the prefix alone. No config path
-/// can be that any more for the declarations (#739), and an ids file is a
-/// file, so no caller here receives the empty pathspec.
+/// can be that any more for the declarations (#739) or the identity tree, so
+/// no caller here receives the empty pathspec.
 pub(crate) fn under(prefix: &str, path: &Path) -> anyhow::Result<String> {
     use std::path::Component;
 
@@ -374,6 +377,7 @@ fn load_from_git(
                 "empty baseline (`{rev}` does not exist yet; this repo has no commits)"
             ),
             is_empty_fallback: true,
+            records_no_identities: false,
             git_sha: None,
         });
     }
@@ -388,7 +392,7 @@ fn load_from_git(
     // git paths are relative to the repo root, whereas the declarations
     // directory is relative to the project root — and it is *that* revision's
     // directory, not today's, or a revision that moved it reads as empty.
-    let (rel, ids_rel, ids_dir_rel) = paths_at(project, rev)?;
+    let (rel, ids_dir_rel) = paths_at(project, rev)?;
 
     let mut schema = Schema::default();
     let mut hints = pbps_model::Hints::default();
@@ -502,10 +506,11 @@ fn load_from_git(
     // implied grants as the current files (DEC-1892.1).
     dialect.implied_grants(&mut schema);
 
-    // The identity file must come from the same revision: using the current one as
+    // The identities must come from the same revision: using the current ones as
     // the baseline would hide renames. Under that revision's own path, for the
     // reason `paths_at` gives.
-    let ids = ids_from(&project.root, rev, &ids_rel, &ids_dir_rel, revision_label)?;
+    let ids = ids_from(&project.root, rev, &ids_dir_rel, revision_label)?;
+    let records_no_identities = declares_identities(&schema) && *ids == IdsFile::default();
 
     Ok(Baseline {
         schema,
@@ -515,16 +520,28 @@ fn load_from_git(
         description: format!("git {revision_label} ({count} objects)"),
         git_sha: Some(rev.into()),
         is_empty_fallback: count == 0,
+        records_no_identities,
     })
 }
 
-/// The identity file as it was at `rev`.
+/// Whether `schema` declares an object that the identity mapping keys by uid.
+/// Only those make an empty mapping a loss: a revision of views and routines
+/// alone records no identity because it has none to record.
+fn declares_identities(schema: &Schema) -> bool {
+    !(schema.tables.is_empty()
+        && schema.roles.is_empty()
+        && schema.types.is_empty()
+        && schema.extensions.is_empty()
+        && schema.search.is_empty())
+}
+
+/// The identities as they were at `rev`.
 ///
 /// Empty when that revision has none — a first run — which is the right
 /// answer rather than a failure: everything is new against it.
 pub fn ids_at(project: &Project, rev: &str) -> anyhow::Result<ValidIds> {
-    let (_, ids_rel, ids_dir_rel) = paths_at(project, rev)?;
-    ids_from(&project.root, rev, &ids_rel, &ids_dir_rel, rev)
+    let (_, ids_dir_rel) = paths_at(project, rev)?;
+    ids_from(&project.root, rev, &ids_dir_rel, rev)
 }
 
 /// What a person can do about identity history Git cannot read (#1814).
@@ -556,22 +573,11 @@ fn identity_read_failed(what: &str, label: &str, cause: &anyhow::Error) -> anyho
     anyhow::anyhow!("cannot {what} at `{label}`: {cause:#}\n{IDENTITY_READ_REMEDY}")
 }
 
-/// The identities at `rev`, under paths already resolved for that revision.
-///
-/// The tree under `ids_dir` if the revision has one, otherwise the legacy
-/// `schema.ids.json` blob: a revision from before `pbps ids migrate` is
-/// history, and this is the one place the legacy layout is still read
-/// (design-2600 §6.3). A revision with neither is a first run, which is empty
-/// and not a failure; one with both is an unfinished migration and refused.
-/// Absent, empty and unreadable stay three things: a listing or a read that
-/// fails is an error, never "no identities".
-fn ids_from(
-    root: &Path,
-    rev: &str,
-    ids_rel: &str,
-    ids_dir_rel: &str,
-    label: &str,
-) -> anyhow::Result<ValidIds> {
+/// The identities at `rev`, under the tree path already resolved for that
+/// revision. A revision with no tree is a first run, which is empty and not a
+/// failure. Absent, empty and unreadable stay three things: a listing or a read
+/// that fails is an error, never "no identities".
+fn ids_from(root: &Path, rev: &str, ids_dir_rel: &str, label: &str) -> anyhow::Result<ValidIds> {
     // A name that does not resolve is the empty baseline only for an unborn
     // `HEAD`; any other is a mistake, and says so in the words callers expect.
     if !resolves(root, rev) {
@@ -580,38 +586,13 @@ fn ids_from(
     }
     let tree = crate::ids_store::tree_at(root, rev, ids_dir_rel)
         .map_err(|e| identity_read_failed("read the identity tree", label, &e))?;
-    // `--full-tree`: `ids_rel` is as git names it from the repository root.
-    let listed = git(root, &["ls-tree", "--full-tree", "-z", rev, "--", ids_rel])
-        .map_err(|e| identity_read_failed("look for the identity file", label, &e))?;
-    let legacy = if listed.is_empty() {
-        None
-    } else {
-        Some(
-            git(root, &["show", &format!("{rev}:{ids_rel}")])
-                .map_err(|e| identity_read_failed("read the identity file", label, &e))?,
-        )
-    };
-    match (legacy, tree.is_empty()) {
-        (None, true) => Ok(IdsFile::default().validated()?),
-        (Some(text), true) => {
-            // The decoder's sentence repeats the file's text; `artifact::decode`
-            // shows it escaped, like a plan's (DEC-2032.1, #2035).
-            let ids: IdsFile = crate::artifact::decode(&text, serde_json::from_str)
-                .with_context(|| format!("the identity file at `{label}` is malformed"))?;
-            // A committed declaration may be deleted before its uid is retired.
-            // Internal validity is required here; schema membership is file-only.
-            ids.validated()
-                .with_context(|| format!("the identity file at `{label}` is inconsistent"))
-        }
-        (None, false) => pbps_model::ids_tree::assemble(&tree)
-            .with_context(|| format!("the identity tree at `{label}` is inconsistent"))?
-            .validated()
-            .with_context(|| format!("the identity tree at `{label}` is inconsistent")),
-        (Some(_), false) => anyhow::bail!(
-            "at `{label}`: both `{ids_rel}` and the identity tree `{ids_dir_rel}` exist, so a \
-             migration was unfinished there"
-        ),
+    if tree.is_empty() {
+        return Ok(IdsFile::default().validated()?);
     }
+    pbps_model::ids_tree::assemble(&tree)
+        .with_context(|| format!("the identity tree at `{label}` is inconsistent"))?
+        .validated()
+        .with_context(|| format!("the identity tree at `{label}` is inconsistent"))
 }
 
 /// The objects whose identity differs between `before` and `now`, as a policy
@@ -712,7 +693,7 @@ pub fn schema_at(
     // That revision's own declarations directory, for the reason `paths_at`
     // gives — this is the second reader of a historical tree, and both have to
     // ask the same question of it.
-    let (dir_rel, _, _) = paths_at(project, rev)?;
+    let (dir_rel, _) = paths_at(project, rev)?;
     let scratch = std::env::temp_dir().join(format!(
         "pbps-since-{}-{}",
         std::process::id(),

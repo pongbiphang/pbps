@@ -98,33 +98,18 @@ fn database_files(db: &DatabaseName, path: &Path) -> Result<Vec<PathBuf>, Projec
     Ok(files)
 }
 
-/// Where one database keeps its declarations and, optionally, its identity tree.
+/// Where one database keeps its declarations and its identity tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DatabaseDirs {
     pub schema_dir: PathBuf,
-    /// The database's identity tree (`<ids_dir>/<database>`). `None` reads only
-    /// the legacy `schema.ids.json` inside `schema_dir`.
-    pub ids_dir: Option<PathBuf>,
-}
-
-/// [`load_databases`] for the legacy layout: only `schema.ids.json` is read.
-pub fn load_database_dirs(
-    directories: &DatabaseMap<PathBuf>,
-) -> Result<LoadedDatabases, ProjectLoadError> {
-    load_databases(&directories.map(|_, schema_dir| DatabaseDirs {
-        schema_dir: schema_dir.clone(),
-        ids_dir: None,
-    }))
+    /// The database's identity tree (`<ids_dir>/<database>`).
+    pub ids_dir: PathBuf,
 }
 
 /// Load `schema/<database>/` using the same single-schema loader for each DB.
 ///
-/// Identities come from the database's tree when it holds files, else from
-/// `schema.ids.json`, which is optional only when genuinely absent, never
-/// unreadable. Both at once are refused, as the single-database reader refuses
-/// them: a tree beside the old file is a migration that did not finish, and
-/// guessing which of the two is current could mint fresh uids for objects the
-/// other one names.
+/// Identities come from the database's tree only. A tree that is not there is
+/// a database with no identities yet; one that cannot be read is an error.
 pub fn load_databases(
     databases: &DatabaseMap<DatabaseDirs>,
 ) -> Result<LoadedDatabases, ProjectLoadError> {
@@ -190,50 +175,13 @@ pub fn load_databases(
         reservations,
     })
 }
-fn read_ids(path: &Path) -> Result<IdsFile, ProjectLoadError> {
-    match std::fs::symlink_metadata(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(IdsFile::default()),
-        Err(e) => return Err(io(path, e)),
-        Ok(meta) if !meta.is_file() => {
-            return Err(ProjectLoadError::Layout(format!(
-                "per-database identity path `{}` must be a regular file",
-                path.display()
-            )));
-        }
-        Ok(_) => {}
-    }
-    let text = std::fs::read_to_string(path).map_err(|e| io(path, e))?;
-    serde_json::from_str(&text).map_err(|e| ProjectLoadError::Identities {
-        path: path.to_owned(),
-        message: e.to_string(),
-    })
-}
-
-fn read_database_ids(db: &DatabaseName, dirs: &DatabaseDirs) -> Result<IdsFile, ProjectLoadError> {
-    let legacy = dirs.schema_dir.join("schema.ids.json");
-    let tree = match &dirs.ids_dir {
-        Some(dir) => read_ids_tree(dir)?,
-        None => BTreeMap::new(),
-    };
+fn read_database_ids(_: &DatabaseName, dirs: &DatabaseDirs) -> Result<IdsFile, ProjectLoadError> {
+    let tree = read_ids_tree(&dirs.ids_dir)?;
     if tree.is_empty() {
-        return read_ids(&legacy);
+        return Ok(IdsFile::default());
     }
-    // Only a file that is not there lets the tree stand alone; one that
-    // cannot be examined is not "absent" (AGENTS.md).
-    match std::fs::symlink_metadata(&legacy) {
-        Ok(_) => {
-            return Err(ProjectLoadError::Layout(format!(
-                "database `{}` has both `{}` and an identity tree; keep one",
-                db.shown(),
-                legacy.display()
-            )));
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(io(&legacy, e)),
-    }
-    let dir = dirs.ids_dir.as_deref().unwrap_or(Path::new(""));
     pbps_model::ids_tree::assemble(&tree).map_err(|e| ProjectLoadError::Identities {
-        path: dir.to_owned(),
+        path: dirs.ids_dir.clone(),
         message: e.to_string(),
     })
 }

@@ -463,7 +463,7 @@ pub fn restorable_commands(server: &str, pg: bool) {
     let fresh = Demo::new("publication2351_ids_parent");
     let config = fresh.dir.join("pbps.yml");
     let mut yaml = std::fs::read_to_string(&config).unwrap();
-    yaml.push_str("\nids_file: schema/new-identities/ids.json\n");
+    yaml.push_str("\nids_dir: schema/new-identities\n");
     std::fs::write(&config, yaml).unwrap();
     let fresh_dir = fresh.dir.join("schema");
     std::fs::write(

@@ -334,7 +334,7 @@ pub struct Dev {
     Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
 )]
 #[serde(deny_unknown_fields)]
-#[schemars(extend("allOf" = serde_json::json!([{"if":{"required":["databases"]},"then":{"properties":{"dialect":{"const":"mssql"},"ids_file":{"const":"schema.ids.json"}}}}])))]
+#[schemars(extend("allOf" = serde_json::json!([{"if":{"required":["databases"]},"then":{"properties":{"dialect":{"const":"mssql"}}}}])))]
 pub struct Config {
     pub dialect: DialectName,
 
@@ -365,21 +365,10 @@ pub struct Config {
     #[schemars(regex(pattern = r"^(?!(?:\.\.?(?:[/\\]+|$))*$)"))]
     pub schema_dir: PathBuf,
 
-    /// The single identity file. `ids_dir` replaces it; name one or the other.
-    // The reason the key is still here, kept out of the published schema's
-    // text: a project that has not migrated names its single file with it, and
-    // `pbps ids migrate` must find that file to move it (#2600, DEC-2600.7).
-    // Removing it would turn such a project's unknown key into a config error
-    // that does not say what to run.
-    #[serde(default = "default_ids_file")]
-    pub ids_file: PathBuf,
-
     /// The directory of per-declaration identity files, relative to the project
     /// root. Defaults to `.pbps/ids`. It must not be the project root,
     /// `schema_dir`, or a directory holding either.
     // Held as given, so a config that does not name it serializes as before.
-    // It is also the key an older pbps rejects as unknown, which is how a
-    // migrated project stops it from minting fresh uids (DEC-2600.7).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(regex(pattern = r"^(?!(?:\.\.?(?:[/\\]+|$))*$)"))]
     pub ids_dir: Option<PathBuf>,
@@ -485,14 +474,6 @@ fn default_schema_dir() -> PathBuf {
 
 /// Where the identity tree lives when `ids_dir` is not named (design-2600 §3.2).
 pub const DEFAULT_IDS_DIR: &str = ".pbps/ids";
-
-/// The retired single identity file's name: what `ids_file` defaults to, and
-/// what `pbps ids migrate` and history look for (#2600).
-pub(crate) const DEFAULT_IDS_FILE: &str = "schema.ids.json";
-
-fn default_ids_file() -> PathBuf {
-    PathBuf::from(DEFAULT_IDS_FILE)
-}
 
 impl Config {
     /// Legacy single-database command input. Named projects need the new
@@ -685,10 +666,6 @@ impl Project {
         self.root.join(&self.config.schema_dir)
     }
 
-    pub fn ids_file(&self) -> PathBuf {
-        self.root.join(&self.config.ids_file)
-    }
-
     /// The identity tree's directory, absolute or relative to the caller's
     /// working directory like [`Project::schema_dir`].
     pub fn ids_dir(&self) -> PathBuf {
@@ -845,13 +822,12 @@ mod tests {
         let c = Config::parse("dialect: mssql\n", Path::new("pbps.yml")).unwrap();
         assert_eq!(c.dialect, DialectName::Mssql);
         assert_eq!(c.schema_dir, PathBuf::from("schema"));
-        assert_eq!(c.ids_file, PathBuf::from("schema.ids.json"));
     }
 
     #[test]
     fn paths_can_be_overridden() {
         let c = Config::parse(
-            "dialect: postgres\nschema_dir: db/tables\nids_file: db/ids.json\n",
+            "dialect: postgres\nschema_dir: db/tables\nids_dir: db/ids\n",
             Path::new("pbps.yml"),
         )
         .unwrap();
@@ -991,6 +967,26 @@ mod tests {
         );
     }
 
+    /// The single identity file's key is gone with its reader (#3406): it is
+    /// an unknown key like any other, refused by name, whatever its value and
+    /// whether or not `ids_dir` is named beside it.
+    #[test]
+    fn the_retired_ids_file_key_is_refused_as_unknown() {
+        for text in [
+            "dialect: mssql\nids_file: schema.ids.json\n",
+            "dialect: postgres\nids_file: db/ids.json\n",
+            "dialect: postgres\nids_file: schema.ids.json\nids_dir: .pbps/ids\n",
+        ] {
+            let err = Config::parse(text, Path::new("pbps.yml")).unwrap_err();
+            assert!(
+                matches!(err, ConfigError::Parse { .. }) && err.to_string().contains("ids_file"),
+                "{text:?}: {err}"
+            );
+        }
+        // Negative: the key that replaced it reads.
+        assert!(Config::parse("dialect: mssql\nids_dir: db/ids\n", Path::new("pbps.yml")).is_ok());
+    }
+
     #[test]
     fn discovery_walks_up_from_a_subdirectory() {
         let tmp = std::env::temp_dir().join(format!("pbps-cfg-{}", std::process::id()));
@@ -1001,7 +997,7 @@ mod tests {
         let p = Project::discover(&nested).unwrap();
         assert_eq!(p.root, tmp);
         assert_eq!(p.schema_dir(), tmp.join("schema"));
-        assert_eq!(p.ids_file(), tmp.join("schema.ids.json"));
+        assert_eq!(p.ids_dir(), tmp.join(".pbps/ids"));
 
         std::fs::remove_dir_all(&tmp).unwrap();
     }

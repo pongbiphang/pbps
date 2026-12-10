@@ -1,9 +1,7 @@
-//! `pbps ids migrate | fmt | resolve` (#2600, design §5, §6.1).
+//! `pbps ids fmt | resolve` (#2600, design §5).
 //!
-//! Three commands that act on the identity tree. `migrate` is the only one that
-//! also touches the old single file, because moving off it is its job; the
-//! reading and writing every other command does goes through `ids_store`.
-//! Nothing here chooses an identity for the user: `resolve` merges by uid and
+//! Two commands that act on the identity tree; the reading and writing every
+//! other command does goes through `ids_store`. Nothing here chooses an identity for the user: `resolve` merges by uid and
 //! refuses what the resolved YAML cannot decide, and there is no `--take`.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
 use clap::Subcommand;
-use pbps_config::{Config, Project};
+use pbps_config::Project;
 use pbps_load::{DeclaredPaths, Loaded, load_schema_dir, read_ids_tree};
 use pbps_model::diagnostic::Declaration as Source;
 use pbps_model::ids_check::{self, Declaration, Input, Layout, Mirror};
@@ -21,14 +19,6 @@ use pbps_model::{IdsFile, Intent, Uid, UidKind};
 
 #[derive(Subcommand)]
 pub(crate) enum IdsCommand {
-    /// Convert `schema.ids.json` to one identity file per declaration under `ids_dir`
-    ///
-    /// Writes the tree, checks it reads back to the same mapping, replaces
-    /// `ids_file` with `ids_dir` in pbps.yml and deletes the old file. It
-    /// stages nothing: review `git diff` and commit it as one change. Run it
-    /// again after an interruption and it finishes the job.
-    Migrate,
-
     /// Rewrite every identity file to its canonical bytes
     ///
     /// The meaning never changes. `--check` lists the files that differ and
@@ -51,7 +41,6 @@ pub(crate) enum IdsCommand {
 
 pub(crate) fn run(project: &Project, command: IdsCommand) -> anyhow::Result<()> {
     match command {
-        IdsCommand::Migrate => migrate(project),
         IdsCommand::Fmt { check } => fmt(project, check),
         IdsCommand::Resolve => resolve(project),
     }
@@ -261,90 +250,7 @@ fn read_tree(project: &Project) -> anyhow::Result<BTreeMap<String, String>> {
     read_ids_tree(&project.ids_dir()).map_err(Into::into)
 }
 
-// --------------------------------------------------------------- migrate ----
-
-fn migrate(project: &Project) -> anyhow::Result<()> {
-    // Before any path that writes: the write loop creates `ids_dir` and
-    // `create_dir_all` follows a linked parent out of the project, and the
-    // config write names a tree git does not track. The interrupted-run path
-    // below writes only the config, so it needs the check too (#2804).
-    crate::ids_store::refuse_linked_ids_dir(&project.root, &project.ids_dir())?;
-    let dirs = Dirs::of(project);
-    let tree = read_tree(project)?;
-    let Some(ids) = crate::read_legacy_ids_opt(project)? else {
-        if tree.is_empty() {
-            bail!(
-                "nothing to migrate: `{}` does not exist and `{}` holds no identity files",
-                project.ids_file().display(),
-                dirs.ids
-            );
-        }
-        // The old file is gone and a tree stands: an interrupted run, or one
-        // that finished. Only the config can still be wrong.
-        return finish_config(project).map(|changed| {
-            println!(
-                "{}",
-                if changed {
-                    "finished an interrupted migration: pbps.yml now names `ids_dir`"
-                } else {
-                    "already migrated: nothing to do"
-                }
-            );
-        });
-    };
-    let (_, paths) = load(project)?;
-    let files = place(&dirs, &ids, &paths)?;
-    // Section 6.1 step 4: the tree must read back to the very mapping it came
-    // from, or nothing is written.
-    let back = ids_tree::assemble(&files).context("the new tree does not read back")?;
-    if back != ids {
-        bail!("the new tree reads back to a different mapping; nothing was written");
-    }
-    // A tree beside the file is acceptable only as the half-finished result of
-    // this very command: every file already there is one it would write, byte
-    // for byte, and the rest are still to come. A crash inside the write loop
-    // leaves exactly that. A file it would not write, or would write
-    // differently, is somebody's work.
-    // Raw is right here and below: the declarations `place` mirrors were read
-    // from this same filesystem, so two of them cannot differ only in case where
-    // case folds, and `validate` reports `ids.case-collision` for a checkout
-    // moved to one that does.
-    for (rel, text) in &tree {
-        let why = match files.get(rel) {
-            Some(expected) if expected == text => continue,
-            Some(_) => "differs from what migrate would write",
-            None => "is not a file migrate would write",
-        };
-        bail!(
-            "`{}` {why}, so `{}` is not the half-finished result of an earlier migrate; migrate \
-             refuses to overwrite it. Remove one of them after checking `git diff`",
-            shown(&dirs, rel),
-            dirs.ids
-        );
-    }
-    let config = new_config_text(project)?;
-    for (rel, text) in &files {
-        if tree.get(rel) != Some(text) {
-            write_atomic(&project.ids_dir().join(rel), text)?;
-        }
-    }
-    std::fs::remove_file(project.ids_file())
-        .with_context(|| format!("cannot remove `{}`", project.ids_file().display()))?;
-    if let Some(text) = config {
-        write_atomic(&project.config_file(), &text)?;
-    }
-    println!(
-        "migrated {} identities into {} file(s) under {}; review `git diff` and commit",
-        ids.tables.len()
-            + ids.roles.len()
-            + ids.types.len()
-            + ids.search.len()
-            + ids.extensions.len(),
-        files.len(),
-        dirs.ids
-    );
-    Ok(())
-}
+// ----------------------------------------------------------------- place ----
 
 /// The file name a dropped object keeps when no YAML names its place
 /// (design §3.4 step 5): its last name and its uid.
@@ -389,9 +295,8 @@ pub(crate) fn aside(was: &str, uid: &Uid) -> String {
 
 /// Where the declarations say each identity lives: the mirrored path of the
 /// file that declares it, a partition child's parent, and a table's columns in
-/// YAML order. Identities with no declaration are simply absent from it; what
-/// to do about them is the caller's (migrate refuses or places them aside,
-/// `plan` keeps the file they already have).
+/// YAML order. Identities with no declaration are simply absent from it: `plan`
+/// keeps the file they already have.
 pub(crate) fn declared_placement(
     dirs: &Dirs,
     ids: &IdsFile,
@@ -402,7 +307,7 @@ pub(crate) fn declared_placement(
     let index = ids.index();
     let mut placement = Placement::default();
     for (source, file) in &paths.files {
-        // A declaration the old file never knew gets its identity from `plan`.
+        // A declaration with no identity yet gets one from `plan`.
         let Some(uid) = source.uid_in(&index) else {
             continue;
         };
@@ -425,111 +330,6 @@ pub(crate) fn declared_placement(
         }
     }
     Ok(placement)
-}
-
-/// Section 6.1 steps 2 and 3: every object's records into the file at its
-/// mirrored path, columns in YAML order.
-fn place(
-    dirs: &Dirs,
-    ids: &IdsFile,
-    paths: &DeclaredPaths,
-) -> anyhow::Result<BTreeMap<String, String>> {
-    let mut placement = declared_placement(dirs, ids, paths)?;
-    let placed =
-        |uid: &Uid| placement.paths.contains_key(uid) || placement.children.contains_key(uid);
-    let mut missing: Vec<String> = Vec::new();
-    for (uid, name) in &ids.tables {
-        if !placed(uid) {
-            missing.push(format!("table {}", name.shown()));
-        }
-    }
-    missing.extend(
-        ids.roles
-            .iter()
-            .filter(|(u, _)| !placed(u))
-            .map(|(_, n)| format!("role {}", n.shown())),
-    );
-    missing.extend(
-        ids.types
-            .iter()
-            .filter(|(u, _)| !placed(u))
-            .map(|(_, n)| format!("type {}", n.shown())),
-    );
-    missing.extend(
-        ids.search
-            .iter()
-            .filter(|(u, _)| !placed(u))
-            .map(|(_, n)| n.shown().to_string()),
-    );
-    missing.extend(
-        ids.extensions
-            .iter()
-            .filter(|(u, _)| !placed(u))
-            .map(|(_, n)| format!("extension {}", n.shown())),
-    );
-    if !missing.is_empty() {
-        bail!(
-            "these identities have no declaration and no tombstone, so there is no file to put them in:\n  {}\n\
-             Restore the declaration, or record the drop with `pbps drop`, then migrate",
-            missing.join("\n  ")
-        );
-    }
-    // A dropped object keeps its file; with no YAML to say where, it sits at
-    // the root under its last name and uid.
-    for (uid, tomb) in &ids.tombstones {
-        if matches!(
-            uid.kind(),
-            UidKind::Table | UidKind::Role | UidKind::Type | UidKind::Search | UidKind::Extension
-        ) {
-            placement.paths.insert(uid.clone(), aside(&tomb.was, uid));
-        }
-    }
-    ids_tree::split(ids, &placement).context("cannot place the identities in files")
-}
-
-/// `pbps.yml` with `ids_file` removed and `ids_dir` named, or `None` when it
-/// already says so. Edited as text so comments and order stay, then proved by
-/// reading it back: a spelling the line edit does not understand is refused,
-/// never half-applied.
-pub(crate) fn new_config_text(project: &Project) -> anyhow::Result<Option<String>> {
-    let path = project.config_file();
-    let old = std::fs::read_to_string(&path)
-        .with_context(|| format!("cannot read `{}`", path.display()))?;
-    let names = |key: &str| old.lines().any(|l| l.starts_with(&format!("{key}:")));
-    if !names("ids_file") && names("ids_dir") {
-        return Ok(None);
-    }
-    let mut text: String = old
-        .lines()
-        .filter(|l| !l.starts_with("ids_file:"))
-        .map(|l| format!("{l}\n"))
-        .collect();
-    if !names("ids_dir") {
-        text.push_str(&format!(
-            "ids_dir: {}\n",
-            spelled(&project.config.ids_dir())
-        ));
-    }
-    let expect = Config {
-        ids_file: PathBuf::from("schema.ids.json"),
-        ids_dir: Some(project.config.ids_dir()),
-        ..project.config.clone()
-    };
-    match Config::parse(&text, &path) {
-        Ok(read) if read == expect => Ok(Some(text)),
-        _ => bail!(
-            "cannot edit `{}` safely; replace the `ids_file` line with `ids_dir: {}` by hand and run migrate again",
-            path.display(),
-            spelled(&project.config.ids_dir())
-        ),
-    }
-}
-
-fn finish_config(project: &Project) -> anyhow::Result<bool> {
-    match new_config_text(project)? {
-        Some(text) => write_atomic(&project.config_file(), &text).map(|()| true),
-        None => Ok(false),
-    }
 }
 
 // ------------------------------------------------------------------- fmt ----
@@ -781,12 +581,10 @@ fn resolve(project: &Project) -> anyhow::Result<()> {
     // shows here as findings, with `pbps plan` as the remedy.
     let tree = read_tree(project)?;
     let declared = declarations(&dirs, &loaded, &paths);
-    let legacy = crate::ids_store::legacy_present(project)?;
     let findings = ids_check::check(&Input {
         layout: dirs.layout(),
         declared: &declared,
         ids: &tree,
-        legacy_file: legacy,
     });
     for f in &findings {
         println!(

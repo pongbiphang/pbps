@@ -1027,17 +1027,17 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&kept.0).unwrap(), kept.1);
     }
 
+    // Unix only: the alias here is a hard link, and a hard link is one file
+    // only where the platform gives a file identity (DEC-1800.1).
+    #[cfg(unix)]
     #[test]
     fn state_history_force_cannot_overwrite_an_identity_file_alias() {
-        let (stage, _, entry) = fixture("history-identity-alias");
-        std::fs::write(
-            stage.path().join("pbps.yml"),
-            "dialect: mssql\nids_file: schema/dbo.product.yml\n",
-        )
-        .unwrap();
-        let project = Project::discover(stage.path()).unwrap();
+        let (_stage, project, entry) = fixture("history-identity-alias");
         std::fs::create_dir(project.schema_dir()).unwrap();
         let kept = keep_ids(&project);
+        // The declaration the export writes is the identity file under
+        // another name.
+        std::fs::hard_link(&kept.0, project.schema_dir().join("dbo.product.yml")).unwrap();
         let error = export(
             &project,
             &entry,

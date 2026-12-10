@@ -166,6 +166,12 @@ pub enum IdsError {
 
     #[error("{uid} points at `{}`, but the snapshot schema does not hold it", crate::escape::Escaped(.name))]
     NotHeld { uid: Uid, name: String },
+
+    // Every command records a drop or a move with a `Reason`, which is never
+    // blank, so a blank one was written by hand or by a build that predates
+    // that rule; neither is read as an explanation (#3406).
+    #[error("the {record} recorded for {uid} has a blank reason")]
+    BlankReason { uid: Uid, record: &'static str },
 }
 
 /// An internally consistent identity mapping. Admission checks stay valid:
@@ -697,6 +703,12 @@ impl IdsFile {
         });
 
         for (uid, tombstone) in &self.tombstones {
+            if tombstone.reason.trim().is_empty() {
+                return Err(IdsError::BlankReason {
+                    uid: uid.clone(),
+                    record: "drop",
+                });
+            }
             if let Some(requirement) = &tombstone.require
                 && (requirement.predicate.trim().is_empty()
                     || requirement.table_uid.kind() != UidKind::Table
@@ -733,9 +745,15 @@ impl IdsFile {
         }
         // A move belongs to a live table: a drop takes its move with it, so
         // one left without its table was written by hand or a bad merge.
-        for uid in self.moves.keys() {
+        for (uid, allowed) in &self.moves {
             if !self.tables.contains_key(uid) {
                 return Err(IdsError::OrphanMove { uid: uid.clone() });
+            }
+            if allowed.reason.trim().is_empty() {
+                return Err(IdsError::BlankReason {
+                    uid: uid.clone(),
+                    record: "move",
+                });
             }
         }
         // The same for a retirement: a table drop takes its records with it.
@@ -1700,9 +1718,13 @@ mod tests {
         }
     }
 
+    /// A blank reason was readable only for records an earlier build wrote
+    /// (DEC-1796.1, DEC-1846.1); every command now records a nonblank one, so
+    /// a blank drop or move reason is refused by name, never taken as an
+    /// explanation (#3406).
     #[test]
-    fn historical_move_reasons_remain_text_on_load() {
-        for reason in ["", "   ", "\t\n", "\u{3000}", " 核准 \"CDC\" "] {
+    fn a_blank_drop_or_move_reason_is_refused_by_name() {
+        let with_move = |reason: &str| {
             let mut ids = sample();
             ids.moves.insert(
                 uid("t_a9k2mq"),
@@ -1710,24 +1732,52 @@ mod tests {
                     max_rows: 5,
                     allowed_at: "2026-10-11".into(),
                     reason: reason.into(),
-                    operator: "old-client".into(),
+                    operator: "leon".into(),
                 },
             );
-            let json = serde_json::to_value(&ids).unwrap();
-            let back: IdsFile = serde_json::from_value(json.clone()).unwrap();
-            back.validate().unwrap();
-            assert_eq!(back, ids);
-
-            // Keeping historical text readable does not supply a missing or
-            // non-string reason on a damaged record (DEC-1846.1).
-            let mut invalid = json;
-            invalid["moves"]["t_a9k2mq"]["reason"] = serde_json::Value::Null;
-            assert!(serde_json::from_value::<IdsFile>(invalid.clone()).is_err());
-            invalid["moves"]["t_a9k2mq"]
-                .as_object_mut()
-                .unwrap()
-                .remove("reason");
-            assert!(serde_json::from_value::<IdsFile>(invalid).is_err());
+            ids
+        };
+        let with_tombstone = |reason: &str| {
+            let mut ids = sample();
+            ids.tombstones.insert(
+                uid("c_zzzzzz"),
+                Tombstone {
+                    was: "dbo.customer.fax".into(),
+                    dropped_at: "2026-10-11".into(),
+                    reason: reason.into(),
+                    operator: "leon".into(),
+                    require: None,
+                },
+            );
+            ids
+        };
+        for blank in ["", "   ", "\t\n", "\u{3000}"] {
+            assert_eq!(
+                with_move(blank).validate().unwrap_err(),
+                IdsError::BlankReason {
+                    uid: uid("t_a9k2mq"),
+                    record: "move"
+                },
+                "{blank:?}"
+            );
+            let error = with_tombstone(blank).validate().unwrap_err();
+            assert_eq!(
+                error,
+                IdsError::BlankReason {
+                    uid: uid("c_zzzzzz"),
+                    record: "drop"
+                },
+                "{blank:?}"
+            );
+            assert_eq!(
+                error.to_string(),
+                "the drop recorded for c_zzzzzz has a blank reason"
+            );
+        }
+        // Negative: meaningful text is kept verbatim, surrounding space included.
+        for reason in [" 核准 \"CDC\" ", "retired"] {
+            with_move(reason).validate().unwrap();
+            with_tombstone(reason).validate().unwrap();
         }
     }
 

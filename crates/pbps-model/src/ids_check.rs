@@ -33,8 +33,6 @@ pub enum Code {
     Malformed,
     SentinelMissing,
     Format,
-    LegacyLayout,
-    LegacyBesideTree,
     NotCanonical,
     /// A declaration whose identity file name would pass the file system's
     /// limit (DEC-2817.2).
@@ -60,8 +58,6 @@ impl Code {
             Code::Malformed => "ids.malformed",
             Code::SentinelMissing => "ids.sentinel-missing",
             Code::Format => "ids.format",
-            Code::LegacyLayout => "ids.legacy-layout",
-            Code::LegacyBesideTree => "ids.legacy-beside-tree",
             Code::NotCanonical => "ids.not-canonical",
             Code::NameTooLong => "ids.name-too-long",
             Code::InvalidMapping => "ids.invalid-mapping",
@@ -105,8 +101,6 @@ pub struct Input<'a> {
     pub declared: &'a [Declaration],
     /// Path relative to the ids directory, to the file's text.
     pub ids: &'a BTreeMap<String, String>,
-    /// `schema.ids.json` of the old layout exists.
-    pub legacy_file: bool,
 }
 
 /// The longest file name the common file systems accept (ext4, APFS, NTFS,
@@ -219,7 +213,6 @@ pub fn check(input: &Input<'_>) -> Vec<Finding> {
         layout: input.layout,
         out: Vec::new(),
     };
-    run.legacy(input);
     let parsed = run.read(input.ids);
     let clean = parsed.len() == input.ids.len();
     let unique = run.uids(&parsed);
@@ -250,28 +243,6 @@ impl Run<'_> {
             message,
             remedy: remedy.to_owned(),
         });
-    }
-
-    fn legacy(&mut self, input: &Input<'_>) {
-        let dir = self.layout.ids_dir;
-        if !input.legacy_file {
-            return;
-        }
-        if input.ids.is_empty() {
-            self.add(
-                Code::LegacyLayout,
-                "schema.ids.json".into(),
-                format!("schema.ids.json is the old layout; this pbps reads {dir}/"),
-                "pbps ids migrate",
-            );
-        } else {
-            self.add(
-                Code::LegacyBesideTree,
-                "schema.ids.json".into(),
-                format!("both schema.ids.json and {dir}/ exist"),
-                "delete the old file after checking `git diff`",
-            );
-        }
     }
 
     /// Parses every file on its own and reports what each refusal means.
@@ -400,12 +371,31 @@ impl Run<'_> {
             );
         } else {
             let path = invalid_uid(inner).map_or_else(|| "the identity tree".into(), owner);
-            self.add(
-                Code::InvalidMapping,
-                path,
-                inner.to_string(),
-                "`pbps ids resolve`, or restore the file from git",
-            );
+            // A blank reason is in the committed file too when an older build
+            // wrote it, so neither `resolve` nor git history removes it; only
+            // a reason written into the record does (#3406).
+            let remedy = match inner {
+                IdsError::BlankReason { uid, record } => format!(
+                    "write a reason with at least one non-whitespace character into the \
+                     `reason` of the {record} recorded for {uid} in that file"
+                ),
+                IdsError::UnsupportedVersion { .. }
+                | IdsError::LiveAndTombstoned { .. }
+                | IdsError::DuplicateName { .. }
+                | IdsError::KindMismatch { .. }
+                | IdsError::OrphanColumn { .. }
+                | IdsError::OrphanMove { .. }
+                | IdsError::InvalidRebuild { .. }
+                | IdsError::OrphanConversion { .. }
+                | IdsError::OrphanExclusion { .. }
+                | IdsError::InvalidExclusion { .. }
+                | IdsError::InvalidConversion { .. }
+                | IdsError::InvalidDropRequirement { .. }
+                | IdsError::NotHeld { .. } => {
+                    "`pbps ids resolve`, or restore the file from git".to_owned()
+                }
+            };
+            self.add(Code::InvalidMapping, path, inner.to_string(), &remedy);
         }
     }
 
@@ -607,7 +597,8 @@ fn invalid_uid(e: &IdsError) -> Option<&Uid> {
         | IdsError::OrphanExclusion { uid }
         | IdsError::InvalidExclusion { uid, .. }
         | IdsError::InvalidDropRequirement { uid }
-        | IdsError::NotHeld { uid, .. } => Some(uid),
+        | IdsError::NotHeld { uid, .. }
+        | IdsError::BlankReason { uid, .. } => Some(uid),
         IdsError::UnsupportedVersion { .. } | IdsError::DuplicateName { .. } => None,
     }
 }

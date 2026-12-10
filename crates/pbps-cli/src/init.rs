@@ -190,7 +190,6 @@ pub fn cmd_init(root: &Path, args: &InitArgs) -> anyhow::Result<()> {
         trusted_roles: Default::default(),
         pin_type_routines: false,
         schema_dir: PathBuf::from("schema"),
-        ids_file: PathBuf::from("schema.ids.json"),
         ids_dir: None,
         environments,
         hooks: Hooks::default(),
@@ -390,14 +389,12 @@ fn refuse_existing(root: &Path) -> anyhow::Result<()> {
     // Whether anything is there at all, not whether it is empty: creating this
     // directory is the claim on the root (see `commit`), so another init's
     // leftover or a user's own directory must stop this one.
-    for name in ["schema.ids.json", pbps_config::DEFAULT_IDS_DIR] {
-        let ids = root.join(name);
-        if std::fs::symlink_metadata(&ids).is_ok() {
-            bail!(
-                "`{}` already exists; init will not overwrite project data",
-                ids.display()
-            );
-        }
+    let ids = root.join(pbps_config::DEFAULT_IDS_DIR);
+    if std::fs::symlink_metadata(&ids).is_ok() {
+        bail!(
+            "`{}` already exists; init will not overwrite project data",
+            ids.display()
+        );
     }
     let schema = root.join("schema");
     if schema.is_dir() {
@@ -469,8 +466,8 @@ fn render_config(config: &Config) -> String {
         env!("CARGO_PKG_VERSION"),
         config.dialect
     );
-    // Named explicitly even though it is the default: it is what makes an older
-    // pbps stop at the config instead of reading no tree as no identities.
+    // Named explicitly even though it is the default, so the project file says
+    // where the identity tree lives.
     out.push_str(&format!("ids_dir: {}\n", pbps_config::DEFAULT_IDS_DIR));
     if !config.environments.is_empty() {
         out.push_str("environments:\n");
@@ -812,7 +809,6 @@ mod tests {
             trusted_roles: Default::default(),
             pin_type_routines: false,
             schema_dir: PathBuf::from("schema"),
-            ids_file: PathBuf::from("schema.ids.json"),
             ids_dir: None,
             environments,
             hooks: Hooks::default(),

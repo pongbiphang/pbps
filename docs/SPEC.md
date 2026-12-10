@@ -165,22 +165,11 @@ root like `schema_dir`; it defaults to `.pbps/ids`. The same spelling rule
 applies: it must not be the project root or a directory above it, and it must
 not be `schema_dir` or a directory that holds it, because identity files read
 as declarations (or declarations among identity files) would defeat the point
-of keeping them apart (DEC-2600.7). The first time pbps writes identity files
-into a project that never named the key, it adds `ids_dir` to `pbps.yml`, even
-when the value is the default. A pbps that does not know the key then stops at
-the config with an unknown-field error, instead of finding no `schema.ids.json`,
-reading the project as one with no identities and minting new uids for every
-object (DEC-2600.7).
+of keeping them apart (DEC-2600.7). Writing identity files leaves `pbps.yml`
+as it is (DEC-3406.4).
 
-`ids_file` is the retired key. It named the single identity file of the earlier
-layout, and it stays only so that `pbps ids migrate` can find that file where a
-project had moved it (5.4). A config that names `ids_dir` and also gives
-`ids_file` any value but its default `schema.ids.json` is refused when it is
-parsed: the pair has no meaning, and nothing could say which is authoritative.
-The default value is not counted as naming it, because a config written out and
-read back always carries it. A project whose identities are still in the file
-`ids_file` names is in the earlier layout, and the commands that read identities
-refuse it until `pbps ids migrate` has moved them (5.4).
+There is no `ids_file` key: the single identity file it named is not read, and a
+`pbps.yml` that names it is refused as an unknown key, by name (5.4).
 
 `partition_runway:` sets how far ahead of its rows a RANGE-partitioned table's
 partitions must run before `doctor` warns that they are running out (9.5): a
@@ -1777,8 +1766,7 @@ a mapping that is inconsistent (`ids.duplicate-name`, `ids.invalid-mapping`), a
 file and a declaration that do not match (`ids.orphan`, `ids.name-mismatch`,
 `ids.dropped-but-declared`, `ids.live-column-in-dropped`), two declarations that
 would share one file (`ids.path-collision`, `ids.case-collision`), a declaration
-whose identity file name would not fit (`ids.name-too-long`) and a project in
-the earlier layout (`ids.legacy-layout`, `ids.legacy-beside-tree`, 5.4). A
+whose identity file name would not fit (`ids.name-too-long`). A
 declaration with no identity file yet (`ids.yaml-without-ids`) is what `plan`
 creates, and a file that is not canonical (`ids.not-canonical`) is what
 `pbps ids fmt --check` reports, so `validate` leaves those two to them
@@ -1794,41 +1782,24 @@ the intent. It never picks a side, and it has no `--take ours|theirs`: choosing 
 side by hand is how a duplicate name gets in (DEC-2600.8). It stages nothing; you
 `git add` the identity directory and commit.
 
-### 5.4 Moving a project to the identity files
+### 5.4 The identity tree is the only identity record
 
-A project whose identities are still in the single file `schema.ids.json` is
-refused by every command that reads identities, with the remedy:
+Identities are read from the identity tree under `ids_dir` and from nowhere
+else, history included (DEC-3406.4). The single file `schema.ids.json` of the
+earlier layout is not read: a project that still has one is, to pbps, a project
+whose identity tree does not exist yet, and the file is an unrelated file that
+no command reads, refuses over or changes. There is no `ids_file` key in
+`pbps.yml` (4.1) and no `pbps ids migrate`.
 
-> this project still keeps its identities in `<path>`; run `pbps ids migrate` to
-> move them into the identity tree `<ids_dir>`
-
-A project that has both the old file and a tree is an unfinished migration and is
-refused too:
-
-> `<path>` and the identity tree `<ids_dir>` both exist, so an earlier
-> `pbps ids migrate` did not finish; run it again
-
-`validate` reports the same two states as `ids.legacy-layout` ("schema.ids.json
-is the old layout; this pbps reads `.pbps/ids/`") and `ids.legacy-beside-tree`
-("both schema.ids.json and `.pbps/ids/` exist"). A project with neither is a new
-project.
-
-`pbps ids migrate` writes each object into the file at the path its declaration
-mirrors (a dropped object with no declaration goes aside, as in 5.1), checks
-that the tree reads back to the very mapping it came from, replaces `ids_file`
-by `ids_dir` in `pbps.yml`, and deletes `schema.ids.json`. It stages nothing:
-review `git diff` and commit it as one change. If it is interrupted, running it
-again finishes the work. It refuses an identity that has neither a declaration
-nor a tombstone, because it cannot tell where its file belongs. Plans and state
-snapshots made before the migration stay valid, since they embed the mapping and
-not the file.
-
-An earlier pbps stops at `pbps.yml` once the migrated project names `ids_dir`
-(4.1). The single file is still read in exactly one place, history, and that
-reader stays until 1.0 (DEC-2600.9). `--since <rev>`, `validate --since` and the
-revisions of `pbps test` read a revision's identity tree if it has one and its
-`schema.ids.json` otherwise, and refuse a revision that has both. Nothing else
-reads the old file.
+- `validate` reports such a project as one with no identity file yet, and
+  `plan` without a target mints a tree of its own.
+- `plan` against a database whose ledger records the objects refuses with
+  `identity.replaced`: the identities it would mint are not the recorded ones,
+  and the remedy is to restore the recorded identity files.
+- `--since <rev>` and `validate --since` read a revision's identity tree only.
+  A revision that declares objects and holds no tree is an empty baseline for
+  identities, and `plan` warns (`baseline.no-identities`, 9.1). The revisions
+  of `pbps test` refuse it as out of date.
 
 ### 5.5 Identity files and merging
 
@@ -1942,8 +1913,11 @@ changes neither the recorded reason nor the exit code (DEC-2332.1).
 non-whitespace character. A blank `--reason` is a usage error (exit 2), refused
 before project discovery or file writes. Meaningful CLI reasons are recorded
 verbatim, including surrounding whitespace. The prompt and Compose use the
-same nonblank rule; the prompt still trims its input line. Historical blank
-reasons remain readable (DEC-1796.1).
+same nonblank rule; the prompt still trims its input line. A recorded drop
+whose reason is blank is refused by name wherever the identities are read: the
+identity tree, a revision's tree in history, a state snapshot read from the
+ledger (`state show`, `state diff`, `state export`) or given with `--base`, and
+the baseline of `plan --db` (DEC-3406.4).
 
 ### 6.2 Transient YAML annotations
 
@@ -2115,7 +2089,8 @@ move. The entry follows the partition through a rename and goes with its drop.
 The reason must contain a non-whitespace character. A blank CLI reason is a
 usage error (exit 2) before project discovery or writes; a serialized new
 `MoveRows` intent must meet the same rule. Meaningful reasons are recorded
-verbatim. Historical blank reasons in `moves` remain readable (DEC-1846.1).
+verbatim. A recorded move whose reason is blank is refused by name wherever
+the identities are read, as a blank drop reason is (6.1, DEC-3406.4).
 
 - **Without a move allowed**, any row of the DEFAULT inside the range refuses
   the apply by name, before its first statement, with the command that allows
@@ -3044,7 +3019,6 @@ recorded structure and declared reference data, not lost business rows (14.3).
 | `pbps fmt [<path>...]` / `fmt --check [<path>...]` | Canonicalize the declaration format. With paths, write or judge only those declaration files; the whole project is still read (9.8). With none, every declaration file |
 | `pbps partitions extend <table> --every <step> --until <end> [--from <start>]` | Declare a PostgreSQL RANGE-partitioned table's next partitions in its file, from the last declared range to an end the user states; reads no clock and no database, writes no identity (see 4.3) |
 | `pbps rename` / `rename-table` / `rename-role` / `drop` / `drop-table` / `drop-role` / `drop-exclusion` / `move-rows` / `convert` | Record intent into the identity files |
-| `pbps ids migrate` | Move a project's identities from the single file `schema.ids.json` into the identity files, replace `ids_file` by `ids_dir` in `pbps.yml` and delete the old file (5.4). It checks that the files read back to the same mapping, stages nothing, and finishes the work if run again after an interruption |
 | `pbps ids fmt` / `ids fmt --check` | Rewrite every identity file to its canonical bytes without changing its meaning; if any file cannot be read, none is rewritten. `--check` lists the files that differ and exits non-zero without writing |
 | `pbps ids resolve` | After the YAML conflicts are resolved, merge the identity files git left unmerged, by uid, and write canonical bytes. It never picks a side, refuses what the resolved YAML cannot decide, and stages nothing (5.3) |
 | `pbps validate` | Static checks: type validity, FK targets exist, identity consistency (one name may not map to more than one uid, see 5.3), module shape and namespace collisions (4.5), grant targets (4.7), and the declaration rules of the `policies:` block ([ADR-0008](ADR-0008-policies.md)); `--since <rev>` evaluates the rules only for objects whose identity changed since that revision |
@@ -3082,6 +3056,13 @@ Baseline precedence:
    obvious.
 3. An empty baseline, with a loud warning — everything is listed as newly created,
    which is dangerous if mistaken for a real plan.
+
+A git revision that declares objects which take an identity but holds no
+identity file is, for identities, an empty baseline too: `plan` warns
+(`baseline.no-identities`) that every object is listed as newly created and a
+rename recorded since that revision is not followed, and goes on. It is not
+refused, because YAML committed before the first `plan` is exactly such a
+revision (DEC-3406.4).
 
 Every baseline's identity mapping must pass the same format and internal
 consistency checks as the working identity file. A file snapshot must also

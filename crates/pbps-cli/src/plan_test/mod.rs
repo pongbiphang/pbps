@@ -212,8 +212,7 @@ impl Refusal {
             | Refusal::Changed { .. }
             | Refusal::HeadMoved { .. }
             | Refusal::At {
-                problem:
-                    RevisionProblem::Unreadable { .. } | RevisionProblem::IdsUnsupportedVersion { .. },
+                problem: RevisionProblem::Unreadable { .. },
                 ..
             }
             | Refusal::Git {

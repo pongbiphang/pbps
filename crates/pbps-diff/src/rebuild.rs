@@ -953,7 +953,8 @@ pub(crate) fn lineage_errors(
             | pbps_model::ids::IdsError::OrphanConversion { .. }
             | pbps_model::ids::IdsError::InvalidDropRequirement { .. }
             | pbps_model::ids::IdsError::InvalidConversion { .. }
-            | pbps_model::ids::IdsError::NotHeld { .. } => None,
+            | pbps_model::ids::IdsError::NotHeld { .. }
+            | pbps_model::ids::IdsError::BlankReason { .. } => None,
         };
         errors.push(error(
             named.cloned().unwrap_or_else(|| TableName::new("?", "?")),

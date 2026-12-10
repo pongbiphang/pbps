@@ -1410,10 +1410,18 @@ fn move_rows_reasons_refuse_blanks_and_preserve_identity_bytes() {
         assert_eq!(crate::idtree::snapshot(&path), recorded);
     }
 
+    // A blank reason written by hand is refused by name, not read back
+    // (#3406), and nothing is rewritten.
     for reason in ["", "   ", "\t\n", "\u{3000}"] {
         crate::idtree::set_move_reason(&path, uid, reason);
         let bytes = crate::idtree::snapshot(&path);
-        succeeds(d.run(&["plan", "--check"]));
+        let out = d.run(&["plan", "--check"]);
+        assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+        assert!(
+            stderr(&out).contains(&format!("the move recorded for {uid} has a blank reason")),
+            "{}",
+            stderr(&out)
+        );
         assert_eq!(crate::idtree::snapshot(&path), bytes);
     }
 }

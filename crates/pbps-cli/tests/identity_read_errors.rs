@@ -135,23 +135,6 @@ fn committed_with_the_identity_tree() -> Project {
     p
 }
 
-/// A committed project whose identities are still the legacy one file, with
-/// the working tree migrated so only history holds the legacy blob.
-fn committed_with_the_legacy_identity_file() -> Project {
-    let p = Project::new("legacy");
-    p.write("pbps.yml", "dialect: postgres\nids_file: schema.ids.json\n");
-    p.write("schema/dbo/customer.yml", CUSTOMER);
-    p.write(
-        "schema.ids.json",
-        r#"{"version": 1, "tables": {"t_aaaaaa": "dbo.customer"}, "columns": {"c_aaaaa1": "dbo.customer.customer_id", "c_aaaaa2": "dbo.customer.email"}}
-"#,
-    );
-    p.commit_everything();
-    let migrated = p.pbps(&["ids", "migrate"]);
-    assert!(migrated.status.success(), "{}", text(&migrated));
-    p
-}
-
 fn text(out: &Output) -> String {
     format!(
         "{}{}",
@@ -232,14 +215,6 @@ fn a_plan_whose_baseline_identity_blob_is_unreadable_refuses_with_the_repair() {
     );
 }
 
-#[test]
-fn a_plan_whose_legacy_identity_blob_is_unreadable_refuses_with_the_repair() {
-    let p = committed_with_the_legacy_identity_file();
-    p.lose_the_blob_of("schema.ids.json");
-    let (out, written) = plan_with_output(&p, None, "HEAD");
-    assert_refused_with_the_repair(&p, &out, &written, "cannot read the identity file");
-}
-
 #[cfg(unix)]
 #[test]
 fn a_git_process_that_fails_while_reading_the_identity_tree_refuses_with_the_repair() {
@@ -252,16 +227,6 @@ fn a_git_process_that_fails_while_reading_the_identity_tree_refuses_with_the_rep
     // The same repository without the failing git plans normally.
     let (ok, _) = plan_with_output(&p, None, "HEAD");
     assert_eq!(ok.status.code(), Some(0), "{}", text(&ok));
-}
-
-#[cfg(unix)]
-#[test]
-fn a_git_process_that_fails_while_reading_the_legacy_identity_file_refuses_with_the_repair() {
-    let p = committed_with_the_legacy_identity_file();
-    let bin = p.git_that_fails_on("*\" show \"*:schema.ids.json\" \"*");
-    let (out, written) = plan_with_output(&p, Some(&bin), "HEAD");
-    assert_refused_with_the_repair(&p, &out, &written, "cannot read the identity file");
-    assert!(text(&out).contains("injected failure"), "{}", text(&out));
 }
 
 #[test]

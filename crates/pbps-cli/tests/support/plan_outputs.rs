@@ -147,28 +147,6 @@ fn project_inputs_are_never_plan_or_sql_destinations() {
 }
 
 #[test]
-fn an_absent_identity_file_cannot_be_replaced_by_an_artifact() {
-    for dialect in SERVER_DIALECTS {
-        let d = project("absent-ids", dialect, false);
-        for flag in ["--out", "--sql"] {
-            refused(
-                &d,
-                &[
-                    "plan",
-                    "--no-dev",
-                    flag,
-                    "schema.ids.json",
-                    "--format",
-                    "json",
-                ],
-                Some(&d.dir.join("schema.ids.json")),
-            );
-            assert!(!crate::idtree::exists(&d.dir));
-        }
-    }
-}
-
-#[test]
 fn configured_fingerprint_keys_are_inputs_even_without_selecting_their_environment() {
     for dialect in SERVER_DIALECTS {
         let d = project("fingerprint-keys", dialect, true);
@@ -253,19 +231,6 @@ fn connected_planning_refuses_output_aliases_before_contacting_the_target() {
                 "json",
             ],
             None,
-        );
-        refused(
-            &d,
-            &[
-                "plan",
-                "--db",
-                target,
-                "--out",
-                "schema.ids.json",
-                "--format",
-                "json",
-            ],
-            Some(&d.dir.join("schema.ids.json")),
         );
     }
 }

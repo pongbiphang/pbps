@@ -2216,7 +2216,4 @@ mod depends_on_tests;
 mod object_ref_tests;
 
 pub use declared::{DeclaredFile, DeclaredPathError, DeclaredPaths};
-pub use project::{
-    DatabaseDirs, LoadedDatabases, ProjectLoadError, load_database_dirs, load_databases,
-    read_ids_tree,
-};
+pub use project::{DatabaseDirs, LoadedDatabases, ProjectLoadError, load_databases, read_ids_tree};

@@ -4,8 +4,8 @@ use schemars::JsonSchema;
 use std::{fmt, str::FromStr};
 
 /// A reason must explain something; whitespace alone cannot supply intent.
-/// Historical tombstones and snapshots keep `String` so records written by
-/// older versions remain readable (DEC-1796.1).
+/// Tombstones and moves rest as text, and `IdsFile::validate` refuses a blank
+/// one (#3406); state snapshots keep `String` (DEC-1796.1).
 #[derive(
     Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize, JsonSchema,
 )]
