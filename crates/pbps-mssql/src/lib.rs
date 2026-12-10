@@ -227,6 +227,12 @@ impl pbps_dialect::PlanDialect for Mssql {
 }
 
 impl Dialect for Mssql {
+    // The emitter writes `ON <table>` from the declaration's `on:`, between
+    // the head and the body the user wrote.
+    fn trigger_table_is_in_text(&self) -> bool {
+        false
+    }
+
     /// A name a text spells is a guess at what it needs, so it gives way where
     /// it closes a cycle (DEC-2143.9): an alias column spelled like a view
     /// states no call of it, and a lexer cannot tell. The engine corrects a

@@ -1,0 +1,1513 @@
+//! `pbps rename`, `rename-table` and `rename-role` carry the declared names,
+//! without a database (#3325, #3354, DEC-3325.1 to DEC-3325.5).
+//!
+//! Every case starts from the form a user has today: the declaration's own key
+//! was edited, and the command is run. What it must do then is the same on
+//! every engine, except for a trigger, whose text some engines hold the table
+//! name in.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+const BIN: &str = env!("CARGO_BIN_EXE_pbps");
+
+#[derive(Clone, Copy)]
+struct Engine {
+    dialect: &'static str,
+    schema: &'static str,
+    int: &'static str,
+    text: &'static str,
+    roles: bool,
+    rows: bool,
+}
+
+const POSTGRES: Engine = Engine {
+    dialect: "postgres",
+    schema: "app",
+    int: "integer",
+    text: "text",
+    roles: true,
+    rows: true,
+};
+const MSSQL: Engine = Engine {
+    dialect: "mssql",
+    schema: "dbo",
+    int: "int",
+    text: "nvarchar(50)",
+    roles: true,
+    rows: true,
+};
+const SQLITE: Engine = Engine {
+    dialect: "sqlite",
+    schema: "main",
+    int: "integer",
+    text: "text",
+    roles: false,
+    rows: false,
+};
+const ENGINES: [Engine; 3] = [POSTGRES, MSSQL, SQLITE];
+
+struct Project {
+    dir: PathBuf,
+}
+
+impl Project {
+    fn new(engine: Engine) -> Self {
+        Self::named(engine, "")
+    }
+
+    /// `label` is part of the directory's name: a space in it is a project path
+    /// the printed command has to quote.
+    fn named(engine: Engine, label: &str) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "pbps-rename-names{label}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("schema")).unwrap();
+        std::fs::write(
+            dir.join("pbps.yml"),
+            format!("dialect: {}\n", engine.dialect),
+        )
+        .unwrap();
+        let p = Self { dir };
+        p.git(&["init", "-q"]);
+        p.git(&["config", "user.email", "d@e.f"]);
+        p.git(&["config", "user.name", "demo"]);
+        p
+    }
+
+    /// Two tables joined on a unique column, with reference rows, a view that
+    /// names the table in `depends_on:`, and where the engine has roles, one
+    /// that holds a grant on it.
+    fn standard(engine: Engine) -> Self {
+        Self::standard_named(engine, "")
+    }
+
+    fn standard_named(engine: Engine, label: &str) -> Self {
+        let p = Self::named(engine, label);
+        let Engine {
+            schema: s,
+            int,
+            text,
+            ..
+        } = engine;
+        // SQLite declares no reference rows yet.
+        let rows = if engine.rows {
+            "data:\n  mode: ensure\n  rows:\n    '1': {code: a}\n"
+        } else {
+            ""
+        };
+        p.write(
+            "parent.yml",
+            &format!(
+                "table: {s}.parent\ncolumns:\n  id: {{type: {int}, nullable: false}}\n  \
+                 code: {{type: {text}, nullable: false}}\nprimary_key: [id]\nunique:\n  \
+                 uq_parent: [code]\nindexes:\n  ix_parent:\n    columns: [code, id]\n{rows}"
+            ),
+        );
+        p.write(
+            "child.yml",
+            &format!(
+                "table: {s}.child\ncolumns:\n  id: {{type: {int}, nullable: false}}\n  \
+                 parent_code: {{type: {text}}}\nprimary_key: [id]\nforeign_keys:\n  fk_child:\n    \
+                 columns: [parent_code]\n    references: {s}.parent(code)\n"
+            ),
+        );
+        p.write(
+            "v.yml",
+            &format!(
+                "view: {s}.v\ndepends_on: ['table::{s}.parent']\ndefinition: |-\n  \
+                 SELECT 1 AS one\n"
+            ),
+        );
+        if engine.roles {
+            // PostgreSQL refuses a grant on an object of a schema the role
+            // cannot use.
+            let usage = if engine.dialect == "postgres" {
+                format!("  schema::{s}: [usage]\n")
+            } else {
+                String::new()
+            };
+            p.write(
+                "reader.yml",
+                &format!("role: reader\ngrants:\n  {s}.parent: [select]\n{usage}"),
+            );
+        }
+        p.record();
+        p
+    }
+
+    fn git(&self, args: &[&str]) {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&self.dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", text(&out));
+    }
+
+    /// Writes the canonical form, records identities and commits: the state a
+    /// user renames from.
+    fn record(&self) {
+        let o = self.run(&["fmt"]);
+        assert_eq!(code(&o), 0, "{}", text(&o));
+        let o = self.run(&["plan", "--no-input"]);
+        assert_eq!(code(&o), 0, "{}", text(&o));
+        self.git(&["add", "-A"]);
+        self.git(&["commit", "-qm", "record"]);
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.join("schema").join(name)
+    }
+
+    fn write(&self, name: &str, text: &str) {
+        std::fs::write(self.path(name), text).unwrap();
+    }
+
+    fn read(&self, name: &str) -> String {
+        std::fs::read_to_string(self.path(name)).unwrap()
+    }
+
+    /// The user's own edit: one line of one file.
+    fn edit(&self, name: &str, from: &str, to: &str) {
+        let old = self.read(name);
+        assert_eq!(old.matches(from).count(), 1, "{from:?} in {old}");
+        self.write(name, &old.replace(from, to));
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        Command::new(BIN)
+            .arg("--project")
+            .arg(&self.dir)
+            .arg("--no-input")
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn ok(&self, args: &[&str]) -> String {
+        let o = self.run(args);
+        assert_eq!(code(&o), 0, "{args:?}: {}", text(&o));
+        text(&o)
+    }
+
+    /// Every file under the project but git's own, byte for byte.
+    fn snapshot(&self) -> Vec<(PathBuf, Vec<u8>)> {
+        fn collect(dir: &Path, out: &mut Vec<(PathBuf, Vec<u8>)>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.file_name().is_some_and(|n| n == ".git") {
+                    continue;
+                }
+                if path.is_dir() {
+                    collect(&path, out);
+                } else {
+                    out.push((path.clone(), std::fs::read(path).unwrap()));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        collect(&self.dir, &mut out);
+        out.sort();
+        out
+    }
+}
+
+impl Drop for Project {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// A project-relative path as the command prints it: with the separator of the
+/// platform it runs on, which `Path::join` also gives (`schema\parent.yml` on
+/// Windows).
+fn native(relative: &str) -> String {
+    relative
+        .split('/')
+        .collect::<PathBuf>()
+        .display()
+        .to_string()
+}
+
+fn code(o: &Output) -> i32 {
+    o.status.code().unwrap_or(-1)
+}
+
+fn text(o: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    )
+}
+
+#[test]
+fn a_rename_carries_the_names_and_the_project_validates() {
+    for engine in ENGINES {
+        let p = Project::standard(engine);
+        let s = engine.schema;
+        p.edit("parent.yml", "\n  code:\n", "\n  label:\n");
+        let said = p.ok(&["rename", &format!("{s}.parent.code"), "label"]);
+        assert!(
+            said.contains(&format!(
+                "{s}.parent.code -> label (already in {})\n",
+                native("schema/parent.yml")
+            )),
+            "{said}"
+        );
+        let rows = if engine.rows { "data.rows, " } else { "" };
+        assert!(
+            said.contains(&format!(
+                "  {}: foreign_keys.fk_child.references\n  {}: {rows}indexes.ix_parent, \
+                 unique.uq_parent\n",
+                native("schema/child.yml"),
+                native("schema/parent.yml")
+            )),
+            "{said}"
+        );
+        assert!(
+            said.contains("pbps does not rewrite SQL text. Look for `code`"),
+            "{said}"
+        );
+        // Nothing is left and `validate` is content, so neither is mentioned.
+        assert!(!said.contains("`validate` still reports"), "{said}");
+        assert!(!said.contains("left as written"), "{said}");
+        let parent = p.read("parent.yml");
+        assert!(!parent.contains("code"), "{parent}");
+        p.ok(&["validate"]);
+        // What was written is canonical.
+        p.ok(&["fmt", "--check"]);
+    }
+}
+
+/// What the identity tree cannot take is refused before the first declaration is
+/// written: `child.yml` and `child.yaml` map to one identity file, which `plan`
+/// and `validate` refuse as well, and the rename would otherwise have rewritten
+/// `child.yml` first and then failed.
+#[test]
+fn an_identity_refusal_writes_no_declaration_and_the_rename_finishes_once_it_is_fixed() {
+    for engine in ENGINES {
+        let p = Project::standard(engine);
+        let s = engine.schema;
+        p.write(
+            "child.yaml",
+            &format!(
+                "table: {s}.other\ncolumns:\n  id: {{type: {}, nullable: false}}\nprimary_key: [id]\n",
+                engine.int
+            ),
+        );
+        p.ok(&["fmt"]);
+        p.edit("parent.yml", "\n  code:\n", "\n  label:\n");
+        let before = p.snapshot();
+        let o = p.run(&["rename", &format!("{s}.parent.code"), "label"]);
+        let said = text(&o);
+        assert_eq!(code(&o), 1, "{said}");
+        assert!(said.contains("are both declared at"), "{said}");
+        assert!(said.contains("nothing was written"), "{said}");
+        // No declaration and no identity file changed: `child.yml` still names
+        // the old column.
+        assert_eq!(p.snapshot(), before, "{said}");
+        assert!(p.read("child.yml").contains("parent(code)"));
+        // Negative: with the file renamed, the same command finishes.
+        std::fs::rename(p.path("child.yaml"), p.path("other.yaml")).unwrap();
+        let said = p.ok(&["rename", &format!("{s}.parent.code"), "label"]);
+        assert!(said.contains("-> label"), "{said}");
+        assert!(p.read("child.yml").contains("parent(label)"));
+        p.ok(&["validate"]);
+    }
+}
+
+#[test]
+fn a_foreign_key_follows_the_rename() {
+    for engine in ENGINES {
+        let p = Project::standard(engine);
+        let s = engine.schema;
+        p.edit("parent.yml", "\n  code:\n", "\n  label:\n");
+        p.ok(&["rename", &format!("{s}.parent.code"), "label"]);
+        let child = p.read("child.yml");
+        assert!(
+            child.contains(&format!("references: {s}.parent(label)")),
+            "{child}"
+        );
+        // `validate` accepts a `references:` that dangles, so the plan is what
+        // shows the key was carried: nothing but the rename.
+        let planned = p.ok(&["plan"]);
+        assert!(planned.contains("1 change(s)"), "{planned}");
+        assert!(planned.contains("rename column code -> label"), "{planned}");
+    }
+}
+
+#[test]
+fn a_table_rename_carries_foreign_keys_grants_and_depends_on() {
+    for engine in ENGINES {
+        let p = Project::standard(engine);
+        let s = engine.schema;
+        p.edit(
+            "parent.yml",
+            &format!("table: {s}.parent\n"),
+            &format!("table: {s}.master\n"),
+        );
+        p.ok(&[
+            "rename-table",
+            &format!("{s}.parent"),
+            &format!("{s}.master"),
+        ]);
+        assert!(
+            p.read("child.yml")
+                .contains(&format!("references: {s}.master(code)"))
+        );
+        assert!(p.read("v.yml").contains(&format!("table::{s}.master")));
+        if engine.roles {
+            let role = p.read("reader.yml");
+            assert!(role.contains(&format!("{s}.master")), "{role}");
+            assert!(!role.contains("parent"), "{role}");
+        }
+        p.ok(&["validate"]);
+        p.ok(&["fmt", "--check"]);
+        let planned = p.ok(&["plan"]);
+        assert!(
+            planned.contains(&format!("rename table {s}.parent -> {s}.master")),
+            "{planned}"
+        );
+        assert!(planned.contains("1 change(s)"), "{planned}");
+    }
+}
+
+#[test]
+fn an_untouched_declaration_is_still_refused_and_nothing_is_written() {
+    let p = Project::standard(POSTGRES);
+    let before = p.snapshot();
+    let o = p.run(&["rename", "app.parent.code", "label"]);
+    assert_eq!(code(&o), 2, "{}", text(&o));
+    assert!(text(&o).contains("matches nothing"), "{}", text(&o));
+    assert_eq!(p.snapshot(), before);
+}
+
+#[test]
+fn a_non_canonical_file_refuses_and_nothing_is_written_ids_included() {
+    for engine in ENGINES {
+        let p = Project::standard(engine);
+        let s = engine.schema;
+        p.edit("parent.yml", "\n  code:\n", "\n  label:\n");
+        let child = p.read("child.yml");
+        p.write("child.yml", &format!("# kept by hand\n{child}"));
+        let before = p.snapshot();
+        let o = p.run(&["rename", &format!("{s}.parent.code"), "label"]);
+        assert_eq!(code(&o), 2, "{}", text(&o));
+        let said = text(&o);
+        assert!(said.contains(&native("schema/child.yml")), "{said}");
+        assert!(said.contains("not in canonical form"), "{said}");
+        assert!(said.contains("nothing was written"), "{said}");
+        assert!(!said.contains("updated "), "{said}");
+        assert_eq!(p.snapshot(), before);
+    }
+}
+
+#[test]
+fn a_comment_in_a_file_the_rename_does_not_change_is_no_obstacle() {
+    let p = Project::standard(POSTGRES);
+    p.edit("parent.yml", "\n  code:\n", "\n  label:\n");
+    let view = format!("# kept by hand\n{}", p.read("v.yml"));
+    p.write("v.yml", &view);
+    p.ok(&["rename", "app.parent.code", "label"]);
+    assert_eq!(p.read("v.yml"), view);
+}
+
+/// The command the refusal prints, as arguments after `pbps`.
+fn printed_command(said: &str) -> Vec<String> {
+    let line = said
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("pbps ") && line.contains("fmt"))
+        .unwrap_or_else(|| panic!("no command in: {said}"));
+    words(line).into_iter().skip(1).collect()
+}
+
+/// The words of a printed command. The command quotes an argument one way: bare
+/// when it has nothing a shell would split, otherwise in double quotes with no
+/// quote or escape inside (`report::shell_arg`), so a space inside quotes stays
+/// in the word and the quotes are not part of it.
+fn words(line: &str) -> Vec<String> {
+    let (mut words, mut word, mut quoted, mut started) = (Vec::new(), String::new(), false, false);
+    for c in line.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                started = true;
+            }
+            c if c.is_whitespace() && !quoted => {
+                if started {
+                    words.push(std::mem::take(&mut word));
+                }
+                started = false;
+            }
+            c => {
+                word.push(c);
+                started = true;
+            }
+        }
+    }
+    if started {
+        words.push(word);
+    }
+    words
+}
+
+#[test]
+fn the_printed_fmt_line_run_as_given_makes_the_rename_succeed() {
+    // Outside the project the line carries `--project <path>`, which is quoted
+    // when the path has a space.
+    for (outside, label) in [(false, ""), (true, ""), (true, " with space")] {
+        let p = Project::standard_named(POSTGRES, label);
+        p.edit("parent.yml", "\n  code:\n", "\n  label:\n");
+        let child = p.read("child.yml");
+        p.write("child.yml", &format!("# kept by hand\n{child}"));
+        let cwd = if outside {
+            std::env::temp_dir()
+        } else {
+            p.dir.clone()
+        };
+        let in_cwd = |args: &[String]| {
+            Command::new(BIN)
+                .current_dir(&cwd)
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        let mut rename: Vec<String> = Vec::new();
+        if outside {
+            rename.extend(["--project".into(), p.dir.display().to_string()]);
+        }
+        rename.extend(["rename", "app.parent.code", "label"].map(str::to_owned));
+        let o = in_cwd(&rename);
+        assert_eq!(code(&o), 2, "{}", text(&o));
+        let command = printed_command(&text(&o));
+        assert_eq!(
+            command.contains(&"--project".to_owned()),
+            outside,
+            "{command:?}"
+        );
+        if !outside {
+            assert_eq!(command, ["fmt".to_owned(), native("schema/child.yml")]);
+        } else {
+            // One word, the quotes not part of it, a space or not.
+            assert!(
+                command.contains(&p.dir.display().to_string()),
+                "{command:?}"
+            );
+        }
+        let o = in_cwd(&command);
+        assert_eq!(code(&o), 0, "{command:?}: {}", text(&o));
+        let o = in_cwd(&rename);
+        assert_eq!(code(&o), 0, "{}", text(&o));
+    }
+}
+
+#[test]
+fn above_twenty_files_the_line_is_plain_fmt() {
+    for (files, plain) in [(20, false), (21, true)] {
+        let p = Project::new(POSTGRES);
+        p.write(
+            "parent.yml",
+            "table: app.parent\ncolumns:\n  code: {type: integer, nullable: false}\n\
+             primary_key: [code]\n",
+        );
+        for n in 0..files {
+            p.write(
+                &format!("c{n:02}.yml"),
+                &format!(
+                    "table: app.c{n:02}\ncolumns:\n  p: {{type: integer}}\nforeign_keys:\n  \
+                     fk{n:02}:\n    columns: [p]\n    references: app.parent(code)\n"
+                ),
+            );
+        }
+        p.record();
+        p.edit("parent.yml", "\n  code:\n", "\n  label:\n");
+        p.edit("parent.yml", "primary_key: [code]", "primary_key: [label]");
+        for n in 0..files {
+            let name = format!("c{n:02}.yml");
+            let file = p.read(&name);
+            p.write(&name, &format!("# kept by hand\n{file}"));
+        }
+        let o = p.run(&["rename", "app.parent.code", "label"]);
+        assert_eq!(code(&o), 2, "{}", text(&o));
+        let command = printed_command(&text(&o));
+        let after_fmt = command.iter().skip_while(|a| *a != "fmt").skip(1).count();
+        assert_eq!(after_fmt, if plain { 0 } else { files }, "{command:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_write_leaves_the_intent_pending_and_a_rerun_finishes() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let p = Project::standard(POSTGRES);
+    std::fs::create_dir(p.path("sub")).unwrap();
+    std::fs::rename(p.path("child.yml"), p.path("sub/child.yml")).unwrap();
+    p.edit("parent.yml", "\n  code:\n", "\n  label:\n");
+    let mode = |bits| {
+        std::fs::set_permissions(
+            p.path("sub/child.yml"),
+            std::fs::Permissions::from_mode(bits),
+        )
+        .unwrap();
+    };
+    mode(0o444);
+    // A superuser writes there anyway, and then there is no failure to test.
+    if std::fs::OpenOptions::new()
+        .write(true)
+        .open(p.path("sub/child.yml"))
+        .is_ok()
+    {
+        mode(0o644);
+        return;
+    }
+    let child = p.read("sub/child.yml");
+    let o = p.run(&["rename", "app.parent.code", "label"]);
+    mode(0o644);
+    assert_eq!(code(&o), 1, "{}", text(&o));
+    let said = text(&o);
+    assert!(said.contains(&native("schema/sub/child.yml")), "{said}");
+    assert!(
+        said.contains("already written: ")
+            && said.contains(&format!("{}; the rename", native("schema/parent.yml"))),
+        "{said}"
+    );
+    assert!(said.contains("the rename is not recorded"), "{said}");
+    // The file that refused is as it was, and no temporary file exists: the
+    // declarations are written in place.
+    assert_eq!(p.read("sub/child.yml"), child);
+    assert!(!p.read("parent.yml").contains("code"));
+    p.ok(&["rename", "app.parent.code", "label"]);
+    assert!(
+        p.read("sub/child.yml")
+            .contains("references: app.parent(label)")
+    );
+    p.ok(&["validate"]);
+}
+
+#[test]
+fn a_run_that_stopped_between_two_files_is_finished_by_the_same_command() {
+    let p = Project::standard(POSTGRES);
+    p.edit("parent.yml", "\n  code:\n", "\n  label:\n");
+    // As a stop after the first rename leaves it: one file carried, the other
+    // and the identity files not.
+    p.edit("child.yml", "app.parent(code)", "app.parent(label)");
+    p.ok(&["rename", "app.parent.code", "label"]);
+    assert!(!p.read("parent.yml").contains("code"));
+    p.ok(&["validate"]);
+}
+
+/// `trg.yml`, a trigger `trg` on `on`, in the form the engine reads it (on
+/// PostgreSQL with the function it runs). Gives its text.
+fn write_trigger(p: &Project, engine: Engine, on: &str) -> String {
+    let s = engine.schema;
+    let trigger = match engine.dialect {
+        "mssql" => {
+            format!("trigger: {s}.trg\non: {s}.{on}\ndefinition: |-\n  AFTER INSERT AS SELECT 1\n")
+        }
+        "postgres" => format!(
+            "trigger: {s}.trg\non: {s}.{on}\ndefinition: |-\n  AFTER INSERT ON {s}.{on} \
+             FOR EACH ROW EXECUTE FUNCTION {s}.f()\n"
+        ),
+        _ => format!(
+            "trigger: {s}.trg\non: {s}.{on}\ndefinition: |-\n  AFTER INSERT ON {on} BEGIN \
+             SELECT 1; END\n"
+        ),
+    };
+    if engine.dialect == "postgres" {
+        p.write(
+            "f.yml",
+            "function: app.f()\ndefinition: |-\n  RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN RETURN NEW; END $$\n",
+        );
+    }
+    p.write("trg.yml", &trigger);
+    trigger
+}
+
+/// A view whose `depends_on:` names the trigger `trg` on `on`.
+fn view_on_trigger(engine: Engine, on: &str) -> String {
+    let s = engine.schema;
+    format!(
+        "view: {s}.w\ndepends_on: ['module::{s}.{on}.trg']\ndefinition: |-\n  SELECT 1 AS one\n"
+    )
+}
+
+#[test]
+fn a_trigger_file_is_listed_on_pg_and_sqlite_and_rewritten_on_sql_server() {
+    for engine in ENGINES {
+        let p = Project::standard(engine);
+        let s = engine.schema;
+        write_trigger(&p, engine, "parent");
+        p.write("w.yml", &view_on_trigger(engine, "parent"));
+        p.record();
+        let trigger = p.read("trg.yml");
+        let view = p.read("w.yml");
+        p.edit(
+            "parent.yml",
+            &format!("table: {s}.parent\n"),
+            &format!("table: {s}.master\n"),
+        );
+        let said = p.ok(&[
+            "rename-table",
+            &format!("{s}.parent"),
+            &format!("{s}.master"),
+        ]);
+        if engine.dialect == "mssql" {
+            assert!(
+                p.read("trg.yml").contains(&format!("on: {s}.master")),
+                "{said}"
+            );
+            assert!(!said.contains("`ON` clause"), "{said}");
+            // The trigger moved, and what names it moved with it.
+            let view = p.read("w.yml");
+            assert!(view.contains(&format!("{s}.master.trg")), "{view}");
+            assert!(!view.contains("parent"), "{view}");
+            assert!(!said.contains("`depends_on` names trigger"), "{said}");
+            p.ok(&["validate"]);
+        } else {
+            assert_eq!(p.read("trg.yml"), trigger);
+            // Negative: the old name is not declared again, so the trigger
+            // is not said to be held.
+            assert!(!said.contains("the declarations have it again"), "{said}");
+            assert!(said.contains(&native("schema/trg.yml")), "{said}");
+            assert!(said.contains("`ON` clause together"), "{said}");
+            // The line reads correctly until the user changes the trigger, so
+            // only this says it will have to change.
+            assert_eq!(p.read("w.yml"), view);
+            assert!(
+                said.contains(&format!(
+                    "`depends_on` names trigger `{s}.parent.trg`, which is left as written"
+                )),
+                "{said}"
+            );
+            assert!(said.contains(&native("schema/w.yml")), "{said}");
+        }
+    }
+}
+
+/// What `rename-table` prints for a trigger the rename leaves (PostgreSQL and
+/// SQLite always leave it; SQL Server only where its old table name is declared
+/// again), whose file begins with `depends_on` (YAML text, or nothing) when it is
+/// recorded and with `written_by_hand` when that is not empty by the time of the
+/// rename, and for a view `w` that lists the trigger.
+fn rename_leaving_a_trigger(engine: Engine, depends_on: &str, written_by_hand: &str) -> String {
+    let p = Project::standard(engine);
+    let s = engine.schema;
+    let trigger = write_trigger(&p, engine, "parent");
+    p.write("trg.yml", &format!("{depends_on}{trigger}"));
+    p.write("w.yml", &view_on_trigger(engine, "parent"));
+    p.record();
+    p.edit(
+        "parent.yml",
+        &format!("table: {s}.parent\n"),
+        &format!("table: {s}.master\n"),
+    );
+    if engine.dialect == "mssql" {
+        // A view keeps the old name, so the trigger may mean that one.
+        p.write(
+            "again.yml",
+            &format!("view: {s}.parent\ndefinition: |-\n  SELECT 1 AS one\n"),
+        );
+        p.ok(&["fmt"]);
+    }
+    // After every run of the formatter, which writes an owner that is the file's own
+    // declaration as the list form, so this spelling is only ever the user's.
+    if !written_by_hand.is_empty() {
+        p.write("trg.yml", &format!("{written_by_hand}{trigger}"));
+    }
+    p.ok(&[
+        "rename-table",
+        &format!("{s}.parent"),
+        &format!("{s}.master"),
+    ])
+}
+
+/// The lines of `said` that tell a `depends_on` of the file `path` names a trigger.
+fn names_a_trigger<'a>(said: &'a str, path: &str) -> Vec<&'a str> {
+    let path = native(path);
+    said.lines()
+        .filter(|line| line.contains(&path) && line.contains("`depends_on` names trigger"))
+        .collect()
+}
+
+/// A trigger's own `depends_on:` list is owned by the trigger, which the file
+/// declares and does not spell: no line of it names the trigger, so a line that
+/// tells the user to change it points at nothing (round 17 of #3360). A line is
+/// told only where a file spells the left trigger: a target, or an owner key.
+#[test]
+fn a_left_triggers_own_depends_on_list_is_not_a_line_that_names_it() {
+    let mut wrong = Vec::new();
+    for engine in ENGINES {
+        let s = engine.schema;
+        let list = format!("depends_on: ['table::{s}.child']\n");
+        let said = rename_leaving_a_trigger(engine, &list, "");
+        // The trigger is left, and said to be.
+        let left = if engine.dialect == "mssql" {
+            "in `on` is left as written"
+        } else {
+            "`ON` clause together"
+        };
+        assert!(said.contains(left), "{} {said}", engine.dialect);
+        assert!(said.contains(&native("schema/trg.yml")), "{said}");
+        // The own file has the list and does not spell the trigger.
+        if !names_a_trigger(&said, "schema/trg.yml").is_empty() {
+            wrong.push(engine.dialect);
+        }
+        // Negative: a second file whose target names the left trigger has its line.
+        assert_eq!(names_a_trigger(&said, "schema/w.yml").len(), 1, "{said}");
+        // Negative: an owner key of the trigger's own file that names the trigger
+        // spells it, and has its line.
+        let keyed = format!("depends_on:\n  'module::{s}.parent.trg': ['table::{s}.child']\n");
+        let said = rename_leaving_a_trigger(engine, &list, &keyed);
+        assert_eq!(names_a_trigger(&said, "schema/trg.yml").len(), 1, "{said}");
+        assert_eq!(names_a_trigger(&said, "schema/w.yml").len(), 1, "{said}");
+    }
+    assert_eq!(
+        wrong,
+        Vec::<&str>::new(),
+        "the own file is told to change a line it does not hold"
+    );
+}
+
+/// The project the written files make is the one the renderer's spelling is
+/// judged in: a trigger moved onto `column::app.new` has the legacy name
+/// `column::app.new.c`, which is also how `column::app.new.c` (a column of
+/// another table) would be typed, so the renderer writes `object::` for it
+/// (DEC-2469.8) and the cross-file check must read that spelling, not the old one.
+#[test]
+fn the_renderers_spelling_is_what_the_cross_file_check_reads() {
+    let p = Project::new(MSSQL);
+    p.write(
+        "n.yml",
+        "table: app.new\ncolumns:\n  c: {type: int, nullable: false}\n",
+    );
+    p.write(
+        "old.yml",
+        "table: dbo.old\ncolumns:\n  id: {type: int, nullable: false}\n",
+    );
+    p.write(
+        "trg.yml",
+        "trigger: dbo.c\non: dbo.old\ndepends_on: ['column::app.new.c']\n\
+         definition: |-\n  AFTER INSERT AS SELECT 1\n",
+    );
+    p.record();
+    p.edit("old.yml", "table: dbo.old\n", "table: column::app.new\n");
+    let said = p.ok(&["rename-table", "dbo.old", "column::app.new"]);
+    let trigger = p.read("trg.yml");
+    assert!(
+        trigger.contains("on: \"column::app.new\""),
+        "{trigger}\n{said}"
+    );
+    assert!(trigger.contains("object::"), "{trigger}\n{said}");
+    // The written text reads back as what was meant: nothing is ambiguous.
+    p.ok(&["validate"]);
+}
+
+/// A moved name can change how an entry of a file the walk leaves alone must be
+/// spelled: the trigger moved onto the table `column::app.new` is also called
+/// `column::app.new.c`, the typed spelling a view holds for the column. That is
+/// a shape almost nobody has, and nothing writes the view for the user, so the
+/// rename stops at the load error of the project it would leave, before any
+/// file is written, and the message says what to write (DEC-3325.3).
+fn moved_trigger_project(view: &str) -> Project {
+    let p = Project::new(MSSQL);
+    p.write(
+        "n.yml",
+        "table: app.new\ncolumns:\n  c: {type: int, nullable: false}\n",
+    );
+    p.write(
+        "old.yml",
+        "table: dbo.old\ncolumns:\n  id: {type: int, nullable: false}\n",
+    );
+    p.write(
+        "trg.yml",
+        "trigger: dbo.c\non: dbo.old\ndefinition: |-\n  AFTER INSERT AS SELECT 1\n",
+    );
+    p.write("w.yml", &format!("view: dbo.w\n{view}"));
+    p.record();
+    p.edit("old.yml", "table: dbo.old\n", "table: column::app.new\n");
+    p
+}
+
+const AMBIGUOUS_VIEW: &str =
+    "depends_on: ['column::app.new.c']\ndefinition: |-\n  SELECT 1 AS one\n";
+const REMEDY: &str = r#"object::{"root":{"column":"app.new.c"},"part":"whole"}"#;
+
+/// A message as one line: the report breaks lines and draws a margin.
+fn flat(o: &Output) -> String {
+    text(o)
+        .replace('│', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The load error, naming the file and the entry, with every file's bytes (declarations and identity files) as they were.
+fn assert_the_load_error(p: &Project) {
+    let before = p.snapshot();
+    let o = p.run(&["rename-table", "dbo.old", "column::app.new"]);
+    let said = flat(&o);
+    assert_eq!(code(&o), 1, "{said}");
+    assert!(
+        said.contains("schema/w.yml") || said.contains("schema\\w.yml"),
+        "{said}"
+    );
+    assert!(
+        said.contains("`depends_on` item `column::app.new.c`"),
+        "{said}"
+    );
+    assert!(said.contains("ambiguous"), "{said}");
+    assert_eq!(p.snapshot(), before, "nothing is written");
+}
+
+#[test]
+fn a_spelling_a_moved_name_makes_ambiguous_is_a_load_error_before_any_write() {
+    assert_the_load_error(&moved_trigger_project(AMBIGUOUS_VIEW));
+}
+
+/// A comment in the view changes nothing: the view is not a file the rename has
+/// to change, so no hint about canonical form can stand in for the message.
+#[test]
+fn a_comment_in_the_view_changes_neither_the_error_nor_the_files() {
+    let p = moved_trigger_project(AMBIGUOUS_VIEW);
+    // After `record`, which formats: the comment is there at the rename.
+    let canonical = p.read("w.yml");
+    p.write("w.yml", &format!("# kept\n{canonical}"));
+    assert!(p.read("w.yml").starts_with("# kept\n"));
+    assert_the_load_error(&p);
+}
+
+/// A view the walk DOES change (it holds `table::dbo.old`, which follows the
+/// rename) and that also holds the entry the move makes ambiguous, with a comment
+/// in it, so it is not canonical. Two things are wrong with it and the one the
+/// user can act on first is the `fmt` line: formatting it is enough, the renderer
+/// then spells both entries for the names after. The load error of the half-written
+/// project must not be what is read (DEC-3325.3).
+#[test]
+fn a_changed_view_that_is_not_canonical_gets_the_fmt_line_not_the_ambiguity() {
+    let view =
+        "depends_on: ['table::dbo.old', 'column::app.new.c']\ndefinition: |-\n  SELECT 1 AS one\n";
+    let p = moved_trigger_project(view);
+    let canonical = p.read("w.yml");
+    p.write("w.yml", &format!("# kept\n{canonical}"));
+    let before = p.snapshot();
+    let o = p.run(&["rename-table", "dbo.old", "column::app.new"]);
+    let said = flat(&o);
+    assert_eq!(code(&o), 2, "{said}");
+    assert!(said.contains("not in canonical form"), "{said}");
+    assert!(said.contains("fmt"), "{said}");
+    assert!(said.contains("nothing was written"), "{said}");
+    assert!(!said.contains("ambiguous"), "{said}");
+    assert_eq!(p.snapshot(), before, "nothing is written");
+    // The line it prints, run, lets the retry succeed: both entries are spelled
+    // for the names after, and the project validates.
+    p.ok(&["fmt", &p.dir.join("schema/w.yml").display().to_string()]);
+    p.ok(&["rename-table", "dbo.old", "column::app.new"]);
+    assert!(p.read("w.yml").contains("table::column::app.new"));
+    p.ok(&["validate"]);
+}
+
+/// The entry written as `object::` by hand is enough: the rename then succeeds,
+/// leaves the view as the user wrote it, and the project validates. `fmt` before
+/// the rename would write the short spelling back, so none runs here.
+#[test]
+fn an_entry_written_as_object_by_hand_lets_the_rename_succeed() {
+    for comment in ["", "# kept\n"] {
+        let p = moved_trigger_project(AMBIGUOUS_VIEW);
+        p.write(
+            "w.yml",
+            &format!("{comment}view: dbo.w\ndepends_on: ['{REMEDY}']\ndefinition: |-\n  SELECT 1 AS one\n"),
+        );
+        let view = p.read("w.yml");
+        p.ok(&["rename-table", "dbo.old", "column::app.new"]);
+        assert_eq!(p.read("w.yml"), view);
+        p.ok(&["validate"]);
+    }
+}
+
+/// The shape already on disk (the trigger on the table `column::app.new`), for
+/// `validate` outside any rename.
+fn the_shape_on_disk(entry: &str) -> Project {
+    let p = Project::new(MSSQL);
+    p.write(
+        "n.yml",
+        "table: app.new\ncolumns:\n  c: {type: int, nullable: false}\n",
+    );
+    p.write(
+        "old.yml",
+        "table: column::app.new\ncolumns:\n  id: {type: int, nullable: false}\n",
+    );
+    p.write(
+        "trg.yml",
+        "trigger: column::app.c\non: \"column::app.new\"\ndefinition: |-\n  AFTER INSERT AS SELECT 1\n",
+    );
+    p.write(
+        "w.yml",
+        &format!("view: dbo.w\ndepends_on: ['{entry}']\ndefinition: |-\n  SELECT 1 AS one\n"),
+    );
+    p
+}
+
+/// `validate` refuses the typed spelling of the shape and accepts the `object::`
+/// one, which is what the docs tell the user to write.
+#[test]
+fn validate_refuses_the_ambiguous_entry_and_accepts_the_object_form() {
+    let o = the_shape_on_disk("column::app.new.c").run(&["validate"]);
+    let said = flat(&o);
+    assert!(
+        said.contains("`depends_on` item `column::app.new.c`"),
+        "{said}"
+    );
+    assert!(said.contains("ambiguous"), "{said}");
+    the_shape_on_disk(REMEDY).ok(&["validate"]);
+}
+
+/// The natural shape of the same file: no name holds `::`, so no entry changes
+/// meaning and the view is neither refused nor rewritten.
+#[test]
+fn a_file_whose_spelling_does_not_change_is_not_rewritten_or_listed() {
+    let p = Project::new(MSSQL);
+    p.write(
+        "t.yml",
+        "table: dbo.cust\ncolumns:\n  c: {type: int, nullable: false}\n",
+    );
+    p.write(
+        "old.yml",
+        "table: dbo.old\ncolumns:\n  id: {type: int, nullable: false}\n",
+    );
+    p.write(
+        "trg.yml",
+        "trigger: dbo.c\non: dbo.old\ndefinition: |-\n  AFTER INSERT AS SELECT 1\n",
+    );
+    p.record();
+    // After `record`, which formats: the view stays as the user wrote it.
+    p.write(
+        "w.yml",
+        "view: dbo.w\ndepends_on: ['column::dbo.cust.c']\ndefinition: |-\n  SELECT 1 AS one\n",
+    );
+    let before = p.read("w.yml");
+    p.edit("old.yml", "table: dbo.old\n", "table: dbo.cust2\n");
+    let said = p.ok(&["rename-table", "dbo.old", "dbo.cust2"]);
+    assert_eq!(p.read("w.yml"), before);
+    assert!(!said.contains("w.yml"), "{said}");
+    p.ok(&["validate"]);
+}
+
+/// A file outside the rename that holds a `depends_on` and is not canonical
+/// (a comment `fmt` would drop) is no obstacle while its text would not change:
+/// it is neither rewritten nor a reason to refuse.
+#[test]
+fn an_unrelated_uncanonical_file_with_a_depends_on_is_neither_rewritten_nor_a_refusal() {
+    let p = Project::standard(POSTGRES);
+    p.write(
+        "other.yml",
+        "table: app.other\ncolumns:\n  id: {type: integer, nullable: false}\n",
+    );
+    p.record();
+    let view = "# kept by hand\nview: app.u\ndepends_on: ['table::app.other']\n\
+                definition: |-\n  SELECT 1 AS one\n";
+    p.write("u.yml", view);
+    p.edit("parent.yml", "\n  code:\n", "\n  label:\n");
+    let said = p.ok(&["rename", "app.parent.code", "label"]);
+    assert_eq!(p.read("u.yml"), view);
+    assert!(!said.contains("u.yml"), "{said}");
+    assert!(!said.contains("not canonical"), "{said}");
+}
+
+/// Nothing the walk changed means no name moved: the same file is left alone
+/// and the rename is recorded.
+#[test]
+fn a_rename_the_walk_changes_nothing_for_leaves_an_uncanonical_depends_on_file_alone() {
+    let p = Project::standard(POSTGRES);
+    p.write(
+        "other.yml",
+        "table: app.other\ncolumns:\n  id: {type: integer, nullable: false}\n  \
+         extra: {type: integer}\n",
+    );
+    p.record();
+    let view = "# kept by hand\nview: app.u\ndepends_on: ['table::app.other']\n\
+                definition: |-\n  SELECT 1 AS one\n";
+    p.write("u.yml", view);
+    p.edit("other.yml", "\n  extra:", "\n  more:");
+    let said = p.ok(&["rename", "app.other.extra", "more"]);
+    assert_eq!(p.read("u.yml"), view);
+    assert!(!said.contains("not canonical"), "{said}");
+}
+
+#[test]
+fn a_policy_role_list_follows_a_role_rename() {
+    let p = Project::new(POSTGRES);
+    p.write(
+        "guarded.yml",
+        "table: app.guarded\ncolumns:\n  id: {type: integer, nullable: false}\n\
+         row_security:\n  enabled: true\nrow_policies:\n  p:\n    command: all\n    \
+         to: [reader]\n    using: id > 0\n",
+    );
+    p.write(
+        "reader.yml",
+        "role: reader\ngrants:\n  app.guarded: [select]\n  schema::app: [usage]\n",
+    );
+    p.record();
+    p.edit("reader.yml", "role: reader\n", "role: auditor\n");
+    let said = p.ok(&["rename-role", "reader", "auditor"]);
+    assert!(
+        said.contains(&format!(
+            "  {}: row_policies.p.to\n",
+            native("schema/guarded.yml")
+        )),
+        "{said}"
+    );
+    let table = p.read("guarded.yml");
+    assert!(table.contains("auditor"), "{table}");
+    assert!(!table.contains("reader"), "{table}");
+}
+
+#[test]
+fn a_name_declared_again_is_left_and_said() {
+    let p = Project::standard(MSSQL);
+    p.edit("parent.yml", "\n  code:\n", "\n  label:\n");
+    // A computed column takes the old name, so a use of it may mean that one.
+    p.edit(
+        "parent.yml",
+        "\nprimary_key:",
+        "\ncomputed:\n  code: {expression: 'id + 1'}\n\nprimary_key:",
+    );
+    let (parent, child) = (p.read("parent.yml"), p.read("child.yml"));
+    let said = p.ok(&["rename", "dbo.parent.code", "label"]);
+    assert!(
+        said.contains("`code` in `foreign_keys.fk_child.references` is left as written"),
+        "{said}"
+    );
+    assert_eq!(p.read("child.yml"), child);
+    // The reference rows are keyed by the same name, and stay too.
+    assert_eq!(p.read("parent.yml"), parent);
+}
+
+#[test]
+fn pbps_yml_is_listed_and_unchanged() {
+    let p = Project::standard(POSTGRES);
+    let config = "dialect: postgres\nconsumers:\n  report:\n    uses: [app.parent.code]\n    \
+                  writes: [app.child.id]\n";
+    std::fs::write(p.dir.join("pbps.yml"), config).unwrap();
+    p.edit("parent.yml", "\n  code:\n", "\n  label:\n");
+    let said = p.ok(&["rename", "app.parent.code", "label"]);
+    assert!(
+        said.contains("`consumers.report.uses` still names `app.parent.code`"),
+        "{said}"
+    );
+    assert!(!said.contains("consumers.report.writes"), "{said}");
+    assert_eq!(
+        std::fs::read_to_string(p.dir.join("pbps.yml")).unwrap(),
+        config
+    );
+}
+
+#[test]
+fn a_role_granted_on_both_table_names_keeps_both_and_the_rest_is_carried() {
+    let p = Project::standard(MSSQL);
+    p.edit("parent.yml", "table: dbo.parent\n", "table: dbo.master\n");
+    p.edit(
+        "reader.yml",
+        "  dbo.parent: [select]\n",
+        "  dbo.master: [update]\n  dbo.parent: [select]\n",
+    );
+    let role = p.read("reader.yml");
+    let said = p.ok(&["rename-table", "dbo.parent", "dbo.master"]);
+    assert_eq!(p.read("reader.yml"), role);
+    assert!(p.read("child.yml").contains("references: dbo.master(code)"));
+    assert!(
+        said.contains(
+            "`dbo.parent` in `grants` is left as written: another entry there has, or would \
+             get, the same name"
+        ),
+        "{said}"
+    );
+    assert!(said.contains("`validate` still reports:"), "{said}");
+    assert!(said.contains("grants on `dbo.parent`"), "{said}");
+    // The rename is recorded: only the entry is left to the user.
+    p.edit(
+        "reader.yml",
+        "  dbo.master: [update]\n  dbo.parent: [select]\n",
+        "  dbo.master: [select, update]\n",
+    );
+    p.ok(&["validate"]);
+}
+
+#[test]
+fn a_row_holding_both_cells_keeps_both_and_the_rest_is_carried() {
+    let p = Project::standard(MSSQL);
+    p.edit("parent.yml", "\n  code:\n", "\n  label:\n");
+    p.edit("parent.yml", "{code: a}", "{code: a, label: b}");
+    p.ok(&["fmt"]);
+    let said = p.ok(&["rename", "dbo.parent.code", "label"]);
+    let parent = p.read("parent.yml");
+    assert!(
+        parent.contains("code: a") && parent.contains("label: b"),
+        "{parent}"
+    );
+    assert!(parent.contains("[label]"), "{parent}");
+    assert!(
+        said.contains("`code` in `data.rows` is left as written: another entry there"),
+        "{said}"
+    );
+    assert!(said.contains("`validate` still reports:"), "{said}");
+    assert!(said.contains("row `1` sets `code`"), "{said}");
+    // Warnings and notes stay with `pbps validate`.
+    assert!(!said.contains("did not check"), "{said}");
+}
+
+/// #3354: whether the result is valid is `validate`'s, not the writer's.
+#[test]
+fn a_result_validate_refuses_is_written_and_its_finding_is_printed() {
+    let p = Project::new(MSSQL);
+    let plain =
+        |name: &str| format!("table: {name}\ncolumns:\n  id: {{type: int, nullable: false}}\n");
+    let old = format!(
+        "{}computed:\n  c: {{expression: 'id + 1'}}\n",
+        plain("dbo.old")
+    );
+    p.write("old.yml", &old);
+    p.write("u.yml", &plain("dbo.u"));
+    p.write("w.yml", &plain("dbo.w"));
+    p.record();
+    p.edit("old.yml", "table: dbo.old\n", "table: dbo.new\n");
+    let with_owners = format!(
+        "{}depends_on:\n  generation::dbo.old.c: [table::dbo.u]\n  \
+         'object::{{\"root\":{{\"table\":\"dbo.old\"}},\"part\":{{\"computed\":\"c\"}}}}': \
+         [table::dbo.w]\n",
+        p.read("old.yml")
+    );
+    p.write("old.yml", &with_owners);
+    p.ok(&["fmt"]);
+    let said = p.ok(&["rename-table", "dbo.old", "dbo.new"]);
+    let new = p.read("old.yml");
+    assert!(!new.contains("dbo.old"), "{new}");
+    assert!(said.contains("updated "), "{said}");
+    assert!(said.contains("`validate` still reports:"), "{said}");
+    assert!(
+        said.contains("duplicate dependency owner after normalization"),
+        "{said}"
+    );
+    // Nothing of the walk's was left: these two are not the same entry to it.
+    assert!(!said.contains("left as written"), "{said}");
+}
+
+/// #3354's negative: two renames the identity cannot read write nothing.
+#[test]
+fn renames_identity_cannot_read_write_nothing() {
+    for (from, to, declared) in [
+        (["code", "id"], ["x", "x"], "x"),
+        (["code", "code"], ["x", "y"], "x"),
+    ] {
+        let p = Project::standard(POSTGRES);
+        p.edit("parent.yml", "\n  code:\n", &format!("\n  {declared}:\n"));
+        if to[1] == "y" {
+            p.edit(
+                "parent.yml",
+                "\nprimary_key:",
+                "\n  y: {type: text}\n\nprimary_key:",
+            );
+        } else {
+            p.edit(
+                "parent.yml",
+                "\n  id:\n    type: integer\n    nullable: false\n",
+                "\n",
+            );
+        }
+        p.ok(&["fmt"]);
+        let before = p.snapshot();
+        let o = p.run(&[
+            "intent",
+            "--rename",
+            &format!("app.parent.{}", from[0]),
+            to[0],
+            "--rename",
+            &format!("app.parent.{}", from[1]),
+            to[1],
+        ]);
+        assert_eq!(code(&o), 2, "{}", text(&o));
+        assert!(
+            text(&o).contains("nothing says which one you meant"),
+            "{}",
+            text(&o)
+        );
+        assert_eq!(p.snapshot(), before);
+    }
+}
+
+#[test]
+fn two_triggers_in_two_files_that_would_meet_are_both_left() {
+    let p = Project::new(MSSQL);
+    let trigger = |on: &str, n: u8| {
+        format!("trigger: dbo.audit\non: dbo.{on}\ndefinition: |-\n  AFTER INSERT AS SELECT {n}\n")
+    };
+    p.write(
+        "p.yml",
+        "table: dbo.old\ncolumns:\n  id: {type: int, nullable: false}\n",
+    );
+    p.write("a.yml", &trigger("old", 1));
+    p.write(
+        "v.yml",
+        "view: dbo.v\ndepends_on: ['module::dbo.old.audit']\ndefinition: |-\n  SELECT 1 AS one\n",
+    );
+    p.record();
+    p.edit("p.yml", "table: dbo.old\n", "table: dbo.new\n");
+    p.write("b.yml", &trigger("new", 2));
+    p.ok(&["fmt"]);
+    let before = (p.read("a.yml"), p.read("b.yml"), p.read("v.yml"));
+    let said = p.ok(&["rename-table", "dbo.old", "dbo.new"]);
+    assert_eq!((p.read("a.yml"), p.read("b.yml"), p.read("v.yml")), before);
+    assert!(
+        said.contains("`dbo.old` in `on` is left as written"),
+        "{said}"
+    );
+    assert!(
+        said.contains("`depends_on` names trigger `dbo.old.audit`"),
+        "{said}"
+    );
+    // Its text names no table here, so that advice would be wrong.
+    assert!(!said.contains("`ON` clause"), "{said}");
+    assert!(said.contains("`validate` still reports:"), "{said}");
+}
+
+/// A type rename carries nothing, so it neither walks nor asks `validate`.
+#[test]
+fn a_type_rename_walks_nothing_and_lists_nothing() {
+    let p = Project::standard(POSTGRES);
+    p.write("mood.yml", "enum: app.mood\nvalues: [happy, sad]\n");
+    p.record();
+    p.edit("mood.yml", "enum: app.mood\n", "enum: app.feeling\n");
+    // A problem `validate` would report, which this command does not.
+    p.edit("reader.yml", "app.parent:", "app.gone:");
+    let (reader, child) = (p.read("reader.yml"), p.read("child.yml"));
+    let said = p.ok(&["intent", "--rename-type", "app.mood", "app.feeling"]);
+    assert!(said.contains("updated "), "{said}");
+    assert!(!said.contains("`validate` still reports"), "{said}");
+    assert!(!said.contains("SQL text"), "{said}");
+    assert_eq!(p.read("reader.yml"), reader);
+    assert_eq!(p.read("child.yml"), child);
+}
+
+/// Both readings of a name that a computed column took validate, so the line
+/// the walk prints is the only signal there is.
+#[test]
+fn a_name_held_again_is_listed_though_validate_has_nothing_to_say() {
+    let p = Project::new(MSSQL);
+    p.write(
+        "parent.yml",
+        "table: dbo.parent\ncolumns:\n  id: {type: int, nullable: false}\n  \
+         code: {type: int, nullable: false}\nunique:\n  uq: [code]\n",
+    );
+    p.write(
+        "child.yml",
+        "table: dbo.child\ncolumns:\n  id: {type: int, nullable: false}\nforeign_keys:\n  \
+         fk:\n    columns: [id]\n    references: dbo.parent(code)\n",
+    );
+    p.record();
+    p.edit("parent.yml", "\n  code:", "\n  label:");
+    p.edit(
+        "parent.yml",
+        "\nunique:",
+        "\ncomputed:\n  code: {expression: 'id + 1'}\n\nunique:",
+    );
+    let said = p.ok(&["rename", "dbo.parent.code", "label"]);
+    assert!(
+        said.contains("`code` in `unique.uq` is left as written: the declarations have it again"),
+        "{said}"
+    );
+    assert!(
+        said.contains("`code` in `foreign_keys.fk.references` is left as written"),
+        "{said}"
+    );
+    assert!(!said.contains("`validate` still reports"), "{said}");
+    p.ok(&["validate"]);
+}
+
+#[test]
+fn a_trigger_on_a_table_name_declared_again_is_listed_on_every_engine() {
+    for engine in ENGINES {
+        let p = Project::new(engine);
+        let s = engine.schema;
+        let table = format!(
+            "table: {s}.old\ncolumns:\n  id: {{type: {}, nullable: false}}\n",
+            engine.int
+        );
+        p.write("old.yml", &table);
+        write_trigger(&p, engine, "old");
+        p.write("w.yml", &view_on_trigger(engine, "old"));
+        p.record();
+        let (trigger, view) = (p.read("trg.yml"), p.read("w.yml"));
+        p.edit(
+            "old.yml",
+            &format!("table: {s}.old\n"),
+            &format!("table: {s}.new\n"),
+        );
+        // A view keeps the old name, so the trigger may mean that one. (A second
+        // table cannot: identity would then not read this as a rename.)
+        p.write(
+            "again.yml",
+            &format!("view: {s}.old\ndefinition: |-\n  SELECT 1 AS one\n"),
+        );
+        p.ok(&["fmt"]);
+        let said = p.ok(&["rename-table", &format!("{s}.old"), &format!("{s}.new")]);
+        assert_eq!(p.read("trg.yml"), trigger);
+        assert_eq!(p.read("w.yml"), view);
+        assert!(
+            said.contains(&format!(
+                "`{s}.old` in `on` is left as written: the declarations have it again"
+            )),
+            "{said}"
+        );
+        assert!(said.contains(&native("schema/trg.yml")), "{said}");
+        assert!(
+            said.contains(&format!(
+                "`depends_on` names trigger `{s}.old.trg`, which is left as written"
+            )),
+            "{said}"
+        );
+        assert!(said.contains(&native("schema/w.yml")), "{said}");
+    }
+}
+
+#[test]
+fn a_trusted_role_that_names_the_old_role_is_listed_and_not_rewritten() {
+    let config = |roles: &str| format!("dialect: postgres\ntrusted_roles: [{roles}]\n");
+    let rename_role = |roles: &str| {
+        let p = Project::standard(POSTGRES);
+        std::fs::write(p.dir.join("pbps.yml"), config(roles)).unwrap();
+        p.edit("reader.yml", "role: reader\n", "role: auditor\n");
+        let said = p.ok(&["rename-role", "reader", "auditor"]);
+        let after = std::fs::read_to_string(p.dir.join("pbps.yml")).unwrap();
+        assert_eq!(after, config(roles), "the entry is listed, not rewritten");
+        said
+    };
+    let said = rename_role("reader, other");
+    assert!(
+        said.contains("`trusted_roles` still names `reader`; edit it by hand"),
+        "{said}"
+    );
+    // Negative: another role in the set is none of this rename's business.
+    let said = rename_role("other");
+    assert!(!said.contains("trusted_roles"), "{said}");
+    // Negative: so is a rename of a column, whatever the set holds.
+    let p = Project::standard(POSTGRES);
+    std::fs::write(p.dir.join("pbps.yml"), config("reader")).unwrap();
+    p.edit("parent.yml", "\n  code:\n", "\n  label:\n");
+    let said = p.ok(&["rename", "app.parent.code", "label"]);
+    assert!(!said.contains("trusted_roles"), "{said}");
+}
+
+/// A partition has no column of its own: `app.ev_rest.ts` is `app.ev.ts`, and the
+/// consumer binding reads it so, so the contract is listed whichever it spells.
+#[test]
+fn a_contract_naming_a_partition_root_column_through_a_leaf_is_listed() {
+    let config = "dialect: postgres\nconsumers:\n  report:\n    uses: [app.ev_rest.ts]\n  \
+                  other:\n    uses: [app.ev_rest.id]\npolicies:\n  suppress:\n    - rule: \
+                  naming.table\n      on: app.ev_rest.ts\n      reason: kept\n";
+    let p = Project::new(POSTGRES);
+    std::fs::write(p.dir.join("pbps.yml"), config).unwrap();
+    p.write(
+        "ev.yml",
+        "table: app.ev\ncolumns:\n  id: {type: integer, nullable: false}\n  \
+         ts: {type: date, nullable: false}\nprimary_key: [id, ts]\npartition_by: [ts]\n\
+         partitions:\n  ev_rest: default\n",
+    );
+    p.record();
+    let recorded = std::fs::read_to_string(p.dir.join("pbps.yml")).unwrap();
+    p.edit("ev.yml", "\n  ts:\n", "\n  at:\n");
+    let said = p.ok(&["rename", "app.ev.ts", "at"]);
+    for at in ["consumers.report.uses", "policies.suppress `naming.table`"] {
+        let line = format!("`{at}` still names `app.ev.ts`; edit it by hand");
+        assert!(said.contains(&line), "{said}");
+    }
+    // Negative: another column of the same leaf is none of this rename's business.
+    assert!(!said.contains("consumers.other"), "{said}");
+    assert_eq!(
+        std::fs::read_to_string(p.dir.join("pbps.yml")).unwrap(),
+        recorded
+    );
+}
+
+/// DEC-3325.3 keeps the mode, and nothing pinned it.
+#[cfg(unix)]
+#[test]
+fn a_rename_keeps_the_mode_of_every_file_it_rewrites_and_leaves_no_temp() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let p = Project::standard(POSTGRES);
+    p.edit("parent.yml", "\n  code:\n", "\n  label:\n");
+    let modes = [("parent.yml", 0o600), ("child.yml", 0o640)];
+    for (name, bits) in modes {
+        std::fs::set_permissions(p.path(name), std::fs::Permissions::from_mode(bits)).unwrap();
+    }
+    p.ok(&["rename", "app.parent.code", "label"]);
+    for (name, bits) in modes {
+        let mode = std::fs::metadata(p.path(name))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, bits, "{name}");
+    }
+    let left: Vec<String> = std::fs::read_dir(p.path(""))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(".pbps"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// Files that change are told apart from files that do not by their place, so
+/// what is written to one must not depend on which of its neighbours changed.
+#[test]
+fn a_rewrite_is_the_same_whatever_files_it_changes() {
+    let p = Project::new(POSTGRES);
+    p.write(
+        "parent.yml",
+        "table: app.parent\ncolumns:\n  code: {type: integer, nullable: false}\n\
+         primary_key: [code]\n",
+    );
+    let files = 30;
+    let refers = |n: usize| n.is_multiple_of(3);
+    for n in 0..files {
+        let fk = if refers(n) {
+            format!(
+                "foreign_keys:\n  fk{n:02}:\n    columns: [p]\n    references: app.parent(code)\n"
+            )
+        } else {
+            String::new()
+        };
+        p.write(
+            &format!("c{n:02}.yml"),
+            &format!("table: app.c{n:02}\ncolumns:\n  p: {{type: integer}}\n{fk}"),
+        );
+    }
+    p.record();
+    p.edit("parent.yml", "\n  code:\n", "\n  label:\n");
+    p.edit("parent.yml", "primary_key: [code]", "primary_key: [label]");
+    let before: Vec<String> = (0..files)
+        .map(|n| p.read(&format!("c{n:02}.yml")))
+        .collect();
+    p.ok(&["rename", "app.parent.code", "label"]);
+    for (n, before) in before.iter().enumerate() {
+        let after = p.read(&format!("c{n:02}.yml"));
+        if refers(n) {
+            assert_eq!(
+                *after,
+                before.replace("parent(code)", "parent(label)"),
+                "c{n:02}"
+            );
+        } else {
+            // Negative: a file the rename does not touch is not rewritten.
+            assert_eq!(after, *before, "c{n:02}");
+        }
+    }
+    p.ok(&["validate"]);
+}

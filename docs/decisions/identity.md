@@ -1943,10 +1943,10 @@ with its table is looked up under the table's new name, and a partition's
 columns under its root's, following each parent to where the renames say it
 went.
 
-For the third, two names are left without being listed: a trigger held back by
-`triggers`, with the references to it, which the calling command has to say from
-the trigger's table; and a `depends_on:` reference to a declared trigger that
-stays, whose own `on:` is listed.
+For the third, two names are not recorded by the walk: a trigger held back by
+`triggers`, with the references to it; and a `depends_on:` reference to a
+declared trigger that stays, whose own `on:` is recorded. The command that calls
+the walk lists both, from the triggers and the lists it holds (DEC-3325.5).
 
 <a id="dec-3406-4"></a>
 
@@ -1988,3 +1988,155 @@ Pinned by the unknown-key tests in `pbps-config`, the leftover-file tests in
 `ids_commands.rs` and `flow_sqlite.rs`, the `baseline.no-identities` tests,
 `a_blank_drop_or_move_reason_is_refused_by_name`, and the unknown-subcommand
 test for `pbps ids migrate`.
+
+<a id="dec-3325-3"></a>
+
+**DEC-3325.3. A rename writes only canonical files, declarations before
+identity (#3325).** A rewrite renders the whole file, so a comment or a layout
+that `pbps fmt` would change would be lost. A file that has to change and is not
+canonical refuses the whole command (`rename.not-canonical`), identity files
+included, and prints the `pbps fmt` line for exactly those files; above 20 it is
+plain `pbps fmt` (the line follows DEC-3342.1's quoting). A file the rename does
+not change is not asked to be canonical.
+
+**A file the walk leaves alone is never written.** Nobody writes it but the user,
+so its `depends_on` entries stay as written. A moved name can still change what an
+entry means: a trigger moved onto the table `column::app.new` is also called
+`column::app.new.c`, which makes the typed spelling `column::app.new.c` in a
+view ambiguous. The project the rename would leave is loaded before anything is
+written, so that shape is refused as the load error of that project, naming the
+file and the entry, exit 1, every file as it was. The message is the loader's own,
+the one `pbps validate` and the baseline reader print for the same entry: it says
+the dependency is ambiguous and offers no remedy. A sentence naming one was built
+three times and aimed wrong each time (round 9 for every refusal, round 10 for an
+object in another database, round 11 for a view that shares the name), always for a
+name that itself holds `::`, so it was taken out with the typed refusal it needed.
+What the user does is written here and in SPEC 6.1: write the entry in the
+`object::` form, for the example
+`object::{"root":{"column":"app.new.c"},"part":"whole"}` (the syntax is in SPEC 4.2,
+"`object::<canonical JSON>` is the lossless escape"; `pbps fmt` writes it itself
+where a typed spelling would be ambiguous), and run the command again.
+
+The project the rename would leave is not built while a refusal is pending
+(`rename.not-canonical`, an unreadable result): it would mix files rewritten with
+files that are not, and the load error of that mixture, an ambiguity the formatted
+file would not have, would hide the refusal the user can act on first.
+
+The remedy has a limit that cannot be removed from here: `pbps fmt` writes the
+shortest spelling that parses, so before the rename it writes the typed one back
+over the `object::` form. No spelling survives `fmt` both before and after the
+rename. Write the entry, then run the rename with no `fmt` in between. A file the
+walk does change is rewritten by the renderer, which spells each entry for the
+names after; the same shape in such a file is respelled there, and is not refused.
+
+Round 8 made this rename succeed: it rewrote the unchanged file too, and listed
+it. Round 9 found that a run that stopped after the trigger's file left a state
+the retry's first load refuses, that a view that was not canonical turned the
+refusal into a dependency error, and that refusing from a comparison of two
+renders would refuse for ever once the user had written the remedy. The
+maintainer decided to take the automatic form out (2026-12-07): the shape is a
+schema or table name holding `::`, which almost nobody has, and every failure came
+from writing a file nobody asked to change. The reviewer's round 8 request, that
+this rename succeed with no edit by the user, is therefore not met. What is kept
+is the property that matters: nothing is written, and the load error names the
+file and the entry. A run that stops between two files is finished by the same command, since
+every file written is one the walk changed. The exception is the same shape in a
+file the walk did change (it holds such an entry itself): a stop after the
+trigger's file and before that file leaves a project the retry cannot load, though
+neither file is cut short; the entry is written in the `object::` form and the
+command is run again (SPEC 6.1).
+
+Each rendered file is read back and must
+load as the intended model before anything is written (`rename.unreadable-result`).
+
+A declaration is written in place, through the function `pbps fmt` writes its
+files with (`write_declaration`), so the file keeps its owner, group, mode, ACLs,
+hard links and the link that points at it: they are kept by construction, and no
+rule of this command has to restore them. The identity files stay staged beside
+their targets.
+
+**The boundary of the recheck.** One pass runs before the first write over every
+declaration file the command read, not only those it rewrites (the `table:` edit
+a rename was decided from may need no rewrite), and asks of each that the path
+still holds the bytes read (`still_holds`). If one does not, or cannot be read
+again, nothing is written and the same command is run again. Not checked, once:
+a declaration file that appeared after the read; `pbps.yml`, read once at the
+start (it gives the dialect and the lists the command prints); and the identity
+files, read once at the start, which the identity writer then writes as a
+difference against the tree on disk at that moment. What remains is any save
+made after the pass, before or during the writes: no write compares first, so it
+is lost. The pass narrows the window and does not close it, and a finding of
+that kind is answered by this paragraph.
+
+**What in place gives up.** The atomic replace. A write that is killed, or
+runs out of room, in the middle of a file leaves that file cut short; it holds
+the user's own edit of the key, which is the one thing a rerun cannot rebuild.
+On a write error `rename.write-failed` says one of three things: the file is as
+it was (it could not be opened, the commonest case, and nothing is written back),
+or its original was written back once, or that could not be done and the file is
+restored from git and the key edited again. A cut-short file may still load, as a smaller declaration:
+`fmt` has the same exposure. A reader (an editor, a watcher) can see the file
+half written for the length of the write.
+
+The identity tree is planned before the first declaration is written, from the
+declarations as they will stand, and that plan is applied last: a refusal the plan
+can make (two declarations that map to one identity file, a linked ids
+directory) writes nothing at all. The identity files are written last. A run that
+stops between two declaration files leaves the rename unrecorded and some names
+already carried; carrying is a no-op on those, so the same command finishes it. A
+stop inside the identity tree's placement leaves some renames of a batch recorded,
+and the same batch is then refused for them (a current decision is never
+absorbed, #973): the retry names only the renames not yet recorded. A kill inside
+one declaration's in-place write leaves a cut-short file that may still parse, as
+a smaller declaration: compare it with git and restore it, with the edit of the
+key, before running the command again. The opposite order would record a rename whose
+references still dangle, with nothing left that would carry them.
+
+<a id="dec-3325-4"></a>
+
+**DEC-3325.4. What the walk leaves is written and listed; only the safety of the
+write refuses it (#3325, #3354).** The command calls the walk once over every
+file's names, so two triggers in two files that would meet are seen. Whatever the
+walk leaves as written (a name the declarations have again, an entry that would
+have met another) is listed under the file it is in, and the rest is carried and
+recorded, with exit 0. The writer's refusals are the safety of the write: a file
+that is not canonical, and a result that would not read back.
+
+Refusing on a left entry was the other reading. Every left entry measured is
+reported by `validate`, so writing hides nothing, and a name held again, the one
+case `validate` accepts either way, is written under both. One behaviour for
+everything pbps does not rewrite is easier to know than two, and a new reason for
+the walk to leave something then needs no new branch here. What the user gives up
+is a rerun that carries the rest: what stays is the entry a person has to decide.
+
+After the write the command asks `validate` about the project as it now stands, by
+the same function, and prints its errors under "`validate` still reports". Warnings
+and notes stay with `validate`; errors that were there before are listed too. It
+prints nothing when there is none: `validate` does not check every slot, so
+"valid" would claim more than was asked. The exit code stays 0: the rename is
+recorded, and a non-zero code would read as nothing having happened.
+
+Of `pbps.yml`, the entries that name a table, a column or a role are listed and
+not rewritten: a consumer's `uses` and `writes`, a suppression's `on`, and
+`trusted_roles`. A partition's columns are its root's, so an entry that spells a
+root's column through a leaf (`app.leaf.old`) is listed too; the root is found
+the way the rest of the model finds it (`partitions::ancestor_chain`). A resolver's `standard.public.grants[].to` is not: it names a
+role of the scratch server, which a rename of a declared role says nothing about.
+
+<a id="dec-3325-5"></a>
+
+**DEC-3325.5. A trigger left behind takes its `depends_on:` lines into the list
+(#3325, #3354).** On PostgreSQL and SQLite a trigger's text names its table, so
+`Dialect::trigger_table_is_in_text` answers `true` (the default) and the walk does
+not move it; SQL Server composes the `ON` clause from `on:` and answers `false`.
+A trigger that stays on a table that moved, because of that or because its new
+identity is taken, is the user's to change. A `depends_on:` that names it keeps
+reading correctly until then and then stops, so `validate` shows it only in a
+second round. The command lists the trigger (`rename.trigger-table` for the first
+reason, the left-entry line for the second) and each file whose `depends_on:`
+names it (`rename.trigger-reference`). A trigger declared on a table or view
+whose old name the declarations hold again is the same case: on a text engine
+the walk is not asked about it, so the command lists it (`rename.name-kept`)
+and the `depends_on:` lines that name it, as the walk does where it is asked.
+This closes the two names DEC-3325.2 says the walk does not record. It is the command's, not the walk's: the walk would be
+recording names nothing is yet wrong with.
