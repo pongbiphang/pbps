@@ -269,10 +269,6 @@ impl<S> PlanningPlan<S> {
         self.captured = (!captured.is_empty()).then(|| std::sync::Arc::new(captured.clone()));
         self
     }
-    /// Whether a capture orders this plan.
-    pub fn has_captured(&self) -> bool {
-        self.captured.is_some()
-    }
     pub(super) fn captured(&self) -> &pbps_model::operation::Captured {
         static NONE: std::sync::OnceLock<pbps_model::operation::Captured> =
             std::sync::OnceLock::new();

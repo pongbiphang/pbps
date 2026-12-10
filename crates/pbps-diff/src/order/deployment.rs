@@ -51,17 +51,10 @@ impl Sources<'_> {
     }
 }
 
-// The regression counts actual classifier calls through the dependent walk.
-// A cache constructed but then ignored must not appear to save work.
-#[inline]
-fn part_effects(change: &Change) -> Vec<PartEffect<'_>> {
-    change.part_effects()
-}
-
 // A cache borrows the same immutable slice as the physical-source view.
 // Every splice releases both; the next view projects the new steps (DEC-1981.1).
 fn projected_parts(changes: &[PlannedChange]) -> Vec<Vec<PartEffect<'_>>> {
-    changes.iter().map(|p| part_effects(&p.change)).collect()
+    changes.iter().map(|p| p.change.part_effects()).collect()
 }
 
 fn boundary(changes: &[PlannedChange], i: usize) -> At {
@@ -2444,7 +2437,7 @@ fn expand_new_tables(
 /// inherited constraint (measured on 18.7, DEC-2448.7). The differ's classes
 /// already put a drop ahead of an add; the edge keeps that when a pass before
 /// moved the add. An index has no such edge: its drop is a class-2 change as
-/// the exclusion's is, and the frozen oracle of this pass covers indexes only.
+/// the exclusion's is, and only the differ's class order puts it first.
 pub fn before_its_partitions_indexes(
     cs: &mut PlanningPlan,
     declared: &Schema,
@@ -2865,7 +2858,6 @@ pub fn after_their_parents_defaults(
 ) -> Result<usize, String> {
     let before = cs.changes.len();
     let rule = crate::order::parent_defaults::ParentDefaults {
-        initial: &cs.changes,
         declared,
         ids,
         dialect,

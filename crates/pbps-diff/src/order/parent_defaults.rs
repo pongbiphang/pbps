@@ -15,9 +15,6 @@ use super::Source;
 use super::expand::{Added, Addition, Anchor, Expansion, Order, Rewrite, Step};
 
 pub struct ParentDefaults<'a, D: Dialect + ?Sized> {
-    /// Input to this expansion, so additions are recognized without making
-    /// unsealed diagnostic provenance an input to ordering.
-    pub initial: &'a [PlannedChange],
     pub declared: &'a Schema,
     pub ids: &'a [&'a IdsFile],
     pub dialect: &'a D,
