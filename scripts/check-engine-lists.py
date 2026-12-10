@@ -17,6 +17,12 @@ engine either:
 Every engine (server or in-process) must also appear in `docs/SPEC.md` §11.3
 and `docs/ARCHITECTURE.md`'s architectural boundaries block.
 
+The feature modules, the files of `crates/pbps-cli/src/engine/features/`, must
+equal the names in the list of optional connected capabilities in
+`docs/ARCHITECTURE.md` (#3213): a new feature module cannot be left out of the
+document, and a name in the document must have a file. The directory is read,
+not `features.rs`: there is no parser of Rust in this script.
+
 Standard library only. Reads `.github/workflows/ci.yml`; never writes it.
 """
 
@@ -40,6 +46,7 @@ OWNERS_FILE = "scripts/ignored-test-owners.json"
 RULES_FILE = "scripts/ignored-test-rules.json"
 SPEC_FILE = "docs/SPEC.md"
 ARCH_FILE = "docs/ARCHITECTURE.md"
+FEATURES_DIR = "crates/pbps-cli/src/engine/features"
 
 SERVER_ONLY_KEYS = ("live_job", "live_runner", "shard_suite", "ignored_owner")
 RAW_STRING = re.compile(r"(?:br|cr|r)(#*)\"")
@@ -318,6 +325,110 @@ def parse_architecture_crates(text):
     return None
 
 
+FEATURE_LIST_START = "- Optional connected capabilities ("
+ENTRY = re.compile(r"`[a-z][a-z0-9_]*`")
+
+
+def list_feature_modules(root, errors):
+    """The names of the feature modules: the files of `FEATURES_DIR`.
+
+    A feature module is every `*.rs` directly in the directory (its stem), plus
+    every subdirectory that holds a `mod.rs` (its name), counted once where a
+    directory has a `<name>.rs` beside it. Anything else is ignored: a file of
+    another kind, a directory with no `mod.rs` (the private submodules of a
+    sibling `<name>.rs`).
+
+    Returns None, with an error naming the directory, where it is missing,
+    cannot be listed, or holds no module: three different things.
+
+    **What this does not see:** `features.rs` is not read (no parser of Rust
+    here), so a file that no `mod` line declares, or a module declared with
+    `#[path]` or inline, is judged by its file alone. A file no `mod` line
+    declares is still required in the document. That is the right side to err
+    on: such a file is a module someone forgot to wire or dead code that should
+    go, and a demand to list it costs one line or one deleted file, where the
+    other side would let a real module go unlisted."""
+    directory = root / FEATURES_DIR
+    if not directory.exists():
+        errors.append(f"{FEATURES_DIR}: is missing")
+        return None
+    try:
+        children = sorted(directory.iterdir())
+    except OSError as error:
+        errors.append(f"{FEATURES_DIR}: cannot be listed: {error}")
+        return None
+    names = {child.stem for child in children if child.is_file() and child.suffix == ".rs"}
+    names |= {child.name for child in children if (child / "mod.rs").is_file()}
+    if not names:
+        errors.append(f"{FEATURES_DIR}: holds no feature module")
+        return None
+    return names
+
+
+def parse_architecture_features(text):
+    """The names in the bullet that lists the optional connected capabilities,
+    as `(names, problems)`, or None when that bullet is not found.
+
+    The bullet is read from `FEATURE_LIST_START` through its first closing
+    parenthesis, however it is wrapped; one that is not closed before a blank
+    line or the next bullet gives `names` None and a problem saying so. Entries
+    are split on commas, one leading `and ` is dropped from each (a serial
+    comma), and an `and` between two names (no comma) splits them; each entry
+    must then be exactly one backticked name, or it is a problem naming it
+    (a bare name, two names, an empty entry such as two commas in a row)."""
+    lines = text.splitlines()
+    for idx, line in enumerate(lines):
+        if line.startswith(FEATURE_LIST_START):
+            break
+    else:
+        return None
+    parts = [line[len(FEATURE_LIST_START) :]]
+    for following in lines[idx + 1 :]:
+        if ")" in parts[-1]:
+            break
+        if not following.strip() or following.startswith("- "):
+            break
+        parts.append(following.strip())
+    joined = " ".join(part.strip() for part in parts)
+    end = joined.find(")")
+    if end < 0:
+        return None, [f"{ARCH_FILE}: the list of optional connected capabilities is not closed"]
+    names, problems = [], []
+    for piece in joined[:end].split(","):
+        piece = re.sub(r"^and\s+", "", piece.strip())
+        for entry in re.split(r"\s+and\s+", piece):
+            entry = entry.strip()
+            if ENTRY.fullmatch(entry):
+                names.append(entry[1:-1])
+            else:
+                shown = entry if entry else "(empty)"
+                problems.append(
+                    f"{ARCH_FILE}: the list of optional connected capabilities has an entry that "
+                    f"is not exactly one backticked name: {shown}"
+                )
+    return names, problems
+
+
+def check_feature_list(modules, listed):
+    """One error for each module the document leaves out, each name the document
+    gives that has no module, and each name it gives twice."""
+    errors = []
+    declared = set(modules)
+    for name in sorted(declared - set(listed)):
+        errors.append(
+            f"{ARCH_FILE}: feature module `{name}` is a file of {FEATURES_DIR} "
+            "but missing from the list of optional connected capabilities"
+        )
+    for name in sorted(set(listed) - declared):
+        errors.append(
+            f"{ARCH_FILE}: the list of optional connected capabilities names `{name}`, "
+            f"which has no file in {FEATURES_DIR}"
+        )
+    for name in sorted({n for n in listed if listed.count(n) > 1}):
+        errors.append(f"{ARCH_FILE}: `{name}` is listed twice among the optional connected capabilities")
+    return errors
+
+
 def check(root):
     """Run all engine-list consistency checks under `root`. Returns a list of errors."""
     root = Path(root)
@@ -434,6 +545,17 @@ def check(root):
         arch_crates = parse_architecture_crates(arch_text)
         if arch_crates is None:
             errors.append(f"{ARCH_FILE}: missing `## Architectural boundaries` code block")
+
+    modules = list_feature_modules(root, errors)
+    if modules is not None and arch_text is not None:
+        parsed = parse_architecture_features(arch_text)
+        if parsed is None:
+            errors.append(f"{ARCH_FILE}: missing the list of optional connected capabilities")
+        else:
+            listed, entry_problems = parsed
+            errors.extend(entry_problems)
+            if listed is not None:
+                errors.extend(check_feature_list(modules, listed))
 
     # Verify each engine's declared entries.
     for engine in engines:

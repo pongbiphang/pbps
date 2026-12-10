@@ -3,6 +3,7 @@
 
 import importlib.util
 import json
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -135,10 +136,23 @@ pbps-mssql     SQL Server
 pbps-pg        PostgreSQL
 pbps-sqlite    SQLite
 ```
+
+- Optional connected capabilities (`data_triggers`, `column_collations`,
+  `extensions` and `text_search_hints`) live as modules under
+  `pbps-cli`'s `engine::features`,
+  declared as one associated type per feature on `engine::features::Features`.
 """
 
+# The files of the features directory of the synthetic tree.
+BASE_FEATURE_FILES = (
+    "column_collations.rs",
+    "data_triggers.rs",
+    "extensions.rs",
+    "text_search_hints.rs",
+)
 
-def write_tree(root, overrides=None, remove=()):
+
+def write_tree(root, overrides=None, remove=(), features=BASE_FEATURE_FILES):
     files = {
         cel.CONFIG_SOURCE: BASE_CONFIG,
         cel.MARKER_FILE: json.dumps(BASE_MARKER, indent=2),
@@ -160,6 +174,18 @@ def write_tree(root, overrides=None, remove=()):
         path = root / rel
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content, encoding="utf-8")
+    # `features` are paths under the features directory; one ending in `/` is a
+    # directory made with a `mod.rs` in it, and a bare `dir` is an empty one.
+    for rel in features:
+        path = root / cel.FEATURES_DIR / rel.rstrip("/")
+        if rel.endswith("/"):
+            path.mkdir(parents=True, exist_ok=True)
+            (path / "mod.rs").write_text("// module\n", encoding="utf-8")
+        elif "." not in rel:
+            path.mkdir(parents=True, exist_ok=True)
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("// module\n", encoding="utf-8")
 
 
 class EngineListsTest(unittest.TestCase):
@@ -359,6 +385,142 @@ class EngineListsTest(unittest.TestCase):
             errors = cel.check(Path(tmp))
             self.assertTrue(any("sqlite" in e and cel.SPEC_FILE in e for e in errors), errors)
             self.assertTrue(any("sqlite" in e and cel.ARCH_FILE in e for e in errors), errors)
+
+    def feature_errors(self, arch=None, features=BASE_FEATURE_FILES):
+        with tempfile.TemporaryDirectory() as tmp:
+            overrides = {cel.ARCH_FILE: arch} if arch is not None else None
+            write_tree(Path(tmp), overrides, features=features)
+            return cel.check(Path(tmp))
+
+    def test_a_file_added_to_the_directory_and_not_listed_fails_naming_it(self):
+        self.assertEqual(
+            self.feature_errors(features=BASE_FEATURE_FILES + ("new_one.rs",)),
+            [
+                f"{cel.ARCH_FILE}: feature module `new_one` is a file of {cel.FEATURES_DIR} "
+                "but missing from the list of optional connected capabilities"
+            ],
+        )
+
+    def test_a_listed_name_with_no_file_fails_naming_it(self):
+        arch = BASE_ARCH.replace("`extensions` and", "`extensions`, `ghost` and")
+        self.assertEqual(
+            self.feature_errors(arch),
+            [
+                f"{cel.ARCH_FILE}: the list of optional connected capabilities "
+                f"names `ghost`, which has no file in {cel.FEATURES_DIR}"
+            ],
+        )
+
+    def test_a_name_listed_twice_fails_naming_it(self):
+        arch = BASE_ARCH.replace("`extensions` and", "`extensions`, `data_triggers` and")
+        errors = self.feature_errors(arch)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("`data_triggers` is listed twice", errors[0])
+
+    def test_a_directory_with_mod_rs_is_a_module_and_one_beside_its_file_is_counted_once(self):
+        # A directory with `mod.rs` and no `<name>.rs`: a module of its own.
+        errors = self.feature_errors(features=BASE_FEATURE_FILES + ("dir_only/",))
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("feature module `dir_only` is a file of", errors[0])
+        # The directory beside `<name>.rs` (its submodules): one name, not two.
+        self.assertEqual(
+            self.feature_errors(features=BASE_FEATURE_FILES + ("extensions/",)), []
+        )
+        # A directory with no `mod.rs`: not a module.
+        self.assertEqual(self.feature_errors(features=BASE_FEATURE_FILES + ("no_mod",)), [])
+
+    def test_a_file_that_is_not_rs_is_ignored(self):
+        self.assertEqual(
+            self.feature_errors(
+                features=BASE_FEATURE_FILES + ("notes.md", "data.rs.bak", "script.py")
+            ),
+            [],
+        )
+
+    def test_the_directory_missing_empty_or_unreadable_is_an_error_naming_it(self):
+        # Three different things, three different messages.
+        errors = self.feature_errors(features=())
+        self.assertEqual(errors, [f"{cel.FEATURES_DIR}: is missing"])
+        errors = self.feature_errors(features=("empty_dir",))
+        self.assertEqual(errors, [f"{cel.FEATURES_DIR}: holds no feature module"])
+        with tempfile.TemporaryDirectory() as tmp:
+            write_tree(Path(tmp))
+            # A file where the directory should be cannot be listed.
+            shutil.rmtree(Path(tmp) / cel.FEATURES_DIR)
+            (Path(tmp) / cel.FEATURES_DIR).write_text("not a directory", encoding="utf-8")
+            errors = cel.check(Path(tmp))
+            self.assertEqual(len(errors), 1, errors)
+            self.assertTrue(errors[0].startswith(f"{cel.FEATURES_DIR}: cannot be listed"), errors)
+
+    def read_list(self, text):
+        return cel.parse_architecture_features(f"- Optional connected capabilities ({text}) live.\n")
+
+    def test_the_list_is_read_the_same_however_it_is_written(self):
+        expected = (["a", "b", "c"], [])
+        for text in (
+            "`a`, `b` and `c`",
+            "`a`, `b`, and `c`",
+            "`a` and `b` and `c`",
+            "`a`,\n  `b`\n  and `c`",
+            "`a`, `b`,\n  and `c`",
+        ):
+            with self.subTest(text=text):
+                lines = f"- Optional connected capabilities ({text}) live.\n"
+                self.assertEqual(cel.parse_architecture_features(lines), expected)
+                # Wrapped right after the opening parenthesis, the review's case.
+                wrapped = lines.replace("capabilities (", "capabilities (\n  ", 1)
+                self.assertEqual(cel.parse_architecture_features(wrapped), expected)
+
+    def test_a_list_that_is_not_closed_is_not_the_same_as_a_missing_one(self):
+        self.assertIsNone(cel.parse_architecture_features("- Something else (`a`).\n"))
+        for text in (
+            "- Optional connected capabilities (`a`, `b`\n\n- next bullet (`c`)\n",
+            "- Optional connected capabilities (`a`, `b`\n- next bullet (`c`)\n",
+            "- Optional connected capabilities (`a`, `b`\n",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(
+                    cel.parse_architecture_features(text),
+                    (None, [f"{cel.ARCH_FILE}: the list of optional connected capabilities is not closed"]),
+                )
+        arch = BASE_ARCH.replace("text_search_hints`) live", "text_search_hints` live")
+        self.assertNotEqual(arch, BASE_ARCH)
+        errors = self.feature_errors(arch)
+        self.assertEqual(
+            errors,
+            [f"{cel.ARCH_FILE}: the list of optional connected capabilities is not closed"],
+        )
+
+    def test_an_entry_that_is_not_exactly_one_backticked_name_is_refused_naming_it(self):
+        cases = {
+            "a bare name": ("`a`, ghost and `b`", "ghost"),
+            "two names in one entry": ("`a` `ghost`, `b`", "`a` `ghost`"),
+            "an empty entry (two commas in a row)": ("`a`, , `b`", "(empty)"),
+            "an empty entry before the serial and": ("`a`,, and `b`", "(empty)"),
+            "a name that is not an identifier": ("`a`, `Ghost` and `b`", "`Ghost`"),
+            "a name with text around it": ("`a`, the `ghost` one and `b`", "the `ghost` one"),
+        }
+        for what, (text, entry) in cases.items():
+            with self.subTest(what=what):
+                _, problems = self.read_list(text)
+                self.assertEqual(
+                    problems,
+                    [
+                        f"{cel.ARCH_FILE}: the list of optional connected capabilities has an "
+                        f"entry that is not exactly one backticked name: {entry}"
+                    ],
+                )
+
+    def test_the_real_tree_is_read_whole(self):
+        # Neither side may be read in part and pass: the real directory and the
+        # real list have the same names, and a lot of them.
+        errors = []
+        modules = cel.list_feature_modules(REPO_ROOT, errors)
+        listed, problems = cel.parse_architecture_features((REPO_ROOT / cel.ARCH_FILE).read_text())
+        self.assertEqual((errors, problems), ([], []))
+        self.assertGreater(len(modules), 30)
+        self.assertEqual(sorted(modules), sorted(listed))
+        self.assertEqual(len(listed), len(set(listed)))
 
     def test_unreadable_or_missing_files_fail_loudly(self):
         for missing in (
