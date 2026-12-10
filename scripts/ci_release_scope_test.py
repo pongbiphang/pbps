@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPT = Path(__file__).with_name("ci_release_scope.py")
 spec = importlib.util.spec_from_file_location("ci_release_scope", SCRIPT)
@@ -117,6 +118,113 @@ class Rename(unittest.TestCase):
             self.assertEqual(sorted(paths), sorted(f"crates/pbps-db/tests/fixtures/{n}"
                                                    for n in ("caf\u00e9.pem", 'quote"d.pem', "tab\tname.pem")))
             self.assertEqual(len(rs.triggered(paths)), 3)
+
+
+def git(cwd, *args):
+    # Repository-local identity and no signing: the global config is never read
+    # for these or written.
+    return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                           "-c", "commit.gpgsign=false", "-c", "init.defaultBranch=main", *args],
+                          cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+
+class GitChanged(unittest.TestCase):
+    """`git_changed` on temporary clones only: it must never make a full clone
+    shallow (#3455), and must still fetch a base the runner's depth-1 checkout
+    lacks."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.top = Path(directory.name)
+        self.origin = self.top / "origin"
+        git(self.top, "init", "--quiet", str(self.origin))
+        # Fetch by commit id is what the runner does; allow it on every Git.
+        git(self.origin, "config", "uploadpack.allowAnySHA1InWant", "true")
+        # A plain path ignores `--depth`; a file:// URL honours it.
+        self.url = self.origin.as_uri()
+
+    def commit(self, path, text):
+        file = self.origin / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(text)
+        git(self.origin, "add", ".")
+        git(self.origin, "commit", "--quiet", "-m", path)
+        return git(self.origin, "rev-parse", "HEAD")
+
+    def base_and_head(self):
+        base = self.commit("docs/SPEC.md", "base\n")
+        head = self.commit("crates/pbps-db/src/tls.rs", "fn f() {}\n")
+        return base, head
+
+    def clone(self, *options):
+        clone = self.top / "clone"
+        git(self.top, "clone", "--quiet", *options, self.url, str(clone))
+        return clone
+
+    def changed(self, base, head, clone):
+        """Run `git_changed` and record every git command it runs."""
+        calls, real = [], subprocess.run
+
+        def spy(args, *rest, **options):
+            calls.append(list(args))
+            return real(args, *rest, **options)
+
+        with mock.patch.object(rs.subprocess, "run", spy):
+            paths = rs.git_changed(base, head, cwd=clone)
+        return paths, [call for call in calls if call[1] == "fetch"]
+
+    def shallow(self, clone):
+        return git(clone, "rev-parse", "--is-shallow-repository") == "true"
+
+    def test_a_full_clone_holding_the_base_fetches_nothing_and_stays_full(self):
+        base, head = self.base_and_head()
+        clone = self.clone()
+        paths, fetches = self.changed(base, head, clone)
+        self.assertFalse((clone / ".git/shallow").exists(), "the full clone was made shallow")
+        self.assertFalse(self.shallow(clone))
+        self.assertEqual(fetches, [])
+        self.assertEqual(paths, rs.diff_paths(base, head, cwd=self.origin))
+        self.assertEqual(rs.triggered(paths), ["crates/pbps-db/src/tls.rs"])
+
+    def test_a_shallow_clone_without_the_base_fetches_it_at_depth_one(self):
+        base, head = self.base_and_head()
+        clone = self.clone("--depth=1")
+        self.assertTrue(self.shallow(clone))
+        paths, fetches = self.changed(base, head, clone)
+        self.assertEqual(len(fetches), 1)
+        self.assertIn("--depth=1", fetches[0])
+        self.assertEqual(fetches[0][-1], base)
+        self.assertEqual(paths, rs.diff_paths(base, head, cwd=self.origin))
+        self.assertTrue(self.shallow(clone))
+
+    def test_a_full_clone_missing_the_base_fetches_it_without_depth(self):
+        # A full clone cannot hold a commit without its parents, so the missing
+        # base is a newer commit: the origin's branch moves on after the clone,
+        # as `origin/master` does before a local fetch. The clone holds head.
+        self.commit("docs/SPEC.md", "root\n")
+        head = self.commit("crates/pbps-db/src/tls.rs", "fn f() {}\n")
+        clone = self.clone()
+        base = self.commit("Cargo.lock", "# newer base\n")
+        paths, fetches = self.changed(base, head, clone)
+        self.assertEqual(len(fetches), 1)
+        self.assertFalse(any(arg.startswith("--depth") for arg in fetches[0]))
+        self.assertEqual(paths, rs.diff_paths(base, head, cwd=self.origin))
+        self.assertEqual(rs.triggered(paths), ["Cargo.lock"])
+        self.assertFalse(self.shallow(clone))
+        self.assertFalse((clone / ".git/shallow").exists())
+
+    def test_a_base_the_origin_lacks_raises_and_runs_in_full(self):
+        _, head = self.base_and_head()
+        clone = self.clone()
+        missing = "1" * 40
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.changed(missing, head, clone)
+        run, reason = rs.decide("merge_group", missing, head,
+                                lambda b, h: rs.git_changed(b, h, cwd=clone))
+        self.assertTrue(run)
+        self.assertIn("could not be read", reason)
+        self.assertFalse(self.shallow(clone))
 
 
 class Main(unittest.TestCase):

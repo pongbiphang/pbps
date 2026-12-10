@@ -86,11 +86,24 @@ def diff_paths(base, head, cwd=None):
     return [os.fsdecode(name) for name in out.split(b"\0") if name]
 
 
-def git_changed(base, head):
-    # The checkout is shallow: fetch the base so the diff compares two trees
-    # instead of failing, which would only force a full run.
-    subprocess.run(["git", "fetch", "--quiet", "--no-tags", "--depth=1", "origin", base], check=True)
-    return diff_paths(base, head)
+def git_changed(base, head, cwd=None):
+    # The runner's checkout has depth 1, so it lacks the base: fetch it so the
+    # diff compares two trees instead of failing, which would only force a full
+    # run. The fetch is guarded because `--depth=1` makes a full clone shallow
+    # even when it already holds the base, cutting history for every worktree
+    # that shares the clone (2026-12-10, #3455). So fetch only a missing base,
+    # and with `--depth=1` only into a clone that is already shallow: there an
+    # unshallow fetch would pull the whole history. `cat-file -e` is the one
+    # call whose failure is an answer; every other git failure still raises,
+    # so `decide` runs in full (unknown is not unaffected).
+    present = subprocess.run(["git", "cat-file", "-e", f"{base}^{{commit}}"],
+                             capture_output=True, cwd=cwd).returncode == 0
+    if not present:
+        shallow = subprocess.run(["git", "rev-parse", "--is-shallow-repository"], check=True,
+                                 capture_output=True, text=True, cwd=cwd).stdout.strip() == "true"
+        depth = ["--depth=1"] if shallow else []
+        subprocess.run(["git", "fetch", "--quiet", "--no-tags", *depth, "origin", base], check=True, cwd=cwd)
+    return diff_paths(base, head, cwd=cwd)
 
 
 def main():
