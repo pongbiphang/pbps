@@ -31,6 +31,8 @@ thread_local! {
     pub(super) static LISTS_COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many triggers this thread looked up as they were before a plan.
     pub(super) static TRIGGERS_ANSWERED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many [`Trigger`]s (a head cloned, folded and sorted) this thread built.
+    pub(super) static TRIGGERS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// What one write did when it was asked.
@@ -298,7 +300,9 @@ pub(super) struct Refusal<'a> {
 /// A trigger that fails alone, as a line tells it.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct TriggerFailure<'a> {
-    /// The relation as the trigger spells it.
+    /// The relation, as the database names it (what its other lines name), and
+    /// not as the trigger's `ON` clause spells it: SQLite keeps that spelling in
+    /// `tbl_name`, and the line says what master said.
     pub(super) table: &'a str,
     pub(super) name: &'a str,
     /// The kind of write it is on (`insert`, `delete`, `update`), the link to the
@@ -311,8 +315,6 @@ pub(super) struct TriggerFailure<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Answered {
     name: String,
-    /// The relation as the trigger spells it, for the words of a line.
-    owner: String,
     event: &'static str,
     triggered: Triggered,
 }
@@ -326,7 +328,7 @@ impl Recorded {
                 name: self.name.as_deref(),
                 words,
                 written: &self.written,
-                triggers: &relation.triggers,
+                triggers: relation.view.as_deref().unwrap_or(&[]),
             }),
             Written::Compiled
             | Written::RefusedAsView
@@ -343,7 +345,7 @@ impl Recorded {
                 kind: self.kind,
                 name: self.name.as_deref(),
                 written: &self.written,
-                triggers: &relation.triggers,
+                triggers: relation.view.as_deref().unwrap_or(&[]),
             }),
             Written::Compiled
             | Written::Failed(_)
@@ -381,6 +383,8 @@ impl PartialEq for Trigger {
 
 impl Trigger {
     pub(super) fn new(name: &str, head: Option<&TriggerHead>) -> Self {
+        #[cfg(test)]
+        TRIGGERS_BUILT.with(|count| count.set(count.get() + 1));
         let head = head.map(|head| {
             let mut head = head.clone();
             for listed in &mut head.update_of {
@@ -419,11 +423,15 @@ pub(super) struct Relation {
     at: BTreeMap<(&'static str, Option<String>), usize>,
     /// The kinds with a failed answer, so that what the kind did needs no scan.
     failed: BTreeSet<&'static str>,
-    /// Whether it is a view, whose compiled write was served by a trigger.
-    view: bool,
-    /// Every trigger of the relation, by folded name: what "no such trigger" is
-    /// told against, and what served a view's write.
-    triggers: Vec<Trigger>,
+    /// **Only a view has this**: its triggers with the heads the reader read, by
+    /// folded name, which say what served a compiled write and which writes a plan
+    /// stopped serving. `None` for everything else. A table has no `Trigger` at
+    /// all (nothing asks which write one of its triggers serves), so no head of
+    /// one is cloned, folded or kept, and none can be read as "unread" (#3458).
+    view: Option<Vec<Trigger>>,
+    /// The folded name of every trigger of the relation, sorted: what "no such
+    /// trigger" is told against. All a table needs of its triggers.
+    trigger_keys: Vec<String>,
     /// Every trigger whose answer is not `Worked`, **in the order it was asked**.
     /// A trigger in `triggers` and not here worked.
     told: Vec<Answered>,
@@ -448,33 +456,28 @@ impl Relation {
             answers: Vec::new(),
             at: BTreeMap::new(),
             failed: BTreeSet::new(),
-            view: false,
-            triggers: Vec::new(),
+            view: None,
+            trigger_keys: Vec::new(),
             told: Vec::new(),
             told_at: BTreeMap::new(),
         }
     }
 
-    /// It has these triggers.
-    pub(super) fn with_triggers(&mut self, triggers: Vec<Trigger>) {
-        self.triggers = triggers;
-        self.triggers.sort_by(|a, b| a.key.cmp(&b.key));
+    /// It has the triggers of these folded names.
+    pub(super) fn has_triggers(&mut self, mut keys: Vec<String>) {
+        keys.sort();
+        self.trigger_keys = keys;
     }
 
-    /// It is a view: a write it compiled was served by one of its triggers.
-    pub(super) fn is_a_view(&mut self) {
-        self.view = true;
+    /// It is a view with these triggers: a write it compiled was served by one of
+    /// them.
+    pub(super) fn is_a_view(&mut self, mut triggers: Vec<Trigger>) {
+        triggers.sort_by(|a, b| a.key.cmp(&b.key));
+        self.view = Some(triggers);
     }
 
-    /// What the trigger `name` on `owner` (as it spells it), for `event`,
-    /// answered, unless it worked.
-    pub(super) fn tell(
-        &mut self,
-        name: &str,
-        owner: &str,
-        event: &'static str,
-        triggered: Triggered,
-    ) {
+    /// What the trigger `name` answered for `event`, unless it worked.
+    pub(super) fn tell(&mut self, name: &str, event: &'static str, triggered: Triggered) {
         if triggered == Triggered::Worked {
             return;
         }
@@ -482,7 +485,6 @@ impl Relation {
             .insert(ident::fold(name).into_owned(), self.told.len());
         self.told.push(Answered {
             name: name.to_owned(),
-            owner: owner.to_owned(),
             event,
             triggered,
         });
@@ -494,8 +496,8 @@ impl Relation {
             return BeforeTrigger::Was(self.told[*at].triggered.clone());
         }
         match self
-            .triggers
-            .binary_search_by(|trigger| trigger.key.as_str().cmp(key))
+            .trigger_keys
+            .binary_search_by(|trigger| trigger.as_str().cmp(key))
         {
             Ok(_) => BeforeTrigger::Was(Triggered::Worked),
             Err(_) => BeforeTrigger::NoSuchTrigger,
@@ -535,11 +537,8 @@ impl Relation {
     /// the view has after the plan (sorted by folded name): none for a relation
     /// that is not a view, whose compiled write is just that.
     fn served(&self, kind: &'static str, name: Option<&str>, now: &[Trigger]) -> Option<Still> {
-        if !self.view {
-            return None;
-        }
-        let mut servers = self
-            .triggers
+        let triggers = self.view.as_deref()?;
+        let mut servers = triggers
             .iter()
             .filter(|trigger| {
                 trigger
@@ -629,7 +628,7 @@ impl Book {
                 .iter()
                 .filter_map(move |one| match &one.triggered {
                     Triggered::Failed(words) => Some(TriggerFailure {
-                        table: &one.owner,
+                        table: &relation.name,
                         name: &one.name,
                         event: one.event,
                         words,
@@ -657,7 +656,8 @@ impl Book {
     /// declared), and a view that serves what it served refuses nothing it took.
     pub(super) fn refusals<'a>(&'a self, before: &'a Book) -> impl Iterator<Item = Refusal<'a>> {
         let changed = self.list.iter().filter(|relation| {
-            relation.view && !relation.triggers.is_empty() && !before.same_triggers(relation)
+            let triggers = relation.view.as_deref().unwrap_or(&[]);
+            !triggers.is_empty() && !before.same_triggers(relation)
         });
         changed
             .flat_map(|relation| {
@@ -675,7 +675,7 @@ impl Book {
         LISTS_COMPARED.with(|count| count.set(count.get() + 1));
         self.index
             .get(ident::fold(&relation.name).as_ref())
-            .is_some_and(|at| self.list[*at].triggers == relation.triggers)
+            .is_some_and(|at| self.list[*at].view == relation.view)
     }
 
     /// The triggers of the relation of this name, as the plan leaves them.
@@ -683,7 +683,7 @@ impl Book {
     pub(super) fn triggers_of(&self, name: &str) -> &[Trigger] {
         self.index
             .get(ident::fold(name).as_ref())
-            .map_or(&[], |at| &self.list[*at].triggers)
+            .map_or(&[], |at| self.list[*at].view.as_deref().unwrap_or(&[]))
     }
 
     /// What a trigger that fails after the plan was before it. `table` is the

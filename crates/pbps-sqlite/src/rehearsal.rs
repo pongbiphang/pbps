@@ -659,13 +659,15 @@ fn writes(
                 columns => Some(columns?),
             }
         };
-        let listing: Vec<Trigger> = triggers
+        // All a table needs of its triggers is their names: only a view's heads
+        // say which writes a plan stopped serving (#3458).
+        let keys: Vec<String> = triggers
             .iter()
-            .map(|trigger| Trigger::new(&trigger.name, trigger.head.as_ref()))
+            .map(|trigger| ident::fold(&trigger.name).into_owned())
             .collect();
         let Some(columns) = columns else {
             let mut relation = Relation::unreadable(owner);
-            relation.with_triggers(listing);
+            relation.has_triggers(keys);
             for trigger in &triggers {
                 tell(&mut relation, trigger, Triggered::Unknown);
             }
@@ -674,10 +676,15 @@ fn writes(
         };
         let asks = asks_of(owner, &columns, !without_rowid.contains(&key));
         let mut relation = Relation::readable(owner);
-        relation.with_triggers(listing);
+        relation.has_triggers(keys);
         if kind == "view" {
             // What serves a write of a view is what a plan can stop serving.
-            relation.is_a_view();
+            relation.is_a_view(
+                triggers
+                    .iter()
+                    .map(|trigger| Trigger::new(&trigger.name, trigger.head.as_ref()))
+                    .collect(),
+            );
         }
         for name in asks.iter().filter_map(|ask| ask.name.as_deref()) {
             relation.asked(name);
@@ -871,7 +878,7 @@ fn isolate<'a>(
 /// it is on, links its line to its write's, and is empty where its head is not read.
 fn tell(relation: &mut Relation, trigger: &Stored, answer: Triggered) {
     let event = trigger.head.as_ref().map_or("", |head| head.event);
-    relation.tell(&trigger.name, &trigger.owner, event, answer);
+    relation.tell(&trigger.name, event, answer);
 }
 
 /// The trigger as it stood, with nothing to do: the same name, timing, event and

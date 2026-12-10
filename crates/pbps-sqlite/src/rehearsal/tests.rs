@@ -4205,6 +4205,12 @@ fn a_trigger_on_a_shadow_table_is_rehearsed_like_any_other() {
 /// plan-r7 (3): no stored trigger vanishes. A trigger with a broken body, on an
 /// owner of every kind that can own one, for every event, on a connection that may
 /// write and on one that may not, is a finding or recorded unknown by its name.
+/// **And each is answered as it should be** (#3458): `trigger_was` answers `Worked`
+/// for any listed trigger with no recorded answer, so "it is there" would pass a
+/// broken trigger that was silently taken for working. The answers are: `Worked`
+/// for the dormant trigger (`UPDATE OF nope`) and for it only, `Failed` for one
+/// that fires and is asked alone, and `Unknown` for one that fires and cannot be
+/// asked alone (a connection that may not write). Measured on all five owners.
 #[test]
 fn no_stored_trigger_is_dropped_without_a_record() {
     // (setup, owner, a column of it, whether a rowid name exists, instead-of)
@@ -4239,7 +4245,7 @@ fn no_stored_trigger_is_dropped_without_a_record() {
             false,
         ),
     ];
-    let mut dropped = Vec::new();
+    let mut wrong = Vec::new();
     for (setup, owner, column, rowid, instead) in owners {
         let timing = if instead { "INSTEAD OF" } else { "AFTER" };
         let mut events = vec![
@@ -4264,13 +4270,29 @@ fn no_stored_trigger_is_dropped_without_a_record() {
                         .expect("read only");
                 }
                 let found = resolution(db.connection()).expect("asked");
-                if trigger_of(&found, owner, "g") == BeforeTrigger::NoSuchTrigger {
-                    dropped.push(format!("{owner} {event} query_only={only}"));
+                let expected = if event == "UPDATE OF nope" {
+                    "Worked"
+                } else if only {
+                    "Unknown"
+                } else {
+                    "Failed"
+                };
+                let got = match trigger_of(&found, owner, "g") {
+                    BeforeTrigger::Was(Triggered::Failed(words)) if words == NO_TABLE => "Failed",
+                    BeforeTrigger::Was(Triggered::Failed(_)) => "Failed (other words)",
+                    BeforeTrigger::Was(Triggered::Worked) => "Worked",
+                    BeforeTrigger::Was(Triggered::Unknown) => "Unknown",
+                    BeforeTrigger::NoSuchTrigger => "dropped",
+                };
+                if got != expected {
+                    wrong.push(format!(
+                        "{owner} {event} query_only={only}: {got}, not {expected}"
+                    ));
                 }
             }
         }
     }
-    assert!(dropped.is_empty(), "silently dropped: {dropped:#?}");
+    assert!(wrong.is_empty(), "answered wrongly: {wrong:#?}");
 }
 
 /// plan-r7: a relation of the listing that cannot be asked is recorded by its
@@ -4825,6 +4847,17 @@ fn grid_differs(
         return found;
     }
     for ((label, cells), row) in computed.iter().zip(&rows) {
+        // A row's width first: `zip` stops at the shorter side, so a row that is
+        // cut short, or has a cell too many, would be read as the cells it has
+        // and pass (#3458).
+        if row.len() != columns.len() + 1 {
+            found.push(format!(
+                "{label}: the record has {} cells, not {}",
+                row.len() - 1,
+                columns.len()
+            ));
+            continue;
+        }
         for ((column, told), cell) in columns.iter().zip(cells).zip(&row[1..]) {
             if told != cell {
                 found.push(format!(
@@ -4882,6 +4915,24 @@ fn a_table_that_differs_from_the_verdict_is_found() {
             .is_empty()
     );
     assert!(!grid_disagreements(&edit("before/after", "Failed", "Broken")).is_empty());
+    // A row cut short, and one with a cell too many, are each found: the cells
+    // that remain are all right, so only the row's width says so.
+    let short = grid_disagreements(&edit(
+        "Was(Failed)",
+        "O      S        S             S                   S                 S",
+        "O",
+    ));
+    assert_eq!(short.len(), 1, "{short:?}");
+    assert!(
+        short[0].starts_with("Was(Failed): the record has 1 cells"),
+        "{short:?}"
+    );
+    let long = grid_disagreements(&edit("Was(Failed)", "O", "O S"));
+    assert_eq!(long.len(), 1, "{long:?}");
+    assert!(
+        long[0].starts_with("Was(Failed): the record has 7 cells"),
+        "{long:?}"
+    );
 }
 
 /// The answer a database gives for one write, as it was before a plan.
@@ -6128,6 +6179,19 @@ fn a_trigger_table_that_differs_from_the_verdict_is_found() {
             .is_empty()
     );
     assert!(!trigger_grid_disagreements(&edit("before/after", "Failed", "Broken")).is_empty());
+    // A row cut short, and one with a cell too many, are each found.
+    let short = trigger_grid_disagreements(&edit("Was(Unknown)", "N      S      S", "N"));
+    assert_eq!(short.len(), 1, "{short:?}");
+    assert!(
+        short[0].starts_with("Was(Unknown): the record has 1 cells"),
+        "{short:?}"
+    );
+    let long = trigger_grid_disagreements(&edit("Was(Unknown)", "N", "N S"));
+    assert_eq!(long.len(), 1, "{long:?}");
+    assert!(
+        long[0].starts_with("Was(Unknown): the record has 4 cells"),
+        "{long:?}"
+    );
 }
 
 /// What a trigger answered when a database was asked (no renames), on a
@@ -6438,6 +6502,101 @@ fn a_healthy_plan_looks_no_trigger_up_however_many_renames_it_has() {
     let (l, b) = (looked(), built());
     assert_eq!(after.new_since(&before, &renamed).len(), 1);
     assert_eq!((looked() - l, built() - b), (1, 1));
+}
+
+/// #3458, measured on `origin/master`: SQLite keeps the spelling of a trigger's
+/// `ON` clause in `tbl_name` (`MYTABLE`), and every line master told of a trigger
+/// that fails alone (the refusal, the line of what already fails, and the note)
+/// named the relation as the catalog spells it (`MyTable`), as the lines of the
+/// relation's writes do. The one line that names the trigger's own spelling is
+/// the update-list finding, which is not told here.
+#[test]
+fn a_trigger_line_names_its_relation_as_the_catalog_spells_it() {
+    let none = Renamed::default();
+    let table = "CREATE TABLE MyTable(a)";
+    let on = format!("CREATE TRIGGER g AFTER INSERT ON MYTABLE {BROKEN_BODY}");
+    // The refusal and the line of what fails after the plan.
+    let (before, after) = before_and_after(table, &[], &on, false);
+    let new = after.new_since(&before, &none);
+    names_one(&new, "g", "MyTable", NO_TABLE);
+    assert!(!new[0].contains("MYTABLE"), "{new:?}");
+    let failing = after.failing();
+    assert_eq!(failing.len(), 1, "{failing:?}");
+    assert!(
+        failing[0].starts_with("trigger `g` on `MyTable` does not resolve"),
+        "{failing:?}"
+    );
+    // The note: a trigger that could not be asked before the plan (its head is
+    // not read) and fails after it.
+    let setup = format!("{table}; {on}");
+    let again = format!("DROP TRIGGER g; {on}");
+    let (before, after) = before_and_after(&setup, &["g"], &again, false);
+    let notes = after.not_compared(&before, &none);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(
+        notes[0].starts_with("trigger `g` on `MyTable` does not resolve"),
+        "{notes:?}"
+    );
+    // A view's trigger the same way, named as the view is.
+    let view = "CREATE TABLE t(a); CREATE VIEW MyV AS SELECT a FROM t";
+    let plan = format!("CREATE TRIGGER g INSTEAD OF INSERT ON MYV {BROKEN_BODY}");
+    let (before, after) = before_and_after(view, &[], &plan, false);
+    names_one(&after.new_since(&before, &none), "g", "MyV", NO_TABLE);
+    // Negative: the trigger's line stands for its write's under the case
+    // difference, so the write is not told as well; where the trigger cannot be
+    // asked alone (the connection may not write) there is no trigger line, and
+    // the write is told, by the relation's name too.
+    let (before, after) = before_and_after(table, &[], &on, true);
+    let new = after.new_since(&before, &none);
+    assert_eq!(new.len(), 1, "{new:?}");
+    assert!(
+        new[0].starts_with("an insert into `MyTable` does not compile after the plan"),
+        "{new:?}"
+    );
+    assert!(!new[0].contains("MYTABLE"), "{new:?}");
+    // Negative: a trigger that works says nothing, whatever its spelling.
+    let fine = "CREATE TRIGGER g AFTER INSERT ON MYTABLE BEGIN SELECT 1; END";
+    let (before, after) = before_and_after(table, &[], fine, false);
+    assert!(after.new_since(&before, &none).is_empty());
+}
+
+/// #3458: a table's triggers cost the rehearsal their names and nothing else. No
+/// [`Trigger`](super::answer::Trigger) (the head cloned, folded and sorted) is
+/// built for one, in either snapshot of a plan, and a table holds none, so none
+/// can be read as having an unread head. A view's are built, once each, because
+/// they say which writes a plan stopped serving. The names are still kept: a
+/// trigger of a table is answered by its name, and one that is not there is not.
+#[test]
+fn a_table_trigger_is_kept_by_its_name_and_builds_no_head() {
+    let built = || super::answer::TRIGGERS_BUILT.with(std::cell::Cell::get);
+    let list: Vec<String> = (0..60).map(|i| format!("c{i}")).collect();
+    let columns = list.join(", ");
+    let mut setup = format!("CREATE TABLE t({columns}); ");
+    for i in 0..5 {
+        setup.push_str(&format!(
+            "CREATE TRIGGER h{i} AFTER UPDATE OF {columns} ON t BEGIN SELECT 1; END; "
+        ));
+    }
+    let mut db = file(&setup);
+    let before = built();
+    let found = resolution(db.connection()).expect("asked");
+    assert_eq!(built() - before, 0, "a table's triggers built a head");
+    assert!(found.relations.triggers_of("t").is_empty());
+    let was = |name: &str| trigger_of(&found, "t", name);
+    assert_eq!(was("h3"), BeforeTrigger::Was(Triggered::Worked));
+    assert_eq!(was("H4"), BeforeTrigger::Was(Triggered::Worked));
+    // Negative: a name the table does not have is not one of its triggers.
+    assert_eq!(was("h5"), BeforeTrigger::NoSuchTrigger);
+    // Negative: a view's triggers are built once each, in the one snapshot.
+    let mut db = file(
+        "CREATE TABLE t(a, b); CREATE VIEW v AS SELECT a, b FROM t; \
+         CREATE TRIGGER i INSTEAD OF INSERT ON v BEGIN SELECT 1; END; \
+         CREATE TRIGGER u INSTEAD OF UPDATE OF a ON v BEGIN SELECT 1; END",
+    );
+    let before = built();
+    let found = resolution(db.connection()).expect("asked");
+    assert_eq!(built() - before, 2);
+    assert_eq!(found.relations.triggers_of("v").len(), 2);
 }
 
 /// #3422: a view's triggers are the same by their folded name and their folded
