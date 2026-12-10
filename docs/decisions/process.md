@@ -2169,7 +2169,7 @@ is the same snapshot). The published schema set follows in #2412's next pull req
   promises no compatibility (STATUS) and the refusal says what to run. Rows written
   before this change are at an older number and stay readable.
 
-Superseded by DEC-3406.1 (#3406): rows written before version 52 are refused by their number; they no longer stay readable.
+Superseded by DEC-3406.1 (#3406): rows written before version 52 are refused by their number; they no longer stay readable, and the sentence that answers a row or state file another build wrote is DEC-3406.1's.
 
 <a id="dec-2412-3"></a>
 
@@ -2813,9 +2813,14 @@ This entry records that rule and its first part, the state reader. The other par
   admitted could reach.
 - **The refusal.** `check_version_number` admits `CURRENT_VERSION` only. A row or
   state file at any other number is `Unreadable::UnsupportedVersion`, with the
-  sentence a row below 6 already had: it names both numbers, says an older or a newer
-  pbps recorded it, and gives the remedy (`pbps baseline --reason ...` for an older
-  one). Every reader asks it before anything else
+  sentence a row below 6 already had in its first half: it names both numbers and
+  says an older or a newer pbps recorded it. A newer one is read by upgrading. An
+  older one is told two things the earlier "re-record it with `pbps baseline`" ran
+  together: only the pbps that recorded it reads it, and `pbps baseline --reason ...`
+  records the database as it stands so that work goes on, without making that entry
+  or file readable (`state show` of it is refused afterwards as before). The build
+  check's refusal of a row at this number ends with the same sentence
+  (`format::RECORD_AGAIN`). Every reader asks the number before anything else
   about the row: `read_json` before the build check and the strict parse, and the
   timeline's projected path through `check_readable_version`. So `plan`, `apply`,
   `status`, `verify`, `revert`, `state list`, `show`, `diff` and `export` name such a
@@ -2827,12 +2832,14 @@ This entry records that rule and its first part, the state reader. The other par
   the rebuild the database holds (`engine::installation_ids`). The approval stays in
   the files after it is applied, so this is every project that has ever approved one.
   There the unreadable entry stops the record, and the refusal says so after the
-  entry's own words: neither command can record over that entry in this project, and
-  the way out is a new environment. That is what a project with a rebuild lineage and
-  no recorded state is already told. The entry is not read as absent, and no part of
-  it is read to answer the question: either would be the legacy reader this entry
-  removes. Without that sentence the refusal named `baseline` as the remedy of the
-  refusal `baseline` had just printed.
+  entry's own words: neither command records while the newest entry is one this build
+  does not read, and recording takes a pbps that reads the entry, or a new
+  environment. It names no single way out because the entries differ: a newer one is
+  read by upgrading, as its own words say, and telling that user to bootstrap instead
+  would contradict them. The entry is not read as absent, and no part of it is read
+  to answer the question: either would be the legacy reader this entry removes.
+  Without that sentence the refusal named `baseline` as how to go on from the refusal
+  `baseline` had just printed.
 - **The recorder.** `StateSnapshot::check_recordable` asks the same number before a
   row is written, with the data-work rule, and both recorders call it
   (`ledger::flow::record` and the SQLite `record`). The `version < 34` clause that

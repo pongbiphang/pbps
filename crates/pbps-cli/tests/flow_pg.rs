@@ -738,7 +738,7 @@ fn recorded_rebuild_plans_without_changing_the_source_tree() {
 /// nothing is recorded.
 #[test]
 #[ignore = "needs live pg"]
-fn a_baseline_under_a_rebuild_lineage_says_why_an_older_newest_entry_stops_it() {
+fn a_baseline_under_a_rebuild_lineage_says_why_an_unreadable_newest_entry_stops_it() {
     let own = OwnDatabase::new(&server(), "rebuild3406");
     let connection = own.connection();
     on_server(
@@ -769,34 +769,45 @@ fn a_baseline_under_a_rebuild_lineage_says_why_an_older_newest_entry_stops_it() 
     let approved = crate::idtree::snapshot(&d.dir);
 
     let older = pbps_model::state::CURRENT_VERSION - 1;
-    on_server(
-        connection,
-        &format!(
-            "UPDATE public.__pbps_state \
-             SET state_json = jsonb_set(state_json::jsonb, '{{version}}', '{older}')::text \
-             WHERE id = (SELECT max(id) FROM public.__pbps_state)"
-        ),
-    );
+    let newer = pbps_model::state::CURRENT_VERSION + 1;
     let entries = || scalar(connection, "SELECT count(*) FROM public.__pbps_state");
     let recorded = entries();
-    for refused in [
-        d.run(&["baseline", "--db", connection, "--reason", "re-record"]),
-        d.run(&["snapshot", "--db", connection, "--force"]),
+    // The newer number first, so that the older row is the one left for the
+    // project without a rebuild below. Each keeps its own remedy: the newer row
+    // is read by upgrading, and nothing sends its user anywhere else.
+    for (version, its_own, not_its_own) in [
+        (newer, "upgrade this one", "pbps baseline --reason"),
+        (older, "pbps baseline --reason", "upgrade this one"),
     ] {
-        let said = stderr(&refused);
-        assert!(
-            code(&refused) != 0
-                && said.contains(&format!("this is a version {older} state"))
-                && said.contains(
-                    "Neither `pbps baseline` nor `pbps snapshot` can record over that entry"
-                )
-                && said.contains("the identity files hold a table rebuild")
-                && said.contains("Bootstrap a new environment instead."),
-            "{}{said}",
-            stdout(&refused)
+        on_server(
+            connection,
+            &format!(
+                "UPDATE public.__pbps_state \
+                 SET state_json = jsonb_set(state_json::jsonb, '{{version}}', '{version}')::text \
+                 WHERE id = (SELECT max(id) FROM public.__pbps_state)"
+            ),
         );
-        assert_eq!(entries(), recorded);
-        assert_eq!(crate::idtree::snapshot(&d.dir), approved);
+        for refused in [
+            d.run(&["baseline", "--db", connection, "--reason", "re-record"]),
+            d.run(&["snapshot", "--db", connection, "--force"]),
+        ] {
+            let said = stderr(&refused);
+            assert!(
+                code(&refused) != 0
+                    && said.contains(&format!("this is a version {version} state"))
+                    && said.contains(its_own)
+                    && !said.contains(not_its_own)
+                    && said.contains("neither `pbps baseline` nor `pbps snapshot` records")
+                    && said.contains("the identity files hold a table rebuild")
+                    && said.contains(
+                        "Recording takes a pbps that reads the entry, or a new environment."
+                    ),
+                "{}{said}",
+                stdout(&refused)
+            );
+            assert_eq!(entries(), recorded);
+            assert_eq!(crate::idtree::snapshot(&d.dir), approved);
+        }
     }
 
     // A project that holds no rebuild reads no entry first: beside the same

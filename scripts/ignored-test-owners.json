@@ -1710,7 +1710,7 @@
         "pull_preserves_trigger_definitions_with_yaml_controls",
         "pull_refuses_an_invalid_policies_block_and_writes_once_it_is_valid",
         "recorded_rebuild_plans_without_changing_the_source_tree",
-        "a_baseline_under_a_rebuild_lineage_says_why_an_older_newest_entry_stops_it",
+        "a_baseline_under_a_rebuild_lineage_says_why_an_unreadable_newest_entry_stops_it",
         "rebuild2298b::approved_rebuilds_copy_conversions_and_chains_atomically_on_pg18",
         "rebuild2298b::approved_rebuilds_copy_conversions_and_chains_atomically_on_pg16",
         "rebuild2298b::a_connected_rebuild_of_a_project_with_a_depends_on_line_still_plans_and_applies",

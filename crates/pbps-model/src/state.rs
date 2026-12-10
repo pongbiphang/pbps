@@ -662,15 +662,18 @@ fn check_version_number(version: u32) -> Result<(), String> {
     if version == CURRENT_VERSION {
         return Ok(());
     }
+    let direction = if version < CURRENT_VERSION {
+        format!(
+            "It was recorded by an older pbps. {}",
+            crate::format::RECORD_AGAIN
+        )
+    } else {
+        "It was recorded by a newer pbps; upgrade this one rather than reading it partially."
+            .to_owned()
+    };
     Err(format!(
         "this is a version {version} state and this build of pbps reads version \
-         {CURRENT_VERSION}. {}",
-        if version < CURRENT_VERSION {
-            "It was recorded by an older pbps; re-record it with `pbps baseline --reason ...`."
-        } else {
-            "It was recorded by a newer pbps; upgrade this one rather than reading it \
-             partially."
-        }
+         {CURRENT_VERSION}. {direction}"
     ))
 }
 
@@ -725,13 +728,21 @@ mod tests {
                 e,
                 format!(
                     "this is a version {older} state and this build of pbps reads version \
-                     {CURRENT_VERSION}. It was recorded by an older pbps; re-record it with \
-                     `pbps baseline --reason ...`."
+                     {CURRENT_VERSION}. It was recorded by an older pbps. Only the pbps that \
+                     recorded it reads it. `pbps baseline --reason ...` records the database as \
+                     it stands, so that work goes on from a state this build reads; it does not \
+                     make this one readable, and a state file is taken again from the database."
                 )
             );
         }
+        // A newer one is read by upgrading, and is not sent to a baseline.
         snap.version = CURRENT_VERSION + 1;
-        assert!(snap.check_version().unwrap_err().contains("newer pbps"));
+        let newer = snap.check_version().unwrap_err();
+        assert!(
+            newer.ends_with("upgrade this one rather than reading it partially.")
+                && !newer.contains("pbps baseline"),
+            "{newer}"
+        );
     }
 
     /// The write side of the same rule: a recorder is told no for a row no
@@ -1329,8 +1340,8 @@ mod tests {
             why,
             format!(
                 "this is a version {older} state and this build of pbps reads version \
-                 {CURRENT_VERSION}. It was recorded by an older pbps; re-record it with \
-                 `pbps baseline --reason ...`."
+                 {CURRENT_VERSION}. It was recorded by an older pbps. {}",
+                crate::format::RECORD_AGAIN
             )
         );
         // Whatever it holds: the same number with this build's fingerprint and the
@@ -1466,9 +1477,9 @@ mod tests {
             format!(
                 "this state was written by a different development build of pbps (state format \
                  {CURRENT_VERSION}, fingerprint abababababab; this build's fingerprint is {}). \
-                 Re-record it with `pbps baseline --reason ...`; a state file is taken again from \
-                 a database this build recorded.",
-                &format_identity()[..12]
+                 {}",
+                &format_identity()[..12],
+                crate::format::RECORD_AGAIN
             )
         );
         snapshot.format_fingerprint = None;
@@ -1499,7 +1510,7 @@ mod tests {
     }
 
     /// A row written before this number has no fingerprint, and is refused by
-    /// its number like any older row: upgrading re-records it with `baseline`.
+    /// its number like any older row, with that row's sentence.
     #[test]
     fn an_older_row_without_a_fingerprint_is_refused_by_its_number() {
         let older = fresh().as_written_at(CURRENT_VERSION - 1);
