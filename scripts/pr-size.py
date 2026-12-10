@@ -237,7 +237,7 @@ class Tree:
         self.rev = rev
         self.files = set(git("ls-tree", "-r", "--name-only", rev).split("\n"))
         self.parsed, self.loaded, self.pathed, self.roots = {}, {}, None, None
-        self.verdicts = {}
+        self.verdicts, self.texts = {}, {}
         self.dirs = {}
         for f in self.files:
             self.dirs.setdefault(posixpath.dirname(f), []).append(f)
@@ -245,9 +245,14 @@ class Tree:
     def parse(self, path):
         """(declarations, balanced, test lines) of `path`."""
         if path not in self.parsed:
-            decls, balanced = declarations(git("show", f"{self.rev}:{path}"))
+            decls, balanced = declarations(self.text(path))
             self.parsed[path] = (decls, balanced, regions(decls, balanced))
         return self.parsed[path]
+
+    def text(self, path):
+        if path not in self.texts:
+            self.texts[path] = git("show", f"{self.rev}:{path}")
+        return self.texts[path]
 
     def is_root(self, path):
         """Whether Cargo builds `path` as a target root, by convention or by
@@ -385,68 +390,88 @@ def test_way(tree, own_test, where):
     return category(parent) == "tests" or mounted_in_tests(tree, parent)
 
 
-def beneath(tree, file, path, seen=frozenset()):
-    """Whether every way of loading `file` is a test mount or passes through
-    `path`: then `file` is tests whenever `path` is. This answers a mention
-    in a child without asking for the verdict of `path`, still open then."""
-    ways = loads(tree, file)
-    return bool(ways) and file not in seen and all(
-        own_test or (where is not None and (
-            where[0] == path or beneath(tree, where[0], path, seen | {file})
-        ))
-        for _, own_test, where in ways
-    )
-
-
 def stray_mentions(tree, path, spans):
-    """The lines of the revision that may load `path` other than the test
+    """The mentions in the revision that may load `path` other than the test
     mounts in `spans`. The parent search knows Rust's module rules, not
-    every way a file reaches a build (`include!`, a manifest path, forms
-    it does not read), so a test verdict also needs every mention to be a
-    known test mount: a `mod` of the file's module name in its own or an
-    ancestor directory, or its file name in any `.rs` or Cargo.toml. A
-    mention in a comment or in unrelated code counts, unless the file is
-    itself built only in tests: that error leaves a test file in the
-    production budget, never the reverse."""
+    every way a file reaches a build (`include!`, a manifest path, forms it
+    does not read), so a test verdict also needs every mention to be a
+    known test mount. Mentions are read from code tokens, never comments:
+    a `mod` of the file's module name in its own or an ancestor directory,
+    or a string literal (in a .rs file or a Cargo.toml) that can name it.
+    A false mention leaves a test file in the production budget, never the
+    reverse."""
     name = posixpath.basename(path)
-    if name == "mod.rs":
-        name = posixpath.join(posixpath.basename(posixpath.dirname(path)), name)
-    stem = posixpath.basename(name).removesuffix(".rs")
-    if stem == "mod":
-        stem = posixpath.dirname(name)
+    module = posixpath.basename(posixpath.dirname(path)) if name == "mod.rs" else name[:-3]
+    ancestors = [posixpath.dirname(path)]
+    while ancestors[-1]:
+        ancestors.append(posixpath.dirname(ancestors[-1]))
+    # Fixed strings only: nothing from a path becomes a pattern.
+    files = grep_files(tree, ["-F", "-e", name], ["*.rs", "*Cargo.toml"])
+    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", module):
+        here = [f":(glob){d}/*.rs" if d else ":(glob)*.rs" for d in ancestors]
+        files |= grep_files(tree, ["-F", "-w", "-e", module], here)
+    stray = []
+    for file in sorted(files - {path}):
+        if category(file) == "tests":
+            continue
+        if file.endswith("Cargo.toml"):
+            try:
+                values = strings_in(tomllib.loads(git("show", f"{tree.rev}:{file}")))
+            except tomllib.TOMLDecodeError:
+                values = [path]  # unreadable: assume it names the file
+            if any(names(v, path, posixpath.dirname(file), ancestors) for v in values):
+                stray.append(file)
+            continue
+        decls, _, tests = tree.parse(file)
+        lines = [
+            d.first for d in decls
+            if not d.inline and d.name == module and posixpath.dirname(file) in ancestors
+        ] + [
+            line for token, line in tokens(tree.text(file))
+            if token.startswith('"') and names(token[1:], path, posixpath.dirname(file), ancestors)
+        ]
+        for line in lines:
+            if any(f == file and first <= line <= last for f, first, last in spans):
+                continue
+            if line in tests or mounted_in_tests(tree, file):
+                continue
+            stray.append(f"{file}:{line}")
+    return stray
+
+
+def names(value, path, here, ancestors):
+    """Whether a string written in a file of directory `here` can name the
+    file `path`: its last components are the path's, and a relative value
+    without `..` stays below `here`, which must then hold the path."""
+    if not isinstance(value, str) or posixpath.basename(value) != posixpath.basename(path):
+        return False
+    parts = posixpath.normpath(value).split("/")
+    climbs = value.startswith("/") or ".." in parts
+    while parts and parts[0] in ("", ".", ".."):
+        parts.pop(0)
+    if not parts or path.split("/")[-len(parts):] != parts:
+        return False
+    return climbs or here in ancestors
+
+
+def strings_in(value):
+    """Every string inside a parsed TOML value."""
+    if isinstance(value, dict):
+        value = list(value.values())
+    if isinstance(value, list):
+        return [s for v in value for s in strings_in(v)]
+    return [value] if isinstance(value, str) else []
+
+
+def grep_files(tree, pattern, pathspecs):
+    """The files of the revision that `git grep -l <pattern>` finds."""
     found = subprocess.run(
-        ["git", "grep", "-n", "-E",
-         "-e", rf"(^|[^A-Za-z0-9_])mod[[:space:]]+(r#)?{stem}([^A-Za-z0-9_]|$)",
-         "-e", "(^|[^A-Za-z0-9_])" + re.escape(name),
-         tree.rev, "--", "*.rs", "*Cargo.toml"],
+        ["git", "grep", "-l", *pattern, tree.rev, "--", *pathspecs],
         capture_output=True, text=True,
     )
     if found.returncode not in (0, 1):
-        raise subprocess.CalledProcessError(found.returncode, found.args)
-    ancestors = set()
-    up = posixpath.dirname(path)
-    while up not in ancestors:
-        ancestors.add(up)
-        up = posixpath.dirname(up)
-    stray = []
-    for hit in found.stdout.split("\n"):
-        file, _, rest = hit[len(tree.rev) + 1:].partition(":")
-        number, _, text = rest.partition(":")
-        if not file or file == path or category(file) == "tests":
-            continue
-        if name not in text and posixpath.dirname(file) not in ancestors:
-            continue  # a `mod` that cannot name this file without #[path]
-        number = int(number)
-        if any(f == file and first <= number <= last for f, first, last in spans):
-            continue
-        if file.endswith(".rs") and (
-            number in tree.parse(file)[2]
-            or beneath(tree, file, path)
-            or mounted_in_tests(tree, file)
-        ):
-            continue
-        stray.append(f"{file}:{number}")
-    return stray
+        raise subprocess.CalledProcessError(found.returncode, found.args, found.stderr)
+    return {line[len(tree.rev) + 1:] for line in found.stdout.split("\n") if line}
 
 
 def git(*args):

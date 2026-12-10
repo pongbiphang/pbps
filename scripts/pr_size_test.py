@@ -451,17 +451,52 @@ class MountedInTests(unittest.TestCase):
         self.assertEqual(self.verdicts(files, "tools/setup.rs"),
                          {"tools/setup.rs": False})
 
-    def test_a_comment_naming_the_file_keeps_it_production(self):
-        # The safe direction, pinned on purpose: a test file left in the
-        # production budget, never production code hidden from it.
-        verdicts = self.verdicts(
-            {
-                "src/lib.rs": "#[cfg(test)]\nmod helper;\n// See helper.rs.\n",
-                "src/helper.rs": "fn h() {}\n",
-            },
-            "src/helper.rs",
-        )
-        self.assertEqual(verdicts, {"src/helper.rs": False})
+    def test_a_comment_naming_the_file_is_not_a_mention(self):
+        files = {
+            "src/lib.rs": "#[cfg(test)]\nmod helper;\n// See helper.rs.\n",
+            "src/helper.rs": "fn h() {}\n",
+        }
+        self.assertEqual(self.verdicts(files, "src/helper.rs"), {"src/helper.rs": True})
+        # A string literal that names it is: it may be an include.
+        files["src/lib.rs"] += 'const SRC: &str = "helper.rs";\n'
+        self.assertEqual(self.verdicts(files, "src/helper.rs"), {"src/helper.rs": False})
+
+    def test_an_include_in_a_test_mounted_but_included_file_counts(self):
+        # a.rs is test-mounted, but lib.rs also includes it in production,
+        # so a.rs's own include of b.rs is production too.
+        files = {
+            "src/lib.rs": (
+                "#[cfg(test)]\nmod a;\n#[cfg(test)]\nmod b;\n"
+                'include!("a.rs");\n'
+            ),
+            "src/a.rs": 'include!("b.rs");\n',
+            "src/b.rs": "pub const B: u8 = 1;\n",
+        }
+        paths = ("src/a.rs", "src/b.rs")
+        self.assertEqual(self.verdicts(files, *paths), dict.fromkeys(paths, False))
+        files["src/lib.rs"] = "#[cfg(test)]\nmod a;\n#[cfg(test)]\nmod b;\n"
+        self.assertEqual(self.verdicts(files, *paths), dict.fromkeys(paths, True))
+
+    def test_a_bare_mod_rs_literal_beside_it_names_it(self):
+        files = {
+            "Cargo.toml": MANIFEST + '[[bin]]\nname = "run"\npath = "src/widgets/run.rs"\n',
+            "src/lib.rs": "#[cfg(test)]\nmod widgets;\n",
+            "src/widgets/mod.rs": "pub fn w() {}\n",
+            "src/widgets/run.rs": 'include!("mod.rs");\nfn main() {}\n',
+        }
+        path = "src/widgets/mod.rs"
+        self.assertEqual(self.verdicts(files, path), {path: False})
+        # The same literal in an unrelated directory names another file.
+        files["Cargo.toml"] = MANIFEST + '[[bin]]\nname = "run"\npath = "tools/run.rs"\n'
+        files["tools/run.rs"] = files.pop("src/widgets/run.rs")
+        self.assertEqual(self.verdicts(files, path), {path: True})
+
+    def test_a_file_name_that_is_not_an_identifier_runs_to_a_verdict(self):
+        files = {
+            "src/lib.rs": '#[cfg(test)]\n#[path = "extra(.rs"]\nmod helper;\n',
+            "src/extra(.rs": "fn e() {}\n",
+        }
+        self.assertEqual(self.verdicts(files, "src/extra(.rs"), {"src/extra(.rs": True})
 
     def test_a_mention_inside_a_test_only_file_keeps_the_verdict(self):
         verdicts = self.verdicts(
