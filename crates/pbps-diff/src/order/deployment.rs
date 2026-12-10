@@ -53,8 +53,14 @@ impl Sources<'_> {
 
 // A cache borrows the same immutable slice as the physical-source view.
 // Every splice releases both; the next view projects the new steps (DEC-1981.1).
+//
+// Through the resolver's counted classifier, so a test sees every real call:
+// one per step, whatever the number of dependents looked up in the result.
 fn projected_parts(changes: &[PlannedChange]) -> Vec<Vec<PartEffect<'_>>> {
-    changes.iter().map(|p| p.change.part_effects()).collect()
+    changes
+        .iter()
+        .map(|p| crate::resolver::part_effects(&p.change))
+        .collect()
 }
 
 fn boundary(changes: &[PlannedChange], i: usize) -> At {

@@ -13,7 +13,8 @@ pub(super) fn record_projection() {
     PROJECTIONS.set(PROJECTIONS.get() + 1);
 }
 
-fn measured<T>(run: impl FnOnce() -> T) -> (T, usize) {
+/// What `run` returns, and how many times it classified a step.
+pub(crate) fn measured<T>(run: impl FnOnce() -> T) -> (T, usize) {
     PROJECTIONS.set(0);
     let result = run();
     (result, PROJECTIONS.get())

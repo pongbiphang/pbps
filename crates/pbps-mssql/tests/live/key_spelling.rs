@@ -364,26 +364,69 @@ async fn an_update_refuses_a_trigger_that_rewrites_an_existing_key_alias() {
 async fn exported_updates_keep_key_capture_variables_in_separate_batches() {
     let mut db = TestDb::create("key_batch218").await;
     db.conn.execute("CREATE TABLE dbo.key_batch218 ([co'de]]x] varchar(20) PRIMARY KEY, label nvarchar(20)); INSERT dbo.key_batch218 VALUES ('first', N'a'), ('second', N'a');").await.unwrap();
-    // Each update is rendered by the export renderer itself, and each script
-    // is run batch by batch, as its header says. A capture variable the
-    // renderer left in the wrong batch is undeclared where it is read.
-    let script: String = ["first", "second"]
-        .into_iter()
-        .map(|key| {
-            let ordered = pbps_diff::order::singleton(
-                pbps_model::PlannedChange::new(update("key_batch218", key)),
-                pbps_model::PlanMode::Transactional,
-                &Mssql,
-            );
-            let lowered = pbps_dialect::lower::lower_all(
-                &ordered as &dyn pbps_diff::order::PlanView<Mssql>,
-                &Mssql,
-            )
+    // Both updates are steps of one plan: the differ makes them from the
+    // declared rows, and the schedule, the lowering and the export renderer
+    // are the production ones. Only the separators the script itself carries
+    // divide it, so an update that loses its own batch declares the capture
+    // variable twice in one and the engine refuses it.
+    let table = TableName::new("dbo", "key_batch218");
+    let mut start = pbps_mssql::catalog::introspect(&mut db.conn)
+        .await
+        .unwrap()
+        .schema;
+    let rows = |label: &str| pbps_model::TableData {
+        mode: pbps_model::DataMode::Exact,
+        rows: ["first", "second"]
+            .into_iter()
+            .map(|key| {
+                (
+                    RowKey::from(key),
+                    Row([("label".into(), Value::Text(label.into()))].into()),
+                )
+            })
+            .collect(),
+    };
+    start.tables.get_mut(&table).unwrap().data = Some(rows("a"));
+    let ids = mint_ids(&start, &IdsFile::default(), &[]);
+    let mut declared = start.clone();
+    declared.tables.get_mut(&table).unwrap().data = Some(rows("b"));
+    let before = pbps_diff::Side {
+        schema: &start,
+        ids: &ids,
+    };
+    let after = pbps_diff::Side {
+        schema: &declared,
+        ids: &ids,
+    };
+    let diff = pbps_diff::diff(before, after, &Mssql, &Default::default()).unwrap();
+    let canonical = pbps_diff::order::deployment::schedule::schedule(
+        diff,
+        &pbps_diff::order::deployment::schedule::Declarations {
+            schema: &declared,
+            sources: pbps_diff::order::deployment::Sources {
+                before,
+                after: &ids,
+            },
+            annotations: &Default::default(),
+        },
+        &Default::default(),
+        &Mssql,
+    )
+    .unwrap()
+    .changes;
+    let updates = canonical
+        .changes()
+        .changes
+        .iter()
+        .filter(|p| matches!(p.change, Change::Row(RowChange::UpdateRow { .. })))
+        .count();
+    let ordered = pbps_diff::order::finish::finish_fixture(canonical)
+        .ordered(pbps_model::PlanMode::Transactional, &Mssql);
+    let lowered =
+        pbps_dialect::lower::lower_all(&ordered as &dyn pbps_diff::order::PlanView<Mssql>, &Mssql)
             .unwrap();
-            pbps_dialect::render_script(&lowered, &Mssql, &pbps_model::SessionZone::utc()).unwrap()
-                + "GO\n"
-        })
-        .collect();
+    let script =
+        pbps_dialect::render_script(&lowered, &Mssql, &pbps_model::SessionZone::utc()).unwrap();
     let mut results = Vec::new();
     for batch in script
         .split("\nGO\n")
@@ -400,6 +443,7 @@ async fn exported_updates_keep_key_capture_variables_in_separate_batches() {
     let mut rows = contents(&mut db.conn, "key_batch218").await;
     rows.sort();
     db.drop().await;
+    assert_eq!(updates, 2, "{script}");
     for result in results {
         assert!(result.is_ok(), "{result:?}\n{script}");
     }

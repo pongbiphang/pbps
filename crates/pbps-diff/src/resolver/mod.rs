@@ -7,6 +7,8 @@ use crate::order::resolver_prepare as prepare;
 
 #[cfg(test)]
 mod part_effect_tests;
+#[cfg(test)]
+pub(crate) use part_effect_tests::measured;
 
 // Count actual classifier calls in tests, including a caller that accidentally
 // bypasses a pass cache, rather than measuring a synthetic cache-only loop.

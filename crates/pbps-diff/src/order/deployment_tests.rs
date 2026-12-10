@@ -282,6 +282,62 @@ fn missing_source_and_unaccounted_descriptions_are_shown_once() {
     assert!(weave.dependent(&root, 1).is_err());
 }
 
+/// DEC-1981.1: the dependents of a saved plan are checked against one
+/// classification of its steps. The count is of the classifier's real calls,
+/// so a lookup that classified inside the loop over dependents would be
+/// counted once per dependent.
+#[test]
+fn checking_a_saved_plan_classifies_each_step_once_whatever_the_dependents() {
+    let declared = Schema::default();
+    let ids = IdsFile::default();
+    let sources = Sources {
+        before: crate::Side {
+            schema: &declared,
+            ids: &ids,
+        },
+        after: &ids,
+    };
+    let drop_view = |name: String| {
+        PlannedChange::new(Change::Module(ModuleChange::DropModule {
+            id: name.parse().unwrap(),
+            kind: ModuleKind::View,
+        }))
+    };
+    let mut changes = ChangeSet {
+        changes: (0..32).map(|i| drop_view(format!("app.root{i}"))).collect(),
+    };
+    let found = BTreeMap::from([(
+        "app.root0".parse::<ModuleId>().unwrap(),
+        (0..32)
+            .map(|i| Dependent {
+                described: format!("view app.dependent{i}"),
+                holds: Holds::Module(format!("app.dependent{i}").parse().unwrap()),
+            })
+            .collect(),
+    )]);
+    // Negative, second pass: a dependent the plan removes first is accounted
+    // for, and the one more step is one more classification.
+    for removed in [false, true] {
+        if removed {
+            changes
+                .changes
+                .insert(0, drop_view("app.dependent0".into()));
+        }
+        let view = sources.project(&changes.changes).unwrap();
+        let (refused, classified) = crate::resolver::measured(|| {
+            unaccounted(&changes, &found, &Partitions::default(), &view)
+        });
+        assert_eq!(refused.len(), if removed { 31 } else { 32 });
+        assert_eq!(
+            refused
+                .iter()
+                .any(|r| r.starts_with("view app.dependent0 ")),
+            !removed
+        );
+        assert_eq!(classified, changes.changes.len(), "32 dependents");
+    }
+}
+
 #[test]
 fn stored_columns_are_carried_only_when_someone_read_them() {
     use pbps_model::operation::{MembershipCatalog, StoredColumn};
