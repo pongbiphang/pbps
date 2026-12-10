@@ -183,7 +183,7 @@ fn disagreements(rows: &[Row], excused: &[Excuse]) -> Vec<String> {
 /// profile lets the command through (measured with `pbps` 2026-12-11 on a
 /// `dialect: mssql` project; the lines are the places that say it). None is a
 /// wrong result.
-const EXCUSED: [Excuse; 3] = [
+const EXCUSED: &[Excuse] = &[
     Excuse {
         dialect: DialectName::Mssql,
         feature: CommandFeature::Extensions,
@@ -229,7 +229,7 @@ fn rows() -> Vec<Row> {
 #[test]
 fn the_profile_and_the_declaration_agree_except_where_the_disagreement_is_named() {
     let rows = rows();
-    let skew = disagreements(&rows, &EXCUSED);
+    let skew = disagreements(&rows, EXCUSED);
     assert!(skew.is_empty(), "{}", skew.join("\n"));
     // The loop must not be vacuous: every dialect, every variant.
     assert_eq!(rows.len(), DialectName::ALL.len() * ALL.len());
@@ -245,7 +245,7 @@ fn the_profile_and_the_declaration_agree_except_where_the_disagreement_is_named(
 
 #[test]
 fn every_excuse_says_what_the_user_gets() {
-    for excuse in &EXCUSED {
+    for excuse in EXCUSED {
         assert!(
             excuse.reason.trim().len() > 40,
             "{:?}: an excuse needs its reason",
@@ -420,21 +420,83 @@ fn an_enum_that_cannot_be_read_is_an_error_and_not_an_empty_list() {
     );
 }
 
-#[test]
-fn the_real_pairs_disagree_for_sql_server_only_where_they_are_excused() {
-    // Negative: with no excuse the three disagreements of SQL Server are found,
-    // each naming the engine and the variant, and nothing else is: PostgreSQL and
-    // SQLite agree on every mapped variant.
-    let skew = disagreements(&rows(), &[]);
-    assert_eq!(skew.len(), 3, "{skew:#?}");
-    for feature in ["Extensions", "DeclaredTypes", "TableRebuild"] {
-        assert!(
-            skew.iter().any(|m| m.starts_with("SQL Server: ")
-                && m.contains(&format!("{feature}:"))
-                && m.contains("lets through the command but the declaration does not hold")),
-            "{feature}: {skew:#?}"
-        );
+/// What is wrong, if anything, when `rows` are read with no excuse at all: the
+/// disagreements found must be the pairs `excused` names, each once, and nothing
+/// else. It names no engine or variant itself.
+fn found_differs_from_excused(rows: &[Row], excused: &[Excuse]) -> Vec<String> {
+    let found = disagreements(rows, &[]);
+    let mut problems = Vec::new();
+    let mut matched = 0;
+    for excuse in excused {
+        let Some(row) = rows
+            .iter()
+            .find(|row| row.dialect == excuse.dialect && row.feature == excuse.feature)
+        else {
+            problems.push(format!(
+                "{:?}: an excuse for a pair not compared",
+                excuse.feature
+            ));
+            continue;
+        };
+        let prefix = format!("{}: {:?}: the profile", row.engine, row.feature);
+        let times = found.iter().filter(|m| m.starts_with(&prefix)).count();
+        if times != 1 {
+            problems.push(format!("`{prefix}` found {times} times"));
+        }
+        matched += times.min(1);
     }
+    if found.len() != matched {
+        problems.push(format!(
+            "a disagreement no excuse names, or an excuse listed twice: {found:#?}"
+        ));
+    }
+    problems
+}
+
+#[test]
+fn the_real_pairs_disagree_exactly_where_excused_has_an_entry() {
+    // `EXCUSED` is the one list of the decided disagreements: what is expected
+    // here comes from it, so adding an approved excuse needs no edit here.
+    let problems = found_differs_from_excused(&rows(), EXCUSED);
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+#[test]
+fn the_excuse_check_follows_the_list_it_is_given() {
+    let row = |feature, refused, held| Row {
+        feature,
+        ..pair(refused, held)
+    };
+    let excuse = |feature| Excuse {
+        dialect: DialectName::Sqlite,
+        feature,
+        reason: "a reason",
+    };
+    // Four disagreeing pairs and four excuses: nothing is wrong, however many.
+    let rows = [
+        row(CommandFeature::Extensions, true, true),
+        row(CommandFeature::DeclaredTypes, false, false),
+        row(CommandFeature::TableRebuild, true, true),
+        row(CommandFeature::Roles, false, false),
+    ];
+    let four = [
+        excuse(CommandFeature::Extensions),
+        excuse(CommandFeature::DeclaredTypes),
+        excuse(CommandFeature::TableRebuild),
+        excuse(CommandFeature::Roles),
+    ];
+    assert!(found_differs_from_excused(&rows, &four).is_empty());
+    // Negatives: one excuse fewer than the disagreements, an excuse for a pair
+    // that agrees, one listed twice, and one for a pair not compared.
+    assert!(!found_differs_from_excused(&rows, &four[..3]).is_empty());
+    let agreeing = [row(CommandFeature::Extensions, true, false)];
+    assert!(!found_differs_from_excused(&agreeing, &four[..1]).is_empty());
+    let twice = [
+        excuse(CommandFeature::Extensions),
+        excuse(CommandFeature::Extensions),
+    ];
+    assert!(!found_differs_from_excused(&rows[..1], &twice).is_empty());
+    assert!(!found_differs_from_excused(&rows[..1], &four[1..2]).is_empty());
 }
 
 fn pair(refused: bool, held: bool) -> Row {
