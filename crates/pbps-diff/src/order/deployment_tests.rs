@@ -794,3 +794,112 @@ fn without_a_projection_the_seal_covers_every_later_check_and_keeps_a_skip() {
     // Negative: no rebuild found, nothing is sealed.
     assert!(super::sealed_after(&changes, None).is_empty());
 }
+
+/// A routine's `revalidate: skip` decides how a check put back around it is
+/// sealed only where the engine can add a check unvalidated. Elsewhere the
+/// engine validates the `ADD` whatever the declaration says, so the step is
+/// sealed as judged by the rebuilt routine and carries no remark that offers
+/// the skip (DEC-2563.14, #3410 review).
+#[test]
+fn a_skip_seals_a_put_back_check_only_where_the_engine_adds_it_unvalidated() {
+    use pbps_dialect::{DialectError, MinimalDialect, TypeChangeRisk};
+    use pbps_model::{CheckConstraint, ColumnType, Revalidate, Table};
+    struct Unvalidated;
+    impl Dialect for Unvalidated {
+        fn name(&self) -> &'static str {
+            "unvalidated"
+        }
+        fn puts_checks_back_unvalidated(&self) -> bool {
+            true
+        }
+        fn lexicon(&self) -> pbps_dialect::Lexicon {
+            MinimalDialect.lexicon()
+        }
+        fn transaction_framing(
+            &self,
+            z: &pbps_model::SessionZone,
+        ) -> pbps_dialect::TransactionFraming {
+            MinimalDialect.transaction_framing(z)
+        }
+        fn probe_framing(&self) -> Option<pbps_dialect::TransactionFraming> {
+            None
+        }
+        fn normalize_type(&self, t: &ColumnType) -> Result<ColumnType, DialectError> {
+            MinimalDialect.normalize_type(t)
+        }
+        fn type_change_risk(&self, a: &ColumnType, b: &ColumnType) -> TypeChangeRisk {
+            MinimalDialect.type_change_risk(a, b)
+        }
+        fn fold_ident<'a>(&self, i: &'a str) -> std::borrow::Cow<'a, str> {
+            MinimalDialect.fold_ident(i)
+        }
+        fn quote_ident(&self, i: &str) -> Result<String, DialectError> {
+            MinimalDialect.quote_ident(i)
+        }
+        fn validate_table(&self, n: &TableName, t: &Table) -> Vec<DialectError> {
+            MinimalDialect.validate_table(n, t)
+        }
+        fn intermediate_tables(
+            &self,
+            c: &Change,
+            strategy: pbps_model::Strategy,
+        ) -> Result<Vec<TableName>, DialectError> {
+            MinimalDialect.intermediate_tables(c, strategy)
+        }
+    }
+    let root: ModuleId = "app.ok(integer)".parse().unwrap();
+    let holds = Holds::TablePart {
+        table: "app.t".parse().unwrap(),
+        part: Part::Check("c".into()),
+    };
+    let found: BTreeMap<ModuleId, Vec<Dependent>> = [(
+        root.clone(),
+        vec![Dependent {
+            described: "constraint c on table app.t".into(),
+            holds: holds.clone(),
+        }],
+    )]
+    .into();
+    let ids = IdsFile::default();
+    let declared = Schema::default();
+    let put_back = |dialect: &dyn Dialect, skips: &BTreeMap<ModuleId, String>| {
+        let weave = Weave {
+            roots: vec![root.clone()],
+            found: ModuleAdapter::new(&found),
+            declared: &declared,
+            sources: Sources {
+                before: crate::Side {
+                    schema: &declared,
+                    ids: &ids,
+                },
+                after: &ids,
+            },
+            dialect,
+            parents: BTreeSet::new(),
+            partitions: Partitions::default(),
+            skips,
+            rebuilt_routines: [root.clone()].into(),
+        };
+        let mut added = PlannedChange::new(Change::Constraint(ConstraintChange::AddCheck {
+            table: "app.t".parse().unwrap(),
+            name: "c".into(),
+            constraint: CheckConstraint {
+                expression: "app.ok(v)".into(),
+            },
+        }));
+        weave.put_back(&mut added, &holds, &holds);
+        (added.strategy.revalidate, added.remarks.len())
+    };
+    let skipped: BTreeMap<ModuleId, String> = [(root.clone(), "a big table".into())].into();
+    let none = BTreeMap::new();
+    assert_eq!(put_back(&Unvalidated, &skipped), (Revalidate::Skip, 1));
+    assert_eq!(
+        put_back(&MinimalDialect, &skipped),
+        (Revalidate::Rebuilt, 0),
+        "an engine that validates every ADD is not sealed as skipping it"
+    );
+    // Negative: without a skip both engines seal the check as judged by the
+    // rebuilt routine.
+    assert_eq!(put_back(&Unvalidated, &none), (Revalidate::Rebuilt, 1));
+    assert_eq!(put_back(&MinimalDialect, &none), (Revalidate::Rebuilt, 0));
+}

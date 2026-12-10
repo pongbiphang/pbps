@@ -6621,7 +6621,12 @@ question about the declarations being planned, asked with the other engine
 refusals (`validate`, `plan`, `plan --db`, and the candidate of `plan
 test`); a past revision that carries the key (a baseline, a pin `plan test`
 replays) is still read, since it cannot be edited and the key changes
-nothing there.
+nothing there. That holds through the replay's own bootstrap and hops, which
+plan the pin through the ordinary services: `plan test` marks what it
+assembled as replayed, and those services ask it only the past revision's
+rules. On such an engine the weave seals a check put back around a skipping
+routine as `rebuilt`, never `skip`: the engine validates the `ADD` whatever
+the pin says, and the sealed plan records what runs.
 
 *Why not `WITH NOCHECK` and `WITH CHECK CHECK CONSTRAINT`.* In one
 transaction the Sch-M lock is held to the commit either way, so the two

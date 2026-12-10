@@ -1691,17 +1691,22 @@ impl Weave<'_> {
             .filter(|root| self.rebuilt_routines.contains(*root))
             .map(|root| (root.clone(), self.skips.get(root).cloned()))
             .collect();
+        let unvalidated = self.dialect.puts_checks_back_unvalidated();
         if !roots.is_empty() {
-            added.strategy.revalidate = if roots.iter().all(|(_, skip)| skip.is_some()) {
-                pbps_model::Revalidate::Skip
-            } else {
-                pbps_model::Revalidate::Rebuilt
-            };
+            // A skip is honoured only where the engine can add the check
+            // unvalidated; elsewhere the step is validated as written, and the
+            // seal says so (DEC-2563.14).
+            added.strategy.revalidate =
+                if unvalidated && roots.iter().all(|(_, skip)| skip.is_some()) {
+                    pbps_model::Revalidate::Skip
+                } else {
+                    pbps_model::Revalidate::Rebuilt
+                };
         }
         // The remark's line exists to offer `revalidate: skip` or show its
         // reason; where the engine has no such form, the step and its cost
         // estimate say all there is (DEC-2563.14).
-        if self.dialect.puts_checks_back_unvalidated() {
+        if unvalidated {
             added
                 .remarks
                 .push(pbps_model::adoption::Remark::PutBack { roots });

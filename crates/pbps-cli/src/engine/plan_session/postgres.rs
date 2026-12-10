@@ -50,7 +50,8 @@ impl AsMut<RoutineAdmission> for PlanState {
 /// recreates is held to the same bar as one the declarations edit.
 ///
 /// It is where a connected plan is scheduled, on either engine: SQL Server
-/// supplies DEFAULT holders for explicit routine drops, along with the members
+/// supplies the DEFAULT and CHECK holders of a function the plan changes or
+/// drops (DEC-2563.14), along with the members
 /// of the roles it drops, `role_members`, which the caller read when needed.
 ///
 /// `rediff` plans the same revision again with the given unchanged modules
