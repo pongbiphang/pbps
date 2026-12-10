@@ -488,6 +488,7 @@
         "dependents::generated_tests::transitive_table_readers_apply_placeholders_or_keep_the_named_hold",
         "dependents::generated_tests::attachments::attached_generated_partitions_use_complete_shapes_and_preserve_recomputation_risks",
         "dependents::generated_tests::part_risks::creation_parts_after_rows_keep_their_risks_on_both_servers",
+        "deploy::tests::a_renamed_parents_unnamed_key_frees_its_clones_as_the_engine_does",
         "deploy::tests::a_probe_cannot_advance_a_sequence_named_in_a_declared_check",
         "deploy::tests::a_probe_is_answered_under_the_settings_the_statement_will_run_under",
         "deploy::tests::a_read_only_probe_still_refuses_a_violating_row",

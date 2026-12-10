@@ -396,18 +396,7 @@ pub(crate) fn order_carried_moves<S: Clone>(
                 }
             }
         }
-        present.retain(|o| !o.freed_by(&release.change));
-        for o in &mut present {
-            if let Change::Table(TableChange::RenameTable { from, to, .. }) = &release.change {
-                o.moved(from, to);
-            }
-            if let Change::Column(ColumnChange::RenameColumn {
-                table, from, to, ..
-            }) = &release.change
-            {
-                o.column_renamed(table, from, to);
-            }
-        }
+        Occupant::replay(&mut present, &release.change);
     }
     // Detach handovers already have exact catalog edges. Renames can claim
     // the clone's name directly or carry an index onto it; neither is a
@@ -710,29 +699,12 @@ pub(super) fn name_clashes(
     let mut sequences = BTreeMap::<TableName, pbps_model::ColumnRef>::new();
     let mut taken: Vec<(Option<usize>, String)> = Vec::new();
     for (at, p) in changes.iter().enumerate() {
-        present.retain(|o| !o.freed_by(&p.change));
         held.retain(|(name, _)| !relation_freed_by(&p.change, name));
-        for o in &mut present {
-            o.reparented(&p.change);
-        }
-        if let pbps_model::Change::Column(pbps_model::ColumnChange::RenameColumn {
-            table,
-            from,
-            to,
-            ..
-        }) = &p.change
-        {
-            for o in &mut present {
-                o.column_renamed(table, from, to);
-            }
-        }
+        let moved = Occupant::replay(&mut present, &p.change);
         if let pbps_model::Change::Table(pbps_model::TableChange::RenameTable {
             from, to, ..
         }) = &p.change
         {
-            let moved: Vec<usize> = (0..present.len())
-                .filter(|&k| present[k].moved(from, to))
-                .collect();
             for &k in &moved {
                 let o = &present[k];
                 // `SET SCHEMA` refuses to carry one onto a name the plan
@@ -988,16 +960,8 @@ pub(crate) fn carried_names(
     let mut present = Occupant::all(occupants);
     let mut out = Vec::new();
     for p in &cs.changes {
-        present.retain(|o| !o.freed_by(&p.change));
-        if let pbps_model::Change::Table(pbps_model::TableChange::RenameTable {
-            from, to, ..
-        }) = &p.change
-        {
-            for o in &mut present {
-                if o.moved(from, to) {
-                    out.push(o.name.clone());
-                }
-            }
+        for k in Occupant::replay(&mut present, &p.change) {
+            out.push(present[k].name.clone());
         }
     }
     out
@@ -1030,7 +994,7 @@ pub(super) struct Occupant<'a> {
 
 impl<'a> Occupant<'a> {
     /// Each occupant as the catalog read it, before any change.
-    fn all(occupants: &'a [pbps_pg::catalog::NameOccupant]) -> Vec<Self> {
+    pub(super) fn all(occupants: &'a [pbps_pg::catalog::NameOccupant]) -> Vec<Self> {
         occupants
             .iter()
             .map(|found| Occupant {
@@ -1062,6 +1026,37 @@ impl<'a> Occupant<'a> {
                 .cloned();
         }
         present
+    }
+
+    /// Replays one step of a plan over the occupant set, the one place that
+    /// says how a step moves what the catalog holds: what it frees leaves,
+    /// a detach or an attach re-parents what its table owns, a column rename
+    /// renames the owner column, and a table rename moves its owner, carrying
+    /// the occupants into another schema where it crosses one. Returns the
+    /// positions, in the set as it stands after the step, of the occupants
+    /// that rename carried into another schema. The ordering, the clash check
+    /// and the carried-name read all replay through it, so no two of them
+    /// differ in what a step does (DEC-3286.1).
+    pub(super) fn replay(present: &mut Vec<Self>, change: &pbps_model::Change) -> Vec<usize> {
+        use pbps_model::{Change, ColumnChange, TableChange};
+        present.retain(|o| !o.freed_by(change));
+        for o in present.iter_mut() {
+            o.reparented(change);
+        }
+        if let Change::Column(ColumnChange::RenameColumn {
+            table, from, to, ..
+        }) = change
+        {
+            for o in present.iter_mut() {
+                o.column_renamed(table, from, to);
+            }
+        }
+        let Change::Table(TableChange::RenameTable { from, to, .. }) = change else {
+            return Vec::new();
+        };
+        (0..present.len())
+            .filter(|&k| present[k].moved(from, to))
+            .collect()
     }
 
     /// Whether `change` takes it away: an index it drops, a unique or
@@ -1166,7 +1161,17 @@ impl<'a> Occupant<'a> {
                 table == parent
                     && match &key.name {
                         Some(name) => name.raw() == constraint,
-                        None => *constraint == pbps_pg::implicit_primary_key_name(&parent.name),
+                        // PostgreSQL does not rename `<table>_pkey` with its
+                        // table (measured on 16 and 18, DEC-3286.1), so the
+                        // implicit name follows the table as the catalog read
+                        // it, not as an earlier rename in the plan moved it.
+                        None => self
+                            .found
+                            .constraint_parent
+                            .as_ref()
+                            .is_some_and(|(read, _)| {
+                                *constraint == pbps_pg::implicit_primary_key_name(&read.name)
+                            }),
                     }
             }
             _ => false,

@@ -28,16 +28,45 @@ impl<'a> CatalogWarnings<'a> {
         progress.map_or(Self::Human, |p| Self::Findings(&p.findings))
     }
 
+    /// Says each finding once per command. A command reads the catalog more
+    /// than once (an apply reads for its baseline, after its statements and to
+    /// settle, a staged one at each checkpoint), and every read gives the same
+    /// left-out parts the same lines (DEC-3286.1): one finding of one id and
+    /// message is one finding, here and in `--json`.
     pub(super) fn emit(self, findings: impl IntoIterator<Item = crate::output::Finding>) {
         match self {
             Self::Human => {
                 for finding in findings {
+                    if said_before(&finding.message) {
+                        continue;
+                    }
                     eprintln!("warning: {}", finding.message);
                 }
             }
-            Self::Findings(collected) => collected.borrow_mut().extend(findings),
+            Self::Findings(collected) => {
+                let mut collected = collected.borrow_mut();
+                for finding in findings {
+                    if !collected
+                        .iter()
+                        .any(|held| held.id == finding.id && held.message == finding.message)
+                    {
+                        collected.push(finding);
+                    }
+                }
+            }
         }
     }
+}
+
+/// Whether this process has printed `message` as a catalog warning already,
+/// and remembers it now. One process runs one command, which is the scope a
+/// repeated line is repeated in.
+pub(super) fn said_before(message: &str) -> bool {
+    static SAID: std::sync::Mutex<BTreeSet<String>> = std::sync::Mutex::new(BTreeSet::new());
+    let mut said = SAID
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    !said.insert(message.to_owned())
 }
 
 /// A scoped live state, plus the declared modules the read could not express.

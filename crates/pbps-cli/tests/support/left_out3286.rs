@@ -32,18 +32,45 @@ const SETUP: &str = "CREATE SCHEMA ext; CREATE EXTENSION pg_trgm SCHEMA ext; CRE
     COMMENT ON CONSTRAINT docs_title_excl ON app.docs IS 'left out';
     COMMENT ON INDEX app.docs_plain IS 'held'";
 
-const LEFT_OUT: [(&str, &str); 5] = [
-    ("docs_fuzzy", "app.docs"),
-    ("docs_title_excl", "app.docs"),
-    ("parts_fuzzy", "app.parts"),
-    ("parts_low_excl", "app.parts_low"),
-    ("parts_low_own", "app.parts_low"),
+/// Each part left out, by what it is: the line names an exclusion constraint
+/// as one, not as an index.
+const LEFT_OUT: [(&str, &str, &str); 5] = [
+    ("index", "docs_fuzzy", "app.docs"),
+    ("exclusion constraint", "docs_title_excl", "app.docs"),
+    ("index", "parts_fuzzy", "app.parts"),
+    ("exclusion constraint", "parts_low_excl", "app.parts_low"),
+    ("index", "parts_low_own", "app.parts_low"),
 ];
 
+fn left_out_line(kind: &str, name: &str, table: &str) -> String {
+    format!("{kind} `{name}` on `{table}` was left out")
+}
+
 fn names_what_is_left_out(output: &Output) {
-    for (name, table) in LEFT_OUT {
-        let line = format!("index `{name}` on `{table}` was left out");
+    for (kind, name, table) in LEFT_OUT {
+        let line = left_out_line(kind, name, table);
         assert!(said(output).contains(&line), "{line}:\n{}", said(output));
+        // Negative: an exclusion constraint is not called an index.
+        let wrong = left_out_line("index", name, table);
+        assert_eq!(
+            said(output).contains(&wrong),
+            kind == "index",
+            "{wrong}:\n{}",
+            said(output)
+        );
+    }
+}
+
+/// A command that reads the database more than once says each part once.
+fn names_each_left_out_part_once(output: &Output) {
+    for (kind, name, table) in LEFT_OUT {
+        let line = left_out_line(kind, name, table);
+        assert_eq!(
+            said(output).matches(&line).count(),
+            1,
+            "{line}:\n{}",
+            said(output)
+        );
     }
 }
 
@@ -94,8 +121,8 @@ fn status_names_what_is_left_out(d: &Demo, connection: &str) {
     );
     assert_eq!(findings.len(), LEFT_OUT.len(), "{report}");
     let text = succeeds(d.run_with_env(&["status"], &env));
-    for (name, table) in LEFT_OUT {
-        let line = format!("index `{name}` on `{table}` was left out");
+    for (kind, name, table) in LEFT_OUT {
+        let line = left_out_line(kind, name, table);
         assert!(
             findings
                 .iter()
@@ -196,6 +223,18 @@ fn a_left_out_exclusion_refuses_a_retype_of_its_column(d: &Demo, connection: &st
         let named = format!("exclusion constraint `{exclusion}` on `{holder}` holds column");
         assert!(said(&planned).contains(&named), "{}", said(&planned));
     }
+    // A retype that keeps the stored bytes and the operator class leaves the
+    // exclusion's index alone (measured on 16 and 18), so no row can refuse it
+    // and the plan states the change. `text` to `varchar` is one; `varchar(100)`
+    // above rewrites the column and is still refused.
+    let kept = retype("schema/app.docs.yml", "title", "varchar");
+    assert_eq!(code(&kept), 0, "{}", said(&kept));
+    assert!(
+        said(&kept).contains("title type text -> character varying"),
+        "{}",
+        said(&kept)
+    );
+    assert!(!said(&kept).contains("holds column"), "{}", said(&kept));
     // Negative: a column only a left-out index holds is planned as a managed
     // index's is, and so is one no left-out part holds.
     for (column, to) in [("body", "varchar(100)"), ("n", "bigint")] {
@@ -300,7 +339,7 @@ fn no_changes(d: &Demo, connection: &str) {
 
 /// A column added to `app.docs`, planned and applied, ordinary or staged. The
 /// apply reads the database back and compares it with what it planned.
-fn applies_a_column(d: &Demo, connection: &str, column: &str, staged: bool) {
+fn applies_a_column(d: &Demo, connection: &str, column: &str, staged: bool) -> Output {
     let path = d.dir.join("schema/app.docs.yml");
     let table = std::fs::read_to_string(&path).unwrap();
     let added = format!("columns:\n  {column}:\n    type: text\n");
@@ -327,7 +366,22 @@ fn applies_a_column(d: &Demo, connection: &str, column: &str, staged: bool) {
     if staged {
         applying.push("--staged");
     }
-    succeeds(d.run(&applying));
+    succeeds(d.run(&applying))
+}
+
+/// `plan --db --format json` carries one finding per part left out.
+fn carries_each_left_out_part_once(d: &Demo, connection: &str) {
+    let output = succeeds(d.run(&["plan", "--db", connection, "--format", "json"]));
+    let report: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    let findings = report["findings"].as_array().unwrap();
+    for (kind, name, table) in LEFT_OUT {
+        let line = left_out_line(kind, name, table);
+        let n = findings
+            .iter()
+            .filter(|f| f["message"].as_str().unwrap().contains(&line))
+            .count();
+        assert_eq!(n, 1, "{line}: {report}");
+    }
 }
 
 fn what_pull_leaves_out_for_a_package_no_later_read_holds(pg: Pg) {
@@ -363,8 +417,10 @@ fn what_pull_leaves_out_for_a_package_no_later_read_holds(pg: Pg) {
         status_names_what_is_left_out(&d, connection);
 
         // An apply's read-back, and a staged apply's checkpoints.
-        applies_a_column(&d, connection, "added", false);
-        applies_a_column(&d, connection, "staged", true);
+        // Each reads more than once, and says each part once.
+        names_each_left_out_part_once(&applies_a_column(&d, connection, "added", false));
+        names_each_left_out_part_once(&applies_a_column(&d, connection, "staged", true));
+        carries_each_left_out_part_once(&d, connection);
         no_changes(&d, connection);
         assert_eq!(recorded(connection), HELD);
         assert_eq!(standing(connection), 5);

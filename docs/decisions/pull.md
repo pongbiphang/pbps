@@ -2129,16 +2129,36 @@ held table brought every index with it.
   exclusion takes the clones on its partitions, whose names are their own
   (measured on 18.6). The occupant read names each clone's parent constraint,
   and the replay frees the clone with that constraint, not the leaf's own
-  exclusion of the same name, and not a clone detached first.
+  exclusion of the same name, and not a clone detached first. A table rename
+  does not rename `<table>_pkey` nor a clone's own key (measured on 16.15 and
+  18.6), so a parent's unnamed key is matched against the table's name as the
+  catalog read it, and the clone it takes along is freed under a renamed parent.
+- **One replay of a step.** The ordering of renames, the clash check and the
+  read of the names a cross-schema rename carries each walked the plan over the
+  occupants, and had drifted: a detach re-parented the clones in one of them
+  only. `Occupant::replay` is the one place that says what a step does to the
+  set (what it frees, a detach or attach, a column rename, a table rename and
+  what it carries across schemas); the three call it.
 - **A retype or a drop meets one, which the plan cannot state.** For a managed
   exclusion the hazard pass drops and adds it beside a retype (DEC-2448.4) and
   refuses a column drop until the exclusion is retired (DEC-2448.3); a left-out
-  one has no definition, so `plan --db` refuses a retype, a generation-expression
-  change or a drop of a column it holds, and of its partitions' (the catalog's
+  one has no definition, so `plan --db` refuses a drop, a generation-expression
+  change or a retype that rebuilds its index, of a column it holds and of its
+  partitions' (the catalog's
   dependency rows, on the constraint for a key or `INCLUDE` column and on its
   index for an expression or a predicate, measured on 16.15 and 18.6). A
   left-out **index** is refused on a drop only: a retype rebuilds an index
   silently, a managed one too (DEC-2448.4), and its cost is in the estimate. A
+  retype of the column of an exclusion that keeps the stored bytes and the
+  operator class is not refused: `varchar(10)` to `varchar(40)`, to `varchar` and
+  to `text` and back, `numeric(10,2)` to `numeric` and to `numeric(12,2)` and
+  `timestamp(3)` to `timestamp(6)` left the exclusion's index file alone, on a
+  `btree_gist` and a `pg_trgm` exclusion alike, while `integer` to `bigint`, a
+  narrower `varchar`, and `cidr` to `inet` (which rewrites no table but changes
+  `btree_gist`'s class) rebuilt it (the index's `relfilenode`, measured on 16.15
+  and 18.6). `pbps_pg::estimate::change_rebuilds_index` is that rule, built on
+  the estimate's own measured table of rewriting retypes; a collation, a `USING`
+  expression or a type it cannot judge counts as a rebuild. A
   drop takes the index with the column, and before this read left it out the
   plan carried a `DropIndex` for it, so the drop is refused, naming each index
   and exclusion. One catalog read asks for both kinds, each held by a plain
@@ -2146,6 +2166,11 @@ held table brought every index with it.
   and a partition's clone of its parent's are not read. Each change is looked up
   under the column's name when it runs, so a column renamed before or after it
   is the one the catalog has.
+- **Said once, as what it is.** A command reads the catalog more than once (an
+  apply reads for its baseline, after its statements and to settle; a staged one
+  at each checkpoint). One finding of one id and message is said once: one line
+  on a terminal and one finding in `--json`. An exclusion constraint is named as
+  an exclusion constraint, not as an index.
 - **Replica identity.** `pull` leaves the whole table out when its identity
   names a left-out index. On a table already managed, setting such an identity
   by hand is drift, and the next plan proposes the declared one (measured).
@@ -2167,9 +2192,12 @@ held table brought every index with it.
   `a_dropped_partitioned_constraint_releases_its_clones_and_no_independent_one`,
   `a_drop_or_retype_under_a_part_the_recorded_state_does_not_hold_is_refused`
   (its columns, looked up at the change),
-  `a_left_out_part_is_named_in_both_views_and_is_not_drift` and
+  `a_left_out_part_is_named_in_both_views_and_is_not_drift`,
+  `every_replay_of_a_plan_frees_and_carries_a_partition_clone_alike`,
+  `a_catalog_warning_read_twice_in_one_command_is_said_once`,
+  `a_retype_rebuilds_an_index_unless_it_keeps_the_bytes_and_the_operator_class` and
   `the_occupant_read_binds_one_parameter_per_list_however_long` (unit), the
   live `relation_name_occupants_name_each_kind_and_its_owner`,
   `parts_over_columns_find_what_a_drop_takes_and_a_retype_rebuilds` and, live on
-  16 and 18,
+  16 and 18, `a_renamed_parents_unnamed_key_frees_its_clones_as_the_engine_does` and
   `what_pull_leaves_out_for_a_package_no_later_read_holds`.

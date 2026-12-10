@@ -5,12 +5,14 @@
 //! pass cannot see it when a column it holds is changed. A drop takes either
 //! with the column, in no statement of the plan, and a plan that dropped it
 //! before this read left it out carried a `DropIndex` for it (measured on 16
-//! and 18): the plan is refused, naming each. A retype rebuilds an exclusion in
-//! place under an exclusive lock, failing the statement if the rows refuse it;
-//! a managed one is restated or refused by name, and the definition of this one
-//! is not held, so that plan is refused too. A retype rebuilds an index
-//! silently, for a managed one too, and its cost is already in the estimate
-//! (DEC-2448.4): it is not refused.
+//! and 18): the plan is refused, naming each. A retype that rebuilds an
+//! exclusion does so in place under an exclusive lock, failing the statement if
+//! the rows refuse it; a managed one is restated or refused by name, and the
+//! definition of this one is not held, so that plan is refused too. One that
+//! keeps the stored bytes and the operator class leaves its index file alone
+//! (`pbps_pg::estimate::change_rebuilds_index`, measured on 16 and 18) and is
+//! not refused. A retype rebuilds an index silently, for a managed one too, and
+//! its cost is already in the estimate (DEC-2448.4): it is not refused.
 
 use super::*;
 use pbps_model::plan_names::{At, PlanNames};
@@ -24,6 +26,10 @@ pub(crate) struct ChangedColumn {
     pub column: pbps_model::ColumnName,
     /// The plan drops it, whatever else it does to it first.
     pub dropped: bool,
+    /// A change of the plan makes the engine rebuild the indexes over it
+    /// (`pbps_pg::estimate::change_rebuilds_index`): a retype that keeps the
+    /// stored bytes and the operator class does not.
+    pub rebuilt: bool,
 }
 
 /// Each column the plan retypes, sets the generation expression of, or drops,
@@ -34,7 +40,7 @@ pub(crate) fn changed_columns(
     cs: &pbps_model::ChangeSet,
     ids: &IdsFile,
 ) -> anyhow::Result<Vec<ChangedColumn>> {
-    let mut out: BTreeMap<(TableName, pbps_model::ColumnName), bool> = BTreeMap::new();
+    let mut out: BTreeMap<(TableName, pbps_model::ColumnName), (bool, bool)> = BTreeMap::new();
     let mut names = None;
     for (at, p) in cs.changes.iter().enumerate() {
         let dropped = if let Change::Column(ColumnChange::DropColumn { column, .. }) = &p.change {
@@ -52,21 +58,24 @@ pub(crate) fn changed_columns(
         let stored = names
             .stored_column(column, At::Before(at))
             .unwrap_or_else(|| column.clone());
-        *out.entry((stored.table, stored.name)).or_default() |= dropped.is_some();
+        let (was_dropped, was_rebuilt) = out.entry((stored.table, stored.name)).or_default();
+        *was_dropped |= dropped.is_some();
+        *was_rebuilt |= dropped.is_none() && pbps_pg::estimate::change_rebuilds_index(&p.change);
     }
     Ok(out
         .into_iter()
-        .map(|((table, column), dropped)| ChangedColumn {
+        .map(|((table, column), (dropped, rebuilt))| ChangedColumn {
             table,
             column,
             dropped,
+            rebuilt,
         })
         .collect())
 }
 
 /// Refuses a drop of a column that an index or an exclusion constraint the
-/// recorded state does not hold also holds, and a retype of one an exclusion
-/// does. `recorded` is the state the plan changes from.
+/// recorded state does not hold also holds, and a retype that rebuilds the
+/// index of one an exclusion does. `recorded` is the state the plan changes from.
 pub(crate) fn refuse_left_out_parts(
     found: &[pbps_pg::catalog::PartOverColumn],
     changed: &[ChangedColumn],
@@ -74,18 +83,23 @@ pub(crate) fn refuse_left_out_parts(
     label: &str,
 ) -> anyhow::Result<()> {
     use pbps_pg::catalog::PartKind;
-    let dropped = |x: &pbps_pg::catalog::PartOverColumn| {
+    let changed_as = |x: &pbps_pg::catalog::PartOverColumn, hits: fn(&ChangedColumn) -> bool| {
         changed
             .iter()
-            .any(|c| c.dropped && c.table == x.asked && c.column == x.column)
+            .any(|c| hits(c) && c.table == x.asked && c.column == x.column)
     };
+    let dropped = |x: &_| changed_as(x, |c| c.dropped);
+    let rebuilt = |x: &_| changed_as(x, |c| c.rebuilt);
     let left_out: Vec<String> = found
         .iter()
         .filter(|x| {
             let held = recorded.tables.get(&x.table);
             match x.kind {
+                // A retype that keeps the bytes and the operator class leaves
+                // the exclusion's index alone, so its rows cannot refuse it.
                 PartKind::Exclusion => {
-                    !held.is_some_and(|t| t.exclude.keys().any(|name| name.raw() == x.name))
+                    (dropped(x) || rebuilt(x))
+                        && !held.is_some_and(|t| t.exclude.keys().any(|name| name.raw() == x.name))
                 }
                 // An index is rebuilt silently by a retype; only a drop takes
                 // it unseen.

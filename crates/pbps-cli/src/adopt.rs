@@ -201,10 +201,14 @@ fn leave_out_unmanaged_classes(
         let Some(held) = pulled.schema.tables.get_mut(&table) else {
             continue;
         };
-        let removed = held.indexes.remove(&name).is_some() || held.exclude.remove(&name).is_some();
-        if !removed {
+        // Named as what it is: an operator looks the object up by its kind.
+        let kind = if held.indexes.remove(&name).is_some() {
+            "index"
+        } else if held.exclude.remove(&name).is_some() {
+            "exclusion constraint"
+        } else {
             continue;
-        }
+        };
         // Its comment is held beside the definition, and would otherwise be
         // recorded for a part the record does not have.
         held.part_descriptions.indexes.remove(&name);
@@ -220,7 +224,7 @@ fn leave_out_unmanaged_classes(
             .collect();
         let packages: Vec<_> = missing.iter().map(|e| format!("`{}`", e.shown())).collect();
         pulled.warnings.push(format!(
-            "index `{index}` on `{table}` was left out: it uses an operator class or operator \
+            "{kind} `{index}` on `{table}` was left out: it uses an operator class or operator \
              that the extension {packages} provides and this project does not manage. To \
              manage it: pbps pull {arguments}",
             index = name.shown(),
@@ -1271,6 +1275,16 @@ mod tests {
         }
         assert_eq!(pulled.schema.tables[&other], build().schema.tables[&other]);
         assert_eq!(pulled.warnings.len(), 4, "{:?}", pulled.warnings);
+        // Each part is named as what it is: the exclusion constraint is no
+        // index, and the index is no exclusion constraint.
+        for name in [&docs, &more] {
+            let said = |kind: &str, part: &str| {
+                let line = format!("{kind} `{part}` on `{}` was left out", name.shown());
+                pulled.warnings.iter().any(|w| w.starts_with(&line))
+            };
+            assert!(said("exclusion constraint", "ex") && said("index", "fuzzy"));
+            assert!(!said("index", "ex") && !said("exclusion constraint", "fuzzy"));
+        }
         assert!(
             pulled
                 .warnings
