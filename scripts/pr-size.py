@@ -312,9 +312,10 @@ class Tree:
 
 
 def loads(tree, path):
-    """Every way the compiler loads the file `path`, as (owns_dir, in_tests,
+    """Every way the compiler loads the file `path`, as (owns_dir, own_test,
     where): one for a crate root, one per declaration that loads it, `where`
-    being that declaration's (parent, first line, last line)."""
+    being that declaration's (parent, first line, last line) and `own_test`
+    whether the declaration itself is a test mount."""
     if path in tree.loaded:
         return tree.loaded[path]
     # A module cycle cannot compile; inside one, no further loads are seen.
@@ -341,15 +342,15 @@ def loads(tree, path):
         }
         if not any(found.values()):
             continue  # Asked how the parent is loaded only when it can load this file.
-        for owns_dir, parent_in_tests, _ in loads(tree, parent):
+        for owns_dir, _, _ in loads(tree, parent):
             for _, via_path, in_tests, decl in found[owns_dir]:
                 owns = via_path or posixpath.basename(path) == "mod.rs"
                 where = (parent, decl.first, decl.last)
-                ways.append((owns, in_tests or parent_in_tests, where))
+                ways.append((owns, in_tests, where))
     if category(path) == "tests":
         # A test file by path is tests however it is loaded; one no
         # declaration loads (an integration test root) still loads children.
-        ways = [(owns, True, w) for owns, _, w in ways] or [(True, True, None), (False, True, None)]
+        ways = ways or [(True, True, None), (False, True, None)]
     tree.loaded[path] = ways
     return ways
 
@@ -365,10 +366,36 @@ def mounted_in_tests(tree, path):
         ways = loads(tree, path)
         tree.verdicts[path] = (
             bool(ways)
-            and all(in_tests for _, in_tests, _ in ways)
+            and all(test_way(tree, own_test, where) for _, own_test, where in ways)
             and not stray_mentions(tree, path, {w for _, _, w in ways if w})
         )
     return tree.verdicts[path]
+
+
+def test_way(tree, own_test, where):
+    """Whether one way of loading a file is a test-only one: its declaration
+    is a test mount, or its parent is tests by path or by its own full
+    verdict, the net included. A parent's loads alone are not enough: a
+    production use only the net sees would still hand "tests" down."""
+    if own_test:
+        return True
+    if where is None:
+        return False  # a crate root
+    parent = where[0]
+    return category(parent) == "tests" or mounted_in_tests(tree, parent)
+
+
+def beneath(tree, file, path, seen=frozenset()):
+    """Whether every way of loading `file` is a test mount or passes through
+    `path`: then `file` is tests whenever `path` is. This answers a mention
+    in a child without asking for the verdict of `path`, still open then."""
+    ways = loads(tree, file)
+    return bool(ways) and file not in seen and all(
+        own_test or (where is not None and (
+            where[0] == path or beneath(tree, where[0], path, seen | {file})
+        ))
+        for _, own_test, where in ways
+    )
 
 
 def stray_mentions(tree, path, spans):
@@ -413,7 +440,9 @@ def stray_mentions(tree, path, spans):
         if any(f == file and first <= number <= last for f, first, last in spans):
             continue
         if file.endswith(".rs") and (
-            number in tree.parse(file)[2] or mounted_in_tests(tree, file)
+            number in tree.parse(file)[2]
+            or beneath(tree, file, path)
+            or mounted_in_tests(tree, file)
         ):
             continue
         stray.append(f"{file}:{number}")

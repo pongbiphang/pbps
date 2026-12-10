@@ -411,6 +411,36 @@ class MountedInTests(unittest.TestCase):
         )
         self.assertEqual(verdicts, {"src/fields.rs": False})
 
+    def test_a_child_takes_its_parents_full_verdict(self):
+        # fields.rs is test-mounted, but include! builds it into production
+        # too: the net makes it production, and its child with it.
+        files = {
+            "src/lib.rs": (
+                "pub mod real;\n"
+                '#[cfg(test)]\n#[path = "fields.rs"]\nmod fields;\n'
+            ),
+            "src/real.rs": 'include!("fields.rs");\n',
+            "src/fields.rs": '#[path = "more.rs"]\npub mod more;\n',
+            "src/more.rs": "pub const M: u8 = 1;\n",
+        }
+        paths = ("src/fields.rs", "src/more.rs")
+        self.assertEqual(self.verdicts(files, *paths), dict.fromkeys(paths, False))
+        files["src/real.rs"] = "pub fn r() {}\n"
+        self.assertEqual(self.verdicts(files, *paths), dict.fromkeys(paths, True))
+
+    def test_a_test_mount_in_a_production_parent_stays_tests(self):
+        verdicts = self.verdicts(
+            {
+                "src/lib.rs": "pub mod parent;\n",
+                "src/parent.rs": "#[cfg(test)]\nmod kid;\n",
+                "src/parent/kid.rs": "fn k() {}\n",
+            },
+            "src/parent.rs", "src/parent/kid.rs",
+        )
+        self.assertEqual(
+            verdicts, {"src/parent.rs": False, "src/parent/kid.rs": True}
+        )
+
     def test_a_package_build_script_is_a_root(self):
         files = {
             "Cargo.toml": '[package]\nname = "t"\nbuild = "tools/setup.rs"\n',
