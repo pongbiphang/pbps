@@ -107,8 +107,12 @@ the existing settlements or change their order (DEC-1959.5, DEC-1959.6).
    This is not a new rank or preference rule. Expansions and connected
    continuations retain their existing individual settlements and refusal
    points, without a constraint union. Only order applies their proposals.
-   No constraint exists to reproduce an earlier build's order: two steps
-   that nothing orders keep their base order through Sink alone (DEC-3406.6).
+   No constraint exists to reproduce an earlier build's order (DEC-3406.6).
+   Sink is not a substitute for an edge. Of the steps that are ready it emits
+   the one earliest in the base order: two steps that wait for nothing keep
+   their base order, and a step that waits can end after a later step that
+   nothing orders it against. A pass that needs two steps in an order states
+   the edge.
 5. **Lowering.** Each route ends at `order::finish` before it can produce
    `OrderedPlan<D>` for its original engine. Lowering consumes certified input and returns an
    immutable `LoweredPlan` branded by the concrete emitter. Each operation's

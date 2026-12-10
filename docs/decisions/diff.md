@@ -7247,7 +7247,7 @@ and single-role plans, and varied role uids pin the same output. The live
 `roles_holding_each_other_are_dropped_parent_first_through_a_connected_plan`
 also compares the connected artifact with the old order before applying it.
 
-*Superseded by [DEC-3406.6](#dec-3406-6) (#3406): the frozen pre-S7 depth walk and sort is deleted, and so are the depth-layer barrier and the same-depth peer chain. Only the holder edges order role drops; Sink keeps every other pair in the differ's order, so a member follows its own holder rather than a whole layer. The role and connected-schedule pins assert their own orders, and the live flow test no longer compares its artifact with the old order.*
+*Superseded by [DEC-3406.6](#dec-3406-6) (#3406): the frozen pre-S7 depth walk and sort is deleted, and so are the depth-layer barrier and the same-depth peer chain. Only the holder edges order role drops: a member sinks to after its own holder rather than after a whole layer, and drops that wait for nothing keep the differ's order. The role and connected-schedule pins assert their own orders, and the live flow test no longer compares its artifact with the old order.*
 
 
 <a id="dec-2192-1"></a>
@@ -11800,9 +11800,13 @@ state the order they expect. The engine checks named `success_oracle`,
 and stay.
 
 **The byte-identity chains go too.** Three production chains existed only to
-reproduce an old order. Without them, two steps that nothing orders keep
-their base order through `Schedule`'s Sink tie-break, and the order each pass
-must keep is still an edge:
+reproduce an old order. Without them only an edge orders two steps.
+`Schedule`'s Sink tie-break emits, of the steps that are ready, the one
+earliest in the base order: steps that wait for nothing keep their base
+order, and a step that waits sinks to right after what it waits for, so it
+can end after a later step that nothing orders it against (in the role test
+below, `leaf` ends after `unrelated`). Sink is therefore not a substitute for
+an edge, and the order each pass must keep is still one:
 
 - Role drops: the depth-layer barrier and the same-depth peer chain of
   DEC-1959.1. A holder still precedes each member it holds (DECISIONS 127);

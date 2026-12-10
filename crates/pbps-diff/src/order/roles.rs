@@ -54,8 +54,9 @@ fn constraints(drops: &ChangeSet) -> Schedule {
         by_name.insert(name, i);
     }
     // Only a holder orders a drop: it removes its member before the member
-    // is dropped (DECISIONS 127). Sink keeps every other pair in the
-    // differ's order, so a member follows its own holder, not a whole layer.
+    // is dropped (DECISIONS 127). A member sinks to after its own holder,
+    // not after a whole layer, and a later drop that waits for nothing can
+    // pass it: no other order between two drops is needed, and none is kept.
     for (i, p) in drops.changes.iter().enumerate() {
         let Change::Role(RoleChange::DropRole { members, .. }) = &p.change else {
             unreachable!("the projection contains only role drops");
