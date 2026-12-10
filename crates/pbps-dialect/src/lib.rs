@@ -267,17 +267,6 @@ pub struct ImplicitRelation {
     pub yields_to_constraints: bool,
 }
 
-/// One copy the engine builds on a partition of its parent's index, key or
-/// exclusion constraint (DEC-3108.1): what it copies, and the names it builds
-/// the copy's name from, the key columns and then the `INCLUDE` columns.
-/// `None` is an expression key, whose name the engine derives from the
-/// expression's text and which is not predicted.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PartitionCopy<'a> {
-    pub part: pbps_model::IndexPart,
-    pub attributes: Vec<Option<&'a pbps_model::ColumnName>>,
-}
-
 /// A type-definition boundary supplied by the emitter, never inferred from SQL.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeclaredTypeStatement {
@@ -3446,18 +3435,12 @@ pub trait Dialect {
         true
     }
 
-    /// Whether this engine may give `name` to one of `copies`, which it builds
-    /// on the partition `leaf` under names it generates itself (DEC-3108.1).
-    /// "May": a name another of them, or another relation, holds sends the
-    /// engine to a numbered retry, and which copy gets which is not predicted.
-    /// The default, never, is right for an engine that copies nothing onto a
-    /// partition.
-    fn partition_copy_may_take(
-        &self,
-        _leaf: &TableName,
-        _copies: &[PartitionCopy<'_>],
-        _name: &str,
-    ) -> bool {
+    /// Whether `name` has the form of a name this engine generates for its copy,
+    /// on the partition `leaf`, of a parent's index, key or exclusion constraint
+    /// (DEC-3108.1). A form, not a prediction: which copy takes which name
+    /// depends on every name the schema holds when it is built. The default,
+    /// none, is right for an engine that copies nothing onto a partition.
+    fn names_partition_copies_like(&self, _leaf: &TableName, _name: &str) -> bool {
         false
     }
 

@@ -580,11 +580,13 @@ depends_on:
   stands, and is refused by name where the engine would take it (DEC-1671.1).
   An own index of a partition the plan creates, or an own exclusion the plan
   adds, that a parent's new one might take is built after the parent's, so the
-  engine keeps it apart (DEC-3108.1). Of a partition the plan creates, such an
-  own index a foreign key references, which the key would bind to the parent's
-  copy instead, and an own index or exclusion built after the parent's copies
-  under a name the engine may give one of them, are refused by name
-  (DEC-3108.1). Its
+  engine keeps it apart (DEC-3108.1). An own index, key or exclusion the plan
+  builds after the parent's copies on the partition (on one it creates, or on
+  a standing one where it adds the parent an index, key or exclusion) is
+  refused by name under a name of the form the engine gives a copy, which a
+  copy may take first; and an own unique one a foreign key references, where
+  the plan adds the parent a unique index, key or primary key over its columns
+  that the key would bind to instead (DEC-3108.1). Its
   primary key, unique constraints, checks
   and foreign keys are added and dropped the same way, and a foreign key may
   reference it; a key without a partition-key column, and a check under a

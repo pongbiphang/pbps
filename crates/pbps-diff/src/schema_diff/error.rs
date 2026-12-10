@@ -50,11 +50,12 @@ pub enum DiffError {
         name: pbps_model::ObjectLocalName,
         reason: String,
     },
-    /// An own index or exclusion of a partition the plan creates, built after
-    /// its parent's copies on it, where that cannot stand (DEC-3108.1).
+    /// A partition's own index, key or exclusion constraint the plan builds
+    /// after the engine's copies on it of its parent's, where that cannot stand
+    /// (DEC-3108.1).
     #[error(
-        "{what} `{}` on {}, of a partition this plan creates, is built after the copies of \
-         its parent's indexes: {reason} (DEC-3108.1)",
+        "{what} `{}` on `{}` is built after the partition's copies of its parent's indexes, \
+         keys and exclusion constraints: {reason} (DEC-3108.1)",
         .name.shown(),
         .table.shown()
     )]

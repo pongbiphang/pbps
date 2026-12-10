@@ -1950,6 +1950,13 @@ fn plan_refused(
     d.commit();
     let out = d.run(&["plan", "--db", connection]);
     assert_ne!(code(&out), 0, "{}", said(&out));
+    // The refused declarations are not kept: a later case that declares something else in their
+    // place would read what they named as dropped without intent.
+    let _ = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&d.dir)
+        .args(["reset", "-q", "--hard", "HEAD~1"])
+        .output();
     said(&out)
 }
 
@@ -1961,12 +1968,13 @@ fn tables_named(connection: &str, name: &str) -> i64 {
     )
 }
 
-/// A partition the plan creates with an own unique index its parent's new one might take, which
-/// a foreign key references (#3108 review, DEC-3108.1). The own is built after the parent's copy,
-/// and measured on 16.15 and 18.6 the key then binds to the copy, the older index, so the plan
-/// is refused by name before any statement runs. Negative: a key on an own the parent's could
-/// not take (`(v, k)`, built with the partition) plans, applies, binds to that own and re-plans
-/// empty.
+/// A partition's own unique index built after its parent's new unique copy, which a foreign key
+/// references (#3108 review, DEC-3108.1). Measured on 16.15 and 18.6 the key binds to the
+/// older of the two, the copy, in this plan or a later one, so the plan is refused by name
+/// before any statement runs, naming the parent's copy. Negatives: a key on an own the creation
+/// holds (`(v, k)`, built ahead of the parent's new index) plans, applies and binds to that
+/// own; once the parent's index stands, an own over its columns on a new partition is not
+/// refused by this rule (its copy was older before DEC-3108.1 too).
 #[test]
 #[ignore = "needs PostgreSQL 18 and 16; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
 fn a_key_on_a_created_partitions_own_index_the_parents_new_one_might_take_is_refused() {
@@ -1978,7 +1986,7 @@ fn a_key_on_a_created_partitions_own_index_the_parents_new_one_might_take_is_ref
         let d = adopt("twin-key", connection);
         let path = d.dir.join("schema/app.ev.yml");
         let held = std::fs::read_to_string(&path).unwrap();
-        let declare = |own: &str| {
+        let declare = |partitions: &str| {
             let declared = held
                 .replacen(
                     "\npartitions:\n",
@@ -1987,13 +1995,16 @@ fn a_key_on_a_created_partitions_own_index_the_parents_new_one_might_take_is_ref
                 )
                 .replacen(
                     "  ev_rest: default",
-                    &format!(
-                        "  ev_2:\n    from: [\"10\"]\n    to: [\"20\"]\n    indexes:\n      \
-                         {own}\n  ev_rest: default"
-                    ),
+                    &format!("{partitions}  ev_rest: default"),
                     1,
                 );
             std::fs::write(&path, declared).unwrap();
+        };
+        let ev_2 = |own: &str| {
+            format!(
+                "  ev_2:\n    from: [\"10\"]\n    to: [\"20\"]\n    indexes:\n      \
+                 {own}\n"
+            )
         };
         std::fs::write(
             d.dir.join("schema/app.r.yml"),
@@ -2004,20 +2015,22 @@ fn a_key_on_a_created_partitions_own_index_the_parents_new_one_might_take_is_ref
         let said = plan_refused(
             &d,
             connection,
-            declare,
+            |own| declare(&ev_2(own)),
             "ev_2_vk: {columns: [v, k], unique: true}",
             "ev_2_kv: {columns: [k, v], unique: true}",
         );
         assert!(
-            said.contains("index `ev_2_kv` on app.ev_2")
-                && said.contains("the foreign key `r_fk` of app.r references it"),
+            said.contains("index `ev_2_kv` on `app.ev_2` is built after")
+                && said.contains("the foreign key `r_fk` of `app.r` references its columns")
+                && said.contains("copy of the parent's index `ev_kv`, which this plan adds"),
             "{said}"
         );
+        assert!(!said.contains("later plan"), "{said}");
         assert_eq!(tables_named(connection, "ev_2"), 0, "nothing ran");
 
         // Negative: the parent's could not take `(v, k)`.
-        declare("ev_2_vk: {columns: [v, k], unique: true}");
-        d.commit();
+        // The valid declarations stand committed again (`plan_refused`).
+        declare(&ev_2("ev_2_vk: {columns: [v, k], unique: true}"));
         let (plan, _) = plan_sql(&d, connection);
         succeeds(approved_apply(&d, connection, &plan, BOTH));
         assert_eq!(
@@ -2030,15 +2043,99 @@ fn a_key_on_a_created_partitions_own_index_the_parents_new_one_might_take_is_ref
             "the key is bound to the partition's own"
         );
         settled(&d, connection);
+
+        // Negative: the parent's index stands, and this rule does not ask.
+        declare(&format!(
+            "{}  ev_3:\n    from: [\"20\"]\n    to: [\"30\"]\n    indexes:\n      \
+             ev_3_kv: {{columns: [k, v], unique: true}}\n",
+            ev_2("ev_2_vk: {columns: [v, k], unique: true}")
+        ));
+        std::fs::write(
+            d.dir.join("schema/app.r.yml"),
+            "table: app.r\ncolumns:\n  k: {type: integer}\n  v: {type: integer}\n\
+             foreign_keys:\n  r_fk: {columns: [k, v], references: \"app.ev_2(k, v)\"}\n  \
+             r3_fk: {columns: [k, v], references: \"app.ev_3(k, v)\"}\n",
+        )
+        .unwrap();
+        d.commit();
+        let _ = plan_sql(&d, connection);
     });
 }
 
-/// An own index of a partition the plan creates that its parent's might take, under the name the
-/// engine gives the parent's copy on it (#3108 review, DEC-3108.1): the copy is built first and
-/// takes `ev_2_v_idx`, so the own's `CREATE` would fail ("relation already exists", measured on
-/// 16.15 and 18.6). Refused by name before any statement runs; on 18 an own exclusion under its
-/// copy's `ev_2_k_v_excl` too. Negative: the own under another name plans, applies and re-plans
-/// empty.
+/// The parent's new primary key, whose copy is older than an own unique index the plan adds
+/// to a standing partition (DEC-3108.1): a key that references the own's columns would bind to
+/// the copy, so the plan is refused by name before any statement runs, naming the primary key.
+/// A key on a copy is not read back, so the remedy the refusal gives is to leave out the
+/// parent's primary key (or the key): that plans, applies, binds the key to the own and
+/// re-plans empty.
+#[test]
+#[ignore = "needs PostgreSQL 18 and 16; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
+fn a_key_on_an_own_index_built_after_its_parents_new_primary_key_is_refused_and_its_remedy_holds() {
+    let _ = server();
+    servers(|url, _| {
+        let own = OwnDatabase::new(url, "twin-pkey");
+        let connection = own.connection();
+        on_server(connection, TREE);
+        let d = adopt("twin-pkey", connection);
+        let path = d.dir.join("schema/app.ev.yml");
+        let held = std::fs::read_to_string(&path).unwrap();
+        let standing = "  ev_1: {from: [\"0\"], to: [\"10\"]}\n";
+        assert!(held.contains(standing), "{held}");
+        let declare_with = |key: &str, own: &str| {
+            let declared = held
+                .replacen("\npartitions:\n", &format!("\n{key}\npartitions:\n"), 1)
+                .replacen(
+                    standing,
+                    &format!("  ev_1:\n    from: [\"0\"]\n    to: [\"10\"]\n{own}"),
+                    1,
+                );
+            std::fs::write(&path, declared).unwrap();
+        };
+        let declare = |own: &str| declare_with("primary_key: [k, v]\n", own);
+        let own_index = "    indexes:\n      ev_1_kv: {columns: [k, v], unique: true}\n";
+        std::fs::write(
+            d.dir.join("schema/app.r.yml"),
+            "table: app.r\ncolumns:\n  k: {type: integer}\n  v: {type: integer}\n\
+             foreign_keys:\n  r_fk: {columns: [k, v], references: \"app.ev_1(k, v)\"}\n",
+        )
+        .unwrap();
+        let said = plan_refused(&d, connection, declare, "", own_index);
+        assert!(
+            said.contains("index `ev_1_kv` on `app.ev_1` is built after")
+                && said.contains("the foreign key `r_fk` of `app.r` references its columns")
+                && said.contains("copy of the parent's primary key, which this plan adds")
+                && said.contains("Leave out the parent's primary key or the foreign key"),
+            "{said}"
+        );
+        assert_eq!(tables_named(connection, "r"), 0, "nothing ran");
+
+        // The remedy: the parent's primary key left out, and the key binds to the own.
+        declare_with("", own_index);
+        d.commit();
+        let (plan, _) = plan_sql(&d, connection);
+        succeeds(approved_apply(&d, connection, &plan, BOTH));
+        assert_eq!(
+            scalar(
+                connection,
+                "SELECT count(*) FROM pg_constraint WHERE conname = 'r_fk' \
+                 AND conindid = 'app.ev_1_kv'::regclass"
+            ),
+            1,
+            "the key is bound to the partition's own"
+        );
+        settled(&d, connection);
+    });
+}
+
+/// An own index, key or exclusion that the plan builds after its parent's copies on the
+/// partition, under a name of the form the engine gives a copy (#3108 review, DEC-3108.1): a
+/// copy built first may take it, and the own's `CREATE` then fails ("relation already exists",
+/// measured on 16.15 and 18.6). Refused by name before any statement runs: an own split out of
+/// a created partition under its parent's new index, `ev_2_v_idx`; a standing own the parent's
+/// new index is rebuilt around (DEC-1671.1), `ev_1_note_idx`; an own a created partition holds
+/// under its parent's standing index, `ev_3_v_idx` over another column; and on 18 an own
+/// exclusion, of a created partition or added to a standing one, under `_k_v_excl`. Negative:
+/// the own under another name plans, applies and re-plans empty.
 #[test]
 #[ignore = "needs PostgreSQL 18 and 16; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
 fn a_created_partitions_own_under_its_parents_copys_name_is_refused_before_anything_runs() {
@@ -2047,9 +2144,12 @@ fn a_created_partitions_own_under_its_parents_copys_name_is_refused_before_anyth
         let own = OwnDatabase::new(url, "twin-name");
         let connection = own.connection();
         on_server(connection, TREE);
+        // A standing own under the engine's own name for it.
+        on_server(connection, "CREATE INDEX ON app.ev_1 (note)");
         let d = adopt("twin-name", connection);
         let path = d.dir.join("schema/app.ev.yml");
         let held = std::fs::read_to_string(&path).unwrap();
+        assert!(held.contains("ev_1_note_idx"), "{held}");
         let declare = |partition: &str| {
             let declared = held
                 .replacen(
@@ -2071,6 +2171,14 @@ fn a_created_partitions_own_under_its_parents_copys_name_is_refused_before_anyth
                  {name}: {{columns: [v]}}\n"
             )
         };
+        let refused = |said: &str, what: &str, own: &str, leaf: &str| {
+            assert!(
+                said.contains(&format!("{what} `{own}` on `app.{leaf}` is built after"))
+                    && said.contains("a copy may take this name first")
+                    && said.contains(&format!("rename the {what}")),
+                "{said}"
+            );
+        };
         let said = plan_refused(
             &d,
             connection,
@@ -2080,46 +2188,114 @@ fn a_created_partitions_own_under_its_parents_copys_name_is_refused_before_anyth
             "ev_2_v_own",
             "ev_2_v_idx",
         );
-        assert!(
-            said.contains("index `ev_2_v_idx` on app.ev_2")
-                && said.contains("may give that name to the copy of its parent's"),
-            "{said}"
-        );
+        refused(&said, "index", "ev_2_v_idx", "ev_2");
         assert_eq!(tables_named(connection, "ev_2"), 0, "nothing ran");
 
         // Negative: another name.
+        // The valid declarations stand committed again (`plan_refused`).
         let applied = declare(&index("ev_2_v_own"));
-        d.commit();
         let (plan, _) = plan_sql(&d, connection);
         succeeds(approved_apply(&d, connection, &plan, BOTH));
         settled(&d, connection);
-        if !current {
-            return;
-        }
-        // An own exclusion under its copy's name, on 18.
-        let exclusion = |name: &str| {
+
+        // A standing own rebuilt around the parent's new index on its column.
+        let rebuilt = |parents: &str| {
             std::fs::write(
                 &path,
-                format!(
-                    "{}{SLOT}",
-                    applied.replacen(
-                        "  ev_rest: default",
-                        &format!(
-                            "  ev_3:\n    from: [\"20\"]\n    to: [\"30\"]\n{}  ev_rest: default",
-                            own_twin(name)
-                        ),
-                        1,
-                    )
+                applied.replacen(
+                    "  ev_v: {columns: [v]}\n",
+                    &format!("  ev_v: {{columns: [v]}}\n{parents}"),
+                    1,
                 ),
             )
             .unwrap();
         };
-        let said = plan_refused(&d, connection, exclusion, "ev_3_twin", "ev_3_k_v_excl");
-        assert!(
-            said.contains("exclusion constraint `ev_3_k_v_excl` on app.ev_3")
-                && said.contains("may give that name to the copy of its parent's"),
-            "{said}"
+        let said = plan_refused(
+            &d,
+            connection,
+            rebuilt,
+            "",
+            "  ev_note: {columns: [note]}\n",
         );
+        refused(&said, "index", "ev_1_note_idx", "ev_1");
+        assert_eq!(
+            scalar(
+                connection,
+                "SELECT count(*) FROM pg_class WHERE relname = 'ev_note'"
+            ),
+            0,
+            "nothing ran"
+        );
+
+        // A created partition `ev_3`, which every case below declares once one has: an own
+        // it holds under the name of the copy of the parent's standing index, and on 18 an own
+        // exclusion under its copy's name.
+        let ev_3 = |index: &str, exclusion: &str| {
+            format!(
+                "  ev_3:\n    from: [\"20\"]\n    to: [\"30\"]\n    indexes:\n      \
+                 {index}: {{columns: [note]}}\n{}",
+                if exclusion.is_empty() {
+                    String::new()
+                } else {
+                    own_twin(exclusion)
+                }
+            )
+        };
+        let created = |index: &str| {
+            std::fs::write(
+                &path,
+                applied.replacen(
+                    "  ev_rest: default",
+                    &format!("{}  ev_rest: default", ev_3(index, "")),
+                    1,
+                ),
+            )
+            .unwrap();
+        };
+        let said = plan_refused(&d, connection, created, "ev_3_note_own", "ev_3_v_idx");
+        refused(&said, "index", "ev_3_v_idx", "ev_3");
         assert_eq!(tables_named(connection, "ev_3"), 0, "nothing ran");
+        if !current {
+            return;
+        }
+        // On 18: an own exclusion of the created partition, and one added to a standing one.
+        let both = |created: &str, standing: &str| {
+            let mut text = applied.replacen(
+                "  ev_rest: default",
+                &format!("{}  ev_rest: default", ev_3("ev_3_note_own", created)),
+                1,
+            );
+            if !standing.is_empty() {
+                text = text.replacen(
+                    "\n  ev_2:\n",
+                    &format!("\n{}  ev_2:\n", own_twin(standing)),
+                    1,
+                );
+            }
+            std::fs::write(&path, format!("{text}{SLOT}")).unwrap();
+        };
+        let said = plan_refused(
+            &d,
+            connection,
+            |name| both(name, ""),
+            "ev_3_twin",
+            "ev_3_k_v_excl",
+        );
+        refused(&said, "exclusion constraint", "ev_3_k_v_excl", "ev_3");
+        assert_eq!(tables_named(connection, "ev_3"), 0, "nothing ran");
+        assert!(applied.contains("\n  ev_2:\n"), "{applied}");
+        let said = plan_refused(
+            &d,
+            connection,
+            |name| both("ev_3_twin", name),
+            "ev_1_twin",
+            "ev_1_k_v_excl",
+        );
+        refused(&said, "exclusion constraint", "ev_1_k_v_excl", "ev_1");
+        assert_eq!(
+            parent_constraints(connection, "one_per_slot"),
+            0,
+            "nothing ran"
+        );
     });
 }

@@ -11537,30 +11537,50 @@ DEC-1689.1, DEC-2448.6). The foreign-key twin stays refused at load (#1632):
 nothing rebuilds a key around an attach or a parent's new key, and this entry
 does not change that rule.
 
-**What building the own after the copy costs** (draft review round 1, measured
-on 16.15 and 18.6 with raw statements: the partition, the parent's index, then
-the own, then the other object). Each is refused by name before any statement,
-as `DiffError::OwnBuiltAfterCopies`, for an own index the split builds apart and
-for every own exclusion of a created partition:
-- **A foreign key binds to the copy.** After `CREATE UNIQUE INDEX ev_kv ON ev
-  (k, v)` and `CREATE UNIQUE INDEX ev_2_kv ON ev_2 (k, v)`, a key referencing
-  `ev_2 (k, v)` has `conindid` = the copy `ev_2_k_v_idx`, the older index. A
-  later drop of the parent's index then needs the key gone. So an own the split
-  builds apart that a foreign key references (`referencing_key`, the test the
-  standing case of DEC-1671.1 uses) is refused, naming the key. An own the
-  creation holds, which no index of the parent's might take, is not.
-- **The copy takes the engine's name.** The copy is named `<leaf>_<names>_<label>`
-  (`makeObjectName`): the key columns and then the `INCLUDE` columns, a name met
-  again numbered (`ev_2_v_v1_idx`), an expression named from its text (`expr`,
-  `lower`, the column of a cast), the label `idx`, `excl`, `key` or `pkey`, and
-  a taken name retried with a number on the label (`ev_2_v_idx1`). An own built
-  after it under that name fails, `relation "ev_2_v_idx" already exists`. The
-  dialect answers whether one of the parent's copies may take a name
-  (`Dialect::partition_copy_may_take`): PostgreSQL computes it with the helper
-  the rebuild recipe names its clones with (`partition_index`), as many numbered
-  retries as copies could want the same first choice, and an expression key
-  taken to want any name of the leaf and the label. An own under such a name is
-  refused, with the remedy of renaming it.
+**What building the own after the copy costs** (draft review rounds 1 and 2,
+measured on 16.15 and 18.6 with raw statements). The copies come first on a
+partition the plan creates, whose `CREATE` builds one of each of its parent's
+indexes, keys and exclusions before any own (an own key inline in the `CREATE`
+included), and on a standing partition where the plan adds one to the parent: an
+own the plan builds there, the own rebuilt around it (DEC-1671.1) among them,
+follows the parent's. Two rules ask every own so built, and refuse it by name
+before any statement as `DiffError::OwnBuiltAfterCopies`:
+- **The copy-name rule.** A copy takes the name the engine generates,
+  `<leaf>_<names>_<label>` (`makeObjectName`), the label `idx`, `key`, `pkey`
+  or `excl` with a number when the name is taken (`ev_2_v_idx1`). An own built
+  after it under that name fails, `relation "ev_2_v_idx" already exists`. Which
+  name a copy takes depends on every name the schema holds when it is built
+  (`ChooseRelationName` retries on a name any relation holds), so none is
+  predicted: an own under a name of the copies' form is refused, with the remedy
+  of renaming it (`Dialect::names_partition_copies_like`). On PostgreSQL the
+  form is the leaf's name, `_`, anything, `_` and the label with an optional
+  number. The leaf's name is cut to share the room the label leaves with the
+  columns' names and keeps no less than half of it, at a character boundary:
+  measured, a 55-byte leaf keeps 29 bytes before `_idx` and `_idx1`, a 62-byte
+  leaf of two-byte characters 28, a 63-byte leaf 58 before `_pkey`. Round 1
+  predicted the names of the parent's copies and missed a retry on a name
+  another relation holds; the form needs no such list. The cost is that an own
+  under a name of the form no copy would take is refused too.
+- **The foreign-key rule.** A key binds to the older of two unique indexes over
+  its columns. Measured: the parent's new unique index `ev_kv (k, v)`, then the
+  own `ev_2_kv`: a key referencing `ev_2 (k, v)` binds to the copy
+  `ev_2_k_v_idx`, whether added in the same plan or a later one; so do copies
+  of a new primary key (`ev_2_pkey`) and unique constraint (`ev_2_v_k_key`, its
+  columns in another order). A partial or expression unique copy is never bound,
+  and the key binds to the own. So an own unique index, key or primary key built
+  after the copy of a unique index (with no predicate and column keys only), key
+  or primary key **this plan adds** to the parent over the same columns, that a
+  key references (`referencing_columns`), is refused, naming the key and the
+  parent's object. A key on a copy is not read back: the apply that adds it
+  fails on its read-back, "enforced against a uniqueness on the referenced table
+  that this pull left out" (measured through `pbps`). So the remedy is to leave
+  out the parent's object, and the key binds to the own (applied by the live
+  test), or the key; leaving the own out, or adding the key in a later plan,
+  binds it to the copy all the same. A parent's that stands already is not
+  asked: its copy was older than any own a plan could build there before this
+  entry too, and this entry does not change that binding.
+  An own a created partition's `CREATE` holds is older than what the plan adds
+  to a standing parent, and is asked only where the plan creates the parent too.
 
 The parent alone is asked. A grandparent's index reaches a leaf through the
 sub-partitioned parent's copy and takes the leaf's own as a parent's does
@@ -11574,11 +11594,13 @@ Pinned by `a_partitioned_parents_indexes_change_and_a_partitions_own_is_not_take
 `a_parents_new_exclusion_comes_before_an_own_the_plan_adds_and_rebuilds_a_standing_one`
 (formerly `a_parents_new_exclusion_rebuilds_a_standing_own_and_refuses_one_the_plan_adds`),
 `a_partitions_own_exclusion_equal_to_its_parents_is_accepted_and_a_foreign_key_twin_is_not`,
-`a_created_partitions_split_out_own_unique_index_a_key_references_is_refused`,
-`a_copys_name_is_the_one_the_engine_generates_and_no_other`,
+`an_own_unique_index_built_after_its_parents_new_unique_copy_that_a_key_references_is_refused`,
+`an_own_built_after_its_parents_copies_under_a_copys_name_is_refused`,
+`a_copys_name_has_the_form_and_no_other_name_has`,
 and on 16 and 18 by `support/exclude2448_partitions.rs`:
 `a_created_partitions_own_index_the_parents_new_one_might_take_is_built_after_it`,
 `a_key_on_a_created_partitions_own_index_the_parents_new_one_might_take_is_refused`,
+`a_key_on_an_own_index_built_after_its_parents_new_primary_key_is_refused_and_its_remedy_holds`,
 `a_created_partitions_own_under_its_parents_copys_name_is_refused_before_anything_runs`,
 `a_partitions_own_exclusion_equal_to_its_parents_plans_applies_and_reads_back_on_18`,
 `a_declared_twin_exclusion_is_kept_through_a_parents_add_an_attach_and_a_rebuild_on_18`

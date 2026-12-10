@@ -1399,6 +1399,13 @@ impl Dialect for Postgres {
     fn manages_row_security(&self) -> bool {
         true
     }
+    /// A copy's name as PostgreSQL forms it, for a short leaf (DEC-3108.1).
+    fn names_partition_copies_like(&self, leaf: &TableName, name: &str) -> bool {
+        name.starts_with(&format!("{}_", leaf.name))
+            && ["_idx", "_key", "_pkey", "_excl"]
+                .iter()
+                .any(|label| name.ends_with(label))
+    }
     /// PostgreSQL reads a name inside a string literal too (`'app.docs'::regconfig`).
     fn generation_may_call(&self, text: &str, name: &str) -> bool {
         self.may_name(text, name)
@@ -5843,54 +5850,39 @@ fn persistence_switches_follow_the_foreign_keys() {
     );
 }
 
-/// A created partition's own unique index that its parent's new one might take is built
-/// apart, after it (DEC-3108.1), so a foreign key added afterwards would bind to the
-/// parent's copy, the older index: one a foreign key references is refused by name,
-/// naming the key. Negative: a key on an own the parent's could not take, which the
-/// creation holds, is planned.
-#[test]
-fn a_created_partitions_split_out_own_unique_index_a_key_references_is_refused() {
+/// `app.ev`, partitioned by `k` over `k`, `s` and `note`, with the partitions named, and
+/// `app.r`, whose key `r_fk` references `app.ev_2 (k, s)` where `key` says (DEC-3108.1).
+fn copies_tree(leaves: &[&str], key: bool) -> Schema {
     use pbps_model::{BoundDatum, PartitionBound, PartitionBy, PartitionOf};
-    let index = |columns: &[&str]| Index {
-        columns: columns
-            .iter()
-            .map(|c| pbps_model::IndexColumn::column(*c))
-            .collect(),
-        include: Vec::new(),
-        unique: true,
-        filter: None,
-        method: Default::default(),
-        storage_parameters: Default::default(),
-        filegroup: None,
-    };
-    let tree = |declared: Option<&[&str]>| {
-        let mut ev = table(&[
-            ("k", Column::new(ty("int")).not_null()),
-            ("s", Column::new(ty("int")).not_null()),
-        ]);
-        ev.partition_by = Some(PartitionBy {
-            external: false,
-            columns: vec!["k".into()],
-            strategy: Default::default(),
-        });
-        let Some(own) = declared else {
-            return schema_of("app.ev", ev);
-        };
-        ev.indexes.insert("ev_ks".into(), index(&["k", "s"]));
-        let mut s = schema_of("app.ev", ev);
-        let mut ev_2 = Table {
-            partition_of: Some(PartitionOf {
-                parent: "app.ev".parse().unwrap(),
-                bound: PartitionBound::Range {
-                    from: vec![BoundDatum::Value("0".into())],
-                    to: vec![BoundDatum::Value("10".into())],
-                },
-                columns: Default::default(),
-            }),
-            ..Default::default()
-        };
-        ev_2.indexes.insert("ev_2_own".into(), index(own));
-        s.tables.insert("app.ev_2".parse().unwrap(), ev_2);
+    let mut ev = table(&[
+        ("k", Column::new(ty("int")).not_null()),
+        ("s", Column::new(ty("int")).not_null()),
+        ("note", Column::new(ty("text"))),
+    ]);
+    ev.partition_by = Some(PartitionBy {
+        external: false,
+        columns: vec!["k".into()],
+        strategy: Default::default(),
+    });
+    let mut s = schema_of("app.ev", ev);
+    for (n, leaf) in leaves.iter().enumerate() {
+        let bound = |at: usize| vec![BoundDatum::Value((at * 10).to_string())];
+        s.tables.insert(
+            format!("app.{leaf}").parse().unwrap(),
+            Table {
+                partition_of: Some(PartitionOf {
+                    parent: "app.ev".parse().unwrap(),
+                    bound: PartitionBound::Range {
+                        from: bound(n),
+                        to: bound(n + 1),
+                    },
+                    columns: Default::default(),
+                }),
+                ..Default::default()
+            },
+        );
+    }
+    if key {
         let mut r = table(&[("k", Column::new(ty("int"))), ("s", Column::new(ty("int")))]);
         r.foreign_keys.insert(
             "r_fk".into(),
@@ -5903,48 +5895,260 @@ fn a_created_partitions_split_out_own_unique_index_a_key_references_is_refused()
             },
         );
         s.tables.insert("app.r".parse().unwrap(), r);
-        s
-    };
-    let planned = |declared: &Schema| {
-        let base = tree(None);
-        let base_ids = crate::resolve(&base, &IdsFile::default(), &[], &ctx())
-            .unwrap()
-            .ids;
-        let ids = crate::resolve(declared, &base_ids, &[], &ctx())
-            .unwrap()
-            .ids;
-        diff(
-            Side {
-                schema: &base,
-                ids: &base_ids,
-            },
-            Side {
-                schema: declared,
-                ids: &ids,
-            },
-            &MinimalDialect,
-            &Hints::default(),
-        )
-        .map_err(|e| e.iter().map(ToString::to_string).collect::<Vec<_>>())
-    };
-    let errors = planned(&tree(Some(&["k", "s"]))).expect_err("refused");
-    assert!(
-        errors
+    }
+    s
+}
+
+fn copies_index(columns: &[&str], unique: bool) -> Index {
+    Index {
+        columns: columns
             .iter()
-            .any(|e| e.contains("index `ev_2_own` on app.ev_2")
-                && e.contains("the foreign key `r_fk` of app.r references it")),
-        "{errors:?}"
-    );
-    // Negative: the parent's could not take `(s, k)`, which is built with the partition.
-    let cs = planned(&tree(Some(&["s", "k"]))).expect("planned");
+            .map(|c| pbps_model::IndexColumn::column(*c))
+            .collect(),
+        include: Vec::new(),
+        unique,
+        filter: None,
+        method: Default::default(),
+        storage_parameters: Default::default(),
+        filegroup: None,
+    }
+}
+
+fn copies_table<'a>(s: &'a mut Schema, name: &str) -> &'a mut Table {
+    s.tables
+        .get_mut(&format!("app.{name}").parse::<TableName>().unwrap())
+        .unwrap()
+}
+
+/// The plan from `base` to `declared` under the test `Postgres`, or its refusals as said.
+fn copies_planned(base: &Schema, declared: &Schema) -> Result<ChangeSet, Vec<String>> {
+    let base_ids = crate::resolve(base, &IdsFile::default(), &[], &ctx())
+        .unwrap()
+        .ids;
+    let ids = crate::resolve(declared, &base_ids, &[], &ctx())
+        .unwrap()
+        .ids;
+    diff(
+        Side {
+            schema: base,
+            ids: &base_ids,
+        },
+        Side {
+            schema: declared,
+            ids: &ids,
+        },
+        &Postgres,
+        &Hints::default(),
+    )
+    .map(|plan| plan.changes().clone())
+    .map_err(|e| e.iter().map(ToString::to_string).collect())
+}
+
+/// Whether the plan is refused naming the key `r_fk` on `own`'s account.
+fn refused_for_key(planned: &Result<ChangeSet, Vec<String>>, own: &str) -> bool {
+    planned.as_ref().is_err_and(|errors| {
+        errors.iter().any(|e| {
+            e.contains(&format!("`{own}` on `app.ev_2` is built after"))
+                && e.contains("the foreign key `r_fk` of `app.r` references its columns")
+        })
+    })
+}
+
+/// A foreign key binds to the older of two unique indexes over its columns, measured on
+/// 16.15 and 18.6 (DEC-3108.1). Where the plan adds the parent's unique index or primary key
+/// over a partition's own unique index's columns and builds the own after the copy (split out
+/// of a creation, or added to a standing partition), a key that references those columns is
+/// refused by name, naming the parent's copy. Negatives: the parent's partial unique index,
+/// which no key binds to; the parent's unique index that stands already; an own the creation
+/// holds, built before the parent's new one; no key at all.
+#[test]
+fn an_own_unique_index_built_after_its_parents_new_unique_copy_that_a_key_references_is_refused() {
+    let parent_index = |s: &mut Schema, columns: &[&str], filter: Option<&str>| {
+        let mut index = copies_index(columns, true);
+        index.filter = filter.map(Into::into);
+        copies_table(s, "ev").indexes.insert("ev_ks".into(), index);
+    };
+    let own = |s: &mut Schema, columns: &[&str]| {
+        copies_table(s, "ev_2")
+            .indexes
+            .insert("ev_2_own".into(), copies_index(columns, true));
+    };
+    // The parent's new unique index; the twin split out of the creation.
+    let mut declared = copies_tree(&["ev_1", "ev_2"], true);
+    parent_index(&mut declared, &["k", "s"], None);
+    own(&mut declared, &["k", "s"]);
+    let planned = copies_planned(&copies_tree(&["ev_1"], false), &declared);
+    assert!(refused_for_key(&planned, "ev_2_own"), "{planned:?}");
     assert!(
-        !cs.changes.iter().any(
+        planned
+            .as_ref()
+            .unwrap_err()
+            .iter()
+            .any(|e| e.contains("copy of the parent's index `ev_ks`")),
+        "{planned:?}"
+    );
+    // The parent's new primary key; the own added to a standing partition.
+    let base = copies_tree(&["ev_1", "ev_2"], false);
+    let mut declared = copies_tree(&["ev_1", "ev_2"], true);
+    copies_table(&mut declared, "ev").primary_key = Some(pbps_model::PrimaryKey {
+        name: None,
+        columns: vec!["s".into(), "k".into()],
+        storage_parameters: Default::default(),
+        filegroup: None,
+    });
+    own(&mut declared, &["k", "s"]);
+    let planned = copies_planned(&base, &declared);
+    assert!(refused_for_key(&planned, "ev_2_own"), "{planned:?}");
+    assert!(
+        planned
+            .as_ref()
+            .unwrap_err()
+            .iter()
+            .any(|e| e.contains("copy of the parent's primary key, which this plan adds")),
+        "{planned:?}"
+    );
+
+    // Negative: the parent's partial unique index, which no key binds to.
+    let mut declared = copies_tree(&["ev_1", "ev_2"], true);
+    parent_index(&mut declared, &["k", "s"], Some("s > 0"));
+    own(&mut declared, &["k", "s"]);
+    let planned = copies_planned(&copies_tree(&["ev_1"], false), &declared);
+    assert!(planned.is_ok(), "{planned:?}");
+    // Negative: the parent's unique index stands, and the key's binding is the one it was.
+    let mut was = copies_tree(&["ev_1"], false);
+    parent_index(&mut was, &["k", "s"], None);
+    let mut declared = copies_tree(&["ev_1", "ev_2"], true);
+    parent_index(&mut declared, &["k", "s"], None);
+    own(&mut declared, &["k", "s"]);
+    let planned = copies_planned(&was, &declared);
+    assert!(planned.is_ok(), "{planned:?}");
+    // Negative: `(s, k)`, which no index of the parent's might take, is built with the
+    // partition, ahead of the parent's new one, and the key binds to it.
+    let mut declared = copies_tree(&["ev_1", "ev_2"], true);
+    parent_index(&mut declared, &["k", "s"], None);
+    own(&mut declared, &["s", "k"]);
+    let planned = copies_planned(&copies_tree(&["ev_1"], false), &declared).expect("planned");
+    assert!(
+        !planned.changes.iter().any(
             |p| matches!(&p.change, Change::Index(IndexChange::AddIndex { table, .. })
                 if table.name == "ev_2")
         ),
         "{:?}",
-        kinds(&cs)
+        kinds(&planned)
     );
+    // Negative: no key references the own.
+    let mut declared = copies_tree(&["ev_1", "ev_2"], false);
+    parent_index(&mut declared, &["k", "s"], None);
+    own(&mut declared, &["k", "s"]);
+    let planned = copies_planned(&copies_tree(&["ev_1"], false), &declared);
+    assert!(planned.is_ok(), "{planned:?}");
+}
+
+/// Whether the plan is refused naming `own` on `leaf` for its name.
+fn refused_for_name(
+    planned: &Result<ChangeSet, Vec<String>>,
+    what: &str,
+    own: &str,
+    leaf: &str,
+) -> bool {
+    planned.as_ref().is_err_and(|errors| {
+        errors.iter().any(|e| {
+            e.starts_with(&format!("{what} `{own}` on `app.{leaf}` is built after"))
+                && e.contains("a copy may take this name first")
+                && e.ends_with(&format!("rename the {what} (DEC-3108.1)"))
+        })
+    })
+}
+
+/// A copy takes a name the engine generates, and an own built after it under that name
+/// fails (DEC-3108.1). An own under a name of that form, as the dialect says
+/// (`names_partition_copies_like`), is refused by name: on a partition the plan creates, held
+/// by its creation (an index, a key) or split out of it, under a parent with any index; on a
+/// standing partition, added by the plan or rebuilt around the parent's new index
+/// (DEC-1671.1). Negatives: another name; a standing partition where the plan adds its parent
+/// nothing; a created partition whose parent has nothing to copy.
+#[test]
+fn an_own_built_after_its_parents_copies_under_a_copys_name_is_refused() {
+    let parent_index = |s: &mut Schema| {
+        copies_table(s, "ev")
+            .indexes
+            .insert("ev_v".into(), copies_index(&["s"], false));
+    };
+    let own_index = |s: &mut Schema, leaf: &str, name: &str, columns: &[&str]| {
+        copies_table(s, leaf)
+            .indexes
+            .insert(name.into(), copies_index(columns, false));
+    };
+    // A created partition under a parent whose index stands: an own the creation holds.
+    let mut base = copies_tree(&["ev_1"], false);
+    parent_index(&mut base);
+    let mut declared = copies_tree(&["ev_1", "ev_2"], false);
+    parent_index(&mut declared);
+    own_index(&mut declared, "ev_2", "ev_2_s_idx", &["note"]);
+    copies_table(&mut declared, "ev_2").unique.insert(
+        "ev_2_k_key".into(),
+        pbps_model::UniqueConstraint {
+            columns: vec!["k".into(), "note".into()],
+            storage_parameters: Default::default(),
+            filegroup: None,
+        },
+    );
+    let planned = copies_planned(&base, &declared);
+    assert!(
+        refused_for_name(&planned, "index", "ev_2_s_idx", "ev_2"),
+        "{planned:?}"
+    );
+    assert!(
+        refused_for_name(&planned, "key", "ev_2_k_key", "ev_2"),
+        "{planned:?}"
+    );
+    // ... and one split out of it, which the parent's new index might take.
+    let mut declared = copies_tree(&["ev_1", "ev_2"], false);
+    parent_index(&mut declared);
+    own_index(&mut declared, "ev_2", "ev_2_s_idx", &["s"]);
+    let planned = copies_planned(&copies_tree(&["ev_1"], false), &declared);
+    assert!(
+        refused_for_name(&planned, "index", "ev_2_s_idx", "ev_2"),
+        "{planned:?}"
+    );
+    // A standing partition: an own the plan adds beside the parent's new index.
+    let mut declared = copies_tree(&["ev_1"], false);
+    parent_index(&mut declared);
+    own_index(&mut declared, "ev_1", "ev_1_note_idx", &["note"]);
+    let planned = copies_planned(&copies_tree(&["ev_1"], false), &declared);
+    assert!(
+        refused_for_name(&planned, "index", "ev_1_note_idx", "ev_1"),
+        "{planned:?}"
+    );
+    // ... and a standing own the parent's new index might take, rebuilt around it.
+    let mut was = copies_tree(&["ev_1"], false);
+    own_index(&mut was, "ev_1", "ev_1_s_idx", &["s"]);
+    let mut declared = was.clone();
+    parent_index(&mut declared);
+    let planned = copies_planned(&was, &declared);
+    assert!(
+        refused_for_name(&planned, "index", "ev_1_s_idx", "ev_1"),
+        "{planned:?}"
+    );
+
+    // Negative: another name, on each path above.
+    let mut declared = copies_tree(&["ev_1", "ev_2"], false);
+    parent_index(&mut declared);
+    own_index(&mut declared, "ev_2", "ev_2_s_own", &["s"]);
+    own_index(&mut declared, "ev_2", "ev_2_note_own", &["note"]);
+    own_index(&mut declared, "ev_1", "ev_1_note_own", &["note"]);
+    let planned = copies_planned(&copies_tree(&["ev_1"], false), &declared);
+    assert!(planned.is_ok(), "{planned:?}");
+    // Negative: the plan adds the standing partition's parent nothing.
+    let mut declared = base.clone();
+    own_index(&mut declared, "ev_1", "ev_1_note_idx", &["note"]);
+    let planned = copies_planned(&base, &declared);
+    assert!(planned.is_ok(), "{planned:?}");
+    // Negative: a created partition whose parent has nothing to copy.
+    let mut declared = copies_tree(&["ev_1", "ev_2"], false);
+    own_index(&mut declared, "ev_2", "ev_2_note_idx", &["note"]);
+    let planned = copies_planned(&copies_tree(&["ev_1"], false), &declared);
+    assert!(planned.is_ok(), "{planned:?}");
 }
 
 /// A partition tree is created parent first and every partition after

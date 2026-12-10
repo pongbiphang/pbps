@@ -1429,7 +1429,7 @@ fn pinned(error: &DiffError) -> (usize, &'static str) {
         DiffError::CheckRefused { .. } => (49, r#"check `ck` on `app.t`: reason (DEC-3272.1)"#),
         DiffError::OwnBuiltAfterCopies { .. } => (
             50,
-            r#"index `ix` on app.t, of a partition this plan creates, is built after the copies of its parent's indexes: reason (DEC-3108.1)"#,
+            r#"index `ix` on `app.t` is built after the partition's copies of its parent's indexes, keys and exclusion constraints: reason (DEC-3108.1)"#,
         ),
     }
 }

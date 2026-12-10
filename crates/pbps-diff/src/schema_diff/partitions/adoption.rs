@@ -246,11 +246,21 @@ pub(super) fn referencing_key<'a>(
     if !own.unique || own.filter.is_some() {
         return None;
     }
+    referencing_columns(declared, partition, &own.column_keys()?)
+}
+
+/// A foreign key the declarations hold that references `partition` over the
+/// columns `keys`, which a unique index, key or primary key over them may be
+/// bound to ([`referencing_key`]).
+pub(super) fn referencing_columns<'a>(
+    declared: &'a Schema,
+    partition: &TableName,
+    keys: &[ColumnName],
+) -> Option<(&'a TableName, &'a pbps_model::ObjectLocalName)> {
     // In any order: a key names the index's columns as it likes. The counts
     // must agree too: the engine binds a key only to an index with as many
     // keys, and refuses a key that names a column twice, so `(a)` is never
     // bound to `(a, a)` (measured on 18.7, draft round 2).
-    let keys = own.column_keys()?;
     let columns: BTreeSet<&ColumnName> = keys.iter().collect();
     declared.tables.iter().find_map(|(table, t)| {
         t.foreign_keys
