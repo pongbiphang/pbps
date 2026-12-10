@@ -214,6 +214,9 @@ Add its name to the hand-written list of optional connected capabilities.
 
 **Who tells you if you forget:**
 - `scripts/check-engine-lists.py` (run in the `lint` job of
-  `.github/workflows/ci.yml`) fails naming the module when one declared in
-  `engine/features.rs` is missing from that list, and naming the entry when the
-  list names one with no module.
+  `.github/workflows/ci.yml`) reads the **files** of `engine/features/` (every
+  `*.rs` there by its stem, and a subdirectory with a `mod.rs`), not
+  `features.rs`, and fails naming the module when a file is missing from that
+  list, and naming the entry when the list names one with no file, or is not
+  closed, or has an entry that is not exactly one backticked name. A file that no
+  `mod` line declares still has to be listed: wire it or delete it.
