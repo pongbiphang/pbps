@@ -324,19 +324,72 @@ def parse_architecture_crates(text):
     return None
 
 
-FEATURE_MODULE = re.compile(r"^\s*(?:pub(?:\([a-z]+\))?\s+)?mod\s+([A-Za-z0-9_]+)\s*;", re.M)
+# Every visibility Rust allows on a `mod`: none, `pub`, `pub(crate)`, `pub(self)`,
+# `pub(super)` and `pub(in some::path)`.
+VISIBILITY = (
+    r"(?:pub(?:\(\s*(?:crate|self|super"
+    r"|in\s+(?:::)?[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*)\s*\))?\s+)?"
+)
+MOD_WORD = re.compile(r"\bmod\b")
+MOD_OUT_OF_LINE = re.compile(rf"{VISIBILITY}mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;")
+MOD_INLINE = re.compile(rf"{VISIBILITY}mod\s+[A-Za-z_][A-Za-z0-9_]*\s*\{{")
+ATTRIBUTE = re.compile(r"\s*#\[[^\]]*\]")
 FEATURE_LIST_START = "- Optional connected capabilities ("
+ENTRY = re.compile(r"`[a-z][a-z0-9_]*`")
 
 
 def parse_feature_modules(source):
-    """The names of the modules `features.rs` declares (`mod name;`, any
-    visibility), with comments left out so a commented-out module is not one."""
-    return FEATURE_MODULE.findall(strip_rust_comments(source))
+    """The feature modules `features.rs` declares, and what could not be read.
+
+    Returns `(names, problems)`. A feature module is an out-of-line `mod name;`
+    with any visibility. What is done with the rest:
+      - a module under `#[cfg(test)]` is compiled for tests only, not a
+        capability of an engine: not counted;
+      - any other attribute (`#[allow(..)]`, `#[cfg(feature = ..)]`,
+        `#[path = ..]`) leaves the module counted by its name;
+      - an inline module (`mod name { .. }`) has no file of its own: not counted;
+      - a line with the word `mod` that is none of these is a declaration this
+        check cannot read, and is reported with its line number and not skipped.
+    Comments are left out first, so a commented-out module is not one."""
+    names, problems, pending_test = [], [], False
+    for number, line in enumerate(strip_rust_comments(source).splitlines(), 1):
+        test_only = pending_test
+        rest = line
+        while True:
+            attribute = ATTRIBUTE.match(rest)
+            if not attribute:
+                break
+            if re.fullmatch(r"\s*#\[\s*cfg\(\s*test\s*\)\s*\]", attribute.group(0)):
+                test_only = True
+            rest = rest[attribute.end() :]
+        rest = rest.strip()
+        if not rest:
+            # Attributes alone on a line belong to the next declaration.
+            pending_test = test_only if line.strip() else pending_test
+            continue
+        pending_test = False
+        if not MOD_WORD.search(rest):
+            continue
+        declared = MOD_OUT_OF_LINE.fullmatch(rest)
+        if declared:
+            if not test_only:
+                names.append(declared.group(1))
+        elif MOD_INLINE.match(rest):
+            continue
+        else:
+            problems.append(
+                f"{FEATURES_SOURCE}:{number}: `{line.strip()}` looks like a module declaration "
+                "this check cannot read"
+            )
+    return names, problems
 
 
 def parse_architecture_features(text):
-    """The names in the parenthesis of the bullet that lists the optional
-    connected capabilities, in order, or None when that bullet is not found."""
+    """The entries of the parenthesis of the bullet that lists the optional
+    connected capabilities, as `(names, problems)`, or None when that bullet is
+    not found. Each entry (the items between commas and the last `and`) must be
+    exactly one backticked name; one that is not is a problem naming it, and is
+    not dropped."""
     lines = text.splitlines()
     for idx, line in enumerate(lines):
         if line.startswith(FEATURE_LIST_START):
@@ -354,7 +407,18 @@ def parse_architecture_features(text):
     start, end = joined.find("("), joined.find(")")
     if end < start:
         return None
-    return re.findall(r"`([a-z0-9_]+)`", joined[start:end])
+    names, problems = [], []
+    for entry in re.split(r",|\s+and\s+", joined[start + 1 : end]):
+        entry = entry.strip()
+        if ENTRY.fullmatch(entry):
+            names.append(entry[1:-1])
+        else:
+            shown = entry if entry else "(empty)"
+            problems.append(
+                f"{ARCH_FILE}: the list of optional connected capabilities has an entry that is "
+                f"not exactly one backticked name: {shown}"
+            )
+    return names, problems
 
 
 def check_feature_list(modules, listed):
@@ -496,13 +560,16 @@ def check(root):
 
     features_text = read_text(root, FEATURES_SOURCE, errors)
     if features_text is not None and arch_text is not None:
-        modules = parse_feature_modules(features_text)
-        listed = parse_architecture_features(arch_text)
-        if not modules:
+        modules, module_problems = parse_feature_modules(features_text)
+        parsed = parse_architecture_features(arch_text)
+        errors.extend(module_problems)
+        if not modules and not module_problems:
             errors.append(f"{FEATURES_SOURCE}: no `mod` declaration found")
-        elif listed is None:
+        elif parsed is None:
             errors.append(f"{ARCH_FILE}: missing the list of optional connected capabilities")
         else:
+            listed, entry_problems = parsed
+            errors.extend(entry_problems)
             errors.extend(check_feature_list(modules, listed))
 
     # Verify each engine's declared entries.

@@ -72,7 +72,12 @@ fn declared<E: Features>(feature: CommandFeature) -> Declared {
     }
 }
 
-/// Every variant, in the order [`position`] numbers them.
+/// Every variant, in the order the enum declares them. **The test
+/// `the_list_of_variants_is_the_enum_as_declared` holds it to that** by reading
+/// the definition of `CommandFeature` in `profile.rs`, so a variant left out
+/// here fails it by name. (Not a macro that makes the enum and this list from
+/// one declaration: that would rewrite a production enum for a test, and hide
+/// its variants from a search; reading the definition leaves it as it is.)
 const ALL: [CommandFeature; 12] = [
     CommandFeature::Resolver,
     CommandFeature::TargetAssertions,
@@ -87,25 +92,6 @@ const ALL: [CommandFeature; 12] = [
     CommandFeature::TableRebuild,
     CommandFeature::DatabaseCreate,
 ];
-
-/// Where `feature` stands in [`ALL`]: an exhaustive match, so a new variant must
-/// be given a place here, and the test below holds [`ALL`] to it.
-fn position(feature: CommandFeature) -> usize {
-    match feature {
-        CommandFeature::Resolver => 0,
-        CommandFeature::TargetAssertions => 1,
-        CommandFeature::DevPreview => 2,
-        CommandFeature::Roles => 3,
-        CommandFeature::Extensions => 4,
-        CommandFeature::TextSearch => 5,
-        CommandFeature::ExclusionConstraints => 6,
-        CommandFeature::Partitions => 7,
-        CommandFeature::DeclaredTypes => 8,
-        CommandFeature::ManagedData => 9,
-        CommandFeature::TableRebuild => 10,
-        CommandFeature::DatabaseCreate => 11,
-    }
-}
 
 /// One pair to compare: what the profile does with a command on an engine, and
 /// what that engine's declaration holds.
@@ -268,11 +254,170 @@ fn every_excuse_says_what_the_user_gets() {
     }
 }
 
-#[test]
-fn the_variants_list_is_every_variant_once_in_the_order_of_position() {
-    for (at, feature) in ALL.iter().enumerate() {
-        assert_eq!(position(*feature), at, "{feature:?}");
+/// The text of `profile.rs`, where `CommandFeature` is defined.
+const PROFILE_SOURCE: &str = include_str!("profile.rs");
+
+/// `source` with the comments left out: line comments (the doc comments among
+/// them) and block comments, which nest.
+fn without_comments(source: &str) -> String {
+    let (mut out, mut depth) = (String::new(), 0usize);
+    let mut chars = source.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (c, chars.peek()) {
+            ('/', Some('*')) => {
+                chars.next();
+                depth += 1;
+            }
+            ('*', Some('/')) if depth > 0 => {
+                chars.next();
+                depth -= 1;
+            }
+            _ if depth > 0 => {}
+            ('/', Some('/')) => while chars.next_if(|next| *next != '\n').is_some() {},
+            _ => out.push(c),
+        }
     }
+    out
+}
+
+/// The names of the variants of `enum_name` in `source`, in the order declared:
+/// attributes, comments and the data or discriminant a variant carries are left
+/// out. An error says what could not be read.
+fn enum_variants(source: &str, enum_name: &str) -> Result<Vec<String>, String> {
+    let text = without_comments(source);
+    let head = format!("enum {enum_name} {{");
+    let start = text
+        .find(&head)
+        .ok_or_else(|| format!("no `{head}` in the source"))?
+        + head.len();
+    // The body, to the brace that closes it; attributes (`#[..]`) dropped.
+    let (mut body, mut depth, mut attribute) = (String::new(), 1usize, 0usize);
+    let mut chars = text[start..].chars().peekable();
+    while let Some(c) = chars.next() {
+        if attribute > 0 {
+            match c {
+                '[' => attribute += 1,
+                ']' => attribute -= 1,
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            '#' if chars.peek() == Some(&'[') => {
+                chars.next();
+                attribute = 1;
+                continue;
+            }
+            '{' | '(' | '[' => depth += 1,
+            '}' | ')' | ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+        // Commas inside a variant's own data are not separators.
+        body.push(if c == ',' && depth > 1 { ' ' } else { c });
+    }
+    if depth != 0 {
+        return Err(format!("`{head}` is never closed"));
+    }
+    let mut names = Vec::new();
+    for entry in body.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+        let name: String = entry
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        if !name.starts_with(|c: char| c.is_ascii_uppercase()) {
+            return Err(format!(
+                "cannot read the variant `{entry}` of `{enum_name}`"
+            ));
+        }
+        names.push(name);
+    }
+    Ok(names)
+}
+
+/// One message for each variant the enum declares that `listed` leaves out, each
+/// name `listed` has that the enum does not, and, where the names agree, a
+/// different order.
+fn list_disagreements(listed: &[String], declared: &[String]) -> Vec<String> {
+    let mut messages = Vec::new();
+    for name in declared.iter().filter(|name| !listed.contains(name)) {
+        messages.push(format!(
+            "`{name}` is a variant of `CommandFeature` but is missing from `ALL`"
+        ));
+    }
+    for name in listed.iter().filter(|name| !declared.contains(name)) {
+        messages.push(format!(
+            "`{name}` is in `ALL` but is not a variant of `CommandFeature`"
+        ));
+    }
+    if messages.is_empty() && listed != declared {
+        messages.push(format!(
+            "`ALL` lists the variants in another order than the enum declares them: \
+             {listed:?} against {declared:?}"
+        ));
+    }
+    messages
+}
+
+fn all_names() -> Vec<String> {
+    ALL.iter().map(|feature| format!("{feature:?}")).collect()
+}
+
+#[test]
+fn the_list_of_variants_is_the_enum_as_declared() {
+    let declared = enum_variants(PROFILE_SOURCE, "CommandFeature").expect("the enum is read");
+    // Not vacuous: the enum was read whole.
+    assert!(declared.len() >= 12, "{declared:?}");
+    let skew = list_disagreements(&all_names(), &declared);
+    assert!(skew.is_empty(), "{}", skew.join("\n"));
+}
+
+#[test]
+fn a_variant_the_list_leaves_out_or_adds_or_reorders_is_found_by_name() {
+    let source = "/// Doc.\n#[derive(Clone)]\npub(crate) enum Shape {\n    /// A.\n    A,\n    #[allow(dead_code)]\n    B, // c\n    /* D, */\n    C,\n}\n";
+    let declared = enum_variants(source, "Shape").unwrap();
+    assert_eq!(declared, ["A", "B", "C"]);
+    let names = |list: &[&str]| list.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+    // The list as it should be says nothing.
+    assert!(list_disagreements(&names(&["A", "B", "C"]), &declared).is_empty());
+    // An enum with one more variant than the list: named.
+    let more = enum_variants(&source.replace("    C,\n", "    C,\n    D,\n"), "Shape").unwrap();
+    let skew = list_disagreements(&names(&["A", "B", "C"]), &more);
+    assert_eq!(skew.len(), 1, "{skew:?}");
+    assert!(skew[0].starts_with("`D` is a variant of `CommandFeature` but is missing"));
+    // A name the enum does not have: named.
+    let skew = list_disagreements(&names(&["A", "B", "C", "Z"]), &declared);
+    assert_eq!(skew.len(), 1, "{skew:?}");
+    assert!(
+        skew[0].starts_with("`Z` is in `ALL` but is not a variant"),
+        "{skew:?}"
+    );
+    // The same names in another order: found, though no name is missing.
+    let skew = list_disagreements(&names(&["A", "C", "B"]), &declared);
+    assert_eq!(skew.len(), 1, "{skew:?}");
+    assert!(skew[0].contains("another order"), "{skew:?}");
+    // Negative: a variant that only a comment names is not a variant.
+    assert!(!declared.contains(&"D".to_owned()));
+}
+
+#[test]
+fn an_enum_that_cannot_be_read_is_an_error_and_not_an_empty_list() {
+    assert!(enum_variants("enum Other { A }", "Shape").is_err());
+    assert!(enum_variants("enum Shape { A, B", "Shape").is_err());
+    assert!(enum_variants("enum Shape { A, 7 }", "Shape").is_err());
+    // A variant with data or a discriminant is still its name.
+    assert_eq!(
+        enum_variants(
+            "enum Shape { A(u8, u8), B { x: u8, y: u8 }, C = 3 }",
+            "Shape"
+        )
+        .unwrap(),
+        ["A", "B", "C"]
+    );
 }
 
 #[test]

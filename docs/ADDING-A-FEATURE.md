@@ -124,9 +124,20 @@ If a command refuses an engine for lacking the feature, check that
 - **Nobody** notices a missing parity test when something else already reads
   `PRESENT`, or a test that calls the helper and asserts nothing about each
   engine.
-- **Nobody** checks the profile.
-  [#3213](https://github.com/pongbiphang/pbps/issues/3213) is open for a test
-  of it against `Features`.
+- `engine::command_agreement_tests` (`cargo test -p pbps-cli --bin pbps
+  command_agreement`, in `quick`) fails naming the engine and the variant when
+  `Profile::unsupported_command` and `is_present` disagree for a `CommandFeature`
+  that has a module. **Map the variant in `declared` in
+  `crates/pbps-cli/src/engine/command_agreement_tests.rs`:** `Declared::Held(..)`
+  with your module's `is_present` where the command needs the capability, or
+  `Declared::Unmapped("reason")` where no module is it. A new variant does not
+  compile until it is mapped there, and the test fails by name if it is missing
+  from `ALL` beside it (it reads the enum's definition). Where the engine and
+  the profile disagree **by decision**, add an `EXCUSED` entry saying what the
+  user gets after the profile lets the command through; the test fails when an
+  excused pair agrees.
+- **Nobody** notices a command that is refused by a path that is not a
+  `CommandFeature` variant.
 
 ## 6. If the support table records it
 

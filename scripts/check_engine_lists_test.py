@@ -412,38 +412,140 @@ class EngineListsTest(unittest.TestCase):
             self.assertEqual(len(errors), 1, errors)
             self.assertIn("`data_triggers` is listed twice", errors[0])
 
-    def test_a_commented_out_module_is_not_a_module_and_any_visibility_is_one(self):
+    def test_a_commented_out_module_is_not_a_module(self):
         self.assertEqual(
             cel.parse_feature_modules(BASE_FEATURES),
-            ["column_collations", "data_triggers", "extensions", "text_search_hints"],
+            (["column_collations", "data_triggers", "extensions", "text_search_hints"], []),
         )
         self.assertEqual(
-            cel.parse_feature_modules(
-                "pub mod a;\npub(super) mod b;\n/*\nmod c;\n*/\nmod d {}\n"
-            ),
-            ["a", "b"],
+            cel.parse_feature_modules("pub mod a;\n/*\nmod c;\n*/\n// mod e;\n"),
+            (["a"], []),
         )
 
-    def test_a_document_without_the_capability_list_or_a_source_without_modules_fails(self):
+    def test_every_visibility_rust_allows_on_a_module_is_read(self):
+        for visibility in (
+            "",
+            "pub ",
+            "pub(crate) ",
+            "pub(super) ",
+            "pub(self) ",
+            "pub(in crate::engine) ",
+            "pub( in crate::engine::features ) ",
+            "pub(in super::super) ",
+            "pub(in self::x) ",
+        ):
+            with self.subTest(visibility=visibility):
+                self.assertEqual(
+                    cel.parse_feature_modules(f"{visibility}mod one;\n"),
+                    (["one"], []),
+                )
+
+    def test_a_module_with_a_restricted_visibility_is_not_skipped_by_the_check(self):
         with tempfile.TemporaryDirectory() as tmp:
-            arch = BASE_ARCH.split("- Optional connected capabilities")[0]
-            write_tree(Path(tmp), {cel.ARCH_FILE: arch})
-            self.assertEqual(
-                cel.check(Path(tmp)),
-                [f"{cel.ARCH_FILE}: missing the list of optional connected capabilities"],
-            )
+            features = BASE_FEATURES + "pub(in crate::engine) mod new_one;\n"
+            write_tree(Path(tmp), {cel.FEATURES_SOURCE: features})
+            errors = cel.check(Path(tmp))
+            self.assertEqual(len(errors), 1, errors)
+            self.assertIn("feature module `new_one` is declared", errors[0])
+
+    def test_a_cfg_test_module_is_not_a_capability_and_another_attribute_is_one(self):
+        cases = {
+            "#[cfg(test)]\nmod helper;\n": [],
+            "#[cfg(test)] pub(crate) mod helper;\n": [],
+            "#[cfg(test)]\n#[allow(dead_code)]\nmod helper;\n": [],
+            "#[cfg(test)]\n\nmod helper;\n": [],
+            "#[allow(dead_code)]\nmod helper;\n": ["helper"],
+            '#[cfg(feature = "x")]\nmod helper;\n': ["helper"],
+            '#[path = "other.rs"]\npub mod helper;\n': ["helper"],
+            # An attribute belongs to the next declaration only.
+            "#[cfg(test)]\nmod helper;\nmod real;\n": ["real"],
+        }
+        for source, expected in cases.items():
+            with self.subTest(source=source):
+                self.assertEqual(cel.parse_feature_modules(source), (expected, []))
+
+    def test_an_inline_module_is_not_a_feature_module_and_is_not_an_error(self):
+        self.assertEqual(
+            cel.parse_feature_modules("mod a;\npub(crate) mod inline {\n    fn f() {}\n}\nmod b;\n"),
+            (["a", "b"], []),
+        )
+        self.assertEqual(cel.parse_feature_modules("pub mod inline { }\n"), ([], []))
+
+    def test_a_mod_line_the_pattern_cannot_read_is_reported_and_not_skipped(self):
+        for line in (
+            "pub(weird) mod x;",
+            "pub(in) mod x;",
+            "mod x",
+            "pub mod ;",
+            "mod x; mod y;",
+            "unsafe mod x;",
+        ):
+            with self.subTest(line=line):
+                names, problems = cel.parse_feature_modules(f"mod ok;\n{line}\n")
+                self.assertEqual(names, ["ok"])
+                self.assertEqual(len(problems), 1, problems)
+                self.assertTrue(
+                    problems[0].startswith(f"{cel.FEATURES_SOURCE}:2: `{line}` looks like"),
+                    problems,
+                )
+                self.assertIn("cannot read", problems[0])
+        # And the check as a whole fails on it.
         with tempfile.TemporaryDirectory() as tmp:
-            write_tree(Path(tmp), {cel.FEATURES_SOURCE: "// no modules\n"})
-            self.assertEqual(
-                cel.check(Path(tmp)),
-                [f"{cel.FEATURES_SOURCE}: no `mod` declaration found"],
-            )
+            write_tree(Path(tmp), {cel.FEATURES_SOURCE: BASE_FEATURES + "pub(weird) mod x;\n"})
+            errors = cel.check(Path(tmp))
+            self.assertEqual(len(errors), 1, errors)
+            self.assertIn("pub(weird) mod x;", errors[0])
+        # A word that only contains `mod` is not the keyword.
+        self.assertEqual(
+            cel.parse_feature_modules("use self::mod_x;\nfn modify() {}\nmod a;\n"),
+            (["a"], []),
+        )
+
+    def test_an_entry_that_is_not_exactly_one_backticked_name_is_refused_naming_it(self):
+        base = "`extensions` and `text_search_hints`"
+        cases = {
+            "a bare name": ("`extensions`, ghost and `text_search_hints`", "ghost"),
+            "two names in one entry": (
+                "`extensions` `ghost`, `data_triggers` and `text_search_hints`",
+                "`extensions` `ghost`",
+            ),
+            "an empty entry": ("`extensions`, , `data_triggers` and `text_search_hints`", "(empty)"),
+            "a name that is not an identifier": (
+                "`extensions`, `Ghost` and `text_search_hints`",
+                "`Ghost`",
+            ),
+            "a name with text around it": (
+                "`extensions`, the `ghost` one and `text_search_hints`",
+                "the `ghost` one",
+            ),
+        }
+        for what, (replacement, entry) in cases.items():
+            with self.subTest(what=what):
+                arch = BASE_ARCH.replace(base, replacement)
+                self.assertNotEqual(arch, BASE_ARCH)
+                with tempfile.TemporaryDirectory() as tmp:
+                    write_tree(Path(tmp), {cel.ARCH_FILE: arch})
+                    errors = cel.check(Path(tmp))
+                    refusals = [e for e in errors if "not exactly one backticked name" in e]
+                    self.assertEqual(len(refusals), 1, errors)
+                    self.assertTrue(refusals[0].endswith(f": {entry}"), refusals)
+
+    def test_the_entries_of_a_clean_list_are_read_as_names(self):
+        self.assertEqual(
+            cel.parse_architecture_features(BASE_ARCH),
+            (["data_triggers", "column_collations", "extensions", "text_search_hints"], []),
+        )
 
     def test_the_real_lists_are_read_whole(self):
         # The parsers must not read a part of either list and pass: the real
         # repository's two lists have the same names, and a lot of them.
-        modules = cel.parse_feature_modules((REPO_ROOT / cel.FEATURES_SOURCE).read_text())
-        listed = cel.parse_architecture_features((REPO_ROOT / cel.ARCH_FILE).read_text())
+        modules, module_problems = cel.parse_feature_modules(
+            (REPO_ROOT / cel.FEATURES_SOURCE).read_text()
+        )
+        listed, entry_problems = cel.parse_architecture_features(
+            (REPO_ROOT / cel.ARCH_FILE).read_text()
+        )
+        self.assertEqual((module_problems, entry_problems), ([], []))
         self.assertGreater(len(modules), 30)
         self.assertEqual(sorted(modules), sorted(listed))
 
