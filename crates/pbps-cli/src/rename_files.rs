@@ -22,7 +22,7 @@ use pbps_config::Project;
 use pbps_load::LoadedFile;
 use pbps_model::diagnostic::Declaration;
 use pbps_model::name_slots::{self, Dangling, Holder};
-use pbps_model::object_ref::{ObjectDeps, Registry, Root};
+use pbps_model::object_ref::{ObjectDeps, ObjectRef, Registry, Root};
 use pbps_model::{ColumnRef, IdsFile, Intent, ModuleId, Schema, Table, TableName};
 
 use crate::{FmtInput, Found, output, report};
@@ -523,9 +523,13 @@ fn remainder(
         return left;
     }
     for input in staged {
-        let named: BTreeSet<&str> = (input.loaded.depends_on().deps.0)
+        // Only what the file spells: its targets and its owner keys. The owner of
+        // a list-form `depends_on:` is the declaration itself, which the file
+        // writes nowhere, so a line that told the user to change it would point
+        // at nothing.
+        let named: BTreeSet<&str> = (input.loaded.depends_on().spelled)
             .iter()
-            .flat_map(|(owner, targets)| std::iter::once(owner).chain(targets))
+            .filter_map(|text| text.parse::<ObjectRef>().ok())
             .filter_map(|reference| match &reference.root {
                 Root::Module(id) => behind.get(id).map(String::as_str),
                 Root::Table(_) | Root::Column(_) | Root::Role(_) | Root::Type(_) => None,

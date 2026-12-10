@@ -694,6 +694,90 @@ fn a_trigger_file_is_listed_on_pg_and_sqlite_and_rewritten_on_sql_server() {
     }
 }
 
+/// What `rename-table` prints for a trigger the rename leaves (PostgreSQL and
+/// SQLite always leave it; SQL Server only where its old table name is declared
+/// again), whose file begins with `depends_on` (YAML text, or nothing) when it is
+/// recorded and with `written_by_hand` when that is not empty by the time of the
+/// rename, and for a view `w` that lists the trigger.
+fn rename_leaving_a_trigger(engine: Engine, depends_on: &str, written_by_hand: &str) -> String {
+    let p = Project::standard(engine);
+    let s = engine.schema;
+    let trigger = write_trigger(&p, engine, "parent");
+    p.write("trg.yml", &format!("{depends_on}{trigger}"));
+    p.write("w.yml", &view_on_trigger(engine, "parent"));
+    p.record();
+    p.edit(
+        "parent.yml",
+        &format!("table: {s}.parent\n"),
+        &format!("table: {s}.master\n"),
+    );
+    if engine.dialect == "mssql" {
+        // A view keeps the old name, so the trigger may mean that one.
+        p.write(
+            "again.yml",
+            &format!("view: {s}.parent\ndefinition: |-\n  SELECT 1 AS one\n"),
+        );
+        p.ok(&["fmt"]);
+    }
+    // After every run of the formatter, which writes an owner that is the file's own
+    // declaration as the list form, so this spelling is only ever the user's.
+    if !written_by_hand.is_empty() {
+        p.write("trg.yml", &format!("{written_by_hand}{trigger}"));
+    }
+    p.ok(&[
+        "rename-table",
+        &format!("{s}.parent"),
+        &format!("{s}.master"),
+    ])
+}
+
+/// The lines of `said` that tell a `depends_on` of the file `path` names a trigger.
+fn names_a_trigger<'a>(said: &'a str, path: &str) -> Vec<&'a str> {
+    let path = native(path);
+    said.lines()
+        .filter(|line| line.contains(&path) && line.contains("`depends_on` names trigger"))
+        .collect()
+}
+
+/// A trigger's own `depends_on:` list is owned by the trigger, which the file
+/// declares and does not spell: no line of it names the trigger, so a line that
+/// tells the user to change it points at nothing (round 17 of #3360). A line is
+/// told only where a file spells the left trigger: a target, or an owner key.
+#[test]
+fn a_left_triggers_own_depends_on_list_is_not_a_line_that_names_it() {
+    let mut wrong = Vec::new();
+    for engine in ENGINES {
+        let s = engine.schema;
+        let list = format!("depends_on: ['table::{s}.child']\n");
+        let said = rename_leaving_a_trigger(engine, &list, "");
+        // The trigger is left, and said to be.
+        let left = if engine.dialect == "mssql" {
+            "in `on` is left as written"
+        } else {
+            "`ON` clause together"
+        };
+        assert!(said.contains(left), "{} {said}", engine.dialect);
+        assert!(said.contains(&native("schema/trg.yml")), "{said}");
+        // The own file has the list and does not spell the trigger.
+        if !names_a_trigger(&said, "schema/trg.yml").is_empty() {
+            wrong.push(engine.dialect);
+        }
+        // Negative: a second file whose target names the left trigger has its line.
+        assert_eq!(names_a_trigger(&said, "schema/w.yml").len(), 1, "{said}");
+        // Negative: an owner key of the trigger's own file that names the trigger
+        // spells it, and has its line.
+        let keyed = format!("depends_on:\n  'module::{s}.parent.trg': ['table::{s}.child']\n");
+        let said = rename_leaving_a_trigger(engine, &list, &keyed);
+        assert_eq!(names_a_trigger(&said, "schema/trg.yml").len(), 1, "{said}");
+        assert_eq!(names_a_trigger(&said, "schema/w.yml").len(), 1, "{said}");
+    }
+    assert_eq!(
+        wrong,
+        Vec::<&str>::new(),
+        "the own file is told to change a line it does not hold"
+    );
+}
+
 /// The project the written files make is the one the renderer's spelling is
 /// judged in: a trigger moved onto `column::app.new` has the legacy name
 /// `column::app.new.c`, which is also how `column::app.new.c` (a column of
