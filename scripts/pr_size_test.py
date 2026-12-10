@@ -6,6 +6,7 @@ import importlib.util
 import os
 import subprocess
 import tempfile
+import unicodedata
 import unittest
 from pathlib import Path
 
@@ -175,6 +176,32 @@ class TestLines(unittest.TestCase):
             self.assertEqual([t for t, _ in ps.tokens(literal)], ['"' + body], literal)
         # Without a quote, the same letters are identifiers.
         self.assertEqual([t for t, _ in ps.tokens("crate cr c br")], ["crate", "cr", "c", "br"])
+
+    def test_a_unicode_module_name_counts_as_tests(self):
+        text = "#[cfg(test)]\nmod café {\n    fn t() {}\n}\nfn naïve() {}\n"
+        # Negative: the non-ASCII function after the module stays production.
+        self.assertEqual(ps.test_lines(text), {1, 2, 3, 4})
+        decls, _ = ps.declarations(text)
+        self.assertEqual([d.name for d in decls], ["café"])
+
+    def test_a_unicode_identifier_is_one_token(self):
+        self.assertEqual(
+            [t for t, _ in ps.tokens("mod café; r#naïve _ü x9")],
+            ["mod", "café", ";", "r#naïve", "_ü", "x9"],
+        )
+        # A digit still cannot start one, ASCII or not.
+        self.assertEqual([t for t, _ in ps.tokens("9a ٣b")], ["9", "a", "٣", "b"])
+
+    def test_an_identifier_with_combining_marks_counts_as_tests(self):
+        # NFC still keeps the combining marks (Mn) of Devanagari: XID_Continue
+        # accepts them, a Unicode `\w` does not.
+        name = unicodedata.normalize("NFC", "नमस्ते")
+        self.assertTrue(any(unicodedata.category(c) == "Mn" for c in name))
+        text = f"#[cfg(test)]\nmod {name} {{\n    fn t() {{}}\n}}\nfn after() {{}}\n"
+        self.assertEqual(ps.test_lines(text), {1, 2, 3, 4})
+        decls, _ = ps.declarations(text)
+        self.assertEqual([d.name for d in decls], [name])
+        self.assertEqual([t for t, _ in ps.tokens(f"mod {name};")], ["mod", name, ";"])
 
     def test_unbalanced_braces_open_no_region(self):
         text = "#[cfg(test)]\nmod tests {\n    fn a() {}\n"

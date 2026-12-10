@@ -47,7 +47,7 @@ TEST_PATH = re.compile(
 # `cr#"..."#` is never read as the identifier `cr` and a string ending early.
 RAW_STRING = re.compile(r'[bc]?r(#*)"')
 CHAR = re.compile(r"'(?:\\(?:u\{[0-9A-Fa-f_]*\}|x[0-9A-Fa-f]{2}|.)|[^\\'\n])'")
-IDENT = re.compile(r"(r#)?[A-Za-z_][A-Za-z0-9_]*")
+ASCII_CONTINUE = re.compile(r"[A-Za-z0-9_]*")
 # A Cargo target root by convention, relative to its package's directory.
 # Every file under benches/ and examples/ is booked as a root: a helper there
 # that is not one only loses a test verdict it could never have had.
@@ -109,12 +109,31 @@ def tokens(text):
         elif c == "'":
             m = CHAR.match(text, i)
             i = m.end() if m else i + 1
-        elif m := IDENT.match(text, i):
-            yield m.group(), line
-            i = m.end()
+        elif word := identifier(text, i):
+            yield word, line
+            i += len(word)
         else:
             yield c, line
             i += 1
+
+
+def identifier(text, i=0, raw=True):
+    """The identifier at `text[i]`, `r#` included, or "" if none starts there.
+    Rust identifiers are XID_Start or `_`, then XID_Continue (stable since
+    1.53), the rule `str.isidentifier` implements. Python's Unicode word
+    class is not that rule: it refuses the combining marks of NFC `नमस्ते`.
+    The ASCII class only skips ahead between checks."""
+    start = i + 2 if raw and text.startswith("r#", i) else i
+    j = start
+    while j < len(text) and (text[start:j] + text[j]).isidentifier():
+        j = ASCII_CONTINUE.match(text, j + 1).end()
+    if j == start:
+        return identifier(text, i, False) if start > i else ""
+    return text[i:j]
+
+
+def is_identifier(word):
+    return bool(word) and identifier(word) == word
 
 
 def cfg_test(body):
@@ -165,7 +184,7 @@ def declarations(text):
                 attrs.append((line, cfg_test(body), value))
             i = k
             continue
-        if tok == "mod" and len(nxt) >= 2 and IDENT.fullmatch(nxt[0]) and nxt[1] in (";", "{"):
+        if tok == "mod" and len(nxt) >= 2 and is_identifier(nxt[0]) and nxt[1] in (";", "{"):
             within = tuple(d for d in stack if d)
             decl = Decl(
                 nxt[0].removeprefix("r#"), nxt[1] == "{",
@@ -409,7 +428,7 @@ def stray_mentions(tree, path, spans):
         ancestors.append(posixpath.dirname(ancestors[-1]))
     # Fixed strings only: nothing from a path becomes a pattern.
     files = grep_files(tree, ["-F", "-e", name], ["*.rs", "*Cargo.toml"])
-    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", module):
+    if is_identifier(module):
         here = [f":(glob){d}/*.rs" if d else ":(glob)*.rs" for d in ancestors]
         files |= grep_files(tree, ["-F", "-w", "-e", module], here)
     stray = []
