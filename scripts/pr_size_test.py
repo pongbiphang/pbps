@@ -142,6 +142,9 @@ class TestLines(unittest.TestCase):
         text = "#[cfg(test)]\nmod helper; // c\npub fn after() {}\n"
         self.assertEqual(ps.test_lines(text), {1, 2})
 
+    def test_a_raw_identifier_module_counts_as_tests(self):
+        self.assertEqual(ps.test_lines("#[cfg(test)]\nmod r#type;\n"), {1, 2})
+
     def test_unbalanced_braces_open_no_region(self):
         text = "#[cfg(test)]\nmod tests {\n    fn a() {}\n"
         self.assertEqual(ps.test_lines(text), set())
@@ -339,6 +342,107 @@ class MountedInTests(unittest.TestCase):
             verdicts,
             {"src/helper.rs": True, "src/plain.rs": False, "src/shared.rs": False},
         )
+
+    def production_loads(self, files, path):
+        """Whether the parent search alone finds a production load."""
+        with repository({"Cargo.toml": MANIFEST, **files}):
+            ways = ps.loads(ps.Tree("HEAD"), path)
+        return any(not in_tests for _, in_tests, _ in ways)
+
+    def test_a_cargo_root_is_a_parent_of_the_files_beside_it(self):
+        # A root keeps its children beside it, whatever its file name.
+        files = {
+            "Cargo.toml": MANIFEST + '[[bin]]\nname = "run"\npath = "tools/run.rs"\n',
+            "src/lib.rs": '#[cfg(test)]\n#[path = "../tools/shared.rs"]\nmod shared;\n',
+            "tools/run.rs": "mod shared;\nfn main() {}\n",
+            "tools/shared.rs": "fn s() {}\n",
+        }
+        path = "tools/shared.rs"
+        self.assertTrue(self.production_loads(files, path))
+        self.assertEqual(self.verdicts(files, path), {path: False})
+        files["tools/run.rs"] = "fn main() {}\n"
+        self.assertEqual(self.verdicts(files, path), {path: True})
+
+    def test_a_path_attribute_split_across_lines_still_loads_the_file(self):
+        files = {
+            "src/lib.rs": (
+                "mod a;\nmod b;\n"
+                '#[cfg(test)]\n#[path = "shared/x.rs"]\nmod y;\n'
+            ),
+            # rustfmt keeps `path = "..."` on one line: the index sees it.
+            "src/a.rs": '#[\n    path = "shared/x.rs"\n]\nmod x;\n',
+            "src/b.rs": "fn b() {}\n",
+            "src/shared/x.rs": "fn x() {}\n",
+        }
+        self.assertTrue(self.production_loads(files, "src/shared/x.rs"))
+        self.assertEqual(self.verdicts(files, "src/shared/x.rs"),
+                         {"src/shared/x.rs": False})
+        # Split after `=`, only the mention of the name gives it away.
+        files["src/a.rs"] = "fn a() {}\n"
+        files["src/b.rs"] = '#[path =\n    "../shared/x.rs"]\nmod x;\n'
+        self.assertEqual(self.verdicts(files, "src/shared/x.rs"),
+                         {"src/shared/x.rs": False})
+
+    def test_a_raw_identifier_module_is_declared_by_its_name(self):
+        verdicts = self.verdicts(
+            {
+                "src/lib.rs": "#[cfg(test)]\nmod r#type;\nmod plain;\n",
+                "src/plain.rs": "mod r#match;\n",
+                "src/type.rs": "fn t() {}\n",
+                "src/plain/match.rs": "fn m() {}\n",
+            },
+            "src/type.rs", "src/plain/match.rs",
+        )
+        self.assertEqual(
+            verdicts, {"src/type.rs": True, "src/plain/match.rs": False}
+        )
+
+    def test_a_file_an_include_reads_stays_production(self):
+        verdicts = self.verdicts(
+            {
+                "src/lib.rs": (
+                    "pub mod real;\n"
+                    '#[cfg(test)]\n#[path = "fields.rs"]\nmod fields;\n'
+                ),
+                "src/real.rs": 'include!("fields.rs");\n',
+                "src/fields.rs": "const F: u8 = 1;\n",
+            },
+            "src/fields.rs",
+        )
+        self.assertEqual(verdicts, {"src/fields.rs": False})
+
+    def test_a_package_build_script_is_a_root(self):
+        files = {
+            "Cargo.toml": '[package]\nname = "t"\nbuild = "tools/setup.rs"\n',
+            "src/lib.rs": '#[cfg(test)]\n#[path = "../tools/setup.rs"]\nmod setup;\n',
+            "tools/setup.rs": "fn main() {}\n",
+        }
+        self.assertTrue(self.production_loads(files, "tools/setup.rs"))
+        self.assertEqual(self.verdicts(files, "tools/setup.rs"),
+                         {"tools/setup.rs": False})
+
+    def test_a_comment_naming_the_file_keeps_it_production(self):
+        # The safe direction, pinned on purpose: a test file left in the
+        # production budget, never production code hidden from it.
+        verdicts = self.verdicts(
+            {
+                "src/lib.rs": "#[cfg(test)]\nmod helper;\n// See helper.rs.\n",
+                "src/helper.rs": "fn h() {}\n",
+            },
+            "src/helper.rs",
+        )
+        self.assertEqual(verdicts, {"src/helper.rs": False})
+
+    def test_a_mention_inside_a_test_only_file_keeps_the_verdict(self):
+        verdicts = self.verdicts(
+            {
+                "src/lib.rs": "#[cfg(test)]\nmod helper;\n",
+                "src/helper.rs": "mod inner;\n",
+                "src/helper/inner.rs": "//! Shares helper.rs's fixtures.\n",
+            },
+            "src/helper.rs", "src/helper/inner.rs",
+        )
+        self.assertEqual(verdicts, dict.fromkeys(verdicts, True))
 
     def test_a_plain_or_cfg_not_test_mount_stays_production(self):
         verdicts = self.verdicts(

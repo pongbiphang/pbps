@@ -45,7 +45,7 @@ TEST_PATH = re.compile(
 )
 RAW_STRING = re.compile(r'b?r(#*)"')
 CHAR = re.compile(r"'(?:\\(?:u\{[0-9A-Fa-f_]*\}|x[0-9A-Fa-f]{2}|.)|[^\\'\n])'")
-IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+IDENT = re.compile(r"(r#)?[A-Za-z_][A-Za-z0-9_]*")
 # A Cargo target root by convention, relative to its package's directory.
 # Every file under benches/ and examples/ is booked as a root: a helper there
 # that is not one only loses a test verdict it could never have had.
@@ -166,7 +166,7 @@ def declarations(text):
         if tok == "mod" and len(nxt) >= 2 and IDENT.fullmatch(nxt[0]) and nxt[1] in (";", "{"):
             within = tuple(d for d in stack if d)
             decl = Decl(
-                nxt[0], nxt[1] == "{",
+                nxt[0].removeprefix("r#"), nxt[1] == "{",
                 any(a[1] for a in attrs) or any(d.test for d in within),
                 next((a[2] for a in reversed(attrs) if a[2]), None),
                 within, None in stack, attrs[0][0] if attrs else line,
@@ -204,7 +204,7 @@ def test_lines(text):
 
 
 def mounts(parent, decls, balanced, owns_dir):
-    """Yield (path, via_path, in_tests) for each file the declarations of the
+    """Yield (path, via_path, in_tests, decl) for each file the declarations of the
     file `parent` load, read as Rust does. `owns_dir` is how `parent` itself
     is loaded: a crate root, a mod.rs or a `#[path]` file keeps its children
     in its own directory, any other foo.rs in foo/. A file declared without
@@ -224,10 +224,10 @@ def mounts(parent, decls, balanced, owns_dir):
             # Outside inline modules `#[path]` is relative to the file's own
             # directory, inside them to the inline modules' directory.
             base = inline if decl.within else here
-            yield posixpath.normpath(posixpath.join(base, decl.path)), True, in_tests
+            yield posixpath.normpath(posixpath.join(base, decl.path)), True, in_tests, decl
         elif not decl.in_block:
             for path in (f"{decl.name}.rs", f"{decl.name}/mod.rs"):
-                yield posixpath.join(inline, path), False, in_tests
+                yield posixpath.join(inline, path), False, in_tests, decl
 
 
 class Tree:
@@ -237,6 +237,7 @@ class Tree:
         self.rev = rev
         self.files = set(git("ls-tree", "-r", "--name-only", rev).split("\n"))
         self.parsed, self.loaded, self.pathed, self.roots = {}, {}, None, None
+        self.verdicts = {}
         self.dirs = {}
         for f in self.files:
             self.dirs.setdefault(posixpath.dirname(f), []).append(f)
@@ -250,7 +251,8 @@ class Tree:
 
     def is_root(self, path):
         """Whether Cargo builds `path` as a target root, by convention or by
-        a `path` in a [lib], [[bin]], [[bench]] or [[example]] table."""
+        a `path` in a [lib], [[bin]], [[bench]] or [[example]] table, or
+        a [package] `build`."""
         if self.roots is None:
             self.roots = set()
             for manifest in (f for f in self.files if posixpath.basename(f) == "Cargo.toml"):
@@ -260,7 +262,8 @@ class Tree:
                     table = tomllib.loads(git("show", f"{self.rev}:{manifest}"))
                 except tomllib.TOMLDecodeError:
                     continue
-                targets = [table.get("lib", {})]
+                build = table.get("package", {}).get("build")
+                targets = [table.get("lib", {})] + ([{"path": build}] if isinstance(build, str) else [])
                 for kind in ("bin", "bench", "example"):
                     targets += table.get(kind, [])
                 for target in targets:
@@ -281,7 +284,9 @@ class Tree:
         large file with many `#[path]` modules unparsed for any other."""
         if self.pathed is None:
             found = subprocess.run(
-                ["git", "grep", "-E", r"#\[[[:space:]]*path\b", self.rev, "--", "*.rs"],
+                ["git", "grep", "-E", "-e", r"#\[[[:space:]]*path\b",
+                 # Any `path = "..."` line, so a split attribute is seen too.
+                 "-e", r'path[[:space:]]*=[[:space:]]*"', self.rev, "--", "*.rs"],
                 capture_output=True, text=True,
             )
             if found.returncode not in (0, 1):
@@ -307,13 +312,14 @@ class Tree:
 
 
 def loads(tree, path):
-    """Every way the compiler loads the file `path`, as (owns_dir, in_tests)
-    pairs: one for a crate root, one per declaration that loads it."""
+    """Every way the compiler loads the file `path`, as (owns_dir, in_tests,
+    where): one for a crate root, one per declaration that loads it, `where`
+    being that declaration's (parent, first line, last line)."""
     if path in tree.loaded:
         return tree.loaded[path]
     # A module cycle cannot compile; inside one, no further loads are seen.
     tree.loaded[path] = []
-    ways = [(True, False)] if tree.is_root(path) else []
+    ways = [(True, False, None)] if tree.is_root(path) else []
     candidates = set(tree.path_parents(path))
     up = posixpath.dirname(path)
     while True:
@@ -322,6 +328,7 @@ def loads(tree, path):
         if up:
             candidates.add(f"{up}.rs")
         candidates |= tree.path_loaded_in(up)
+        candidates |= {f for f in tree.dirs.get(up, ()) if f.endswith(".rs") and tree.is_root(f)}
         candidates.update(f"{up}/{root}" if up else root for root in ("lib.rs", "main.rs", "mod.rs"))
         if not up:
             break
@@ -334,23 +341,83 @@ def loads(tree, path):
         }
         if not any(found.values()):
             continue  # Asked how the parent is loaded only when it can load this file.
-        for owns_dir, parent_in_tests in loads(tree, parent):
-            for _, via_path, in_tests in found[owns_dir]:
+        for owns_dir, parent_in_tests, _ in loads(tree, parent):
+            for _, via_path, in_tests, decl in found[owns_dir]:
                 owns = via_path or posixpath.basename(path) == "mod.rs"
-                ways.append((owns, in_tests or parent_in_tests))
+                where = (parent, decl.first, decl.last)
+                ways.append((owns, in_tests or parent_in_tests, where))
     if category(path) == "tests":
         # A test file by path is tests however it is loaded; one no
         # declaration loads (an integration test root) still loads children.
-        ways = [(owns, True) for owns, _ in ways] or [(True, True), (False, True)]
+        ways = [(owns, True, w) for owns, _, w in ways] or [(True, True, None), (False, True, None)]
     tree.loaded[path] = ways
     return ways
 
 
 def mounted_in_tests(tree, path):
     """Whether the compiler builds the file `path` only in tests: something
-    loads it, and every load is under `#[cfg(test)]` or from a test file."""
-    ways = loads(tree, path)
-    return bool(ways) and all(in_tests for _, in_tests in ways)
+    loads it, every load is under `#[cfg(test)]` or from a test file, and
+    nothing else in the revision names it."""
+    if path not in tree.verdicts:
+        # While a verdict is open, a file it meets again counts as
+        # production: a cycle of mentions ends on the safe side.
+        tree.verdicts[path] = False
+        ways = loads(tree, path)
+        tree.verdicts[path] = (
+            bool(ways)
+            and all(in_tests for _, in_tests, _ in ways)
+            and not stray_mentions(tree, path, {w for _, _, w in ways if w})
+        )
+    return tree.verdicts[path]
+
+
+def stray_mentions(tree, path, spans):
+    """The lines of the revision that may load `path` other than the test
+    mounts in `spans`. The parent search knows Rust's module rules, not
+    every way a file reaches a build (`include!`, a manifest path, forms
+    it does not read), so a test verdict also needs every mention to be a
+    known test mount: a `mod` of the file's module name in its own or an
+    ancestor directory, or its file name in any `.rs` or Cargo.toml. A
+    mention in a comment or in unrelated code counts, unless the file is
+    itself built only in tests: that error leaves a test file in the
+    production budget, never the reverse."""
+    name = posixpath.basename(path)
+    if name == "mod.rs":
+        name = posixpath.join(posixpath.basename(posixpath.dirname(path)), name)
+    stem = posixpath.basename(name).removesuffix(".rs")
+    if stem == "mod":
+        stem = posixpath.dirname(name)
+    found = subprocess.run(
+        ["git", "grep", "-n", "-E",
+         "-e", rf"(^|[^A-Za-z0-9_])mod[[:space:]]+(r#)?{stem}([^A-Za-z0-9_]|$)",
+         "-e", "(^|[^A-Za-z0-9_])" + re.escape(name),
+         tree.rev, "--", "*.rs", "*Cargo.toml"],
+        capture_output=True, text=True,
+    )
+    if found.returncode not in (0, 1):
+        raise subprocess.CalledProcessError(found.returncode, found.args)
+    ancestors = set()
+    up = posixpath.dirname(path)
+    while up not in ancestors:
+        ancestors.add(up)
+        up = posixpath.dirname(up)
+    stray = []
+    for hit in found.stdout.split("\n"):
+        file, _, rest = hit[len(tree.rev) + 1:].partition(":")
+        number, _, text = rest.partition(":")
+        if not file or file == path or category(file) == "tests":
+            continue
+        if name not in text and posixpath.dirname(file) not in ancestors:
+            continue  # a `mod` that cannot name this file without #[path]
+        number = int(number)
+        if any(f == file and first <= number <= last for f, first, last in spans):
+            continue
+        if file.endswith(".rs") and (
+            number in tree.parse(file)[2] or mounted_in_tests(tree, file)
+        ):
+            continue
+        stray.append(f"{file}:{number}")
+    return stray
 
 
 def git(*args):
