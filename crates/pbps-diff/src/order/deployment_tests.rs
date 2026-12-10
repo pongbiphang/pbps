@@ -1055,3 +1055,103 @@ fn dropped_modules_keep_the_plan_order_and_name_each_module_once() {
         "a later change of a module already named adds nothing"
     );
 }
+
+/// The reasons a woven holder step gives say what the SQL does: a function
+/// SQL Server changes in place is not called dropped or rebuilt, and an
+/// engine that rebuilds keeps the rebuild's words (#3410 ready review).
+#[test]
+fn a_woven_holder_step_states_how_the_plan_changes_its_module() {
+    use pbps_dialect::MinimalDialect;
+    use pbps_model::{CheckConstraint, Column, Module, ModuleKind, Table};
+    let root: ModuleId = "app.f".parse().unwrap();
+    let table: TableName = "app.t".parse().unwrap();
+    let found: BTreeMap<ModuleId, Vec<Dependent>> = [(
+        root.clone(),
+        vec![Dependent {
+            described: "constraint ck on table app.t".into(),
+            holds: Holds::TablePart {
+                table: table.clone(),
+                part: Part::Check("ck".into()),
+            },
+        }],
+    )]
+    .into();
+    let mut declared = Schema::default();
+    declared.tables.insert(
+        table.clone(),
+        Table {
+            columns: [("c".into(), Column::new("int".parse().unwrap()))].into(),
+            checks: [(
+                "ck".into(),
+                CheckConstraint {
+                    expression: "app.f(c) > 0".into(),
+                },
+            )]
+            .into(),
+            ..Default::default()
+        },
+    );
+    let mut ids = IdsFile::default();
+    ids.tables.insert(
+        pbps_model::Uid::generate(pbps_model::UidKind::Table),
+        table.clone(),
+    );
+    let column = table.column("c");
+    ids.columns.insert(
+        pbps_model::Uid::generate(pbps_model::UidKind::Column),
+        column,
+    );
+    let reasons = |dialect: &dyn Dialect| {
+        let mut plan = crate::order::propose(ChangeSet {
+            changes: vec![PlannedChange::new(Change::Module(
+                ModuleChange::AlterModule {
+                    id: root.clone(),
+                    module: Box::new(Module {
+                        kind: ModuleKind::Function,
+                        definition: "(@x int) RETURNS int AS BEGIN RETURN @x + 1 END".into(),
+                        description: None,
+                        options: Default::default(),
+                    }),
+                },
+            ))],
+        });
+        weave(
+            &mut plan,
+            &found,
+            &declared,
+            Sources {
+                before: crate::Side {
+                    schema: &declared,
+                    ids: &ids,
+                },
+                after: &ids,
+            },
+            dialect,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        plan.changes
+            .iter()
+            .filter_map(|p| p.provenance.as_ref().map(|v| v.reason.clone()))
+            .collect::<Vec<_>>()
+    };
+    let in_place = reasons(&Engine {
+        unvalidated: false,
+        in_place: true,
+    });
+    assert_eq!(
+        in_place,
+        [
+            "constraint ck on table app.t depends on `app.f`, which this plan changes in place",
+            "constraint ck on table app.t depends on `app.f`, which this plan changes in place",
+        ],
+    );
+    // Negative: an engine that rebuilds its modules keeps the rebuild's words.
+    assert_eq!(
+        reasons(&MinimalDialect),
+        [
+            "constraint ck on table app.t depends on `app.f`, which this plan drops",
+            "constraint ck on table app.t depends on `app.f`, which this plan rebuilds",
+        ],
+    );
+}

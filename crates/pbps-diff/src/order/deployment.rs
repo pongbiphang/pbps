@@ -74,7 +74,7 @@ fn boundary(changes: &[PlannedChange], i: usize) -> At {
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::catalog::{Dependent, Holds, Part, graph::ModuleAdapter};
+use super::catalog::{Dependent, Holds, ModuleEdit, Part, graph::ModuleAdapter};
 use crate::order::expand::{self, Added, Addition, Anchor, Expansion, Order, Rewrite, expand};
 use crate::order::{Schedule, Source};
 use pbps_dialect::Dialect;
@@ -281,6 +281,24 @@ fn span(changes: &[PlannedChange], root: &ModuleId) -> Option<Span> {
         drop_at,
         create_at: create_at.filter(|c| *c >= drop_at),
     })
+}
+
+/// How the plan changes `root`, read from the change its span starts at: the
+/// reasons a woven holder step gives must say what the SQL does, so an
+/// approver is not told that a function SQL Server changes in place is
+/// dropped (#3410 review). `ModuleEdit::of` keeps the rebuild's wording on
+/// PostgreSQL and SQLite.
+#[allow(clippy::wildcard_enum_match_arm)]
+fn edit_at(changes: &[PlannedChange], at: &Span, dialect: &dyn Dialect) -> ModuleEdit {
+    match &changes[at.drop_at].change {
+        Change::Module(ModuleChange::AlterModule { module, .. }) => {
+            ModuleEdit::of(dialect, module.kind, false)
+        }
+        Change::Module(ModuleChange::DropModule { kind, .. }) => {
+            ModuleEdit::of(dialect, *kind, true)
+        }
+        _ => ModuleEdit::Rebuilt,
+    }
 }
 
 // These callers ask different questions of the same part address. Parent
@@ -1322,7 +1340,7 @@ pub fn weave(
             root,
             &blocked,
             &Schema::default(),
-            super::catalog::ModuleEdit::of(dialect, *kind, dropped.contains(root)),
+            ModuleEdit::of(dialect, *kind, dropped.contains(root)),
         ) {
             refused.push(why);
         }
@@ -1922,8 +1940,12 @@ impl Expansion for Weave<'_> {
                 let d = self.dependent(root, *k)?;
                 let at = span(changes, root).ok_or_else(|| format!("{named}: no drop"))?;
                 let reason = format!(
-                    "{} depends on `{root}`, which this plan drops",
+                    "{} depends on `{root}`, which this plan {}",
                     pbps_model::escape::Escaped(&d.described),
+                    match edit_at(changes, &at, dialect) {
+                        ModuleEdit::InPlace => "changes in place",
+                        ModuleEdit::Rebuilt | ModuleEdit::Dropped => "drops",
+                    },
                     root = root.shown()
                 );
                 match find(&view, &parts, &d.holds, partitions, REMOVES) {
@@ -2050,8 +2072,12 @@ impl Expansion for Weave<'_> {
                                 change: added,
                                 anchor: Anchor::After(after),
                                 reason: format!(
-                                    "{} depends on `{root}`, which this plan rebuilds",
+                                    "{} depends on `{root}`, which this plan {}",
                                     pbps_model::escape::Escaped(&d.described),
+                                    match edit_at(changes, &at, dialect) {
+                                        ModuleEdit::InPlace => "changes in place",
+                                        ModuleEdit::Rebuilt | ModuleEdit::Dropped => "rebuilds",
+                                    },
                                     root = root.shown()
                                 ),
                             })],

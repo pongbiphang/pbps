@@ -245,6 +245,11 @@ pub fn planned_estimates(names: &PlanNames<'_>) -> Vec<(usize, Estimate)> {
                 | Change::Partition(PartitionChange::SetPartitionNotNull { .. }) => return None,
             };
             let (rewrite, reads) = unknown("the table's clustered layout has not been read yet");
+            // The ONLINE the statement runs with, not the table's hint: the
+            // differ copies `strategy: online` onto every step of the table,
+            // and a step that cannot run ONLINE, such as adding a CHECK,
+            // still takes its offline lock (#3410 review).
+            let online = p.strategy.online && crate::emit::takes_online(&p.change);
             Some((
                 index,
                 Estimate {
@@ -252,12 +257,12 @@ pub fn planned_estimates(names: &PlanNames<'_>) -> Vec<(usize, Estimate)> {
                     table: table.clone(),
                     rewrite,
                     reads,
-                    lock: if p.strategy.online {
+                    lock: if online {
                         "unknown (ONLINE index operations are unmeasured)"
                     } else {
                         "Sch-M"
                     },
-                    blocks: if p.strategy.online {
+                    blocks: if online {
                         "unknown"
                     } else {
                         "reads and writes"
@@ -266,7 +271,7 @@ pub fn planned_estimates(names: &PlanNames<'_>) -> Vec<(usize, Estimate)> {
                     rows_unknown: None,
                     source: stored(table, index).map(|t| (t, None)),
                     work,
-                    online: p.strategy.online,
+                    online,
                 },
             ))
         })
@@ -606,4 +611,54 @@ async fn against_layout(conn: &mut Conn, estimate: &mut Estimate) -> Result<(), 
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod online_tests {
+    use super::*;
+    use pbps_model::{ChangeSet, IdsFile, PlannedChange};
+
+    fn estimated(change: Change) -> Estimate {
+        let mut p = PlannedChange::new(change);
+        p.strategy.online = true;
+        let cs = ChangeSet { changes: vec![p] };
+        let ids = IdsFile::default();
+        let names = PlanNames::of(&cs.changes, &ids).unwrap();
+        planned_estimates(&names).pop().unwrap().1
+    }
+
+    /// The table's `strategy: online` reaches every step of it, but adding a
+    /// CHECK is never ONLINE: its estimate keeps the offline lock it takes
+    /// (#3410 review).
+    #[test]
+    fn a_check_added_to_an_online_table_states_its_offline_lock() {
+        let e = estimated(Change::Constraint(ConstraintChange::AddCheck {
+            table: "dbo.t".parse().unwrap(),
+            name: "ck".into(),
+            constraint: pbps_model::CheckConstraint {
+                expression: "c > 0".into(),
+            },
+        }));
+        assert_eq!(
+            (e.lock, e.blocks, e.online),
+            ("Sch-M", "reads and writes", false)
+        );
+    }
+
+    /// Negative: a step the hint does make ONLINE stays unmeasured.
+    #[test]
+    fn a_clustered_key_built_online_stays_unmeasured() {
+        let e = estimated(Change::Constraint(ConstraintChange::AddUnique {
+            table: "dbo.t".parse().unwrap(),
+            name: "uq".into(),
+            constraint: pbps_model::UniqueConstraint {
+                columns: vec!["c".into()],
+                storage_parameters: Default::default(),
+                filegroup: None,
+            },
+            clustered: true,
+        }));
+        assert!(e.online);
+        assert!(e.lock.contains("unknown"), "{}", e.lock);
+    }
 }
