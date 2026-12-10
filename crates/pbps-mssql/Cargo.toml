@@ -22,7 +22,6 @@ serde_json = { workspace = true, features = ["raw_value"] }
 # pinning already uses, rather than a second hash in the tree.
 sha2.workspace = true
 thiserror.workspace = true
-tiberius.workspace = true
 # LocalDB discovery runs one bounded helper process (#2271): no shell, a read
 # limit and a deadline, which is what the tokio process and timer give.
 tokio = { workspace = true, features = ["io-util", "process", "time"] }

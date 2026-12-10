@@ -44,11 +44,7 @@ sha2.workspace = true
 rustix = { workspace = true, features = ["system"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-hyper.workspace = true
-hyper-util.workspace = true
-http-body-util.workspace = true
-bytes.workspace = true
-rustix = { workspace = true, features = ["mount", "process", "system", "thread"] }
+rustix = { workspace = true, features = ["process", "system"] }
 
 [lints]
 workspace = true
@@ -56,7 +52,6 @@ workspace = true
 [dev-dependencies]
 pbps-diff = { path = "../pbps-diff", features = ["test-fixtures"] }
 insta = { version = "1.49.0", default-features = false }
-rustls.workspace = true
 serde_json.workspace = true
 # The schema's permission pattern is asserted by running it, not by reading it:
 # a pattern nothing executes is a claim about what an editor will accept.
