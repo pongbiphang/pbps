@@ -216,11 +216,19 @@ async fn invalid_trust_cannot_yield_a_verified_connection() {
 #[tokio::test]
 #[ignore = "needs a disposable TLS engine and no trust override; scripts/live-transport.py"]
 async fn platform_roots_alone_refuse_a_private_ca() {
+    // The runner removes its overrides, but cargo on Linux sets both again,
+    // pointing at the system bundle (`/usr/lib/ssl/cert.pem` on Debian), and
+    // that bundle is the platform's own store there. What must not reach this
+    // case is any of the fixture's roots.
+    let ca = std::env::var("PBPS_TEST_TLS_CA").unwrap();
+    let fixture = std::path::Path::new(&ca).parent().unwrap();
     for name in ["SSL_CERT_FILE", "SSL_CERT_DIR"] {
-        assert!(
-            std::env::var_os(name).is_none(),
-            "{name} overrides the platform roots"
-        );
+        if let Some(value) = std::env::var_os(name) {
+            assert!(
+                !std::path::Path::new(&value).starts_with(fixture),
+                "{name} still names the fixture's roots: {value:?}"
+            );
+        }
     }
     // An empty store refuses every certificate too, and would prove nothing.
     assert!(
