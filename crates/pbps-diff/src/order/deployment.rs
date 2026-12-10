@@ -1285,6 +1285,19 @@ pub fn weave(
         &cs.boundaries.parents(),
     )?;
     let parts = projected_parts(&cs.changes);
+    // Read once: SQL Server's catalog gives every root an entry, holders or
+    // not, so a lookup per root would scan the plan once per changed function.
+    let dropped: BTreeSet<&ModuleId> = cs
+        .changes
+        .iter()
+        .filter_map(|p| {
+            if let Change::Module(ModuleChange::DropModule { id, .. }) = &p.change {
+                Some(id)
+            } else {
+                None
+            }
+        })
+        .collect();
     for (root, kind) in &roots {
         let Some(deps) = found.get(root) else {
             continue;
@@ -1305,13 +1318,7 @@ pub fn weave(
             root,
             &blocked,
             &Schema::default(),
-            super::catalog::ModuleEdit::of(
-                dialect,
-                *kind,
-                cs.changes.iter().any(|p| {
-                    matches!(&p.change, Change::Module(ModuleChange::DropModule { id, .. }) if id == root)
-                }),
-            ),
+            super::catalog::ModuleEdit::of(dialect, *kind, dropped.contains(root)),
         ) {
             refused.push(why);
         }
