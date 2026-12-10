@@ -253,3 +253,61 @@ fn a_resolved_partition_default_rewritten_in_place_runs_before_its_routines_drop
         assert_eq!(bound, "app.f(numeric)");
     });
 }
+
+/// The overload leaves, and the partition's own default, which called no
+/// routine, is rewritten onto a call of the routine that stays.
+const ONTO_PARTITIONED: &str = "ALTER TABLE app.p1 ALTER COLUMN k SET DEFAULT app.f(2::numeric); \
+    DROP FUNCTION app.f(integer); \
+    ALTER TABLE app.u ADD COLUMN z integer";
+
+/// A partition's own default rewritten in place from `0` to the declared
+/// `app.f(2)`, which binds the overload while it stands, is put after the
+/// overload's drop as a new default is: it binds the routine that stays, and
+/// the plan passes its rehearsal, applies, verifies clean and leaves nothing
+/// to plan (#3222 review round 2, finding 1).
+#[test]
+#[ignore = "needs PostgreSQL 18 and 16 and a Docker daemon; set PBPS_TEST_PG_DB, PBPS_TEST_PG_OLD_DB and their scratch images"]
+fn a_resolved_partition_default_rewritten_onto_the_overload_runs_after_its_drop() {
+    let base = PARTITIONED.replace("(k DEFAULT app.f(2))", "(k DEFAULT 0)");
+    assert_ne!(base, PARTITIONED);
+    engines(|server, image| {
+        let p = Project::new(server, image, "res3222-onto", &[&base], ONTO_PARTITIONED);
+        // A pull spells the call with the cast the engine bound; a person
+        // declares the call.
+        let mut declared = 0;
+        for file in std::fs::read_dir(p.d.dir.join("schema")).unwrap() {
+            let path = file.unwrap().path();
+            let pulled = std::fs::read_to_string(&path).unwrap();
+            let call = pulled
+                .replace("app.f((2)::numeric)", "app.f(2)")
+                .replace("app.f(2::numeric)", "app.f(2)");
+            if call != pulled {
+                std::fs::write(path, call).unwrap();
+                declared += 1;
+            }
+        }
+        assert_eq!(declared, 1);
+        let path = p.plan();
+        let plan: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let rewrite = plan["changes"]["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|step| step["op"] == "set_partition_default" && step["table"] == "app.p1")
+            .unwrap_or_else(|| panic!("no set_partition_default on app.p1 in {plan}"));
+        assert!(
+            position(&plan, "drop_module", "app.f(integer)") < rewrite,
+            "{plan}"
+        );
+        p.applies(&path);
+        let bound = text_of(
+            p.connection(),
+            "SELECT string_agg(d.refobjid::regprocedure::text, ', ') \
+             FROM pg_depend d JOIN pg_attrdef a ON a.oid = d.objid \
+             WHERE d.classid = 'pg_attrdef'::regclass \
+             AND d.refclassid = 'pg_proc'::regclass AND a.adrelid = 'app.p1'::regclass",
+        );
+        assert_eq!(bound, "app.f(numeric)");
+    });
+}

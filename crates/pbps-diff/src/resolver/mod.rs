@@ -59,8 +59,10 @@ pub enum Error {
     #[error("the ordinary plan's names cannot be followed step by step: {0}")]
     Names(String),
     /// A generated column rebound in place, by a step that keeps its text,
-    /// while the plan drops a module its opening binding names and its
-    /// closing binding does not (DEC-3222.1).
+    /// while the plan drops a routine its opening binding names and that is
+    /// an overload of a routine its closing binding names: same schema and
+    /// name, another signature. A move to a routine of another name is
+    /// planned (DEC-3222.1).
     #[error(
         "generated column {column} is rebound in place while this plan drops {module}, which it \
          binds now, and the one statement that rebinds it cannot run on either side of the drop: \

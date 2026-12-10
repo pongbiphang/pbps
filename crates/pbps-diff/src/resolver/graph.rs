@@ -402,14 +402,16 @@ pub(super) fn constraints(
         }
         // A routine the plan drops is there for an expression to bind until
         // it is gone, and then it cannot be dropped. So every step that
-        // creates a surface whose closing binding names an overload of it,
-        // one the same text could bind instead, runs after the drop: a surface
-        // torn down off it and put back (DEC-3154.2), and one the plan creates
-        // for the first time, which has no opening binding to tell
-        // (DEC-3222.1). Not a surface rewritten in place, whose one step lets
-        // the old binding go and binds anew: the drop must follow it. Nor a
-        // routine the plan makes again under its own signature: its drop is
-        // half of a rebuild, not a removal.
+        // creates or rewrites a surface whose closing binding names an
+        // overload of it, one the same text could bind instead, runs after
+        // the drop: a surface torn down off it and put back (DEC-3154.2), one
+        // the plan creates for the first time, which has no opening binding
+        // to tell, and one rewritten in place from text that never bound the
+        // routine (DEC-3222.1). Not a step that lets go of the routine, being
+        // a rewrite whose opening binding names it: the binding edges above
+        // put that step before the drop, so a guess the other way would close
+        // a cycle. Nor a routine the plan makes again under its own
+        // signature: its drop is half of a rebuild, not a removal.
         //
         // Preferred, not required: a plan can state a surface twice, a
         // partition's own default after its parent's, and then the first
@@ -423,22 +425,31 @@ pub(super) fn constraints(
             {
                 rebound_across_drop(&steps, &departing, &removes, current, wanted)?;
             }
-            let drops: BTreeSet<_> = overloads_dropped(&departing, wanted)
-                .map(|(drop, _)| drop)
-                .collect();
+            let drops: BTreeSet<_> = overloads_dropped(&departing, wanted).collect();
             if !drops.is_empty() {
                 let puts: Vec<_> = made
                     .iter()
                     .enumerate()
-                    .filter(|&(i, s)| {
-                        s.contains(&final_spelling)
-                            && owned(i, base_owner)
-                            && !rewrites(&parts[i], &final_spelling)
-                    })
+                    .filter(|&(i, s)| s.contains(&final_spelling) && owned(i, base_owner))
                     .map(|(i, _)| i)
                     .collect();
-                for &drop in &drops {
-                    for &create in puts.iter().filter(|&&create| create != drop) {
+                for &(drop, routine) in &drops {
+                    // A step that releases the surface, or rewrites it in
+                    // place, while its opening binding names this routine.
+                    // Of these, the ones in `removes` are exactly the steps
+                    // the binding edges put before this drop.
+                    let lets_go = |create: usize| {
+                        observation
+                            .current
+                            .as_ref()
+                            .is_some_and(|current| names_routine(current, routine))
+                            && (removes.contains(&create)
+                                || rewrites(&parts[create], &final_spelling))
+                    };
+                    for &create in puts
+                        .iter()
+                        .filter(|&&create| create != drop && !lets_go(create))
+                    {
                         state(drop, create, Source::Guess, OrderReason::Binding);
                     }
                 }
@@ -848,11 +859,23 @@ mod departure {
         observations: &[SurfaceResolution],
         rewrites_generation: bool,
     ) -> Result<BTreeSet<Constraint>, crate::resolver::Error> {
-        let table = TableName::new("app", "t");
         let schema = Schema {
-            tables: [(table.clone(), Table::default())].into(),
+            tables: [(TableName::new("app", "t"), Table::default())].into(),
             ..Default::default()
         };
+        let origins: Vec<_> = (0..steps.len()).map(Origin::Whole).collect();
+        constrained_in(&schema, steps, &origins, observations, rewrites_generation)
+    }
+
+    /// [`constrained_on`] over `schema`, on both sides, and `origins`.
+    fn constrained_in(
+        schema: &Schema,
+        steps: Vec<Change>,
+        origins: &[Origin],
+        observations: &[SurfaceResolution],
+        rewrites_generation: bool,
+    ) -> Result<BTreeSet<Constraint>, crate::resolver::Error> {
+        let table = TableName::new("app", "t");
         let mut ids = IdsFile::default();
         ids.columns
             .insert("c_aaaaaa".parse().unwrap(), table.column("g"));
@@ -868,14 +891,10 @@ mod departure {
             &ids,
             &ids,
         );
-        let origins: Vec<_> = (0..changes.changes.len()).map(Origin::Whole).collect();
-        let side = || crate::Side {
-            schema: &schema,
-            ids: &ids,
-        };
+        let side = || crate::Side { schema, ids: &ids };
         constraints(
             &changes,
-            &origins,
+            origins,
             &owners,
             observations,
             side(),
@@ -1451,5 +1470,165 @@ mod departure {
             &observed("app.f(numeric)"),
         )
         .unwrap();
+    }
+
+    /// No routine: the binding of a surface whose text calls none.
+    fn unbound() -> Option<BoundSurface> {
+        Some(BoundSurface {
+            managed_inputs: BTreeSet::new(),
+            ..bound("app.f(integer)").unwrap()
+        })
+    }
+
+    /// A step that rewrites a surface in place from text that never bound the
+    /// dropped routine onto a call its overload answers is put after the
+    /// drop, as a creation is: a partition's own default from `0` to
+    /// `app.f(2)`, a generated column from `id + 1` to `app.f(id)`, and the
+    /// installation of a new table's generated column over its placeholder
+    /// (DEC-1503.5). Before the drop, its new text could bind the routine
+    /// being dropped (#3222 review round 2, finding 1).
+    #[test]
+    fn a_rewrite_from_text_that_never_bound_the_routine_is_put_after_its_drop() {
+        let column = TableName::new("app", "t").column("g");
+        let onto_the_overload = |current| {
+            [SurfaceResolution {
+                surface: Surface::Default(column.clone()),
+                current,
+                desired: bound("app.f(numeric)"),
+            }]
+        };
+        let default = Change::Partition(PartitionChange::SetPartitionDefault {
+            uid: "t_aaaaaa".parse().unwrap(),
+            table: TableName::new("app", "t"),
+            parent: TableName::new("app", "p"),
+            column: "g".into(),
+            from: Some("0".into()),
+            to: Some("app.f(2)".into()),
+            fallback: None,
+        });
+        let found = edges(vec![default, drop_routine()], &onto_the_overload(unbound()));
+        assert_eq!(guesses(&found), [(1, 0)], "{found:?}");
+
+        let rewrite = |from: &str| {
+            Change::Column(ColumnChange::AlterColumnExpression {
+                uid: "c_aaaaaa".parse().unwrap(),
+                column: column.clone(),
+                from: from.into(),
+                to: "app.f(id)".into(),
+            })
+        };
+        let found = edges(
+            vec![rewrite("id + 1"), drop_routine()],
+            &onto_the_overload(unbound()),
+        );
+        assert_eq!(guesses(&found), [(1, 0)], "{found:?}");
+
+        // The new table's CREATE carries the placeholder, and the installation
+        // from the same logical change binds the declared text: only the
+        // installation makes the closing binding, and only it is put after.
+        let generated = |expression: &str| {
+            let mut spec = pbps_model::Column::new("integer".parse().unwrap());
+            spec.value_source = ValueSource::Generated(pbps_model::Generated {
+                expression: expression.into(),
+                stored: true,
+            });
+            Table {
+                columns: [("g".into(), spec)].into(),
+                ..Default::default()
+            }
+        };
+        let schema = Schema {
+            tables: [(TableName::new("app", "t"), generated("app.f(id)"))].into(),
+            ..Default::default()
+        };
+        let create = Change::Table(TableChange::CreateTable {
+            uid: "t_aaaaaa".parse().unwrap(),
+            name: TableName::new("app", "t"),
+            table: Box::new(generated("NULL::integer")),
+            beside_default: None,
+            moves_at_most: None,
+        });
+        let found: Vec<_> = constrained_in(
+            &schema,
+            vec![drop_routine(), create, rewrite("NULL::integer")],
+            &[Origin::Whole(0), Origin::SplitPart(1), Origin::SplitPart(1)],
+            &onto_the_overload(None),
+            true,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|c| (c.before, c.after, c.source))
+        .collect();
+        assert_eq!(guesses(&found), [(0, 2)], "{found:?}");
+    }
+
+    /// A rewrite whose opening binding names the dropped routine lets go of
+    /// it: the binding edges put it before the drop, and no guess puts it
+    /// after, so no pair of steps is ordered both ways. A creation beside it
+    /// is still put after the drop (#3222 review round 2, finding 2).
+    #[test]
+    fn a_step_letting_go_of_the_routine_is_never_also_put_after_its_drop() {
+        let table = TableName::new("app", "t");
+        let (drop_e, add_e) = index_steps("e");
+        let (_, add_n) = index_steps("n");
+        let observed = |surface: Surface, current| SurfaceResolution {
+            surface,
+            current,
+            desired: bound("app.f(numeric)"),
+        };
+        let steps = vec![
+            // 0: a generated column rewritten off `app.f(integer)`.
+            Change::Column(ColumnChange::AlterColumnExpression {
+                uid: "c_aaaaaa".parse().unwrap(),
+                column: table.column("g"),
+                from: "app.f(id)".into(),
+                to: "app.f((id)::numeric)".into(),
+            }),
+            // 1: a partition's own default released to the parent's,
+            // which both lets go of the old binding and rewrites the surface.
+            Change::Partition(PartitionChange::SetPartitionDefault {
+                uid: "t_aaaaaa".parse().unwrap(),
+                table: table.clone(),
+                parent: TableName::new("app", "p"),
+                column: "k".into(),
+                from: Some("app.f(2)".into()),
+                to: None,
+                fallback: Some("app.f(2.0)".into()),
+            }),
+            // 2: a partition's own default rewritten off it.
+            Change::Partition(PartitionChange::SetPartitionDefault {
+                uid: "t_aaaaaa".parse().unwrap(),
+                table: table.clone(),
+                parent: TableName::new("app", "p"),
+                column: "m".into(),
+                from: Some("app.f(3)".into()),
+                to: Some("app.f(3.0)".into()),
+                fallback: None,
+            }),
+            drop_e,
+            drop_routine(),
+            add_e,
+            add_n,
+        ];
+        let found = edges(
+            steps,
+            &[
+                observed(Surface::Default(table.column("g")), bound("app.f(integer)")),
+                observed(Surface::Default(table.column("k")), bound("app.f(integer)")),
+                observed(Surface::Default(table.column("m")), bound("app.f(integer)")),
+                observed(index_surface("e"), bound("app.f(integer)")),
+                observed(index_surface("n"), None),
+            ],
+        );
+        assert_eq!(guesses(&found), [(4, 5), (4, 6)], "{found:?}");
+        for released in [0, 1, 3] {
+            assert!(found.contains(&(released, 4, Source::Binding)), "{found:?}");
+        }
+        for &(before, after, source) in &found {
+            assert!(
+                source != Source::Binding || !found.contains(&(after, before, Source::Guess)),
+                "{before} and {after} are ordered both ways: {found:?}"
+            );
+        }
     }
 }

@@ -7834,8 +7834,9 @@ drop. Measured on 16.15 and 18.6 (`leavenew-index`).
 
 **Decision.**
 
-- For each surface the resolver observed, every step that creates it runs after
-  every step that removes an overload of a routine its closing binding names:
+- For each surface the resolver observed, every step that creates it, or
+  rewrites it in place, runs after every step that removes an overload of a
+  routine its closing binding names:
   a routine with the same schema and name and another signature, which the
   same text could bind instead. That is the #3222 shape: `app.f(integer)`
   dropped, `app.f(numeric)` bound. The closing binding is the sealed verdict of
@@ -7843,17 +7844,27 @@ drop. Measured on 16.15 and 18.6 (`leavenew-index`).
 - A routine the plan makes again under its own id is not removed: its drop is
   the first half of a rebuild, such as a PostgreSQL module edit. A view's
   rebuild, or the drop of a routine with another name, takes no edge.
-- A step that rewrites the surface in place takes no edge: its one statement
-  lets the old binding go and binds anew, so it must not be put after the drop.
-  Such a step is the one whose part effect for the surface is `Rewritten`: a
-  generated column's new expression, a partition's own default from one
-  expression to another, and a module edited in place on an engine that does
-  not rebuild modules (SQL Server). The graph asks the effect, not a list of
+- The one exemption is a step that lets go of the dropped routine: a rewrite
+  whose opening binding names that routine. It either releases the surface,
+  and then the binding edges already put it before the drop, or rewrites it in
+  place, whose part effect for the surface is `Rewritten`: a generated
+  column's new expression, a partition's own default from one expression to
+  another, and a module edited in place on an engine that does not rebuild
+  modules (SQL Server). Its one statement lets the old binding go and binds
+  anew, so it must not be put after the drop. The released steps it exempts
+  are exactly those the binding edges put before that drop, so no pair of
+  steps is ordered both ways and the guess cannot close a cycle.
+- Every other rewrite is put after the drop, as a creation is: one whose
+  opening text bound no routine, such as a partition's own default from `0`
+  to `app.f(2)`, a generated column from `id + 1` to `app.f(id)`, or the
+  installation of a new table's generated column over its placeholder
+  (DEC-1503.5). Run before the drop, its new text could bind the routine about
+  to go. The graph asks the effect and the opening binding, not a list of
   change kinds.
 - The departing routines are collected once per plan, keyed by their name, so
   the edges are bounded by the pairs that match, not by drops times creations.
-- The rule no longer asks what the opening binding named, so it replaces
-  DEC-3154.2's edge rather than adding one beside it: a surface torn down off the
+- The edge asks the opening binding only for the exemption above, so it
+  replaces DEC-3154.2's edge rather than adding one beside it: a surface torn down off the
   departing routine is one case, a new surface another, and a surface rebuilt
   for another reason beside the overload's drop a third.
 - The edge stays a preference (DEC-2389.4), for the reason DEC-3154.2 gives.
@@ -7886,6 +7897,11 @@ drop. Measured on 16.15 and 18.6 (`leavenew-index`).
   engine then refuses. Its guesses from unrelated drops, such as a view
   rebuild's, could close a cycle whose settling discards the needed edge. And
   it drew drops times creations edges on every connected plan.
+- **Exempting every in-place rewrite** (the second version). It asked only
+  whether the step's effect was `Rewritten`, so a rewrite from text that never
+  bound the routine took no edge either way and could run before the drop,
+  binding the routine about to go. And a step that releases the surface while
+  making it anew would have taken both the binding edge and the guess.
 - **Refusing every in-place rewrite whose binding leaves a dropped module.** It
   would refuse the text-changing rewrite above, which applies.
 - **Rebuilding the column, or emitting the scratch's pinned text.** A rebuild
@@ -7906,6 +7922,8 @@ Pinned by
 `every_surface_off_a_departing_routine_is_put_back_after_it_is_dropped`,
 `a_surface_rewritten_in_place_is_not_put_after_the_drop`,
 `a_surface_rewritten_in_place_by_any_step_is_not_put_after_the_drop`,
+`a_rewrite_from_text_that_never_bound_the_routine_is_put_after_its_drop`,
+`a_step_letting_go_of_the_routine_is_never_also_put_after_its_drop`,
 `only_a_removed_overload_of_the_bound_routine_puts_a_creation_after_its_drop`,
 `routine_drops_beside_unrelated_creations_take_no_edges`,
 `a_generated_column_rebound_in_place_across_its_routines_drop_is_refused`,
