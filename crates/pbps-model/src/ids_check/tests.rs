@@ -34,16 +34,11 @@ fn decls() -> Vec<Declaration> {
     ]
 }
 
-fn run(
-    ids: &BTreeMap<String, String>,
-    declared: &[Declaration],
-    legacy_file: bool,
-) -> Vec<Finding> {
+fn run(ids: &BTreeMap<String, String>, declared: &[Declaration]) -> Vec<Finding> {
     check(&Input {
         layout: LAYOUT,
         declared,
         ids,
-        legacy_file,
     })
 }
 
@@ -87,7 +82,7 @@ fn set_line(text: &str, containing: &str, line: &str) -> String {
 
 #[test]
 fn a_consistent_tree_with_its_declarations_has_no_findings() {
-    assert_eq!(run(&tree(), &decls(), false), vec![]);
+    assert_eq!(run(&tree(), &decls()), vec![]);
 }
 
 #[test]
@@ -106,8 +101,6 @@ fn every_code_has_a_distinct_stable_text() {
         Code::Malformed,
         Code::SentinelMissing,
         Code::Format,
-        Code::LegacyLayout,
-        Code::LegacyBesideTree,
         Code::NotCanonical,
         Code::NameTooLong,
         Code::InvalidMapping,
@@ -121,7 +114,7 @@ fn every_code_has_a_distinct_stable_text() {
 fn a_declaration_without_an_identity_file_is_reported() {
     let mut ids = tree();
     ids.remove("dbo/customer.json");
-    let f = only(run(&ids, &decls(), false), Code::YamlWithoutIds);
+    let f = only(run(&ids, &decls()), Code::YamlWithoutIds);
     assert_eq!(f.path, "schema/dbo/customer.yml");
     assert_eq!(
         f.message,
@@ -134,7 +127,7 @@ fn a_declaration_without_an_identity_file_is_reported() {
 fn a_moved_declaration_is_one_orphan_not_also_a_missing_file() {
     let mut d = decls();
     d[0].yaml = "schema/sales/customer.yml".into();
-    let f = only(run(&tree(), &d, false), Code::Orphan);
+    let f = only(run(&tree(), &d), Code::Orphan);
     assert_eq!(f.path, ".pbps/ids/dbo/customer.json");
     assert!(f.message.contains("dbo.customer"), "{}", f.message);
 }
@@ -151,7 +144,7 @@ fn two_files_that_could_take_the_moved_declaration_leave_it_reported_missing() {
     ids.insert("dbo/customer_copy.json".into(), twin);
     let mut d = decls();
     d[0].yaml = "schema/sales/customer.yml".into();
-    let found = run(&ids, &d, false);
+    let found = run(&ids, &d);
     assert!(codes(&found).contains(&Code::YamlWithoutIds), "{found:#?}");
 }
 
@@ -159,7 +152,7 @@ fn two_files_that_could_take_the_moved_declaration_leave_it_reported_missing() {
 fn a_live_file_without_a_declaration_is_an_orphan() {
     let mut d = decls();
     d.remove(0);
-    let f = only(run(&tree(), &d, false), Code::Orphan);
+    let f = only(run(&tree(), &d), Code::Orphan);
     assert_eq!(f.path, ".pbps/ids/dbo/customer.json");
     assert!(f.message.contains("names dbo.customer"), "{}", f.message);
 }
@@ -168,14 +161,14 @@ fn a_live_file_without_a_declaration_is_an_orphan() {
 fn a_dropped_file_without_a_declaration_is_not_an_orphan() {
     // legacy.json, orders_old.json and old_role.json are dropped and
     // undeclared in the clean tree.
-    assert!(!codes(&run(&tree(), &decls(), false)).contains(&Code::Orphan));
+    assert!(!codes(&run(&tree(), &decls())).contains(&Code::Orphan));
 }
 
 #[test]
 fn a_declaration_that_says_another_name_is_a_mismatch() {
     let mut d = decls();
     d[0].name = "dbo.client".into();
-    let f = only(run(&tree(), &d, false), Code::NameMismatch);
+    let f = only(run(&tree(), &d), Code::NameMismatch);
     assert_eq!(f.path, ".pbps/ids/dbo/customer.json");
     assert!(f.message.contains("dbo.customer") && f.message.contains("dbo.client"));
 }
@@ -185,14 +178,14 @@ fn renamed_from_covers_a_name_that_has_not_been_synced_yet() {
     let mut d = decls();
     d[0].name = "dbo.client".into();
     d[0].renamed_from = Some("dbo.customer".into());
-    assert_eq!(run(&tree(), &d, false), vec![]);
+    assert_eq!(run(&tree(), &d), vec![]);
 }
 
 #[test]
 fn a_declaration_of_another_kind_than_its_file_is_a_mismatch() {
     let mut d = decls();
     d[3].kind = UidKind::Extension;
-    assert_eq!(codes(&run(&tree(), &d, false)), vec![Code::NameMismatch]);
+    assert_eq!(codes(&run(&tree(), &d)), vec![Code::NameMismatch]);
 }
 
 #[test]
@@ -201,7 +194,7 @@ fn one_uid_in_two_files_is_reported_with_both_paths() {
     ids.insert("dbo/copy.json".into(), ids["dbo/customer.json"].clone());
     let mut d = decls();
     d.push(decl("schema/dbo/copy.yml", UidKind::Table, "dbo.customer"));
-    let found = run(&ids, &d, false);
+    let found = run(&ids, &d);
     let f = found.iter().find(|f| f.code == Code::DuplicateUid).unwrap();
     assert!(
         f.message.contains(".pbps/ids/dbo/copy.json")
@@ -216,7 +209,7 @@ fn one_uid_listed_twice_in_a_file_is_a_duplicate_uid() {
     let t = tree();
     let text = edit(&t["dbo/customer.json"], "\"c_aaaaa2\"", "\"c_aaaaa1\"");
     let f = only(
-        run(&with("dbo/customer.json", text), &decls(), false),
+        run(&with("dbo/customer.json", text), &decls()),
         Code::DuplicateUid,
     );
     assert_eq!(f.path, ".pbps/ids/dbo/customer.json");
@@ -226,7 +219,7 @@ fn one_uid_listed_twice_in_a_file_is_a_duplicate_uid() {
 fn a_dropped_file_whose_declaration_exists_is_reported() {
     let mut d = decls();
     d.push(decl("schema/dbo/legacy.yml", UidKind::Table, "dbo.legacy"));
-    let f = only(run(&tree(), &d, false), Code::DroppedButDeclared);
+    let f = only(run(&tree(), &d), Code::DroppedButDeclared);
     assert_eq!(f.path, ".pbps/ids/dbo/legacy.json");
     assert!(
         f.message.ends_with("schema/dbo/legacy.yml exists"),
@@ -244,7 +237,7 @@ fn a_live_column_in_a_dropped_file_is_reported() {
         "    \"c_ccccc1\": \"id\",",
     );
     let f = only(
-        run(&with("dbo/legacy.json", text), &decls(), false),
+        run(&with("dbo/legacy.json", text), &decls()),
         Code::LiveColumnInDropped,
     );
     assert_eq!(f.path, ".pbps/ids/dbo/legacy.json");
@@ -258,7 +251,7 @@ fn two_uids_with_one_name_are_reported_with_both_files() {
         "\"table\": \"app.events\"",
         "\"table\": \"dbo.customer\"",
     );
-    let found = run(&with("app/events.json", text), &decls(), false);
+    let found = run(&with("app/events.json", text), &decls());
     let f = found
         .iter()
         .find(|f| f.code == Code::DuplicateName)
@@ -278,7 +271,7 @@ fn two_declarations_on_one_ids_path_collide() {
         UidKind::Table,
         "dbo.customer",
     ));
-    let found = run(&tree(), &d, false);
+    let found = run(&tree(), &d);
     let f = found
         .iter()
         .find(|f| f.code == Code::PathCollision)
@@ -294,7 +287,7 @@ fn a_file_and_a_directory_of_one_name_collide_but_a_shared_prefix_does_not() {
     let mut d = decls();
     d.push(decl("schema/a.yml", UidKind::Table, "dbo.a"));
     d.push(decl("schema/a.json/b.yml", UidKind::Table, "dbo.b"));
-    let found = run(&tree(), &d, false);
+    let found = run(&tree(), &d);
     let f = found
         .iter()
         .find(|f| f.code == Code::PathCollision)
@@ -308,19 +301,19 @@ fn a_file_and_a_directory_of_one_name_collide_but_a_shared_prefix_does_not() {
     let mut d = decls();
     d.push(decl("schema/a.yml", UidKind::Table, "dbo.a"));
     d.push(decl("schema/a.json2/b.yml", UidKind::Table, "dbo.b"));
-    assert!(!codes(&run(&tree(), &d, false)).contains(&Code::PathCollision));
+    assert!(!codes(&run(&tree(), &d)).contains(&Code::PathCollision));
 }
 
 #[test]
 fn different_paths_do_not_collide() {
-    assert!(!codes(&run(&tree(), &decls(), false)).contains(&Code::PathCollision));
+    assert!(!codes(&run(&tree(), &decls())).contains(&Code::PathCollision));
 }
 
 #[test]
 fn declaration_paths_equal_ignoring_case_collide() {
     let mut d = decls();
     d.push(decl("schema/DBO/customer.yml", UidKind::Table, "dbo.other"));
-    let found = run(&tree(), &d, false);
+    let found = run(&tree(), &d);
     assert!(codes(&found).contains(&Code::CaseCollision), "{found:#?}");
 }
 
@@ -332,7 +325,7 @@ fn declarations_differing_in_case_and_extension_collide_on_their_ids_paths() {
         UidKind::Table,
         "dbo.other",
     ));
-    let found = run(&tree(), &d, false);
+    let found = run(&tree(), &d);
     let f = found
         .iter()
         .find(|f| f.code == Code::CaseCollision)
@@ -351,21 +344,21 @@ fn a_yml_and_a_yaml_in_one_directory_collide_on_one_ids_path_not_on_case() {
         UidKind::Table,
         "dbo.other",
     ));
-    let codes = codes(&run(&tree(), &d, false));
+    let codes = codes(&run(&tree(), &d));
     assert!(codes.contains(&Code::PathCollision));
     assert!(!codes.contains(&Code::CaseCollision));
 }
 
 #[test]
 fn one_path_declared_once_is_not_a_case_collision() {
-    assert!(!codes(&run(&tree(), &decls(), false)).contains(&Code::CaseCollision));
+    assert!(!codes(&run(&tree(), &decls())).contains(&Code::CaseCollision));
 }
 
 #[test]
 fn identity_paths_equal_ignoring_case_collide() {
     let mut ids = tree();
     ids.insert("DBO/customer.json".into(), ids["dbo/customer.json"].clone());
-    let found = run(&ids, &decls(), false);
+    let found = run(&ids, &decls());
     assert!(codes(&found).contains(&Code::CaseCollision), "{found:#?}");
 }
 
@@ -374,7 +367,7 @@ fn conflict_markers_are_reported_and_name_the_file() {
     let t = tree();
     let text = format!("<<<<<<< ours\n{}", t["roles/app_reader.json"]);
     let f = only(
-        run(&with("roles/app_reader.json", text), &decls(), false),
+        run(&with("roles/app_reader.json", text), &decls()),
         Code::ConflictMarkers,
     );
     assert_eq!(f.path, ".pbps/ids/roles/app_reader.json");
@@ -383,7 +376,7 @@ fn conflict_markers_are_reported_and_name_the_file() {
 #[test]
 fn invalid_json_is_malformed() {
     let f = only(
-        run(&with("roles/app_reader.json", "{".into()), &decls(), false),
+        run(&with("roles/app_reader.json", "{".into()), &decls()),
         Code::Malformed,
     );
     assert!(
@@ -402,7 +395,7 @@ fn a_section_without_its_end_entry_is_a_missing_sentinel() {
         "\"c_bbbbb1\": \"at\"\n",
     );
     let f = only(
-        run(&with("app/events.json", text), &decls(), false),
+        run(&with("app/events.json", text), &decls()),
         Code::SentinelMissing,
     );
     assert_eq!(f.path, ".pbps/ids/app/events.json");
@@ -417,30 +410,9 @@ fn another_layout_format_is_reported() {
         "\"format\": 2",
     );
     only(
-        run(&with("roles/app_reader.json", text), &decls(), false),
+        run(&with("roles/app_reader.json", text), &decls()),
         Code::Format,
     );
-}
-
-#[test]
-fn the_old_file_alone_is_the_legacy_layout() {
-    let f = only(run(&BTreeMap::new(), &[], true), Code::LegacyLayout);
-    assert_eq!(
-        f.message,
-        "schema.ids.json is the old layout; this pbps reads .pbps/ids/"
-    );
-    assert_eq!(f.remedy, "pbps ids migrate");
-}
-
-#[test]
-fn the_old_file_beside_a_tree_is_reported_as_such() {
-    let f = only(run(&tree(), &decls(), true), Code::LegacyBesideTree);
-    assert_eq!(f.message, "both schema.ids.json and .pbps/ids/ exist");
-}
-
-#[test]
-fn no_old_file_means_no_legacy_finding() {
-    assert_eq!(run(&BTreeMap::new(), &[], false), vec![]);
 }
 
 #[test]
@@ -452,7 +424,7 @@ fn hand_edited_spacing_is_not_canonical_but_still_loads() {
         "\"format\": 1,\n\n\n",
     );
     let f = only(
-        run(&with("roles/app_reader.json", text), &decls(), false),
+        run(&with("roles/app_reader.json", text), &decls()),
         Code::NotCanonical,
     );
     assert_eq!(f.remedy, "pbps ids fmt");
@@ -468,7 +440,7 @@ fn a_mapping_the_core_validator_refuses_is_reported_with_its_file() {
         "\"source\": {\"tables\": {\"t_aaaaaa\"",
     );
     let f = only(
-        run(&with("dbo/orders.json", text), &decls(), false),
+        run(&with("dbo/orders.json", text), &decls()),
         Code::InvalidMapping,
     );
     assert_eq!(f.path, ".pbps/ids/dbo/orders.json");
@@ -479,13 +451,9 @@ fn findings_come_back_sorted_and_all_of_them() {
     let mut ids = tree();
     ids.remove("dbo/customer.json");
     ids.insert("roles/app_reader.json".into(), "{".into());
-    let found = run(&ids, &decls(), true);
+    let found = run(&ids, &decls());
     let got = codes(&found);
-    assert!(
-        got.contains(&Code::YamlWithoutIds)
-            && got.contains(&Code::Malformed)
-            && got.contains(&Code::LegacyBesideTree)
-    );
+    assert!(got.contains(&Code::YamlWithoutIds) && got.contains(&Code::Malformed));
     let keys: Vec<_> = found.iter().map(|f| (f.path.clone(), f.code)).collect();
     let mut sorted = keys.clone();
     sorted.sort();
@@ -496,7 +464,7 @@ fn findings_come_back_sorted_and_all_of_them() {
 fn a_malformed_file_does_not_hide_the_others_checks() {
     let mut d = decls();
     d[1].name = "app.other".into();
-    let found = run(&with("roles/app_reader.json", "{".into()), &d, false);
+    let found = run(&with("roles/app_reader.json", "{".into()), &d);
     let got = codes(&found);
     assert!(
         got.contains(&Code::Malformed) && got.contains(&Code::NameMismatch),
@@ -547,7 +515,7 @@ fn a_split_model_never_trips_any_check() {
                 })
             })
             .collect();
-        assert_eq!(run(&files, &declared, false), vec![], "{files:#?}");
+        assert_eq!(run(&files, &declared), vec![], "{files:#?}");
     }
 }
 
@@ -565,11 +533,7 @@ fn a_yml_declaration_at_255_bytes_has_a_256_byte_mirror_and_is_too_long() {
         panic!("a 256-byte mirror must not be offered");
     };
     assert_eq!((e.needs, e.excess()), (256, 1));
-    let found = run(
-        &BTreeMap::new(),
-        &[decl(&yaml, UidKind::Table, "dbo.x")],
-        false,
-    );
+    let found = run(&BTreeMap::new(), &[decl(&yaml, UidKind::Table, "dbo.x")]);
     let f = only(found, Code::NameTooLong);
     assert_eq!(f.path, yaml);
     assert_eq!(
@@ -603,14 +567,10 @@ fn a_yml_stem_of_250_bytes_mirrors_to_exactly_the_limit_and_fits() {
         Mirror::Fits(format!("dbo/{}.json", "x".repeat(250)))
     );
     assert_eq!(
-        run(
-            &BTreeMap::new(),
-            &[decl(&yaml, UidKind::Table, "dbo.x")],
-            false
-        )
-        .iter()
-        .filter(|f| f.code == Code::NameTooLong)
-        .count(),
+        run(&BTreeMap::new(), &[decl(&yaml, UidKind::Table, "dbo.x")])
+            .iter()
+            .filter(|f| f.code == Code::NameTooLong)
+            .count(),
         0
     );
 }
@@ -648,11 +608,7 @@ fn only_the_last_component_counts_toward_the_limit() {
 #[test]
 fn a_too_long_declaration_is_reported_once_and_not_also_as_missing_its_file() {
     let yaml = yml(251);
-    let found = run(
-        &BTreeMap::new(),
-        &[decl(&yaml, UidKind::Table, "dbo.x")],
-        false,
-    );
+    let found = run(&BTreeMap::new(), &[decl(&yaml, UidKind::Table, "dbo.x")]);
     assert_eq!(codes(&found), vec![Code::NameTooLong], "{found:#?}");
 }
 

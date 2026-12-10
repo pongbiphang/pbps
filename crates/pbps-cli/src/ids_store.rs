@@ -6,10 +6,8 @@
 //! `IdsFile` stays the in-memory model; the tree is how it rests on disk.
 //!
 //! Absent, empty and unreadable are three different things here. A project with
-//! neither a tree nor the legacy `schema.ids.json` is a fresh project. A project
-//! with only the legacy file must run `pbps ids migrate`: reading it silently
-//! would leave two sources of truth, and writing the tree beside it would split
-//! the history in two. A tree beside the legacy file is an unfinished migration.
+//! no tree is a fresh project; a tree that cannot be listed or read is an
+//! error, never "no identities".
 //!
 //! **The write is the sync of design §3.4.** [`plan`] decides the whole new
 //! tree, every refusal included, before [`TreeWrite::apply`] writes the first
@@ -34,49 +32,25 @@ use pbps_load::{DeclaredPaths, read_ids_tree};
 use pbps_model::ids_tree::{self, Body, Placement, TreeFile};
 use pbps_model::{IdsFile, Uid, UidKind};
 
-use crate::ids_cmd::{Dirs, declared_placement, new_config_text, shown, write_atomic};
+use crate::ids_cmd::{Dirs, declared_placement, shown};
 
 // ------------------------------------------------------------------ read ----
 
-pub(crate) fn legacy_present(project: &Project) -> anyhow::Result<bool> {
-    let path = project.ids_file();
-    match std::fs::symlink_metadata(&path) {
-        Ok(_) => Ok(true),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => {
-            Err(e).with_context(|| format!("cannot inspect identity file `{}`", path.display()))
-        }
-    }
-}
-
 /// The project's identities, or `None` for a fresh project that has none yet.
 ///
-/// A legacy `schema.ids.json` is never read: it is a refusal that says what to
-/// run. `None` is only ever "there is nothing", never "I could not look".
+/// `None` is only ever "there is nothing", never "I could not look".
 pub(crate) fn read_opt(project: &Project) -> anyhow::Result<Option<IdsFile>> {
     let dir = project.config.ids_dir();
     let tree = read_ids_tree(&project.ids_dir())?;
-    match (legacy_present(project)?, tree.is_empty()) {
-        (false, true) => Ok(None),
-        (true, true) => bail!(
-            "this project still keeps its identities in `{}`; run `pbps ids migrate` to move them \
-             into the identity tree `{}`",
-            pbps_model::Text::new(project.ids_file().display().to_string()).shown(),
-            pbps_model::Text::new(dir.display().to_string()).shown()
-        ),
-        (true, false) => bail!(
-            "`{}` and the identity tree `{}` both exist, so an earlier `pbps ids migrate` did not \
-             finish; run it again",
-            pbps_model::Text::new(project.ids_file().display().to_string()).shown(),
-            pbps_model::Text::new(dir.display().to_string()).shown()
-        ),
-        (false, false) => ids_tree::assemble(&tree).map(Some).with_context(|| {
-            format!(
-                "identity tree `{}` is inconsistent",
-                pbps_model::Text::new(dir.display().to_string()).shown()
-            )
-        }),
+    if tree.is_empty() {
+        return Ok(None);
     }
+    ids_tree::assemble(&tree).map(Some).with_context(|| {
+        format!(
+            "identity tree `{}` is inconsistent",
+            pbps_model::Text::new(dir.display().to_string()).shown()
+        )
+    })
 }
 
 /// A readable identity tree that holds something this reader does not
@@ -137,8 +111,7 @@ pub(crate) fn tree_at(
 }
 
 /// The files `plan` and the other commands must not write over: the project
-/// file, the legacy identity file if one is still there, and every file of the
-/// tree that exists. A file of the tree not yet written is not listed, so every
+/// file and every file of the tree that exists. A file of the tree not yet written is not listed, so every
 /// command that writes somewhere the user names also calls
 /// [`refuse_output_inside`].
 ///
@@ -146,7 +119,7 @@ pub(crate) fn tree_at(
 /// files it hides are the ones an output could reach through a hard link, and
 /// not every command that writes an output reads the identities first.
 pub(crate) fn protected(project: &Project) -> anyhow::Result<Vec<PathBuf>> {
-    let mut out = vec![project.config_file(), project.ids_file()];
+    let mut out = vec![project.config_file()];
     let tree = read_ids_tree(&project.ids_dir())?;
     out.extend(tree.keys().map(|rel| project.ids_dir().join(rel)));
     Ok(out)
@@ -371,8 +344,6 @@ pub(crate) struct TreeWrite {
     /// Files that stop existing: the old path of an identity file that moved,
     /// and the own file of a table that became a partition.
     removals: Vec<String>,
-    /// `pbps.yml` with `ids_dir` named, when this write creates the tree.
-    config: Option<(PathBuf, String)>,
     /// Entries the disk has under another spelling of the name a declaration
     /// asks for (`Customer.json` for `customer.json`), by the path wanted,
     /// parents before what they hold. Always empty where case is significant:
@@ -398,10 +369,7 @@ impl TreeWrite {
     /// Nothing to write, move or remove: the tree is what the mapping and the
     /// declarations say it should be.
     pub(crate) fn is_empty(&self) -> bool {
-        self.files.is_empty()
-            && self.removals.is_empty()
-            && self.respell.is_empty()
-            && self.config.is_none()
+        self.files.is_empty() && self.removals.is_empty() && self.respell.is_empty()
     }
 
     /// A file this write removes and the one it writes in its place, when the
@@ -423,9 +391,7 @@ impl TreeWrite {
     /// them into place, so a failure while writing leaves the tree as it was.
     /// What moved is removed after the new files are in place: a crash in
     /// between leaves both, never neither, and the next read names the
-    /// duplicate (`ids.duplicate-uid`, remedy: delete the old file). `pbps.yml`
-    /// goes last: it is what tells an old pbps not to read the project as
-    /// having no identities.
+    /// duplicate (`ids.duplicate-uid`, remedy: delete the old file).
     ///
     /// A move can turn a file into a directory (`a.json` becomes
     /// `a.json/a.json`) or back. The old path then blocks the new one, so it
@@ -563,11 +529,8 @@ impl TreeWrite {
                 aside.display()
             );
         }
-        if let Some((path, text)) = &self.config {
-            write_atomic(path, text)?;
-        }
-        // Last, after the config too: nothing waits on a spelling, so a
-        // failure here leaves a write that is whole.
+        // Last: nothing waits on a spelling, so a failure here leaves a write
+        // that is whole.
         self.respell_entries(&mut reserved)
     }
 
@@ -1172,14 +1135,6 @@ pub(crate) fn plan_keyed(
     after
         .validate()
         .context("refusing to write inconsistent identities")?;
-    if legacy_present(project)? {
-        // `read_opt` refuses this first; a writer reached some other way must
-        // not put a tree beside the file.
-        bail!(
-            "`{}` still exists; run `pbps ids migrate` before writing identities",
-            project.ids_file().display()
-        );
-    }
     let dirs = Dirs::of(project);
     let tree = read_ids_tree(&project.ids_dir())?;
     let existing = index(&tree)?;
@@ -1259,7 +1214,7 @@ pub(crate) fn plan_keyed(
                 )));
             }
             // Step 4: a drop keeps the file it has. One the tree never held gets
-            // the aside name, as `migrate` gives a dropped object with no YAML.
+            // the aside name: no YAML says where it goes.
             (false, _) => old.cloned().unwrap_or_else(|| aside_of(after, uid, 0)),
         };
         want.insert(uid.clone(), path);
@@ -1428,19 +1383,11 @@ pub(crate) fn plan_keyed(
     if &back != after {
         bail!("the new tree reads back to a different mapping; nothing was written");
     }
-    // A project that never named `ids_dir` names it now, so an older pbps stops
-    // at the config instead of reading no tree as no identities (§6.2).
-    let config = if tree.is_empty() && !files.is_empty() {
-        new_config_text(project)?.map(|text| (project.config_file(), text))
-    } else {
-        None
-    };
     Ok(TreeWrite {
         dir: project.ids_dir(),
         files,
         removals,
         respell,
-        config,
         key,
     })
 }
@@ -1586,8 +1533,7 @@ fn declared_columns(
 ///
 /// Two codes are left to their own commands: a declaration with no identity
 /// file yet is what `pbps plan` mints (and `plan --check` reports as stale), and
-/// bytes that are merely not canonical are `pbps ids fmt --check`'s. The legacy
-/// layout cannot be here: reading it was refused before this ran.
+/// bytes that are merely not canonical are `pbps ids fmt --check`'s.
 pub(crate) fn validator_findings(
     project: &Project,
     loaded: &pbps_load::Loaded,
@@ -1605,7 +1551,6 @@ pub(crate) fn validator_findings(
         layout: dirs.layout(),
         declared: &declared,
         ids: &tree,
-        legacy_file: false,
     })
     .into_iter()
     .filter(|f| !matches!(f.code, Code::YamlWithoutIds | Code::NotCanonical))
@@ -1653,7 +1598,7 @@ pub(crate) fn write_ids_tree(project: &Project, ids: &IdsFile) {
         placement.paths.insert(uid.clone(), format!("{uid}.json"));
     }
     for (rel, text) in ids_tree::split(ids, &placement).unwrap() {
-        write_atomic(&project.ids_dir().join(rel), &text).unwrap();
+        crate::ids_cmd::write_atomic(&project.ids_dir().join(rel), &text).unwrap();
     }
 }
 

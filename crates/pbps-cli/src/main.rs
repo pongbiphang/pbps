@@ -675,7 +675,7 @@ enum Command {
         command: StateCommand,
     },
 
-    /// The identity tree under `ids_dir`: migrate, format, resolve (#2600)
+    /// The identity tree under `ids_dir`: format, resolve (#2600)
     Ids {
         #[command(subcommand)]
         command: ids_cmd::IdsCommand,
@@ -4030,34 +4030,6 @@ fn read_ids_opt(project: &Project) -> anyhow::Result<Option<IdsFile>> {
     ids_store::read_opt(project)
 }
 
-/// The legacy file alone, with no regard for a tree: what `ids migrate` needs
-/// to finish an interrupted run. Every other reader wants [`read_ids_opt`].
-fn read_legacy_ids_opt(project: &Project) -> anyhow::Result<Option<IdsFile>> {
-    let path = project.ids_file();
-    // Target existence follows symlinks: a broken history link would look
-    // absent and authorize fresh IDs. Inspect the directory entry instead,
-    // then let reading a dangling link fail as damaged history.
-    match std::fs::symlink_metadata(&path) {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => {
-            return Err(e)
-                .with_context(|| format!("cannot inspect identity file `{}`", path.display()));
-        }
-    }
-    let text = std::fs::read_to_string(&path)
-        .with_context(|| format!("cannot read identity file `{}`", path.display()))?;
-    // The decoder's sentence repeats the file's text; `artifact::decode` shows
-    // it escaped, like a plan's (DEC-2032.1, #2035).
-    let ids: IdsFile = artifact::decode(&text, serde_json::from_str)
-        .with_context(|| format!("identity file `{}` is malformed", path.display()))?;
-    // The path belongs on this one too: with a custom `ids_file` in pbps.yml, an
-    // error naming only two uids leaves the user hunting for the file.
-    ids.validate()
-        .with_context(|| format!("identity file `{}` is inconsistent", path.display()))?;
-    Ok(Some(ids))
-}
-
 fn read_ids(project: &Project) -> anyhow::Result<IdsFile> {
     Ok(read_ids_opt(project)?.unwrap_or_default())
 }
@@ -5778,6 +5750,20 @@ fn cmd_plan(
                 findings.push(output::Finding::warning("baseline.empty", message));
             } else {
                 eprintln!("warning: {message}");
+            }
+        }
+        if base.records_no_identities {
+            let message = format!(
+                "the baseline ({}) records no identity for the objects it declares, so every object is listed as newly created and a rename recorded since then is not followed.",
+                base.description
+            );
+            let remedy = "compare with a revision that holds the identity files (`--since <rev>`), or commit them";
+            if json {
+                findings.push(
+                    output::Finding::warning("baseline.no-identities", message).remedy(remedy),
+                );
+            } else {
+                eprintln!("warning: {message}\n  {remedy}");
             }
         }
 

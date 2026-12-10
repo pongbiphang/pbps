@@ -4167,3 +4167,70 @@ fn a_view_edit_that_leaves_a_trigger_watching_a_lost_column_is_refused() {
     assert!(!said.contains("the trigger `r`"), "{said}");
     assert_eq!(schema_text(&p.db), before);
 }
+
+/// The single identity file is no longer read (#3406). In a project whose
+/// identities are only in a leftover `schema.ids.json`, `validate` reads a
+/// fresh project, and `plan` against a database whose ledger records the
+/// objects refuses: the identity it would mint is not the one the ledger
+/// holds. Nothing is written in either case.
+#[test]
+fn a_leftover_single_identity_file_beside_a_ledger_is_refused_as_a_replaced_identity() {
+    let p = SqliteProject::new("leftover-single-file");
+    p.bootstrap_starter();
+    let ids_dir = p.root.join(".pbps/ids");
+    let ids = pbps_model::ids_tree::assemble(&pbps_load::read_ids_tree(&ids_dir).unwrap()).unwrap();
+    let leftover = serde_json::to_string_pretty(&ids).unwrap();
+    std::fs::write(p.root.join("schema.ids.json"), &leftover).unwrap();
+    std::fs::remove_dir_all(&ids_dir).unwrap();
+
+    let validate = p.pbps(&["validate"]);
+    assert_eq!(code(&validate), 0, "{}", stderr(&validate));
+    assert!(
+        stdout(&validate).contains("No identity file yet"),
+        "{}",
+        stdout(&validate)
+    );
+
+    let plan = p.pbps(&["plan", "--db", p.db_str(), "--format", "json"]);
+    assert_ne!(code(&plan), 0, "{}", stdout(&plan));
+    let report: serde_json::Value = serde_json::from_str(&stdout(&plan)).unwrap();
+    assert!(
+        report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["id"] == "identity.replaced"),
+        "{report}"
+    );
+    assert!(pbps_load::read_ids_tree(&ids_dir).unwrap().is_empty());
+    assert_eq!(
+        std::fs::read_to_string(p.root.join("schema.ids.json")).unwrap(),
+        leftover
+    );
+
+    // Negative: the same identities as a tree plan with nothing to do.
+    std::fs::remove_file(p.root.join("schema.ids.json")).unwrap();
+    let dirs = pbps_model::ids_tree::Placement {
+        paths: ids
+            .tables
+            .keys()
+            .map(|u| (u.clone(), format!("{u}.json")))
+            .collect(),
+        ..Default::default()
+    };
+    for (rel, text) in pbps_model::ids_tree::split(&ids, &dirs).unwrap() {
+        let path = ids_dir.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let plan = p.pbps(&["plan", "--db", p.db_str(), "--format", "json"]);
+    let report: serde_json::Value = serde_json::from_str(&stdout(&plan)).unwrap();
+    assert!(
+        !report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["id"] == "identity.replaced"),
+        "{report}"
+    );
+}

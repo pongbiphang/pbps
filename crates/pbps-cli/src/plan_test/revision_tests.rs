@@ -87,25 +87,19 @@ impl Repo {
         }
     }
 
-    /// The identities the project holds now: its tree, else the legacy file
-    /// of a project not yet migrated, else none. A test that wants to know
-    /// what a revision should read back asks here instead of re-deriving it.
+    /// The identities the project holds now: its tree, else none. A test that
+    /// wants to know what a revision should read back asks here instead of
+    /// re-deriving it.
     fn current_ids(&self) -> pbps_model::IdsFile {
         let tree = pbps_load::read_ids_tree(&self.project.join(".pbps/ids")).unwrap();
-        if !tree.is_empty() {
-            return pbps_model::ids_tree::assemble(&tree).unwrap();
+        if tree.is_empty() {
+            return pbps_model::IdsFile::default();
         }
-        std::fs::read_to_string(self.project.join("schema.ids.json"))
-            .ok()
-            .map(|text| serde_json::from_str(&text).unwrap())
-            .unwrap_or_default()
+        pbps_model::ids_tree::assemble(&tree).unwrap()
     }
 
     /// Brings the identities up to date with the declarations, as `plan`
-    /// would, and leaves them as the tree under `.pbps/ids`: the layout every
-    /// project has had since the switch, so the tests below meet the reader a
-    /// real project meets. A legacy file left from an earlier step goes, so a
-    /// project is never accidentally in both layouts.
+    /// would, and leaves them as the tree under `.pbps/ids`.
     fn refresh_ids(&self) {
         let loaded = pbps_load::load_schema_dir(&self.project.join("schema")).unwrap();
         let current = self.current_ids();
@@ -121,7 +115,6 @@ impl Repo {
             &ctx,
         )
         .expect("the test declarations resolve");
-        let _ = std::fs::remove_file(self.project.join("schema.ids.json"));
         self.write_tree(&resolved.ids);
     }
 
@@ -143,7 +136,7 @@ impl Repo {
             ids: tree.to_owned(),
         };
         let mut placement = crate::ids_cmd::declared_placement(&dirs, ids, &declared).unwrap();
-        // A dropped object keeps a file no declaration names: where `migrate`
+        // A dropped object keeps a file no declaration names: where `plan`
         // puts it.
         for (uid, tombstone) in &ids.tombstones {
             if matches!(
@@ -165,20 +158,9 @@ impl Repo {
         }
     }
 
-    /// Neither layout: no tree and no legacy file.
+    /// No identity tree.
     fn clear_identities(&self) {
         let _ = std::fs::remove_dir_all(self.project.join(".pbps/ids"));
-        let _ = std::fs::remove_file(self.project.join("schema.ids.json"));
-    }
-
-    /// The layout before `pbps ids migrate`: the same identities as the single
-    /// file `schema.ids.json`, and no tree. Only a test whose subject is the
-    /// legacy file, which history still reads, wants this; everything else
-    /// meets the tree.
-    fn legacy_layout(&self) {
-        let ids = self.current_ids();
-        self.clear_identities();
-        self.write("schema.ids.json", legacy_text(&ids));
     }
 
     /// The manifest at `tests/pbps-tests.yml`, with a fixture and an assertion file.
@@ -216,11 +198,6 @@ impl Drop for Repo {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
     }
-}
-
-/// The single-file form of a mapping, as `pbps` wrote it before the tree.
-fn legacy_text(ids: &pbps_model::IdsFile) -> String {
-    format!("{}\n", serde_json::to_string_pretty(ids).unwrap())
 }
 
 fn columns_first<'a>(tables: Tables<'a>, name: &str) -> &'a str {
@@ -564,48 +541,48 @@ fn a_dialect_that_differs_from_the_manifest_is_refused_per_revision() {
 }
 
 /// The identity tree of the working tree and of a revision is read as the
-/// identities; a revision from before the migration still has the legacy file,
-/// which history alone may read (design-2600 §6.3); a revision with both is an
-/// unfinished migration and refused, not read as either.
+/// identities. A `schema.ids.json` is not read (#3406): a revision that keeps
+/// its identities only there has no identities, and with objects declared that
+/// is the out-of-date refusal, never a replay that mints new ones.
 #[test]
-fn a_revision_is_read_from_its_identity_tree_or_its_legacy_file_and_never_from_both() {
+fn a_revision_is_read_from_its_identity_tree_and_never_from_a_single_file() {
     let repo = Repo::new("");
     repo.declare(ORDERS, true);
-    // The pin predates the migration: its identities are the single file.
-    repo.legacy_layout();
-    let c1 = repo.commit("one");
-    // The migration: the same mapping carried into files, the old file gone.
+    let ids = repo.current_ids();
+    repo.clear_identities();
+    repo.write(
+        "schema.ids.json",
+        format!("{}\n", serde_json::to_string_pretty(&ids).unwrap()),
+    );
+    let single = repo.commit("single file");
     repo.declare(MORE, true);
-    let migrated_ids = repo.current_ids();
-    assert!(!repo.project.join("schema.ids.json").exists());
-    let migrated = repo.commit("migrated");
-    repo.manifest(&migrated, &[("f", &c1)], None);
-    let inputs = repo.validate().unwrap();
-    assert_eq!(
-        inputs.revisions[&migrated].ids, migrated_ids,
-        "read from the tree"
-    );
-    assert_eq!(
-        inputs.revisions[&c1].ids.tables.len(),
-        1,
-        "the pre-migration pin is read from its legacy file"
-    );
-    assert_eq!(inputs.candidate.ids, migrated_ids);
-
-    repo.write("schema.ids.json", legacy_text(&migrated_ids));
-    let both = repo.commit("both layouts");
-    repo.manifest(&both, &[("f", &c1)], None);
+    let with_tree = repo.current_ids();
+    let tree = repo.commit("tree");
+    repo.manifest(&tree, &[("f", &single)], None);
     let found = refused(repo.validate());
     assert!(
-        at(&found, &both).iter().any(|p| matches!(
-            p,
-            RevisionProblem::Unreadable { path, .. } if path == ".pbps/ids"
-        )),
+        at(&found, &single).contains(&&RevisionProblem::IdsOutOfDate),
         "{found:?}"
+    );
+    assert!(at(&found, &tree).is_empty(), "{found:?}");
+    // Negative: the same pin with its tree reads, and the file beside it is
+    // not one of the inputs.
+    repo.manifest(&tree, &[("f", &tree)], None);
+    let inputs = repo.validate().unwrap();
+    assert_eq!(inputs.revisions[&tree].ids, with_tree, "read from the tree");
+    assert_eq!(inputs.candidate.ids, with_tree);
+    assert!(
+        !inputs
+            .identity
+            .files
+            .iter()
+            .any(|f| f.path.ends_with("schema.ids.json")),
+        "{:?}",
+        inputs.identity.files
     );
 }
 
-/// A tree that is not a valid mapping is refused as inconsistent, naming the
+/// A tree that is not a valid mapping is refused as inconsistent, naming the/// A tree that is not a valid mapping is refused as inconsistent, naming the
 /// directory, never read as "no identities".
 #[test]
 fn a_revision_with_a_damaged_identity_tree_is_refused() {
@@ -673,7 +650,7 @@ fn a_revision_whose_identity_directory_is_a_file_is_refused() {
 }
 
 #[test]
-fn identity_that_is_absent_malformed_inconsistent_or_unreadable_are_four_refusals() {
+fn identities_that_are_absent_with_objects_declared_are_out_of_date() {
     let (repo, c1, _) = standard();
     // Absent, with objects declared: no identity file records anything.
     repo.clear_identities();
@@ -684,97 +661,6 @@ fn identity_that_is_absent_malformed_inconsistent_or_unreadable_are_four_refusal
         at(&found, &absent).contains(&&RevisionProblem::IdsOutOfDate),
         "{found:?}"
     );
-
-    repo.write("schema.ids.json", "{not json");
-    let malformed = repo.commit("malformed");
-    repo.manifest(&malformed, &[("f", &c1)], None);
-    let found = refused(repo.validate());
-    assert!(
-        at(&found, &malformed)
-            .iter()
-            .any(|p| matches!(p, RevisionProblem::IdsMalformed { .. })),
-        "{found:?}"
-    );
-
-    // A version this tool cannot read is not a wrong file: it cannot be judged,
-    // including when the newer format has fields this one would call unknown.
-    repo.write("schema.ids.json", "{\"version\": 99, \"new_field\": {}}");
-    let newer = repo.commit("newer format");
-    repo.manifest(&newer, &[("f", &c1)], None);
-    let found = refused(repo.validate());
-    assert!(
-        at(&found, &newer)
-            .iter()
-            .any(|p| matches!(p, RevisionProblem::IdsUnsupportedVersion { found: 99, .. })),
-        "{found:?}"
-    );
-    assert!(
-        found.iter().any(|r| matches!(
-            r,
-            Refusal::At {
-                problem: RevisionProblem::IdsUnsupportedVersion { .. },
-                ..
-            }
-        ) && r.outcome() == Outcome::Unanswerable),
-        "{found:?}"
-    );
-
-    // Two tables claiming one name: this tool wrote a file it cannot have.
-    repo.clear_identities();
-    repo.refresh_ids();
-    repo.legacy_layout();
-    let mut ids: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(repo.project.join("schema.ids.json")).unwrap(),
-    )
-    .unwrap();
-    let tables = ids["tables"].as_object_mut().unwrap();
-    let (uid, name) = tables
-        .iter()
-        .next()
-        .map(|(u, n)| (u.clone(), n.clone()))
-        .unwrap();
-    let mut other = uid.clone();
-    let last = other.pop().unwrap();
-    other.push(if last == '0' { '1' } else { '0' });
-    tables.insert(other, name);
-    repo.write("schema.ids.json", serde_json::to_string(&ids).unwrap());
-    let inconsistent = repo.commit("inconsistent");
-    repo.manifest(&inconsistent, &[("f", &c1)], None);
-    let found = refused(repo.validate());
-    assert!(
-        at(&found, &inconsistent)
-            .iter()
-            .any(|p| matches!(p, RevisionProblem::IdsInconsistent { .. })),
-        "{found:?}"
-    );
-
-    // A damaged object is unreadable, which `baseline::ids_from` would read
-    // as an empty file (#1814); here it is a refusal that says so.
-    repo.clear_identities();
-    repo.refresh_ids();
-    repo.legacy_layout();
-    let healthy = repo.commit("healthy");
-    let blob = repo.git(&["rev-parse", &format!("{healthy}:schema.ids.json")]);
-    let object = repo
-        .dir
-        .join(".git/objects")
-        .join(&blob[..2])
-        .join(&blob[2..]);
-    let mut permissions = std::fs::metadata(&object).unwrap().permissions();
-    #[allow(clippy::permissions_set_readonly_false)]
-    permissions.set_readonly(false);
-    std::fs::set_permissions(&object, permissions).unwrap();
-    std::fs::write(&object, b"damaged").unwrap();
-    repo.manifest(&healthy, &[("f", &c1)], None);
-    let found = refused(repo.validate());
-    let unreadable = at(&found, &healthy);
-    assert!(
-        unreadable.iter().any(
-            |p| matches!(p, RevisionProblem::Unreadable { path, .. } if path == "schema.ids.json")
-        ),
-        "{found:?}"
-    );
-    assert!(found.iter().any(|r| r.outcome() == Outcome::Unanswerable));
 }
 
 #[test]
@@ -901,9 +787,7 @@ fn declaration_policies_bind_the_candidate_and_not_an_older_pin() {
 #[test]
 fn problems_at_several_revisions_arrive_in_one_pass() {
     let (repo, c1, _) = standard();
-    // The legacy file alone, so its fault is the one reported.
-    repo.clear_identities();
-    repo.write("schema.ids.json", "{not json");
+    repo.write(".pbps/ids/app.orders.json", "{");
     let bad_base = repo.commit("bad base");
     repo.write("pbps.yml", "dialect: mssql\n");
     repo.manifest(
@@ -1001,53 +885,6 @@ fn declarations_and_identity_files_kept_beside_the_project_are_named_with_a_clim
     assert_eq!(
         inputs.candidate.ids, ids,
         "read from the tree beside the project"
-    );
-}
-
-/// The legacy file may be kept anywhere `ids_file` says; history still reads
-/// it there.
-#[test]
-fn a_legacy_identity_file_kept_beside_the_project_is_named_with_a_climb() {
-    let repo = Repo::new("apps/db");
-    repo.write(
-        "pbps.yml",
-        "dialect: postgres\nschema_dir: ../shared/schema\nids_file: ../shared/ids.json\n",
-    );
-    repo.write(
-        "../shared/schema/app.orders.yml",
-        "table: app.orders\ncolumns:\n  id: {type: integer, nullable: false}\nprimary_key: [id]\n",
-    );
-    let loaded = pbps_load::load_schema_dir(&repo.project.join("../shared/schema")).unwrap();
-    let ctx = pbps_diff::Context {
-        operator: "t".into(),
-        today: "2026-01-01".into(),
-    };
-    let ids = pbps_diff::resolve_with_annotations(
-        &loaded.schema,
-        &Default::default(),
-        &loaded.intents,
-        0,
-        &ctx,
-    )
-    .unwrap()
-    .ids;
-    repo.write(
-        "../shared/ids.json",
-        serde_json::to_string_pretty(&ids).unwrap(),
-    );
-    let c1 = repo.commit("one");
-    repo.manifest(&c1, &[], None);
-    let inputs = repo.validate().unwrap();
-    let paths: BTreeSet<_> = inputs
-        .identity
-        .files
-        .iter()
-        .filter(|f| f.role == Role::Declaration || f.role == Role::Ids)
-        .map(|f| f.path.as_str())
-        .collect();
-    assert!(
-        paths.contains("../shared/schema/app.orders.yml") && paths.contains("../shared/ids.json"),
-        "{paths:?}"
     );
 }
 
@@ -1272,7 +1109,6 @@ fn a_submodule_is_refused_wherever_it_stands_among_the_inputs_never_read_as_noth
         ("schema/vendored.yml", "declaration-named"),
         ("schema/vendor", "plain"),
         ("schema/nested/vendor", "nested"),
-        ("schema.ids.json", "legacy identity file"),
         (".pbps/ids/app.orders.json", "identity file"),
         (".pbps/ids/nested/new.json", "nested identity file"),
         ("pbps.yml", "configuration"),
@@ -1364,10 +1200,8 @@ fn a_symlink_among_the_identity_files_is_refused_in_a_revision_and_in_the_workin
 }
 
 /// The `pbps test` reader reports every fault of an identity tree as the one
-/// problem `IdsInconsistent` and carries the tree's own sentence as its reason
-/// (a decided mapping, not an oversight: the legacy file's `IdsMalformed` and
-/// `IdsUnsupportedVersion` do not exist for a tree). The reasons still tell
-/// the faults apart.
+/// problem `IdsInconsistent` and carries the tree's own sentence as its reason.
+/// The reasons still tell the faults apart.
 #[test]
 fn a_tree_file_with_another_format_or_broken_json_is_refused_with_its_own_reason() {
     type Damage = fn(&str) -> String;
@@ -1412,14 +1246,6 @@ fn a_tree_file_with_another_format_or_broken_json_is_refused_with_its_own_reason
         assert_eq!(reasons.len(), 1, "{label}: {here:?}");
         assert!(reasons[0].contains(expected), "{label}: {}", reasons[0]);
         assert!(!reasons[0].contains(other), "{label}: {}", reasons[0]);
-        assert!(
-            !here.iter().any(|p| matches!(
-                p,
-                RevisionProblem::IdsMalformed { .. }
-                    | RevisionProblem::IdsUnsupportedVersion { .. }
-            )),
-            "{label}: a tree has no legacy problem kinds: {here:?}"
-        );
     }
 }
 

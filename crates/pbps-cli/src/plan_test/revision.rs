@@ -21,7 +21,6 @@ use pbps_config::test_manifest::CommitId;
 use pbps_config::{Config, DialectName};
 use pbps_model::IdsFile;
 use pbps_model::escape::Escaped;
-use pbps_model::ids::{CURRENT_VERSION, IdsError};
 use pbps_model::ids_tree;
 use sha2::{Digest as _, Sha256};
 
@@ -37,10 +36,6 @@ pub(super) struct Raw {
     /// The files of the identity tree, each by the project-relative path it
     /// was read from. No files is a revision with no tree.
     pub ids: Vec<(String, Vec<u8>)>,
-    /// A legacy `schema.ids.json`: the layout of a revision made before
-    /// `pbps ids migrate`, the only place it is still read (design-2600 §6.3).
-    /// `None` is absent, which is not empty.
-    pub legacy_ids: Option<(String, Vec<u8>)>,
     /// The project-relative directory of the tree, as `ids` paths spell it.
     pub ids_dir: String,
 }
@@ -91,26 +86,11 @@ pub(crate) enum Problem {
     #[error("the dialect refuses the declarations: {}", Escaped(&.0.join("; ")))]
     Invalid(Vec<String>),
     #[error(
-        "the identity file `{}` is malformed: {}",
-        Escaped(path),
-        Escaped(reason)
-    )]
-    IdsMalformed { path: String, reason: String },
-    #[error(
         "the identity file `{}` is inconsistent: {}",
         Escaped(path),
         Escaped(reason)
     )]
     IdsInconsistent { path: String, reason: String },
-    #[error(
-        "identity file `{}` is version {found}, and this tool reads version {supported}",
-        Escaped(path)
-    )]
-    IdsUnsupportedVersion {
-        path: String,
-        found: u64,
-        supported: u32,
-    },
     #[error(
         "identity intent is missing ({} decision(s)); record it with the ordinary commands \
          (`pbps plan` lists them) and commit the result",
@@ -169,7 +149,6 @@ fn consumed(role: Role, revision: &Revision, path: &str, bytes: &[u8]) -> Consum
 impl Raw {
     pub(super) fn files(&self) -> Vec<ConsumedFile> {
         std::iter::once((Role::Config, &self.config))
-            .chain(self.legacy_ids.iter().map(|ids| (Role::Ids, ids)))
             .chain(self.ids.iter().map(|ids| (Role::Ids, ids)))
             .chain(self.declarations.iter().map(|d| (Role::Declaration, d)))
             .map(|(role, (path, bytes))| consumed(role, &self.revision, path, bytes))
@@ -298,9 +277,8 @@ pub(super) fn read_commit_recorded(
         Path::new(&config.0),
     )
     .map_err(|e| vec![Problem::Config(e.to_string())])?;
-    let (schema_rel, ids_rel, ids_dir_rel) =
-        paths_from(&parsed, &config_rel, &prefix, commit.as_str())
-            .map_err(|e| vec![Problem::Paths(format!("{e:#}"))])?;
+    let (schema_rel, ids_dir_rel) = paths_from(&parsed, &config_rel, &prefix, commit.as_str())
+        .map_err(|e| vec![Problem::Paths(format!("{e:#}"))])?;
 
     let mut problems = Vec::new();
     // A directory that is not in the tree is absent; one with no declaration
@@ -341,9 +319,6 @@ pub(super) fn read_commit_recorded(
             Vec::new()
         }
     };
-    let legacy_ids = tree_file(root, commit, &ids_rel, &prefix, observed, Role::Ids)
-        .map_err(|p| problems.push(p))
-        .unwrap_or_default();
     let below = format!("{ids_dir_rel}/");
     let ids = tree_entries(
         root,
@@ -378,19 +353,12 @@ pub(super) fn read_commit_recorded(
             what: "it is a file where the identity directory should be".to_owned(),
         });
     }
-    if legacy_ids.is_some() && !ids.is_empty() {
-        problems.push(Problem::Unreadable {
-            path: relative(&prefix, &ids_dir_rel),
-            reason: "both the legacy identity file and an identity tree exist".to_owned(),
-        });
-    }
     if problems.is_empty() {
         Ok(Raw {
             revision,
             config,
             declarations,
             ids,
-            legacy_ids,
             ids_dir: relative(&prefix, &ids_dir_rel),
         })
     } else {
@@ -573,11 +541,6 @@ pub(super) fn read_working_recorded(
             Vec::new()
         }
     };
-    let ids_path = root.join(&parsed.ids_file);
-    let legacy_ids = regular(&ids_path, Role::Ids)
-        .map_err(|p| problems.push(p))
-        .unwrap_or_default()
-        .map(|bytes| (shown(&ids_path), bytes));
     let ids_dir = root.join(parsed.ids_dir());
     let ids = match pbps_load::read_ids_tree(&ids_dir) {
         Ok(files) => files
@@ -597,19 +560,12 @@ pub(super) fn read_working_recorded(
             Vec::new()
         }
     };
-    if legacy_ids.is_some() && !ids.is_empty() {
-        problems.push(Problem::Unreadable {
-            path: shown(&ids_dir),
-            reason: "both the legacy identity file and an identity tree exist".to_owned(),
-        });
-    }
     if problems.is_empty() {
         Ok(Raw {
             revision: Revision::Working,
             config: (config_name, config_bytes),
             declarations,
             ids,
-            legacy_ids,
             ids_dir: shown(&ids_dir),
         })
     } else {
@@ -673,48 +629,10 @@ pub(super) fn assemble(
         return Err(vec![Problem::Invalid(invalid)]);
     }
 
-    let ids = match (&raw.legacy_ids, raw.ids.is_empty()) {
-        (None, true) => IdsFile::default(),
-        (None, false) => tree_ids(&raw.ids, &raw.ids_dir)?,
-        (Some((path, bytes)), _) => {
-            let text = utf8(path, bytes).map_err(|p| vec![p])?;
-            // The version is read before the shape, as the manifest's is: a
-            // newer format may add fields this one would refuse as unknown,
-            // and that is a format it cannot judge, not a malformed file.
-            if let Ok(serde_json::Value::Object(fields)) = serde_json::from_str(&text)
-                && let Some(found) = fields.get("version").and_then(serde_json::Value::as_u64)
-                && found != u64::from(CURRENT_VERSION)
-            {
-                return Err(vec![Problem::IdsUnsupportedVersion {
-                    path: path.clone(),
-                    found,
-                    supported: CURRENT_VERSION,
-                }]);
-            }
-            let ids: IdsFile =
-                crate::artifact::decode(&text, serde_json::from_str).map_err(|e| {
-                    vec![Problem::IdsMalformed {
-                        path: path.clone(),
-                        reason: format!("{e:#}"),
-                    }]
-                })?;
-            ids.validate().map_err(|e| {
-                // A version this tool cannot read says nothing about whether
-                // the file is wrong, so it is not reported as inconsistent.
-                if let IdsError::UnsupportedVersion { found, supported } = e {
-                    return vec![Problem::IdsUnsupportedVersion {
-                        path: path.clone(),
-                        found: u64::from(found),
-                        supported,
-                    }];
-                }
-                vec![Problem::IdsInconsistent {
-                    path: path.clone(),
-                    reason: e.to_string(),
-                }]
-            })?;
-            ids
-        }
+    let ids = if raw.ids.is_empty() {
+        IdsFile::default()
+    } else {
+        tree_ids(&raw.ids, &raw.ids_dir)?
     };
     // What `plan --check` asks, without the database: the identity file is
     // complete and no decision is waiting. Neither value is ever written; the

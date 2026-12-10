@@ -840,6 +840,8 @@ and Compose refusals, and baseline ledger preservation on real PostgreSQL and
 SQL Server. Missing-project and unreachable-target controls verify that the
 CLI refusal precedes I/O.
 
+Superseded by DEC-3406.4 (#3406): a tombstone with a blank reason is no longer read back; `IdsFile::validate` refuses it by name.
+
 <a id="dec-1791-1"></a>
 
 **DEC-1791.1. Several explicit identity decisions resolve as one batch, never
@@ -1339,6 +1341,8 @@ Pinned by JSON intent refusal (the revert witness), historical identity
 loading with damaged-record controls, and an offline CLI regression for
 unchanged identity bytes on refusal, verbatim recording and repeated intent.
 
+Superseded by DEC-3406.4 (#3406): a move with a blank reason is no longer read back; `IdsFile::validate` refuses it by name.
+
 <a id="dec-2600-1"></a>
 
 **DEC-2600.1. The identity tree layers on `IdsFile`; the code settles four points the design left open.**
@@ -1423,6 +1427,8 @@ and otherwise `schema.ids.json`; both together are refused, and a tree entry
 that is not a directory or a regular `.json` file is refused rather than
 skipped. The legacy reader for history and the switch itself follow in PR 5.
 
+Superseded by DEC-3406.4 (#3406): `ids_file` is no longer a key, the multi-database loader reads only a database's tree, and no write names `ids_dir` in `pbps.yml` to stop an older build.
+
 <a id="dec-2600-8"></a>
 
 **DEC-2600.8. `pbps ids resolve` merges by uid and never picks a side; `migrate` finishes what it started.**
@@ -1472,6 +1478,8 @@ where the tree is now read.
 below the root it reads another project's file or none. (A leftover `.tmp` file
 from a write cut off inside the rename is refused by name, like any entry that
 is not an identity file; delete it and run migrate again.)
+
+Superseded by DEC-3406.4 (#3406): `pbps ids migrate` is removed; what is said here of `resolve` and `fmt` stands.
 
 <a id="dec-2600-9"></a>
 
@@ -1528,6 +1536,8 @@ but also a declaration that moved, or bytes that are not canonical, when the
 mapping is unchanged. A plan that cannot be made is stale too, and `plan`
 reports why. `validate` keeps the tree validator's findings (including
 `ids.orphan`); `plan --check` does not repeat them.
+
+Superseded by DEC-3406.4 (#3406): no command reads `schema.ids.json` or refuses over it, history included, and the first write no longer names `ids_dir` in `pbps.yml`.
 
 <a id="dec-2600-10"></a>
 
@@ -1937,3 +1947,44 @@ For the third, two names are left without being listed: a trigger held back by
 `triggers`, with the references to it, which the calling command has to say from
 the trigger's table; and a `depends_on:` reference to a declared trigger that
 stays, whose own `on:` is listed.
+
+<a id="dec-3406-4"></a>
+
+**DEC-3406.4. The identity tree is the only identity record, history included
+(#3406).** Before the first release the single identity file and everything
+that read, refused or migrated it go: the `ids_file` key, `pbps ids migrate`,
+the `ids.legacy-layout` and `ids.legacy-beside-tree` findings, the
+multi-database loader's fallback and the history reader DEC-2600.9 kept until
+1.0. What holds for identities now:
+
+- Identities are read from the tree under `ids_dir` and from nowhere else. A
+  `schema.ids.json` left on disk is an unrelated file: no command reads it,
+  refuses over it or changes it. A `pbps.yml` that names `ids_file` is refused
+  as an unknown key, by name.
+- A project whose identities are only in that file reads as one with no tree
+  yet. Without a ledger, `plan` mints a tree; against a database whose ledger
+  records the objects, `plan` refuses with `identity.replaced`, so the loss
+  is never a silent re-mint.
+- A git revision that declares objects which take an identity and holds no
+  identity at all is, for identities, an empty baseline, and `plan` says so
+  with the warning `baseline.no-identities`, exit code unchanged. It is said
+  and not refused because YAML committed before the first `plan` is exactly
+  such a revision, and that flow must keep working. A revision where some
+  objects have identities and others do not is a declaration committed before
+  its `plan` and gets no warning. `validate --since` reads history through
+  `ids_at` and `schema_at`, not the plan baseline, and is unchanged: it counts
+  every object of such a revision as changed. `pbps test` revisions keep their
+  `IdsOutOfDate` refusal.
+- The first write of the tree leaves `pbps.yml` as it is. Naming `ids_dir`
+  there only stopped older builds from reading a migrated project as empty
+  (DEC-2600.7); `init` still writes the line so the file says where the tree
+  is.
+- A drop or move whose reason is blank is refused by `IdsFile::validate`
+  (`BlankReason`) instead of read back: every command records a `Reason`,
+  which is never blank, so a blank one was written by hand or by an older
+  build.
+
+Pinned by the unknown-key tests in `pbps-config`, the leftover-file tests in
+`ids_commands.rs` and `flow_sqlite.rs`, the `baseline.no-identities` tests,
+`a_blank_drop_or_move_reason_is_refused_by_name`, and the unknown-subcommand
+test for `pbps ids migrate`.

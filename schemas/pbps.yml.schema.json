@@ -27,11 +27,6 @@
       "pattern": "^(?!(?:\\.\\.?(?:[/\\\\]+|$))*$)",
       "default": "schema"
     },
-    "ids_file": {
-      "description": "The single identity file. `ids_dir` replaces it; name one or the other.",
-      "type": "string",
-      "default": "schema.ids.json"
-    },
     "ids_dir": {
       "description": "The directory of per-declaration identity files, relative to the project\nroot. Defaults to `.pbps/ids`. It must not be the project root,\n`schema_dir`, or a directory holding either.",
       "type": [
@@ -138,9 +133,6 @@
         "properties": {
           "dialect": {
             "const": "mssql"
-          },
-          "ids_file": {
-            "const": "schema.ids.json"
           }
         }
       }

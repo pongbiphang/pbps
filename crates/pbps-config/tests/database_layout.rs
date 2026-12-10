@@ -29,14 +29,13 @@ impl Drop for Dir {
 const NAMED: &str = "dialect: mssql\ndatabases: [alpha, beta]\n";
 
 #[test]
-fn named_project_paths_keep_an_identity_file_in_each_database_directory() {
+fn named_project_paths_keep_each_database_in_its_own_directory() {
     let dir = Dir::new();
     let path = dir.config(NAMED);
     let project = Project::load_project(&path).unwrap();
     let paths = project.database_paths().unwrap();
     for (db, paths) in paths.iter() {
         assert_eq!(paths.schema_dir, dir.0.join("schema").join(db.raw()));
-        assert_eq!(paths.ids_file, paths.schema_dir.join("schema.ids.json"));
     }
     let text = serde_json::to_string(&project.config).unwrap();
     assert_eq!(Config::parse_project(&text, &path).unwrap(), project.config);
@@ -55,11 +54,11 @@ fn absent_databases_preserves_flat_configuration_bytes_and_paths() {
     let path = dir.config("dialect: mssql\n");
     let project = Project::load(&path).unwrap();
     assert_eq!(project.schema_dir(), dir.0.join("schema"));
-    assert_eq!(project.ids_file(), dir.0.join("schema.ids.json"));
+    assert_eq!(project.ids_dir(), dir.0.join(".pbps/ids"));
     assert!(project.database_paths().is_err());
     assert_eq!(
         serde_json::to_string(&project.config).unwrap(),
-        r#"{"dialect":"mssql","schema_dir":"schema","ids_file":"schema.ids.json","hooks":{},"unmanaged":"ignore"}"#
+        r#"{"dialect":"mssql","schema_dir":"schema","hooks":{},"unmanaged":"ignore"}"#
     );
     assert_eq!(
         Config::parse_project("dialect: mssql\n", &path).unwrap(),
@@ -95,19 +94,20 @@ fn malformed_duplicate_unusable_or_postgres_database_lists_are_refused() {
     );
 }
 
+/// The single identity file is no longer read anywhere (#3406), so one left
+/// at the project root is an unrelated file: it neither changes the layout's
+/// paths nor makes the project refuse.
 #[test]
-fn a_flat_identity_file_cannot_silently_disappear_when_switching_layout() {
+fn a_leftover_single_identity_file_is_not_part_of_the_layout() {
     let dir = Dir::new();
     let path = dir.config(NAMED);
+    let before = Project::load_project(&path)
+        .unwrap()
+        .database_paths()
+        .unwrap();
     std::fs::write(dir.0.join("schema.ids.json"), "{}").unwrap();
-    assert!(
-        Project::load_project(&path)
-            .unwrap_err()
-            .to_string()
-            .contains("ambiguous")
-    );
-    std::fs::remove_file(dir.0.join("schema.ids.json")).unwrap();
-    assert!(Project::load_project(&path).is_ok());
+    let project = Project::load_project(&path).unwrap();
+    assert_eq!(project.database_paths().unwrap(), before);
 }
 
 fn parse(text: &str) -> Result<Config, String> {
@@ -120,8 +120,6 @@ fn ids_dir_defaults_to_the_identity_tree_beside_the_project_and_is_not_serialize
     let project = Project::load(&dir.config("dialect: postgres\n")).unwrap();
     assert_eq!(project.config.ids_dir, None);
     assert_eq!(project.ids_dir(), dir.0.join(".pbps/ids"));
-    // The legacy file is still the one in use, and nothing new is written out.
-    assert_eq!(project.ids_file(), dir.0.join("schema.ids.json"));
     assert!(
         !serde_json::to_string(&project.config)
             .unwrap()
@@ -136,24 +134,6 @@ fn a_named_ids_dir_is_kept_relative_to_the_project_root() {
     assert_eq!(project.ids_dir(), dir.0.join("meta/ids"));
     let text = serde_json::to_string(&project.config).unwrap();
     assert_eq!(parse(&text).unwrap(), project.config);
-}
-
-#[test]
-fn ids_file_alone_stays_valid_until_the_switch() {
-    let config = parse("dialect: postgres\nids_file: db/ids.json\n").unwrap();
-    assert_eq!(config.ids_file, PathBuf::from("db/ids.json"));
-    assert_eq!(config.ids_dir, None);
-}
-
-#[test]
-fn moving_ids_file_while_naming_ids_dir_is_refused_but_its_default_is_not() {
-    let error =
-        parse("dialect: postgres\nids_file: db/ids.json\nids_dir: .pbps/ids\n").unwrap_err();
-    assert!(error.contains("`ids_dir` replaces `ids_file`"), "{error}");
-    // A config written out always carries the default `ids_file`, so a
-    // round trip through the typed value must read back.
-    let config = parse("dialect: postgres\nids_file: schema.ids.json\nids_dir: .pbps/ids\n");
-    assert!(config.is_ok(), "{config:?}");
 }
 
 #[test]
@@ -214,17 +194,14 @@ fn a_database_project_puts_each_identity_tree_under_ids_dir_by_database_name() {
         let project = Project::load_project(&dir.config(&config)).unwrap();
         for (db, paths) in project.database_paths().unwrap().iter() {
             assert_eq!(paths.ids_dir, dir.0.join(base).join(db.raw()));
-            // The retired single file keeps its per-database place, for the
-            // loader that still falls back to it.
-            assert_eq!(paths.ids_file, paths.schema_dir.join("schema.ids.json"));
         }
     }
 }
 
 #[test]
-fn a_database_project_still_refuses_a_project_level_ids_file_override() {
+fn a_database_project_refuses_the_retired_ids_file_key_by_name() {
     let error = parse(&format!("{NAMED}ids_file: ids.json\n")).unwrap_err();
-    assert!(error.contains("ids_file override"), "{error}");
+    assert!(error.contains("unknown field `ids_file`"), "{error}");
 }
 
 #[test]

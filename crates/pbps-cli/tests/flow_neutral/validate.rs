@@ -904,8 +904,8 @@ fn a_policy_refusal_leaves_the_identity_file_alone() {
 
 /// A revision that moved `schema_dir` is read at the paths *it* used.
 ///
-/// The historical tree is listed at today's `schema_dir` and the identity file
-/// read from today's `ids_file`, so a revision that kept them elsewhere read
+/// The historical tree is listed at today's `schema_dir` and the identity tree
+/// at today's `ids_dir`, so a revision that kept them elsewhere read
 /// as an empty baseline: `plan` proposes creating the whole schema, and
 /// `validate --since` marks every object changed — failing a gradual-adoption
 /// policy on declarations nobody touched (DECISIONS 155).

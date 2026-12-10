@@ -69,13 +69,6 @@ impl Config {
         let Some(dir) = &self.ids_dir else {
             return Ok(());
         };
-        // `ids_dir` replaces `ids_file` (DEC-2600.7). A config that moved the
-        // file and also names the tree has no one meaning. The default value
-        // is tolerated: a typed config always carries it, and one written out
-        // and read back must stay valid.
-        if self.ids_file.as_os_str() != crate::DEFAULT_IDS_FILE {
-            return Err("`ids_dir` replaces `ids_file`; name only one of them. A project that names `ids_file` keeps reading that file until it moves to `ids_dir`".into());
-        }
         if dir.is_relative() && crate::only_dot_segments(dir) {
             return Err("`ids_dir` is the project root or a directory above it; identity files live in a subdirectory, such as `.pbps/ids` (the default)".into());
         }
@@ -88,13 +81,8 @@ impl Config {
     }
 
     pub(crate) fn check_databases(&self) -> Result<(), String> {
-        if self.databases.is_some() {
-            if self.dialect != DialectName::Mssql {
-                return Err(databases_unsupported(self.dialect.as_str()));
-            }
-            if self.ids_file.as_os_str() != crate::DEFAULT_IDS_FILE {
-                return Err("databases: keeps schema.ids.json inside each database directory; remove the project-level ids_file override".into());
-            }
+        if self.databases.is_some() && self.dialect != DialectName::Mssql {
+            return Err(databases_unsupported(self.dialect.as_str()));
         }
         Ok(())
     }
@@ -110,7 +98,6 @@ fn databases_unsupported(dialect: &str) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DatabasePaths {
     pub schema_dir: PathBuf,
-    pub ids_file: PathBuf,
     /// This database's identity tree: `<ids_dir>/<database>`. The path rule
     /// mirrors the YAML path, which already starts with the database name
     /// (design-2600 §3.2), so no case of its own is needed.
@@ -119,16 +106,7 @@ pub struct DatabasePaths {
 impl Project {
     /// A1's configuration/layout entry point; it grants no deployment authority.
     pub fn load_project(config: &std::path::Path) -> Result<Self, ConfigError> {
-        let project = Self::load_with(config, Config::parse_project)?;
-        if project.config.databases.is_some() {
-            let path = project.ids_file();
-            match std::fs::symlink_metadata(&path) {
-                Ok(_) => return Err(ConfigError::Parse { path: config.to_owned(), message: "databases: is ambiguous beside a project-level schema.ids.json; keep one identity file inside each declared database directory".into() }),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
-                Err(reason) => return Err(ConfigError::Read { path, reason }),
-            }
-        }
-        Ok(project)
+        Self::load_with(config, Config::parse_project)
     }
     pub fn database_paths(&self) -> Result<DatabaseMap<DatabasePaths>, ConfigError> {
         let fail = |message| ConfigError::Parse {
@@ -142,13 +120,11 @@ impl Project {
             .ok_or_else(|| fail("this project uses the single-database layout".into()))?;
         DatabaseMap::new(names.iter().cloned().map(|name| {
             let schema_dir = self.schema_dir().join(name.raw());
-            let ids_file = schema_dir.join("schema.ids.json");
             let ids_dir = self.ids_dir().join(name.raw());
             (
                 name,
                 DatabasePaths {
                     schema_dir,
-                    ids_file,
                     ids_dir,
                 },
             )

@@ -1,4 +1,5 @@
 use super::*;
+use crate::ids_cmd::write_atomic;
 use pbps_load::DeclaredFile;
 use pbps_model::diagnostic::Declaration as Source;
 use serde_json::json;
@@ -164,7 +165,7 @@ fn refusal(project: &Project, after: &IdsFile, paths: &DeclaredPaths, case: &str
 }
 
 #[test]
-fn a_fresh_project_gets_its_tree_at_the_mirrored_paths_and_names_ids_dir() {
+fn a_fresh_project_gets_its_tree_at_the_mirrored_paths_and_keeps_its_config() {
     let project = project("fresh");
     assert_eq!(read_opt(&project).unwrap(), None);
     let write = plan(&project, &customer(), &customer_declared()).unwrap();
@@ -176,11 +177,17 @@ fn a_fresh_project_gets_its_tree_at_the_mirrored_paths_and_names_ids_dir() {
         tree(&project).keys().collect::<Vec<_>>(),
         ["dbo/customer.json"]
     );
-    let config = std::fs::read_to_string(project.config_file()).unwrap();
-    assert!(config.contains("ids_dir: .pbps/ids"), "{config}");
-    // The same mapping again is no write at all, and the config is left alone.
-    let again = plan(&project, &customer(), &customer_declared()).unwrap();
-    assert!(again.files.is_empty() && again.config.is_none());
+    // The tree is the only thing written: `pbps.yml` is the user's.
+    assert_eq!(
+        std::fs::read_to_string(project.config_file()).unwrap(),
+        "dialect: postgres\n"
+    );
+    // The same mapping again is no write at all.
+    assert!(
+        plan(&project, &customer(), &customer_declared())
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -214,7 +221,6 @@ fn a_new_column_goes_after_its_yaml_predecessor_and_no_other_file_changes() {
         write.files.keys().collect::<Vec<_>>(),
         ["dbo/customer.json"]
     );
-    assert!(write.config.is_none(), "the tree already exists");
     write.apply().unwrap();
     let after = tree(&project);
     assert_eq!(after["dbo/order.json"], before["dbo/order.json"]);
@@ -535,22 +541,21 @@ fn an_inconsistent_mapping_is_refused_before_anything_else() {
 }
 
 #[test]
-fn only_the_legacy_file_is_a_refusal_that_says_what_to_run_and_both_layouts_is_another() {
-    let project = project("legacy");
-    std::fs::write(project.ids_file(), "{\"version\":1}\n").unwrap();
-    let error = format!("{:#}", read_opt(&project).unwrap_err());
-    assert!(error.contains("pbps ids migrate"), "{error}");
-    // A write beside the legacy file would split the history.
-    let error = format!(
-        "{:#}",
-        plan(&project, &customer(), &customer_declared()).unwrap_err()
-    );
-    assert!(error.contains("pbps ids migrate"), "{error}");
-    assert!(!project.ids_dir().exists());
-    // With a tree as well, the migration did not finish.
-    write_ids_tree(&project, &customer());
-    let error = format!("{:#}", read_opt(&project).unwrap_err());
-    assert!(error.contains("did not finish"), "{error}");
+fn a_leftover_single_identity_file_is_neither_read_nor_written_over() {
+    // The single file of the earlier layout is no longer read anywhere
+    // (#3406): beside no tree the project is fresh, and a write leaves the
+    // file as it was.
+    let project = project("leftover-single-file");
+    let leftover = project.root.join("schema.ids.json");
+    let bytes = serde_json::to_string(&customer()).unwrap();
+    std::fs::write(&leftover, &bytes).unwrap();
+    assert_eq!(read_opt(&project).unwrap(), None);
+    plan(&project, &customer(), &customer_declared())
+        .unwrap()
+        .apply()
+        .unwrap();
+    assert_eq!(read_opt(&project).unwrap(), Some(customer()));
+    assert_eq!(std::fs::read_to_string(&leftover).unwrap(), bytes);
 }
 
 #[test]
@@ -640,9 +645,7 @@ fn an_empty_directory_at_a_destination_is_removed_not_reported_as_content() {
         .unwrap();
     assert!(in_the_way.is_file());
     assert_eq!(read_opt(&project).unwrap(), Some(customer()));
-    // The config is written, and nothing is left beside the file.
-    let config = std::fs::read_to_string(project.config_file()).unwrap();
-    assert!(config.contains("ids_dir: .pbps/ids"), "{config}");
+    // Nothing is left beside the file.
     assert_eq!(names_in(&project.ids_dir().join("dbo")), ["customer.json"]);
 }
 
@@ -660,13 +663,6 @@ fn a_directory_holding_a_file_at_a_destination_still_stops_the_write() {
     assert!(
         kept.iter().any(|f| f.ends_with("keep.txt")),
         "the file survives: {kept:?}"
-    );
-    assert!(
-        !project.config_file().exists() || {
-            !std::fs::read_to_string(project.config_file())
-                .unwrap()
-                .contains("ids_dir")
-        }
     );
 }
 
@@ -2221,7 +2217,7 @@ fn the_protected_inputs_of_an_unreadable_tree_are_an_error_never_fewer_files() {
     let fresh = project("protected-fresh");
     assert_eq!(
         protected(&fresh).unwrap(),
-        vec![fresh.config_file(), fresh.ids_file()],
+        vec![fresh.config_file()],
         "a tree that is not there has no files to protect"
     );
 
