@@ -369,9 +369,6 @@ pub(super) fn constraints(
             .map(|(i, _)| i)
             .collect();
         if let Some(current) = &observation.current {
-            // The same surface under the name the plan leaves it, which a
-            // rename spells as an observation of its own.
-            let wanted = bound_after.get(&final_spelling);
             for input in &current.managed_inputs {
                 let later = super::prepare::forward(input, &base_names, desired.ids);
                 let input_owner = table_of(input).and_then(|t| base_names.table_uid(t));
@@ -384,32 +381,39 @@ pub(super) fn constraints(
                                 state(drop, i, Source::Binding, OrderReason::Binding);
                             }
                         }
-                        // A module the old binding named and the new one does
-                        // not is there for the expression to bind again until
-                        // it is dropped, and then it cannot be dropped: every
-                        // surface torn down off it is put back after the drop
-                        // (DEC-3154.2). Not one rewritten in place, whose one
-                        // step lets the module go and binds anew.
-                        //
-                        // Preferred, not required: a plan can state a surface
-                        // twice, a partition's own default after its parent's,
-                        // and then the first creation runs before a release
-                        // that the drop waits for. Its text bound elsewhere or
-                        // the engine refuses the plan, as without this edge.
-                        let departs = matches!(input, Surface::Module(_))
-                            && wanted.is_some_and(|w| !w.managed_inputs.contains(input));
-                        if !departs || removes.is_empty() {
-                            continue;
-                        }
-                        for (create, surfaces) in made.iter().enumerate() {
-                            if surfaces.contains(&final_spelling)
-                                && owned(create, base_owner)
-                                && !removes.contains(&create)
-                            {
-                                state(i, create, Source::Guess, OrderReason::Binding);
-                            }
-                        }
                     }
+                }
+            }
+        }
+        // A module the plan drops is there for an expression to bind until it
+        // is gone, and then it cannot be dropped. So every step that creates a
+        // surface whose closing binding does not name it runs after the drop:
+        // a surface torn down off it and put back (DEC-3154.2), and one the
+        // plan creates for the first time, which has no opening binding to
+        // tell (DEC-3222.1). Not a surface rewritten in place, whose one step
+        // lets the old binding go and binds anew: the drop must follow it.
+        //
+        // Preferred, not required: a plan can state a surface twice, a
+        // partition's own default after its parent's, and then the first
+        // creation runs before a release that the drop waits for. Its text
+        // bound elsewhere or the engine refuses the plan, as without this edge.
+        // The binding is the one of the same surface under the name the plan
+        // leaves it, which a rename spells as an observation of its own.
+        if let Some(wanted) = bound_after.get(&final_spelling) {
+            let puts: Vec<_> = made
+                .iter()
+                .enumerate()
+                .filter(|&(i, s)| {
+                    s.contains(&final_spelling) && owned(i, base_owner) && !removes.contains(&i)
+                })
+                .map(|(i, _)| i)
+                .collect();
+            for (drop, facts) in parts.iter().enumerate() {
+                if !drops_other_than(facts, wanted) {
+                    continue;
+                }
+                for &create in puts.iter().filter(|&&create| create != drop) {
+                    state(drop, create, Source::Guess, OrderReason::Binding);
                 }
             }
         }
@@ -428,6 +432,21 @@ pub(super) fn constraints(
         }
     }
     edges
+}
+
+/// Whether a step removes a module that `binding` does not name.
+#[allow(clippy::wildcard_enum_match_arm)]
+fn drops_other_than(
+    parts: &[PartEffect<'_>],
+    binding: &pbps_model::resolver::BoundSurface,
+) -> bool {
+    parts.iter().any(|fact| match (&fact.part, fact.effect) {
+        (DependencyPart::Module { id, .. }, Effect::Removed) => !binding
+            .managed_inputs
+            .iter()
+            .any(|input| matches!(input, Surface::Module(named) if named == *id)),
+        _ => false,
+    })
 }
 
 fn row(c: &Change) -> bool {
@@ -929,6 +948,100 @@ mod departure {
             !found
                 .iter()
                 .any(|&(before, after, _)| (before, after) == (1, 0)),
+            "{found:?}"
+        );
+    }
+
+    /// An expression index over `app.f(id)`, its drop and its addition.
+    fn index_steps(name: &str) -> (Change, Change) {
+        let table = TableName::new("app", "t");
+        let drop = Change::Index(IndexChange::DropIndex {
+            table: table.clone(),
+            name: name.into(),
+        });
+        let add = Change::Index(IndexChange::AddIndex {
+            table,
+            name: name.into(),
+            clustered: false,
+            index: Box::new(Index {
+                columns: vec![IndexColumn {
+                    key: IndexKey::Expression("app.f(id)".into()),
+                    descending: false,
+                    opclass: None,
+                    collation: None,
+                    opclass_parameters: Default::default(),
+                }],
+                include: vec![],
+                unique: false,
+                filter: None,
+                method: Default::default(),
+                storage_parameters: Default::default(),
+                filegroup: None,
+            }),
+            rehearsal: None,
+        });
+        (drop, add)
+    }
+
+    fn index_surface(name: &str) -> Surface {
+        Surface::Index {
+            table: TableName::new("app", "t"),
+            name: name.into(),
+        }
+    }
+
+    /// A surface the plan creates for the first time has no opening binding,
+    /// and is still put after the drop of a routine its closing binding does
+    /// not name, as a rebuilt one is (DEC-3222.1).
+    #[test]
+    fn a_new_surface_is_put_after_the_drop_of_a_routine_its_binding_does_not_name() {
+        let (drop_e, add_e) = index_steps("e");
+        let (_, add_n) = index_steps("n");
+        let found = edges(
+            vec![drop_e, drop_routine(), add_e, add_n],
+            &[
+                SurfaceResolution {
+                    surface: index_surface("e"),
+                    current: bound("app.f(integer)"),
+                    desired: bound("app.f(numeric)"),
+                },
+                SurfaceResolution {
+                    surface: index_surface("n"),
+                    current: None,
+                    desired: bound("app.f(numeric)"),
+                },
+            ],
+        );
+        for create in [2, 3] {
+            assert!(found.contains(&(1, create, Source::Guess)), "{found:?}");
+        }
+    }
+
+    /// A new surface whose closing binding names the routine the plan drops,
+    /// as one rebuilt under its own signature is named, is not put after the
+    /// drop; nor is one when the plan drops no routine.
+    #[test]
+    fn a_new_surface_bound_to_the_dropped_routine_or_beside_no_drop_takes_no_edge() {
+        let (_, add_n) = index_steps("n");
+        let new = |desired: &str| SurfaceResolution {
+            surface: index_surface("n"),
+            current: None,
+            desired: bound(desired),
+        };
+        let found = edges(
+            vec![drop_routine(), add_n.clone()],
+            &[new("app.f(integer)")],
+        );
+        assert!(
+            !found
+                .iter()
+                .any(|&(before, after, _)| (before, after) == (0, 1)),
+            "{found:?}"
+        );
+        let (drop_u, _) = index_steps("u");
+        let found = edges(vec![drop_u, add_n], &[new("app.f(numeric)")]);
+        assert!(
+            !found.iter().any(|&(_, _, source)| source == Source::Guess),
             "{found:?}"
         );
     }

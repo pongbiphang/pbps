@@ -7817,3 +7817,44 @@ and, live,
 `resolver_plans_for_a_deployer_whose_preload_default_names_a_library_the_scratch_lacks`
 and `resolver_plans_for_a_deployer_who_may_not_ask_the_collation_version`
 (`pbps-cli`).
+
+<a id="dec-3222-1"></a>
+
+**DEC-3222.1. A surface created beside the drop of a module its closing
+binding does not name is created after that drop, whether or not it stood
+before (#3222).**
+
+**Context.** DEC-3154.2 put a torn-down surface back after the drop of a module
+its opening binding named. A surface the plan creates for the first time has no
+opening binding, so it took no edge: a new expression index over `app.f(id)`,
+planned beside the drop of `app.f(integer)` and the declared `app.f(numeric)`,
+could be created first, bind `app.f(integer)`, and the rehearsal refused the
+drop. Measured on 16.15 and 18.6 (`leavenew-index`).
+
+**Decision.**
+
+- For each surface the resolver observed, every step that creates it, other
+  than one that rewrites it in place, runs after every step that removes a
+  module its closing binding does not name. The closing binding is the sealed
+  verdict of the surface under the name the plan leaves it.
+- The rule no longer asks what the opening binding named, so it replaces
+  DEC-3154.2's edge rather than adding one beside it: a surface torn down off the
+  departing module is one case, a new surface another, and a surface rebuilt for
+  another reason beside an unrelated drop a third. A creation that does not need
+  the module can always follow its removal.
+- The edge stays a preference (DEC-2389.4), for the reason DEC-3154.2 gives.
+
+**Rejected.**
+- **A second edge for new surfaces only, beside DEC-3154.2's.** It would leave a
+  surface rebuilt for another reason, whose opening binding did not name the
+  module, exposed in the same way, and keep two rules for one hazard.
+- **Only routines sharing a name with one the closing binding names.** Narrower,
+  but the model does not parse expressions or know the search path, and a
+  creation that does not need the module loses nothing by following it.
+
+Pinned by
+`a_new_surface_is_put_after_the_drop_of_a_routine_its_binding_does_not_name`,
+`a_new_surface_bound_to_the_dropped_routine_or_beside_no_drop_takes_no_edge`,
+`every_surface_off_a_departing_routine_is_put_back_after_it_is_dropped` and
+`a_surface_rewritten_in_place_is_not_put_after_the_drop` (pbps-diff), and on 16
+and 18 by `support/resolved_new_after_drop3222.rs`.
