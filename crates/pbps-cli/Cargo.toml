@@ -40,7 +40,8 @@ serde_json.workspace = true
 sha2.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-rustix.workspace = true
+# `system` for `uname`, the host name in the lock row on every Unix (#3418).
+rustix = { workspace = true, features = ["system"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 hyper.workspace = true

@@ -6762,20 +6762,39 @@ impl std::str::FromStr for AllowedRisk {
 
 /// This machine's name, for the lock row (#1188); `None` when none can be read.
 ///
-/// Read without a dependency: the environment where a shell or Windows sets
-/// it, else the kernel's own answer on Linux. A missing name is left out of
-/// the row rather than guessed.
+/// The environment where a shell or Windows sets it, else the kernel's own
+/// answer. On every Unix that is `uname`: macOS has no `/proc` and no
+/// `/etc/hostname`, and its shells export no `HOSTNAME`, so reading files left
+/// every lock taken from a Mac without a host (#3418). A missing name is left
+/// out of the row rather than guessed.
 fn host_name() -> Option<String> {
+    host_name_from(|key| std::env::var(key).ok(), kernel_host_name)
+}
+
+fn host_name_from(
+    read: impl Fn(&str) -> Option<String>,
+    kernel: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    let usable = |name: String| Some(name.trim().to_owned()).filter(|name| !name.is_empty());
     ["HOSTNAME", "COMPUTERNAME"]
         .into_iter()
-        .filter_map(|key| std::env::var(key).ok())
-        .chain(
-            ["/proc/sys/kernel/hostname", "/etc/hostname"]
-                .into_iter()
-                .filter_map(|path| std::fs::read_to_string(path).ok()),
-        )
-        .map(|name| name.trim().to_owned())
-        .find(|name| !name.is_empty())
+        .find_map(|key| read(key).and_then(usable))
+        .or_else(|| kernel().and_then(usable))
+}
+
+#[cfg(unix)]
+fn kernel_host_name() -> Option<String> {
+    rustix::system::uname()
+        .nodename()
+        .to_str()
+        .ok()
+        .map(str::to_owned)
+}
+
+/// Windows names the machine in `COMPUTERNAME`, which is read first.
+#[cfg(not(unix))]
+fn kernel_host_name() -> Option<String> {
+    None
 }
 
 /// The CI job this process runs in, for the lock row (#1188): the identifier
@@ -7236,6 +7255,47 @@ mod tests {
         ] {
             assert_eq!(ci_job_from(env(pairs)).as_deref(), expected, "{pairs:?}");
         }
+    }
+
+    #[test]
+    fn the_host_is_the_kernels_name_when_the_environment_has_none() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |key: &str| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| (*v).to_owned())
+            }
+        };
+        let kernel = |name: Option<&'static str>| move || name.map(str::to_owned);
+        for (pairs, from_kernel, expected) in [
+            (&[][..], Some("mac.local"), Some("mac.local")),
+            (&[("HOSTNAME", "box\n")][..], Some("mac.local"), Some("box")),
+            (&[("COMPUTERNAME", "WIN")][..], None, Some("WIN")),
+            (
+                &[("HOSTNAME", "  ")][..],
+                Some("mac.local"),
+                Some("mac.local"),
+            ),
+            // Absent and blank are both "no name": never a guessed one.
+            (&[][..], None, None),
+            (&[("HOSTNAME", "")][..], Some(" \n"), None),
+        ] {
+            assert_eq!(
+                host_name_from(env(pairs), kernel(from_kernel)).as_deref(),
+                expected,
+                "{pairs:?} {from_kernel:?}"
+            );
+        }
+    }
+
+    /// The process's own answer, with the environment emptied: on every Unix
+    /// the kernel has a name, so a lock row taken there carries one.
+    #[cfg(unix)]
+    #[test]
+    fn a_unix_kernel_always_names_this_host() {
+        let name = host_name_from(|_| None, kernel_host_name);
+        assert!(name.is_some_and(|name| !name.is_empty()));
     }
 
     /// The one input to a risk that the artifact itself supplies, and so the
