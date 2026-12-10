@@ -203,6 +203,18 @@ class TestLines(unittest.TestCase):
         self.assertEqual([d.name for d in decls], [name])
         self.assertEqual([t for t, _ in ps.tokens(f"mod {name};")], ["mod", name, ";"])
 
+    def test_a_trailing_comma_in_cfg_test_keeps_the_region(self):
+        for attr, lines in (
+            ("cfg(test,)", {1, 2, 3, 4}),
+            ("cfg(all(test, unix,),)", {1, 2, 3, 4}),
+            ("cfg(all(unix, test,))", {1, 2, 3, 4}),
+            # Negative: a comma does not turn `not` or `any` into a test guard.
+            ("cfg(not(test),)", set()),
+            ("cfg(any(test, unix),)", set()),
+        ):
+            text = f"#[{attr}]\nmod tests {{\n    fn a() {{}}\n}}\npub fn real() {{}}\n"
+            self.assertEqual(ps.test_lines(text), lines, attr)
+
     def test_unbalanced_braces_open_no_region(self):
         text = "#[cfg(test)]\nmod tests {\n    fn a() {}\n"
         self.assertEqual(ps.test_lines(text), set())
@@ -258,6 +270,18 @@ class MountedInTests(unittest.TestCase):
             "src/helper.rs", "src/helper/inner.rs",
         )
         self.assertEqual(verdicts, dict.fromkeys(verdicts, True))
+
+    def test_a_trailing_comma_in_cfg_test_mounts_a_test_file(self):
+        for attr, test in (("cfg(test,)", True), ("cfg(not(test),)", False)):
+            verdicts = self.verdicts(
+                {
+                    "src/lib.rs": f"pub mod real;\n#[{attr}]\nmod helper;\n",
+                    "src/real.rs": "pub fn r() {}\n",
+                    "src/helper.rs": "fn h() {}\n",
+                },
+                "src/helper.rs",
+            )
+            self.assertEqual(verdicts, {"src/helper.rs": test}, attr)
 
     def test_a_path_file_keeps_its_children_in_its_own_directory(self):
         verdicts = self.verdicts(

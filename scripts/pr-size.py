@@ -137,8 +137,10 @@ def is_identifier(word):
 
 
 def cfg_test(body):
-    """Whether an attribute's tokens are `cfg(test)` or `cfg(all(.., test, ..))`."""
-    if body[:4] == ["cfg", "(", "test", ")"]:
+    """Whether an attribute's tokens are `cfg(test)` or `cfg(all(.., test, ..))`.
+    Rust allows a trailing comma in both lists: `cfg(test,)` is `cfg(test)`,
+    and `all(test, unix,)` reads the same once its `test` is found."""
+    if body[:4] == ["cfg", "(", "test", ")"] or body[:5] == ["cfg", "(", "test", ",", ")"]:
         return True
     if body[:4] != ["cfg", "(", "all", "("]:
         return False
