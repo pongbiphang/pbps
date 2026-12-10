@@ -137,6 +137,10 @@ fn rebuilt_routines(changes: &ChangeSet) -> BTreeSet<ModuleId> {
 #[allow(clippy::wildcard_enum_match_arm)]
 pub fn dropped_modules(changes: &ChangeSet) -> Vec<(ModuleId, ModuleKind)> {
     let mut out: Vec<(ModuleId, ModuleKind)> = Vec::new();
+    // The order is the plan's; the set only answers "seen already", which a
+    // scan of `out` would answer once per module, quadratically (#3410
+    // review: SQL Server collects every module a plan alters).
+    let mut seen: BTreeSet<ModuleId> = BTreeSet::new();
     for p in &changes.changes {
         let found = match &p.change {
             Change::Module(ModuleChange::AlterModule { id, module }) => {
@@ -146,7 +150,7 @@ pub fn dropped_modules(changes: &ChangeSet) -> Vec<(ModuleId, ModuleKind)> {
             _ => None,
         };
         if let Some(found) = found
-            && !out.iter().any(|(id, _)| *id == found.0)
+            && seen.insert(found.0.clone())
         {
             out.push(found);
         }

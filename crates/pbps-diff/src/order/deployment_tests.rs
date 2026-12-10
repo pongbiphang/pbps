@@ -1014,3 +1014,44 @@ fn an_unmanaged_holder_is_refused_for_how_the_plan_changes_its_module() {
     let rebuilt = refusal(&pbps_dialect::MinimalDialect, ModuleKind::View, false);
     assert!(rebuilt.contains("cannot be rebuilt"), "{rebuilt}");
 }
+
+/// The modules a plan drops or alters come back once each, in the plan's
+/// order, whatever their number: membership is a set, not a scan of what was
+/// collected (#3410 review).
+#[test]
+fn dropped_modules_keep_the_plan_order_and_name_each_module_once() {
+    use pbps_model::{Module, ModuleKind};
+    let alter = |name: &str| {
+        PlannedChange::new(Change::Module(ModuleChange::AlterModule {
+            id: name.parse().unwrap(),
+            module: Box::new(Module {
+                kind: ModuleKind::Function,
+                definition: "x".into(),
+                description: None,
+                options: Default::default(),
+            }),
+        }))
+    };
+    let drop = |name: &str| {
+        PlannedChange::new(Change::Module(ModuleChange::DropModule {
+            id: name.parse().unwrap(),
+            kind: ModuleKind::View,
+        }))
+    };
+    let mut changes: Vec<PlannedChange> = (0..200)
+        .rev()
+        .map(|i| alter(&format!("app.f{i}")))
+        .collect();
+    changes.push(drop("app.f7"));
+    changes.push(drop("app.v"));
+    changes.push(alter("app.f199"));
+    let found = dropped_modules(&ChangeSet { changes });
+    assert_eq!(found.len(), 201);
+    assert_eq!(found[0].0, "app.f199".parse::<ModuleId>().unwrap());
+    assert_eq!(found[199].0, "app.f0".parse::<ModuleId>().unwrap());
+    assert_eq!(
+        found[200],
+        ("app.v".parse().unwrap(), ModuleKind::View),
+        "a later change of a module already named adds nothing"
+    );
+}
