@@ -493,7 +493,7 @@ fn resolve_with_provenance(
     // Text search objects follow the packages' rule: no rename inference, and a drop
     // needs a recorded intent (DEC-2728.2). A rename is decided first, by intent alone,
     // so a renamed object is no longer gone when the drops below look for what is.
-    resolve_search_renames(
+    resolve_renames::<Search>(
         declared,
         intents,
         annotation_count,
@@ -543,7 +543,7 @@ fn resolve_with_provenance(
         }
     }
 
-    resolve_types(
+    resolve_inferred::<Types>(
         declared,
         intents,
         annotation_count,
@@ -607,7 +607,7 @@ fn resolve_with_provenance(
     // this format cannot carry.
     resolve_modules(declared, &mut blockers);
 
-    resolve_roles(
+    resolve_inferred::<Roles>(
         declared,
         intents,
         annotation_count,
@@ -1107,42 +1107,227 @@ impl RenameSource {
     }
 }
 
-/// Shared types follow table identity rules: only explicit intent preserves
-/// identity across a name change, and removing one needs a recorded reason.
-fn resolve_types(
+/// What differs between the kinds of object a rename carries an identity across.
+/// Everything else, from the claims to the matching, is [`resolve_renames`].
+trait RenameKind {
+    type Name: Ord + Clone;
+    /// The kind's names in the identity file.
+    fn names(ids: &mut IdsFile) -> &mut BTreeMap<Uid, Self::Name>;
+    /// The names the declarations hold.
+    fn declared(schema: &Schema) -> BTreeSet<Self::Name>;
+    /// The rename an intent states, or `None` for another intent or for a pair that is no
+    /// rename of this kind (a text search pair across kinds or schemas, DEC-2728.5): it
+    /// claims nothing and is left for the unused-intent sweep.
+    fn rename(intent: &Intent) -> Option<(&Self::Name, &Self::Name)>;
+    /// The drop an intent states.
+    fn retire(intent: &Intent) -> Option<(&Self::Name, &pbps_model::Reason)>;
+    /// The name as the user wrote it: what a conflict names and a tombstone records.
+    fn raw(name: &Self::Name) -> String;
+    /// Where the pass records the renames it makes.
+    fn renamed(r: &mut Resolution) -> &mut Vec<(Uid, Self::Name, Self::Name)>;
+    /// Moves the identity to its new name, and whatever else carries the old name.
+    fn apply_rename(ids: &mut IdsFile, uid: &Uid, _from: &Self::Name, to: &Self::Name) {
+        Self::names(ids).insert(uid.clone(), to.clone());
+    }
+}
+
+/// A kind that also infers: a vanished name with no intent is ambiguous or needs a reason, and
+/// a new one is minted. Text search objects do not (DEC-2728.2); their drops are the caller's.
+trait InferredKind: RenameKind {
+    const UID: UidKind;
+    fn dropped(r: &mut Resolution) -> &mut Vec<(Uid, Self::Name)>;
+    fn created(r: &mut Resolution) -> &mut Vec<(Uid, Self::Name)>;
+    fn ambiguous(disappeared: Vec<Self::Name>, appeared: Vec<Self::Name>) -> Blocker;
+    fn needs_reason(name: Self::Name) -> Blocker;
+    /// Retires the identity under a recorded reason.
+    fn apply_drop(
+        ids: &mut IdsFile,
+        uid: &Uid,
+        name: &Self::Name,
+        reason: &pbps_model::Reason,
+        ctx: &Context,
+    ) {
+        Self::names(ids).remove(uid);
+        ids.tombstones.insert(
+            uid.clone(),
+            Tombstone {
+                require: None,
+                was: Self::raw(name),
+                dropped_at: ctx.today.clone(),
+                reason: reason.to_string(),
+                operator: ctx.operator.clone(),
+            },
+        );
+    }
+    /// Whether a new name can be minted an identity; a kind that cannot says why.
+    fn mintable(_name: &Self::Name, _blockers: &mut Vec<Blocker>) -> bool {
+        true
+    }
+}
+
+struct Types;
+impl RenameKind for Types {
+    type Name = pbps_model::TypeRef;
+    fn names(ids: &mut IdsFile) -> &mut BTreeMap<Uid, Self::Name> {
+        &mut ids.types
+    }
+    fn declared(schema: &Schema) -> BTreeSet<Self::Name> {
+        schema.types.keys().cloned().collect()
+    }
+    fn rename(intent: &Intent) -> Option<(&Self::Name, &Self::Name)> {
+        let Intent::RenameType { from, to } = intent else {
+            return None;
+        };
+        Some((from, to))
+    }
+    fn retire(intent: &Intent) -> Option<(&Self::Name, &pbps_model::Reason)> {
+        let Intent::DropType { name, reason } = intent else {
+            return None;
+        };
+        Some((name, reason))
+    }
+    fn raw(name: &Self::Name) -> String {
+        name.raw().to_string()
+    }
+    fn renamed(r: &mut Resolution) -> &mut Vec<(Uid, Self::Name, Self::Name)> {
+        &mut r.renamed_types
+    }
+}
+impl InferredKind for Types {
+    const UID: UidKind = UidKind::Type;
+    fn dropped(r: &mut Resolution) -> &mut Vec<(Uid, Self::Name)> {
+        &mut r.dropped_types
+    }
+    fn created(r: &mut Resolution) -> &mut Vec<(Uid, Self::Name)> {
+        &mut r.created_types
+    }
+    fn ambiguous(disappeared: Vec<Self::Name>, appeared: Vec<Self::Name>) -> Blocker {
+        Blocker::AmbiguousTypes {
+            disappeared,
+            appeared,
+        }
+    }
+    fn needs_reason(name: Self::Name) -> Blocker {
+        Blocker::DropTypeNeedsReason { name }
+    }
+}
+
+struct Roles;
+impl RenameKind for Roles {
+    type Name = pbps_model::RoleName;
+    fn names(ids: &mut IdsFile) -> &mut BTreeMap<Uid, Self::Name> {
+        &mut ids.roles
+    }
+    fn declared(schema: &Schema) -> BTreeSet<Self::Name> {
+        schema.roles.keys().cloned().collect()
+    }
+    fn rename(intent: &Intent) -> Option<(&Self::Name, &Self::Name)> {
+        let Intent::RenameRole { from, to } = intent else {
+            return None;
+        };
+        Some((from, to))
+    }
+    fn retire(intent: &Intent) -> Option<(&Self::Name, &pbps_model::Reason)> {
+        let Intent::DropRole { role, reason } = intent else {
+            return None;
+        };
+        Some((role, reason))
+    }
+    fn raw(name: &Self::Name) -> String {
+        name.raw().to_owned()
+    }
+    fn renamed(r: &mut Resolution) -> &mut Vec<(Uid, Self::Name, Self::Name)> {
+        &mut r.renamed_roles
+    }
+}
+impl InferredKind for Roles {
+    const UID: UidKind = UidKind::Role;
+    fn dropped(r: &mut Resolution) -> &mut Vec<(Uid, Self::Name)> {
+        &mut r.dropped_roles
+    }
+    fn created(r: &mut Resolution) -> &mut Vec<(Uid, Self::Name)> {
+        &mut r.created_roles
+    }
+    fn ambiguous(disappeared: Vec<Self::Name>, appeared: Vec<Self::Name>) -> Blocker {
+        Blocker::AmbiguousRoles {
+            disappeared,
+            appeared,
+        }
+    }
+    fn needs_reason(role: Self::Name) -> Blocker {
+        Blocker::DropRoleNeedsReason { role }
+    }
+}
+
+struct Search;
+impl RenameKind for Search {
+    type Name = pbps_model::SearchRef;
+    fn names(ids: &mut IdsFile) -> &mut BTreeMap<Uid, Self::Name> {
+        &mut ids.search
+    }
+    fn declared(schema: &Schema) -> BTreeSet<Self::Name> {
+        schema.search.keys().cloned().collect()
+    }
+    fn rename(intent: &Intent) -> Option<(&Self::Name, &Self::Name)> {
+        let Intent::RenameSearch { from, to } = intent else {
+            return None;
+        };
+        // The engine's `RENAME TO` keeps the kind and the schema (DEC-2728.5).
+        (from.kind == to.kind && from.name.schema() == to.name.schema()).then_some((from, to))
+    }
+    fn retire(intent: &Intent) -> Option<(&Self::Name, &pbps_model::Reason)> {
+        let Intent::DropSearch { name, reason } = intent else {
+            return None;
+        };
+        Some((name, reason))
+    }
+    fn raw(name: &Self::Name) -> String {
+        name.raw().to_string()
+    }
+    fn renamed(r: &mut Resolution) -> &mut Vec<(Uid, Self::Name, Self::Name)> {
+        &mut r.renamed_search
+    }
+}
+
+/// What the rename half leaves for the half that infers.
+struct Renamed<N> {
+    known: BTreeMap<N, Uid>,
+    disappeared: BTreeSet<N>,
+    appeared: BTreeSet<N>,
+    conflicting: Conflicting,
+}
+
+/// The rename half of identity resolution, once for every kind: the claims and their
+/// conflicts, an occupied target, and the matching. Only intents decide a rename.
+fn resolve_renames<K: RenameKind>(
     declared: &Schema,
     intents: &[Intent],
     annotation_count: usize,
-    ctx: &Context,
     r: &mut Resolution,
     blockers: &mut Vec<Blocker>,
     used: &mut BTreeSet<usize>,
-) {
-    let declared_names: BTreeSet<&pbps_model::TypeRef> = declared.types.keys().collect();
-    let known: BTreeMap<pbps_model::TypeRef, Uid> = r
-        .ids
-        .types
+) -> Renamed<K::Name> {
+    let declared_names = K::declared(declared);
+    // An owned copy: the loop below reads while mutating `r.ids`.
+    let known: BTreeMap<K::Name, Uid> = K::names(&mut r.ids)
         .iter()
         .map(|(u, n)| (n.clone(), u.clone()))
         .collect();
-
-    let mut appeared: BTreeSet<pbps_model::TypeRef> = declared_names
+    let mut appeared: BTreeSet<K::Name> = declared_names
         .iter()
-        .filter(|n| !known.contains_key(**n))
-        .map(|n| (*n).clone())
+        .filter(|n| !known.contains_key(*n))
+        .cloned()
         .collect();
-    let mut disappeared: BTreeSet<pbps_model::TypeRef> = known
+    let mut disappeared: BTreeSet<K::Name> = known
         .keys()
-        .filter(|n| !declared_names.contains(n))
+        .filter(|n| !declared_names.contains(*n))
         .cloned()
         .collect();
 
-    let claims: Vec<Claim<'_, &pbps_model::TypeRef>> = intents
+    let claims: Vec<Claim<'_, &K::Name>> = intents
         .iter()
         .filter_map(|intent| {
-            let Intent::RenameType { from, to } = intent else {
-                return None;
-            };
+            let (from, to) = K::rename(intent)?;
             (disappeared.contains(from) && appeared.contains(to)).then_some(Claim {
                 intent,
                 source: from,
@@ -1150,7 +1335,7 @@ fn resolve_types(
             })
         })
         .collect();
-    let (rename_blockers, conflicting) = contested_rename_claims(&claims, |n| n.raw().to_string());
+    let (rename_blockers, conflicting) = contested_rename_claims(&claims, |n| K::raw(n));
     blockers.extend(rename_blockers);
 
     // A target that is already known and still declared is not in `appeared`,
@@ -1166,22 +1351,20 @@ fn resolve_types(
     // collision rather than repeating the same diagnosis.
     let mut occupied_targets = BTreeSet::new();
     for (i, intent) in intents.iter().enumerate() {
-        let Intent::RenameType { from, to } = intent else {
+        let Some((from, to)) = K::rename(intent) else {
             continue;
         };
         let current_decision = i >= annotation_count;
         let stale_annotation = i < annotation_count
-            && intents.iter().any(
-                |candidate| matches!(candidate, Intent::DropType { name, .. } if name == from),
-            );
-        if disappeared.contains(from) && declared_names.contains(&to) && known.contains_key(to) {
+            && intents
+                .iter()
+                .any(|candidate| K::retire(candidate).is_some_and(|(name, _)| name == from));
+        if disappeared.contains(from) && declared_names.contains(to) && known.contains_key(to) {
             if (current_decision || !claims.iter().any(|claim| claim.source == from))
                 && !stale_annotation
                 && occupied_targets.insert(to.clone())
             {
-                blockers.push(Blocker::RenameTargetExists {
-                    target: to.raw().to_string(),
-                });
+                blockers.push(Blocker::RenameTargetExists { target: K::raw(to) });
             }
             used.insert(i);
         }
@@ -1195,315 +1378,81 @@ fn resolve_types(
     // typo. The contenders are already marked used, which is what the sweep
     // has to be told; the bystanders match their way to the same place.
     for (i, intent) in intents.iter().enumerate() {
-        if let Intent::RenameType { from, to } = intent
+        if let Some((from, to)) = K::rename(intent)
             && disappeared.contains(from)
             && appeared.contains(to)
         {
             disappeared.remove(from);
             appeared.remove(to);
             let uid = known[from].clone();
-            r.ids.types.insert(uid.clone(), to.clone());
-            r.renamed_types.push((uid, from.clone(), to.clone()));
+            K::apply_rename(&mut r.ids, &uid, from, to);
+            K::renamed(r).push((uid, from.clone(), to.clone()));
             used.insert(i);
         }
     }
+    Renamed {
+        known,
+        disappeared,
+        appeared,
+        conflicting,
+    }
+}
+
+/// [`resolve_renames`], then what a kind that infers does with the rest: the drops its
+/// intents record, a vanished name that is ambiguous or needs a reason, and a new name's
+/// identity. Rename wins over drop: if both intents are given for one name, rename is the
+/// more specific statement.
+fn resolve_inferred<K: InferredKind>(
+    declared: &Schema,
+    intents: &[Intent],
+    annotation_count: usize,
+    ctx: &Context,
+    r: &mut Resolution,
+    blockers: &mut Vec<Blocker>,
+    used: &mut BTreeSet<usize>,
+) {
+    let Renamed {
+        known,
+        mut disappeared,
+        appeared,
+        conflicting,
+    } = resolve_renames::<K>(declared, intents, annotation_count, r, blockers, used);
 
     for (i, intent) in intents.iter().enumerate() {
-        if let Intent::DropType { name, reason } = intent
+        if let Some((name, reason)) = K::retire(intent)
             && disappeared.remove(name)
         {
             let uid = known[name].clone();
-            r.ids.types.remove(&uid);
-            r.ids.tombstones.insert(
-                uid.clone(),
-                Tombstone {
-                    require: None,
-                    was: name.raw().to_string(),
-                    dropped_at: ctx.today.clone(),
-                    reason: reason.to_string(),
-                    operator: ctx.operator.clone(),
-                },
-            );
-            r.dropped_types.push((uid, name.clone()));
+            K::apply_drop(&mut r.ids, &uid, name, reason, ctx);
+            K::dropped(r).push((uid, name.clone()));
             used.insert(i);
         }
     }
 
     // The conflict already accounts for these sources. Offering the losing
     // source again would make ambiguity candidates depend on intent order.
-    disappeared.retain(|role| !conflicting.sources.contains(&role.raw().to_string()));
+    disappeared.retain(|name| !conflicting.sources.contains(&K::raw(name)));
     let candidates: Vec<_> = appeared
         .iter()
-        .filter(|role| !conflicting.targets.contains(&role.raw().to_string()))
+        .filter(|name| !conflicting.targets.contains(&K::raw(name)))
         .cloned()
         .collect();
     if !candidates.is_empty() && !disappeared.is_empty() {
-        blockers.push(Blocker::AmbiguousTypes {
-            disappeared: disappeared.into_iter().collect(),
-            appeared: candidates,
-        });
+        blockers.push(K::ambiguous(disappeared.into_iter().collect(), candidates));
         return;
     }
 
     for name in disappeared {
-        blockers.push(Blocker::DropTypeNeedsReason { name });
+        blockers.push(K::needs_reason(name));
     }
 
     for name in appeared {
-        let uid = fresh_uid(&r.ids, UidKind::Type);
-        r.ids.types.insert(uid.clone(), name.clone());
-        r.created_types.push((uid, name));
-    }
-}
-
-/// Text search objects follow the declared type's rule: only a recorded intent carries an
-/// identity across a name change (DEC-2728.2, DEC-2728.5). Built from the same claim helpers
-/// as [`resolve_types`] and [`resolve_roles`]; the generic form of the three is #3005, so this
-/// stays its own function. It only renames. A vanished name with no rename is left for the
-/// drop pass that follows, and a new name for its fresh uid.
-///
-/// A rename's two names are of one kind. The file that carries `renamed_from:` names its own
-/// kind and `pbps intent --rename-search` refuses a mixed pair, but an intent that arrives
-/// otherwise is no claim here, so it matches nothing and the sweep reports it by name.
-fn resolve_search_renames(
-    declared: &Schema,
-    intents: &[Intent],
-    annotation_count: usize,
-    r: &mut Resolution,
-    blockers: &mut Vec<Blocker>,
-    used: &mut BTreeSet<usize>,
-) {
-    let known: BTreeMap<pbps_model::SearchRef, Uid> = r
-        .ids
-        .search
-        .iter()
-        .map(|(u, n)| (n.clone(), u.clone()))
-        .collect();
-    let mut disappeared: BTreeSet<&pbps_model::SearchRef> = known
-        .keys()
-        .filter(|name| !declared.search.contains_key(*name))
-        .collect();
-    let mut appeared: BTreeSet<&pbps_model::SearchRef> = declared
-        .search
-        .keys()
-        .filter(|name| !known.contains_key(*name))
-        .collect();
-
-    // The engine's `RENAME TO` keeps the kind and the schema (DEC-2728.5), so a pair across
-    // either is no rename: it claims nothing here and is left for the unused-intent sweep,
-    // and no identity records a move that no plan can run.
-    let in_place = |from: &pbps_model::SearchRef, to: &pbps_model::SearchRef| {
-        from.kind == to.kind && from.name.schema() == to.name.schema()
-    };
-    let claims: Vec<Claim<'_, &pbps_model::SearchRef>> = intents
-        .iter()
-        .filter_map(|intent| {
-            let Intent::RenameSearch { from, to } = intent else {
-                return None;
-            };
-            (in_place(from, to) && disappeared.contains(from) && appeared.contains(to)).then_some(
-                Claim {
-                    intent,
-                    source: from,
-                    target: to,
-                },
-            )
-        })
-        .collect();
-    let (rename_blockers, _) = contested_rename_claims(&claims, |n| n.raw().to_string());
-    blockers.extend(rename_blockers);
-
-    // A target that is known and still declared is not in `appeared`, so the rename cannot
-    // match: that is a swap or a chain, or a name another object holds. Say so by name and
-    // leave the source for the drop pass, as `resolve_types` does. A leading annotation
-    // defers to another matchable claim for the source; a current decision does not.
-    let mut occupied_targets = BTreeSet::new();
-    for (i, intent) in intents.iter().enumerate() {
-        let Intent::RenameSearch { from, to } = intent else {
-            continue;
-        };
-        if !in_place(from, to) {
+        if !K::mintable(&name, blockers) {
             continue;
         }
-        let current_decision = i >= annotation_count;
-        let stale_annotation = i < annotation_count
-            && intents.iter().any(
-                |candidate| matches!(candidate, Intent::DropSearch { name, .. } if name == from),
-            );
-        if disappeared.contains(from) && declared.search.contains_key(to) && known.contains_key(to)
-        {
-            if (current_decision || !claims.iter().any(|claim| claim.source == from))
-                && !stale_annotation
-                && occupied_targets.insert(to.clone())
-            {
-                blockers.push(Blocker::RenameTargetExists {
-                    target: to.raw().to_string(),
-                });
-            }
-            used.insert(i);
-        }
-    }
-
-    for (i, intent) in intents.iter().enumerate() {
-        if let Intent::RenameSearch { from, to } = intent
-            && in_place(from, to)
-            && disappeared.contains(from)
-            && appeared.contains(to)
-        {
-            disappeared.remove(from);
-            appeared.remove(to);
-            let uid = known[from].clone();
-            r.ids.search.insert(uid.clone(), to.clone());
-            r.renamed_search.push((uid, from.clone(), to.clone()));
-            used.insert(i);
-        }
-    }
-}
-
-fn resolve_roles(
-    declared: &Schema,
-    intents: &[Intent],
-    annotation_count: usize,
-    ctx: &Context,
-    r: &mut Resolution,
-    blockers: &mut Vec<Blocker>,
-    used: &mut BTreeSet<usize>,
-) {
-    let declared_names: BTreeSet<&pbps_model::RoleName> = declared.roles.keys().collect();
-    let known: BTreeMap<pbps_model::RoleName, Uid> = r
-        .ids
-        .roles
-        .iter()
-        .map(|(u, n)| (n.clone(), u.clone()))
-        .collect();
-
-    let mut appeared: BTreeSet<pbps_model::RoleName> = declared_names
-        .iter()
-        .filter(|n| !known.contains_key(**n))
-        .map(|n| (*n).clone())
-        .collect();
-    let mut disappeared: BTreeSet<pbps_model::RoleName> = known
-        .keys()
-        .filter(|n| !declared_names.contains(n))
-        .cloned()
-        .collect();
-
-    let claims: Vec<Claim<'_, &pbps_model::RoleName>> = intents
-        .iter()
-        .filter_map(|intent| {
-            let Intent::RenameRole { from, to } = intent else {
-                return None;
-            };
-            (disappeared.contains(from) && appeared.contains(to)).then_some(Claim {
-                intent,
-                source: from,
-                target: to,
-            })
-        })
-        .collect();
-    let (rename_blockers, conflicting) = contested_rename_claims(&claims, |n| n.raw().to_owned());
-    blockers.extend(rename_blockers);
-
-    // A target that is already known and still declared is not in `appeared`,
-    // so this rename cannot match. Report that specific collision before the
-    // matching loop and leave `from` in `disappeared`; a companion drop intent
-    // must still be able to account for the source. Only a leading annotation
-    // may defer to another matchable claim for that source; an appended current
-    // decision must be judged on its own, or the annotation's match can make a
-    // different command report success. A leading annotation paired with a
-    // drop is stale provenance. Account for these recognized annotations here,
-    // since the final absorption check describes the input identities. Deduplicate
-    // by target so two statements against one occupied name describe one
-    // collision rather than repeating the same diagnosis.
-    let mut occupied_targets = BTreeSet::new();
-    for (i, intent) in intents.iter().enumerate() {
-        let Intent::RenameRole { from, to } = intent else {
-            continue;
-        };
-        let current_decision = i >= annotation_count;
-        let stale_annotation = i < annotation_count
-            && intents.iter().any(
-                |candidate| matches!(candidate, Intent::DropRole { role, .. } if role == from),
-            );
-        if disappeared.contains(from) && declared_names.contains(&to) && known.contains_key(to) {
-            if (current_decision || !claims.iter().any(|claim| claim.source == from))
-                && !stale_annotation
-                && occupied_targets.insert(to.clone())
-            {
-                blockers.push(Blocker::RenameTargetExists {
-                    target: to.raw().to_owned(),
-                });
-            }
-            used.insert(i);
-        }
-    }
-
-    // Raised, and then everything below runs as it always did. Returning here
-    // was the obvious move and the wrong one: the loop's decision is discarded
-    // anyway — `resolve` throws `r` away when it returns `Err` — while
-    // returning early strands every *other* intent of this kind unmatched, and
-    // the sweep at the end then calls a perfectly good annotation a likely
-    // typo. The contenders are already marked used, which is what the sweep
-    // has to be told; the bystanders match their way to the same place.
-    for (i, intent) in intents.iter().enumerate() {
-        if let Intent::RenameRole { from, to } = intent
-            && disappeared.contains(from)
-            && appeared.contains(to)
-        {
-            disappeared.remove(from);
-            appeared.remove(to);
-            let uid = known[from].clone();
-            r.ids.roles.insert(uid.clone(), to.clone());
-            r.renamed_roles.push((uid, from.clone(), to.clone()));
-            used.insert(i);
-        }
-    }
-
-    for (i, intent) in intents.iter().enumerate() {
-        if let Intent::DropRole { role, reason } = intent
-            && disappeared.remove(role)
-        {
-            let uid = known[role].clone();
-            r.ids.roles.remove(&uid);
-            r.ids.tombstones.insert(
-                uid.clone(),
-                Tombstone {
-                    require: None,
-                    was: role.raw().to_owned(),
-                    dropped_at: ctx.today.clone(),
-                    reason: reason.to_string(),
-                    operator: ctx.operator.clone(),
-                },
-            );
-            r.dropped_roles.push((uid, role.clone()));
-            used.insert(i);
-        }
-    }
-
-    // The conflict already accounts for these sources. Offering the losing
-    // source again would make ambiguity candidates depend on intent order.
-    disappeared.retain(|role| !conflicting.sources.contains(role.raw()));
-    let candidates: Vec<_> = appeared
-        .iter()
-        .filter(|role| !conflicting.targets.contains(role.raw()))
-        .cloned()
-        .collect();
-    if !candidates.is_empty() && !disappeared.is_empty() {
-        blockers.push(Blocker::AmbiguousRoles {
-            disappeared: disappeared.into_iter().collect(),
-            appeared: candidates,
-        });
-        return;
-    }
-
-    for role in disappeared {
-        blockers.push(Blocker::DropRoleNeedsReason { role });
-    }
-
-    for name in appeared {
-        let uid = fresh_uid(&r.ids, UidKind::Role);
-        r.ids.roles.insert(uid.clone(), name.clone());
-        r.created_roles.push((uid, name));
+        let uid = fresh_uid(&r.ids, K::UID);
+        K::names(&mut r.ids).insert(uid.clone(), name.clone());
+        K::created(r).push((uid, name));
     }
 }
 
