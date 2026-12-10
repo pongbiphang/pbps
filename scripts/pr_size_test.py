@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tests for scripts/pr-size.py. Run: python3 scripts/pr_size_test.py"""
 
+import contextlib
 import importlib.util
 import os
 import subprocess
@@ -29,6 +30,38 @@ mod tests {
     }
 }
 """
+
+
+ENV = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",
+           GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+
+
+@contextlib.contextmanager
+def repository(*commits):
+    """A repository with one commit per mapping of path to text (None
+    deletes), the working directory inside it while the block runs."""
+    with tempfile.TemporaryDirectory() as repo:
+        def run(*args):
+            subprocess.run(args, cwd=repo, check=True, env=ENV,
+                           capture_output=True)
+
+        run("git", "init", "-q", "-b", "master")
+        for number, files in enumerate(commits):
+            for path, text in files.items():
+                if text is None:
+                    Path(repo, path).unlink()
+                else:
+                    Path(repo, path).parent.mkdir(parents=True, exist_ok=True)
+                    Path(repo, path).write_text(text)
+            run("git", "add", "-A")
+            run("git", "commit", "-q", "-m", f"c{number}")
+            run("git", "tag", f"c{number}")
+        cwd = os.getcwd()
+        os.chdir(repo)
+        try:
+            yield
+        finally:
+            os.chdir(cwd)
 
 
 class Category(unittest.TestCase):
@@ -72,6 +105,27 @@ class TestLines(unittest.TestCase):
         text = "#[cfg(test)]\nuse std::fmt;\n\npub fn real() {}\n"
         self.assertNotIn(4, ps.test_lines(text))
 
+    def test_a_comment_between_cfg_test_and_the_module_stays_in_the_region(self):
+        text = (
+            "#[cfg(test)]\n"
+            "// Why the lint is allowed here.\n"
+            "#[allow(clippy::wildcard_enum_match_arm)]\n"
+            "mod tests {\n"
+            "    fn a() {}\n"
+            "}\n"
+            "\n"
+            "pub fn after() {}\n"
+        )
+        self.assertEqual(ps.test_lines(text), set(range(1, 7)))
+
+    def test_a_comment_before_an_item_that_is_not_a_module_opens_no_region(self):
+        text = "#[cfg(test)]\n// A helper.\nuse std::fmt;\n\npub fn real() {}\n"
+        self.assertEqual(ps.test_lines(text), set())
+
+    def test_a_cfg_test_module_declaration_counts_as_tests(self):
+        text = "pub fn real() {}\n#[cfg(test)]\n// Kept apart.\nmod tests;\n"
+        self.assertEqual(ps.test_lines(text), {2, 3, 4})
+
     def test_a_module_spelled_inside_a_raw_string_opens_no_region(self):
         text = (
             'const FIXTURE: &str = r#"\n'
@@ -102,7 +156,125 @@ class TestLines(unittest.TestCase):
         self.assertEqual(ps.test_lines(text), set(range(9, 18)))
 
 
+class MountedInTests(unittest.TestCase):
+    def verdicts(self, files, *paths):
+        with repository(files):
+            tree = ps.Tree("HEAD")
+            return {path: ps.mounted_in_tests(tree, path) for path in paths}
+
+    def test_a_file_mounted_under_cfg_test_counts_as_tests(self):
+        verdicts = self.verdicts(
+            {
+                "src/lib.rs": "pub mod real;\n#[cfg(test)]\nmod helper;\n",
+                "src/real.rs": "pub fn r() {}\n",
+                "src/helper.rs": "mod inner;\n",
+                "src/helper/inner.rs": "fn i() {}\n",
+            },
+            "src/helper.rs", "src/helper/inner.rs",
+        )
+        self.assertEqual(verdicts, dict.fromkeys(verdicts, True))
+
+    def test_a_file_mounted_under_cfg_test_through_path_counts_as_tests(self):
+        verdicts = self.verdicts(
+            {
+                "src/order/mod.rs": (
+                    "#[cfg(test)]\n"
+                    "// Shared with the bench.\n"
+                    '#[path = "../support/fake.rs"]\n'
+                    "mod fake;\n"
+                ),
+                "src/support/fake.rs": "pub mod deep;\n",
+                "src/support/fake/deep.rs": "fn d() {}\n",
+            },
+            "src/support/fake.rs", "src/support/fake/deep.rs",
+        )
+        self.assertEqual(verdicts, dict.fromkeys(verdicts, True))
+
+    def test_a_mod_rs_mounted_under_cfg_test_and_its_children_count_as_tests(self):
+        verdicts = self.verdicts(
+            {
+                "src/engine.rs": "#[cfg(test)]\nmod kit;\n",
+                "src/kit/mod.rs": "mod more;\n",
+                "src/engine/kit/mod.rs": "mod more;\n",
+                "src/engine/kit/more.rs": "fn m() {}\n",
+            },
+            "src/engine/kit/mod.rs", "src/engine/kit/more.rs", "src/kit/mod.rs",
+        )
+        # src/kit/mod.rs is not where src/engine.rs looks for `kit`.
+        self.assertEqual(
+            verdicts,
+            {"src/engine/kit/mod.rs": True, "src/engine/kit/more.rs": True,
+             "src/kit/mod.rs": False},
+        )
+
+    def test_a_plain_or_cfg_not_test_mount_stays_production(self):
+        verdicts = self.verdicts(
+            {
+                "src/lib.rs": (
+                    "mod plain;\n"
+                    "#[cfg(not(test))]\n"
+                    "mod real;\n"
+                    '#[path = "other.rs"]\n'
+                    "mod pathed;\n"
+                ),
+                "src/plain.rs": "mod child;\n",
+                "src/plain/child.rs": "fn c() {}\n",
+                "src/real.rs": "fn r() {}\n",
+                "src/other.rs": "fn o() {}\n",
+            },
+            "src/plain.rs", "src/plain/child.rs", "src/real.rs", "src/other.rs",
+        )
+        self.assertEqual(verdicts, dict.fromkeys(verdicts, False))
+
+    def test_a_file_also_mounted_outside_tests_stays_production(self):
+        verdicts = self.verdicts(
+            {
+                "src/lib.rs": "#[cfg(test)]\nmod shared;\n",
+                "src/main.rs": "mod shared;\n",
+                "src/shared.rs": "fn s() {}\n",
+                "src/lone.rs": "fn l() {}\n",
+            },
+            "src/shared.rs", "src/lone.rs", "src/lib.rs",
+        )
+        # Mounted by no file at all, a crate root or a stray file is
+        # production too.
+        self.assertEqual(verdicts, dict.fromkeys(verdicts, False))
+
+    def test_a_file_mounted_by_a_test_file_counts_as_tests(self):
+        verdicts = self.verdicts(
+            {
+                "src/order_tests.rs": "mod cases;\n",
+                "src/order_tests/cases.rs": "fn c() {}\n",
+            },
+            "src/order_tests/cases.rs",
+        )
+        self.assertEqual(verdicts, {"src/order_tests/cases.rs": True})
+
+
 class Measure(unittest.TestCase):
+    def test_a_file_is_judged_by_its_parents_at_the_side_that_has_it(self):
+        base = {
+            "src/lib.rs": "#[cfg(test)]\nmod gone;\n#[cfg(test)]\nmod flip;\n",
+            "src/gone.rs": "pub fn g() {}\n",
+            "src/flip.rs": "pub fn f() {}\n",
+        }
+        head = {
+            # No line in common with the base's lib.rs, so each side's lines
+            # are all changed.
+            "src/lib.rs": "#[cfg(all(test, unix))]\nmod added;\npub mod flip;\n",
+            "src/gone.rs": None,
+            "src/flip.rs": "pub fn f2() {}\n",
+            "src/added.rs": "pub fn a() {}\n",
+        }
+        with repository(base, head):
+            totals = ps.measure("c0")
+        # Tests: lib.rs's four deleted lines and first two added ones, gone.rs
+        # (judged at the base, where it is mounted under cfg(test)) and
+        # added.rs. Production: `pub mod flip;` and both sides of flip.rs,
+        # which the head mounts plainly.
+        self.assertEqual(totals, {"production": 3, "tests": 8, "docs": 0})
+
+
     def test_a_branch_splits_into_production_tests_and_docs(self):
         with tempfile.TemporaryDirectory() as repo:
             env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",

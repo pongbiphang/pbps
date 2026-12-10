@@ -17,9 +17,18 @@ Test regions inside a Rust source file are top-level `#[cfg(test)]` modules
 as rustfmt lays them out: the attribute and `mod name {` at column 0, closed
 by a `}` at column 0. Lines inside string literals (raw ones included) and
 block comments never open a region, so a test fixture that spells out a
-module does not turn the code after it into tests.
+module does not turn the code after it into tests. Attribute and comment lines
+between `#[cfg(test)]` and the module belong to the region; before any other
+item they stay production, as the item does.
+
+A whole `.rs` file is tests when the compiler builds it only in tests (#3429):
+every file that mounts it with `mod name;` (by Rust's module path rules or
+through `#[path]`) does so under `#[cfg(test)]`, or is itself tests. A deleted
+file is judged by its parents at the base, any other by its parents at the
+head.
 """
 
+import posixpath
 import re
 import subprocess
 import sys
@@ -35,6 +44,8 @@ TEST_PATH = re.compile(
 )
 CFG_TEST = re.compile(r"#\[cfg\((all\()?test\b")
 MOD_OPEN = re.compile(r"(pub(\([^)]*\))? )?mod \w+ \{$")
+MOD_DECL = re.compile(r"(pub(\([^)]*\))? )?mod (\w+);$")
+PATH_ATTR = re.compile(r'#\[path = "([^"]+)"\]$')
 
 
 def category(path):
@@ -111,11 +122,15 @@ def code_starts(text):
     return starts
 
 
-def test_lines(text):
-    """The 1-based numbers of the lines inside top-level test modules."""
+def test_lines(text, starts=None):
+    """The 1-based numbers of the lines inside top-level test modules, and of
+    the top-level `mod name;` declarations under `#[cfg(test)]`. `starts` is
+    `code_starts(text)`, when the caller has it already."""
     lines = text.split("\n")
-    starts = code_starts(text)
-    inside, pending, found = False, False, set()
+    starts = code_starts(text) if starts is None else starts
+    # `pending` holds the `#[cfg(test)]` line and the attribute and comment
+    # lines after it: they join the region only once a module follows.
+    inside, pending, found = False, [], set()
     for number, (line, code) in enumerate(zip(lines, starts), 1):
         if inside:
             found.add(number)
@@ -123,20 +138,122 @@ def test_lines(text):
                 inside = False
             continue
         if not code:
-            pending = False
-            continue
-        if CFG_TEST.match(line):
-            pending = True
-            found.add(number)
-        elif pending and line.startswith("#["):
-            found.add(number)
-        elif pending and MOD_OPEN.match(line):
-            inside = True
-            found.add(number)
-            pending = False
+            pending = []
+        elif CFG_TEST.match(line):
+            pending.append(number)
+        elif pending and line.startswith(("#[", "//")):
+            pending.append(number)
+        elif pending and (MOD_OPEN.match(line) or MOD_DECL.match(line)):
+            found.update(pending, [number])
+            inside = bool(MOD_OPEN.match(line))
+            pending = []
         else:
-            pending = False
+            pending = []
     return found
+
+
+def mounts(parent, text, starts, tests):
+    """Yield (path, in_tests) for each top-level `mod name;` of the file
+    `parent`: the file it mounts and whether it sits under `#[cfg(test)]`.
+    A file without `#[path]` yields both places the module may live.
+    `starts` and `tests` are `code_starts(text)` and `test_lines(text)`."""
+    here = posixpath.dirname(parent)
+    stem = posixpath.basename(parent)[: -len(".rs")]
+    # lib.rs, main.rs and mod.rs own their directory; foo.rs owns foo/.
+    own = here if stem in ("lib", "main", "mod") else posixpath.join(here, stem)
+    attr = None
+    lines = text.split("\n")
+    for number, (line, code) in enumerate(zip(lines, starts), 1):
+        decl = MOD_DECL.match(line) if code else None
+        if decl:
+            name = decl.group(3)
+            if attr:
+                # `#[path]` outside an inline module is relative to the
+                # mounting file's directory, whatever kind of file that is.
+                paths = [posixpath.normpath(posixpath.join(here, attr))]
+            else:
+                paths = [f"{own}/{name}.rs", f"{own}/{name}/mod.rs"]
+            for path in paths:
+                yield path, number in tests
+        path_attr = PATH_ATTR.match(line) if code else None
+        if path_attr:
+            attr = path_attr.group(1)
+        elif not (code and line.startswith(("#[", "//"))):
+            attr = None
+
+
+class Tree:
+    """The files of one revision, each read and parsed at most once."""
+
+    def __init__(self, rev):
+        self.rev = rev
+        self.files = set(git("ls-tree", "-r", "--name-only", rev).split("\n"))
+        self.parsed = {}
+        self.mounted = {}
+        self.verdicts = {}
+        self.pathed = None
+
+    def parse(self, path):
+        """(text, code_starts, test_lines) of `path`. Scanning is the costly
+        step, and a changed file is often a parent too."""
+        if path not in self.parsed:
+            text = git("show", f"{self.rev}:{path}")
+            starts = code_starts(text)
+            self.parsed[path] = (text, starts, test_lines(text, starts))
+        return self.parsed[path]
+
+    def mounts_of(self, parent):
+        if parent not in self.mounted:
+            self.mounted[parent] = list(mounts(parent, *self.parse(parent)))
+        return self.mounted[parent]
+
+    def path_parents(self, path):
+        """The files whose `#[path]` attribute names `path`. They come from
+        the attribute lines alone, so a large file with many `#[path]`
+        modules is parsed only when one of them names the file judged."""
+        if self.pathed is None:
+            found = subprocess.run(
+                ["git", "grep", "-F", "#[path = ", self.rev, "--", "*.rs"],
+                capture_output=True, text=True,
+            )
+            if found.returncode not in (0, 1):
+                raise subprocess.CalledProcessError(found.returncode, found.args)
+            self.pathed = {}
+            for line in found.stdout.split("\n"):
+                parent, _, attr = line[len(self.rev) + 1:].partition(":")
+                value = re.search(r'#\[path = "([^"]+)"\]', attr)
+                if value:
+                    target = posixpath.normpath(
+                        posixpath.join(posixpath.dirname(parent), value.group(1))
+                    )
+                    self.pathed.setdefault(target, set()).add(parent)
+        return self.pathed.get(path, set())
+
+
+def mounted_in_tests(tree, path):
+    """Whether the compiler builds the file `path` only in tests: some file
+    mounts it, and every file that does mounts it under `#[cfg(test)]` or is
+    itself tests. A file no one mounts (a crate root) is not."""
+    if path not in tree.verdicts:
+        # A module cycle cannot compile; reading one as production ends it.
+        tree.verdicts[path] = False
+        owner = posixpath.dirname(path)
+        if posixpath.basename(path) == "mod.rs":
+            owner = posixpath.dirname(owner)
+        candidates = {f"{owner}.rs"} | {
+            f"{owner}/{root}" for root in ("lib.rs", "main.rs", "mod.rs")
+        }
+        candidates = (candidates | tree.path_parents(path)) & (tree.files - {path})
+        verdicts = [
+            in_tests
+            or category(parent) == "tests"
+            or mounted_in_tests(tree, parent)
+            for parent in sorted(candidates)
+            for mounted, in_tests in tree.mounts_of(parent)
+            if mounted == path
+        ]
+        tree.verdicts[path] = bool(verdicts) and all(verdicts)
+    return tree.verdicts[path]
 
 
 def git(*args):
@@ -179,14 +296,20 @@ def changed(base, head):
 def measure(base, head="HEAD"):
     base = git("merge-base", base, head).strip()
     totals = {"production": 0, "tests": 0, "docs": 0}
-    regions = {}
+    trees = {rev: Tree(rev) for rev in (base, head)}
+    whole, regions = {}, {}
     for path, side, number in changed(base, head):
         kind = category(path)
+        if kind == "rust" and path not in whole:
+            tree = trees[head] if path in trees[head].files else trees[base]
+            whole[path] = mounted_in_tests(tree, path)
+        if kind == "rust" and whole[path]:
+            kind = "tests"
         if kind == "rust":
             key = (path, side)
             if key not in regions:
                 rev = base if side == "-" else head
-                regions[key] = test_lines(git("show", f"{rev}:{path}"))
+                regions[key] = trees[rev].parse(path)[2]
             kind = "tests" if number in regions[key] else "production"
         totals[kind] += 1
     return totals
