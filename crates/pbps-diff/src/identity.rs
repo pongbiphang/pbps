@@ -40,6 +40,9 @@ use pbps_model::{
 pub mod removals;
 pub mod type_refs;
 
+#[cfg(test)]
+mod rename_kinds_tests;
+
 /// A situation that cannot be decided automatically and needs a human.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Blocker {
