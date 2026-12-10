@@ -254,6 +254,11 @@ def table(round_):
     ]
     for row, (finding, value, where, answers) in enumerate(rows, 1):
         said = [answers["impact"]] + [q.replace("_", " ") for q in ADJUST if answers.get(q)]
+        if answers.get("rare_input"):
+            # The record is what a reader checks the deduction against: show the
+            # input of the answers that stand, as a cell (it is free text).
+            at = said.index("rare input")
+            said[at] += f" ({cell(answers['rare_input_named'])})"
         if answers is not finding:
             said.append("the reviewer's")
         field, missing, formed = EVIDENCE[where]

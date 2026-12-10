@@ -2749,6 +2749,10 @@ answered on its own terms and both may be yes (a finding then loses 3).
 reviewer's finding). `scripts/review_round.py` refuses a yes without it. A
 name is a fact that can be shown wrong, as every other answer is; a bare yes
 would be the number the agent gains from lowering, which DEC-3297.1 rejected.
+The record the script prints shows the name beside the label, "rare input
+(the input)", taken from the answers that stand (the higher score's) and
+escaped as a table cell, because the posted record is what a reader checks the
+deduction against (#3451, review 1).
 
 *Never for silent loss with no way back.* A yes is refused for impact A with
 no remedy: data lost or changed with no error and no way to recover it is

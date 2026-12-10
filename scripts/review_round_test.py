@@ -2,6 +2,7 @@
 """Tests for scripts/review_round.py. Run: python3 scripts/review_round_test.py"""
 
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -186,9 +187,77 @@ class RareInput(unittest.TestCase):
 
     def test_the_printed_row_says_rare_input_and_the_old_row_is_unchanged(self):
         made = finding("B", priority="P2", introduced=True, rare_input=True, rare_input_named="x")
-        self.assertIn("| B, rare input, introduced | 6 |", rr.table(round_(made)))
+        self.assertIn("| B, rare input (x), introduced | 6 |", rr.table(round_(made)))
         old = finding("B", introduced=True)
         self.assertIn("| B, introduced | 8 |", rr.table(round_(old)))
+
+
+def cells(row):
+    """The cells of a Markdown table row: split on a pipe no backslash escapes."""
+    return [c.strip() for c in re.split(r"(?<!\\)\|", row.strip())[1:-1]]
+
+
+def row_of(round_made):
+    """The one finding row of the printed table."""
+    return rr.table(round_made).splitlines()[4]
+
+
+class NamedInput(unittest.TestCase):
+    """The posted record shows the input the rare-input answer names (#3451 review 1)."""
+
+    def test_the_row_shows_the_input_of_the_answers_that_stand(self):
+        made = finding("B", introduced=True, rare_input=True, rare_input_named="a view the trigger writes")
+        self.assertEqual(cells(row_of(round_(made)))[3], "B, rare input (a view the trigger writes), introduced")
+
+    def test_a_pipe_and_a_line_break_in_the_name_stay_one_cell(self):
+        made = finding("B", rare_input=True, rare_input_named="a | b\nand\r\n  c|")
+        row = row_of(round_(made))
+        self.assertEqual(len(cells(row)), 6, row)
+        self.assertEqual(cells(row)[3], "B, rare input (a \\| b and c\\|)")
+        self.assertEqual(len(rr.table(round_(made)).splitlines()), 5)
+
+    def test_a_no_prints_no_input_and_no_label(self):
+        for made in (
+            finding("B", introduced=True),
+            finding("B", rare_input=False, rare_input_named="never shown"),
+        ):
+            row = row_of(round_(made))
+            self.assertNotIn("rare", row)
+            self.assertNotIn("never shown", row)
+            self.assertNotIn("(", cells(row)[3])
+
+    def test_the_reviewers_input_is_shown_when_the_reviewers_answers_stand(self):
+        # The reviewer's A (9 - 2) beats the author's C (5 + 1): the reviewer's answers stand.
+        higher = finding(
+            "C",
+            introduced=True,
+            rare_input=True,
+            rare_input_named="the author's input",
+            reviewer=answers("A", rare_input=True, rare_input_named="the reviewer's input"),
+        )
+        self.assertIs(rr.score(higher)[1], higher["reviewer"])
+        row = row_of(round_(higher))
+        self.assertEqual(cells(row)[3], "A, rare input (the reviewer's input), the reviewer's")
+        self.assertNotIn("the author's input", row)
+
+    def test_the_authors_input_is_shown_when_a_disagreement_lets_it_stand(self):
+        argued = finding(
+            "E",
+            rare_input=True,
+            rare_input_named="the author's input",
+            reviewer=answers("E", rare_input=True, rare_input_named="the reviewer's input", introduced=True),
+            disagreement="it was not introduced",
+        )
+        self.assertIs(rr.score(argued)[1], argued)
+        row = row_of(round_(argued))
+        self.assertIn("rare input (the author's input)", row)
+        self.assertNotIn("the reviewer's input", row)
+        self.assertIn("Against the reviewer's answers: it was not introduced", row)
+
+    def test_nothing_else_the_row_prints_from_the_answers_is_free_text(self):
+        # The impact is one of the table's names and the labels come from its questions.
+        made = finding("B", unreachable=True, second_condition=True, introduced=True, no_remedy=True)
+        self.assertEqual(cells(row_of(round_(made)))[3], "B, unreachable, second condition, introduced, no remedy")
 
 
 class Reviewer(unittest.TestCase):
@@ -369,7 +438,7 @@ class CommandLine(unittest.TestCase):
         named = finding("B", introduced=True, second_condition=True, rare_input=True, rare_input_named="x")
         ran = self.run_on(record(round_(named, reviewed=HEAD)))
         self.assertEqual(ran.returncode, 0, ran.stderr)
-        self.assertIn("| B, second condition, rare input, introduced | 5 | Deferred: #1. |", ran.stdout)
+        self.assertIn("| B, second condition, rare input (x), introduced | 5 | Deferred: #1. |", ran.stdout)
         bare = finding("B", rare_input=True)
         ran = self.run_on(record(round_(bare)))
         self.assertEqual(ran.returncode, 2)
