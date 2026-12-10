@@ -731,6 +731,88 @@ fn recorded_rebuild_plans_without_changing_the_source_tree() {
     assert_eq!(crate::idtree::snapshot(&d.dir), pending);
 }
 
+/// Under a rebuild lineage `baseline` and `snapshot` read the newest entry to
+/// learn which side of the rebuild the database holds. So `baseline` is not the
+/// way out of an entry this build cannot read there, and the refusal must not
+/// send the user back to it (DEC-3406.1). The entry is not read as absent, and
+/// nothing is recorded.
+#[test]
+#[ignore = "needs live pg"]
+fn a_baseline_under_a_rebuild_lineage_says_why_an_older_newest_entry_stops_it() {
+    let own = OwnDatabase::new(&server(), "rebuild3406");
+    let connection = own.connection();
+    on_server(
+        connection,
+        "CREATE SCHEMA app; CREATE TABLE app.p(k integer, bucket integer) PARTITION BY RANGE(k); CREATE TABLE app.p1 PARTITION OF app.p FOR VALUES FROM(0) TO(10)",
+    );
+    let source = "table: app.p\ncolumns:\n  k: {type: integer}\n  bucket: {type: integer}\npartition_by: [k]\npartitions:\n  p1: {from: [0], to: [10]}\n";
+    let d = Demo::new("rebuild3406-older-entry");
+    succeeds(d.run(&["pull", "--db", connection]));
+    let path = d.dir.join("schema/app.p.yml");
+    std::fs::write(&path, source).unwrap();
+    d.commit();
+    succeeds(d.run(&["baseline", "--db", connection, "--reason", "adopt"]));
+    std::fs::write(
+        &path,
+        source.replace("partition_by: [k]", "partition_by: [bucket]"),
+    )
+    .unwrap();
+    succeeds(d.run(&[
+        "rebuild-table",
+        "app.p",
+        "--max-rows",
+        "20",
+        "--reason",
+        "maintenance window",
+    ]));
+    assert!(!crate::idtree::model(&d.dir).rebuilds.is_empty());
+    let approved = crate::idtree::snapshot(&d.dir);
+
+    let older = pbps_model::state::CURRENT_VERSION - 1;
+    on_server(
+        connection,
+        &format!(
+            "UPDATE public.__pbps_state \
+             SET state_json = jsonb_set(state_json::jsonb, '{{version}}', '{older}')::text \
+             WHERE id = (SELECT max(id) FROM public.__pbps_state)"
+        ),
+    );
+    let entries = || scalar(connection, "SELECT count(*) FROM public.__pbps_state");
+    let recorded = entries();
+    for refused in [
+        d.run(&["baseline", "--db", connection, "--reason", "re-record"]),
+        d.run(&["snapshot", "--db", connection, "--force"]),
+    ] {
+        let said = stderr(&refused);
+        assert!(
+            code(&refused) != 0
+                && said.contains(&format!("this is a version {older} state"))
+                && said.contains(
+                    "Neither `pbps baseline` nor `pbps snapshot` can record over that entry"
+                )
+                && said.contains("the identity files hold a table rebuild")
+                && said.contains("Bootstrap a new environment instead."),
+            "{}{said}",
+            stdout(&refused)
+        );
+        assert_eq!(entries(), recorded);
+        assert_eq!(crate::idtree::snapshot(&d.dir), approved);
+    }
+
+    // A project that holds no rebuild reads no entry first: beside the same
+    // row, `baseline` is the remedy the row names.
+    let plain = Demo::new("rebuild3406-no-lineage");
+    succeeds(plain.run(&["pull", "--db", connection]));
+    plain.commit();
+    assert!(crate::idtree::model(&plain.dir).rebuilds.is_empty());
+    succeeds(plain.run(&["baseline", "--db", connection, "--reason", "re-record"]));
+    assert_eq!(entries(), recorded + 1);
+    assert_eq!(
+        latest_snapshot(connection).version,
+        pbps_model::state::CURRENT_VERSION
+    );
+}
+
 #[test]
 fn identity_intents_after_an_approval_are_ordinary_and_a_withdrawal_restores_the_file() {
     let d = Demo::new("rebuild2298-intents");

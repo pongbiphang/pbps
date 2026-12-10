@@ -2815,12 +2815,24 @@ This entry records that rule and its first part, the state reader. The other par
   state file at any other number is `Unreadable::UnsupportedVersion`, with the
   sentence a row below 6 already had: it names both numbers, says an older or a newer
   pbps recorded it, and gives the remedy (`pbps baseline --reason ...` for an older
-  one, which reads no ledger entry first). Every reader asks it before anything else
+  one). Every reader asks it before anything else
   about the row: `read_json` before the build check and the strict parse, and the
   timeline's projected path through `check_readable_version`. So `plan`, `apply`,
   `status`, `verify`, `revert`, `state list`, `show`, `diff` and `export` name such a
   row unreadable by its number, and none reads it as "no ledger" or "no state". `state
   list` still carries the row with its own columns (DECISIONS 218).
+- **Where the remedy is closed.** `baseline` reads no ledger entry before it records,
+  with one exception: while the identity files hold a table rebuild (`rebuild-table`,
+  DEC-2298.12), `baseline` and `snapshot` read the newest entry to learn which side of
+  the rebuild the database holds (`engine::installation_ids`). The approval stays in
+  the files after it is applied, so this is every project that has ever approved one.
+  There the unreadable entry stops the record, and the refusal says so after the
+  entry's own words: neither command can record over that entry in this project, and
+  the way out is a new environment. That is what a project with a rebuild lineage and
+  no recorded state is already told. The entry is not read as absent, and no part of
+  it is read to answer the question: either would be the legacy reader this entry
+  removes. Without that sentence the refusal named `baseline` as the remedy of the
+  refusal `baseline` had just printed.
 - **The recorder.** `StateSnapshot::check_recordable` asks the same number before a
   row is written, with the data-work rule, and both recorders call it
   (`ledger::flow::record` and the SQLite `record`). The `version < 34` clause that

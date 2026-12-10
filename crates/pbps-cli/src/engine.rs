@@ -2748,15 +2748,82 @@ mod removal_note_tests {
 }
 
 /// Snapshot and baseline retain a source UID until its approved copy commits.
+///
+/// Which side of a rebuild the database holds is read from the newest entry, so
+/// under a rebuild lineage an entry this build cannot read stops the record. It
+/// is never read as absent, and absent is refused as well
+/// (`pbps_diff::rebuild::installation`).
 pub async fn installation_ids(conn: &mut Conn, ids: &IdsFile) -> anyhow::Result<IdsFile> {
     if ids.rebuilds.is_empty() {
         return Ok(ids.clone());
     }
-    let previous = latest(conn).await?;
+    let previous = latest(conn).await.map_err(unreadable_under_a_lineage)?;
     Ok(pbps_diff::rebuild::installation(
         ids,
         previous.as_ref().map(|e| &e.snapshot),
     )?)
+}
+
+/// The refusal of [`installation_ids`] for a newest entry that cannot be read.
+///
+/// An older entry's own refusal names `pbps baseline` as its remedy
+/// (DEC-3406.1), and this is the one place where `baseline` is what was just
+/// refused: left as it was, the message sent the user back to the command that
+/// printed it. The entry's words stay, since they name the entry and why it is
+/// unreadable; what follows says that the remedy is closed here and which one
+/// is open. Every other failure of the read is passed on as it is.
+fn unreadable_under_a_lineage(error: LedgerError) -> anyhow::Error {
+    let LedgerError::BadEntry { .. } = &error else {
+        return error.into();
+    };
+    anyhow::anyhow!(
+        "{error}\n\
+         Neither `pbps baseline` nor `pbps snapshot` can record over that entry in this \
+         project: the identity files hold a table rebuild, and which side of it this database \
+         holds is read from the newest entry. Bootstrap a new environment instead."
+    )
+}
+
+#[cfg(test)]
+mod lineage_read_tests {
+    use super::*;
+
+    #[test]
+    fn an_unreadable_newest_entry_under_a_lineage_does_not_send_the_user_back_to_baseline() {
+        let entry = LedgerError::BadEntry {
+            id: 7,
+            message: "this is a version 51 state; re-record it with `pbps baseline`".into(),
+        };
+        let cause = entry.to_string();
+        let said = unreadable_under_a_lineage(entry).to_string();
+        // The entry is still named, by its own words and first.
+        let after = said.strip_prefix(&cause).expect(&said);
+        assert!(
+            after
+                .contains("Neither `pbps baseline` nor `pbps snapshot` can record over that entry")
+                && after.contains("the identity files hold a table rebuild")
+                && after.ends_with("Bootstrap a new environment instead."),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn every_other_failure_of_the_read_keeps_its_own_words_and_its_type() {
+        for error in [
+            LedgerError::NotInitialized,
+            LedgerError::Db(DbError::Refused("ledger query denied".into())),
+            LedgerError::Locked(pbps_db::LockInfo {
+                locked_by: "another operator".into(),
+                locked_at: "2026-10-13T00:00:00Z".into(),
+                session_lookup: None,
+            }),
+        ] {
+            let cause = error.to_string();
+            let passed = unreadable_under_a_lineage(error);
+            assert_eq!(passed.to_string(), cause);
+            assert!(passed.downcast_ref::<LedgerError>().is_some(), "{cause}");
+        }
+    }
 }
 
 pub type RebuildVerification = pbps_pg::rebuild::Verification;
