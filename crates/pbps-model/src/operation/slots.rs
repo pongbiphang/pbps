@@ -780,8 +780,21 @@ pub fn baseline_names(
 ) -> Result<Vec<Named>, OwnerError> {
     let table =
         |name: &TableName| door(owners.table(name, Spelling::Base).map(Recorded))?.reference();
+    // No `..`: a new kind must say here whether it holds a name (#2878).
+    let crate::Schema {
+        types,
+        search,
+        tables,
+        modules,
+        roles,
+        extensions,
+        // Not asked here today.
+        sequences: _,
+        // A type's comment is no object of its own.
+        type_descriptions: _,
+    } = before.schema;
     let mut out = Vec::new();
-    for name in before.schema.types.keys() {
+    for name in types.keys() {
         if let Some(uid) = door(owners.managed_type(name, Spelling::Base))?.reference()? {
             out.push(Named {
                 address: type_address(name),
@@ -789,7 +802,7 @@ pub fn baseline_names(
             });
         }
     }
-    for name in before.schema.search.keys() {
+    for name in search.keys() {
         if let Some(uid) = before.ids.search_uid(name) {
             out.push(Named {
                 address: search_address(name),
@@ -797,7 +810,7 @@ pub fn baseline_names(
             });
         }
     }
-    for (name, t) in &before.schema.tables {
+    for (name, t) in tables {
         let Some(owner) = table(name)? else {
             continue;
         };
@@ -819,7 +832,7 @@ pub fn baseline_names(
             }
         }
     }
-    for (id, module) in &before.schema.modules {
+    for (id, module) in modules {
         if let Some(address) = module_address(table, id, module.kind)? {
             out.push(Named {
                 address,
@@ -827,7 +840,7 @@ pub fn baseline_names(
             });
         }
     }
-    for role in before.schema.roles.keys() {
+    for role in roles.keys() {
         if let Some(uid) = door(owners.role(role, Spelling::Base))?.reference()? {
             out.push(Named {
                 address: role_address(role),
@@ -835,7 +848,7 @@ pub fn baseline_names(
             });
         }
     }
-    for name in before.schema.extensions.keys() {
+    for name in extensions.keys() {
         if let Some(uid) = before.ids.extension_uid(name) {
             out.push(Named {
                 address: extension_address(name),

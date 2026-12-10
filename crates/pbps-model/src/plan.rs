@@ -917,7 +917,19 @@ pub fn state_checksum(schema: &Schema, ids: &IdsFile) -> String {
     // taken over, and the caller's schema — the recorded snapshot, or the one
     // just read from the catalog — keeps the order it came in with.
     let mut canonical = schema.clone();
-    for table in canonical.tables.values_mut() {
+    // No `..`: a new kind must say here how it is hashed (#2878).
+    let Schema {
+        tables,
+        search,
+        sequences,
+        // Hashed as held, with the schema serialized below.
+        types: _,
+        type_descriptions: _,
+        extensions: _,
+        modules: _,
+        roles: _,
+    } = &mut canonical;
+    for table in tables.values_mut() {
         table.columns.sort_unstable_keys();
     }
     // Only the text search objects an identity names are the project's (DEC-2728.2): a
@@ -926,11 +938,11 @@ pub fn state_checksum(schema: &Schema, ids: &IdsFile) -> String {
     // so a state that recorded no search identity (every one made before they were
     // managed) hashes as it did when they were all left out (DEC-2728.1).
     let managed: std::collections::BTreeSet<_> = ids.search.values().collect();
-    canonical.search.retain(|name, _| managed.contains(name));
+    search.retain(|name, _| managed.contains(name));
     // Standalone sequences (DEC-2721.1): until they take identities, one the database holds
     // that the recorded state does not is not drift, and what a sequence holds beyond its
     // declaration (the counter) is in no checksum at all.
-    canonical.sequences.clear();
+    sequences.clear();
     #[derive(serde::Serialize)]
     struct Fingerprint<'a> {
         schema: &'a Schema,

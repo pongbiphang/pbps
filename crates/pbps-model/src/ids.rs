@@ -408,8 +408,22 @@ impl IdsFile {
     /// declaration's deletion, and ledger recording has its own boundary
     /// (DEC-1797.1, DEC-1600.1).
     pub fn check_held_by(&self, schema: &crate::Schema) -> Result<(), IdsError> {
+        // No `..`: a new kind must say here whether it holds an identity (#2878).
+        let crate::Schema {
+            tables,
+            roles,
+            extensions,
+            types,
+            search,
+            // Sequences take identities with the part that creates one (#2721).
+            sequences: _,
+            // Modules carry no identity (ADR-0009 §1).
+            modules: _,
+            // A type's comment is no object of its own.
+            type_descriptions: _,
+        } = schema;
         for (uid, name) in &self.extensions {
-            if !schema.extensions.contains_key(name) {
+            if !extensions.contains_key(name) {
                 return Err(IdsError::NotHeld {
                     uid: uid.clone(),
                     name: name.raw().to_owned(),
@@ -417,7 +431,7 @@ impl IdsFile {
             }
         }
         for (uid, name) in &self.types {
-            if !schema.types.contains_key(name) {
+            if !types.contains_key(name) {
                 return Err(IdsError::NotHeld {
                     uid: uid.clone(),
                     name: name.raw().to_string(),
@@ -425,7 +439,7 @@ impl IdsFile {
             }
         }
         for (uid, name) in &self.search {
-            if !schema.search.contains_key(name) {
+            if !search.contains_key(name) {
                 return Err(IdsError::NotHeld {
                     uid: uid.clone(),
                     name: name.raw().to_string(),
@@ -433,7 +447,7 @@ impl IdsFile {
             }
         }
         for (uid, name) in &self.tables {
-            if !schema.tables.contains_key(name) {
+            if !tables.contains_key(name) {
                 return Err(IdsError::NotHeld {
                     uid: uid.clone(),
                     name: name.raw().to_string(),
@@ -441,8 +455,7 @@ impl IdsFile {
             }
         }
         for (uid, column) in &self.columns {
-            if !schema
-                .tables
+            if !tables
                 .get(&column.table)
                 .is_some_and(|table| table.columns.contains_key(&column.name))
             {
@@ -453,7 +466,7 @@ impl IdsFile {
             }
         }
         for (uid, name) in &self.roles {
-            if !schema.roles.contains_key(name) {
+            if !roles.contains_key(name) {
                 return Err(IdsError::NotHeld {
                     uid: uid.clone(),
                     name: name.raw().to_owned(),
