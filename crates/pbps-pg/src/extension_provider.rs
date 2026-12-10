@@ -2335,10 +2335,7 @@ mod tests {
         let mut admin = pbps_db::Conn::connect(pbps_db::Driver::Postgres, &base)
             .await
             .unwrap();
-        let db = format!(
-            "pbps_ext2447_{tag}_{}",
-            crate::catalog::probe_token().replace('-', "_")
-        );
+        let db = scratch_name(tag, &crate::catalog::probe_token());
         admin
             .execute(&format!("CREATE DATABASE {db} TEMPLATE template0"))
             .await
@@ -2356,6 +2353,91 @@ mod tests {
             .execute(&format!("DROP DATABASE {db} WITH (FORCE)"))
             .await
             .unwrap();
+    }
+
+    /// The name of a test's database: its tag, then a probe token.
+    fn scratch_name(tag: &str, token: &str) -> String {
+        format!("pbps_ext2447_{tag}_{}", token.replace('-', "_"))
+    }
+
+    /// The probe token the database name `db` ends in: the pid, the time and
+    /// the counter.
+    fn run_token(db: &str) -> String {
+        let mut token: Vec<&str> = db.rsplitn(4, '_').take(3).collect();
+        token.reverse();
+        token.join("_")
+    }
+
+    /// The name of a cluster role a test creates beside its database `db`. It
+    /// ends in the database's whole probe token.
+    ///
+    /// A role outlives the database, and the token's last segment is a counter
+    /// that starts at 0 in every process. A name that ended in the counter
+    /// alone was the same in every run, so a run that died before its drop
+    /// made every later one fail on "role already exists" (#3050). The length
+    /// is asserted because PostgreSQL cuts a longer name at 63 bytes without
+    /// an error, and the cut would take the counter first.
+    fn role_name(stem: &str, db: &str) -> String {
+        let name = format!("pbps_{stem}_{}", run_token(db));
+        assert!(name.len() <= 63, "{name}");
+        name
+    }
+
+    /// No role named for `db` is left in the cluster. Every test that creates
+    /// roles ends with this, since dropping the database does not drop them
+    /// (#3050).
+    async fn assert_no_role_is_left(admin: &mut pbps_db::Conn, db: &str) {
+        let suffix = format!("_{}", run_token(db));
+        let left: Vec<String> = admin
+            .query(&format!(
+                "SELECT rolname::text AS name FROM pg_catalog.pg_roles \
+                 WHERE pg_catalog.right(rolname::text, {}) = {}",
+                suffix.len(),
+                crate::emit::literal(&suffix)
+            ))
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| text(row, "name").unwrap())
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    /// Two runs never share a role name: not two databases of one process,
+    /// not the same test of two processes, not one pid at two times. A name
+    /// fits PostgreSQL's 63 bytes with every segment at its longest.
+    #[test]
+    fn a_role_name_differs_between_runs_and_fits_an_identifier() {
+        let first = scratch_name("moveown", &crate::catalog::probe_token());
+        let second = scratch_name("moveown", &crate::catalog::probe_token());
+        assert_ne!(role_name("mov_own", &first), role_name("mov_own", &second));
+        // The counter is the same at the same test of every process.
+        let run = |pid: &str, time: &str| scratch_name("moveown", &format!("{pid}-{time}-fc"));
+        assert_ne!(
+            role_name("mov_own", &run("1a2b", "18f0c3")),
+            role_name("mov_own", &run("1a2c", "18f0c3"))
+        );
+        assert_ne!(
+            role_name("mov_own", &run("1a2b", "18f0c3")),
+            role_name("mov_own", &run("1a2b", "18f0c4"))
+        );
+        let longest = scratch_name(
+            "moveown",
+            &format!("{:x}-{:x}-{:x}", u32::MAX, u64::MAX, u32::MAX),
+        );
+        for stem in ["priv", "drop_stranger", "upd_stranger", "mov_stranger"] {
+            assert!(role_name(stem, &longest).len() <= 63);
+        }
+        // Negative: the roles of one test share the tag, which is the whole
+        // token of its database, whatever the tag of the test holds.
+        let db = scratch_name("move_own", "1a2b-18f0c3-fc");
+        assert_eq!(run_token(&db), "1a2b_18f0c3_fc");
+        for kind in ["own", "member", "loose", "stranger"] {
+            assert_eq!(
+                role_name(&format!("mov_{kind}"), &db),
+                format!("pbps_mov_{kind}_1a2b_18f0c3_fc")
+            );
+        }
     }
 
     #[tokio::test]
@@ -2513,7 +2595,7 @@ mod tests {
         for variable in ["PBPS_TEST_PG_OLD_DB", "PBPS_TEST_PG_DB"] {
             let base = std::env::var(variable).expect("live PostgreSQL fixture setting");
             let (mut admin, db, mut owner) = fresh(variable, "priv").await;
-            let role = format!("pbps_priv_{}", db.rsplit('_').next().unwrap());
+            let role = role_name("priv", &db);
             admin
                 .execute(&format!(
                     "CREATE ROLE {role} LOGIN PASSWORD 'priv' NOSUPERUSER NOCREATEDB; \
@@ -2609,6 +2691,7 @@ mod tests {
                 .unwrap();
             admin.execute(&format!("DROP OWNED BY {role}")).await.ok();
             admin.execute(&format!("DROP ROLE {role}")).await.unwrap();
+            assert_no_role_is_left(&mut admin, &db).await;
         }
     }
 
@@ -2958,9 +3041,8 @@ mod tests {
     async fn the_connected_role_may_drop_what_it_owns_and_nothing_else() {
         for variable in ["PBPS_TEST_PG_OLD_DB", "PBPS_TEST_PG_DB"] {
             let (mut admin, db, mut conn) = fresh(variable, "dropown").await;
-            let tag = db.rsplit('_').next().unwrap().to_owned();
-            let [own, member, loose, stranger] =
-                ["own", "member", "loose", "stranger"].map(|r| format!("pbps_drop_{r}_{tag}"));
+            let [own, member, loose, stranger] = ["own", "member", "loose", "stranger"]
+                .map(|r| role_name(&format!("drop_{r}"), &db));
             admin
                 .execute(&format!(
                     "CREATE ROLE {own} NOLOGIN; CREATE ROLE {member} NOLOGIN; \
@@ -3026,6 +3108,7 @@ mod tests {
                 .execute(&format!("DROP ROLE {own}, {member}, {loose}, {stranger}"))
                 .await
                 .unwrap();
+            assert_no_role_is_left(&mut admin, &db).await;
         }
     }
     /// A pin for `name`, `from` to `to`, built the way the planner does: the
@@ -3278,9 +3361,8 @@ mod tests {
     async fn the_connected_role_may_update_what_it_owns_and_nothing_else() {
         for variable in ["PBPS_TEST_PG_OLD_DB", "PBPS_TEST_PG_DB"] {
             let (mut admin, db, mut conn) = fresh(variable, "updown").await;
-            let tag = db.rsplit('_').next().unwrap().to_owned();
             let [own, member, loose, stranger] =
-                ["own", "member", "loose", "stranger"].map(|r| format!("pbps_upd_{r}_{tag}"));
+                ["own", "member", "loose", "stranger"].map(|r| role_name(&format!("upd_{r}"), &db));
             admin
                 .execute(&format!(
                     "CREATE ROLE {own} NOLOGIN; CREATE ROLE {member} NOLOGIN; \
@@ -3417,6 +3499,7 @@ mod tests {
                 .execute(&format!("DROP ROLE {own}, {member}, {loose}, {stranger}"))
                 .await
                 .unwrap();
+            assert_no_role_is_left(&mut admin, &db).await;
         }
     }
 
@@ -3432,9 +3515,8 @@ mod tests {
     async fn the_connected_role_may_move_what_it_owns_with_every_member_and_nothing_else() {
         for variable in ["PBPS_TEST_PG_OLD_DB", "PBPS_TEST_PG_DB"] {
             let (mut admin, db, mut conn) = fresh(variable, "moveown").await;
-            let tag = db.rsplit('_').next().unwrap().to_owned();
             let [own, member, loose, stranger] =
-                ["own", "member", "loose", "stranger"].map(|r| format!("pbps_mov_{r}_{tag}"));
+                ["own", "member", "loose", "stranger"].map(|r| role_name(&format!("mov_{r}"), &db));
             admin
                 .execute(&format!(
                     "CREATE ROLE {own} NOLOGIN; CREATE ROLE {member} NOLOGIN; \
@@ -3568,7 +3650,18 @@ mod tests {
                     .unwrap()
                     .is_empty()
             );
-            discard(admin, db, conn).await;
+            // The roles own nothing outside the database, so they go once it
+            // is gone. `discard` drops the database alone.
+            drop(conn);
+            admin
+                .execute(&format!("DROP DATABASE {db} WITH (FORCE)"))
+                .await
+                .unwrap();
+            admin
+                .execute(&format!("DROP ROLE {own}, {member}, {loose}, {stranger}"))
+                .await
+                .unwrap();
+            assert_no_role_is_left(&mut admin, &db).await;
         }
     }
 
