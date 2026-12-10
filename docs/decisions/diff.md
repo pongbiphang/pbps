@@ -10280,6 +10280,10 @@ before it.*
 
 *The open item is closed by [DEC-2990.1](#dec-2990-1).*
 
+*Superseded in part by [DEC-3108.1](#dec-3108-1): a declared own exclusion
+equal to its parent's is accepted, and one the plan adds is built after the
+parent's.*
+
 <a id="dec-2961-1"></a>
 
 **DEC-2961.1. An expression key's operator class decides adoption, as a column key's does (#2961).**
@@ -10485,6 +10489,10 @@ the add after it, which of the parent's may take the index.*
 
 *Amended by [DEC-3100.1](#dec-3100-1): a parent's primary key and unique
 constraint over the same columns contest the attached table's keys over them.*
+
+*Superseded in part by [DEC-3108.1](#dec-3108-1): of the "still refused"
+cases, an own index of a created partition, an own exclusion the plan adds and
+a declared own exclusion equal to its parent's are planned.*
 
 <a id="dec-1671-2"></a>
 
@@ -11462,3 +11470,85 @@ fails the schema-path run with the trap's error; the pinned-path run passes
 either way, since that path reaches nothing.
 
 Formats: none.
+
+<a id="dec-3108-1"></a>
+
+**DEC-3108.1. A partition's own index or exclusion that its parent's might take
+is built after the parent's, and may be declared equal to it (#3108, #2992).**
+
+**Context.** DEC-1671.1 kept three refusals where nothing could be moved out of
+the way: an own index of a partition the plan creates, which the creation built
+before a parent's new index; an own exclusion the plan adds, which a parent's
+new exclusion would take; and, at load, any declared own exclusion equal to its
+parent's (DEC-2448.7), because the declaration "cannot say a state the engine
+only reaches by order".
+
+**Measured** (raw statements, `~/t3108/raw.sql` and `~/t3108/raw_x.sql`; the
+index on 16.15 and 18.6, the exclusion on 18.6):
+
+| Order | Result |
+|---|---|
+| The partition's own first, then the parent's | The own becomes the parent's clone (an exclusion `conislocal f`, `coninhcount 1`), and the parent's drop removes it. |
+| The parent's first, then the own | The clone is built under the engine's name (`<leaf>_<keys>_idx`, `<leaf>_<keys>_excl`), and the own stays the partition's (`conislocal t`, `coninhcount 0`, no parent). |
+
+So a plan reaches the state whenever it builds the parent's first, and the
+declaration may say it. The maintainer chose on 2026-12-10 to lift all three in
+one change (option X1).
+
+**The rule.**
+- **Index.** A created partition's own index that one of its parent's declared
+  indexes `may_adopt`s is split out of the `CreateTable` into an `AddIndex` of
+  its own, as its exclusions already are (DEC-2448.3).
+  `before_its_partitions_indexes` already puts the parent's `AddIndex` ahead of
+  it. Only those are split: every other own index stays in the creation, which a
+  plan shows as one step. Where the parent's index stands already, the clone is
+  built with the partition and the own after it, which changes nothing. A
+  resolver's reconstruction of the declared namespace, whose bootstrap now
+  carries such an `AddIndex` too, builds it as a step of its own, as it builds a
+  new table's exclusion; it refused every `AddIndex` that was not a generated
+  part, and so refused every resolved plan over such a declaration (found by
+  `adds1671`, `rehearsal1671` and `resolved_adds1671`).
+- **Exclusion.** The load rule of `validate_partition` and the differ's refusal
+  are removed. A created partition's exclusions are their own `SetExclusion`
+  changes already, and the same pass puts the parent's add ahead of each.
+  `adopts_exclusion`, the engine's exact match, has no caller left and is
+  removed; `adopts` keeps its one caller, the referenced own index below.
+
+**The other paths that meet a declared twin**, measured on 18.6 through `pbps`
+with the twin declared (`~/t3108/m2.sh`), need no change:
+- a parent's new exclusion over a standing twin rebuilds it around the add
+  (DEC-1671.1): drop, the parent's add, add back; the own stays local;
+- an attach of a table holding the twin drops it before the `ATTACH` and adds it
+  after (DEC-1671.1); the engine builds the clone, and the own stays local;
+- a `RebuildPartitionedTable` restores the own on the new leaf before the
+  parent's recipe, which builds the clone under the engine's name and attaches
+  it by name (`ALTER INDEX .. ATTACH PARTITION`, DEC-2448.7); the own stays
+  local;
+- read back, the reader already admits a leaf's local exclusion beside a clone
+  (DEC-2448.7), so `pull`, `validate` and `plan` round-trip.
+
+So #2992's proposal that attach and rebuild refuse the twin by name is not
+needed: both keep it. Every path ends with `verify` clean and an empty re-plan.
+
+**Still refused:** a standing own unique index a foreign key references, that
+the parent's new index `adopts` (DEC-1671.1); the partition-key rules,
+`strategy: online` and a check under a name a partition holds (DEC-1688.1,
+DEC-1689.1, DEC-2448.6). The foreign-key twin stays refused at load (#1632):
+nothing rebuilds a key around an attach or a parent's new key, and this entry
+does not change that rule.
+
+Amends DEC-2448.7 (the declaration rule and the differ's refusal of an own the
+plan adds) and DEC-1671.1 (the three refusals above).
+
+Pinned by `a_partitioned_parents_indexes_change_and_a_partitions_own_is_not_taken`,
+`a_parents_new_exclusion_comes_before_an_own_the_plan_adds_and_rebuilds_a_standing_one`
+(formerly `a_parents_new_exclusion_rebuilds_a_standing_own_and_refuses_one_the_plan_adds`),
+`a_partitions_own_exclusion_equal_to_its_parents_is_accepted_and_a_foreign_key_twin_is_not`,
+and on 16 and 18 by `support/exclude2448_partitions.rs`:
+`a_created_partitions_own_index_the_parents_new_one_might_take_is_built_after_it`,
+`a_partitions_own_exclusion_equal_to_its_parents_plans_applies_and_reads_back_on_18`,
+`a_declared_twin_exclusion_is_kept_through_a_parents_add_an_attach_and_a_rebuild_on_18`
+and `a_partitions_own_exclusion_the_parents_would_take_is_declared_and_one_left_out_is_dropped`.
+
+Formats: none. The plan already carries an `AddIndex` on a created table's
+partition, and the declaration document already holds a partition's `exclude:`.

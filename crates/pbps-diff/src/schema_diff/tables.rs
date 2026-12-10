@@ -218,6 +218,31 @@ pub(super) fn diff_tables<'a>(
             // (DEC-2448.3): the creation payload never carries one, so no
             // emitter can create the table and lose it.
             let exclusions = std::mem::take(&mut table.exclude);
+            // So is an own index of a partition that one of its parent's declared indexes
+            // might take as its clone (`may_adopt`, DEC-1671.1): built with the partition, it
+            // would stand before a parent's index the plan adds, which then takes it and
+            // leaves the partition without its own. Its own change sorts after the parent's
+            // (`before_its_partitions_indexes`), and the partition then holds the parent's
+            // clone already, so the engine builds the own apart (DEC-3108.1). The others stay
+            // in the creation, which a plan shows as one step.
+            let parents_indexes = table
+                .partition_of
+                .as_ref()
+                .and_then(|of| declared.schema.tables.get(&of.parent))
+                .map(|parent| &parent.indexes);
+            let twins: Vec<(pbps_model::ObjectLocalName, Index)> = parents_indexes
+                .map(|parents| {
+                    table
+                        .indexes
+                        .iter()
+                        .filter(|(_, own)| parents.values().any(|p| may_adopt(p, own, dialect)))
+                        .map(|(name, own)| (name.clone(), own.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            for (own, _) in &twins {
+                table.indexes.remove(own);
+            }
             changes.push(Change::Table(TableChange::CreateTable {
                 uid: uid.clone(),
                 name: name.clone(),
@@ -225,6 +250,15 @@ pub(super) fn diff_tables<'a>(
                 beside_default,
                 moves_at_most,
             }));
+            for (own, index) in twins {
+                changes.push(Change::Index(IndexChange::AddIndex {
+                    table: name.clone(),
+                    clustered: t.index_is_clustered(own.raw()),
+                    name: own,
+                    index: Box::new(index),
+                    rehearsal: None,
+                }));
+            }
             for (exclusion, constraint) in exclusions {
                 changes.push(Change::Constraint(ConstraintChange::SetExclusion {
                     table: name.clone(),

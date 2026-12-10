@@ -690,9 +690,10 @@ pub(crate) fn refuse_own_parts<'a>(
 /// - a new index or exclusion adopts a partition's own that matches it
 ///   (DEC-1577.1), which then becomes the parent's clone, and the partition's
 ///   own is gone from every later read. A standing partition's is rebuilt
-///   around the addition (`adoption.rs`, DEC-1671.1); one the plan creates the
-///   partition with, or for an exclusion adds, is refused by name, as is a
-///   standing own index a foreign key references, which is not rebuilt;
+///   around the addition (`adoption.rs`, DEC-1671.1), and one the plan adds or
+///   creates the partition with is built after the parent's (DEC-3108.1); a
+///   standing own index a foreign key references, which is not rebuilt, is
+///   refused by name;
 /// - a primary key or unique constraint lacking a partition-key column is
 ///   refused by the engine as a unique index is;
 /// - a new check absorbs a partition's own check of its name.
@@ -761,65 +762,32 @@ fn refuse_parent_index(
         return missing_key(&constraint.columns).map(without_key);
     }
     // A parent's new exclusion (PostgreSQL 18 only; DEC-2448.6): the engine requires
-    // every partition-key column as a plain key with an equality, and takes a
-    // partition's own exclusion of the same shape as the parent's clone, which the
-    // parent's drop then removes. A drop has nothing to ask.
+    // every partition-key column as a plain key with an equality. A drop has nothing to
+    // ask. A partition's own of its shape is built after it, or rebuilt around it, and
+    // stays its own (DEC-1671.1, DEC-3108.1).
     if let Change::Constraint(ConstraintChange::SetExclusion {
         name,
         to: Some(exclusion),
         ..
     }) = change
     {
-        if let Some(missing) = parent.partition_by.as_ref().and_then(|by| {
-            by.columns
-                .iter()
-                .find(|key| !holds_key_with_equality(exclusion, key))
-                .cloned()
-        }) {
-            return Some(format!(
-                "add exclusion constraint `{name}` without the partition key column `{missing}` \
-                 as a plain key excluded with `=`, which PostgreSQL refuses on a partitioned \
-                 table; add `{missing}` WITH `=` to its keys",
-                missing = missing.shown(),
-                name = name.shown(),
-            ));
-        }
-        // An own the plan adds that the parent's would adopt, on a partition it creates, adds
-        // it to or redefines it on: the declaration rule (`validate_partition`, DEC-2448.7)
-        // already refuses an own of the parent's shape, because the state it declares is one
-        // the engine reaches only by order, and the order within one plan is #2992's. A
-        // standing own the plan leaves as it was is rebuilt around the parent's instead
-        // (DEC-1671.1), which runs after this and so is not seen here.
-        let adds = |partition: &TableName, own: &pbps_model::ObjectLocalName| {
-            changes.iter().any(|c| {
-                matches!(c, Change::Constraint(ConstraintChange::SetExclusion {
-                    table, name, to: Some(_), ..
-                }) if table == partition && name == own)
-            })
-        };
-        let adopted: Vec<String> = partitions()
-            .flat_map(|(partition, t)| {
-                t.exclude
+        return parent
+            .partition_by
+            .as_ref()
+            .and_then(|by| {
+                by.columns
                     .iter()
-                    .filter(move |(own, x)| adds(partition, own) && adopts_exclusion(exclusion, x))
-                    .map(move |(own, _)| {
-                        format!(
-                            "{partition}'s `{own}`",
-                            partition = partition.shown(),
-                            own = own.shown(),
-                        )
-                    })
+                    .find(|key| !holds_key_with_equality(exclusion, key))
             })
-            .collect();
-        return (!adopted.is_empty()).then(|| {
-            format!(
-                "add exclusion constraint `{name}`, which can take {} as the partition's copy \
-                 of it and leave the partition without its own; add the partition's own \
-                 exclusion in a later plan",
-                adopted.join(", "),
-                name = name.shown(),
-            )
-        });
+            .map(|missing| {
+                format!(
+                    "add exclusion constraint `{name}` without the partition key column \
+                     `{missing}` as a plain key excluded with `=`, which PostgreSQL refuses on \
+                     a partitioned table; add `{missing}` WITH `=` to its keys",
+                    missing = missing.shown(),
+                    name = name.shown(),
+                )
+            });
     }
     // A partition's own check under the parent's new check's name is
     // absorbed into it, measured on 16 and 18: the same expression makes it
@@ -895,33 +863,7 @@ fn refuse_parent_index(
             name = name.shown(),
         ));
     }
-    // An own index of a partition the plan creates, which is built with the
-    // partition and so before its parent's. A standing partition's own is
-    // otherwise rebuilt around the parent's (DEC-1671.1), and one the plan adds
-    // to it is built after the parent's, and is its own.
-    let adopted: Vec<String> = partitions()
-        .filter(|(partition, _)| held_before(partition).is_none())
-        .flat_map(|(partition, t)| {
-            t.indexes
-                .iter()
-                .filter(|(_, own)| adopts(index, own))
-                .map(move |(own, _)| {
-                    format!(
-                        "{partition}'s `{own}`",
-                        partition = partition.shown(),
-                        own = own.shown(),
-                    )
-                })
-        })
-        .collect();
-    (!adopted.is_empty()).then(|| {
-        format!(
-            "add index `{name}`, which can take {} as the partition's copy of it and leave the \
-             partition without its own; add the partition's own index in a later plan",
-            adopted.join(", "),
-            name = name.shown(),
-        )
-    })
+    None
 }
 
 /// The column a parent's column change names, for the kinds the engine

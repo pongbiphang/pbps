@@ -3264,51 +3264,6 @@ fn exclusion_halves(cs: &ChangeSet) -> Vec<String> {
         .collect()
 }
 
-/// `adopts_exclusion` is the engine's rule (measured on 18.6, on `ATTACH` and on a
-/// parent's `ADD` over a standing leaf): method, keys with operators and classes,
-/// `INCLUDE` and the predicate decide; timing, storage parameters and name do not
-/// (DEC-2448.6, DEC-2961.1).
-#[test]
-fn an_own_exclusion_is_taken_as_a_clone_by_shape_and_not_by_timing_or_options() {
-    let parent = parent_exclusion();
-    assert!(adopts_exclusion(&parent, &parent));
-    let mut timed = parent.clone();
-    timed.timing = pbps_model::ExclusionTiming::DeferrableDeferred;
-    timed
-        .storage_parameters
-        .insert("fillfactor".into(), "70".into());
-    assert!(adopts_exclusion(&parent, &timed));
-    assert!(adopts_exclusion(&timed, &parent));
-    // Each of the shape's parts, changed, is another constraint.
-    let mut other = parent.clone();
-    other.include = vec!["id".into()];
-    assert!(!adopts_exclusion(&parent, &other));
-    let mut other = parent.clone();
-    other.filter = Some("id > 0".into());
-    assert!(!adopts_exclusion(&parent, &other));
-    let mut other = parent.clone();
-    other.keys.reverse();
-    assert!(!adopts_exclusion(&parent, &other));
-    let mut other = parent.clone();
-    other.keys[1].operator = pbps_model::OperatorRef::symbol("-|-").unwrap();
-    assert!(!adopts_exclusion(&parent, &other));
-    let mut other = parent.clone();
-    other.method = IndexMethod::Btree;
-    assert!(!adopts_exclusion(&parent, &other));
-    let mut other = parent.clone();
-    other.keys.pop();
-    assert!(!adopts_exclusion(&parent, &other));
-    // An expression key's class is compared as a column key's is (measured on
-    // 18.6; DEC-2961.1), and its text is not (DEC-1545.1).
-    let mut other = parent.clone();
-    other.keys[1].key.opclass = Some(pbps_model::OpClassRef::bare("range_ops"));
-    assert!(!adopts_exclusion(&parent, &other));
-    assert!(!adopts_exclusion(&other, &parent));
-    let mut same = other.clone();
-    same.keys[1].key.key = pbps_model::IndexKey::Expression("int4range(b,c)".into());
-    assert!(adopts_exclusion(&other, &same));
-}
-
 /// A standing parent takes an exclusion by one change; the engine's key rule is
 /// refused by name, a partition's own it might take is rebuilt around it
 /// (DEC-1671.1), an option-only edit is a replacement (a partitioned index takes
@@ -3785,51 +3740,51 @@ fn a_dropped_partition_whose_exclusion_holds_a_dropped_column_goes_before_the_co
     }
 }
 
-/// A parent's new exclusion is refused over an own it would adopt that the plan
-/// adds, on a standing partition or on one it creates, as the declaration rule
-/// refuses the same pair (DEC-2448.7; the same-plan order the engine allows is
-/// #2992's). A standing own the plan leaves as it was is rebuilt around the
-/// parent's (DEC-1671.1). Negatives: an own it adds that differs (by `INCLUDE`)
-/// is not refused, and a standing own left out of the declaration is never
+/// A parent's new exclusion over an own of its shape that the plan adds, on a standing
+/// partition or on one it creates, plans the parent's first: the engine builds the own
+/// apart then (measured on 18.6, DEC-3108.1). A standing own the plan leaves as it was is
+/// rebuilt around the parent's (DEC-1671.1). Negatives: an own it adds that differs (by
+/// `INCLUDE`) is added beside it, and a standing own left out of the declaration is never
 /// rebuilt: it is dropped with a record, and refused without one.
 #[test]
-fn a_parents_new_exclusion_rebuilds_a_standing_own_and_refuses_one_the_plan_adds() {
+fn a_parents_new_exclusion_comes_before_an_own_the_plan_adds_and_rebuilds_a_standing_one() {
     let none = partitioned_booking(&[], &[]);
     let both = partitioned_booking(
         &[("x", parent_exclusion())],
         &[("mine", parent_exclusion())],
     );
-    // The own the plan adds to a standing partition: refused by name.
-    let said = exclusion_plan(&none, &both, &[]).unwrap_err().join("\n");
-    assert!(
-        said.contains("which can take app.booking_1's `mine`"),
-        "{said}"
+    // The own the plan adds to a standing partition: after the parent's.
+    let cs = exclusion_plan(&none, &both, &[]).unwrap();
+    assert_eq!(
+        exclusion_halves(&cs),
+        ["add app.booking.x", "add app.booking_1.mine"]
     );
-    // The own redefined into the parent's shape is one the plan adds too.
+    // The own redefined into the parent's shape: its drop before, its add after.
     let mut including = parent_exclusion();
     including.include = vec!["id".into()];
     let redefined = partitioned_booking(&[], &[("mine", including.clone())]);
-    let said = exclusion_plan(&redefined, &both, &[])
-        .unwrap_err()
-        .join("\n");
-    assert!(
-        said.contains("which can take app.booking_1's `mine`"),
-        "{said}"
+    let cs = exclusion_plan(&redefined, &both, &[]).unwrap();
+    assert_eq!(
+        exclusion_halves(&cs),
+        [
+            "drop app.booking_1.mine",
+            "add app.booking.x",
+            "add app.booking_1.mine"
+        ]
     );
-    // So is one on a partition the plan creates.
+    // One on a partition the plan creates: after the creation and the parent's.
     let without_partition = {
         let mut s = partitioned_booking(&[], &[]);
         s.tables
             .remove(&"app.booking_1".parse::<TableName>().unwrap());
         s
     };
-    let said = exclusion_plan(&without_partition, &both, &[])
-        .unwrap_err()
-        .join("\n");
-    assert!(
-        said.contains("which can take app.booking_1's `mine`"),
-        "{said}"
+    let cs = exclusion_plan(&without_partition, &both, &[]).unwrap();
+    assert_eq!(
+        exclusion_halves(&cs),
+        ["add app.booking.x", "add app.booking_1.mine"]
     );
+    assert_eq!(kinds(&cs), ["CreateTable", "SetExclusion", "SetExclusion"]);
     // The own standing already: rebuilt, with no record asked of a drop that
     // is put back.
     let standing = partitioned_booking(&[], &[("mine", parent_exclusion())]);
@@ -5911,10 +5866,10 @@ fn persistence_switches_follow_the_foreign_keys() {
 /// A standing parent's indexes change as a table's do (#1688): added,
 /// dropped, and a new name as a drop and an add, the engine recursing
 /// each into every partition. Refused by name: `strategy: online`, a
-/// unique index without a partition-key column, and a new index that
-/// would take as its clone an own index of a partition the plan creates
-/// (measured on 16 and 18). A standing partition's own that it might take
-/// is rebuilt around it (DEC-1671.1).
+/// unique index without a partition-key column (measured on 16 and 18). A
+/// standing partition's own that it might take is rebuilt around it
+/// (DEC-1671.1), and one the plan creates the partition with is added after
+/// it (DEC-3108.1).
 #[test]
 fn a_partitioned_parents_indexes_change_and_a_partitions_own_is_not_taken() {
     use pbps_model::{PartitionBound, PartitionBy, PartitionOf};
@@ -6116,22 +6071,54 @@ fn a_partitioned_parents_indexes_change_and_a_partitions_own_is_not_taken() {
             "add index app.ev_1"
         ]
     );
-    // One the plan creates the partition with cannot be moved: refused, a
-    // key's direction notwithstanding.
+    // An own index of a partition the plan creates, which the parent's new one might take
+    // (a key's direction notwithstanding), is split out of the creation and added after
+    // the parent's, so that the engine builds it apart (DEC-3108.1).
     let mut descending = index(&["n"], false, None);
     descending.columns[0].descending = true;
-    refused(
-        outcome(
-            &plain,
-            &tree(
-                &[("ev_n", index(&["n"], false, None))],
-                &[("own", descending)],
-                true,
-            ),
-            false,
-        ),
-        "which can take app.ev_new's `own`",
+    let with_new = |own: Index| {
+        tree(
+            &[("ev_n", index(&["n"], false, None))],
+            &[("own", own)],
+            true,
+        )
+    };
+    let created = |cs: &ChangeSet| -> pbps_model::Table {
+        cs.changes
+            .iter()
+            .find_map(|p| match &p.change {
+                Change::Table(TableChange::CreateTable { table, .. }) => Some((**table).clone()),
+                _ => None,
+            })
+            .expect("a creation")
+    };
+    let cs = planned(&plain, &with_new(descending.clone()), false).expect("planned");
+    assert_eq!(
+        steps(&cs),
+        [
+            "create table app.ev_new",
+            "add index app.ev",
+            "add index app.ev_new"
+        ]
     );
+    assert!(created(&cs).indexes.is_empty(), "{:?}", cs.changes);
+    assert!(cs.changes.iter().any(|p| matches!(&p.change,
+        Change::Index(IndexChange::AddIndex { name, index, .. })
+            if name.raw() == "own" && **index == descending)));
+    // So is one under a parent's index that stands already: the clone is then built with
+    // the partition, and the own after it.
+    let cs = planned(&indexed, &with_new(descending.clone()), false).expect("planned");
+    assert_eq!(
+        steps(&cs),
+        ["create table app.ev_new", "add index app.ev_new"]
+    );
+    // Negative: an own index no parent's might take (another column, or uniqueness)
+    // stays in the creation.
+    for own in [index(&["id"], false, None), index(&["n", "ts"], true, None)] {
+        let cs = planned(&plain, &with_new(own), false).expect("planned");
+        assert_eq!(steps(&cs), ["create table app.ev_new", "add index app.ev"]);
+        assert!(created(&cs).indexes.contains_key("own"), "{:?}", cs.changes);
+    }
     // An own index this plan adds to a standing partition is built after
     // its parent's, whatever the names, and stays its own (#1737 review).
     // A partition whose name sorts before its parent's takes the rule,
@@ -6240,30 +6227,27 @@ fn a_partitioned_parents_indexes_change_and_a_partitions_own_is_not_taken() {
         .expect("planned");
         assert_eq!(steps(&cs), ["add index app.ev"], "{:?}", cs.changes);
     }
-    // For a partition the plan creates, an expression key's class is not
-    // text: the same expression under another class is another index to the
-    // engine, so the parent's is planned (measured on 18.6, BRIN's
-    // `int4_minmax_multi_ops`; DEC-2961.1), and under the same class it is
-    // refused by name.
+    // For a partition the plan creates, an own expression index is added after the
+    // parent's whatever its class (DEC-3108.1): under another class it is another index to
+    // the engine (measured on 18.6, BRIN's `int4_minmax_multi_ops`; DEC-2961.1), and under
+    // the same class the order keeps it the partition's own.
     let classed = |class: Option<&str>| {
         let mut x = keyed("n + 1");
         x.columns[0].opclass = class.map(pbps_model::OpClassRef::bare);
         x
     };
     let own = [("ev_new_x", classed(Some("int4_minmax_multi_ops")))];
-    assert!(outcome(&plain, &tree(&[("ev_x", classed(None))], &own, true), false,).is_ok());
-    refused(
-        outcome(
-            &plain,
-            &tree(
-                &[("ev_x", classed(Some("int4_minmax_multi_ops")))],
-                &own,
-                true,
-            ),
-            false,
-        ),
-        "which can take app.ev_new's `ev_new_x`",
-    );
+    for parents in [classed(None), classed(Some("int4_minmax_multi_ops"))] {
+        let cs = planned(&plain, &tree(&[("ev_x", parents)], &own, true), false).expect("planned");
+        assert_eq!(
+            steps(&cs),
+            [
+                "create table app.ev_new",
+                "add index app.ev",
+                "add index app.ev_new"
+            ]
+        );
+    }
     // Negative: an own index the plan redefines is dropped before the
     // parent's is built and added after it, so it is its own.
     let redefined = planned(

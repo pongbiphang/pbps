@@ -577,9 +577,10 @@ depends_on:
   column are refused by name (DEC-1688.1). A standing partition's own index or
   exclusion that a parent's new one might take is dropped before it and added
   after it, but for a unique index a foreign key references, which stays as it
-  stands. Refused by name (DEC-1671.1) are such a referenced one the engine
-  would take, an own index it would take that the plan creates with a
-  partition, and an own exclusion it would take that the plan adds. Its
+  stands, and is refused by name where the engine would take it (DEC-1671.1).
+  An own index of a partition the plan creates, or an own exclusion the plan
+  adds, that a parent's new one might take is built after the parent's, so the
+  engine keeps it apart (DEC-3108.1). Its
   primary key, unique constraints, checks
   and foreign keys are added and dropped the same way, and a foreign key may
   reference it; a key without a partition-key column, and a check under a
@@ -656,9 +657,10 @@ depends_on:
   A partitioned parent holds one on PostgreSQL 18 only (16 refuses it by name
   before any statement), and only with every partition-key column as a plain key
   excluded with `=` (DEC-2448.6). A partition holds its own under its entry's
-  `exclude:`, written as a table's; one the engine would take for its parent's
-  clone (same method, keys, operators, `include:` and `where:`) is refused, and
-  its drop is recorded in the parent's identity file under the partition's uid
+  `exclude:`, written as a table's, one equal to its parent's (same method, keys,
+  operators, `include:` and `where:`) included: a plan builds it after the
+  parent's, where the engine keeps it apart from the clone (DEC-3108.1). Its drop
+  is recorded in the parent's identity file under the partition's uid
   (DEC-2448.7). Dropping a column of the parent that a partition's own index or
   exclusion constraint holds (as a key, in `include:`, or named in an expression
   or `where:`) is refused by name unless the same plan drops or replaces that

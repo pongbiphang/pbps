@@ -10,8 +10,8 @@ use super::*;
 ///
 /// An expression key or a predicate is a match whatever its text: the engine
 /// compares what each parses and binds to, so `n+1` and `n + 1` are one index
-/// to it (#1737 review). The one caller left is the refusal of a partition's
-/// own index that the plan creates with the partition; what a plan can drop
+/// to it (#1737 review). The one caller left is the refusal of a standing
+/// partition's own index that a foreign key references; what a plan can drop
 /// instead is asked of [`may_adopt`] (DEC-1671.1). An expression key's class is
 /// not text, though: absent is the default on both sides, since a
 /// declaration may not spell it and the catalog reads it back as none

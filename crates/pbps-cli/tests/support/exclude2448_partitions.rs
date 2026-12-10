@@ -696,13 +696,14 @@ fn a_partitions_own_exclusion_is_read_declared_created_replaced_and_dropped() {
 
 /// What the engine takes for its parent's clone it takes on `ATTACH` and when the parent's is
 /// added, and what it takes goes with the parent's exclusion (measured on 18.6, DEC-2448.7).
-/// So an own equal to the parent's is refused offline whatever its timing; an attach of a table
-/// whose own the parent's might take drops it first, with its record (DEC-1671.1); and an own
+/// An own equal to the parent's is declared all the same, whatever its timing: a plan builds it
+/// after the parent's (DEC-3108.1). An attach of a table whose own the parent's might take, and
+/// that the declaration leaves out, drops it first, with its record (DEC-1671.1); and an own
 /// that differs (here by its `include`) coexists with the clone: it attaches, stays the
 /// partition's own and re-plans clean.
 #[test]
 #[ignore = "needs PostgreSQL 18 and 16; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
-fn a_partitions_own_exclusion_the_parents_would_take_is_refused_and_one_it_would_not_stays() {
+fn a_partitions_own_exclusion_the_parents_would_take_is_declared_and_one_left_out_is_dropped() {
     let _ = server();
     let url = std::env::var("PBPS_TEST_PG_DB").expect("PBPS_TEST_PG_DB");
     const SLOT_SQL: &str = "ALTER TABLE app.ev ADD CONSTRAINT one_per_slot EXCLUDE USING btree \
@@ -726,7 +727,7 @@ fn a_partitions_own_exclusion_the_parents_would_take_is_refused_and_one_it_would
     };
 
     // An own equal to the parent's in method, keys, operators, `include` and `where` is
-    // refused offline, with another name and another timing alike; one that differs is not.
+    // valid, with another name and another timing alike, as one that differs is.
     let (own, d, path, tree, late, late_text) = attach(
         "exclude-own-equal",
         "CONSTRAINT late_own EXCLUDE USING btree (k WITH =, v WITH =)",
@@ -752,13 +753,7 @@ fn a_partitions_own_exclusion_the_parents_would_take_is_refused_and_one_it_would
         ),
     ] {
         std::fs::write(&path, twin(extra, include)).unwrap();
-        let refused = d.run(&["validate"]);
-        assert_ne!(code(&refused), 0, "{}", said(&refused));
-        assert!(
-            said(&refused).contains("exclusion constraint `twin` is its parent's `one_per_slot`"),
-            "{}",
-            said(&refused)
-        );
+        succeeds(d.run(&["validate"]));
     }
     std::fs::write(&path, twin("", "        include: [note]\n")).unwrap();
     succeeds(d.run(&["validate"]));
@@ -1424,7 +1419,7 @@ fn an_undeclared_own_exclusion_the_parents_new_one_would_take_is_named_before_an
 /// it would not, with the parent's added in the same plan: the own's drop runs before the
 /// parent's add, which the engine needs (`cannot drop inherited constraint` otherwise,
 /// measured on 18.7), so the plan applies and the next one is empty. The own kept as declared
-/// is refused by name instead, and nothing runs (DEC-2448.7).
+/// is rebuilt around the parent's instead (DEC-1671.1, DEC-3108.1): a plan that runs nothing here.
 #[test]
 #[ignore = "needs PostgreSQL 18 and 16; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
 fn a_standing_own_exclusion_the_plan_replaces_is_dropped_before_the_parents_new_one_on_18() {
@@ -1444,15 +1439,23 @@ fn a_standing_own_exclusion_the_plan_replaces_is_dropped_before_the_parents_new_
     let held = std::fs::read_to_string(&path).unwrap();
     assert!(held.contains("ev_1_own:"), "{held}");
 
-    // Negative: the own kept as declared, beside the parent's new one, is refused by name.
+    // The own kept as declared, beside the parent's new one, is dropped before it and added
+    // after it. Only planned: `a_declared_twin_exclusion_is_kept_through_a_parents_add_an_attach_and_a_rebuild_on_18`
+    // applies it.
     std::fs::write(&path, format!("{held}{SLOT}")).unwrap();
-    let refused = d.run(&["plan", "--db", connection]);
-    assert_ne!(code(&refused), 0, "{}", said(&refused));
-    assert!(
-        said(&refused).contains("is its parent's `one_per_slot`"),
-        "{}",
-        said(&refused)
+    let kept = succeeds(d.run(&["plan", "--db", connection]));
+    let (drop, add, again) = (
+        stdout(&kept)
+            .find("- exclusion constraint ev_1_own")
+            .unwrap(),
+        stdout(&kept)
+            .find("+ exclusion constraint one_per_slot")
+            .unwrap(),
+        stdout(&kept)
+            .find("+ exclusion constraint ev_1_own")
+            .unwrap(),
     );
+    assert!(drop < add && add < again, "{}", stdout(&kept));
     assert_eq!(
         parent_constraints(connection, "one_per_slot"),
         0,
@@ -1573,6 +1576,359 @@ fn a_cross_schema_partitions_own_exclusion_may_take_its_parents_name_on_18() {
              AND conrelid = 'other.ev_2'::regclass AND conislocal AND conparentid = 0"
         ),
         1
+    );
+    settled(&d, connection);
+}
+
+fn before(script: &str, first: &str, then: &str) -> bool {
+    let at = |needle: &str| {
+        script
+            .find(needle)
+            .unwrap_or_else(|| panic!("`{needle}` is not in:\n{script}"))
+    };
+    at(first) < at(then)
+}
+
+/// An exclusion of `k` and `v` with `=`, as a partition entry's `exclude:` writes it.
+fn own_twin(name: &str) -> String {
+    format!(
+        "    exclude:\n      {name}:\n        method: btree\n        keys:\n          - column: k\n            \
+         operator: \"=\"\n          - column: v\n            operator: \"=\"\n"
+    )
+}
+
+/// How many of the named exclusions stand as their partition's own: local, inherited from
+/// nothing and attached to no parent's.
+fn own_exclusions(connection: &str, names: &[&str]) -> i64 {
+    let names: Vec<String> = names.iter().map(|n| format!("'{n}'")).collect();
+    scalar(
+        connection,
+        &format!(
+            "SELECT count(*) FROM pg_constraint WHERE contype = 'x' AND conislocal \
+             AND coninhcount = 0 AND conparentid = 0 AND conname IN ({})",
+            names.join(", ")
+        ),
+    )
+}
+
+/// A partition the plan creates with an own index that its parent's new index might take
+/// (#3108, DEC-3108.1): the own is split out of the creation and built after the parent's, so
+/// the engine builds the parent's clone first and keeps the own apart. On 16 and 18 it plans,
+/// applies, verifies and re-plans empty, and the own is no clone. Negative: an own index no
+/// index of the parent's might take is built with the partition, ahead of the parent's.
+#[test]
+#[ignore = "needs PostgreSQL 18 and 16; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
+fn a_created_partitions_own_index_the_parents_new_one_might_take_is_built_after_it() {
+    let _ = server();
+    servers(|url, _| {
+        let own = OwnDatabase::new(url, "twin-index");
+        let connection = own.connection();
+        on_server(connection, TREE);
+        let d = adopt("twin-index", connection);
+        let path = d.dir.join("schema/app.ev.yml");
+        let held = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            held.contains("\npartitions:\n") && !held.contains("indexes:"),
+            "{held}"
+        );
+        let declared = held
+            .replacen(
+                "\npartitions:\n",
+                "\nindexes:\n  ev_v: {columns: [v]}\n\npartitions:\n",
+                1,
+            )
+            .replacen(
+                "  ev_rest: default",
+                "  ev_2:\n    from: [\"10\"]\n    to: [\"20\"]\n    indexes:\n      \
+                 ev_2_v: {columns: [v]}\n      ev_2_note: {columns: [note]}\n  ev_rest: default",
+                1,
+            );
+        std::fs::write(&path, &declared).unwrap();
+        d.commit();
+        let (plan, script) = plan_sql(&d, connection);
+        assert!(
+            before(
+                &script,
+                "CREATE TABLE \"app\".\"ev_2\"",
+                "CREATE INDEX \"ev_v\""
+            ),
+            "{script}"
+        );
+        assert!(
+            before(&script, "CREATE INDEX \"ev_v\"", "CREATE INDEX \"ev_2_v\""),
+            "{script}"
+        );
+        // Negative: the own no parent's index might take is built with the partition.
+        assert!(
+            before(
+                &script,
+                "CREATE INDEX \"ev_2_note\"",
+                "CREATE INDEX \"ev_v\""
+            ),
+            "{script}"
+        );
+        succeeds(approved_apply(&d, connection, &plan, BOTH));
+        assert_eq!(
+            scalar(
+                connection,
+                "SELECT count(*) FROM pg_inherits WHERE inhrelid = 'app.ev_2_v'::regclass"
+            ),
+            0,
+            "the own index is no clone"
+        );
+        assert_eq!(
+            scalar(
+                connection,
+                "SELECT count(*) FROM pg_inherits h JOIN pg_index x ON x.indexrelid = h.inhrelid \
+                 WHERE h.inhparent = 'app.ev_v'::regclass AND x.indrelid = 'app.ev_2'::regclass"
+            ),
+            1,
+            "the parent's clone stands beside it"
+        );
+        settled(&d, connection);
+    });
+}
+
+/// A partition's own exclusion equal to its parent's, the parent's added in the same plan, on a
+/// partition the plan creates and on a standing one (#2992, DEC-3108.1): the parent's runs
+/// first, so the engine builds each partition's clone apart and keeps the own local. Applied on
+/// 18, verified and re-planned empty. Pulled again, the declarations read each own beside its
+/// clone, validate, and plan nothing.
+#[test]
+#[ignore = "needs PostgreSQL 18 and 16; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
+fn a_partitions_own_exclusion_equal_to_its_parents_plans_applies_and_reads_back_on_18() {
+    let _ = server();
+    let url = std::env::var("PBPS_TEST_PG_DB").expect("PBPS_TEST_PG_DB");
+    let own = OwnDatabase::new(&url, "twin-exclusion");
+    let connection = own.connection();
+    on_server(connection, TREE);
+    let d = adopt("twin-exclusion", connection);
+    let path = d.dir.join("schema/app.ev.yml");
+    let held = std::fs::read_to_string(&path).unwrap();
+    let standing = "  ev_1: {from: [\"0\"], to: [\"10\"]}\n";
+    assert!(held.contains(standing), "{held}");
+    let declared = held
+        .replacen(
+            standing,
+            &format!(
+                "  ev_1:\n    from: [\"0\"]\n    to: [\"10\"]\n{}",
+                own_twin("ev_1_twin")
+            ),
+            1,
+        )
+        .replacen(
+            "  ev_rest: default",
+            &format!(
+                "  ev_2:\n    from: [\"10\"]\n    to: [\"20\"]\n{}  ev_rest: default",
+                own_twin("ev_2_twin")
+            ),
+            1,
+        );
+    std::fs::write(&path, format!("{declared}{SLOT}")).unwrap();
+    d.commit();
+    succeeds(d.run(&["validate"]));
+    let (plan, script) = plan_sql(&d, connection);
+    for twin in ["ev_1_twin", "ev_2_twin"] {
+        assert!(
+            before(
+                &script,
+                "ADD CONSTRAINT \"one_per_slot\"",
+                &format!("ADD CONSTRAINT \"{twin}\"")
+            ),
+            "{script}"
+        );
+    }
+    succeeds(approved_apply(&d, connection, &plan, BOTH));
+    assert_eq!(own_exclusions(connection, &["ev_1_twin", "ev_2_twin"]), 2);
+    assert_eq!(clones(connection), 3, "a clone on each partition");
+    assert!(
+        try_on_server(
+            connection,
+            "INSERT INTO app.ev VALUES (11, 1, 'd'), (11, 1, 'e')"
+        )
+        .is_err(),
+        "the constraints enforce"
+    );
+    settled(&d, connection);
+
+    // Read back: each own beside its clone is the partition's, and the clone is not.
+    succeeds(d.run(&["pull", "--db", connection, "--force"]));
+    let read = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        read.contains("ev_1_twin:") && read.contains("ev_2_twin:") && !read.contains("_excl"),
+        "{read}"
+    );
+    d.commit();
+    succeeds(d.run(&["validate"]));
+    settled(&d, connection);
+}
+
+/// A declared own exclusion equal to its parent's (#2992, DEC-3108.1) is kept through the three
+/// paths that meet a parent's exclusion over it, on 18:
+/// - a parent's new exclusion over a standing twin: dropped before it and added after it
+///   (DEC-1671.1);
+/// - an attach of a table holding the twin: dropped before the attach and added after it
+///   (DEC-1671.1), so the engine builds a clone and the own stays its own;
+/// - a rebuild of the tree: the own restored on the new leaf, and the parent's recipe attaching
+///   the clone it builds by name (DEC-2448.7).
+///
+/// Each applies, keeps the own local, verifies and re-plans empty.
+#[test]
+#[ignore = "needs PostgreSQL 18 and 16; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
+fn a_declared_twin_exclusion_is_kept_through_a_parents_add_an_attach_and_a_rebuild_on_18() {
+    let _ = server();
+    let url = std::env::var("PBPS_TEST_PG_DB").expect("PBPS_TEST_PG_DB");
+    const SLOT_SQL: &str = "ALTER TABLE app.ev ADD CONSTRAINT one_per_slot EXCLUDE USING btree \
+                            (k WITH =, v WITH =)";
+
+    // A parent's new exclusion over a standing twin.
+    let own = OwnDatabase::new(&url, "twin-standing");
+    let connection = own.connection();
+    on_server(
+        connection,
+        &format!(
+            "{TREE}; ALTER TABLE app.ev_1 ADD CONSTRAINT ev_1_twin EXCLUDE USING btree \
+             (k WITH =, v WITH =)"
+        ),
+    );
+    let d = adopt("twin-standing", connection);
+    let path = d.dir.join("schema/app.ev.yml");
+    let held = std::fs::read_to_string(&path).unwrap();
+    assert!(held.contains("ev_1_twin:"), "{held}");
+    std::fs::write(&path, format!("{held}{SLOT}")).unwrap();
+    d.commit();
+    let (plan, script) = plan_sql(&d, connection);
+    assert!(
+        before(
+            &script,
+            "DROP CONSTRAINT \"ev_1_twin\"",
+            "ADD CONSTRAINT \"one_per_slot\""
+        ) && before(
+            &script,
+            "ADD CONSTRAINT \"one_per_slot\"",
+            "ADD CONSTRAINT \"ev_1_twin\""
+        ),
+        "{script}"
+    );
+    succeeds(approved_apply(&d, connection, &plan, BOTH));
+    assert_eq!(own_exclusions(connection, &["ev_1_twin"]), 1);
+    assert_eq!(clones(connection), 2, "a clone on each partition");
+    settled(&d, connection);
+
+    // An attach of a table holding the twin, which the declaration keeps.
+    let own = OwnDatabase::new(&url, "twin-attach");
+    let connection = own.connection();
+    on_server(
+        connection,
+        &format!(
+            "{TREE}; {SLOT_SQL}; CREATE TABLE app.late (k integer NOT NULL, v integer NOT NULL, \
+             note text, CONSTRAINT late_twin EXCLUDE USING btree (k WITH =, v WITH =)); \
+             INSERT INTO app.late VALUES (21, 1, 'l')"
+        ),
+    );
+    let d = adopt("twin-attach", connection);
+    let path = d.dir.join("schema/app.ev.yml");
+    let tree = std::fs::read_to_string(&path).unwrap();
+    let late = d.dir.join("schema/app.late.yml");
+    assert!(
+        std::fs::read_to_string(&late)
+            .unwrap()
+            .contains("late_twin:")
+    );
+    std::fs::remove_file(&late).unwrap();
+    std::fs::write(
+        &path,
+        tree.replacen(
+            "  ev_rest: default",
+            &format!(
+                "  late:\n    from: [\"20\"]\n    to: [\"30\"]\n{}  ev_rest: default",
+                own_twin("late_twin")
+            ),
+            1,
+        ),
+    )
+    .unwrap();
+    // The table's identity moves into its parent's file by a local plan before the commit.
+    succeeds(d.run(&["plan"]));
+    d.commit();
+    let (plan, script) = plan_sql(&d, connection);
+    assert!(
+        before(
+            &script,
+            "DROP CONSTRAINT \"late_twin\"",
+            "ATTACH PARTITION \"app\".\"late\""
+        ) && before(
+            &script,
+            "ATTACH PARTITION \"app\".\"late\"",
+            "ADD CONSTRAINT \"late_twin\""
+        ),
+        "{script}"
+    );
+    succeeds(approved_apply(&d, connection, &plan, BOTH));
+    assert_eq!(own_exclusions(connection, &["late_twin"]), 1);
+    assert_eq!(clones(connection), 3, "the engine built late's clone");
+    assert_eq!(scalar(connection, "SELECT count(*) FROM app.late"), 1);
+    settled(&d, connection);
+
+    // A rebuild of a tree whose leaf holds the twin.
+    let own = OwnDatabase::new(&url, "twin-rebuild");
+    let connection = own.connection();
+    on_server(
+        connection,
+        "CREATE SCHEMA app; \
+         CREATE TABLE app.p (k integer NOT NULL, bucket integer NOT NULL, label text) \
+           PARTITION BY RANGE (k); \
+         CREATE TABLE app.p1 PARTITION OF app.p FOR VALUES FROM (0) TO (10); \
+         CREATE TABLE app.p2 PARTITION OF app.p DEFAULT; \
+         ALTER TABLE app.p ADD CONSTRAINT p_x EXCLUDE USING btree (k WITH =, bucket WITH =); \
+         ALTER TABLE app.p1 ADD CONSTRAINT p1_twin EXCLUDE USING btree (k WITH =, bucket WITH =); \
+         INSERT INTO app.p VALUES (1, 2, 'a'), (3, 4, 'b'), (30, 5, 'c')",
+    );
+    let d = adopt("twin-rebuild", connection);
+    let path = d.dir.join("schema/app.p.yml");
+    let held = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        held.contains("p1_twin:") && held.contains("partition_by: [k]"),
+        "{held}"
+    );
+    std::fs::write(
+        &path,
+        held.replacen("partition_by: [k]", "partition_by: [bucket]", 1),
+    )
+    .unwrap();
+    succeeds(d.run(&[
+        "rebuild-table",
+        "app.p",
+        "--max-rows",
+        "10",
+        "--reason",
+        "re-key",
+    ]));
+    d.commit();
+    let artifact = d.dir.join("rebuild.json");
+    succeeds(d.run(&[
+        "plan",
+        "--db",
+        connection,
+        "--out",
+        artifact.to_str().unwrap(),
+    ]));
+    succeeds(approved_apply(
+        &d,
+        connection,
+        &artifact,
+        &["--allow", "destructive,rename,constraint,narrowing,revoke"],
+    ));
+    assert_eq!(scalar(connection, "SELECT count(*) FROM app.p"), 3);
+    assert_eq!(own_exclusions(connection, &["p1_twin"]), 1);
+    assert_eq!(clones(connection), 2, "one clone for each leaf");
+    assert_eq!(
+        scalar(
+            connection,
+            "SELECT count(*) FROM pg_index WHERE indexrelid = 'app.p_x'::regclass AND indisvalid"
+        ),
+        1,
+        "the parent's index is valid"
     );
     settled(&d, connection);
 }

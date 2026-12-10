@@ -98,7 +98,6 @@ use dependents::refuse_unjoinable_foreign_keys;
 use dependents::split_tightenings_from_retypes;
 pub use error::DiffError;
 use exclusions::Released;
-pub use exclusions::adopts_exclusion;
 use exclusions::asked_tables;
 use exclusions::column_hazards;
 use exclusions::diff_exclusions;

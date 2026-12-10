@@ -323,8 +323,11 @@ impl Reconstruction {
                     steps.push(created);
                 }
                 // An index is a relation: it can shadow a name a module
-                // bound, so its name joins the order check (#1042).
-                Change::Index(IndexChange::AddIndex { table, name, .. }) if is_part => {
+                // bound, so its name joins the order check (#1042). A part
+                // split out of a new table's CREATE, or a new partition's own
+                // that its parent's might take, which the differ splits out
+                // so that it is built after the parent's (DEC-3108.1).
+                Change::Index(IndexChange::AddIndex { table, name, .. }) => {
                     steps.push(make(
                         &format!("index {name} on {}", table.shown(), name = name.shown()),
                         vec![(Nameable::Index, table.schema.clone(), name.raw().to_owned())],
@@ -493,7 +496,6 @@ impl Reconstruction {
                 | Change::Constraint(ConstraintChange::DropForeignKey { .. })
                 | Change::Constraint(ConstraintChange::AddCheck { .. })
                 | Change::Constraint(ConstraintChange::DropCheck { .. })
-                | Change::Index(IndexChange::AddIndex { .. })
                 | Change::Column(ColumnChange::AddComputedColumn { .. })
                 | Change::Column(ColumnChange::DropComputedColumn { .. })
                 | Change::Index(IndexChange::DropIndex { .. })
