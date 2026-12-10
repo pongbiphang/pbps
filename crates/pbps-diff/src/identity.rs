@@ -1114,11 +1114,11 @@ impl RenameSource {
 /// What differs between the kinds of object a rename carries an identity across.
 /// Everything else, from the claims to the matching, is [`resolve_renames`] (DEC-3005.1).
 trait RenameKind {
-    type Name: Ord + Clone;
+    type Name: Ord + Clone + 'static;
     /// The kind's names in the identity file.
     fn names(ids: &mut IdsFile) -> &mut BTreeMap<Uid, Self::Name>;
-    /// The names the declarations hold.
-    fn declared(schema: &Schema) -> BTreeSet<Self::Name>;
+    /// The names the declarations hold, borrowed: nothing is copied for a name that did not change.
+    fn declared(schema: &Schema) -> impl Iterator<Item = &Self::Name>;
     /// The rename an intent states, or `None` for another intent or for a pair that is no
     /// rename of this kind (a text search pair across kinds or schemas, DEC-2728.5): it
     /// claims nothing and is left for the unused-intent sweep.
@@ -1186,8 +1186,8 @@ impl RenameKind for Types {
     fn names(ids: &mut IdsFile) -> &mut BTreeMap<Uid, Self::Name> {
         &mut ids.types
     }
-    fn declared(schema: &Schema) -> BTreeSet<Self::Name> {
-        schema.types.keys().cloned().collect()
+    fn declared(schema: &Schema) -> impl Iterator<Item = &Self::Name> {
+        schema.types.keys()
     }
     fn rename(intent: &Intent) -> Option<(&Self::Name, &Self::Name)> {
         let Intent::RenameType { from, to } = intent else {
@@ -1239,8 +1239,8 @@ impl RenameKind for Roles {
     fn names(ids: &mut IdsFile) -> &mut BTreeMap<Uid, Self::Name> {
         &mut ids.roles
     }
-    fn declared(schema: &Schema) -> BTreeSet<Self::Name> {
-        schema.roles.keys().cloned().collect()
+    fn declared(schema: &Schema) -> impl Iterator<Item = &Self::Name> {
+        schema.roles.keys()
     }
     fn rename(intent: &Intent) -> Option<(&Self::Name, &Self::Name)> {
         let Intent::RenameRole { from, to } = intent else {
@@ -1292,8 +1292,8 @@ impl RenameKind for Tables {
     fn names(ids: &mut IdsFile) -> &mut BTreeMap<Uid, Self::Name> {
         &mut ids.tables
     }
-    fn declared(schema: &Schema) -> BTreeSet<Self::Name> {
-        schema.tables.keys().cloned().collect()
+    fn declared(schema: &Schema) -> impl Iterator<Item = &Self::Name> {
+        schema.tables.keys()
     }
     fn rename(intent: &Intent) -> Option<(&Self::Name, &Self::Name)> {
         let Intent::RenameTable { from, to } = intent else {
@@ -1381,8 +1381,8 @@ impl RenameKind for Search {
     fn names(ids: &mut IdsFile) -> &mut BTreeMap<Uid, Self::Name> {
         &mut ids.search
     }
-    fn declared(schema: &Schema) -> BTreeSet<Self::Name> {
-        schema.search.keys().cloned().collect()
+    fn declared(schema: &Schema) -> impl Iterator<Item = &Self::Name> {
+        schema.search.keys()
     }
     fn rename(intent: &Intent) -> Option<(&Self::Name, &Self::Name)> {
         let Intent::RenameSearch { from, to } = intent else {
@@ -1423,20 +1423,20 @@ fn resolve_renames<K: RenameKind>(
     blockers: &mut Vec<Blocker>,
     used: &mut BTreeSet<usize>,
 ) -> Renamed<K::Name> {
-    let declared_names = K::declared(declared);
     // An owned copy: the loop below reads while mutating `r.ids`.
     let known: BTreeMap<K::Name, Uid> = K::names(&mut r.ids)
         .iter()
         .map(|(u, n)| (n.clone(), u.clone()))
         .collect();
-    let mut appeared: BTreeSet<K::Name> = declared_names
-        .iter()
+    // Only a name that changed is copied: the two sets own what they hold, and a plan with
+    // nothing renamed builds them empty.
+    let mut appeared: BTreeSet<K::Name> = K::declared(declared)
         .filter(|n| !known.contains_key(*n))
         .cloned()
         .collect();
     let mut disappeared: BTreeSet<K::Name> = known
         .keys()
-        .filter(|n| !declared_names.contains(*n))
+        .filter(|n| !K::declares(declared, n))
         .cloned()
         .collect();
 
@@ -1475,7 +1475,7 @@ fn resolve_renames<K: RenameKind>(
             && intents
                 .iter()
                 .any(|candidate| K::retire(candidate).is_some_and(|(name, _)| name == from));
-        if disappeared.contains(from) && declared_names.contains(to) && known.contains_key(to) {
+        if disappeared.contains(from) && K::declares(declared, to) && known.contains_key(to) {
             if (current_decision || !claims.iter().any(|claim| claim.source == from))
                 && !stale_annotation
                 && occupied_targets.insert(to.clone())
