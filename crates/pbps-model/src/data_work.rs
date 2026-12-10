@@ -149,7 +149,7 @@ mod tests {
     }
 
     #[test]
-    fn data_work_upgrades_a_known_old_snapshot_without_rewriting_it() {
+    fn data_work_copies_the_newest_snapshot_without_rewriting_it() {
         let mut old = StateSnapshot::new(
             StateKind::Apply,
             "postgres",
@@ -157,12 +157,10 @@ mod tests {
             IdsFile::default(),
             "deployer",
         );
-        old.version = 33;
         old.git_sha = Some("deployed-branch".into());
         old.plan_checksum = Some("a".repeat(64));
-        let bytes = crate::state::historical_row(&old);
+        let bytes = serde_json::to_string(&old).unwrap();
         let read = StateSnapshot::from_json(&bytes).unwrap();
-        assert_eq!(read.version, 33);
         assert!(read.data_work.is_none());
         let new = read
             .recording_data_work(
@@ -181,7 +179,12 @@ mod tests {
         assert_eq!(new.baseline_evidence, old.baseline_evidence);
         assert!(new.plan_checksum.is_none());
         assert_eq!(new.git_sha.unwrap().raw(), "operator-branch");
-        assert_eq!(crate::state::historical_row(&old), bytes);
+        assert_eq!(serde_json::to_string(&old).unwrap(), bytes);
+        // Negative: the same row at an older number is refused when read
+        // (DEC-3406.1), so no data work is recorded over it.
+        let mut older: serde_json::Value = serde_json::from_str(&bytes).unwrap();
+        older["version"] = (crate::state::CURRENT_VERSION - 1).into();
+        assert!(StateSnapshot::from_json(&older.to_string()).is_err());
     }
 
     #[test]

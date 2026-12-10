@@ -3334,7 +3334,7 @@
       ]
     },
     "LedgerRow": {
-      "description": "One ledger row, without opening its recorded schema.\n\nThe snapshot's `schema` and `ids` are deliberately not here: they are the\nwhole database, they are what `state show` and `state export` will be for,\nand a timeline that carried them would send megabytes to a page that draws\na list of dates.\n\nThe fields that come from the recorded state are optional, and the ones\nbeside them are not, because a row whose state this build cannot read is\nstill a row: an environment upgraded across a state-format change keeps\nentries older than `OLDEST_READABLE_VERSION`, and `unreadable` is what says\nso on the row rather than in place of the whole history.",
+      "description": "One ledger row, without opening its recorded schema.\n\nThe snapshot's `schema` and `ids` are deliberately not here: they are the\nwhole database, they are what `state show` and `state export` will be for,\nand a timeline that carried them would send megabytes to a page that draws\na list of dates.\n\nThe fields that come from the recorded state are optional, and the ones\nbeside them are not, because a row whose state this build cannot read is\nstill a row: an environment upgraded across a state-format change keeps\nentries at a number this build does not read, and `unreadable` is what says\nso on the row rather than in place of the whole history.",
       "type": "object",
       "properties": {
         "id": {

@@ -194,35 +194,44 @@ fn a_kept_modules_declared_edge_replaces_its_recorded_edge() {
     }
 }
 
+/// A state file from the build before `object_deps`, edges as `module_deps`, is
+/// refused by its number (DEC-3406.1). Read as a state with no edges it would
+/// drop the two views in name order, the dependent last; the plan is refused
+/// and nothing is written instead.
 #[test]
-fn a_legacy_states_migrated_edges_order_removed_modules() {
+fn a_state_file_at_an_older_number_is_refused_and_not_read_as_no_edges() {
     for dialect in MULTI_SCHEMA_DIALECTS {
         let p = Project::new(dialect, true);
         let mut row = p.snapshot();
-        row["version"] = (pbps_model::state::OBJECT_DEPS_VERSION - 1).into();
-        row.as_object_mut().unwrap().remove("object_deps");
-        row["module_deps"] = serde_json::json!({"app.a": ["app.b"]});
-        let migrated = StateSnapshot::from_json(&row.to_string()).unwrap();
-        assert_eq!(migrated.object_deps.len(), 1);
+        let older = pbps_model::state::CURRENT_VERSION - 1;
+        row["version"] = older.into();
+        let fields = row.as_object_mut().unwrap();
+        fields.remove("object_deps");
+        fields.remove("format_fingerprint");
+        fields.insert(
+            "module_deps".into(),
+            serde_json::json!({"app.a": ["app.b"]}),
+        );
         let state = p.state(&row);
         p.remove_views();
-        let git = steps(&p.plan(&["--since", "HEAD"]));
-        let file = steps(&p.plan(&["--base", &state]));
-        eprintln!("{dialect}: legacy git={git:?}, state={file:?}");
-        assert_eq!(file, git, "{dialect}");
-        // An old row without either field already means no recorded edges.
-        row.as_object_mut().unwrap().remove("module_deps");
+        let path = p.root.join("plan.json");
+        let _ = std::fs::remove_file(&path);
+        let out = Command::new(env!("CARGO_BIN_EXE_pbps"))
+            .arg("--project")
+            .arg(&p.root)
+            .args(["plan", "--base", &state, "--out"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{dialect}: {stderr}");
         assert!(
-            StateSnapshot::from_json(&row.to_string())
-                .unwrap()
-                .object_deps
-                .is_empty()
+            stderr.contains(&format!(
+                "this is a version {older} state and this build of pbps reads version {}",
+                pbps_model::state::CURRENT_VERSION
+            )),
+            "{dialect}: {stderr}"
         );
-        let state = p.state(&row);
-        assert_eq!(
-            steps(&p.plan(&["--base", &state])),
-            ["drop_module app.b", "drop_module app.a"],
-            "{dialect}"
-        );
+        assert!(!path.exists(), "{dialect}: a refused plan wrote no file");
     }
 }

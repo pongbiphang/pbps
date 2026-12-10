@@ -440,18 +440,6 @@ fn export(
     force: bool,
     dialect: &dyn pbps_dialect::Dialect,
 ) -> Result<(ExportData, Vec<output::Finding>), Refusal> {
-    if entry.snapshot.version != pbps_model::state::CURRENT_VERSION {
-        return Err(Refusal::new(
-            "state.export-version",
-            format!(
-                "Entry #{} has state version {}; state export requires version {}. \
-                 Inspect it with state show and reconstruct reviewed declarations, or recover them from git.",
-                entry.id,
-                entry.snapshot.version,
-                pbps_model::state::CURRENT_VERSION,
-            ),
-        ));
-    }
     let dir = project.schema_dir();
     let invalid = |e: anyhow::Error| {
         Refusal::new(
@@ -738,27 +726,6 @@ mod tests {
                 "{count} files made {calls} identity inspections"
             );
         }
-    }
-
-    #[test]
-    fn state_history_old_export_versions_are_named_and_write_nothing() {
-        let (_stage, project, mut entry) = fixture("history-old");
-        entry.snapshot.version -= 1;
-        let error = export(
-            &project,
-            &entry,
-            true,
-            crate::dialect(&project).unwrap().as_ref(),
-        )
-        .err()
-        .unwrap();
-        assert_eq!(error.id, "state.export-version");
-        assert!(
-            error
-                .message
-                .contains(&format!("state version {}", entry.snapshot.version))
-        );
-        assert!(!project.schema_dir().exists());
     }
 
     #[test]

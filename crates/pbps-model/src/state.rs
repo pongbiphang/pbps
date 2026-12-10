@@ -8,17 +8,21 @@
 
 use crate::declared::Declared;
 use crate::ids::IdsFile;
-use crate::module::ModuleDeps;
 use crate::object_ref::ObjectEdges;
 use crate::schema::Schema;
 use schemars::JsonSchema;
 
-/// The current state-snapshot format version.
+/// The current state-snapshot format version, and the only one this build reads.
 ///
 /// The number is a release label, and what tells two builds apart is the fingerprint
 /// recorded beside it (DEC-2412.2, DEC-2412.3). The history below is kept as written and
 /// takes no new line: history lives in DEC entries, and a change adds neither a line nor a
 /// number here until a release has frozen one.
+///
+/// A snapshot at any other number is refused by name, never read in part (DEC-3406.1).
+/// Until the first release only an earlier development build wrote an older number, and
+/// no reader for one is kept: the notes on which older versions stayed readable went with
+/// that reader, and the entries the lines below cite keep the reasons.
 ///
 /// Bumped to 2 when `Schema` grew `modules`: what a state records is what a
 /// drift check compares, so an older client would deserialize a new snapshot,
@@ -42,104 +46,69 @@ use schemars::JsonSchema;
 ///
 /// Bumped to 6 when a module's key became a [`crate::ModuleId`] (ADR-0009 §1).
 /// This one is not an added field but a changed meaning: a version 5 snapshot
-/// spells a trigger as `app.audit` with its table in a field beside it, and
-/// this build reads `app.audit` as a *view or routine* named `audit` and has
-/// nowhere to put the table. Read partially it would say the environment has
-/// a module it does not have, and no trigger where there is one. Refused, and
-/// re-recorded — the project is pre-release and a baseline is one command
-/// (DECISIONS 145).
+/// spells a trigger as `app.audit` with its table in a field beside it.
 ///
 /// Bumped to 7 when the state gained [`Declared`]: what each managed object
 /// was declared as when last written, beside what the engine read back
-/// (ADR-0009 §2.2, ADR-0013 §3–§4). A version 6 state stays readable, with
-/// the field empty — see `OLDEST_READABLE_VERSION`.
+/// (ADR-0009 §2.2, ADR-0013 §3–§4).
 ///
-/// Bumped to 8 when a table gained [`crate::Clustered`], its layout
-/// (#1178). A version 7 state stays readable, and `None` is what it says:
-/// see `OLDEST_READABLE_VERSION`.
+/// Bumped to 8 when a table gained [`crate::Clustered`], its layout (#1178).
 ///
-/// Bumped to 9 when a column gained its collation (#1175). Versions 6 to 8
-/// stay readable, for the reason 8 kept them: see `OLDEST_READABLE_VERSION`.
+/// Bumped to 9 when a column gained its collation (#1175).
 ///
 /// Bumped to 10 when an index gained its method and each key its operator
-/// class (DEC-1169.1). Versions 6 to 9 stay readable: see
-/// `OLDEST_READABLE_VERSION`.
+/// class (DEC-1169.1).
 ///
 /// Bumped to 11 when an index key could be an expression and the declared
-/// record gained its text (DEC-1169.2). Versions 6 to 10 stay readable: see
-/// `OLDEST_READABLE_VERSION`.
+/// record gained its text (DEC-1169.2).
 ///
 /// Bumped to 12 when a column gained its generation expression and the
-/// declared record its text (DEC-1168.1). Versions 6 to 11 stay readable:
-/// see `OLDEST_READABLE_VERSION`.
+/// declared record its text (DEC-1168.1).
 ///
 /// Bumped to 13 when a table gained its SQL Server computed columns and the
-/// declared record their expressions (DEC-1174.1). Versions 6 to 12 stay
-/// readable.
+/// declared record their expressions (DEC-1174.1).
 ///
 /// Bumped to 14 when a table gained its PostgreSQL replica identity
-/// (DEC-1444.1). Versions 6 to 13 stay readable.
+/// (DEC-1444.1).
 ///
 /// Bumped to 15 when a table gained its PostgreSQL storage parameters
-/// (DEC-1441.1). Versions 6 to 14 stay readable.
+/// (DEC-1441.1).
 ///
 /// Bumped to 16 when an index, a key and a unique constraint gained their
-/// PostgreSQL storage parameters (DEC-1442.1). Versions 6 to 15 stay
-/// readable.
+/// PostgreSQL storage parameters (DEC-1442.1).
 ///
 /// Bumped to 17 when a table gained its PostgreSQL persistence (DEC-1443.1).
-/// Versions 6 to 16 stay readable.
 ///
 /// Bumped to 18 when a table gained its SQL Server period and system
-/// versioning (DEC-1176.1). Versions 6 to 17 stay readable.
+/// versioning (DEC-1176.1).
 ///
 /// Bumped to 19 when a column's type could be a PostgreSQL array, `T[]`
-/// (DEC-1167.1). Versions 6 to 18 stay readable.
+/// (DEC-1167.1).
 ///
 /// Bumped to 20 when a table could be a PostgreSQL range-partitioned parent
-/// or one of its partitions (DEC-1170.2). Versions 6 to 19 stay readable.
+/// or one of its partitions (DEC-1170.2).
 ///
 /// Bumped to 21 when a partition could hold its own column defaults and NOT
-/// NULLs (DEC-1578.1). Versions 6 to 20 stay readable.
+/// NULLs (DEC-1578.1).
 ///
 /// Bumped to 22 when a foreign key's action could be `restrict`
-/// (DEC-1633.1). Versions 6 to 21 stay readable.
+/// (DEC-1633.1).
 ///
 /// Bumped to 23 when a parent's partitions could be external (DEC-1533.1).
-/// Versions 6 to 22 stay readable.
 ///
 /// Bumped to 24 when a numbering source could hold its sequence's bounds,
-/// cycle and cache (DEC-1921.1). Versions 6 to 23 stay readable.
+/// cycle and cache (DEC-1921.1).
 ///
 /// Bumped to 25 when a partitioned table could be LIST or HASH, and a
 /// partition bounded by a list or a modulus and remainder (DEC-1632.1).
-/// Versions 6 to 24 stay readable.
 ///
-/// Bumped to 26 for row-security flags and policies (DEC-1172.2). Versions
-/// 6 to 25 stay readable: earlier readers excluded every such table.
+/// Bumped to 26 for row-security flags and policies (DEC-1172.2).
 ///
 /// Bumped to 27 for the derived `serial-sequences` permission (DEC-1892.1),
-/// which a recorded role can hold. Versions 6 to 26 stay readable: they hold
-/// none, and a read that lacks it is the drift the next plan corrects.
+/// which a recorded role can hold.
 ///
 /// Readers refuse a version they do not understand rather than reading it
 /// partially.
-///
-/// Version 4 is still read, and 3 is not, and the line between them is the
-/// project's own rule about absence (DECISIONS 160). Every field a later
-/// version adds defaults to empty, but "empty" is only a safe reading where it
-/// is a *true* one. An environment recorded before roles were managed **is**
-/// one with no managed roles, so a version 4 snapshot read by this build says
-/// exactly what that environment was — and refusing it would leave a deployed
-/// environment with no way to be read at all, since re-recording one reads the
-/// latest entry first (DECISIONS 138). A version 3 snapshot predates
-/// `module_deps`, and "no dependencies" is not a true reading of it but a
-/// missing one: a later revision that removes several dependent modules has
-/// no declaration left carrying their `depends_on:` edges, so the drop order
-/// comes from the snapshot — and defaulted to empty it falls back to name
-/// order, which can drop a schema-bound dependency before its dependent.
-/// Refused, with the remedy `check_version` already names: re-record it with
-/// `pbps baseline --reason ...`.
 /// 28 records authored policy predicates independently (DEC-1172.2).
 /// Version 29 admits existing user-type references (DEC-1523.2).
 /// Version 30 records declared enums and domains (DEC-1635.1).
@@ -147,128 +116,32 @@ use schemars::JsonSchema;
 /// Version 32 records authored domain expressions beside catalog definitions (DEC-1635.4).
 /// Version 33 records a module's `options`: a view's `WITH SCHEMABINDING` and its
 /// indexes (DEC-2329.1, DEC-2329.3).
-/// Version 34 adds self-reported data work; earlier snapshots truthfully have none
-/// (DEC-2402.1). Older clients must refuse the new kind rather than treat its
-/// reporting checkout as deployed schema evidence.
+/// Version 34 adds self-reported data work (DEC-2402.1). Older clients must refuse the new
+/// kind rather than treat its reporting checkout as deployed schema evidence.
 /// Version 35 keeps per-link rebuild conversion history (DEC-2298.13).
 /// Version 36 records exact installed PostgreSQL extensions (DEC-2447.1).
 /// Version 37 keeps the target assertions the applied plan recorded (DEC-2401.4).
-/// Version 38 records the GiST index method and a column key's collation (DEC-2448.2);
-/// every older snapshot truthfully holds neither.
-/// Version 39 records exclusion constraints (DEC-2448.3); every older snapshot truthfully
-/// holds none.
-/// Version 40 records the BRIN index method (DEC-2449.1); every older snapshot
-/// truthfully holds none.
-/// Version 42 records text search configurations and dictionaries (#2728); every older
-/// snapshot truthfully holds none. 41 belongs to another change.
+/// Version 38 records the GiST index method and a column key's collation (DEC-2448.2).
+/// Version 39 records exclusion constraints (DEC-2448.3).
+/// Version 40 records the BRIN index method (DEC-2449.1).
+/// Version 42 records text search configurations and dictionaries (#2728). 41 belongs to
+/// another change.
 /// Version 43 records an exclusion key's operator qualified by the schema of the package
-/// that provides it (DEC-2447.14); an older build would refuse the snapshot, and every older
-/// snapshot truthfully holds only operators of `pg_catalog`.
-/// Version 46 records a SQL Server table's, key's and index's `filegroup` (DEC-2813.1); every
-/// older snapshot truthfully holds none, and an older build would reject the field.
+/// that provides it (DEC-2447.14); an older build would refuse the snapshot.
+/// Version 46 records a SQL Server table's, key's and index's `filegroup` (DEC-2813.1); an
+/// older build would reject the field.
 /// Version 47 records the annotations as `object_deps`, a flat list of reference
-/// pairs, in place of the module-only `module_deps` (DEC-2469.7); an older snapshot
-/// is converted on read, see [`OBJECT_DEPS_VERSION`]. 44 and 45 were reserved and never
-/// used; 46 belongs to another change.
-/// Version 49 records standalone sequences (DEC-2721.1); every older snapshot truthfully
-/// holds none. 48 was reserved and never used.
+/// pairs, in place of the module-only `module_deps` (DEC-2469.7). 44 and 45 were reserved
+/// and never used; 46 belongs to another change.
+/// Version 49 records standalone sequences (DEC-2721.1). 48 was reserved and never used.
 /// Version 50 records the retirement of an exclusion constraint in the snapshot's identities
-/// (DEC-2448.4); every older snapshot truthfully holds none, and an older build would reject
-/// the section.
-/// Version 51 records a key's `opclass_parameters` (DEC-2449.2); every older snapshot
-/// truthfully holds none, and an older build would reject the field.
+/// (DEC-2448.4); an older build would reject the section.
+/// Version 51 records a key's `opclass_parameters` (DEC-2449.2); an older build would reject
+/// the field.
 /// Version 52 records `format_fingerprint` next to the number (DEC-2412.2). It is the last
 /// number moved by a change: from here the number moves once per release, and what tells
 /// two builds apart is the fingerprint.
 pub const CURRENT_VERSION: u32 = 52;
-
-/// The first version that records `object_deps` and no longer `module_deps`.
-///
-/// A constant of its own, not `CURRENT_VERSION`: the cut is where this one
-/// format changed, and a later bump by another change must not move it. A row
-/// below it is read through [`ObjectEdges::from_legacy`]; a row at or above it
-/// must carry `object_deps` and may not carry `module_deps`.
-pub const OBJECT_DEPS_VERSION: u32 = 47;
-
-/// The oldest snapshot version this build reads as its own.
-///
-/// 6, not 4: the module key's meaning changed under the same spelling, so
-/// there is no reading of an older snapshot that is merely incomplete. And 6,
-/// not 7: version 7 adds what was *declared* beside the read-back, and a
-/// version 6 state recorded none of it — so "nothing declared here" is what
-/// that state truly says, and the differ falls back to the read-back it always
-/// compared (DECISIONS 207, the same rule that keeps 4 readable).
-///
-/// Still 6 at version 8, whose `clustered` a version 6 or 7 state lacks
-/// (#1178), and by the same rule: absent means the default layout, a
-/// clustered primary key or a heap without one, and that is true of every
-/// table the old reader wrote a state for, with one exception that is not
-/// silent. The old reader adopted no clustered index other than a key's, and
-/// since #1186 no key laid out otherwise; a table it recorded from before
-/// #1186 with a nonclustered key now reads back with a `clustered` line its
-/// state lacks, and the drift check stops on that before anything is planned
-/// against the wrong layout — which is a finding with a remedy (`baseline`),
-/// not a wrong recording carried forward.
-///
-/// Still 6 at version 9, whose column `collation` an older state lacks
-/// (#1175): absent is the database default, and every column an older
-/// reader recorded was under it or reported as a limitation (DECISIONS 443),
-/// which no recorder accepts on a managed table. A state from before that
-/// report, with a collated column recorded plain, reads back as drift.
-///
-/// Still 6 at version 10, whose index `method` and key `opclass` an older
-/// state lacks (DEC-1169.1): absent is the B-tree under default classes, which is
-/// every index an older reader recorded. It reported every other one as a
-/// limitation, and no recorder accepts one of those on a managed table.
-///
-/// Still 6 at version 11, whose expression keys and their declared texts an
-/// older state lacks (DEC-1169.2): an older reader recorded every key as a
-/// column, which each was, and reported an expression index as a limitation,
-/// which no recorder accepts on a managed table.
-///
-/// Still 6 at version 12, whose generation expressions an older state lacks
-/// (DEC-1168.1): an older reader reported every generated column as a
-/// limitation, and no recorder accepts one on a managed table, so no
-/// recorded column was generated.
-///
-/// Still 6 at version 13, whose computed columns an older state lacks
-/// (DEC-1174.1): an older reader left every computed column out as a
-/// limitation, so no recorded table had one.
-///
-/// Still 6 at version 14, whose replica identities an older state lacks
-/// (DEC-1444.1): an older reader left every table whose identity was not the
-/// default out as a limitation, so every recorded table had the default,
-/// which is what an absent identity reads as.
-///
-/// Still 6 at version 15, whose storage parameters an older state lacks
-/// (DEC-1441.2). Here absence is not always a true reading: an older reader
-/// did not read `reloptions` at all, so a tuned table was recorded without
-/// them. It is not silent: the live read now carries them, so the drift
-/// check stops the next plan and `verify` names the table, as with the
-/// clustered layout of DEC-1178.2. Re-recording is `baseline`.
-///
-/// Still 6 at version 16, whose index storage parameters an older state
-/// lacks (DEC-1442.2), for the same reason and with the same remedy: an
-/// older reader did not read an index's `reloptions` either.
-///
-/// Still 6 at version 17, whose table persistence an older state lacks
-/// (DEC-1443.2): an older reader left every unlogged table out as a
-/// limitation, so every recorded table was permanent, which is what an
-/// absent `unlogged` reads as.
-///
-/// Still 6 at version 18, whose `system_time` an older state lacks
-/// (DEC-1176.2): an older reader left every table with a period out as a
-/// limitation, so every recorded table was ordinary, which is what an absent
-/// `system_time` reads as.
-///
-/// Still 6 at version 19, whose array types an older state never holds
-/// (DEC-1167.2): an older reader left a table with an array column out as a
-/// limitation, so no recorded column is an array.
-///
-/// Still 6 at version 20 (DEC-1170.2): an older reader left a partitioned
-/// table and every partition out as a limitation, so every recorded table is
-/// neither, which is what absent fields read as.
-pub const OLDEST_READABLE_VERSION: u32 = 6;
 
 /// How this state came about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, JsonSchema)]
@@ -357,8 +230,9 @@ impl std::fmt::Display for StateKind {
 pub struct StateSnapshot {
     pub version: u32,
     /// The format identity of the build that recorded this snapshot (DEC-2412.2): what
-    /// tells two development builds with the same `version` apart. Absent in every
-    /// snapshot before version 52. Set only by [`StateSnapshot::stamp`].
+    /// tells two development builds with the same `version` apart. Set only by
+    /// [`StateSnapshot::stamp`]; a row without one is refused as written by no build of
+    /// this number, which `Option` lets the refusal say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format_fingerprint: Option<String>,
     /// The dialect of the engine that recorded this snapshot, spelt as the
@@ -368,7 +242,7 @@ pub struct StateSnapshot {
     /// (DEC-3073.1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dialect: Option<String>,
-    /// Absent in versions 6–30: no evidence, so the parent refusal remains.
+    /// Absent where no evidence was recorded, so the parent refusal remains.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline_evidence: Option<crate::baseline_evidence::BaselineEvidence>,
     pub kind: StateKind,
@@ -398,9 +272,7 @@ pub struct StateSnapshot {
     ///
     /// Always written, an empty list included, and never defaulted on read: a
     /// row of this version without it lost the field, which is not the same
-    /// fact as "no edges" (absent, empty and unreadable are three results). A
-    /// row older than [`OBJECT_DEPS_VERSION`] is converted by
-    /// [`StateSnapshot::read_json`] before it gets here.
+    /// fact as "no edges" (absent, empty and unreadable are three results).
     pub object_deps: ObjectEdges,
 
     /// The commit that produced this state. `None` for a baseline taken outside
@@ -432,9 +304,7 @@ pub struct StateSnapshot {
     /// this tool — module text, the three verbatim expressions, and the
     /// bindings — beside the schema read back (ADR-0009 §2.2, ADR-0013 §3–§4).
     /// Empty for a baseline or a snapshot, which record the database as it
-    /// stands and applied nothing; and empty in a version 6 state, which
-    /// recorded none, so reading one as empty is a *true* reading (DECISIONS
-    /// 207).
+    /// stands and applied nothing.
     #[serde(default, skip_serializing_if = "Declared::is_empty")]
     pub declared: Declared,
 }
@@ -557,8 +427,10 @@ impl StateSnapshot {
         use crate::DataWorkError;
         match (&self.kind, &self.data_work) {
             (StateKind::DataWork, Some(work)) => {
-                if self.version < 34 || self.staged.is_some() || self.plan_checksum.is_some() {
-                    return Err(DataWorkError("data work requires snapshot version 34 or later, no staged progress and no applied-plan checksum".into()));
+                if self.staged.is_some() || self.plan_checksum.is_some() {
+                    return Err(DataWorkError(
+                        "data work requires no staged progress and no applied-plan checksum".into(),
+                    ));
                 }
                 crate::Reason::new(self.reason.as_ref().map_or("", crate::Text::raw))
                     .map_err(|e| DataWorkError(e.to_string()))?;
@@ -679,129 +551,20 @@ impl StateSnapshot {
         let envelope: Envelope =
             serde_json::from_str(json).map_err(|e| Unreadable::Malformed(e.to_string()))?;
         check_version_number(envelope.version).map_err(Unreadable::UnsupportedVersion)?;
-        // At this build's number only, and before the strict parse: another build's
-        // row would otherwise be refused as an unknown field (DEC-2412.2).
+        // Before the strict parse: another build's row would otherwise be refused as an
+        // unknown field (DEC-2412.2). The number check above has already refused every
+        // other number, so every row that gets here is asked.
         crate::format::STATE
             .check(envelope.version, envelope.format_fingerprint.as_deref())
             .map_err(|e| {
                 Unreadable::UnsupportedVersion(format!("this state {e}. {}", e.remedy()))
             })?;
-        let snapshot: Self = if envelope.version < OBJECT_DEPS_VERSION {
-            Self::read_before_object_deps(json, envelope.version)?
-        } else {
-            serde_json::from_str(json).map_err(|e| Unreadable::Malformed(e.to_string()))?
-        };
+        let snapshot: Self =
+            serde_json::from_str(json).map_err(|e| Unreadable::Malformed(e.to_string()))?;
         snapshot
             .validate_data_work()
             .map_err(|e| Unreadable::Malformed(e.to_string()))?;
         Ok(snapshot)
-    }
-}
-
-impl StateSnapshot {
-    /// Reads a row written before `object_deps`, whose edges are `module_deps`.
-    ///
-    /// The conversion is explicit and total: every pair becomes a
-    /// module-to-module edge with no schema lookup and no filtering, so an
-    /// edge whose owner is gone from that row's schema still orders the drop of
-    /// that module (DEC-2469.7). The two fields are never both accepted, and a
-    /// row of this age that already has the new one was written by no build:
-    /// it is refused rather than trusted. The legacy path goes away with
-    /// `OLDEST_READABLE_VERSION` at the first release (#1159).
-    fn read_before_object_deps(json: &str, version: u32) -> Result<Self, Unreadable> {
-        let malformed = |why: String| Unreadable::Malformed(why);
-        serde_json::from_str::<EachMemberOnce>(json).map_err(|e| malformed(e.to_string()))?;
-        let mut row: serde_json::Value =
-            serde_json::from_str(json).map_err(|e| malformed(e.to_string()))?;
-        let fields = row
-            .as_object_mut()
-            .ok_or_else(|| malformed("a state is a JSON object".into()))?;
-        let legacy = fields.shift_remove("module_deps");
-        if fields.contains_key("object_deps") {
-            return Err(malformed(if legacy.is_some() {
-                format!(
-                    "a version {version} state holds both `module_deps` and `object_deps`; \
-                     they are two sources for one fact"
-                )
-            } else {
-                format!(
-                    "a version {version} state cannot hold `object_deps`, which first \
-                     appeared in version {OBJECT_DEPS_VERSION}"
-                )
-            }));
-        }
-        let edges = match legacy {
-            None => ObjectEdges::default(),
-            Some(deps) => ObjectEdges::from_legacy(
-                &serde_json::from_value::<ModuleDeps>(deps)
-                    .map_err(|e| malformed(format!("`module_deps`: {e}")))?,
-            ),
-        };
-        fields.insert(
-            "object_deps".into(),
-            serde_json::to_value(&edges).expect("edges serialize"),
-        );
-        serde_json::from_value(row).map_err(|e| malformed(e.to_string()))
-    }
-}
-
-/// A JSON text in which no object names a member twice.
-///
-/// A row below the cut is rewritten through a generic JSON value, and a value
-/// keeps the last of two members with one name. The typed readers refuse a
-/// repeated field, but they would run only after the value had dropped it. So
-/// the text is read once before that, into nothing.
-///
-/// This is one rule for the whole row and it knows no field. It therefore also
-/// refuses a repeated key of a map, of which the typed readers keep the last.
-/// No build writes one.
-struct EachMemberOnce;
-
-impl<'de> serde::Deserialize<'de> for EachMemberOnce {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        use serde::de::{Error, MapAccess, SeqAccess, Visitor};
-        struct Walk;
-        impl<'de> Visitor<'de> for Walk {
-            type Value = EachMemberOnce;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a JSON value")
-            }
-            fn visit_bool<E: Error>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(EachMemberOnce)
-            }
-            fn visit_i64<E: Error>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(EachMemberOnce)
-            }
-            fn visit_u64<E: Error>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(EachMemberOnce)
-            }
-            fn visit_f64<E: Error>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(EachMemberOnce)
-            }
-            fn visit_str<E: Error>(self, _: &str) -> Result<Self::Value, E> {
-                Ok(EachMemberOnce)
-            }
-            fn visit_unit<E: Error>(self) -> Result<Self::Value, E> {
-                Ok(EachMemberOnce)
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<EachMemberOnce>()?.is_some() {}
-                Ok(EachMemberOnce)
-            }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut seen = std::collections::BTreeSet::new();
-                while let Some(name) = map.next_key::<String>()? {
-                    map.next_value::<EachMemberOnce>()?;
-                    if let Some(twice) = seen.replace(name) {
-                        // serde's own wording for a repeated field of a struct.
-                        return Err(A::Error::custom(format_args!("duplicate field `{twice}`")));
-                    }
-                }
-                Ok(EachMemberOnce)
-            }
-        }
-        d.deserialize_any(Walk)
     }
 }
 
@@ -818,9 +581,10 @@ impl<'de> serde::Deserialize<'de> for EachMemberOnce {
 /// output (DECISIONS 435).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unreadable {
-    /// The state named a version outside
-    /// `OLDEST_READABLE_VERSION..=CURRENT_VERSION`. The message is
-    /// [`check_version_number`]'s, which names the direction and the remedy.
+    /// The state named a version other than [`CURRENT_VERSION`], or was written
+    /// at it by another development build. The message is
+    /// [`check_version_number`]'s or the build check's, which name the
+    /// direction and the remedy.
     UnsupportedVersion(String),
 
     /// The state did not parse: either the envelope this reader needs before it
@@ -879,8 +643,12 @@ pub fn format_identity() -> &'static str {
 /// ignoring the fields it does not know — and the fields a state gains are the
 /// objects a drift check compares. Silently reporting "no drift" about half a
 /// schema is the one answer this tool must never give.
+///
+/// Only this build's number is read (DEC-3406.1). An older one was written by an
+/// earlier development build, and refusing it here, before anything else looks at
+/// the row, is what keeps every reading command from taking it for "no state".
 fn check_version_number(version: u32) -> Result<(), String> {
-    if (OLDEST_READABLE_VERSION..=CURRENT_VERSION).contains(&version) {
+    if version == CURRENT_VERSION {
         return Ok(());
     }
     Err(format!(
@@ -911,21 +679,6 @@ pub fn check_readable_version(version: u32) -> Result<(), Unreadable> {
     check_version_number(version).map_err(Unreadable::UnsupportedVersion)
 }
 
-/// A snapshot as a build older than [`OBJECT_DEPS_VERSION`] wrote it: without
-/// `object_deps`, which such a row may not hold. For tests that force an old
-/// version on today's struct; the edges must be empty, or they would be lost.
-#[cfg(test)]
-pub(crate) fn historical_row(snapshot: &StateSnapshot) -> String {
-    let mut row = serde_json::to_value(snapshot).unwrap();
-    let edges = row.as_object_mut().unwrap().shift_remove("object_deps");
-    assert_eq!(
-        edges,
-        Some(serde_json::json!([])),
-        "an old row has no edges here"
-    );
-    row.to_string()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -938,6 +691,10 @@ mod tests {
     /// Serde accepts a newer file by ignoring what it does not know, and the
     /// fields a state gains are the objects a drift check compares. "No drift"
     /// about half a schema is the one answer this tool must never give.
+    ///
+    /// An older number was written by an earlier development build, and no
+    /// reader for it is kept (DEC-3406.1): the version just below this one is
+    /// refused exactly as the oldest is, naming both numbers and the remedy.
     #[test]
     fn a_state_from_another_format_version_is_refused() {
         let mut snap = StateSnapshot::new(
@@ -948,75 +705,22 @@ mod tests {
             "leon",
         );
         assert!(snap.check_version().is_ok());
-
-        // The version before roles is read as an environment with none: the
-        // fields it lacks default to empty, that is a *true* reading of it,
-        // and refusing it would leave a deployed environment unreadable, its
-        // re-record included (DECISIONS 138). The version before that is
-        // refused, because "no module dependencies" is a missing reading
-        // rather than a true one (DECISIONS 160).
-        snap.version = OLDEST_READABLE_VERSION;
-        assert!(snap.check_version().is_ok());
-        snap.version = OLDEST_READABLE_VERSION - 1;
-        assert!(snap.check_version().unwrap_err().contains("older pbps"));
-        snap.version = CURRENT_VERSION + 1;
-        assert!(snap.check_version().unwrap_err().contains("newer pbps"));
-    }
-
-    /// What an entry from before roles actually holds, read by this build: the
-    /// same state with no roles, not an error and not a partial read.
-    ///
-    /// Version 3 by its number, not by the constant. It is a fixed historical
-    /// format, and what makes it unreadable is a specific thing it lacks:
-    /// `module_deps`. A test written against `OLDEST_READABLE_VERSION` follows
-    /// the constant wherever it goes and pins nothing — it passed unchanged
-    /// with the boundary moved back to 3 (DECISIONS 160).
-    #[test]
-    fn a_snapshot_from_before_module_dependencies_is_refused() {
-        let mut snap = StateSnapshot::new(
-            StateKind::Apply,
-            "postgres",
-            Schema::default(),
-            IdsFile::default(),
-            "leon",
-        );
-        snap.version = 3;
-        let e = snap.check_version().expect_err("version 3 is not readable");
-        assert!(e.contains("older pbps"), "{e}");
-        // And the remedy, because refusing without one strands the operator.
-        assert!(e.contains("pbps baseline"), "{e}");
-    }
-
-    /// Version 5 is what the trunk wrote before this phase, so it is what a
-    /// deployed environment is most likely to be sitting on — and it is
-    /// refused, not read partially. A version 5 snapshot spells a trigger as
-    /// `app.audit` with its table in a field beside it; this build reads that
-    /// key as a view and has nowhere to put the table (ADR-0009 §1). "No
-    /// modules of that shape" is not a true reading of such a snapshot, it is
-    /// a missing one, so the remedy is to re-record (DECISIONS 145, 203).
-    /// Version 6 is the exception the sibling test pins: it recorded nothing
-    /// as declared, and reading it so is true (DECISIONS 207).
-    #[test]
-    fn a_snapshot_from_before_module_identity_is_refused_with_its_remedy() {
-        for version in 1..OLDEST_READABLE_VERSION {
-            let mut snap = StateSnapshot::new(
-                StateKind::Apply,
-                "postgres",
-                Schema::default(),
-                IdsFile::default(),
-                "leon",
-            );
-            snap.version = version;
+        for older in [1, 5, 6, CURRENT_VERSION - 1] {
+            snap.version = older;
             let e = snap
                 .check_version()
-                .expect_err("every earlier version is refused");
-            assert!(e.contains("older pbps"), "version {version}: {e}");
-            assert!(e.contains("pbps baseline"), "version {version}: {e}");
+                .expect_err("an older number is refused");
+            assert_eq!(
+                e,
+                format!(
+                    "this is a version {older} state and this build of pbps reads version \
+                     {CURRENT_VERSION}. It was recorded by an older pbps; re-record it with \
+                     `pbps baseline --reason ...`."
+                )
+            );
         }
-        // Nothing older than 6 is readable, which is what makes the loop above
-        // the whole story rather than a sample of it; 6 is readable because
-        // the field 7 added is one it truly lacks.
-        assert_eq!(OLDEST_READABLE_VERSION, 6);
+        snap.version = CURRENT_VERSION + 1;
+        assert!(snap.check_version().unwrap_err().contains("newer pbps"));
     }
 
     fn schema_with(ty: &str) -> Schema {
@@ -1034,25 +738,6 @@ mod tests {
             },
         );
         s
-    }
-
-    #[test]
-    fn versions_6_through_30_read_without_catalog_evidence() {
-        let snapshot = StateSnapshot::new(
-            StateKind::Baseline,
-            "postgres",
-            Schema::default(),
-            IdsFile::default(),
-            "o",
-        );
-        let mut json = serde_json::to_value(snapshot).unwrap();
-        json.as_object_mut().unwrap().shift_remove("object_deps");
-        assert!(json.get("baseline_evidence").is_none());
-        for version in 6..=30 {
-            json["version"] = serde_json::json!(version);
-            let recorded = StateSnapshot::from_json(&json.to_string()).unwrap();
-            assert!(recorded.baseline_evidence.is_none(), "version {version}");
-        }
     }
 
     #[test]
@@ -1129,7 +814,7 @@ mod tests {
             increment: 1,
             options: Default::default(),
         };
-        // A version 43 snapshot, as it is read: no `sequences` key at all.
+        // A snapshot that recorded none, as it is read: no `sequences` key at all.
         let recorded = StateSnapshot::new(
             StateKind::Apply,
             "postgres",
@@ -1137,10 +822,7 @@ mod tests {
             IdsFile::default(),
             "leon",
         );
-        let mut value = serde_json::to_value(&recorded).unwrap();
-        value["version"] = 43.into();
-        // A row that old carries no `object_deps` either (DEC-2469.7).
-        value.as_object_mut().unwrap().shift_remove("object_deps");
+        let value = serde_json::to_value(&recorded).unwrap();
         assert!(value["schema"].get("sequences").is_none());
         let old = StateSnapshot::from_json(&value.to_string()).unwrap();
         let mut live = schema_with("nvarchar(255)");
@@ -1411,41 +1093,8 @@ mod tests {
         }
     }
 
-    /// A version 6 state recorded nothing as declared, so reading it with the
-    /// record empty says exactly what that state says — the same rule that
-    /// keeps version 4 readable (DECISIONS 160, 207). A newer or older-than-6
-    /// state is still refused.
     #[test]
-    fn a_version_6_state_reads_with_nothing_declared() {
-        let json = r#"{"version":6,"kind":"apply","schema":{"tables":{"dbo.t":{"columns":{"n":{"type":"int","nullable":true,"default":"((0))"}}}}},"ids":{"version":1,"tables":{},"columns":{}},"operator":"leon"}"#;
-        let snap = StateSnapshot::read_json(json).expect("a version 6 state parses");
-        assert!(snap.check_version().is_ok());
-        assert!(snap.declared.is_empty());
-        assert_eq!(
-            snap.schema.tables[&"dbo.t".parse::<TableName>().unwrap()].columns["n"].value_source,
-            crate::ValueSource::Default("((0))".into())
-        );
-        // Nor any layout (#1178): a state from before `clustered` is the
-        // default layout, at version 6 and at 7 alike (DEC-1178.2).
-        assert_eq!(
-            snap.schema.tables[&"dbo.t".parse::<TableName>().unwrap()].clustered,
-            None
-        );
-        let seven =
-            StateSnapshot::read_json(&json.replace("\"version\":6", "\"version\":7")).unwrap();
-        assert!(seven.check_version().is_ok());
-        // Parsed directly, past the version gate, to ask `check_version` about
-        // a snapshot in hand; a row of the current shape names its edges.
-        let newer: StateSnapshot = serde_json::from_str(&json.replace(
-            "\"version\":6",
-            &format!("\"version\":{},\"object_deps\":[]", CURRENT_VERSION + 1),
-        ))
-        .unwrap();
-        assert!(newer.check_version().unwrap_err().contains("newer pbps"));
-    }
-
-    #[test]
-    fn a_version_30_state_keeps_catalog_domain_text_without_a_declaration_record() {
+    fn a_state_keeps_catalog_domain_text_without_a_declaration_record() {
         let name: crate::TypeRef = "app.choice".parse().unwrap();
         let schema = Schema {
             types: [(
@@ -1472,22 +1121,20 @@ mod tests {
             IdsFile::default(),
             "tester",
         );
-        snapshot = snapshot.as_written_at(30);
-        // Version 30 can have table provenance, but cannot have domain provenance.
+        // Table provenance without domain provenance: the domain was recorded from the
+        // catalog and never declared through this tool.
         snapshot
             .declared
             .expressions
             .defaults
             .insert("app.t".parse().unwrap(), [("v".into(), "0".into())].into());
-        let mut json = serde_json::to_value(&snapshot).unwrap();
-        json.as_object_mut().unwrap().shift_remove("object_deps");
+        let json = serde_json::to_value(&snapshot).unwrap();
         assert!(json["declared"].get("types").is_none());
         let read = StateSnapshot::read_json(&json.to_string()).unwrap();
         assert!(read.declared.types.is_empty());
         assert_eq!(read.declared.overlay(&read.schema), schema);
         assert_eq!(read, snapshot);
 
-        snapshot.stamp("postgres");
         snapshot.declared = Declared::from_schema(&schema);
         let round_trip =
             StateSnapshot::read_json(&serde_json::to_string(&snapshot).unwrap()).unwrap();
@@ -1597,152 +1244,70 @@ mod tests {
         assert_eq!(before.target_assertions.len(), 1);
     }
 
-    /// A row as the build before `object_deps` wrote it: no new field, edges
-    /// as `module_deps`.
-    fn old_row(version: u32, module_deps: Option<serde_json::Value>) -> serde_json::Value {
-        let mut row =
-            serde_json::from_str::<serde_json::Value>(&historical_row(&StateSnapshot::new(
-                StateKind::Apply,
-                "postgres",
-                Schema::default(),
-                IdsFile::default(),
-                "o",
-            )))
-            .unwrap();
-        row["version"] = version.into();
-        if let Some(deps) = module_deps {
-            row["module_deps"] = deps;
-        }
-        row
+    /// A row of this build, as JSON to edit.
+    fn current_row() -> serde_json::Value {
+        serde_json::to_value(StateSnapshot::new(
+            StateKind::Apply,
+            "postgres",
+            Schema::default(),
+            IdsFile::default(),
+            "o",
+        ))
+        .unwrap()
     }
 
     fn module(name: &str) -> crate::object_ref::ObjectRef {
         crate::object_ref::ObjectRef::legacy(name).unwrap()
     }
 
+    /// A row one number below this build's, as the build that wrote it wrote it:
+    /// edges as `module_deps`, no `object_deps`, no fingerprint. The reader that
+    /// converted such a row is gone (DEC-3406.1), so it is refused by its number,
+    /// before its shape or its build is asked, and never read as a state with no
+    /// edges: absent, empty and unreadable are three results.
     #[test]
-    fn a_row_below_the_cut_converts_module_deps_to_object_deps() {
-        // `app.gone` is in no schema of the row: the conversion does not look,
-        // so a removed module's edge still orders its drop.
-        let row = old_row(
-            OBJECT_DEPS_VERSION - 1,
-            Some(serde_json::json!({
-                "app.gone": ["app.base", "app.other"],
-                "app.v": ["app.base"],
-            })),
+    fn a_row_below_this_number_is_refused_by_its_number_and_not_read() {
+        let older = CURRENT_VERSION - 1;
+        let mut row = current_row();
+        let fields = row.as_object_mut().unwrap();
+        fields.shift_remove("object_deps");
+        fields.shift_remove("format_fingerprint");
+        fields.insert("version".into(), older.into());
+        fields.insert(
+            "module_deps".into(),
+            serde_json::json!({"app.v": ["app.base"]}),
         );
-        let read = StateSnapshot::from_json(&row.to_string()).unwrap();
-        assert_eq!(read.version, OBJECT_DEPS_VERSION - 1);
-        let expected: ModuleDeps = [
-            (
-                "app.gone".parse().unwrap(),
-                ["app.base".parse().unwrap(), "app.other".parse().unwrap()].into(),
-            ),
-            (
-                "app.v".parse().unwrap(),
-                ["app.base".parse().unwrap()].into(),
-            ),
-        ]
-        .into();
-        assert_eq!(read.object_deps, ObjectEdges::from_legacy(&expected));
-        assert_eq!(read.object_deps.to_deps().modules(), expected);
-        assert_eq!(read.object_deps.len(), 3);
-        // Negative: the legacy key is gone after the read, not carried beside.
-        assert!(
-            !serde_json::to_string(&read)
-                .unwrap()
-                .contains("module_deps"),
-            "the converted row is written as object_deps only"
+        let Err(Unreadable::UnsupportedVersion(why)) = StateSnapshot::read_json(&row.to_string())
+        else {
+            panic!("an older row is an unsupported version, not malformed and not read");
+        };
+        assert_eq!(
+            why,
+            format!(
+                "this is a version {older} state and this build of pbps reads version \
+                 {CURRENT_VERSION}. It was recorded by an older pbps; re-record it with \
+                 `pbps baseline --reason ...`."
+            )
         );
-    }
-
-    #[test]
-    fn a_row_below_the_cut_with_neither_field_reads_as_no_edges() {
-        let row = old_row(OBJECT_DEPS_VERSION - 1, None);
-        let read = StateSnapshot::from_json(&row.to_string()).unwrap();
-        assert!(read.object_deps.is_empty());
-        // The oldest readable row is below the cut too.
-        let oldest = old_row(OLDEST_READABLE_VERSION, None);
-        assert!(StateSnapshot::from_json(&oldest.to_string()).is_ok());
-    }
-
-    #[test]
-    fn a_row_below_the_cut_holding_object_deps_is_refused() {
-        let edges = serde_json::json!([]);
-        let mut only = old_row(OBJECT_DEPS_VERSION - 1, None);
-        only["object_deps"] = edges.clone();
-        let why = StateSnapshot::from_json(&only.to_string()).unwrap_err();
+        // Whatever it holds: the same number with this build's fingerprint and the
+        // current shape is refused by the same sentence, so the build check, which
+        // asks only the current number, never decides an older row.
+        let mut shaped = current_row();
+        shaped["version"] = older.into();
+        let why = StateSnapshot::from_json(&shaped.to_string()).unwrap_err();
         assert!(
-            why.contains("object_deps") && why.contains("cannot hold"),
+            why.starts_with(&format!("this is a version {older} state")),
             "{why}"
         );
-        let mut both = old_row(OBJECT_DEPS_VERSION - 1, Some(serde_json::json!({})));
-        both["object_deps"] = edges;
-        let why = StateSnapshot::from_json(&both.to_string()).unwrap_err();
-        assert!(why.contains("both"), "{why}");
-        // Negative: an unreadable legacy map is named, not read as empty.
-        let bad = old_row(
-            OBJECT_DEPS_VERSION - 1,
-            Some(serde_json::json!({"app.v": 3})),
-        );
-        let why = StateSnapshot::from_json(&bad.to_string()).unwrap_err();
-        assert!(why.contains("module_deps"), "{why}");
-    }
-
-    /// A row below the cut goes through a JSON value, and a hand-edited field
-    /// must still be refused by name there, as in the strict parse. A caller
-    /// shows that name to the operator (`--base` refusals).
-    #[test]
-    fn a_row_below_the_cut_still_refuses_an_unknown_field_by_name() {
-        let mut row = old_row(OBJECT_DEPS_VERSION - 1, None);
-        row["surprise"] = 1.into();
-        let why = StateSnapshot::from_json(&row.to_string()).unwrap_err();
-        assert!(why.contains("unknown field `surprise`"), "{why}");
-        // Negative: the same row without it reads.
-        row.as_object_mut().unwrap().shift_remove("surprise");
-        assert!(StateSnapshot::from_json(&row.to_string()).is_ok());
-    }
-
-    /// A JSON value keeps the last of two members with one name, so the row
-    /// below the cut is checked as text before it becomes one. Every case here
-    /// was read without complaint through the value alone.
-    #[test]
-    fn a_row_below_the_cut_still_refuses_a_repeated_member_by_name() {
-        let once = old_row(
-            OBJECT_DEPS_VERSION - 1,
-            Some(serde_json::json!({"app.v": ["app.base"]})),
-        )
-        .to_string();
-        let refused = |from: &str, to: &str, name: &str| {
-            let twice = once.replacen(from, to, 1);
-            assert_ne!(twice, once, "the row has `{from}` to repeat");
-            let why = StateSnapshot::from_json(&twice).unwrap_err();
-            assert!(why.contains(&format!("duplicate field `{name}`")), "{why}");
-        };
-        // A field of the row; the value would have kept the second operator.
-        refused(
-            r#""operator":"#,
-            r#""operator":"x","operator":"#,
-            "operator",
-        );
-        // The legacy field itself: two sources for the edges.
-        refused(
-            r#""module_deps":"#,
-            r#""module_deps":{},"module_deps":"#,
-            "module_deps",
-        );
-        // A field of a nested struct.
-        refused(r#""tables":{}"#, r#""tables":{},"tables":{}"#, "tables");
-        // A key of a map: stricter than the typed reader, which keeps the last.
-        refused(r#""app.v":"#, r#""app.v":[],"app.v":"#, "app.v");
-        // Negative: the same row with every member once reads, edges and all.
-        let read = StateSnapshot::from_json(&once).unwrap();
-        assert_eq!(read.object_deps.len(), 1);
+        assert!(!why.contains("development build"), "{why}");
+        // Negative: the row this build wrote is read.
+        assert!(StateSnapshot::from_json(&current_row().to_string()).is_ok());
     }
 
     #[test]
     fn a_current_row_must_carry_object_deps_and_may_not_carry_module_deps() {
-        let mut row = old_row(OBJECT_DEPS_VERSION, None);
+        let mut row = current_row();
+        row.as_object_mut().unwrap().shift_remove("object_deps");
         let why = StateSnapshot::from_json(&row.to_string()).unwrap_err();
         assert!(why.contains("missing field `object_deps`"), "{why}");
         row["object_deps"] = serde_json::json!([]);
@@ -1750,15 +1315,6 @@ mod tests {
         row["module_deps"] = serde_json::json!({});
         let why = StateSnapshot::from_json(&row.to_string()).unwrap_err();
         assert!(why.contains("module_deps"), "{why}");
-    }
-
-    #[test]
-    fn the_cut_is_its_own_constant_and_not_the_current_version() {
-        // A later bump moves CURRENT_VERSION; the cut stays where the format
-        // changed, or rows between the two would be read the wrong way.
-        assert_eq!(OBJECT_DEPS_VERSION, 47);
-        const { assert!(OBJECT_DEPS_VERSION <= CURRENT_VERSION) };
-        const { assert!(OLDEST_READABLE_VERSION < OBJECT_DEPS_VERSION) };
     }
 
     #[test]
@@ -1794,7 +1350,7 @@ mod tests {
             })
         };
         let read = |edges: serde_json::Value| {
-            let mut row = old_row(OBJECT_DEPS_VERSION, None);
+            let mut row = current_row();
             row["object_deps"] = edges;
             StateSnapshot::from_json(&row.to_string())
         };
@@ -1898,13 +1454,21 @@ mod tests {
         );
     }
 
-    /// Every row written before this number has no fingerprint and stays
-    /// readable, so upgrading re-baselines nothing.
+    /// A row written before this number has no fingerprint, and is refused by
+    /// its number like any older row: upgrading re-records it with `baseline`.
     #[test]
-    fn an_older_row_without_a_fingerprint_is_read_as_before() {
+    fn an_older_row_without_a_fingerprint_is_refused_by_its_number() {
         let older = fresh().as_written_at(CURRENT_VERSION - 1);
-        assert_eq!(StateSnapshot::read_json(&as_row(&older)).unwrap(), older);
         assert!(!as_row(&older).contains("format_fingerprint"));
+        let Err(Unreadable::UnsupportedVersion(why)) = StateSnapshot::read_json(&as_row(&older))
+        else {
+            panic!("an older row is unsupported");
+        };
+        assert!(
+            why.contains("older pbps") && why.contains("pbps baseline"),
+            "{why}"
+        );
+        assert!(!why.contains("no fingerprint recorded"), "{why}");
     }
 
     /// A newer number keeps today's sentence, whatever fingerprint it holds.
@@ -1924,12 +1488,15 @@ mod tests {
     fn the_projected_number_check_does_not_ask_for_a_fingerprint() {
         assert!(check_readable_version(CURRENT_VERSION).is_ok());
         assert!(check_readable_version(CURRENT_VERSION + 1).is_err());
+        assert!(check_readable_version(CURRENT_VERSION - 1).is_err());
     }
 
     #[test]
     fn recording_data_work_stamps_the_row_it_writes() {
-        let old = fresh().as_written_at(30);
+        // The row it copies, with neither of the two stamps it must write.
+        let old = fresh().as_written_at(CURRENT_VERSION);
         assert_eq!(old.format_fingerprint, None);
+        assert_eq!(old.dialect, None);
         let work = crate::DataWorkRecord {
             identity: crate::DataWorkIdentity::ExternalVersion {
                 version: "job-v7".into(),
@@ -1950,6 +1517,18 @@ mod tests {
         assert_eq!(next.version, CURRENT_VERSION);
         assert_eq!(next.format_fingerprint.as_deref(), Some(format_identity()));
         assert_eq!(next.dialect.as_deref(), Some("postgres"));
+        // Negative: a row at an older number is refused, not copied forward.
+        let why = fresh()
+            .as_written_at(CURRENT_VERSION - 1)
+            .recording_data_work(
+                "postgres",
+                next.data_work.clone().unwrap(),
+                "leon".into(),
+                crate::Reason::new("backfill").unwrap(),
+                None,
+            )
+            .unwrap_err();
+        assert!(why.to_string().contains("older pbps"), "{why}");
     }
 
     #[test]
@@ -1985,16 +1564,7 @@ mod tests {
 
     #[test]
     fn a_snapshot_without_dialect_reads_as_absent_and_passes_dialect_checks() {
-        // Older-version snapshot written before `dialect` existed.
-        let older = fresh().as_written_at(CURRENT_VERSION - 1);
-        assert_eq!(older.dialect, None);
-        let older_json = as_row(&older);
-        assert!(!older_json.contains("\"dialect\""), "{older_json}");
-        let back = StateSnapshot::read_json_for_dialect(&older_json, "mssql").unwrap();
-        assert_eq!(back, older);
-        assert_eq!(back.check_dialect("mssql", "project"), Ok(()));
-
-        // Current-version snapshot with `dialect` absent (negative case).
+        // A current-version snapshot with `dialect` absent.
         let mut current = serde_json::to_value(fresh()).unwrap();
         current.as_object_mut().unwrap().shift_remove("dialect");
         let parsed = StateSnapshot::read_json_for_dialect(&current.to_string(), "mssql").unwrap();

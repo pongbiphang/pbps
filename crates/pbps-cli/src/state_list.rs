@@ -32,7 +32,7 @@ use crate::{db, output};
 /// The fields that come from the recorded state are optional, and the ones
 /// beside them are not, because a row whose state this build cannot read is
 /// still a row: an environment upgraded across a state-format change keeps
-/// entries older than `OLDEST_READABLE_VERSION`, and `unreadable` is what says
+/// entries at a number this build does not read, and `unreadable` is what says
 /// so on the row rather than in place of the whole history.
 #[derive(serde::Serialize, schemars::JsonSchema)]
 pub struct LedgerRow {

@@ -143,10 +143,17 @@ fn hostile_names_keep_master_artifact_bytes_checksums_and_sql() {
         .unwrap(),
         plan
     );
-    assert_eq!(
+    // The pinned bytes are an older number's, which this build refuses by that
+    // number (DEC-3406.1); the same state as this build writes it reads back whole.
+    assert!(
         StateSnapshot::from_json(&std::fs::read_to_string(root.join("state.json")).unwrap())
-            .unwrap(),
-        state
+            .is_err()
+    );
+    let mut current = state.clone();
+    current.stamp("postgres");
+    assert_eq!(
+        StateSnapshot::from_json(&serde_json::to_string(&current).unwrap()).unwrap(),
+        current
     );
     // Negative: changing the actual name still changes the approved bytes.
     let (_, _, mut ordinary, _) = artifacts("ordinary");

@@ -518,38 +518,28 @@ pub fn refusals(server: &str, pg: bool) {
         );
         set_record(connection, pg, *id, text);
     }
-    // A row from before `object_deps`, as the build that wrote it wrote it: that build
-    // had no `object_deps`, and a project with no module edges had no
-    // `module_deps` either (DEC-2469.7). Lowering only the version would make
-    // a row no build ever wrote, which the reader rightly refuses.
+    // A row from before `object_deps`, as the build that wrote it wrote it: an
+    // older number, no `object_deps`, no fingerprint. This build reads its own
+    // number only (DEC-3406.1), so every reader names the row unreadable, by
+    // its number, and none reads it as no entry or no state.
+    let older = pbps_model::state::CURRENT_VERSION - 1;
     let mut old: serde_json::Value = serde_json::from_str(text).unwrap();
-    old["version"] = (pbps_model::state::OBJECT_DEPS_VERSION - 1).into();
-    let mixed = old.to_string();
-    let edges = old.as_object_mut().unwrap().shift_remove("object_deps");
+    old["version"] = older.into();
+    let fields = old.as_object_mut().unwrap();
     assert_eq!(
-        edges,
+        fields.shift_remove("object_deps"),
         Some(serde_json::json!([])),
         "a fresh bootstrap has no edges"
     );
+    fields.shift_remove("format_fingerprint");
     set_record(connection, pg, *id, &old.to_string());
-    ok(d.run(&["state", "show", &id_text, "--db", connection]));
-    refused(
-        &d,
-        connection,
-        &["state", "export", &id_text, "--force"],
-        "state.export-version",
-        "state export requires version",
-    );
-    // Negative: the same lowered version that still holds `object_deps` was
-    // written by no build, and is refused as unreadable by naming the field.
-    set_record(connection, pg, *id, &mixed);
     for command in ["show", "diff", "export"] {
         refused(
             &d,
             connection,
             &["state", command, &id_text],
-            "state.unreadable",
-            "cannot hold `object_deps`",
+            "state.entry-unsupported-version",
+            &format!("this is a version {older} state"),
         );
     }
     set_record(connection, pg, *id, text);

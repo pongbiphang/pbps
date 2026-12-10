@@ -1371,7 +1371,7 @@ pub async fn history(conn: &mut Conn, limit: u32) -> Result<Vec<LedgerEntry>, Le
 ///
 /// A row whose recorded state this build cannot read is carried with its
 /// reason rather than failing the call: an environment upgraded across a
-/// state-format change keeps rows older than `OLDEST_READABLE_VERSION`, and
+/// state-format change keeps rows at a number this build does not read, and
 /// one of them must not erase the history above it (DECISIONS 218).
 ///
 /// [`select_timeline`] never asks for `state_json` (DECISIONS 435): a second

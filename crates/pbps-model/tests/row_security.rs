@@ -95,20 +95,10 @@ fn row_security_state_changes_the_checksum_but_default_fields_keep_old_bytes() {
     assert_eq!(StateSnapshot::from_json(&json).unwrap(), snap);
 }
 
-/// The row an older build wrote: a snapshot writes `object_deps` now, and a row
-/// below `OBJECT_DEPS_VERSION` may not hold it (DEC-2469.7). These states have
-/// no edges, so removing the empty list gives the old bytes.
-fn historical(state: &StateSnapshot) -> String {
-    let mut row = serde_json::to_value(state).unwrap();
-    assert_eq!(
-        row.as_object_mut().unwrap().shift_remove("object_deps"),
-        Some(serde_json::json!([]))
-    );
-    row.to_string()
-}
-
+/// A table that records no row security writes neither field and reads back
+/// with security disabled and no policies.
 #[test]
-fn row_security_absence_in_legacy_states_is_disabled_without_policies() {
+fn absent_row_security_reads_as_disabled_without_policies() {
     let mut state = StateSnapshot::new(
         StateKind::Apply,
         "postgres",
@@ -119,35 +109,29 @@ fn row_security_absence_in_legacy_states_is_disabled_without_policies() {
         IdsFile::default(),
         "test",
     );
-    for version in 6..pbps_model::state::CURRENT_VERSION {
+    let json = serde_json::to_string(&state).unwrap();
+    assert!(!json.contains("row_security"));
+    assert!(!json.contains("row_policies"));
+    let back = StateSnapshot::from_json(&json).unwrap();
+    assert!(
+        !back
+            .schema
+            .tables
+            .values()
+            .next()
+            .unwrap()
+            .has_row_security()
+    );
+    assert_eq!(serde_json::to_string(&back).unwrap(), json);
+    // Another number, newer or older, is refused, not read partially
+    // (DEC-3406.1).
+    for version in [
+        pbps_model::state::CURRENT_VERSION + 1,
+        pbps_model::state::CURRENT_VERSION - 1,
+    ] {
         state.version = version;
-        // A row from before `object_deps` does not carry it; one from that version on
-        // must (DEC-2469.7).
-        let as_written = |state: &StateSnapshot| {
-            if version < pbps_model::state::OBJECT_DEPS_VERSION {
-                historical(state)
-            } else {
-                serde_json::to_string(state).unwrap()
-            }
-        };
-        let json = as_written(&state);
-        assert!(!json.contains("row_security"));
-        assert!(!json.contains("row_policies"));
-        let back = StateSnapshot::from_json(&json).unwrap();
-        assert!(
-            !back
-                .schema
-                .tables
-                .values()
-                .next()
-                .unwrap()
-                .has_row_security()
-        );
-        assert_eq!(as_written(&back), json);
+        assert!(StateSnapshot::from_json(&serde_json::to_string(&state).unwrap()).is_err());
     }
-    // A version newer than this build's is refused, not read partially.
-    state.version = pbps_model::state::CURRENT_VERSION + 1;
-    assert!(StateSnapshot::from_json(&serde_json::to_string(&state).unwrap()).is_err());
 }
 
 #[test]
