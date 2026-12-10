@@ -7841,6 +7841,21 @@ drop. Measured on 16.15 and 18.6 (`leavenew-index`).
   same text could bind instead. That is the #3222 shape: `app.f(integer)`
   dropped, `app.f(numeric)` bound. The closing binding is the sealed verdict of
   the surface under the name the plan leaves it.
+- The edges are built from each closing binding and the steps that create its
+  surface, on the table that holds it at the end: a surface the base does not
+  hold is already named by its final address, and a new table that takes a
+  renamed one's name holds new surfaces. Only an opening address is carried
+  forward to the name the plan leaves it, to pair the surface's opening binding
+  with its closing one for the exemption and the refusal below. Carrying a new
+  surface's address forward would name the renamed table's surface instead,
+  which has no binding, and draw no edge.
+- The overload the closing binding names may be one the plan does not manage.
+  A managed one is a managed input of the binding; an unmanaged one is only a
+  binding target. Each departing routine is looked up under the identity the
+  resolver observed it under, and a closing target of that class and name,
+  other than that identity, is an overload of it. So a surface rebuilt off a
+  managed `app.f(integer)` onto an unmanaged `app.f(numeric)` still goes after
+  the drop.
 - A routine the plan makes again under its own id is not removed: its drop is
   the first half of a rebuild, such as a PostgreSQL module edit. A view's
   rebuild, or the drop of a routine with another name, takes no edge.
@@ -7870,13 +7885,24 @@ drop. Measured on 16.15 and 18.6 (`leavenew-index`).
 - The edge stays a preference (DEC-2389.4), for the reason DEC-3154.2 gives.
 - A generated column rebound in place, by one `alter_column_expression` that
   keeps its text, while the plan removes a routine its opening binding names
-  and that is an overload of one its closing binding names, is refused at
-  planning by the resolver (`RebindAcrossDrop`), naming the column and the
-  routine. The test of the drop is the edge's: an overload, removed. Measured
+  and that is an overload of one its closing binding names, and adds no
+  routine of that name, is refused at planning by the resolver
+  (`RebindAcrossDrop`), naming the column and the routine. The test of the
+  drop is the edge's: an overload, removed. Measured
   on 18.6 (`leave-gen`): the one `SET EXPRESSION` cannot run on either side of
   the drop. Before it, the unchanged text binds the routine again and the drop
   is refused; after it, the drop is refused while the column depends on the
   routine. No order settles it, so the plan used to fail only at the rehearsal.
+- The refusal is limited to what is known impossible: unchanged text over
+  unchanged candidates. A routine of that name the plan creates and does not
+  remove changes what the text chooses among, and the binding edges put its
+  creation before the rewrite. So the plan is left to the edges, and to the
+  rehearsal where it applies. Measured on 17.12 and 18.7: `app.f(id)` on an
+  integer column bound `app.f(numeric)`; creating `app.f(integer)`, then
+  `SET EXPRESSION AS (app.f(id))`, then dropping `app.f(numeric)` applies and
+  binds `app.f(integer)`, while the rewrite run before the creation leaves the
+  drop refused. A routine rebuilt under its own signature, or one of another
+  name, changes no candidate, and the refusal stands.
 - The refusal asks that the text be unchanged. A rewrite that changes its text,
   such as `app.f(id)` to the pull's `app.f((id)::numeric)`, runs before the drop,
   binds the routine that stays, and applies (measured on 18.6); the rehearsal
@@ -7904,6 +7930,16 @@ drop. Measured on 16.15 and 18.6 (`leavenew-index`).
   making it anew would have taken both the binding edge and the guess.
 - **Refusing every in-place rewrite whose binding leaves a dropped module.** It
   would refuse the text-changing rewrite above, which applies.
+- **Refusing every unchanged text, whatever the plan adds** (the third
+  version). It refused a valid plan: one that adds the exact match the
+  unchanged text then binds, before the scheduler could use the binding edges
+  that order it.
+- **Carrying every observation's address forward** (the third version). A new
+  surface on a table name another table takes over was looked up under the
+  renamed table's address, found no closing binding there, and took no edge.
+- **Asking only the managed inputs for the overload** (the third version). An
+  overload the plan does not manage is no managed input, so a rebuild onto it
+  took no edge, as it did under DEC-3154.2's opening-binding rule.
 - **Rebuilding the column, or emitting the scratch's pinned text.** A rebuild
   moves the column, takes its dependents with it and makes the plan destructive.
   The pinned text needs the sealed verdict to carry engine-spelled text, which
@@ -7927,7 +7963,10 @@ Pinned by
 `only_a_removed_overload_of_the_bound_routine_puts_a_creation_after_its_drop`,
 `routine_drops_beside_unrelated_creations_take_no_edges`,
 `a_generated_column_rebound_in_place_across_its_routines_drop_is_refused`,
-`a_rebinding_in_place_beside_no_drop_or_still_bound_to_the_routine_is_planned`
-and `a_rebinding_in_place_is_refused_only_across_an_overloads_removal`
-(pbps-diff), `a_generation_is_rewritten_in_place_only_from_postgresql_17`
-(pbps-pg), and on 16 and 18 by `support/resolved_new_after_drop3222.rs`.
+`a_rebinding_in_place_beside_no_drop_or_still_bound_to_the_routine_is_planned`,
+`a_rebinding_in_place_is_refused_only_across_an_overloads_removal`,
+`a_rebinding_in_place_beside_an_added_overload_is_planned_after_its_creation`,
+`a_new_surface_on_a_table_name_taken_over_is_put_after_the_drop` and
+`a_rebuild_onto_an_unmanaged_overload_is_put_after_the_drop` (pbps-diff),
+`a_generation_is_rewritten_in_place_only_from_postgresql_17` (pbps-pg), and on
+16 and 18 by `support/resolved_new_after_drop3222.rs`.

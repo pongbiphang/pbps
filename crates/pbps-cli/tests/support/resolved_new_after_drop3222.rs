@@ -3,7 +3,7 @@
 //! drop, as a rebuilt one is. A generated column rebound in place across that
 //! drop is refused by name at planning (#3222, DEC-3222.1).
 use super::resolved_attach3075::{Project, engines};
-use super::{stderr, stdout, text_of};
+use super::{stderr, stdout, succeeds, text_of};
 
 /// The routine the declared calls bind once its overload is gone, the overload,
 /// a table with an expression index over the overload, and a standing
@@ -310,4 +310,102 @@ fn a_resolved_partition_default_rewritten_onto_the_overload_runs_after_its_drop(
         );
         assert_eq!(bound, "app.f(numeric)");
     });
+}
+
+/// Only the routine a call on an integer reaches through a cast, a stored
+/// generated column calling it, and a standing expression index elsewhere,
+/// which makes a plan that also adds a column one only the resolver can
+/// settle.
+const NUMERIC_ONLY: &str = "CREATE SCHEMA app; \
+    CREATE FUNCTION app.f(numeric) RETURNS integer LANGUAGE sql IMMUTABLE \
+      RETURN $1::integer; \
+    CREATE TABLE app.t (id integer NOT NULL, k integer NOT NULL, \
+      g integer GENERATED ALWAYS AS (app.f(id)) STORED); \
+    CREATE TABLE app.u (id integer NOT NULL); \
+    CREATE INDEX u_e ON app.u ((id + 7))";
+
+/// The exact match arrives, the routine the call bound leaves, and the
+/// column's unchanged call binds the exact match.
+const EXACT_ARRIVES: &str = "CREATE FUNCTION app.f(integer) RETURNS integer LANGUAGE sql \
+      IMMUTABLE RETURN $1 + 100; \
+    ALTER TABLE app.t DROP COLUMN g; \
+    DROP FUNCTION app.f(numeric); \
+    ALTER TABLE app.t ADD COLUMN g integer GENERATED ALWAYS AS (app.f(id)) STORED; \
+    ALTER TABLE app.u ADD COLUMN z integer";
+
+/// Replaces the project's declarations with the files `from` holds, each
+/// passed through `edit`.
+fn declare(p: &Project, from: &std::path::Path, edit: impl Fn(String) -> String) {
+    let schema = p.d.dir.join("schema");
+    std::fs::remove_dir_all(&schema).unwrap();
+    std::fs::create_dir(&schema).unwrap();
+    for file in std::fs::read_dir(from).unwrap() {
+        let file = file.unwrap();
+        let text = edit(std::fs::read_to_string(file.path()).unwrap());
+        std::fs::write(schema.join(file.file_name()), text).unwrap();
+    }
+}
+
+/// A generated column declared by the plain call `app.f(id)` while only
+/// `app.f(numeric)` stands keeps that text when the plan adds the exact match
+/// `app.f(integer)` and drops `app.f(numeric)`. The added overload changes
+/// what the unchanged text binds, so the plan is not refused: it creates the
+/// exact match, rebinds the column in place, then drops the old routine,
+/// passes its rehearsal, applies, verifies clean and leaves nothing to plan
+/// (#3222 review round 3, finding 1). On the round's head it was refused.
+#[test]
+#[ignore = "needs PostgreSQL 17 or later and a Docker daemon; set PBPS_TEST_PG_DB and its scratch image"]
+fn a_resolved_generated_rebinding_onto_an_added_exact_match_applies_before_the_old_routines_drop() {
+    let read = |variable| std::env::var(variable).expect(variable);
+    let (server, image) = (read("PBPS_TEST_PG_DB"), read("PBPS_TEST_PG_SCRATCH_IMAGE"));
+    let p = Project::new(
+        &server,
+        &image,
+        "res3222-exact",
+        &[NUMERIC_ONLY],
+        EXACT_ARRIVES,
+    );
+    let wanted = p.d.dir.join("wanted");
+    std::fs::rename(p.d.dir.join("schema"), &wanted).unwrap();
+    std::fs::create_dir(p.d.dir.join("schema")).unwrap();
+    // A pull spells the call with the cast the engine bound; a person
+    // declares the call, and that text is recorded once applied.
+    let base = super::Demo::new("res3222-exact-base");
+    succeeds(base.run(&["pull", "--db", p.connection()]));
+    declare(&p, &base.dir.join("schema"), |pulled| {
+        pulled
+            .replace("app.f((id)::numeric)", "app.f(id)")
+            .replace("app.f(id::numeric)", "app.f(id)")
+    });
+    p.d.run(&["plan"]);
+    p.d.commit();
+    let plain = p.d.dir.join("plain.json");
+    succeeds(p.run(&["plan", "--env", "prod", "--out", plain.to_str().unwrap()]));
+    p.applies_allowing(&plain, "destructive,constraint,narrowing");
+
+    declare(&p, &wanted, |pulled| pulled);
+    let path = p.plan();
+    let plan: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let rewrite = plan["changes"]["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|step| step["op"] == "alter_column_expression" && step["column"] == "app.t.g")
+        .unwrap_or_else(|| panic!("no alter_column_expression on app.t.g in {plan}"));
+    let step = &plan["changes"]["changes"][rewrite];
+    assert_eq!(step["from"], step["to"], "{plan}");
+    assert!(
+        position(&plan, "create_module", "app.f(integer)") < rewrite
+            && rewrite < position(&plan, "drop_module", "app.f(numeric)"),
+        "{plan}"
+    );
+    p.applies_allowing(&path, "destructive,constraint,narrowing");
+    let bound = text_of(
+        p.connection(),
+        "SELECT string_agg(d.refobjid::regprocedure::text, ', ') \
+         FROM pg_depend d JOIN pg_attrdef a ON a.oid = d.objid \
+         WHERE d.classid = 'pg_attrdef'::regclass \
+         AND d.refclassid = 'pg_proc'::regclass AND a.adrelid = 'app.t'::regclass",
+    );
+    assert_eq!(bound, "app.f(integer)");
 }

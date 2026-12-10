@@ -61,8 +61,9 @@ pub enum Error {
     /// A generated column rebound in place, by a step that keeps its text,
     /// while the plan drops a routine its opening binding names and that is
     /// an overload of a routine its closing binding names: same schema and
-    /// name, another signature. A move to a routine of another name is
-    /// planned (DEC-3222.1).
+    /// name, another signature, and the plan adds no routine of that name. A
+    /// move to a routine of another name, or to one the plan adds, is planned
+    /// (DEC-3222.1).
     #[error(
         "generated column {column} is rebound in place while this plan drops {module}, which it \
          binds now, and the one statement that rebinds it cannot run on either side of the drop: \

@@ -12,7 +12,7 @@ use pbps_model::TableChange;
 use pbps_model::TableName;
 use pbps_model::operation::{Origin, Owners};
 use pbps_model::part_effects::{DefaultChange, Effect, Part as DependencyPart, PartEffect};
-use pbps_model::resolver::{BoundSurface, OrderReason, Surface, SurfaceResolution};
+use pbps_model::resolver::{BoundSurface, ObjectIdentity, OrderReason, Surface, SurfaceResolution};
 use pbps_model::{
     Change, ChangeSet, GrantTarget, ModuleId, ObjectName, RoutineId, Uid, ValueSource,
 };
@@ -344,14 +344,20 @@ pub(super) fn constraints(
     // (DEC-1498.1).
     let opening = super::prepare::surfaces(base.schema, filter_binds);
     let owned = |i: usize, owner: Option<&Uid>| same_table(owners[i].as_ref(), owner);
-    let bound_after: BTreeMap<_, _> = observations
-        .iter()
-        .filter_map(|o| Some((&o.surface, o.desired.as_ref()?)))
-        .collect();
     // Collected once for every observation, so the put-after-drop edges below
     // are bounded by the pairs that match (#3222 review).
-    let departing = departing(&parts);
+    let departing = Departing::new(&parts, observations);
+    // The opening binding of each surface the base holds, with its table and
+    // the steps that release it, under the spelling the plan leaves it: the
+    // closing binding there is paired with it below. Only an opening address
+    // is carried forward. A surface the base does not hold is already named
+    // by its final address, which a table name taken over by another table
+    // would carry to the renamed table's (#3222 review).
+    let mut opened: BTreeMap<Surface, Vec<Opened<'_>>> = BTreeMap::new();
     for observation in observations {
+        let Some(current) = &observation.current else {
+            continue;
+        };
         let surface = &observation.surface;
         let table = table_of(surface);
         let base_owner = table.and_then(|t| {
@@ -376,26 +382,46 @@ pub(super) fn constraints(
             })
             .map(|(i, _)| i)
             .collect();
-        let desired_owner = table.and_then(|t| desired_names.table_uid(t));
+        for input in &current.managed_inputs {
+            let later = super::prepare::forward(input, &base_names, desired.ids);
+            let input_owner = table_of(input).and_then(|t| base_names.table_uid(t));
+            for (i, facts) in parts.iter().enumerate() {
+                if names_object(owners[i].as_ref(), input_owner, input, &later, |s| {
+                    super::prepare::invalidates(facts, s)
+                }) {
+                    for &drop in &removes {
+                        if drop != i {
+                            state(drop, i, Source::Binding, OrderReason::Binding);
+                        }
+                    }
+                }
+            }
+        }
+        opened.entry(final_spelling).or_default().push(Opened {
+            owner: base_owner,
+            current,
+            removes,
+        });
+    }
+    for observation in observations {
+        let Some(wanted) = &observation.desired else {
+            continue;
+        };
+        let surface = &observation.surface;
+        let desired_owner = table_of(surface).and_then(|t| desired_names.table_uid(t));
         let creates: Vec<_> = made
             .iter()
             .enumerate()
             .filter(|&(i, s)| s.contains(surface) && owned(i, desired_owner))
             .map(|(i, _)| i)
             .collect();
-        if let Some(current) = &observation.current {
-            for input in &current.managed_inputs {
-                let later = super::prepare::forward(input, &base_names, desired.ids);
-                let input_owner = table_of(input).and_then(|t| base_names.table_uid(t));
-                for (i, facts) in parts.iter().enumerate() {
-                    if names_object(owners[i].as_ref(), input_owner, input, &later, |s| {
-                        super::prepare::invalidates(facts, s)
-                    }) {
-                        for &drop in &removes {
-                            if drop != i {
-                                state(drop, i, Source::Binding, OrderReason::Binding);
-                            }
-                        }
+        for input in &wanted.managed_inputs {
+            for (i, surfaces) in made.iter().enumerate() {
+                if surfaces.contains(input) {
+                    // A table's generation expression reads columns the
+                    // same CREATE TABLE makes: no step precedes itself.
+                    for &create in creates.iter().filter(|&&create| create != i) {
+                        state(i, create, Source::Binding, OrderReason::Binding);
                     }
                 }
             }
@@ -417,120 +443,179 @@ pub(super) fn constraints(
         // partition's own default after its parent's, and then the first
         // creation runs before a release that the drop waits for. Its text
         // bound elsewhere or the engine refuses the plan, as without this edge.
-        // The binding is the one of the same surface under the name the plan
-        // leaves it, which a rename spells as an observation of its own.
-        if let Some(wanted) = bound_after.get(&final_spelling) {
-            if let Some(current) = &observation.current
-                && rewrites_generation
-            {
-                rebound_across_drop(&steps, &departing, &removes, current, wanted)?;
-            }
-            let drops: BTreeSet<_> = overloads_dropped(&departing, wanted).collect();
-            if !drops.is_empty() {
-                let puts: Vec<_> = made
-                    .iter()
-                    .enumerate()
-                    .filter(|&(i, s)| s.contains(&final_spelling) && owned(i, base_owner))
-                    .map(|(i, _)| i)
-                    .collect();
-                for &(drop, routine) in &drops {
-                    // A step that releases the surface, or rewrites it in
-                    // place, while its opening binding names this routine.
-                    // Of these, the ones in `removes` are exactly the steps
-                    // the binding edges put before this drop.
-                    let lets_go = |create: usize| {
-                        observation
-                            .current
-                            .as_ref()
-                            .is_some_and(|current| names_routine(current, routine))
-                            && (removes.contains(&create)
-                                || rewrites(&parts[create], &final_spelling))
-                    };
-                    for &create in puts
-                        .iter()
-                        .filter(|&&create| create != drop && !lets_go(create))
-                    {
-                        state(drop, create, Source::Guess, OrderReason::Binding);
-                    }
-                }
+        //
+        // The closing binding and the creations are the surface's under its
+        // final address, on the table that holds it there. Its opening
+        // binding is the one carried there from the same table: a new table
+        // that takes a renamed one's name holds new surfaces.
+        let openings: Vec<_> = opened
+            .get(surface)
+            .into_iter()
+            .flatten()
+            .filter(|o| same_table(o.owner, desired_owner))
+            .collect();
+        if rewrites_generation {
+            for o in &openings {
+                rebound_across_drop(&steps, &departing, &o.removes, o.current, wanted)?;
             }
         }
-        if let Some(desired) = &observation.desired {
-            for input in &desired.managed_inputs {
-                for (i, surfaces) in made.iter().enumerate() {
-                    if surfaces.contains(input) {
-                        // A table's generation expression reads columns the
-                        // same CREATE TABLE makes: no step precedes itself.
-                        for &create in creates.iter().filter(|&&create| create != i) {
-                            state(i, create, Source::Binding, OrderReason::Binding);
-                        }
-                    }
-                }
+        for (drop, routine) in overloads_dropped(&departing, wanted) {
+            // A step that releases the surface, or rewrites it in place,
+            // while its opening binding names this routine. Of these, the
+            // ones that release it are exactly the steps the binding edges
+            // put before this drop.
+            let lets_go = |create: usize| {
+                openings.iter().any(|o| {
+                    names_routine(o.current, routine)
+                        && (o.removes.contains(&create) || rewrites(&parts[create], surface))
+                })
+            };
+            for &create in creates
+                .iter()
+                .filter(|&&create| create != drop && !lets_go(create))
+            {
+                state(drop, create, Source::Guess, OrderReason::Binding);
             }
         }
     }
     Ok(edges)
 }
 
-/// The modules a step removes.
-#[allow(clippy::wildcard_enum_match_arm)]
-fn removed_modules<'a>(parts: &'a [PartEffect<'_>]) -> impl Iterator<Item = &'a ModuleId> {
-    parts
-        .iter()
-        .filter_map(|fact| match (&fact.part, fact.effect) {
-            (DependencyPart::Module { id, .. }, Effect::Removed) => Some(*id),
-            _ => None,
-        })
+/// A surface the base holds: its table, its opening binding, and the steps
+/// that release it.
+struct Opened<'a> {
+    owner: Option<&'a Uid>,
+    current: &'a BoundSurface,
+    removes: Vec<usize>,
 }
 
-/// The routines the plan removes, by the name their overloads share, with the
-/// step that drops each. A routine the plan makes again under its own
-/// signature is left out: its drop is the first half of a rebuild
-/// (DEC-3222.1).
+/// Every module a plan's steps touch with an effect `wanted` accepts, with
+/// the step.
 #[allow(clippy::wildcard_enum_match_arm)]
-fn departing<'a>(
+fn modules<'a>(
     parts: &'a [Vec<PartEffect<'_>>],
-) -> BTreeMap<&'a ObjectName, Vec<(usize, &'a RoutineId)>> {
-    let remade: BTreeSet<&ModuleId> = parts
-        .iter()
-        .flatten()
-        .filter_map(|fact| match (&fact.part, fact.effect) {
-            (DependencyPart::Module { id, .. }, Effect::Created | Effect::Rewritten) => Some(*id),
-            _ => None,
-        })
-        .collect();
-    let mut departing: BTreeMap<_, Vec<_>> = BTreeMap::new();
-    for (drop, facts) in parts.iter().enumerate() {
-        for module in removed_modules(facts).filter(|module| !remade.contains(module)) {
-            if let ModuleId::Routine(routine) = module {
+    wanted: fn(Effect) -> bool,
+) -> impl Iterator<Item = (usize, &'a ModuleId)> {
+    parts.iter().enumerate().flat_map(move |(step, facts)| {
+        facts
+            .iter()
+            .filter_map(move |fact| match (&fact.part, fact.effect) {
+                (DependencyPart::Module { id, .. }, effect) if wanted(effect) => Some((step, *id)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    })
+}
+
+/// A routine the plan removes and does not make again, the step that drops
+/// it, and the identity the resolver observed it under, where it did.
+#[derive(Clone, Copy)]
+struct Departure<'a> {
+    drop: usize,
+    routine: &'a RoutineId,
+    object: Option<&'a ObjectIdentity>,
+}
+
+/// The routines the plan removes, and the names of those it adds.
+struct Departing<'a> {
+    /// By the name their overloads share.
+    by_name: BTreeMap<&'a ObjectName, Vec<Departure<'a>>>,
+    /// By the class and name of their observed identity. An overload the
+    /// plan does not manage is no managed input of a binding, only its
+    /// target, which these share.
+    by_target: BTreeMap<(&'a str, &'a [String]), Vec<Departure<'a>>>,
+    /// The names of the routines the plan creates and does not remove: each
+    /// changes the candidates its name's calls choose among.
+    added: BTreeSet<&'a ObjectName>,
+}
+
+impl<'a> Departing<'a> {
+    /// A routine the plan makes again under its own signature is not
+    /// departing: its drop is the first half of a rebuild (DEC-3222.1).
+    #[allow(clippy::wildcard_enum_match_arm)]
+    fn new(parts: &'a [Vec<PartEffect<'_>>], observations: &'a [SurfaceResolution]) -> Self {
+        let removed: BTreeSet<_> = modules(parts, |e| e == Effect::Removed)
+            .map(|(_, id)| id)
+            .collect();
+        let made: BTreeSet<_> =
+            modules(parts, |e| matches!(e, Effect::Created | Effect::Rewritten))
+                .map(|(_, id)| id)
+                .collect();
+        let observed: BTreeMap<_, _> = observations
+            .iter()
+            .filter_map(|o| Some((&o.surface, &o.current.as_ref()?.object)))
+            .collect();
+        let mut departing = Self {
+            by_name: BTreeMap::new(),
+            by_target: BTreeMap::new(),
+            added: modules(parts, |e| e == Effect::Created)
+                .filter_map(|(_, id)| match id {
+                    ModuleId::Routine(routine) if !removed.contains(id) => Some(&routine.name),
+                    _ => None,
+                })
+                .collect(),
+        };
+        for (drop, id) in modules(parts, |e| e == Effect::Removed) {
+            let ModuleId::Routine(routine) = id else {
+                continue;
+            };
+            if made.contains(id) {
+                continue;
+            }
+            let object = observed.get(&Surface::Module(id.clone())).copied();
+            let departure = Departure {
+                drop,
+                routine,
+                object,
+            };
+            departing
+                .by_name
+                .entry(&routine.name)
+                .or_default()
+                .push(departure);
+            if let Some(object) = object {
                 departing
-                    .entry(&routine.name)
+                    .by_target
+                    .entry((object.class.as_str(), object.name.as_slice()))
                     .or_default()
-                    .push((drop, routine));
+                    .push(departure);
             }
         }
+        departing
     }
-    departing
 }
 
 /// The drops of routines `binding` could have bound instead of one it names:
 /// its overloads, which share a schema and a name with it and not a
-/// signature, and which the plan removes.
+/// signature, and which the plan removes. A named routine the plan manages
+/// is a managed input; one it does not is known by the target alone, of the
+/// class and name the departing routine was observed under (#3222 review).
 #[allow(clippy::wildcard_enum_match_arm)]
 fn overloads_dropped<'a>(
-    departing: &'a BTreeMap<&ObjectName, Vec<(usize, &RoutineId)>>,
+    departing: &'a Departing<'_>,
     binding: &'a BoundSurface,
-) -> impl Iterator<Item = (usize, &'a RoutineId)> {
-    binding
+) -> BTreeSet<(usize, &'a RoutineId)> {
+    let managed = binding
         .managed_inputs
         .iter()
         .filter_map(|input| match input {
-            Surface::Module(ModuleId::Routine(routine)) => departing.get(&routine.name),
+            Surface::Module(ModuleId::Routine(routine)) => departing.by_name.get(&routine.name),
             _ => None,
         })
-        .flatten()
-        .copied()
-        .filter(|&(_, dropped)| !names_routine(binding, dropped))
+        .flatten();
+    let targeted = binding.bindings.iter().flat_map(|b| {
+        departing
+            .by_target
+            .get(&(b.target.class.as_str(), b.target.name.as_slice()))
+            .into_iter()
+            .flatten()
+            .filter(move |d| d.object != Some(&b.target))
+    });
+    managed
+        .chain(targeted)
+        .filter(|d| !names_routine(binding, d.routine))
+        .map(|d| (d.drop, d.routine))
+        .collect()
 }
 
 fn names_routine(binding: &BoundSurface, routine: &RoutineId) -> bool {
@@ -542,14 +627,18 @@ fn names_routine(binding: &BoundSurface, routine: &RoutineId) -> bool {
 
 /// A generated column rebound in place by a step that keeps its text, while
 /// the plan drops a routine its opening binding names and its closing binding
-/// names an overload of, is refused (DEC-3222.1). That one statement cannot
-/// run on either side of the drop: before it, the unchanged text binds the
+/// names an overload of, and adds no routine of that name, is refused
+/// (DEC-3222.1). That one statement cannot run on either side of the drop:
+/// before it, the unchanged text over the unchanged candidates binds the
 /// routine again; after it, the drop is refused while the column depends on
 /// the routine. A rewrite that changes its text is not refused: its new text
 /// may bind elsewhere before the drop, as a call spelled with a cast does.
+/// Nor one beside a routine the plan adds under that name: the binding edges
+/// put its creation first, and the rewrite may bind it then, as a call does
+/// once its exact match is added; the rehearsal answers for the rest.
 fn rebound_across_drop(
     steps: &[&Change],
-    departing: &BTreeMap<&ObjectName, Vec<(usize, &RoutineId)>>,
+    departing: &Departing<'_>,
     removes: &[usize],
     current: &BoundSurface,
     wanted: &BoundSurface,
@@ -564,8 +653,14 @@ fn rebound_across_drop(
         if from != to {
             continue;
         }
-        if let Some((_, routine)) = overloads_dropped(departing, wanted)
-            .find(|&(drop, routine)| drop != rewrite && names_routine(current, routine))
+        if let Some((_, routine)) =
+            overloads_dropped(departing, wanted)
+                .into_iter()
+                .find(|&(drop, routine)| {
+                    drop != rewrite
+                        && names_routine(current, routine)
+                        && !departing.added.contains(&routine.name)
+                })
         {
             return Err(super::Error::RebindAcrossDrop {
                 column: Box::new(column.clone()),
@@ -812,7 +907,6 @@ fn an_exclusions_halves_release_and_provide_its_index_surface() {
 mod departure {
     use super::*;
     use pbps_model::operation::PlanOwners;
-    use pbps_model::resolver::ObjectIdentity;
     use pbps_model::{IdsFile, Index, IndexColumn, IndexKey, Schema, Table};
 
     fn routine(signature: &str) -> Surface {
@@ -1629,6 +1723,212 @@ mod departure {
                 source != Source::Binding || !found.contains(&(after, before, Source::Guess)),
                 "{before} and {after} are ordered both ways: {found:?}"
             );
+        }
+    }
+
+    /// A generated column rebound in place, keeping its text, beside an
+    /// overload the plan adds and its closing binding names: the added
+    /// routine changes what the unchanged text chooses among, so the plan is
+    /// not refused. The binding edges order the creation, the rewrite and the
+    /// drop, as measured on 17.12 and 18.7, and no guess reverses them (#3222
+    /// review round 3, finding 1). With no such addition, an overload of the
+    /// name rebuilt under its own signature, or a routine of another name
+    /// added, the candidates are those the text chose from, and it is refused.
+    #[test]
+    fn a_rebinding_in_place_beside_an_added_overload_is_planned_after_its_creation() {
+        let function = pbps_model::ModuleKind::Function;
+        let rewrite = Change::Column(ColumnChange::AlterColumnExpression {
+            uid: "c_aaaaaa".parse().unwrap(),
+            column: TableName::new("app", "t").column("g"),
+            from: "app.f(id)".into(),
+            to: "app.f(id)".into(),
+        });
+        let observed = [SurfaceResolution {
+            surface: Surface::Default(TableName::new("app", "t").column("g")),
+            current: bound("app.f(integer)"),
+            desired: bound("app.f(numeric)"),
+        }];
+        let found = edges(
+            vec![
+                rewrite.clone(),
+                drop_routine(),
+                create_module("app.f(numeric)", function),
+            ],
+            &observed,
+        );
+        assert!(found.contains(&(2, 0, Source::Binding)), "{found:?}");
+        assert!(found.contains(&(0, 1, Source::Binding)), "{found:?}");
+        assert_eq!(guesses(&found), [], "{found:?}");
+
+        for beside in [
+            vec![
+                drop_module("app.f(numeric)", function),
+                create_module("app.f(numeric)", function),
+            ],
+            vec![create_module("app.g(numeric)", function)],
+        ] {
+            let mut steps = vec![rewrite.clone(), drop_routine()];
+            steps.extend(beside);
+            let refused = constrained(steps, &observed).unwrap_err();
+            assert!(
+                matches!(refused, crate::resolver::Error::RebindAcrossDrop { .. }),
+                "{refused:?}"
+            );
+        }
+    }
+
+    /// A new expression index on a table that takes the name of one the plan
+    /// renames is named by its final address, `app.a.n`, and bound there. It
+    /// is put after the drop of the overload of the routine it binds, as any
+    /// new surface is; carrying its address forward would have named the
+    /// renamed table's `app.b.n`, which has no binding (#3222 review round 3,
+    /// finding 2).
+    #[test]
+    fn a_new_surface_on_a_table_name_taken_over_is_put_after_the_drop() {
+        let name = |table: &str| TableName::new("app", table);
+        let (mut before, mut after) = (IdsFile::default(), IdsFile::default());
+        before.tables.insert("t_aaaaaa".parse().unwrap(), name("a"));
+        after.tables.insert("t_aaaaaa".parse().unwrap(), name("b"));
+        after.tables.insert("t_bbbbbb".parse().unwrap(), name("a"));
+        let (_, mut add_n) = index_steps("n");
+        if let Change::Index(IndexChange::AddIndex { table, .. }) = &mut add_n {
+            *table = name("a");
+        }
+        let changes = ChangeSet {
+            changes: [
+                Change::Table(TableChange::RenameTable {
+                    uid: "t_aaaaaa".parse().unwrap(),
+                    from: name("a"),
+                    to: name("b"),
+                    defaults: Default::default(),
+                }),
+                Change::Table(TableChange::CreateTable {
+                    uid: "t_bbbbbb".parse().unwrap(),
+                    name: name("a"),
+                    table: Box::default(),
+                    beside_default: None,
+                    moves_at_most: None,
+                }),
+                drop_routine(),
+                add_n,
+            ]
+            .into_iter()
+            .map(pbps_model::PlannedChange::new)
+            .collect(),
+        };
+        let owners = PlanOwners::new(
+            pbps_model::plan_names::PlanNames::of(&changes.changes, &after).unwrap(),
+            &before,
+            &after,
+        );
+        let origins: Vec<_> = (0..changes.changes.len()).map(Origin::Whole).collect();
+        let base = Schema {
+            tables: [(name("a"), Table::default())].into(),
+            ..Default::default()
+        };
+        let desired = Schema {
+            tables: [(name("a"), Table::default()), (name("b"), Table::default())].into(),
+            ..Default::default()
+        };
+        let found: Vec<_> = constraints(
+            &changes,
+            &origins,
+            &owners,
+            &[SurfaceResolution {
+                surface: Surface::Index {
+                    table: name("a"),
+                    name: "n".into(),
+                },
+                current: None,
+                desired: bound("app.f(numeric)"),
+            }],
+            crate::Side {
+                schema: &base,
+                ids: &before,
+            },
+            crate::Side {
+                schema: &desired,
+                ids: &after,
+            },
+            true,
+            true,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|c| (c.before, c.after, c.source))
+        .collect();
+        assert_eq!(guesses(&found), [(2, 3)], "{found:?}");
+    }
+
+    /// A binding target of `class`, named `name`, taking `arguments`.
+    fn target(class: &str, name: &str, arguments: &[&str]) -> pbps_model::resolver::Binding {
+        pbps_model::resolver::Binding {
+            node: "FuncExpr".into(),
+            path: vec!["expr".into()],
+            target: ObjectIdentity {
+                class: class.into(),
+                name: name.split('.').map(str::to_owned).collect(),
+                signature: arguments
+                    .iter()
+                    .map(|argument| ObjectIdentity {
+                        class: "pg_type".into(),
+                        name: vec!["pg_catalog".into(), (*argument).into()],
+                        signature: Vec::new(),
+                    })
+                    .collect(),
+            },
+        }
+    }
+
+    /// Two expression indexes rebuilt off the managed `app.f(integer)` onto
+    /// an overload the plan does not manage, `app.f(numeric)`, have no
+    /// managed input to name it. Their closing targets share the class and
+    /// name the departing routine was observed under, so both restorations
+    /// still go after its drop (#3222 review round 3, finding 3). A target of
+    /// another name, or of another class with that name, is no overload.
+    #[test]
+    fn a_rebuild_onto_an_unmanaged_overload_is_put_after_the_drop() {
+        let (drop_e, add_e) = index_steps("e");
+        let (drop_k, add_k) = index_steps("k");
+        let steps = vec![drop_e, drop_k, drop_routine(), add_e, add_k];
+        let onto = |closing: pbps_model::resolver::Binding| {
+            let mut observations: Vec<_> = ["e", "k"]
+                .into_iter()
+                .map(|name| SurfaceResolution {
+                    surface: index_surface(name),
+                    current: Some(BoundSurface {
+                        bindings: vec![target("pg_proc", "app.f", &["int4"])],
+                        ..bound("app.f(integer)").unwrap()
+                    }),
+                    desired: Some(BoundSurface {
+                        bindings: vec![closing.clone()],
+                        managed_inputs: BTreeSet::new(),
+                        ..bound("app.f(integer)").unwrap()
+                    }),
+                })
+                .collect();
+            observations.push(SurfaceResolution {
+                surface: routine("app.f(integer)"),
+                current: Some(BoundSurface {
+                    object: target("pg_proc", "app.f", &["int4"]).target,
+                    bindings: Vec::new(),
+                    managed_inputs: BTreeSet::new(),
+                }),
+                desired: None,
+            });
+            observations
+        };
+        let found = edges(
+            steps.clone(),
+            &onto(target("pg_proc", "app.f", &["numeric"])),
+        );
+        assert_eq!(guesses(&found), [(2, 3), (2, 4)], "{found:?}");
+        for elsewhere in [
+            target("pg_proc", "app.g", &["numeric"]),
+            target("pg_class", "app.f", &[]),
+        ] {
+            let found = edges(steps.clone(), &onto(elsewhere));
+            assert_eq!(guesses(&found), [], "{found:?}");
         }
     }
 }
