@@ -117,11 +117,21 @@ pub fn scope(
     managed_modules: &BTreeSet<ModuleId>,
     external_parents: &BTreeSet<TableName>,
 ) -> Scoped {
+    // No `..`: a new kind must say here how it is cut to the managed set (#2878).
+    let Schema {
+        tables,
+        types,
+        type_descriptions,
+        search,
+        sequences,
+        extensions,
+        modules,
+        roles,
+    } = schema;
     let managed: BTreeSet<&TableName> = ids.tables.values().collect();
 
     let mut scoped = Schema {
-        extensions: schema
-            .extensions
+        extensions: extensions
             .iter()
             .filter(|(name, _)| ids.extension_uid(name).is_some())
             .map(|(n, d)| (n.clone(), d.clone()))
@@ -129,16 +139,16 @@ pub fn scope(
         // Every text search object the database holds is kept; the plan compares only
         // the ones the declarations name, and the fingerprint only those an identity
         // names (`state_checksum`, DEC-2728.1, DEC-2728.2).
-        search: schema.search.clone(),
+        search: search.clone(),
         // Likewise standalone sequences (DEC-2721.1): every one the database holds is kept,
         // and the plan compares only the ones the declarations name.
-        sequences: schema.sequences.clone(),
+        sequences: sequences.clone(),
         ..Default::default()
     };
     let mut unmanaged_types = Vec::new();
-    for (name, definition) in &schema.types {
+    for (name, definition) in types {
         if ids.type_uid(name).is_some() {
-            let descriptions = schema.type_descriptions.get(name).cloned();
+            let descriptions = type_descriptions.get(name).cloned();
             scoped.insert_type(
                 name.clone(),
                 definition.clone(),
@@ -151,7 +161,7 @@ pub fn scope(
     let mut unmanaged = Vec::new();
     let mut external = BTreeMap::new();
     let mut unexpressible = Vec::new();
-    for (name, table) in &schema.tables {
+    for (name, table) in tables {
         // A partition pbps holds under a parent whose partitions are
         // external (#1533) is two owners for one table: recorded so, the
         // ledger would say pbps keeps what the declarations hand to another
@@ -215,12 +225,12 @@ pub fn scope(
 
     let missing = managed
         .iter()
-        .filter(|n| !schema.tables.contains_key(**n))
+        .filter(|n| !tables.contains_key(**n))
         .map(|n| (*n).clone())
         .collect();
 
     let mut unmanaged_modules = Vec::new();
-    for (name, module) in &schema.modules {
+    for (name, module) in modules {
         if managed_modules.contains(name) {
             scoped.modules.insert(name.clone(), module.clone());
         } else {
@@ -235,7 +245,7 @@ pub fn scope(
     // Schema-level grants stay — they are declarable.
     let managed_roles: BTreeSet<&pbps_model::RoleName> = ids.roles.values().collect();
     let mut unmanaged_roles = Vec::new();
-    for (name, role) in &schema.roles {
+    for (name, role) in roles {
         if !managed_roles.contains(name) {
             unmanaged_roles.push(name.clone());
             continue;
@@ -278,7 +288,7 @@ pub fn scope(
     }
     let missing_roles = managed_roles
         .into_iter()
-        .filter(|n| !schema.roles.contains_key(*n))
+        .filter(|n| !roles.contains_key(*n))
         .cloned()
         .collect();
 
@@ -294,7 +304,7 @@ pub fn scope(
         missing_types: ids
             .types
             .values()
-            .filter(|name| !schema.types.contains_key(*name))
+            .filter(|name| !types.contains_key(*name))
             .cloned()
             .collect(),
         missing_roles,
@@ -441,8 +451,22 @@ fn observed_ids_reserved(live: &Schema, recorded: &IdsFile, mut taken: BTreeSet<
         recorded.roles.iter().map(|(u, n)| (n, u)).collect();
     taken.extend(recorded.held_uids().cloned());
 
+    // No `..`: a new kind must say here whether it takes an observed identity (#2878).
+    let Schema {
+        tables,
+        roles,
+        extensions,
+        search,
+        types,
+        // Sequences take identities with the part that creates one (#2721).
+        sequences: _,
+        // Modules carry no identity (ADR-0009 §1).
+        modules: _,
+        // A type's comment is no object of its own.
+        type_descriptions: _,
+    } = live;
     let mut observed = IdsFile::default();
-    for (name, table) in &live.tables {
+    for (name, table) in tables {
         let uid = match tables_by_name.get(name) {
             Some(u) => (*u).clone(),
             None => free_uid(UidKind::Table, &name.raw().to_string(), &mut taken),
@@ -458,28 +482,28 @@ fn observed_ids_reserved(live: &Schema, recorded: &IdsFile, mut taken: BTreeSet<
             observed.columns.insert(uid, cref);
         }
     }
-    for name in live.roles.keys() {
+    for name in roles.keys() {
         let uid = match roles_by_name.get(name) {
             Some(u) => (*u).clone(),
             None => free_uid(UidKind::Role, name.raw(), &mut taken),
         };
         observed.roles.insert(uid, name.clone());
     }
-    for name in live.extensions.keys() {
+    for name in extensions.keys() {
         let uid = recorded
             .extension_uid(name)
             .cloned()
             .unwrap_or_else(|| free_uid(UidKind::Extension, name.raw(), &mut taken));
         observed.extensions.insert(uid, name.clone());
     }
-    for name in live.search.keys() {
+    for name in search.keys() {
         let uid = recorded
             .search_uid(name)
             .cloned()
             .unwrap_or_else(|| free_uid(UidKind::Search, &name.raw().to_string(), &mut taken));
         observed.search.insert(uid, name.clone());
     }
-    for name in live.types.keys() {
+    for name in types.keys() {
         let uid = recorded
             .type_uid(name)
             .cloned()

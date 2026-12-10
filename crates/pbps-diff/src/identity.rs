@@ -437,6 +437,21 @@ fn resolve_with_provenance(
     baseline: Option<crate::Side<'_>>,
     ctx: &Context,
 ) -> Result<Resolution, Box<(Vec<Blocker>, IdsFile)>> {
+    // No `..`: a new kind must say here how it takes an identity (#2878). The kinds
+    // that hold one are resolved below, through `declared`.
+    let Schema {
+        extensions: _,
+        search: _,
+        types: _,
+        tables: _,
+        roles: _,
+        // Sequences take identities with the part that creates one (#2721).
+        sequences: _,
+        // Modules carry no identity (ADR-0009 §1); `resolve_modules` checks their names.
+        modules: _,
+        // A type's comment is no object of its own.
+        type_descriptions: _,
+    } = declared;
     let mut r = Resolution {
         ids: ids.clone(),
         ..Default::default()
