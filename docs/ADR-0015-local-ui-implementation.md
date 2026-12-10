@@ -284,9 +284,9 @@ What this ADR reasons about and has not measured, in the order the steps of
   `120000` or `160000` entry is refused with the entry named. Supporting
   it means deciding what a commit of a link's target should mean, which
   is a question for when someone has such a layout.
-- **A project whose declarations or ids file lie outside its directory.**
+- **A project whose declarations or identity files lie outside its directory.**
   Decision 5 snapshots the project's subtree and asks `doctor` where the
-  inputs are; a `schema_dir` or `ids_file` that resolves outside the
+  inputs are; a `schema_dir` or `ids_dir` that resolves outside the
   directory holding `pbps.yml` is refused with the paths shown, and the
   shell's commands work as before. Composing for such a layout needs the
   snapshot to follow the paths, which is a decision for when someone has
