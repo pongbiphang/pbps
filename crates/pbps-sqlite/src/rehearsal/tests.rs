@@ -5272,6 +5272,51 @@ fn a_break_that_an_unread_trigger_hid_behind_the_views_words_is_not_the_plans() 
     }
 }
 
+/// **A stated limit (DEC-3379.1, N12; the design of #3427), pinned as it is.** A new
+/// name beside a kind whose answers were unattributed refusals is charged to the
+/// plan, as on `origin/master`: the reviewer's case, where an unread trigger that
+/// serves every update has a body that writes a missing table, and a plan adds a
+/// column and the insert trigger the body needs. The update of `a` is a note, and
+/// the update of `c` refuses the plan, though the break is the trigger's own and
+/// was there before it. The same rule is right where the plan's own trigger is
+/// the route into an old break (the round 10 case); the table cannot tell the two
+/// apart, so a change that made this note would turn that refusal into one too.
+#[test]
+fn a_new_name_beside_an_unread_head_refusal_is_charged_to_the_plan_even_for_an_old_break() {
+    let setup = "CREATE TABLE t(a); CREATE VIEW v AS SELECT * FROM t; \
+                 CREATE TRIGGER u INSTEAD OF UPDATE ON v BEGIN \
+                 INSERT INTO v(a) VALUES (1); UPDATE gone2 SET x = 1; END";
+    let plan = "ALTER TABLE t ADD COLUMN c; CREATE TRIGGER i INSTEAD OF INSERT ON v \
+                BEGIN INSERT INTO t(a) VALUES (new.a); END";
+    let none = Renamed::default();
+    for only in [false, true] {
+        let (new, notes) = told(setup, &["u"], plan, &none, only);
+        assert_eq!(notes.len(), 1, "{only}: {notes:?}");
+        assert!(
+            notes[0].starts_with("an update of `v` (setting `a`")
+                && notes[0].ends_with("does not compile: no such table: main.gone2"),
+            "{only}: {notes:?}"
+        );
+        assert_eq!(new.len(), 1, "{only}: {new:?}");
+        assert!(
+            new[0].starts_with("an update of `v` (setting `c`)")
+                && new[0].contains("after the plan, though it did not fail before it")
+                && new[0].ends_with("no such table: main.gone2"),
+            "{only}: {new:?}"
+        );
+        // Negative: with the head read the write failed before the plan, so the new
+        // name is a note and nothing refuses the plan.
+        let (new, notes) = told(setup, &[], plan, &none, only);
+        assert!(new.is_empty(), "{only}: {new:?}");
+        assert_eq!(notes.len(), 1, "{only}: {notes:?}");
+        assert!(
+            notes[0].starts_with("an update of `v` (setting `c`)")
+                && !notes[0].contains("after the plan"),
+            "{only}: {notes:?}"
+        );
+    }
+}
+
 /// An unread head that is healthy, beside a write nothing serves: the refusal is
 /// the view's own in fact, and a plan that changes nothing of the view, or adds a
 /// healthy trigger, says nothing.

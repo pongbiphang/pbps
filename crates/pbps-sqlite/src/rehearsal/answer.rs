@@ -155,8 +155,14 @@ pub(super) fn verdict(before: &Before, after: &Written) -> Told {
             Before::Served(Still::There(_) | Still::Gone | Still::Unknown) => Told::ThePlans,
             // No write of the kind failed on any name asked. That is not the same as
             // "all compiled": some may have been refused as the view's own or the
-            // module's, which no change of a plan turns into an old break, so a
-            // name the plan adds that fails is the plan's either way.
+            // module's, or unattributed (a head of the view is not read), so a name
+            // the plan adds that fails is charged to the plan, as on
+            // `origin/master`. **That is right where the plan's own trigger is the
+            // route into an old break** (the plan's A5), **and wrong where an unread
+            // trigger's old body is what fails**: its words were hidden behind the
+            // view's own refusal until a plan lifted it, and the new name only
+            // shows it. The table cannot tell the two apart: a stated limit
+            // (DEC-3379.1, N12), answered by the design of #3427.
             Before::NameNotAsked(KindWas::AllWorked) => Told::ThePlans,
             Before::NameNotAsked(KindWas::SomeFailed) => Told::NotCompared,
             Before::NoSuchRelation => Told::ThePlans,
