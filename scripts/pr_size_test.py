@@ -145,6 +145,37 @@ class TestLines(unittest.TestCase):
     def test_a_raw_identifier_module_counts_as_tests(self):
         self.assertEqual(ps.test_lines("#[cfg(test)]\nmod r#type;\n"), {1, 2})
 
+    def test_a_raw_c_string_hides_what_it_spells(self):
+        text = (
+            # One quote inside: misread, it would end the literal and pair
+            # with the closing quote, leaving the lines between as code.
+            'const S: &CStr = cr#"say "hi\n'
+            "#[cfg(test)]\n"
+            "mod helper;\n"
+            '"#;\n'
+            "pub fn real() {}\n"
+            "#[cfg(test)]\n"
+            "mod tests {\n"
+            "    fn a() {}\n"
+            "}\n"
+        )
+        self.assertEqual(ps.test_lines(text), {6, 7, 8, 9})
+        decls, _ = ps.declarations(text)
+        self.assertEqual([d.name for d in decls], ["tests"])
+
+    def test_every_string_prefix_is_one_string_token(self):
+        for literal, body in (
+            ('cr"x"', "x"),
+            ('cr#"a"b"#', 'a"b'),
+            ('c"x"', "x"),
+            ('b"x"', "x"),
+            ('br#"a"b"#', 'a"b'),
+            ('r#"a"b"#', 'a"b'),
+        ):
+            self.assertEqual([t for t, _ in ps.tokens(literal)], ['"' + body], literal)
+        # Without a quote, the same letters are identifiers.
+        self.assertEqual([t for t, _ in ps.tokens("crate cr c br")], ["crate", "cr", "c", "br"])
+
     def test_unbalanced_braces_open_no_region(self):
         text = "#[cfg(test)]\nmod tests {\n    fn a() {}\n"
         self.assertEqual(ps.test_lines(text), set())

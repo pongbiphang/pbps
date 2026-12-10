@@ -43,7 +43,9 @@ TEST_PATH = re.compile(
     r"|\.golden$"
     r"|^scripts/[^/]*_test\.py$"
 )
-RAW_STRING = re.compile(r'b?r(#*)"')
+# Raw strings of every prefix (r, br, cr): tried before identifiers, so a
+# `cr#"..."#` is never read as the identifier `cr` and a string ending early.
+RAW_STRING = re.compile(r'[bc]?r(#*)"')
 CHAR = re.compile(r"'(?:\\(?:u\{[0-9A-Fa-f_]*\}|x[0-9A-Fa-f]{2}|.)|[^\\'\n])'")
 IDENT = re.compile(r"(r#)?[A-Za-z_][A-Za-z0-9_]*")
 # A Cargo target root by convention, relative to its package's directory.
@@ -97,11 +99,11 @@ def tokens(text):
             yield '"' + text[m.end():j], line
             line += text.count("\n", i, j)
             i = j + len(close)
-        elif c == '"' or text.startswith('b"', i):
-            j = i + 1 + (c == "b")
+        elif c == '"' or text.startswith(('b"', 'c"'), i):
+            start = j = i + 1 + (c != '"')
             while j < n and text[j] != '"':
                 j += 2 if text[j] == "\\" else 1
-            yield '"' + text[i + 1 + (c == "b"):j], line
+            yield '"' + text[start:j], line
             line += text.count("\n", i, j)
             i = j + 1
         elif c == "'":
