@@ -1,8 +1,10 @@
 //! Name allocation only; explicit rebuild recipes still refuse SQL lowering.
 use pbps_diff::order::catalog::graph::Fact;
+mod label;
 mod naming;
 pub use naming::{Allocation, collect_names};
-use pbps_model::{ColumnName, IndexPart, ObjectLocalName, TableName};
+use pbps_dialect::PartitionCopy;
+use pbps_model::{ColumnName, IndexKey, IndexPart, ObjectLocalName, TableName};
 use std::collections::BTreeSet;
 
 /// `attributes` are PostgreSQL's index attribute names, including expression
@@ -30,40 +32,12 @@ pub fn clone_name(
         {
             return Err(format!("{}: invalid index attribute names", leaf.shown()));
         }
-        for name in attributes {
-            if !addition.is_empty() {
-                addition.push('_');
-            }
-            addition.push_str(name.raw());
-            if addition.len() >= 64 {
-                break;
-            }
-        }
+        addition = joined(attributes);
     }
     // PostgreSQL ChooseRelationName/makeObjectName preserve the label (and
     // retry digits), sharing the remaining byte budget between the two names.
     for ordinal in 0..=unavailable.len() {
-        let label = if ordinal == 0 {
-            label.to_owned()
-        } else {
-            format!("{label}{ordinal}")
-        };
-        let mut a = leaf.name.len();
-        let mut b = addition.len();
-        let budget = 63 - label.len() - 1 - usize::from(!addition.is_empty());
-        while a + b > budget {
-            if a > b {
-                a -= 1;
-            } else {
-                b -= 1;
-            }
-        }
-        let second = if addition.is_empty() {
-            String::new()
-        } else {
-            format!("_{}", prefix(&addition, b))
-        };
-        let candidate = format!("{}{second}_{label}", prefix(&leaf.name, a));
+        let candidate = retry(leaf, &addition, label, ordinal);
         if !unavailable.contains(&candidate) {
             return Ok(candidate.into());
         }
@@ -71,31 +45,101 @@ pub fn clone_name(
     unreachable!("one more distinct candidate than occupied names")
 }
 
-/// Whether `name` has the form [`clone_name`] gives the engine's own copy on
-/// `leaf` (DEC-3108.1): the leaf's name, `_`, anything, and the label with the
-/// number of a retry, if any. Which name a copy takes depends on the names
-/// taken when it is built, so the form is asked, never one name. The leaf's
-/// name is cut to share the room the label leaves with the columns' names, and
-/// keeps no less than half of it, at a character boundary (measured on 16.15
-/// and 18.6: a 55-byte leaf keeps 29 bytes before `_idx`, two-byte characters
-/// 28).
-pub fn copy_name_form(leaf: &TableName, name: &str) -> bool {
+/// The name `ChooseRelationName` tries for the `ordinal`th time: the label
+/// alone first, then numbered from 1, the leaf's and the columns' names cut
+/// again to fit each (`makeObjectName`).
+fn retry(leaf: &TableName, addition: &str, label: &str, ordinal: usize) -> String {
+    let label = if ordinal == 0 {
+        label.to_owned()
+    } else {
+        format!("{label}{ordinal}")
+    };
+    crate::generated_name(
+        &leaf.name,
+        (!addition.is_empty()).then_some(addition),
+        &label,
+    )
+}
+
+/// `ChooseIndexNameAddition`: the attribute names joined by `_`, stopping once
+/// the name is past the 63 bytes the result is cut to anyway.
+fn joined(attributes: &[ColumnName]) -> String {
+    let mut addition = String::new();
+    for name in attributes {
+        if !addition.is_empty() {
+            addition.push('_');
+        }
+        addition.push_str(name.raw());
+        if addition.len() >= 64 {
+            break;
+        }
+    }
+    addition
+}
+
+/// `ChooseIndexColumnNames`: each key's name, a repeated one numbered from 1,
+/// cut to leave room for the number.
+pub(crate) fn distinct(keys: impl IntoIterator<Item = ColumnName>) -> Vec<ColumnName> {
+    let mut names = Vec::<ColumnName>::new();
+    for key in keys {
+        let mut name = key.clone();
+        let mut suffix = 0;
+        while names.contains(&name) {
+            suffix += 1;
+            let digits = suffix.to_string();
+            let stem = prefix(key.raw(), (63 - digits.len()).min(key.raw().len()));
+            name = format!("{stem}{digits}").into();
+        }
+        names.push(name);
+    }
+    names
+}
+
+/// Whether `name` is one PostgreSQL gives its copy of `copy` on the partition
+/// `leaf` (DEC-3108.1): `ChooseRelationName(leaf, column part, label)`, the
+/// column part the parent's index attribute names, or a retry of it, the
+/// label numbered. Every retry is answered, as which one a copy takes depends
+/// on the names the schema holds when it is built. Measured on 16.15 and 18.6:
+/// a copy takes the parent's attribute names, `INCLUDE` columns among them,
+/// and an expression's as [`label::of`] reads it; `ev_2_v_idx`, `ev_2_v_idx1`,
+/// `ev_2_lower_idx`, `ev_2_expr_w_idx`, `ev_2_k_w_note_key`, `ev_2_pkey`.
+pub fn names_copy(leaf: &TableName, copy: &PartitionCopy<'_>, name: &str) -> bool {
+    let key = |k: &IndexKey| match k {
+        IndexKey::Column(column) => column.clone(),
+        IndexKey::Expression(text) => label::of(text).into(),
+    };
+    let (label, keys): (_, Vec<ColumnName>) = match copy {
+        PartitionCopy::PrimaryKey => ("pkey", Vec::new()),
+        PartitionCopy::Unique(unique) => ("key", unique.columns.clone()),
+        PartitionCopy::Index(index) => (
+            "idx",
+            index
+                .columns
+                .iter()
+                .map(|c| key(&c.key))
+                .chain(index.include.iter().cloned())
+                .collect(),
+        ),
+        PartitionCopy::Exclusion(exclusion) => (
+            "excl",
+            exclusion
+                .keys
+                .iter()
+                .map(|k| key(&k.key.key))
+                .chain(exclusion.include.iter().cloned())
+                .collect(),
+        ),
+    };
     let stem = name.trim_end_matches(|c: char| c.is_ascii_digit());
-    let retry = name.len() - stem.len();
-    ["idx", "key", "pkey", "excl"].iter().any(|label| {
-        stem.strip_suffix(label)
-            .and_then(|head| head.strip_suffix('_'))
-            .is_some_and(|head| {
-                let room = 63usize.saturating_sub(label.len() + retry + 2);
-                let least = prefix(&leaf.name, leaf.name.len().min(room / 2)).len();
-                (least..=leaf.name.len())
-                    .filter(|&kept| leaf.name.is_char_boundary(kept))
-                    .any(|kept| {
-                        head.strip_prefix(&leaf.name[..kept])
-                            .is_some_and(|rest| rest.is_empty() || rest.starts_with('_'))
-                    })
-            })
-    })
+    let ordinal = match &name[stem.len()..] {
+        "" => 0,
+        digits if digits.starts_with('0') => return false,
+        digits => match digits.parse() {
+            Ok(ordinal) => ordinal,
+            Err(_) => return false,
+        },
+    };
+    retry(leaf, &joined(&distinct(keys)), label, ordinal) == name
 }
 
 fn prefix(s: &str, mut bytes: usize) -> &str {
@@ -108,72 +152,147 @@ fn prefix(s: &str, mut bytes: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    /// The copy names measured on 16.15 and 18.6 (DEC-3108.1), and every name
-    /// [`clone_name`] gives, short or cut to 63 bytes, numbered or not, have the
-    /// form. Negatives: another leaf's, a leaf that only begins with this one's,
-    /// another label, no label, no `_` before it.
-    #[test]
-    fn a_copys_name_has_the_form_and_no_other_name_has() {
-        let ev_2 = TableName::new("app", "ev_2");
-        for name in [
-            "ev_2_v_idx",
-            "ev_2_v_idx1",
-            "ev_2_n_t_idx",
-            "ev_2_v_v1_idx",
-            "ev_2_expr_idx",
-            "ev_2_k_v_excl",
-            "ev_2_k_t_key",
-            "ev_2_pkey",
-            "ev_2_pkey2",
-        ] {
-            assert!(copy_name_form(&ev_2, name), "{name}");
+    fn index(keys: &[&str], include: &[&str]) -> pbps_model::Index {
+        pbps_model::Index {
+            columns: keys
+                .iter()
+                .map(|k| match k.strip_prefix('=') {
+                    Some(text) => pbps_model::IndexColumn {
+                        key: IndexKey::Expression(text.into()),
+                        ..pbps_model::IndexColumn::column("x")
+                    },
+                    None => pbps_model::IndexColumn::column(*k),
+                })
+                .collect(),
+            include: include.iter().map(|&c| c.into()).collect(),
+            unique: false,
+            filter: None,
+            method: Default::default(),
+            storage_parameters: Default::default(),
+            filegroup: None,
         }
+    }
+
+    /// The names of the copies measured on 16.15 and 18.6 (DEC-3108.1) are each
+    /// their own copy's, first or retried, and no other copy's; and every name
+    /// [`clone_name`] gives, short or cut to 63 bytes, is its copy's. Negatives:
+    /// another leaf's, another label's, another column part's, a retry spelled
+    /// `01`, no label.
+    #[test]
+    fn a_copys_name_is_its_own_copys_and_no_other_copys() {
+        let ev_2 = TableName::new("app", "ev_2");
+        let unique = pbps_model::UniqueConstraint {
+            columns: vec!["k".into(), "w".into()],
+            storage_parameters: Default::default(),
+            filegroup: None,
+        };
+        let v = index(&["v"], &[]);
+        let copies = [
+            (PartitionCopy::Index(&v), "ev_2_v_idx"),
+            (PartitionCopy::Index(&v), "ev_2_v_idx1"),
+            (PartitionCopy::Index(&v), "ev_2_v_idx12"),
+            (
+                PartitionCopy::Index(&index(&["v", "v"], &[])),
+                "ev_2_v_v1_idx",
+            ),
+            (
+                PartitionCopy::Index(&index(&["w"], &["note"])),
+                "ev_2_w_note_idx",
+            ),
+            (
+                PartitionCopy::Index(&index(&["=lower(w)"], &[])),
+                "ev_2_lower_idx",
+            ),
+            (
+                PartitionCopy::Index(&index(&["=(v+1)", "w"], &[])),
+                "ev_2_expr_w_idx",
+            ),
+            (
+                PartitionCopy::Index(&index(&["=lower(w)", "=lower(note)"], &[])),
+                "ev_2_lower_lower1_idx",
+            ),
+            (
+                PartitionCopy::Index(&index(&["=(w || note)"], &[])),
+                "ev_2_expr_idx",
+            ),
+            (PartitionCopy::Unique(&unique), "ev_2_k_w_key"),
+            (PartitionCopy::PrimaryKey, "ev_2_pkey"),
+            (PartitionCopy::PrimaryKey, "ev_2_pkey2"),
+        ];
+        for (copy, name) in &copies {
+            assert!(names_copy(&ev_2, copy, name), "{name}");
+            for (other, other_name) in &copies {
+                if other_name.trim_end_matches(|c: char| c.is_ascii_digit())
+                    != name.trim_end_matches(|c: char| c.is_ascii_digit())
+                {
+                    assert!(!names_copy(&ev_2, other, name), "{name} as {other_name}");
+                }
+            }
+        }
+        // Cut to 63 bytes, a leaf's name by half where the columns' is as long.
         let a55 = TableName::new("app", "a".repeat(55));
         let wide = TableName::new("app", "é".repeat(31));
         let c50 = "c".repeat(50);
+        let long = index(&[&c50], &[]);
         for (leaf, name) in [
             (&a55, format!("{}_{}_idx", "a".repeat(29), "c".repeat(29))),
             (&a55, format!("{}_{}_idx1", "a".repeat(29), "c".repeat(28))),
-            (&a55, format!("{}_pkey", "a".repeat(55))),
-            (&a55, format!("{}_k_{}_key", "a".repeat(29), "c".repeat(27))),
             (&wide, format!("{}_{}_idx", "é".repeat(14), "c".repeat(29))),
-            (&wide, format!("{}_pkey", "é".repeat(29))),
         ] {
-            assert!(copy_name_form(leaf, &name), "{name}");
+            assert!(
+                names_copy(leaf, &PartitionCopy::Index(&long), &name),
+                "{name}"
+            );
+        }
+        assert!(names_copy(
+            &a55,
+            &PartitionCopy::PrimaryKey,
+            &format!("{}_pkey", "a".repeat(55))
+        ));
+        for name in [
+            "ev_3_v_idx",
+            "ev_20_v_idx",
+            "ev_2_v_index",
+            "ev_2_v",
+            "ev_2_v_idx01",
+            "ev_2_w_idx",
+            "ev_2_v_key",
+            "ev_2_v_excl",
+            "ev_2_note_idx",
+            "own_ev_2_v_idx",
+        ] {
+            assert!(
+                !names_copy(&ev_2, &PartitionCopy::Index(&v), name),
+                "{name}"
+            );
         }
         let parts = [
-            IndexPart::PrimaryKey,
-            IndexPart::Unique("u".into()),
-            IndexPart::Index("x".into()),
-            IndexPart::Exclusion("x".into()),
+            (IndexPart::PrimaryKey, "pkey"),
+            (IndexPart::Index("x".into()), "idx"),
         ];
         for leaf in [&ev_2, &a55, &wide, &TableName::new("app", "b".repeat(63))] {
-            for part in &parts {
-                for names in [vec!["v".into()], vec![c50.clone().into(), "k".into()]] {
+            for (part, _) in &parts {
+                for keys in [vec!["v"], vec![c50.as_str(), "k"]] {
+                    let copy = index(&keys, &[]);
+                    let copy = match part {
+                        IndexPart::PrimaryKey => PartitionCopy::PrimaryKey,
+                        IndexPart::Index(_) | IndexPart::Unique(_) | IndexPart::Exclusion(_) => {
+                            PartitionCopy::Index(&copy)
+                        }
+                    };
+                    let names: Vec<ColumnName> = keys.iter().map(|&k| k.into()).collect();
                     let mut occupied = BTreeSet::new();
                     for _ in 0..12 {
                         let name = clone_name(leaf, part, &Fact::Present(names.clone()), &occupied)
                             .unwrap()
                             .raw()
                             .to_owned();
-                        assert!(copy_name_form(leaf, &name), "{leaf:?} {name}");
+                        assert!(names_copy(leaf, &copy, &name), "{leaf:?} {name}");
                         occupied.insert(name);
                     }
                 }
             }
         }
-        for name in [
-            "ev_3_v_idx",
-            "ev_20_v_idx",
-            "ev_2_v_index",
-            "ev_2_v",
-            "ev_2_vidx",
-            "ev_2_v_excl_own",
-            "own_ev_2_v_idx",
-        ] {
-            assert!(!copy_name_form(&ev_2, name), "{name}");
-        }
-        assert!(!copy_name_form(&a55, &format!("{}_c_idx", "a".repeat(28))));
     }
 
     #[test]

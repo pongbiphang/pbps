@@ -354,18 +354,6 @@ impl<'a> Allocation<'a> {
                 ));
             }
         };
-        let mut names = Vec::<ColumnName>::new();
-        for key in keys {
-            let mut name = key.clone();
-            let mut suffix = 0;
-            while names.contains(&name) {
-                suffix += 1;
-                let digits = suffix.to_string();
-                let stem = super::prefix(key.raw(), (63 - digits.len()).min(key.raw().len()));
-                name = format!("{stem}{digits}").into();
-            }
-            names.push(name);
-        }
-        Ok(names)
+        Ok(super::distinct(keys))
     }
 }

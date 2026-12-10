@@ -11537,30 +11537,41 @@ DEC-1689.1, DEC-2448.6). The foreign-key twin stays refused at load (#1632):
 nothing rebuilds a key around an attach or a parent's new key, and this entry
 does not change that rule.
 
-**What building the own after the copy costs** (draft review rounds 1 and 2,
+**What building the own after the copy costs** (draft review rounds 1 to 3,
 measured on 16.15 and 18.6 with raw statements). The copies come first on a
 partition the plan creates, whose `CREATE` builds one of each of its parent's
 indexes, keys and exclusions before any own (an own key inline in the `CREATE`
-included), and on a standing partition where the plan adds one to the parent: an
-own the plan builds there, the own rebuilt around it (DEC-1671.1) among them,
-follows the parent's. Two rules ask every own so built, and refuse it by name
-before any statement as `DiffError::OwnBuiltAfterCopies`:
-- **The copy-name rule.** A copy takes the name the engine generates,
-  `<leaf>_<names>_<label>` (`makeObjectName`), the label `idx`, `key`, `pkey`
-  or `excl` with a number when the name is taken (`ev_2_v_idx1`). An own built
-  after it under that name fails, `relation "ev_2_v_idx" already exists`. Which
-  name a copy takes depends on every name the schema holds when it is built
-  (`ChooseRelationName` retries on a name any relation holds), so none is
-  predicted: an own under a name of the copies' form is refused, with the remedy
-  of renaming it (`Dialect::names_partition_copies_like`). On PostgreSQL the
-  form is the leaf's name, `_`, anything, `_` and the label with an optional
-  number. The leaf's name is cut to share the room the label leaves with the
-  columns' names and keeps no less than half of it, at a character boundary:
-  measured, a 55-byte leaf keeps 29 bytes before `_idx` and `_idx1`, a 62-byte
-  leaf of two-byte characters 28, a 63-byte leaf 58 before `_pkey`. Round 1
-  predicted the names of the parent's copies and missed a retry on a name
-  another relation holds; the form needs no such list. The cost is that an own
-  under a name of the form no copy would take is refused too.
+included); on a table the plan attaches, whose `ATTACH` builds them, and whose
+own the plan adds or adds back (DEC-1671.1) after it; and on a standing
+partition where the plan adds one to the parent: an own the plan builds there,
+the own rebuilt around it (DEC-1671.1) among them, follows the parent's. Two
+rules ask every own so built, and refuse it by name before any statement as
+`DiffError::OwnBuiltAfterCopies`:
+- **The copy-name rule** (round 3). A copy takes the first name free of those
+  `ChooseRelationName(<leaf>, <column part>, <label>)` gives it: the name
+  `makeObjectName` forms, then the label numbered from 1 (`ev_2_v_idx`,
+  `ev_2_v_idx1`), each cut to 63 bytes. An own built after it under that name
+  fails, `relation "ev_2_v_idx" already exists`. So an own is refused when its
+  name is the first name or a numbered one of a copy it is built after: every
+  copy of the parent's on a created or attached partition, the parent's new
+  ones on a standing one (`Dialect::names_partition_copy`, each copy asked).
+  The number stands for a retry on a name another relation holds, which is not
+  predicted. Measured: the column part is the parent's index attribute names
+  (`ChooseIndexColumnNames`), `INCLUDE` columns among them, a repeated one
+  numbered (`v_v1`), and an expression's the name `FigureColname` gives the
+  parent's expression (`lower`, `f` for `m.f(w)`, `w` for a cast of `w`, `text`
+  for `(v + 1)::text`, `coalesce`, `case`, and `expr` for an operator):
+  `ev_2_lower_idx`, `ev_2_expr_w_idx`, `ev_2_lower_lower1_idx`,
+  `ev_2_k_w_note_key`, `ev_2_k_v_excl`, `ev_2_pkey`. The label is `idx` for an
+  index, unique or not, `key` for a unique constraint, `excl` for an exclusion
+  and `pkey` for a primary key, whose name has no column part. A primary key's
+  copy exists only where the parent has one, and a partition holds its own only
+  where the parent has none, so an own primary key is never refused by this
+  rule. The model keeps an expression as text, so `FigureColname` is read from
+  its tokens (`partition_index::label`): a function call, a column, a cast, a
+  `COLLATE`, `CASE`, a row and an array as the engine names them, and any other
+  shape as `expr`. An own with no name is not asked: the engine names it, and
+  retries past a name a copy holds.
 - **The foreign-key rule.** A key binds to the older of two unique indexes over
   its columns. Measured: the parent's new unique index `ev_kv (k, v)`, then the
   own `ev_2_kv`: a key referencing `ev_2 (k, v)` binds to the copy
@@ -11571,16 +11582,40 @@ before any statement as `DiffError::OwnBuiltAfterCopies`:
   after the copy of a unique index (with no predicate and column keys only), key
   or primary key **this plan adds** to the parent over the same columns, that a
   key references (`referencing_columns`), is refused, naming the key and the
-  parent's object. A key on a copy is not read back: the apply that adds it
-  fails on its read-back, "enforced against a uniqueness on the referenced table
-  that this pull left out" (measured through `pbps`). So the remedy is to leave
-  out the parent's object, and the key binds to the own (applied by the live
-  test), or the key; leaving the own out, or adding the key in a later plan,
-  binds it to the copy all the same. A parent's that stands already is not
-  asked: its copy was older than any own a plan could build there before this
-  entry too, and this entry does not change that binding.
-  An own a created partition's `CREATE` holds is older than what the plan adds
-  to a standing parent, and is asked only where the plan creates the parent too.
+  parent's object. An own primary key with no name is asked too, and named as
+  the engine names it (`Dialect::unnamed_primary_key_name`, `ev_2_pkey`). A key
+  on a copy is not read back: the apply that adds it fails on its read-back,
+  "enforced against a uniqueness on the referenced table that this pull left
+  out" (measured through `pbps`). So the remedy is to leave out the parent's
+  object, and the key binds to the own (applied by the live test), or the key;
+  leaving the own out, or adding the key in a later plan, binds it to the copy
+  all the same. A parent's that stands already is not asked: its copy was older
+  than any own a plan could build there before this entry too, and this entry
+  does not change that binding. An own a created partition's `CREATE` holds is
+  older than what the plan adds to a standing parent, and is asked only where
+  the plan creates the parent too.
+
+**A resolver's bootstrap** (`pbps_diff::bootstrap`, for the resolver's scratch
+and the rehearsal) forms the declarations from nothing, so every partition and
+its parent count as created, and every own as built after its copies. The
+scratch does build them so: a standing tree whose own holds the name its copy
+takes from nothing (the own built first, the copy then numbered) fails there,
+"relation already exists", and is refused by the copy-name rule as an ordinary
+plan from nothing is. A standing own under a name no copy takes plans. The
+foreign-key rule is not asked there: the scratch reads no key back, and a key's
+binding in it is nobody's evidence. `bootstrap` alone passes
+`Rebinding::Evidence`, which is how the differ tells it apart.
+
+**Rejected: refusing every name of the copies' form** (round 2). Round 2
+refused an own under any name of the form `<leaf>_<anything>_<label>[n]`,
+since which retry a copy takes is not predicted. It refused names no copy can
+take: a primary key's `<leaf>_pkey` under a parent with none, an index's whose
+column part is no copy's (`ev_2_note_idx` beside the parent's `(v)`), and so
+every standing tree whose own has the engine's own default name, in a
+resolver's bootstrap, whatever the plan changed (draft review round 3). The
+per-copy rule refuses only the names a copy it is built after can take, at the
+cost of reading an expression's label from its text. Round 1 predicted one name
+for each copy and missed the retry; the per-copy rule answers every retry.
 
 The parent alone is asked. A grandparent's index reaches a leaf through the
 sub-partitioned parent's copy and takes the leaf's own as a parent's does
@@ -11596,15 +11631,21 @@ Pinned by `a_partitioned_parents_indexes_change_and_a_partitions_own_is_not_take
 `a_partitions_own_exclusion_equal_to_its_parents_is_accepted_and_a_foreign_key_twin_is_not`,
 `an_own_unique_index_built_after_its_parents_new_unique_copy_that_a_key_references_is_refused`,
 `an_own_built_after_its_parents_copies_under_a_copys_name_is_refused`,
-`a_copys_name_has_the_form_and_no_other_name_has`,
+`an_unnamed_own_primary_key_a_key_references_is_asked_by_the_key_rule`,
+`a_resolvers_bootstrap_refuses_only_an_own_its_copy_takes_the_name_of`,
+`a_copys_name_is_its_own_copys_and_no_other_copys`,
+`an_expressions_label_is_the_engines`,
 and on 16 and 18 by `support/exclude2448_partitions.rs`:
 `a_created_partitions_own_index_the_parents_new_one_might_take_is_built_after_it`,
 `a_key_on_a_created_partitions_own_index_the_parents_new_one_might_take_is_refused`,
 `a_key_on_an_own_index_built_after_its_parents_new_primary_key_is_refused_and_its_remedy_holds`,
 `a_created_partitions_own_under_its_parents_copys_name_is_refused_before_anything_runs`,
+`an_own_an_attach_builds_after_its_copies_under_a_copys_name_is_refused`,
 `a_partitions_own_exclusion_equal_to_its_parents_plans_applies_and_reads_back_on_18`,
 `a_declared_twin_exclusion_is_kept_through_a_parents_add_an_attach_and_a_rebuild_on_18`
-and `a_partitions_own_exclusion_the_parents_would_take_is_declared_and_one_left_out_is_dropped`.
+`a_partitions_own_exclusion_the_parents_would_take_is_declared_and_one_left_out_is_dropped`,
+by `resolved_adds1671.rs`: `a_resolvers_bootstrap_plans_a_standing_own_no_copy_takes_the_name_of`,
+and by `pbps-pg`'s `live.rs`: `a_partitions_copies_take_the_names_the_dialect_answers_for`.
 
 Formats: none. The plan already carries an `AddIndex` on a created table's
 partition, and the declaration document already holds a partition's `exclude:`.

@@ -222,8 +222,10 @@ pub fn bootstrap(
         dialect,
         hints,
         &BTreeSet::new(),
-        // From nothing, no module stands to be rebuilt, so the only difference
-        // from `diff` is that the plan is not observed.
+        // From nothing, no module stands to be rebuilt, so the differences
+        // from `diff` are that the plan is not observed and that no key's
+        // binding to a partition's copy is asked: the scratch reads none back
+        // (DEC-3108.1).
         Rebinding::Evidence,
         Screen::Text,
         None,
@@ -771,7 +773,10 @@ pub(crate) fn diff_partial_rebuilding(
     // After every pass that drops a partition's own index or exclusion: the
     // drop that releases one is looked for in the whole list.
     refuse_own_parts_of_dropped_columns(base, declared, dialect, &changes, &mut errs);
-    refuse_owns_after_copies(declared, dialect, &changes, &mut errs);
+    // `bootstrap` alone passes `Evidence`: its plan builds a resolver's scratch, which
+    // reads no key back (DEC-3108.1).
+    let keys_read_back = rebinding == Rebinding::Candidates;
+    refuse_owns_after_copies(declared, dialect, &changes, keys_read_back, &mut errs);
     // After every pass that states a parent's addition.
     record_additions(given, dialect, &answered, &mut changes);
     // After every pass that drops a table, an index or an exclusion constraint: a

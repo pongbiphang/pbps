@@ -2174,7 +2174,7 @@ fn a_created_partitions_own_under_its_parents_copys_name_is_refused_before_anyth
         let refused = |said: &str, what: &str, own: &str, leaf: &str| {
             assert!(
                 said.contains(&format!("{what} `{own}` on `app.{leaf}` is built after"))
-                    && said.contains("a copy may take this name first")
+                    && said.contains("may take this name")
                     && said.contains(&format!("rename the {what}")),
                 "{said}"
             );
@@ -2297,5 +2297,156 @@ fn a_created_partitions_own_under_its_parents_copys_name_is_refused_before_anyth
             0,
             "nothing ran"
         );
+    });
+}
+
+/// Moves the table `app.ev_2` into `ev`'s `partitions:` with `own` as its own (the plan attaches
+/// it), plans against `connection` and returns what the plan said, the declarations then put
+/// back as they were. The table's identity moves by a local plan first, as `plan_sql`'s; where
+/// that refuses, what it said.
+fn attach_planned(d: &Demo, connection: &str, own: &str) -> std::process::Output {
+    let path = d.dir.join("schema/app.ev.yml");
+    let tree = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_file(d.dir.join("schema/app.ev_2.yml")).unwrap();
+    std::fs::write(
+        &path,
+        tree.replacen(
+            "  ev_rest: default",
+            &format!("  ev_2:\n    from: [\"10\"]\n    to: [\"20\"]\n{own}  ev_rest: default"),
+            1,
+        ),
+    )
+    .unwrap();
+    // An offline plan refuses what the connected one would, before the identity moves.
+    let local = d.run(&["plan"]);
+    let out = if code(&local) == 0 {
+        d.commit();
+        d.run(&["plan", "--db", connection])
+    } else {
+        d.commit();
+        local
+    };
+    let _ = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&d.dir)
+        .args(["reset", "-q", "--hard", "HEAD~1"])
+        .output();
+    out
+}
+
+/// An attach builds the copies of the parent's indexes, keys and exclusions on the table it
+/// attaches, and the plan builds the table's new own after it (#3108 review, DEC-3108.1). An
+/// own under the name the copy takes is refused by name before any statement runs: on 16 and
+/// 18 a new own index `ev_2_v_idx` over another column, under the parent's index on `v`; on 18
+/// a standing own exclusion `ev_2_k_v_excl` equal to the parent's, which the attach drops and
+/// adds back (DEC-1671.1) once its copy holds the name. Negative: the own under the engine's
+/// own name for it, `ev_2_note_idx`, which no copy takes, plans, applies, stays the table's
+/// own beside the copy, and re-plans empty.
+#[test]
+#[ignore = "needs PostgreSQL 18 and 16; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
+fn an_own_an_attach_builds_after_its_copies_under_a_copys_name_is_refused() {
+    let _ = server();
+    let is_partition = |connection: &str| {
+        scalar(
+            connection,
+            "SELECT count(*) FROM pg_class WHERE relname = 'ev_2' AND relispartition",
+        )
+    };
+    let own_index = |name: &str| format!("    indexes:\n      {name}: {{columns: [note]}}\n");
+    servers(|url, current| {
+        let own = OwnDatabase::new(url, "copies-attach");
+        let connection = own.connection();
+        on_server(
+            connection,
+            &format!(
+                "{TREE}; CREATE INDEX ev_v ON app.ev (v); \
+                 CREATE TABLE app.ev_2 (k integer NOT NULL, v integer NOT NULL, note text); \
+                 INSERT INTO app.ev_2 VALUES (11, 1, 'x')"
+            ),
+        );
+        let d = adopt("copies-attach", connection);
+        let out = attach_planned(&d, connection, &own_index("ev_2_v_idx"));
+        assert_ne!(code(&out), 0, "{}", said(&out));
+        assert!(
+            said(&out).contains("index `ev_2_v_idx` on `app.ev_2` is built after")
+                && said(&out).contains("the copy of the parent's index `ev_v`")
+                && said(&out).contains("rename the index"),
+            "{}",
+            said(&out)
+        );
+        assert_eq!(is_partition(connection), 0, "nothing ran");
+
+        // Negative: the engine's own name for the own, which no copy takes.
+        let out = attach_planned(&d, connection, &own_index("ev_2_note_idx"));
+        assert_eq!(code(&out), 0, "{}", said(&out));
+        let path = d.dir.join("schema/app.ev.yml");
+        let tree = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(d.dir.join("schema/app.ev_2.yml")).unwrap();
+        std::fs::write(
+            &path,
+            tree.replacen(
+                "  ev_rest: default",
+                &format!(
+                    "  ev_2:\n    from: [\"10\"]\n    to: [\"20\"]\n{}  ev_rest: default",
+                    own_index("ev_2_note_idx")
+                ),
+                1,
+            ),
+        )
+        .unwrap();
+        let (plan, script) = plan_sql(&d, connection);
+        assert!(
+            before(
+                &script,
+                "ATTACH PARTITION \"app\".\"ev_2\"",
+                "CREATE INDEX \"ev_2_note_idx\""
+            ),
+            "{script}"
+        );
+        succeeds(approved_apply(&d, connection, &plan, BOTH));
+        assert_eq!(is_partition(connection), 1);
+        for (index, inherits) in [("ev_2_v_idx", 1), ("ev_2_note_idx", 0)] {
+            assert_eq!(
+                scalar(
+                    connection,
+                    &format!(
+                        "SELECT count(*) FROM pg_inherits \
+                         WHERE inhrelid = 'app.{index}'::regclass"
+                    )
+                ),
+                inherits,
+                "{index}"
+            );
+        }
+        settled(&d, connection);
+        if !current {
+            return;
+        }
+
+        // On 18: a standing own exclusion equal to the parent's, under its copy's name.
+        let own = OwnDatabase::new(url, "copies-attach-x");
+        let connection = own.connection();
+        on_server(
+            connection,
+            &format!(
+                "{TREE}; ALTER TABLE app.ev ADD CONSTRAINT one_per_slot EXCLUDE USING btree \
+                 (k WITH =, v WITH =); \
+                 CREATE TABLE app.ev_2 (k integer NOT NULL, v integer NOT NULL, note text, \
+                 CONSTRAINT ev_2_k_v_excl EXCLUDE USING btree (k WITH =, v WITH =)); \
+                 INSERT INTO app.ev_2 VALUES (11, 1, 'x')"
+            ),
+        );
+        let d = adopt("copies-attach-x", connection);
+        let out = attach_planned(&d, connection, &own_twin("ev_2_k_v_excl"));
+        assert_ne!(code(&out), 0, "{}", said(&out));
+        assert!(
+            said(&out)
+                .contains("exclusion constraint `ev_2_k_v_excl` on `app.ev_2` is built after")
+                && said(&out)
+                    .contains("the copy of the parent's exclusion constraint `one_per_slot`"),
+            "{}",
+            said(&out)
+        );
+        assert_eq!(is_partition(connection), 0, "nothing ran");
     });
 }

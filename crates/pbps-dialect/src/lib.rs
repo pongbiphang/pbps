@@ -73,6 +73,16 @@ use pbps_model::{
     RoutineArg, Schema, SessionZone, Strategy, Table, TableName,
 };
 
+/// A parent's index, key or exclusion constraint, of which the engine builds a
+/// copy on each of its partitions (DEC-3108.1).
+#[derive(Debug, Clone, Copy)]
+pub enum PartitionCopy<'a> {
+    PrimaryKey,
+    Unique(&'a pbps_model::UniqueConstraint),
+    Index(&'a pbps_model::Index),
+    Exclusion(&'a pbps_model::ExclusionConstraint),
+}
+
 /// What a dialect refuses, in a sentence that names the object it refused.
 ///
 /// Message fields contain prose whose artifact-controlled operands have already
@@ -3435,12 +3445,18 @@ pub trait Dialect {
         true
     }
 
-    /// Whether `name` has the form of a name this engine generates for its copy,
-    /// on the partition `leaf`, of a parent's index, key or exclusion constraint
-    /// (DEC-3108.1). A form, not a prediction: which copy takes which name
-    /// depends on every name the schema holds when it is built. The default,
-    /// none, is right for an engine that copies nothing onto a partition.
-    fn names_partition_copies_like(&self, _leaf: &TableName, _name: &str) -> bool {
+    /// Whether `name` is a name this engine gives its copy of `copy` on the
+    /// partition `leaf` (DEC-3108.1): the one it tries first, or a retry of it
+    /// where that is taken. Which retry a copy takes depends on every name
+    /// the schema holds when it is built, so every retry is answered, not the
+    /// first name alone. The default, none, is right for an engine that copies
+    /// nothing onto a partition.
+    fn names_partition_copy(
+        &self,
+        _leaf: &TableName,
+        _copy: &PartitionCopy<'_>,
+        _name: &str,
+    ) -> bool {
         false
     }
 
