@@ -1705,6 +1705,9 @@ mod session_contract_tests;
 mod support_agreement_tests;
 
 #[cfg(test)]
+mod command_agreement_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

@@ -17,6 +17,11 @@ engine either:
 Every engine (server or in-process) must also appear in `docs/SPEC.md` §11.3
 and `docs/ARCHITECTURE.md`'s architectural boundaries block.
 
+The modules declared in `crates/pbps-cli/src/engine/features.rs` must equal the
+names in the list of optional connected capabilities in `docs/ARCHITECTURE.md`
+(#3213): a new feature module cannot be left out of the document, and a name in
+the document must have a module.
+
 Standard library only. Reads `.github/workflows/ci.yml`; never writes it.
 """
 
@@ -40,6 +45,7 @@ OWNERS_FILE = "scripts/ignored-test-owners.json"
 RULES_FILE = "scripts/ignored-test-rules.json"
 SPEC_FILE = "docs/SPEC.md"
 ARCH_FILE = "docs/ARCHITECTURE.md"
+FEATURES_SOURCE = "crates/pbps-cli/src/engine/features.rs"
 
 SERVER_ONLY_KEYS = ("live_job", "live_runner", "shard_suite", "ignored_owner")
 RAW_STRING = re.compile(r"(?:br|cr|r)(#*)\"")
@@ -318,6 +324,59 @@ def parse_architecture_crates(text):
     return None
 
 
+FEATURE_MODULE = re.compile(r"^\s*(?:pub(?:\([a-z]+\))?\s+)?mod\s+([A-Za-z0-9_]+)\s*;", re.M)
+FEATURE_LIST_START = "- Optional connected capabilities ("
+
+
+def parse_feature_modules(source):
+    """The names of the modules `features.rs` declares (`mod name;`, any
+    visibility), with comments left out so a commented-out module is not one."""
+    return FEATURE_MODULE.findall(strip_rust_comments(source))
+
+
+def parse_architecture_features(text):
+    """The names in the parenthesis of the bullet that lists the optional
+    connected capabilities, in order, or None when that bullet is not found."""
+    lines = text.splitlines()
+    for idx, line in enumerate(lines):
+        if line.startswith(FEATURE_LIST_START):
+            break
+    else:
+        return None
+    bullet = [line]
+    for following in lines[idx + 1 :]:
+        if "`" not in bullet[-1] or not following.startswith("  "):
+            break
+        bullet.append(following)
+        if ")" in following:
+            break
+    joined = " ".join(part.strip() for part in bullet)
+    start, end = joined.find("("), joined.find(")")
+    if end < start:
+        return None
+    return re.findall(r"`([a-z0-9_]+)`", joined[start:end])
+
+
+def check_feature_list(modules, listed):
+    """One error for each module the document leaves out, each name the document
+    gives that has no module, and each name it gives twice."""
+    errors = []
+    declared = set(modules)
+    for name in sorted(declared - set(listed)):
+        errors.append(
+            f"{ARCH_FILE}: feature module `{name}` is declared in {FEATURES_SOURCE} "
+            "but missing from the list of optional connected capabilities"
+        )
+    for name in sorted(set(listed) - declared):
+        errors.append(
+            f"{ARCH_FILE}: the list of optional connected capabilities names `{name}`, "
+            f"which {FEATURES_SOURCE} does not declare"
+        )
+    for name in sorted({n for n in listed if listed.count(n) > 1}):
+        errors.append(f"{ARCH_FILE}: `{name}` is listed twice among the optional connected capabilities")
+    return errors
+
+
 def check(root):
     """Run all engine-list consistency checks under `root`. Returns a list of errors."""
     root = Path(root)
@@ -434,6 +493,17 @@ def check(root):
         arch_crates = parse_architecture_crates(arch_text)
         if arch_crates is None:
             errors.append(f"{ARCH_FILE}: missing `## Architectural boundaries` code block")
+
+    features_text = read_text(root, FEATURES_SOURCE, errors)
+    if features_text is not None and arch_text is not None:
+        modules = parse_feature_modules(features_text)
+        listed = parse_architecture_features(arch_text)
+        if not modules:
+            errors.append(f"{FEATURES_SOURCE}: no `mod` declaration found")
+        elif listed is None:
+            errors.append(f"{ARCH_FILE}: missing the list of optional connected capabilities")
+        else:
+            errors.extend(check_feature_list(modules, listed))
 
     # Verify each engine's declared entries.
     for engine in engines:

@@ -202,6 +202,7 @@ its anchor. Say what each engine answers, and why there is or is not an
 Add its name to the hand-written list of optional connected capabilities.
 
 **Who tells you if you forget:**
-- **Nobody.** `scripts/check-engine-lists.py` does not read that list.
-  [#3213](https://github.com/pongbiphang/pbps/issues/3213) is open for the
-  test.
+- `scripts/check-engine-lists.py` (run in the `lint` job of
+  `.github/workflows/ci.yml`) fails naming the module when one declared in
+  `engine/features.rs` is missing from that list, and naming the entry when the
+  list names one with no module.

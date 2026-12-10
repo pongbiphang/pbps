@@ -135,6 +135,22 @@ pbps-mssql     SQL Server
 pbps-pg        PostgreSQL
 pbps-sqlite    SQLite
 ```
+
+- Optional connected capabilities (`data_triggers`, `column_collations`,
+  `extensions` and `text_search_hints`) live as modules under
+  `pbps-cli`'s `engine::features`,
+  declared as one associated type per feature on `engine::features::Features`.
+"""
+
+BASE_FEATURES = """//! Per-engine feature declarations.
+
+pub(crate) mod column_collations;
+pub(crate) mod data_triggers;
+// pub(crate) mod retired;
+pub(crate) mod extensions;
+mod text_search_hints;
+
+pub(crate) trait Features {}
 """
 
 
@@ -149,6 +165,7 @@ def write_tree(root, overrides=None, remove=()):
         cel.RULES_FILE: json.dumps(BASE_RULES, indent=2),
         cel.SPEC_FILE: BASE_SPEC,
         cel.ARCH_FILE: BASE_ARCH,
+        cel.FEATURES_SOURCE: BASE_FEATURES,
         "scripts/live-tests.sh": "#!/usr/bin/env bash\nexec python3 scripts/live-shards.py shard mssql\n",
         "scripts/live-tests-pg.sh": "#!/usr/bin/env bash\nexec python3 scripts/live-shards.py shard pg\n",
     }
@@ -360,6 +377,76 @@ class EngineListsTest(unittest.TestCase):
             self.assertTrue(any("sqlite" in e and cel.SPEC_FILE in e for e in errors), errors)
             self.assertTrue(any("sqlite" in e and cel.ARCH_FILE in e for e in errors), errors)
 
+    def test_a_feature_module_missing_from_the_document_fails_naming_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            features = BASE_FEATURES.replace(
+                "mod text_search_hints;", "mod text_search_hints;\npub(crate) mod new_one;"
+            )
+            write_tree(Path(tmp), {cel.FEATURES_SOURCE: features})
+            self.assertEqual(
+                cel.check(Path(tmp)),
+                [
+                    f"{cel.ARCH_FILE}: feature module `new_one` is declared in "
+                    f"{cel.FEATURES_SOURCE} but missing from the list of optional "
+                    "connected capabilities"
+                ],
+            )
+
+    def test_a_name_in_the_document_with_no_module_fails_naming_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            arch = BASE_ARCH.replace("`extensions` and", "`extensions`, `ghost` and")
+            write_tree(Path(tmp), {cel.ARCH_FILE: arch})
+            self.assertEqual(
+                cel.check(Path(tmp)),
+                [
+                    f"{cel.ARCH_FILE}: the list of optional connected capabilities "
+                    f"names `ghost`, which {cel.FEATURES_SOURCE} does not declare"
+                ],
+            )
+
+    def test_a_name_listed_twice_fails_naming_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            arch = BASE_ARCH.replace("`extensions` and", "`extensions`, `data_triggers` and")
+            write_tree(Path(tmp), {cel.ARCH_FILE: arch})
+            errors = cel.check(Path(tmp))
+            self.assertEqual(len(errors), 1, errors)
+            self.assertIn("`data_triggers` is listed twice", errors[0])
+
+    def test_a_commented_out_module_is_not_a_module_and_any_visibility_is_one(self):
+        self.assertEqual(
+            cel.parse_feature_modules(BASE_FEATURES),
+            ["column_collations", "data_triggers", "extensions", "text_search_hints"],
+        )
+        self.assertEqual(
+            cel.parse_feature_modules(
+                "pub mod a;\npub(super) mod b;\n/*\nmod c;\n*/\nmod d {}\n"
+            ),
+            ["a", "b"],
+        )
+
+    def test_a_document_without_the_capability_list_or_a_source_without_modules_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            arch = BASE_ARCH.split("- Optional connected capabilities")[0]
+            write_tree(Path(tmp), {cel.ARCH_FILE: arch})
+            self.assertEqual(
+                cel.check(Path(tmp)),
+                [f"{cel.ARCH_FILE}: missing the list of optional connected capabilities"],
+            )
+        with tempfile.TemporaryDirectory() as tmp:
+            write_tree(Path(tmp), {cel.FEATURES_SOURCE: "// no modules\n"})
+            self.assertEqual(
+                cel.check(Path(tmp)),
+                [f"{cel.FEATURES_SOURCE}: no `mod` declaration found"],
+            )
+
+    def test_the_real_lists_are_read_whole(self):
+        # The parsers must not read a part of either list and pass: the real
+        # repository's two lists have the same names, and a lot of them.
+        modules = cel.parse_feature_modules((REPO_ROOT / cel.FEATURES_SOURCE).read_text())
+        listed = cel.parse_architecture_features((REPO_ROOT / cel.ARCH_FILE).read_text())
+        self.assertGreater(len(modules), 30)
+        self.assertEqual(sorted(modules), sorted(listed))
+
     def test_unreadable_or_missing_files_fail_loudly(self):
         for missing in (
             cel.CONFIG_SOURCE,
@@ -371,6 +458,7 @@ class EngineListsTest(unittest.TestCase):
             cel.RULES_FILE,
             cel.SPEC_FILE,
             cel.ARCH_FILE,
+            cel.FEATURES_SOURCE,
         ):
             with self.subTest(missing=missing):
                 with tempfile.TemporaryDirectory() as tmp:
