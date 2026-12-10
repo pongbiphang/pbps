@@ -614,9 +614,10 @@ depends_on:
   under a class or operator of a package the project does not manage is left out
   and named by `pull` and by every later read of the database: it is not
   recorded or compared, and no change targets it. That does not preserve it: a
-  plan that drops a column also drops the left-out indexes on that column,
-  with no line of their own, while a plan that retypes or drops a column a
-  left-out exclusion holds is refused, naming it (DEC-3286.1).
+  plan that drops a column a left-out index or exclusion holds, or retypes one
+  a left-out exclusion holds, is refused at `plan --db`, naming it, since the
+  engine would take or rebuild it in no line of the plan; a retype rebuilds an
+  index silently, as for a managed one (DEC-3286.1).
   What each method may do and what
   changing one of its parameters costs is one table per method, not a rule per
   dialect (DEC-2448.1). `method: gist` is held over `tsvector`/`tsquery`

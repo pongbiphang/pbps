@@ -4279,28 +4279,44 @@ pub async fn crossed_detach_keys(
     Ok(crossed)
 }
 
-/// An exclusion constraint a retype of a column rebuilds, found by
-/// [`exclusions_over_columns`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExclusionOverColumn {
-    /// The table that holds it, a partition below the one asked about included.
-    pub table: TableName,
-    pub name: String,
-    pub column: pbps_model::ColumnName,
+/// What kind of part [`parts_over_columns`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PartKind {
+    /// An exclusion constraint: rebuilt in place by a retype.
+    Exclusion,
+    /// An index no constraint backs, which a retype rebuilds silently.
+    Index,
 }
 
-/// The exclusion constraints on `columns`, and on the same column of each
-/// partition below its table, as the catalog records the dependency: a plain
-/// key or `INCLUDE` column on the constraint, a column of an expression or of
-/// the predicate on its index (measured on 16 and 18). A partition's clone of
-/// its parent's is the parent's to name, and is not read. The engine rebuilds
-/// each in place when the column is retyped or its generation expression is set
-/// (DEC-2448.4), and takes it with the column when that is dropped: a change a
-/// managed read that left the constraint out cannot state (DEC-3286.1).
-pub async fn exclusions_over_columns(
+/// An exclusion constraint or an index that holds a column, found by
+/// [`parts_over_columns`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartOverColumn {
+    /// The table that holds it, a partition below the one asked about included.
+    pub table: TableName,
+    /// The table the column was asked of: `table`, or the one it is a partition
+    /// below.
+    pub asked: TableName,
+    pub name: String,
+    pub column: pbps_model::ColumnName,
+    pub kind: PartKind,
+}
+
+/// The exclusion constraints and the indexes on `columns`, and on the same
+/// column of each partition below its table, as the catalog records the
+/// dependency: a plain key or `INCLUDE` column of an exclusion on the
+/// constraint, a column of an expression or of the predicate on its index, and
+/// any column of an index no constraint backs on the index (measured on 16 and
+/// 18). A key or unique constraint's index is not read, nor is a partition's
+/// clone of its parent's: that is the parent's to name. The engine rebuilds an
+/// exclusion in place when the column is retyped or its generation expression
+/// is set (DEC-2448.4), and takes either kind with the column when that is
+/// dropped: a change a managed read that left the part out cannot state
+/// (DEC-3286.1). One read, so a drop and a retype ask the catalog once.
+pub async fn parts_over_columns(
     conn: &mut Conn,
     columns: &[(TableName, pbps_model::ColumnName)],
-) -> Result<Vec<ExclusionOverColumn>, DbError> {
+) -> Result<Vec<PartOverColumn>, DbError> {
     if columns.is_empty() {
         return Ok(Vec::new());
     }
@@ -4315,32 +4331,52 @@ pub async fn exclusions_over_columns(
         .query_with(
             "WITH asked(schema_name, table_name, column_name) AS MATERIALIZED (
                  SELECT v ->> 0, v ->> 1, v ->> 2
-                   FROM pg_catalog.jsonb_array_elements($1::text::jsonb) AS e(v))
-             SELECT DISTINCT tn.nspname AS schema_name, tc.relname AS table_name,
-                    con.conname AS constraint_name, k.column_name AS column_name
-               FROM asked k
-               JOIN pg_catalog.pg_namespace n ON n.nspname = k.schema_name
-               JOIN pg_catalog.pg_class t ON t.relnamespace = n.oid AND t.relname = k.table_name
-              CROSS JOIN LATERAL (
-                    SELECT t.oid AS relid
-                    UNION ALL
-                    SELECT p.relid FROM pg_catalog.pg_partition_tree(t.oid) AS p
-                     WHERE p.level > 0) AS below
-               JOIN pg_catalog.pg_class tc ON tc.oid = below.relid
-               JOIN pg_catalog.pg_namespace tn ON tn.oid = tc.relnamespace
-               JOIN pg_catalog.pg_attribute a
-                 ON a.attrelid = tc.oid AND a.attname = k.column_name
-                AND a.attnum > 0 AND NOT a.attisdropped
+                   FROM pg_catalog.jsonb_array_elements($1::text::jsonb) AS e(v)),
+             cols AS MATERIALIZED (
+                 SELECT tn.nspname AS schema_name, tc.relname AS table_name, tc.oid AS relid,
+                        a.attnum AS attnum, k.column_name AS column_name,
+                        k.schema_name AS ask_schema, k.table_name AS ask_table
+                   FROM asked k
+                   JOIN pg_catalog.pg_namespace n ON n.nspname = k.schema_name
+                   JOIN pg_catalog.pg_class t
+                     ON t.relnamespace = n.oid AND t.relname = k.table_name
+                  CROSS JOIN LATERAL (
+                        SELECT t.oid AS relid
+                        UNION ALL
+                        SELECT p.relid FROM pg_catalog.pg_partition_tree(t.oid) AS p
+                         WHERE p.level > 0) AS below
+                   JOIN pg_catalog.pg_class tc ON tc.oid = below.relid
+                   JOIN pg_catalog.pg_namespace tn ON tn.oid = tc.relnamespace
+                   JOIN pg_catalog.pg_attribute a
+                     ON a.attrelid = tc.oid AND a.attname = k.column_name
+                    AND a.attnum > 0 AND NOT a.attisdropped)
+             SELECT DISTINCT c.schema_name, c.table_name, 'x' AS kind,
+                    con.conname AS part_name, c.column_name, c.ask_schema, c.ask_table
+               FROM cols c
                JOIN pg_catalog.pg_constraint con
-                 ON con.conrelid = tc.oid AND con.contype = 'x' AND con.conparentid = 0
+                 ON con.conrelid = c.relid AND con.contype = 'x' AND con.conparentid = 0
               WHERE EXISTS (SELECT 1 FROM pg_catalog.pg_depend d
                              WHERE d.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass
-                               AND d.refobjid = tc.oid AND d.refobjsubid = a.attnum
+                               AND d.refobjid = c.relid AND d.refobjsubid = c.attnum
                                AND ((d.classid = 'pg_catalog.pg_constraint'::pg_catalog.regclass
                                      AND d.objid = con.oid)
                                  OR (d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass
                                      AND d.objid = con.conindid)))
-              ORDER BY 1, 2, 3, 4",
+             UNION
+             SELECT DISTINCT c.schema_name, c.table_name, 'i', ic.relname, c.column_name,
+                    c.ask_schema, c.ask_table
+               FROM cols c
+               JOIN pg_catalog.pg_index ix ON ix.indrelid = c.relid
+               JOIN pg_catalog.pg_class ic ON ic.oid = ix.indexrelid AND NOT ic.relispartition
+              WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint con
+                                 WHERE con.conindid = ix.indexrelid AND con.conrelid = c.relid
+                                   AND con.contype IN ('p', 'u', 'x'))
+                AND EXISTS (SELECT 1 FROM pg_catalog.pg_depend d
+                             WHERE d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass
+                               AND d.objid = ix.indexrelid
+                               AND d.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass
+                               AND d.refobjid = c.relid AND d.refobjsubid = c.attnum)
+              ORDER BY 1, 2, 3, 4, 5, 6, 7",
             &[Param::Str(&asked)],
         )
         .await?;
@@ -4350,13 +4386,19 @@ pub async fn exclusions_over_columns(
             row.try_get::<&str>(column)?
                 .map(str::to_owned)
                 .ok_or_else(|| {
-                    DbError::BadRow(format!("the exclusion query returned a NULL {column}"))
+                    DbError::BadRow(format!("the left-out part query returned a NULL {column}"))
                 })
         };
-        out.push(ExclusionOverColumn {
+        out.push(PartOverColumn {
             table: TableName::new(text("schema_name")?, text("table_name")?),
-            name: text("constraint_name")?,
+            asked: TableName::new(text("ask_schema")?, text("ask_table")?),
+            name: text("part_name")?,
             column: text("column_name")?.into(),
+            kind: if text("kind")? == "x" {
+                PartKind::Exclusion
+            } else {
+                PartKind::Index
+            },
         });
     }
     Ok(out)
@@ -4367,7 +4409,10 @@ pub async fn exclusions_over_columns(
 ///
 /// `holders` is built from the claims, once, and not asked of each relation:
 /// that cost relations times claims, 8 seconds for 4,000 tables and 24,000
-/// claims against 43 ms this way (measured on 18).
+/// claims against 43 ms this way (measured on 18). `candidates` is the relations
+/// that are asked about at all (wanted, owned, held), found by name, by owner and
+/// through `holders`; the constraint and partition-ancestor rows are joined to
+/// those only, and not to every constraint-backed index of the database.
 const OCCUPANTS: &str = "\
     WITH wanted(schema_name, relation_name) AS MATERIALIZED (
              SELECT v ->> 0, v ->> 1
@@ -4391,7 +4436,33 @@ const OCCUPANTS: &str = "\
                      WHERE t.level > 0) AS below
                JOIN pg_catalog.pg_constraint held
                  ON held.conrelid = below.relid AND held.conname = k.constraint_name
-                AND held.contype IN ('p', 'u', 'x'))
+                AND held.contype IN ('p', 'u', 'x')),
+         owned(relid) AS MATERIALIZED (
+             SELECT t.oid
+               FROM owners o
+               JOIN pg_catalog.pg_namespace tn ON tn.nspname = o.schema_name
+               JOIN pg_catalog.pg_class t
+                 ON t.relnamespace = tn.oid AND t.relname = o.table_name),
+         candidates(relid) AS MATERIALIZED (
+             SELECT w.oid
+               FROM wanted k
+               JOIN pg_catalog.pg_namespace wn ON wn.nspname = k.schema_name
+               JOIN pg_catalog.pg_class w
+                 ON w.relnamespace = wn.oid AND w.relname = k.relation_name
+              WHERE w.relkind IN ('S', 'i', 'I', 'c')
+             UNION
+             SELECT ix.indexrelid FROM pg_catalog.pg_index ix
+              WHERE ix.indrelid IN (SELECT relid FROM owned)
+             UNION
+             SELECT s.oid
+               FROM pg_catalog.pg_depend dep
+               JOIN pg_catalog.pg_class s ON s.oid = dep.objid AND s.relkind = 'S'
+              WHERE dep.classid = 'pg_catalog.pg_class'::pg_catalog.regclass
+                AND dep.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass
+                AND dep.deptype IN ('a', 'i')
+                AND dep.refobjid IN (SELECT relid FROM owned)
+             UNION
+             SELECT index_oid FROM holders)
     SELECT n.nspname AS schema_name, c.relname AS relation_name,
            c.relkind::text AS relkind,
            ownns.nspname AS owner_schema, own.relname AS owner_name,
@@ -4399,7 +4470,8 @@ const OCCUPANTS: &str = "\
            upns.nspname AS above_schema, up.relname AS above_name,
            pcns.nspname AS parent_schema, pcrel.relname AS parent_table,
            pcon.conname AS parent_constraint
-      FROM pg_catalog.pg_class c
+      FROM candidates cand
+      JOIN pg_catalog.pg_class c ON c.oid = cand.relid
       JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
       LEFT JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid
       LEFT JOIN pg_catalog.pg_depend d
@@ -4424,11 +4496,6 @@ const OCCUPANTS: &str = "\
       LEFT JOIN pg_catalog.pg_class pcrel ON pcrel.oid = pcon.conrelid
       LEFT JOIN pg_catalog.pg_namespace pcns ON pcns.oid = pcrel.relnamespace
      WHERE c.relkind IN ('S', 'i', 'I', 'c')
-       AND (EXISTS (SELECT 1 FROM wanted w
-                     WHERE w.schema_name = n.nspname AND w.relation_name = c.relname)
-            OR EXISTS (SELECT 1 FROM owners o
-                        WHERE o.schema_name = ownns.nspname AND o.table_name = own.relname)
-            OR c.oid IN (SELECT index_oid FROM holders))
      ORDER BY n.nspname, c.relname";
 
 /// The three lists as one JSON array each, so a plan of any size binds three

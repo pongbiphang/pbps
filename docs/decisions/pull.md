@@ -2136,10 +2136,16 @@ held table brought every index with it.
   one has no definition, so `plan --db` refuses a retype, a generation-expression
   change or a drop of a column it holds, and of its partitions' (the catalog's
   dependency rows, on the constraint for a key or `INCLUDE` column and on its
-  index for an expression or a predicate, measured on 16.15 and 18.6). Each
-  change is looked up under the column's name when it runs, so a column renamed
-  before or after it is the one the catalog has. A left-out index is rebuilt or
-  dropped silently, and for a drop that is the limit below.
+  index for an expression or a predicate, measured on 16.15 and 18.6). A
+  left-out **index** is refused on a drop only: a retype rebuilds an index
+  silently, a managed one too (DEC-2448.4), and its cost is in the estimate. A
+  drop takes the index with the column, and before this read left it out the
+  plan carried a `DropIndex` for it, so the drop is refused, naming each index
+  and exclusion. One catalog read asks for both kinds, each held by a plain
+  column, an expression or a predicate; a key's or unique constraint's index
+  and a partition's clone of its parent's are not read. Each change is looked up
+  under the column's name when it runs, so a column renamed before or after it
+  is the one the catalog has.
 - **Replica identity.** `pull` leaves the whole table out when its identity
   names a left-out index. On a table already managed, setting such an identity
   by hand is drift, and the next plan proposes the declared one (measured).
@@ -2150,12 +2156,6 @@ held table brought every index with it.
 - **Not a limitation.** A part the model cannot hold refuses `baseline` and
   `plan` (DEC-3285.1). This one the model can hold; the project does not manage
   its package.
-- **Limit.** PostgreSQL removes the indexes and exclusion constraints of a
-  dropped column without `CASCADE`, multi-column ones included (measured on
-  16.15 and 18.6). A plan that drops the column takes a left-out index with it.
-  The plan marks the column drop `destructive` and the read names the index, but
-  no change line does. An exclusion is an integrity constraint, so a drop of a
-  column it holds is refused, above.
 - **Not changed.** A grant `pull` leaves out because `validate` refuses it is
   still recorded: what a permission the declarations cannot hold does to a
   managed role is a rule of its own (DECISIONS 95, 176).
@@ -2165,10 +2165,11 @@ held table brought every index with it.
   `a_constraint_name_a_standing_index_holds_is_refused_where_the_engine_refuses_it`,
   `a_constraint_trigger_claims_the_constraint_name_a_standing_index_holds`,
   `a_dropped_partitioned_constraint_releases_its_clones_and_no_independent_one`,
-  `a_retype_under_an_exclusion_the_recorded_state_does_not_hold_is_refused`
+  `a_drop_or_retype_under_a_part_the_recorded_state_does_not_hold_is_refused`
   (its columns, looked up at the change),
   `a_left_out_part_is_named_in_both_views_and_is_not_drift` and
   `the_occupant_read_binds_one_parameter_per_list_however_long` (unit), the
   live `relation_name_occupants_name_each_kind_and_its_owner`,
-  `exclusions_over_columns_find_what_a_retype_rebuilds` and, live on 16 and 18,
+  `parts_over_columns_find_what_a_drop_takes_and_a_retype_rebuilds` and, live on
+  16 and 18,
   `what_pull_leaves_out_for_a_package_no_later_read_holds`.

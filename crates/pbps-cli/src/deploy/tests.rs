@@ -3992,11 +3992,14 @@ fn a_dropped_partitioned_constraint_releases_its_clones_and_no_independent_one()
 
 /// A retype rebuilds an exclusion that holds the column, which the hazard pass
 /// states for a managed one. One the managed read left out has no definition
-/// to restate, so the plan is refused and names it (DEC-3286.1).
+/// to restate, so the plan is refused and names it; a drop takes an index or
+/// an exclusion with the column, and is refused for either; a retype rebuilds
+/// an index silently, and is not (DEC-3286.1).
 #[test]
-fn a_retype_under_an_exclusion_the_recorded_state_does_not_hold_is_refused() {
+fn a_drop_or_retype_under_a_part_the_recorded_state_does_not_hold_is_refused() {
+    use super::left_out_rebuilds::ChangedColumn;
     use pbps_model::{Change, ChangeSet, ColumnChange, ColumnRef, PlannedChange, Schema, Table};
-    use pbps_pg::catalog::ExclusionOverColumn;
+    use pbps_pg::catalog::{PartKind, PartOverColumn};
     let docs = TableName::new("app", "docs");
     let alter = |uid: &str, column: &str| {
         PlannedChange::new(Change::Column(ColumnChange::AlterColumnType {
@@ -4018,6 +4021,11 @@ fn a_retype_under_an_exclusion_the_recorded_state_does_not_hold_is_refused() {
         ids.columns
             .insert(uid.parse().unwrap(), ColumnRef::new(docs.clone(), column));
     }
+    let changed = |table: &TableName, column: &str, dropped: bool| ChangedColumn {
+        table: table.clone(),
+        column: column.into(),
+        dropped,
+    };
     // Each retyped column, once, and nothing for a plan that retypes none.
     let plan = ChangeSet {
         changes: vec![
@@ -4029,8 +4037,8 @@ fn a_retype_under_an_exclusion_the_recorded_state_does_not_hold_is_refused() {
     assert_eq!(
         changed_columns(&plan, &ids).unwrap(),
         [
-            (docs.clone(), "body".into()),
-            (docs.clone(), "title".into())
+            changed(&docs, "body", false),
+            changed(&docs, "title", false)
         ]
     );
     assert!(
@@ -4053,7 +4061,15 @@ fn a_retype_under_an_exclusion_the_recorded_state_does_not_hold_is_refused() {
     after.columns.remove(&"c_aaaaaa".parse().unwrap());
     assert_eq!(
         changed_columns(&dropped, &after).unwrap(),
-        [(docs.clone(), "title".into())]
+        [changed(&docs, "title", true)]
+    );
+    // One retyped and then dropped is dropped.
+    let both = ChangeSet {
+        changes: vec![alter("c_aaaaaa", "title"), dropped.changes[0].clone()],
+    };
+    assert_eq!(
+        changed_columns(&both, &after).unwrap(),
+        [changed(&docs, "title", true)]
     );
     // Each change names its column as it is when it runs: `a` is renamed to
     // `b`, retyped, and renamed to `c`, and the catalog has `a` (#3286).
@@ -4076,25 +4092,51 @@ fn a_retype_under_an_exclusion_the_recorded_state_does_not_hold_is_refused() {
     };
     assert_eq!(
         changed_columns(&through, &renamed).unwrap(),
-        [(docs.clone(), "a".into())]
+        [changed(&docs, "a", false)]
     );
 
-    let found = [ExclusionOverColumn {
+    let part = |kind, name: &str, column: &str| PartOverColumn {
         table: docs.clone(),
-        name: "docs_excl".to_owned(),
-        column: "title".into(),
-    }];
+        asked: docs.clone(),
+        name: name.to_owned(),
+        column: column.into(),
+        kind,
+    };
+    let exclusion = [part(PartKind::Exclusion, "docs_excl", "title")];
+    let index = [part(PartKind::Index, "docs_fuzzy", "body")];
     let mut recorded = Schema::default();
     recorded.tables.insert(docs.clone(), Table::default());
-    let e = refuse_left_out_exclusions(&found, &recorded, "prod")
-        .unwrap_err()
-        .to_string();
+    let refusal = |found: &[PartOverColumn], changed: &[ChangedColumn], recorded: &Schema| {
+        refuse_left_out_parts(found, changed, recorded, "prod")
+            .unwrap_err()
+            .to_string()
+    };
+    // An exclusion is refused on a retype and on a drop.
+    for dropped in [false, true] {
+        let e = refusal(&exclusion, &[changed(&docs, "title", dropped)], &recorded);
+        assert!(
+            e.contains("exclusion constraint `docs_excl` on `app.docs` holds column `title`"),
+            "{e}"
+        );
+    }
+    // An index is refused on a drop, by name.
+    let e = refusal(&index, &[changed(&docs, "body", true)], &recorded);
     assert!(
-        e.contains("exclusion constraint `docs_excl` on `app.docs` holds column `title`"),
+        e.contains("index `docs_fuzzy` on `app.docs` holds column `body`"),
         "{e}"
     );
-    // Negative: the recorded state holds it, so the hazard pass has stated it,
-    // and a column no excluded constraint holds finds nothing to refuse.
+    // Negative: a retype rebuilds an index silently, as for a managed one.
+    refuse_left_out_parts(&index, &[changed(&docs, "body", false)], &recorded, "prod").unwrap();
+    // Negative: a drop of another column is not this index's.
+    refuse_left_out_parts(&index, &[changed(&docs, "n", true)], &recorded, "prod").unwrap();
+    // A partition's own part is found through the table asked about.
+    let low = TableName::new("app", "docs_low");
+    let mut below = part(PartKind::Index, "low_fuzzy", "body");
+    below.table = low.clone();
+    let e = refusal(&[below], &[changed(&docs, "body", true)], &recorded);
+    assert!(e.contains("index `low_fuzzy` on `app.docs_low`"), "{e}");
+    // Negative: the recorded state holds it, so the plan states it (an index's
+    // drop is its own change) and a column no part holds finds nothing.
     let mut holding = recorded.clone();
     holding.tables.get_mut(&docs).unwrap().exclude.insert(
         "docs_excl".into(),
@@ -4107,8 +4149,34 @@ fn a_retype_under_an_exclusion_the_recorded_state_does_not_hold_is_refused() {
             timing: pbps_model::ExclusionTiming::Immediate,
         },
     );
-    refuse_left_out_exclusions(&found, &holding, "prod").unwrap();
-    refuse_left_out_exclusions(&[], &recorded, "prod").unwrap();
+    refuse_left_out_parts(
+        &exclusion,
+        &[changed(&docs, "title", true)],
+        &holding,
+        "prod",
+    )
+    .unwrap();
+    let mut holding_index = recorded.clone();
+    holding_index.tables.get_mut(&docs).unwrap().indexes.insert(
+        "docs_fuzzy".into(),
+        pbps_model::Index {
+            columns: vec![],
+            include: vec![],
+            unique: false,
+            filter: None,
+            method: pbps_model::IndexMethod::Gist,
+            storage_parameters: Default::default(),
+            filegroup: None,
+        },
+    );
+    refuse_left_out_parts(
+        &index,
+        &[changed(&docs, "body", true)],
+        &holding_index,
+        "prod",
+    )
+    .unwrap();
+    refuse_left_out_parts(&[], &[changed(&docs, "body", true)], &recorded, "prod").unwrap();
 }
 
 /// #1723: a change names a table as it is at that point of the plan,

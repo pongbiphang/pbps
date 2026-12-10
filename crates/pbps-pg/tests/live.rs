@@ -32141,27 +32141,34 @@ async fn relation_name_occupants_name_each_kind_and_its_owner() {
         .expect("drop");
 }
 
-/// #3286: the exclusion constraints a retype of a column rebuilds, where the
-/// engine records the column: on the constraint for a key or `INCLUDE` column,
-/// on its index for a column of an expression or of the predicate. A leaf's own
-/// is found through the partitioned table asked about; a clone of a parent's
-/// is the parent's to name.
+/// #3286: the exclusion constraints and indexes a drop of a column takes, and
+/// the exclusions a retype rebuilds, where the engine records the column: on
+/// the constraint for a key or `INCLUDE` column, on the index for a column of
+/// an expression or of the predicate, and on an index no constraint backs for
+/// each of its columns. A leaf's own is found through the partitioned table
+/// asked about; a clone of a parent's is the parent's to name, and a key's or a
+/// unique constraint's index is the constraint's.
 #[tokio::test]
 #[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
-async fn exclusions_over_columns_find_what_a_retype_rebuilds() {
-    use pbps_pg::catalog::exclusions_over_columns;
+async fn parts_over_columns_find_what_a_drop_takes_and_a_retype_rebuilds() {
+    use pbps_pg::catalog::{PartKind, parts_over_columns};
     let mut conn = connect().await;
     let s = probe_schema_9("exclover");
     fresh(&mut conn, &s).await;
     conn.execute(&format!(
         "CREATE TABLE {s}.t (id integer PRIMARY KEY, a integer, b integer, c text, d integer,
-             e integer,
+             e integer, f integer, g integer UNIQUE, h integer,
              CONSTRAINT x_plain EXCLUDE USING btree (a WITH =) INCLUDE (b),
              CONSTRAINT x_expr EXCLUDE USING btree ((lower(c)) WITH =) WHERE (d > 0));
          CREATE INDEX plain_index ON {s}.t (e);
-         CREATE TABLE {s}.p (id integer NOT NULL, n integer) PARTITION BY RANGE (id);
+         CREATE INDEX multi_index ON {s}.t (f, e) INCLUDE (h);
+         CREATE INDEX expr_index ON {s}.t ((e + 1)) WHERE (f > 0);
+         CREATE TABLE {s}.p (id integer NOT NULL, n integer, m integer)
+             PARTITION BY RANGE (id);
          CREATE TABLE {s}.low PARTITION OF {s}.p FOR VALUES FROM (0) TO (10);
-         ALTER TABLE {s}.low ADD CONSTRAINT lx EXCLUDE USING btree (n WITH =)"
+         ALTER TABLE {s}.low ADD CONSTRAINT lx EXCLUDE USING btree (n WITH =);
+         CREATE INDEX low_own ON {s}.low (n, m);
+         CREATE INDEX p_index ON {s}.p (m)"
     ))
     .await
     .expect("the constraints");
@@ -32174,37 +32181,52 @@ async fn exclusions_over_columns_find_what_a_retype_rebuilds() {
         ("t", "c"),
         ("t", "d"),
         ("t", "e"),
+        ("t", "f"),
+        ("t", "g"),
+        ("t", "h"),
         ("t", "id"),
         ("p", "n"),
+        ("p", "m"),
         ("p", "id"),
         ("gone", "a"),
         ("t", "gone"),
     ] {
-        for found in exclusions_over_columns(&mut conn, &[ask(t, c)])
+        for found in parts_over_columns(&mut conn, &[ask(t, c)])
             .await
             .expect("the read")
         {
-            seen.push((c, found.table.name, found.name));
+            assert_eq!(found.asked, table(t), "{c}");
+            seen.push((c, found.table.name, found.name, found.kind));
         }
     }
-    let seen: Vec<(&str, &str, &str)> = seen
+    let seen: Vec<(&str, &str, &str, PartKind)> = seen
         .iter()
-        .map(|(c, t, n)| (*c, t.as_str(), n.as_str()))
+        .map(|(c, t, n, k)| (*c, t.as_str(), n.as_str(), *k))
         .collect();
-    // Negative: a column an index or a key holds, one no constraint holds, and
-    // a table or column the catalog does not have find nothing.
+    // Negative: a column a key or a unique constraint holds, and a table or
+    // column the catalog does not have, find nothing; nor does a partition's
+    // clone of its parent's index (`low` holds one of `p_index`).
     assert_eq!(
         seen,
         [
-            ("a", "t", "x_plain"),
-            ("b", "t", "x_plain"),
-            ("c", "t", "x_expr"),
-            ("d", "t", "x_expr"),
-            ("n", "low", "lx"),
+            ("a", "t", "x_plain", PartKind::Exclusion),
+            ("b", "t", "x_plain", PartKind::Exclusion),
+            ("c", "t", "x_expr", PartKind::Exclusion),
+            ("d", "t", "x_expr", PartKind::Exclusion),
+            ("e", "t", "expr_index", PartKind::Index),
+            ("e", "t", "multi_index", PartKind::Index),
+            ("e", "t", "plain_index", PartKind::Index),
+            ("f", "t", "expr_index", PartKind::Index),
+            ("f", "t", "multi_index", PartKind::Index),
+            ("h", "t", "multi_index", PartKind::Index),
+            ("n", "low", "low_own", PartKind::Index),
+            ("n", "low", "lx", PartKind::Exclusion),
+            ("m", "low", "low_own", PartKind::Index),
+            ("m", "p", "p_index", PartKind::Index),
         ]
     );
     assert!(
-        exclusions_over_columns(&mut conn, &[])
+        parts_over_columns(&mut conn, &[])
             .await
             .expect("none asked")
             .is_empty()

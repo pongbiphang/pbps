@@ -61,7 +61,7 @@ use bootstrap::*;
 pub(crate) use execution::*;
 pub(crate) use extension_pins::*;
 pub(crate) use ledger::*;
-pub(crate) use left_out_rebuilds::{changed_columns, refuse_left_out_exclusions};
+pub(crate) use left_out_rebuilds::{changed_columns, refuse_left_out_parts};
 pub(crate) use limitations::*;
 pub(crate) use live_diff::{LiveDiffData, cmd_live_diff};
 pub(crate) use managed::*;

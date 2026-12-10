@@ -16,7 +16,7 @@ fn said(output: &Output) -> String {
 /// it: an index, an exclusion, a partitioned index and a partition's own index
 /// and exclusion. The `_plain` indexes are the ones the project holds.
 const SETUP: &str = "CREATE SCHEMA ext; CREATE EXTENSION pg_trgm SCHEMA ext; CREATE SCHEMA app;
-    CREATE TABLE app.docs (id integer PRIMARY KEY, body text, title text, n integer,
+    CREATE TABLE app.docs (id integer PRIMARY KEY, body text, title text, n integer, note text,
         CONSTRAINT docs_title_excl EXCLUDE USING gist
             (title ext.gist_trgm_ops WITH OPERATOR(ext.%)));
     CREATE INDEX docs_fuzzy ON app.docs USING gist (body ext.gist_trgm_ops);
@@ -156,6 +156,8 @@ fn a_left_out_exclusion_keeps_its_constraint_name(d: &Demo, connection: &str) {
 /// A retype rebuilds an exclusion that holds the column, which the plan states
 /// for a managed one. A left-out one has no definition to restate, so the plan
 /// is refused and names it; an index is rebuilt silently for a managed one too.
+/// A drop takes a left-out index or exclusion with the column, which no line of
+/// the plan names, so it is refused for either.
 fn a_left_out_exclusion_refuses_a_retype_of_its_column(d: &Demo, connection: &str) {
     let retype = |file: &str, column: &str, to: &str| {
         let path = d.dir.join(file);
@@ -203,7 +205,7 @@ fn a_left_out_exclusion_refuses_a_retype_of_its_column(d: &Demo, connection: &st
         assert!(said(&planned).contains(&changing), "{}", said(&planned));
     }
 
-    // A drop takes the exclusion with the column, in no statement of the plan.
+    // A drop takes each with the column, in no statement of the plan.
     // The drop's recorded reason is the identity file's change, put back after.
     let drop = |file: &str, table: &str, column: &str| {
         let path = d.dir.join(file);
@@ -222,7 +224,9 @@ fn a_left_out_exclusion_refuses_a_retype_of_its_column(d: &Demo, connection: &st
             .lines()
             .filter(|line| {
                 let key = line.trim_start_matches([' ', '"']);
-                if line.starts_with("  ") && !line.starts_with("   ") {
+                if !line.starts_with(' ') {
+                    skipping = false;
+                } else if line.starts_with("  ") && !line.starts_with("   ") {
                     skipping =
                         key.starts_with(column) && key[column.len()..].starts_with(['"', ':']);
                 }
@@ -238,32 +242,42 @@ fn a_left_out_exclusion_refuses_a_retype_of_its_column(d: &Demo, connection: &st
         }
         planned
     };
-    for (file, table, column, exclusion, holder) in [
+    for (file, table, column, held) in [
         (
             "schema/app.docs.yml",
             "app.docs",
             "title",
-            "docs_title_excl",
+            &["exclusion constraint `docs_title_excl` on `app.docs`"][..],
+        ),
+        (
+            "schema/app.docs.yml",
             "app.docs",
+            "body",
+            &["index `docs_fuzzy` on `app.docs`"],
         ),
         (
             "schema/app.parts.yml",
             "app.parts",
             "body",
-            "parts_low_excl",
-            "app.parts_low",
+            &[
+                "exclusion constraint `parts_low_excl` on `app.parts_low`",
+                "index `parts_fuzzy` on `app.parts`",
+                "index `parts_low_own` on `app.parts_low`",
+            ],
         ),
     ] {
         let planned = drop(file, table, column);
         assert_eq!(code(&planned), 1, "{column}: {}", said(&planned));
-        let named = format!("exclusion constraint `{exclusion}` on `{holder}` holds column");
-        assert!(said(&planned).contains(&named), "{}", said(&planned));
+        for part in held {
+            let named = format!("{part} holds column `{column}`");
+            assert!(said(&planned).contains(&named), "{}", said(&planned));
+        }
     }
-    // Negative: a column only a left-out index holds still drops.
-    let planned = drop("schema/app.docs.yml", "app.docs", "body");
+    // Negative: a column no part holds still drops.
+    let planned = drop("schema/app.docs.yml", "app.docs", "note");
     assert_eq!(code(&planned), 0, "{}", said(&planned));
     assert!(
-        said(&planned).contains("drop column body"),
+        said(&planned).contains("drop column note"),
         "{}",
         said(&planned)
     );
