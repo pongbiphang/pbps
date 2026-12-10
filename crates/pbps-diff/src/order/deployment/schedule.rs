@@ -265,10 +265,13 @@ impl Refusal {
     }
 
     fn module_passes_for(dialect: &dyn Dialect, why: impl fmt::Display) -> Self {
-        if dialect.name() == "sqlite" {
-            Self(format!("module_dependents (SQLite): {why}"))
-        } else {
-            Self::module_passes(why)
+        // Named for the engine that refused: SQL Server reaches these passes
+        // too, for the DEFAULT and CHECK holders of a function it changes or
+        // drops (DEC-2563.14), and is not PostgreSQL.
+        match dialect.name() {
+            "sqlite" => Self(format!("module_dependents (SQLite): {why}")),
+            "mssql" => Self(format!("module_dependents (SQL Server): {why}")),
+            _ => Self::module_passes(why),
         }
     }
 }

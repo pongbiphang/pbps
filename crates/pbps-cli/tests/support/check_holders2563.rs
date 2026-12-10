@@ -5,6 +5,13 @@ use super::*;
 
 const FUNCTION: &str = "CREATE FUNCTION app.f(@x int) RETURNS int AS BEGIN RETURN @x END";
 
+/// Holds unless `ck_t` stands on `app.t`, enabled and trusted. A missing check
+/// is not "trusted": a scalar read of its flag would give NULL, and `NULL <> 0`
+/// would let a lost check pass (#3410 review).
+const TRUSTED_CK_T: &str = "IF NOT EXISTS (SELECT 1 FROM sys.check_constraints \
+     WHERE name = 'ck_t' AND parent_object_id = OBJECT_ID('app.t') \
+     AND is_disabled = 0 AND is_not_trusted = 0)";
+
 /// Adopts a database holding `setup`, then edits `RETURN @x` to `RETURN <to>`
 /// in the declarations and writes a connected plan of the edit.
 fn adopted(
@@ -139,9 +146,10 @@ fn a_check_over_a_function_changed_in_place_is_put_back_and_validated() {
     );
     on_server(
         connection,
-        "IF (SELECT is_not_trusted FROM sys.check_constraints WHERE name = 'ck_t') <> 0 \
-         THROW 51000, 'the put-back check is not trusted', 1; \
-         IF app.f(1) <> 2 THROW 51000, 'the function was not changed', 1;",
+        &format!(
+            "{TRUSTED_CK_T} THROW 51000, 'the put-back check is missing or not trusted', 1; \
+             IF app.f(1) <> 2 THROW 51000, 'the function was not changed', 1;"
+        ),
     );
     let verified = d.run(&["verify", "--db", connection]);
     assert_eq!(
@@ -171,9 +179,10 @@ fn a_row_the_changed_function_rejects_rolls_the_apply_back() {
     // Nothing of the plan stays: the old function, the check, trusted.
     on_server(
         connection,
-        "IF app.f(1) <> 1 THROW 51000, 'the function change was kept', 1; \
-         IF (SELECT is_not_trusted FROM sys.check_constraints WHERE name = 'ck_t') <> 0 \
-         THROW 51000, 'the check was not restored as it stood', 1;",
+        &format!(
+            "IF app.f(1) <> 1 THROW 51000, 'the function change was kept', 1; \
+             {TRUSTED_CK_T} THROW 51000, 'the check was not restored as it stood', 1;"
+        ),
     );
 }
 

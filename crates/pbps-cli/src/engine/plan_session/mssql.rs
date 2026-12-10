@@ -861,4 +861,67 @@ mod module_edit_tests {
             }
         }
     }
+
+    /// The whole refusal the scheduler returns names the engine that refused
+    /// it: a SQL Server plan is not labelled PostgreSQL (#3410 ready review).
+    #[test]
+    fn the_schedulers_refusal_names_sql_server() {
+        use pbps_diff::order::catalog::{Dependent, Holds, Part};
+        use pbps_diff::order::deployment::{Sources, schedule};
+        use pbps_model::{Change, ChangeSet, IdsFile, Module, ModuleChange, ModuleId, Schema};
+        let root: ModuleId = "app.f".parse().unwrap();
+        let found: schedule::ModuleDependents = [(
+            root.clone(),
+            vec![Dependent {
+                described: "constraint ck on table app.t".into(),
+                holds: Holds::TablePart {
+                    table: "app.t".parse().unwrap(),
+                    part: Part::Check("ck".into()),
+                },
+            }],
+        )]
+        .into();
+        let ids = IdsFile::default();
+        let declared = Schema::default();
+        let annotations = pbps_model::object_ref::Annotations::default();
+        let declarations = schedule::Declarations {
+            schema: &declared,
+            sources: Sources {
+                before: pbps_diff::Side {
+                    schema: &declared,
+                    ids: &ids,
+                },
+                after: &ids,
+            },
+            annotations: &annotations,
+        };
+        let plan = pbps_diff::order::propose(ChangeSet {
+            changes: vec![pbps_model::PlannedChange::new(Change::Module(
+                ModuleChange::AlterModule {
+                    id: root,
+                    module: Box::new(Module {
+                        kind: ModuleKind::Function,
+                        definition: "(@x int) RETURNS int AS BEGIN RETURN @x + 1 END".into(),
+                        description: None,
+                        options: Default::default(),
+                    }),
+                },
+            ))],
+        });
+        let mssql = pbps_mssql::Mssql;
+        let refused = schedule::schedule_semantic(
+            plan,
+            &declarations,
+            &schedule::Facts::default().with_module_dependents(&found),
+            &mssql,
+        )
+        .map(|_| ())
+        .expect_err("an undeclared holder refuses the change")
+        .to_string();
+        assert!(
+            refused.starts_with("module_dependents (SQL Server): `app.f` cannot be changed"),
+            "{refused}"
+        );
+        assert!(!refused.contains("PostgreSQL"), "{refused}");
+    }
 }
