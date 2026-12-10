@@ -7820,8 +7820,8 @@ and `resolver_plans_for_a_deployer_who_may_not_ask_the_collation_version`
 
 <a id="dec-3222-1"></a>
 
-**DEC-3222.1. A surface created beside the drop of a module its closing
-binding does not name is created after that drop, whether or not it stood
+**DEC-3222.1. A surface created beside the drop of an overload of a routine
+its closing binding names is created after that drop, whether or not it stood
 before; a generated column rebound in place across that drop is refused at
 planning (#3222).**
 
@@ -7834,24 +7834,38 @@ drop. Measured on 16.15 and 18.6 (`leavenew-index`).
 
 **Decision.**
 
-- For each surface the resolver observed, every step that creates it, other
-  than one that rewrites it in place, runs after every step that removes a
-  module its closing binding does not name. The closing binding is the sealed
-  verdict of the surface under the name the plan leaves it.
+- For each surface the resolver observed, every step that creates it runs after
+  every step that removes an overload of a routine its closing binding names:
+  a routine with the same schema and name and another signature, which the
+  same text could bind instead. That is the #3222 shape: `app.f(integer)`
+  dropped, `app.f(numeric)` bound. The closing binding is the sealed verdict of
+  the surface under the name the plan leaves it.
+- A routine the plan makes again under its own id is not removed: its drop is
+  the first half of a rebuild, such as a PostgreSQL module edit. A view's
+  rebuild, or the drop of a routine with another name, takes no edge.
+- A step that rewrites the surface in place takes no edge: its one statement
+  lets the old binding go and binds anew, so it must not be put after the drop.
+  Such a step is the one whose part effect for the surface is `Rewritten`: a
+  generated column's new expression, a partition's own default from one
+  expression to another, and a module edited in place on an engine that does
+  not rebuild modules (SQL Server). The graph asks the effect, not a list of
+  change kinds.
+- The departing routines are collected once per plan, keyed by their name, so
+  the edges are bounded by the pairs that match, not by drops times creations.
 - The rule no longer asks what the opening binding named, so it replaces
   DEC-3154.2's edge rather than adding one beside it: a surface torn down off the
-  departing module is one case, a new surface another, and a surface rebuilt for
-  another reason beside an unrelated drop a third. A creation that does not need
-  the module can always follow its removal.
+  departing routine is one case, a new surface another, and a surface rebuilt
+  for another reason beside the overload's drop a third.
 - The edge stays a preference (DEC-2389.4), for the reason DEC-3154.2 gives.
 - A generated column rebound in place, by one `alter_column_expression` that
-  keeps its text, while the plan drops a module its opening binding names and
-  its closing binding does not, is refused at planning by the resolver
-  (`RebindAcrossDrop`), naming the column and the module. Measured on 18.6
-  (`leave-gen`): the one `SET EXPRESSION` cannot run on either side of the drop.
-  Before it, the unchanged text binds the module again and the drop is refused;
-  after it, the drop is refused while the column depends on the module. No order
-  settles it, so the plan used to fail only at the rehearsal.
+  keeps its text, while the plan removes a routine its opening binding names
+  and that is an overload of one its closing binding names, is refused at
+  planning by the resolver (`RebindAcrossDrop`), naming the column and the
+  routine. The test of the drop is the edge's: an overload, removed. Measured
+  on 18.6 (`leave-gen`): the one `SET EXPRESSION` cannot run on either side of
+  the drop. Before it, the unchanged text binds the routine again and the drop
+  is refused; after it, the drop is refused while the column depends on the
+  routine. No order settles it, so the plan used to fail only at the rehearsal.
 - The refusal asks that the text be unchanged. A rewrite that changes its text,
   such as `app.f(id)` to the pull's `app.f((id)::numeric)`, runs before the drop,
   binds the routine that stays, and applies (measured on 18.6); the rehearsal
@@ -7866,9 +7880,12 @@ drop. Measured on 16.15 and 18.6 (`leavenew-index`).
 - **A second edge for new surfaces only, beside DEC-3154.2's.** It would leave a
   surface rebuilt for another reason, whose opening binding did not name the
   module, exposed in the same way, and keep two rules for one hazard.
-- **Only routines sharing a name with one the closing binding names.** Narrower,
-  but the model does not parse expressions or know the search path, and a
-  creation that does not need the module loses nothing by following it.
+- **Every module drop the closing binding does not name** (the first version of
+  this rule). It put in-place rewrites after the drop they must precede, such
+  as a partition default rewritten from one expression to another, which the
+  engine then refuses. Its guesses from unrelated drops, such as a view
+  rebuild's, could close a cycle whose settling discards the needed edge. And
+  it drew drops times creations edges on every connected plan.
 - **Refusing every in-place rewrite whose binding leaves a dropped module.** It
   would refuse the text-changing rewrite above, which applies.
 - **Rebuilding the column, or emitting the scratch's pinned text.** A rebuild
@@ -7888,7 +7905,11 @@ Pinned by
 `a_new_surface_bound_to_the_dropped_routine_or_beside_no_drop_takes_no_edge`,
 `every_surface_off_a_departing_routine_is_put_back_after_it_is_dropped`,
 `a_surface_rewritten_in_place_is_not_put_after_the_drop`,
-`a_generated_column_rebound_in_place_across_its_routines_drop_is_refused` and
+`a_surface_rewritten_in_place_by_any_step_is_not_put_after_the_drop`,
+`only_a_removed_overload_of_the_bound_routine_puts_a_creation_after_its_drop`,
+`routine_drops_beside_unrelated_creations_take_no_edges`,
+`a_generated_column_rebound_in_place_across_its_routines_drop_is_refused`,
 `a_rebinding_in_place_beside_no_drop_or_still_bound_to_the_routine_is_planned`
+and `a_rebinding_in_place_is_refused_only_across_an_overloads_removal`
 (pbps-diff), `a_generation_is_rewritten_in_place_only_from_postgresql_17`
 (pbps-pg), and on 16 and 18 by `support/resolved_new_after_drop3222.rs`.

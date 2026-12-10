@@ -193,3 +193,63 @@ fn a_resolved_generated_rewrite_that_changes_its_text_applies_across_its_routine
     );
     assert_eq!(bound, "app.f(numeric)");
 }
+
+/// A partition's own default over the overload, and a standing expression
+/// index elsewhere, which makes a plan that also adds a column one only the
+/// resolver can settle.
+const PARTITIONED: &str = "CREATE SCHEMA app; \
+    CREATE FUNCTION app.f(numeric) RETURNS integer LANGUAGE sql IMMUTABLE \
+      RETURN $1::integer; \
+    CREATE FUNCTION app.f(integer) RETURNS integer LANGUAGE sql IMMUTABLE \
+      RETURN $1 + 100; \
+    CREATE TABLE app.p (id integer NOT NULL, k integer NOT NULL) PARTITION BY LIST (id); \
+    CREATE TABLE app.p1 PARTITION OF app.p (k DEFAULT app.f(2)) FOR VALUES IN (1); \
+    CREATE TABLE app.u (id integer NOT NULL); \
+    CREATE INDEX u_e ON app.u ((id + 7))";
+
+/// The overload leaves, and the partition's own default is rewritten in place
+/// to the call the pull spells with its cast.
+const LEAVE_PARTITIONED: &str = "ALTER TABLE app.p1 ALTER COLUMN k SET DEFAULT app.f(2::numeric); \
+    DROP FUNCTION app.f(integer); \
+    ALTER TABLE app.u ADD COLUMN z integer";
+
+/// Negative: a partition's own default rewritten in place in one step lets
+/// the overload go and binds the routine that stays, so it is not put after
+/// the overload's drop, which would then be refused while the default still
+/// depends on it. The plan rewrites it first, passes its rehearsal, applies,
+/// verifies clean and leaves nothing to plan.
+#[test]
+#[ignore = "needs PostgreSQL 18 and 16 and a Docker daemon; set PBPS_TEST_PG_DB, PBPS_TEST_PG_OLD_DB and their scratch images"]
+fn a_resolved_partition_default_rewritten_in_place_runs_before_its_routines_drop() {
+    engines(|server, image| {
+        let p = Project::new(
+            server,
+            image,
+            "res3222-part",
+            &[PARTITIONED],
+            LEAVE_PARTITIONED,
+        );
+        let path = p.plan();
+        let plan: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let rewrite = plan["changes"]["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|step| step["op"] == "set_partition_default" && step["table"] == "app.p1")
+            .unwrap_or_else(|| panic!("no set_partition_default on app.p1 in {plan}"));
+        assert!(
+            rewrite < position(&plan, "drop_module", "app.f(integer)"),
+            "{plan}"
+        );
+        p.applies(&path);
+        let bound = text_of(
+            p.connection(),
+            "SELECT string_agg(d.refobjid::regprocedure::text, ', ') \
+             FROM pg_depend d JOIN pg_attrdef a ON a.oid = d.objid \
+             WHERE d.classid = 'pg_attrdef'::regclass \
+             AND d.refclassid = 'pg_proc'::regclass AND a.adrelid = 'app.p1'::regclass",
+        );
+        assert_eq!(bound, "app.f(numeric)");
+    });
+}
