@@ -49,8 +49,23 @@ impl Managed {
     /// `schema` is the managed side of the target: its tables, their named
     /// indexes and keys, and its modules.
     pub fn from_schema(schema: &pbps_model::Schema) -> Self {
+        // No `..`: a new kind must say here whether it is a managed identity (#2878).
+        let pbps_model::Schema {
+            tables,
+            types,
+            search,
+            modules,
+            // Not asked here today.
+            sequences: _,
+            // A package is a database-global name, which no capture of a schema classifies.
+            extensions: _,
+            // A role is a principal, not an object this capture classifies.
+            roles: _,
+            // A type's comment is no object of its own.
+            type_descriptions: _,
+        } = schema;
         let mut managed = Self::default();
-        for (name, table) in &schema.tables {
+        for (name, table) in tables {
             managed
                 .relations
                 .insert((name.schema.clone(), name.name.clone()));
@@ -59,19 +74,19 @@ impl Managed {
                 managed.indexes.insert((name.schema.clone(), index.clone()));
             }
         }
-        for name in schema.types.keys() {
+        for name in types.keys() {
             managed
                 .types
                 .insert((name.schema().to_owned(), name.name().to_owned()));
         }
-        for name in schema.search.keys() {
+        for name in search.keys() {
             managed.search.insert((
                 name.kind,
                 name.name.schema().to_owned(),
                 name.name.name().to_owned(),
             ));
         }
-        for (id, module) in &schema.modules {
+        for (id, module) in modules {
             let key = (id.schema().to_owned(), id.name().to_owned());
             match id {
                 pbps_model::ModuleId::Named(_) => {
