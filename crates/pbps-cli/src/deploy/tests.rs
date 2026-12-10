@@ -4335,7 +4335,9 @@ fn a_drop_or_retype_under_a_part_the_recorded_state_does_not_hold_is_refused() {
     .unwrap_err()
     .to_string();
     assert!(
-        e.contains("pbps pull --extension pg_trgm, then record it with `pbps baseline`"),
+        e.contains(
+            "pbps pull --extension pg_trgm, then record it with `pbps baseline --reason ...`"
+        ),
         "{e}"
     );
     assert!(

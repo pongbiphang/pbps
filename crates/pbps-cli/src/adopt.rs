@@ -202,7 +202,7 @@ pub(crate) fn manage_packages_command<'a>(packages: impl IntoIterator<Item = &'a
         })
         .collect();
     format!(
-        "pbps pull {}, then record it with `pbps baseline`",
+        "pbps pull {}, then record it with `pbps baseline --reason ...`",
         arguments.join(" ")
     )
 }

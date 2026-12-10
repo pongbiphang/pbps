@@ -208,8 +208,9 @@ fn a_left_out_exclusion_refuses_a_retype_of_its_column(d: &Demo, connection: &st
         assert!(said(&planned).contains(&named), "{}", said(&planned));
         // The remedy names the package and the step that records the part.
         assert!(
-            said(&planned)
-                .contains("pbps pull --extension pg_trgm, then record it with `pbps baseline`"),
+            said(&planned).contains(
+                "pbps pull --extension pg_trgm, then record it with `pbps baseline --reason ...`"
+            ),
             "{}",
             said(&planned)
         );
