@@ -3696,9 +3696,9 @@ DEC-1674.1).**
 - **The measured profiles** (`linux-amd64-v1`, `linux-dedicated-v1`,
   `linux-dedicated-pg16-v1`), which enforced containment, observed the
   engines' processes and compared their executables, were removed (#1636,
-  DEC-1636.1). A configuration entry or a `--resolve-with` value that names
-  one is refused with a message that names the resolver, and a saved plan
-  whose evidence records one no longer reads.
+  DEC-1636.1). A `--resolve-with` value that names one no entry declares is
+  an unknown resolver, an entry's `profile` field is an unknown field
+  (#3406), and a saved plan whose evidence records one no longer reads.
 
 - Plain `plan`, `plan --check` and offline `explain` keep their no-target,
   no-resolver paths. Offline binding uncertainty is reported as unverified,
@@ -3838,9 +3838,10 @@ is required: nothing selects one for the user.
   extensions or build no community image matches; a CI without a container
   runtime; an engine with no Linux image to run (#620).
 - An entry has no `profile` field (#1654). One that names a profile is
-  refused, naming the resolver (#1636).
+  refused as an unknown field, like any key the entry does not take (#3406).
 - An entry's optional `externals` names the externals file (below; #1673;
-  `baseline` until #2007, a word the ledger's `pbps baseline` also uses).
+  `baseline` until #2007, a word the ledger's `pbps baseline` also uses, and
+  now an unknown field).
 - An entry's optional `outside_writes` decides what an externals file may change
   outside the scratch database (below): `refuse`, the default, or `allow`.
 

@@ -2555,6 +2555,12 @@ Pinned by `a_removed_measured_profile_is_refused_naming_the_resolver`
 removed-runtime cases in `explain_resolver`, and the `resolver_` live tests
 in `resolver::server::scratch`.
 
+*Superseded in part by [DEC-3406.5](#dec-3406-5) (#3406): a removed profile
+is no longer refused by name. An unconfigured selection of one is an unknown
+resolver, an entry's `profile` field an unknown field, and
+`a_removed_measured_profile_is_refused_naming_the_resolver` is now
+`a_measured_profile_name_or_field_is_refused_as_unknown`.*
+
 <a id="dec-1516-1"></a>
 
 **DEC-1516.1. A resolver's plan is published after the ordinary connected
@@ -2742,6 +2748,12 @@ word for the second kind.
 `a_server_entry_names_its_externals_file_relative_to_the_project`
 (`pbps-config`), and the schema/loader agreement cases in `integration`.
 
+*Superseded in part by [DEC-3406.5](#dec-3406-5) (#3406): an entry naming
+`baseline:` is no longer refused by name with the field it became. It is an
+unknown field, named by the parse error, which lists `externals` among the
+fields the entry takes; the test is now
+`an_entry_naming_baseline_is_refused_as_an_unknown_field`.*
+
 <a id="dec-1871-1"></a>
 
 **DEC-1871.1. The ordering graph reads a step's table from where the step
@@ -2851,6 +2863,14 @@ and `a_history_entry_over_the_same_names_is_accepted_only_for_a_declared_revisio
 (`pbps-pg` and `pbps-mssql`), and
 `a_plan_sealed_under_the_previous_qualification_rule_is_refused_naming_it`
 (`explain_resolver`).
+
+*Superseded in part by [DEC-3406.5](#dec-3406-5) (#3406): the guard no
+longer keeps a history of retired identifiers. `RULE_HISTORY`, `refuse_history`
+and the declared revised fact of #2047 are gone, with
+`a_history_entry_over_the_same_names_is_accepted_only_for_a_declared_revision`.
+The current identifier and its facts are pinned together in `PINNED_RULE`, and
+a bump replaces that record instead of appending to it. A reader still accepts
+only the identifiers `ACCEPTED_RULES` lists.*
 
 <a id="dec-1778-1"></a>
 
@@ -4253,6 +4273,9 @@ retains the v1 history unchanged (DEC-2012.1). Capture still refuses a reached
 CLR object by name because its binary cannot be staged. Binary staging
 remains #2106. This implements DEC-619.4 and closes the manifest-only identity
 and hidden-assembly issues #721 and #718 without treating hidden code as absent.
+
+*Superseded in part by [DEC-3406.5](#dec-3406-5) (#3406): the v1 history is
+no longer retained; the tests pin only v2 and its facts.*
 
 <a id="dec-2270-2"></a>
 
@@ -7626,3 +7649,58 @@ Rejected:
 - **Matching the spelling-difference lines.** They compare the declared text with the stored one, so they are empty when that comparison fails and can name a difference that was there before the plan.
 - **Dropping the view and creating it again around the rename.** Measured: SQLite accepts a view that names a column that is gone, and every rename that reaches a view would ask for `--allow destructive`.
 - **A second read of the scratch before the statements.** Its two states come from one copy, so another session's write never shows as a difference, but it is a cost on every plan that leaves a view or trigger alone, and five review rounds went on narrowing it. The plan already holds the value.
+
+<a id="dec-3406-5"></a>
+
+**DEC-3406.5. A resolver name, entry field or rule identifier that only an
+earlier development build accepted gets the refusal any unknown one gets
+(#3406).** pbps is unreleased, so no configuration or plan written by an
+earlier development build exists outside the test suites. Until the first
+release a reader reads the current format and refuses anything else by the
+name it does not know (#3406). Three refusals existed only to tell such a
+user what had replaced a name:
+
+- **The measured profiles' names** (`linux-amd64-v1`, `linux-dedicated-v1`,
+  `linux-dedicated-pg16-v1`, #1636). A selection naming one that no entry
+  declares is an unknown resolver (`ConfigError::UnknownResolver`), which
+  names it and lists the declared ones. A resolver configured under one of
+  those names is still selected. `RemovedResolverProfile` and the list of
+  removed names are gone.
+- **An entry's `profile` field** (#1636) and **its `baseline` field** (the
+  externals file's name before #2007). Each is an unknown field: the parse
+  error names the key, its position and the fields the entry takes.
+  `kind: supplied`, the measured profiles' kind, is an unknown kind the same
+  way. `RemovedResolverProfileField`, `RenamedResolverBaseline` and the loose
+  second read that found the entry carrying the field (`entry_carrying`) are
+  gone.
+- **Retired rule identifiers.** Both readers already refuse evidence sealed
+  under any identifier but the current one, by name, with the remedy
+  (`EvidenceError::Rule`, DEC-2012.1); nothing in production changes. What goes
+  is the test-only record of every identifier the rule has had
+  (`RULE_HISTORY`) and `refuse_history`, which checked each entry against the
+  one before it, including #2047's declared revised fact. That part guarded
+  the history only. The part that guards the current rule stays:
+  `the_compared_facts_move_with_the_rule_identifier` compares the facts a
+  matching pair is compared on with the record of the current identifier
+  (`PINNED_RULE`), checks that `REPORTED_RULE` is that identifier and that the
+  record names no fact twice, and fails naming what to change when the set
+  moves. A bump replaces the record.
+
+None of them reads as absent. The fields were never dropped: the entry types
+refuse unknown fields, and without that the field would be ignored and the
+entry read as having no externals file. A name no entry declares is an
+error, never "no resolver selected".
+
+**Rejected.**
+- **Keep the named refusals until the release.** Their only reader is a user
+  of an earlier development build, and the ordinary refusal already names the
+  key or the name.
+- **Keep the history as a record.** A retired identifier is refused like any
+  other unknown one, so the history protects no reader, and the DEC entries
+  and git keep what each identifier compared.
+
+**Pinned by** `a_measured_profile_name_or_field_is_refused_as_unknown` and
+`an_entry_naming_baseline_is_refused_as_an_unknown_field` (`pbps-config`),
+and in `pbps-pg` and `pbps-mssql` by
+`evidence_sealed_under_another_qualification_rule_is_refused_by_name` and
+`the_compared_facts_move_with_the_rule_identifier`.
