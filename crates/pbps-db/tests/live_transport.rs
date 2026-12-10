@@ -211,6 +211,47 @@ async fn invalid_trust_cannot_yield_a_verified_connection() {
     );
 }
 
+/// #626: every other case overrides the trust roots, so none of them reaches
+/// the platform's own store (Keychain on macOS).
+#[tokio::test]
+#[ignore = "needs a disposable TLS engine and no trust override; scripts/live-transport.py"]
+async fn platform_roots_alone_refuse_a_private_ca() {
+    // The runner removes its overrides, but cargo on Linux sets both again,
+    // pointing at the system bundle (`/usr/lib/ssl/cert.pem` on Debian), and
+    // that bundle is the platform's own store there. What must not reach this
+    // case is any of the fixture's roots.
+    let ca = std::env::var("PBPS_TEST_TLS_CA").unwrap();
+    let fixture = std::path::Path::new(&ca).parent().unwrap();
+    for name in ["SSL_CERT_FILE", "SSL_CERT_DIR"] {
+        if let Some(value) = std::env::var_os(name) {
+            assert!(
+                !std::path::Path::new(&value).starts_with(fixture),
+                "{name} still names the fixture's roots: {value:?}"
+            );
+        }
+    }
+    // An empty store refuses every certificate too, and would prove nothing.
+    assert!(
+        !rustls_native_certs::load_native_certs().certs.is_empty(),
+        "this host has no platform roots"
+    );
+    // PostgreSQL explains a certificate failure only when the string names no
+    // `sslmode`; the default is the same verified TLS.
+    let ordinary = address("localhost", port()).replace(" sslmode=require", "");
+    let Err(refused) = Conn::connect(driver(), &ordinary).await else {
+        panic!("a private CA was accepted without an override");
+    };
+    // A dead server or a failed login is an error as well; only the
+    // certificate may be the reason here.
+    let reason = match driver() {
+        Driver::Postgres => "certificate was not accepted",
+        Driver::Mssql => "UnknownIssuer",
+        Driver::Sqlite => unreachable!("a database file has no transport to test"),
+    };
+    let refused = format!("{refused:?}");
+    assert!(refused.contains(reason), "{refused}");
+}
+
 struct Relay {
     port: u16,
     corrupt: Arc<AtomicBool>,

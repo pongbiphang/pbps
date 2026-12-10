@@ -2624,7 +2624,7 @@ with patch.object(transport, "run", side_effect=run), patch.object(transport.sub
         _, output = self.drive(die="b03", env=env, check=0)
         summary = self.summary(output)
         self.assertIn("automatic_rerun", summary["run"])
-        self.assertEqual((summary["pg"]["passed"], summary["pg"]["union"]), (22, "exact"))
+        self.assertEqual((summary["pg"]["passed"], summary["pg"]["union"]), (23, "exact"))
         self.assertFalse(list(output.rglob("tls-cleanup.pending")))
         self.assertFalse(list(resources.iterdir()))
         # A subsequent manual resume still accepts the clean evidence chain.

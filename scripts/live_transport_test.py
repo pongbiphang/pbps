@@ -152,6 +152,7 @@ class FixtureOwnership(unittest.TestCase):
                 self.assertEqual(calls, [] if deadline else [
                     "verified_round_trips_reject_wrong_peers_and_corrupted_replies",
                     *["invalid_trust_cannot_yield_a_verified_connection"] * 3,
+                    "platform_roots_alone_refuse_a_private_ca",
                 ])
                 created = next(call.args for call in commands.call_args_list
                                if call.args[:2] == ("docker", "create"))
@@ -166,13 +167,16 @@ class FixtureOwnership(unittest.TestCase):
         invalid = "invalid_trust_cannot_yield_a_verified_connection"
         for engine in ("pg", "mssql"):
             expected = [(verified, "ca.pem"), (invalid, "untrusted.pem"),
-                        (invalid, "invalid.pem"), (invalid, "missing.pem")]
+                        (invalid, "invalid.pem"), (invalid, "missing.pem"),
+                        ("platform_roots_alone_refuse_a_private_ca", None)]
             for fail_at in (None, *range(len(expected))):
                 with self.subTest(engine=engine, fail_at=fail_at):
                     calls = []
 
                     def run_case(command, name, env):
-                        calls.append((name, Path(env["SSL_CERT_FILE"]).name))
+                        trust = env.get("SSL_CERT_FILE")
+                        self.assertEqual("SSL_CERT_DIR" in env, trust is not None)
+                        calls.append((name, trust and Path(trust).name))
                         self.assertEqual(env["PBPS_TEST_TLS_ENGINE"], engine)
                         self.assertEqual(command, ["cargo", "test", "-p", "pbps-db",
                                                    "--test", "live_transport", "--"])

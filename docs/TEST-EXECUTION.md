@@ -423,3 +423,29 @@ These are ordinary CLI TLS flows. They do not extend frozen peer-verification
 profiles, enable resolver/compose operations on Windows, qualify macOS, or
 replace the separate server-version/edition matrix. A missing native fixture
 fails the job; cross-compilation and Wine cannot stand in for its execution.
+
+## TLS root loading on macOS
+
+`scripts/live-transport.py` runs unchanged on macOS with a Linux container
+runtime, because only the client loads the trust roots. Both drivers load them
+through the locked `rustls-native-certs`. It reads `SSL_CERT_FILE` and
+`SSL_CERT_DIR` when either is set, and the platform store (Keychain on macOS)
+otherwise. The fixture overrides both in every case but
+`platform_roots_alone_refuse_a_private_ca`. That case removes both. Cargo on
+Linux sets them again, to the system bundle (measured as `/usr/lib/ssl/cert.pem` in a
+Debian `rust` image), which is that platform's own store, so the case refuses only a
+value naming the fixture's roots. The disposable CA must then be refused for
+its certificate: a dead server, a failed
+login or an empty root store would be refused too, and prove nothing (#626).
+The fixture never writes to Keychain.
+
+Measured on 2026-12-04 (macOS 15.1.1, Apple Silicon client; OrbStack, the
+engines as `linux/amd64` images under Rosetta). Both engines passed all five
+cases. With the two overrides left in place, the platform-roots case failed
+on both: the private CA was accepted. Re-measured on 2026-12-10, once the
+case admits cargo's own values: both engines passed again, and with the
+fixture's CA left in `SSL_CERT_FILE` the case refused to run. A public server, reached through the
+same loader and `rustls` build, connected with the platform roots alone (156
+of them). With `SSL_CERT_FILE` naming a private CA, it was refused as
+`UnknownIssuer`. This qualifies the client on that host only. No macOS runner
+is in CI, and none is implied.
