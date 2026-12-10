@@ -2393,12 +2393,25 @@ fn cmd_pull(
         }
     }
 
+    // No `..`: a new kind must say here whether the summary counts it (#2878).
+    let pbps_model::Schema {
+        tables,
+        modules,
+        types,
+        extensions,
+        // Not asked here today.
+        search: _,
+        sequences: _,
+        roles: _,
+        // A type's comment is no object of its own.
+        type_descriptions: _,
+    } = &pulled.schema;
     println!(
         "Pulled {} table(s), {} module(s), {} type(s) and {} extension(s) into `{}`.",
-        pulled.schema.tables.len(),
-        pulled.schema.modules.len(),
-        pulled.schema.types.len(),
-        pulled.schema.extensions.len(),
+        tables.len(),
+        modules.len(),
+        types.len(),
+        extensions.len(),
         dir.display()
     );
     for notice in extension_notices {

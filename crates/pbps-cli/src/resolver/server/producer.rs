@@ -44,9 +44,23 @@ fn scope_of(
 ) -> ScopeRequest {
     let mut schemas = BTreeSet::new();
     for schema in [base.schema, desired.schema] {
-        schemas.extend(schema.tables.keys().map(|name| name.schema.clone()));
-        schemas.extend(schema.modules.keys().map(|id| id.schema().to_owned()));
-        schemas.extend(schema.types.keys().map(|name| name.schema().to_owned()));
+        // No `..`: a new kind must say here whether its schema enters the scope (#2878).
+        let pbps_model::Schema {
+            tables,
+            modules,
+            types,
+            // Not asked here today.
+            search: _,
+            sequences: _,
+            // A package and a role live in no schema.
+            extensions: _,
+            roles: _,
+            // A type's comment is no object of its own.
+            type_descriptions: _,
+        } = schema;
+        schemas.extend(tables.keys().map(|name| name.schema.clone()));
+        schemas.extend(modules.keys().map(|id| id.schema().to_owned()));
+        schemas.extend(types.keys().map(|name| name.schema().to_owned()));
     }
     schemas.extend(planned.iter().map(|grant| grant.schema.clone()));
     ScopeRequest {

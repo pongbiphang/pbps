@@ -347,6 +347,21 @@ pub(crate) async fn hand_over_external_partitions(
 /// the write instead.
 pub(crate) fn leave_out_what_validate_refuses(pulled: &mut Pulled, dialect: &dyn Dialect) {
     let schema = &mut pulled.schema;
+    // No `..`: a new kind must say here whether `validate` can refuse it (#2878). Witness
+    // only: the passes below read the kinds through `schema`, which they also mutate.
+    let Schema {
+        // Used below.
+        tables: _,
+        sequences: _,
+        modules: _,
+        roles: _,
+        // Not asked here today.
+        types: _,
+        search: _,
+        extensions: _,
+        // A type's comment is no object of its own.
+        type_descriptions: _,
+    } = &*schema;
 
     let refused: Vec<_> = schema
         .tables
@@ -680,6 +695,17 @@ pub(crate) fn write_declarations_with_deps(
     use pbps_load::SpelledDeps;
     use pbps_model::diagnostic::Declaration;
     use pbps_model::object_ref::{ObjectDeps, Registry};
+    // No `..`: a new kind must say here that it is written to a file (#2878).
+    let Schema {
+        tables,
+        types,
+        type_descriptions,
+        search,
+        sequences,
+        extensions,
+        modules,
+        roles,
+    } = schema;
     let registry = Registry::new(schema);
     let mut owned: BTreeMap<Declaration, ObjectDeps> = BTreeMap::new();
     for (owner, targets) in &deps.0 {
@@ -704,16 +730,16 @@ pub(crate) fn write_declarations_with_deps(
     // the first, with the identity file naming both (DECISIONS 135).
     declaration_file::refuse_folded_paths(&declaration_file::paths_of(dir, schema)?)?;
     let mut written = BTreeSet::new();
-    if !schema.extensions.is_empty() {
+    if !extensions.is_empty() {
         std::fs::create_dir_all(dir.join("extensions"))?;
     }
-    for (name, definition) in &schema.extensions {
+    for (name, definition) in extensions {
         let path = declaration_file::extension_path(dir, name);
         std::fs::write(&path, pbps_load::render_extension(name, definition))
             .with_context(|| format!("cannot write `{}`", path.display()))?;
         written.insert(path);
     }
-    for (name, definition) in &schema.types {
+    for (name, definition) in types {
         let path = declaration_file::type_path(dir, name)?;
         std::fs::write(
             &path,
@@ -723,35 +749,30 @@ pub(crate) fn write_declarations_with_deps(
                 &[],
                 &BTreeMap::new(),
                 &of(&Declaration::Type(name.clone())),
-                &schema
-                    .type_descriptions
-                    .get(name)
-                    .cloned()
-                    .unwrap_or_default(),
+                &type_descriptions.get(name).cloned().unwrap_or_default(),
             ),
         )
         .with_context(|| format!("cannot write `{}`", path.display()))?;
         written.insert(path);
     }
-    for (name, definition) in &schema.search {
+    for (name, definition) in search {
         let path = declaration_file::search_path(dir, name)?;
         std::fs::write(&path, pbps_load::render_search(name, definition, &[]))
             .with_context(|| format!("cannot write `{}`", path.display()))?;
         written.insert(path);
     }
-    for (name, definition) in &schema.sequences {
+    for (name, definition) in sequences {
         let path = declaration_file::sequence_path(dir, name)?;
         std::fs::write(&path, pbps_load::render_sequence(name, definition))
             .with_context(|| format!("cannot write `{}`", path.display()))?;
         written.insert(path);
     }
-    for (name, table) in &schema.tables {
+    for (name, table) in tables {
         // A partition is written in its parent's file (#1170).
         if table.partition_of.is_some() {
             continue;
         }
-        let partitions: Vec<(&pbps_model::TableName, &pbps_model::Table)> = schema
-            .tables
+        let partitions: Vec<(&pbps_model::TableName, &pbps_model::Table)> = tables
             .iter()
             .filter(|(_, t)| t.partition_of.as_ref().is_some_and(|p| &p.parent == name))
             .collect();
@@ -777,7 +798,7 @@ pub(crate) fn write_declarations_with_deps(
     // Modules go into files of their own, named for the kind as well as the
     // object: a view and a table cannot collide in the database, so they must
     // not collide on disk either (ADR-0002).
-    for (id, module) in &schema.modules {
+    for (id, module) in modules {
         let path = declaration_file::module_path(dir, id, module.kind)?;
         std::fs::write(
             &path,
@@ -795,7 +816,7 @@ pub(crate) fn write_declarations_with_deps(
     }
     // Roles (ADR-0005), one file each, with the grants the catalog holds on
     // objects pbps can express.
-    for (name, role) in &schema.roles {
+    for (name, role) in roles {
         let path = declaration_file::role_path(dir, name)?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)

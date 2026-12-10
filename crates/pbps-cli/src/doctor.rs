@@ -608,16 +608,26 @@ fn managed_schemas(project: &Project) -> Vec<String> {
     let Ok(loaded) = crate::load_quiet(project) else {
         return Vec::new();
     };
-    let mut out: std::collections::BTreeSet<String> = loaded
-        .schema
-        .tables
-        .keys()
-        .map(|t| t.schema.clone())
-        .collect();
-    out.extend(loaded.schema.modules.keys().map(|m| m.schema().to_owned()));
+    // No `..`: a new kind must say here whether its schema is one to manage (#2878).
+    let pbps_model::Schema {
+        tables,
+        modules,
+        // Not asked here today.
+        types: _,
+        search: _,
+        sequences: _,
+        // A package and a role live in no schema.
+        extensions: _,
+        roles: _,
+        // A type's comment is no object of its own.
+        type_descriptions: _,
+    } = &loaded.schema;
+    let mut out: std::collections::BTreeSet<String> =
+        tables.keys().map(|t| t.schema.clone()).collect();
+    out.extend(modules.keys().map(|m| m.schema().to_owned()));
     // A history table is created in its own schema, which may be another
     // (#1176): the same `CREATE TABLE` needs it to exist, and the rights there.
-    out.extend(loaded.schema.tables.values().filter_map(|t| {
+    out.extend(tables.values().filter_map(|t| {
         t.system_time
             .as_ref()
             .and_then(|st| st.versioning.as_ref())

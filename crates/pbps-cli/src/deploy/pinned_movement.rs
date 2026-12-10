@@ -393,6 +393,23 @@ pub(super) fn refuse_pinned_movement(
     after: &Schema,
     label: &str,
 ) -> anyhow::Result<()> {
+    // No `..`: a new kind must say here whether a plan can move it (#2878). Witness only:
+    // the passes below read the kinds through `before` and `after`.
+    let Schema {
+        // Used below.
+        extensions: _,
+        types: _,
+        tables: _,
+        modules: _,
+        roles: _,
+        // Not asked here today; `refuse_unpinned_search` asks the search objects a plan
+        // alters in place.
+        search: _,
+        // No plan alters a standalone sequence, so none is pinned (DEC-2855.1).
+        sequences: _,
+        // A type's comment is no object of its own.
+        type_descriptions: _,
+    } = before;
     let verified = read.retained();
     let physical_types = read.domain_defaults();
     let (plan, settled) = read.parts();
