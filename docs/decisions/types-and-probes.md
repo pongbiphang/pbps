@@ -6571,3 +6571,15 @@ the format fingerprint tells an earlier build's plan apart.
 
 *Why not a plan flag.* The answer belongs to the routine and stays true across
 plans, like `public_execute:`; git records who gave it.
+
+<a id="dec-2878-4"></a>
+
+**DEC-2878.4. A whole-schema question that has no shared answer is asked by an exhaustive destructure of `Schema` (#2878).**
+
+A census on `8994baf08` found twenty-three functions whose question is about every object (all of them, or all with a property any kind may have: a schema name, an identity, managed membership, a comparison) and that name several of `Schema`'s maps by hand. A kind added to `Schema` compiled in each and was left out, or was given a default nobody had chosen. DEC-2878.1 meant to turn each into a per-kind answer. A per-kind answer pays where several functions ask one question and the answer can be written once, as `Declaration::identity` does (DEC-2878.3); here most questions are asked by one function, so the per-kind answer would have been a trait with one implementation per kind for one caller, and a second list in step with `schema_kinds!`.
+
+What forces the decision is the same in both: a new kind does not compile at the site until the site says what it does with it. So each such function begins with `let Schema { tables, types, .. } = schema;` naming **every** field, with no `..`. A kind the function uses is bound and used, or, where the function mutates the schema or hands it whole to another call, named `kind: _` with `// used below`; a kind it does not use is `kind: _` with a one-line reason: why the kind has no answer there (it holds no identity, lives in no schema, is refused by the engine), or that it is not asked there today. The reason is the record of the decision; a bare `_` with none is not one.
+
+The rule for a new top-level kind: add it to `Schema` and to `schema_kinds!`, then answer every destructure the compiler lists, and read the list of the sites that do not fail (`declaration_file::Files` and the walks of DEC-2878.1) as before. The destructures are the sites of the census's class "remembered"; the sites that ask about one facet (names claimed, SQL expressions, type references) or about particular kinds by nature (grants, one relation between kinds) are not converted: a kind without the facet has no answer to give, and a kind with it is a facet's question, which DEC-2878.2 leaves where it is. The identity family and the schema-name family keep the typed per-kind answer the maintainer decided on 2026-12-04, in the PRs after this one.
+
+Behaviour is unchanged: the change moves no saved byte, message or order. Where writing a reason showed a kind a site should answer for and does not, the site keeps what it did, its reason says it is not asked there today, and whether it should be is a separate issue. The throwaway-kind count (`cargo check` with one added field, per crate in dependency order) is recorded per PR: the measure is the number of errors a new kind produces, and it only grows.
