@@ -162,7 +162,14 @@ impl Drop for Artifact {
 }
 
 fn report(out: &Output) -> serde_json::Value {
-    let value = serde_json::from_slice(&out.stdout).unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    // The archive corpus is empty until a release exists (DEC-3406.2), so the
+    // current schema is checked here and not left to it.
+    let schema =
+        serde_json::from_str(include_str!("../../../schemas/envelope.schema.json")).unwrap();
+    if let Err(e) = jsonschema::validator_for(&schema).unwrap().validate(&value) {
+        panic!("the resolver explanation does not match the published schema: {e}\n{value}");
+    }
     envelope_archives::assert_accepted_by_archives(&value, "resolver explanation");
     pbps_ui::contract::parse("explain", &out.stdout, out.status.code().unwrap())
         .expect("the viewer must accept the CLI's actual envelope");
