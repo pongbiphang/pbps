@@ -4716,7 +4716,14 @@ fn on_a_connection_that_may_not_write_a_new_column_routed_into_an_old_break_is_r
 
 // ---- #3379: one answer for a write (DEC-3379.1) ----
 
-const RECORD: &str = include_str!("../../../../docs/decisions/modules.md");
+/// The decision record, read when the test runs. It is not compiled in: a doc a
+/// test includes would make every edit of the record a change to a test binary,
+/// which the gate's scope rule does not allow for `docs/decisions/`.
+fn record() -> String {
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/decisions/modules.md");
+    std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+}
 
 /// Every answer a write can make, in the order of the table's columns. A new
 /// variant of `Written` is a compile error in `written_label`; adding it here too
@@ -4833,7 +4840,7 @@ fn grid_disagreements(record: &str) -> Vec<String> {
 
 #[test]
 fn the_verdict_is_the_table_of_the_decision_record() {
-    let wrong = grid_disagreements(RECORD);
+    let wrong = grid_disagreements(&record());
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
@@ -4841,12 +4848,13 @@ fn the_verdict_is_the_table_of_the_decision_record() {
 fn a_table_that_differs_from_the_verdict_is_found() {
     // Negative: one cell changed, a row dropped and a column renamed are each
     // found, so the product test cannot pass on a table that has drifted.
+    let record = record();
     let edit = |start: &str, from: &str, to: &str| {
-        let line = RECORD
+        let line = record
             .lines()
             .find(|line| line.starts_with(start))
             .expect(start);
-        RECORD.replacen(line, &line.replacen(from, to, 1), 1)
+        record.replacen(line, &line.replacen(from, to, 1), 1)
     };
     let cell = grid_disagreements(&edit("Was(Failed)", "O", "P"));
     assert_eq!(cell.len(), 1, "{cell:?}");
