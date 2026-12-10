@@ -142,20 +142,53 @@ pub fn unmanaged_refusal(
     dependents: &[Dependent],
     declared: &Schema,
 ) -> Option<String> {
-    unmanaged_refusal_for(id, dependents, declared, true)
+    unmanaged_refusal_for(id, dependents, declared, ModuleEdit::Rebuilt)
 }
 
-/// [`unmanaged_refusal`], stated for how the engine changes `id`. `rebuilds`
-/// says whether the change is a drop and a create. An engine that changes a routine in
-/// place (SQL Server's `CREATE OR ALTER`) still cannot change or drop one that
-/// a CHECK or DEFAULT calls (error 3729, DEC-2563.14), but it drops nothing
-/// to change it, so the reason must not say it does.
+/// How a plan changes a module that others depend on, which is what a
+/// refusal about those dependents must state as its reason (DEC-2563.14).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModuleEdit {
+    /// A drop and a create: every change on PostgreSQL (ADR-0009 §3), and a
+    /// view change on SQLite.
+    Rebuilt,
+    /// Changed with nothing dropped: SQL Server's `CREATE OR ALTER`.
+    InPlace,
+    /// Dropped, on an engine that changes this kind in place.
+    Dropped,
+}
+
+impl ModuleEdit {
+    /// What `dialect` does to a module of `kind` that the plan changes, or
+    /// drops when `dropped`. An engine that rebuilds its modules keeps the
+    /// rebuild's reason for a drop too, as it always has.
+    #[must_use]
+    pub fn of(
+        dialect: &dyn pbps_dialect::Dialect,
+        kind: pbps_model::ModuleKind,
+        dropped: bool,
+    ) -> Self {
+        if dialect.rebuilds_modules() || !dialect.alters_modules_in_place(kind) {
+            Self::Rebuilt
+        } else if dropped {
+            Self::Dropped
+        } else {
+            Self::InPlace
+        }
+    }
+}
+
+/// [`unmanaged_refusal`], stated for how the plan changes `id`. An engine
+/// that changes a routine in place (SQL Server's `CREATE OR ALTER`) still
+/// cannot change or drop one that a CHECK or DEFAULT calls (error 3729,
+/// DEC-2563.14), but it drops nothing to change it, and puts nothing back
+/// after a drop, so the reason must not say either.
 #[must_use]
 pub fn unmanaged_refusal_for(
     id: &ModuleId,
     dependents: &[Dependent],
     declared: &Schema,
-    rebuilds: bool,
+    edit: ModuleEdit,
 ) -> Option<String> {
     let blocked: Vec<String> = dependents
         .iter()
@@ -192,14 +225,27 @@ pub fn unmanaged_refusal_for(
     if blocked.is_empty() {
         return None;
     }
-    if !rebuilds {
-        return Some(format!(
-            "`{id}` cannot be changed or dropped while these objects depend on it, and this \
-             project could not take them off and put them back around the change \
-             (DEC-2563.14):\n{}\nDeclare them, or remove the dependency, and plan again.",
-            blocked.join("\n"),
-            id = id.shown()
-        ));
+    match edit {
+        ModuleEdit::Rebuilt => {}
+        ModuleEdit::InPlace => {
+            return Some(format!(
+                "`{id}` cannot be changed while these objects depend on it, and this project \
+                 could not take them off and put them back around the change (DEC-2563.14):\n{}\n\
+                 Declare them, or remove the dependency, and plan again.",
+                blocked.join("\n"),
+                id = id.shown()
+            ));
+        }
+        ModuleEdit::Dropped => {
+            return Some(format!(
+                "`{id}` cannot be dropped while these objects depend on it, and this project \
+                 could not take them off first (DEC-2563.14):\n{}\nThe plan names every \
+                 object it drops, or it does not drop (SPEC 14.3). Declare them, or remove the \
+                 dependency, and plan again.",
+                blocked.join("\n"),
+                id = id.shown()
+            ));
+        }
     }
     Some(format!(
         "`{id}` cannot be rebuilt: this engine has no `CREATE OR ALTER`, so the change is a drop \
@@ -276,11 +322,10 @@ mod policy_message_tests {
         assert!(unmanaged_refusal(&root, &[], &Schema::default()).is_none());
     }
 
-    /// An engine that changes a routine in place is refused for the same
-    /// dependents, with a reason that does not claim a drop and a create
-    /// (#3410 review).
+    /// The reason follows how the plan changes the module: changed in place,
+    /// dropped, or dropped and created again (#3410 review).
     #[test]
-    fn an_in_place_engine_is_refused_without_the_rebuild_reason() {
+    fn the_reason_states_how_the_plan_changes_the_module() {
         let root: ModuleId = "app.f".parse().unwrap();
         let dependents = [Dependent {
             described: "constraint ck on table app.t".into(),
@@ -289,27 +334,37 @@ mod policy_message_tests {
                 part: Part::Check("ck".into()),
             },
         }];
-        let refusal = unmanaged_refusal_for(&root, &dependents, &Schema::default(), false).unwrap();
+        let refusal =
+            |edit| unmanaged_refusal_for(&root, &dependents, &Schema::default(), edit).unwrap();
         assert_eq!(
-            refusal,
-            "`app.f` cannot be changed or dropped while these objects depend on it, and this \
-             project could not take them off and put them back around the change \
-             (DEC-2563.14):\n- constraint ck on table app.t -- this project does not declare \
-             it\nDeclare them, or remove the dependency, and plan again."
+            refusal(ModuleEdit::InPlace),
+            "`app.f` cannot be changed while these objects depend on it, and this project \
+             could not take them off and put them back around the change (DEC-2563.14):\n\
+             - constraint ck on table app.t -- this project does not declare it\n\
+             Declare them, or remove the dependency, and plan again."
         );
-        assert!(!refusal.contains("CREATE OR ALTER"), "{refusal}");
-        // Negative: an engine that rebuilds keeps the rebuild's reason, and
-        // nothing to refuse is no refusal on either.
-        assert_eq!(
-            unmanaged_refusal_for(&root, &dependents, &Schema::default(), true),
-            unmanaged_refusal(&root, &dependents, &Schema::default())
-        );
+        let dropped = refusal(ModuleEdit::Dropped);
         assert!(
-            unmanaged_refusal_for(&root, &dependents, &Schema::default(), true)
-                .unwrap()
-                .contains("cannot be rebuilt")
+            dropped.starts_with("`app.f` cannot be dropped while these objects depend on it"),
+            "{dropped}"
         );
-        assert!(unmanaged_refusal_for(&root, &[], &Schema::default(), false).is_none());
+        // Negative: neither claims a rebuild, nor a drop puts anything back.
+        for text in [refusal(ModuleEdit::InPlace), dropped.clone()] {
+            assert!(!text.contains("CREATE OR ALTER"), "{text}");
+            assert!(!text.contains("drop and a create"), "{text}");
+        }
+        assert!(!dropped.contains("put them back"), "{dropped}");
+        assert_eq!(
+            refusal(ModuleEdit::Rebuilt),
+            unmanaged_refusal(&root, &dependents, &Schema::default()).unwrap()
+        );
+        for edit in [
+            ModuleEdit::Rebuilt,
+            ModuleEdit::InPlace,
+            ModuleEdit::Dropped,
+        ] {
+            assert!(unmanaged_refusal_for(&root, &[], &Schema::default(), edit).is_none());
+        }
     }
 
     #[test]

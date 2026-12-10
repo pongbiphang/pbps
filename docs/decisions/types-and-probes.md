@@ -6628,6 +6628,14 @@ rules. On such an engine the weave seals a check put back around a skipping
 routine as `rebuilt`, never `skip`: the engine validates the `ADD` whatever
 the pin says, and the sealed plan records what runs.
 
+A holder the project does not declare cannot be taken off and put back, so
+the change is refused. The reason states what the plan does to the function.
+A dialect says whether it changes a module of a kind in place
+(`alters_modules_in_place`; SQL Server does, for every kind). On such an
+engine the refusal says that the function cannot be changed, or cannot be
+dropped, while the holder depends on it. An engine that drops and creates
+the module (PostgreSQL, a SQLite view) keeps the rebuild's reason.
+
 *Why not `WITH NOCHECK` and `WITH CHECK CHECK CONSTRAINT`.* In one
 transaction the Sch-M lock is held to the commit either way, so the two
 statements would shorten nothing (the same reasoning as DEC-2563.11 on

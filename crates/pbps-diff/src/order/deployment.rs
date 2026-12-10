@@ -1305,10 +1305,13 @@ pub fn weave(
             root,
             &blocked,
             &Schema::default(),
-            // SQL Server changes or drops a routine in place; a view without
-            // `CREATE OR ALTER` (SQLite's) is still a drop and a create.
-            dialect.rebuilds_modules()
-                || !matches!(kind, ModuleKind::Function | ModuleKind::Procedure),
+            super::catalog::ModuleEdit::of(
+                dialect,
+                *kind,
+                cs.changes.iter().any(|p| {
+                    matches!(&p.change, Change::Module(ModuleChange::DropModule { id, .. }) if id == root)
+                }),
+            ),
         ) {
             refused.push(why);
         }

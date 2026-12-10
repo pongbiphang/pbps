@@ -795,6 +795,66 @@ fn without_a_projection_the_seal_covers_every_later_check_and_keeps_a_skip() {
     assert!(super::sealed_after(&changes, None).is_empty());
 }
 
+/// A stand-in engine that answers the two questions a put-back and its
+/// refusal ask, and is the minimal dialect otherwise.
+struct Engine {
+    unvalidated: bool,
+    in_place: bool,
+}
+impl Dialect for Engine {
+    fn name(&self) -> &'static str {
+        "engine"
+    }
+    fn puts_checks_back_unvalidated(&self) -> bool {
+        self.unvalidated
+    }
+    fn alters_modules_in_place(&self, _kind: pbps_model::ModuleKind) -> bool {
+        self.in_place
+    }
+    fn lexicon(&self) -> pbps_dialect::Lexicon {
+        pbps_dialect::MinimalDialect.lexicon()
+    }
+    fn transaction_framing(&self, z: &pbps_model::SessionZone) -> pbps_dialect::TransactionFraming {
+        pbps_dialect::MinimalDialect.transaction_framing(z)
+    }
+    fn probe_framing(&self) -> Option<pbps_dialect::TransactionFraming> {
+        None
+    }
+    fn normalize_type(
+        &self,
+        t: &pbps_model::ColumnType,
+    ) -> Result<pbps_model::ColumnType, pbps_dialect::DialectError> {
+        pbps_dialect::MinimalDialect.normalize_type(t)
+    }
+    fn type_change_risk(
+        &self,
+        a: &pbps_model::ColumnType,
+        b: &pbps_model::ColumnType,
+    ) -> pbps_dialect::TypeChangeRisk {
+        pbps_dialect::MinimalDialect.type_change_risk(a, b)
+    }
+    fn fold_ident<'a>(&self, i: &'a str) -> std::borrow::Cow<'a, str> {
+        pbps_dialect::MinimalDialect.fold_ident(i)
+    }
+    fn quote_ident(&self, i: &str) -> Result<String, pbps_dialect::DialectError> {
+        pbps_dialect::MinimalDialect.quote_ident(i)
+    }
+    fn validate_table(
+        &self,
+        n: &TableName,
+        t: &pbps_model::Table,
+    ) -> Vec<pbps_dialect::DialectError> {
+        pbps_dialect::MinimalDialect.validate_table(n, t)
+    }
+    fn intermediate_tables(
+        &self,
+        c: &Change,
+        strategy: pbps_model::Strategy,
+    ) -> Result<Vec<TableName>, pbps_dialect::DialectError> {
+        pbps_dialect::MinimalDialect.intermediate_tables(c, strategy)
+    }
+}
+
 /// A routine's `revalidate: skip` decides how a check put back around it is
 /// sealed only where the engine can add a check unvalidated. Elsewhere the
 /// engine validates the `ADD` whatever the declaration says, so the step is
@@ -802,51 +862,12 @@ fn without_a_projection_the_seal_covers_every_later_check_and_keeps_a_skip() {
 /// the skip (DEC-2563.14, #3410 review).
 #[test]
 fn a_skip_seals_a_put_back_check_only_where_the_engine_adds_it_unvalidated() {
-    use pbps_dialect::{DialectError, MinimalDialect, TypeChangeRisk};
-    use pbps_model::{CheckConstraint, ColumnType, Revalidate, Table};
-    struct Unvalidated;
-    impl Dialect for Unvalidated {
-        fn name(&self) -> &'static str {
-            "unvalidated"
-        }
-        fn puts_checks_back_unvalidated(&self) -> bool {
-            true
-        }
-        fn lexicon(&self) -> pbps_dialect::Lexicon {
-            MinimalDialect.lexicon()
-        }
-        fn transaction_framing(
-            &self,
-            z: &pbps_model::SessionZone,
-        ) -> pbps_dialect::TransactionFraming {
-            MinimalDialect.transaction_framing(z)
-        }
-        fn probe_framing(&self) -> Option<pbps_dialect::TransactionFraming> {
-            None
-        }
-        fn normalize_type(&self, t: &ColumnType) -> Result<ColumnType, DialectError> {
-            MinimalDialect.normalize_type(t)
-        }
-        fn type_change_risk(&self, a: &ColumnType, b: &ColumnType) -> TypeChangeRisk {
-            MinimalDialect.type_change_risk(a, b)
-        }
-        fn fold_ident<'a>(&self, i: &'a str) -> std::borrow::Cow<'a, str> {
-            MinimalDialect.fold_ident(i)
-        }
-        fn quote_ident(&self, i: &str) -> Result<String, DialectError> {
-            MinimalDialect.quote_ident(i)
-        }
-        fn validate_table(&self, n: &TableName, t: &Table) -> Vec<DialectError> {
-            MinimalDialect.validate_table(n, t)
-        }
-        fn intermediate_tables(
-            &self,
-            c: &Change,
-            strategy: pbps_model::Strategy,
-        ) -> Result<Vec<TableName>, DialectError> {
-            MinimalDialect.intermediate_tables(c, strategy)
-        }
-    }
+    use pbps_dialect::MinimalDialect;
+    use pbps_model::{CheckConstraint, Revalidate};
+    let unvalidated = Engine {
+        unvalidated: true,
+        in_place: false,
+    };
     let root: ModuleId = "app.ok(integer)".parse().unwrap();
     let holds = Holds::TablePart {
         table: "app.t".parse().unwrap(),
@@ -892,7 +913,7 @@ fn a_skip_seals_a_put_back_check_only_where_the_engine_adds_it_unvalidated() {
     };
     let skipped: BTreeMap<ModuleId, String> = [(root.clone(), "a big table".into())].into();
     let none = BTreeMap::new();
-    assert_eq!(put_back(&Unvalidated, &skipped), (Revalidate::Skip, 1));
+    assert_eq!(put_back(&unvalidated, &skipped), (Revalidate::Skip, 1));
     assert_eq!(
         put_back(&MinimalDialect, &skipped),
         (Revalidate::Rebuilt, 0),
@@ -900,15 +921,16 @@ fn a_skip_seals_a_put_back_check_only_where_the_engine_adds_it_unvalidated() {
     );
     // Negative: without a skip both engines seal the check as judged by the
     // rebuilt routine.
-    assert_eq!(put_back(&Unvalidated, &none), (Revalidate::Rebuilt, 1));
+    assert_eq!(put_back(&unvalidated, &none), (Revalidate::Rebuilt, 1));
     assert_eq!(put_back(&MinimalDialect, &none), (Revalidate::Rebuilt, 0));
 }
 
-/// On an engine that changes a routine in place, a holder this project does
-/// not declare still refuses the change (error 3729 on SQL Server), but the
-/// weave's reason does not claim a drop and a create (#3410 review).
+/// The weave's refusal for a holder this project does not declare states how
+/// the plan changes the module: changed in place or dropped on an engine with
+/// `CREATE OR ALTER` (error 3729 on SQL Server), or dropped and created again
+/// (#3410 review, rounds 5 to 7).
 #[test]
-fn an_unmanaged_holder_of_a_routine_changed_in_place_is_refused_without_the_rebuild_reason() {
+fn an_unmanaged_holder_is_refused_for_how_the_plan_changes_its_module() {
     use pbps_model::{Module, ModuleKind};
     let root: ModuleId = "app.f".parse().unwrap();
     let found: BTreeMap<ModuleId, Vec<Dependent>> = [(
@@ -924,19 +946,25 @@ fn an_unmanaged_holder_of_a_routine_changed_in_place_is_refused_without_the_rebu
     .into();
     let ids = IdsFile::default();
     let declared = Schema::default();
-    let refusal = |kind: ModuleKind| {
+    let refusal = |dialect: &dyn Dialect, kind: ModuleKind, dropped: bool| {
+        let change = if dropped {
+            ModuleChange::DropModule {
+                id: root.clone(),
+                kind,
+            }
+        } else {
+            ModuleChange::AlterModule {
+                id: root.clone(),
+                module: Box::new(Module {
+                    kind,
+                    definition: "(@x int) RETURNS int AS BEGIN RETURN @x + 1 END".into(),
+                    description: None,
+                    options: Default::default(),
+                }),
+            }
+        };
         let mut plan = crate::order::propose(ChangeSet {
-            changes: vec![PlannedChange::new(Change::Module(
-                ModuleChange::AlterModule {
-                    id: root.clone(),
-                    module: Box::new(Module {
-                        kind,
-                        definition: "(@x int) RETURNS int AS BEGIN RETURN @x + 1 END".into(),
-                        description: None,
-                        options: Default::default(),
-                    }),
-                },
-            ))],
+            changes: vec![PlannedChange::new(Change::Module(change))],
         });
         weave(
             &mut plan,
@@ -949,21 +977,40 @@ fn an_unmanaged_holder_of_a_routine_changed_in_place_is_refused_without_the_rebu
                 },
                 after: &ids,
             },
-            &pbps_dialect::MinimalDialect,
+            dialect,
             &BTreeMap::new(),
         )
         .unwrap_err()
     };
-    let why = refusal(ModuleKind::Function);
+    let in_place = Engine {
+        unvalidated: false,
+        in_place: true,
+    };
+    let changed = refusal(&in_place, ModuleKind::Function, false);
     assert!(
-        why.contains("`app.f` cannot be changed or dropped while these objects depend on it"),
-        "{why}"
+        changed.starts_with("`app.f` cannot be changed while these objects depend on it"),
+        "{changed}"
     );
-    assert!(why.contains("constraint ck on table app.t"), "{why}");
-    assert!(!why.contains("CREATE OR ALTER"), "{why}");
-    assert!(!why.contains("drop and a create"), "{why}");
-    // Negative: a view on the same engine has no `CREATE OR ALTER` (SQLite),
-    // so its change is a drop and a create, and the reason says so.
-    let view = refusal(ModuleKind::View);
-    assert!(view.contains("cannot be rebuilt"), "{view}");
+    assert!(
+        changed.contains("constraint ck on table app.t"),
+        "{changed}"
+    );
+    let dropped = refusal(&in_place, ModuleKind::Function, true);
+    assert!(
+        dropped.starts_with("`app.f` cannot be dropped while these objects depend on it"),
+        "{dropped}"
+    );
+    assert!(!dropped.contains("put them back"), "{dropped}");
+    for text in [&changed, &dropped] {
+        assert!(!text.contains("CREATE OR ALTER"), "{text}");
+        assert!(!text.contains("drop and a create"), "{text}");
+    }
+    // A view on the same engine is changed in place too: the engine is asked,
+    // not the kind (round 6).
+    let view = refusal(&in_place, ModuleKind::View, false);
+    assert!(view.starts_with("`app.f` cannot be changed"), "{view}");
+    // Negative: an engine that changes a module by a drop and a create (a
+    // SQLite view) keeps the rebuild's reason.
+    let rebuilt = refusal(&pbps_dialect::MinimalDialect, ModuleKind::View, false);
+    assert!(rebuilt.contains("cannot be rebuilt"), "{rebuilt}");
 }

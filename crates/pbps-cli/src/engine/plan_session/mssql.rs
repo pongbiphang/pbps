@@ -818,3 +818,47 @@ mod filegroup_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod module_edit_tests {
+    use pbps_diff::order::catalog::ModuleEdit;
+    use pbps_model::ModuleKind;
+
+    /// The reason a refusal gives about a module's dependents follows what
+    /// each engine does to the module (DEC-2563.14, #3410 review): SQL Server
+    /// changes every kind in place with `CREATE OR ALTER`, and so drops one
+    /// only when the plan drops it.
+    #[test]
+    fn each_engine_states_how_it_changes_a_module() {
+        let mssql = crate::dialect_for(pbps_config::DialectName::Mssql);
+        for kind in [
+            ModuleKind::Function,
+            ModuleKind::Procedure,
+            ModuleKind::View,
+            ModuleKind::Trigger,
+        ] {
+            assert_eq!(
+                ModuleEdit::of(mssql.as_ref(), kind, false),
+                ModuleEdit::InPlace
+            );
+            assert_eq!(
+                ModuleEdit::of(mssql.as_ref(), kind, true),
+                ModuleEdit::Dropped
+            );
+        }
+        // Negative: PostgreSQL rebuilds every module, and SQLite has no
+        // `ALTER VIEW`, so both keep the rebuild's reason, drops included.
+        for dialect in [
+            pbps_config::DialectName::Postgres,
+            pbps_config::DialectName::Sqlite,
+        ] {
+            let dialect = crate::dialect_for(dialect);
+            for dropped in [false, true] {
+                assert_eq!(
+                    ModuleEdit::of(dialect.as_ref(), ModuleKind::View, dropped),
+                    ModuleEdit::Rebuilt
+                );
+            }
+        }
+    }
+}

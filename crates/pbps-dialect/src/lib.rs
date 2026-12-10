@@ -3737,6 +3737,19 @@ pub trait Dialect {
         false
     }
 
+    /// Whether an `AlterModule` of this kind changes the object in place, with
+    /// no drop. SQL Server's `CREATE OR ALTER` does, for every kind it has.
+    ///
+    /// The default answers `false`: a module change is a drop and a create.
+    /// That is PostgreSQL's way (ADR-0009 §3) and SQLite's for a view, which
+    /// has no `ALTER VIEW`. A refusal about the objects that depend on a
+    /// module states its reason from this answer and from whether the plan
+    /// drops the module (DEC-2563.14).
+    fn alters_modules_in_place(&self, kind: pbps_model::ModuleKind) -> bool {
+        let _ = kind;
+        false
+    }
+
     /// Whether pbps rebuilds a table on this engine: builds its replacement
     /// beside it, copies the rows across and retires the source (the approved
     /// rewrite `pbps rebuild-table` records).
