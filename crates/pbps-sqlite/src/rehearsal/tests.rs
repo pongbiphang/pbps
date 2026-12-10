@@ -13,7 +13,10 @@ use pbps_db::{Conn, DbError, Driver};
 use pbps_dialect::Statement;
 use pbps_model::{ChangeSet, CheckConstraint, IdsFile, Schema};
 
-use super::answer::{Backward, Before, KindWas, Still, Told, Written, verdict};
+use super::answer::{
+    Backward, Before, BeforeTrigger, KindWas, Still, Told, Triggered, Written, verdict,
+    verdict_of_trigger,
+};
 use super::{
     About, Compared, Detail, Renamed, Resolution, SCRATCH_LIMIT, Unresolved, compare, explain_copy,
     resolution, scratch, scratch_within,
@@ -852,11 +855,9 @@ fn a_view_trigger_whose_head_is_not_read_asks_no_write_on_a_guess() {
     // neither there nor gone.
     assert_eq!(was("update", Some("a")), Before::Served(Still::Unknown));
     // It is unknown as a trigger, whatever write it is for.
-    assert!(
-        found.found.iter().any(|item| item.what == "trigger"
-            && item.name == "g"
-            && item.detail == Detail::Unknown),
-        "{found:?}"
+    assert_eq!(
+        trigger_of(&found, "v", "g"),
+        BeforeTrigger::Was(Triggered::Unknown)
     );
 }
 
@@ -1053,7 +1054,6 @@ fn foreign_key_rows_count_only_the_ones_the_plan_added() {
             name: "c -> p".into(),
             about: vec![About::Table("c".into()), About::Table("p".into())],
             detail: Detail::Rows(n),
-            event: "",
         }])
     };
     assert!(rows(2).new_since(&rows(2), &Renamed::default()).is_empty());
@@ -2170,7 +2170,6 @@ fn an_earlier_finding_is_found_by_everything_it_is_about() {
         name: "g".to_owned(),
         about: about.to_vec(),
         detail,
-        event: "",
     };
     let table = |name: &str| About::Table(name.to_owned());
     let trigger = |name: &str| About::Trigger(name.to_owned());
@@ -2357,7 +2356,6 @@ fn unknowns_of_two_lengths_of_one_kind_both_excuse() {
             name: trigger.to_owned(),
             about,
             detail,
-            event: "",
         }
     };
     let failed = || Detail::Failed("no".to_owned());
@@ -2559,11 +2557,9 @@ fn a_view_the_plan_mends_excuses_only_the_triggers_it_had() {
     // What is unknown is known by trigger, for each of the three writes.
     let mut db = file(&broken("INSERT"));
     let found = resolution(db.connection()).expect("asked");
-    assert!(
-        found.found.iter().any(|item| item.what == "trigger"
-            && item.name == "bv_old"
-            && item.detail == Detail::Unknown),
-        "{found:?}"
+    assert_eq!(
+        trigger_of(&found, "bv", "bv_old"),
+        BeforeTrigger::Was(Triggered::Unknown)
     );
     // Negative: and no finding is made of a write to a view that does not resolve.
     assert!(
@@ -3069,15 +3065,13 @@ fn a_connection_that_may_not_write_asks_the_writes_only_and_changes_nothing() {
     );
     // No trigger is asked alone, and none is dropped without a word: each the writes
     // do not prove is unknown by its name (neither failing nor new).
-    let triggers: Vec<_> = found
-        .found
-        .iter()
-        .filter(|item| item.what == "trigger")
-        .collect();
     assert!(
-        triggers.iter().all(|item| item.detail == Detail::Unknown)
-            && triggers.iter().any(|item| item.name == "old"),
+        found.relations.trigger_failures().next().is_none(),
         "{found:?}"
+    );
+    assert_eq!(
+        trigger_of(&found, "t", "old"),
+        BeforeTrigger::Was(Triggered::Unknown)
     );
     assert_eq!(issued(), before, "no schema statement was issued");
     assert_eq!(
@@ -3281,18 +3275,17 @@ fn a_cascade_failure_blames_no_healthy_parent_trigger_and_a_broken_one_is_named(
         found.failing()
     );
     assert!(
-        found.found.iter().all(|item| !(item.what == "trigger"
-            && item.name == "pd"
-            && matches!(item.detail, Detail::Failed(_)))),
+        !matches!(
+            trigger_of(&found, "p", "pd"),
+            BeforeTrigger::Was(Triggered::Failed(_))
+        ),
         "a trigger that compiles with its siblings gone is not at fault: {found:?}"
     );
     // Its statement fails with none of its table's triggers (the child's), so it
     // cannot be judged: unknown, and not named.
-    assert!(
-        found
-            .found
-            .iter()
-            .any(|item| item.name == "pd" && item.detail == Detail::Unknown),
+    assert_eq!(
+        trigger_of(&found, "p", "pd"),
+        BeforeTrigger::Was(Triggered::Unknown),
         "{found:?}"
     );
     // Negative: its own delete trigger is broken and nothing cascades: one line, the
@@ -3683,10 +3676,9 @@ fn a_trigger_is_asked_by_the_first_write_it_fires_that_compiles_with_every_asked
         let mut db = file(PARENT);
         db.connection().execute_batch(change).expect("the plan");
         let found = resolution(db.connection()).expect("asked");
-        assert!(
-            found.found.iter().any(|item| item.what == "trigger"
-                && item.name == "fresh"
-                && item.detail == Detail::Unknown),
+        assert_eq!(
+            trigger_of(&found, "p", "fresh"),
+            BeforeTrigger::Was(Triggered::Unknown),
             "{found:?}"
         );
     }
@@ -3784,8 +3776,9 @@ fn a_trigger_a_compiled_write_fires_is_not_asked_alone_and_loses_no_sibling() {
     let mut db = file(GUARDED);
     db.connection().execute_batch(change).expect("the plan");
     let found = resolution(db.connection()).expect("asked");
-    assert!(
-        found.found.iter().all(|item| item.name != "gi"),
+    assert_eq!(
+        trigger_of(&found, "v", "gi"),
+        BeforeTrigger::Was(Triggered::Worked),
         "{found:?}"
     );
     // Negative: the same trigger with a body that does not compile is the plan's.
@@ -3810,15 +3803,17 @@ fn a_view_trigger_that_finds_the_sibling_it_needs_is_clean_beside_an_old_break()
     let mut db = file(&setup);
     db.connection().execute_batch(change).expect("the plan");
     let found = resolution(db.connection()).expect("asked");
-    assert!(
-        found.found.iter().all(|item| item.name != "gi"),
+    assert_eq!(
+        trigger_of(&found, "v", "gi"),
+        BeforeTrigger::Was(Triggered::Worked),
         "{found:?}"
     );
     // The old break is still told, as the trigger it is.
     assert!(
-        found.found.iter().any(|item| item.what == "trigger"
-            && item.name == "gb"
-            && item.detail != Detail::Unknown),
+        matches!(
+            trigger_of(&found, "v", "gb"),
+            BeforeTrigger::Was(Triggered::Failed(_))
+        ),
         "{found:?}"
     );
     // Negative: with no update trigger at all, the refusal is the body's, and the
@@ -4210,6 +4205,12 @@ fn a_trigger_on_a_shadow_table_is_rehearsed_like_any_other() {
 /// plan-r7 (3): no stored trigger vanishes. A trigger with a broken body, on an
 /// owner of every kind that can own one, for every event, on a connection that may
 /// write and on one that may not, is a finding or recorded unknown by its name.
+/// **And each is answered as it should be** (#3458): `trigger_was` answers `Worked`
+/// for any listed trigger with no recorded answer, so "it is there" would pass a
+/// broken trigger that was silently taken for working. The answers are: `Worked`
+/// for the dormant trigger (`UPDATE OF nope`) and for it only, `Failed` for one
+/// that fires and is asked alone, and `Unknown` for one that fires and cannot be
+/// asked alone (a connection that may not write). Measured on all five owners.
 #[test]
 fn no_stored_trigger_is_dropped_without_a_record() {
     // (setup, owner, a column of it, whether a rowid name exists, instead-of)
@@ -4244,7 +4245,7 @@ fn no_stored_trigger_is_dropped_without_a_record() {
             false,
         ),
     ];
-    let mut dropped = Vec::new();
+    let mut wrong = Vec::new();
     for (setup, owner, column, rowid, instead) in owners {
         let timing = if instead { "INSTEAD OF" } else { "AFTER" };
         let mut events = vec![
@@ -4269,13 +4270,29 @@ fn no_stored_trigger_is_dropped_without_a_record() {
                         .expect("read only");
                 }
                 let found = resolution(db.connection()).expect("asked");
-                if !found.found.iter().any(|item| item.name == "g") {
-                    dropped.push(format!("{owner} {event} query_only={only}"));
+                let expected = if event == "UPDATE OF nope" {
+                    "Worked"
+                } else if only {
+                    "Unknown"
+                } else {
+                    "Failed"
+                };
+                let got = match trigger_of(&found, owner, "g") {
+                    BeforeTrigger::Was(Triggered::Failed(words)) if words == NO_TABLE => "Failed",
+                    BeforeTrigger::Was(Triggered::Failed(_)) => "Failed (other words)",
+                    BeforeTrigger::Was(Triggered::Worked) => "Worked",
+                    BeforeTrigger::Was(Triggered::Unknown) => "Unknown",
+                    BeforeTrigger::NoSuchTrigger => "dropped",
+                };
+                if got != expected {
+                    wrong.push(format!(
+                        "{owner} {event} query_only={only}: {got}, not {expected}"
+                    ));
                 }
             }
         }
     }
-    assert!(dropped.is_empty(), "silently dropped: {dropped:#?}");
+    assert!(wrong.is_empty(), "answered wrongly: {wrong:#?}");
 }
 
 /// plan-r7: a relation of the listing that cannot be asked is recorded by its
@@ -4800,51 +4817,70 @@ fn letter(told: Told) -> &'static str {
     }
 }
 
-/// Where the cells of `grid` (the block after the marker in the decision record)
-/// differ from `verdict`, one line each. Nothing here repeats the `match`: the
-/// table is the record's, the rows and columns are named by the labels above.
-fn grid_disagreements(record: &str) -> Vec<String> {
-    assert_eq!(
-        record.matches("<!-- verdict-grid -->").count(),
-        1,
-        "one marker"
-    );
-    let after = record
-        .split("<!-- verdict-grid -->")
-        .nth(1)
-        .expect("a marker");
+/// Where the table after `marker` in the decision record differs from what the
+/// code computes: `computed` is each row's label and its cells, one per column of
+/// `columns`. Nothing here repeats a `match`: the table is the record's, the rows
+/// and columns are named by exhaustive matches in the callers.
+fn grid_differs(
+    record: &str,
+    marker: &str,
+    columns: &[&str],
+    computed: &[(&str, Vec<&str>)],
+) -> Vec<String> {
+    assert_eq!(record.matches(marker).count(), 1, "one marker");
+    let after = record.split(marker).nth(1).expect("a marker");
     let block = after.split("```text\n").nth(1).expect("a block");
     let block = block.split("```").next().expect("its end");
     let mut lines = block.lines().filter(|line| !line.trim().is_empty());
     let header: Vec<&str> = lines.next().expect("a header").split_whitespace().collect();
     let mut found = Vec::new();
-    let after = all_written();
-    let columns: Vec<&str> = after.iter().map(written_label).collect();
-    if header[1..] != columns[..] {
+    if header[1..] != *columns {
         found.push(format!("columns {:?} are not {columns:?}", &header[1..]));
     }
-    let before = all_before();
     let rows: Vec<Vec<&str>> = lines
         .map(|line| line.split_whitespace().collect())
         .collect();
-    let labels: Vec<&str> = before.iter().map(row_label).collect();
+    let labels: Vec<&str> = computed.iter().map(|(label, _)| *label).collect();
     let read: Vec<&str> = rows.iter().map(|row| row[0]).collect();
     if read != labels {
         found.push(format!("rows {read:?} are not {labels:?}"));
         return found;
     }
-    for (was, row) in before.iter().zip(&rows) {
-        for (now, cell) in after.iter().zip(&row[1..]) {
-            let told = letter(verdict(was, now));
-            if told != *cell {
-                let (r, c) = (row_label(was), written_label(now));
+    for ((label, cells), row) in computed.iter().zip(&rows) {
+        // A row's width first: `zip` stops at the shorter side, so a row that is
+        // cut short, or has a cell too many, would be read as the cells it has
+        // and pass (#3458).
+        if row.len() != columns.len() + 1 {
+            found.push(format!(
+                "{label}: the record has {} cells, not {}",
+                row.len() - 1,
+                columns.len()
+            ));
+            continue;
+        }
+        for ((column, told), cell) in columns.iter().zip(cells).zip(&row[1..]) {
+            if told != cell {
                 found.push(format!(
-                    "{r} x {c}: the record says {cell}, the code {told}"
+                    "{label} x {column}: the record says {cell}, the code {told}"
                 ));
             }
         }
     }
     found
+}
+
+/// Where the table of DEC-3379.1 differs from `verdict`, one line each.
+fn grid_disagreements(record: &str) -> Vec<String> {
+    let after = all_written();
+    let columns: Vec<&str> = after.iter().map(written_label).collect();
+    let computed: Vec<(&str, Vec<&str>)> = all_before()
+        .iter()
+        .map(|was| {
+            let cells = after.iter().map(|now| letter(verdict(was, now)));
+            (row_label(was), cells.collect())
+        })
+        .collect();
+    grid_differs(record, "<!-- verdict-grid -->", &columns, &computed)
 }
 
 #[test]
@@ -4879,6 +4915,24 @@ fn a_table_that_differs_from_the_verdict_is_found() {
             .is_empty()
     );
     assert!(!grid_disagreements(&edit("before/after", "Failed", "Broken")).is_empty());
+    // A row cut short, and one with a cell too many, are each found: the cells
+    // that remain are all right, so only the row's width says so.
+    let short = grid_disagreements(&edit(
+        "Was(Failed)",
+        "O      S        S             S                   S                 S",
+        "O",
+    ));
+    assert_eq!(short.len(), 1, "{short:?}");
+    assert!(
+        short[0].starts_with("Was(Failed): the record has 1 cells"),
+        "{short:?}"
+    );
+    let long = grid_disagreements(&edit("Was(Failed)", "O", "O S"));
+    assert_eq!(long.len(), 1, "{long:?}");
+    assert!(
+        long[0].starts_with("Was(Failed): the record has 7 cells"),
+        "{long:?}"
+    );
 }
 
 /// The answer a database gives for one write, as it was before a plan.
@@ -6028,4 +6082,569 @@ fn a_plan_that_changes_no_view_trigger_looks_up_no_write() {
     assert_eq!(said.len(), 1, "{said:?}");
     assert!(said[0].starts_with("a delete from `v17`"), "{said:?}");
     assert_eq!((answered() - a, compared() - l, built() - b), (6, 50, 1));
+}
+
+// ---- #3379, step 2: one answer for a trigger (DEC-3379.2) ----
+
+/// Every answer a trigger can make, in the order of the table's columns.
+fn all_triggered() -> [Triggered; 3] {
+    [
+        Triggered::Failed("the engine's words".to_owned()),
+        Triggered::Worked,
+        Triggered::Unknown,
+    ]
+}
+
+fn triggered_label(triggered: &Triggered) -> &'static str {
+    match triggered {
+        Triggered::Worked => "Worked",
+        Triggered::Failed(_) => "Failed",
+        Triggered::Unknown => "Unknown",
+    }
+}
+
+/// The rows of the table, each named by an exhaustive match, so that a new
+/// variant of `BeforeTrigger` does not compile until it is.
+fn trigger_row_label(before: &BeforeTrigger) -> &'static str {
+    match before {
+        BeforeTrigger::Was(Triggered::Worked) => "Was(Worked)",
+        BeforeTrigger::Was(Triggered::Failed(_)) => "Was(Failed)",
+        BeforeTrigger::Was(Triggered::Unknown) => "Was(Unknown)",
+        BeforeTrigger::NoSuchTrigger => "NoSuchTrigger",
+    }
+}
+
+fn all_before_trigger() -> Vec<BeforeTrigger> {
+    let was = [
+        Triggered::Worked,
+        Triggered::Failed("the engine's words".to_owned()),
+        Triggered::Unknown,
+    ]
+    .map(BeforeTrigger::Was);
+    was.into_iter()
+        .chain([BeforeTrigger::NoSuchTrigger])
+        .collect()
+}
+
+const TRIGGER_GRID: &str = "<!-- trigger-grid -->";
+
+/// Where the table of DEC-3379.2 differs from `verdict_of_trigger`, one line each.
+fn trigger_grid_disagreements(record: &str) -> Vec<String> {
+    let after = all_triggered();
+    let columns: Vec<&str> = after.iter().map(triggered_label).collect();
+    let computed: Vec<(&str, Vec<&str>)> = all_before_trigger()
+        .iter()
+        .map(|was| {
+            let cells = after.iter().map(|now| letter(verdict_of_trigger(was, now)));
+            (trigger_row_label(was), cells.collect())
+        })
+        .collect();
+    grid_differs(record, TRIGGER_GRID, &columns, &computed)
+}
+
+#[test]
+fn the_trigger_verdict_is_the_table_of_the_decision_record() {
+    let wrong = trigger_grid_disagreements(&record());
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn a_trigger_table_that_differs_from_the_verdict_is_found() {
+    // Negative: one cell changed, a row renamed and a column renamed are each
+    // found, so the product test cannot pass on a table that has drifted. The
+    // edit is made in the trigger's block, after its marker: the table of
+    // DEC-3379.1 has rows of the same names.
+    let record = record();
+    let edit = |start: &str, from: &str, to: &str| {
+        let (head, tail) = record.split_once(TRIGGER_GRID).expect("a marker");
+        let line = tail
+            .lines()
+            .find(|line| line.starts_with(start))
+            .expect(start);
+        format!(
+            "{head}{TRIGGER_GRID}{}",
+            tail.replacen(line, &line.replacen(from, to, 1), 1)
+        )
+    };
+    let cell = trigger_grid_disagreements(&edit("Was(Failed)", "O", "P"));
+    assert_eq!(cell.len(), 1, "{cell:?}");
+    assert!(cell[0].contains("Was(Failed) x Failed"), "{cell:?}");
+    // The one cell that is a note, made a silence, is found.
+    assert_eq!(
+        trigger_grid_disagreements(&edit("Was(Unknown)", "N", "S")).len(),
+        1
+    );
+    assert!(
+        !trigger_grid_disagreements(&edit("NoSuchTrigger", "NoSuchTrigger", "NoSuchTriggerX"))
+            .is_empty()
+    );
+    assert!(!trigger_grid_disagreements(&edit("before/after", "Failed", "Broken")).is_empty());
+    // A row cut short, and one with a cell too many, are each found.
+    let short = trigger_grid_disagreements(&edit("Was(Unknown)", "N      S      S", "N"));
+    assert_eq!(short.len(), 1, "{short:?}");
+    assert!(
+        short[0].starts_with("Was(Unknown): the record has 1 cells"),
+        "{short:?}"
+    );
+    let long = trigger_grid_disagreements(&edit("Was(Unknown)", "N", "N S"));
+    assert_eq!(long.len(), 1, "{long:?}");
+    assert!(
+        long[0].starts_with("Was(Unknown): the record has 4 cells"),
+        "{long:?}"
+    );
+}
+
+/// What a trigger answered when a database was asked (no renames), on a
+/// connection that may write or one that may not.
+fn trigger_state(
+    setup: &str,
+    unread: &[&str],
+    read_only: bool,
+    owner: &str,
+    name: &str,
+) -> BeforeTrigger {
+    let mut db = file(setup);
+    unread_heads(&mut db, unread);
+    if read_only {
+        db.connection()
+            .execute_batch("PRAGMA query_only = ON")
+            .expect("read only");
+    }
+    let found = resolution(db.connection()).expect("asked");
+    let none = Backward::of(&Renamed::default());
+    found.relations.trigger(&none, owner, name)
+}
+
+const NO_TABLE: &str = "no such table: main.gone";
+
+/// What a trigger answered in a resolution already made (no renames).
+fn trigger_of(found: &Resolution, owner: &str, name: &str) -> BeforeTrigger {
+    found
+        .relations
+        .trigger(&Backward::of(&Renamed::default()), owner, name)
+}
+
+#[test]
+fn a_trigger_that_worked_or_was_not_asked_is_answered_worked_and_one_that_fails_alone_failed() {
+    // g1 breaks the update of `a`, so the owner has a failing write: g2 compiles
+    // alone (that write fails for g1's reason), `ok` is proven by the insert, and
+    // `idle` is dormant (it lists a name the table has not, so no write fires it).
+    let setup = "CREATE TABLE t(a); \
+        CREATE TRIGGER g1 AFTER UPDATE OF a ON t BEGIN INSERT INTO gone VALUES (1); END; \
+        CREATE TRIGGER g2 AFTER UPDATE OF a ON t BEGIN SELECT 1; END; \
+        CREATE TRIGGER ok AFTER INSERT ON t BEGIN SELECT 1; END; \
+        CREATE TRIGGER idle AFTER UPDATE OF zz ON t BEGIN INSERT INTO gone VALUES (1); END";
+    let state = |name: &str| trigger_state(setup, &[], false, "t", name);
+    let BeforeTrigger::Was(Triggered::Failed(words)) = state("g1") else {
+        panic!("g1 fails alone, in the engine's words");
+    };
+    assert!(words.contains(NO_TABLE), "{words}");
+    for worked in ["g2", "ok", "idle"] {
+        assert_eq!(
+            state(worked),
+            BeforeTrigger::Was(Triggered::Worked),
+            "{worked}"
+        );
+    }
+    // The name is folded, and the owner too.
+    assert_eq!(
+        trigger_state(setup, &[], false, "T", "OK"),
+        BeforeTrigger::Was(Triggered::Worked)
+    );
+    // Negative: a name no trigger has is no such trigger, not a trigger that worked;
+    // and a healthy owner's trigger worked without being asked alone.
+    assert_eq!(state("nope"), BeforeTrigger::NoSuchTrigger);
+    assert_eq!(
+        trigger_state(
+            "CREATE TABLE t(a); CREATE TRIGGER g AFTER INSERT ON t BEGIN SELECT 1; END",
+            &[],
+            false,
+            "t",
+            "g"
+        ),
+        BeforeTrigger::Was(Triggered::Worked)
+    );
+    assert_eq!(
+        trigger_state(setup, &[], false, "other", "g1"),
+        BeforeTrigger::NoSuchTrigger,
+        "a trigger is the relation's and its name"
+    );
+}
+
+#[test]
+fn a_trigger_that_could_not_be_asked_is_answered_unknown_whatever_the_reason() {
+    let broken = "CREATE TABLE t(a); \
+        CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO gone VALUES (1); END";
+    let unknown = BeforeTrigger::Was(Triggered::Unknown);
+    // Its head is not read.
+    assert_eq!(trigger_state(broken, &["g"], false, "t", "g"), unknown);
+    // Its relation is not read: a view that does not resolve.
+    let view = "CREATE TABLE s(a); CREATE VIEW v AS SELECT a FROM s; \
+        CREATE TRIGGER g INSTEAD OF INSERT ON v BEGIN SELECT 1; END; DROP TABLE s";
+    assert_eq!(trigger_state(view, &[], false, "v", "g"), unknown);
+    // The connection may not write, so it cannot be asked alone.
+    assert_eq!(trigger_state(broken, &[], true, "t", "g"), unknown);
+    // The writes fail with every trigger silent, so it cannot be judged.
+    let cascade = "PRAGMA foreign_keys = ON; CREATE TABLE p(id integer PRIMARY KEY); \
+        CREATE TABLE h(n); CREATE TABLE c(p REFERENCES p(id) ON DELETE CASCADE); \
+        CREATE TRIGGER cd AFTER DELETE ON c BEGIN INSERT INTO gone VALUES (1); END; \
+        CREATE TRIGGER pd AFTER DELETE ON p BEGIN INSERT INTO h VALUES (1); END";
+    assert_eq!(trigger_state(cascade, &[], false, "p", "pd"), unknown);
+    // Negative: the same triggers, where they can be asked, answer what they did.
+    assert!(matches!(
+        trigger_state(broken, &[], false, "t", "g"),
+        BeforeTrigger::Was(Triggered::Failed(_))
+    ));
+    assert_eq!(
+        trigger_state(
+            "CREATE TABLE t(a); CREATE TRIGGER g AFTER INSERT ON t BEGIN SELECT 1; END",
+            &[],
+            true,
+            "t",
+            "g"
+        ),
+        BeforeTrigger::Was(Triggered::Worked),
+        "a healthy owner's trigger needs no asking alone, even where it cannot be"
+    );
+}
+
+/// No database the engine loads has a trigger that no relation of the listing
+/// owns (a row of the schema whose table is gone is refused as malformed), so the
+/// record of one is tried on its own: it is found by its owner and name, folded.
+#[test]
+fn a_trigger_no_relation_owns_is_answered_unknown_and_is_found_by_its_owner_and_name() {
+    let mut book = super::answer::Book::default();
+    book.stray("Ghost", "G");
+    let none = Backward::of(&Renamed::default());
+    assert_eq!(
+        book.trigger(&none, "ghost", "g"),
+        BeforeTrigger::Was(Triggered::Unknown)
+    );
+    // Negative: another owner, or another name, is no such trigger.
+    assert_eq!(book.trigger(&none, "t", "g"), BeforeTrigger::NoSuchTrigger);
+    assert_eq!(
+        book.trigger(&none, "ghost", "h"),
+        BeforeTrigger::NoSuchTrigger
+    );
+}
+
+const BROKEN_ON_T: &str = "CREATE TABLE t(a, b); \
+    CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO gone VALUES (1); END";
+
+/// A trigger is looked up where it was: under the names the plan gave its table,
+/// by its folded name, and a trigger is its relation's and its name's.
+#[test]
+fn a_trigger_is_looked_up_under_the_names_the_plan_gave() {
+    let rename = "PRAGMA legacy_alter_table = ON; ALTER TABLE t RENAME TO u";
+    let renamed = Renamed {
+        tables: vec![("t".to_owned(), "u".to_owned())],
+        columns: Vec::new(),
+    };
+    // The table is renamed and the trigger goes with it: it was broken before.
+    let (new, notes) = asked_renamed(BROKEN_ON_T, rename, &renamed);
+    assert!(
+        (new.is_empty(), notes.is_empty()) == (true, true),
+        "{new:?} {notes:?}"
+    );
+    // Negative: the rename not given to the comparison, `u` is a table the plan
+    // makes and its trigger is the plan's.
+    let (new, _) = asked_renamed(BROKEN_ON_T, rename, &Renamed::default());
+    names_one(&new, "g", "u", NO_TABLE);
+    // The trigger moved to another table is a new trigger on it, and the plan's.
+    let moved = format!("{BROKEN_ON_T}; CREATE TABLE w(x)");
+    let (new, _) = asked_renamed(
+        &moved,
+        "DROP TRIGGER g; CREATE TRIGGER g AFTER INSERT ON w BEGIN INSERT INTO gone VALUES (1); END",
+        &Renamed::default(),
+    );
+    names_one(&new, "g", "w", NO_TABLE);
+    // A name a rename left is a new thing: `t` renamed `u`, another `t` made, and
+    // the trigger put on it.
+    let (new, _) = asked_renamed(
+        BROKEN_ON_T,
+        "PRAGMA legacy_alter_table = ON; ALTER TABLE t RENAME TO u; CREATE TABLE t(a, b); \
+         DROP TRIGGER g; \
+         CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO gone VALUES (1); END",
+        &renamed,
+    );
+    names_one(&new, "g", "t", NO_TABLE);
+    // Negative: a table dropped and made again with the same trigger, broken as
+    // it was, is the same trigger by its relation and its name: old.
+    let (new, notes) = asked_renamed(
+        BROKEN_ON_T,
+        "DROP TABLE t; CREATE TABLE t(a, b); \
+         CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO gone VALUES (1); END",
+        &Renamed::default(),
+    );
+    assert!(
+        (new.is_empty(), notes.is_empty()) == (true, true),
+        "{new:?} {notes:?}"
+    );
+}
+
+/// A trigger that fails alone is told where its finding stood in the list of what
+/// does not resolve: after the views and defaults, before the update lists and the
+/// writes. The order is what a user reads, and no test pinned it.
+#[test]
+fn a_trigger_line_keeps_its_place_among_the_findings() {
+    let setup = "CREATE TABLE t(a, b); CREATE TABLE s(x); CREATE VIEW vw AS SELECT x FROM s";
+    let plan = "DROP TABLE s; \
+        CREATE TRIGGER n AFTER INSERT ON t BEGIN INSERT INTO gone VALUES (1); END; \
+        CREATE TRIGGER lst AFTER UPDATE OF nope ON t BEGIN SELECT 1; END";
+    let (before, after) = before_and_after(setup, &[], plan, false);
+    let new = after.new_since(&before, &Renamed::default());
+    let at = |lines: &[String], needle: &str| {
+        lines
+            .iter()
+            .position(|line| line.contains(needle))
+            .unwrap_or_else(|| panic!("{needle}: {lines:?}"))
+    };
+    assert_eq!(new.len(), 3, "{new:?}");
+    assert!(
+        at(&new, "`vw`") < at(&new, "`n`") && at(&new, "`n`") < at(&new, "`lst`"),
+        "{new:?}"
+    );
+    // The same order in the lines of what was already broken.
+    let (_, still) = before_and_after(setup, &[], plan, false);
+    let lines = still.failing();
+    assert!(
+        at(&lines, "`vw`") < at(&lines, "`n`") && at(&lines, "`n`") < at(&lines, "`lst`"),
+        "{lines:?}"
+    );
+    // Negative: a plan that breaks only a trigger says only it.
+    let (before, after) = before_and_after(
+        "CREATE TABLE t(a, b)",
+        &[],
+        "CREATE TRIGGER n AFTER INSERT ON t BEGIN INSERT INTO gone VALUES (1); END",
+        false,
+    );
+    names_one(
+        &after.new_since(&before, &Renamed::default()),
+        "n",
+        "t",
+        NO_TABLE,
+    );
+}
+
+/// A stated limit of #3427 (an unread head), told as it is: a trigger whose head
+/// was not read before the plan and that fails after it is a note (it could not be
+/// asked), and the write of the column the plan adds, which it fires and which
+/// fails in the same words, is a refusal (the kind worked). One break, twice. With
+/// the head read the trigger worked, its line is the refusal, and the write's is
+/// not told.
+#[test]
+fn an_unread_head_beside_a_woken_trigger_tells_one_break_twice_and_a_read_one_once() {
+    let setup = format!("CREATE TABLE t(a); CREATE TRIGGER g AFTER UPDATE OF c ON t {BROKEN_BODY}");
+    let plan = format!(
+        "ALTER TABLE t ADD COLUMN c; DROP TRIGGER g; \
+         CREATE TRIGGER g AFTER UPDATE OF c ON t {BROKEN_BODY}"
+    );
+    let none = Renamed::default();
+    let (new, notes) = told(&setup, &["g"], &plan, &none, false);
+    assert_eq!(new.len(), 1, "{new:?}");
+    assert!(
+        new[0].starts_with("an update of `t` (setting `c`)"),
+        "{new:?}"
+    );
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(
+        notes[0].starts_with("trigger `g` on `t` does not resolve"),
+        "{notes:?}"
+    );
+    // Where a trigger cannot be asked alone only the write is told.
+    let (new, notes) = told(&setup, &["g"], &plan, &none, true);
+    assert_eq!(new.len(), 1, "{new:?}");
+    assert!(
+        new[0].starts_with("an update of `t` (setting `c`)"),
+        "{new:?}"
+    );
+    assert!(notes.is_empty(), "{notes:?}");
+    // Negative: with the head read, the trigger's line is the refusal, once.
+    let (new, notes) = told(&setup, &[], &plan, &none, false);
+    names_one(&new, "g", "t", NO_TABLE);
+    assert!(notes.is_empty(), "{notes:?}");
+}
+
+/// Acceptance 6 of the issue, for triggers: a plan that breaks nothing looks no
+/// trigger up, however many triggers and renames it has, and one that breaks one
+/// looks that trigger up once.
+#[test]
+fn a_healthy_plan_looks_no_trigger_up_however_many_renames_it_has() {
+    let mut setup = String::new();
+    for i in 0..500 {
+        let columns: Vec<String> = (0..30).map(|j| format!("c{j}")).collect();
+        setup.push_str(&format!(
+            "CREATE TABLE t{i}({}); CREATE TRIGGER h{i} AFTER INSERT ON t{i} BEGIN SELECT 1; END; ",
+            columns.join(", ")
+        ));
+    }
+    let mut db = file(&setup);
+    let c = db.connection();
+    let before = resolution(c).expect("before");
+    let mut renamed = Renamed::default();
+    for i in 0..1000 {
+        renamed
+            .columns
+            .push(("zz".into(), format!("z{i}"), format!("y{i}")));
+    }
+    let looked = || super::answer::TRIGGERS_ANSWERED.with(std::cell::Cell::get);
+    let built = || super::answer::BACKWARD_BUILT.with(std::cell::Cell::get);
+    let (l, b) = (looked(), built());
+    let healthy = resolution(c).expect("same").new_since(&before, &renamed);
+    assert!(healthy.is_empty(), "{healthy:?}");
+    assert_eq!((looked() - l, built() - b), (0, 0));
+    // Negative: one trigger breaks, and it is looked up once, by one index.
+    c.execute_batch(&format!(
+        "CREATE TRIGGER g AFTER UPDATE ON t0 {BROKEN_BODY}"
+    ))
+    .expect("plan");
+    let after = resolution(c).expect("after");
+    let (l, b) = (looked(), built());
+    assert_eq!(after.new_since(&before, &renamed).len(), 1);
+    assert_eq!((looked() - l, built() - b), (1, 1));
+}
+
+/// #3458, measured on `origin/master`: SQLite keeps the spelling of a trigger's
+/// `ON` clause in `tbl_name` (`MYTABLE`), and every line master told of a trigger
+/// that fails alone (the refusal, the line of what already fails, and the note)
+/// named the relation as the catalog spells it (`MyTable`), as the lines of the
+/// relation's writes do. The one line that names the trigger's own spelling is
+/// the update-list finding, which is not told here.
+#[test]
+fn a_trigger_line_names_its_relation_as_the_catalog_spells_it() {
+    let none = Renamed::default();
+    let table = "CREATE TABLE MyTable(a)";
+    let on = format!("CREATE TRIGGER g AFTER INSERT ON MYTABLE {BROKEN_BODY}");
+    // The refusal and the line of what fails after the plan.
+    let (before, after) = before_and_after(table, &[], &on, false);
+    let new = after.new_since(&before, &none);
+    names_one(&new, "g", "MyTable", NO_TABLE);
+    assert!(!new[0].contains("MYTABLE"), "{new:?}");
+    let failing = after.failing();
+    assert_eq!(failing.len(), 1, "{failing:?}");
+    assert!(
+        failing[0].starts_with("trigger `g` on `MyTable` does not resolve"),
+        "{failing:?}"
+    );
+    // The note: a trigger that could not be asked before the plan (its head is
+    // not read) and fails after it.
+    let setup = format!("{table}; {on}");
+    let again = format!("DROP TRIGGER g; {on}");
+    let (before, after) = before_and_after(&setup, &["g"], &again, false);
+    let notes = after.not_compared(&before, &none);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(
+        notes[0].starts_with("trigger `g` on `MyTable` does not resolve"),
+        "{notes:?}"
+    );
+    // A view's trigger the same way, named as the view is.
+    let view = "CREATE TABLE t(a); CREATE VIEW MyV AS SELECT a FROM t";
+    let plan = format!("CREATE TRIGGER g INSTEAD OF INSERT ON MYV {BROKEN_BODY}");
+    let (before, after) = before_and_after(view, &[], &plan, false);
+    names_one(&after.new_since(&before, &none), "g", "MyV", NO_TABLE);
+    // Negative: the trigger's line stands for its write's under the case
+    // difference, so the write is not told as well; where the trigger cannot be
+    // asked alone (the connection may not write) there is no trigger line, and
+    // the write is told, by the relation's name too.
+    let (before, after) = before_and_after(table, &[], &on, true);
+    let new = after.new_since(&before, &none);
+    assert_eq!(new.len(), 1, "{new:?}");
+    assert!(
+        new[0].starts_with("an insert into `MyTable` does not compile after the plan"),
+        "{new:?}"
+    );
+    assert!(!new[0].contains("MYTABLE"), "{new:?}");
+    // Negative: a trigger that works says nothing, whatever its spelling.
+    let fine = "CREATE TRIGGER g AFTER INSERT ON MYTABLE BEGIN SELECT 1; END";
+    let (before, after) = before_and_after(table, &[], fine, false);
+    assert!(after.new_since(&before, &none).is_empty());
+}
+
+/// #3458: a table's triggers cost the rehearsal their names and nothing else. No
+/// [`Trigger`](super::answer::Trigger) (the head cloned, folded and sorted) is
+/// built for one, in either snapshot of a plan, and a table holds none, so none
+/// can be read as having an unread head. A view's are built, once each, because
+/// they say which writes a plan stopped serving. The names are still kept: a
+/// trigger of a table is answered by its name, and one that is not there is not.
+#[test]
+fn a_table_trigger_is_kept_by_its_name_and_builds_no_head() {
+    let built = || super::answer::TRIGGERS_BUILT.with(std::cell::Cell::get);
+    let list: Vec<String> = (0..60).map(|i| format!("c{i}")).collect();
+    let columns = list.join(", ");
+    let mut setup = format!("CREATE TABLE t({columns}); ");
+    for i in 0..5 {
+        setup.push_str(&format!(
+            "CREATE TRIGGER h{i} AFTER UPDATE OF {columns} ON t BEGIN SELECT 1; END; "
+        ));
+    }
+    let mut db = file(&setup);
+    let before = built();
+    let found = resolution(db.connection()).expect("asked");
+    assert_eq!(built() - before, 0, "a table's triggers built a head");
+    assert!(found.relations.triggers_of("t").is_empty());
+    let was = |name: &str| trigger_of(&found, "t", name);
+    assert_eq!(was("h3"), BeforeTrigger::Was(Triggered::Worked));
+    assert_eq!(was("H4"), BeforeTrigger::Was(Triggered::Worked));
+    // Negative: a name the table does not have is not one of its triggers.
+    assert_eq!(was("h5"), BeforeTrigger::NoSuchTrigger);
+    // Negative: a view's triggers are built once each, in the one snapshot.
+    let mut db = file(
+        "CREATE TABLE t(a, b); CREATE VIEW v AS SELECT a, b FROM t; \
+         CREATE TRIGGER i INSTEAD OF INSERT ON v BEGIN SELECT 1; END; \
+         CREATE TRIGGER u INSTEAD OF UPDATE OF a ON v BEGIN SELECT 1; END",
+    );
+    let before = built();
+    let found = resolution(db.connection()).expect("asked");
+    assert_eq!(built() - before, 2);
+    assert_eq!(found.relations.triggers_of("v").len(), 2);
+}
+
+/// #3422: a view's triggers are the same by their folded name and their folded
+/// head, so a plan that makes a trigger again in another case, or respells its
+/// list, looks up no write of the view.
+#[test]
+fn a_view_trigger_made_again_in_another_case_or_respelled_is_no_change() {
+    let setup = "CREATE TABLE t(a, b); CREATE VIEW v AS SELECT * FROM t; \
+        CREATE TRIGGER Open_Upd INSTEAD OF UPDATE OF a, b ON v BEGIN UPDATE t SET a = new.a; END";
+    let answered = || super::answer::ANSWERED.with(std::cell::Cell::get);
+    let said = |plan: &str| {
+        let mut db = file(setup);
+        let c = db.connection();
+        let before = resolution(c).expect("before");
+        c.execute_batch(plan).expect("plan");
+        let after = resolution(c).expect("after");
+        let start = answered();
+        let said = after.unserved(&before, &Renamed::default());
+        (said, answered() - start)
+    };
+    for (what, plan) in [
+        (
+            "another case of the name",
+            "DROP TRIGGER Open_Upd; CREATE TRIGGER open_upd INSTEAD OF UPDATE OF a, b ON v \
+             BEGIN UPDATE t SET a = new.a; END",
+        ),
+        (
+            "another spelling of the list",
+            "DROP TRIGGER Open_Upd; CREATE TRIGGER Open_Upd INSTEAD OF UPDATE OF B, \"A\", a ON v \
+             BEGIN UPDATE t SET a = new.a; END",
+        ),
+    ] {
+        let (lines, looked) = said(plan);
+        assert!(
+            lines.is_empty() && looked == 0,
+            "{what}: {lines:?} {looked}"
+        );
+    }
+    // Negative: a list that loses a name is a change, and the update of the name
+    // it lost is told.
+    let (lines, looked) = said(
+        "DROP TRIGGER Open_Upd; CREATE TRIGGER Open_Upd INSTEAD OF UPDATE OF a ON v \
+         BEGIN UPDATE t SET a = new.a; END",
+    );
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].starts_with("an update of `v` (setting `b`)"),
+        "{lines:?}"
+    );
+    assert!(looked > 0);
 }
