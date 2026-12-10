@@ -446,6 +446,17 @@ impl StateSnapshot {
         }
     }
 
+    /// What a recorder asks before it writes a row: that this build could read
+    /// the row back.
+    ///
+    /// The number is asked here as well as on reading (DEC-3406.1). Every later
+    /// command refuses a row at another number, so a recorder that accepted one
+    /// would leave a newest entry that nothing reads.
+    pub fn check_recordable(&self) -> Result<(), String> {
+        self.check_version()?;
+        self.validate_data_work().map_err(|e| e.to_string())
+    }
+
     /// Whether the database still equals this snapshot. Anything else is drift.
     ///
     /// Compared as the record names it: an object of a kind held by name only that the
@@ -721,6 +732,39 @@ mod tests {
         }
         snap.version = CURRENT_VERSION + 1;
         assert!(snap.check_version().unwrap_err().contains("newer pbps"));
+    }
+
+    /// The write side of the same rule: a recorder is told no for a row no
+    /// command would read back, of every kind, and for the number first.
+    #[test]
+    fn a_snapshot_at_another_number_is_not_recordable() {
+        for kind in StateKind::ALL {
+            let mut snap = StateSnapshot::new(
+                kind,
+                "postgres",
+                Schema::default(),
+                IdsFile::default(),
+                "leon",
+            );
+            // Negative, asked first while the snapshot holds the number `new`
+            // stamped: at this build's number only the kind's own rule can
+            // refuse it, and only a data-work entry without its record has one.
+            match (kind, snap.check_recordable()) {
+                (StateKind::DataWork, Err(why)) => {
+                    assert_eq!(why, "data-work entry has no work record")
+                }
+                (StateKind::DataWork, Ok(())) => panic!("a data-work entry needs its record"),
+                (_, answer) => assert_eq!(answer, Ok(()), "{kind:?}"),
+            }
+            for other in [CURRENT_VERSION - 1, CURRENT_VERSION + 1] {
+                snap.version = other;
+                let why = snap.check_recordable().expect_err("another number");
+                assert!(
+                    why.starts_with(&format!("this is a version {other} state")),
+                    "{kind:?}: {why}"
+                );
+            }
+        }
     }
 
     fn schema_with(ty: &str) -> Schema {

@@ -97,11 +97,8 @@ pub(crate) fn record_within(
 
 fn append(c: &Connection, snapshot: &StateSnapshot, wait: Duration) -> Result<i64, LedgerError> {
     snapshot
-        .validate_data_work()
-        .map_err(|e| LedgerError::BadEntry {
-            id: 0,
-            message: e.to_string(),
-        })?;
+        .check_recordable()
+        .map_err(|message| LedgerError::BadEntry { id: 0, message })?;
     ensure_tables_within(c, wait)?;
     let snapshot = &*bounded_operator(snapshot);
     let state_json = serde_json::to_string(snapshot).map_err(|e| LedgerError::BadEntry {

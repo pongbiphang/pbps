@@ -2821,6 +2821,14 @@ This entry records that rule and its first part, the state reader. The other par
   `status`, `verify`, `revert`, `state list`, `show`, `diff` and `export` name such a
   row unreadable by its number, and none reads it as "no ledger" or "no state". `state
   list` still carries the row with its own columns (DECISIONS 218).
+- **The recorder.** `StateSnapshot::check_recordable` asks the same number before a
+  row is written, with the data-work rule, and both recorders call it
+  (`ledger::flow::record` and the SQLite `record`). The `version < 34` clause that
+  left `validate_data_work` had been the only number a recorder asked, and only of a
+  data-work entry; without a check a snapshot held at another number would be
+  recorded and then refused by every reader. No command builds such a snapshot:
+  `stamp` writes the number and a read admits only it. The check makes the row
+  unwritable instead of relying on that.
 - **The build check.** `Format::check` still answers only at the current number and
   passes any other. That branch stays correct: the number check now refuses every
   other number first, so for the state the branch is never what decides, and for the
