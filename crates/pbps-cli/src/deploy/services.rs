@@ -20,7 +20,7 @@ pub(super) use apply::{apply_async, apply_identified};
 pub(crate) struct Progress {
     pub accepted: std::cell::Cell<bool>,
     pub started: std::cell::Cell<bool>,
-    pub findings: std::cell::RefCell<Vec<Finding>>,
+    pub findings: super::managed::CatalogFindings,
 }
 
 // Public commands keep their exact text; an owned run retains it as ordinary

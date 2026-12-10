@@ -38,7 +38,7 @@ pub(crate) async fn bootstrap(
         declarations(input),
         crate::dialect(&project)?,
         "pbps-test",
-        super::CatalogWarnings::for_progress(Some(progress)),
+        super::CatalogWarnings::for_progress(Some(progress), &super::CatalogSaid::default()),
     )
     .await;
     // Before the cleanup finding below; the caller drains again after a drop.

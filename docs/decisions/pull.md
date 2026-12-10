@@ -2186,9 +2186,11 @@ held table brought every index with it.
   is the one the catalog has.
 - **Said once, as what it is.** A command reads the catalog more than once (an
   apply reads for its baseline, after its statements and to settle; a staged one
-  at each checkpoint). One finding of one id and message is said once: one line
-  on a terminal and one finding in `--json`. An exclusion constraint is named as
-  an exclusion constraint, not as an index.
+  at each checkpoint). A left-out part's finding of one id and message is said
+  once per command, which keeps the state of what it said: one line on a terminal
+  and one finding in `--json`. Every other catalog warning is stated by each
+  read, as before (the deployment contract, `deployment_services1165_command_contracts_on_pg18`).
+  An exclusion constraint is named as an exclusion constraint, not as an index.
 - **Replica identity.** `pull` leaves the whole table out when its identity
   names a left-out index. On a table already managed, setting such an identity
   by hand is drift, and the next plan proposes the declared one (measured).
@@ -2212,7 +2214,7 @@ held table brought every index with it.
   (its columns, looked up at the change),
   `a_left_out_part_is_named_in_both_views_and_is_not_drift`,
   `every_replay_of_a_plan_frees_and_carries_a_partition_clone_alike`,
-  `a_catalog_warning_read_twice_in_one_command_is_said_once`,
+  `a_left_out_part_read_twice_in_one_command_is_said_once_and_no_other_warning_is`,
   `a_retype_rebuilds_an_index_unless_it_keeps_the_bytes_and_the_operator_class` and
   `the_occupant_read_binds_one_parameter_per_list_however_long` (unit), the
   live `relation_name_occupants_name_each_kind_and_its_owner`,

@@ -178,6 +178,16 @@ pub(crate) fn leave_out_unmanaged_classes_held_by(pulled: &mut Pulled, ids: &pbp
     leave_out_unmanaged_classes(pulled, &ids.extensions.values().cloned().collect());
 }
 
+/// What a left-out part's line says after the part's name, which is how a
+/// command knows to say each such line once, whatever the id it travels under.
+const LEFT_OUT_PART: &str = "was left out: it uses an operator class or operator";
+
+/// Whether `message` is the line of a part a read left out for an unmanaged
+/// package ([`leave_out_unmanaged_classes_held_by`]).
+pub(crate) fn is_left_out_part_warning(message: &str) -> bool {
+    message.contains(LEFT_OUT_PART)
+}
+
 /// The steps that manage `packages` for a part a read leaves out: `pull` opts
 /// them in and `baseline` records the part. Without the second, the next read
 /// still cuts the part by the recorded identities, which do not name them, and
@@ -236,9 +246,8 @@ fn leave_out_unmanaged_classes(
         let command = manage_packages_command(missing.iter().map(|e| e.raw()));
         let packages: Vec<_> = missing.iter().map(|e| format!("`{}`", e.shown())).collect();
         pulled.warnings.push(format!(
-            "{kind} `{index}` on `{table}` was left out: it uses an operator class or operator \
-             that the extension {packages} provides and this project does not manage. To \
-             manage it: {command}",
+            "{kind} `{index}` on `{table}` {LEFT_OUT_PART} that the extension {packages} \
+             provides and this project does not manage. To manage it: {command}",
             index = name.shown(),
             table = table.shown(),
             packages = packages.join(", "),

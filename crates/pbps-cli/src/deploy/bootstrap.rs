@@ -326,7 +326,7 @@ pub(super) fn bootstrap(
         declarations,
         dialect,
         operator,
-        CatalogWarnings::Human,
+        CatalogWarnings::Human(&CatalogSaid::default()),
     ))? {
         services::Bootstrap::Script => Ok(None),
         services::Bootstrap::Built(built) => Ok(Some(built)),

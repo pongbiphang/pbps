@@ -122,7 +122,7 @@ fn bootstrap_table(ws: &Workspace, db_path: &Path, table_yml: &str) -> Project {
         decls,
         sqlite_dialect(),
         "tester",
-        CatalogWarnings::Human,
+        CatalogWarnings::Human(&CatalogSaid::default()),
     ))
     .unwrap();
     match built {
@@ -767,7 +767,7 @@ fn bootstrap_create_creates_missing_file_accepts_existing_and_refuses_without_fl
         ws.sqlite_declarations(&project),
         sqlite_dialect(),
         "tester",
-        CatalogWarnings::Human,
+        CatalogWarnings::Human(&CatalogSaid::default()),
     ))
     .err()
     .expect("missing file without --create must refuse");
@@ -789,7 +789,7 @@ fn bootstrap_create_creates_missing_file_accepts_existing_and_refuses_without_fl
         ws.sqlite_declarations(&project),
         sqlite_dialect(),
         "tester",
-        CatalogWarnings::Human,
+        CatalogWarnings::Human(&CatalogSaid::default()),
     ))
     .err()
     .expect("invalid declarations must refuse before file creation");
@@ -819,7 +819,7 @@ fn bootstrap_create_creates_missing_file_accepts_existing_and_refuses_without_fl
         ws.sqlite_declarations(&project),
         sqlite_dialect(),
         "tester",
-        CatalogWarnings::Human,
+        CatalogWarnings::Human(&CatalogSaid::default()),
     ))
     .unwrap();
     assert!(matches!(built, services::Bootstrap::Built(_)));
@@ -839,7 +839,7 @@ fn bootstrap_create_creates_missing_file_accepts_existing_and_refuses_without_fl
         ws.sqlite_declarations(&project),
         sqlite_dialect(),
         "tester",
-        CatalogWarnings::Human,
+        CatalogWarnings::Human(&CatalogSaid::default()),
     ))
     .unwrap();
     match occupied {
@@ -861,7 +861,7 @@ fn bootstrap_create_creates_missing_file_accepts_existing_and_refuses_without_fl
         ws.sqlite_declarations(&project),
         sqlite_dialect(),
         "tester",
-        CatalogWarnings::Human,
+        CatalogWarnings::Human(&CatalogSaid::default()),
     ))
     .err()
     .expect("--create without target must refuse");
@@ -880,7 +880,7 @@ fn bootstrap_create_creates_missing_file_accepts_existing_and_refuses_without_fl
             ws.sqlite_declarations(&project),
             dialect,
             "tester",
-            CatalogWarnings::Human,
+            CatalogWarnings::Human(&CatalogSaid::default()),
         ))
         .err()
         .expect("server engine must refuse --create");

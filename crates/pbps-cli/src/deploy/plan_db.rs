@@ -506,7 +506,7 @@ pub(super) async fn plan_db_selected(
         // the label it had (DEC-2346.2).
         let mut to_read = pbps_model::data::read_scopes(&recorded_data, &declared_data);
         pbps_diff::enum_labels::read_before_the_renames(&mut to_read, &declared_live, &loaded.hints);
-        let local_catalog = std::cell::RefCell::new(Vec::new());
+        let local_catalog = CatalogFindings::default();
         let catalog = owned.map_or(&local_catalog, |p| &p.findings);
         // With a resolver selected, the relations an attach rehearsal asks
         // about are read by the same statement as the schema (DEC-1671.2).

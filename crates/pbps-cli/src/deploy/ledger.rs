@@ -54,7 +54,7 @@ pub(super) fn recorded_verify_state(
 /// mapping the environment has never seen would report every uncommitted local
 /// rename as drift in production.
 pub fn cmd_verify(project: &Project, target: &Target, json: bool) -> anyhow::Result<()> {
-    let catalog = std::cell::RefCell::new(Vec::new());
+    let catalog = CatalogFindings::default();
     let dialect = crate::output::or_unanswerable(
         "verify",
         json,
@@ -347,6 +347,7 @@ fn never_recorded(label: &str) -> String {
 /// `pbps snapshot` — record the current state, refusing to bless a difference.
 pub fn cmd_snapshot(project: &Project, target: &Target, force: bool) -> anyhow::Result<()> {
     let operator = crate::operator(project.root())?;
+    let said = CatalogSaid::default();
     let ids = crate::read_ids(project)?;
     let (declared_modules, declared_data, loaded) =
         declared_scope(project, crate::dialect(project)?.as_ref())?;
@@ -386,7 +387,7 @@ pub fn cmd_snapshot(project: &Project, target: &Target, force: bool) -> anyhow::
                 &declared_data,
                 &compared_as,
                 crate::engine::Read::Snapshot,
-                CatalogWarnings::Human,
+                CatalogWarnings::Human(&said),
             )
             .await?;
             report_missing(&scoped);
@@ -621,6 +622,7 @@ pub fn cmd_baseline(
     reason: &pbps_model::Reason,
 ) -> anyhow::Result<()> {
     let operator = crate::operator(project.root())?;
+    let said = CatalogSaid::default();
     let ids = crate::read_ids(project)?;
     let dialect = crate::dialect(project)?;
     let (declared_modules, declared_data, loaded) = declared_scope(project, dialect.as_ref())?;
@@ -677,7 +679,7 @@ pub fn cmd_baseline(
                     &declared_data,
                     &loaded.schema,
                     read,
-                    CatalogWarnings::Human,
+                    CatalogWarnings::Human(&said),
                 )
                 .await?;
                 // Adoption certifies only the selected exact packages, never

@@ -113,7 +113,7 @@ impl Case {
             declarations,
             dialect,
             "tester",
-            CatalogWarnings::Human,
+            CatalogWarnings::Human(&CatalogSaid::default()),
         )))
         .await;
         let refused = match built {

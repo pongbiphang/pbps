@@ -6,67 +6,90 @@ use super::*;
 
 /// The command owns catalog diagnostics even when a later read fails. Keep
 /// them beside errors, never inside an error or recorded schema (DEC-1739.1).
+///
+/// Every read states its own warnings. Only a part a read leaves out for an
+/// unmanaged package is said once per command: a command reads the catalog more
+/// than once (an apply reads for its baseline, after its statements and to
+/// settle, a staged one at each checkpoint), and each read gives the same lines
+/// for the same parts (DEC-3286.1).
 #[derive(Clone, Copy)]
 pub(super) enum CatalogWarnings<'a> {
-    Human,
-    Findings(&'a std::cell::RefCell<Vec<crate::output::Finding>>),
+    Human(&'a CatalogSaid),
+    Findings(&'a CatalogFindings),
+}
+
+/// The left-out part lines a command has said, by id and message. It belongs to
+/// the command, never to the process: two commands in one process each say
+/// theirs.
+#[derive(Default)]
+pub(crate) struct CatalogSaid(std::cell::RefCell<std::collections::HashSet<(String, String)>>);
+
+impl CatalogSaid {
+    /// Whether this is the first time the command says `finding`, which is
+    /// always so for a line that is not a left-out part's.
+    pub(super) fn first_time(&self, finding: &crate::output::Finding) -> bool {
+        !crate::adopt::is_left_out_part_warning(&finding.message)
+            || self
+                .0
+                .borrow_mut()
+                .insert((finding.id.clone(), finding.message.clone()))
+    }
+}
+
+/// The findings a command collects, with what it has said beside them.
+#[derive(Default)]
+pub(crate) struct CatalogFindings {
+    found: std::cell::RefCell<Vec<crate::output::Finding>>,
+    said: CatalogSaid,
+}
+
+impl std::ops::Deref for CatalogFindings {
+    type Target = std::cell::RefCell<Vec<crate::output::Finding>>;
+    fn deref(&self) -> &Self::Target {
+        &self.found
+    }
+}
+
+impl CatalogFindings {
+    pub(crate) fn into_inner(self) -> Vec<crate::output::Finding> {
+        self.found.into_inner()
+    }
 }
 
 impl<'a> CatalogWarnings<'a> {
-    pub(super) fn for_output(
-        json: bool,
-        findings: &'a std::cell::RefCell<Vec<crate::output::Finding>>,
-    ) -> Self {
+    pub(super) fn for_output(json: bool, findings: &'a CatalogFindings) -> Self {
         if json {
             Self::Findings(findings)
         } else {
-            Self::Human
+            Self::Human(&findings.said)
         }
     }
 
-    pub(super) fn for_progress(progress: Option<&'a services::Progress>) -> Self {
-        progress.map_or(Self::Human, |p| Self::Findings(&p.findings))
+    pub(super) fn for_progress(
+        progress: Option<&'a services::Progress>,
+        said: &'a CatalogSaid,
+    ) -> Self {
+        progress.map_or(Self::Human(said), |p| Self::Findings(&p.findings))
     }
 
-    /// Says each finding once per command. A command reads the catalog more
-    /// than once (an apply reads for its baseline, after its statements and to
-    /// settle, a staged one at each checkpoint), and every read gives the same
-    /// left-out parts the same lines (DEC-3286.1): one finding of one id and
-    /// message is one finding, here and in `--json`.
     pub(super) fn emit(self, findings: impl IntoIterator<Item = crate::output::Finding>) {
         match self {
-            Self::Human => {
+            Self::Human(said) => {
                 for finding in findings {
-                    if said_before(&finding.message) {
-                        continue;
+                    if said.first_time(&finding) {
+                        eprintln!("warning: {}", finding.message);
                     }
-                    eprintln!("warning: {}", finding.message);
                 }
             }
             Self::Findings(collected) => {
-                let mut collected = collected.borrow_mut();
                 for finding in findings {
-                    if !collected
-                        .iter()
-                        .any(|held| held.id == finding.id && held.message == finding.message)
-                    {
-                        collected.push(finding);
+                    if collected.said.first_time(&finding) {
+                        collected.found.borrow_mut().push(finding);
                     }
                 }
             }
         }
     }
-}
-
-/// Whether this process has printed `message` as a catalog warning already,
-/// and remembers it now. One process runs one command, which is the scope a
-/// repeated line is repeated in.
-pub(super) fn said_before(message: &str) -> bool {
-    static SAID: std::sync::Mutex<BTreeSet<String>> = std::sync::Mutex::new(BTreeSet::new());
-    let mut said = SAID
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    !said.insert(message.to_owned())
 }
 
 /// A scoped live state, plus the declared modules the read could not express.

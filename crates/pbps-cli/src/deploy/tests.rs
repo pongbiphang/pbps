@@ -5749,13 +5749,19 @@ fn only_marked_steps_pass_one_another() {
 
 /// A command that reads the catalog twice (an apply reads for its baseline,
 /// after its statements and to settle) says each left-out part once: in
-/// `--json` one finding, and on a terminal one line (DEC-3286.1).
+/// `--json` one finding, and on a terminal one line (DEC-3286.1). Every other
+/// catalog warning is stated by each read, as the deployment contract says, and
+/// what a command has said is its own, not the process's.
 #[test]
-fn a_catalog_warning_read_twice_in_one_command_is_said_once() {
+fn a_left_out_part_read_twice_in_one_command_is_said_once_and_no_other_warning_is() {
     use crate::output::Finding;
-    let line = "index `docs_fuzzy` on `app.docs` was left out: it uses an operator class";
-    let other = "index `docs_other` on `app.docs` was left out: it uses an operator class";
-    let collected = std::cell::RefCell::new(Vec::new());
+    let line = "index `docs_fuzzy` on `app.docs` was left out: it uses an operator class or \
+                operator that the extension `pg_trgm` provides";
+    let other = "index `docs_other` on `app.docs` was left out: it uses an operator class or \
+                 operator that the extension `pg_trgm` provides";
+    // Negative: a warning of any other kind.
+    let role = "role `postgres` is a superuser, which passes every privilege check";
+    let collected = CatalogFindings::default();
     let warnings = CatalogWarnings::Findings(&collected);
     let read = |messages: &[&str]| {
         warnings.emit(
@@ -5764,23 +5770,30 @@ fn a_catalog_warning_read_twice_in_one_command_is_said_once() {
                 .map(|message| Finding::warning("catalog.warning", *message)),
         );
     };
-    read(&[line, other]);
-    read(&[line, other]);
-    read(&[line]);
+    read(&[line, other, role]);
+    read(&[line, other, role]);
+    read(&[line, role]);
     let said: Vec<_> = collected
         .borrow()
         .iter()
         .map(|f| f.message.clone())
         .collect();
-    assert_eq!(said, [line, other]);
-    // Negative: the same text under another id is another finding.
+    assert_eq!(said, [line, other, role, role, role]);
+    // The same text under another id is another finding.
     warnings.emit([Finding::warning("state.left-out", line)]);
-    assert_eq!(collected.borrow().len(), 3);
-    // On a terminal the second sight of a line is skipped, the first is not.
-    let unique = "index `a_line_no_other_test_says` on `app.docs` was left out";
-    assert!(!super::managed::said_before(unique));
-    assert!(super::managed::said_before(unique));
-    assert!(!super::managed::said_before("another line"));
+    assert_eq!(collected.borrow().len(), 6);
+    // On a terminal the second sight of a left-out line is skipped and a line
+    // of another kind is not.
+    let said = CatalogSaid::default();
+    let first = |message: &str| said.first_time(&Finding::warning("catalog.warning", message));
+    assert!(first(line));
+    assert!(!first(line));
+    assert!(first(other));
+    assert!(first(role));
+    assert!(first(role));
+    // What was said belongs to the command: another one says it again.
+    let next = CatalogSaid::default();
+    assert!(next.first_time(&Finding::warning("catalog.warning", line)));
 }
 
 /// One replay of a step over the occupant set decides, for the ordering, the
@@ -7525,7 +7538,7 @@ async fn read_back_under_concurrent_ddl(interrupted: bool) {
         scopes: &scopes,
         reference: &reference,
         read,
-        warnings: CatalogWarnings::Human,
+        warnings: CatalogWarnings::Human(&CatalogSaid::default()),
     };
     let result = managed_state_then(&mut reader, &request, || async {
         writer
@@ -14168,7 +14181,7 @@ fn omitted_types_are_managed_only_by_their_own_declared_identities() {
         &BTreeSet::new(),
         &unreadable,
         pbps_config::Unmanaged::Error.into(),
-        CatalogWarnings::Human,
+        CatalogWarnings::Human(&CatalogSaid::default()),
     )
     .unwrap_err();
     assert!(refusal.is::<UnmanagedPolicy>(), "{refusal:#}");
@@ -14189,7 +14202,7 @@ fn omitted_types_are_managed_only_by_their_own_declared_identities() {
         &BTreeSet::new(),
         &unreadable,
         pbps_config::Unmanaged::Error.into(),
-        CatalogWarnings::Human,
+        CatalogWarnings::Human(&CatalogSaid::default()),
     )
     .expect("a declared type is refused by managed limitations, not unmanaged policy");
     let relation = Pulled {
@@ -15402,7 +15415,7 @@ fn an_omitted_relation_nobody_manages_is_unmanaged_in_every_cut() {
         &BTreeSet::new(),
         &[],
         pbps_config::Unmanaged::Error.into(),
-        CatalogWarnings::Human,
+        CatalogWarnings::Human(&CatalogSaid::default()),
     )
     .unwrap_err();
     assert!(refusal.is::<UnmanagedPolicy>(), "{refusal:#}");
@@ -15520,7 +15533,7 @@ fn an_apply_owns_the_search_objects_its_plan_brings_under_management() {
         &BTreeSet::new(),
         &[],
         policy.applying(&plan),
-        CatalogWarnings::Human,
+        CatalogWarnings::Human(&CatalogSaid::default()),
     )
     .expect("the plan's own search object is not somebody else's");
     // Negative: without the plan, the record alone calls it unmanaged.
@@ -15531,7 +15544,7 @@ fn an_apply_owns_the_search_objects_its_plan_brings_under_management() {
         &BTreeSet::new(),
         &[],
         policy,
-        CatalogWarnings::Human,
+        CatalogWarnings::Human(&CatalogSaid::default()),
     )
     .unwrap_err();
     assert!(refusal.is::<UnmanagedPolicy>(), "{refusal:#}");

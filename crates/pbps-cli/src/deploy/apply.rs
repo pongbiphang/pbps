@@ -216,6 +216,9 @@ pub(super) struct Deployment<'a, D: crate::emission::Engine> {
     pub(super) dialect: &'a D,
     pub(super) operator: &'a str,
     pub(super) progress: Option<&'a services::Progress>,
+    /// What this apply has said of the catalog, for a public command with no
+    /// `progress` to collect it in.
+    pub(super) said: &'a CatalogSaid,
 }
 
 /// Refuses an apply on a database with no ledger, before anything can write to
@@ -332,6 +335,7 @@ pub(super) async fn apply_under_lock<D: crate::engine::ApplySession>(
         dialect,
         operator,
         progress,
+        said: _,
     } = *d;
     let Some(mut entry) = crate::engine::latest(conn).await? else {
         bail!(
@@ -429,7 +433,7 @@ pub(super) async fn apply_under_lock<D: crate::engine::ApplySession>(
         conn,
         &asked,
         crate::engine::Read::Snapshot,
-        CatalogWarnings::for_progress(d.progress),
+        CatalogWarnings::for_progress(d.progress, d.said),
     )
     .await?;
     retain_managed_roles(&mut before, &plan.ids, dialect);
@@ -517,7 +521,7 @@ pub(super) async fn apply_under_lock<D: crate::engine::ApplySession>(
         // the question is asked again here and nothing moves after the answer.
         if rebuilds {
             // The warnings of this read were already given by the first.
-            let repeated = std::cell::RefCell::default();
+            let repeated = CatalogFindings::default();
             checked_baseline(
                 conn,
                 &asked,
@@ -587,7 +591,7 @@ pub(super) async fn apply_under_lock<D: crate::engine::ApplySession>(
             &plan.data,
             &Schema::naming_what_identities_name(&plan.ids),
             crate::engine::Read::InsideOwnTransaction,
-            CatalogWarnings::for_progress(d.progress),
+            CatalogWarnings::for_progress(d.progress, d.said),
         )
         .await?;
         // A deferred trigger runs at COMMIT unless explicitly settled. Compare
@@ -614,7 +618,7 @@ pub(super) async fn apply_under_lock<D: crate::engine::ApplySession>(
                 &plan.data,
                 &Schema::naming_what_identities_name(&plan.ids),
                 crate::engine::Read::InsideOwnTransaction,
-                CatalogWarnings::for_progress(d.progress),
+                CatalogWarnings::for_progress(d.progress, d.said),
             )
             .await?;
             refuse_unexpressible(&settled, &target.label, "apply again")?;
