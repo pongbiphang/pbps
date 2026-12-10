@@ -1913,8 +1913,11 @@ changes neither the recorded reason nor the exit code (DEC-2332.1).
 non-whitespace character. A blank `--reason` is a usage error (exit 2), refused
 before project discovery or file writes. Meaningful CLI reasons are recorded
 verbatim, including surrounding whitespace. The prompt and Compose use the
-same nonblank rule; the prompt still trims its input line. Historical blank
-reasons remain readable (DEC-1796.1).
+same nonblank rule; the prompt still trims its input line. A recorded drop
+whose reason is blank is refused by name wherever the identities are read: the
+identity tree, a revision's tree in history, a state snapshot read from the
+ledger (`state show`, `state diff`, `state export`) or given with `--base`, and
+the baseline of `plan --db` (DEC-3406.4).
 
 ### 6.2 Transient YAML annotations
 
@@ -2086,7 +2089,8 @@ move. The entry follows the partition through a rename and goes with its drop.
 The reason must contain a non-whitespace character. A blank CLI reason is a
 usage error (exit 2) before project discovery or writes; a serialized new
 `MoveRows` intent must meet the same rule. Meaningful reasons are recorded
-verbatim. Historical blank reasons in `moves` remain readable (DEC-1846.1).
+verbatim. A recorded move whose reason is blank is refused by name wherever
+the identities are read, as a blank drop reason is (6.1, DEC-3406.4).
 
 - **Without a move allowed**, any row of the DEFAULT inside the range refuses
   the apply by name, before its first statement, with the command that allows

@@ -371,12 +371,31 @@ impl Run<'_> {
             );
         } else {
             let path = invalid_uid(inner).map_or_else(|| "the identity tree".into(), owner);
-            self.add(
-                Code::InvalidMapping,
-                path,
-                inner.to_string(),
-                "`pbps ids resolve`, or restore the file from git",
-            );
+            // A blank reason is in the committed file too when an older build
+            // wrote it, so neither `resolve` nor git history removes it; only
+            // a reason written into the record does (#3406).
+            let remedy = match inner {
+                IdsError::BlankReason { uid, record } => format!(
+                    "write a reason with at least one non-whitespace character into the \
+                     `reason` of the {record} recorded for {uid} in that file"
+                ),
+                IdsError::UnsupportedVersion { .. }
+                | IdsError::LiveAndTombstoned { .. }
+                | IdsError::DuplicateName { .. }
+                | IdsError::KindMismatch { .. }
+                | IdsError::OrphanColumn { .. }
+                | IdsError::OrphanMove { .. }
+                | IdsError::InvalidRebuild { .. }
+                | IdsError::OrphanConversion { .. }
+                | IdsError::OrphanExclusion { .. }
+                | IdsError::InvalidExclusion { .. }
+                | IdsError::InvalidConversion { .. }
+                | IdsError::InvalidDropRequirement { .. }
+                | IdsError::NotHeld { .. } => {
+                    "`pbps ids resolve`, or restore the file from git".to_owned()
+                }
+            };
+            self.add(Code::InvalidMapping, path, inner.to_string(), &remedy);
         }
     }
 

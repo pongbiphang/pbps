@@ -446,6 +446,55 @@ fn a_mapping_the_core_validator_refuses_is_reported_with_its_file() {
     assert_eq!(f.path, ".pbps/ids/dbo/orders.json");
 }
 
+/// A blank drop or move reason is named in the file that holds the record,
+/// with a remedy that removes it: writing a reason. `pbps ids resolve` and a
+/// restore from git, the other invalid mappings' remedy, leave it (#3406).
+#[test]
+fn a_blank_reason_is_reported_in_its_file_with_a_remedy_that_writes_one() {
+    let t = tree();
+    for (path, from, record, uid) in [
+        (
+            "dbo/customer.json",
+            "\"reason\": \"REG-2026-042 PII erasure\"",
+            "drop",
+            "c_aaaaa3",
+        ),
+        (
+            "app/events.json",
+            "\"reason\": \"backfill\"",
+            "move",
+            "t_bbbbb1",
+        ),
+    ] {
+        let text = edit(&t[path], from, "\"reason\": \"  \"");
+        let f = only(run(&with(path, text), &decls()), Code::InvalidMapping);
+        assert_eq!(f.path, format!(".pbps/ids/{path}"), "{f:?}");
+        assert_eq!(
+            f.message,
+            format!("the {record} recorded for {uid} has a blank reason")
+        );
+        assert!(f.remedy.starts_with("write a reason"), "{}", f.remedy);
+        assert!(
+            f.remedy
+                .contains(&format!("the {record} recorded for {uid}")),
+            "{}",
+            f.remedy
+        );
+        assert!(!f.remedy.contains("ids resolve"), "{}", f.remedy);
+    }
+    // Negative: another invalid mapping keeps the remedy it had.
+    let text = edit(
+        &t["dbo/orders.json"],
+        "\"source\": {\"tables\": {\"t_dddddd\"",
+        "\"source\": {\"tables\": {\"t_aaaaaa\"",
+    );
+    let f = only(
+        run(&with("dbo/orders.json", text), &decls()),
+        Code::InvalidMapping,
+    );
+    assert_eq!(f.remedy, "`pbps ids resolve`, or restore the file from git");
+}
+
 #[test]
 fn findings_come_back_sorted_and_all_of_them() {
     let mut ids = tree();

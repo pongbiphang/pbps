@@ -233,8 +233,9 @@ own tests, including SQL Server's [procedure references deferred until execution
 Each declaration has an identity file of its own, so a merge conflicts in the
 identity files only where it conflicts in the YAML. There is no merge driver.
 [SPEC 5.5](docs/SPEC.md#55-identity-files-and-merging) says what was measured
-and what was not. A project that still keeps one `schema.ids.json` moves to
-the identity files with `pbps ids migrate`.
+and what was not. The identity files are the only identity record: an older
+single `schema.ids.json` is not read
+([SPEC 5.4](docs/SPEC.md#54-the-identity-tree-is-the-only-identity-record)).
 
 ## What pbps deliberately does not do
 
