@@ -567,6 +567,128 @@ pub(in super::super) fn refuse_partition_changes(
     );
 }
 
+/// The own index or exclusion of a partition the plan creates that is built
+/// apart, after the copies of its parent's (DEC-3108.1), where that cannot
+/// stand. Measured on 16.15 and 18.6:
+/// - a foreign key added afterwards binds to the copy, the older of two unique
+///   indexes over its columns, so an own unique index a foreign key references
+///   is refused by name, as a standing one a parent's new index could take is
+///   (DEC-1671.1);
+/// - a copy takes the name the engine generates for it, and an own built after
+///   it under that name fails, "relation already exists".
+pub(in super::super) fn refuse_owns_after_copies(
+    declared: Side<'_>,
+    dialect: &(impl Dialect + ?Sized),
+    changes: &[Change],
+    errs: &mut Vec<DiffError>,
+) {
+    let created: BTreeSet<&TableName> = changes
+        .iter()
+        .filter_map(|c| {
+            if let Change::Table(TableChange::CreateTable { name, .. }) = c {
+                Some(name)
+            } else {
+                None
+            }
+        })
+        .collect();
+    for change in changes {
+        let (leaf, own, index, what) =
+            if let Change::Index(IndexChange::AddIndex {
+                table, name, index, ..
+            }) = change
+            {
+                (table, name, Some(index), "index")
+            } else if let Change::Constraint(ConstraintChange::SetExclusion {
+                table,
+                name,
+                to: Some(_),
+                ..
+            }) = change
+            {
+                (table, name, None, "exclusion constraint")
+            } else {
+                continue;
+            };
+        if !created.contains(leaf) {
+            continue;
+        }
+        // The parent alone: nested partitioning is not held (`check_partitions`), so no
+        // other ancestor builds a copy here.
+        let Some(parent) = declared
+            .schema
+            .tables
+            .get(leaf)
+            .and_then(|t| t.partition_of.as_ref())
+            .and_then(|of| declared.schema.tables.get(&of.parent))
+        else {
+            continue;
+        };
+        let refuse = |reason: String| DiffError::OwnBuiltAfterCopies {
+            table: leaf.clone(),
+            name: own.clone(),
+            what,
+            reason,
+        };
+        if let Some(index) = index
+            && let Some((from, key)) = referencing_key(declared.schema, leaf, index)
+        {
+            errs.push(refuse(format!(
+                "the foreign key `{key}` of {from} references it, and PostgreSQL would bind the \
+                 key to the copy of its parent's index built before it; remove that foreign \
+                 key, or add it in a later plan",
+                key = key.shown(),
+                from = from.shown(),
+            )));
+        }
+        let copies = copies_of(parent);
+        if dialect.partition_copy_may_take(leaf, &copies, own.raw()) {
+            errs.push(refuse(
+                "PostgreSQL may give that name to the copy of its parent's index, key or \
+                 exclusion constraint it builds before this one; rename it"
+                    .to_owned(),
+            ));
+        }
+    }
+}
+
+/// The copies the engine builds on a partition of its parent's indexes, keys and
+/// exclusion constraints, with the names it names each from.
+fn copies_of(parent: &Table) -> Vec<pbps_dialect::PartitionCopy<'_>> {
+    use pbps_dialect::PartitionCopy;
+    use pbps_model::IndexPart;
+    let keys = parent.primary_key.iter().map(|pk| PartitionCopy {
+        part: IndexPart::PrimaryKey,
+        attributes: pk.columns.iter().map(Some).collect(),
+    });
+    let unique = parent.unique.iter().map(|(name, u)| PartitionCopy {
+        part: IndexPart::Unique(name.clone()),
+        attributes: u.columns.iter().map(Some).collect(),
+    });
+    let indexes = parent.indexes.iter().map(|(name, x)| PartitionCopy {
+        part: IndexPart::Index(name.clone()),
+        attributes: x
+            .columns
+            .iter()
+            .map(|c| c.key.column())
+            .chain(x.include.iter().map(Some))
+            .collect(),
+    });
+    let exclusions = parent.exclude.iter().map(|(name, x)| PartitionCopy {
+        part: IndexPart::Exclusion(name.clone()),
+        attributes: x
+            .keys
+            .iter()
+            .map(|k| k.key.key.column())
+            .chain(x.include.iter().map(Some))
+            .collect(),
+    });
+    keys.chain(unique)
+        .chain(indexes)
+        .chain(exclusions)
+        .collect()
+}
+
 /// A parent's `DROP COLUMN` under a partition's own index, check or exclusion
 /// constraint that holds the column (DEC-2990.1, DEC-3272.1). The engine drops each with
 /// the column, in every partition and without a word, where it holds it as a

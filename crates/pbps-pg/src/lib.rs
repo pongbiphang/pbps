@@ -3085,6 +3085,15 @@ impl Dialect for Postgres {
         true
     }
 
+    fn partition_copy_may_take(
+        &self,
+        leaf: &TableName,
+        copies: &[pbps_dialect::PartitionCopy<'_>],
+        name: &str,
+    ) -> bool {
+        partition_index::copy_may_take(leaf, copies, name)
+    }
+
     fn preflight_with(
         &self,
         names: &pbps_model::plan_names::PlanNames<'_>,

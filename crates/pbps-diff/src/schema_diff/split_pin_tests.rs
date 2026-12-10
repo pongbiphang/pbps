@@ -1040,6 +1040,12 @@ fn every_refusal() -> Vec<DiffError> {
             name: local("ix"),
             reason: "reason".into(),
         },
+        DiffError::OwnBuiltAfterCopies {
+            table: t(),
+            name: local("ix"),
+            what: "index",
+            reason: "reason".into(),
+        },
         DiffError::CheckRefused {
             table: t(),
             name: local("ck"),
@@ -1421,11 +1427,15 @@ fn pinned(error: &DiffError) -> (usize, &'static str) {
             r#"index `ix` on `app.t`: reason (DEC-2990.1, DEC-3272.1)"#,
         ),
         DiffError::CheckRefused { .. } => (49, r#"check `ck` on `app.t`: reason (DEC-3272.1)"#),
+        DiffError::OwnBuiltAfterCopies { .. } => (
+            50,
+            r#"index `ix` on app.t, of a partition this plan creates, is built after the copies of its parent's indexes: reason (DEC-3108.1)"#,
+        ),
     }
 }
 
 /// The count of variants of [`DiffError`]: the arms of [`pinned`] number them from zero.
-const REFUSALS: usize = 50;
+const REFUSALS: usize = 51;
 
 #[test]
 fn every_refusal_says_exactly_what_it_said_and_every_variant_is_built() {

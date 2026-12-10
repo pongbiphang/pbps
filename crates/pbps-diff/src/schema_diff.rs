@@ -129,8 +129,8 @@ use partitions::detach::detached_names;
 use partitions::detach::parent_shape_changes;
 use partitions::refusals::parent_column;
 pub(crate) use partitions::refusals::refuse_own_parts;
-use partitions::refusals::refuse_own_parts_of_dropped_columns;
 use partitions::refusals::refuse_partition_changes;
+use partitions::refusals::{refuse_own_parts_of_dropped_columns, refuse_owns_after_copies};
 pub use partitions::rehearsal::{AdditionQuestion, Question, Questions, candidates, questions};
 use partitions::rehearsal::{leave_to_engine, record_additions, say_skipped};
 pub use restoration::restoration_comparison;
@@ -771,6 +771,7 @@ pub(crate) fn diff_partial_rebuilding(
     // After every pass that drops a partition's own index or exclusion: the
     // drop that releases one is looked for in the whole list.
     refuse_own_parts_of_dropped_columns(base, declared, dialect, &changes, &mut errs);
+    refuse_owns_after_copies(declared, dialect, &changes, &mut errs);
     // After every pass that states a parent's addition.
     record_additions(given, dialect, &answered, &mut changes);
     // After every pass that drops a table, an index or an exclusion constraint: a

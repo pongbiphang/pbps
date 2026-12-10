@@ -5843,6 +5843,110 @@ fn persistence_switches_follow_the_foreign_keys() {
     );
 }
 
+/// A created partition's own unique index that its parent's new one might take is built
+/// apart, after it (DEC-3108.1), so a foreign key added afterwards would bind to the
+/// parent's copy, the older index: one a foreign key references is refused by name,
+/// naming the key. Negative: a key on an own the parent's could not take, which the
+/// creation holds, is planned.
+#[test]
+fn a_created_partitions_split_out_own_unique_index_a_key_references_is_refused() {
+    use pbps_model::{BoundDatum, PartitionBound, PartitionBy, PartitionOf};
+    let index = |columns: &[&str]| Index {
+        columns: columns
+            .iter()
+            .map(|c| pbps_model::IndexColumn::column(*c))
+            .collect(),
+        include: Vec::new(),
+        unique: true,
+        filter: None,
+        method: Default::default(),
+        storage_parameters: Default::default(),
+        filegroup: None,
+    };
+    let tree = |declared: Option<&[&str]>| {
+        let mut ev = table(&[
+            ("k", Column::new(ty("int")).not_null()),
+            ("s", Column::new(ty("int")).not_null()),
+        ]);
+        ev.partition_by = Some(PartitionBy {
+            external: false,
+            columns: vec!["k".into()],
+            strategy: Default::default(),
+        });
+        let Some(own) = declared else {
+            return schema_of("app.ev", ev);
+        };
+        ev.indexes.insert("ev_ks".into(), index(&["k", "s"]));
+        let mut s = schema_of("app.ev", ev);
+        let mut ev_2 = Table {
+            partition_of: Some(PartitionOf {
+                parent: "app.ev".parse().unwrap(),
+                bound: PartitionBound::Range {
+                    from: vec![BoundDatum::Value("0".into())],
+                    to: vec![BoundDatum::Value("10".into())],
+                },
+                columns: Default::default(),
+            }),
+            ..Default::default()
+        };
+        ev_2.indexes.insert("ev_2_own".into(), index(own));
+        s.tables.insert("app.ev_2".parse().unwrap(), ev_2);
+        let mut r = table(&[("k", Column::new(ty("int"))), ("s", Column::new(ty("int")))]);
+        r.foreign_keys.insert(
+            "r_fk".into(),
+            pbps_model::ForeignKey {
+                columns: vec!["k".into(), "s".into()],
+                references_table: "app.ev_2".parse().unwrap(),
+                references_columns: vec!["k".into(), "s".into()],
+                on_delete: Default::default(),
+                on_update: Default::default(),
+            },
+        );
+        s.tables.insert("app.r".parse().unwrap(), r);
+        s
+    };
+    let planned = |declared: &Schema| {
+        let base = tree(None);
+        let base_ids = crate::resolve(&base, &IdsFile::default(), &[], &ctx())
+            .unwrap()
+            .ids;
+        let ids = crate::resolve(declared, &base_ids, &[], &ctx())
+            .unwrap()
+            .ids;
+        diff(
+            Side {
+                schema: &base,
+                ids: &base_ids,
+            },
+            Side {
+                schema: declared,
+                ids: &ids,
+            },
+            &MinimalDialect,
+            &Hints::default(),
+        )
+        .map_err(|e| e.iter().map(ToString::to_string).collect::<Vec<_>>())
+    };
+    let errors = planned(&tree(Some(&["k", "s"]))).expect_err("refused");
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("index `ev_2_own` on app.ev_2")
+                && e.contains("the foreign key `r_fk` of app.r references it")),
+        "{errors:?}"
+    );
+    // Negative: the parent's could not take `(s, k)`, which is built with the partition.
+    let cs = planned(&tree(Some(&["s", "k"]))).expect("planned");
+    assert!(
+        !cs.changes.iter().any(
+            |p| matches!(&p.change, Change::Index(IndexChange::AddIndex { table, .. })
+                if table.name == "ev_2")
+        ),
+        "{:?}",
+        kinds(&cs)
+    );
+}
+
 /// A partition tree is created parent first and every partition after
 /// it, whatever the names' order (#1170). A partition is then added under
 /// the standing parent, or dropped with intent and detached from it first

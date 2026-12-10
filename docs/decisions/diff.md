@@ -11537,6 +11537,36 @@ DEC-1689.1, DEC-2448.6). The foreign-key twin stays refused at load (#1632):
 nothing rebuilds a key around an attach or a parent's new key, and this entry
 does not change that rule.
 
+**What building the own after the copy costs** (draft review round 1, measured
+on 16.15 and 18.6 with raw statements: the partition, the parent's index, then
+the own, then the other object). Each is refused by name before any statement,
+as `DiffError::OwnBuiltAfterCopies`, for an own index the split builds apart and
+for every own exclusion of a created partition:
+- **A foreign key binds to the copy.** After `CREATE UNIQUE INDEX ev_kv ON ev
+  (k, v)` and `CREATE UNIQUE INDEX ev_2_kv ON ev_2 (k, v)`, a key referencing
+  `ev_2 (k, v)` has `conindid` = the copy `ev_2_k_v_idx`, the older index. A
+  later drop of the parent's index then needs the key gone. So an own the split
+  builds apart that a foreign key references (`referencing_key`, the test the
+  standing case of DEC-1671.1 uses) is refused, naming the key. An own the
+  creation holds, which no index of the parent's might take, is not.
+- **The copy takes the engine's name.** The copy is named `<leaf>_<names>_<label>`
+  (`makeObjectName`): the key columns and then the `INCLUDE` columns, a name met
+  again numbered (`ev_2_v_v1_idx`), an expression named from its text (`expr`,
+  `lower`, the column of a cast), the label `idx`, `excl`, `key` or `pkey`, and
+  a taken name retried with a number on the label (`ev_2_v_idx1`). An own built
+  after it under that name fails, `relation "ev_2_v_idx" already exists`. The
+  dialect answers whether one of the parent's copies may take a name
+  (`Dialect::partition_copy_may_take`): PostgreSQL computes it with the helper
+  the rebuild recipe names its clones with (`partition_index`), as many numbered
+  retries as copies could want the same first choice, and an expression key
+  taken to want any name of the leaf and the label. An own under such a name is
+  refused, with the remedy of renaming it.
+
+The parent alone is asked. A grandparent's index reaches a leaf through the
+sub-partitioned parent's copy and takes the leaf's own as a parent's does
+(measured), but nested partitioning is not held: `check_partitions` refuses the
+declaration and the reader leaves such a tree out, so no plan meets it.
+
 Amends DEC-2448.7 (the declaration rule and the differ's refusal of an own the
 plan adds) and DEC-1671.1 (the three refusals above).
 
@@ -11544,8 +11574,12 @@ Pinned by `a_partitioned_parents_indexes_change_and_a_partitions_own_is_not_take
 `a_parents_new_exclusion_comes_before_an_own_the_plan_adds_and_rebuilds_a_standing_one`
 (formerly `a_parents_new_exclusion_rebuilds_a_standing_own_and_refuses_one_the_plan_adds`),
 `a_partitions_own_exclusion_equal_to_its_parents_is_accepted_and_a_foreign_key_twin_is_not`,
+`a_created_partitions_split_out_own_unique_index_a_key_references_is_refused`,
+`a_copys_name_is_the_one_the_engine_generates_and_no_other`,
 and on 16 and 18 by `support/exclude2448_partitions.rs`:
 `a_created_partitions_own_index_the_parents_new_one_might_take_is_built_after_it`,
+`a_key_on_a_created_partitions_own_index_the_parents_new_one_might_take_is_refused`,
+`a_created_partitions_own_under_its_parents_copys_name_is_refused_before_anything_runs`,
 `a_partitions_own_exclusion_equal_to_its_parents_plans_applies_and_reads_back_on_18`,
 `a_declared_twin_exclusion_is_kept_through_a_parents_add_an_attach_and_a_rebuild_on_18`
 and `a_partitions_own_exclusion_the_parents_would_take_is_declared_and_one_left_out_is_dropped`.

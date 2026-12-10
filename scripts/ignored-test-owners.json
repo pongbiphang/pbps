@@ -1177,6 +1177,8 @@
         "exclude2448_partitions::a_created_partitions_own_index_the_parents_new_one_might_take_is_built_after_it",
         "exclude2448_partitions::a_partitions_own_exclusion_equal_to_its_parents_plans_applies_and_reads_back_on_18",
         "exclude2448_partitions::a_declared_twin_exclusion_is_kept_through_a_parents_add_an_attach_and_a_rebuild_on_18",
+        "exclude2448_partitions::a_key_on_a_created_partitions_own_index_the_parents_new_one_might_take_is_refused",
+        "exclude2448_partitions::a_created_partitions_own_under_its_parents_copys_name_is_refused_before_anything_runs",
         "exclude2448_partitions::a_partition_of_a_parent_with_an_exclusion_is_detached_and_its_clone_becomes_its_own",
         "partition_trigger1811::a_trigger_on_the_default_partition_added_with_a_new_partition_applies_and_reads_back",
         "partition_trigger1811::parent_and_member_triggers_apply_with_a_new_partition_and_read_back",
