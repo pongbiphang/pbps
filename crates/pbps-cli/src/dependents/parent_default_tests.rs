@@ -242,44 +242,42 @@ fn parent_default_restorations_are_added_once_for_32_uid_seeds() {
     }
 }
 
+/// Two partitions' own defaults the parent's SET overwrites both follow it,
+/// in their base order: nothing orders two partitions' defaults against each
+/// other, and the order keeps no compatibility chain to reverse them (#3406).
+/// One restoration sinks from before the parent and one is added after it.
 #[test]
-fn restoration_compatibility_is_an_explicit_constraint_consumed_by_settle() {
+// Every change but a restoration is shown by its subject.
+#[allow(clippy::wildcard_enum_match_arm)]
+fn sibling_restorations_follow_the_parent_in_their_base_order() {
     let (schema, ids) = fixture(0);
     let pg = pbps_pg::Postgres::new();
-    let cs = plan(
-        vec![
-            restore(&ids, 0),
-            restore(&ids, 1),
-            parent(&ids, "v", Some("app.f(1)")),
-        ],
-        &pg,
-    );
-    let rule = pbps_diff::order::parent_defaults::ParentDefaults {
-        initial: &cs.changes,
-        declared: &schema,
-        ids: &[&ids],
-        dialect: &pg,
+    let partitions = |cs: &ChangeSet| -> Vec<String> {
+        cs.changes
+            .iter()
+            .map(|p| match &p.change {
+                Change::Partition(PartitionChange::SetPartitionDefault { table, .. }) => {
+                    table.raw().to_string()
+                }
+                other => other.subject(),
+            })
+            .collect()
     };
-    let edges = rule.order(&cs.changes).unwrap();
-    let mut schedule = Schedule::new(cs.changes.len());
-    for edge in edges {
-        let (expand::Step::Plan(before), expand::Step::Plan(after)) = (edge.before, edge.after)
-        else {
-            panic!("final constraints name existing steps");
-        };
-        schedule.edge(before, after, edge.source, edge.reason);
+    for (given, added) in [
+        (vec![restore(&ids, 0), restore(&ids, 1)], 0),
+        (vec![restore(&ids, 0)], 1),
+    ] {
+        let mut changes = given;
+        changes.push(parent(&ids, "v", Some("app.f(1)")));
+        let mut cs = plan(changes, &pg);
+        assert_eq!(
+            super::test_adapters::after_their_parents_defaults(&mut cs, &schema, &[&ids], &pg),
+            Ok(added)
+        );
+        let order = partitions(&cs);
+        assert_eq!(order[1..], ["app.pa", "arch.pb"], "{order:?}");
+        assert!(order[0] != "app.pa" && order[0] != "arch.pb", "{order:?}");
     }
-    assert!(schedule.constraints().iter().any(|e| e.before == 1
-        && e.after == 0
-        && e.source == Source::Lexical
-        && e.reason == OrderReason::Restoration));
-    assert_eq!(
-        schedule
-            .settle(pbps_diff::order::propose(cs))
-            .unwrap()
-            .sequence,
-        [2, 1, 0]
-    );
 }
 
 #[test]

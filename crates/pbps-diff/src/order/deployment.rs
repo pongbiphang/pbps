@@ -3321,7 +3321,6 @@ fn function_edges(
         .iter()
         .map(|change| TypedCreation::of(change))
         .collect();
-    let mut previous_free = None;
     for i in 0..n {
         let earlier: Vec<_> = if held.contains(&i) {
             (0..i).collect()
@@ -3345,14 +3344,6 @@ fn function_edges(
                 );
             }
         }
-        if !held.contains(&i) {
-            // Keep the free chain as edges. Keep is a refusal guard, not an
-            // ordering constraint, and would not preserve this base order.
-            if let Some(before) = previous_free {
-                schedule.edge(before, start + i, Source::Lexical, OrderReason::Structural);
-            }
-            previous_free = Some(start + i);
-        }
     }
     for (at, named) in &waits {
         for &create in named {
@@ -3360,14 +3351,20 @@ fn function_edges(
         }
     }
 
-    // All edges stay inside the old window. Sink emits the unchanged prefix
-    // first and the suffix last; only held steps can pass the free chain.
+    // Sink emits the steps that wait for nothing in their base order, so the
+    // free steps keep it without a chain; a held step follows what it waits for.
     let settled = schedule.settle(cs.clone()).map_err(|refusal| {
-        if let crate::order::Refusal::Cycle { waiting, .. } = &refusal {
-            let done: Vec<bool> = (start..=last).map(|at| !waiting.contains(&at)).collect();
-            cycle(cs, start, &waits, &done, &window, deps, partitions, dialect)
-        } else {
-            refusal.describe(cs)
+        match &refusal {
+            // A cycle through a waiting column is the one this pass explains.
+            // Without a chain through the free steps, a cycle of declared
+            // edges among them alone is named as the schedule names it.
+            crate::order::Refusal::Cycle {
+                members, waiting, ..
+            } if waits.keys().any(|at| members.contains(at)) => {
+                let done: Vec<bool> = (start..=last).map(|at| !waiting.contains(&at)).collect();
+                cycle(cs, start, &waits, &done, &window, deps, partitions, dialect)
+            }
+            _ => refusal.describe(cs),
         }
     })?;
     *cs = settled.changes;

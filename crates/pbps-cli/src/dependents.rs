@@ -34,8 +34,6 @@ use std::collections::BTreeSet;
 
 use pbps_dialect::Dialect;
 #[cfg(test)]
-use pbps_diff::order::expand::{self, Expansion};
-#[cfg(test)]
 use pbps_diff::order::{Schedule, Source};
 use pbps_model::ColumnChange;
 use pbps_model::ConstraintChange;
