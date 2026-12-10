@@ -763,6 +763,9 @@ impl PlanSession for Sqlite {
                 "unresolved object on scratch copy (could not be asked before the plan): {line}"
             ));
         }
+        for line in compared.unserved {
+            on_note(line);
+        }
         if !compared.broken.is_empty() {
             let msg = unresolved_on_copy(&compared.broken);
             return Ok(Some(Verdict::Refused(

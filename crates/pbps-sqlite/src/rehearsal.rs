@@ -44,7 +44,9 @@ use crate::{catalog, ident};
 
 mod answer;
 
-use answer::{Backward, Book, Failure, Relation, Told, Written, verdict};
+use answer::{
+    Backward, Before, Book, Failure, Refusal, Relation, Still, Told, Trigger, Written, verdict,
+};
 
 /// The most a copy may take, in bytes: 512 MiB. A larger database is refused, and
 /// the rehearsal is turned off by the operator, never skipped by the tool.
@@ -564,15 +566,14 @@ fn refused_as_view(error: &DbError, owner: &str) -> bool {
 /// for an update one of the names it lists, or any name where it lists none, a
 /// name of the rowid included (measured, on a table and on a view). A name of the
 /// rowid fires a trigger that lists that name and no trigger that lists others.
-fn fires(head: &catalog::text::TriggerHead, ask: &Ask) -> bool {
-    head.event == ask.kind
-        && (ask.kind != "update"
+fn fires(head: &catalog::text::TriggerHead, kind: &str, name: Option<&str>) -> bool {
+    head.event == kind
+        && (kind != "update"
             || head.update_of.is_empty()
-            || head.update_of.iter().any(|listed| {
-                ask.name
-                    .as_deref()
-                    .is_some_and(|name| ident::same(name, listed))
-            }))
+            || head
+                .update_of
+                .iter()
+                .any(|listed| name.is_some_and(|name| ident::same(name, listed))))
 }
 
 /// Whether `error` is the refusal of a write to the shadow or virtual table
@@ -664,6 +665,13 @@ fn writes(
         };
         let asks = asks_of(owner, &columns, !without_rowid.contains(&key));
         let mut relation = Relation::readable(owner);
+        if kind == "view" {
+            // What serves a write of a view is what a plan can stop serving.
+            let list = triggers
+                .iter()
+                .map(|trigger| Trigger::new(&trigger.name, trigger.head.as_ref()));
+            relation.view_with(list.collect());
+        }
         for name in asks.iter().filter_map(|ask| ask.name.as_deref()) {
             relation.asked(name);
         }
@@ -683,7 +691,12 @@ fn writes(
             // write, and the owner named. A trigger whose head is not read does
             // not change it: the engine refuses a view's write only where no
             // trigger serves it, and one that serves it is compiled or fails.
-            let fired = |trigger: &&Stored| trigger.head.as_ref().is_some_and(|h| fires(h, ask));
+            let fired = |trigger: &&Stored| {
+                trigger
+                    .head
+                    .as_ref()
+                    .is_some_and(|h| fires(h, ask.kind, ask.name.as_deref()))
+            };
             let written = if kind == "view"
                 && refused_as_view(&error, owner)
                 && !triggers.iter().any(fired)
@@ -716,7 +729,12 @@ fn writes(
             .filter(|trigger| {
                 let mut fired = asks
                     .iter()
-                    .filter(|ask| trigger.head.as_ref().is_some_and(|head| fires(head, ask)))
+                    .filter(|ask| {
+                        trigger
+                            .head
+                            .as_ref()
+                            .is_some_and(|head| fires(head, ask.kind, ask.name.as_deref()))
+                    })
                     .peekable();
                 fired.peek().is_some() && !fired.any(|ask| compiled.contains(ask.sql.as_str()))
             })
@@ -795,11 +813,14 @@ fn isolate(
             .head
             .as_ref()
             .expect("an unproven trigger has a head");
-        let ask = asks.iter().filter(|ask| fires(head, ask)).find(|ask| {
-            *bare
-                .entry(&ask.sql)
-                .or_insert_with(|| compile(scratch, &ask.sql).is_none())
-        });
+        let ask = asks
+            .iter()
+            .filter(|ask| fires(head, ask.kind, ask.name.as_deref()))
+            .find(|ask| {
+                *bare
+                    .entry(&ask.sql)
+                    .or_insert_with(|| compile(scratch, &ask.sql).is_none())
+            });
         match ask {
             Some(ask) => fired.push((*trigger, twin, ask)),
             None => found.push(not_asked(trigger)),
@@ -1196,7 +1217,17 @@ impl Resolution {
     /// to be older than it either. A note beside [`Resolution::failing`].
     #[must_use]
     pub fn not_compared(&self, before: &Resolution, renamed: &Renamed) -> Vec<String> {
-        self.classified(before, renamed).0
+        self.classified(before, renamed).not_compared
+    }
+
+    /// One line for each write a view took before the plan and refuses as its own
+    /// after it, because the plan changed a trigger so that it no longer serves
+    /// the write (#3405): a note, and not charged to the plan, since the change is
+    /// what the user declared. A trigger the plan drops is declared as well, and
+    /// leaves the write unsaid.
+    #[must_use]
+    pub fn unserved(&self, before: &Resolution, renamed: &Renamed) -> Vec<String> {
+        self.classified(before, renamed).unserved
     }
 
     /// One line for each thing that fails now and did not fail before: what the
@@ -1217,14 +1248,14 @@ impl Resolution {
     /// new rows without a parent in `p2` when the plan only renamed the table.
     #[must_use]
     pub fn new_since(&self, before: &Resolution, renamed: &Renamed) -> Vec<String> {
-        self.classified(before, renamed).1
+        self.classified(before, renamed).broken
     }
 
     /// Each answer once, against `before`: what failed now and could not be
     /// asked then ([`Resolution::not_compared`]), and what the plan broke
     /// ([`Resolution::new_since`], whose words these are). One pass, so the
     /// answers from before are keyed once however the verdict is asked.
-    fn classified(&self, before: &Resolution, renamed: &Renamed) -> (Vec<String>, Vec<String>) {
+    fn classified(&self, before: &Resolution, renamed: &Renamed) -> Classified {
         let (answers, unknowns) = keyed(before, renamed);
         let (mut not_compared, mut lines) = (Vec::new(), Vec::new());
         // Writes are told after the loop, one line for a table and a kind of
@@ -1298,13 +1329,36 @@ impl Resolution {
         // nothing looks up nothing.
         let backward = std::cell::LazyCell::new(|| Backward::of(renamed));
         for failure in self.relations.failures() {
-            let was = before
-                .relations
-                .answer(&backward, failure.table, failure.kind, failure.name);
+            let was = before.relations.answer(
+                &backward,
+                failure.table,
+                failure.triggers,
+                failure.kind,
+                failure.name,
+            );
             match verdict(&was, failure.written) {
                 Told::ThePlans => writes.push(failure),
                 Told::NotCompared => unasked.push(failure),
-                Told::Old | Told::Silent => {}
+                // Not reached by a write that fails: a refusal is no failure.
+                Told::Old | Told::Silent | Told::NoLongerServed => {}
+            }
+        }
+        // Each write a view refuses as its own is looked up only where the view's
+        // triggers are not what they were, so a plan that changes none looks up
+        // nothing. What served it is still there under its name, or it was dropped.
+        let mut stopped = Vec::new();
+        for refusal in self.relations.refusals(&before.relations) {
+            let was = before.relations.answer(
+                &backward,
+                refusal.table,
+                refusal.triggers,
+                refusal.kind,
+                refusal.name,
+            );
+            if let (Told::NoLongerServed, Before::Served(Still::There(names))) =
+                (verdict(&was, refusal.written), was)
+            {
+                stopped.push((refusal, names));
             }
         }
         // A write that fails while a trigger of the same table and kind fails and
@@ -1324,8 +1378,19 @@ impl Resolution {
             }),
             "does not compile",
         ));
-        (not_compared, lines)
+        Classified {
+            not_compared,
+            broken: lines,
+            unserved: unserved_lines(&stopped),
+        }
     }
+}
+
+/// What [`Resolution::classified`] tells of a plan, one line for each thing.
+struct Classified {
+    not_compared: Vec<String>,
+    broken: Vec<String>,
+    unserved: Vec<String>,
 }
 
 /// A kind of write, as a phrase: `a delete from`.
@@ -1401,6 +1466,56 @@ fn write_lines<'a>(failures: impl Iterator<Item = Failure<'a>>, what: &str) -> V
         .collect()
 }
 
+/// One line for each view, kind of write and set of triggers among `stopped`, in
+/// the order each first comes: the columns an update sets are listed in the one
+/// line. It names the view, the write, the column and the trigger, and says the
+/// plan changed it; the engine's own words are not quoted.
+fn unserved_lines(stopped: &[(Refusal<'_>, Vec<String>)]) -> Vec<String> {
+    let mut lines: Vec<(Refusal<'_>, &[String], Vec<&str>)> = Vec::new();
+    let mut index: BTreeMap<(String, &'static str, &[String]), usize> = BTreeMap::new();
+    for (refusal, triggers) in stopped {
+        let key = (
+            ident::fold(refusal.table).into_owned(),
+            refusal.kind,
+            &triggers[..],
+        );
+        let at = *index.entry(key).or_insert_with(|| {
+            lines.push((*refusal, &triggers[..], Vec::new()));
+            lines.len() - 1
+        });
+        lines[at].2.extend(refusal.name);
+    }
+    lines
+        .into_iter()
+        .map(|(refusal, triggers, names)| {
+            let setting = if names.is_empty() {
+                String::new()
+            } else {
+                let names: Vec<String> = names
+                    .iter()
+                    .map(|name| format!("`{}`", Escaped(name)))
+                    .collect();
+                format!(" (setting {})", names.join(", "))
+            };
+            let named: Vec<String> = triggers
+                .iter()
+                .map(|name| format!("`{}`", Escaped(name)))
+                .collect();
+            let (what, so) = match triggers {
+                [_] => ("trigger", "so that it no longer fires for it"),
+                _ => ("triggers", "so that they no longer fire for it"),
+            };
+            format!(
+                "{} `{}`{setting} is refused after the plan, though the view took it before \
+                 it: the plan changed the {what} {} {so}",
+                write_phrase(refusal.kind),
+                Escaped(refusal.table),
+                named.join(", ")
+            )
+        })
+        .collect()
+}
+
 /// The table or view a finding about a trigger is on.
 fn owner_of(item: &Unresolved) -> &str {
     match item.about.first() {
@@ -1441,6 +1556,10 @@ pub struct Compared {
     /// What fails now and could not be asked before
     /// ([`Resolution::not_compared`]).
     pub not_compared: Vec<String>,
+    /// What a view took before the plan and refuses as its own after it, because
+    /// the plan changed a trigger so that it no longer serves the write
+    /// ([`Resolution::unserved`]).
+    pub unserved: Vec<String>,
     /// What the plan broke ([`Resolution::new_since`]); empty for a plan that
     /// broke nothing.
     pub broken: Vec<String>,
@@ -1464,11 +1583,12 @@ pub fn compare(
     plan: &ChangeSet,
 ) -> Result<Compared, DbError> {
     let after = resolution(database)?;
-    let (not_compared, broken) = after.classified(before, &Renamed::of(plan));
+    let told = after.classified(before, &Renamed::of(plan));
     Ok(Compared {
         already: before.failing(),
-        not_compared,
-        broken,
+        not_compared: told.not_compared,
+        unserved: told.unserved,
+        broken: told.broken,
     })
 }
 

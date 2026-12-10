@@ -13,7 +13,7 @@ use pbps_db::{Conn, DbError, Driver};
 use pbps_dialect::Statement;
 use pbps_model::{ChangeSet, CheckConstraint, IdsFile, Schema};
 
-use super::answer::{Backward, Before, KindWas, Told, Written, verdict};
+use super::answer::{Backward, Before, KindWas, Still, Told, Written, verdict};
 use super::{
     About, Compared, Detail, Renamed, Resolution, SCRATCH_LIMIT, Unresolved, compare, explain_copy,
     resolution, scratch, scratch_within,
@@ -75,10 +75,12 @@ fn file(sql: &str) -> Fresh {
     fresh
 }
 
-/// What the write was, as the resolution recorded it (no renames).
+/// What the write was, as the resolution recorded it (no renames), as if the plan
+/// had changed no trigger: a view's triggers are as they were.
 fn answer_of(r: &Resolution, table: &str, kind: &'static str, name: Option<&str>) -> Before {
     let none = Backward::of(&Renamed::default());
-    r.relations.answer(&none, table, kind, name)
+    r.relations
+        .answer(&none, table, r.relations.triggers_of(table), kind, name)
 }
 
 /// Runs the plan from the file's own schema to `declared` on a copy of the file,
@@ -840,7 +842,9 @@ fn a_view_trigger_whose_head_is_not_read_asks_no_write_on_a_guess() {
     let was = |kind, name| answer_of(&found, "v", kind, name);
     assert_eq!(was("insert", None), Before::Was(Written::RefusedAsView));
     assert_eq!(was("delete", None), Before::Was(Written::RefusedAsView));
-    assert_eq!(was("update", Some("a")), Before::Was(Written::Compiled));
+    // A trigger the reader cannot parse served it, and which one cannot be said:
+    // neither there nor gone.
+    assert_eq!(was("update", Some("a")), Before::Served(Still::Unknown));
     // It is unknown as a trigger, whatever write it is for.
     assert!(
         found.found.iter().any(|item| item.what == "trigger"
@@ -4746,6 +4750,9 @@ fn row_label(before: &Before) -> &'static str {
         Before::Was(Written::RefusedAsView) => "Was(RefusedAsView)",
         Before::Was(Written::RefusedUnwritable) => "Was(RefusedUnwritable)",
         Before::Was(Written::RelationUnreadable) => "Was(RelationUnreadable)",
+        Before::Served(Still::There(_)) => "Served(There)",
+        Before::Served(Still::Gone) => "Served(Gone)",
+        Before::Served(Still::Unknown) => "Served(Unknown)",
         Before::NameNotAsked(KindWas::AllWorked) => "NameNotAsked(AllWorked)",
         Before::NameNotAsked(KindWas::SomeFailed) => "NameNotAsked(SomeFailed)",
         Before::NoSuchRelation => "NoSuchRelation",
@@ -4754,8 +4761,17 @@ fn row_label(before: &Before) -> &'static str {
 
 fn all_before() -> Vec<Before> {
     let was = all_written().into_iter().map(Before::Was);
+    let served = [
+        Still::There(vec!["g".to_owned()]),
+        Still::Gone,
+        Still::Unknown,
+    ]
+    .map(Before::Served);
     let names = [KindWas::AllWorked, KindWas::SomeFailed].map(Before::NameNotAsked);
-    was.chain(names).chain([Before::NoSuchRelation]).collect()
+    was.chain(served)
+        .chain(names)
+        .chain([Before::NoSuchRelation])
+        .collect()
 }
 
 fn letter(told: Told) -> &'static str {
@@ -4763,6 +4779,7 @@ fn letter(told: Told) -> &'static str {
         Told::Old => "O",
         Told::ThePlans => "P",
         Told::NotCompared => "N",
+        Told::NoLongerServed => "L",
         Told::Silent => "S",
     }
 }
@@ -4833,6 +4850,13 @@ fn a_table_that_differs_from_the_verdict_is_found() {
     };
     let cell = grid_disagreements(&edit("Was(Failed)", "O", "P"));
     assert_eq!(cell.len(), 1, "{cell:?}");
+    // The one cell that is a note: made a silence, it is found.
+    let note = grid_disagreements(&edit("Served(There)", "L", "S"));
+    assert_eq!(note.len(), 1, "{note:?}");
+    assert!(
+        note[0].contains("Served(There) x RefusedAsView"),
+        "{note:?}"
+    );
     assert!(
         !grid_disagreements(&edit("NoSuchRelation", "NoSuchRelation", "NoSuchRelationX"))
             .is_empty()
@@ -4887,6 +4911,7 @@ fn failed_words(before: &Before) -> Option<&str> {
             | Written::RefusedUnwritable
             | Written::RelationUnreadable,
         )
+        | Before::Served(_)
         | Before::NameNotAsked(_)
         | Before::NoSuchRelation => None,
     }
@@ -4945,10 +4970,11 @@ fn a_view_write_no_trigger_serves_is_answered_refused_as_a_view() {
         state(setup, &[], "v", "update", Some("a")),
         Before::Was(Written::RefusedAsView)
     );
-    // Negative: the write a trigger serves is not refused.
+    // Negative: the write a trigger serves is not refused, and a view's compiled
+    // write says which trigger served it.
     assert_eq!(
         state(setup, &[], "v", "delete", None),
-        Before::Was(Written::Compiled)
+        Before::Served(Still::There(vec!["g".to_owned()]))
     );
 }
 
@@ -5050,7 +5076,7 @@ fn a_relation_the_plan_renames_is_looked_up_under_its_old_name_and_one_it_takes_
     let was = |table, name| {
         before
             .relations
-            .answer(&backward, table, "update", Some(name))
+            .answer(&backward, table, &[], "update", Some(name))
     };
     assert_eq!(was("u", "c"), Before::Was(Written::Compiled), "u.c was t.a");
     assert_eq!(was("u", "b"), Before::Was(Written::Compiled));
@@ -5069,7 +5095,7 @@ fn a_relation_the_plan_renames_is_looked_up_under_its_old_name_and_one_it_takes_
         columns: Vec::new(),
     };
     let twice = Backward::of(&twice);
-    let first = before.relations.answer(&twice, "u", "insert", None);
+    let first = before.relations.answer(&twice, "u", &[], "insert", None);
     assert_eq!(
         first,
         Before::Was(Written::Compiled),
@@ -5078,24 +5104,27 @@ fn a_relation_the_plan_renames_is_looked_up_under_its_old_name_and_one_it_takes_
     // Negative: without the plan's renames the names are themselves.
     let none = Backward::of(&Renamed::default());
     assert_eq!(
-        before.relations.answer(&none, "t", "update", Some("a")),
+        before
+            .relations
+            .answer(&none, "t", &[], "update", Some("a")),
         Before::Was(Written::Compiled)
     );
     assert_eq!(
-        before.relations.answer(&none, "u", "update", Some("a")),
+        before
+            .relations
+            .answer(&none, "u", &[], "update", Some("a")),
         Before::NoSuchRelation
     );
 }
 
-/// What `plan` tells of a plan, on a connection that may write or one that may not
-/// (the rebuild's transaction), as the notes and the refusals.
-fn told(
+/// A database as it was before a plan and as it is after it, asked on a connection
+/// that may write or one that may not (the rebuild's transaction).
+fn before_and_after(
     setup: &str,
     unread: &[&str],
     plan: &str,
-    renamed: &Renamed,
     read_only: bool,
-) -> (Vec<String>, Vec<String>) {
+) -> (Resolution, Resolution) {
     let mut db = file(setup);
     unread_heads(&mut db, unread);
     let c = db.connection();
@@ -5111,10 +5140,29 @@ fn told(
         .unwrap_or_else(|e| panic!("{plan}: {e}"));
     set(read_only);
     let after = resolution(c).expect("after");
+    (before, after)
+}
+
+/// What `plan` tells of a plan, on a connection that may write or one that may not
+/// (the rebuild's transaction), as the notes and the refusals.
+fn told(
+    setup: &str,
+    unread: &[&str],
+    plan: &str,
+    renamed: &Renamed,
+    read_only: bool,
+) -> (Vec<String>, Vec<String>) {
+    let (before, after) = before_and_after(setup, unread, plan, read_only);
     (
         after.new_since(&before, renamed),
         after.not_compared(&before, renamed),
     )
+}
+
+/// The lines a plan says of the writes a view stops taking (#3405).
+fn unserved(setup: &str, unread: &[&str], plan: &str, read_only: bool) -> Vec<String> {
+    let (before, after) = before_and_after(setup, unread, plan, read_only);
+    after.unserved(&before, &Renamed::default())
 }
 
 const UNREAD_VIEW: &str = "CREATE TABLE t(a); CREATE VIEW v AS SELECT * FROM t; \
@@ -5456,14 +5504,15 @@ fn the_renames_are_indexed_once_however_many_writes_fail() {
     assert_eq!((built() - b, visited() - v), (0, 0));
 }
 
-/// A plan that **edits** a view's trigger so that it no longer serves a name says
-/// nothing of that name, as one that drops the trigger does (the maintainer's
-/// cell M5): the edit is the user's declaration. Measured on the engine: with
-/// `INSTEAD OF UPDATE OF a, b` cut to `OF a`, the update of `b` compiled before
-/// and is refused as the view's own after, which is no failure, and `origin/master`
-/// says nothing of it either.
+/// A plan that **edits** a view's trigger so that it no longer serves a name is
+/// told by a note (the maintainer's cell M5, amended 2026-12-10): the trigger is
+/// still there, and what it no longer does is not what a drop says. Measured on the
+/// engine: with `INSTEAD OF UPDATE OF a, b` cut to `OF a`, the update of `b`
+/// compiled before and is refused as the view's own after, which is no failure,
+/// and `origin/master` says nothing of it. The note is the same on a connection
+/// that may write and on one that may not: it needs no trigger asked alone.
 #[test]
-fn a_view_trigger_the_plan_edits_so_it_no_longer_serves_a_write_leaves_that_write_silent() {
+fn a_view_trigger_the_plan_edits_so_it_no_longer_serves_a_write_is_told_by_a_note() {
     let setup = "CREATE TABLE t(a, b); CREATE VIEW v AS SELECT a, b FROM t; \
                  CREATE TRIGGER g INSTEAD OF UPDATE OF a, b ON v BEGIN UPDATE t SET a = 1; END";
     let edit = "DROP TRIGGER g; \
@@ -5474,12 +5523,17 @@ fn a_view_trigger_the_plan_edits_so_it_no_longer_serves_a_write_leaves_that_writ
     c.execute_batch(edit).expect("plan");
     let after = resolution(c).expect("after");
     let was = |r: &Resolution, name| answer_of(r, "v", "update", Some(name));
-    assert_eq!(was(&before, "b"), Before::Was(Written::Compiled));
+    let served = Before::Served(Still::There(vec!["g".to_owned()]));
+    assert_eq!(was(&before, "b"), served);
     assert_eq!(was(&after, "b"), Before::Was(Written::RefusedAsView));
     // The name it still serves is untouched.
-    assert_eq!(was(&after, "a"), Before::Was(Written::Compiled));
+    assert_eq!(was(&after, "a"), served);
     let none = Renamed::default();
+    let line = "an update of `v` (setting `b`) is refused after the plan, though the view took \
+                it before it: the plan changed the trigger `g` so that it no longer fires for it";
     for only in [false, true] {
+        assert_eq!(unserved(setup, &[], edit, only), vec![line], "{only}");
+        // It is a note: no refusal, and not one of the notes of what could not be asked.
         assert_eq!(
             told(setup, &[], edit, &none, only),
             (vec![], vec![]),
@@ -5501,4 +5555,265 @@ fn a_view_trigger_the_plan_edits_so_it_no_longer_serves_a_write_leaves_that_writ
         new.len() == 1 && new[0].starts_with("an update of `v` (setting `a`)"),
         "{new:?}"
     );
+}
+
+const WITH_VIEW: &str = "CREATE TABLE t(a, b, c); CREATE VIEW v AS SELECT * FROM t;";
+
+fn update_trigger(name: &str, of: &str) -> String {
+    format!(
+        "CREATE TRIGGER {name} INSTEAD OF UPDATE {of} ON v BEGIN UPDATE t SET a = new.a WHERE a = old.a; END;"
+    )
+}
+
+fn insert_trigger(name: &str) -> String {
+    format!(
+        "CREATE TRIGGER {name} INSTEAD OF INSERT ON v BEGIN INSERT INTO t(a) VALUES (new.a); END;"
+    )
+}
+
+/// Every case is told the same on a connection that may write and on one that
+/// may not, so the helper asks both.
+fn unserved_both(setup: &str, plan: &str) -> Vec<String> {
+    let said = unserved(setup, &[], plan, false);
+    assert_eq!(said, unserved(setup, &[], plan, true), "{plan}");
+    said
+}
+
+/// The other half of M5: a plan that **drops** the trigger that served a write
+/// declares it, and says nothing, whatever else the view has.
+#[test]
+fn a_dropped_trigger_leaves_the_writes_it_served_unsaid() {
+    let one = format!("{WITH_VIEW}{}", update_trigger("u", "OF a, b"));
+    assert!(unserved_both(&one, "DROP TRIGGER u").is_empty());
+    // Two triggers, the only one that served `b` dropped: the one kept never did.
+    let two = format!(
+        "{WITH_VIEW}{}{}",
+        update_trigger("u1", "OF a"),
+        update_trigger("u2", "OF b")
+    );
+    assert!(unserved_both(&two, "DROP TRIGGER u2").is_empty());
+    // The insert trigger replaced by an update one under a new name: the insert
+    // trigger was dropped.
+    let insert = format!("{WITH_VIEW}{}", insert_trigger("i"));
+    let swap = format!("DROP TRIGGER i; {}", update_trigger("u", ""));
+    assert!(unserved_both(&insert, &swap).is_empty());
+    // Negative: the same triggers, one of them cut and not dropped, say it.
+    let cut = format!("DROP TRIGGER u1; {}", update_trigger("u1", "OF b"));
+    assert_eq!(unserved_both(&two, &cut).len(), 1);
+}
+
+/// Of two triggers that served a write, the note names the one that stayed.
+#[test]
+fn of_two_triggers_that_served_a_write_the_note_names_the_one_that_stayed() {
+    let setup = format!(
+        "{WITH_VIEW}{}{}",
+        update_trigger("u1", "OF a, b"),
+        update_trigger("u2", "OF b")
+    );
+    let plan = format!(
+        "DROP TRIGGER u1; DROP TRIGGER u2; {}",
+        update_trigger("u1", "OF a")
+    );
+    let said = unserved_both(&setup, &plan);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(
+        said[0].starts_with("an update of `v` (setting `b`) is refused after the plan")
+            && said[0].contains("the trigger `u1` so that")
+            && !said[0].contains("u2"),
+        "{said:?}"
+    );
+    // Negative: both served it and both stayed, so both are named, once.
+    let both = format!(
+        "DROP TRIGGER u1; DROP TRIGGER u2; {}{}",
+        update_trigger("u1", "OF a"),
+        update_trigger("u2", "OF c")
+    );
+    let said = unserved_both(&setup, &both);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(
+        said[0].contains("the triggers `u1`, `u2` so that they no longer fire"),
+        "{said:?}"
+    );
+}
+
+/// A trigger changed to another event no longer serves what it served, though the
+/// kind of write has no list to cut; made again under another name it is a drop.
+#[test]
+fn a_trigger_changed_to_another_event_is_told_and_one_made_again_under_another_name_is_not() {
+    let update = format!("{WITH_VIEW}{}", update_trigger("u", ""));
+    let to_delete = "DROP TRIGGER u; CREATE TRIGGER u INSTEAD OF DELETE ON v BEGIN DELETE FROM t WHERE a = old.a; END";
+    let said = unserved_both(&update, to_delete);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(
+        said[0].starts_with("an update of `v` (setting `a`, `b`, `c`, `rowid`, `_rowid_`, `oid`) is refused after the plan"),
+        "{said:?}"
+    );
+    let insert = format!("{WITH_VIEW}{}", insert_trigger("i"));
+    let same_name = format!("DROP TRIGGER i; {}", update_trigger("i", ""));
+    let said = unserved_both(&insert, &same_name);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(
+        said[0].starts_with("an insert into `v` is refused after the plan"),
+        "{said:?}"
+    );
+    // Negative: the stated limit (DEC-3379.1, N4). Dropped and made again under
+    // another name with a narrower list, it is a drop and an add, and says nothing.
+    let narrow = format!("{WITH_VIEW}{}", update_trigger("u", "OF a, b"));
+    let renamed = format!("DROP TRIGGER u; {}", update_trigger("u2", "OF a"));
+    assert!(unserved_both(&narrow, &renamed).is_empty());
+}
+
+/// A trigger is the same trigger by its name on the same view: one that moved to
+/// another view is not there, and a name in another case is.
+#[test]
+fn a_trigger_is_the_same_by_its_folded_name_on_the_same_view() {
+    let setup = format!(
+        "{WITH_VIEW} CREATE VIEW w AS SELECT * FROM t; {}\
+         CREATE TRIGGER d INSTEAD OF DELETE ON v BEGIN DELETE FROM t WHERE a = old.a; END;",
+        update_trigger("u", "OF a, b")
+    );
+    // `u` moved to `w`, and `v` keeps `d`: what served `v` is gone.
+    let moved = "DROP TRIGGER u; CREATE TRIGGER u INSTEAD OF UPDATE OF a, b ON w BEGIN UPDATE t SET a = new.a WHERE a = old.a; END";
+    assert!(unserved_both(&setup, moved).is_empty());
+    // Negative: made again on `v` in another case and narrower, it is the same.
+    let again = format!("DROP TRIGGER u; {}", update_trigger("U", "OF a"));
+    let said = unserved_both(&setup, &again);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("the trigger `U` so that"), "{said:?}");
+}
+
+/// A view dropped and made again takes its triggers with it; a trigger made again
+/// narrower is told, one made again as it was refuses nothing, and one not made
+/// again was dropped.
+#[test]
+fn a_view_made_again_is_told_only_where_a_trigger_is_made_again_narrower() {
+    let setup = format!("{WITH_VIEW}{}", update_trigger("u", "OF a, b"));
+    let remake = "DROP VIEW v; CREATE VIEW v AS SELECT * FROM t;";
+    let narrower = format!("{remake} {}", update_trigger("u", "OF a"));
+    let said = unserved_both(&setup, &narrower);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(
+        said[0].starts_with("an update of `v` (setting `b`)"),
+        "{said:?}"
+    );
+    let same = format!("{remake} {}", update_trigger("u", "OF a, b"));
+    assert!(unserved_both(&setup, &same).is_empty());
+    // Negative: no trigger made again.
+    assert!(unserved_both(&setup, remake).is_empty());
+}
+
+/// A write whose server cannot be named is not told: a head the reader cannot
+/// parse served it (the stated limit, DEC-3379.1, N7).
+#[test]
+fn a_write_served_by_a_head_that_is_not_read_is_not_told() {
+    let setup = format!("{WITH_VIEW}{}", update_trigger("u", "OF a, b"));
+    let edit = format!("DROP TRIGGER u; {}", update_trigger("u", "OF a"));
+    for only in [false, true] {
+        assert!(unserved(&setup, &["u"], &edit, only).is_empty(), "{only}");
+        assert!(
+            unserved(&setup, &["u"], "DROP TRIGGER u", only).is_empty(),
+            "{only}"
+        );
+    }
+    // Negative: the same edit with the head read is told.
+    assert_eq!(unserved_both(&setup, &edit).len(), 1);
+}
+
+/// One line for each view, kind of write and set of triggers.
+#[test]
+fn the_writes_a_trigger_stops_serving_are_one_line_for_one_set_of_triggers() {
+    let one = format!("{WITH_VIEW}{}", update_trigger("u1", "OF a, b, c"));
+    let cut = format!("DROP TRIGGER u1; {}", update_trigger("u1", "OF a"));
+    let said = unserved_both(&one, &cut);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(
+        said[0].starts_with("an update of `v` (setting `b`, `c`)"),
+        "{said:?}"
+    );
+    // Negative: two names, two triggers, two lines, in the order they were asked.
+    let two = format!(
+        "{WITH_VIEW}{}{}",
+        update_trigger("u1", "OF a, b"),
+        update_trigger("u2", "OF a, c")
+    );
+    let cut = format!(
+        "DROP TRIGGER u1; DROP TRIGGER u2; {}{}",
+        update_trigger("u1", "OF a"),
+        update_trigger("u2", "OF a")
+    );
+    let said = unserved_both(&two, &cut);
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(
+        said[0].starts_with("an update of `v` (setting `b`)") && said[0].contains("`u1`"),
+        "{said:?}"
+    );
+    assert!(
+        said[1].starts_with("an update of `v` (setting `c`)") && said[1].contains("`u2`"),
+        "{said:?}"
+    );
+}
+
+/// Every name in the line is escaped: a trigger or a view named with a line feed
+/// or an escape character cannot move or hide what the line says.
+#[test]
+fn the_names_in_the_line_are_escaped() {
+    let setup = "CREATE TABLE t(a, b); CREATE VIEW \"v\nx\" AS SELECT * FROM t; \
+                 CREATE TRIGGER \"u\nx\u{1b}\" INSTEAD OF UPDATE OF a, b ON \"v\nx\" \
+                 BEGIN UPDATE t SET a = 1; END";
+    let plan = "DROP TRIGGER \"u\nx\u{1b}\"; \
+                CREATE TRIGGER \"u\nx\u{1b}\" INSTEAD OF UPDATE OF a ON \"v\nx\" BEGIN UPDATE t SET a = 1; END";
+    let said = unserved_both(setup, plan);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(
+        !said[0].contains(['\n', '\u{1b}'])
+            && said[0].contains("`v\\nx`")
+            && said[0].contains("`u\\nx\\u{1b}`"),
+        "{said:?}"
+    );
+}
+
+/// What a plan that changes no trigger of a view costs, in counts and not in time:
+/// the lists of triggers are compared for each view that has one, and no write is
+/// looked up, however many writes the views refuse. A plan that changes the
+/// triggers of one view looks up that view's refused writes and no other's.
+#[test]
+fn a_plan_that_changes_no_view_trigger_looks_up_no_write() {
+    let mut setup = String::new();
+    for i in 0..50 {
+        setup.push_str(&format!(
+            "CREATE TABLE t{i}(a, b); CREATE VIEW v{i} AS SELECT * FROM t{i}; \
+             CREATE TRIGGER d{i} INSTEAD OF DELETE ON v{i} BEGIN DELETE FROM t{i}; END; "
+        ));
+    }
+    let mut db = file(&setup);
+    let c = db.connection();
+    let before = resolution(c).expect("before");
+    let answered = || super::answer::ANSWERED.with(std::cell::Cell::get);
+    let compared = || super::answer::LISTS_COMPARED.with(std::cell::Cell::get);
+    let built = || super::answer::BACKWARD_BUILT.with(std::cell::Cell::get);
+    // Nothing of any view changes, a body included: each of the 50 lists is
+    // compared, and no write and no rename is looked up.
+    c.execute_batch(
+        "CREATE TABLE zz(x); DROP TRIGGER d5; \
+         CREATE TRIGGER d5 INSTEAD OF DELETE ON v5 BEGIN DELETE FROM t5 WHERE a = old.a; END",
+    )
+    .expect("plan");
+    let after = resolution(c).expect("after");
+    let (a, l, b) = (answered(), compared(), built());
+    assert!(after.unserved(&before, &Renamed::default()).is_empty());
+    assert_eq!((answered() - a, compared() - l, built() - b), (0, 50, 0));
+    // Negative: one view's trigger serves another write now. Its six refused
+    // writes (the insert, the delete, the update of `b` and the three names of the
+    // rowid) are looked up, and the 49 others' two hundred and ninety-four are not.
+    c.execute_batch(
+        "DROP TRIGGER d17; \
+         CREATE TRIGGER d17 INSTEAD OF UPDATE OF a ON v17 BEGIN UPDATE t17 SET a = new.a; END",
+    )
+    .expect("plan");
+    let after = resolution(c).expect("after");
+    let (a, l, b) = (answered(), compared(), built());
+    let said = after.unserved(&before, &Renamed::default());
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].starts_with("a delete from `v17`"), "{said:?}");
+    assert_eq!((answered() - a, compared() - l, built() - b), (6, 50, 1));
 }

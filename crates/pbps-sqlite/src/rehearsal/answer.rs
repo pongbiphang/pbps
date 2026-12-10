@@ -11,13 +11,17 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::Renamed;
+use super::{Renamed, fires};
+use crate::catalog::text::TriggerHead;
 use crate::ident;
 
 #[cfg(test)]
 thread_local! {
     /// How many writes this thread looked up as they were before a plan.
     pub(super) static ANSWERED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many views this thread compared the list of triggers of, before a plan
+    /// and after it, to decide whether a refused write could have been served.
+    pub(super) static LISTS_COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// What one write did when it was asked.
@@ -49,10 +53,15 @@ pub(super) enum Written {
 
 /// What a write that fails after the plan was **before** it, under the plan's
 /// renames. `Written` holds what can be made after a plan too: after it
-/// everything is asked, so the two answers below only exist about before.
+/// everything is asked, so the answers below that are not `Was` only exist about
+/// before.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Before {
     Was(Written),
+    /// It compiled, on a view, and a trigger of the view served it: the one thing
+    /// `Was(Written::Compiled)` says of a table. Carries whether a trigger that
+    /// served it is still on the view after the plan (#3405).
+    Served(Still),
     /// The relation was asked and this name was not: a column or a name of the
     /// rowid the plan adds, or one the engine could not set (a generated or hidden
     /// column the plan makes ordinary). Carries what the same kind of write did on
@@ -61,6 +70,24 @@ pub(super) enum Before {
     /// There was no such relation before the plan: the plan makes it, or renames
     /// another away from this name.
     NoSuchRelation,
+}
+
+/// Whether a trigger that served a write on a view before the plan is on the view
+/// after it. A trigger is the same trigger by its name, folded: one that was
+/// moved to another relation or made again under another name is one the plan
+/// dropped (a trigger's identity is its relation and its name, and a rename is a
+/// drop and an add), and a drop is declared.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Still {
+    /// At least one is, under the name the database has now: the plan changed it,
+    /// and it no longer serves the write.
+    There(Vec<String>),
+    /// None is: the plan dropped what served the write.
+    Gone,
+    /// What served the write cannot be named, because no trigger of the view
+    /// whose head is read fires for it (a head the reader cannot parse served
+    /// it): neither there nor gone.
+    Unknown,
 }
 
 /// What the other writes of one kind on one relation did.
@@ -83,6 +110,9 @@ pub(super) enum Told {
     ThePlans,
     /// It could not be compared: a note.
     NotCompared,
+    /// A view took it before the plan, and a trigger that served it was changed
+    /// so that it no longer does: a note (#3405).
+    NoLongerServed,
     /// Nothing to tell: the write does not fail after the plan.
     Silent,
 }
@@ -111,6 +141,9 @@ pub(super) fn verdict(before: &Before, after: &Written) -> Told {
                 // Nothing could be asked, so nothing is old and nothing is new.
                 Written::RelationUnreadable => Told::NotCompared,
             },
+            // A trigger served it, and something fails now: as for a write that
+            // compiled.
+            Before::Served(Still::There(_) | Still::Gone | Still::Unknown) => Told::ThePlans,
             // No write of the kind failed on any name asked. That is not the same as
             // "all compiled": some may have been refused as the view's own or the
             // module's, which no change of a plan turns into an old break, so a
@@ -121,11 +154,27 @@ pub(super) fn verdict(before: &Before, after: &Written) -> Told {
         },
         // A write that compiles says nothing, a mended failure included.
         Written::Compiled => Told::Silent,
-        // A view that cannot be written is no failure, **and a plan that drops a
-        // trigger, or changes it so that it no longer serves the write, is
-        // declared**: the drop or the edit is what the user asked for, so a write
-        // that worked and is now refused as the view's own is silent.
-        Written::RefusedAsView => Told::Silent,
+        // A view that cannot be written is no failure. **A plan that drops the
+        // trigger that served a write declares it**: the drop is what the user
+        // asked for, so a write that worked and is now refused as the view's own is
+        // silent. **One that changes the trigger so that it no longer serves the
+        // write is told** (the maintainer's cell M5, amended 2026-12-10): the
+        // trigger is still there, and what it no longer does is not what a drop
+        // says. A write whose server cannot be named, or that no trigger served
+        // (a table the plan replaced by a view), is not told.
+        Written::RefusedAsView => match before {
+            Before::Served(Still::There(_)) => Told::NoLongerServed,
+            Before::Served(Still::Gone | Still::Unknown)
+            | Before::Was(
+                Written::Compiled
+                | Written::Failed(_)
+                | Written::RefusedAsView
+                | Written::RefusedUnwritable
+                | Written::RelationUnreadable,
+            )
+            | Before::NameNotAsked(KindWas::AllWorked | KindWas::SomeFailed)
+            | Before::NoSuchRelation => Told::Silent,
+        },
         Written::RefusedUnwritable => Told::Silent,
         // The relation's own finding says it (a view that cannot be selected from).
         Written::RelationUnreadable => Told::Silent,
@@ -149,22 +198,76 @@ pub(super) struct Failure<'a> {
     pub(super) name: Option<&'a str>,
     pub(super) words: &'a str,
     pub(super) written: &'a Written,
+    /// The triggers of the relation as the plan leaves it.
+    pub(super) triggers: &'a [Trigger],
+}
+
+/// A write refused as the view's own, as it is looked up to see whether the plan
+/// stopped serving it.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Refusal<'a> {
+    pub(super) table: &'a str,
+    pub(super) kind: &'static str,
+    pub(super) name: Option<&'a str>,
+    pub(super) written: &'a Written,
+    /// The triggers of the view as the plan leaves it.
+    pub(super) triggers: &'a [Trigger],
 }
 
 impl Recorded {
-    fn failure<'a>(&'a self, table: &'a str) -> Option<Failure<'a>> {
+    fn failure<'a>(&'a self, relation: &'a Relation) -> Option<Failure<'a>> {
         match &self.written {
             Written::Failed(words) => Some(Failure {
-                table,
+                table: &relation.name,
                 kind: self.kind,
                 name: self.name.as_deref(),
                 words,
                 written: &self.written,
+                triggers: &relation.triggers,
             }),
             Written::Compiled
             | Written::RefusedAsView
             | Written::RefusedUnwritable
             | Written::RelationUnreadable => None,
+        }
+    }
+
+    fn refusal<'a>(&'a self, relation: &'a Relation) -> Option<Refusal<'a>> {
+        match &self.written {
+            Written::RefusedAsView => Some(Refusal {
+                table: &relation.name,
+                kind: self.kind,
+                name: self.name.as_deref(),
+                written: &self.written,
+                triggers: &relation.triggers,
+            }),
+            Written::Compiled
+            | Written::Failed(_)
+            | Written::RefusedUnwritable
+            | Written::RelationUnreadable => None,
+        }
+    }
+}
+
+/// One trigger of a view, as the rehearsal read it: by its name, and by the head
+/// where the reader could parse it. The body is not here: a trigger that changes
+/// only its body serves what it served.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Trigger {
+    /// As the database names it, for the words of a line.
+    name: String,
+    /// Folded, which is what two triggers are compared by.
+    key: String,
+    /// `None` where the head is not read: it may serve any write.
+    head: Option<TriggerHead>,
+}
+
+impl Trigger {
+    pub(super) fn new(name: &str, head: Option<&TriggerHead>) -> Self {
+        Self {
+            name: name.to_owned(),
+            key: ident::fold(name).into_owned(),
+            head: head.cloned(),
         }
     }
 }
@@ -190,6 +293,10 @@ pub(super) struct Relation {
     at: BTreeMap<(&'static str, Option<String>), usize>,
     /// The kinds with a failed answer, so that what the kind did needs no scan.
     failed: BTreeSet<&'static str>,
+    /// Whether it is a view, whose compiled write was served by a trigger.
+    view: bool,
+    /// The triggers of a view, by folded name; none for any other relation.
+    triggers: Vec<Trigger>,
 }
 
 impl Relation {
@@ -209,7 +316,16 @@ impl Relation {
             answers: Vec::new(),
             at: BTreeMap::new(),
             failed: BTreeSet::new(),
+            view: false,
+            triggers: Vec::new(),
         }
+    }
+
+    /// It is a view with these triggers.
+    pub(super) fn view_with(&mut self, triggers: Vec<Trigger>) {
+        self.view = true;
+        self.triggers = triggers;
+        self.triggers.sort_by(|a, b| a.key.cmp(&b.key));
     }
 
     /// An update of `name` was asked.
@@ -241,6 +357,60 @@ impl Relation {
             .map_or(Written::Compiled, |at| self.answers[*at].written.clone())
     }
 
+    /// What a write of a view that compiled was served by, against the triggers
+    /// the view has after the plan (sorted by folded name): none for a relation
+    /// that is not a view, whose compiled write is just that.
+    fn served(&self, kind: &'static str, name: Option<&str>, now: &[Trigger]) -> Option<Still> {
+        if !self.view {
+            return None;
+        }
+        let mut servers = self
+            .triggers
+            .iter()
+            .filter(|trigger| {
+                trigger
+                    .head
+                    .as_ref()
+                    .is_some_and(|head| fires(head, kind, name))
+            })
+            .peekable();
+        // The engine compiled the write, so something served it; if no trigger
+        // whose head is read does, it cannot be named, and **that is not gone**.
+        if servers.peek().is_none() {
+            return Some(Still::Unknown);
+        }
+        let there: Vec<String> = servers
+            .filter_map(|server| {
+                let at = now.binary_search_by(|now| now.key.cmp(&server.key)).ok()?;
+                Some(now[at].name.clone())
+            })
+            .collect();
+        Some(if there.is_empty() {
+            Still::Gone
+        } else {
+            Still::There(there)
+        })
+    }
+
+    /// What `written` of this relation, which was a write before the plan, is.
+    fn before(
+        &self,
+        written: Written,
+        kind: &'static str,
+        name: Option<&str>,
+        now: &[Trigger],
+    ) -> Before {
+        match written {
+            Written::Compiled => self
+                .served(kind, name, now)
+                .map_or(Before::Was(Written::Compiled), Before::Served),
+            Written::Failed(_)
+            | Written::RefusedAsView
+            | Written::RefusedUnwritable
+            | Written::RelationUnreadable => Before::Was(written),
+        }
+    }
+
     fn kind_was(&self, kind: &'static str) -> KindWas {
         if self.failed.contains(kind) {
             KindWas::SomeFailed
@@ -268,19 +438,61 @@ impl Book {
     /// Every write that does not compile, in the order it was asked.
     pub(super) fn failures(&self) -> impl Iterator<Item = Failure<'_>> {
         let each = self.list.iter().flat_map(|relation| {
-            let table = relation.name.as_str();
-            relation.answers.iter().map(move |one| one.failure(table))
+            relation
+                .answers
+                .iter()
+                .map(move |one| one.failure(relation))
         });
         each.flatten()
     }
 
-    /// What a write that fails after the plan was before it. `table` and `name`
-    /// are the plan's: they are looked up **backwards** through the renames, for
-    /// this write only, so a plan that breaks nothing asks nothing of them.
+    /// Every write refused as the view's own, on a view whose triggers the plan
+    /// changed, in the order it was asked. **A view whose triggers are the same
+    /// before and after is not looked at, and neither is one that has none**:
+    /// what served a write is gone with the last trigger (a drop, which is
+    /// declared), and a view that serves what it served refuses nothing it took.
+    pub(super) fn refusals<'a>(&'a self, before: &'a Book) -> impl Iterator<Item = Refusal<'a>> {
+        let changed = self
+            .list
+            .iter()
+            .filter(|relation| !relation.triggers.is_empty() && !before.same_triggers(relation));
+        changed
+            .flat_map(|relation| {
+                relation
+                    .answers
+                    .iter()
+                    .map(move |one| one.refusal(relation))
+            })
+            .flatten()
+    }
+
+    /// Whether the relation of this name here has the triggers `relation` has.
+    fn same_triggers(&self, relation: &Relation) -> bool {
+        #[cfg(test)]
+        LISTS_COMPARED.with(|count| count.set(count.get() + 1));
+        self.index
+            .get(ident::fold(&relation.name).as_ref())
+            .is_some_and(|at| self.list[*at].triggers == relation.triggers)
+    }
+
+    /// The triggers of the relation of this name, as the plan leaves them.
+    #[cfg(test)]
+    pub(super) fn triggers_of(&self, name: &str) -> &[Trigger] {
+        self.index
+            .get(ident::fold(name).as_ref())
+            .map_or(&[], |at| &self.list[*at].triggers)
+    }
+
+    /// What a write that fails or is refused after the plan was before it. `table`
+    /// and `name` are the plan's: they are looked up **backwards** through the
+    /// renames, for this write only, so a plan that breaks nothing asks nothing of
+    /// them. `now` is the triggers the relation has after the plan, which say
+    /// whether what served a view's write is still there.
     pub(super) fn answer(
         &self,
         renamed: &Backward,
         table: &str,
+        now: &[Trigger],
         kind: &'static str,
         name: Option<&str>,
     ) -> Before {
@@ -297,13 +509,13 @@ impl Book {
             return Before::Was(Written::RelationUnreadable);
         }
         let Some(name) = name else {
-            return Before::Was(relation.written(kind, None));
+            return relation.before(relation.written(kind, None), kind, None, now);
         };
         let Some(was) = renamed.column(table, name) else {
             return Before::NameNotAsked(relation.kind_was(kind));
         };
         if relation.names.contains(ident::fold(&was).as_ref()) {
-            Before::Was(relation.written(kind, Some(&was)))
+            relation.before(relation.written(kind, Some(&was)), kind, Some(&was), now)
         } else {
             Before::NameNotAsked(relation.kind_was(kind))
         }
