@@ -142,6 +142,21 @@ pub fn unmanaged_refusal(
     dependents: &[Dependent],
     declared: &Schema,
 ) -> Option<String> {
+    unmanaged_refusal_for(id, dependents, declared, true)
+}
+
+/// [`unmanaged_refusal`], stated for how the engine changes `id`. `rebuilds`
+/// says whether the change is a drop and a create. An engine that changes a routine in
+/// place (SQL Server's `CREATE OR ALTER`) still cannot change or drop one that
+/// a CHECK or DEFAULT calls (error 3729, DEC-2563.14), but it drops nothing
+/// to change it, so the reason must not say it does.
+#[must_use]
+pub fn unmanaged_refusal_for(
+    id: &ModuleId,
+    dependents: &[Dependent],
+    declared: &Schema,
+    rebuilds: bool,
+) -> Option<String> {
     let blocked: Vec<String> = dependents
         .iter()
         .filter(|d| !d.managed(declared))
@@ -176,6 +191,15 @@ pub fn unmanaged_refusal(
         .collect();
     if blocked.is_empty() {
         return None;
+    }
+    if !rebuilds {
+        return Some(format!(
+            "`{id}` cannot be changed or dropped while these objects depend on it, and this \
+             project could not take them off and put them back around the change \
+             (DEC-2563.14):\n{}\nDeclare them, or remove the dependency, and plan again.",
+            blocked.join("\n"),
+            id = id.shown()
+        ));
     }
     Some(format!(
         "`{id}` cannot be rebuilt: this engine has no `CREATE OR ALTER`, so the change is a drop \
@@ -250,6 +274,42 @@ mod policy_message_tests {
         );
         assert_eq!(dependents, original);
         assert!(unmanaged_refusal(&root, &[], &Schema::default()).is_none());
+    }
+
+    /// An engine that changes a routine in place is refused for the same
+    /// dependents, with a reason that does not claim a drop and a create
+    /// (#3410 review).
+    #[test]
+    fn an_in_place_engine_is_refused_without_the_rebuild_reason() {
+        let root: ModuleId = "app.f".parse().unwrap();
+        let dependents = [Dependent {
+            described: "constraint ck on table app.t".into(),
+            holds: Holds::TablePart {
+                table: pbps_model::TableName::new("app", "t"),
+                part: Part::Check("ck".into()),
+            },
+        }];
+        let refusal = unmanaged_refusal_for(&root, &dependents, &Schema::default(), false).unwrap();
+        assert_eq!(
+            refusal,
+            "`app.f` cannot be changed or dropped while these objects depend on it, and this \
+             project could not take them off and put them back around the change \
+             (DEC-2563.14):\n- constraint ck on table app.t -- this project does not declare \
+             it\nDeclare them, or remove the dependency, and plan again."
+        );
+        assert!(!refusal.contains("CREATE OR ALTER"), "{refusal}");
+        // Negative: an engine that rebuilds keeps the rebuild's reason, and
+        // nothing to refuse is no refusal on either.
+        assert_eq!(
+            unmanaged_refusal_for(&root, &dependents, &Schema::default(), true),
+            unmanaged_refusal(&root, &dependents, &Schema::default())
+        );
+        assert!(
+            unmanaged_refusal_for(&root, &dependents, &Schema::default(), true)
+                .unwrap()
+                .contains("cannot be rebuilt")
+        );
+        assert!(unmanaged_refusal_for(&root, &[], &Schema::default(), false).is_none());
     }
 
     #[test]

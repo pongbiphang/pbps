@@ -903,3 +903,67 @@ fn a_skip_seals_a_put_back_check_only_where_the_engine_adds_it_unvalidated() {
     assert_eq!(put_back(&Unvalidated, &none), (Revalidate::Rebuilt, 1));
     assert_eq!(put_back(&MinimalDialect, &none), (Revalidate::Rebuilt, 0));
 }
+
+/// On an engine that changes a routine in place, a holder this project does
+/// not declare still refuses the change (error 3729 on SQL Server), but the
+/// weave's reason does not claim a drop and a create (#3410 review).
+#[test]
+fn an_unmanaged_holder_of_a_routine_changed_in_place_is_refused_without_the_rebuild_reason() {
+    use pbps_model::{Module, ModuleKind};
+    let root: ModuleId = "app.f".parse().unwrap();
+    let found: BTreeMap<ModuleId, Vec<Dependent>> = [(
+        root.clone(),
+        vec![Dependent {
+            described: "constraint ck on table app.t".into(),
+            holds: Holds::TablePart {
+                table: "app.t".parse().unwrap(),
+                part: Part::Check("ck".into()),
+            },
+        }],
+    )]
+    .into();
+    let ids = IdsFile::default();
+    let declared = Schema::default();
+    let refusal = |kind: ModuleKind| {
+        let mut plan = crate::order::propose(ChangeSet {
+            changes: vec![PlannedChange::new(Change::Module(
+                ModuleChange::AlterModule {
+                    id: root.clone(),
+                    module: Box::new(Module {
+                        kind,
+                        definition: "(@x int) RETURNS int AS BEGIN RETURN @x + 1 END".into(),
+                        description: None,
+                        options: Default::default(),
+                    }),
+                },
+            ))],
+        });
+        weave(
+            &mut plan,
+            &found,
+            &declared,
+            Sources {
+                before: crate::Side {
+                    schema: &declared,
+                    ids: &ids,
+                },
+                after: &ids,
+            },
+            &pbps_dialect::MinimalDialect,
+            &BTreeMap::new(),
+        )
+        .unwrap_err()
+    };
+    let why = refusal(ModuleKind::Function);
+    assert!(
+        why.contains("`app.f` cannot be changed or dropped while these objects depend on it"),
+        "{why}"
+    );
+    assert!(why.contains("constraint ck on table app.t"), "{why}");
+    assert!(!why.contains("CREATE OR ALTER"), "{why}");
+    assert!(!why.contains("drop and a create"), "{why}");
+    // Negative: a view on the same engine has no `CREATE OR ALTER` (SQLite),
+    // so its change is a drop and a create, and the reason says so.
+    let view = refusal(ModuleKind::View);
+    assert!(view.contains("cannot be rebuilt"), "{view}");
+}

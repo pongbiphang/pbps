@@ -1285,7 +1285,7 @@ pub fn weave(
         &cs.boundaries.parents(),
     )?;
     let parts = projected_parts(&cs.changes);
-    for (root, _) in &roots {
+    for (root, kind) in &roots {
         let Some(deps) = found.get(root) else {
             continue;
         };
@@ -1301,7 +1301,15 @@ pub fn weave(
             })
             .cloned()
             .collect();
-        if let Some(why) = super::catalog::unmanaged_refusal(root, &blocked, &Schema::default()) {
+        if let Some(why) = super::catalog::unmanaged_refusal_for(
+            root,
+            &blocked,
+            &Schema::default(),
+            // SQL Server changes or drops a routine in place; a view without
+            // `CREATE OR ALTER` (SQLite's) is still a drop and a create.
+            dialect.rebuilds_modules()
+                || !matches!(kind, ModuleKind::Function | ModuleKind::Procedure),
+        ) {
             refused.push(why);
         }
     }
