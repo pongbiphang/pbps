@@ -426,6 +426,7 @@ def stray_mentions(tree, path, spans):
         lines = [
             d.first for d in decls
             if not d.inline and d.name == module and posixpath.dirname(file) in ancestors
+            and may_load(tree, file, d, path)
         ] + [
             line for token, line in tokens(tree.text(file))
             if token.startswith('"') and names(token[1:], path, posixpath.dirname(file), ancestors)
@@ -437,6 +438,16 @@ def stray_mentions(tree, path, spans):
                 continue
             stray.append(f"{file}:{line}")
     return stray
+
+
+def may_load(tree, file, decl, path):
+    """Whether the declaration `decl` of `file` can load `path`, under any
+    way `file` is loaded (both, when none is known). One `mounts` does not
+    resolve, such as a `mod` inside a function body, may load anything."""
+    owns = {owns_dir for owns_dir, _, _ in loads(tree, file)} or {True, False}
+    balanced = tree.parse(file)[1]
+    resolved = [m[0] for o in owns for m in mounts(file, [decl], balanced, o)]
+    return not resolved or path in resolved
 
 
 def names(value, path, here, ancestors):

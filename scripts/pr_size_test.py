@@ -491,6 +491,45 @@ class MountedInTests(unittest.TestCase):
         files["tools/run.rs"] = files.pop("src/widgets/run.rs")
         self.assertEqual(self.verdicts(files, path), {path: True})
 
+    def test_a_mod_of_the_same_name_elsewhere_is_not_a_mention(self):
+        # lib.rs's `common` is src/common.rs; engine.rs's is
+        # src/engine/common.rs, which only a test mount loads.
+        verdicts = self.verdicts(
+            {
+                "src/lib.rs": "mod common;\nmod engine;\n",
+                "src/common.rs": "pub fn c() {}\n",
+                "src/engine.rs": "#[cfg(test)]\nmod common;\n",
+                "src/engine/common.rs": "fn e() {}\n",
+            },
+            "src/engine/common.rs", "src/common.rs",
+        )
+        self.assertEqual(
+            verdicts, {"src/engine/common.rs": True, "src/common.rs": False}
+        )
+
+    def test_a_mod_that_resolves_to_the_file_is_a_mention(self):
+        # stray.rs is loaded by nothing the parent search knows, so only
+        # the net sees its `mod common;`, resolved both ways it could be
+        # loaded; one of them is src/common.rs.
+        files = {
+            "src/lib.rs": "#[cfg(test)]\nmod common;\n",
+            "src/stray.rs": "mod common;\n",
+            "src/common.rs": "fn c() {}\n",
+        }
+        self.assertEqual(self.verdicts(files, "src/common.rs"), {"src/common.rs": False})
+        files["src/stray.rs"] = "mod other;\n"
+        self.assertEqual(self.verdicts(files, "src/common.rs"), {"src/common.rs": True})
+
+    def test_a_mod_the_resolver_cannot_place_is_a_mention(self):
+        verdicts = self.verdicts(
+            {
+                "src/lib.rs": "#[cfg(test)]\nmod common;\npub fn f() {\n    mod common;\n}\n",
+                "src/common.rs": "fn c() {}\n",
+            },
+            "src/common.rs",
+        )
+        self.assertEqual(verdicts, {"src/common.rs": False})
+
     def test_a_file_name_that_is_not_an_identifier_runs_to_a_verdict(self):
         files = {
             "src/lib.rs": '#[cfg(test)]\n#[path = "extra(.rs"]\nmod helper;\n',
