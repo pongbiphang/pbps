@@ -20,6 +20,7 @@ impl ApplySession for pbps_pg::Postgres {
         plan: &pbps_model::SavedPlan,
         stored: &Schema,
         stored_ids: &IdsFile,
+        label: &str,
     ) -> anyhow::Result<()> {
         plan_session::postgres::check_drop_blockers(
             conn,
@@ -28,8 +29,20 @@ impl ApplySession for pbps_pg::Postgres {
             stored,
             stored_ids,
         )
+        .await?;
+        // A part the managed read leaves out can appear after the plan was
+        // made, and nothing above sees it (DEC-3286.1).
+        plan_session::postgres::check_left_out_parts(
+            conn,
+            &plan.changes,
+            &plan.ids,
+            pbps_diff::Side {
+                schema: stored,
+                ids: stored_ids,
+            },
+            label,
+        )
         .await
-        .map(|_| ())
     }
     async fn preflight_limits(
         &self,

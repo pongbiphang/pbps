@@ -4573,6 +4573,29 @@ fn occupant_params(
     ]
 }
 
+/// Adds one row's occupant to `out`. The query returns one row for each table
+/// above an index's owner, together by its ordering, and those rows differ in
+/// the tables above alone: they are one occupant, whose tables are all of
+/// them. A row of the same name that differs in anything else, such as a
+/// sequence the catalog records as owned by two columns, is another occupant
+/// and is kept, so that dropping either owner is seen to free the name.
+fn fold_occupant(out: &mut Vec<NameOccupant>, next: NameOccupant) {
+    if let Some(held) = out.last_mut().filter(|held| {
+        held.name == next.name
+            && held.kind == next.kind
+            && held.owner == next.owner
+            && held.owner_column == next.owner_column
+            && held.constraint_parent == next.constraint_parent
+            && held.constraint_above.is_some() == next.constraint_above.is_some()
+    }) {
+        if let (Some(tables), Some(more)) = (&mut held.constraint_above, next.constraint_above) {
+            tables.extend(more);
+        }
+        return;
+    }
+    out.push(next);
+}
+
 /// The [`NameOccupant`]s at `names`, those `owners` own (their indexes and
 /// owned sequences), and those holding one of `constraints`, a constraint name
 /// on a table or on a partition below it, read in the caller's transaction.
@@ -4624,32 +4647,28 @@ pub async fn relation_name_occupants(
             _ => None,
         };
         let name = TableName::new(text("schema_name")?, text("relation_name")?);
-        // One row for each table above the owner, together by the ordering.
-        if let Some(held) = out.last_mut().filter(|held| held.name == name) {
-            if let Some(tables) = &mut held.constraint_above {
-                tables.extend(above);
-            }
-            continue;
-        }
-        out.push(NameOccupant {
-            name,
-            kind,
-            owner,
-            owner_column: row.try_get::<&str>("owner_column")?.map(Into::into),
-            constraint_above: row
-                .try_get::<&str>("contype")?
-                .map(|_| above.into_iter().collect()),
-            constraint_parent: match (
-                row.try_get::<&str>("parent_schema")?,
-                row.try_get::<&str>("parent_table")?,
-                row.try_get::<&str>("parent_constraint")?,
-            ) {
-                (Some(schema), Some(table), Some(constraint)) => {
-                    Some((TableName::new(schema, table), constraint.to_owned()))
-                }
-                _ => None,
+        fold_occupant(
+            &mut out,
+            NameOccupant {
+                name,
+                kind,
+                owner,
+                owner_column: row.try_get::<&str>("owner_column")?.map(Into::into),
+                constraint_above: row
+                    .try_get::<&str>("contype")?
+                    .map(|_| above.into_iter().collect()),
+                constraint_parent: match (
+                    row.try_get::<&str>("parent_schema")?,
+                    row.try_get::<&str>("parent_table")?,
+                    row.try_get::<&str>("parent_constraint")?,
+                ) {
+                    (Some(schema), Some(table), Some(constraint)) => {
+                        Some((TableName::new(schema, table), constraint.to_owned()))
+                    }
+                    _ => None,
+                },
             },
-        });
+        );
     }
     Ok(out)
 }
@@ -6736,5 +6755,67 @@ mod tests {
         missing.as_object_mut().unwrap().remove("column_defaults");
         batch.insert("modules".into(), vec![missing]);
         assert!(decode_batch(&batch).is_err());
+    }
+
+    fn occupant(name: &str, owner: &str, above: Option<&[&str]>) -> NameOccupant {
+        NameOccupant {
+            name: TableName::new("app", name),
+            kind: "index",
+            owner: Some(TableName::new("app", owner)),
+            owner_column: None,
+            constraint_above: above
+                .map(|tables| tables.iter().map(|t| TableName::new("app", *t)).collect()),
+            constraint_parent: None,
+        }
+    }
+
+    #[test]
+    fn rows_of_one_index_that_differ_in_the_tables_above_are_one_occupant() {
+        let mut out = Vec::new();
+        for above in ["a", "b"] {
+            fold_occupant(&mut out, occupant("k", "leaf", Some(&[above])));
+        }
+        assert_eq!(out, vec![occupant("k", "leaf", Some(&["a", "b"]))]);
+    }
+
+    #[test]
+    fn a_single_row_is_kept_as_it_is() {
+        let mut out = Vec::new();
+        fold_occupant(&mut out, occupant("k", "leaf", Some(&[])));
+        assert_eq!(out, vec![occupant("k", "leaf", Some(&[]))]);
+    }
+
+    #[test]
+    fn rows_of_one_name_that_differ_in_an_owner_are_kept_apart() {
+        let owned = |table: &str, column: &str| NameOccupant {
+            name: TableName::new("app", "seq"),
+            kind: "sequence",
+            owner: Some(TableName::new("app", table)),
+            owner_column: Some(column.into()),
+            constraint_above: None,
+            constraint_parent: None,
+        };
+        let mut out = Vec::new();
+        for row in [owned("t", "a"), owned("t", "b"), owned("u", "a")] {
+            fold_occupant(&mut out, row);
+        }
+        assert_eq!(
+            out,
+            vec![owned("t", "a"), owned("t", "b"), owned("u", "a")],
+            "each owner stays, so dropping either column is seen to free the name"
+        );
+        // The same row twice is still one occupant.
+        let mut twice = Vec::new();
+        fold_occupant(&mut twice, owned("t", "a"));
+        fold_occupant(&mut twice, owned("t", "a"));
+        assert_eq!(twice, vec![owned("t", "a")]);
+    }
+
+    #[test]
+    fn a_constraint_row_and_a_plain_row_of_one_name_are_not_folded() {
+        let mut out = Vec::new();
+        fold_occupant(&mut out, occupant("k", "leaf", Some(&["a"])));
+        fold_occupant(&mut out, occupant("k", "leaf", None));
+        assert_eq!(out.len(), 2);
     }
 }

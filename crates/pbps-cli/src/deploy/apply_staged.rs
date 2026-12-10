@@ -340,6 +340,7 @@ pub(super) async fn apply_staged_under_lock<D: crate::engine::ApplySession>(
             plan,
             &entry.snapshot.schema,
             &entry.snapshot.ids,
+            &target.label,
         )
         .await?;
     }

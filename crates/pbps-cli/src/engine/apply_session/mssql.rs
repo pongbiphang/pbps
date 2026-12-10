@@ -20,6 +20,7 @@ impl ApplySession for pbps_mssql::Mssql {
         plan: &pbps_model::SavedPlan,
         stored: &Schema,
         stored_ids: &IdsFile,
+        _label: &str,
     ) -> anyhow::Result<()> {
         plan_session::mssql::check_drop_blockers(conn, &plan.changes, &plan.ids, stored, stored_ids)
             .await

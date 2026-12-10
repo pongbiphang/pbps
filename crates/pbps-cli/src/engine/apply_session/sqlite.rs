@@ -79,6 +79,7 @@ impl ApplySession for Sqlite {
         plan: &pbps_model::SavedPlan,
         stored: &Schema,
         stored_ids: &IdsFile,
+        _label: &str,
     ) -> anyhow::Result<()> {
         plan_session::sqlite::check_drop_blockers(
             conn,
@@ -831,7 +832,7 @@ mod tests {
                 plan_ids,
             );
             now(conn.begin(&pbps_sqlite::TRANSACTION)).expect("begin");
-            let res = now(dialect.drop_blockers(conn, &plan, &stored, &stored_ids));
+            let res = now(dialect.drop_blockers(conn, &plan, &stored, &stored_ids, "t"));
             now(conn.rollback(&pbps_sqlite::TRANSACTION)).expect("rollback");
             res
         };
@@ -933,7 +934,7 @@ mod tests {
             ))],
             stored_ids.clone(),
         );
-        let lock_err = now(dialect.drop_blockers(&mut conn, &plan, &stored, &stored_ids))
+        let lock_err = now(dialect.drop_blockers(&mut conn, &plan, &stored, &stored_ids, "t"))
             .expect_err("locked file must error");
         assert!(!lock_err.to_string().is_empty(), "{lock_err}");
         locker.execute("ROLLBACK", &[]).expect("unlock");

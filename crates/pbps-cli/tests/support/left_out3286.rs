@@ -305,6 +305,21 @@ fn retyped_plan(d: &Demo, connection: &str, file: &str, column: &str, to: &str) 
 /// declarations. The drop's recorded reason is the identity file's change, put
 /// back after, with the declarations.
 fn dropped_plan(d: &Demo, connection: &str, file: &str, table: &str, column: &str) -> Output {
+    dropped_plan_as(d, connection, file, table, column, &[], true)
+}
+
+/// [`dropped_plan`] with more arguments for `plan --db`. With `restore` false
+/// the drop and the declarations stay, committed, so that the plan the
+/// arguments save is one `apply` can run.
+fn dropped_plan_as(
+    d: &Demo,
+    connection: &str,
+    file: &str,
+    table: &str,
+    column: &str,
+    more: &[&str],
+    restore: bool,
+) -> Output {
     let path = d.dir.join(file);
     let was = std::fs::read_to_string(&path).unwrap();
     let ids = d.dir.join(".pbps/ids");
@@ -331,10 +346,17 @@ fn dropped_plan(d: &Demo, connection: &str, file: &str, table: &str, column: &st
         .collect();
     std::fs::write(&path, declared.join("\n") + "\n").unwrap();
     succeeds(d.run(&["drop", &format!("{table}.{column}"), "--reason", "left out"]));
-    let planned = d.run(&["plan", "--db", connection]);
-    std::fs::write(&path, was).unwrap();
-    for (path, text) in kept {
-        std::fs::write(path, text).unwrap();
+    if !restore {
+        d.commit();
+    }
+    let mut planning = vec!["plan", "--db", connection];
+    planning.extend_from_slice(more);
+    let planned = d.run(&planning);
+    if restore {
+        std::fs::write(&path, was).unwrap();
+        for (path, text) in kept {
+            std::fs::write(path, text).unwrap();
+        }
     }
     planned
 }
@@ -598,7 +620,121 @@ fn a_left_out_part_is_refused_by_what_the_engine_rebuilds_not_by_its_type_pair(p
     });
 }
 
+/// Columns for what appears after the plan: each is dropped by its own plan.
+const LATE_SETUP: &str = "CREATE SCHEMA ext; CREATE EXTENSION pg_trgm SCHEMA ext;
+    CREATE SCHEMA app;
+    CREATE TABLE app.docs (id integer PRIMARY KEY, body text, note text, other text, extra text)";
+
+/// How many of the table's columns by these names the catalog still has.
+fn columns_left(connection: &str, names: &str) -> i64 {
+    scalar(
+        connection,
+        &format!(
+            "SELECT count(*) FROM pg_attribute WHERE attrelid = 'app.docs'::regclass \
+             AND attnum > 0 AND NOT attisdropped AND attname IN ({names})"
+        ),
+    )
+}
+
+/// A column-drop plan is saved, and a part the managed read leaves out then
+/// appears over the column. `apply` asks again what `plan --db` asked and
+/// refuses it by name before a statement runs, so the part survives; a part
+/// over another column, and no part at all, leave the plan to run (#3286).
+fn a_left_out_part_made_after_the_plan_is_refused_by_the_apply(pg: Pg) {
+    pg.run(|server, slug| {
+        let own = OwnDatabase::new(server, &format!("left3286c-{slug}"));
+        let connection = own.connection();
+        on_server(connection, LATE_SETUP);
+        let d = Demo::new(&format!("left3286c-{slug}"));
+        let environment = "environments:\n  prod:\n    url_env: PBPS_TEST_LEFT3286\n";
+        std::fs::write(
+            d.dir.join("pbps.yml"),
+            format!("dialect: postgres\n{environment}"),
+        )
+        .unwrap();
+        succeeds(d.run(&["pull", "--db", connection]));
+        d.commit();
+        succeeds(d.run(&[
+            "baseline",
+            "--db",
+            connection,
+            "--reason",
+            "adopt as pulled",
+        ]));
+        let docs = "schema/app.docs.yml";
+        // Saved before the part exists, which `plan --db` could not have seen.
+        let save = |column: &str, staged: bool| {
+            let plan = d.dir.join(format!("{column}.json"));
+            let path = plan.to_str().unwrap().to_owned();
+            let mut more = vec!["--out", path.as_str()];
+            if staged {
+                more.push("--staged");
+            }
+            succeeds(dropped_plan_as(
+                &d, connection, docs, "app.docs", column, &more, false,
+            ));
+            (path, plan_checksum(&plan))
+        };
+        let apply = |(path, checksum): &(String, String), staged: bool| {
+            let mut applying = vec![
+                "apply",
+                "--db",
+                connection,
+                "--plan",
+                path,
+                "--checksum",
+                checksum,
+                "--allow",
+                "destructive",
+            ];
+            if staged {
+                applying.push("--staged");
+            }
+            d.run(&applying)
+        };
+        let late = |column: &str| {
+            on_server(
+                connection,
+                &format!(
+                    "CREATE INDEX late_{column} ON app.docs USING gist ({column} ext.gist_trgm_ops)"
+                ),
+            )
+        };
+        let late_indexes = |column: &str| {
+            scalar(
+                connection,
+                &format!("SELECT count(*) FROM pg_class WHERE relname = 'late_{column}'"),
+            )
+        };
+
+        for (column, staged) in [("body", false), ("extra", true)] {
+            let saved = save(column, staged);
+            late(column);
+            let refused = apply(&saved, staged);
+            assert_eq!(code(&refused), 1, "{column}: {}", said(&refused));
+            let named = format!("index `late_{column}` on `app.docs` holds column `{column}`");
+            assert!(said(&refused).contains(&named), "{}", said(&refused));
+            // No statement ran: the column and the index are both still there.
+            assert_eq!(columns_left(connection, &format!("'{column}'")), 1);
+            assert_eq!(late_indexes(column), 1);
+            // Negative: with the part gone, the same plan runs.
+            on_server(connection, &format!("DROP INDEX app.late_{column}"));
+            succeeds(apply(&saved, staged));
+            assert_eq!(columns_left(connection, &format!("'{column}'")), 0);
+        }
+
+        // Negative: a part over a column the plan leaves alone is not its
+        // business, and survives the apply.
+        let saved = save("note", false);
+        late("other");
+        succeeds(apply(&saved, false));
+        assert_eq!(columns_left(connection, "'note'"), 0);
+        assert_eq!(late_indexes("other"), 1);
+    });
+}
+
 on_both_servers! {
     what_pull_leaves_out_for_a_package_no_later_read_holds => what_pull_leaves_out_for_a_package_no_later_read_holds,
     a_left_out_part_is_refused_by_what_the_engine_rebuilds_not_by_its_type_pair => a_left_out_part_is_refused_by_what_the_engine_rebuilds_not_by_its_type_pair,
+    a_left_out_part_made_after_the_plan_is_refused_by_the_apply => a_left_out_part_made_after_the_plan_is_refused_by_the_apply,
 }

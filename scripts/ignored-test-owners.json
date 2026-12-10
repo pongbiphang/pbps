@@ -1918,6 +1918,8 @@
         "left_out3286::what_pull_leaves_out_for_a_package_no_later_read_holds::pg18",
         "left_out3286::a_left_out_part_is_refused_by_what_the_engine_rebuilds_not_by_its_type_pair::pg16",
         "left_out3286::a_left_out_part_is_refused_by_what_the_engine_rebuilds_not_by_its_type_pair::pg18",
+        "left_out3286::a_left_out_part_made_after_the_plan_is_refused_by_the_apply::pg16",
+        "left_out3286::a_left_out_part_made_after_the_plan_is_refused_by_the_apply::pg18",
         "step5_connected_drift_and_ledger_refusals_show_each_name_once",
         "step5_connected_role_refusals_and_by_hand_sql_preserve_identity",
         "step5_connected_module_rebuild_refusals_show_each_name_once",

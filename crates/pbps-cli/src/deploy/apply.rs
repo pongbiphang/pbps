@@ -1033,10 +1033,13 @@ pub(super) async fn drop_preflight<D: crate::engine::ApplySession>(
     plan: &pbps_model::SavedPlan,
     stored: &Schema,
     stored_ids: &IdsFile,
+    label: &str,
 ) -> anyhow::Result<()> {
     conn.begin(&dialect.transaction_framing(&pin_zone(conn)))
         .await?;
-    let result = dialect.drop_blockers(conn, plan, stored, stored_ids).await;
+    let result = dialect
+        .drop_blockers(conn, plan, stored, stored_ids, label)
+        .await;
     let rollback = conn
         .rollback(&dialect.transaction_framing(&pin_zone(conn)))
         .await;
@@ -1070,7 +1073,9 @@ pub(crate) async fn preflight<D: crate::engine::ApplySession>(
     pin_session(conn, dialect).await?;
     conn.begin(&dialect.transaction_framing(&pin_zone(conn)))
         .await?;
-    let result = dialect.drop_blockers(conn, plan, stored, stored_ids).await;
+    let result = dialect
+        .drop_blockers(conn, plan, stored, stored_ids, &approved.target.label)
+        .await;
     let rollback = conn
         .rollback(&dialect.transaction_framing(&pin_zone(conn)))
         .await;

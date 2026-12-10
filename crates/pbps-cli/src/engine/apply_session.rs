@@ -150,8 +150,14 @@ pub(crate) trait ApplySession: Features {
         )
         .await?;
         crate::deploy::recheck_extension_creates(conn, plan).await?;
-        self.drop_blockers(conn, plan, opening.scoped, opening.recorded_ids)
-            .await?;
+        self.drop_blockers(
+            conn,
+            plan,
+            opening.scoped,
+            opening.recorded_ids,
+            &opening.approved.target.label,
+        )
+        .await?;
         self.state(state).data_guard = features::data_triggers::prepare(
             self,
             conn,
@@ -362,6 +368,7 @@ pub(crate) trait ApplySession: Features {
         plan: &pbps_model::SavedPlan,
         stored: &Schema,
         stored_ids: &IdsFile,
+        label: &str,
     ) -> anyhow::Result<()>;
     /// What the connected server can take of a saved plan, asked again where the
     /// plan runs. An engine that asks [`features::unlogged_relations`] here asks
