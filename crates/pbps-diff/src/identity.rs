@@ -553,7 +553,7 @@ fn resolve_with_provenance(
         &mut used,
     );
 
-    resolve_tables(
+    resolve_inferred::<Tables>(
         declared,
         intents,
         annotation_count,
@@ -1259,6 +1259,89 @@ impl InferredKind for Roles {
     }
 }
 
+struct Tables;
+impl RenameKind for Tables {
+    type Name = TableName;
+    fn names(ids: &mut IdsFile) -> &mut BTreeMap<Uid, Self::Name> {
+        &mut ids.tables
+    }
+    fn declared(schema: &Schema) -> BTreeSet<Self::Name> {
+        schema.tables.keys().cloned().collect()
+    }
+    fn rename(intent: &Intent) -> Option<(&Self::Name, &Self::Name)> {
+        let Intent::RenameTable { from, to } = intent else {
+            return None;
+        };
+        Some((from, to))
+    }
+    fn retire(intent: &Intent) -> Option<(&Self::Name, &pbps_model::Reason)> {
+        let Intent::DropTable { table, reason } = intent else {
+            return None;
+        };
+        Some((table, reason))
+    }
+    fn raw(name: &Self::Name) -> String {
+        name.raw().to_string()
+    }
+    fn renamed(r: &mut Resolution) -> &mut Vec<(Uid, Self::Name, Self::Name)> {
+        &mut r.renamed_tables
+    }
+    fn apply_rename(ids: &mut IdsFile, uid: &Uid, from: &Self::Name, to: &Self::Name) {
+        rename_table_in_ids(ids, uid, from, to);
+    }
+}
+impl InferredKind for Tables {
+    const UID: UidKind = UidKind::Table;
+    fn dropped(r: &mut Resolution) -> &mut Vec<(Uid, Self::Name)> {
+        &mut r.dropped_tables
+    }
+    fn created(r: &mut Resolution) -> &mut Vec<(Uid, Self::Name)> {
+        &mut r.created_tables
+    }
+    fn ambiguous(disappeared: Vec<Self::Name>, appeared: Vec<Self::Name>) -> Blocker {
+        Blocker::AmbiguousTables {
+            disappeared,
+            appeared,
+        }
+    }
+    fn needs_reason(table: Self::Name) -> Blocker {
+        Blocker::DropTableNeedsReason { table }
+    }
+    fn apply_drop(
+        ids: &mut IdsFile,
+        uid: &Uid,
+        name: &Self::Name,
+        reason: &pbps_model::Reason,
+        ctx: &Context,
+    ) {
+        drop_table_in_ids(ids, uid, name, reason, ctx);
+    }
+    fn mintable(name: &Self::Name, blockers: &mut Vec<Blocker>) -> bool {
+        // The loader already refuses this shape for a table written as one
+        // `schema.table` scalar, so a declared table never reaches here with an
+        // embedded `.`. A pulled one can (issue #108): caught here rather than
+        // minted, since an identity for it would write a name the next load could
+        // not read back.
+        if pbps_model::check_segment(&name.schema).is_err() {
+            blockers.push(Blocker::UnrepresentableName {
+                what: "schema",
+                part: name.schema.clone(),
+                table: None,
+            });
+            return false;
+        }
+        if pbps_model::check_segment(&name.name).is_err() {
+            blockers.push(Blocker::UnrepresentableName {
+                what: "table",
+                part: name.name.clone(),
+                table: None,
+            });
+            return false;
+        }
+        true
+    }
+}
+
 struct Search;
 impl RenameKind for Search {
     type Name = pbps_model::SearchRef;
@@ -1453,163 +1536,6 @@ fn resolve_inferred<K: InferredKind>(
         let uid = fresh_uid(&r.ids, K::UID);
         K::names(&mut r.ids).insert(uid.clone(), name.clone());
         K::created(r).push((uid, name));
-    }
-}
-
-fn resolve_tables(
-    declared: &Schema,
-    intents: &[Intent],
-    annotation_count: usize,
-    ctx: &Context,
-    r: &mut Resolution,
-    blockers: &mut Vec<Blocker>,
-    used: &mut BTreeSet<usize>,
-) {
-    let declared_names: BTreeSet<&TableName> = declared.tables.keys().collect();
-    // An owned copy: the loop below reads while mutating `r.ids`.
-    let known: BTreeMap<TableName, Uid> = r
-        .ids
-        .tables
-        .iter()
-        .map(|(u, n)| (n.clone(), u.clone()))
-        .collect();
-
-    let mut appeared: BTreeSet<TableName> = declared_names
-        .iter()
-        .filter(|n| !known.contains_key(**n))
-        .map(|n| (*n).clone())
-        .collect();
-    let mut disappeared: BTreeSet<TableName> = known
-        .keys()
-        .filter(|n| !declared_names.contains(n))
-        .cloned()
-        .collect();
-
-    let claims: Vec<Claim<'_, &TableName>> = intents
-        .iter()
-        .filter_map(|intent| {
-            let Intent::RenameTable { from, to } = intent else {
-                return None;
-            };
-            (disappeared.contains(from) && appeared.contains(to)).then_some(Claim {
-                intent,
-                source: from,
-                target: to,
-            })
-        })
-        .collect();
-    let (rename_blockers, conflicting) = contested_rename_claims(&claims, |n| n.raw().to_string());
-    blockers.extend(rename_blockers);
-
-    // Check both sets before the matching loop mutates either one. If the
-    // target is a known name that remains declared, it is an occupied target,
-    // not an unused rename; keep the source in `disappeared` for a companion
-    // drop intent and account for the rename in the final sweep. Only a leading
-    // annotation may defer to another matchable claim for that source; an
-    // appended current decision must be judged on its own, or the annotation's
-    // match can make a different command report success. A leading annotation
-    // paired with a drop is stale provenance. Account for these recognized
-    // annotations here, since the final absorption check describes the input
-    // identities. Deduplicate by target so two statements against one occupied
-    // name describe one collision rather than repeating the diagnosis.
-    let mut occupied_targets = BTreeSet::new();
-    for (i, intent) in intents.iter().enumerate() {
-        let Intent::RenameTable { from, to } = intent else {
-            continue;
-        };
-        let current_decision = i >= annotation_count;
-        let stale_annotation = i < annotation_count
-            && intents.iter().any(
-                |candidate| matches!(candidate, Intent::DropTable { table, .. } if table == from),
-            );
-        if disappeared.contains(from) && declared_names.contains(&to) && known.contains_key(to) {
-            if (current_decision || !claims.iter().any(|claim| claim.source == from))
-                && !stale_annotation
-                && occupied_targets.insert(to.clone())
-            {
-                blockers.push(Blocker::RenameTargetExists {
-                    target: to.clone().raw().to_string(),
-                });
-            }
-            used.insert(i);
-        }
-    }
-
-    // Rename wins over drop: if both intents are given for one table, rename is
-    // the more specific statement.
-    for (i, intent) in intents.iter().enumerate() {
-        if let Intent::RenameTable { from, to } = intent
-            && disappeared.contains(from)
-            && appeared.contains(to)
-        {
-            disappeared.remove(from);
-            appeared.remove(to);
-            let uid = known[from].clone();
-            rename_table_in_ids(&mut r.ids, &uid, from, to);
-            r.renamed_tables.push((uid, from.clone(), to.clone()));
-            used.insert(i);
-        }
-    }
-
-    for (i, intent) in intents.iter().enumerate() {
-        if let Intent::DropTable { table, reason } = intent
-            && disappeared.remove(table)
-        {
-            let uid = known[table].clone();
-            drop_table_in_ids(&mut r.ids, &uid, table, reason, ctx);
-            r.dropped_tables.push((uid, table.clone()));
-            used.insert(i);
-        }
-    }
-
-    // Keep conflicted sources out of both ambiguity and missing-drop reports;
-    // matching one contender above does not make the other a new decision.
-    disappeared.retain(|table| !conflicting.sources.contains(&table.raw().to_string()));
-    let candidates: Vec<_> = appeared
-        .iter()
-        .filter(|table| !conflicting.targets.contains(&table.raw().to_string()))
-        .cloned()
-        .collect();
-    if !candidates.is_empty() && !disappeared.is_empty() {
-        blockers.push(Blocker::AmbiguousTables {
-            disappeared: disappeared.into_iter().collect(),
-            appeared: candidates,
-        });
-        return;
-    }
-
-    for table in disappeared {
-        blockers.push(Blocker::DropTableNeedsReason { table });
-    }
-
-    for name in appeared {
-        // The loader already refuses this shape for a table written as one
-        // `schema.table` scalar (`pbps-load::convert`), so a declared table
-        // never reaches here with an embedded `.`. A pulled one can: a
-        // dialect's introspection builds `TableName` straight from the
-        // catalog's separate schema and name columns, and `[a.b]` is a legal
-        // bracket-quoted identifier on the live database this name came from
-        // (issue #108). Caught here rather than minted: an identity for it
-        // would write a name the next load could not read back.
-        if pbps_model::check_segment(&name.schema).is_err() {
-            blockers.push(Blocker::UnrepresentableName {
-                what: "schema",
-                part: name.schema.clone(),
-                table: None,
-            });
-            continue;
-        }
-        if pbps_model::check_segment(&name.name).is_err() {
-            blockers.push(Blocker::UnrepresentableName {
-                what: "table",
-                part: name.name.clone(),
-                table: None,
-            });
-            continue;
-        }
-        let uid = fresh_uid(&r.ids, UidKind::Table);
-        r.ids.tables.insert(uid.clone(), name.clone());
-        r.created_tables.push((uid, name));
     }
 }
 
@@ -1825,7 +1751,7 @@ fn resolve_columns(
 /// but validated only, never minted. A module is deliberately not
 /// identity-tracked (ADR-0002, DECISIONS 200): its key is recomputed from the
 /// declarations on every run rather than assigned a `Uid`, so there is no
-/// "already known" set the way `resolve_tables`/`resolve_columns` have, and
+/// "already known" set the way the table and column passes have, and
 /// nothing to skip. Every call re-checks every declared module; that costs
 /// nothing next to the `Vec<RoutineArg>` comparisons `Schema` equality
 /// already does on the same map.
@@ -1912,7 +1838,7 @@ fn rename_table_in_ids(ids: &mut IdsFile, uid: &Uid, from: &TableName, to: &Tabl
 }
 
 /// Records each allowed move (#1788) against its partition's uid, which
-/// [`resolve_tables`] has minted by now for a partition declared this run.
+/// [`resolve_inferred`] has minted by now for a partition declared this run.
 ///
 /// The table must be a range partition whose parent declares a DEFAULT
 /// partition: only there can rows move. Whether it is new is the database's

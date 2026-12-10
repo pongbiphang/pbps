@@ -1333,7 +1333,7 @@ mod tests {
         );
     }
 
-    /// The same shape one level up. `resolve_tables` is the same loop over a
+    /// The same shape one level up. The table pass is the same loop over a
     /// different type, so fixing the columns alone would be fixing none
     /// (`docs/PITFALLS.md`, "One rule, spelled in three places").
     #[test]
