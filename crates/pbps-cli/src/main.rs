@@ -3623,19 +3623,6 @@ pub(crate) fn routine_ids_as_the_dialect_spells_them(
         .into_iter()
         .map(|(id, reason)| (spell(&id), reason))
         .collect();
-    // Where a plan has no way to put a check back without validating it, the
-    // key would be read and then ignored, and the checks validated after all,
-    // so it is refused by name instead (DEC-2563.14, #3397).
-    if !dialect.puts_checks_back_unvalidated() {
-        for id in hints.annotations.revalidate_skips.keys() {
-            problems.push(format!(
-                "`{}` declares `revalidate: skip`, which only PostgreSQL supports: {} validates \
-                 every check it puts back; remove the key",
-                id.shown(),
-                dialect.name()
-            ));
-        }
-    }
     for (name, role) in schema.roles.iter_mut() {
         // Two targets that spell one routine are reported, as two modules
         // are: a map that kept the later permission set would drop the
@@ -3766,6 +3753,41 @@ fn spelled_by(
         anyhow::bail!("the declarations have {} problem(s)", collisions.len());
     }
     Ok(loaded)
+}
+
+/// `revalidate: skip` on an engine whose plans have no way to put a check back
+/// without validating it: the key would be read and then ignored, and the
+/// checks validated after all, so it is refused by name instead (DEC-2563.14,
+/// #3397).
+///
+/// A question about the declarations being planned, asked where the other
+/// engine refusals are (`declaration_problems`, and offline `plan` before it
+/// writes anything), and not in the routine-identity pass: that pass also
+/// reads past revisions, which cannot be edited, and reports what it finds as
+/// a name collision (#3410 review).
+pub(crate) fn revalidate_skip_problems(
+    hints: &pbps_model::Hints,
+    dialect: &dyn Dialect,
+) -> Vec<(&'static str, String)> {
+    if dialect.puts_checks_back_unvalidated() {
+        return Vec::new();
+    }
+    hints
+        .annotations
+        .revalidate_skips
+        .keys()
+        .map(|id| {
+            (
+                "dialect.rejected",
+                format!(
+                    "`{}` declares `revalidate: skip`, which only PostgreSQL supports: {} \
+                     validates every check it puts back; remove the key",
+                    id.shown(),
+                    dialect.name()
+                ),
+            )
+        })
+        .collect()
 }
 
 /// The words of a reference that only PostgreSQL has an object for: an enum
@@ -4032,6 +4054,7 @@ fn declaration_problems_with_sources(
             ));
         }
     }
+    out.extend(revalidate_skip_problems(&loaded.hints, dialect));
     // And a third: a `depends_on:` that names nothing declared or closes a
     // cycle (the checks are in `annotation_findings`).
     out.extend(annotation_findings(
@@ -5628,7 +5651,8 @@ fn cmd_plan(
     pbps_cli::with_plan_dialect!(dialect, |dialect| {
         // Dependencies live outside Schema, so the differ cannot reject their
         // dialect or types before this preview writes identities and artifacts.
-        let problems = dependencies::problems(&loaded.dependencies, dialect.as_ref());
+        let mut problems = dependencies::problems(&loaded.dependencies, dialect.as_ref());
+        problems.extend(revalidate_skip_problems(&loaded.hints, dialect.as_ref()));
         if !problems.is_empty() {
             let report = output::Report::plain(
                 "plan",
@@ -7860,19 +7884,24 @@ mod tests {
                 .annotations
                 .revalidate_skips
                 .insert(f.clone(), "measured".to_owned());
-            let problems =
-                routine_ids_as_the_dialect_spells_them(&mut schema, &mut hints, dialect.as_ref());
+            let problems = revalidate_skip_problems(&hints, dialect.as_ref());
             assert_eq!(!problems.is_empty(), refused, "{name:?}: {problems:?}");
             if refused {
-                assert!(problems[0].contains("app.f"), "{problems:?}");
-                assert!(problems[0].contains("revalidate: skip"), "{problems:?}");
+                assert_eq!(problems[0].0, "dialect.rejected", "{problems:?}");
+                assert!(problems[0].1.contains("app.f"), "{problems:?}");
+                assert!(problems[0].1.contains("revalidate: skip"), "{problems:?}");
             }
-            // Negative: no skip, nothing to refuse on any engine.
-            let mut hints = pbps_model::Hints::default();
+            // The routine-identity pass, which also reads past revisions,
+            // does not refuse it: a revision committed with the key stays
+            // readable (#3410 review).
             assert!(
                 routine_ids_as_the_dialect_spells_them(&mut schema, &mut hints, dialect.as_ref())
-                    .is_empty()
+                    .is_empty(),
+                "{name:?}"
             );
+            // Negative: no skip, nothing to refuse on any engine.
+            let hints = pbps_model::Hints::default();
+            assert!(revalidate_skip_problems(&hints, dialect.as_ref()).is_empty());
         }
     }
 
