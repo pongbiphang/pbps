@@ -1027,6 +1027,9 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&kept.0).unwrap(), kept.1);
     }
 
+    // Unix only: the alias here is a hard link, and a hard link is one file
+    // only where the platform gives a file identity (DEC-1800.1).
+    #[cfg(unix)]
     #[test]
     fn state_history_force_cannot_overwrite_an_identity_file_alias() {
         let (_stage, project, entry) = fixture("history-identity-alias");
