@@ -33,15 +33,19 @@ pub(super) enum Written {
     /// It did not compile, in the engine's own words, which name no trigger.
     Failed(String),
     /// The engine refused it as the view's own (`cannot modify v because it is a
-    /// view`), **whatever the heads of the view's triggers**. The engine says that
-    /// only where no trigger of the kind (for an update, of the name) serves the
-    /// write, so nothing fires it: it is neither a failure nor a pass. A trigger
-    /// whose head the reader cannot parse that does serve it is not refused but
-    /// compiled or failed, and shows as one of those. Measured (DEC-3379.1): an
-    /// unread `INSTEAD OF UPDATE OF b` trigger leaves the update of `a` refused,
-    /// and an unread `INSTEAD OF UPDATE` trigger with no list makes the update of
-    /// every name fail with the engine's words.
+    /// view`), and **every trigger of the view has a head the reader reads**, none
+    /// of which fires for the write. The engine says that where no trigger of the
+    /// kind (for an update, of the name) serves the write, so nothing fires it: it
+    /// is neither a failure nor a pass.
     RefusedAsView,
+    /// The same words, on a view that has a trigger whose head the reader cannot
+    /// parse. **Nothing shows whose refusal it is** (DEC-3379.1, M1 as amended
+    /// 2026-12-10): a trigger that serves the write and whose body writes its own
+    /// view in a way no trigger serves makes the engine say the same words of the
+    /// body, and a plan that then adds the trigger the body needs turns the
+    /// refusal into a failure that was there already. So it is neither the view's
+    /// own, which is known, nor a failure.
+    RefusedUnattributed,
     /// The engine refused it by the kind of the relation: a shadow table on a
     /// defensive connection, a virtual table whose module has no way to write.
     /// Nothing compiled and nothing failed.
@@ -132,6 +136,11 @@ pub(super) fn verdict(before: &Before, after: &Written) -> Told {
                 // Nothing fired it, and now something fails it: the plan added
                 // the trigger, or changed what a trigger writes.
                 Written::RefusedAsView => Told::ThePlans,
+                // The engine refused it, and an unread head may be what refused
+                // it: the failure now may be a break that was there before the
+                // plan, which this answer cannot tell from the plan's own. A note,
+                // as before M1.
+                Written::RefusedUnattributed => Told::NotCompared,
                 // **The table is the plan's own** (the maintainer's cell M2). A
                 // module's refusal belongs to the kind of its relation, so a
                 // write of this name that fails now is on a table the plan put
@@ -169,12 +178,18 @@ pub(super) fn verdict(before: &Before, after: &Written) -> Told {
                 Written::Compiled
                 | Written::Failed(_)
                 | Written::RefusedAsView
+                | Written::RefusedUnattributed
                 | Written::RefusedUnwritable
                 | Written::RelationUnreadable,
             )
             | Before::NameNotAsked(KindWas::AllWorked | KindWas::SomeFailed)
             | Before::NoSuchRelation => Told::Silent,
         },
+        // **Silent whatever the write was**: nothing shows the refusal is the
+        // view's own, so a plan is not told it stopped a trigger from serving the
+        // write (a note names a trigger and a refusal it can stand behind), and
+        // nothing is told of a write that did not fail.
+        Written::RefusedUnattributed => Told::Silent,
         Written::RefusedUnwritable => Told::Silent,
         // The relation's own finding says it (a view that cannot be selected from).
         Written::RelationUnreadable => Told::Silent,
@@ -227,6 +242,7 @@ impl Recorded {
             }),
             Written::Compiled
             | Written::RefusedAsView
+            | Written::RefusedUnattributed
             | Written::RefusedUnwritable
             | Written::RelationUnreadable => None,
         }
@@ -243,6 +259,7 @@ impl Recorded {
             }),
             Written::Compiled
             | Written::Failed(_)
+            | Written::RefusedUnattributed
             | Written::RefusedUnwritable
             | Written::RelationUnreadable => None,
         }
@@ -406,6 +423,7 @@ impl Relation {
                 .map_or(Before::Was(Written::Compiled), Before::Served),
             Written::Failed(_)
             | Written::RefusedAsView
+            | Written::RefusedUnattributed
             | Written::RefusedUnwritable
             | Written::RelationUnreadable => Before::Was(written),
         }

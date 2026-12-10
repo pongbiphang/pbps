@@ -688,9 +688,10 @@ fn writes(
             // what is known and not from the engine's words alone**: those say
             // the same of a table whose trigger writes a read-only view, which
             // a plan can cause. It needs a view, no trigger of it fired by the
-            // write, and the owner named. A trigger whose head is not read does
-            // not change it: the engine refuses a view's write only where no
-            // trigger serves it, and one that serves it is compiled or fails.
+            // write, and the owner named. **A trigger whose head is not read
+            // leaves it unattributed**: nothing says it does not fire, and one
+            // that fires with a body that writes its own view in a way no
+            // trigger serves makes the engine say the view's words of the body.
             let fired = |trigger: &&Stored| {
                 trigger
                     .head
@@ -701,7 +702,11 @@ fn writes(
                 && refused_as_view(&error, owner)
                 && !triggers.iter().any(fired)
             {
-                Written::RefusedAsView
+                if triggers.iter().any(|trigger| trigger.head.is_none()) {
+                    Written::RefusedUnattributed
+                } else {
+                    Written::RefusedAsView
+                }
             } else if refused_as_unwritable(&error, kind, owner) {
                 refused = true;
                 Written::RefusedUnwritable

@@ -811,10 +811,10 @@ fn a_view_is_asked_the_event_of_the_head_and_not_a_word_of_the_body() {
 /// Of a view with a trigger whose head is not read, no write is guessed, and no
 /// finding is made. **What this pins changed with #3379 (DEC-3379.1)**: it pinned
 /// that the writes the unread trigger might serve were recorded as unknown. They
-/// are not: the engine refuses a view's insert and delete as the view's own only
-/// where no trigger serves them, so they are `RefusedAsView` whatever the heads
-/// are, and the update the trigger does serve compiles. The trigger itself stays
-/// unknown by its name.
+/// are an answer of their own: the engine refused the insert and the delete, and
+/// nothing shows whose refusal it is, so they are `RefusedUnattributed`; the
+/// update the trigger does serve compiles. The trigger itself stays unknown by its
+/// name.
 #[test]
 fn a_view_trigger_whose_head_is_not_read_asks_no_write_on_a_guess() {
     let mut db = file(
@@ -837,11 +837,17 @@ fn a_view_trigger_whose_head_is_not_read_asks_no_write_on_a_guess() {
         .expect("the engine still has the trigger");
     let found = resolution(c).expect("asked");
     assert!(found.failing().is_empty(), "{:?}", found.failing());
-    // What no trigger serves is the view's own refusal, and what the unread
-    // trigger serves compiled: neither is a failure.
+    // What the engine refused is no failure, and with a head unread it is not the
+    // view's own either; what the unread trigger serves compiled.
     let was = |kind, name| answer_of(&found, "v", kind, name);
-    assert_eq!(was("insert", None), Before::Was(Written::RefusedAsView));
-    assert_eq!(was("delete", None), Before::Was(Written::RefusedAsView));
+    assert_eq!(
+        was("insert", None),
+        Before::Was(Written::RefusedUnattributed)
+    );
+    assert_eq!(
+        was("delete", None),
+        Before::Was(Written::RefusedUnattributed)
+    );
     // A trigger the reader cannot parse served it, and which one cannot be said:
     // neither there nor gone.
     assert_eq!(was("update", Some("a")), Before::Served(Still::Unknown));
@@ -4728,11 +4734,12 @@ fn record() -> String {
 /// Every answer a write can make, in the order of the table's columns. A new
 /// variant of `Written` is a compile error in `written_label`; adding it here too
 /// is what makes the table cover it.
-fn all_written() -> [Written; 5] {
+fn all_written() -> [Written; 6] {
     [
         Written::Failed("the engine's words".to_owned()),
         Written::Compiled,
         Written::RefusedAsView,
+        Written::RefusedUnattributed,
         Written::RefusedUnwritable,
         Written::RelationUnreadable,
     ]
@@ -4743,6 +4750,7 @@ fn written_label(written: &Written) -> &'static str {
         Written::Compiled => "Compiled",
         Written::Failed(_) => "Failed",
         Written::RefusedAsView => "RefusedAsView",
+        Written::RefusedUnattributed => "RefusedUnattributed",
         Written::RefusedUnwritable => "RefusedUnwritable",
         Written::RelationUnreadable => "RelationUnreadable",
     }
@@ -4755,6 +4763,7 @@ fn row_label(before: &Before) -> &'static str {
         Before::Was(Written::Compiled) => "Was(Compiled)",
         Before::Was(Written::Failed(_)) => "Was(Failed)",
         Before::Was(Written::RefusedAsView) => "Was(RefusedAsView)",
+        Before::Was(Written::RefusedUnattributed) => "Was(RefusedUnattributed)",
         Before::Was(Written::RefusedUnwritable) => "Was(RefusedUnwritable)",
         Before::Was(Written::RelationUnreadable) => "Was(RelationUnreadable)",
         Before::Served(Still::There(_)) => "Served(There)",
@@ -4916,6 +4925,7 @@ fn failed_words(before: &Before) -> Option<&str> {
         Before::Was(
             Written::Compiled
             | Written::RefusedAsView
+            | Written::RefusedUnattributed
             | Written::RefusedUnwritable
             | Written::RelationUnreadable,
         )
@@ -4986,15 +4996,21 @@ fn a_view_write_no_trigger_serves_is_answered_refused_as_a_view() {
     );
 }
 
-/// The two measurements DEC-3379.1 gives for collapsing the unread head: it
-/// leaves a write that no trigger serves refused as the view's own, and a trigger
-/// that serves a write does not refuse it, read or not.
+/// The two measurements DEC-3379.1 gives for an unread head: a write that no
+/// trigger serves is still refused with the view's words, which with a head unread
+/// is not known to be the view's own, and a trigger that serves a write does not
+/// refuse it, read or not.
 #[test]
-fn an_unread_head_changes_neither_the_refusal_nor_the_failure() {
+fn an_unread_head_leaves_the_refusal_unattributed_and_the_serving_trigger_failing() {
     let beside = "CREATE TABLE t(a); CREATE VIEW v AS SELECT a FROM t; \
                   CREATE TRIGGER dg INSTEAD OF UPDATE OF b ON v BEGIN DELETE FROM t; END";
     assert_eq!(
         state(beside, &["dg"], "v", "update", Some("a")),
+        Before::Was(Written::RefusedUnattributed)
+    );
+    // Negative: the same view with the head read refuses it as the view's own.
+    assert_eq!(
+        state(beside, &[], "v", "update", Some("a")),
         Before::Was(Written::RefusedAsView)
     );
     // Negative: an unread trigger with no list serves every update, and its
@@ -5176,25 +5192,23 @@ fn unserved(setup: &str, unread: &[&str], plan: &str, read_only: bool) -> Vec<St
 const UNREAD_VIEW: &str = "CREATE TABLE t(a); CREATE VIEW v AS SELECT * FROM t; \
     CREATE TRIGGER dg INSTEAD OF DELETE ON v BEGIN DELETE FROM t; END";
 
-/// The decided cell (M1): a write refused as the view's own before the plan, whose
-/// view had a trigger the reader cannot parse, and that fails after it, is the
-/// plan's on every connection. It was a note inside a rebuild's transaction.
+/// The decided cell (M1, amended 2026-12-10): a write the engine refused with the
+/// view's words before the plan, on a view with a trigger the reader cannot parse,
+/// and that fails after it, is **a note**, as it was before #3379: nothing shows
+/// the refusal was the view's own. Where a trigger can be asked alone, the
+/// trigger's line stands for the write's.
 #[test]
-fn a_view_write_refused_beside_an_unread_head_is_the_plans_when_it_fails_after() {
+fn a_view_write_refused_beside_an_unread_head_is_a_note_when_it_fails_after() {
     let plan = format!("CREATE TRIGGER g INSTEAD OF UPDATE ON v {BROKEN_BODY}");
     let none = Renamed::default();
     let (new, notes) = told(UNREAD_VIEW, &["dg"], &plan, &none, true);
-    assert!(notes.is_empty(), "{notes:?}");
-    assert_eq!(new.len(), 1, "{new:?}");
+    assert!(new.is_empty(), "{new:?}");
+    assert_eq!(notes.len(), 1, "{notes:?}");
     assert!(
-        new[0].starts_with("an update of `v` (setting `a`"),
-        "{new:?}"
+        notes[0].starts_with("an update of `v` (setting `a`")
+            && notes[0].ends_with("does not compile: no such table: main.gone"),
+        "{notes:?}"
     );
-    assert!(
-        new[0].contains("after the plan, though it did not fail before it"),
-        "{new:?}"
-    );
-    // Where a trigger can be asked alone, the trigger's line stands for the write's.
     let (new, notes) = told(UNREAD_VIEW, &["dg"], &plan, &none, false);
     assert!(notes.is_empty(), "{notes:?}");
     assert_eq!(new.len(), 1, "{new:?}");
@@ -5211,12 +5225,157 @@ fn a_view_write_refused_beside_an_unread_head_is_the_plans_when_it_fails_after()
             "{only}"
         );
     }
+    // Negative: with every head read the same plan is the plan's, on a connection
+    // that cannot isolate a trigger too: M1's refusal stands where it is known.
+    let (new, notes) = told(UNREAD_VIEW, &[], &plan, &none, true);
+    assert!(notes.is_empty(), "{notes:?}");
+    assert_eq!(new.len(), 1, "{new:?}");
+    assert!(
+        new[0].contains("after the plan, though it did not fail before it"),
+        "{new:?}"
+    );
+}
+
+/// The view of the review of `f43175358`: an unread trigger serves the update, and
+/// its body writes its own view in a way no trigger serves, so the engine says the
+/// view's words of the body (measured on 3.46.1). A plan that adds the insert
+/// trigger the body needs turns that into `no such table`, which was broken before
+/// the plan: a note, and never the plan's, on a connection that may write and on
+/// one that may not.
+#[test]
+fn a_break_that_an_unread_trigger_hid_behind_the_views_words_is_not_the_plans() {
+    let setup = "CREATE TABLE t(a, b); CREATE VIEW v AS SELECT a, b FROM t; \
+                 CREATE TRIGGER u INSTEAD OF UPDATE ON v BEGIN \
+                 INSERT INTO v VALUES (1, 2); UPDATE gone2 SET x = 1; END";
+    let plan = "CREATE TRIGGER i INSTEAD OF INSERT ON v \
+                BEGIN INSERT INTO t VALUES (new.a, new.b); END";
+    let none = Renamed::default();
+    for only in [false, true] {
+        let (new, notes) = told(setup, &["u"], plan, &none, only);
+        assert!(new.is_empty(), "{only}: {new:?}");
+        assert_eq!(notes.len(), 1, "{only}: {notes:?}");
+        assert!(
+            notes[0].starts_with("an update of `v` (setting `a`, `b`")
+                && notes[0].ends_with("does not compile: no such table: main.gone2"),
+            "{only}: {notes:?}"
+        );
+        // Negative: with the head read the trigger fires, the write failed before
+        // the plan, and it still does: nothing is told, and nothing is the plan's.
+        assert_eq!(
+            told(setup, &[], plan, &none, only),
+            (vec![], vec![]),
+            "{only}"
+        );
+        // Negative: a plan that changes nothing of the view says nothing.
+        let same = told(setup, &["u"], "CREATE TABLE z(x)", &none, only);
+        assert_eq!(same, (vec![], vec![]), "{only}");
+    }
+}
+
+/// An unread head that is healthy, beside a write nothing serves: the refusal is
+/// the view's own in fact, and a plan that changes nothing of the view, or adds a
+/// healthy trigger, says nothing.
+#[test]
+fn a_healthy_unread_head_beside_a_refused_write_says_nothing() {
+    let none = Renamed::default();
+    for only in [false, true] {
+        for plan in [
+            "CREATE TABLE z(x)",
+            "CREATE TRIGGER g INSTEAD OF UPDATE ON v BEGIN DELETE FROM t; END",
+        ] {
+            assert_eq!(
+                told(UNREAD_VIEW, &["dg"], plan, &none, only),
+                (vec![], vec![]),
+                "{only}: {plan}"
+            );
+        }
+    }
+}
+
+/// A plan that drops the unread trigger declares it: nothing is told, whether its
+/// body was healthy or broke the view's words.
+#[test]
+fn a_dropped_unread_trigger_is_declared_and_says_nothing() {
+    let none = Renamed::default();
+    let broken = "CREATE TABLE t(a, b); CREATE VIEW v AS SELECT a, b FROM t; \
+                  CREATE TRIGGER u INSTEAD OF UPDATE ON v BEGIN \
+                  INSERT INTO v VALUES (1, 2); UPDATE gone2 SET x = 1; END";
+    for only in [false, true] {
+        assert_eq!(
+            told(UNREAD_VIEW, &["dg"], "DROP TRIGGER dg", &none, only),
+            (vec![], vec![]),
+            "{only}"
+        );
+        assert_eq!(
+            told(broken, &["u"], "DROP TRIGGER u", &none, only),
+            (vec![], vec![]),
+            "{only}"
+        );
+    }
+}
+
+/// A view with one trigger read and one not: a write the read trigger serves is
+/// answered as before, a write nothing read serves is unattributed, and a plan
+/// that cuts the read trigger is not told (a note names a refusal it can stand
+/// behind, and here an unread head may be what refuses). With every head read the
+/// same plan is told, which is #3405's note.
+#[test]
+fn a_view_with_one_head_read_and_one_not_attributes_only_what_the_read_one_serves() {
+    let base = "CREATE TABLE t(a, b); CREATE VIEW v AS SELECT a, b FROM t; ";
+    let r = "CREATE TRIGGER r INSTEAD OF UPDATE OF a ON v BEGIN UPDATE t SET a = new.a; END; ";
+    let dg = "CREATE TRIGGER dg INSTEAD OF DELETE ON v BEGIN DELETE FROM t; END";
+    let setup = format!("{base}{r}{dg}");
+    assert_eq!(
+        state(&setup, &["dg"], "v", "update", Some("a")),
+        Before::Served(Still::There(vec!["r".to_owned()]))
+    );
+    assert_eq!(
+        state(&setup, &["dg"], "v", "update", Some("b")),
+        Before::Was(Written::RefusedUnattributed)
+    );
+    let none = Renamed::default();
+    let broken = format!("CREATE TRIGGER g INSTEAD OF UPDATE OF b ON v {BROKEN_BODY}");
+    let (new, notes) = told(&setup, &["dg"], &broken, &none, true);
+    assert!(new.is_empty(), "{new:?}");
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(
+        notes[0].starts_with("an update of `v` (setting `b`)"),
+        "{notes:?}"
+    );
+    let cut = "DROP TRIGGER r; CREATE TRIGGER r INSTEAD OF UPDATE OF b ON v \
+               BEGIN UPDATE t SET b = new.b; END";
+    for only in [false, true] {
+        assert_eq!(
+            unserved(&setup, &["dg"], cut, only),
+            Vec::<String>::new(),
+            "{only}"
+        );
+        // Negative: the head read, the same cut is told.
+        assert_eq!(unserved(&setup, &[], cut, only).len(), 1, "{only}");
+    }
+}
+
+/// Every head read keeps M1's collapse: the refusal is the view's own, whether or
+/// not a trigger is on the view, and a plan that breaks the write is told on a
+/// connection that cannot isolate a trigger.
+#[test]
+fn a_view_with_every_head_read_keeps_the_refusal_as_the_views_own() {
+    assert_eq!(
+        state(UNREAD_VIEW, &[], "v", "update", Some("a")),
+        Before::Was(Written::RefusedAsView)
+    );
+    let bare = "CREATE TABLE t(a); CREATE VIEW v AS SELECT a FROM t";
+    assert_eq!(
+        state(bare, &[], "v", "insert", None),
+        Before::Was(Written::RefusedAsView)
+    );
 }
 
 /// The round 10 case: an unread trigger head beside a broken insert trigger, and a
 /// plan that adds a column and an `INSTEAD OF UPDATE OF` trigger of it that inserts
-/// into the view. It is refused, on every connection, and the reason is that the
-/// update was refused as the view's own before the plan, so nothing could break it.
+/// into the view. It is refused, on every connection: the name is the plan's own
+/// (`NameNotAsked`), so the answer about the refusal beside the unread head is not
+/// asked, and the other names of the kind did not fail.
 #[test]
 fn the_round_10_case_is_refused_on_every_connection() {
     let setup = "CREATE TABLE t(a); CREATE VIEW v AS SELECT * FROM t; \
