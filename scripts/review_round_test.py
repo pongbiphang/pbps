@@ -9,6 +9,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
+try:
+    import markdown_it  # only for the one test that renders the table; CI need not have it
+except ImportError:
+    markdown_it = None
+
 sys.path.insert(0, str(Path(__file__).parent))
 import review_round as rr  # noqa: E402
 
@@ -187,7 +192,7 @@ class RareInput(unittest.TestCase):
 
     def test_the_printed_row_says_rare_input_and_the_old_row_is_unchanged(self):
         made = finding("B", priority="P2", introduced=True, rare_input=True, rare_input_named="x")
-        self.assertIn("| B, rare input (x), introduced | 6 |", rr.table(round_(made)))
+        self.assertIn("| B, rare input (`x`), introduced | 6 |", rr.table(round_(made)))
         old = finding("B", introduced=True)
         self.assertIn("| B, introduced | 8 |", rr.table(round_(old)))
 
@@ -207,14 +212,59 @@ class NamedInput(unittest.TestCase):
 
     def test_the_row_shows_the_input_of_the_answers_that_stand(self):
         made = finding("B", introduced=True, rare_input=True, rare_input_named="a view the trigger writes")
-        self.assertEqual(cells(row_of(round_(made)))[3], "B, rare input (a view the trigger writes), introduced")
+        self.assertEqual(cells(row_of(round_(made)))[3], "B, rare input (`a view the trigger writes`), introduced")
 
     def test_a_pipe_and_a_line_break_in_the_name_stay_one_cell(self):
         made = finding("B", rare_input=True, rare_input_named="a | b\nand\r\n  c|")
         row = row_of(round_(made))
         self.assertEqual(len(cells(row)), 6, row)
-        self.assertEqual(cells(row)[3], "B, rare input (a \\| b and c\\|)")
+        self.assertEqual(cells(row)[3], "B, rare input (`a \\| b and c\\|`)")
         self.assertEqual(len(rr.table(round_(made)).splitlines()), 5)
+
+    def test_the_input_is_a_code_span_that_shows_html_as_written(self):
+        # A code span is literal: no comment, tag or entity is markup or decoded in it.
+        for name in ("a stored <!-- generated --> marker", "a <details> tag", "an &lt; entity & more"):
+            made = finding("B", rare_input=True, rare_input_named=name)
+            self.assertEqual(cells(row_of(round_(made)))[3], f"B, rare input (`{name}`)")
+
+    def test_a_backtick_in_the_name_cannot_close_the_span(self):
+        for name, shown in (
+            ("a ` b", "``a ` b``"),
+            ("a `` b ` c", "```a `` b ` c```"),
+            ("`a", "`` `a ``"),  # padded: the space on each side is stripped by CommonMark
+            ("a`", "`` a` ``"),
+            ("`", "`` ` ``"),
+            ("``x``", "``` ``x`` ```"),
+        ):
+            self.assertEqual(rr.evidence(name), shown, name)
+            made = finding("B", rare_input=True, rare_input_named=name)
+            self.assertEqual(cells(row_of(round_(made)))[3], f"B, rare input ({shown})", name)
+
+    def test_the_span_is_one_line_and_one_cell(self):
+        self.assertEqual(rr.evidence("a\n\tb   c"), "`a b c`")
+        self.assertEqual(rr.evidence("x | y"), "`x \\| y`")
+        self.assertEqual(rr.evidence("a\\| b"), "`a\\\\| b`")  # a backslash before a pipe: both kept
+
+    @unittest.skipUnless(markdown_it is not None, "markdown-it-py is not installed")
+    def test_the_rendered_cell_shows_the_input_as_written(self):
+        parser = markdown_it.MarkdownIt("commonmark", {"html": True}).enable("table")
+        for name, shown in (
+            ("a stored <!-- generated --> marker", "a stored &lt;!-- generated --&gt; marker"),
+            ("a <details> tag", "a &lt;details&gt; tag"),
+            ("an &lt; entity", "an &amp;lt; entity"),
+            ("x | y", "x | y"),
+            ("a ` b", "a ` b"),
+            ("`a", "`a"),
+            ("a`", "a`"),
+            ("a `` b ` c", "a `` b ` c"),
+            ("a\\| b", "a\\| b"),
+        ):
+            made = finding("B", introduced=True, rare_input=True, rare_input_named=name)
+            html = parser.render(rr.table(round_(made)))
+            self.assertIn(f"<code>{shown}</code>", html, name)
+            self.assertNotIn("<!--", html)
+            self.assertNotIn("<details", html)
+            self.assertEqual(html.count("<td"), 6, name)
 
     def test_a_no_prints_no_input_and_no_label(self):
         for made in (
@@ -237,7 +287,7 @@ class NamedInput(unittest.TestCase):
         )
         self.assertIs(rr.score(higher)[1], higher["reviewer"])
         row = row_of(round_(higher))
-        self.assertEqual(cells(row)[3], "A, rare input (the reviewer's input), the reviewer's")
+        self.assertEqual(cells(row)[3], "A, rare input (`the reviewer's input`), the reviewer's")
         self.assertNotIn("the author's input", row)
 
     def test_the_authors_input_is_shown_when_a_disagreement_lets_it_stand(self):
@@ -250,7 +300,7 @@ class NamedInput(unittest.TestCase):
         )
         self.assertIs(rr.score(argued)[1], argued)
         row = row_of(round_(argued))
-        self.assertIn("rare input (the author's input)", row)
+        self.assertIn("rare input (`the author's input`)", row)
         self.assertNotIn("the reviewer's input", row)
         self.assertIn("Against the reviewer's answers: it was not introduced", row)
 
@@ -438,7 +488,7 @@ class CommandLine(unittest.TestCase):
         named = finding("B", introduced=True, second_condition=True, rare_input=True, rare_input_named="x")
         ran = self.run_on(record(round_(named, reviewed=HEAD)))
         self.assertEqual(ran.returncode, 0, ran.stderr)
-        self.assertIn("| B, second condition, rare input (x), introduced | 5 | Deferred: #1. |", ran.stdout)
+        self.assertIn("| B, second condition, rare input (`x`), introduced | 5 | Deferred: #1. |", ran.stdout)
         bare = finding("B", rare_input=True)
         ran = self.run_on(record(round_(bare)))
         self.assertEqual(ran.returncode, 2)

@@ -93,6 +93,24 @@ def cell(value):
     return " ".join(str(value).replace("|", "\\|").split())
 
 
+def evidence(name):
+    """The named input as a Markdown code span, which shows it as written.
+
+    The input is evidence: a stored `<!-- generated -->` marker, a tag or an
+    entity must reach the reader as typed, and in a code span they do (the text
+    of a span is literal). The fence is one backtick longer than the longest
+    run in the name, so no run inside it can close the span, and a name that
+    starts or ends with a backtick is padded with a space on each side, which
+    CommonMark strips. Whitespace is collapsed and a pipe escaped as `cell()`
+    does; the table reads `\\|` inside a span as a pipe."""
+    flat = " ".join(str(name).split())
+    longest = max((len(run) for run in re.findall("`+", flat)), default=0)
+    fence = "`" * (longest + 1)
+    pad = " " if flat.startswith("`") or flat.endswith("`") else ""
+    body = flat.replace("|", "\\|")
+    return f"{fence}{pad}{body}{pad}{fence}"
+
+
 def computed(answers):
     """The score the table gives these answers, held between 1 and 10."""
     if not isinstance(answers, dict):
@@ -256,9 +274,9 @@ def table(round_):
         said = [answers["impact"]] + [q.replace("_", " ") for q in ADJUST if answers.get(q)]
         if answers.get("rare_input"):
             # The record is what a reader checks the deduction against: show the
-            # input of the answers that stand, as a cell (it is free text).
+            # input of the answers that stand, as a code span (it is free text).
             at = said.index("rare input")
-            said[at] += f" ({cell(answers['rare_input_named'])})"
+            said[at] += f" ({evidence(answers['rare_input_named'])})"
         if answers is not finding:
             said.append("the reviewer's")
         field, missing, formed = EVIDENCE[where]

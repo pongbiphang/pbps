@@ -2750,9 +2750,15 @@ reviewer's finding). `scripts/review_round.py` refuses a yes without it. A
 name is a fact that can be shown wrong, as every other answer is; a bare yes
 would be the number the agent gains from lowering, which DEC-3297.1 rejected.
 The record the script prints shows the name beside the label, "rare input
-(the input)", taken from the answers that stand (the higher score's) and
-escaped as a table cell, because the posted record is what a reader checks the
-deduction against (#3451, review 1).
+(the input)", taken from the answers that stand (the higher score's), because
+the posted record is what a reader checks the deduction against (#3451, review
+1). The name is evidence, so it is printed as a Markdown code span, whose text
+is literal: a stored `<!-- generated -->` marker, a tag or an entity is not
+hidden or decoded by the rendering (review 2). The span's fence is longer than
+any backtick run in the name, and a name that starts or ends with a backtick is
+padded; whitespace is collapsed and a pipe escaped for the table. The other
+free-text cells stay as they were: a smaller scope than parsing code spans in
+the scorer, which would change how every old title prints.
 
 *Never for silent loss with no way back.* A yes is refused for impact A with
 no remedy: data lost or changed with no error and no way to recover it is
