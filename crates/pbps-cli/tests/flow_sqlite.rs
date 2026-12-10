@@ -3449,6 +3449,56 @@ fn adopted_behind(tag: &str) -> SqliteProject {
     p
 }
 
+/// A view with the one trigger that takes an update of both its columns.
+const VIEW_TRIGGER_FILE: &str = "\
+CREATE TABLE orders (id integer NOT NULL PRIMARY KEY, status text NOT NULL);
+CREATE VIEW open_orders AS SELECT id, status FROM orders;
+CREATE TRIGGER open_upd INSTEAD OF UPDATE OF id, status ON open_orders
+BEGIN
+  UPDATE orders SET status = new.status WHERE id = old.id;
+END;
+";
+
+/// A plan that cuts a view's trigger so that it no longer serves the update of a
+/// column says so as a note (#3405), and goes on: the cut is what was declared. A
+/// plan that drops the trigger says nothing of the writes it served.
+#[test]
+fn a_view_trigger_the_plan_cuts_is_noted_and_one_it_drops_is_not() {
+    let p = adopted("view-trigger-cut", VIEW_TRIGGER_FILE);
+    let name = trigger_name(("open_orders", "open_upd"));
+    edit_schema(&p, &name, "UPDATE OF id, status", "UPDATE OF id");
+    let out = p.pbps(&[
+        "plan",
+        "--db",
+        p.db_str(),
+        "--out",
+        p.dir.join("cut.plan.json").to_str().unwrap(),
+    ]);
+    let said = format!("{}{}", stdout(&out), stderr(&out));
+    assert_eq!(code(&out), 0, "{said}");
+    assert!(
+        said.contains(
+            "note: an update of `open_orders` (setting `status`) is refused after the plan, \
+             though the view took it before it: the plan changed the trigger `open_upd` so that \
+             it no longer fires for it"
+        ),
+        "{said}"
+    );
+    // Negative: the trigger dropped, and nothing of what it served is said.
+    let q = adopted("view-trigger-dropped", VIEW_TRIGGER_FILE);
+    std::fs::remove_file(trigger_file(&q, ("open_orders", "open_upd"))).unwrap();
+    let out = q.pbps(&[
+        "plan",
+        "--db",
+        q.db_str(),
+        "--out",
+        q.dir.join("drop.plan.json").to_str().unwrap(),
+    ]);
+    let said = format!("{}{}", stdout(&out), stderr(&out));
+    assert_eq!(code(&out), 0, "{said}");
+    assert!(!said.contains("is refused after the plan"), "{said}");
+}
+
 /// A database with a trigger already broken (it writes a table that does not
 /// exist) and another of the same table and the same write that works until a
 /// column goes.

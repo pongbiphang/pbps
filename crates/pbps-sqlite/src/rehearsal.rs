@@ -42,6 +42,12 @@ use crate::pragma::{self, foreign_key_list, table_list, table_xinfo};
 use crate::state::{BUSY_WAIT, waiting};
 use crate::{catalog, ident};
 
+mod answer;
+
+use answer::{
+    Backward, Before, Book, Failure, Refusal, Relation, Still, Told, Trigger, Written, verdict,
+};
+
 /// The most a copy may take, in bytes: 512 MiB. A larger database is refused, and
 /// the rehearsal is turned off by the operator, never skipped by the tool.
 pub const SCRATCH_LIMIT: u64 = 512 * 1024 * 1024;
@@ -141,10 +147,10 @@ struct Unresolved {
     /// a plan can be found again under the names the plan gave.
     about: Vec<About>,
     detail: Detail,
-    /// The kind of write a finding about a write or a trigger is about (`insert`,
-    /// `delete`, `update`), empty for the others. Not part of the finding's key:
-    /// it says only which findings of one table tell the same thing, so that the
-    /// line about a trigger stands for the line about its write.
+    /// The kind of write a finding about a trigger is about (`insert`, `delete`,
+    /// `update`), empty for the others. Not part of the finding's key: it says
+    /// only which findings of one table tell the same thing, so that the line
+    /// about a trigger stands for the line about its write.
     event: &'static str,
 }
 
@@ -157,15 +163,6 @@ enum About {
     Column(String, String),
     /// A trigger, by its name, which is one namespace for the database.
     Trigger(String),
-    /// A kind of write (`insert`, `delete`, `update`) to the table before it. With
-    /// a [`About::Column`] after it, the update of that one column or name of the
-    /// rowid: a write is a statement, and the statement is the key (#3347).
-    ///
-    /// **A finding about a write names no trigger, and a finding about a trigger
-    /// is never keyed by a write.** Keyed by the write, a trigger broken before a
-    /// plan says what a later compile of the same write says, and hides the one
-    /// the plan breaks.
-    Write(&'static str),
 }
 
 /// The names a plan changes, so that what failed before it under one name is
@@ -228,7 +225,6 @@ impl Renamed {
                 About::Column(table, column)
             }
             About::Trigger(name) => About::Trigger(name.clone()),
-            About::Write(kind) => About::Write(kind),
         }
     }
 }
@@ -257,7 +253,6 @@ impl About {
                 table.make_ascii_lowercase();
                 column.make_ascii_lowercase();
             }
-            About::Write(_) => {}
         }
         self
     }
@@ -318,12 +313,11 @@ fn unknown(unknowns: &Unknowns, item: &Unresolved) -> bool {
 /// What does not resolve in a database now. Compare two with [`Resolution::new_since`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Resolution {
-    /// What does not resolve, or could not be asked.
+    /// What does not resolve, or could not be asked, but a write.
     found: Vec<Unresolved>,
-    /// The tables, and the names an update of each sets, whose writes were asked,
-    /// whatever the answer: absent from `found` reads as clean only for a write
-    /// that was asked, and a name a plan adds was not.
-    asked: BTreeSet<About>,
+    /// What each write of each relation answered (DEC-3379.1): the one record
+    /// of the writes, which says what was asked as well as what failed.
+    relations: Book,
 }
 
 /// Selects from every view, evaluates every column default, compiles each write
@@ -384,7 +378,7 @@ pub fn resolution(scratch: &Connection) -> Result<Resolution, DbError> {
         .query("PRAGMA query_only", &[])?
         .first()
         .map_or(Ok(true), |row| row.integer(0).map(|only| only == 0))?;
-    let asked = writes(
+    let relations = writes(
         scratch,
         &tables,
         &stored,
@@ -474,7 +468,7 @@ pub fn resolution(scratch: &Connection) -> Result<Resolution, DbError> {
             }
         }
     }
-    Ok(Resolution { found, asked })
+    Ok(Resolution { found, relations })
 }
 
 /// One write asked of a table or view: a statement, and what it is called.
@@ -492,26 +486,6 @@ struct Ask {
     /// or a delete.
     name: Option<String>,
     sql: String,
-}
-
-impl Ask {
-    /// The finding that this write does not compile: about the statement and
-    /// naming no trigger, since the engine names none.
-    fn finding(&self, owner: &str, error: &DbError) -> Unresolved {
-        let mut about = vec![About::Table(owner.to_owned()), About::Write(self.kind)];
-        about.extend(
-            self.name
-                .as_ref()
-                .map(|name| About::Column(owner.to_owned(), name.clone())),
-        );
-        Unresolved {
-            what: "write",
-            name: owner.to_owned(),
-            about,
-            detail: Detail::Failed(error.to_string()),
-            event: self.kind,
-        }
-    }
 }
 
 /// The columns of a table or view, read once for all its writes.
@@ -592,15 +566,14 @@ fn refused_as_view(error: &DbError, owner: &str) -> bool {
 /// for an update one of the names it lists, or any name where it lists none, a
 /// name of the rowid included (measured, on a table and on a view). A name of the
 /// rowid fires a trigger that lists that name and no trigger that lists others.
-fn fires(head: &catalog::text::TriggerHead, ask: &Ask) -> bool {
-    head.event == ask.kind
-        && (ask.kind != "update"
+fn fires(head: &catalog::text::TriggerHead, kind: &str, name: Option<&str>) -> bool {
+    head.event == kind
+        && (kind != "update"
             || head.update_of.is_empty()
-            || head.update_of.iter().any(|listed| {
-                ask.name
-                    .as_deref()
-                    .is_some_and(|name| ident::same(name, listed))
-            }))
+            || head
+                .update_of
+                .iter()
+                .any(|listed| name.is_some_and(|name| ident::same(name, listed))))
 }
 
 /// Whether `error` is the refusal of a write to the shadow or virtual table
@@ -644,8 +617,8 @@ fn compile(scratch: &Connection, sql: &str) -> Option<DbError> {
 ///
 /// A trigger whose head is not read may fire for any write, and a trigger on a
 /// view that does not resolve cannot be asked: each is unknown by its name, and
-/// the writes of such a view are unknown, neither asked on a guess nor passed as
-/// clean.
+/// the writes of such a relation were not asked (`Written::RelationUnreadable`),
+/// neither guessed nor passed as clean.
 fn writes(
     scratch: &Connection,
     tables: &[Record],
@@ -654,8 +627,8 @@ fn writes(
     broken_views: &BTreeSet<String>,
     writable: bool,
     found: &mut Vec<Unresolved>,
-) -> Result<BTreeSet<About>, DbError> {
-    let mut asked = BTreeSet::new();
+) -> Result<Book, DbError> {
+    let mut book = Book::default();
     // Each owner's triggers once, under one folded name: a trigger's owner is
     // stored as the trigger wrote it, and a view's as the view did.
     let mut owners: BTreeMap<String, Vec<&Stored>> = BTreeMap::new();
@@ -676,7 +649,7 @@ fn writes(
         let triggers = owners.remove(&key).unwrap_or_default();
         // No column to read (a view that does not resolve; a virtual table whose
         // module is not there, by its kind, so any other error stays one): its
-        // writes and its triggers are unknown, each by name.
+        // writes were not asked, and its triggers are unknown, each by name.
         let columns = if broken_views.contains(&key) {
             None
         } else {
@@ -686,20 +659,22 @@ fn writes(
             }
         };
         let Some(columns) = columns else {
-            found.push(Unresolved {
-                what: "write",
-                name: owner.clone(),
-                about: vec![About::Table(owner.clone())],
-                detail: Detail::Unknown,
-                event: "",
-            });
+            book.push(Relation::unreadable(owner));
             found.extend(triggers.iter().map(|trigger| not_asked(trigger)));
             continue;
         };
         let asks = asks_of(owner, &columns, !without_rowid.contains(&key));
-        asked.insert(About::Table(owner.clone()));
-        let named = asks.iter().filter_map(|ask| ask.name.as_ref());
-        asked.extend(named.map(|name| About::Column(owner.clone(), name.clone())));
+        let mut relation = Relation::readable(owner);
+        if kind == "view" {
+            // What serves a write of a view is what a plan can stop serving.
+            let list = triggers
+                .iter()
+                .map(|trigger| Trigger::new(&trigger.name, trigger.head.as_ref()));
+            relation.view_with(list.collect());
+        }
+        for name in asks.iter().filter_map(|ask| ask.name.as_deref()) {
+            relation.asked(name);
+        }
         let (mut failing, mut refused) = (false, false);
         // The statements that compile on the schema as it is. One compiles
         // every trigger it fires, so such a trigger is proven to compile.
@@ -713,24 +688,35 @@ fn writes(
             // what is known and not from the engine's words alone**: those say
             // the same of a table whose trigger writes a read-only view, which
             // a plan can cause. It needs a view, no trigger of it fired by the
-            // write, and the owner named. A trigger whose head is not read may
-            // be fired, so the write is unknown: neither a failure nor a pass.
-            let fired = |trigger: &&Stored| trigger.head.as_ref().is_some_and(|h| fires(h, ask));
-            if kind == "view" && refused_as_view(&error, owner) && !triggers.iter().any(fired) {
+            // write, and the owner named. **A trigger whose head is not read
+            // leaves it unattributed**: nothing says it does not fire, and one
+            // that fires with a body that writes its own view in a way no
+            // trigger serves makes the engine say the view's words of the body.
+            let fired = |trigger: &&Stored| {
+                trigger
+                    .head
+                    .as_ref()
+                    .is_some_and(|h| fires(h, ask.kind, ask.name.as_deref()))
+            };
+            let written = if kind == "view"
+                && refused_as_view(&error, owner)
+                && !triggers.iter().any(fired)
+            {
                 if triggers.iter().any(|trigger| trigger.head.is_none()) {
-                    let mut unsure = ask.finding(owner, &error);
-                    unsure.detail = Detail::Unknown;
-                    found.push(unsure);
+                    Written::RefusedUnattributed
+                } else {
+                    Written::RefusedAsView
                 }
-                continue;
-            }
-            if refused_as_unwritable(&error, kind, owner) {
+            } else if refused_as_unwritable(&error, kind, owner) {
                 refused = true;
-                continue;
-            }
-            found.push(ask.finding(owner, &error));
-            failing = true;
+                Written::RefusedUnwritable
+            } else {
+                failing = true;
+                Written::Failed(error.to_string())
+            };
+            relation.record(ask.kind, ask.name.as_deref(), written);
         }
+        book.push(relation);
         found.extend(
             triggers
                 .iter()
@@ -748,7 +734,12 @@ fn writes(
             .filter(|trigger| {
                 let mut fired = asks
                     .iter()
-                    .filter(|ask| trigger.head.as_ref().is_some_and(|head| fires(head, ask)))
+                    .filter(|ask| {
+                        trigger
+                            .head
+                            .as_ref()
+                            .is_some_and(|head| fires(head, ask.kind, ask.name.as_deref()))
+                    })
                     .peekable();
                 fired.peek().is_some() && !fired.any(|ask| compiled.contains(ask.sql.as_str()))
             })
@@ -764,7 +755,7 @@ fn writes(
     // **No stored trigger leaves unrecorded**: one that no relation of the listing
     // owns is unknown by its name.
     found.extend(owners.values().flatten().map(|trigger| not_asked(trigger)));
-    Ok(asked)
+    Ok(book)
 }
 
 /// Each unproven trigger of `owner` alone: in a savepoint, each is replaced by a
@@ -827,11 +818,14 @@ fn isolate(
             .head
             .as_ref()
             .expect("an unproven trigger has a head");
-        let ask = asks.iter().filter(|ask| fires(head, ask)).find(|ask| {
-            *bare
-                .entry(&ask.sql)
-                .or_insert_with(|| compile(scratch, &ask.sql).is_none())
-        });
+        let ask = asks
+            .iter()
+            .filter(|ask| fires(head, ask.kind, ask.name.as_deref()))
+            .find(|ask| {
+                *bare
+                    .entry(&ask.sql)
+                    .or_insert_with(|| compile(scratch, &ask.sql).is_none())
+            });
         match ask {
             Some(ask) => fired.push((*trigger, twin, ask)),
             None => found.push(not_asked(trigger)),
@@ -1203,6 +1197,7 @@ impl Resolution {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.found.iter().all(|item| item.detail == Detail::Unknown)
+            && self.relations.failures().next().is_none()
     }
 
     /// One line for each thing that does not resolve, as a note and not a
@@ -1212,16 +1207,11 @@ impl Resolution {
     #[must_use]
     pub fn failing(&self) -> Vec<String> {
         let told = told_by_a_trigger(self.found.iter());
-        let mut lines: Vec<String> = self
-            .found
-            .iter()
-            .filter(|item| item.what != "write")
-            .filter_map(failing_line)
-            .collect();
+        let mut lines: Vec<String> = self.found.iter().filter_map(failing_line).collect();
         lines.extend(write_lines(
-            self.found
-                .iter()
-                .filter(|item| item.what == "write" && !told.contains(&write_key(item))),
+            self.relations
+                .failures()
+                .filter(|failure| !told.contains(&write_key(failure))),
             "does not compile",
         ));
         lines
@@ -1232,7 +1222,17 @@ impl Resolution {
     /// to be older than it either. A note beside [`Resolution::failing`].
     #[must_use]
     pub fn not_compared(&self, before: &Resolution, renamed: &Renamed) -> Vec<String> {
-        self.classified(before, renamed).0
+        self.classified(before, renamed).not_compared
+    }
+
+    /// One line for each write a view took before the plan and refuses as its own
+    /// after it, because the plan changed a trigger so that it no longer serves
+    /// the write (#3405): a note, and not charged to the plan, since the change is
+    /// what the user declared. A trigger the plan drops is declared as well, and
+    /// leaves the write unsaid.
+    #[must_use]
+    pub fn unserved(&self, before: &Resolution, renamed: &Renamed) -> Vec<String> {
+        self.classified(before, renamed).unserved
     }
 
     /// One line for each thing that fails now and did not fail before: what the
@@ -1253,29 +1253,15 @@ impl Resolution {
     /// new rows without a parent in `p2` when the plan only renamed the table.
     #[must_use]
     pub fn new_since(&self, before: &Resolution, renamed: &Renamed) -> Vec<String> {
-        self.classified(before, renamed).1
+        self.classified(before, renamed).broken
     }
 
     /// Each answer once, against `before`: what failed now and could not be
     /// asked then ([`Resolution::not_compared`]), and what the plan broke
     /// ([`Resolution::new_since`], whose words these are). One pass, so the
     /// answers from before are keyed once however the verdict is asked.
-    fn classified(&self, before: &Resolution, renamed: &Renamed) -> (Vec<String>, Vec<String>) {
+    fn classified(&self, before: &Resolution, renamed: &Renamed) -> Classified {
         let (answers, unknowns) = keyed(before, renamed);
-        let asked = std::cell::LazyCell::new(|| -> BTreeSet<About> {
-            let parts = before.asked.iter();
-            parts.map(|part| renamed.after(part).folded()).collect()
-        });
-        // The tables and kinds of write that failed before the plan, under the
-        // plan's names: where one worked, a new name that fails is the plan's.
-        let failed_kinds = std::cell::LazyCell::new(|| -> BTreeSet<(String, &'static str)> {
-            let writes = before.found.iter().filter(|item| item.what == "write");
-            let failed = writes.filter(|item| matches!(item.detail, Detail::Failed(_)));
-            let named = failed.map(|item| (renamed.table(&item.name), item.event));
-            named
-                .map(|(table, kind)| (ident::fold(&table).into_owned(), kind))
-                .collect()
-        });
         let (mut not_compared, mut lines) = (Vec::new(), Vec::new());
         // Writes are told after the loop, one line for a table and a kind of
         // write: an update of each column of a table is one question each.
@@ -1288,32 +1274,14 @@ impl Resolution {
                 continue;
             }
             if unknown(&unknowns, item) {
-                match item.what {
-                    "write" => unasked.push(item),
-                    what => {
-                        if what == "trigger" {
-                            told_unasked.extend(told_by_a_trigger(std::iter::once(item)));
-                        }
-                        not_compared.extend(failing_line(item));
-                    }
+                if item.what == "trigger" {
+                    told_unasked.extend(told_by_a_trigger(std::iter::once(item)));
                 }
+                not_compared.extend(failing_line(item));
                 continue;
             }
             match (&item.detail, answers.get(&key_of(item)).copied()) {
                 (Detail::Failed(_), Some(Detail::Failed(_))) => {}
-                // A name the plan adds was not asked, so nothing worked before it.
-                (Detail::Failed(_), _) if item.what == "write" => {
-                    let new = item.about.get(2).is_some_and(|name| !asked.contains(&name.clone().folded()));
-                    let table = ident::fold(&item.name).into_owned();
-                    if new
-                        && asked.contains(&About::Table(item.name.clone()).folded())
-                        && failed_kinds.contains(&(table, item.event))
-                    {
-                        unasked.push(item);
-                    } else {
-                        writes.push(item);
-                    }
-                }
                 (Detail::Failed(now), _) => lines.push(match item.what {
                     "update list of trigger" => format!(
                         "the trigger `{}` does not fire for all it lists after the plan: {}",
@@ -1361,6 +1329,43 @@ impl Resolution {
                 }
             }
         }
+        // Each write that fails now is looked up as it was before the plan, by
+        // its own name and backwards through the renames, so a plan that breaks
+        // nothing looks up nothing.
+        let backward = std::cell::LazyCell::new(|| Backward::of(renamed));
+        for failure in self.relations.failures() {
+            let was = before.relations.answer(
+                &backward,
+                failure.table,
+                failure.triggers,
+                failure.kind,
+                failure.name,
+            );
+            match verdict(&was, failure.written) {
+                Told::ThePlans => writes.push(failure),
+                Told::NotCompared => unasked.push(failure),
+                // Not reached by a write that fails: a refusal is no failure.
+                Told::Old | Told::Silent | Told::NoLongerServed => {}
+            }
+        }
+        // Each write a view refuses as its own is looked up only where the view's
+        // triggers are not what they were, so a plan that changes none looks up
+        // nothing. What served it is still there under its name, or it was dropped.
+        let mut stopped = Vec::new();
+        for refusal in self.relations.refusals(&before.relations) {
+            let was = before.relations.answer(
+                &backward,
+                refusal.table,
+                refusal.triggers,
+                refusal.kind,
+                refusal.name,
+            );
+            if let (Told::NoLongerServed, Before::Served(Still::There(names))) =
+                (verdict(&was, refusal.written), was)
+            {
+                stopped.push((refusal, names));
+            }
+        }
         // A write that fails while a trigger of the same table and kind fails and
         // is new (or could not be asked either) says the same thing. Brevity only:
         // the trigger's line is already a refusal, or a note, so this can never
@@ -1378,8 +1383,19 @@ impl Resolution {
             }),
             "does not compile",
         ));
-        (not_compared, lines)
+        Classified {
+            not_compared,
+            broken: lines,
+            unserved: unserved_lines(&stopped),
+        }
     }
+}
+
+/// What [`Resolution::classified`] tells of a plan, one line for each thing.
+struct Classified {
+    not_compared: Vec<String>,
+    broken: Vec<String>,
+    unserved: Vec<String>,
 }
 
 /// A kind of write, as a phrase: `a delete from`.
@@ -1396,13 +1412,10 @@ fn write_phrase(kind: &str) -> &'static str {
 /// both under the first reason tells the second wrong.
 type WriteKey = (String, &'static str, String);
 
-/// What a finding about a write is told by, or a failing trigger tells it by.
-fn write_key(item: &Unresolved) -> WriteKey {
-    let words = match &item.detail {
-        Detail::Failed(words) => words.clone(),
-        Detail::Rows(_) | Detail::Unknown => String::new(),
-    };
-    (ident::fold(&item.name).into_owned(), item.event, words)
+/// What a failing write is told by, or a failing trigger tells it by.
+fn write_key(failure: &Failure) -> WriteKey {
+    let table = ident::fold(failure.table).into_owned();
+    (table, failure.kind, failure.words.to_owned())
 }
 
 /// The writes that `triggers`, findings about a trigger that fail, already tell:
@@ -1421,33 +1434,24 @@ fn told_by_a_trigger<'a>(triggers: impl Iterator<Item = &'a Unresolved>) -> BTre
         .collect()
 }
 
-/// One line for each table, kind of write and reason among `items`, which are
-/// findings about a write that fail, in the order each first comes: the columns
-/// an update sets, and the names of the rowid it sets, are listed in the one
-/// line. The engine's words are the group's, and name no trigger.
-fn write_lines<'a>(items: impl Iterator<Item = &'a Unresolved>, what: &str) -> Vec<String> {
-    let mut lines: Vec<(&Unresolved, Vec<&str>)> = Vec::new();
+/// One line for each table, kind of write and reason among `failures`, in the
+/// order each first comes: the columns an update sets, and the names of the
+/// rowid it sets, are listed in the one line. The engine's words are the group's,
+/// and name no trigger.
+fn write_lines<'a>(failures: impl Iterator<Item = Failure<'a>>, what: &str) -> Vec<String> {
+    let mut lines: Vec<(Failure<'a>, Vec<&str>)> = Vec::new();
     let mut index: BTreeMap<WriteKey, usize> = BTreeMap::new();
-    for item in items {
-        let Detail::Failed(_) = &item.detail else {
-            continue;
-        };
-        let name = match item.about.get(2) {
-            Some(About::Column(_, name)) => Some(name.as_str()),
-            _ => None,
-        };
-        let at = *index.entry(write_key(item)).or_insert_with(|| {
-            lines.push((item, Vec::new()));
+    for failure in failures {
+        let at = *index.entry(write_key(&failure)).or_insert_with(|| {
+            lines.push((failure, Vec::new()));
             lines.len() - 1
         });
-        lines[at].1.extend(name);
+        lines[at].1.extend(failure.name);
     }
     lines
         .into_iter()
         .map(|(item, names)| {
-            let Detail::Failed(words) = &item.detail else {
-                return String::new();
-            };
+            let words = item.words;
             let setting = if names.is_empty() {
                 String::new()
             } else {
@@ -1459,9 +1463,59 @@ fn write_lines<'a>(items: impl Iterator<Item = &'a Unresolved>, what: &str) -> V
             };
             format!(
                 "{} `{}`{setting} {what}: {}",
-                write_phrase(item.event),
-                Escaped(&item.name),
+                write_phrase(item.kind),
+                Escaped(item.table),
                 Escaped(words)
+            )
+        })
+        .collect()
+}
+
+/// One line for each view, kind of write and set of triggers among `stopped`, in
+/// the order each first comes: the columns an update sets are listed in the one
+/// line. It names the view, the write, the column and the trigger, and says the
+/// plan changed it; the engine's own words are not quoted.
+fn unserved_lines(stopped: &[(Refusal<'_>, Vec<String>)]) -> Vec<String> {
+    let mut lines: Vec<(Refusal<'_>, &[String], Vec<&str>)> = Vec::new();
+    let mut index: BTreeMap<(String, &'static str, &[String]), usize> = BTreeMap::new();
+    for (refusal, triggers) in stopped {
+        let key = (
+            ident::fold(refusal.table).into_owned(),
+            refusal.kind,
+            &triggers[..],
+        );
+        let at = *index.entry(key).or_insert_with(|| {
+            lines.push((*refusal, &triggers[..], Vec::new()));
+            lines.len() - 1
+        });
+        lines[at].2.extend(refusal.name);
+    }
+    lines
+        .into_iter()
+        .map(|(refusal, triggers, names)| {
+            let setting = if names.is_empty() {
+                String::new()
+            } else {
+                let names: Vec<String> = names
+                    .iter()
+                    .map(|name| format!("`{}`", Escaped(name)))
+                    .collect();
+                format!(" (setting {})", names.join(", "))
+            };
+            let named: Vec<String> = triggers
+                .iter()
+                .map(|name| format!("`{}`", Escaped(name)))
+                .collect();
+            let (what, so) = match triggers {
+                [_] => ("trigger", "so that it no longer fires for it"),
+                _ => ("triggers", "so that they no longer fire for it"),
+            };
+            format!(
+                "{} `{}`{setting} is refused after the plan, though the view took it before \
+                 it: the plan changed the {what} {} {so}",
+                write_phrase(refusal.kind),
+                Escaped(refusal.table),
+                named.join(", ")
             )
         })
         .collect()
@@ -1507,6 +1561,10 @@ pub struct Compared {
     /// What fails now and could not be asked before
     /// ([`Resolution::not_compared`]).
     pub not_compared: Vec<String>,
+    /// What a view took before the plan and refuses as its own after it, because
+    /// the plan changed a trigger so that it no longer serves the write
+    /// ([`Resolution::unserved`]).
+    pub unserved: Vec<String>,
     /// What the plan broke ([`Resolution::new_since`]); empty for a plan that
     /// broke nothing.
     pub broken: Vec<String>,
@@ -1530,11 +1588,12 @@ pub fn compare(
     plan: &ChangeSet,
 ) -> Result<Compared, DbError> {
     let after = resolution(database)?;
-    let (not_compared, broken) = after.classified(before, &Renamed::of(plan));
+    let told = after.classified(before, &Renamed::of(plan));
     Ok(Compared {
         already: before.failing(),
-        not_compared,
-        broken,
+        not_compared: told.not_compared,
+        unserved: told.unserved,
+        broken: told.broken,
     })
 }
 
