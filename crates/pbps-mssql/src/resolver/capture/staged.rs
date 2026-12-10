@@ -574,7 +574,22 @@ impl Managed {
         let mut objects = BTreeSet::new();
         let mut schemas = BTreeSet::from(["dbo".to_owned()]);
         for schema in managed {
-            for (table, t) in &schema.tables {
+            // No `..`: a new kind must say here whether a staged capture reads it (#2878).
+            let Schema {
+                tables,
+                types,
+                modules,
+                // SQL Server refuses text search objects, sequences and packages at validate
+                // (#2728, #2721).
+                search: _,
+                sequences: _,
+                extensions: _,
+                // A role is not a root this capture reads.
+                roles: _,
+                // A type's comment is no object of its own.
+                type_descriptions: _,
+            } = schema;
+            for (table, t) in tables {
                 schemas.insert(table.schema.clone());
                 objects.insert(super::object(&table.schema, &table.name));
                 objects.extend(
@@ -585,7 +600,7 @@ impl Managed {
                         .map(|name| super::object(&table.schema, name.raw())),
                 );
             }
-            for name in schema.types.keys() {
+            for name in types.keys() {
                 schemas.insert(name.schema().into());
                 objects.insert(ObjectIdentity {
                     class: class::TYPE.into(),
@@ -593,7 +608,7 @@ impl Managed {
                     signature: vec![],
                 });
             }
-            for name in schema.modules.keys() {
+            for name in modules.keys() {
                 schemas.insert(name.schema().into());
                 objects.insert(super::object(name.schema(), name.name()));
             }

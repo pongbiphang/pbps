@@ -30,12 +30,27 @@ fn denies(schemas: &[Schema]) -> String {
     let names: BTreeSet<_> = schemas
         .iter()
         .flat_map(|schema| {
-            schema
-                .tables
+            // No `..`: a new kind must say here whether its schema is one a visibility
+            // denial is asked about (#2878).
+            let Schema {
+                tables,
+                modules,
+                types,
+                // SQL Server refuses text search objects, sequences and packages at validate
+                // (#2728, #2721).
+                search: _,
+                sequences: _,
+                extensions: _,
+                // A role is not a root this capture reads.
+                roles: _,
+                // A type's comment is no object of its own.
+                type_descriptions: _,
+            } = schema;
+            tables
                 .keys()
                 .map(|id| id.schema.as_str())
-                .chain(schema.modules.keys().map(|id| id.schema()))
-                .chain(schema.types.keys().map(|id| id.schema()))
+                .chain(modules.keys().map(|id| id.schema()))
+                .chain(types.keys().map(|id| id.schema()))
         })
         .collect();
     let mut path = vec!["(SCHEMA_NAME())".to_owned(), "(N'dbo')".to_owned()];
