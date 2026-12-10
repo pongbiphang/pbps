@@ -93,6 +93,26 @@ const ALL: [CommandFeature; 12] = [
     CommandFeature::DatabaseCreate,
 ];
 
+/// How a pair disagrees: which way the profile and the declaration part. The
+/// direction is part of what an excuse excuses, so the same pair parting the
+/// other way is a new disagreement and is reported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Skew {
+    /// The profile lets the command through though the feature is absent.
+    LetThrough,
+    /// The profile refuses the command though the feature is held.
+    Refused,
+}
+
+impl Skew {
+    fn says(self) -> &'static str {
+        match self {
+            Skew::LetThrough => "lets through the command but the declaration does not hold",
+            Skew::Refused => "refuses the command but the declaration holds",
+        }
+    }
+}
+
 /// One pair to compare: what the profile does with a command on an engine, and
 /// what that engine's declaration holds.
 struct Row {
@@ -105,10 +125,25 @@ struct Row {
     declared: Declared,
 }
 
-/// A disagreement that is known, and what the user gets because of it.
+impl Row {
+    /// The way the pair parts, if it does: refused exactly where the capability
+    /// is absent is agreement, and a variant no module declares has nothing to
+    /// part from.
+    fn skew(&self) -> Option<Skew> {
+        match (self.declared, self.refused) {
+            (Declared::Held(true), true) => Some(Skew::Refused),
+            (Declared::Held(false), false) => Some(Skew::LetThrough),
+            _ => None,
+        }
+    }
+}
+
+/// A disagreement that is known, in the direction it is known, and what the user
+/// gets because of it.
 struct Excuse {
     dialect: DialectName,
     feature: CommandFeature,
+    skew: Skew,
     reason: &'static str,
 }
 
@@ -124,44 +159,37 @@ fn row_of<E: Features>(_: &E, dialect: DialectName, feature: CommandFeature) -> 
     }
 }
 
-/// One message for each pair that disagrees without an excuse, and for each excuse
-/// that no longer excuses a disagreement, naming the engine and the variant.
+/// One message for each pair that disagrees without an excuse for that
+/// direction, and for each excuse that no longer excuses a disagreement, naming
+/// the engine and the variant.
 fn disagreements(rows: &[Row], excused: &[Excuse]) -> Vec<String> {
-    let excuse = |row: &Row| {
-        excused
-            .iter()
-            .find(|e| e.dialect == row.dialect && e.feature == row.feature)
-    };
     let mut messages = Vec::new();
     for row in rows {
         let (engine, feature) = (row.engine, row.feature);
-        let excuse = excuse(row);
-        match (row.declared, excuse) {
-            (Declared::Unmapped(_), None) => {}
-            (Declared::Unmapped(_), Some(_)) => messages.push(format!(
-                "{engine}: {feature:?} has no module, so there is no disagreement to excuse"
-            )),
-            (Declared::Held(held), excuse) => {
-                // Refused exactly when the capability is absent.
-                let agree = row.refused == !held;
-                match (agree, excuse) {
-                    (true, None) | (false, Some(_)) => {}
-                    (true, Some(_)) => messages.push(format!(
-                        "{engine}: {feature:?} is excused as a disagreement but the profile and \
-                         the declaration agree: remove the excuse"
-                    )),
-                    (false, None) => messages.push(format!(
-                        "{engine}: {feature:?}: the profile {} the command but the declaration {} \
-                         the feature",
-                        if row.refused {
-                            "refuses"
-                        } else {
-                            "lets through"
-                        },
-                        if held { "holds" } else { "does not hold" },
-                    )),
-                }
+        let excuse = excused
+            .iter()
+            .find(|e| e.dialect == row.dialect && e.feature == feature);
+        match (row.skew(), excuse) {
+            (None, None) => {}
+            (None, Some(_)) if matches!(row.declared, Declared::Unmapped(_)) => {
+                messages.push(format!(
+                    "{engine}: {feature:?} has no module, so there is no disagreement to excuse"
+                ))
             }
+            (None, Some(_)) => messages.push(format!(
+                "{engine}: {feature:?} is excused as a disagreement but the profile and the \
+                 declaration agree: remove the excuse"
+            )),
+            (Some(skew), Some(e)) if skew == e.skew => {}
+            (Some(skew), excuse) => messages.push(format!(
+                "{engine}: {feature:?}: the profile {}{}",
+                skew.says(),
+                if excuse.is_some() {
+                    " (the excuse is for the other direction)"
+                } else {
+                    ""
+                },
+            )),
         }
     }
     for e in excused {
@@ -187,6 +215,7 @@ const EXCUSED: &[Excuse] = &[
     Excuse {
         dialect: DialectName::Mssql,
         feature: CommandFeature::Extensions,
+        skew: Skew::LetThrough,
         reason: "`drop-extension` is let through and ends as an intent that matches nothing, \
                  `UnusedIntent` in `pbps-diff/src/identity.rs` (nothing is recorded, exit 2); \
                  `pull --extension x` is let through and, once the database is read, is refused \
@@ -196,6 +225,7 @@ const EXCUSED: &[Excuse] = &[
     Excuse {
         dialect: DialectName::Mssql,
         feature: CommandFeature::DeclaredTypes,
+        skew: Skew::LetThrough,
         reason: "`rename-type` and `drop-type` are let through and end as an intent that matches \
                  nothing, `UnusedIntent` in `pbps-diff/src/identity.rs` (nothing is recorded, exit 2); \
                  a declared type is refused at planning, naming the engine, by \
@@ -204,6 +234,7 @@ const EXCUSED: &[Excuse] = &[
     Excuse {
         dialect: DialectName::Mssql,
         feature: CommandFeature::TableRebuild,
+        skew: Skew::LetThrough,
         reason: "`rebuild-table` is let through and refused by the command itself, `main.rs` \
                  `cmd_rebuild_table`: `rebuild-table is only supported for PostgreSQL` (exit 1); \
                  `rebuild-table --withdraw` is let through, is an offline edit of the identity \
@@ -257,86 +288,30 @@ fn every_excuse_says_what_the_user_gets() {
 /// The text of `profile.rs`, where `CommandFeature` is defined.
 const PROFILE_SOURCE: &str = include_str!("profile.rs");
 
-/// `source` with the comments left out: line comments (the doc comments among
-/// them) and block comments, which nest.
-fn without_comments(source: &str) -> String {
-    let (mut out, mut depth) = (String::new(), 0usize);
-    let mut chars = source.chars().peekable();
-    while let Some(c) = chars.next() {
-        match (c, chars.peek()) {
-            ('/', Some('*')) => {
-                chars.next();
-                depth += 1;
-            }
-            ('*', Some('/')) if depth > 0 => {
-                chars.next();
-                depth -= 1;
-            }
-            _ if depth > 0 => {}
-            ('/', Some('/')) => while chars.next_if(|next| *next != '\n').is_some() {},
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
-/// The names of the variants of `enum_name` in `source`, in the order declared:
-/// attributes, comments and the data or discriminant a variant carries are left
-/// out. An error says what could not be read.
+/// The variant names of the top-level `enum_name` in `source`, in the order
+/// declared. Read as Rust syntax (`syn`, as `session_contract_tests.rs` reads
+/// traits), so an attribute, a comment or a string cannot be mistaken for a
+/// variant; an enum it cannot find is an error, never an empty list.
 fn enum_variants(source: &str, enum_name: &str) -> Result<Vec<String>, String> {
-    let text = without_comments(source);
-    let head = format!("enum {enum_name} {{");
-    let start = text
-        .find(&head)
-        .ok_or_else(|| format!("no `{head}` in the source"))?
-        + head.len();
-    // The body, to the brace that closes it; attributes (`#[..]`) dropped.
-    let (mut body, mut depth, mut attribute) = (String::new(), 1usize, 0usize);
-    let mut chars = text[start..].chars().peekable();
-    while let Some(c) = chars.next() {
-        if attribute > 0 {
-            match c {
-                '[' => attribute += 1,
-                ']' => attribute -= 1,
-                _ => {}
-            }
-            continue;
-        }
-        match c {
-            '#' if chars.peek() == Some(&'[') => {
-                chars.next();
-                attribute = 1;
-                continue;
-            }
-            '{' | '(' | '[' => depth += 1,
-            '}' | ')' | ']' => {
-                depth -= 1;
-                if depth == 0 {
-                    break;
-                }
-            }
-            _ => {}
-        }
-        // Commas inside a variant's own data are not separators.
-        body.push(if c == ',' && depth > 1 { ' ' } else { c });
+    let file =
+        syn::parse_file(source).map_err(|error| format!("the source does not parse: {error}"))?;
+    let mut found = file.items.iter().filter_map(|item| {
+        let syn::Item::Enum(found) = item else {
+            return None;
+        };
+        (found.ident == enum_name).then_some(found)
+    });
+    let Some(the_enum) = found.next() else {
+        return Err(format!("no top-level enum named `{enum_name}`"));
+    };
+    if found.next().is_some() {
+        return Err(format!("`{enum_name}` is declared twice"));
     }
-    if depth != 0 {
-        return Err(format!("`{head}` is never closed"));
-    }
-    let mut names = Vec::new();
-    for entry in body.split(',').map(str::trim).filter(|e| !e.is_empty()) {
-        let name: String = entry
-            .chars()
-            .take_while(|c| c.is_alphanumeric() || *c == '_')
-            .collect();
-        if !name.starts_with(|c: char| c.is_ascii_uppercase()) {
-            return Err(format!(
-                "cannot read the variant `{entry}` of `{enum_name}`"
-            ));
-        }
-        names.push(name);
-    }
-    Ok(names)
+    Ok(the_enum
+        .variants
+        .iter()
+        .map(|v| v.ident.to_string())
+        .collect())
 }
 
 /// One message for each variant the enum declares that `listed` leaves out, each
@@ -370,8 +345,6 @@ fn all_names() -> Vec<String> {
 #[test]
 fn the_list_of_variants_is_the_enum_as_declared() {
     let declared = enum_variants(PROFILE_SOURCE, "CommandFeature").expect("the enum is read");
-    // Not vacuous: the enum was read whole.
-    assert!(declared.len() >= 12, "{declared:?}");
     let skew = list_disagreements(&all_names(), &declared);
     assert!(skew.is_empty(), "{}", skew.join("\n"));
 }
@@ -400,55 +373,72 @@ fn a_variant_the_list_leaves_out_or_adds_or_reorders_is_found_by_name() {
     let skew = list_disagreements(&names(&["A", "C", "B"]), &declared);
     assert_eq!(skew.len(), 1, "{skew:?}");
     assert!(skew[0].contains("another order"), "{skew:?}");
-    // Negative: a variant that only a comment names is not a variant.
-    assert!(!declared.contains(&"D".to_owned()));
 }
 
 #[test]
-fn an_enum_that_cannot_be_read_is_an_error_and_not_an_empty_list() {
-    assert!(enum_variants("enum Other { A }", "Shape").is_err());
-    assert!(enum_variants("enum Shape { A, B", "Shape").is_err());
-    assert!(enum_variants("enum Shape { A, 7 }", "Shape").is_err());
-    // A variant with data or a discriminant is still its name.
+fn the_enum_reader_takes_syntax_as_syntax_and_refuses_what_it_cannot_find() {
+    // A doc attribute whose string holds `//` or a brace, data, a discriminant,
+    // and a variant that only a comment names.
+    let source = r##"
+        enum Shape {
+            #[doc = "See https://example.org } ]"]
+            A,
+            B(u8, u8),
+            C { x: u8, y: u8 },
+            D = 3,
+            // E,
+        }
+    "##;
     assert_eq!(
-        enum_variants(
-            "enum Shape { A(u8, u8), B { x: u8, y: u8 }, C = 3 }",
-            "Shape"
-        )
-        .unwrap(),
-        ["A", "B", "C"]
+        enum_variants(source, "Shape").unwrap(),
+        ["A", "B", "C", "D"]
     );
+    // Negatives: not found, found twice and not Rust are errors, not an empty list.
+    assert!(enum_variants("enum Other { A }", "Shape").is_err());
+    assert!(enum_variants("enum Shape { A } enum Shape { B }", "Shape").is_err());
+    assert!(enum_variants("enum Shape { A, B", "Shape").is_err());
+    // A trait of the name is not the enum.
+    assert!(enum_variants("trait Shape {}", "Shape").is_err());
 }
 
-/// What is wrong, if anything, when `rows` are read with no excuse at all: the
-/// disagreements found must be the pairs `excused` names, each once, and nothing
-/// else. It names no engine or variant itself.
+/// What is wrong, if anything, when the rows are read with no excuse at all: the
+/// disagreements found, with their direction, must be the pairs `excused` names,
+/// each once, and nothing else. It names no engine or variant itself.
 fn found_differs_from_excused(rows: &[Row], excused: &[Excuse]) -> Vec<String> {
-    let found = disagreements(rows, &[]);
+    let found: Vec<_> = rows
+        .iter()
+        .filter_map(|row| Some((row.dialect, row.feature, row.skew()?)))
+        .collect();
+    let named: Vec<_> = excused
+        .iter()
+        .map(|e| (e.dialect, e.feature, e.skew))
+        .collect();
     let mut problems = Vec::new();
-    let mut matched = 0;
-    for excuse in excused {
-        let Some(row) = rows
+    for (dialect, feature, skew) in &named {
+        let times = named
             .iter()
-            .find(|row| row.dialect == excuse.dialect && row.feature == excuse.feature)
-        else {
+            .filter(|n| (n.0, n.1, n.2) == (*dialect, *feature, *skew))
+            .count();
+        if times > 1 {
             problems.push(format!(
-                "{:?}: an excuse for a pair not compared",
-                excuse.feature
+                "{}: {feature:?} is excused {times} times",
+                dialect.as_str()
             ));
-            continue;
-        };
-        let prefix = format!("{}: {:?}: the profile", row.engine, row.feature);
-        let times = found.iter().filter(|m| m.starts_with(&prefix)).count();
-        if times != 1 {
-            problems.push(format!("`{prefix}` found {times} times"));
         }
-        matched += times.min(1);
+        if !found.contains(&(*dialect, *feature, *skew)) {
+            problems.push(format!(
+                "{}: {feature:?} is excused for a {skew:?} disagreement the pair does not have",
+                dialect.as_str()
+            ));
+        }
     }
-    if found.len() != matched {
-        problems.push(format!(
-            "a disagreement no excuse names, or an excuse listed twice: {found:#?}"
-        ));
+    for (dialect, feature, skew) in &found {
+        if !named.contains(&(*dialect, *feature, *skew)) {
+            problems.push(format!(
+                "{}: {feature:?} disagrees ({skew:?}) and no excuse names it",
+                dialect.as_str()
+            ));
+        }
     }
     problems
 }
@@ -467,36 +457,42 @@ fn the_excuse_check_follows_the_list_it_is_given() {
         feature,
         ..pair(refused, held)
     };
-    let excuse = |feature| Excuse {
+    let excuse = |feature, skew| Excuse {
         dialect: DialectName::Sqlite,
         feature,
+        skew,
         reason: "a reason",
     };
+    use CommandFeature::{DeclaredTypes, Extensions, Roles, TableRebuild};
     // Four disagreeing pairs and four excuses: nothing is wrong, however many.
     let rows = [
-        row(CommandFeature::Extensions, true, true),
-        row(CommandFeature::DeclaredTypes, false, false),
-        row(CommandFeature::TableRebuild, true, true),
-        row(CommandFeature::Roles, false, false),
+        row(Extensions, true, true),
+        row(DeclaredTypes, false, false),
+        row(TableRebuild, true, true),
+        row(Roles, false, false),
     ];
     let four = [
-        excuse(CommandFeature::Extensions),
-        excuse(CommandFeature::DeclaredTypes),
-        excuse(CommandFeature::TableRebuild),
-        excuse(CommandFeature::Roles),
+        excuse(Extensions, Skew::Refused),
+        excuse(DeclaredTypes, Skew::LetThrough),
+        excuse(TableRebuild, Skew::Refused),
+        excuse(Roles, Skew::LetThrough),
     ];
     assert!(found_differs_from_excused(&rows, &four).is_empty());
     // Negatives: one excuse fewer than the disagreements, an excuse for a pair
-    // that agrees, one listed twice, and one for a pair not compared.
+    // that agrees, one listed twice, one for a pair not compared, and one for
+    // the other direction of a pair that disagrees.
     assert!(!found_differs_from_excused(&rows, &four[..3]).is_empty());
-    let agreeing = [row(CommandFeature::Extensions, true, false)];
+    let agreeing = [row(Extensions, true, false)];
     assert!(!found_differs_from_excused(&agreeing, &four[..1]).is_empty());
     let twice = [
-        excuse(CommandFeature::Extensions),
-        excuse(CommandFeature::Extensions),
+        excuse(Extensions, Skew::Refused),
+        excuse(Extensions, Skew::Refused),
     ];
     assert!(!found_differs_from_excused(&rows[..1], &twice).is_empty());
     assert!(!found_differs_from_excused(&rows[..1], &four[1..2]).is_empty());
+    assert!(
+        !found_differs_from_excused(&rows[..1], &[excuse(Extensions, Skew::LetThrough)]).is_empty()
+    );
 }
 
 fn pair(refused: bool, held: bool) -> Row {
@@ -539,32 +535,50 @@ fn a_skewed_pair_is_reported_in_each_direction_naming_the_engine_and_the_variant
 }
 
 #[test]
-fn an_excuse_covers_its_pair_only_while_the_pair_disagrees() {
-    let excuse = |dialect, feature| {
+fn an_excuse_covers_its_pair_only_while_the_pair_disagrees_in_its_direction() {
+    let excuse = |dialect, feature, skew| {
         [Excuse {
             dialect,
             feature,
+            skew,
             reason: "a reason",
         }]
     };
-    let here = excuse(DialectName::Sqlite, CommandFeature::Extensions);
-    // An excused skew is not reported, in either direction.
-    assert!(disagreements(&[pair(true, true)], &here).is_empty());
-    assert!(disagreements(&[pair(false, false)], &here).is_empty());
+    let here = |skew| excuse(DialectName::Sqlite, CommandFeature::Extensions, skew);
+    // An excused skew is not reported, in the direction excused.
+    assert!(disagreements(&[pair(true, true)], &here(Skew::Refused)).is_empty());
+    assert!(disagreements(&[pair(false, false)], &here(Skew::LetThrough)).is_empty());
+    // The same pair parting the other way is reported, saying so.
+    for (row, excused) in [
+        (pair(true, true), Skew::LetThrough),
+        (pair(false, false), Skew::Refused),
+    ] {
+        let messages = disagreements(&[row], &here(excused));
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert!(
+            messages[0].starts_with("Stand-in: Extensions: the profile")
+                && messages[0].ends_with("(the excuse is for the other direction)"),
+            "{messages:?}"
+        );
+    }
     // An excuse for a pair that agrees is reported, naming the engine and the variant.
-    let messages = disagreements(&[pair(true, false)], &here);
+    let messages = disagreements(&[pair(true, false)], &here(Skew::Refused));
     assert_eq!(messages.len(), 1, "{messages:?}");
     assert!(
         messages[0].starts_with("Stand-in: Extensions is excused as a disagreement"),
         "{messages:?}"
     );
     // An excuse covers its own engine and variant only.
-    let other = excuse(DialectName::Mssql, CommandFeature::Extensions);
+    let other = excuse(
+        DialectName::Mssql,
+        CommandFeature::Extensions,
+        Skew::Refused,
+    );
     assert_eq!(disagreements(&[pair(true, true)], &other).len(), 2);
-    let other = excuse(DialectName::Sqlite, CommandFeature::Roles);
+    let other = excuse(DialectName::Sqlite, CommandFeature::Roles, Skew::Refused);
     assert_eq!(disagreements(&[pair(true, true)], &other).len(), 2);
-    // An excuse for a pair that is not compared at all is reported.
-    let none = excuse(DialectName::Postgres, CommandFeature::Roles);
+    // An excuse for a pair that is not compared is reported.
+    let none = excuse(DialectName::Postgres, CommandFeature::Roles, Skew::Refused);
     let messages = disagreements(&[pair(true, false)], &none);
     assert!(
         messages
@@ -573,15 +587,11 @@ fn an_excuse_covers_its_pair_only_while_the_pair_disagrees() {
         "{messages:?}"
     );
     // An unmapped variant has nothing to excuse.
-    let unmapped = Row {
+    let unmapped = || Row {
         declared: Declared::Unmapped("a reason"),
         ..pair(true, false)
     };
-    assert!(disagreements(&[unmapped], &[]).is_empty());
-    let unmapped = Row {
-        declared: Declared::Unmapped("a reason"),
-        ..pair(true, false)
-    };
-    let messages = disagreements(&[unmapped], &here);
+    assert!(disagreements(&[unmapped()], &[]).is_empty());
+    let messages = disagreements(&[unmapped()], &here(Skew::Refused));
     assert!(messages[0].contains("has no module"), "{messages:?}");
 }
