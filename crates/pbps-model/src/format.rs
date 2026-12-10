@@ -118,11 +118,21 @@ impl ForeignBuild {
             "Recompute it with `pbps plan --db ... --out ...` on this build and review the new \
              artifact for approval."
         } else {
-            "Re-record it with `pbps baseline --reason ...`; a state file is taken again from a \
-             database this build recorded."
+            RECORD_AGAIN
         }
     }
 }
+
+/// What a state another build recorded is answered with, whether its number or
+/// its fingerprint says so (DEC-3406.1).
+///
+/// One sentence for both, and it separates two things a shorter "re-record it"
+/// ran together: a new baseline is how the work goes on, and it reads nothing.
+/// `state show` of that entry, or `plan --base` of that file, is refused after
+/// it exactly as before.
+pub(crate) const RECORD_AGAIN: &str = "Only the pbps that recorded it reads it. `pbps baseline --reason ...` records the database \
+     as it stands, so that work goes on from a state this build reads; it does not make this one \
+     readable, and a state file is taken again from the database.";
 
 impl std::fmt::Display for ForeignBuild {
     /// Continues a sentence whose subject the caller names.
