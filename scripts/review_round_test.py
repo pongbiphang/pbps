@@ -78,6 +78,8 @@ class Score(unittest.TestCase):
     def test_a_question_left_out_is_not_a_no(self):
         # Left out, `introduced` would turn a 6 to fix into a 5 to defer.
         for question in rr.ADJUST:
+            if question in rr.OPTIONAL:
+                continue  # a record from before it was asked: see RareInput
             given = answers("C", introduced=True)
             del given[question]
             with self.assertRaises(rr.Invalid, msg=question):
@@ -91,6 +93,102 @@ class Score(unittest.TestCase):
         self.assertEqual(rr.tier({"priority": "P2"}, 5), "issue")
         self.assertEqual(rr.tier({"priority": "P3"}, 3), "note")
         self.assertEqual(rr.tier({"priority": "P3"}, 6), "fix")
+
+
+def rare(impact, named="a stored text the reader does not parse, with a trigger that writes its own view", **yes):
+    """The answers with rare_input yes and the input named."""
+    return answers(impact, rare_input=True, rare_input_named=named, **yes)
+
+
+class RareInput(unittest.TestCase):
+    """DEC-3450.1: an input that is rare in itself is worth two points less."""
+
+    def test_the_worked_finding_of_the_issue_is_deferred_with_it_and_fixed_without_it(self):
+        # B 7, second condition -1, rare input -2, introduced +1.
+        both = rare("B", second_condition=True, introduced=True)
+        self.assertEqual(rr.computed(both), 5)
+        self.assertEqual(rr.tier({"priority": "P2"}, 5), "issue")
+        # The same finding with the plain second condition only.
+        plain = answers("B", second_condition=True, introduced=True)
+        self.assertEqual(rr.computed(plain), 7)
+        self.assertEqual(rr.tier({"priority": "P2"}, 7), "fix")
+
+    def test_it_is_its_own_answer_and_each_of_the_two_may_be_yes_alone(self):
+        self.assertEqual(rr.computed(rare("B")), 5)
+        self.assertEqual(rr.computed(answers("B", second_condition=True)), 6)
+        self.assertEqual(rr.computed(rare("B", second_condition=True)), 4)
+
+    def test_a_no_costs_nothing_and_a_name_given_with_it_is_not_read(self):
+        self.assertEqual(rr.computed(answers("B", rare_input=False)), 7)
+        self.assertEqual(rr.computed(answers("B", rare_input=False, rare_input_named="x")), 7)
+
+    def test_a_yes_without_the_input_named_is_refused(self):
+        for nothing in ("", "  ", None, 0, ["x"]):
+            given = answers("B", rare_input=True, rare_input_named=nothing)
+            with self.assertRaises(rr.Invalid, msg=nothing):
+                rr.computed(given)
+        with self.assertRaises(rr.Invalid):
+            rr.computed(answers("B", rare_input=True))
+        made = finding("B", rare_input=True)
+        self.assertIn("names no input", rr.judged(round_(made))[1][0])
+
+    def test_it_is_refused_for_impact_a_with_no_remedy_and_for_that_alone(self):
+        with self.assertRaises(rr.Invalid) as refused:
+            rr.computed(rare("A", no_remedy=True))
+        self.assertIn("impact A with no remedy", str(refused.exception))
+        # The combination is refused whatever else is answered.
+        for more in (dict(introduced=True), dict(unreachable=True), dict(second_condition=True)):
+            with self.assertRaises(rr.Invalid, msg=more):
+                rr.computed(rare("A", no_remedy=True, **more))
+        # Impact A with a remedy, and a lower impact with none, are allowed.
+        self.assertEqual(rr.computed(rare("A")), 7)
+        self.assertEqual(rr.computed(rare("B", no_remedy=True)), 6)
+        self.assertEqual(rr.computed(answers("A", no_remedy=True)), 10)
+
+    def test_a_refusal_is_a_named_fault_and_not_a_crash(self):
+        made = finding("A", rare_input=True, rare_input_named="x", no_remedy=True)
+        faults = rr.judged(round_(made))[1]
+        self.assertEqual(len(faults), 1, faults)
+        self.assertIn("impact A with no remedy", faults[0])
+
+    def test_it_must_be_true_or_false_when_given(self):
+        for bad in ("yes", "no", 1, 0, None):
+            with self.assertRaises(rr.Invalid, msg=bad):
+                rr.computed(answers("B", rare_input=bad, rare_input_named="x"))
+
+    def test_a_record_from_before_the_question_scores_as_it_did(self):
+        # No `rare_input` key at all: the five answers the table had.
+        old = {k: v for k, v in answers("B", second_condition=True, introduced=True).items()}
+        self.assertNotIn("rare_input", old)
+        self.assertEqual(rr.computed(old), 7)
+        for impact in rr.BASE:
+            self.assertEqual(rr.computed(answers(impact)), rr.BASE[impact], impact)
+        # The reviewer's answers may be old too.
+        self.assertEqual(rr.score(finding("C", reviewer=answers("E")))[0], 5)
+
+    def test_the_reviewers_rare_input_counts_like_the_authors(self):
+        # The author calls it rare, the reviewer does not: the higher score stands.
+        made = finding("B", rare_input=True, rare_input_named="x", reviewer=answers("B"))
+        self.assertEqual(rr.score(made)[0], 7)
+        # Unless the author writes why the reviewer's answers are wrong.
+        argued = dict(made, disagreement="the input is plain")
+        self.assertEqual(rr.score(argued)[0], 5)
+        # The reviewer's own yes is held to the same naming.
+        unnamed = finding("B", reviewer=answers("B", rare_input=True))
+        self.assertIn("names no input", rr.judged(round_(unnamed))[1][0])
+
+    def test_a_p0_is_still_fixed_and_a_p1_still_resets_the_count(self):
+        p0 = finding("E", priority="P0", rare_input=True, rare_input_named="x")
+        self.assertEqual(rr.tier(p0, rr.computed(p0)), "fix")
+        p1 = finding("B", priority="P1", second_condition=True, rare_input=True, rare_input_named="x")
+        self.assertEqual(rr.computed(p1), 4)
+        self.assertEqual(quiet_run(round_(p1)), 0)
+
+    def test_the_printed_row_says_rare_input_and_the_old_row_is_unchanged(self):
+        made = finding("B", priority="P2", introduced=True, rare_input=True, rare_input_named="x")
+        self.assertIn("| B, rare input, introduced | 6 |", rr.table(round_(made)))
+        old = finding("B", introduced=True)
+        self.assertIn("| B, introduced | 8 |", rr.table(round_(old)))
 
 
 class Reviewer(unittest.TestCase):
@@ -266,6 +364,27 @@ class CommandLine(unittest.TestCase):
         self.assertIn("| 1 | P2 | one more query | D2 | 4 | Deferred: #1. |", ran.stdout)
         self.assertIn("with no P0, no P1 and nothing to fix: 2.", ran.stdout)
         self.assertIn("nothing to fix: 0.", self.run_on(record()).stdout)
+
+    def test_a_record_with_a_rare_input_is_printed_and_a_refused_one_exits_two(self):
+        named = finding("B", introduced=True, second_condition=True, rare_input=True, rare_input_named="x")
+        ran = self.run_on(record(round_(named, reviewed=HEAD)))
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        self.assertIn("| B, second condition, rare input, introduced | 5 | Deferred: #1. |", ran.stdout)
+        bare = finding("B", rare_input=True)
+        ran = self.run_on(record(round_(bare)))
+        self.assertEqual(ran.returncode, 2)
+        self.assertIn("names no input", ran.stderr)
+        self.assertIn("no count is given", ran.stdout)
+        remedyless = finding("A", rare_input=True, rare_input_named="x", no_remedy=True)
+        ran = self.run_on(record(round_(remedyless)))
+        self.assertEqual(ran.returncode, 2)
+        self.assertIn("impact A with no remedy", ran.stderr)
+
+    def test_an_old_record_prints_the_same_scores(self):
+        old = finding("B", introduced=True, second_condition=True)
+        ran = self.run_on(record(round_(old)))
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        self.assertIn("| B, second condition, introduced | 7 | Fixed in `abc1234`. |", ran.stdout)
 
     def test_it_is_a_scorer_and_gives_no_verdict_on_the_phase(self):
         quiet = round_()

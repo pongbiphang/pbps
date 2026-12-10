@@ -18,13 +18,17 @@ Input: a JSON file.
          "title": "...", "priority": "P0|P1|P2|P3",
          "impact": "A|B|C|D1|D2|E",
          "unreachable": false, "second_condition": false,
+         "rare_input": false, "rare_input_named": "the conditions, each in a few words",
          "introduced": true, "no_remedy": false,
          "reviewer": {"impact": "...", ...},      # the reviewer's answers
          "disagreement": "which answer is wrong, and why",
          "fixed_in": "<commit, 7 to 40 hex digits>", "issue": "#123", "reason": "...",
          "design_issue": "#456", "maintainer_agreed": "where they said so"}]}]}
 
-Every answer and a title are given: an answer left out is not a "no". Output: the last round's
+Every answer and a title are given: an answer left out is not a "no", except `rare_input`,
+which a record written before that question existed does not have and which then scores as
+"no". A "yes" to it names the input in `rare_input_named`, and is refused for impact A with
+no remedy. Output: the last round's
 record table, and the number of consecutive reviews of the pushed head, ending
 with the last, that left nothing to fix. Exit 0 when the record is complete, 2
 when it is not (each fault named, and no count is given), 1 on a usage error.
@@ -43,7 +47,16 @@ BASE = {
     "D2": 4,  # a fixed small cost
     "E": 2,   # tidiness
 }
-ADJUST = {"unreachable": -3, "second_condition": -1, "introduced": 1, "no_remedy": 1}
+ADJUST = {
+    "unreachable": -3,
+    "second_condition": -1,
+    "rare_input": -2,  # the input is rare in itself (DEC-3450.1)
+    "introduced": 1,
+    "no_remedy": 1,
+}
+# Answers a record may leave out, read as "no": records written before the
+# question was asked have none, and must score as they always did.
+OPTIONAL = ("rare_input",)
 FIX_FROM = 6    # fixed in the PR, and resets the count
 ISSUE_FROM = 4  # a deferred-review issue; below it, one line in the record
 PRIORITIES = ("P0", "P1", "P2", "P3")
@@ -90,12 +103,20 @@ def computed(answers):
     score = BASE[impact]
     for question, by in ADJUST.items():
         # An unanswered question is not a verified "no".
-        if question not in answers:
+        if question not in answers and question not in OPTIONAL:
             raise Invalid(f"{question} is not answered")
-        value = answers[question]
+        value = answers.get(question, False)
         if not isinstance(value, bool):
             raise Invalid(f"{question} must be true or false, not {value!r}")
         score += by if value else 0
+    if answers.get("rare_input"):
+        # Rarity is a reason to defer a finding, never to leave one that
+        # silently loses data with no way back; and a "yes" is only as good as
+        # the input it names, which a reader can then show wrong.
+        if impact == "A" and answers["no_remedy"]:
+            raise Invalid("rare_input is refused for impact A with no remedy: it is fixed however rare")
+        if not text(answers.get("rare_input_named")):
+            raise Invalid("rare_input is yes and names no input in rare_input_named")
     return max(1, min(10, score))
 
 
@@ -232,7 +253,7 @@ def table(round_):
         "| --- | --- | --- | --- | ---: | --- |",
     ]
     for row, (finding, value, where, answers) in enumerate(rows, 1):
-        said = [answers["impact"]] + [q.replace("_", " ") for q in ADJUST if answers[q]]
+        said = [answers["impact"]] + [q.replace("_", " ") for q in ADJUST if answers.get(q)]
         if answers is not finding:
             said.append("the reviewer's")
         field, missing, formed = EVIDENCE[where]

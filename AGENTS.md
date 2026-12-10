@@ -203,8 +203,9 @@ Read before changing things:
     | E | Tidiness: naming, comments, test structure, dead code | 2 |
 
   - **Adjustments**, each a yes or no: no input a user can make today reaches
-    it (−3); it needs a second unusual condition (−1); this PR introduced it
-    (+1); the user is left with no remedy (+1). The score stays within 1–10.
+    it (−3); it needs a second unusual condition (−1); reaching it needs an
+    input that is rare in itself (−2); this PR introduced it (+1); the user is
+    left with no remedy (+1). The score stays within 1–10.
   - Where the reviewer answered the same questions, the higher score stands.
     Lower it only by writing which of the reviewer's answers is wrong, and
     why, in the round record.
@@ -270,7 +271,7 @@ Read before changing things:
 For the reviewer. End every finding with one line of answers, so that its
 worth is computed and not argued (DEC-3297.1):
 
-    Answers: impact=<A|B|C|D1|D2|E>; unreachable=<yes|no>; second-condition=<yes|no>; introduced=<yes|no>; no-remedy=<yes|no>
+    Answers: impact=<A|B|C|D1|D2|E>; unreachable=<yes|no>; second-condition=<yes|no>; rare-input=<yes|no>; introduced=<yes|no>; no-remedy=<yes|no>
 
 - **impact** is the highest row of the table in "The review loop" that
   applies.
@@ -278,6 +279,12 @@ worth is computed and not argued (DEC-3297.1):
   feature is not wired to any command yet? Say which command you checked.
 - **second-condition**: does it need a second unusual condition, such as a
   concurrent writer, a hand-edited file or a failure in the middle?
+- **rare-input**: does reaching it need an input that is rare in itself: two
+  or more independent unusual conditions together, or a state the product's
+  own commands do not produce? On a yes, name the input: the conditions, each
+  in a few words. A yes without it is refused by `scripts/review_round.py`, and
+  so is a yes for impact A with no remedy: silent loss with no way back is
+  fixed however rare. It is separate from second-condition and both may be yes.
 - **introduced**: did this change introduce it?
 - **no-remedy**: is the user left with no way to get the right outcome?
 - Answer from what you verified in the code or measured on the engine, and

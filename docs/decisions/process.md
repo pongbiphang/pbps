@@ -2723,3 +2723,49 @@ with this paragraph unless it hides a finding from the printed table.
 Rejected: a score the agent picks with a written reason, which is the number
 it gains from lowering. Rejected: one threshold for performance, which either
 fixes every extra query in the pull request or defers a scan of every table.
+
+<a id="dec-3450-1"></a>
+
+**DEC-3450.1. The score has a deduction for an input that is rare in itself
+(#3450).** DEC-3297.1 had one deduction for how likely a finding is to be met,
+"it needs a second unusual condition" (−1). It did not separate a finding that
+any user meets with an ordinary input plus one unusual condition from one whose
+input is rare as a whole. On 2026-12-10 two findings of #3405 scored 7 and 6 and
+were fixed in the pull request, though each needed three things together: a
+stored trigger text the reader does not parse, a trigger body that writes its
+own view unserved, and a plan that adds a matching trigger. The maintainer
+asked for a deduction for such inputs. There is now a fifth adjustment,
+**rare-input** (−2): does reaching the finding need an input that is rare in
+itself, that is two or more independent unusual conditions together, or a
+state the product's own commands do not produce? The reviewer and the author
+answer it like the others, and the higher score stands where they differ.
+
+*It is a separate answer.* Second-condition says the finding needs something
+beyond the plain input; rare-input says the whole combination is rare. Each is
+answered on its own terms and both may be yes (a finding then loses 3).
+
+*The input is named.* A yes names the conditions, each in a few words
+(`rare_input_named` in the record, `rare-input=yes` with the input in the
+reviewer's finding). `scripts/review_round.py` refuses a yes without it. A
+name is a fact that can be shown wrong, as every other answer is; a bare yes
+would be the number the agent gains from lowering, which DEC-3297.1 rejected.
+
+*Never for silent loss with no way back.* A yes is refused for impact A with
+no remedy: data lost or changed with no error and no way to recover it is
+fixed however rare the input. The script refuses the combination. A P0 is still
+always fixed, and a P1 still resets the count whatever it scores.
+
+*Old records.* `rare_input` is the one answer a record may leave out, and a
+missing key is read as "no", so a record written before the question existed
+prints the scores it always did. The cost: a new record that forgets the key
+also reads as "no", where every other omission is refused. The reviewer's
+answer line carries the question, which is where a reader sees the omission.
+
+*Worked.* A finding of impact B (7), with a second unusual condition (−1),
+rare in its input (−2), introduced by the change (+1) scores 5 and is deferred
+to an issue; without the rare-input answer it scores 7 and is fixed.
+
+Rejected: folding the case into second-condition with a larger deduction,
+which gives a finding with an ordinary input and one unusual condition the
+same loss as one whose combination nobody produces. Rejected: a deduction the
+agent applies without naming the input, for the reason above.
