@@ -47,6 +47,15 @@ pub(crate) struct CatalogPolicy<'a> {
     /// agree or it refuses the plan it was handed (DEC-3038.1). Only the
     /// policy reads it; the cut and the checksum stay the record's.
     pub planned: Option<&'a pbps_model::IdsFile>,
+    /// The standalone sequences that are the project's, where the caller
+    /// holds what says so. A sequence has no identity (DEC-2721.1), so the
+    /// read cannot tell by itself. `None` judges no sequence, and is not an
+    /// empty list, which calls every sequence somebody else's. An apply
+    /// passes `None`: its plan carries no sequence, and the record alone
+    /// would refuse a declared one it does not hold yet, in the plan
+    /// `plan --db` accepted (DEC-3124.1).
+    pub sequences:
+        Option<&'a std::collections::BTreeMap<pbps_model::ObjectName, pbps_model::Sequence>>,
 }
 impl From<pbps_config::Unmanaged> for CatalogPolicy<'_> {
     fn from(unmanaged: pbps_config::Unmanaged) -> Self {
@@ -54,10 +63,21 @@ impl From<pbps_config::Unmanaged> for CatalogPolicy<'_> {
             unmanaged,
             infrastructure_roles: &[],
             planned: None,
+            sequences: None,
         }
     }
 }
 impl<'a> CatalogPolicy<'a> {
+    /// The policy of a read made to record from the declarations (`snapshot`,
+    /// `baseline`, `bootstrap`): the standalone sequences they name are the
+    /// project's, as the tables they name are.
+    pub(crate) fn declaring(self, declared: &'a pbps_model::Schema) -> Self {
+        Self {
+            sequences: Some(&declared.sequences),
+            ..self
+        }
+    }
+
     /// The policy of an apply's baseline read, which owns what `plan` owns.
     pub(crate) fn applying(self, plan: &'a pbps_model::IdsFile) -> Self {
         Self {
@@ -96,6 +116,7 @@ impl Target {
             unmanaged,
             infrastructure_roles: &self.infrastructure_roles,
             planned: None,
+            sequences: None,
         }
     }
 

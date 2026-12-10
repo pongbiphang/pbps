@@ -14421,3 +14421,64 @@ fn an_apply_owns_the_search_objects_its_plan_brings_under_management() {
         "{refusal:#}"
     );
 }
+
+/// A recording from the declarations owns the standalone sequences they name
+/// and no other, so the read's own policy refuses an undeclared one, as
+/// `plan --db` does (#3124).
+#[test]
+fn a_recording_owns_the_sequences_its_declarations_name_and_no_other() {
+    let declared_no: pbps_model::ObjectName = "app.declared_no".parse().unwrap();
+    let loose_no: pbps_model::ObjectName = "app.loose_no".parse().unwrap();
+    let sequence = pbps_model::Sequence {
+        ty: pbps_model::ColumnType::simple("bigint"),
+        start: 1,
+        increment: 1,
+        options: Default::default(),
+    };
+    let mut declared = pbps_model::Schema::default();
+    declared
+        .sequences
+        .insert(declared_no.clone(), sequence.clone());
+    let mut pulled = pbps_db::catalog::Pulled::default();
+    pulled.schema.sequences = declared.sequences.clone();
+    let ids = IdsFile::default();
+    let modules = BTreeSet::new();
+    let read = |pulled: &pbps_db::catalog::Pulled, policy: db::CatalogPolicy<'_>| {
+        cut_report(
+            pulled,
+            &ids,
+            &modules,
+            &BTreeSet::new(),
+            &[],
+            policy,
+            CatalogWarnings::Human,
+        )
+    };
+    let error = db::CatalogPolicy::from(pbps_config::Unmanaged::Error);
+    read(&pulled, error.declaring(&declared)).expect("a declared sequence is the project's");
+
+    pulled.schema.sequences.insert(loose_no, sequence);
+    let refusal = read(&pulled, error.declaring(&declared)).unwrap_err();
+    assert!(refusal.is::<UnmanagedPolicy>(), "{refusal:#}");
+    let message = refusal.to_string();
+    assert!(message.contains("sequence app.loose_no"), "{message}");
+    assert!(!message.contains("app.declared_no"), "{message}");
+
+    // Negative: declarations that name no sequence own none, which is not the
+    // same as naming no list.
+    let nothing = pbps_model::Schema::default();
+    let message = read(&pulled, error.declaring(&nothing))
+        .unwrap_err()
+        .to_string();
+    assert!(message.contains("app.declared_no"), "{message}");
+    assert!(message.contains("app.loose_no"), "{message}");
+
+    // Negative: a read that names no list judges no sequence. An apply's is
+    // one (DEC-3124.1), and so is one made under the plan's identities.
+    read(&pulled, error).expect("no list judges no sequence");
+    read(&pulled, error.applying(&ids)).expect("an apply names no list");
+
+    // Negative: under `ignore` an undeclared one is not refused.
+    let ignore = db::CatalogPolicy::from(pbps_config::Unmanaged::Ignore);
+    read(&pulled, ignore.declaring(&declared)).expect("`ignore` refuses nothing");
+}

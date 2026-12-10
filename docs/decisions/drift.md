@@ -266,8 +266,45 @@ nor refused under `unmanaged: error`.
   command: the record for `verify` and `status`, the declarations for `diff`,
   both for `plan --db` (a recorded one the declarations dropped is one the plan
   drops). The policy that runs inside the managed read (`snapshot`,
-  `baseline`, `bootstrap`, `apply`) is passed no list and judges no sequence:
-  passing none is safe, while an empty or wrong list would call every sequence
-  unmanaged and refuse a valid apply, whose closing read holds no declarations.
-  Giving those callers their lists is #3124. Rejected: giving sequences an
-  identity, which is a format change far larger than this gap.
+  `baseline`, `bootstrap`, `apply`) was passed no list here and judged no
+  sequence: passing none is safe, while an empty or wrong list would call every
+  sequence unmanaged and refuse a valid apply, whose closing read holds no
+  declarations. Since DEC-3124.1 `snapshot`, `baseline` and `bootstrap` pass
+  the declarations, and only `apply` passes no list. Rejected: giving sequences
+  an identity, which is a format change far larger than this gap.
+
+<a id="dec-3124-1"></a>
+
+**DEC-3124.1. A recording from the declarations judges standalone sequences by the declarations; an apply judges none.**
+Issue #3124. DEC-3038.1 left the policy inside the managed read with no list of
+the project's sequences, so `snapshot`, `baseline` and `bootstrap` under
+`unmanaged: error` accepted a database holding a sequence nobody declared, and
+recorded it as unchanged.
+
+- **The three recording commands pass the declarations**
+  (`CatalogPolicy::declaring`). Each holds them, and each records only the
+  sequences they name, so the declared ones are the project's and any other is
+  unmanaged: named under `warn`, refused under `error`, before anything is
+  recorded.
+- **`snapshot` uses the declarations and not the previous record too.** Its
+  record keeps only declared sequences. A recorded sequence whose declaration
+  was removed would otherwise leave the record without a word under every
+  policy, and the next `verify` would be the first to name it.
+- **The list is its own field, and absent is not empty.** `None` judges no
+  sequence; `Some` of an empty map calls every sequence somebody else's. The
+  field is not derived from the read's reference schema, since an apply's
+  reference names no sequence and would read as the empty list.
+- **An apply passes no list.** The issue asked for "the plan's result". No
+  plan touches a sequence, so the plan's result is the previous record
+  (`NameOnly::after_applying`), and the record does not hold a declared
+  sequence the database already has until the next recording. `plan --db`
+  accepts that plan, because it judges by declared and recorded together; an
+  apply holding the record alone would refuse it, which is the mismatch
+  DEC-3038.1 ruled out for text search objects. What stays uncovered is a
+  sequence nobody declared that appears between `plan --db` and the apply, or
+  before the apply of a plan made offline. `verify` and the next `plan --db`
+  name it.
+- Rejected: carrying the declared sequence names in the saved plan, so that an
+  apply could judge as `plan --db` did. It is a plan format change for a window
+  the next read closes, and a plan would carry names of objects it does not
+  change.

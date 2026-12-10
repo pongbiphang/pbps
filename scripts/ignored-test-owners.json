@@ -3736,7 +3736,10 @@
         "live_diff_pg::names_are_all_it_pairs_by_so_a_rename_is_a_drop_and_a_create",
         "live_diff_pg::a_respelled_text_is_reported_apart_from_the_changes",
         "live_diff_pg::a_ledger_does_not_change_the_answer",
-        "undeclared_omitted_tables_sequences_and_text_search_obey_unmanaged_policy"
+        "undeclared_omitted_tables_sequences_and_text_search_obey_unmanaged_policy",
+        "baseline_holds_an_undeclared_standalone_sequence_to_the_unmanaged_policy",
+        "snapshot_holds_an_undeclared_standalone_sequence_to_the_unmanaged_policy",
+        "bootstrap_holds_an_undeclared_standalone_sequence_to_the_unmanaged_policy"
       ]
     },
     {

@@ -18889,6 +18889,177 @@ fn undeclared_omitted_tables_sequences_and_text_search_obey_unmanaged_policy() {
     );
 }
 
+/// `baseline` records from the declarations, so the standalone sequences
+/// they name are the project's and no other is: under `unmanaged: error` it
+/// refuses a database holding one nobody declared, as `plan --db` does, and
+/// stops naming it once it is declared (#3124).
+#[test]
+#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB"]
+fn baseline_holds_an_undeclared_standalone_sequence_to_the_unmanaged_policy() {
+    let own = OwnDatabase::new(&server(), "baseline-sequence3124");
+    let connection = own.connection();
+    on_server(
+        connection,
+        "CREATE SCHEMA app; CREATE TABLE app.t (id integer NOT NULL); \
+         CREATE SEQUENCE app.loose_no",
+    );
+    let d = Demo::new("baseline-sequence3124");
+    succeeds(d.run(&["pull", "--db", connection]));
+    // The pull declares the sequence (#2721); taken out, nobody declares it.
+    let declaration = d.dir.join("schema/app.loose_no.sequence.yml");
+    let declared = std::fs::read_to_string(&declaration).unwrap();
+    std::fs::remove_file(&declaration).unwrap();
+    // Each call changes the policy, so each has something to commit.
+    let policy = |policy: &str| {
+        std::fs::write(
+            d.dir.join("pbps.yml"),
+            format!("dialect: postgres\nunmanaged: {policy}\n"),
+        )
+        .unwrap();
+        d.commit();
+    };
+    let baseline = || d.run(&["baseline", "--db", connection, "--reason", "adopt"]);
+    // The connecting role is undeclared too, and refuses every baseline here
+    // under `error`. So the proof is this sequence's name in the refusal and
+    // never the refusal alone, and acceptance is shown under `warn`.
+    const OURS: &str = "sequence app.loose_no";
+
+    policy("error");
+    let refused = baseline();
+    assert_ne!(code(&refused), 0, "{}", stdout(&refused));
+    let message = stderr(&refused);
+    assert!(message.contains("`unmanaged: error`"), "{message}");
+    assert!(message.contains(OURS), "{message}");
+    // The refusal recorded nothing: with a state recorded, an unchanged
+    // database verifies under `ignore`, as it does after the `warn` below.
+    policy("ignore");
+    let unrecorded = d.run(&["verify", "--db", connection]);
+    assert_ne!(code(&unrecorded), 0, "{}", stdout(&unrecorded));
+
+    // `warn` names it and records; `ignore` does not name it.
+    policy("warn");
+    let warned = succeeds(baseline());
+    assert!(stderr(&warned).contains(OURS), "{}", stderr(&warned));
+    policy("ignore");
+    succeeds(d.run(&["verify", "--db", connection]));
+    let ignored = succeeds(baseline());
+    assert!(!stderr(&ignored).contains(OURS), "{}", stderr(&ignored));
+
+    // Declared, it is the project's: no policy names it, and `warn` records.
+    std::fs::write(&declaration, declared).unwrap();
+    policy("error");
+    let adopted = baseline();
+    assert!(!stderr(&adopted).contains(OURS), "{}", stderr(&adopted));
+    policy("warn");
+    let adopted = succeeds(baseline());
+    assert!(!stderr(&adopted).contains(OURS), "{}", stderr(&adopted));
+}
+
+/// #3124: `snapshot` judges standalone sequences as `baseline` does, by the
+/// declarations: an undeclared one is refused under `unmanaged: error` and
+/// named under `warn`, and a declared one is the project's.
+#[test]
+#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB"]
+fn snapshot_holds_an_undeclared_standalone_sequence_to_the_unmanaged_policy() {
+    let own = OwnDatabase::new(&server(), "snapshot-sequence3124");
+    let connection = own.connection();
+    let d = bootstrapped_demo(connection, "snapshot-sequence3124", ONE_COLUMN);
+    on_server(connection, "CREATE SEQUENCE app.loose_no");
+    let policy = |policy: &str| {
+        std::fs::write(
+            d.dir.join("pbps.yml"),
+            format!("dialect: postgres\nunmanaged: {policy}\n"),
+        )
+        .unwrap();
+        d.commit();
+    };
+    // The connecting role refuses every snapshot here under `error`, so the
+    // proof is this sequence's name, as in the baseline test above.
+    const OURS: &str = "sequence app.loose_no";
+
+    policy("error");
+    let refused = d.run(&["snapshot", "--db", connection]);
+    assert_ne!(code(&refused), 0, "{}", stdout(&refused));
+    let message = stderr(&refused);
+    assert!(message.contains("`unmanaged: error`"), "{message}");
+    assert!(message.contains(OURS), "{message}");
+    policy("warn");
+    let warned = succeeds(d.run(&["snapshot", "--db", connection]));
+    assert!(stderr(&warned).contains(OURS), "{}", stderr(&warned));
+    // Negative: `ignore` does not name it.
+    policy("ignore");
+    let ignored = succeeds(d.run(&["snapshot", "--db", connection]));
+    assert!(!stderr(&ignored).contains(OURS), "{}", stderr(&ignored));
+
+    // Negative: declared, it is the project's. The record does not hold it
+    // yet, so recording it takes `--force`.
+    std::fs::write(
+        d.dir.join("schema/app.loose_no.sequence.yml"),
+        "sequence: app.loose_no\n",
+    )
+    .unwrap();
+    policy("warn");
+    let adopted = succeeds(d.run(&["snapshot", "--db", connection, "--force"]));
+    assert!(!stderr(&adopted).contains(OURS), "{}", stderr(&adopted));
+}
+
+/// #3124: `bootstrap` judges standalone sequences by the declarations in both
+/// of its reads: the one before it builds, which refuses under
+/// `unmanaged: error` with nothing built, and the read-back it records.
+#[test]
+#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB"]
+fn bootstrap_holds_an_undeclared_standalone_sequence_to_the_unmanaged_policy() {
+    let own = OwnDatabase::new(&server(), "bootstrap-sequence3124");
+    let connection = own.connection();
+    on_server(
+        connection,
+        "CREATE SCHEMA app; CREATE SEQUENCE app.loose_no",
+    );
+    let d = Demo::new("bootstrap-sequence3124");
+    d.table(ONE_COLUMN);
+    succeeds(d.run(&["plan"]));
+    let policy = |policy: &str| {
+        std::fs::write(
+            d.dir.join("pbps.yml"),
+            format!("dialect: postgres\nunmanaged: {policy}\n"),
+        )
+        .unwrap();
+        d.commit();
+    };
+    const OURS: &str = "sequence app.loose_no";
+    // No plan creates a standalone sequence yet (DEC-2721.1), so the object
+    // bootstrap builds here, and must not call unmanaged, is the table. The
+    // list names a table by its bare name.
+    const BUILT: &str = "app.t";
+
+    policy("error");
+    let refused = d.run(&["bootstrap", "--db", connection]);
+    assert_ne!(code(&refused), 0, "{}", stdout(&refused));
+    let message = stderr(&refused);
+    assert!(message.contains("`unmanaged: error`"), "{message}");
+    assert!(message.contains(OURS), "{message}");
+    // The refusal built nothing, so the same bootstrap still finds an empty
+    // target. Under `warn` every read warns, since the connecting role is
+    // undeclared in each, and every one of those warnings has to name the
+    // sequence: one that does not is a read that judged no sequence. The
+    // read-back holds the table bootstrap just built and does not name it.
+    policy("warn");
+    let warned = succeeds(d.run(&["bootstrap", "--db", connection]));
+    let message = stderr(&warned);
+    let warnings: Vec<&str> = message
+        .lines()
+        .filter(|line| line.contains("are not declared and are left alone"))
+        .collect();
+    assert!(warnings.len() >= 2, "{message}");
+    assert!(warnings.iter().all(|line| line.contains(OURS)), "{message}");
+    assert!(
+        warnings
+            .iter()
+            .all(|line| line.split([' ', ',']).all(|word| word != BUILT)),
+        "{message}"
+    );
+}
+
 /// #1723: each relation-namespace occupant follows its table through the
 /// plan's renames in the plan's order. `s2.b` moves to `s3.c` and its
 /// index `n_ix` is rebuilt there, then `s1.a`, with an `n_ix` of its own,

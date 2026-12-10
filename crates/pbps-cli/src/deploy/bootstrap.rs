@@ -641,7 +641,9 @@ pub(super) async fn bootstrap_async(
                     &ids,
                     &declared_modules,
                     &pbps_diff::external_parents(&loaded.schema),
-                    target.catalog_policy(project.config.unmanaged),
+                    target
+                        .catalog_policy(project.config.unmanaged)
+                        .declaring(&loaded.schema),
                     &BTreeMap::new(),
                     crate::engine::Read::Snapshot,
                     warnings,
@@ -747,7 +749,9 @@ pub(super) async fn bootstrap_async(
                     &ids,
                     &declared_modules,
                     &pbps_diff::external_parents(&loaded.schema),
-                    target.catalog_policy(project.config.unmanaged),
+                    target
+                        .catalog_policy(project.config.unmanaged)
+                        .declaring(&loaded.schema),
                     &loaded.schema.data_scopes(),
                     &loaded.schema,
                     crate::engine::Read::InsideOwnTransaction,
