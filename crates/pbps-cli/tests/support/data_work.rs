@@ -153,21 +153,11 @@ fn expanded(
 pub fn acceptance(server: &str, pg: bool) {
     let (own, d, artifacts, checksum) = expanded(server, pg, "datawork2402", false);
     let connection = own.connection();
-    // A genuine version-33 snapshot remains version 33; appending is the upgrade.
+    // The newest snapshot stays as it was written; appending copies it into a
+    // new entry. An older number is refused, not appended to (DEC-3406.1).
     let id = records(connection, pg).last().unwrap().0;
-    let mut old = serde_json::to_value(latest(connection, pg)).unwrap();
-    old["version"] = 33.into();
-    // A version-33 build wrote no `object_deps`, and no `module_deps` for a
-    // project without module edges; a row holding it would be refused.
-    let edges = old.as_object_mut().unwrap().shift_remove("object_deps");
-    assert_eq!(
-        edges,
-        Some(serde_json::json!([])),
-        "this project has no edges"
-    );
-    edit_snapshot(connection, pg, id, &old);
     let before = latest(connection, pg);
-    assert_eq!(before.version, 33);
+    assert_eq!(before.version, pbps_model::state::CURRENT_VERSION);
     let columns = [
         "state_version",
         "tables_count",
@@ -287,7 +277,10 @@ pub fn acceptance(server: &str, pg: bool) {
         "json",
     ]));
     let legacy: serde_json::Value = serde_json::from_slice(&legacy.stdout).unwrap();
-    assert_eq!(legacy["data"]["entry"]["snapshot"]["version"], 33);
+    assert_eq!(
+        legacy["data"]["entry"]["snapshot"]["version"],
+        pbps_model::state::CURRENT_VERSION
+    );
     let out = ok(record(
         &d,
         connection,

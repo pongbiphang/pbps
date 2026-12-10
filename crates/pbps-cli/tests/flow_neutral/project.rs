@@ -306,7 +306,10 @@ fn a_base_snapshot_that_does_not_decode_is_refused_with_its_text_escaped() {
         "baseline file `{}`: malformed: unknown field `{shown}`",
         path.display()
     );
-    let o = refusal(&serde_json::json!({"version": 6, field: 1}), &[]);
+    let o = refusal(
+        &serde_json::json!({"version": pbps_model::state::CURRENT_VERSION, "format_fingerprint": pbps_model::format::STATE.identity(), field: 1}),
+        &[],
+    );
     let e = stderr(&o);
     let body = e.strip_suffix('\n').unwrap_or(&e);
     assert!(!body.chars().any(char::is_control), "{e:?}");
@@ -316,7 +319,7 @@ fn a_base_snapshot_that_does_not_decode_is_refused_with_its_text_escaped() {
     // The JSON envelope escapes control characters itself, so the finding's text
     // decodes to the escaped sentence, with no control character left in it.
     let o = refusal(
-        &serde_json::json!({"version": 6, field: 1}),
+        &serde_json::json!({"version": pbps_model::state::CURRENT_VERSION, "format_fingerprint": pbps_model::format::STATE.identity(), field: 1}),
         &["--format", "json"],
     );
     let v: serde_json::Value = serde_json::from_str(&stdout(&o)).unwrap();
@@ -326,7 +329,10 @@ fn a_base_snapshot_that_does_not_decode_is_refused_with_its_text_escaped() {
     assert!(message.contains(&expected), "{message:?}");
 
     // Negative: a field with nothing to escape is shown as the file spells it.
-    let o = refusal(&serde_json::json!({"version": 6, "extra": 1}), &[]);
+    let o = refusal(
+        &serde_json::json!({"version": pbps_model::state::CURRENT_VERSION, "format_fingerprint": pbps_model::format::STATE.identity(), "extra": 1}),
+        &[],
+    );
     assert!(
         stderr(&o).contains(&format!(
             "baseline file `{}`: malformed: unknown field `extra`",

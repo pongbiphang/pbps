@@ -184,7 +184,9 @@ fn plan_base_accepts_a_snapshot_with_no_dialect_as_before() {
         );
         assert!(plan_path.exists());
 
-        // Negative case 2: an older-version snapshot (predating both fingerprint and dialect).
+        // Negative case 2: an older-version snapshot, predating both fingerprint and
+        // dialect, is refused by its number (DEC-3406.1), not accepted for its
+        // absent dialect.
         let older = project
             .snapshot()
             .as_written_at(pbps_model::state::CURRENT_VERSION - 1);
@@ -193,13 +195,13 @@ fn plan_base_accepts_a_snapshot_with_no_dialect_as_before() {
         let older_path = project.write_snapshot("older.state.json", &older_value);
         let older_plan_path = project.root.join("plan-older.json");
         let out = project.run_plan(&older_path, &["--out", older_plan_path.to_str().unwrap()]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
-            out.status.success(),
-            "older snapshot without dialect must be accepted ({}): {}",
+            !out.status.success() && stderr.contains("recorded by an older pbps"),
+            "older snapshot must be refused by its number ({}): {stderr}",
             project.dialect,
-            String::from_utf8_lossy(&out.stderr)
         );
-        assert!(older_plan_path.exists());
+        assert!(!older_plan_path.exists());
     }
 }
 

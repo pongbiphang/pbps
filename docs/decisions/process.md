@@ -2169,6 +2169,8 @@ is the same snapshot). The published schema set follows in #2412's next pull req
   promises no compatibility (STATUS) and the refusal says what to run. Rows written
   before this change are at an older number and stay readable.
 
+Superseded by DEC-3406.1 (#3406): rows written before version 52 are refused by their number; they no longer stay readable.
+
 <a id="dec-2412-3"></a>
 
 **DEC-2412.3. The published schema set follows the same rule as the plan and the
@@ -2267,6 +2269,8 @@ moves once per merged change and that every number has an archive.
 Superseded by DEC-3406.2 (#3406): choices 2 and 3 no longer hold. The numbered
 archives, `FIRST_SET_UNDER_THE_WIRE_RULE` and the `wire/<n>/` way are gone; the
 envelope corpus is the released sets.
+
+Superseded by DEC-3406.1 (#3406): neither historical boundary exists any more, and the state's legacy path went with #3406, not #1159.
 
 <a id="dec-3088-1"></a>
 
@@ -2779,3 +2783,57 @@ Rejected: folding the case into second-condition with a larger deduction,
 which gives a finding with an ordinary input and one unusual condition the
 same loss as one whose combination nobody produces. Rejected: a deduction the
 agent applies without naming the input, for the reason above.
+
+<a id="dec-3406-1"></a>
+
+**DEC-3406.1. Before the first release a reader reads the current format of its
+build and refuses anything else by name; the state reader's legacy path is gone
+(#3406).** `pbps` is unreleased: the workspace is `0.0.0`, there is no tag, and no
+plan, ledger or declaration file exists outside the test suites. The machinery that
+reads what only an earlier development build could have written was scheduled to go
+at the first tagged release (DECISIONS 145), and every pull request that touched it
+paid for it meanwhile. The maintainer decided on 2026-12-10 to remove it now. Until
+the first release:
+
+- a reader reads the current format of the build and refuses anything else by name;
+- no migration path, archive or frozen implementation is kept for an artifact only
+  an earlier development build could have written;
+- a change of plan order, plan bytes or checksum is acceptable where the new order is
+  valid.
+
+This entry records that rule and its first part, the state reader. The other parts of
+#3406 add their own entries in their topic files.
+
+- **What went.** `state::OLDEST_READABLE_VERSION` and the comment that argued, version
+  by version, why each of 6 to 51 stayed readable; `state::OBJECT_DEPS_VERSION`, the
+  reader of a row from before `object_deps` and its duplicate-member walk, and
+  `ObjectEdges::from_legacy`, which converted `module_deps`; the state tests and
+  fixtures whose subject was reading an older number; and `state export`'s own
+  version refusal (`state.export-version`), which only an older row the reader had
+  admitted could reach.
+- **The refusal.** `check_version_number` admits `CURRENT_VERSION` only. A row or
+  state file at any other number is `Unreadable::UnsupportedVersion`, with the
+  sentence a row below 6 already had: it names both numbers, says an older or a newer
+  pbps recorded it, and gives the remedy (`pbps baseline --reason ...` for an older
+  one, which reads no ledger entry first). Every reader asks it before anything else
+  about the row: `read_json` before the build check and the strict parse, and the
+  timeline's projected path through `check_readable_version`. So `plan`, `apply`,
+  `status`, `verify`, `revert`, `state list`, `show`, `diff` and `export` name such a
+  row unreadable by its number, and none reads it as "no ledger" or "no state". `state
+  list` still carries the row with its own columns (DECISIONS 218).
+- **The build check.** `Format::check` still answers only at the current number and
+  passes any other. That branch stays correct: the number check now refuses every
+  other number first, so for the state the branch is never what decides, and for the
+  plan the plan reader's own number check does the same. The fingerprint check of
+  #2412 is unchanged; it is what refuses another development build's row at the same
+  number.
+- **What stays.** The format numbers do not move, and the reset to 1 stays a step of
+  the first freeze (#1159). Fields that default when absent and are skipped when
+  empty stay: the current format writes them that way. The tests that pin bytes an
+  older build wrote (the name-compatibility fixtures, the value-source fixture) still
+  pin them; they no longer read them back, and assert instead that this build refuses
+  them and reads the same state at its own number.
+
+Rejected: keeping the legacy path until the release, which is the cost the decision
+removes. Rejected: reading an older row as a state with no edges or no declarations,
+which is "absent" standing in for "unreadable".

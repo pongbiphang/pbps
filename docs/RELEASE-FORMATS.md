@@ -20,7 +20,8 @@ What the release writes, and nothing else:
 1. Start from the commit the tag will name, on a clean worktree cut from the
    latest `origin/master`, with no format-changing pull request in flight.
 2. Settle the numbers. Before the first release that is #1159's reset: the three
-   constants go to 1 and `state::OLDEST_READABLE_VERSION`'s legacy path goes.
+   constants go to 1. The state reader keeps no legacy path to remove: it reads
+   the current number only (DEC-3406.1).
    After a release each number is already the released one, or the released one
    plus one if a change since then moved its format; the rule tests say so.
 3. When the set's number changed, regenerate the checked-in copies, because they
@@ -103,8 +104,7 @@ history comment or an archive per change.
 
 ## Not part of this procedure
 
-- The reset of the numbers to 1, and the removal of the legacy reading path
-  (#1159).
+- The reset of the numbers to 1 (#1159).
 - A check of an older number against the frozen record: a row at the number the
   release froze, written by a build from before the release (DEC-2412.3).
 - The envelope's wire version, which the release does not touch (DEC-997.1,

@@ -686,6 +686,8 @@ and `a_referential_action_is_spelled_only_when_it_is_not_the_default`
 `a_restrict_foreign_key_round_trips_and_its_actions_change_on_both_servers`
 (`crates/pbps-cli/tests/flow_pg.rs`), on 16 and 18.
 
+Superseded by DEC-3406.1 (#3406): versions 6 to 21 are no longer read.
+
 <a id="dec-1790-1"></a>
 
 **DEC-1790.1. A forced pull replaces declarations, never existing identity
@@ -1013,6 +1015,8 @@ and `missing_or_malformed_baseline_identity_is_never_absent_evidence` (unit);
 (live, PostgreSQL 16 and 18, revoked EXECUTE and absent ledger evidence).
 The existing DEC-1852.1 live fixture retains a snapshot
 without evidence to pin the historical fallback and checks apply recording.
+
+Superseded by DEC-3406.1 (#3406): versions 6 to 30 are no longer read.
 
 <a id="dec-1681-1"></a>
 

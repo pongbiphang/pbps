@@ -428,8 +428,9 @@ fn snapshot_baselines_and_resolver_externals_files_are_protected_inputs() {
         let d = project("baselines", dialect, true);
         let ids: serde_json::Value = serde_json::to_value(crate::idtree::model(&d.dir)).unwrap();
         let baseline = serde_json::json!({
-            "version": pbps_model::state::OLDEST_READABLE_VERSION,
-            "kind": "baseline", "operator": "offline-test", "ids": ids,
+            "version": pbps_model::state::CURRENT_VERSION,
+            "format_fingerprint": pbps_model::format::STATE.identity(),
+            "kind": "baseline", "operator": "offline-test", "ids": ids, "object_deps": [],
             "schema": {"tables": {"dbo.t": {"columns": {"id": {"type": "bigint", "nullable": false}}}}},
         });
         std::fs::write(d.dir.join("baseline.json"), baseline.to_string()).unwrap();

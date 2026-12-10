@@ -11,12 +11,12 @@
 //! The scan reads every Rust source of the workspace and looks for one shape
 //! of comparison (`assert_eq!`, `assert_ne!`, `==`, `!=`): a name of a format's
 //! number (`FORMAT_CONSTANTS`) against a digit literal, whatever the number.
-//! The names are the constants, the two historical boundaries, and the plan's
-//! and the state's descriptors `PLAN.current` and `STATE.current`, which are
+//! The names are the constants and the plan's and the state's descriptors `PLAN.current` and `STATE.current`, which are
 //! the same two numbers spelled through `format::PLAN` and `format::STATE`.
-//! Its few legitimate hits are listed below with their reasons, and an entry
-//! that no longer matches a line fails the test, so the list cannot outlive
-//! what it excuses.
+//! A legitimate hit would be listed below with its reason, and an entry that
+//! no longer matches a line fails the test, so the list cannot outlive what it
+//! excuses. None is listed: the two historical boundaries of the state reader
+//! went with its legacy path (DEC-3406.1).
 //!
 //! The limit, in plain words: a `version` field against a literal, as in
 //! `assert_eq!(plan.version, 83)`, is not found. The text does not name which
@@ -33,12 +33,10 @@ use std::path::Path;
 mod source_scan;
 use source_scan::{relative, sources};
 
-/// The constants that name a format's number or a boundary in its history.
-const FORMAT_CONSTANTS: [&str; 6] = [
+/// The constants that name a format's number.
+const FORMAT_CONSTANTS: [&str; 4] = [
     "CURRENT_VERSION",
     "SCHEMA_VERSION",
-    "OLDEST_READABLE_VERSION",
-    "OBJECT_DEPS_VERSION",
     // The descriptors of `pbps_model::format`: `current` is `CURRENT_VERSION`.
     "PLAN.current",
     "STATE.current",
@@ -46,20 +44,7 @@ const FORMAT_CONSTANTS: [&str; 6] = [
 
 /// Comparisons of a format constant with a literal that stay on purpose: path
 /// under `crates/`, the statement with its whitespace removed, and why.
-const ALLOWED: [(&str, &str, &str); 2] = [
-    (
-        "pbps-model/src/state.rs",
-        "assert_eq!(OLDEST_READABLE_VERSION,6)",
-        "the oldest number the legacy reading path accepts is a historical boundary, not the \
-         current number: it does not move with a release. #1159 removes the path and the pin",
-    ),
-    (
-        "pbps-model/src/state.rs",
-        "assert_eq!(OBJECT_DEPS_VERSION,47)",
-        "the number at which `object_deps` replaced `module_deps` is a fact about old rows: a \
-         later bump of the current number must not move it, which is what the test pins",
-    ),
-];
+const ALLOWED: [(&str, &str, &str); 0] = [];
 
 /// Code with whitespace removed, one statement-ish piece at a time. Comment
 /// lines are dropped; strings are not parsed, so a brace inside one splits a
@@ -210,7 +195,7 @@ fn the_scan_finds_a_format_constant_against_a_literal() {
         "assert_eq!(pbps_model::state::CURRENT_VERSION, 52u32);",
         "assert_eq!(82, plan::CURRENT_VERSION);",
         "assert_ne!(SCHEMA_VERSION, 9);",
-        "assert_eq!(OLDEST_READABLE_VERSION,\n    6\n);",
+        "assert_eq!(CURRENT_VERSION,\n    6\n);",
         "assert!(CURRENT_VERSION == 83);",
         "if state::CURRENT_VERSION != 7 {",
         "assert_eq!(value[\"x\"], 1_000); assert_eq!(SCHEMA_VERSION, 1_17);",
@@ -237,8 +222,8 @@ fn the_scan_leaves_symbols_other_fields_and_comments_alone() {
     for line in [
         // The constant against another symbol or arithmetic on itself.
         "assert_eq!(plan.version, CURRENT_VERSION);",
-        "assert_eq!(read.version, OBJECT_DEPS_VERSION - 1);",
-        "assert!(OBJECT_DEPS_VERSION <= CURRENT_VERSION);",
+        "assert_eq!(read.version, CURRENT_VERSION - 1);",
+        "assert!(SCHEMA_VERSION <= CURRENT_VERSION);",
         "snapshot.version = CURRENT_VERSION + 1;",
         // A descriptor against a symbol, and another value's `current`.
         "assert_eq!(plan.version, format::PLAN.current);",

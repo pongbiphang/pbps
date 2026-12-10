@@ -560,6 +560,8 @@ how to add an entry here.
     reading zero, and another pins the projected path's version gate
     directly against `pbps_model::CURRENT_VERSION`/`OLDEST_READABLE_VERSION`.
 
+    Superseded by DEC-3406.1 (#3406): `OLDEST_READABLE_VERSION` is gone; the projected path's version gate admits `CURRENT_VERSION` only.
+
 <a id="decision-465"></a>
 
 465. **A published schema version identifies a fixed set of documents (issue #191).**

@@ -1,10 +1,9 @@
 //! A state row as an older build wrote it, for the tests that pin old bytes.
 //!
-//! A snapshot always writes `object_deps`, empty or not, and a row older than
-//! `OBJECT_DEPS_VERSION` may not hold it (DEC-2469.7). A test that forces an old
-//! version on today's struct would otherwise serialize a row no build wrote and
-//! the reader would refuse it. An old row carried its edges as `module_deps`
-//! only when there were some, so removing an empty `object_deps` gives its bytes
+//! The bytes are pinned, never read: this build refuses an older number
+//! (DEC-3406.1). A snapshot always writes `object_deps`, empty or not, and a
+//! build before that field carried its edges as `module_deps` only when there
+//! were some, so removing an empty `object_deps` gives the captured bytes
 //! exactly, and a non-empty one is refused here rather than silently dropped.
 #![allow(dead_code)]
 

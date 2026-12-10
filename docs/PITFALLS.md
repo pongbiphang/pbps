@@ -45,7 +45,7 @@ things, and only one of them is good news.**
   schema inside the managed set, and the recorders now refuse it as one.
 - An entry in the ledger this build **cannot parse** failing the whole read:
   `state list` returned `Err` on the first unreadable row, so one row written
-  by a version older than `OLDEST_READABLE_VERSION` erased every newer entry
+  by a version this build does not read erased every newer entry
   above it — the list a person opened the command to see. The row is carried
   now, with the ledger's own columns and the reason (DECISIONS 218). The rule
   holds one level down: it is about a row as much as about a table.
