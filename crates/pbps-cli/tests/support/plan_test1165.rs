@@ -96,17 +96,13 @@ impl Project {
         assert_eq!(code(&out), expected, "{}{}", stdout(&out), stderr(&out));
         let v: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(v["command"], "test");
-        for raw in [
-            include_str!("../../../../schemas/envelope.schema.json"),
-            include_str!("../fixtures/published-schemas/86/envelope.schema.json"),
-        ] {
-            let schema = serde_json::from_str(raw).unwrap();
-            let validator = jsonschema::validator_for(&schema).unwrap();
-            validator.validate(&v).unwrap();
-            let mut wrong = v.clone();
-            wrong["schema_version"] = json!(2);
-            assert!(!validator.is_valid(&wrong));
-        }
+        let schema =
+            serde_json::from_str(include_str!("../../../../schemas/envelope.schema.json")).unwrap();
+        let validator = jsonschema::validator_for(&schema).unwrap();
+        validator.validate(&v).unwrap();
+        let mut wrong = v.clone();
+        wrong["schema_version"] = json!(2);
+        assert!(!validator.is_valid(&wrong));
         assert_eq!(
             self.bytes(),
             before,

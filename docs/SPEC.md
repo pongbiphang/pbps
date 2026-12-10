@@ -4737,7 +4737,7 @@ when every assertion passed; assertion violations are `findings` (exit `2`).
 Driver timeouts, unreadable results and transport loss never count as empty
 successful assertions. [ADR-0019 §9](ADR-0019-plan-tests.md#9-results-and-ci-semantics)
 defines phase classification. The PostgreSQL command publishes its typed results
-in the envelope schema and complete schema-set archive (DECISIONS 465).
+in the envelope schema (DECISIONS 465).
 
 A connected plan reports change counts, named capability checks, cost estimates
 and typed findings (DECISIONS 429). This summary is distinct from the
@@ -4834,10 +4834,9 @@ could fail validation against the envelope schema published before it
   `patternProperties` or `maxProperties`.
 
 Until the first tagged release, none of these moves it either. The wire
-version stays 1. The schema-set fingerprint records the change, and the change
-raises the archive check's floor to the highest archive that still validates
-the new envelope, or adds one envelope archive of its own (DEC-1734.1, amended
-by DEC-2412.3).
+version stays 1, and the schema-set fingerprint records the change
+(DEC-1734.1). From that release on, every emitted envelope is checked against
+each released set's envelope schema under the same wire version (DEC-3406.2).
 
 A consumer that parses `data` strictly accepts that it must update with the
 tool.
@@ -5758,8 +5757,7 @@ Acceptance criteria for that slice:
    fingerprint is unchanged, and becomes the released number plus one once
    the fingerprint changes; a test fails a change that forgets it. A release
    archives the complete set under `published-schemas/released/<n>/` and
-   never rewrites an archive;
-   the numbered directories from before are history and stay unchanged. This is
+   never rewrites an archive; no per-change archive is kept (DEC-3406.2). This is
    separate from the envelope's wire version (§9.8) and saved-plan or state
    formats. Version 10 established the earlier per-change rule for the
    accumulated changes after 9; previously published version-9 documents remain

@@ -76,8 +76,8 @@ impl World {
     fn manifest_text(&self) -> String {
         std::fs::read_to_string(self.p.0.dir.join("tests/pbps-tests.yml")).unwrap()
     }
-    /// Runs the re-pin, checks the envelope against the current and the
-    /// archived schema, and returns it.
+    /// Runs the re-pin, checks the envelope against the current schema, and
+    /// returns it.
     fn repin(&self, name: &str, at: &str, expected: i32) -> Value {
         let out = Command::new(BIN)
             .arg("--project")
@@ -92,16 +92,12 @@ impl World {
         let v: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(v["command"], "test");
         assert_eq!(v["data"]["operation"], "repin");
-        for raw in [
-            include_str!("../../../../schemas/envelope.schema.json"),
-            include_str!("../fixtures/published-schemas/89/envelope.schema.json"),
-        ] {
-            let schema = serde_json::from_str(raw).unwrap();
-            jsonschema::validator_for(&schema)
-                .unwrap()
-                .validate(&v)
-                .unwrap();
-        }
+        let schema =
+            serde_json::from_str(include_str!("../../../../schemas/envelope.schema.json")).unwrap();
+        jsonschema::validator_for(&schema)
+            .unwrap()
+            .validate(&v)
+            .unwrap();
         assert!(v["data"].get("plan").is_none());
         v
     }

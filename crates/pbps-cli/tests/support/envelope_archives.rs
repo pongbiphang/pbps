@@ -1,26 +1,20 @@
 //! DEC-997.1's wire-version rule, checked on real output (DEC-1038.1): every
-//! envelope a test emits must validate against each archived envelope
-//! schema, from `FIRST_SET_UNDER_THE_WIRE_RULE` on, stamped with the wire
-//! version the current document pins. Shared by every place the tests
-//! validate an envelope, so none checks the current schema alone.
+//! envelope a test emits must validate against each released envelope schema
+//! stamped with the wire version the current document pins. Shared by every
+//! place the tests validate an envelope, so none checks the current schema
+//! alone once a release exists.
+//!
+//! Before the first release no set is released and the corpus is empty: the
+//! wire version stays 1 (DEC-1734.1), and the numbered per-change archives
+//! that once stood in for released sets were deleted (DEC-3406.2).
 
 use std::path::{Path, PathBuf};
-
-/// The first schema set the current envelopes must still validate against.
-/// Sets before 16 predate DEC-997.1 (DECISIONS 435's `denied` variant).
-/// Before the first release a breaking change raises it to its own set
-/// instead of moving the wire version (DEC-1734.1): 89 adds the `repin`
-/// operation's closed `repin` record and phase `side`, which every older set
-/// refuses. 103 renames `doctor`'s required `identity_file` to `identity_dir`
-/// (#2600 PR 5a), which every older set refuses in turn.
-const FIRST_SET_UNDER_THE_WIRE_RULE: u32 = 105;
 
 fn wire(document: &serde_json::Value) -> serde_json::Value {
     document["$defs"]["envelope.status"]["properties"]["schema_version"]["const"].clone()
 }
 
-/// A number-named directory entry; anything else (`README.md`, `released`) is
-/// not a set.
+/// A number-named directory entry; anything else is not a set.
 fn numbered(name: &std::ffi::OsStr) -> Option<u32> {
     name.to_str()?.parse().ok()
 }
@@ -35,50 +29,35 @@ fn read_envelope(path: &Path) -> Result<serde_json::Value, String> {
 }
 
 /// The envelope schemas the current envelopes must validate against, each with
-/// its label, in order: the numbered sets from `floor` on, then every released
-/// set. Only documents that pin the current wire version are returned
-/// (DEC-997.1). The labels are `117` and `released/1`, since a numbered
-/// directory and a released one can share a number once the numbers are reset.
+/// its label (`released/1`), in order: every released set whose document pins
+/// the current wire version (DEC-997.1).
 ///
-/// A numbered directory below `floor` and a name that is not a number are
-/// skipped and never opened. A missing `released/` is no released set. A
-/// released set is always under the rule, so one whose envelope cannot be read
-/// or parsed, or that pins no wire version, is an error naming its path, never
-/// a skip.
+/// The archive root must exist: one that cannot be listed is a failure, never
+/// an empty corpus. A missing `released/` under it is no released set, and a
+/// name there that is not a number is never opened. A released set is always
+/// under the rule, so one whose envelope cannot be read or parsed, or that pins
+/// no wire version, is an error naming its path, never a skip.
 pub fn corpus(
     archives: &Path,
     current: &serde_json::Value,
-    floor: u32,
 ) -> Result<Vec<(String, serde_json::Value)>, String> {
-    let list = |dir: &Path| -> Result<Vec<(u32, PathBuf)>, String> {
-        let entries = match std::fs::read_dir(dir) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && dir != archives => {
-                return Ok(Vec::new());
-            }
-            Err(e) => return Err(format!("cannot list {}: {e}", dir.display())),
-        };
-        let mut sets = Vec::new();
-        for entry in entries {
-            let entry = entry.map_err(|e| format!("cannot list {}: {e}", dir.display()))?;
-            if let Some(n) = numbered(&entry.file_name()) {
-                sets.push((n, entry.path().join("envelope.schema.json")));
-            }
-        }
-        sets.sort();
-        Ok(sets)
+    std::fs::read_dir(archives).map_err(|e| format!("cannot list {}: {e}", archives.display()))?;
+    let released = archives.join("released");
+    let entries = match std::fs::read_dir(&released) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("cannot list {}: {e}", released.display())),
     };
-    let mut found = Vec::new();
-    for (set, path) in list(archives)? {
-        if set < floor {
-            continue;
-        }
-        let document = read_envelope(&path)?;
-        if wire(&document) == *current {
-            found.push((set.to_string(), document));
+    let mut sets = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("cannot list {}: {e}", released.display()))?;
+        if let Some(n) = numbered(&entry.file_name()) {
+            sets.push((n, entry.path().join("envelope.schema.json")));
         }
     }
-    for (set, path) in list(&archives.join("released"))? {
+    sets.sort();
+    let mut found = Vec::new();
+    for (set, path) in sets {
         let document = read_envelope(&path)?;
         let pinned = wire(&document);
         if !pinned.is_u64() {
@@ -108,8 +87,12 @@ fn validators() -> &'static [(String, jsonschema::Validator)] {
             current.is_u64(),
             "the current envelope pins its wire version"
         );
+        // An empty corpus is not checked against the release record here:
+        // `integration::release_formats`'s check refuses a recorded release
+        // whose archive is missing, and a release whose wire version has since
+        // moved has no set under the current one.
         let archives = root.join("tests/fixtures/published-schemas");
-        let validators: Vec<_> = corpus(&archives, &current, FIRST_SET_UNDER_THE_WIRE_RULE)
+        corpus(&archives, &current)
             .unwrap_or_else(|why| panic!("the envelope corpus: {why}"))
             .into_iter()
             .map(|(label, document)| {
@@ -117,16 +100,11 @@ fn validators() -> &'static [(String, jsonschema::Validator)] {
                     .unwrap_or_else(|e| panic!("schema set {label}: not a schema: {e}"));
                 (label, validator)
             })
-            .collect();
-        assert!(
-            !validators.is_empty(),
-            "no archived schema set shares the current wire version"
-        );
-        validators
+            .collect()
     })
 }
 
-/// Panics when an archived schema under the same wire version refuses
+/// Panics when a released schema under the same wire version refuses
 /// `envelope`: the change that produced it was breaking, and
 /// `output::SCHEMA_VERSION` should have moved.
 #[track_caller]
