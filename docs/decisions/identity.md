@@ -2140,3 +2140,24 @@ the walk is not asked about it, so the command lists it (`rename.name-kept`)
 and the `depends_on:` lines that name it, as the walk does where it is asked.
 This closes the two names DEC-3325.2 says the walk does not record. It is the command's, not the walk's: the walk would be
 recording names nothing is yet wrong with.
+
+<a id="dec-3005-1"></a>
+
+**DEC-3005.1. Types, roles, tables and text search objects resolve a rename in
+one pass, and only some of them infer (#3005).** `resolve_renames` is the rule
+the four kinds share: the claims and their conflicts (DEC-246), the report of an
+occupied target, and the matching. A kind states only what differs through
+`RenameKind`: where the identity file holds its names, the shape of its rename
+and drop intents, how a name is written, and what else a rename or a drop
+carries (a table's columns, moves and exclusions). `intent_is_absorbed` and
+`RenameSource::of` ask the same trait where a name is held and where it is
+declared, so what counts as absorbed is written once per rule and not once per
+kind. A kind that also infers (a vanished name with no intent is ambiguous or
+needs a reason, a new name is minted) implements `InferredKind`, and text search
+objects do not: DEC-2728.2 refuses that inference, and a second trait makes it a
+type error to ask for it, not a flag to leave unset. A search pair across kinds
+or schemas is no rename (DEC-2728.5), so its `rename` returns nothing and the
+intent claims no name. Columns and moves stay apart: they are scoped by a table
+and read the table renames just made. A new kind of object that carries an
+identity across a rename implements the trait; it does not get a fifth copy of
+the pass.
