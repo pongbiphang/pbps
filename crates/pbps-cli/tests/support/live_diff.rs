@@ -45,7 +45,7 @@ fn answer(d: &Demo, connection: &str, expected: i32) -> Value {
         .unwrap_or_else(|e| panic!("{e}: {}{}", stdout(&out), stderr(&out)));
     assert_eq!(report["command"], "diff");
     // The current document alone, as `state diff`'s tests hold theirs: no
-    // archived set knows this command, so none could accept its envelope.
+    // released set knows this command, so none could accept its envelope.
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/envelope.schema.json");
     let published: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     if let Err(e) = jsonschema::validator_for(&published)

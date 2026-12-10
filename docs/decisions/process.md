@@ -2264,6 +2264,10 @@ moves once per merged change and that every number has an archive.
   owns the reset to 1, the removal of `OLDEST_READABLE_VERSION`'s legacy path and the
   first freeze.
 
+Superseded by DEC-3406.2 (#3406): choices 2 and 3 no longer hold. The numbered
+archives, `FIRST_SET_UNDER_THE_WIRE_RULE` and the `wire/<n>/` way are gone; the
+envelope corpus is the released sets.
+
 <a id="dec-3088-1"></a>
 
 **DEC-3088.1. A proof of a fixture-backed SQL Server test starts the resolver

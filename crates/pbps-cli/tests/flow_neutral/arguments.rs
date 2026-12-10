@@ -435,16 +435,6 @@ fn test_input_refusals_use_the_published_envelope_without_runtime_acquisition() 
     assert!(value["data"]["input"].is_null());
     assert!(value["data"]["unavailable"]["run_id"].is_string());
     assert!(value["data"].get("plan").is_none());
-    let previous = serde_json::from_str(include_str!(
-        "../fixtures/published-schemas/82/envelope.schema.json"
-    ))
-    .unwrap();
-    assert!(
-        !jsonschema::validator_for(&previous)
-            .unwrap()
-            .is_valid(&value),
-        "the new command requires DEC-1734.1's new archive floor"
-    );
 }
 
 #[cfg(not(target_os = "linux"))]

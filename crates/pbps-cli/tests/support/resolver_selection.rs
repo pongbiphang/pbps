@@ -265,7 +265,7 @@ pub fn connected(server: &str, dialect: &str) {
         assert_eq!(selected["profile"]["kind"], kind, "{value}");
         assert_eq!(selected["profile"]["pull"].as_str(), pull, "{value}");
         // A Docker entry's externals file and outside-write choice (#1674) reach
-        // the envelope, which the archived sets before 39 refuse.
+        // the envelope.
         if expected_name == "internal" {
             assert_eq!(selected["profile"]["outside_writes"], "allow", "{value}");
             assert_eq!(

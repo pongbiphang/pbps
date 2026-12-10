@@ -12,8 +12,8 @@ What the release writes, and nothing else:
   fingerprint of the plan, the state and the schema set. It reads
   `{"released": null}` until the first release.
 - `crates/pbps-cli/tests/fixtures/published-schemas/released/<n>/`: the three
-  published documents of the set, `<n>` being the set's number. The numbered
-  directories beside it are history and are never touched.
+  published documents of the set, `<n>` being the set's number. Nothing else is
+  archived (DEC-3406.2).
 
 ## Before the freeze
 
@@ -82,12 +82,12 @@ fails before the record is touched.
    now holds the build to the record: the archive exists and hashes to the frozen
    fingerprint, and no format sits at a frozen number with another fingerprint.
 2. Expect the envelope corpus to read the new `released/<n>/envelope.schema.json`
-   (`envelope_archives.rs`, DEC-2412.3): every emitted envelope must keep
+   (`envelope_archives.rs`, DEC-3406.2): every emitted envelope must keep
    validating against the released set's envelope schema while the wire version is
    unchanged. A released directory with no readable envelope fails that test.
 3. Read the diff. It holds the record and three new files under `released/<n>/`,
-   plus whatever the reset changed. No file under an older numbered archive
-   directory changes.
+   plus whatever the reset changed. No file under an older `released/` archive
+   changes.
 4. Commit the record and the archive with the code that produced them, and tag
    that commit.
 

@@ -43,9 +43,8 @@ impl Layout {
         }
     }
 
-    /// Under `released/`, apart from the numbered directories of the per-change
-    /// archives: those keep their numbers as history, and after the reset to 1
-    /// they would collide with the released numbers.
+    /// Under `released/`, so that the directory names only what a release
+    /// froze (docs/RELEASE-FORMATS.md).
     fn archive(&self, number: u32) -> PathBuf {
         self.archives.join("released").join(number.to_string())
     }
@@ -230,9 +229,9 @@ fn replace_record_with(
 /// again. A record that is absent, unreadable or of no legal shape is refused
 /// and not read as "no release". A blank tag is refused.
 ///
-/// An archive is never rewritten (the rule of the numbered ones, kept). One that
-/// exists is reused when it is this set, which is what a second release finds if
-/// the documents did not change between two releases, and refused when it is not.
+/// An archive is never rewritten. One that exists is reused when it is this
+/// set, which is what a second release finds if the documents did not change
+/// between two releases, and refused when it is not.
 /// A new one is written into a directory the call makes, and a failed write
 /// removes it. With the archive there, the record's text is built and put
 /// through the loader's own parser and `check_record`, stamps included, before

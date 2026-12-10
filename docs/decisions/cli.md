@@ -596,6 +596,10 @@ how to add an entry here.
      `published-schemas/released/<n>/`. The numbered archives that exist stay
      unchanged and are history.*
 
+     Superseded by DEC-3406.2 (#3406): the numbered archives are deleted, the
+     version-9 publication from `9a01bfa` with them, and no test selects an
+     archive by number.
+
 <a id="decision-481"></a>
 
 481. **Explain's optional environment must use the saved plan's dialect.**
@@ -697,6 +701,10 @@ set's fingerprint, and raises `FIRST_SET_UNDER_THE_WIRE_RULE` to the highest
 archive that still validates the new envelope, or adds an envelope archive of
 its own.*
 
+Superseded by DEC-3406.2 (#3406): the emitted envelopes are validated against
+the released sets only, of which there is none before the first release, and
+no change raises a floor or adds an envelope archive.
+
 <a id="dec-1038-1"></a>
 
 **DEC-1038.1. DEC-997.1's wire-version rule is checked by validating the
@@ -726,6 +734,10 @@ it needs no general JSON Schema containment (DECISIONS 465).
 - **The cost.** A breaking change in a part no flow test emits goes unseen.
   It is covered only as far as the offline and connected envelope tests
   reach, the connected ones on the live CI jobs.
+
+Superseded by DEC-3406.2 (#3406): the corpus is the released sets, from the
+first release on; the numbered sets from 16 on are deleted, and with them the
+floor.
 
 <a id="dec-562-1"></a>
 
@@ -832,6 +844,10 @@ own to raise the floor to. Such a change records itself by the set's
 fingerprint, and raises `FIRST_SET_UNDER_THE_WIRE_RULE` to the highest existing
 archive that still validates the new envelope, or adds one
 `envelope.schema.json` under `published-schemas/wire/<n>/`.*
+
+Superseded by DEC-3406.2 (#3406): before the first release such a change raises
+no floor and adds no archive; no released set exists to refuse it. The wire
+version still stays 1 until that release.
 
 <a id="dec-1703-1"></a>
 
@@ -1758,3 +1774,34 @@ avoiding; a path no shell carries safely leaves a placeholder instead.
 What `fmt` counts as a load error is unchanged: it parses each file on its own
 and does not run the cross-file merge checks, so a duplicate declaration or an
 ambiguous `depends_on:` spelling does not fail it, with or without paths.
+
+<a id="dec-3406-2"></a>
+
+**DEC-3406.2. The numbered schema archives are deleted, and the envelope corpus
+is the released sets alone (#3406).** `crates/pbps-cli/tests/fixtures/published-schemas/`
+held 85 numbered sets, copies of the published documents as earlier development
+builds wrote them until DEC-2412.3 ended the per-change archive. DEC-2412.3 kept
+them as history. #3406 removes, before the first release, everything kept for an
+artifact only an earlier development build could have written, and a published
+schema set nobody consumed is one.
+
+- **What went.** The numbered directories. The tests that read one by number
+  (the version-9 `limit: 0` publication of DECISIONS 465, and three envelope
+  tests that also validated against sets 82, 86 and 89) keep their check of the
+  current `schemas/envelope.schema.json` and lose the archive leg.
+  `FIRST_SET_UNDER_THE_WIRE_RULE` and DEC-2412.3's `wire/<n>/` way went with
+  the sets they selected.
+- **The corpus.** `tests/support/envelope_archives.rs` reads every
+  `released/<n>/envelope.schema.json` that pins the current wire version
+  (DEC-997.1, DEC-1038.1), as before, and nothing else. Before the first
+  release it is empty, and the check holds nothing: the wire version stays 1
+  (DEC-1734.1), and a breaking envelope change before then changes the
+  fingerprint and the checked-in copies and nothing more. An empty corpus is not
+  a failure, because no release is the ordinary state; a recorded release whose
+  archive is missing is refused by the release check
+  (`the_released_record_matches_its_archive_and_this_build`), and a missing
+  archive root or an unreadable released envelope still fails the corpus.
+- **What stays.** The freeze procedure (docs/RELEASE-FORMATS.md), its
+  `released/<n>/` path, `released_formats.json` and the rule tests that apply
+  once a release exists. The directory keeps its README so that the root the
+  corpus lists exists.

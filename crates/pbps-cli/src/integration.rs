@@ -972,60 +972,6 @@ mod tests {
         }
     }
 
-    fn archived_schema(version: u32, file: &str) -> serde_json::Value {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/published-schemas")
-            .join(version.to_string())
-            .join(file);
-        let text = std::fs::read_to_string(&path)
-            .unwrap_or_else(|e| panic!("missing published schema archive {}: {e}", path.display()));
-        let document: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(
-            document["x-pbps-schema-version"],
-            version,
-            "{}",
-            path.display()
-        );
-        document
-    }
-
-    /// Version 9 was already reused for incompatible documents. Keep one real
-    /// legacy publication to prove why the current contract needs a new key.
-    #[test]
-    fn a_changed_envelope_contract_has_a_distinct_published_version() {
-        let legacy = archived_schema(9, "envelope.schema.json");
-        let current = schema(SchemaKind::Envelope);
-        let old_validator = jsonschema::validator_for(&legacy).unwrap();
-        let new_validator = jsonschema::validator_for(&current).unwrap();
-        let mut envelope = serde_json::json!({
-            "schema_version": 1,
-            "tool_version": "0.0.0",
-            "command": "state list",
-            "result": "ok",
-            "findings": [],
-            "data": {
-                "environment": "test",
-                "initialized": true,
-                "limit": 1,
-                "entries": []
-            }
-        });
-        assert!(old_validator.is_valid(&envelope));
-        assert!(new_validator.is_valid(&envelope));
-        envelope["data"]["limit"] = 0.into();
-        assert!(old_validator.is_valid(&envelope));
-        assert!(!new_validator.is_valid(&envelope));
-        assert_ne!(
-            legacy["x-pbps-schema-version"],
-            current["x-pbps-schema-version"]
-        );
-        // The envelope's own wire version is independent of the schema set.
-        envelope["data"]["limit"] = 1.into();
-        envelope["schema_version"] = 2.into();
-        assert!(!old_validator.is_valid(&envelope));
-        assert!(!new_validator.is_valid(&envelope));
-    }
-
     /// An additive `data` field keeps the envelope's wire version only where
     /// the published schema leaves an object open: a consumer validating
     /// against the older document still accepts the envelope that carries it
