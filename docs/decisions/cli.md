@@ -1786,9 +1786,11 @@ artifact only an earlier development build could have written, and a published
 schema set nobody consumed is one.
 
 - **What went.** The numbered directories. The tests that read one by number
-  (the version-9 `limit: 0` publication of DECISIONS 465, and three envelope
-  tests that also validated against sets 82, 86 and 89) keep their check of the
-  current `schemas/envelope.schema.json` and lose the archive leg.
+  (the version-9 `limit: 0` publication of DECISIONS 465, and four envelope
+  tests that also read set 82, 86 or 89) keep their check of the current
+  `schemas/envelope.schema.json` and lose the archive leg; the version-9 test
+  is renamed for what it still checks, that the current schema refuses a zero
+  limit and another wire version.
   `FIRST_SET_UNDER_THE_WIRE_RULE` and DEC-2412.3's `wire/<n>/` way went with
   the sets they selected.
 - **The corpus.** `tests/support/envelope_archives.rs` reads every

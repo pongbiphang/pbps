@@ -972,6 +972,35 @@ mod tests {
         }
     }
 
+    /// The envelope's contract for `state list` is closed where a consumer
+    /// relies on it: a zero limit and another wire version are both refused.
+    /// The same refusal is pinned on real output by a live test; this one
+    /// needs no engine, so every run makes it.
+    #[test]
+    fn the_envelope_schema_refuses_a_zero_limit_and_another_wire_version() {
+        let validator = jsonschema::validator_for(&schema(SchemaKind::Envelope)).unwrap();
+        let mut envelope = serde_json::json!({
+            "schema_version": 1,
+            "tool_version": "0.0.0",
+            "command": "state list",
+            "result": "ok",
+            "findings": [],
+            "data": {
+                "environment": "test",
+                "initialized": true,
+                "limit": 1,
+                "entries": []
+            }
+        });
+        assert!(validator.is_valid(&envelope));
+        envelope["data"]["limit"] = 0.into();
+        assert!(!validator.is_valid(&envelope));
+        // The envelope's own wire version is independent of the schema set.
+        envelope["data"]["limit"] = 1.into();
+        envelope["schema_version"] = 2.into();
+        assert!(!validator.is_valid(&envelope));
+    }
+
     /// An additive `data` field keeps the envelope's wire version only where
     /// the published schema leaves an object open: a consumer validating
     /// against the older document still accepts the envelope that carries it
