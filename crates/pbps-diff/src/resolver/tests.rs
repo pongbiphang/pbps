@@ -6863,7 +6863,9 @@ fn placeholder_creates_do_not_claim_the_installed_expressions_bindings() {
                     ids: &ids,
                 },
                 true,
-            );
+                true,
+            )
+            .unwrap();
             assert!(edges.iter().any(|e| e.before == 1 && e.after == 2));
             assert_eq!(
                 edges.iter().any(|e| e.before == 1 && e.after == 0),

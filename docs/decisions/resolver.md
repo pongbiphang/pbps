@@ -7822,7 +7822,8 @@ and `resolver_plans_for_a_deployer_who_may_not_ask_the_collation_version`
 
 **DEC-3222.1. A surface created beside the drop of a module its closing
 binding does not name is created after that drop, whether or not it stood
-before (#3222).**
+before; a generated column rebound in place across that drop is refused at
+planning (#3222).**
 
 **Context.** DEC-3154.2 put a torn-down surface back after the drop of a module
 its opening binding named. A surface the plan creates for the first time has no
@@ -7843,6 +7844,23 @@ drop. Measured on 16.15 and 18.6 (`leavenew-index`).
   another reason beside an unrelated drop a third. A creation that does not need
   the module can always follow its removal.
 - The edge stays a preference (DEC-2389.4), for the reason DEC-3154.2 gives.
+- A generated column rebound in place, by one `alter_column_expression` that
+  keeps its text, while the plan drops a module its opening binding names and
+  its closing binding does not, is refused at planning by the resolver
+  (`RebindAcrossDrop`), naming the column and the module. Measured on 18.6
+  (`leave-gen`): the one `SET EXPRESSION` cannot run on either side of the drop.
+  Before it, the unchanged text binds the module again and the drop is refused;
+  after it, the drop is refused while the column depends on the module. No order
+  settles it, so the plan used to fail only at the rehearsal.
+- The refusal asks that the text be unchanged. A rewrite that changes its text,
+  such as `app.f(id)` to the pull's `app.f((id)::numeric)`, runs before the drop,
+  binds the routine that stays, and applies (measured on 18.6); the rehearsal
+  still answers for any other spelling. This compares two declared strings for
+  equality and parses neither.
+- The refusal applies only where the dialect rewrites a generation in place
+  (`rewrites_generation_in_place`: PostgreSQL 17 and later, read from the
+  server). On 16 the connected run's `generation_support` check refuses the same
+  plan for the missing `SET EXPRESSION`, as before.
 
 **Rejected.**
 - **A second edge for new surfaces only, beside DEC-3154.2's.** It would leave a
@@ -7851,10 +7869,26 @@ drop. Measured on 16.15 and 18.6 (`leavenew-index`).
 - **Only routines sharing a name with one the closing binding names.** Narrower,
   but the model does not parse expressions or know the search path, and a
   creation that does not need the module loses nothing by following it.
+- **Refusing every in-place rewrite whose binding leaves a dropped module.** It
+  would refuse the text-changing rewrite above, which applies.
+- **Rebuilding the column, or emitting the scratch's pinned text.** A rebuild
+  moves the column, takes its dependents with it and makes the plan destructive.
+  The pinned text needs the sealed verdict to carry engine-spelled text, which
+  it does not.
+
+**Not covered.** The column could be rebound through the generation
+placeholder (DEC-1503.1): `SET EXPRESSION AS (NULL::<type>)` before the drop,
+then the declared text after it. Measured on 18.6, that applies and binds the
+routine that stays. But it rewrites a stored column twice under an exclusive
+lock, it fails on a `NOT NULL` generated column, and a check or index over the
+column sees the NULLs in between. Left to a feature issue.
 
 Pinned by
 `a_new_surface_is_put_after_the_drop_of_a_routine_its_binding_does_not_name`,
 `a_new_surface_bound_to_the_dropped_routine_or_beside_no_drop_takes_no_edge`,
-`every_surface_off_a_departing_routine_is_put_back_after_it_is_dropped` and
-`a_surface_rewritten_in_place_is_not_put_after_the_drop` (pbps-diff), and on 16
-and 18 by `support/resolved_new_after_drop3222.rs`.
+`every_surface_off_a_departing_routine_is_put_back_after_it_is_dropped`,
+`a_surface_rewritten_in_place_is_not_put_after_the_drop`,
+`a_generated_column_rebound_in_place_across_its_routines_drop_is_refused` and
+`a_rebinding_in_place_beside_no_drop_or_still_bound_to_the_routine_is_planned`
+(pbps-diff), `a_generation_is_rewritten_in_place_only_from_postgresql_17`
+(pbps-pg), and on 16 and 18 by `support/resolved_new_after_drop3222.rs`.

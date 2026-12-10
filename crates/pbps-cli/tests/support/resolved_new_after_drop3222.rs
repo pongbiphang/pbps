@@ -1,8 +1,9 @@
 //! A surface a resolver-settled plan creates for the first time, beside the
 //! drop of a routine its closing binding does not name, is created after that
-//! drop, as a rebuilt one is (#3222, DEC-3222.1).
+//! drop, as a rebuilt one is. A generated column rebound in place across that
+//! drop is refused by name at planning (#3222, DEC-3222.1).
 use super::resolved_attach3075::{Project, engines};
-use super::text_of;
+use super::{stderr, stdout, text_of};
 
 /// The routine the declared calls bind once its overload is gone, the overload,
 /// a table with an expression index over the overload, and a standing
@@ -26,11 +27,30 @@ const LEAVE: &str = "DROP INDEX app.t_e; \
     CREATE INDEX t_n ON app.t (k, (app.f(id))); \
     ALTER TABLE app.u ADD COLUMN z integer";
 
-/// A project over [`BASE`] that declares what [`LEAVE`] makes. A pull spells
+/// [`BASE`] with a stored generated column over the overload in place of the
+/// expression index.
+const GENERATED: &str = "CREATE SCHEMA app; \
+    CREATE FUNCTION app.f(numeric) RETURNS integer LANGUAGE sql IMMUTABLE \
+      RETURN $1::integer; \
+    CREATE FUNCTION app.f(integer) RETURNS integer LANGUAGE sql IMMUTABLE \
+      RETURN $1 + 100; \
+    CREATE TABLE app.t (id integer NOT NULL, k integer NOT NULL, \
+      g integer GENERATED ALWAYS AS (app.f(id)) STORED); \
+    CREATE TABLE app.u (id integer NOT NULL); \
+    CREATE INDEX u_e ON app.u ((id + 7))";
+
+/// The overload leaves, and the column's unchanged call binds the routine
+/// that stays.
+const LEAVE_GENERATED: &str = "ALTER TABLE app.t DROP COLUMN g; \
+    DROP FUNCTION app.f(integer); \
+    ALTER TABLE app.t ADD COLUMN g integer GENERATED ALWAYS AS (app.f(id)) STORED; \
+    ALTER TABLE app.u ADD COLUMN z integer";
+
+/// A project over `base` that declares what `change` makes. A pull spells
 /// each call with the cast the engine bound, which would pin it to one
 /// overload; a person declares the call.
-fn declaring(server: &str, image: &str, slug: &str) -> Project {
-    let p = Project::new(server, image, slug, &[BASE], LEAVE);
+fn declaring(server: &str, image: &str, slug: &str, base: &str, change: &str) -> Project {
+    let p = Project::new(server, image, slug, &[base], change);
     let path = p.d.dir.join("schema/app.t.yml");
     let pulled = std::fs::read_to_string(&path).unwrap();
     let declared = pulled
@@ -74,7 +94,7 @@ fn position(plan: &serde_json::Value, op: &str, name: &str) -> usize {
 #[ignore = "needs PostgreSQL 18 and 16 and a Docker daemon; set PBPS_TEST_PG_DB, PBPS_TEST_PG_OLD_DB and their scratch images"]
 fn a_resolved_new_index_beside_a_departing_routine_is_created_after_its_drop() {
     engines(|server, image| {
-        let p = declaring(server, image, "res3222-new");
+        let p = declaring(server, image, "res3222-new", BASE, LEAVE);
         let path = p.plan();
         let plan: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -90,4 +110,86 @@ fn a_resolved_new_index_beside_a_departing_routine_is_created_after_its_drop() {
             assert_eq!(binds(&p, index), "app.f(numeric)", "{index}");
         }
     });
+}
+
+/// The connected plan of [`LEAVE_GENERATED`], which must be refused: what it
+/// said, and that it wrote no plan.
+fn refused_generated(server: &str, image: &str, slug: &str) -> String {
+    let p = declaring(server, image, slug, GENERATED, LEAVE_GENERATED);
+    p.d.run(&["plan"]);
+    p.d.commit();
+    let path = p.d.dir.join("refused.json");
+    let refused = p.run(&["plan", "--env", "prod", "--out", path.to_str().unwrap()]);
+    let said = format!("{}{}", stdout(&refused), stderr(&refused));
+    assert!(!refused.status.success(), "{slug}: {said}");
+    assert!(!path.exists(), "{slug}: {said}");
+    said
+}
+
+/// The one `SET EXPRESSION` that rebinds the column cannot run on either side
+/// of the overload's drop, so the plan is refused at planning, naming the
+/// column and the routine. On the base commit it was planned and the
+/// rehearsal refused the drop.
+#[test]
+#[ignore = "needs PostgreSQL 18 and a Docker daemon; set PBPS_TEST_PG_DB and its scratch image"]
+fn a_resolved_generated_rebinding_across_its_routines_drop_is_refused_by_name_on_postgres_18() {
+    let read = |variable| std::env::var(variable).expect(variable);
+    let (server, image) = (read("PBPS_TEST_PG_DB"), read("PBPS_TEST_PG_SCRATCH_IMAGE"));
+    let said = refused_generated(&server, &image, "res3222-gen18");
+    assert!(
+        said.contains(
+            "generated column app.t.g is rebound in place while this plan drops app.f(integer)"
+        ) && said.contains("cannot run on either side of the drop"),
+        "{said}"
+    );
+    assert!(!said.contains("rehearsal scratch rejected"), "{said}");
+}
+
+/// PostgreSQL 16 has no `SET EXPRESSION`, so the same plan keeps the refusal
+/// it had before this rule.
+#[test]
+#[ignore = "needs PostgreSQL 16 and a Docker daemon; set PBPS_TEST_PG_OLD_DB and its scratch image"]
+fn a_resolved_generated_rebinding_keeps_its_version_refusal_on_postgres_16() {
+    let read = |variable| std::env::var(variable).expect(variable);
+    let (server, image) = (
+        read("PBPS_TEST_PG_OLD_DB"),
+        read("PBPS_TEST_PG_OLD_SCRATCH_IMAGE"),
+    );
+    let said = refused_generated(&server, &image, "res3222-gen16");
+    assert!(
+        said.contains(
+            "generation_support (PostgreSQL): app.t.g: changing a generated column's expression \
+             needs PostgreSQL 17 or later"
+        ),
+        "{said}"
+    );
+    assert!(!said.contains("is rebound in place"), "{said}");
+}
+
+/// Negative: a column whose declared text changes, here to the call spelled
+/// with the cast a pull writes, is rewritten before the drop and binds the
+/// routine that stays then, so the plan is not refused: it passes its
+/// rehearsal, applies, verifies clean and leaves nothing to plan.
+#[test]
+#[ignore = "needs PostgreSQL 18 and a Docker daemon; set PBPS_TEST_PG_DB and its scratch image"]
+fn a_resolved_generated_rewrite_that_changes_its_text_applies_across_its_routines_drop_on_postgres_18()
+ {
+    let read = |variable| std::env::var(variable).expect(variable);
+    let (server, image) = (read("PBPS_TEST_PG_DB"), read("PBPS_TEST_PG_SCRATCH_IMAGE"));
+    let p = Project::new(
+        &server,
+        &image,
+        "res3222-gentext",
+        &[GENERATED],
+        LEAVE_GENERATED,
+    );
+    p.applies_allowing(&p.plan(), "destructive,constraint,narrowing");
+    let bound = text_of(
+        p.connection(),
+        "SELECT string_agg(d.refobjid::regprocedure::text, ', ') \
+         FROM pg_depend d JOIN pg_attrdef a ON a.oid = d.objid \
+         WHERE d.classid = 'pg_attrdef'::regclass \
+         AND d.refclassid = 'pg_proc'::regclass AND a.adrelid = 'app.t'::regclass",
+    );
+    assert_eq!(bound, "app.f(numeric)");
 }

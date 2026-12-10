@@ -12,8 +12,8 @@ use pbps_model::TableChange;
 use pbps_model::TableName;
 use pbps_model::operation::{Origin, Owners};
 use pbps_model::part_effects::{DefaultChange, Effect, Part as DependencyPart, PartEffect};
-use pbps_model::resolver::{OrderReason, Surface, SurfaceResolution};
-use pbps_model::{Change, ChangeSet, GrantTarget, Uid, ValueSource};
+use pbps_model::resolver::{BoundSurface, OrderReason, Surface, SurfaceResolution};
+use pbps_model::{Change, ChangeSet, GrantTarget, ModuleId, Uid, ValueSource};
 use std::collections::{BTreeMap, BTreeSet};
 
 // Model facts classify every Change kind. This consumer selects the binding
@@ -176,7 +176,7 @@ fn installs_expression(c: &Change) -> bool {
 /// steps: a surface's bindings, and what the principal must hold when the
 /// steps that make them run. Everything else the effects and the name slots
 /// order (DEC-1968.2).
-#[allow(clippy::wildcard_enum_match_arm)]
+#[allow(clippy::wildcard_enum_match_arm, clippy::too_many_arguments)]
 pub(super) fn constraints(
     changes: &ChangeSet,
     origins: &[Origin],
@@ -185,7 +185,8 @@ pub(super) fn constraints(
     base: crate::Side<'_>,
     desired: crate::Side<'_>,
     filter_binds: bool,
-) -> BTreeSet<Constraint> {
+    rewrites_generation: bool,
+) -> Result<BTreeSet<Constraint>, super::Error> {
     // Asked once per step and observation: indexed once (#1870).
     let base_names = base.ids.index();
     let desired_names = desired.ids.index();
@@ -400,6 +401,11 @@ pub(super) fn constraints(
         // The binding is the one of the same surface under the name the plan
         // leaves it, which a rename spells as an observation of its own.
         if let Some(wanted) = bound_after.get(&final_spelling) {
+            if let Some(current) = &observation.current
+                && rewrites_generation
+            {
+                rebound_across_drop(&steps, &parts, &removes, current, wanted)?;
+            }
             let puts: Vec<_> = made
                 .iter()
                 .enumerate()
@@ -431,22 +437,71 @@ pub(super) fn constraints(
             }
         }
     }
-    edges
+    Ok(edges)
+}
+
+/// The modules a step removes.
+#[allow(clippy::wildcard_enum_match_arm)]
+fn removed_modules<'a>(parts: &'a [PartEffect<'_>]) -> impl Iterator<Item = &'a ModuleId> {
+    parts
+        .iter()
+        .filter_map(|fact| match (&fact.part, fact.effect) {
+            (DependencyPart::Module { id, .. }, Effect::Removed) => Some(*id),
+            _ => None,
+        })
+}
+
+fn names(binding: &BoundSurface, module: &ModuleId) -> bool {
+    binding
+        .managed_inputs
+        .iter()
+        .any(|input| matches!(input, Surface::Module(named) if named == module))
 }
 
 /// Whether a step removes a module that `binding` does not name.
-#[allow(clippy::wildcard_enum_match_arm)]
-fn drops_other_than(
-    parts: &[PartEffect<'_>],
-    binding: &pbps_model::resolver::BoundSurface,
-) -> bool {
-    parts.iter().any(|fact| match (&fact.part, fact.effect) {
-        (DependencyPart::Module { id, .. }, Effect::Removed) => !binding
-            .managed_inputs
-            .iter()
-            .any(|input| matches!(input, Surface::Module(named) if named == *id)),
-        _ => false,
-    })
+fn drops_other_than(parts: &[PartEffect<'_>], binding: &BoundSurface) -> bool {
+    removed_modules(parts).any(|module| !names(binding, module))
+}
+
+/// A generated column rebound in place by a step that keeps its text, while
+/// the plan drops a module its opening binding names and its closing binding
+/// does not, is refused (DEC-3222.1). That one statement cannot run on either
+/// side of the drop: before it, the unchanged text binds the module again;
+/// after it, the drop is refused while the column depends on the module. A
+/// rewrite that changes its text is not refused: its new text may bind
+/// elsewhere before the drop, as a call spelled with a cast does.
+fn rebound_across_drop(
+    steps: &[&Change],
+    parts: &[Vec<PartEffect<'_>>],
+    removes: &[usize],
+    current: &BoundSurface,
+    wanted: &BoundSurface,
+) -> Result<(), super::Error> {
+    for &rewrite in removes {
+        let Change::Column(ColumnChange::AlterColumnExpression {
+            column, from, to, ..
+        }) = steps[rewrite]
+        else {
+            continue;
+        };
+        if from != to {
+            continue;
+        }
+        for (drop, facts) in parts.iter().enumerate() {
+            if drop == rewrite {
+                continue;
+            }
+            if let Some(module) = removed_modules(facts)
+                .find(|module| names(current, module) && !names(wanted, module))
+            {
+                return Err(super::Error::RebindAcrossDrop {
+                    column: Box::new(column.clone()),
+                    module: Box::new(module.clone()),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 fn row(c: &Change) -> bool {
@@ -685,8 +740,8 @@ fn an_exclusions_halves_release_and_provide_its_index_surface() {
 mod departure {
     use super::*;
     use pbps_model::operation::PlanOwners;
-    use pbps_model::resolver::{BoundSurface, ObjectIdentity};
-    use pbps_model::{IdsFile, Index, IndexColumn, IndexKey, ModuleId, Schema, Table};
+    use pbps_model::resolver::ObjectIdentity;
+    use pbps_model::{IdsFile, Index, IndexColumn, IndexKey, Schema, Table};
 
     fn routine(signature: &str) -> Surface {
         Surface::Module(signature.parse().unwrap())
@@ -710,6 +765,28 @@ mod departure {
         steps: Vec<Change>,
         observations: &[SurfaceResolution],
     ) -> Vec<(usize, usize, Source)> {
+        constrained(steps, observations)
+            .unwrap()
+            .into_iter()
+            .map(|c| (c.before, c.after, c.source))
+            .collect()
+    }
+
+    /// [`edges`], or the refusal.
+    fn constrained(
+        steps: Vec<Change>,
+        observations: &[SurfaceResolution],
+    ) -> Result<BTreeSet<Constraint>, crate::resolver::Error> {
+        constrained_on(steps, observations, true)
+    }
+
+    /// [`constrained`] for an engine that can, or cannot, rewrite a generated
+    /// column in place.
+    fn constrained_on(
+        steps: Vec<Change>,
+        observations: &[SurfaceResolution],
+        rewrites_generation: bool,
+    ) -> Result<BTreeSet<Constraint>, crate::resolver::Error> {
         let table = TableName::new("app", "t");
         let schema = Schema {
             tables: [(table.clone(), Table::default())].into(),
@@ -743,10 +820,8 @@ mod departure {
             side(),
             side(),
             true,
+            rewrites_generation,
         )
-        .into_iter()
-        .map(|c| (c.before, c.after, c.source))
-        .collect()
     }
 
     fn drop_routine() -> Change {
@@ -843,7 +918,9 @@ mod departure {
                 ids: &after,
             },
             true,
+            true,
         )
+        .unwrap()
         .into_iter()
         .filter(|c| c.before == 0 && c.source == Source::Binding)
         .map(|c| c.after)
@@ -1044,5 +1121,69 @@ mod departure {
             !found.iter().any(|&(_, _, source)| source == Source::Guess),
             "{found:?}"
         );
+    }
+
+    /// A generated column's rebinding that keeps its text, and the drop of
+    /// `app.f(integer)` if `drops`, observed off `app.f(integer)` and onto
+    /// `closing`.
+    fn rebinding(
+        drops: bool,
+        closing: &str,
+        rewrites: bool,
+    ) -> Result<BTreeSet<Constraint>, crate::resolver::Error> {
+        let column = TableName::new("app", "t").column("g");
+        let mut steps = vec![Change::Column(ColumnChange::AlterColumnExpression {
+            uid: "c_aaaaaa".parse().unwrap(),
+            column: column.clone(),
+            from: "app.f(id)".into(),
+            to: "app.f(id)".into(),
+        })];
+        if drops {
+            steps.push(drop_routine());
+        }
+        constrained_on(
+            steps,
+            &[SurfaceResolution {
+                surface: Surface::Default(column),
+                current: bound("app.f(integer)"),
+                desired: bound(closing),
+            }],
+            rewrites,
+        )
+    }
+
+    /// The one statement that rebinds a generated column in place cannot run
+    /// on either side of the drop of the routine it lets go of, so the plan is
+    /// refused by name before any rehearsal (DEC-3222.1).
+    #[test]
+    fn a_generated_column_rebound_in_place_across_its_routines_drop_is_refused() {
+        let refused = rebinding(true, "app.f(numeric)", true).unwrap_err();
+        assert_eq!(
+            refused,
+            crate::resolver::Error::RebindAcrossDrop {
+                column: Box::new(TableName::new("app", "t").column("g")),
+                module: Box::new("app.f(integer)".parse().unwrap()),
+            }
+        );
+        let said = refused.to_string();
+        assert!(
+            said.starts_with(
+                "generated column app.t.g is rebound in place while this plan drops app.f(integer)"
+            ),
+            "{said}"
+        );
+    }
+
+    /// Negatives: a rebinding in place beside no drop, and one whose closing
+    /// binding still names the routine the plan drops, are planned. So is one
+    /// that changes its text (`a_surface_rewritten_in_place_is_not_put_after_the_drop`).
+    /// On an engine with no in-place rewrite the step is refused by the
+    /// connected run's own check, which names the missing statement, so the
+    /// resolver does not answer for it.
+    #[test]
+    fn a_rebinding_in_place_beside_no_drop_or_still_bound_to_the_routine_is_planned() {
+        rebinding(false, "app.f(numeric)", true).unwrap();
+        rebinding(true, "app.f(integer)", true).unwrap();
+        rebinding(true, "app.f(numeric)", false).unwrap();
     }
 }

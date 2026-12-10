@@ -58,6 +58,22 @@ pub enum Error {
     /// than ordered by guessed owners (#1871).
     #[error("the ordinary plan's names cannot be followed step by step: {0}")]
     Names(String),
+    /// A generated column rebound in place, by a step that keeps its text,
+    /// while the plan drops a module its opening binding names and its
+    /// closing binding does not (DEC-3222.1).
+    #[error(
+        "generated column {column} is rebound in place while this plan drops {module}, which it \
+         binds now, and the one statement that rebinds it cannot run on either side of the drop: \
+         before it, the unchanged expression binds {module} again; after it, {module} cannot be \
+         dropped while the column depends on it. Spell the expression so that it cannot bind \
+         {module}, for example with a cast, or keep {module} in this plan (DEC-3222.1)",
+        column = .column.shown(),
+        module = .module.shown(),
+    )]
+    RebindAcrossDrop {
+        column: Box<pbps_model::ColumnRef>,
+        module: Box<pbps_model::ModuleId>,
+    },
 }
 
 /// The spelling a resolution names a base surface by: its own where the plan
@@ -320,7 +336,8 @@ fn scheduled(
         base,
         desired,
         dialect.filter_binds_expression(),
-    ) {
+        dialect.rewrites_generation_in_place(),
+    )? {
         schedule.edge(c.before, c.after, c.source, c.reason);
     }
     for c in crate::order::generated::constraints(changes, desired.schema, declared, dialect) {
