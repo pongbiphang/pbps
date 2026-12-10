@@ -573,6 +573,24 @@ pub(super) fn read_working_recorded(
     }
 }
 
+/// The declaration problems of a revision. A pinned commit is replayed as it
+/// was, and cannot be edited, so it is not refused for a key a later rule
+/// refuses; the candidate, the declarations being planned, is (DEC-2563.14).
+pub(super) fn revision_problems(
+    loaded: &pbps_load::Loaded,
+    dialect: &dyn pbps_dialect::Dialect,
+    candidate: bool,
+) -> Vec<String> {
+    let mut problems = crate::replayable_declaration_problems(loaded, dialect);
+    if candidate {
+        problems.extend(crate::revalidate_skip_problems(&loaded.hints, dialect));
+    }
+    problems
+        .into_iter()
+        .map(|(id, problem)| format!("{id}: {problem}"))
+        .collect()
+}
+
 /// Checks `raw` against the manifest's `dialect` and loads it. With `policies`
 /// the project's declaration rules also apply: only the candidate is held to
 /// them, since an older pin may predate a rule and must still replay.
@@ -621,10 +639,7 @@ pub(super) fn assemble(
         return Err(vec![Problem::Collisions(collisions)]);
     }
     dialect_ref.implied_grants(&mut loaded.schema);
-    let invalid: Vec<String> = crate::declaration_problems(&loaded, dialect_ref)
-        .into_iter()
-        .map(|(id, problem)| format!("{id}: {problem}"))
-        .collect();
+    let invalid = revision_problems(&loaded, dialect_ref, project.is_some());
     if !invalid.is_empty() {
         return Err(vec![Problem::Invalid(invalid)]);
     }

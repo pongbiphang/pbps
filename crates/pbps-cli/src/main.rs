@@ -3761,10 +3761,11 @@ fn spelled_by(
 /// #3397).
 ///
 /// A question about the declarations being planned, asked where the other
-/// engine refusals are (`declaration_problems`, and offline `plan` before it
-/// writes anything), and not in the routine-identity pass: that pass also
-/// reads past revisions, which cannot be edited, and reports what it finds as
-/// a name collision (#3410 review).
+/// engine refusals are (`declaration_problems`, `validate`, and offline `plan`
+/// before it writes anything), and never of a past revision, which cannot be
+/// edited: not in the routine-identity pass, which `baseline` runs on one and
+/// which reports what it finds as a name collision, and not of a commit
+/// `plan test` replays (`replayable_declaration_problems`) (#3410 review).
 pub(crate) fn revalidate_skip_problems(
     hints: &pbps_model::Hints,
     dialect: &dyn Dialect,
@@ -3873,6 +3874,19 @@ fn annotation_findings(
 /// The questions belong to the declarations, not to the command that reads
 /// them (DECISIONS 141).
 pub(crate) fn declaration_problems(
+    loaded: &pbps_load::Loaded,
+    dialect: &dyn Dialect,
+) -> Vec<(&'static str, String)> {
+    let mut out = replayable_declaration_problems(loaded, dialect);
+    out.extend(revalidate_skip_problems(&loaded.hints, dialect));
+    out
+}
+
+/// The questions of `declaration_problems` that also hold for a past
+/// revision, which cannot be edited: all of them but the refusals of a key a
+/// past commit may carry from before the rule, today `revalidate: skip`
+/// (DEC-2563.14). `plan test` replays its pinned commits through this one.
+pub(crate) fn replayable_declaration_problems(
     loaded: &pbps_load::Loaded,
     dialect: &dyn Dialect,
 ) -> Vec<(&'static str, String)> {
@@ -4054,7 +4068,6 @@ fn declaration_problems_with_sources(
             ));
         }
     }
-    out.extend(revalidate_skip_problems(&loaded.hints, dialect));
     // And a third: a `depends_on:` that names nothing declared or closes a
     // cycle (the checks are in `annotation_findings`).
     out.extend(annotation_findings(
@@ -4191,6 +4204,7 @@ fn validate_inspected(
         findings.extend(
             declaration_problems_with_sources(l, dialect, source_conflicts)
                 .into_iter()
+                .chain(revalidate_skip_problems(&l.hints, dialect))
                 .map(|(id, problem)| output::Finding::error(id, problem)),
         );
         // And what the dialect could *not* answer here. `validate` is offline

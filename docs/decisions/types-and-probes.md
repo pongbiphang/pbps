@@ -6618,9 +6618,10 @@ then ignored. A dialect says whether it has one
 (`puts_checks_back_unvalidated`); only where it does is the put-back line,
 which offers the key or shows its reason, added to the step. The refusal is a
 question about the declarations being planned, asked with the other engine
-refusals (`validate`, `plan`, `plan --db`); a past revision that carries the
-key is still read, since it cannot be edited and the key changes nothing
-there.
+refusals (`validate`, `plan`, `plan --db`, and the candidate of `plan
+test`); a past revision that carries the key (a baseline, a pin `plan test`
+replays) is still read, since it cannot be edited and the key changes
+nothing there.
 
 *Why not `WITH NOCHECK` and `WITH CHECK CHECK CONSTRAINT`.* In one
 transaction the Sch-M lock is held to the commit either way, so the two
