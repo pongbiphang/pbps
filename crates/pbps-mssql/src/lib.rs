@@ -1329,15 +1329,6 @@ mod certified_emission_tests {
                     ),
                     (0, 0)
                 );
-                assert_eq!(
-                    pbps_dialect::render_script(&lowered, dialect, &pbps_model::SessionZone::utc())
-                        .unwrap(),
-                    script_oracle::render(
-                        reference.as_ref().unwrap(),
-                        dialect,
-                        &pbps_model::SessionZone::utc()
-                    )
-                );
             }
         }
         assert_eq!(
@@ -1372,12 +1363,6 @@ mod certified_emission_tests {
             before.wire_fingerprint(),
             pbps_diff::order::ArtifactView::checksum(&after)
         );
-        if let (Ok(actual), Ok(expected)) = (&actual, &expected) {
-            assert_eq!(
-                script_oracle::render(actual, dialect, &pbps_model::SessionZone::utc()),
-                script_oracle::render(expected, dialect, &pbps_model::SessionZone::utc())
-            );
-        }
         actual
     }
 
@@ -1459,14 +1444,6 @@ impl Mssql {
             emit::emit(change, strategy),
         )
     }
-}
-
-#[cfg(test)]
-mod script_oracle {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../pbps-dialect/tests/support/script_oracle.rs"
-    ));
 }
 
 /// Reviewed one-result-set observations at plan time (ADR-0019 §7).

@@ -24,17 +24,15 @@ fn names(changes: &ChangeSet) -> Vec<&str> {
         .collect()
 }
 
-fn same_as_before(input: ChangeSet) -> ChangeSet {
-    let mut expected = input.clone();
-    legacy::legacy_order(&mut expected);
-    let actual = role_drops(crate::order::propose(input)).unwrap();
-    assert_eq!(actual, expected);
-    assert_eq!(legacy::checksum(&actual), legacy::checksum(&expected));
-    actual.changes().clone()
+fn settled(input: ChangeSet) -> ChangeSet {
+    role_drops(crate::order::propose(input))
+        .unwrap()
+        .changes()
+        .clone()
 }
 
 #[test]
-fn role_depths_and_peer_order_match_the_legacy_sort_across_multiple_branches() {
+fn role_drops_are_layered_by_membership_depth_across_multiple_branches() {
     for salt in 0..32 {
         let roles = vec![
             drop("shared", &[], salt),
@@ -63,7 +61,7 @@ fn role_depths_and_peer_order_match_the_legacy_sort_across_multiple_branches() {
                 .iter()
                 .flat_map(|level| before.iter().copied().filter(|name| level.contains(name)))
                 .collect();
-                let actual = same_as_before(input.clone());
+                let actual = settled(input.clone());
                 assert_eq!(names(&actual), expected);
             }
         }
@@ -88,7 +86,7 @@ fn role_drops_leave_every_non_role_slot_and_payload_unchanged() {
             other("after"),
         ],
     };
-    let actual = same_as_before(plan.clone());
+    let actual = settled(plan.clone());
     assert_eq!(names(&actual), ["holder", "member"]);
     for i in [0, 2, 4] {
         assert_eq!(actual.changes[i], plan.changes[i]);
@@ -103,7 +101,7 @@ fn roles_with_no_dropped_members_keep_the_entire_plan_unchanged() {
         vec![drop("z", &["some_user"], 0), drop("a", &[], 0)],
     ] {
         let input = ChangeSet { changes };
-        assert_eq!(same_as_before(input.clone()), input);
+        assert_eq!(settled(input.clone()), input);
     }
 }
 
@@ -137,9 +135,9 @@ fn role_membership_order_uses_raw_names_instead_of_shown_lookalikes() {
     let input = ChangeSet {
         changes: vec![drop(raw, &[], 0), drop(&lookalike, &[raw], 0)],
     };
-    assert_eq!(names(&same_as_before(input)), [lookalike.as_str(), raw]);
+    assert_eq!(names(&settled(input)), [lookalike.as_str(), raw]);
     let independent = ChangeSet {
         changes: vec![drop(raw, &[], 0), drop(&lookalike, &["absent"], 0)],
     };
-    assert_eq!(same_as_before(independent.clone()), independent);
+    assert_eq!(settled(independent.clone()), independent);
 }

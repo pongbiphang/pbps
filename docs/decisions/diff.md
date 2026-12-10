@@ -7247,6 +7247,8 @@ and single-role plans, and varied role uids pin the same output. The live
 `roles_holding_each_other_are_dropped_parent_first_through_a_connected_plan`
 also compares the connected artifact with the old order before applying it.
 
+*Superseded by [DEC-3406.6](#dec-3406-6) (#3406): the frozen pre-S7 depth walk and sort is deleted. The role and connected-schedule pins assert their own orders, and the live flow test no longer compares its artifact with the old order.*
+
 
 <a id="dec-2192-1"></a>
 
@@ -7834,6 +7836,9 @@ Pinned by `split_parts_match_the_frozen_plan_sql_and_checksum_for_32_uid_seeds`,
 whole-only and final-obligation driver negatives, and the live
 `expanded_table_checks_indexes_and_defaults_execute_on_both_servers`.
 
+*Superseded by [DEC-3406.6](#dec-3406-6) (#3406): the frozen pre-conversion split and expansion driver are deleted. The split and driver tests assert their own counts, parts and refusals; nothing compares bytes, SQL or checksums with an old pass.*
+
+
 <a id="dec-1959-3"></a>
 
 **DEC-1959.3. The retained function holds and scratch phase order are
@@ -7890,6 +7895,8 @@ on the pinned PostgreSQL 16 and 18 fixtures.
 *Amended by [DEC-2389.1](#dec-2389-1): PostgreSQL's scratch route has no
 phases and no retained hold. Its parts are ordered by constraints alone.*
 
+*Superseded by [DEC-3406.6](#dec-3406-6) (#3406): the frozen function hold and its free-chain graph-contract check are deleted. The hold tests assert their own positions and refusals.*
+
 
 <a id="dec-1959-4"></a>
 
@@ -7942,6 +7949,8 @@ the existing split and woven partition-default pins, and the live
 `a_function_rebuilt_under_partition_defaults_keeps_each_partitions_own` and
 `a_partitions_default_taken_back_resolves_under_its_parents_schema` on the
 pinned PostgreSQL 16 and 18 fixtures.
+
+*Superseded by [DEC-3406.6](#dec-3406-6) (#3406): the frozen dd84f894 restoration pass is deleted. The restoration tests assert their own counts, orders and refusals.*
 
 
 <a id="dec-2101-1"></a>
@@ -8241,6 +8250,9 @@ stays before the execution connection and lock, while rendering still waits
 for the target zone; the guard, session pins and DDL keep their existing bytes. Per-statement
 bootstrap prerequisite checks select a position from the certified collection,
 never an arbitrary statement slice (DEC-2181.1, DEC-2181.2).
+
+*Superseded by [DEC-3406.6](#dec-3406-6) (#3406): the frozen CLI schedule and pass references, the frozen RLS settlement, the frozen script renderer and the old saved-plan validator are deleted; test builds call the production functions and no fixture compares with an old copy.*
+
 
 <a id="dec-2126-1"></a>
 
@@ -11756,3 +11768,35 @@ and by `pbps-pg`'s `live.rs`: `a_partitions_copies_take_the_names_the_dialect_an
 
 Formats: none. The plan already carries an `AddIndex` on a created table's
 partition, and the declaration document already holds a partition's `exclude:`.
+
+<a id="dec-3406-6"></a>
+
+**DEC-3406.6. The ordering conversion keeps no frozen copy of an old pass;
+a test pins a plan by its own expectations, and the verifier and the final
+check of `finish` guard every order (#3406).**
+
+**Context.** #1959 converted the ordering passes to constraints settled by
+`Schedule` and kept the passes it replaced as frozen `cfg(test)` copies:
+every test build compared the new result with the old one, byte for byte
+(DEC-1959.1 to DEC-1959.5). pbps is unreleased and no plan was ever saved
+outside the test suites (#3406), so there are no old bytes to stay equal to.
+
+**Removed.** The frozen copies and what only they used: the CLI's test-build
+copies of the deployment passes and their comparing wrappers (the
+`cfg(not(test))` re-export that swapped them in is now unconditional), the
+frozen CLI schedule, the RLS settlement, the role depth walk and sort, the
+expansion driver, the table split, the parent-default restoration, the
+function hold with its free-chain check, the schedule adapter of master
+0582bcb4, the saved-plan validator, and the script renderer of a7352b65 and
+its three mounts. A test that compared with a frozen copy keeps every
+assertion about the plan itself; one that had no other subject is deleted.
+
+**What still guards an order.** The verifier (`order::shadow`) runs on the
+canonical route in every debug and test build, the final check of `finish`
+in every build, and the commutation suite on both engines. Each pass's tests
+state the order they expect. The engine checks named `success_oracle`,
+`failure_oracle`, `pbps_oracle_cap`, `spelling_oracle` and
+`a_corrupted_cut_order_is_rejected_by_the_same_oracle` are not frozen copies
+and stay.
+
+Formats: none. No plan byte, golden file or expected order changes.

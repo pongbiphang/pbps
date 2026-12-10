@@ -1141,3 +1141,19 @@ fn a_woven_holder_step_states_how_the_plan_changes_its_module() {
         ],
     );
 }
+
+#[test]
+fn a_raw_qualified_row_type_matches_its_new_table_name() {
+    let part = "a\nb\\c\u{200b}";
+    let name = pbps_model::TableName::new("app", part);
+    let mut table = pbps_model::Table::default();
+    table.columns.insert(
+        "value".into(),
+        pbps_model::Column::new(pbps_model::ColumnType::simple(format!("app.{part}"))),
+    );
+    let dialect = pbps_dialect::MinimalDialect;
+    assert!(super::names_new_table(&table, &name, &dialect));
+    // A literal escape is a different type name from the raw character.
+    table.columns["value"].ty = pbps_model::ColumnType::simple(r"app.a\nb\c\u{200b}");
+    assert!(!super::names_new_table(&table, &name, &dialect));
+}

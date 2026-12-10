@@ -5322,18 +5322,6 @@ mod tests {
         assert!(pbps_dialect::check_index_names(&s, &pg).is_empty());
     }
 
-    #[test]
-    fn an_empty_postgres_script_does_not_change_session_settings() {
-        assert!(
-            script_oracle::render(
-                &[],
-                &super::Postgres::new(),
-                &pbps_model::SessionZone::utc()
-            )
-            .is_empty()
-        );
-    }
-
     /// An `xml` literal is read as `content` wherever a write runs
     /// (DEC-1634.1): a fragment such as `<a/><b/>` is `invalid XML document`
     /// under the other option, and the server's own default is only the
@@ -8872,15 +8860,6 @@ mod certified_emission_tests {
                     ),
                     (0, 0)
                 );
-                assert_eq!(
-                    pbps_dialect::render_script(&lowered, dialect, &pbps_model::SessionZone::utc())
-                        .unwrap(),
-                    script_oracle::render(
-                        reference.as_ref().unwrap(),
-                        dialect,
-                        &pbps_model::SessionZone::utc()
-                    )
-                );
             }
         }
         assert_eq!(
@@ -8915,12 +8894,6 @@ mod certified_emission_tests {
             before.wire_fingerprint(),
             pbps_diff::order::ArtifactView::checksum(&after)
         );
-        if let (Ok(actual), Ok(expected)) = (&actual, &expected) {
-            assert_eq!(
-                script_oracle::render(actual, dialect, &pbps_model::SessionZone::utc()),
-                script_oracle::render(expected, dialect, &pbps_model::SessionZone::utc())
-            );
-        }
         actual
     }
 
@@ -9116,14 +9089,6 @@ impl Postgres {
             emit::emit(self, change, strategy),
         )
     }
-}
-
-#[cfg(test)]
-mod script_oracle {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../pbps-dialect/tests/support/script_oracle.rs"
-    ));
 }
 
 #[cfg(test)]

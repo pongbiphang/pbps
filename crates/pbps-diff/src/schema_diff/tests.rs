@@ -23800,17 +23800,10 @@ fn role_drops_are_reordered_parent_first_once_their_members_are_known() {
             drop("z", &["a"]),
         ],
     };
-    let mut legacy = cs.clone();
-    crate::order::roles::legacy::legacy_order(&mut legacy);
     cs = crate::order::role_drops(crate::order::propose(cs))
         .unwrap()
         .changes()
         .clone();
-    assert_eq!(cs, legacy);
-    assert_eq!(
-        crate::order::roles::legacy::checksum(&cs),
-        crate::order::roles::legacy::checksum(&legacy)
-    );
     let names: Vec<String> = cs
         .changes
         .iter()
@@ -23826,13 +23819,10 @@ fn role_drops_are_reordered_parent_first_once_their_members_are_known() {
         changes: vec![drop("a", &[]), other, drop("z", &["some_user"])],
     };
     let before = format!("{:?}", flat.changes);
-    let mut legacy = flat.clone();
-    crate::order::roles::legacy::legacy_order(&mut legacy);
     flat = crate::order::role_drops(crate::order::propose(flat))
         .unwrap()
         .changes()
         .clone();
-    assert_eq!(flat, legacy);
     assert_eq!(format!("{:?}", flat.changes), before);
 }
 

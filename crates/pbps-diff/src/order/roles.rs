@@ -91,8 +91,4 @@ fn constraints(drops: &ChangeSet) -> Schedule {
 }
 
 #[cfg(test)]
-#[path = "../../tests/support/role_order.rs"]
-pub(crate) mod legacy;
-
-#[cfg(test)]
 mod tests;

@@ -394,30 +394,12 @@ fn a_final_order_that_unmeets_an_obligation_is_refused() {
     assert_eq!(err, "undoes: the final order leaves 1 unmet: a");
 }
 
-// Every existing driver pin, including refusals, exercises the frozen driver.
-use crate::order;
-#[path = "../../tests/support/expansion.rs"]
-mod legacy;
-
 fn expand<E: Expansion>(
     plan: ChangeSet,
     rule: &E,
     factor: usize,
 ) -> Result<super::expand::Expanded, String> {
-    let old = legacy::expand(plan.clone(), rule, factor);
-    let now = current_expand(super::propose(plan), rule, factor);
-    match (&now, &old) {
-        (Ok(a), Ok(b)) => {
-            assert_eq!(a.rewrites, b.rewrites);
-            assert_eq!(a.changes, b.changes);
-            for (a, b) in a.changes.changes.iter().zip(&b.changes.changes) {
-                assert_eq!(a.provenance, b.provenance);
-            }
-        }
-        (Err(a), Err(b)) => assert_eq!(a, b),
-        _ => panic!("driver disagreement: {now:?} / {old:?}"),
-    }
-    now
+    current_expand(super::propose(plan), rule, factor)
 }
 
 struct TailSplitter;

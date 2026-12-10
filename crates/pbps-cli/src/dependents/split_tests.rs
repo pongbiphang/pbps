@@ -1,189 +1,8 @@
 #![cfg(test)]
-//! Frozen 160d16f5 table split, before its S7 conversion (DEC-1959.2).
-#[cfg(test)]
+//! The split of a new table's expression parts (DEC-1959.2).
 use crate::certified_fixture::FixtureEmission as _;
 
 use super::*;
-use pbps_model::ColumnChange;
-use pbps_model::ConstraintChange;
-use pbps_model::IndexChange;
-use pbps_model::TableChange;
-
-#[allow(clippy::wildcard_enum_match_arm)]
-pub(super) fn split_new_tables(
-    cs: &mut ChangeSet,
-    ids: &[&IdsFile],
-    deps: &ModuleDeps,
-    dialect: &dyn crate::certified_fixture::FixtureEmission,
-) -> Result<usize, String> {
-    let empty = IdsFile::default();
-    let generated = generated_parts(cs, ids.first().copied().unwrap_or(&empty), deps, dialect)?;
-    let Some(last) = last_function_create(cs) else {
-        return Ok(0);
-    };
-    let taken = defaults_taken_by_rows(cs);
-    let functions = function_creates(cs);
-    let calls = |text: &str| calls_one_of(text, &functions);
-    let mut added = generated;
-    for i in (0..last).rev() {
-        let Change::Table(TableChange::CreateTable { name, table, .. }) = &mut cs.changes[i].change
-        else {
-            continue;
-        };
-        let name = name.clone();
-        let mut parts: Vec<Change> = Vec::new();
-        let calling: Vec<pbps_model::ObjectLocalName> = table
-            .checks
-            .iter()
-            .filter(|(_, check)| calls(&check.expression))
-            .map(|(n, _)| n.clone())
-            .collect();
-        for check in calling {
-            if let Some(constraint) = table.checks.remove(&check) {
-                parts.push(Change::Constraint(ConstraintChange::AddCheck {
-                    table: name.clone(),
-                    name: check,
-                    constraint,
-                }));
-            }
-        }
-        let filtered: Vec<pbps_model::ObjectLocalName> = table
-            .indexes
-            .iter()
-            .filter(|(_, index)| index.holds_expression() && calls(&index_text(index)))
-            .map(|(n, _)| n.clone())
-            .collect();
-        for index in filtered {
-            if let Some(spec) = table.indexes.remove(&index) {
-                // Never the clustered index, which cannot be filtered; asked
-                // of the table anyway, so the split cannot say otherwise.
-                let clustered = table.index_is_clustered(index.raw());
-                parts.push(Change::Index(IndexChange::AddIndex {
-                    table: name.clone(),
-                    name: index,
-                    index: Box::new(spec),
-                    clustered,
-                    rehearsal: None,
-                }));
-            }
-        }
-        for (column, spec) in table.columns.iter_mut() {
-            let column_ref = ColumnRef::new(name.clone(), column.clone());
-            if taken.contains(&column_ref) {
-                continue;
-            }
-            let Some(uid) = ids.iter().find_map(|ids| ids.column_uid(&column_ref)) else {
-                continue;
-            };
-            match &mut spec.value_source {
-                ValueSource::Default(default) if calls(default) => {
-                    let to = std::mem::take(default);
-                    spec.value_source = ValueSource::None;
-                    parts.push(Change::Column(ColumnChange::AlterColumnDefault {
-                        uid: uid.clone(),
-                        column: column_ref,
-                        from: None,
-                        to: Some(to),
-                    }));
-                }
-                ValueSource::None
-                | ValueSource::Default(_)
-                | ValueSource::Identity(_)
-                | ValueSource::Sequence(_)
-                | ValueSource::Generated(_) => {}
-            }
-        }
-        if parts.is_empty() {
-            continue;
-        }
-        // The table's own change no longer carries what moved out of it, so
-        // its risks are recomputed with the rest.
-        let table_change = cs.changes[i].change.clone();
-        let provenance = cs.changes[i].provenance.clone();
-        cs.changes[i] = planned(table_change, dialect);
-        cs.changes[i].provenance = provenance;
-        added += parts.len();
-        for (k, part) in parts.into_iter().enumerate() {
-            cs.changes.insert(i + 1 + k, planned(part, dialect));
-        }
-    }
-    Ok(added)
-}
-
-pub(super) fn same_plan(
-    actual: &ChangeSet,
-    expected: &ChangeSet,
-    dialect: &dyn crate::certified_fixture::FixtureEmission,
-) {
-    assert_eq!(actual, expected);
-    assert_eq!(
-        serde_json::to_vec(actual).unwrap(),
-        serde_json::to_vec(expected).unwrap()
-    );
-    let sql = |plan: &ChangeSet| {
-        plan.changes
-            .iter()
-            .map(|p| {
-                dialect
-                    .fixture_emit(&p.change, p.strategy)
-                    .map(|statements| statements.into_iter().map(|s| s.sql).collect::<Vec<_>>())
-                    .map_err(|e| e.to_string())
-            })
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(sql(actual), sql(expected));
-    let saved = |changes: &ChangeSet| {
-        pbps_model::SavedPlan::new(
-            pbps_model::PlanOrigin::Database,
-            "postgres",
-            "2026-10-22T00:00:00Z",
-            pbps_model::PlanBaseline {
-                description: "S7 split oracle".into(),
-                checksum: "baseline".into(),
-                database_collation: None,
-                time_zone: None,
-            },
-            changes.clone(),
-            Default::default(),
-        )
-    };
-    assert_eq!(
-        saved(actual).wire_fingerprint(),
-        saved(expected).wire_fingerprint()
-    );
-    // Only this rule's new diagnostic origins may differ. In particular the
-    // generated-new-table marker must survive unchanged for its own schedule.
-    for (now, old) in actual.changes.iter().zip(&expected.changes) {
-        if now
-            .provenance
-            .as_ref()
-            .is_some_and(|p| p.rule == "new-table-expressions")
-        {
-            assert!(!pbps_diff::order::generated::is_part(old));
-            assert_eq!(
-                now.provenance.as_ref().unwrap().role,
-                pbps_model::AddedRole::SplitPart
-            );
-        } else {
-            assert_eq!(now.provenance, old.provenance);
-        }
-    }
-}
-
-pub(super) fn same_expansion(
-    actual: &Result<expand::Expanded, String>,
-    expected: &Result<expansion_oracle::Expanded, String>,
-    dialect: &dyn crate::certified_fixture::FixtureEmission,
-) {
-    match (actual, expected) {
-        (Ok(now), Ok(old)) => {
-            assert_eq!(now.rewrites, old.rewrites);
-            same_plan(&now.changes, &old.changes, dialect);
-        }
-        (Err(now), Err(old)) => assert_eq!(now, old),
-        _ => panic!("the frozen driver and the current driver disagree: {actual:?} / {expected:?}"),
-    }
-}
 
 fn schema() -> Schema {
     use pbps_model::*;
@@ -268,7 +87,7 @@ fn schema() -> Schema {
 }
 
 #[test]
-fn split_parts_match_the_frozen_plan_sql_and_checksum_for_32_uid_seeds() {
+fn split_parts_are_counted_marked_and_split_only_once_for_32_uid_seeds() {
     use pbps_model::*;
     for salt in 0..32 {
         for version in [None, Some(160_000), Some(170_000), Some(180_000)] {
@@ -331,18 +150,13 @@ fn split_parts_match_the_frozen_plan_sql_and_checksum_for_32_uid_seeds() {
                     3 => cs.changes.reverse(),
                     _ => unreachable!(),
                 }
-                let mut expected = cs.clone();
-                let count =
-                    split_new_tables(&mut expected, &[&ids], &ModuleDeps::new(), &dialect).unwrap();
-                let actual = super::test_adapters::split_new_tables(
+                let count = super::test_adapters::split_new_tables(
                     &mut cs,
                     &[&ids],
                     &ModuleDeps::new(),
                     &dialect,
                 )
                 .unwrap();
-                assert_eq!(actual, count);
-                same_plan(&cs, &expected, &dialect);
                 let once = cs.clone();
                 assert_eq!(
                     super::test_adapters::split_new_tables(
@@ -353,7 +167,7 @@ fn split_parts_match_the_frozen_plan_sql_and_checksum_for_32_uid_seeds() {
                     ),
                     Ok(0)
                 );
-                same_plan(&cs, &once, &dialect);
+                assert_eq!(cs, once);
                 if variant == 0 {
                     assert_eq!(count, 8);
                     let origins: Vec<_> = cs
@@ -393,7 +207,7 @@ fn split_parts_match_the_frozen_plan_sql_and_checksum_for_32_uid_seeds() {
                 ),
                 Ok(0)
             );
-            same_plan(&no_functions, &given, &dialect);
+            assert_eq!(no_functions, given);
         }
     }
 }
@@ -435,14 +249,9 @@ fn split_parts_keep_raw_local_names_distinct_from_their_shown_lookalikes() {
         &Hints::default(),
     )
     .unwrap();
-    let mut changes = pbps_diff::order::propose(changes.changes().clone());
-    let mut expected = changes.changes().clone();
-    let count = split_new_tables(&mut expected, &[&ids], &ModuleDeps::new(), &dialect).unwrap();
-    assert_eq!(
-        super::split_new_tables(&mut changes, &[&ids], &ModuleDeps::new(), &dialect),
-        Ok(count)
-    );
-    same_plan(&changes, &expected, &dialect);
+    let mut changes = changes.changes().clone();
+    super::test_adapters::split_new_tables(&mut changes, &[&ids], &ModuleDeps::new(), &dialect)
+        .unwrap();
     assert!(
         changes
             .changes
@@ -538,26 +347,4 @@ async fn expanded_table_checks_indexes_and_defaults_execute_on_both_servers() {
             .unwrap();
         result.unwrap();
     }
-}
-
-// Frozen generated expansion used by the pre-conversion split oracle.
-fn generated_parts(
-    cs: &mut ChangeSet,
-    ids: &IdsFile,
-    deps: &ModuleDeps,
-    dialect: &(impl Dialect + ?Sized),
-) -> Result<usize, String> {
-    let mut expanded = Vec::new();
-    let mut added = 0;
-    for p in &cs.changes {
-        match pbps_diff::order::generated::parts(p, ids, &cs.changes, deps, dialect)? {
-            Some(parts) => {
-                added += parts.len() - 1;
-                expanded.extend(parts);
-            }
-            None => expanded.push(p.clone()),
-        }
-    }
-    cs.changes = expanded;
-    Ok(added)
 }

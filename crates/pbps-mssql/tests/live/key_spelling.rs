@@ -364,15 +364,26 @@ async fn an_update_refuses_a_trigger_that_rewrites_an_existing_key_alias() {
 async fn exported_updates_keep_key_capture_variables_in_separate_batches() {
     let mut db = TestDb::create("key_batch218").await;
     db.conn.execute("CREATE TABLE dbo.key_batch218 ([co'de]]x] varchar(20) PRIMARY KEY, label nvarchar(20)); INSERT dbo.key_batch218 VALUES ('first', N'a'), ('second', N'a');").await.unwrap();
-    let mut statements = Vec::new();
-    for key in ["first", "second"] {
-        statements.extend(
-            Mssql
-                .fixture_emit(&update("key_batch218", key), Default::default())
-                .unwrap(),
-        );
-    }
-    let script = script_oracle::render(&statements, &Mssql, &pbps_model::SessionZone::utc());
+    // Each update is rendered by the export renderer itself, and each script
+    // is run batch by batch, as its header says. A capture variable the
+    // renderer left in the wrong batch is undeclared where it is read.
+    let script: String = ["first", "second"]
+        .into_iter()
+        .map(|key| {
+            let ordered = pbps_diff::order::singleton(
+                pbps_model::PlannedChange::new(update("key_batch218", key)),
+                pbps_model::PlanMode::Transactional,
+                &Mssql,
+            );
+            let lowered = pbps_dialect::lower::lower_all(
+                &ordered as &dyn pbps_diff::order::PlanView<Mssql>,
+                &Mssql,
+            )
+            .unwrap();
+            pbps_dialect::render_script(&lowered, &Mssql, &pbps_model::SessionZone::utc()).unwrap()
+                + "GO\n"
+        })
+        .collect();
     let mut results = Vec::new();
     for batch in script
         .split("\nGO\n")
@@ -396,12 +407,4 @@ async fn exported_updates_keep_key_capture_variables_in_separate_batches() {
         rows,
         vec![("first".into(), "b".into()), ("second".into(), "b".into())]
     );
-}
-
-#[cfg(test)]
-mod script_oracle {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../pbps-dialect/tests/support/script_oracle.rs"
-    ));
 }
