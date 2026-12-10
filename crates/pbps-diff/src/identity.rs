@@ -834,10 +834,10 @@ struct Claim<'a, T> {
 
 /// The rename claims that contend for one name, on either side.
 ///
-/// One implementation for tables, columns and roles. The three matching loops
-/// are the same code over three types, and a rule with three homes is three
-/// chances to be fixed once (`docs/PITFALLS.md`, "One rule, spelled in three
-/// places"). DECISIONS 246.
+/// One implementation for every kind's matching loop: [`resolve_renames`] for
+/// types, roles, tables and text search objects, and the column pass. A rule
+/// with several homes is several chances to be fixed once (`docs/PITFALLS.md`,
+/// "One rule, spelled in three places"). DECISIONS 246.
 ///
 /// **Only claims that could match here.** The caller passes intents whose
 /// source is in `disappeared` and whose target is in `appeared`, and that
@@ -976,55 +976,34 @@ pub fn search_renames_bound(changes: &ChangeSet, recorded: &IdsFile) -> Result<(
 
 pub fn intent_is_absorbed(intent: &Intent, ids: &IdsFile, source: RenameSource) -> bool {
     let has_column = |c: &ColumnRef| ids.column_uid(c).is_some();
-    let has_table = |t: &TableName| ids.table_uid(t).is_some();
-    let has_role = |r: &pbps_model::RoleName| ids.role_uid(r).is_some();
     // A live source name stops being evidence of a pending rename once the
     // declarations ask for that name again: what holds it then is the new
     // object, not the one this rename is still waiting to move.
     let vacated = |live: bool| !live || source == RenameSource::Redeclared;
-    let retired = |kind: UidKind, name: &str| {
-        source == RenameSource::Vacated
-            && ids
-                .tombstones
-                .iter()
-                .any(|(uid, tombstone)| uid.kind() == kind && tombstone.was == name)
-    };
+    let retired = |kind: UidKind, name: &str| tombstone_records(ids, source, kind, name);
 
     match intent {
-        Intent::RenameTable { from, to } => has_table(to) && vacated(has_table(from)),
+        Intent::RenameTable { .. } => rename_absorbed::<Tables>(intent, ids, source),
         Intent::RenameColumn { table, from, to } => {
             has_column(&table.column(to)) && vacated(has_column(&table.column(from)))
         }
         // An absent mapping alone proves no prior drop. Historical retirement
         // also cannot excuse a command against a newly declared object.
-        Intent::DropTable { table, .. } => {
-            !has_table(table) && retired(UidKind::Table, &table.raw().to_string())
-        }
+        Intent::DropTable { .. } => drop_absorbed::<Tables>(intent, ids, source),
         Intent::DropColumn { column, .. } => {
             !has_column(column) && retired(UidKind::Column, &column.raw().to_string())
         }
-        Intent::RenameType { from, to } => {
-            ids.type_uid(to).is_some() && vacated(ids.type_uid(from).is_some())
-        }
-        Intent::DropType { name, .. } => {
-            ids.type_uid(name).is_none() && retired(UidKind::Type, &name.raw().to_string())
-        }
-        Intent::RenameRole { from, to } => has_role(to) && vacated(has_role(from)),
-        Intent::DropRole { role, .. } => !has_role(role) && retired(UidKind::Role, role.raw()),
+        Intent::RenameType { .. } => rename_absorbed::<Types>(intent, ids, source),
+        Intent::DropType { .. } => drop_absorbed::<Types>(intent, ids, source),
+        Intent::RenameRole { .. } => rename_absorbed::<Roles>(intent, ids, source),
+        Intent::DropRole { .. } => drop_absorbed::<Roles>(intent, ids, source),
         Intent::DropExtension { name, .. } => {
             ids.extension_uid(name).is_none() && retired(UidKind::Extension, name.raw())
         }
         // A pair across kinds or schemas is no rename (DEC-2728.5), so it was never applied
         // and cannot be absorbed: it stays for the unused-intent sweep.
-        Intent::RenameSearch { from, to } => {
-            from.kind == to.kind
-                && from.name.schema() == to.name.schema()
-                && ids.search_uid(to).is_some()
-                && vacated(ids.search_uid(from).is_some())
-        }
-        Intent::DropSearch { name, .. } => {
-            ids.search_uid(name).is_none() && retired(UidKind::Search, &name.raw().to_string())
-        }
+        Intent::RenameSearch { .. } => rename_absorbed::<Search>(intent, ids, source),
+        Intent::DropSearch { .. } => drop_absorbed::<Search>(intent, ids, source),
         // Recorded already: the retirement stays after the constraint is gone,
         // so a command repeated once the drop has been applied converges.
         Intent::DropExclusion { table, name, .. } => ids
@@ -1039,6 +1018,31 @@ pub fn intent_is_absorbed(intent: &Intent, ids: &IdsFile, source: RenameSource) 
             .and_then(|uid| ids.moves.get(uid))
             .is_some_and(|m| m.max_rows == *max_rows),
     }
+}
+
+/// A live source name stops being evidence of a pending rename once the declarations ask for
+/// that name again: what holds it then is the new object, not the one this rename is still
+/// waiting to move.
+fn rename_absorbed<K: RenameKind>(intent: &Intent, ids: &IdsFile, source: RenameSource) -> bool {
+    K::rename(intent).is_some_and(|(from, to)| {
+        K::holds(ids, to) && (!K::holds(ids, from) || source == RenameSource::Redeclared)
+    })
+}
+
+/// An absent mapping alone proves no prior drop (DEC-2414.1): a tombstone must record it.
+fn drop_absorbed<K: RenameKind>(intent: &Intent, ids: &IdsFile, source: RenameSource) -> bool {
+    K::retire(intent).is_some_and(|(name, _)| {
+        !K::holds(ids, name) && tombstone_records(ids, source, K::UID, &K::raw(name))
+    })
+}
+
+/// Whether a tombstone of this kind records `name`, and the name has not been redeclared.
+fn tombstone_records(ids: &IdsFile, source: RenameSource, kind: UidKind, name: &str) -> bool {
+    source == RenameSource::Vacated
+        && ids
+            .tombstones
+            .iter()
+            .any(|(uid, tombstone)| uid.kind() == kind && tombstone.was == name)
 }
 
 /// What the declarations say about the name a rename intent claims to have left
@@ -1076,13 +1080,13 @@ impl RenameSource {
     /// asked about two spellings of one intent.
     pub fn of(intent: &Intent, declared: &Schema) -> Self {
         let redeclared = match intent {
-            Intent::RenameTable { from, .. } => declared.tables.contains_key(from),
+            Intent::RenameTable { from, .. } => Tables::declares(declared, from),
             Intent::RenameColumn { table, from, .. } => declared
                 .tables
                 .get(table)
                 .is_some_and(|t| t.columns.contains_key(from)),
-            Intent::RenameType { from, .. } => declared.types.contains_key(from),
-            Intent::RenameRole { from, .. } => declared.roles.contains_key(from),
+            Intent::RenameType { from, .. } => Types::declares(declared, from),
+            Intent::RenameRole { from, .. } => Roles::declares(declared, from),
             Intent::DropTable { table, .. } => declared.tables.contains_key(table),
             Intent::DropColumn { column, .. } => declared
                 .tables
@@ -1091,7 +1095,7 @@ impl RenameSource {
             Intent::DropType { name, .. } => declared.types.contains_key(name),
             Intent::DropRole { role, .. } => declared.roles.contains_key(role),
             Intent::DropExtension { name, .. } => declared.extensions.contains_key(name),
-            Intent::RenameSearch { from, .. } => declared.search.contains_key(from),
+            Intent::RenameSearch { from, .. } => Search::declares(declared, from),
             Intent::DropSearch { name, .. } => declared.search.contains_key(name),
             Intent::DropExclusion { table, name, .. } => declared
                 .tables
@@ -1108,7 +1112,7 @@ impl RenameSource {
 }
 
 /// What differs between the kinds of object a rename carries an identity across.
-/// Everything else, from the claims to the matching, is [`resolve_renames`].
+/// Everything else, from the claims to the matching, is [`resolve_renames`] (DEC-3005.1).
 trait RenameKind {
     type Name: Ord + Clone;
     /// The kind's names in the identity file.
@@ -1125,6 +1129,11 @@ trait RenameKind {
     fn raw(name: &Self::Name) -> String;
     /// Where the pass records the renames it makes.
     fn renamed(r: &mut Resolution) -> &mut Vec<(Uid, Self::Name, Self::Name)>;
+    const UID: UidKind;
+    /// Whether the identity file holds the name.
+    fn holds(ids: &IdsFile, name: &Self::Name) -> bool;
+    /// Whether the declarations hold the name.
+    fn declares(schema: &Schema, name: &Self::Name) -> bool;
     /// Moves the identity to its new name, and whatever else carries the old name.
     fn apply_rename(ids: &mut IdsFile, uid: &Uid, _from: &Self::Name, to: &Self::Name) {
         Self::names(ids).insert(uid.clone(), to.clone());
@@ -1134,7 +1143,6 @@ trait RenameKind {
 /// A kind that also infers: a vanished name with no intent is ambiguous or needs a reason, and
 /// a new one is minted. Text search objects do not (DEC-2728.2); their drops are the caller's.
 trait InferredKind: RenameKind {
-    const UID: UidKind;
     fn dropped(r: &mut Resolution) -> &mut Vec<(Uid, Self::Name)>;
     fn created(r: &mut Resolution) -> &mut Vec<(Uid, Self::Name)>;
     fn ambiguous(disappeared: Vec<Self::Name>, appeared: Vec<Self::Name>) -> Blocker;
@@ -1168,6 +1176,13 @@ trait InferredKind: RenameKind {
 struct Types;
 impl RenameKind for Types {
     type Name = pbps_model::TypeRef;
+    const UID: UidKind = UidKind::Type;
+    fn holds(ids: &IdsFile, name: &Self::Name) -> bool {
+        ids.type_uid(name).is_some()
+    }
+    fn declares(schema: &Schema, name: &Self::Name) -> bool {
+        schema.types.contains_key(name)
+    }
     fn names(ids: &mut IdsFile) -> &mut BTreeMap<Uid, Self::Name> {
         &mut ids.types
     }
@@ -1194,7 +1209,6 @@ impl RenameKind for Types {
     }
 }
 impl InferredKind for Types {
-    const UID: UidKind = UidKind::Type;
     fn dropped(r: &mut Resolution) -> &mut Vec<(Uid, Self::Name)> {
         &mut r.dropped_types
     }
@@ -1215,6 +1229,13 @@ impl InferredKind for Types {
 struct Roles;
 impl RenameKind for Roles {
     type Name = pbps_model::RoleName;
+    const UID: UidKind = UidKind::Role;
+    fn holds(ids: &IdsFile, name: &Self::Name) -> bool {
+        ids.role_uid(name).is_some()
+    }
+    fn declares(schema: &Schema, name: &Self::Name) -> bool {
+        schema.roles.contains_key(name)
+    }
     fn names(ids: &mut IdsFile) -> &mut BTreeMap<Uid, Self::Name> {
         &mut ids.roles
     }
@@ -1241,7 +1262,6 @@ impl RenameKind for Roles {
     }
 }
 impl InferredKind for Roles {
-    const UID: UidKind = UidKind::Role;
     fn dropped(r: &mut Resolution) -> &mut Vec<(Uid, Self::Name)> {
         &mut r.dropped_roles
     }
@@ -1262,6 +1282,13 @@ impl InferredKind for Roles {
 struct Tables;
 impl RenameKind for Tables {
     type Name = TableName;
+    const UID: UidKind = UidKind::Table;
+    fn holds(ids: &IdsFile, name: &Self::Name) -> bool {
+        ids.table_uid(name).is_some()
+    }
+    fn declares(schema: &Schema, name: &Self::Name) -> bool {
+        schema.tables.contains_key(name)
+    }
     fn names(ids: &mut IdsFile) -> &mut BTreeMap<Uid, Self::Name> {
         &mut ids.tables
     }
@@ -1291,7 +1318,6 @@ impl RenameKind for Tables {
     }
 }
 impl InferredKind for Tables {
-    const UID: UidKind = UidKind::Table;
     fn dropped(r: &mut Resolution) -> &mut Vec<(Uid, Self::Name)> {
         &mut r.dropped_tables
     }
@@ -1345,6 +1371,13 @@ impl InferredKind for Tables {
 struct Search;
 impl RenameKind for Search {
     type Name = pbps_model::SearchRef;
+    const UID: UidKind = UidKind::Search;
+    fn holds(ids: &IdsFile, name: &Self::Name) -> bool {
+        ids.search_uid(name).is_some()
+    }
+    fn declares(schema: &Schema, name: &Self::Name) -> bool {
+        schema.search.contains_key(name)
+    }
     fn names(ids: &mut IdsFile) -> &mut BTreeMap<Uid, Self::Name> {
         &mut ids.search
     }
