@@ -8924,103 +8924,155 @@ async fn a_detach_reads_crossed_key_clones_as_its_renames_pair_them() {
     drop_schema(&mut a, &s).await;
 }
 
-/// A detach calls no operator a user of the table's schema could add (#1544).
-/// The batch runs on that schema's path, and an operator matching its
-/// arguments exactly is chosen over a built-in that needs a cast even with
-/// `pg_catalog` searched first: measured, `text || oid` and
-/// `oid = regclass`. Each here writes a row when called, and none is.
+/// A detach calls no operator a user of the table's schema could add (#1544,
+/// #3185). The batch is emitted outside any scope, so the apply runs it on the
+/// empty path the session pins (DEC-1564.1), where nothing a schema user
+/// created is reachable. It is also written to reach no such operator even if
+/// it ran on the schema's path (DEC-3185.1): an operator whose arguments match
+/// exactly is chosen over a built-in that needs a cast, with `pg_catalog`
+/// searched first (measured: `text || oid`, `oid = regclass` and
+/// `int2[] = int2[]`, the key lookup's `conkey`). Each trap here writes a row
+/// or raises when called.
+///
+/// The batch is run twice per server, on the pinned path as the apply runs it
+/// and with the schema on the path, so a bare operator added to it later fails
+/// the second run. The tree holds the keys crossed (a primary key cloned from
+/// a unique constraint and the reverse, which 16 does): only then does the key
+/// lookup compare `conkey` at all. On 16 and 18. Negative: the same bare
+/// comparison, run by hand on the schema's path, does call the trap, so the
+/// second run can fail; and on the pinned path it does not.
 #[tokio::test]
-#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
+#[ignore = "needs both live PostgreSQL versions; see scripts/live-tests-pg.sh"]
 async fn a_detach_calls_no_operator_a_schema_user_could_add() {
-    let s = emit_schema("detach_ops");
-    let mut a = connect().await;
-    fresh(&mut a, &s).await;
-    a.execute(&format!(
-        "CREATE TABLE {s}.called (what text);
-         CREATE FUNCTION {s}.cat(text, oid) RETURNS text LANGUAGE plpgsql AS $$
-             BEGIN INSERT INTO {s}.called VALUES ('||'); RETURN $1 || $2::text; END $$;
-         CREATE OPERATOR {s}.|| (leftarg = text, rightarg = oid, function = {s}.cat);
-         CREATE FUNCTION {s}.eq(oid, regclass) RETURNS boolean LANGUAGE plpgsql AS $$
-             BEGIN INSERT INTO {s}.called VALUES ('='); RETURN $1 = $2::oid; END $$;
-         CREATE OPERATOR {s}.= (leftarg = oid, rightarg = regclass, function = {s}.eq);
-         CREATE TABLE {s}.ev (id integer NOT NULL, ts date NOT NULL, v text,
-             CONSTRAINT ev_pk PRIMARY KEY (id, ts), CONSTRAINT ev_vt UNIQUE (v, ts))
-             PARTITION BY RANGE (ts);
-         CREATE INDEX ev_v ON {s}.ev (v);
-         CREATE TABLE {s}.ev_1 PARTITION OF {s}.ev
-             FOR VALUES FROM ('2025-01-01') TO ('2026-01-01');"
-    ))
-    .await
-    .expect("the tree and the operators");
-    // The trap springs where nothing guards against it.
-    a.execute(&format!(
-        "DO $$ BEGIN PERFORM 'x' || '{s}.ev'::regclass::oid; END $$"
-    ))
-    .await
-    .expect("the bare concatenation");
-    a.execute(&format!("SET search_path = {s}"))
-        .await
-        .expect("the path");
-    a.execute(&format!(
-        "DO $$ BEGIN PERFORM 'x' || '{s}.ev'::regclass::oid; END $$"
-    ))
-    .await
-    .expect("the bare concatenation on the schema's path");
-    a.execute("RESET search_path").await.expect("reset");
-    assert_eq!(
-        number(&mut a, &format!("SELECT count(*)::int FROM {s}.called")).await,
-        1,
-        "the operator is chosen on its schema's path"
-    );
-    a.execute(&format!("TRUNCATE {s}.called"))
-        .await
-        .expect("clear");
-
-    let named = |kind, parent: &str, name: &str| pbps_model::DetachedName {
-        kind,
-        parent: parent.into(),
-        name: Some(name.into()),
-    };
     use pbps_model::DetachedKind as K;
-    let detach = Postgres::new()
-        .fixture_emit(
-            &pbps_model::Change::Partition(pbps_model::PartitionChange::DetachPartition {
-                uid: "t_aaaaaa".parse().unwrap(),
-                table: TableName::new(&s, "ev_1"),
-                parent: TableName::new(&s, "ev"),
-                names: vec![
-                    named(K::PrimaryKey, "ev_pk", "arch_pk"),
-                    named(K::Unique, "ev_vt", "arch_vt"),
-                    named(K::Index, "ev_v", "arch_v"),
-                ],
-                shape: Box::default(),
-            }),
-            Default::default(),
-        )
-        .expect("emit");
-    for stmt in &detach {
-        a.execute(&stmt.sql)
+    let old = std::env::var("PBPS_TEST_PG_OLD_DB").expect("the PostgreSQL 16 fixture");
+    for connection in [conn_str(), old] {
+        let s = emit_schema("detach_ops");
+        let mut a = Conn::connect(Driver::Postgres, &connection).await.unwrap();
+        fresh(&mut a, &s).await;
+        a.execute(&format!(
+            "CREATE TABLE {s}.called (what text);
+             CREATE FUNCTION {s}.cat(text, oid) RETURNS text LANGUAGE plpgsql AS $$
+                 BEGIN INSERT INTO {s}.called VALUES ('||'); RETURN $1 || $2::text; END $$;
+             CREATE OPERATOR {s}.|| (leftarg = text, rightarg = oid, function = {s}.cat);
+             CREATE FUNCTION {s}.eq(oid, regclass) RETURNS boolean LANGUAGE plpgsql AS $$
+                 BEGIN INSERT INTO {s}.called VALUES ('='); RETURN $1 = $2::oid; END $$;
+             CREATE OPERATOR {s}.= (leftarg = oid, rightarg = regclass, function = {s}.eq);
+             CREATE FUNCTION {s}.keys_eq(int2[], int2[]) RETURNS boolean LANGUAGE plpgsql AS $$
+                 BEGIN RAISE EXCEPTION 'pbps-trap' USING ERRCODE = 'PB001'; END $$;
+             CREATE OPERATOR {s}.= (leftarg = int2[], rightarg = int2[], function = {s}.keys_eq);"
+        ))
+        .await
+        .expect("the operators");
+        // One tree per run: a detach is not repeatable.
+        for tree in ["ev", "ew"] {
+            a.execute(&format!(
+                "CREATE TABLE {s}.{tree} (k integer NOT NULL, v text) PARTITION BY RANGE (k);
+                 ALTER TABLE {s}.{tree} ADD CONSTRAINT {tree}_uq UNIQUE (k);
+                 ALTER TABLE {s}.{tree} ADD CONSTRAINT {tree}_pk PRIMARY KEY (k);
+                 CREATE INDEX {tree}_v ON {s}.{tree} (v);
+                 CREATE TABLE {s}.{tree}_1 (k integer NOT NULL, v text);
+                 ALTER TABLE {s}.{tree}_1 ADD CONSTRAINT {tree}_own_pk PRIMARY KEY (k);
+                 ALTER TABLE {s}.{tree}_1 ADD CONSTRAINT {tree}_own_uq UNIQUE (k);
+                 ALTER TABLE {s}.{tree} ATTACH PARTITION {s}.{tree}_1 FOR VALUES FROM (0) TO (10);"
+            ))
             .await
-            .unwrap_or_else(|e| panic!("the engine rejected:\n{}\n{e}", stmt.sql));
+            .expect("the tree");
+        }
+
+        // The traps spring where nothing guards against them, and not on the
+        // path the session pins.
+        let called = format!("SELECT count(*)::int FROM {s}.called");
+        // Of this schema's table alone: other tests leave a constraint of the
+        // same name in theirs.
+        let bare = format!(
+            "SELECT count(*)::int FROM pg_catalog.pg_constraint k \
+             WHERE k.conrelid = '{s}.ev'::pg_catalog.regclass::pg_catalog.oid \
+             AND k.conname = 'ev_pk' AND k.conkey = k.conkey"
+        );
+        let concat = format!("DO $$ BEGIN PERFORM 'x' || '{s}.ev'::regclass::oid; END $$");
+        a.execute("SET search_path = ''").await.expect("the path");
+        assert_eq!(number(&mut a, &bare).await, 1, "the pinned path");
+        a.execute(&concat).await.expect("the pinned path");
+        assert_eq!(number(&mut a, &called).await, 0, "the pinned path");
+        a.execute(&format!("SET search_path = {s}"))
+            .await
+            .expect("the path");
+        let sprung = a.query(&bare).await.map(|_| ()).expect_err("the trap");
+        assert_eq!(sqlstate(&sprung), "PB001", "{sprung:?}");
+        a.execute(&concat).await.expect("the bare concatenation");
+        assert_eq!(
+            number(&mut a, &called).await,
+            1,
+            "the operator is chosen on its schema's path"
+        );
+        a.execute(&format!("TRUNCATE {s}.called"))
+            .await
+            .expect("clear");
+
+        for (tree, path, run) in [
+            ("ev", "''".to_owned(), "the session's pinned path"),
+            ("ew", s.clone(), "the table's schema's path"),
+        ] {
+            let named = |kind, parent: &str, name: &str| pbps_model::DetachedName {
+                kind,
+                parent: parent.into(),
+                name: Some(name.into()),
+            };
+            let detach = Postgres::new()
+                .fixture_emit(
+                    &pbps_model::Change::Partition(pbps_model::PartitionChange::DetachPartition {
+                        uid: "t_aaaaaa".parse().unwrap(),
+                        table: TableName::new(&s, format!("{tree}_1")),
+                        parent: TableName::new(&s, tree),
+                        names: vec![
+                            named(K::PrimaryKey, "", &format!("{tree}_arch_pk")),
+                            named(K::Unique, &format!("{tree}_uq"), &format!("{tree}_arch_uq")),
+                            named(K::Index, &format!("{tree}_v"), &format!("{tree}_arch_v")),
+                        ],
+                        shape: Box::default(),
+                    }),
+                    Default::default(),
+                )
+                .expect("emit");
+            // The setting under test: the batch is emitted on no path of its own.
+            assert!(
+                !detach.is_empty()
+                    && detach
+                        .iter()
+                        .all(|st| st.execution.is_none() && !st.sql.contains("search_path")),
+                "{tree}: the detach sets a search path: {detach:?}"
+            );
+            a.execute(&format!("SET search_path = {path}"))
+                .await
+                .expect("the path");
+            for stmt in &detach {
+                a.execute(&stmt.sql)
+                    .await
+                    .unwrap_or_else(|e| panic!("{run}: the engine rejected:\n{}\n{e:?}", stmt.sql));
+            }
+            a.execute("SET search_path = ''").await.expect("the path");
+            assert_eq!(
+                number(&mut a, &called).await,
+                0,
+                "{run}: the detach called an operator of the schema's"
+            );
+            assert_eq!(
+                number(
+                    &mut a,
+                    &format!(
+                        "SELECT count(*)::int FROM pg_catalog.pg_class \
+                         WHERE relnamespace = '{s}'::pg_catalog.regnamespace \
+                         AND relname IN ('{tree}_arch_pk', '{tree}_arch_uq', '{tree}_arch_v')"
+                    )
+                )
+                .await,
+                3,
+                "{run}"
+            );
+        }
+        drop_schema(&mut a, &s).await;
     }
-    assert_eq!(
-        number(&mut a, &format!("SELECT count(*)::int FROM {s}.called")).await,
-        0,
-        "the detach called an operator of the schema's"
-    );
-    assert_eq!(
-        number(
-            &mut a,
-            &format!(
-                "SELECT count(*)::int FROM pg_catalog.pg_class \
-                 WHERE relnamespace = '{s}'::regnamespace \
-                 AND relname IN ('arch_pk', 'arch_vt', 'arch_v')"
-            )
-        )
-        .await,
-        3
-    );
-    drop_schema(&mut a, &s).await;
 }
 
 /// A detach takes the temporary names the catalog says are free and gives

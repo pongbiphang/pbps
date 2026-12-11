@@ -2588,6 +2588,11 @@ the shape check, without the type normalization, or without the renames, and `a_
 *Amended by [DEC-3142.1](#dec-3142-1): a key's clone is found by the declared
 kind, which need not be the clone of the parent constraint of that name.*
 
+*Amended by [DEC-3185.1](#dec-3185-1): the block is emitted unscoped, so it runs
+on the empty path the session pins, not on the table's schema's; the rule that
+it reaches no operator a schema's user could add stands, as a guard that does
+not depend on the pin.*
+
 <a id="dec-1565-1"></a>
 
 **DEC-1565.1. A detach chooses its temporary names from the live catalog, and
@@ -11418,3 +11423,42 @@ Pinned by `a_column_drop_is_refused_by_name_under_the_tables_own_index_or_check`
 `a_column_read_as_a_qualified_single_quoted_name_is_refused_by_name_and_a_string_is_not` and
 `the_prefix_of_a_blob_literal_is_no_use_of_the_column_it_spells`, and on 16 and 18 by
 `support/column_holders3272.rs`.
+
+<a id="dec-3185-1"></a>
+
+**DEC-3185.1. A detach batch runs on the empty path, and keeps to no operator a schema user could add anyway, pinned by running it on the schema's path (#3185; amends DEC-1544.1).**
+
+DEC-1544.1 and the comment in `emit.rs` said the batch runs on the table's
+schema's path. It does not: `emit/partition.rs` emits it with `unscoped`, so
+it runs on the empty path every session pins (DEC-1564.1), where only
+`pg_catalog` is searched and no operator a schema user created is reachable.
+Nothing user-visible changes; the batch was always safe.
+
+The rule stands. A batch that called a bare operator would be safe only while
+the pin holds, and a rendered script or a future scope could change that, so
+every operator in it stays an exact built-in signature or is qualified
+(`OPERATOR(pg_catalog.=)` for `conkey`, which no built-in matches exactly).
+DEC-1544.1's "the block runs on the table's schema's path" is read as "the
+block is written as if it did".
+
+`a_detach_calls_no_operator_a_schema_user_could_add` could not fail: it
+created its operators but ran the batch on the session's path, so none was ever
+on it. Measured on 18, replacing the lookup's `OPERATOR(pg_catalog.=)` with a
+bare `=` left it green. It now:
+
+- asserts the emitted batch is unscoped (no `execution`, no `search_path`);
+- runs it on the pinned path, as the apply runs it, and again with the
+  table's schema on the path, with a raising exact `=(int2[], int2[])` and the
+  recording `text || oid` and `oid = regclass` operators in that schema;
+- keeps a control: the same bare comparison, run by hand, raises on the
+  schema's path and does not on the pinned one, so the second run can fail.
+
+Its tree holds the keys crossed (a unique constraint and a primary key over the
+same columns on both sides, attached so that each clone has the other kind's
+parent), and runs on 16 and 18. Measured: on a plain tree a bare `=` in the
+lookup stayed green, since the `conkey` comparison is only reached for a clone
+whose parent is of the other kind. With the crossed tree, replacing the lookup's `OPERATOR(pg_catalog.=)` by a bare `=`
+fails the schema-path run with the trap's error; the pinned-path run passes
+either way, since that path reaches nothing.
+
+Formats: none.
