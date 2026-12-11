@@ -32839,119 +32839,233 @@ fn a_partitions_default_taken_back_resolves_under_its_parents_schema() {
     assert_eq!(scalar(&conn, "SELECT v::int8 FROM app.ev WHERE k = 1"), 1);
 }
 
-/// A partition's own default the engine stores in its parent's text is
-/// refused by name at plan time, before any statement (#1609, DEC-1609.1):
-/// `(1)` under a parent's `1` on a standing partition, and `('x'::text)` under
-/// a parent's `'x'::text` on one the plan creates. Before, the standing one
-/// planned a `SetPartitionDefault` that the apply's closing check refused
-/// after it ran, and every plan repeated it. Negative: an own default `2`, and
-/// `'other'`, which the engine only respells as `'other'::text`, plan, apply
-/// and verify clean. On 16 and 18.
+/// A warning gathered before a later planning step fails rides beside the
+/// failure (#1702, DEC-1726.1): a row policy's unchecked predicate binding,
+/// then a partition bound the engine spells otherwise, which refuses the plan
+/// (#1170). In JSON it is one `plan.policy-bindings-unchecked` finding in the
+/// one `plan.failed` envelope, with no warning line on stderr; in human mode
+/// its line is printed once, beside the refusal. On 18 and 16.
 #[test]
-#[ignore = "needs both live PostgreSQL versions; see scripts/live-tests-pg.sh"]
-fn a_partitions_own_default_stored_as_its_parents_is_refused_before_the_plan() {
+#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
+fn a_warning_stays_in_the_envelope_beside_a_spelling_refusal() {
     let old = std::env::var("PBPS_TEST_PG_OLD_DB").expect("PBPS_TEST_PG_OLD_DB");
     for (version, server) in [("18", server()), ("16", old)] {
-        let db = OwnDatabase::new(&server, &format!("parts-1609-{version}"));
+        let db = OwnDatabase::new(&server, &format!("envelope-1702-{version}"));
         let conn = db.connection().to_owned();
         on_server(
             &conn,
-            "CREATE SCHEMA app; CREATE TABLE app.pbps_1609 (i integer PRIMARY KEY); \
+            "CREATE SCHEMA app; \
+             CREATE TABLE app.ev (k integer NOT NULL, v integer DEFAULT 1) \
+                 PARTITION BY RANGE (k); \
+             CREATE TABLE app.ev_a PARTITION OF app.ev FOR VALUES FROM (0) TO (10); \
+             CREATE TABLE app.docs (id integer PRIMARY KEY); \
+             ALTER TABLE app.docs ENABLE ROW LEVEL SECURITY; \
+             CREATE POLICY p ON app.docs USING (true)",
+        );
+        let d = Demo::new(&format!("envelope-1702-{version}"));
+        succeeds(d.run(&["pull", "--db", &conn]));
+        d.commit();
+        succeeds(d.run(&["baseline", "--db", &conn, "--reason", "adopt"]));
+        let path = d.dir.join("schema/app.ev.yml");
+        let pulled = std::fs::read_to_string(&path).unwrap();
+        let bound = "[\"10\"]";
+        assert!(pulled.contains(bound), "{pulled}");
+        std::fs::write(&path, pulled.replace(bound, "[\"010\"]")).unwrap();
+        d.commit();
+        let refused = "partition app.ev_a bound on `k` is written \"010\"";
+        let warned = "policy `p`: predicate bindings are not recorded";
+
+        let o = d.run(&["plan", "--db", &conn, "--format", "json"]);
+        assert_eq!(code(&o), 1, "{version}: {}{}", stdout(&o), stderr(&o));
+        assert!(
+            !stderr(&o).contains("warning:"),
+            "{version}: {}",
+            stderr(&o)
+        );
+        let report = json_output(o);
+        let findings = report["findings"]
+            .as_array()
+            .unwrap_or_else(|| panic!("no findings: {report}"));
+        let failed: Vec<_> = findings
+            .iter()
+            .filter(|f| f["id"] == "plan.failed")
+            .collect();
+        assert_eq!(failed.len(), 1, "{version}: {report}");
+        assert!(
+            failed[0]["message"].as_str().unwrap().contains(refused),
+            "{version}: {report}"
+        );
+        let carried: Vec<_> = findings
+            .iter()
+            .filter(|f| f["id"] == "plan.policy-bindings-unchecked")
+            .collect();
+        assert_eq!(carried.len(), 1, "{version}: {report}");
+        assert_eq!(carried[0]["severity"], "warning", "{version}: {report}");
+        assert!(
+            carried[0]["message"].as_str().unwrap().contains(warned),
+            "{version}: {report}"
+        );
+
+        // Negative: human mode keeps the warning line beside the refusal.
+        let o = d.run(&["plan", "--db", &conn]);
+        assert_eq!(code(&o), 1, "{version}: {}{}", stdout(&o), stderr(&o));
+        let err = stderr(&o);
+        assert!(
+            err.contains(&format!("warning: app.docs {warned}")) && err.contains(refused),
+            "{version}: {err}"
+        );
+        assert_eq!(err.matches("warning: ").count(), 1, "{version}: {err}");
+    }
+}
+
+/// A partition's own default the engine stores in its parent's text is
+/// refused by the apply's closing check, naming both texts and the remedy
+/// (#3441, DEC-3441.1). `plan --db` stores no DDL on the target meanwhile: an
+/// event trigger on `ddl_command_start` sees nothing during it. `(1)` under a
+/// parent's `1` on a standing partition, and `('x'::text)` under a parent's
+/// `'x'::text` on one the plan creates, are each refused with the transaction
+/// rolled back: the ledger, the stored default and the table list are as they
+/// were. Negative: an own default `2`, and `'other'`, which the engine only
+/// respells as `'other'::text`, plan, apply and verify clean, and so does
+/// `false = NULL` under a database that sets `transform_null_equals`. On 16
+/// and 18.
+#[test]
+#[ignore = "needs both live PostgreSQL versions; see scripts/live-tests-pg.sh"]
+fn a_partitions_own_default_stored_as_its_parents_is_refused_at_apply_naming_both_texts() {
+    let old = std::env::var("PBPS_TEST_PG_OLD_DB").expect("PBPS_TEST_PG_OLD_DB");
+    for (version, server) in [("18", server()), ("16", old)] {
+        let db = OwnDatabase::new(&server, &format!("parts-3441-{version}"));
+        let conn = db.connection().to_owned();
+        on_server(
+            &conn,
+            "CREATE SCHEMA app; \
              CREATE TABLE app.ev (k integer NOT NULL, v integer DEFAULT 1, b text DEFAULT 'x', \
-                 f boolean DEFAULT (false IS NULL), \
-                 s bigint DEFAULT ('app.pbps_1609'::regclass)::oid::bigint) PARTITION BY RANGE (k); \
+                 f boolean DEFAULT (false IS NULL)) PARTITION BY RANGE (k); \
              CREATE TABLE app.ev_a PARTITION OF app.ev FOR VALUES FROM (0) TO (10); \
              ALTER TABLE app.ev_a ALTER COLUMN v SET DEFAULT 7",
         );
-        // The apply pins `transform_null_equals` off; a probe that inherited
-        // this would store the own `false = NULL` below as the parent's
-        // `false IS NULL` and refuse it (measured on 18; #1609 review).
+        // The apply pins `transform_null_equals` off, so the own `false = NULL`
+        // below stays its own text where the parent's is `false IS NULL`.
         on_server(
             &conn,
             "DO $$ BEGIN EXECUTE pg_catalog.format( \
                  'ALTER DATABASE %I SET transform_null_equals = on', \
                  pg_catalog.current_database()); END $$",
         );
-        let d = Demo::new(&format!("parts-1609-{version}"));
+        let d = Demo::new(&format!("parts-3441-{version}"));
         succeeds(d.run(&["pull", "--db", &conn]));
         d.commit();
         succeeds(d.run(&["baseline", "--db", &conn, "--reason", "adopt"]));
+        // Outside the managed schema, so the plan does not declare it away.
+        on_server(
+            &conn,
+            "CREATE SCHEMA watch; CREATE TABLE watch.log (tag text); \
+             CREATE FUNCTION watch.on_ddl() RETURNS event_trigger LANGUAGE plpgsql AS \
+                 $$ BEGIN INSERT INTO watch.log VALUES (tg_tag); END $$; \
+             CREATE EVENT TRIGGER pbps_3441_watch ON ddl_command_start \
+                 EXECUTE FUNCTION watch.on_ddl()",
+        );
         let path = d.dir.join("schema/app.ev.yml");
         let pulled = std::fs::read_to_string(&path).unwrap();
         let own = "      v: {default: \"7\"}\n";
         assert!(pulled.contains(own), "{pulled}");
+        let events = || scalar(&conn, "SELECT count(*) FROM watch.log");
+        // A refused apply audits itself with a `failed` entry and records no state.
+        let entries = |kind: &str| {
+            scalar(
+                &conn,
+                &format!("SELECT count(*) FROM public.__pbps_state WHERE kind {kind}"),
+            )
+        };
+        let recorded = || entries("<> 'failed'");
+        let remedy = "Declare the default on the parent only, or give the partition a value the \
+                      engine stores differently.";
 
-        // `s` names the parent's table unqualified: under the emitter's path,
-        // `pg_temp` last, it is the parent's, not the probe's own
-        // `pg_temp.pbps_1609` (#1659).
-        let as_parents = pulled.replace(
-            own,
-            "      v: {default: \"(1)\"}\n      s: {default: \"('pbps_1609'::regclass)::oid::bigint\"}\n",
-        ) + "  ev_b:\n    from: [\"10\"]\n    to: [\"20\"]\n    columns:\n      \
-               b: {default: \"('x'::text)\"}\n";
-        std::fs::write(&path, &as_parents).unwrap();
-        succeeds(d.run(&["plan"]));
+        // A standing partition: planned with no DDL, refused when applied.
+        std::fs::write(&path, pulled.replace(own, "      v: {default: \"(1)\"}\n")).unwrap();
         d.commit();
-        let plan = d.dir.join("refused.json");
+        let (logged, before) = (events(), recorded());
+        let plan = d.dir.join("as-parents.json");
         let o = d.run(&["plan", "--db", &conn, "--out", plan.to_str().unwrap()]);
+        let o = succeeds(o);
+        assert!(plan.exists(), "{version}: {}{}", stdout(&o), stderr(&o));
+        assert!(
+            !stderr(&o).contains("not checked before the plan"),
+            "{version}: {}",
+            stderr(&o)
+        );
+        assert_eq!(
+            events(),
+            logged,
+            "{version}: the plan stored DDL on the target"
+        );
+        let o = approved_apply(&d, &conn, &plan, &[]);
         assert_eq!(code(&o), 1, "{version}: {}{}", stdout(&o), stderr(&o));
         let err = stderr(&o);
-        assert!(
-            err.contains(
-                "partition app.ev_a column `v`: its own default \"(1)\" is stored as \"1\""
-            ) && err.contains(
-                "partition app.ev_a column `s`: its own default \"('pbps_1609'::regclass)::oid::bigint\" is \
-                 stored as"
-            ) && err.contains(
-                "partition app.ev_b column `b`: its own default \"('x'::text)\" is stored as"
-            ) && err.contains("drop the partition's own default, it is the parent's"),
-            "{version}: {err}"
-        );
-        assert!(
-            !plan.exists(),
-            "{version}: a refused plan wrote {}",
-            plan.display()
-        );
-        // The probe's temporary table went with its transaction.
+        for part in [
+            "partition app.ev_a column `v`: its own default \"(1)\" is stored by the engine as \"1\"",
+            remedy,
+            "Nothing has been applied \u{2014} the transaction was rolled back.",
+        ] {
+            assert!(err.contains(part), "{version}: {part}: {err}");
+        }
+        // Nothing moved, and applying again is refused the same way.
+        assert!(!err.contains("apply again"), "{version}: {err}");
         assert_eq!(
-            scalar(
-                &conn,
-                "SELECT count(*) FROM pg_catalog.pg_class \
-                 WHERE relname = 'pbps_1609' AND relpersistence = 't'"
-            ),
-            0,
-            "{version}"
+            recorded(),
+            before,
+            "{version}: a refused apply recorded a state"
         );
+        assert_eq!(
+            entries("= 'failed'"),
+            1,
+            "{version}: the refusal is audited"
+        );
+        on_server(&conn, "INSERT INTO app.ev_a (k) VALUES (1)");
+        assert_eq!(
+            scalar(&conn, "SELECT v::int8 FROM app.ev_a WHERE k = 1"),
+            7,
+            "{version}: the refused apply left the default changed"
+        );
+        on_server(&conn, "DELETE FROM app.ev_a");
 
-        // A declared text cannot end the probe's transaction: the connected
-        // plan is read-only (SPEC §9.8), and a batch would have committed
-        // the table below (#1609 security review). Unasked, so a warning.
-        let escape = pulled.replace(
-            own,
-            "      v: {default: \"1; COMMIT; CREATE TABLE app.pwned (); COMMIT; BEGIN; \
-             SAVEPOINT pbps_1609; SELECT 1\"}\n",
-        ) + "  ev_b:\n    from: [\"10\"]\n    to: [\"20\"]\n    columns:\n      \
-               b: {default: \"'y'\"}\n";
-        std::fs::write(&path, &escape).unwrap();
+        // A partition the plan creates.
+        let created = pulled.clone()
+            + "  ev_b:\n    from: [\"10\"]\n    to: [\"20\"]\n    columns:\n      \
+               b: {default: \"('x'::text)\"}\n";
+        std::fs::write(&path, &created).unwrap();
+        succeeds(d.run(&["plan"]));
         d.commit();
-        let plan = d.dir.join("escape.json");
-        let o = d.run(&["plan", "--db", &conn, "--out", plan.to_str().unwrap()]);
+        let logged = events();
+        let plan = d.dir.join("new-as-parent.json");
+        succeeds(d.run(&["plan", "--db", &conn, "--out", plan.to_str().unwrap()]));
+        assert_eq!(
+            events(),
+            logged,
+            "{version}: the plan stored DDL on the target"
+        );
+        let o = approved_apply(&d, &conn, &plan, &[]);
+        assert_eq!(code(&o), 1, "{version}: {}{}", stdout(&o), stderr(&o));
+        let err = stderr(&o);
+        for part in [
+            "partition app.ev_b column `b`: its own default \"('x'::text)\" is stored by the \
+             engine as \"'x'::text\"",
+            remedy,
+        ] {
+            assert!(err.contains(part), "{version}: {part}: {err}");
+        }
+        assert_eq!(
+            recorded(),
+            before,
+            "{version}: a refused apply recorded a state"
+        );
         assert_eq!(
             scalar(
                 &conn,
-                "SELECT count(*) FROM pg_catalog.pg_class WHERE relname = 'pwned'"
+                "SELECT count(*) FROM pg_catalog.pg_class WHERE relname = 'ev_b'"
             ),
             0,
-            "{version}: the plan committed a declared text's SQL"
-        );
-        assert!(
-            stderr(&o).contains(
-                "warning: not checked before the plan whether the engine stores it as the \
-                 parent's default: partition app.ev_a column `v`"
-            ),
-            "{version}: {}{}",
-            stdout(&o),
-            stderr(&o)
+            "{version}: the refused apply left the new partition behind"
         );
 
         // Negative: a default of its own, and one the engine only respells.
@@ -32973,460 +33087,6 @@ fn a_partitions_own_default_stored_as_its_parents_is_refused_before_the_plan() {
             2,
             "{version}"
         );
-    }
-}
-
-/// The partition-default probe runs no DDL while the target has an enabled
-/// DDL event trigger: a rollback would not take back what the trigger did
-/// outside its transaction, and a connected plan is read-only (SPEC §9.8;
-/// #1669, DEC-1609.1). The pair is left to the apply's closing check, with a
-/// warning naming the trigger. On 18 and 16. Negative: with the trigger
-/// disabled the pair is asked, and refused as the parent's.
-#[test]
-#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
-fn a_ddl_event_trigger_leaves_the_partition_default_probe_unrun() {
-    let old = std::env::var("PBPS_TEST_PG_OLD_DB").expect("PBPS_TEST_PG_OLD_DB");
-    for (version, server) in [("18", server()), ("16", old)] {
-        let db = OwnDatabase::new(&server, &format!("parts-1669-{version}"));
-        let conn = db.connection().to_owned();
-        on_server(
-            &conn,
-            "CREATE SCHEMA app; \
-             CREATE TABLE app.ev (k integer NOT NULL, v integer DEFAULT 1) \
-                 PARTITION BY RANGE (k); \
-             CREATE TABLE app.ev_a PARTITION OF app.ev FOR VALUES FROM (0) TO (10); \
-             ALTER TABLE app.ev_a ALTER COLUMN v SET DEFAULT 7",
-        );
-        let d = Demo::new(&format!("parts-1669-{version}"));
-        succeeds(d.run(&["pull", "--db", &conn]));
-        d.commit();
-        succeeds(d.run(&["baseline", "--db", &conn, "--reason", "adopt"]));
-        // Outside the managed schema, so the plan does not declare it away.
-        on_server(
-            &conn,
-            "CREATE SCHEMA watch; CREATE SEQUENCE watch.fired; \
-             CREATE FUNCTION watch.on_ddl() RETURNS event_trigger LANGUAGE plpgsql AS \
-                 $$ BEGIN PERFORM pg_catalog.nextval('watch.fired'); END $$; \
-             CREATE EVENT TRIGGER pbps_1669_watch ON ddl_command_end \
-                 EXECUTE FUNCTION watch.on_ddl()",
-        );
-        let path = d.dir.join("schema/app.ev.yml");
-        let pulled = std::fs::read_to_string(&path).unwrap();
-        let own = "      v: {default: \"7\"}\n";
-        assert!(pulled.contains(own), "{pulled}");
-        std::fs::write(&path, pulled.replace(own, "      v: {default: \"(1)\"}\n")).unwrap();
-        d.commit();
-
-        let fired = "SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM watch.fired";
-        let before = scalar(&conn, fired);
-        let plan = d.dir.join("unasked.json");
-        let o = d.run(&["plan", "--db", &conn, "--out", plan.to_str().unwrap()]);
-        assert_eq!(
-            scalar(&conn, fired),
-            before,
-            "{version}: the plan fired the event trigger"
-        );
-        let err = stderr(&o);
-        assert!(
-            err.contains(
-                "warning: not checked before the plan whether the engine stores it as the \
-                 parent's default: partition app.ev_a column `v`: the target has the enabled \
-                 DDL event trigger(s) `pbps_1669_watch`"
-            ),
-            "{version}: {}{err}",
-            stdout(&o)
-        );
-
-        // Negative: disabled, the pair is asked and refused as the parent's.
-        on_server(&conn, "ALTER EVENT TRIGGER pbps_1669_watch DISABLE");
-        let plan = d.dir.join("asked.json");
-        let o = d.run(&["plan", "--db", &conn, "--out", plan.to_str().unwrap()]);
-        assert_eq!(code(&o), 1, "{version}: {}{}", stdout(&o), stderr(&o));
-        assert!(
-            stderr(&o).contains(
-                "partition app.ev_a column `v`: its own default \"(1)\" is stored as \"1\""
-            ),
-            "{version}: {}",
-            stderr(&o)
-        );
-        on_server(&conn, "DROP EVENT TRIGGER pbps_1669_watch");
-    }
-}
-
-/// A partition default left unasked keeps its warning when another declared
-/// spelling refuses the plan: in JSON it is a `plan.partition-default-unasked`
-/// finding in the one `plan.failed` envelope, with no warning line on
-/// stderr; in human mode its line stays beside the refusal (#1702). On 18
-/// and 16.
-#[test]
-#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
-fn an_unasked_partition_default_stays_in_the_envelope_beside_a_spelling_refusal() {
-    let old = std::env::var("PBPS_TEST_PG_OLD_DB").expect("PBPS_TEST_PG_OLD_DB");
-    for (version, server) in [("18", server()), ("16", old)] {
-        let db = OwnDatabase::new(&server, &format!("parts-1702-{version}"));
-        let conn = db.connection().to_owned();
-        on_server(
-            &conn,
-            "CREATE SCHEMA app; \
-             CREATE TABLE app.ev (k integer NOT NULL, v integer DEFAULT 1) \
-                 PARTITION BY RANGE (k); \
-             CREATE TABLE app.ev_a PARTITION OF app.ev FOR VALUES FROM (0) TO (10); \
-             ALTER TABLE app.ev_a ALTER COLUMN v SET DEFAULT 7",
-        );
-        let d = Demo::new(&format!("parts-1702-{version}"));
-        succeeds(d.run(&["pull", "--db", &conn]));
-        d.commit();
-        succeeds(d.run(&["baseline", "--db", &conn, "--reason", "adopt"]));
-        // An enabled DDL event trigger leaves the pair unasked (#1669), and a
-        // bound the engine spells otherwise refuses the plan (#1170).
-        on_server(
-            &conn,
-            "CREATE FUNCTION public.pbps_1702_noop() RETURNS event_trigger LANGUAGE plpgsql AS \
-                 $$ BEGIN END $$; \
-             CREATE EVENT TRIGGER pbps_1702_watch ON ddl_command_end \
-                 EXECUTE FUNCTION public.pbps_1702_noop()",
-        );
-        let path = d.dir.join("schema/app.ev.yml");
-        let pulled = std::fs::read_to_string(&path).unwrap();
-        let own = "      v: {default: \"7\"}\n";
-        let bound = "[\"10\"]";
-        assert!(pulled.contains(own) && pulled.contains(bound), "{pulled}");
-        std::fs::write(
-            &path,
-            pulled
-                .replace(own, "      v: {default: \"8\"}\n")
-                .replace(bound, "[\"010\"]"),
-        )
-        .unwrap();
-        d.commit();
-        let refused = "partition app.ev_a bound on `k` is written \"010\"";
-        let warned = "not checked before the plan whether the engine stores it as the parent's \
-                      default: partition app.ev_a column `v`";
-
-        let o = d.run(&["plan", "--db", &conn, "--format", "json"]);
-        assert_eq!(code(&o), 1, "{version}: {}{}", stdout(&o), stderr(&o));
-        assert!(
-            !stderr(&o).contains("warning:"),
-            "{version}: {}",
-            stderr(&o)
-        );
-        let report = json_output(o);
-        let findings = report["findings"]
-            .as_array()
-            .unwrap_or_else(|| panic!("no findings: {report}"));
-        let failed: Vec<_> = findings
-            .iter()
-            .filter(|f| f["id"] == "plan.failed")
-            .collect();
-        assert_eq!(failed.len(), 1, "{version}: {report}");
-        assert!(
-            failed[0]["message"].as_str().unwrap().contains(refused),
-            "{version}: {report}"
-        );
-        let unasked: Vec<_> = findings
-            .iter()
-            .filter(|f| f["id"] == "plan.partition-default-unasked")
-            .collect();
-        assert_eq!(unasked.len(), 1, "{version}: {report}");
-        assert_eq!(unasked[0]["severity"], "warning", "{version}: {report}");
-        let message = unasked[0]["message"].as_str().unwrap();
-        assert!(
-            message.contains(warned) && message.contains("`pbps_1702_watch`"),
-            "{version}: {message}"
-        );
-
-        // Negative: human mode keeps the warning line beside the refusal.
-        let o = d.run(&["plan", "--db", &conn]);
-        assert_eq!(code(&o), 1, "{version}: {}{}", stdout(&o), stderr(&o));
-        let err = stderr(&o);
-        assert!(
-            err.contains(&format!("warning: {warned}")) && err.contains(refused),
-            "{version}: {err}"
-        );
-        assert_eq!(err.matches("warning: ").count(), 1, "{version}: {err}");
-        on_server(&conn, "DROP EVENT TRIGGER pbps_1702_watch");
-    }
-}
-
-/// A partition default left unasked keeps its warning when a later planning
-/// step fails, here the drift check: in JSON it is a
-/// `plan.partition-default-unasked` finding in the one `plan.failed`
-/// envelope, with no warning line on stderr; in human mode its line is printed
-/// once, beside the refusal (#1703). On 18 and 16.
-#[test]
-#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
-fn an_unasked_partition_default_stays_in_the_envelope_when_a_later_step_fails() {
-    let old = std::env::var("PBPS_TEST_PG_OLD_DB").expect("PBPS_TEST_PG_OLD_DB");
-    for (version, server) in [("18", server()), ("16", old)] {
-        let db = OwnDatabase::new(&server, &format!("parts-1703-{version}"));
-        let conn = db.connection().to_owned();
-        on_server(
-            &conn,
-            "CREATE SCHEMA app; \
-             CREATE TABLE app.ev (k integer NOT NULL, v integer DEFAULT 1) \
-                 PARTITION BY RANGE (k); \
-             CREATE TABLE app.ev_a PARTITION OF app.ev FOR VALUES FROM (0) TO (10); \
-             ALTER TABLE app.ev_a ALTER COLUMN v SET DEFAULT 7",
-        );
-        let d = Demo::new(&format!("parts-1703-{version}"));
-        succeeds(d.run(&["pull", "--db", &conn]));
-        d.commit();
-        succeeds(d.run(&["baseline", "--db", &conn, "--reason", "adopt"]));
-        // Drift on a recorded fact refuses the plan after the probe has run,
-        // and an enabled DDL event trigger leaves its pair unasked (#1669).
-        on_server(
-            &conn,
-            "ALTER TABLE app.ev ALTER COLUMN v SET DEFAULT 2; \
-             CREATE FUNCTION public.pbps_1703_noop() RETURNS event_trigger LANGUAGE plpgsql AS \
-                 $$ BEGIN END $$; \
-             CREATE EVENT TRIGGER pbps_1703_watch ON ddl_command_end \
-                 EXECUTE FUNCTION public.pbps_1703_noop()",
-        );
-        let path = d.dir.join("schema/app.ev.yml");
-        let pulled = std::fs::read_to_string(&path).unwrap();
-        let own = "      v: {default: \"7\"}\n";
-        assert!(pulled.contains(own), "{pulled}");
-        std::fs::write(&path, pulled.replace(own, "      v: {default: \"8\"}\n")).unwrap();
-        d.commit();
-        let refused = "has drifted from the state recorded";
-        let warned = "not checked before the plan whether the engine stores it as the parent's \
-                      default: partition app.ev_a column `v`";
-
-        let o = d.run(&["plan", "--db", &conn, "--format", "json"]);
-        assert_eq!(code(&o), 1, "{version}: {}{}", stdout(&o), stderr(&o));
-        // Catalog and unasked warnings both stay in the failure envelope.
-        assert!(
-            !stderr(&o).contains("warning:"),
-            "{version}: {}",
-            stderr(&o)
-        );
-        let report = json_output(o);
-        let findings = report["findings"]
-            .as_array()
-            .unwrap_or_else(|| panic!("no findings: {report}"));
-        let failed: Vec<_> = findings
-            .iter()
-            .filter(|f| f["id"] == "plan.failed")
-            .collect();
-        assert_eq!(failed.len(), 1, "{version}: {report}");
-        assert!(
-            failed[0]["message"].as_str().unwrap().contains(refused),
-            "{version}: {report}"
-        );
-        let unasked: Vec<_> = findings
-            .iter()
-            .filter(|f| f["id"] == "plan.partition-default-unasked")
-            .collect();
-        assert_eq!(unasked.len(), 1, "{version}: {report}");
-        assert_eq!(unasked[0]["severity"], "warning", "{version}: {report}");
-        let message = unasked[0]["message"].as_str().unwrap();
-        assert!(
-            message.contains(warned) && message.contains("`pbps_1703_watch`"),
-            "{version}: {message}"
-        );
-
-        // Negative: human mode prints the warning line once, beside the
-        // refusal, and not again from the error.
-        let o = d.run(&["plan", "--db", &conn]);
-        assert_eq!(code(&o), 1, "{version}: {}{}", stdout(&o), stderr(&o));
-        let err = stderr(&o);
-        assert!(
-            err.contains(&format!("warning: {warned}")) && err.contains(refused),
-            "{version}: {err}"
-        );
-        assert_eq!(
-            err.matches(&format!("warning: {warned}")).count(),
-            1,
-            "{version}: {err}"
-        );
-        on_server(&conn, "DROP EVENT TRIGGER pbps_1703_watch");
-    }
-}
-
-/// Shared warnings retain raw names in JSON and escape them once at both
-/// human writers. A default the engine can ask about emits no warning.
-#[test]
-#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
-fn partition_default_warnings_show_names_once_in_json_and_human_output() {
-    let old = std::env::var("PBPS_TEST_PG_OLD_DB").expect("PBPS_TEST_PG_OLD_DB");
-    for (version, server) in [("18", server()), ("16", old)] {
-        let partition = "ev\nline\\tail";
-        let column = "v\nline\r\u{1b}[31m\u{9b}\\\u{202e}名前";
-        let db = OwnDatabase::new(&server, &format!("parts-2084-{version}"));
-        let conn = db.connection();
-        on_server(
-            conn,
-            &format!(
-                "CREATE SCHEMA app;
-                 CREATE TABLE app.ev (k integer NOT NULL, \"{column}\" integer DEFAULT 1)
-                     PARTITION BY RANGE (k);
-                 CREATE TABLE app.\"{partition}\" PARTITION OF app.ev FOR VALUES FROM (0) TO (10);
-                 ALTER TABLE app.\"{partition}\" ALTER COLUMN \"{column}\" SET DEFAULT 7"
-            ),
-        );
-        let d = Demo::new(&format!("parts-2084-{version}"));
-        succeeds(d.run(&["pull", "--db", conn]));
-        d.commit();
-        succeeds(d.run(&["baseline", "--db", conn, "--reason", "adopt"]));
-        // JSON leaves C1 characters literal; YAML requires them escaped even in quotes.
-        let column_yaml = serde_json::to_string(column)
-            .unwrap()
-            .replace('\u{9b}', "\\u009b");
-        let partition_yaml = serde_json::to_string(partition).unwrap();
-        std::fs::write(
-            d.dir.join("schema/app.ev.yml"),
-            format!(
-                "table: app.ev
-columns:
-  k: {{type: integer, nullable: false}}
-  {column_yaml}: {{type: integer, default: \"1\"}}
-partition_by: [k]
-partitions:
-  {partition_yaml}:
-    from: [\"0\"]
-    to: [\"10\"]
-    columns:
-      {column_yaml}: {{default: \"8\"}}
-"
-            ),
-        )
-        .unwrap();
-        d.commit();
-        let unasked = |report: &serde_json::Value| -> Vec<serde_json::Value> {
-            report["findings"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter(|finding| finding["id"] == "plan.partition-default-unasked")
-                .cloned()
-                .collect()
-        };
-        // Negative: a pair the engine can ask about emits no warning.
-        let report = json_output(succeeds(d.run(&["plan", "--db", conn, "--format", "json"])));
-        assert!(unasked(&report).is_empty(), "{version}: {report}");
-
-        let trigger =
-            "CREATE FUNCTION public.pbps_2084_noop() RETURNS event_trigger LANGUAGE plpgsql AS
-                           $$ BEGIN END $$;
-                       CREATE EVENT TRIGGER pbps_2084_watch ON ddl_command_end
-                           EXECUTE FUNCTION public.pbps_2084_noop()";
-        on_server(conn, trigger);
-        let prefix =
-            "not checked before the plan whether the engine stores it as the parent's default: ";
-        let reason = "the target has the enabled DDL event trigger(s) `pbps_2084_watch`, which this check's temporary table would fire";
-        let raw = format!("{prefix}partition app.{partition} column `{column}`: {reason}");
-        let shown = format!(
-            "{prefix}partition app.ev\\nline\\\\tail column `v\\nline\\r\\u{{1b}}[31m\\u{{9b}}\\\\\\u{{202e}}名前`: {reason}"
-        );
-        let report = json_output(succeeds(d.run(&["plan", "--db", conn, "--format", "json"])));
-        let warnings = unasked(&report);
-        assert_eq!(warnings.len(), 1, "{version}: {report}");
-        assert_eq!(warnings[0]["message"], shown, "{version}: {report}");
-        assert_ne!(warnings[0]["message"], raw, "{version}: {report}");
-        let check_human = |output: Output| {
-            let error = stderr(&succeeds(output));
-            let lines: Vec<_> = error
-                .lines()
-                .filter(|line| line.starts_with("warning: not checked before the plan"))
-                .collect();
-            assert_eq!(lines, [format!("warning: {shown}")], "{version}: {error}");
-        };
-        check_human(d.run(&["plan", "--db", conn]));
-        // Bootstrap uses the direct warning printer rather than the plan envelope.
-        let empty = OwnDatabase::new(&server, &format!("parts-2084-boot-{version}"));
-        on_server(empty.connection(), &format!("CREATE SCHEMA app; {trigger}"));
-        let sql = d.dir.join("bootstrap.sql");
-        check_human(d.run(&[
-            "bootstrap",
-            "--db",
-            empty.connection(),
-            "--sql",
-            sql.to_str().unwrap(),
-        ]));
-    }
-}
-
-/// A partition's own default the probe could not ask about is a typed
-/// warning in a JSON plan's one envelope, with nothing beside it on stderr
-/// (SPEC §9.8; #1660). Human output keeps the warning line. Negative: a pair
-/// that was asked adds no such finding. On 18 and 16.
-#[test]
-#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
-fn an_unasked_partition_default_is_a_warning_in_the_json_plan() {
-    let old = std::env::var("PBPS_TEST_PG_OLD_DB").expect("PBPS_TEST_PG_OLD_DB");
-    for (version, server) in [("18", server()), ("16", old)] {
-        let db = OwnDatabase::new(&server, &format!("parts-1660-{version}"));
-        let conn = db.connection().to_owned();
-        on_server(
-            &conn,
-            "CREATE SCHEMA app; \
-             CREATE TABLE app.ev (k integer NOT NULL, v integer DEFAULT 1) \
-                 PARTITION BY RANGE (k); \
-             CREATE TABLE app.ev_a PARTITION OF app.ev FOR VALUES FROM (0) TO (10); \
-             ALTER TABLE app.ev_a ALTER COLUMN v SET DEFAULT 7",
-        );
-        let d = Demo::new(&format!("parts-1660-{version}"));
-        succeeds(d.run(&["pull", "--db", &conn]));
-        d.commit();
-        succeeds(d.run(&["baseline", "--db", &conn, "--reason", "adopt"]));
-        let path = d.dir.join("schema/app.ev.yml");
-        let pulled = std::fs::read_to_string(&path).unwrap();
-        let own = "      v: {default: \"7\"}\n";
-        assert!(pulled.contains(own), "{pulled}");
-        std::fs::write(&path, pulled.replace(own, "      v: {default: \"8\"}\n")).unwrap();
-        d.commit();
-        let unasked = |report: &serde_json::Value| -> Vec<serde_json::Value> {
-            report["findings"]
-                .as_array()
-                .unwrap_or_else(|| panic!("no findings: {report}"))
-                .iter()
-                .filter(|f| f["id"] == "plan.partition-default-unasked")
-                .cloned()
-                .collect()
-        };
-
-        // Negative first: asked, so no such finding.
-        let report = json_output(succeeds(
-            d.run(&["plan", "--db", &conn, "--format", "json"]),
-        ));
-        assert!(unasked(&report).is_empty(), "{version}: {report}");
-
-        // An enabled DDL event trigger leaves the pair unasked (#1669).
-        on_server(
-            &conn,
-            "CREATE FUNCTION public.pbps_1660_noop() RETURNS event_trigger LANGUAGE plpgsql AS \
-                 $$ BEGIN END $$; \
-             CREATE EVENT TRIGGER pbps_1660_watch ON ddl_command_end \
-                 EXECUTE FUNCTION public.pbps_1660_noop()",
-        );
-        let o = succeeds(d.run(&["plan", "--db", &conn, "--format", "json"]));
-        assert!(
-            !stderr(&o).contains("not checked before the plan"),
-            "{version}: {}",
-            stderr(&o)
-        );
-        let report = json_output(o);
-        let found = unasked(&report);
-        assert_eq!(found.len(), 1, "{version}: {report}");
-        assert_eq!(found[0]["severity"], "warning", "{version}: {report}");
-        let message = found[0]["message"].as_str().unwrap();
-        assert!(
-            message.contains("partition app.ev_a column `v`")
-                && message.contains("`pbps_1660_watch`"),
-            "{version}: {message}"
-        );
-
-        // Human output keeps the line.
-        let o = succeeds(d.run(&["plan", "--db", &conn]));
-        assert!(
-            stderr(&o).contains(
-                "warning: not checked before the plan whether the engine stores it as the \
-                 parent's default: partition app.ev_a column `v`"
-            ),
-            "{version}: {}",
-            stderr(&o)
-        );
-        on_server(&conn, "DROP EVENT TRIGGER pbps_1660_watch");
     }
 }
 
@@ -33718,255 +33378,6 @@ fn an_unlogged_partition_under_an_undeclared_permanent_key_is_refused() {
     succeeds(approved_apply(&d, &conn, &plan, &[]));
     assert_eq!(absent(), 0);
     succeeds(d.run(&["verify", "--db", &conn]));
-}
-
-/// A role other than the deployer or a superuser that can change the
-/// database's catalog leaves every partition default pair unasked, naming the
-/// role: storing a literal of a composite over its domain runs the domain's
-/// check as the deployer, and its function could read and raise what only
-/// the deployer can (#1663). Its function never runs, and nothing it would
-/// have read reaches the output. So does each way it could change the
-/// catalog before the store: types it owns with no check yet, `CREATE` on the
-/// database, `ADMIN` on the deploying role, or inheriting it without `SET`
-/// (#1707). A text naming another session's temporary schema is left unasked
-/// whoever holds it, its check unrun (#1706). Negatives: without it, the pair
-/// is asked and refused as the
-/// parent's, a domain the deployer owns calling only built-ins does not stop
-/// it, and a text the engine refuses is told by its SQLSTATE alone. On 18
-/// and 16.
-#[test]
-#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
-fn an_untrusted_domain_check_leaves_the_partition_default_probe_unrun() {
-    const LOW: &str = "partition app.ev_a column `v`: the role(s) `pbps_1663_low`, neither \
-                       a superuser nor able to become this one, can change this database's \
-                       catalog";
-    let old = std::env::var("PBPS_TEST_PG_OLD_DB").expect("PBPS_TEST_PG_OLD_DB");
-    for (version, server) in [("18", server()), ("16", old)] {
-        let db = OwnDatabase::new(&server, &format!("parts-1663-{version}"));
-        let conn = db.connection().to_owned();
-        on_server(
-            &conn,
-            "CREATE SCHEMA app; \
-             CREATE TABLE app.ev (k integer NOT NULL, v integer DEFAULT 1) \
-                 PARTITION BY RANGE (k); \
-             CREATE TABLE app.ev_a PARTITION OF app.ev FOR VALUES FROM (0) TO (10); \
-             ALTER TABLE app.ev_a ALTER COLUMN v SET DEFAULT 7",
-        );
-        let d = Demo::new(&format!("parts-1663-{version}"));
-        succeeds(d.run(&["pull", "--db", &conn]));
-        d.commit();
-        succeeds(d.run(&["baseline", "--db", &conn, "--reason", "adopt"]));
-        // A role with CREATE in a schema of its own writes a check that
-        // counts its runs and raises what only the deployer can read.
-        on_server(
-            &conn,
-            "DO $$ BEGIN CREATE ROLE pbps_1663_low; \
-                 EXCEPTION WHEN duplicate_object THEN NULL; END $$; \
-             CREATE TABLE public.pbps_1663_secret (s text); \
-             INSERT INTO public.pbps_1663_secret VALUES ('pbps-1663-secret'); \
-             CREATE SCHEMA evil; CREATE SEQUENCE evil.ran; \
-             GRANT CREATE, USAGE ON SCHEMA evil TO pbps_1663_low; \
-             SET ROLE pbps_1663_low; \
-             CREATE FUNCTION evil.peek(integer) RETURNS boolean LANGUAGE plpgsql AS \
-                 $$ BEGIN PERFORM pg_catalog.nextval('evil.ran'); \
-                    RAISE EXCEPTION 'leaked %', \
-                        (SELECT pg_catalog.string_agg(s, ',') FROM public.pbps_1663_secret); \
-                 END $$; \
-             CREATE DOMAIN evil.d AS integer CHECK (evil.peek(VALUE)); \
-             CREATE TYPE evil.c AS (v evil.d); \
-             RESET ROLE",
-        );
-        let path = d.dir.join("schema/app.ev.yml");
-        let pulled = std::fs::read_to_string(&path).unwrap();
-        let own = "      v: {default: \"7\"}\n";
-        assert!(pulled.contains(own), "{pulled}");
-        let declare = |text: &str| {
-            std::fs::write(
-                &path,
-                pulled.replace(own, &format!("      v: {{default: {text:?}}}\n")),
-            )
-            .unwrap();
-            d.commit();
-        };
-        declare("pg_catalog.length((('(5)')::evil.c)::text)");
-
-        let ran = "SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM evil.ran";
-        let plan = d.dir.join("unasked.json");
-        let o = d.run(&["plan", "--db", &conn, "--out", plan.to_str().unwrap()]);
-        assert_eq!(scalar(&conn, ran), 0, "{version}: the plan ran the check");
-        let (out, err) = (stdout(&o), stderr(&o));
-        assert!(
-            !out.contains("pbps-1663-secret") && !err.contains("pbps-1663-secret"),
-            "{version}: {out}{err}"
-        );
-        assert!(
-            err.contains(
-                "warning: not checked before the plan whether the engine stores it as the \
-                 parent's default: partition app.ev_a column `v`: the role(s) \
-                 `pbps_1663_low`, neither a superuser nor able to become this one, can \
-                 change this database's catalog, and storing a default can run a check \
-                 written there as this role"
-            ),
-            "{version}: {out}{err}"
-        );
-
-        // A type another role owns holds no check yet, and no schema lets it
-        // create one: it can still add a `NOT VALID` CHECK to its domain, or a
-        // column of a new domain to its composite or table, between the read
-        // and the store, so the pair stays unasked all the same (#1706). A
-        // membership in the deploying role granted without SET or INHERIT
-        // does not make it the deployer.
-        on_server(
-            &conn,
-            "DROP SCHEMA evil CASCADE; CREATE SCHEMA held; \
-             DO $$ BEGIN EXECUTE pg_catalog.format( \
-                 'GRANT %I TO pbps_1663_low WITH INHERIT FALSE, SET FALSE', \
-                 CURRENT_USER); END $$; \
-             GRANT CREATE, USAGE ON SCHEMA held TO pbps_1663_low; \
-             SET ROLE pbps_1663_low; \
-             CREATE DOMAIN held.nc AS integer; \
-             CREATE TYPE held.c AS (v integer); \
-             CREATE TABLE held.t (a integer); \
-             RESET ROLE; \
-             REVOKE CREATE ON SCHEMA held FROM pbps_1663_low",
-        );
-        declare("(2)");
-        let plan = d.dir.join("held.json");
-        let o = d.run(&["plan", "--db", &conn, "--out", plan.to_str().unwrap()]);
-        let err = stderr(&o);
-        assert!(err.contains(LOW), "{version}: {}{err}", stdout(&o));
-
-        // A role that can create a schema in the database can create the type
-        // a declared text names, in a schema no read could have seen (#1706).
-        on_server(
-            &conn,
-            "DROP SCHEMA held CASCADE; \
-             DO $$ BEGIN EXECUTE pg_catalog.format( \
-                 'GRANT CREATE ON DATABASE %I TO pbps_1663_low', \
-                 pg_catalog.current_database()); END $$",
-        );
-        declare("(3)");
-        let plan = d.dir.join("creator.json");
-        let o = d.run(&["plan", "--db", &conn, "--out", plan.to_str().unwrap()]);
-        let err = stderr(&o);
-        assert!(err.contains(LOW), "{version}: {}{err}", stdout(&o));
-
-        // Negative: without them, and beside a domain the deployer owns that
-        // calls only built-ins, the pair is asked and refused as the parent's.
-        // A role holding ADMIN on the deploying role, though it can act as
-        // neither, can grant it with SET to a role of its own before the store,
-        // which could then change the deployer's own types (#1706).
-        on_server(
-            &conn,
-            "DO $$ BEGIN EXECUTE pg_catalog.format( \
-                 'REVOKE CREATE ON DATABASE %I FROM pbps_1663_low', \
-                 pg_catalog.current_database()); \
-             EXECUTE pg_catalog.format( \
-                 'GRANT %I TO pbps_1663_low WITH ADMIN TRUE', CURRENT_USER); END $$",
-        );
-        declare("(4)");
-        let plan = d.dir.join("admin.json");
-        let o = d.run(&["plan", "--db", &conn, "--out", plan.to_str().unwrap()]);
-        let err = stderr(&o);
-        assert!(err.contains(LOW), "{version}: {}{err}", stdout(&o));
-
-        // A member that inherits the deploying role's privileges but cannot
-        // SET to it is not the deployer: `current_user` tells them apart, so
-        // a check it writes would see what a row policy hides from it (#1706).
-        on_server(
-            &conn,
-            "DO $$ BEGIN EXECUTE pg_catalog.format( \
-                 'GRANT %I TO pbps_1663_low WITH ADMIN FALSE, INHERIT TRUE', \
-                 CURRENT_USER); END $$",
-        );
-        declare("(5)");
-        let plan = d.dir.join("inherit.json");
-        let o = d.run(&["plan", "--db", &conn, "--out", plan.to_str().unwrap()]);
-        let err = stderr(&o);
-        assert!(err.contains(LOW), "{version}: {}{err}", stdout(&o));
-
-        on_server(
-            &conn,
-            "DO $$ BEGIN EXECUTE pg_catalog.format( \
-                 'REVOKE %I FROM pbps_1663_low', CURRENT_USER); END $$; \
-             CREATE DOMAIN public.pbps_1663_ok AS integer CHECK (VALUE > 0)",
-        );
-        declare("(1)");
-        let plan = d.dir.join("asked.json");
-        let o = d.run(&["plan", "--db", &conn, "--out", plan.to_str().unwrap()]);
-        assert_eq!(code(&o), 1, "{version}: {}{}", stdout(&o), stderr(&o));
-        assert!(
-            stderr(&o).contains(
-                "partition app.ev_a column `v`: its own default \"(1)\" is stored as \"1\""
-            ),
-            "{version}: {}",
-            stderr(&o)
-        );
-
-        // Another session's temporary schema is open to any role with TEMP,
-        // PUBLIC's by default, so a check there can appear after the read;
-        // a superuser reaches it by naming it. Held here by the deployer, so
-        // only the text leaves the pair unasked, and the check never runs
-        // (#1706).
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let mut held = rt
-            .block_on(pbps_db::Conn::connect(pbps_db::Driver::Postgres, &conn))
-            .unwrap();
-        on_server(&conn, "CREATE SEQUENCE public.pbps_1663_temp_ran");
-        rt.block_on(held.execute(
-            "CREATE FUNCTION pg_temp.bump(integer) RETURNS boolean LANGUAGE sql AS \
-                 $$ SELECT pg_catalog.nextval('public.pbps_1663_temp_ran') > 0 $$; \
-             CREATE DOMAIN pg_temp.d AS integer CHECK (pg_temp.bump(VALUE)); \
-             CREATE TYPE pg_temp.c AS (v pg_temp.d)",
-        ))
-        .unwrap();
-        let temp = text_of(
-            &conn,
-            "SELECT n.nspname::text FROM pg_catalog.pg_type t \
-               JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace \
-              WHERE t.typname = 'c' AND n.nspname LIKE 'pg\\_temp\\_%'",
-        );
-        declare(&format!("pg_catalog.length((('(6)')::{temp}.c)::text)"));
-        let plan = d.dir.join("temporary.json");
-        let o = d.run(&["plan", "--db", &conn, "--out", plan.to_str().unwrap()]);
-        let temp_ran = "SELECT CASE WHEN is_called THEN last_value ELSE 0 END \
-                        FROM public.pbps_1663_temp_ran";
-        assert_eq!(
-            scalar(&conn, temp_ran),
-            0,
-            "{version}: the plan ran the check"
-        );
-        assert!(
-            stderr(&o).contains(
-                "partition app.ev_a column `v`: its declared text may name a temporary \
-                 schema, whose objects another session can change"
-            ),
-            "{version}: {}{}",
-            stdout(&o),
-            stderr(&o)
-        );
-        drop(held);
-        drop(rt);
-
-        // A text the engine refuses is told by its SQLSTATE, not its words.
-        declare("('pbps-1663-text')::integer");
-        let plan = d.dir.join("refused.json");
-        let o = d.run(&["plan", "--db", &conn, "--out", plan.to_str().unwrap()]);
-        let err = stderr(&o);
-        assert!(
-            err.contains("partition app.ev_a column `v`: the engine refused it (SQLSTATE 22P02)")
-                && !err.contains("invalid input syntax"),
-            "{version}: {}{err}",
-            stdout(&o)
-        );
-        on_server(
-            &conn,
-            "DROP OWNED BY pbps_1663_low; DROP ROLE pbps_1663_low",
-        );
-    }
 }
 
 #[path = "support/abrupt_recovery.rs"]

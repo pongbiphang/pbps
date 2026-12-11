@@ -51,7 +51,6 @@ mod census;
 mod properties;
 pub(crate) use properties::comment_notice;
 
-use pbps_model::ValueSource;
 use std::collections::{BTreeMap, BTreeSet};
 
 use pbps_db::{Conn, DbError, Param, Row};
@@ -3385,7 +3384,6 @@ pub async fn misspelt(
     conn: &mut Conn,
     schema: &Schema,
     at: &crate::rows::CatalogNames,
-    type_routines_need_review: bool,
 ) -> Result<Spellings, crate::rows::RowsError> {
     let any = TableName::new("", "");
     let read = |table: &TableName, source: DbError| crate::rows::RowsError::Read {
@@ -3417,7 +3415,6 @@ pub async fn misspelt(
             return Err(e);
         }
     };
-    ask_about_partition_defaults(conn, schema, &mut out, type_routines_need_review).await;
     // A literal that reads two ways is reported as that, and not also as a
     // misspelling: "write the engine's spelling" names the pinned reading,
     // which is the very guess the refusal exists not to make (#1756).
@@ -3439,269 +3436,6 @@ pub async fn misspelt(
         }
     }
     Ok(out)
-}
-
-/// One partition's own default to ask about: the column, both declared texts,
-/// and the schemas whose paths the emitter writes each under.
-struct OwnDefault<'a> {
-    partition: &'a TableName,
-    parent: &'a TableName,
-    column: &'a pbps_model::ColumnName,
-    own: &'a str,
-    parents: &'a str,
-    ty: String,
-}
-
-/// Which partitions' declared own defaults the engine stores in the same text
-/// as their parents', so a plan that sets one is refused by name before any
-/// statement rather than by the apply's closing check after it (#1609).
-///
-/// DEC-1609.1: the engine's text for a declared expression exists only once it
-/// is stored, so each pair is stored as two column defaults of a temporary
-/// table in a transaction that is always rolled back, and read back with
-/// `pg_get_expr` under the empty path the reader uses. Each text is written
-/// under the path the emitter writes it under: the partition's own under its
-/// schema, its parent's under the parent's (#1607 review). Measured on 16 and
-/// 18, `(1)` and `1` are stored as `1`, and `'other'` as `'other'::text`.
-///
-/// Its own transaction, since the spelling read's is `READ ONLY` and the
-/// engine refuses `CREATE TEMP TABLE` in one. Asked only for a partition that
-/// overrides a column whose parent declares a default, so a plan with none
-/// creates nothing. What cannot be asked — no `TEMP` privilege, an enabled
-/// DDL event trigger (one fires on the `CREATE`, measured, so none is run
-/// under one; #1669), a text that names an object the plan has yet to
-/// create, one that may name a temporary schema (#1706) — is listed in
-/// `defaults_unasked`, never read as an answer.
-async fn ask_about_partition_defaults(
-    conn: &mut Conn,
-    schema: &Schema,
-    out: &mut Spellings,
-    type_routines_need_review: bool,
-) {
-    let mut asked: Vec<OwnDefault<'_>> = Vec::new();
-    for (partition, table) in &schema.tables {
-        let Some(of) = &table.partition_of else {
-            continue;
-        };
-        let Some(parent) = schema.tables.get(&of.parent) else {
-            continue;
-        };
-        for (column, own) in &of.columns {
-            let (Some(own), Some(theirs)) = (own.default.as_deref(), parent.columns.get(column))
-            else {
-                continue;
-            };
-            let Some(parents) = (match &theirs.value_source {
-                ValueSource::Default(value) => Some(value.as_str()),
-                // A serial's implicit default is not declared text to
-                // compare in a temporary table (DEC-2217.1).
-                ValueSource::None
-                | ValueSource::Identity(_)
-                | ValueSource::Sequence(_)
-                | ValueSource::Generated(_) => None,
-            }) else {
-                continue;
-            };
-            // The same text is validation's to refuse (DEC-1578.1).
-            if own == parents {
-                continue;
-            }
-            // Another session's temporary schema is open to any role with
-            // `TEMP`, which `PUBLIC` holds by default, so what is in it can
-            // change after the read below. Only a superuser reaches one,
-            // and only by naming it: a non-superuser is refused `USAGE`
-            // and no path searches one, measured on 16 and 18 (#1706).
-            let declared_ty = theirs.ty.raw().to_string();
-            if [own, parents, declared_ty.as_str()]
-                .into_iter()
-                .any(may_name_a_temporary_schema)
-            {
-                out.defaults_unasked.push(format!(
-                    "partition {partition} column `{column}`: its declared text may name a \
-                     temporary schema, whose objects another session can change",
-                    partition = partition.shown(),
-                    column = column.shown(),
-                ));
-                continue;
-            }
-            match crate::types::normalize(&theirs.ty) {
-                Ok(ty) => asked.push(OwnDefault {
-                    partition,
-                    parent: &of.parent,
-                    column,
-                    own,
-                    parents,
-                    ty: ty.raw().to_string(),
-                }),
-                Err(_) => out.defaults_unasked.push(format!(
-                    "partition {partition} column `{column}`: its type `{}` is not one this \
-                     check can create a column of",
-                    theirs.ty.shown(),
-                    partition = partition.shown(),
-                    column = column.shown(),
-                )),
-            }
-        }
-    }
-    if asked.is_empty() {
-        return;
-    }
-    // The probe's DDL fires the target's DDL event triggers, and a rollback
-    // takes back only what they wrote: a `nextval` they call, a session lock
-    // they take, a message they send stays. A connected plan is read-only
-    // (SPEC §9.8), so with one enabled nothing is stored and each pair stays
-    // to the apply's closing check (#1669). A failed read is no answer either.
-    let listed = |names: Vec<String>| {
-        names
-            .iter()
-            .map(|n| format!("`{n}`"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    // Storing a typed constant can run a domain CHECK even without rows, and
-    // rollback cannot undo a sequence it advances (16 and 18, DEC-2181.2).
-    let mut refused = if type_routines_need_review {
-        Some(
-            "input-path routines require source review of the saved plan before this probe"
-                .to_owned(),
-        )
-    } else {
-        match immutable_partition_inputs(conn, schema).await {
-            Ok(true) => None,
-            Ok(false) => Some(
-                "a referenced input path can run non-immutable code before approval".to_owned(),
-            ),
-            Err(e) => Some(format!(
-                "cannot determine referenced input-path volatility: {}",
-                redacted(e)
-            )),
-        }
-    };
-    if refused.is_none() {
-        refused = match enabled_ddl_event_triggers(conn).await {
-            Ok(names) if names.is_empty() => None,
-            Ok(names) => Some(format!(
-                "the target has the enabled DDL event trigger(s) {}, which this check's \
-             temporary table would fire",
-                listed(names)
-            )),
-            Err(e) => Some(format!("cannot read the target's event triggers: {e}")),
-        };
-    }
-    // A domain's CHECK runs when the parse reads a literal as a composite,
-    // array or range over that domain, and it runs as this role: storing
-    // `'(5)'::app.c` runs it, measured on 16 and 18. A check another role
-    // can rewrite would run that role's code with the deployer's privileges
-    // during a plan that is read-only, and an error it raises can carry what
-    // it read (#1663). Which domains a declared text reaches is the parse's
-    // to find, and nothing holds the catalog still between a read and the
-    // store, so any role but a trusted one that can change it at all leaves
-    // every pair unasked (#1707).
-    if refused.is_none() {
-        refused = match untrusted_catalog_writers(conn).await {
-            Ok(names) if names.is_empty() => None,
-            Ok(names) => Some(format!(
-                "the role(s) {}, neither a superuser nor able to become this one, can \
-                 change this database's catalog, and storing a default can run a check \
-                 written there as this role",
-                names.join(", ")
-            )),
-            Err(e) => Some(format!(
-                "cannot read who can change the target's catalog: {}",
-                redacted(e)
-            )),
-        };
-    }
-    if let Some(why) = refused {
-        out.defaults_unasked.extend(asked.iter().map(|d| {
-            format!(
-                "partition {} column `{}`: {why}",
-                d.partition.shown(),
-                d.column.shown()
-            )
-        }));
-        return;
-    }
-    let result = store_and_read(conn, &asked).await;
-    // Rolled back whatever happened: nothing this asks may outlive it.
-    let _ = conn.execute("ROLLBACK").await;
-    match result {
-        Ok(answers) => {
-            for (d, answer) in asked.iter().zip(answers) {
-                match answer {
-                    Ok((own, parents)) if own == parents => {
-                        out.defaults_as_parents
-                            .push(pbps_db::catalog::DefaultAsParents {
-                                partition: d.partition.clone(),
-                                column: d.column.to_owned(),
-                                declared: d.own.to_owned(),
-                                stored: own,
-                            });
-                    }
-                    Ok(_) => {}
-                    Err(why) => out.defaults_unasked.push(format!(
-                        "partition {} column `{}`: {why}",
-                        d.partition.shown(),
-                        d.column.shown()
-                    )),
-                }
-            }
-        }
-        Err(why) => out.defaults_unasked.extend(asked.iter().map(|d| {
-            format!(
-                "partition {} column `{}`: {why}",
-                d.partition.shown(),
-                d.column.shown()
-            )
-        })),
-    }
-}
-
-// Unlike source-review eligibility, volatility includes built-ins such as
-// sequence operations. Keep this at the probe boundary so connected bootstrap
-// and direct catalog callers cannot bypass it (DEC-2181.2).
-async fn immutable_partition_inputs(conn: &mut Conn, schema: &Schema) -> Result<bool, DbError> {
-    let references: Vec<_> = crate::type_refs::references(&[schema], &Default::default())
-        .into_iter()
-        .collect();
-    let types =
-        crate::type_refs::read(conn, crate::pins::Within::OwnTransaction, &references).await?;
-    crate::input_path::probes_are_immutable(conn, &types).await
-}
-
-/// Whether a declared text could name a temporary schema (`pg_temp_N`,
-/// `pg_toast_temp_N` or the `pg_temp` alias). Read on the text, not the
-/// parse, since the parse is what runs the check. An identifier cannot be
-/// split by a comment or quoting, and folding case covers both spellings; a
-/// `U&` escape can spell the name without its letters, so any is counted.
-/// A text that only mentions one in a literal is left unasked too: that
-/// costs a warning, never a wrong answer.
-fn may_name_a_temporary_schema(text: &str) -> bool {
-    let text = text.to_ascii_lowercase();
-    text.contains("pg_temp") || text.contains("pg_toast_temp") || text.contains("u&")
-}
-
-/// Every event trigger that DDL could fire: any not disabled, since one
-/// enabled for replicas only still fires under a session that runs as one.
-async fn enabled_ddl_event_triggers(conn: &mut Conn) -> Result<Vec<String>, DbError> {
-    let rows = conn
-        .query(
-            "SELECT evtname::text AS name FROM pg_catalog.pg_event_trigger
-              WHERE evtenabled OPERATOR(pg_catalog.<>) 'D'
-                AND evtevent::text IN ('ddl_command_start', 'ddl_command_end', 'sql_drop')
-              ORDER BY 1",
-        )
-        .await?;
-    // `evtname` is NOT NULL; a NULL read still counts as a trigger, never
-    // as none.
-    rows.iter()
-        .map(|row| {
-            Ok(row
-                .try_get::<&str>("name")?
-                .unwrap_or("<unnamed>")
-                .to_owned())
-        })
-        .collect()
 }
 
 /// The role walk of DEC-1663.1, as the common table expressions `me`, `here`,
@@ -3750,194 +3484,6 @@ pub(crate) fn untrusted_role_walk(declared: &str) -> String {
                  SELECT w.origin, 'pg_database_owner'::pg_catalog.regrole::pg_catalog.oid
                    FROM walk w JOIN here ON here.datdba OPERATOR(pg_catalog.=) w.oid)"
     )
-}
-
-/// The roles other than this one or a superuser that can change this
-/// database's catalog, and so what a default's parse reaches, between the
-/// probe's read and its store (#1707). Listing the dangerous kinds of object
-/// failed five ways in review: a check added `NOT VALID` to a domain, a
-/// column of a new domain added to a composite or table, a type created in
-/// a schema or a new schema, a membership granted without `SET`, and one
-/// granted with `ADMIN` alone (#1706). Catalog lookups see DDL other sessions
-/// commit mid-transaction, so the only state that holds until the store is
-/// one no such role can change at all.
-///
-/// A role is trusted when it is a superuser or can `SET ROLE` to this role
-/// or to a superuser. Inheriting this role's privileges is not enough: the
-/// check would run with `current_user` this role, which a row security
-/// policy tells apart from a member that only inherits. From each other
-/// role the read walks `pg_auth_members` along memberships granted with
-/// `SET`, `INHERIT` or `ADMIN` (with `ADMIN` it can grant the role with `SET`
-/// to one of its own), once rather than asking `pg_has_role` of every pair,
-/// which took seconds over a few hundred roles. The catalog is open to it
-/// when anything it reaches is this role or a superuser, owns any object in
-/// this database (whatever its kind: a `pg_shdepend` owner row), or holds
-/// `CREATE` on the database or a schema. Predefined roles act only through
-/// their members, so `pg_database_owner` counts only under another owner.
-async fn untrusted_catalog_writers(conn: &mut Conn) -> Result<Vec<String>, DbError> {
-    let rows = conn
-        .query(&format!(
-            "WITH RECURSIVE {walk}
-             SELECT DISTINCT pg_catalog.format('`%I`', o.rolname) AS name
-               FROM others o
-               JOIN reach r ON r.origin OPERATOR(pg_catalog.=) o.oid
-              WHERE r.oid OPERATOR(pg_catalog.=) (SELECT oid FROM me)
-                 OR EXISTS (SELECT FROM pg_catalog.pg_roles su
-                             WHERE su.oid OPERATOR(pg_catalog.=) r.oid AND su.rolsuper)
-                 OR EXISTS (
-                        SELECT FROM pg_catalog.pg_shdepend d
-                         WHERE d.refclassid OPERATOR(pg_catalog.=)
-                                   'pg_catalog.pg_authid'::pg_catalog.regclass
-                           AND d.refobjid OPERATOR(pg_catalog.=) r.oid
-                           AND d.dbid OPERATOR(pg_catalog.=) (SELECT oid FROM here)
-                           AND d.deptype OPERATOR(pg_catalog.=) 'o')
-                 OR pg_catalog.has_database_privilege(r.oid, (SELECT oid FROM here), 'CREATE')
-                 OR EXISTS (
-                        SELECT FROM pg_catalog.pg_namespace n
-                         WHERE NOT pg_catalog.pg_is_other_temp_schema(n.oid)
-                           AND pg_catalog.has_schema_privilege(r.oid, n.oid, 'CREATE'))
-              ORDER BY 1",
-            // No role is trusted by declaration here: this is the catalog
-            // probe's own question, and `pbps.yml`'s list is the input-path
-            // gate's alone (#2046).
-            walk = untrusted_role_walk("ARRAY[]::pg_catalog.text[]"),
-        ))
-        .await?;
-    // `typname` is NOT NULL; a NULL read still counts as a domain, never as
-    // none.
-    rows.iter()
-        .map(|row| {
-            Ok(row
-                .try_get::<&str>("name")?
-                .unwrap_or("<unnamed>")
-                .to_owned())
-        })
-        .collect()
-}
-
-/// What a failure inside the probe tells the user: the engine's SQLSTATE,
-/// never its text. The text is whatever the code the parse reached chose to
-/// raise, and that code ran with this role's privileges (#1663). A failure
-/// with no server code is the driver's own and is told as it is.
-fn redacted(e: DbError) -> String {
-    match e.server_error_code() {
-        Some(code) => format!("the engine refused it (SQLSTATE {code})"),
-        None => e.to_string(),
-    }
-}
-
-/// Stores one declared text as `column`'s default, under `under`'s path, in a
-/// savepoint of its own.
-///
-/// The path is the emitter's own, `pg_temp` last included: left out, the
-/// engine searches the temporary schema first, and an unqualified name would
-/// reach this probe's table where the apply reaches the schema's (#1659). A
-/// connected plan's dialect carries no write-path extras.
-async fn store_one(conn: &mut Conn, column: &str, under: &str, text: &str) -> Result<(), String> {
-    let path =
-        crate::emit::write_path(&crate::Postgres::new(), under).map_err(|e| e.to_string())?;
-    let fail = redacted;
-    conn.execute("SAVEPOINT pbps_1609").await.map_err(fail)?;
-    let result = async {
-        conn.query(&format!(
-            "SELECT pg_catalog.set_config('search_path', '{}', true)",
-            path.replace('\'', "''")
-        ))
-        .await?;
-        // One statement through the extended protocol, never a batch: the
-        // engine refuses a second command in it, so a declared text cannot
-        // end this transaction and commit SQL of its own during a plan that
-        // is read-only (SPEC §9.8; #1609 security review).
-        conn.query(&format!(
-            "ALTER TABLE pg_temp.pbps_1609 ALTER COLUMN {column} SET DEFAULT {}",
-            crate::emit::verbatim(text)
-        ))
-        .await
-        .map(drop)
-    }
-    .await;
-    match result {
-        Ok(_) => conn
-            .execute("RELEASE SAVEPOINT pbps_1609")
-            .await
-            .map(drop)
-            .map_err(fail),
-        Err(e) => {
-            conn.execute("ROLLBACK TO SAVEPOINT pbps_1609")
-                .await
-                .map_err(fail)?;
-            Err(redacted(e))
-        }
-    }
-}
-
-/// Stores each pair in one temporary table and reads both back, one savepoint
-/// per text so one that cannot be stored leaves the rest asked. The caller
-/// rolls the transaction back.
-async fn store_and_read(
-    conn: &mut Conn,
-    asked: &[OwnDefault<'_>],
-) -> Result<Vec<Result<(String, String), String>>, String> {
-    let fail = redacted;
-    conn.execute("BEGIN").await.map_err(fail)?;
-    // Every parser setting the apply pins, not only the deparse's: a role's
-    // `transform_null_equals = on` would store `FALSE = NULL` as `FALSE IS
-    // NULL` here and not at the apply (#1609 review). A `SET` in a
-    // transaction that rolls back is undone with it.
-    let zone = session_zone(conn).map_err(fail)?;
-    let path = canonical_path(&zone);
-    conn.execute(&crate::session_pins(&zone))
-        .await
-        .map_err(fail)?;
-    conn.query(&path).await.map_err(fail)?;
-    let columns = asked
-        .iter()
-        .enumerate()
-        .map(|(i, d)| format!("p{i} {ty}, o{i} {ty}", ty = d.ty))
-        .collect::<Vec<_>>()
-        .join(", ");
-    // One statement, as each default below is.
-    conn.query(&format!("CREATE TEMP TABLE pbps_1609 ({columns})"))
-        .await
-        .map_err(fail)?;
-    let mut stored = Vec::with_capacity(asked.len());
-    for (i, d) in asked.iter().enumerate() {
-        let both = match store_one(conn, &format!("p{i}"), &d.parent.schema, d.parents).await {
-            Ok(()) => store_one(conn, &format!("o{i}"), &d.partition.schema, d.own).await,
-            Err(e) => Err(format!("its parent's default cannot be stored here: {e}")),
-        };
-        stored.push(both);
-    }
-    conn.query(&path).await.map_err(fail)?;
-    let rows = conn
-        .query(
-            "SELECT a.attname::text AS name, pg_catalog.pg_get_expr(d.adbin, d.adrelid) AS text
-               FROM pg_catalog.pg_attrdef d
-               JOIN pg_catalog.pg_attribute a ON a.attrelid = d.adrelid AND a.attnum = d.adnum
-              WHERE d.adrelid = 'pg_temp.pbps_1609'::pg_catalog.regclass",
-        )
-        .await
-        .map_err(fail)?;
-    let mut texts = BTreeMap::new();
-    for row in &rows {
-        let name: Option<&str> = row.try_get("name").map_err(fail)?;
-        let text: Option<&str> = row.try_get("text").map_err(fail)?;
-        // A NULL is no text, which the lookup below reports as such.
-        if let (Some(name), Some(text)) = (name, text) {
-            texts.insert(name.to_owned(), text.to_owned());
-        }
-    }
-    Ok(stored
-        .into_iter()
-        .enumerate()
-        .map(|(i, set)| {
-            set?;
-            match (texts.get(&format!("o{i}")), texts.get(&format!("p{i}"))) {
-                (Some(own), Some(parents)) => Ok((own.clone(), parents.clone())),
-                _ => Err("the engine stored no text for it".to_owned()),
-            }
-        })
-        .collect())
 }
 
 async fn ask_about_every_spelling(
@@ -5432,35 +4978,6 @@ mod tests {
     }
 
     #[test]
-    fn a_text_that_could_name_a_temporary_schema_is_told_by_any_spelling() {
-        for text in [
-            "('(1)')::pg_temp_3.c",
-            "('(1)')::PG_TEMP_3.c",
-            "('(1)')::\"pg_temp_3\".c",
-            "('(1)')::pg_temp.c",
-            "('(1)')::pg_toast_temp_3.c",
-            "('(1)')::U&\"\\0070g_temp_3\".c",
-            "('(1)')::u&\"pg\\005ftemp_3\".c",
-        ] {
-            assert!(may_name_a_temporary_schema(text), "{text}");
-        }
-    }
-
-    #[test]
-    fn a_text_naming_no_temporary_schema_is_still_asked() {
-        for text in [
-            "(1)",
-            "'other'::text",
-            "('(1)')::app.c",
-            "app.temperature()",
-            "('(1)')::pg_catalog.int4",
-            "pg_catalog.now()",
-        ] {
-            assert!(!may_name_a_temporary_schema(text), "{text}");
-        }
-    }
-
-    #[test]
     fn catalog_guidance_preserves_a_separate_source_only_for_recognized_codes() {
         for code in [Some("XX000"), Some("40P01"), Some("57014"), None] {
             let error = schema_changed_underneath(DbError::Driver {
@@ -6692,14 +6209,13 @@ mod tests {
     }
 
     #[test]
-    fn temporary_schema_type_scans_keep_canonical_raw_spelling() {
-        for (schema, temporary) in [("app", false), ("app_pg_temp", true)] {
+    fn a_user_type_keeps_its_canonical_raw_spelling() {
+        for schema in ["app", "app_pg_temp"] {
             let user = pbps_model::TypeRef::new(schema, "type\n\\\u{1b}\"名前").unwrap();
             let ty = pbps_model::ColumnType::reference(user.clone());
             let raw = String::from(ty.clone());
             assert_eq!(raw, user.raw().to_string());
             assert_ne!(raw, ty.shown().to_string());
-            assert_eq!(may_name_a_temporary_schema(&raw), temporary);
             assert_eq!(raw.parse::<pbps_model::ColumnType>().unwrap(), ty);
         }
     }

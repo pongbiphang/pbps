@@ -271,9 +271,7 @@ pub(crate) trait PlanSession: Features {
     }
 
     /// Seals the type prerequisites of the declarations before anything reads
-    /// the target further, and decides whether the routines a type's input
-    /// path calls still need review. The decision is the engine's: it is kept
-    /// in [`Self::State`] for [`Self::misspelt`].
+    /// the target further.
     ///
     /// Neutral when `trusted_roles` and `pin_type_routines` are unused;
     /// refuses either when used and the engine has no step for it.
@@ -293,16 +291,13 @@ pub(crate) trait PlanSession: Features {
             pin_routines,
         )
         .await
-        .map(|_| ())
     }
 
     /// Asks how the engine reads every declared value
-    /// ([`features::value_spellings`]), handing it what this session keeps of
-    /// the type review. Required: every engine reads back what it stores, and
-    /// there is no neutral answer to what that is.
+    /// ([`features::value_spellings`]). Required: every engine reads back what
+    /// it stores, and there is no neutral answer to what that is.
     async fn misspelt(
         &self,
-        state: &Self::State,
         conn: &mut Conn,
         schema: &Schema,
         at: &CatalogNames,

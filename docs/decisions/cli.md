@@ -776,6 +776,10 @@ lines before the error.
   spelling refusal (`refuse_misspelt`). A refusal with no warnings is the
   plain error, so nothing else changes.
 
+  Superseded by DEC-3441.1 (#3441): the probe is gone, so no spelling refusal
+  has unasked pairs to carry, and the finding `plan.partition-default-unasked`
+  no longer exists. The tests named below were removed with it.
+
 Pinned on 16 and 18 by the CLI's
 `an_unasked_partition_default_stays_in_the_envelope_beside_a_spelling_refusal`:
 one `plan.failed` and one `plan.partition-default-unasked` in the JSON

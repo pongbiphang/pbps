@@ -162,7 +162,7 @@ impl<'a> CreatedChanges<'a> {
     }
 }
 
-fn final_column(
+pub(super) fn final_column(
     names: &PlanNames<'_>,
     table: &TableName,
     column: &ColumnName,

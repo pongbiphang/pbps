@@ -3,6 +3,7 @@
 mod check;
 mod created;
 mod expect;
+mod own_defaults;
 mod parts;
 mod read;
 mod tables;
@@ -14,6 +15,8 @@ pub(super) use check::{
 };
 pub(super) use created::CreatedChanges;
 pub(super) use expect::{ColumnChanges, OwnNames, TableChanges};
+pub(super) use own_defaults::StoredAsParent;
+pub(super) use own_defaults::refuse_stored_as_parent;
 pub(super) use parts::PartChanges;
 pub(super) use read::{Read, Staged, advance_types};
 pub(super) use tables::Tables;

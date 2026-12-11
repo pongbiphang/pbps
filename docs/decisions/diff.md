@@ -2877,6 +2877,9 @@ instead of refused (#1588).*
 would store with its parent's text is refused at `plan --db`, before the
 plan, instead of by the apply's closing check (#1609).*
 
+Superseded by [DEC-3441.1](apply-guard.md#dec-3441-1) (#3441): the plan-time
+probe is gone, and the apply's closing check refuses it, naming both texts.
+
 <a id="dec-1579-1"></a>
 
 **DEC-1579.1. A grant on a partition, and one on a partitioned parent, is that
@@ -3324,6 +3327,10 @@ under either.
 **DEC-1609.1. A partition's own default whose stored text would be its
 parent's is refused at `plan --db`, from a deparse in a temporary table in a
 transaction of its own that is always rolled back (#1609).**
+
+Superseded by [DEC-3441.1](apply-guard.md#dec-3441-1) (#3441): a connected
+`plan` stores no DDL on the target, and the apply's closing check gives the
+answer, naming the partition, the column, both texts and the remedy.
 
 The reader takes a partition's default as the parent's when its
 `pg_get_expr` text equals the parent's (DEC-1578.1). A declared own default
@@ -3858,7 +3865,13 @@ Pinned by:
 
 **DEC-1663.1. The partition-default probe runs only on a catalog no
 untrusted role can change, and tells a failure by its SQLSTATE, never the
-engine's words (#1663, #1707; amends DEC-1609.1).** Storing a declared
+engine's words (#1663, #1707; amends DEC-1609.1).**
+
+Superseded by [DEC-3441.1](apply-guard.md#dec-3441-1) (#3441) for the probe:
+there is none to guard. The walk stays for the input-path gate, the
+admission rule and the user-type reads, which still use it.
+
+Storing a declared
 default parses it as the deployer. Measured on 16 and 18, the parse runs
 neither a domain's CHECK for a literal of the domain itself nor a user
 cast's function. It does run a domain's CHECK when it reads a literal as a

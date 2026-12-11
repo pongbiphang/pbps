@@ -675,13 +675,7 @@ pub(super) async fn apply_under_lock<D: crate::engine::ApplySession>(
             &target.label,
         )
         .and_then(|()| refuse_unmet_public_execution(&plan.changes, &after, &target.label))
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "{e:#}\n\n\
-                 Nothing has been applied — the transaction was rolled back. `pbps verify` \
-                 shows what moved; then apply again."
-            )
-        })?;
+        .map_err(rolled_back_after_movement)?;
         refuse_unexpressible(&after, &target.label, "apply again")?;
         // And a last time before recording: a routine replaced while the
         // statements ran was run by them, and the rollback is still available.
@@ -1334,4 +1328,48 @@ pub(super) fn dropped_referrer_names(changes: &pbps_model::ChangeSet) -> BTreeSe
         .filter_map(|p| p.change.module_id())
         .map(|id| id.object_name().raw().to_string())
         .collect()
+}
+
+/// What ends a guard refusal of a transactional apply. Nothing moved for
+/// [`guard::StoredAsParent`], and applying again is refused the same way, so
+/// the sentence about what moved would send the user in a circle.
+fn rolled_back_after_movement(e: anyhow::Error) -> anyhow::Error {
+    if e.downcast_ref::<guard::StoredAsParent>().is_some() {
+        return anyhow::anyhow!(
+            "{e:#}\n\nNothing has been applied — the transaction was rolled back."
+        );
+    }
+    anyhow::anyhow!(
+        "{e:#}\n\n\
+         Nothing has been applied — the transaction was rolled back. `pbps verify` \
+         shows what moved; then apply again."
+    )
+}
+
+#[cfg(test)]
+mod rolled_back_tests {
+    use super::*;
+
+    #[test]
+    fn a_default_stored_as_the_parents_is_not_told_to_apply_again() {
+        let told = format!(
+            "{:#}",
+            rolled_back_after_movement(guard::StoredAsParent::fixture("refused").into())
+        );
+        assert!(
+            told.starts_with("refused\n\nNothing has been applied"),
+            "{told}"
+        );
+        assert!(told.ends_with("the transaction was rolled back."), "{told}");
+        assert!(!told.contains("apply again"), "{told}");
+    }
+
+    #[test]
+    fn other_movement_is_still_told_to_verify_and_apply_again() {
+        let told = format!("{:#}", rolled_back_after_movement(anyhow::anyhow!("moved")));
+        assert!(
+            told.contains("`pbps verify` shows what moved; then apply again."),
+            "{told}"
+        );
+    }
 }

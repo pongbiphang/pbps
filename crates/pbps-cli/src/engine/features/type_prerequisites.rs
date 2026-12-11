@@ -79,8 +79,7 @@ pub(crate) trait Feature<E: crate::emission::Engine + PlanningDialect> {
     ) -> anyhow::Result<SealedPrerequisites>;
 
     /// Seals the type prerequisites of the declarations before connected
-    /// planning reads the target further, and says whether the routines a
-    /// type's input path calls still need review.
+    /// planning reads the target further.
     ///
     /// An engine with no step to seal them must refuse `trusted_roles` and
     /// `pin_type_routines` when used: "unused" is not "ignored".
@@ -90,7 +89,7 @@ pub(crate) trait Feature<E: crate::emission::Engine + PlanningDialect> {
         declared: &Schema,
         trusted: &BTreeSet<RoleName>,
         pin_routines: bool,
-    ) -> anyhow::Result<bool>;
+    ) -> anyhow::Result<()>;
 
     /// Seals the type prerequisites of the ordinary plan, from the base and
     /// the declarations and the first diff, and says whether the routines the
@@ -166,7 +165,7 @@ pub(crate) async fn seal_declared_type_pins<E: Features>(
     declared: &Schema,
     trusted: &BTreeSet<RoleName>,
     pin_routines: bool,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<()> {
     E::TypePrerequisites::seal_declared_type_pins(dialect, conn, declared, trusted, pin_routines)
         .await
 }
@@ -355,22 +354,21 @@ impl Feature<pbps_pg::Postgres> for Postgres {
         Ok(SealedPrerequisites { pins, input_roots })
     }
 
-    /// Seals the declarations with no change, and answers whether any input root needs review.
+    /// Seals the declarations with no change.
     async fn seal_declared_type_pins(
         _dialect: &pbps_pg::Postgres,
         conn: &mut Conn,
         declared: &Schema,
         trusted: &BTreeSet<RoleName>,
         pin_routines: bool,
-    ) -> anyhow::Result<bool> {
+    ) -> anyhow::Result<()> {
         // No plan yet, so no version is judged here: the plan's seal judges
         // each use once it knows what the plan adds and updates (DEC-2447.15).
         let types = pbps_pg::type_refs::review(conn, &[declared], trusted).await?;
-        let roots =
-            routine_pins::Postgres::type_input_routines(conn, &types, trusted, pin_routines, false)
-                .await?;
+        routine_pins::Postgres::type_input_routines(conn, &types, trusted, pin_routines, false)
+            .await?;
         pbps_pg::class_pins::review(conn, &[declared]).await?;
-        Ok(!roots.is_empty())
+        Ok(())
     }
 
     /// Seals both sides, and answers whether any input root needs review.
@@ -479,16 +477,16 @@ impl Feature<pbps_mssql::Mssql> for Mssql {
         Ok(SealedPrerequisites { pins, input_roots })
     }
 
-    /// Refuses either setting; otherwise no routine needs review.
+    /// Refuses either setting.
     async fn seal_declared_type_pins(
         _dialect: &pbps_mssql::Mssql,
         _conn: &mut Conn,
         _declared: &Schema,
         trusted: &BTreeSet<RoleName>,
         pin_routines: bool,
-    ) -> anyhow::Result<bool> {
+    ) -> anyhow::Result<()> {
         Self::seal_with_input_roots(trusted, pin_routines)?;
-        Ok(false)
+        Ok(())
     }
 
     /// Refuses either setting; otherwise no routine needs review.
@@ -568,15 +566,15 @@ impl Feature<pbps_sqlite::dialect::Sqlite> for Sqlite {
         })
     }
 
-    /// Refuses either setting, naming the dialect; otherwise no routine needs review.
+    /// Refuses either setting, naming the dialect.
     async fn seal_declared_type_pins(
         dialect: &pbps_sqlite::dialect::Sqlite,
         _conn: &mut Conn,
         _declared: &Schema,
         trusted: &BTreeSet<RoleName>,
         pin_routines: bool,
-    ) -> anyhow::Result<bool> {
-        type_review(dialect.name(), trusted, pin_routines)
+    ) -> anyhow::Result<()> {
+        type_review(dialect.name(), trusted, pin_routines).map(drop)
     }
 
     /// Refuses either setting, naming the dialect; otherwise no routine needs review.
@@ -831,7 +829,7 @@ mod tests {
         sides: &Sides,
         trusted: &BTreeSet<RoleName>,
         pin: bool,
-    ) -> anyhow::Result<bool> {
+    ) -> anyhow::Result<()> {
         now(seal_declared_type_pins(
             dialect,
             conn,
@@ -1160,8 +1158,7 @@ mod tests {
         for sides in everything() {
             let sealed = at_bootstrap(&mssql, &mut conn, &sides, &nobody(), false);
             assert!(nothing(&sealed.expect("nothing to seal")));
-            let review = for_declarations(&mssql, &mut conn, &sides, &nobody(), false);
-            assert!(!review.expect("nothing to seal"));
+            for_declarations(&mssql, &mut conn, &sides, &nobody(), false).expect("nothing to seal");
             let review = for_review(&mssql, &mut conn, &sides, &nobody(), false);
             assert!(!review.expect("nothing to seal"));
             let sealed = for_the_saved_plan(&mssql, &mut conn, &sides, &nobody(), false);
@@ -1213,8 +1210,8 @@ mod tests {
             }
         }
         for sides in everything() {
-            let review = for_declarations(&sqlite, &mut conn, &sides, &nobody(), false);
-            assert!(!review.expect("no setting to refuse"));
+            for_declarations(&sqlite, &mut conn, &sides, &nobody(), false)
+                .expect("no setting to refuse");
             let review = for_review(&sqlite, &mut conn, &sides, &nobody(), false);
             assert!(!review.expect("no setting to refuse"));
         }

@@ -417,18 +417,7 @@ pub(super) async fn bootstrap_async(
                     project,
                 )
                 .await?;
-                let mut unasked = Vec::new();
-                let refused = refuse_misspelt(
-                    &dialect,
-                    &mut conn,
-                    &loaded.schema,
-                    &Default::default(),
-                    &mut unasked,
-                )
-                .await;
-                // Printed before the refusal, beside it, as the plan prints them.
-                warn_unasked(&unasked);
-                refused
+                refuse_misspelt(&dialect, &mut conn, &loaded.schema, &Default::default()).await
             })
             .await?;
         }

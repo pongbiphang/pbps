@@ -4,12 +4,8 @@
 //! another spelling gives a plan that never converges, and one it cannot read a
 //! plan that never applies (DECISIONS 101, 106). The answer is a [`Spellings`]:
 //! cells and keys, keys the engine takes as one, partition bounds and LIST
-//! values, partitions' own defaults, and literals with two readings. The census
-//! called this `row_spelling`, but rows are one part of that answer.
-//!
-//! [`PlanSession::misspelt`](crate::engine::PlanSession::misspelt) stays a
-//! position, because it hands this capability the type review's flag, which an
-//! earlier position keeps in the session.
+//! values, and literals with two readings. The census called this
+//! `row_spelling`, but rows are one part of that answer.
 //!
 //! [`Postgres`] and [`Mssql`] ask their server. [`Sqlite`] reads nothing: it
 //! refuses declared rows and partitions, and otherwise answers empty. There is
@@ -38,16 +34,11 @@ pub(crate) trait Feature<E: crate::emission::Engine + PlanningDialect> {
     /// Asks the engine how it reads every declared value (DECISIONS 101, 106).
     /// Required: every engine reads back what it stores, and there is no
     /// neutral answer to what that is.
-    ///
-    /// `type_routines_need_review` says that a routine a declared type's input
-    /// path calls still awaits review, so a probe that would run it is left
-    /// unasked (DEC-2181.2).
     async fn misspelt(
         dialect: &E,
         conn: &mut Conn,
         schema: &Schema,
         at: &CatalogNames,
-        type_routines_need_review: bool,
     ) -> Result<Spellings, RowsError>;
 }
 
@@ -57,9 +48,8 @@ pub(crate) async fn misspelt<E: Features>(
     conn: &mut Conn,
     schema: &Schema,
     at: &CatalogNames,
-    type_routines_need_review: bool,
 ) -> Result<Spellings, RowsError> {
-    E::ValueSpellings::misspelt(dialect, conn, schema, at, type_routines_need_review).await
+    E::ValueSpellings::misspelt(dialect, conn, schema, at).await
 }
 
 /// PostgreSQL reads each value back on the server.
@@ -68,16 +58,14 @@ pub(crate) struct Postgres;
 impl Feature<pbps_pg::Postgres> for Postgres {
     const PRESENT: bool = true;
 
-    /// Asks the server, leaving a partition's own default unasked while a
-    /// routine awaits review.
+    /// Asks the server.
     async fn misspelt(
         _dialect: &pbps_pg::Postgres,
         conn: &mut Conn,
         schema: &Schema,
         at: &CatalogNames,
-        type_routines_need_review: bool,
     ) -> Result<Spellings, RowsError> {
-        pbps_pg::catalog::misspelt(conn, schema, at, type_routines_need_review).await
+        pbps_pg::catalog::misspelt(conn, schema, at).await
     }
 }
 
@@ -87,13 +75,12 @@ pub(crate) struct Mssql;
 impl Feature<pbps_mssql::Mssql> for Mssql {
     const PRESENT: bool = true;
 
-    /// Asks the server; SQL Server has no type review for a probe to wait for.
+    /// Asks the server.
     async fn misspelt(
         _dialect: &pbps_mssql::Mssql,
         conn: &mut Conn,
         schema: &Schema,
         at: &CatalogNames,
-        _type_routines_need_review: bool,
     ) -> Result<Spellings, RowsError> {
         pbps_mssql::catalog::misspelt(conn, schema, at).await
     }
@@ -114,7 +101,6 @@ impl Feature<pbps_sqlite::dialect::Sqlite> for Sqlite {
         _conn: &mut Conn,
         schema: &Schema,
         _at: &CatalogNames,
-        _type_routines_need_review: bool,
     ) -> Result<Spellings, RowsError> {
         for (name, table) in &schema.tables {
             if table.data.is_some() {
@@ -208,16 +194,9 @@ mod tests {
     fn on_a_locked_file<E: Features>(
         dialect: &E,
         declared: &Schema,
-        review: bool,
     ) -> Result<Spellings, RowsError> {
         let (_tmp, _locker, mut conn) = locked_file();
-        now(misspelt(
-            dialect,
-            &mut conn,
-            declared,
-            &CatalogNames::new(),
-            review,
-        ))
+        now(misspelt(dialect, &mut conn, declared, &CatalogNames::new()))
     }
 
     /// What the position of `session` answers on the same kind of file.
@@ -226,12 +205,7 @@ mod tests {
         declared: &Schema,
     ) -> Result<Spellings, RowsError> {
         let (_tmp, _locker, mut conn) = locked_file();
-        now(session.misspelt(
-            &S::State::default(),
-            &mut conn,
-            declared,
-            &CatalogNames::new(),
-        ))
+        now(session.misspelt(&mut conn, declared, &CatalogNames::new()))
     }
 
     /// The table and the whole error of a read that failed.
@@ -265,33 +239,29 @@ mod tests {
     #[test]
     fn postgres_asks_its_server_and_never_answers_empty_without_it() {
         let engine = pbps_pg::Postgres::new();
-        for review in [false, true] {
-            // Negative: not even a schema that declares nothing to ask about is
-            // answered without the server.
-            let (_, error) = failed_read(on_a_locked_file(&engine, &plain(), review));
-            assert!(error.contains(FOREIGN_QUERY), "{error}");
-        }
+        // Negative: not even a schema that declares nothing to ask about is
+        // answered without the server.
+        let (_, error) = failed_read(on_a_locked_file(&engine, &plain()));
+        assert!(error.contains(FOREIGN_QUERY), "{error}");
     }
 
     #[test]
     fn sql_server_asks_its_server_how_it_reads_a_declared_row() {
-        let (table, error) = failed_read(on_a_locked_file(&pbps_mssql::Mssql, &with_rows(), false));
+        let (table, error) = failed_read(on_a_locked_file(&pbps_mssql::Mssql, &with_rows()));
         assert_eq!(table, name());
         assert!(error.contains(FOREIGN_QUERY), "{error}");
         // Negative: with no row declared there is nothing to ask the server.
-        let answer = on_a_locked_file(&pbps_mssql::Mssql, &plain(), false).expect("no query");
+        let answer = on_a_locked_file(&pbps_mssql::Mssql, &plain()).expect("no query");
         assert_eq!(answer, Spellings::default());
     }
 
     #[test]
     fn sqlite_answers_empty_for_plain_tables_without_reading_its_file() {
         let engine = pbps_sqlite::dialect::Sqlite::default();
-        for review in [false, true] {
-            let answer = on_a_locked_file(&engine, &plain(), review).expect("nothing is read");
-            assert_eq!(answer, Spellings::default());
-        }
+        let answer = on_a_locked_file(&engine, &plain()).expect("nothing is read");
+        assert_eq!(answer, Spellings::default());
         // Negative: an answer that asks a server cannot pass on this connection.
-        on_a_locked_file(&pbps_pg::Postgres::new(), &plain(), false).expect_err("PostgreSQL reads");
+        on_a_locked_file(&pbps_pg::Postgres::new(), &plain()).expect_err("PostgreSQL reads");
     }
 
     #[test]
@@ -315,12 +285,12 @@ mod tests {
             (partitioned, NO_PARTITIONS),
             (both, NO_ROWS),
         ] {
-            let (table, said) = refused(on_a_locked_file(&engine, &declared, false));
+            let (table, said) = refused(on_a_locked_file(&engine, &declared));
             assert_eq!(table, name());
             assert_eq!(said, why);
         }
         // Negative: the same table with neither is answered.
-        on_a_locked_file(&engine, &plain(), false).expect("nothing to refuse");
+        on_a_locked_file(&engine, &plain()).expect("nothing to refuse");
     }
 
     #[test]

@@ -1,0 +1,330 @@
+//! A partition's own default that the engine stores as its parent's (DEC-3441.1).
+//!
+//! The engine keeps no default of its own for a partition whose declared one
+//! it deparses to the text of the parent's: `(1)` beside `1` is stored as `1`
+//! on both, and the read-back reports the partition as having none. Which
+//! declared texts do that is the engine's to say, and only once the text is
+//! stored, so the apply's closing read is where this is found. Asking before
+//! it would mean storing DDL on the target during a read-only plan (#3441).
+
+use std::collections::BTreeMap;
+
+use pbps_model::plan_names::{At, PlanNames};
+use pbps_model::{
+    Change, ChangeSet, ColumnChange, ColumnName, PartitionChange, Schema, TableChange, TableName,
+    ValueSource,
+};
+
+use super::{created::final_column, parts::final_table};
+
+/// The refusal as a typed error, so the apply can tell it from a state that
+/// moved: nothing moved, and applying again is refused the same way.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct StoredAsParent(String);
+
+#[cfg(test)]
+impl StoredAsParent {
+    pub(crate) fn fixture(text: &str) -> Self {
+        Self(text.to_owned())
+    }
+}
+
+/// One partition's own default as the plan leaves it: the parent column it
+/// belongs to, and the declared text, `None` when the plan clears it.
+struct Declared<'a> {
+    parent: TableName,
+    text: Option<&'a str>,
+}
+
+/// Refuses a partition own default this plan sets that the read-back holds as
+/// none, where the parent's column holds a default: the engine stored the
+/// declared text as the parent's.
+///
+/// The declared text is folded over the whole plan, so a default set and then
+/// cleared, or replaced by a later change to the parent's default (which
+/// replaces every partition's, #1610), is not asked about. Only a finished
+/// read can be asked: a checkpoint in the middle of a staged run has not run
+/// the statements that set it.
+// A change that sets or clears a partition's own default is one of the four
+// below; every other kind leaves them as they are.
+#[allow(clippy::wildcard_enum_match_arm)]
+pub(crate) fn refuse_stored_as_parent(
+    changes: &ChangeSet,
+    names: &PlanNames<'_>,
+    after: &Schema,
+) -> Result<(), StoredAsParent> {
+    let mut held: BTreeMap<(TableName, ColumnName), Declared<'_>> = BTreeMap::new();
+    for (i, planned) in changes.changes.iter().enumerate() {
+        let before = At::Before(i);
+        match &planned.change {
+            Change::Table(TableChange::CreateTable { name, table, .. }) => {
+                declare(
+                    &mut held,
+                    names,
+                    (name, At::After(i)),
+                    before,
+                    table.partition_of.as_ref(),
+                );
+            }
+            Change::Partition(PartitionChange::AttachPartition { table, shape, .. }) => {
+                declare(
+                    &mut held,
+                    names,
+                    (table, before),
+                    before,
+                    shape.partition_of.as_ref(),
+                );
+            }
+            Change::Partition(PartitionChange::SetPartitionDefault {
+                table,
+                parent,
+                column,
+                to,
+                ..
+            }) => {
+                if let (Some(table), Some(parent), Some(column)) = (
+                    final_table(names, table, before),
+                    final_table(names, parent, before),
+                    final_column(names, parent, column, before),
+                ) {
+                    held.insert(
+                        (table, column),
+                        Declared {
+                            parent,
+                            text: to.as_deref(),
+                        },
+                    );
+                }
+            }
+            // A parent's new default replaces every partition's own (#1610).
+            Change::Column(ColumnChange::AlterColumnDefault { column, .. }) => {
+                if let (Some(parent), Some(name)) = (
+                    final_table(names, &column.table, before),
+                    final_column(names, &column.table, &column.name, before),
+                ) {
+                    for ((_, own), set) in &mut held {
+                        if *own == name && set.parent == parent {
+                            set.text = None;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let lines: Vec<String> = held
+        .into_iter()
+        .filter_map(|((partition, column), set)| {
+            let declared = set.text?;
+            let of = after.tables.get(&partition)?.partition_of.as_ref()?;
+            if of.columns.get(&column).is_some_and(|c| c.default.is_some()) {
+                return None;
+            }
+            let parent = after.tables.get(&of.parent)?.columns.get(&column)?;
+            let ValueSource::Default(stored) = &parent.value_source else {
+                return None;
+            };
+            Some(format!(
+                "partition {} column `{}`: its own default {declared:?} is stored by the engine \
+                 as {stored:?}, which is its parent's, so it reads back as no default of its own",
+                partition.shown(),
+                column.shown(),
+            ))
+        })
+        .collect();
+    if lines.is_empty() {
+        return Ok(());
+    }
+    Err(StoredAsParent(format!(
+        "{} partition default(s) would not stay as declared:\n  {}\n\
+         Declare the default on the parent only, or give the partition a value the engine \
+         stores differently.",
+        lines.len(),
+        lines.join("\n  ")
+    )))
+}
+
+fn declare<'a>(
+    held: &mut BTreeMap<(TableName, ColumnName), Declared<'a>>,
+    names: &PlanNames<'_>,
+    (table, table_at): (&TableName, At),
+    at: At,
+    of: Option<&'a pbps_model::PartitionOf>,
+) {
+    let (Some(of), Some(table)) = (of, final_table(names, table, table_at)) else {
+        return;
+    };
+    let Some(parent) = final_table(names, &of.parent, at) else {
+        return;
+    };
+    for (column, own) in &of.columns {
+        // A column the partition declares no default on is kept out: it holds
+        // what the parent's gives it, and nothing here was set.
+        let Some(text) = own.default.as_deref() else {
+            continue;
+        };
+        if let Some(column) = final_column(names, &of.parent, column, at) {
+            held.insert(
+                (table.clone(), column),
+                Declared {
+                    parent: parent.clone(),
+                    text: Some(text),
+                },
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pbps_model::{Column, PartitionColumn, PartitionOf, PlannedChange, Table};
+
+    fn partition_name() -> TableName {
+        TableName::new("app", "ev_a")
+    }
+
+    fn parent_name() -> TableName {
+        TableName::new("app", "events")
+    }
+
+    /// The database as read back: the partition holding `own`, and its parent's
+    /// `v` holding `parent`.
+    fn read_back(parent: Option<&str>, own: Option<&str>) -> Schema {
+        let mut column = Column::new("integer".parse().unwrap());
+        if let Some(text) = parent {
+            column.value_source = ValueSource::Default(text.to_owned());
+        }
+        let mut events = Table::default();
+        events.columns.insert("v".into(), column);
+        let ev_a = Table {
+            partition_of: Some(PartitionOf {
+                parent: parent_name(),
+                bound: pbps_model::PartitionBound::Range {
+                    from: vec![pbps_model::BoundDatum::MinValue],
+                    to: vec![pbps_model::BoundDatum::MaxValue],
+                },
+                columns: own
+                    .map(|text| {
+                        (
+                            "v".into(),
+                            PartitionColumn {
+                                default: Some(text.to_owned()),
+                                not_null: false,
+                            },
+                        )
+                    })
+                    .into_iter()
+                    .collect(),
+            }),
+            ..Table::default()
+        };
+        Schema {
+            tables: [(parent_name(), events), (partition_name(), ev_a)].into(),
+            ..Default::default()
+        }
+    }
+
+    fn set(to: Option<&str>) -> Change {
+        Change::Partition(PartitionChange::SetPartitionDefault {
+            uid: "t_000001".parse().unwrap(),
+            table: partition_name(),
+            parent: parent_name(),
+            column: "v".into(),
+            from: None,
+            to: to.map(str::to_owned),
+            fallback: None,
+        })
+    }
+
+    fn parent_default(to: &str) -> Change {
+        Change::Column(ColumnChange::AlterColumnDefault {
+            uid: "c_000001".parse().unwrap(),
+            column: parent_name().column("v"),
+            from: None,
+            to: Some(to.to_owned()),
+        })
+    }
+
+    fn refusal(changes: Vec<Change>, after: &Schema) -> Result<(), String> {
+        let changes = ChangeSet {
+            changes: changes.into_iter().map(PlannedChange::new).collect(),
+        };
+        let ids = super::super::fixture_ids(&changes, after);
+        let names = PlanNames::of(&changes.changes, &ids).unwrap();
+        refuse_stored_as_parent(&changes, &names, after).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn an_own_default_read_back_as_none_beside_the_parents_is_refused_by_name() {
+        let message = refusal(vec![set(Some("(1)"))], &read_back(Some("1"), None)).unwrap_err();
+        for part in [
+            "partition app.ev_a column `v`",
+            "\"(1)\"",
+            "\"1\"",
+            "Declare the default on the parent only, or give the partition a value the engine \
+             stores differently.",
+        ] {
+            assert!(message.contains(part), "{part}: {message}");
+        }
+    }
+
+    #[test]
+    fn a_created_or_attached_partitions_own_default_is_asked_the_same_way() {
+        let declared = read_back(Some("1"), Some("(1)"));
+        let shape = declared.tables[&partition_name()].clone();
+        let created = Change::Table(TableChange::CreateTable {
+            uid: "t_000002".parse().unwrap(),
+            name: partition_name(),
+            table: Box::new(shape.clone()),
+            beside_default: None,
+            moves_at_most: None,
+        });
+        let attached = Change::Partition(PartitionChange::AttachPartition {
+            uid: "t_000002".parse().unwrap(),
+            table: partition_name(),
+            parent: parent_name(),
+            bound: shape.partition_of.as_ref().unwrap().bound.clone(),
+            key: Vec::new(),
+            shape: Box::new(shape),
+            rehearsal: None,
+        });
+        let stored = read_back(Some("1"), None);
+        for change in [created, attached] {
+            let message = refusal(vec![change.clone()], &stored).unwrap_err();
+            assert!(message.contains("\"(1)\""), "{message}");
+            // Negative: the engine kept it, as it keeps a text it stores differently.
+            refusal(vec![change], &declared).expect("the read-back holds the own default");
+        }
+    }
+
+    #[test]
+    fn an_absent_own_default_is_refused_only_beside_a_parent_default() {
+        refusal(vec![set(Some("2"))], &read_back(None, None))
+            .expect("no parent default: nothing was stored as it");
+        refusal(vec![set(Some("2"))], &read_back(Some("1"), Some("2")))
+            .expect("a present own default is not stored as the parent's");
+    }
+
+    #[test]
+    fn a_partition_the_plan_does_not_set_is_not_asked() {
+        refusal(Vec::new(), &read_back(Some("1"), None)).expect("no change of the plan sets it");
+        refusal(vec![set(None)], &read_back(Some("1"), None))
+            .expect("a plan that clears the own default does not declare one");
+    }
+
+    #[test]
+    fn a_later_parent_default_replaces_the_own_one_the_plan_set() {
+        refusal(
+            vec![set(Some("(1)")), parent_default("5")],
+            &read_back(Some("5"), None),
+        )
+        .expect("a parent's SET DEFAULT replaces every partition's own default (#1610)");
+        refusal(
+            vec![parent_default("5"), set(Some("(5)"))],
+            &read_back(Some("5"), None),
+        )
+        .expect_err("an own setting after the parent's is the one asked about");
+    }
+}
