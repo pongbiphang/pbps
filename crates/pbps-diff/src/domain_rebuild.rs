@@ -469,19 +469,6 @@ mod tests {
         fn name(&self) -> &'static str {
             "casts"
         }
-        fn quote_ident(&self, i: &str) -> Result<String, pbps_dialect::DialectError> {
-            MinimalDialect.quote_ident(i)
-        }
-        fn intermediate_tables(
-            &self,
-            c: &Change,
-            s: pbps_model::Strategy,
-        ) -> Result<Vec<TableName>, pbps_dialect::DialectError> {
-            MinimalDialect.intermediate_tables(c, s)
-        }
-        fn normalize_type(&self, t: &ColumnType) -> Result<ColumnType, pbps_dialect::DialectError> {
-            MinimalDialect.normalize_type(t)
-        }
         fn type_change_needs_using(&self, from: &ColumnType, to: &ColumnType) -> bool {
             self.type_change_risk(from, to) == TypeChangeRisk::Incompatible
         }
@@ -492,24 +479,32 @@ mod tests {
                 TypeChangeRisk::Safe
             }
         }
-        fn fold_ident<'a>(&self, i: &'a str) -> std::borrow::Cow<'a, str> {
-            MinimalDialect.fold_ident(i)
-        }
-        fn lexicon(&self) -> pbps_dialect::Lexicon {
-            MinimalDialect.lexicon()
-        }
-        fn validate_table(&self, n: &TableName, t: &Table) -> Vec<pbps_dialect::DialectError> {
-            MinimalDialect.validate_table(n, t)
-        }
-        fn transaction_framing(
-            &self,
-            z: &pbps_model::SessionZone,
-        ) -> pbps_dialect::TransactionFraming {
-            MinimalDialect.transaction_framing(z)
-        }
-        fn probe_framing(&self) -> Option<pbps_dialect::TransactionFraming> {
-            MinimalDialect.probe_framing()
-        }
+
+        pbps_dialect::answers_of!(
+            MinimalDialect =>
+            normalize_type, fold_ident, quote_ident, lexicon, validate_table, intermediate_tables,
+            transaction_framing, probe_framing, implied_grants, retype_dependents,
+            enum_rebuild_dependents, recollate_dependents, nullability_dependents,
+            foreign_key_types_compatible, holds_descriptions, records_conversions,
+            collation_change_risk, generated_table_parts, creation_inline,
+            scratch_text_edges_are_guesses, generation_column_names, generation_table_name_only,
+            validate_module, trigger_table_is_in_text, shares_namespace_with_tables,
+            trigger_names_are_database_wide, overloads, relations_have_row_types,
+            indexes_share_namespace_with_tables, constraints_share_namespace_with_tables,
+            keys_claim_index_name, generated_constraint_names, implicit_relation_names,
+            unnamed_primary_key_name, identity_sequence_name, companion_type_names,
+            declares_a_constraint, clones_to_partitions, implicit_relation_fallbacks,
+            bare_name_rank, rebound_modules, schema_bound_teardown, stale_names,
+            ungates_a_restated_trigger, manages_roles, changes_numbering,
+            refuses_dropping_last_column, rebuilds_modules, alters_modules_in_place,
+            rebuilds_tables, needs_table_rebuild, rebuild_head_of, table_rebuild_refusal,
+            has_extensions, manages_row_security, puts_checks_back_unvalidated,
+            has_cross_database_dependencies, names_relations_in_literals, filter_binds_expression,
+            compares_names_exactly, engine_effects, expression_reads, symbolic_effects,
+            symbolic_facts, creates_public_executable_routines, validate_role, validate_partition,
+            intermediate_types, preflight, partition_meetings, batch_separator, session_pins,
+            reads_back_at_default, declaration_notes, deprecated_types,
+        );
     }
 
     fn domain(base: &str, collation: Option<&str>, checks: &[(&str, &str)]) -> ManagedType {

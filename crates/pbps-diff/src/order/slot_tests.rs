@@ -1,7 +1,6 @@
 //! Name slots on the negatives #1964 names, and the guard checks that show
 //! each one needs what it uses.
 
-use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use pbps_dialect::slots::{CatalogFacts, Namespace, SlotKey};
@@ -15,8 +14,7 @@ use pbps_model::TableChange;
 use pbps_model::operation::{ModuleEdits, Operations, OwnerError, PlanOwners, Snapshot, effects};
 use pbps_model::plan_names::PlanNames;
 use pbps_model::{
-    Change, ColumnType, IdsFile, ModuleDeps, PlannedChange, Schema, Strategy, Table, TableName,
-    Uid, UidKind,
+    Change, IdsFile, ModuleDeps, PlannedChange, Schema, Strategy, Table, TableName, Uid, UidKind,
 };
 
 use super::edges::Baseline;
@@ -42,9 +40,6 @@ impl Dialect for Slotted {
     fn compares_names_exactly(&self) -> bool {
         self.exact
     }
-    fn quote_ident(&self, ident: &str) -> Result<String, DialectError> {
-        MinimalDialect.quote_ident(ident)
-    }
     fn intermediate_tables(
         &self,
         change: &Change,
@@ -68,30 +63,31 @@ impl Dialect for Slotted {
         })()?;
         Ok(pbps_dialect::lower::intermediate_tables(&statements))
     }
-    fn normalize_type(&self, ty: &ColumnType) -> Result<ColumnType, DialectError> {
-        MinimalDialect.normalize_type(ty)
-    }
-    fn type_change_risk(&self, from: &ColumnType, to: &ColumnType) -> pbps_dialect::TypeChangeRisk {
-        MinimalDialect.type_change_risk(from, to)
-    }
-    fn fold_ident<'a>(&self, ident: &'a str) -> Cow<'a, str> {
-        MinimalDialect.fold_ident(ident)
-    }
-    fn lexicon(&self) -> pbps_dialect::Lexicon {
-        MinimalDialect.lexicon()
-    }
-    fn validate_table(&self, name: &TableName, table: &Table) -> Vec<DialectError> {
-        MinimalDialect.validate_table(name, table)
-    }
-    fn transaction_framing(
-        &self,
-        zone: &pbps_model::SessionZone,
-    ) -> pbps_dialect::TransactionFraming {
-        MinimalDialect.transaction_framing(zone)
-    }
-    fn probe_framing(&self) -> Option<pbps_dialect::TransactionFraming> {
-        MinimalDialect.probe_framing()
-    }
+
+    pbps_dialect::answers_of!(
+        MinimalDialect =>
+        normalize_type, type_change_risk, fold_ident, quote_ident, lexicon, validate_table,
+        transaction_framing, probe_framing, implied_grants, retype_dependents,
+        enum_rebuild_dependents, recollate_dependents, nullability_dependents,
+        foreign_key_types_compatible, holds_descriptions, records_conversions,
+        type_change_needs_using, collation_change_risk, generated_table_parts, creation_inline,
+        scratch_text_edges_are_guesses, generation_column_names, generation_table_name_only,
+        validate_module, trigger_table_is_in_text, shares_namespace_with_tables,
+        trigger_names_are_database_wide, overloads, relations_have_row_types,
+        indexes_share_namespace_with_tables, constraints_share_namespace_with_tables,
+        keys_claim_index_name, generated_constraint_names, implicit_relation_names,
+        unnamed_primary_key_name, identity_sequence_name, companion_type_names,
+        clones_to_partitions, implicit_relation_fallbacks, bare_name_rank, rebound_modules,
+        schema_bound_teardown, stale_names, ungates_a_restated_trigger, manages_roles,
+        changes_numbering, refuses_dropping_last_column, rebuilds_modules, alters_modules_in_place,
+        rebuilds_tables, needs_table_rebuild, rebuild_head_of, table_rebuild_refusal,
+        has_extensions, manages_row_security, puts_checks_back_unvalidated,
+        has_cross_database_dependencies, names_relations_in_literals, filter_binds_expression,
+        engine_effects, expression_reads, symbolic_effects, symbolic_facts,
+        creates_public_executable_routines, validate_role, validate_partition, intermediate_types,
+        preflight, partition_meetings, batch_separator, session_pins, reads_back_at_default,
+        declaration_notes, deprecated_types,
+    );
 }
 
 fn uid(name: &str) -> Uid {

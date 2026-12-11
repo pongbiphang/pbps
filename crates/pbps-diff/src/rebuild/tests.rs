@@ -48,47 +48,30 @@ impl pbps_dialect::Dialect for Postgres {
     fn manages_row_security(&self) -> bool {
         true
     }
-    fn quote_ident(&self, ident: &str) -> Result<String, pbps_dialect::DialectError> {
-        pbps_dialect::MinimalDialect.quote_ident(ident)
-    }
-    fn intermediate_tables(
-        &self,
-        change: &pbps_model::Change,
-        strategy: pbps_model::Strategy,
-    ) -> Result<Vec<TableName>, pbps_dialect::DialectError> {
-        pbps_dialect::MinimalDialect.intermediate_tables(change, strategy)
-    }
-    fn normalize_type(
-        &self,
-        ty: &pbps_model::ColumnType,
-    ) -> Result<pbps_model::ColumnType, pbps_dialect::DialectError> {
-        pbps_dialect::MinimalDialect.normalize_type(ty)
-    }
-    fn type_change_risk(
-        &self,
-        from: &pbps_model::ColumnType,
-        to: &pbps_model::ColumnType,
-    ) -> pbps_dialect::TypeChangeRisk {
-        pbps_dialect::MinimalDialect.type_change_risk(from, to)
-    }
-    fn fold_ident<'a>(&self, ident: &'a str) -> std::borrow::Cow<'a, str> {
-        pbps_dialect::MinimalDialect.fold_ident(ident)
-    }
-    fn lexicon(&self) -> pbps_dialect::Lexicon {
-        pbps_dialect::MinimalDialect.lexicon()
-    }
-    fn validate_table(&self, name: &TableName, table: &Table) -> Vec<pbps_dialect::DialectError> {
-        pbps_dialect::MinimalDialect.validate_table(name, table)
-    }
-    fn transaction_framing(
-        &self,
-        zone: &pbps_model::SessionZone,
-    ) -> pbps_dialect::TransactionFraming {
-        pbps_dialect::MinimalDialect.transaction_framing(zone)
-    }
-    fn probe_framing(&self) -> Option<pbps_dialect::TransactionFraming> {
-        pbps_dialect::MinimalDialect.probe_framing()
-    }
+
+    pbps_dialect::answers_of!(
+        pbps_dialect::MinimalDialect =>
+        normalize_type, type_change_risk, fold_ident, quote_ident, lexicon, validate_table,
+        intermediate_tables, transaction_framing, probe_framing, implied_grants, retype_dependents,
+        enum_rebuild_dependents, recollate_dependents, nullability_dependents,
+        foreign_key_types_compatible, holds_descriptions, records_conversions,
+        type_change_needs_using, collation_change_risk, generated_table_parts, creation_inline,
+        scratch_text_edges_are_guesses, generation_column_names, generation_table_name_only,
+        validate_module, trigger_table_is_in_text, shares_namespace_with_tables,
+        trigger_names_are_database_wide, overloads, relations_have_row_types,
+        indexes_share_namespace_with_tables, constraints_share_namespace_with_tables,
+        keys_claim_index_name, generated_constraint_names, implicit_relation_names,
+        unnamed_primary_key_name, identity_sequence_name, companion_type_names,
+        declares_a_constraint, clones_to_partitions, implicit_relation_fallbacks, bare_name_rank,
+        rebound_modules, schema_bound_teardown, stale_names, ungates_a_restated_trigger,
+        manages_roles, changes_numbering, refuses_dropping_last_column, rebuilds_modules,
+        alters_modules_in_place, needs_table_rebuild, rebuild_head_of, table_rebuild_refusal,
+        puts_checks_back_unvalidated, has_cross_database_dependencies, names_relations_in_literals,
+        filter_binds_expression, compares_names_exactly, engine_effects, expression_reads,
+        symbolic_effects, symbolic_facts, creates_public_executable_routines, validate_role,
+        validate_partition, intermediate_types, preflight, partition_meetings, batch_separator,
+        session_pins, reads_back_at_default, declaration_notes, deprecated_types,
+    );
 }
 
 fn transition(
