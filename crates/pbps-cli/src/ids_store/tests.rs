@@ -1613,6 +1613,53 @@ fn a_pair_differing_in_case_and_normalisation_is_refused_on_every_disk() {
     }
 }
 
+/// `İ` (U+0130) beside `I` with a combining dot above: one NFD form, so one
+/// file where names are normalised, although both lowercase alike. They are
+/// not a case-only pair (`ids_check::case_only`), so the planner refuses them
+/// where case is significant too.
+#[test]
+fn a_canonically_equivalent_pair_whose_lowercase_forms_agree_is_refused_on_every_disk() {
+    let paths = declared(&[
+        ("dbo.customer", "\u{130}.yml", &["id", "name"]),
+        ("dbo.other", "I\u{307}.yaml", &[]),
+    ]);
+    let errors = refused_on_every_disk("idot-pair", &paths);
+    let [plain, folded] = &errors[..] else {
+        unreachable!()
+    };
+    for needle in [
+        "\".pbps/ids/I\\u{307}.json\"",
+        "differ in Unicode normalisation",
+        "ids.normalization-collision",
+        "nothing was written",
+    ] {
+        assert!(plain.contains(needle), "{needle}: {plain}");
+    }
+    assert!(folded.contains("nothing was written"), "{folded}");
+    // Negative: the lowercase spelling with the dot is case-only, two files
+    // where case is significant and one where it folds.
+    let paths = declared(&[
+        ("dbo.customer", "\u{130}.yml", &["id", "name"]),
+        ("dbo.other", "i\u{307}.yaml", &[]),
+    ]);
+    let write = plan_keyed(
+        &project("idot-case"),
+        &two_tables(),
+        &paths,
+        PathKey::default(),
+    )
+    .unwrap();
+    assert_eq!(write.files.len(), 2, "{:?}", write.files.keys());
+    let project = written("idot-case-fold", &customer(), &customer_declared());
+    let before = tree(&project);
+    let error = plan_keyed(&project, &two_tables(), &paths, PathKey::folding()).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("nothing was written"),
+        "{error:#}"
+    );
+    assert_eq!(tree(&project), before);
+}
+
 #[test]
 fn neighbouring_spellings_still_plan_both_files() {
     // A different letter is a different file on every disk.

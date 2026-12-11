@@ -453,6 +453,50 @@ fn a_case_only_pair_is_still_a_case_collision_and_nothing_else() {
     );
 }
 
+/// `İ` (U+0130) and `I` with a combining dot above: canonically equivalent,
+/// and both lowercase to `i` with the dot, so lowercase alone would call them
+/// case-only.
+const I_DOT: &str = "\u{130}";
+const I_COMBINING: &str = "I\u{307}";
+
+#[test]
+fn a_canonically_equivalent_pair_whose_lowercase_forms_agree_is_a_normalization_collision() {
+    assert!(!crate::ids_check::case_only(I_DOT, I_COMBINING));
+    let found = with_pair(&format!("{I_DOT}.yml"), &format!("{I_COMBINING}.yaml"));
+    let codes: Vec<Code> = folding(&found).iter().map(|f| f.code).collect();
+    assert_eq!(codes, vec![Code::NormalizationCollision], "{found:#?}");
+    // Negative: the lowercase spelling beside either is case-only.
+    assert!(crate::ids_check::case_only(I_DOT, "i\u{307}"));
+    assert!(!crate::ids_check::case_only("a", "a"));
+}
+
+#[test]
+fn a_lowercase_class_with_two_forms_and_an_equivalent_pair_gives_one_of_each() {
+    let mut d = decls();
+    for (i, yaml) in [
+        format!("{I_DOT}.yml"),
+        format!("{I_COMBINING}.yaml"),
+        "i\u{307}.yml".to_owned(),
+    ]
+    .iter()
+    .enumerate()
+    {
+        d.push(decl(
+            &format!("schema/{yaml}"),
+            UidKind::Table,
+            &format!("dbo.t{i}"),
+        ));
+    }
+    let found = run(&tree(), &d);
+    let mut codes: Vec<Code> = folding(&found).iter().map(|f| f.code).collect();
+    codes.sort();
+    assert_eq!(
+        codes,
+        vec![Code::CaseCollision, Code::NormalizationCollision],
+        "{found:#?}"
+    );
+}
+
 /// The collision codes of a run, the only ones the next tests are about.
 fn collision_codes(found: &[Finding]) -> Vec<Code> {
     found

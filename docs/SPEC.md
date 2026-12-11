@@ -1877,7 +1877,8 @@ names; the codes are stable (DEC-2600.6).
   `a.yaml`), or an identity path that would also have to be the directory of
   another. `plan` refuses both before writing anything.
 - `ids.case-collision`: two identity paths, declared or on disk, whose
-  spellings are equal under lowercase, or a declared identity path that is the
+  spellings are equal under lowercase and are not canonically equivalent (a
+  case-only pair), or a declared identity path that is the
   directory of another only once case is ignored (`a.yml` beside
   `A.json/b.yml`). `validate` reports it on every platform. `plan` refuses it
   before writing anything only where the disk folds case (the probe of
@@ -1888,11 +1889,14 @@ names; the codes are stable (DEC-2600.6).
   precomposed and `e` with a combining accent), or a declared identity path
   that is the directory of another only once normalisation is ignored.
   A pair that differs in both case and normalisation (`É` precomposed and `é`
-  decomposed) is this code too. `validate` reports it everywhere. Unlike case,
-  `plan` and every command that plans a tree write refuse it before writing
-  anything, on every disk: the planner refuses every pair with one portable key
-  except a case-only pair where case is significant, since no probe answers
-  normalisation and the tree is committed and checked out elsewhere.
+  decomposed) is this code too, and so is a canonically equivalent pair whose
+  lowercase forms agree (`İ`, U+0130, and `I` with a combining dot above, which
+  both lowercase to `i` with the dot). `validate` reports it everywhere. Unlike
+  case, `plan` and every command that plans a tree write refuse it before
+  writing anything, on every disk: the planner refuses every pair with one
+  portable key except a case-only pair (equal under lowercase, not canonically
+  equivalent) where case is significant, since no probe answers normalisation
+  and the tree is committed and checked out elsewhere.
   The two declarations can coexist even on a disk that normalises names, when
   their extensions differ (`é.yml` and a decomposed `é.yaml`), and both mirror
   to `é.json`. The messages quote each spelling with its combining marks
@@ -1919,7 +1923,9 @@ names; the codes are stable (DEC-2600.6).
   first file it places leaves the tree as it was; one at a later file leaves
   the files placed before it, and nothing it was to remove is removed, as after
   a crash (below). The next `plan` finishes the write once the name is short
-  enough.
+  enough, unless a moved file was placed before the failure: then both of its
+  copies remain, and the next read names the duplicate uid, as after a crash
+  (below).
 - **A link placed between the check and the write.** Not caught: the write
   follows it.
 - **Two pbps commands writing the tree of one checkout at once.** Each file is

@@ -136,6 +136,18 @@ pub fn portable_key(path: &str) -> String {
         .collect()
 }
 
+/// Whether two paths differ in case and in nothing else: equal under
+/// lowercase, and not canonically equivalent. This is the one pair the tree may
+/// hold where case is significant (`ids.case-collision`, DEC-2600.10), and the
+/// one predicate `validate` and the planner share for it. A canonically
+/// equivalent pair is excluded even when its lowercase forms agree: `İ`
+/// (U+0130) and `I` with a combining dot above are one name on a file system
+/// that normalises, whatever their case, so they are a normalisation collision
+/// (DEC-3448.1).
+pub fn case_only(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase() && !a.nfd().eq(b.nfd())
+}
+
 /// What [`name_len`] counts, for a message.
 #[cfg(windows)]
 const NAME_UNIT: &str = "UTF-16 code units";
@@ -572,19 +584,37 @@ impl Run<'_> {
                 .or_default()
                 .insert(shown);
         }
+        // Inside a lowercase class, spellings of one NFD form are canonically
+        // equivalent, not case-only (`case_only`): `İ.json` beside `I` with a
+        // combining dot lowercase alike, yet only normalisation joins them. The
+        // class is a case collision only across its forms, so a pair is never
+        // told as both (DEC-3448.1).
         for set in folded.values().filter(|s| s.len() > 1) {
-            let list: Vec<&str> = set.iter().map(String::as_str).collect();
-            self.add(
-                Code::CaseCollision,
-                list[0].to_owned(),
-                format!("{} differ only in case", list.join(" and ")),
-                "rename one",
-            );
+            let mut forms: Vec<(String, Vec<&String>)> = Vec::new();
+            for spelling in set {
+                let form: String = spelling.nfd().collect();
+                match forms.iter_mut().find(|(f, _)| *f == form) {
+                    Some((_, same)) => same.push(spelling),
+                    None => forms.push((form, vec![spelling])),
+                }
+            }
+            if forms.len() > 1 {
+                let list: Vec<&str> = forms.iter().map(|(_, s)| s[0].as_str()).collect();
+                self.add(
+                    Code::CaseCollision,
+                    list[0].to_owned(),
+                    format!("{} differ only in case", list.join(" and ")),
+                    "rename one",
+                );
+            }
+            for (_, same) in forms.iter().filter(|(_, s)| s.len() > 1) {
+                self.normalization_collision(same);
+            }
         }
         // The case classes above, joined by the portable key: two classes with
         // one key differ in Unicode normalisation. Built on the classes rather
-        // than beside them, so `ids.case-collision` is decided exactly as before
-        // and a pair is never told as both (DEC-3448.1).
+        // than beside them, so `ids.case-collision` is decided as above and a
+        // pair is never told as both (DEC-3448.1).
         let mut portable: BTreeMap<String, Vec<&String>> = BTreeMap::new();
         for (lower, set) in &folded {
             if let Some(first) = set.first() {
@@ -592,21 +622,27 @@ impl Run<'_> {
             }
         }
         for list in portable.values().filter(|l| l.len() > 1) {
-            // Quoted with `Debug`, which writes a combining mark as `\u{..}`:
-            // the spellings print alike otherwise, and a message naming the
-            // same text twice tells the reader nothing.
-            let shown: Vec<String> = list.iter().map(|s| format!("{s:?}")).collect();
-            self.add(
-                Code::NormalizationCollision,
-                list[0].clone(),
-                format!(
-                    "{} differ in Unicode normalisation, so a file system that \
-                     normalises names would keep only one of them",
-                    shown.join(" and ")
-                ),
-                "rename one",
-            );
+            self.normalization_collision(list);
         }
+    }
+
+    /// Reports spellings that are one name once Unicode normalisation is
+    /// ignored.
+    fn normalization_collision(&mut self, list: &[&String]) {
+        // Quoted with `Debug`, which writes a combining mark as `\u{..}`: the
+        // spellings print alike otherwise, and a message naming the same text
+        // twice tells the reader nothing.
+        let shown: Vec<String> = list.iter().map(|s| format!("{s:?}")).collect();
+        self.add(
+            Code::NormalizationCollision,
+            list[0].clone(),
+            format!(
+                "{} differ in Unicode normalisation, so a file system that \
+                 normalises names would keep only one of them",
+                shown.join(" and ")
+            ),
+            "rename one",
+        );
     }
 
     /// A file whose ids path is the directory of another only once case or
@@ -634,7 +670,7 @@ impl Run<'_> {
         for (file, (inner, dir)) in found {
             let (yaml, inner_yaml) = (by_ids[file][0], by_ids[inner][0]);
             let (file_shown, inner_shown) = (self.shown(file), self.shown(inner));
-            let (code, message) = if dir.to_lowercase() == file.to_lowercase() {
+            let (code, message) = if case_only(dir, file) {
                 (
                     Code::CaseCollision,
                     format!(

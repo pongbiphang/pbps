@@ -195,16 +195,17 @@ impl PathKey {
 
     /// Whether two destinations of one write are two files although their
     /// portable keys (`ids_check::portable_key`) agree. Only one such pair
-    /// exists: two spellings that differ only in case, where this disk keeps
-    /// case apart. That is `ids.case-collision`, which the tree may hold where
-    /// case is significant (DEC-2600.10). Every other pair with one key is one
-    /// file on some disk that normalises names or ignores case; no probe
-    /// answers normalisation (DEC-3448.1), and the tree is committed and
-    /// checked out elsewhere, so such a pair is refused on every disk. `of`
-    /// stays as it is for moves, the read-back proof and removals, which are
-    /// about this disk's files.
+    /// exists: a case-only pair (`ids_check::case_only`, the predicate
+    /// `validate` uses too), where this disk keeps case apart. That is
+    /// `ids.case-collision`, which the tree may hold where case is significant
+    /// (DEC-2600.10). Every other pair with one key, a canonically equivalent
+    /// pair whose lowercase forms agree included, is one file on some disk that
+    /// normalises names or ignores case; no probe answers normalisation
+    /// (DEC-3448.1), and the tree is committed and checked out elsewhere, so
+    /// such a pair is refused on every disk. `of` stays as it is for moves, the
+    /// read-back proof and removals, which are about this disk's files.
     pub(crate) fn apart(self, a: &str, b: &str) -> bool {
-        !self.fold && a != b && a.to_lowercase() == b.to_lowercase()
+        !self.fold && pbps_model::ids_check::case_only(a, b)
     }
 
     pub(crate) fn path(self, path: &Path) -> String {

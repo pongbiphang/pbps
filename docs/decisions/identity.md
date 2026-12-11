@@ -2194,16 +2194,24 @@ class grows with every platform and every kind that gets a file.
   `declaration_file::refuse_folded_paths`, so a name pbps generates is never one
   `validate` then refuses.
 - **`ids.normalization-collision`.** Two case classes (spellings equal under
-  lowercase) with one portable key. `ids.case-collision` is decided exactly as
-  before, over the classes; the new code only joins them, so a pair is never
+  lowercase) with one portable key, or two spellings in one class that are
+  canonically equivalent. `ids_check::case_only` is the one predicate for a
+  case-only pair, shared by `validate` and the planner: equal under lowercase
+  and not canonically equivalent. The NFD condition exists for `İ` (U+0130)
+  beside `I` with a combining dot above: one name where names are normalised,
+  yet both lowercase to `i` with the dot, so lowercase alone called them
+  case-only, and the planner wrote both where case is significant. Inside a
+  class the validator groups spellings by NFD form: `ids.case-collision` for a
+  class with more than one form, the new code for a form with more than one
+  spelling; the join of classes by portable key is unchanged. A pair is never
   told as both, and three spellings can give one of each. A declared identity
   path that is the directory of another only once case or normalisation is
   ignored gets the code of what joins the two. `validate` reports it on every
   platform. Unlike `ids.case-collision`, the planner also refuses it before
   writing anything, on every disk. `first_conflict` groups destinations by the
   portable key, the validator's classes, and refuses every pair in a group
-  except the one `PathKey::apart` keeps apart: a case-only pair where this disk
-  keeps case apart, which is `ids.case-collision` (DEC-2600.10). So a pair that
+  except the one `PathKey::apart` keeps apart: a `case_only` pair where this
+  disk keeps case apart, which is `ids.case-collision` (DEC-2600.10). So a pair that
   differs in both case and normalisation (`É.yml` beside a decomposed `é.yaml`)
   is refused where case is significant too. No probe answers normalisation,
   and `é.yml` beside a decomposed `é.yaml` coexist even where names are
@@ -2230,13 +2238,15 @@ class grows with every platform and every kind that gets a file.
   run. `pull`'s name budget is not lowered for eCryptfs.
 
 Pinned by the `ids_check` tests (an NFC/NFD pair and one that also differs in
-case give the new code; `é`/`e` and `ﬁ`/`fi` give nothing; a case-only pair
-gives only `ids.case-collision`; a file beside a directory of another case or
-normalisation gives that code), the `portable_key` unit test, the `ids_store`
-tests that `plan_keyed` refuses an NFC/NFD pair, an NFC file over an NFD
-directory, and a pair that differs in both case and normalisation (as a file
-and as a directory) under both keys while `é`/`e` and, where case is
-significant, a case pair still plan, the `refuse_folded_paths` test, and the
+case give the new code; so does `İ` beside `I` with a combining dot, and adding
+`i` with the dot gives one of each code; `é`/`e` and `ﬁ`/`fi` give nothing; a
+case-only pair gives only `ids.case-collision`; a file beside a directory of
+another case or normalisation gives that code), the `portable_key` unit test,
+the `ids_store` tests that `plan_keyed` refuses an NFC/NFD pair, an NFC file
+over an NFD directory, a pair that differs in both case and normalisation (as a
+file and as a directory), and `İ` beside `I` with a combining dot, under both
+keys, while `é`/`e` and, where case is significant, a case pair (`İ` beside
+`i` with the dot among them) still plan, the `refuse_folded_paths` test, and the
 CLI test that `validate` reports the pair (`ids.path-collision` where the disk
 reads both stems back in one spelling) and `plan` refuses it with nothing
 written.
