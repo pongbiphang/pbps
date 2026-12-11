@@ -572,16 +572,28 @@ impl Queue {
                 if after.as_ref().is_some_and(|after| place <= *after) {
                     return;
                 }
-                best.insert(place, change);
                 // The last kept must still find a place behind what ranks
                 // before it: waiting candidates, children kept, and the rest
-                // of this pass.
-                while let Some(((changes, ..), _)) = best.last_key_value()
-                    && ahead[changes - base] + before + best.len() > room + spare
-                {
-                    best.pop_last();
+                // of this pass. Room is made before the change goes in, so a
+                // pass never holds more than its bound, not even for an
+                // instant (#3336): while the worst of the pass with this
+                // change in it would find no place, it leaves, and when this
+                // change is that worst, it never enters.
+                loop {
+                    let (worst, entering) = match best.last_key_value() {
+                        Some((last, _)) if *last > place => (last.0, false),
+                        _ => (place.0, true),
+                    };
+                    if ahead[worst - base] + before + best.len() < room + spare {
+                        break;
+                    }
                     more = true;
+                    if entering {
+                        return;
+                    }
+                    best.pop_last();
                 }
+                best.insert(place, change);
                 *held = (*held).max(best.len());
             });
             let Some(last) = best.last_key_value().map(|(last, _)| last.clone()) else {
