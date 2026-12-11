@@ -1,22 +1,16 @@
 //! Whether the connected role holds what a plan's statements spend
-//! (`doctor --plan`, DEC-3443.1).
-//!
-//! The demands come from [`crate::emit::demands`]; this asks them. Batched,
-//! so the round trips do not grow with the plan: one question holds every
-//! demand on a schema, relation, type, routine, extension, text search
-//! object or the database, each looked up in its own catalog; the referrers
-//! of deleted rows are one more; grant authority reuses the plan-free
-//! `doctor`'s question per target (decision 428). Every catalog asked is
-//! readable by PUBLIC, and the live module `demands3443` asks them as a narrow
-//! login.
+//! (`doctor --plan`, DEC-3443.1): the demands [`crate::emit::demands`]
+//! states, asked in batches so the round trips do not follow the statement
+//! count. Every catalog read is readable by PUBLIC; the live module
+//! `demands3443` asks them as a narrow login.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use pbps_db::doctor::{Answer, Asked, Holding, PlanRights, Right, Securable as On};
 use pbps_db::{Conn, DbError, Param};
 use pbps_model::{ObjectName, Permission};
 
-use super::{Held, Securable, flag, ledger_tables, optional_flag, spelled, text};
+use super::{Held, OWNERSHIP, Securable, flag, ledger_tables, optional_flag, spelled, text};
 
 /// Every asked demand's answer, and the ledger and lock rights every apply
 /// spends, asked as the plan-free `doctor` asks them.
@@ -34,34 +28,32 @@ pub async fn plan_rights(conn: &mut Conn, asked: &[Asked]) -> Result<PlanRights,
             // hold is the deployer's default ACL (decision 484).
             (On::Relation(o) | On::Columns(o, _), Right::Privilege(word)) if *created => {
                 let held = super::data::future_privilege(conn, &o.schema, word).await?;
-                rights
-                    .answers
-                    .push(answer(i, word, spell(&demand.on), held.into()));
+                let on = spell(&demand.on);
+                rights.answers.push(answer(i, *word, on, held.into()));
             }
             (On::Referrers(o, gone), Right::Privilege(word)) => referrers.push((i, o, gone, *word)),
             (On::Grant(target), Right::GrantOption(p)) => {
-                rights
-                    .answers
-                    .extend(grant_option(conn, i, target, *p).await?);
+                let answers = grant_option(conn, i, target, *p).await?;
+                rights.answers.extend(answers);
             }
             (On::Grant(target), Right::Revoke(role, p)) => revokes.push((i, target, role, *p)),
             _ => catalog.push((i, demand)),
         }
     }
-    rights
-        .answers
-        .extend(catalog_answers(conn, &catalog).await?);
-    rights
-        .answers
-        .extend(referrer_answers(conn, &referrers).await?);
-    rights.answers.extend(revoke_answers(conn, &revokes).await?);
+    let answers = [
+        catalog_answers(conn, &catalog).await?,
+        referrer_answers(conn, &referrers).await?,
+        revoke_answers(conn, &revokes).await?,
+    ];
+    rights.answers.extend(answers.into_iter().flatten());
     Ok(rights)
 }
 
-fn answer(asked: usize, right: &str, on: String, holding: Holding) -> Answer {
+fn answer(asked: usize, right: impl Into<String>, on: String, holding: Holding) -> Answer {
+    let right = right.into();
     Answer {
         asked,
-        right: right.to_owned(),
+        right,
         on,
         holding,
     }
@@ -71,35 +63,31 @@ fn answer(asked: usize, right: &str, on: String, holding: Holding) -> Answer {
 /// and its own [`super::missing`], over a [`Held`] that holds nothing else.
 async fn ledger_gaps(conn: &mut Conn) -> Result<Vec<pbps_db::doctor::PermissionGap>, DbError> {
     let mut held = Held::default();
-    for (_, present, schema) in
-        super::read_schemas(conn, &[crate::state::LEDGER_SCHEMA.to_owned()]).await?
-    {
+    let schema = [crate::state::LEDGER_SCHEMA.to_owned()];
+    for (_, present, schema) in super::read_schemas(conn, &schema).await? {
         held.ledger_schema = present.then_some(schema);
     }
     let ledger = ledger_tables();
-    for (object, present, table) in super::read_tables(conn, &ledger, &super::MANAGED_KINDS).await?
-    {
-        if present {
-            held.ledger_objects.insert(object, table);
-        }
-    }
+    let tables = super::read_tables(conn, &ledger, &super::MANAGED_KINDS).await?;
+    held.ledger_objects = (tables.into_iter())
+        .filter_map(|(object, present, table)| present.then_some((object, table)))
+        .collect();
     held.ledger_migration_needed = held.ledger_objects.contains_key(&ledger[0])
         && !crate::state::timeline_columns_present(conn).await?;
-    Ok(super::missing(&held)
+    let gaps = super::missing(&held)
         .into_iter()
         .map(|g| pbps_db::doctor::PermissionGap {
             permission: g.permission,
             securable: g.securable(),
             why: g.why,
-        })
-        .collect())
+        });
+    Ok(gaps.collect())
 }
 
 /// The securable as this engine's `GRANT` names it.
 fn spell(on: &On) -> String {
     let two = |o: &ObjectName| format!("{}.{}", spelled(&o.schema), spelled(&o.name));
     match on {
-        On::Database => "DATABASE".to_owned(),
         On::Schema(s) => format!("SCHEMA {}", spelled(s)),
         On::Relation(o) | On::Referrers(o, _) => format!("TABLE {}", two(o)),
         On::Columns(o, columns) => {
@@ -107,31 +95,13 @@ fn spell(on: &On) -> String {
             format!("TABLE {} ({})", two(o), columns.join(", "))
         }
         On::Type(o) => format!("TYPE {}", two(o)),
-        On::Routine(r) => format!(
-            "ROUTINE {}({})",
-            two(&r.name),
-            r.args
-                .iter()
-                .map(|a| a.shown().to_string())
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
+        On::Routine(r) => {
+            let args: Vec<String> = r.args.iter().map(|a| a.shown().to_string()).collect();
+            format!("ROUTINE {}({})", two(&r.name), args.join(", "))
+        }
         On::Extension(e) => format!("EXTENSION {}", spelled(e)),
         On::Search(kind, o) => format!("{} {}", kind.engine_word().to_uppercase(), two(o)),
-        On::Grant(target) => super::grants::question(target, Permission::Select)
-            .0
-            .to_string(),
-    }
-}
-
-/// The word a right is reported as. Ownership is not a privilege, and no
-/// `GRANT` can give it (see [`super::OWNERSHIP`]).
-fn word(right: &Right) -> String {
-    match right {
-        Right::Privilege(word) => (*word).to_owned(),
-        Right::Ownership => super::OWNERSHIP.to_owned(),
-        Right::Drop => format!("{} (of it or of its schema)", super::OWNERSHIP),
-        Right::GrantOption(_) | Right::Revoke(..) | Right::Install(_) => String::new(),
+        On::Grant(t) => super::grants::question(t, Permission::Select).0.to_string(),
     }
 }
 
@@ -144,26 +114,34 @@ async fn catalog_answers(
     if asked.is_empty() {
         return Ok(Vec::new());
     }
-    let mut cells: Vec<String> = Vec::new();
+    let (mut cells, mut shown) = (Vec::new(), Vec::new());
     for (i, demand) in asked {
-        let (kind, schema, name, detail) = catalog_key(&demand.on, &demand.right);
-        let right = match &demand.right {
-            Right::Privilege(word) => (*word).to_owned(),
-            Right::Ownership => "OWNERSHIP".to_owned(),
-            Right::Drop => "DROP".to_owned(),
-            Right::Install(_) => "INSTALL".to_owned(),
+        // The word the question asks by, and the one the answer reports:
+        // ownership is no privilege, and no `GRANT` gives it.
+        let (word, reported) = match &demand.right {
+            Right::Privilege(word) => (*word, (*word).to_owned()),
+            Right::Ownership => ("OWNERSHIP", OWNERSHIP.to_owned()),
+            Right::Drop => ("DROP", format!("{OWNERSHIP} (of it or of its schema)")),
+            Right::Install(_) => ("INSTALL", String::new()),
             Right::GrantOption(_) | Right::Revoke(..) => {
-                return Err(DbError::BadRow(
-                    "a grant demand reached the catalog question".into(),
-                ));
+                let bug = "a grant demand reached the catalog question";
+                return Err(DbError::BadRow(bug.into()));
             }
         };
-        cells.extend([i.to_string(), kind.to_owned(), schema, name, detail, right]);
+        let (kind, schema, name, detail) = match (&demand.right, &demand.on) {
+            (Right::Install(version), On::Extension(e)) => {
+                ("install", String::new(), e.clone(), version.clone())
+            }
+            _ => catalog_key(&demand.on),
+        };
+        cells.push(i.to_string());
+        cells.extend([kind.to_owned(), schema, name, detail]);
+        cells.push(word.to_owned());
+        shown.push(reported);
     }
     let params: Vec<Param<'_>> = cells.iter().map(|c| Param::Str(c)).collect();
-    let rows = conn
-        .query_with(&catalog_question(asked.len()), &params)
-        .await?;
+    let question = catalog_question(asked.len());
+    let rows = conn.query_with(&question, &params).await?;
     // Per demand: whether a row was found, whether every row found holds
     // the right (a routine named without its overload can find several),
     // and whether the extension version is trusted.
@@ -177,69 +155,40 @@ async fn catalog_answers(
         }
     }
     let mut out = Vec::new();
-    for (i, demand) in asked {
+    for ((i, demand), reported) in asked.iter().zip(shown) {
         let (present, ok, trusted) = found.get(&i.to_string()).copied().unwrap_or_default();
-        let (right, on) = match &demand.right {
-            // Trusted, so the database's `CREATE` is enough; otherwise only a
-            // superuser may (measured on 16 and 18).
-            Right::Install(version) if trusted == Some(true) => (
-                "CREATE".to_owned(),
-                format!("DATABASE, for {} {version}", spell(&demand.on)),
+        let on = spell(&demand.on);
+        // Trusted, so the database's `CREATE` is enough; otherwise only a
+        // superuser may.
+        let (right, on) = match (&demand.right, trusted) {
+            (Right::Install(v), Some(true)) => ("CREATE".into(), format!("DATABASE, for {on} {v}")),
+            (Right::Install(v), _) => (
+                "SUPERUSER".into(),
+                format!("the role, for the untrusted {on} {v}"),
             ),
-            Right::Install(version) => (
-                "SUPERUSER".to_owned(),
-                format!(
-                    "the role, for the untrusted {} {version}",
-                    spell(&demand.on)
-                ),
-            ),
-            other @ (Right::Privilege(_)
-            | Right::Ownership
-            | Right::Drop
-            | Right::GrantOption(_)
-            | Right::Revoke(..)) => (word(other), spell(&demand.on)),
+            _ => (reported, on),
         };
         let holding = if present { ok.into() } else { Holding::Absent };
-        out.push(Answer {
-            asked: *i,
-            right,
-            on,
-            holding,
-        });
+        out.push(answer(*i, right, on, holding));
     }
     Ok(out)
 }
 
 /// `(kind, schema, name, detail)` for the catalog question. `detail` is a
 /// JSON array: the columns of a column set, or a routine's argument types.
-fn catalog_key(on: &On, right: &Right) -> (&'static str, String, String, String) {
-    let json = |items: Vec<String>| serde_json::to_string(&items).unwrap_or_default();
+fn catalog_key(on: &On) -> (&'static str, String, String, String) {
+    let detail = |kind, o: &ObjectName, items: Vec<&str>| {
+        let json = serde_json::to_string(&items).unwrap_or_default();
+        (kind, o.schema.clone(), o.name.clone(), json)
+    };
     let object = |kind, o: &ObjectName| (kind, o.schema.clone(), o.name.clone(), String::new());
     match on {
-        On::Database => ("database", String::new(), String::new(), String::new()),
         On::Schema(s) => ("schema", s.clone(), String::new(), String::new()),
         On::Relation(o) => object("relation", o),
-        On::Columns(o, columns) => (
-            "relation",
-            o.schema.clone(),
-            o.name.clone(),
-            json(columns.iter().map(|c| c.raw().to_owned()).collect()),
-        ),
+        On::Columns(o, columns) => detail("relation", o, columns.iter().map(|c| c.raw()).collect()),
         On::Type(o) => object("type", o),
-        On::Routine(r) => (
-            "routine",
-            r.name.schema.clone(),
-            r.name.name.clone(),
-            json(r.args.iter().map(|a| a.raw().to_owned()).collect()),
-        ),
-        On::Extension(e) => match right {
-            Right::Install(version) => ("install", String::new(), e.clone(), version.clone()),
-            Right::Privilege(_)
-            | Right::Ownership
-            | Right::Drop
-            | Right::GrantOption(_)
-            | Right::Revoke(..) => ("extension", String::new(), e.clone(), String::new()),
-        },
+        On::Routine(r) => detail("routine", &r.name, r.args.iter().map(|a| a.raw()).collect()),
+        On::Extension(e) => ("extension", String::new(), e.clone(), String::new()),
         On::Search(pbps_model::SearchKind::Dictionary, o) => object("dictionary", o),
         On::Search(pbps_model::SearchKind::Config, o) => object("configuration", o),
         // Asked by their own questions above.
@@ -273,7 +222,6 @@ SELECT w.i, o.oid IS NOT NULL AS present, o.trusted,
     WHEN w.kind = 'schema' THEN pg_catalog.has_schema_privilege(o.oid, w.right_word)
     WHEN w.kind = 'type' THEN pg_catalog.has_type_privilege(o.oid, w.right_word)
     WHEN w.kind = 'routine' THEN pg_catalog.has_function_privilege(o.oid, w.right_word)
-    WHEN w.kind = 'database' THEN pg_catalog.has_database_privilege(o.oid, w.right_word)
     WHEN w.kind = 'relation' THEN pg_catalog.has_table_privilege(o.oid, w.right_word)
       OR CASE WHEN w.right_word IN ('SELECT', 'INSERT', 'UPDATE', 'REFERENCES') THEN
            COALESCE((SELECT pg_catalog.bool_and(COALESCE(
@@ -290,61 +238,49 @@ SELECT w.i, o.oid IS NOT NULL AS present, o.trusted,
          ELSE false END
   END AS held
   FROM wanted w
+  LEFT JOIN pg_catalog.pg_namespace n ON n.nspname = w.schema_name
   LEFT JOIN LATERAL (
     SELECT n.oid, n.nspowner AS owner, NULL::oid AS nsp, NULL::boolean AS trusted
-      FROM pg_catalog.pg_namespace n WHERE w.kind = 'schema' AND n.nspname = w.schema_name
-    UNION ALL
-    SELECT c.oid, c.relowner, c.relnamespace, NULL FROM pg_catalog.pg_class c
-      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-     WHERE w.kind = 'relation' AND n.nspname = w.schema_name AND c.relname = w.object_name
+     WHERE w.kind = 'schema' AND n.oid IS NOT NULL
+    UNION ALL SELECT c.oid, c.relowner, c.relnamespace, NULL FROM pg_catalog.pg_class c
+     WHERE w.kind = 'relation' AND c.relnamespace = n.oid AND c.relname = w.object_name
        AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
-    UNION ALL
-    SELECT t.oid, t.typowner, t.typnamespace, NULL FROM pg_catalog.pg_type t
-      JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
-     WHERE w.kind = 'type' AND n.nspname = w.schema_name AND t.typname = w.object_name
-    UNION ALL
-    SELECT p.oid, p.proowner, p.pronamespace, NULL FROM pg_catalog.pg_proc p
-      JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
-     WHERE w.kind = 'routine' AND n.nspname = w.schema_name AND p.proname = w.object_name
+    UNION ALL SELECT t.oid, t.typowner, t.typnamespace, NULL FROM pg_catalog.pg_type t
+     WHERE w.kind = 'type' AND t.typnamespace = n.oid AND t.typname = w.object_name
+    UNION ALL SELECT p.oid, p.proowner, p.pronamespace, NULL FROM pg_catalog.pg_proc p
+     WHERE w.kind = 'routine' AND p.pronamespace = n.oid AND p.proname = w.object_name
        AND ARRAY(SELECT pg_catalog.format_type(u.ty, NULL)
-                   FROM pg_catalog.unnest(p.proargtypes) WITH ORDINALITY u(ty, pos)
-                  ORDER BY u.pos)
+                   FROM pg_catalog.unnest(p.proargtypes) WITH ORDINALITY u(ty, pos) ORDER BY u.pos)
          = ARRAY(SELECT pg_catalog.json_array_elements_text(
                    CASE WHEN w.kind = 'routine' THEN w.detail::json END))
-    UNION ALL
-    SELECT e.oid, e.extowner, NULL, NULL FROM pg_catalog.pg_extension e
+    UNION ALL SELECT e.oid, e.extowner, NULL, NULL FROM pg_catalog.pg_extension e
      WHERE w.kind = 'extension' AND e.extname = w.object_name
-    UNION ALL
-    SELECT d.oid, d.dictowner, d.dictnamespace, NULL FROM pg_catalog.pg_ts_dict d
-      JOIN pg_catalog.pg_namespace n ON n.oid = d.dictnamespace
-     WHERE w.kind = 'dictionary' AND n.nspname = w.schema_name AND d.dictname = w.object_name
-    UNION ALL
-    SELECT c.oid, c.cfgowner, c.cfgnamespace, NULL FROM pg_catalog.pg_ts_config c
-      JOIN pg_catalog.pg_namespace n ON n.oid = c.cfgnamespace
-     WHERE w.kind = 'configuration' AND n.nspname = w.schema_name AND c.cfgname = w.object_name
-    UNION ALL
-    SELECT d.oid, d.datdba, NULL,
+    UNION ALL SELECT d.oid, d.dictowner, d.dictnamespace, NULL FROM pg_catalog.pg_ts_dict d
+     WHERE w.kind = 'dictionary' AND d.dictnamespace = n.oid AND d.dictname = w.object_name
+    UNION ALL SELECT c.oid, c.cfgowner, c.cfgnamespace, NULL FROM pg_catalog.pg_ts_config c
+     WHERE w.kind = 'configuration' AND c.cfgnamespace = n.oid AND c.cfgname = w.object_name
+    UNION ALL SELECT d.oid, d.datdba, NULL,
            (SELECT v.trusted FROM pg_catalog.pg_available_extension_versions v
              WHERE v.name = w.object_name AND v.version = w.detail)
       FROM pg_catalog.pg_database d
-     WHERE w.kind IN ('database', 'install') AND d.datname = pg_catalog.current_database()
+     WHERE w.kind = 'install' AND d.datname = pg_catalog.current_database()
   ) o ON true"
     )
 }
 
-/// A delete's asked index, its table, the keys the plan drops before it, and
-/// the privilege its probe reads with.
+/// A delete's asked index, its table, the keys dropped before it, and the
+/// privilege its probe reads with.
 type Referrers<'a> = (
     usize,
     &'a ObjectName,
-    &'a std::collections::BTreeSet<(ObjectName, String)>,
+    &'a BTreeSet<(ObjectName, String)>,
     &'a str,
 );
 
-/// The tables whose foreign key references a table a row is deleted from:
-/// the delete probe reads each one's key columns as the apply login. One
-/// question per table rows are deleted from, finding its children in `pg_constraint` as the probe
-/// finds them; a key the plan drops first is not read (decision 513).
+/// The tables whose foreign key references a table a row is deleted from,
+/// found in `pg_constraint` as the delete probe finds them: it reads each
+/// one's key columns as the apply login. A key the plan drops first is not
+/// read (decision 513).
 async fn referrer_answers(
     conn: &mut Conn,
     asked: &[Referrers<'_>],
@@ -387,13 +323,9 @@ async fn referrer_answers(
             let columns: Vec<String> =
                 serde_json::from_str(&text(row, "columns")?).unwrap_or_default();
             let on = On::Columns(child.clone(), columns.into_iter().map(Into::into).collect());
-            out.push(answer(*i, word, spell(&on), flag(row, "held")?.into()));
-            out.push(answer(
-                *i,
-                "USAGE",
-                spell(&On::Schema(child.schema.clone())),
-                flag(row, "usage_ok")?.into(),
-            ));
+            out.push(answer(*i, *word, spell(&on), flag(row, "held")?.into()));
+            let schema = spell(&On::Schema(child.schema.clone()));
+            out.push(answer(*i, "USAGE", schema, flag(row, "usage_ok")?.into()));
         }
     }
     Ok(out)
@@ -421,7 +353,7 @@ async fn grant_option(
         let right = format!("{with} (PostgreSQL 17 or later)");
         return Ok(vec![answer(
             i,
-            &right,
+            right,
             securable.to_string(),
             Holding::Missing,
         )]);
@@ -431,15 +363,15 @@ async fn grant_option(
     let on = securable.to_string();
     let mut out = Vec::new();
     if rows.is_empty() {
-        out.push(answer(i, &with, on.clone(), Holding::Absent));
+        out.push(answer(i, &*with, on.clone(), Holding::Absent));
     }
     for row in &rows {
         // Only the schema's question keeps a row for an absent target.
         if matches!(target, pbps_model::GrantTarget::Schema(_)) && !flag(row, "present")? {
-            out.push(answer(i, &with, on.clone(), Holding::Absent));
+            out.push(answer(i, &*with, on.clone(), Holding::Absent));
             continue;
         }
-        out.push(answer(i, &with, on.clone(), flag(row, "held")?.into()));
+        out.push(answer(i, &*with, on.clone(), flag(row, "held")?.into()));
         if !flag(row, "usage_ok")? {
             let schema = match &securable {
                 Securable::Object(o) | Securable::Routine(o, _) => o.schema.clone(),
@@ -474,8 +406,7 @@ async fn revoke_answers(
     }
     // The question's rows do not name their grantee, so it is asked once
     // per revoked role: a plan revokes from few.
-    let roles: std::collections::BTreeSet<&str> =
-        asked.iter().map(|(_, _, r, _)| r.raw()).collect();
+    let roles: BTreeSet<&str> = asked.iter().map(|(_, _, r, _)| r.raw()).collect();
     let mut by_role = BTreeMap::new();
     for role in roles {
         let query = super::grants::catalog_question(&super::values_list(1, 1));
@@ -501,9 +432,10 @@ async fn revoke_answers(
                 continue;
             }
             let (grantor, role) = (spelled(&text(row, "grantor")?), spelled(role.raw()));
+            let right = format!("the authority of grantor {grantor} to revoke {word} from {role}");
             out.push(answer(
                 *i,
-                &format!("the authority of grantor {grantor} to revoke {word} from {role}"),
+                right,
                 securable.to_string(),
                 flag(row, "held")?.into(),
             ));

@@ -4817,6 +4817,10 @@ applies.
 - **Exit codes.** 0 when every right is held; 2 for a gap or an absent
   securable; 1 for a plan it cannot read or admit, an unreachable target, or
   an engine that does not answer yet (SQL Server and SQLite).
+- **Limits** (DEC-3443.1). The read-back asks `SELECT` on the whole table,
+  since the plan carries no column list, so a login holding `SELECT` only on
+  the declared columns is over-asked. A pre-flight probe runs before any
+  statement; its finding names the statement the probe belongs to.
 
 ### 9.6 Explaining a plan
 

@@ -1,20 +1,8 @@
 #![forbid(clippy::wildcard_enum_match_arm)]
 //! What each change's statements spend on PostgreSQL, beside the emitter that
-//! writes them (DEC-3443.2).
-//!
-//! One match over every family and every variant by name. A kind added
-//! without an arm here fails to build (E0004), and `forbid`, unlike the
-//! workspace's `warn`, cannot be lowered by a local `#[allow]`: a `_ =>` arm
-//! fails `clippy` wherever it is written. The source test beside this module
-//! pins the attribute, the absence of family-whole arms, `matches!` and
-//! `if let`, and one arm per variant.
-//!
-//! The rules are the engine's, measured on 16 and 18 by the live module
-//! `demands3443` of this crate's tests: DDL is authorized by ownership
-//! (decision 289), `DROP` by ownership of the object or of its schema, and
-//! every statement that names an object needs `USAGE` on its schema (decision
-//! 294), which [`demands`] adds once at the end. A probe the pre-flight runs is
-//! a function of its change, so its read is stated in the same arm.
+//! writes them (DEC-3443.2). `forbid`, unlike the workspace's `warn`, cannot
+//! be lowered by a local `#[allow]`. A probe's read is stated in its change's
+//! arm; `USAGE` on each named schema (decision 294) is added at the end.
 
 use pbps_db::doctor::{Demand, Demands, Right, Securable};
 use pbps_model::{
@@ -40,32 +28,23 @@ pub(crate) fn demands(change: &Change) -> Demands {
                 if let Some(of) = &table.partition_of {
                     d.own(&of.parent);
                 }
-                for column in table.columns.values() {
-                    d.uses(&column.ty);
-                }
+                table.columns.values().for_each(|c| d.uses(&c.ty));
                 // The probe for rows the new partition takes out of a DEFAULT.
                 if let Some(default) = beside_default {
                     d.read(default);
                 }
-                d.0.creates.push(Securable::Relation(name.clone()));
+                d.0.creates.push(rel(name));
             }
             TableChange::DropTable {
                 name, detach_from, ..
             } => {
-                if let Some(parent) = detach_from {
-                    d.own(parent);
-                }
-                d.need(Right::Drop, Securable::Relation(name.clone()));
+                detach_from.iter().for_each(|parent| d.own(parent));
+                d.need(Right::Drop, rel(name));
             }
             TableChange::RenameTable { from, to, .. } => {
                 d.own(from);
-                if from.schema != to.schema {
-                    d.create_in(&to.schema);
-                }
-                d.rename(
-                    Securable::Relation(from.clone()),
-                    Securable::Relation(to.clone()),
-                );
+                d.moved(&from.schema, &to.schema);
+                d.rename(rel(from), rel(to));
             }
             // SQLite's; this emitter refuses it, so nothing runs.
             TableChange::RebuildTable { .. } => {}
@@ -81,7 +60,7 @@ pub(crate) fn demands(change: &Change) -> Demands {
                 CommentTarget::Column { column, .. } => d.own(&column.table),
                 CommentTarget::Type { name, .. }
                 | CommentTarget::DomainConstraint { domain: name, .. } => {
-                    d.need(Right::Ownership, Securable::Type(type_object(name)));
+                    d.need(Right::Ownership, ty(name));
                 }
             },
         },
@@ -89,26 +68,15 @@ pub(crate) fn demands(change: &Change) -> Demands {
             // Refused by this emitter: a rebuild runs as its parts below.
             PartitionChange::RebuildPartitionedTable(_) => {}
             PartitionChange::CopyTableRows(copy) => {
-                d.need(
-                    Right::Privilege("SELECT"),
-                    Securable::Relation(copy.source.name.clone()),
-                );
-                d.need(
-                    Right::Privilege("INSERT"),
-                    Securable::Relation(copy.target.name.clone()),
-                );
+                d.privilege("SELECT", rel(&copy.source.name));
+                d.privilege("INSERT", rel(&copy.target.name));
             }
             // Without the right the engine warns and skips the table, and the
-            // apply goes on: advice, not a gap (measured on 16 and 18).
-            PartitionChange::AnalyzeTableTree(tree) => {
-                d.0.needs.push(Demand {
-                    advised: true,
-                    ..Demand::new(
-                        Right::Ownership,
-                        Securable::Relation(tree.parent.name.clone()),
-                    )
-                });
-            }
+            // apply goes on: advice, not a gap.
+            PartitionChange::AnalyzeTableTree(tree) => d.0.needs.push(Demand {
+                advised: true,
+                ..Demand::new(Right::Ownership, rel(&tree.parent.name))
+            }),
             PartitionChange::DetachPartition { table, parent, .. }
             | PartitionChange::AttachPartition { table, parent, .. } => {
                 d.own(parent);
@@ -126,27 +94,22 @@ pub(crate) fn demands(change: &Change) -> Demands {
                 table, from, to, ..
             } => {
                 d.own(table);
-                d.rename(
-                    Securable::Columns(table.clone(), [from.clone()].into()),
-                    Securable::Columns(table.clone(), [to.clone()].into()),
-                );
+                let columns = |c: &pbps_model::ColumnName| {
+                    Securable::Columns(table.clone(), [c.clone()].into())
+                };
+                d.rename(columns(from), columns(to));
             }
+            // The conversion probe reads the column's rows.
             ColumnChange::AlterColumnType { column, to, .. } => {
                 d.own(&column.table);
                 d.uses(to);
-                // The conversion probe reads the column's rows.
                 d.read(&column.table);
             }
             ColumnChange::AlterColumnNullability {
                 column,
                 to_nullable,
                 ..
-            } => {
-                d.own(&column.table);
-                if !to_nullable {
-                    d.read(&column.table);
-                }
-            }
+            } => d.altered(&column.table, !to_nullable),
             ColumnChange::DropColumn { column, .. }
             | ColumnChange::AlterColumnDefault { column, .. }
             | ColumnChange::AlterColumnExpression { column, .. }
@@ -157,70 +120,39 @@ pub(crate) fn demands(change: &Change) -> Demands {
             | ColumnChange::SetColumnDeprecated { .. } => {}
         },
         Change::Constraint(constraint) => match constraint {
-            ConstraintChange::SetPrimaryKey { table, to, .. } => {
-                d.own(table);
-                if to.is_some() {
-                    d.read(table);
-                    d.index_in(table);
-                }
-            }
-            ConstraintChange::SetExclusion { table, to, .. } => {
-                d.own(table);
-                if to.is_some() {
-                    d.read(table);
-                    d.index_in(table);
-                }
-            }
-            ConstraintChange::AddUnique { table, .. } => {
-                d.own(table);
-                d.read(table);
-                d.index_in(table);
-            }
-            ConstraintChange::AddCheck { table, .. } => {
-                d.own(table);
-                d.read(table);
-            }
+            ConstraintChange::SetPrimaryKey { table, to, .. } => d.keyed(table, to.is_some()),
+            ConstraintChange::SetExclusion { table, to, .. } => d.keyed(table, to.is_some()),
+            ConstraintChange::AddUnique { table, .. } => d.keyed(table, true),
+            ConstraintChange::AddCheck { table, .. } => d.altered(table, true),
             ConstraintChange::AddForeignKey {
                 table, constraint, ..
             } => {
-                d.own(table);
-                d.read(table);
+                d.altered(table, true);
                 // Authorized on the referenced side, per column (#215,
                 // decision 440), and its probe reads those columns.
                 let parent = Securable::Columns(
                     constraint.references_table.clone(),
                     constraint.references_columns.iter().cloned().collect(),
                 );
-                d.need(Right::Privilege("REFERENCES"), parent.clone());
-                d.need(Right::Privilege("SELECT"), parent);
+                d.privilege("REFERENCES", parent.clone());
+                d.privilege("SELECT", parent);
             }
             ConstraintChange::DropForeignKey { table, name } => {
                 d.own(table);
                 d.0.drops_keys.push((table.clone(), name.raw().to_owned()));
             }
             ConstraintChange::DropUnique { table, .. }
-            | ConstraintChange::DropCheck { table, .. } => {
-                d.own(table);
-            }
+            | ConstraintChange::DropCheck { table, .. } => d.own(table),
         },
         Change::Index(index) => match index {
             IndexChange::BuildPartitionedIndex(build) => {
-                d.own(&build.parent.name);
-                d.index_in(&build.parent.name);
-                for clone in &build.clones {
-                    d.own(&clone.leaf.name);
-                    d.index_in(&clone.leaf.name);
-                }
+                d.indexed(&build.parent.name);
+                build.clones.iter().for_each(|c| d.indexed(&c.leaf.name));
             }
             // An index's owner is its table's: there is no other to ask.
             IndexChange::SetIndexStorageParameters { table, .. } => d.own(table),
-            IndexChange::AddIndex { table, .. } => {
-                d.own(table);
-                d.index_in(table);
-            }
-            IndexChange::DropIndex { table, .. } => {
-                d.need(Right::Drop, Securable::Relation(table.clone()));
-            }
+            IndexChange::AddIndex { table, .. } => d.indexed(table),
+            IndexChange::DropIndex { table, .. } => d.need(Right::Drop, rel(table)),
         },
         Change::Policy(policy) => match policy {
             PolicyChange::CreatePolicy { table, .. }
@@ -237,10 +169,7 @@ pub(crate) fn demands(change: &Change) -> Demands {
                 let columns = std::iter::once(key_column.clone())
                     .chain(row.columns().map(|(c, _)| c.clone()))
                     .collect();
-                d.need(
-                    Right::Privilege("INSERT"),
-                    Securable::Columns(table.clone(), columns),
-                );
+                d.privilege("INSERT", Securable::Columns(table.clone(), columns));
                 d.key(table, key_column);
             }
             RowChange::UpdateRow {
@@ -250,25 +179,19 @@ pub(crate) fn demands(change: &Change) -> Demands {
                 ..
             } => {
                 let set = columns.keys().cloned().collect();
-                d.need(
-                    Right::Privilege("UPDATE"),
-                    Securable::Columns(table.clone(), set),
-                );
+                d.privilege("UPDATE", Securable::Columns(table.clone(), set));
                 d.key(table, key_column);
             }
-            // The reference-row delete. Its probe and its in-statement guard
-            // read every table whose key references this one, as the apply
-            // login, through the catalog: the plan does not name them.
+            // Its probe and its in-statement guard read every table whose key
+            // references this one, as the apply login, through the catalog:
+            // the plan does not name them.
             RowChange::DeleteRow {
                 table, key_column, ..
             } => {
-                d.need(
-                    Right::Privilege("DELETE"),
-                    Securable::Relation(table.clone()),
-                );
+                d.privilege("DELETE", rel(table));
                 d.key(table, key_column);
-                d.need(
-                    Right::Privilege("SELECT"),
+                d.privilege(
+                    "SELECT",
                     Securable::Referrers(table.clone(), Default::default()),
                 );
             }
@@ -316,38 +239,32 @@ pub(crate) fn demands(change: &Change) -> Demands {
         Change::TypeValue(value) => match value {
             TypeValueChange::AddEnumValue { name, .. }
             | TypeValueChange::RenameEnumValue { name, .. }
-            | TypeValueChange::AlterDomain { name, .. } => {
-                d.need(Right::Ownership, Securable::Type(type_object(name)));
-            }
+            | TypeValueChange::AlterDomain { name, .. } => d.need(Right::Ownership, ty(name)),
             TypeValueChange::EnumRebuild {
                 name, tmp, step, ..
             } => match step {
                 pbps_model::EnumRebuildStep::Create { .. } => {
                     d.create_in(tmp.schema());
-                    d.0.creates.push(Securable::Type(type_object(tmp)));
+                    d.0.creates.push(ty(tmp));
                 }
                 pbps_model::EnumRebuildStep::Retype { column, .. } => {
                     d.own(&column.table);
-                    d.need(Right::Privilege("USAGE"), Securable::Type(type_object(tmp)));
+                    d.privilege("USAGE", ty(tmp));
                 }
                 pbps_model::EnumRebuildStep::Swap { .. } => {
-                    d.need(Right::Drop, Securable::Type(type_object(name)));
-                    d.need(Right::Ownership, Securable::Type(type_object(tmp)));
-                    d.rename(
-                        Securable::Type(type_object(tmp)),
-                        Securable::Type(type_object(name)),
-                    );
+                    d.need(Right::Drop, ty(name));
+                    d.need(Right::Ownership, ty(tmp));
+                    d.rename(ty(tmp), ty(name));
                 }
             },
         },
-        // Refused by this emitter: the principal is the cluster's, and the
-        // refusal hands a human the statement (ADR-0010 §3). Nothing runs.
+        // Refused by this emitter as by-hand steps (ADR-0010 §3): nothing runs.
         Change::Role(role) => match role {
             RoleChange::CreateRole { .. }
             | RoleChange::DropRole { .. }
             | RoleChange::RenameRole { .. } => {}
         },
-        Change::Type(ty) => match ty {
+        Change::Type(r#type) => match r#type {
             TypeChange::CreateType {
                 name, definition, ..
             } => {
@@ -355,35 +272,24 @@ pub(crate) fn demands(change: &Change) -> Demands {
                 if let pbps_model::ManagedType::Domain { base, .. } = definition.as_ref() {
                     d.uses(base);
                 }
-                d.0.creates.push(Securable::Type(type_object(name)));
+                d.0.creates.push(ty(name));
             }
-            TypeChange::DropType { name, .. } => {
-                d.need(Right::Drop, Securable::Type(type_object(name)));
-            }
+            TypeChange::DropType { name, .. } => d.need(Right::Drop, ty(name)),
             TypeChange::RenameType { from, to, .. } => {
-                d.need(Right::Ownership, Securable::Type(type_object(from)));
-                if from.schema() != to.schema() {
-                    d.create_in(to.schema());
-                }
-                d.rename(
-                    Securable::Type(type_object(from)),
-                    Securable::Type(type_object(to)),
-                );
+                d.need(Right::Ownership, ty(from));
+                d.moved(from.schema(), to.schema());
+                d.rename(ty(from), ty(to));
             }
         },
         Change::Extension(extension) => match extension {
+            // No `CREATE` on its schema: a trusted script runs as the
+            // bootstrap superuser, an untrusted one needs a superuser anyway.
             ExtensionChange::CreateExtension {
                 name, definition, ..
             } => {
-                d.need(
-                    Right::Install(definition.version.clone()),
-                    Securable::Extension(name.raw().to_owned()),
-                );
-                // No `CREATE` on `definition.schema`: a trusted script runs as
-                // the bootstrap superuser, an untrusted one needs a superuser
-                // anyway (measured, DEC-3443.2).
-                d.0.creates
-                    .push(Securable::Extension(name.raw().to_owned()));
+                let on = Securable::Extension(name.raw().to_owned());
+                d.need(Right::Install(definition.version.clone()), on.clone());
+                d.0.creates.push(on);
             }
             ExtensionChange::DropExtension { name, .. }
             | ExtensionChange::UpdateExtension { name, .. } => {
@@ -412,9 +318,7 @@ pub(crate) fn demands(change: &Change) -> Demands {
             }
             SearchChange::RenameSearch { from, to, .. } => {
                 d.need(Right::Ownership, search_object(from));
-                if from.name.schema() != to.name.schema() {
-                    d.create_in(to.name.schema());
-                }
+                d.moved(from.name.schema(), to.name.schema());
                 d.rename(search_object(from), search_object(to));
             }
         },
@@ -422,8 +326,12 @@ pub(crate) fn demands(change: &Change) -> Demands {
     d.with_schema_usage()
 }
 
-fn type_object(name: &TypeRef) -> ObjectName {
-    ObjectName::new(name.schema(), name.name())
+fn rel(name: &ObjectName) -> Securable {
+    Securable::Relation(name.clone())
+}
+
+fn ty(name: &TypeRef) -> Securable {
+    Securable::Type(ObjectName::new(name.schema(), name.name()))
 }
 
 fn search_object(name: &pbps_model::SearchRef) -> Securable {
@@ -441,47 +349,66 @@ impl Spend {
         self.0.needs.push(Demand::new(right, on));
     }
 
+    fn privilege(&mut self, word: &'static str, on: Securable) {
+        self.need(Right::Privilege(word), on);
+    }
+
     fn own(&mut self, table: &ObjectName) {
-        self.need(Right::Ownership, Securable::Relation(table.clone()));
+        self.need(Right::Ownership, rel(table));
     }
 
     fn create_in(&mut self, schema: &str) {
-        self.need(
-            Right::Privilege("CREATE"),
-            Securable::Schema(schema.to_owned()),
-        );
+        self.privilege("CREATE", Securable::Schema(schema.to_owned()));
     }
 
-    /// A new index goes into its table's schema, and `DefineIndex` checks
-    /// `CREATE` there again even for the table's owner; a retype's rebuild of
-    /// existing indexes does not (measured, DEC-3443.2).
-    fn index_in(&mut self, table: &ObjectName) {
-        self.create_in(&table.schema);
+    /// A move to another schema needs `CREATE` there.
+    fn moved(&mut self, from: &str, to: &str) {
+        if from != to {
+            self.create_in(to);
+        }
     }
 
     /// A pre-flight probe's read of the table's rows.
     fn read(&mut self, table: &ObjectName) {
-        self.need(
-            Right::Privilege("SELECT"),
-            Securable::Relation(table.clone()),
-        );
+        self.privilege("SELECT", rel(table));
+    }
+
+    /// An `ALTER TABLE`, and the probe of what it adds when `probed`.
+    fn altered(&mut self, table: &ObjectName, probed: bool) {
+        self.own(table);
+        if probed {
+            self.read(table);
+        }
+    }
+
+    /// A new index goes into its table's schema, and `DefineIndex` checks
+    /// `CREATE` there again even for the table's owner; a retype's rebuild of
+    /// existing indexes does not.
+    fn indexed(&mut self, table: &ObjectName) {
+        self.own(table);
+        self.create_in(&table.schema);
+    }
+
+    /// A key constraint: probed and indexed when one is added.
+    fn keyed(&mut self, table: &ObjectName, added: bool) {
+        self.altered(table, added);
+        if added {
+            self.create_in(&table.schema);
+        }
     }
 
     /// A row statement finds its row by the key column.
     fn key(&mut self, table: &ObjectName, key: &pbps_model::ColumnName) {
-        self.need(
-            Right::Privilege("SELECT"),
+        self.privilege(
+            "SELECT",
             Securable::Columns(table.clone(), [key.clone()].into()),
         );
     }
 
     /// `USAGE` on a declared type a column or domain is built on.
-    fn uses(&mut self, ty: &ColumnType) {
-        if let Some(user) = ty.type_ref() {
-            self.need(
-                Right::Privilege("USAGE"),
-                Securable::Type(type_object(user)),
-            );
+    fn uses(&mut self, column: &ColumnType) {
+        if let Some(user) = column.type_ref() {
+            self.privilege("USAGE", ty(user));
         }
     }
 
@@ -491,19 +418,17 @@ impl Spend {
 
     fn create_module(&mut self, id: &ModuleId) {
         match id {
-            // `TRIGGER` on its table, which ownership also gives. The
-            // function it runs is named only inside the definition, which
-            // this tool does not parse (ADR-0009 §1).
-            ModuleId::Trigger { on, .. } => {
-                self.need(Right::Privilege("TRIGGER"), Securable::Relation(on.clone()));
-            }
+            // `TRIGGER` on its table, which ownership also gives. The function
+            // it runs is named only inside the definition, which this tool
+            // does not parse (ADR-0009 §1).
+            ModuleId::Trigger { on, .. } => self.privilege("TRIGGER", rel(on)),
             ModuleId::Routine(routine) => {
                 self.create_in(&routine.name.schema);
                 self.0.creates.push(Securable::Routine(routine.clone()));
             }
             ModuleId::Named(view) => {
                 self.create_in(&view.schema);
-                self.0.creates.push(Securable::Relation(view.clone()));
+                self.0.creates.push(rel(view));
             }
         }
     }
@@ -515,38 +440,28 @@ impl Spend {
             ModuleId::Routine(routine) => {
                 self.need(Right::Drop, Securable::Routine(routine.clone()));
             }
-            ModuleId::Named(view) => self.need(Right::Drop, Securable::Relation(view.clone())),
+            ModuleId::Named(view) => self.need(Right::Drop, rel(view)),
         }
     }
 
-    /// Adds `USAGE` on the schema of every securable named, once (decision
-    /// 294). A grant's target is left out: its own question asks the schema.
+    /// Adds `USAGE` on the schema of every securable named, once. A grant's
+    /// target is left out: its own question asks the schema.
     fn with_schema_usage(mut self) -> Demands {
-        let schemas: std::collections::BTreeSet<String> = self
-            .0
-            .needs
-            .iter()
-            .filter_map(|demand| schema_of(&demand.on))
+        let schemas: std::collections::BTreeSet<String> = (self.0.needs.iter())
+            .filter_map(|demand| match &demand.on {
+                Securable::Relation(o)
+                | Securable::Columns(o, _)
+                | Securable::Referrers(o, _)
+                | Securable::Type(o)
+                | Securable::Search(_, o) => Some(o.schema.clone()),
+                Securable::Routine(r) => Some(r.name.schema.clone()),
+                Securable::Schema(_) | Securable::Extension(_) | Securable::Grant(_) => None,
+            })
             .collect();
         for schema in schemas {
-            self.need(Right::Privilege("USAGE"), Securable::Schema(schema));
+            self.privilege("USAGE", Securable::Schema(schema));
         }
         self.0
-    }
-}
-
-fn schema_of(on: &Securable) -> Option<String> {
-    match on {
-        Securable::Relation(o)
-        | Securable::Columns(o, _)
-        | Securable::Referrers(o, _)
-        | Securable::Type(o)
-        | Securable::Search(_, o) => Some(o.schema.clone()),
-        Securable::Routine(r) => Some(r.name.schema.clone()),
-        Securable::Schema(_)
-        | Securable::Database
-        | Securable::Extension(_)
-        | Securable::Grant(_) => None,
     }
 }
 

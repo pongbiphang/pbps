@@ -322,3 +322,18 @@ fn the_plan_check_needs_one_target_and_is_not_a_paths_only_run() {
         crate::Cli::try_parse_from(["pbps", "doctor", "--plan", "p.json", "--env", "dev"]).is_ok()
     );
 }
+
+/// A finding names the statement by its own first line, not by the session
+/// settings written before it (measured: every PostgreSQL statement of the
+/// flow acceptance began with `SET search_path`).
+#[test]
+fn a_statement_is_named_by_its_own_line_not_its_session_settings() {
+    assert_eq!(
+        head("SET search_path = \"app\", \"pg_temp\";\nDROP TABLE \"app\".\"old\";"),
+        "DROP TABLE \"app\".\"old\";"
+    );
+    // Negative: a statement that is only a setting keeps it, and an empty one
+    // names nothing.
+    assert_eq!(head("\n  SET lock_timeout = 0;\n"), "SET lock_timeout = 0;");
+    assert_eq!(head(""), "");
+}

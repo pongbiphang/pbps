@@ -1,17 +1,6 @@
 //! `pbps doctor --plan <file>`: whether the account `apply` will use holds
-//! every right the plan's statements spend (DEC-3443.1).
-//!
-//! It reads the plan through the checks `apply` makes (`saved_plan::decode`,
-//! then `admit` with the file's own checksum, since nothing runs here), lowers
-//! it as `apply` does, and asks the engine each change's demand, stated beside
-//! its emitter (DEC-3443.2). Not part of `plan --db`: the account that plans
-//! is often not the one that applies.
-//!
-//! The walk is in apply order. A securable an earlier change creates is owned
-//! by the apply login, so a later ownership demand on it is met and never
-//! asked; a privilege on a table it creates is asked of the deployer's default
-//! ACL (decision 484). A later demand on a renamed securable is asked of the
-//! name the database has now.
+//! every right the plan's statements spend (DEC-3443.1). Not part of
+//! `plan --db`: the account that plans is often not the one that applies.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -42,7 +31,26 @@ pub(crate) struct Walk {
 }
 
 impl Walk {
-    fn spend(&mut self, asked: Asked, by: Spender) {
+    /// Asks `need` of the database as it stands before the plan: met by an
+    /// earlier creation, or under the name an earlier rename moved it from.
+    fn take(&mut self, mut need: Demand, by: Spender, created: &[Securable], renamed: &[Rename]) {
+        let by_creation = created.iter().any(|c| need.on.owned_through(c));
+        // A privilege on a table's rows stays asked even of a table the plan
+        // creates: its owner can revoke it from itself (decision 484).
+        let rows = matches!(need.right, Right::Privilege(_))
+            && matches!(
+                need.on,
+                Securable::Relation(_) | Securable::Columns(..) | Securable::Referrers(..)
+            );
+        if let (true, false, Some(at)) = (by_creation, rows, by) {
+            self.by_creation.push((need, at));
+            return;
+        }
+        need.on = (renamed.iter().rev()).fold(need.on, |on, (from, to)| on.before_rename(from, to));
+        let asked = Asked {
+            demand: need,
+            created: by_creation,
+        };
         match self.asked.iter().position(|a| *a == asked) {
             Some(i) => self.spent_by[i].push(by),
             None => {
@@ -53,6 +61,8 @@ impl Walk {
     }
 }
 
+type Rename = (Securable, Securable);
+
 /// Walks the changes in apply order. `steps` is each change's index and its
 /// statements; `data` the tables whose rows are read back. `None` when the
 /// engine states no demand for a change: not answered.
@@ -62,9 +72,7 @@ pub(crate) fn walk<'a>(
     data: impl Iterator<Item = &'a ObjectName>,
     demands: impl Fn(&Change) -> Option<Demands>,
 ) -> Option<Walk> {
-    let mut walk = Walk::default();
-    let mut created: Vec<Securable> = Vec::new();
-    let mut renamed: Vec<(Securable, Securable)> = Vec::new();
+    let (mut walk, mut created, mut renamed) = (Walk::default(), Vec::new(), Vec::new());
     let mut dropped_keys = std::collections::BTreeSet::new();
     let mut position = 0;
     for (change, statements) in steps {
@@ -77,32 +85,21 @@ pub(crate) fn walk<'a>(
         // The guard counts the rows a drop requirement forbids, reading the
         // table it drops (DEC-2400.2).
         for guard in statements.iter().filter_map(|s| s.drop_guard.as_ref()) {
+            let (table, schema) = (guard.table.clone(), guard.table.schema.clone());
             d.needs.push(Demand::new(
                 Right::Privilege("SELECT"),
-                Securable::Relation(guard.table.clone()),
+                Securable::Relation(table),
             ));
             d.needs.push(Demand::new(
                 Right::Privilege("USAGE"),
-                Securable::Schema(guard.table.schema.clone()),
+                Securable::Schema(schema),
             ));
         }
         for mut need in d.needs {
             if let Securable::Referrers(_, gone) = &mut need.on {
                 gone.extend(dropped_keys.iter().cloned());
             }
-            let by_creation = created.iter().any(|c| need.on.owned_through(c));
-            if by_creation && !is_table_privilege(&need) {
-                walk.by_creation.push((need, at));
-                continue;
-            }
-            need.on = before_renames(&need.on, &renamed);
-            walk.spend(
-                Asked {
-                    demand: need,
-                    created: by_creation,
-                },
-                Some(at),
-            );
+            walk.take(need, Some(at), &created, &renamed);
         }
         for (from, to) in d.renames {
             match created.iter_mut().find(|c| **c == from) {
@@ -118,35 +115,12 @@ pub(crate) fn walk<'a>(
             Right::Privilege("SELECT"),
             Securable::Relation(table.clone()),
         );
-        let by_creation = created.iter().any(|c| need.on.owned_through(c));
-        let on = before_renames(&need.on, &renamed);
-        let asked = Asked {
-            demand: Demand { on, ..need },
-            created: by_creation,
-        };
-        walk.spend(asked, None);
+        walk.take(need, None, &created, &renamed);
     }
     Some(walk)
 }
 
-/// A privilege on a table's rows, which its owner can revoke from itself
-/// (decision 484): asked even of a table the plan creates.
-fn is_table_privilege(demand: &Demand) -> bool {
-    matches!(demand.right, Right::Privilege(_))
-        && matches!(
-            demand.on,
-            Securable::Relation(_) | Securable::Columns(..) | Securable::Referrers(..)
-        )
-}
-
-fn before_renames(on: &Securable, renamed: &[(Securable, Securable)]) -> Securable {
-    renamed
-        .iter()
-        .rev()
-        .fold(on.clone(), |on, (from, to)| on.before_rename(from, to))
-}
-
-/// What the plan's statements are, for naming the one that spends a right.
+/// The walked plan, and each statement's first line for naming it.
 struct Plan {
     walk: Walk,
     heads: Vec<String>,
@@ -165,6 +139,7 @@ fn prepare(
     let raw = std::fs::read_to_string(path)
         .with_context(|| format!("cannot read `{}`", path.display()))?;
     let plan = crate::saved_plan::decode(&raw, path)?;
+    // Nothing runs here, so the file's own checksum stands for `--checksum`.
     let checksum = plan.wire_fingerprint();
     let engine = crate::engine::of(driver);
     pbps_cli::with_plan_dialect!(&dialect, |d| {
@@ -177,33 +152,31 @@ fn prepare(
             };
             steps.push((*change, group.statements()));
         }
-        let changes: Vec<Change> = admitted
-            .changes
-            .changes
-            .iter()
+        let changes: Vec<Change> = (admitted.changes.changes.iter())
             .map(|c| c.change.clone())
             .collect();
-        let Some(walk) = walk(&changes, &steps, admitted.data.keys(), |c| {
-            engine.demands(c)
-        }) else {
+        let demands = |c: &Change| engine.demands(c);
+        let Some(walk) = walk(&changes, &steps, admitted.data.keys(), demands) else {
             return Ok(None);
         };
-        let heads = lowered
-            .statements()
-            .iter()
-            .map(|s| {
-                s.sql
-                    .lines()
-                    .find(|l| !l.trim().is_empty())
-                    .unwrap_or("")
-                    .trim()
-                    .chars()
-                    .take(72)
-                    .collect()
-            })
-            .collect();
+        let heads = lowered.statements().iter().map(|s| head(&s.sql)).collect();
         Ok(Some(Plan { walk, heads }))
     })
+}
+
+/// A statement's first line that is its own: the session settings an emitter
+/// writes before it (`SET search_path`) name no change.
+fn head(sql: &str) -> String {
+    let lines: Vec<&str> = sql
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let own = lines
+        .iter()
+        .find(|l| !l.starts_with("SET "))
+        .or(lines.first());
+    own.map_or("", |l| l).chars().take(72).collect()
 }
 
 /// `pbps doctor --plan <file>` against one target.
@@ -213,25 +186,21 @@ pub fn cmd_doctor_plan(
     path: &Path,
     json: bool,
 ) -> anyhow::Result<()> {
+    let refuse = |id, message: String| -> anyhow::Result<()> {
+        output::or_unanswerable(COMMAND, json, id, Err(anyhow::anyhow!(message)))
+    };
     let Some(Requested { name, target }) = one else {
-        let refusal = anyhow::anyhow!(
-            "`doctor --plan` checks the account one target applies with: pass --env <name> or --db <connection>"
-        );
-        return output::or_unanswerable(COMMAND, json, "environment.unconfigured", Err(refusal));
+        let message = "`doctor --plan` checks the account one target applies with: \
+                       pass --env <name> or --db <connection>";
+        return refuse("environment.unconfigured", message.to_owned());
     };
     let target = output::or_unanswerable(COMMAND, json, "environment.unconfigured", target)?;
-    let driver = target.driver();
-    let plan = output::or_unanswerable_at(
-        COMMAND,
-        json,
-        "plan.unadmitted",
-        path,
-        prepare(project, path, driver),
-    )?;
-    let Some(plan) = plan else {
-        let name = crate::engine::of(driver).name();
-        let refusal = anyhow::anyhow!("{name} does not answer `doctor --plan` yet");
-        return output::or_unanswerable(COMMAND, json, "permission.unknown", Err(refusal));
+    let (driver, engine) = (target.driver(), crate::engine::of(target.driver()));
+    let prepared = prepare(project, path, driver);
+    let Some(plan) = output::or_unanswerable_at(COMMAND, json, "plan.unadmitted", path, prepared)?
+    else {
+        let message = format!("{} does not answer `doctor --plan` yet", engine.name());
+        return refuse("permission.unknown", message);
     };
     let label = name.unwrap_or_else(|| target.label.clone());
     let rt = output::or_unanswerable(COMMAND, json, "runtime.unavailable", crate::db::runtime())?;
@@ -239,34 +208,20 @@ pub fn cmd_doctor_plan(
         let mut conn = pbps_db::Conn::connect(driver, target.connection())
             .await
             .map_err(|e| ("environment.unreachable", format!("{label}: {e}")))?;
-        crate::engine::of(driver)
-            .plan_rights(&mut conn, &plan.walk.asked)
-            .await
-            .map_err(|e| {
-                (
-                    "permission.unknown",
-                    format!("{label}: the rights could not be read: {e}"),
-                )
-            })
+        let rights = engine.plan_rights(&mut conn, &plan.walk.asked).await;
+        let unread = |e| format!("{label}: the rights could not be read: {e}");
+        rights.map_err(|e| ("permission.unknown", unread(e)))
     });
     let rights = match rights {
         Ok(rights) => rights,
-        Err((id, message)) => {
-            return output::or_unanswerable(COMMAND, json, id, Err(anyhow::anyhow!(message)));
-        }
+        Err((id, message)) => return refuse(id, message),
     };
     let subject = crate::engine::permission_subject(driver);
-    let mut findings: Vec<Finding> = rights
-        .every_apply
-        .iter()
+    let mut findings: Vec<Finding> = (rights.every_apply.iter())
         .map(|g| {
-            Finding::error(
-                "permission.missing",
-                format!(
-                    "{label}: the {subject} lacks {} on {} — {}",
-                    g.permission, g.securable, g.why
-                ),
-            )
+            let (right, on, why) = (g.permission, &g.securable, &g.why);
+            let message = format!("{label}: the {subject} lacks {right} on {on} — {why}");
+            Finding::error("permission.missing", message)
         })
         .collect();
     findings.extend(findings_of(&plan, &rights.answers, &label, subject));
@@ -295,20 +250,12 @@ fn findings_of(
         let Some(asked) = plan.walk.asked.get(a.asked) else {
             continue;
         };
-        let entry = grouped.entry((a.right.as_str(), a.on.as_str())).or_insert((
-            Holding::Held,
-            true,
-            Vec::new(),
-        ));
+        let key = (a.right.as_str(), a.on.as_str());
+        let entry = grouped
+            .entry(key)
+            .or_insert((Holding::Held, true, Vec::new()));
         // The worst answer stands: absent, then missing, then held.
-        let rank = |h: Holding| match h {
-            Holding::Held => 0,
-            Holding::Missing => 1,
-            Holding::Absent => 2,
-        };
-        if rank(a.holding) > rank(entry.0) {
-            entry.0 = a.holding;
-        }
+        entry.0 = entry.0.max(a.holding);
         entry.1 &= asked.demand.advised;
         entry.2.extend(&plan.walk.spent_by[a.asked]);
     }
@@ -325,7 +272,10 @@ fn findings_of(
             ),
             (Holding::Missing, true) => Finding::warning(
                 "permission.advised",
-                format!("{label}: the {subject} does not hold {right} on {on} — {why}; the statement runs and skips it"),
+                format!(
+                    "{label}: the {subject} does not hold {right} on {on} — {why}; \
+                     the statement runs and skips it"
+                ),
             ),
             (Holding::Missing, false) => Finding::error(
                 "permission.missing",
@@ -334,27 +284,21 @@ fn findings_of(
         });
     }
     for (demand, at) in &plan.walk.by_creation {
-        out.push(Finding::note(
-            "permission.held-by-creation",
-            format!(
-                "{label}: {:?} on {:?} is held because an earlier statement creates it — {}",
-                demand.right,
-                demand.on,
-                spender(plan, Some(*at), 0)
-            ),
-        ));
+        let (right, on, why) = (&demand.right, &demand.on, spender(plan, Some(*at), 0));
+        let message = format!(
+            "{label}: {right:?} on {on:?} is held because an earlier statement creates it — {why}"
+        );
+        out.push(Finding::note("permission.held-by-creation", message));
     }
     out
 }
 
 fn spender(plan: &Plan, first: Spender, more: usize) -> String {
     let first = match first {
-        Some(at) => format!(
-            "statement {} of {}: {}",
-            at + 1,
-            plan.heads.len(),
-            plan.heads.get(at).map_or("", String::as_str)
-        ),
+        Some(at) => {
+            let head = plan.heads.get(at).map_or("", String::as_str);
+            format!("statement {} of {}: {head}", at + 1, plan.heads.len())
+        }
         None => "reading the declared rows back before the apply records them".to_owned(),
     };
     match more {

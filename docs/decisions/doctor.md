@@ -1520,14 +1520,28 @@ unreachable target, or an engine with no answer yet (SQL Server and SQLite in
 this part) exits 1. A gap or an absent securable exits 2; all held exits 0.
 
 The questions are batched, so their round trips do not follow the statement
-count: one question finds every schema, relation, type, routine, extension,
-text search object and the database by kind and name and asks each demand of
-it (a missing row reads as absent, never as not held); one per table whose
-rows are deleted reads its referencing children as the delete probe finds
-them; grant authority reuses the plan-free question per granted object
-(decision 428), and a revoke's original grantor is one catalog question per
-role the plan revokes from (decision 483). Rejected: one round trip per statement, and
-readiness inside `plan --db`.
+count: one question finds every schema, relation, type, routine, extension
+and text search object by kind and name, and the database for an extension
+install, and asks each demand of it (a missing row reads as absent, never as
+not held); one per table whose rows are deleted reads its referencing
+children as the delete probe finds them; grant authority reuses the plan-free
+question per granted object (decision 428), and a revoke's original grantor
+is one catalog question per role the plan revokes from (decision 483).
+Rejected: one round trip per statement, and readiness inside `plan --db`.
+
+Two limits are kept, each stated where the finding is read:
+
+- **The read-back asks the whole table.** `SavedPlan.data` carries each
+  table's key scope and no column list, so the read-back demand is `SELECT`
+  on the table, held by the table privilege or by every live column's. A
+  login that holds `SELECT` only on the declared columns is over-asked: the
+  finding names a remedy wider than the apply needs. Carrying the read
+  columns in the plan would move its format version.
+- **A pre-flight probe runs before any statement.** `apply` runs the probes
+  (the delete probe's read of the referencing children, for one) before the
+  first statement, so a probe's missing right fails the apply before anything
+  runs. The finding still names the statement the
+  probe belongs to, so the remedy points at the change that needs it.
 
 <a id="dec-3443-2"></a>
 
@@ -1556,8 +1570,9 @@ so a later delete probe does not read through it (decision 513).
 Statement-level reads come from the typed statement fields (`drop_guard`).
 
 Every demand shape was run on PostgreSQL 16 and 18 as a narrow login, once
-with each part withheld and once with all of them (the live module
-`demands3443` in `pbps-pg`); the demands follow what was measured:
+with each part withheld and once with all of them, by
+`demands3443::each_demand_shape_is_necessary_and_sufficient_on_16_and_18` in
+`pbps-pg`'s live tests; the demands follow what was measured:
 
 - `ALTER TABLE`, `COMMENT ON`, `ALTER TYPE ... ADD VALUE`, `ATTACH` and
   `DETACH PARTITION` (both tables), `DROP TRIGGER ... ON` and a retype that
@@ -1566,25 +1581,38 @@ with each part withheld and once with all of them (the live module
   owner.
 - `CREATE TABLE`, and `SET SCHEMA` at its destination: `CREATE` on the
   schema.
-- `CREATE INDEX` and a key's index (`ADD UNIQUE`, `PRIMARY KEY`, `EXCLUDE`):
-  ownership *and* `CREATE` on the schema, which `DefineIndex` checks again
-  for the table's owner. The research expected ownership alone.
-- `CREATE EXTENSION`: a trusted version needs `CREATE` on the database only,
-  because its script runs as the bootstrap superuser, and no `CREATE` on its
-  schema, which the research expected; an untrusted one needs a superuser.
 - A declared type in a column: `USAGE` on the type. A foreign key:
   `REFERENCES` on the parent's columns, and its probe `SELECT` on them.
-- `CREATE TRIGGER`: `TRIGGER` on the table and `EXECUTE` on its function. The
-  function is named only inside the definition, so only `TRIGGER` is
-  demanded; `EXECUTE` is PUBLIC's by default.
 - A copy of a rebuild: `SELECT` on the source and `INSERT` on the target. A
   row delete: `DELETE` and `SELECT` on its key; its probe, `SELECT` on each
   referencing child's key columns, as the apply login. `ANALYZE`: runs either
   way, so its ownership is advice.
 - A `GRANT`: ownership or the privilege with grant option.
 
-A role change spends nothing here: the PostgreSQL emitter refuses every role
-change as a by-hand step (ADR-0010 §3), so no `CREATEROLE` or `ADMIN` demand
-is stated. Rejected: a required parameter on `Statement::new`, since probes
+**Measured corrections.** Three demands differ from what was expected, each
+measured on 16 and 18 by
+`demands3443::each_demand_shape_is_necessary_and_sufficient_on_16_and_18`:
+
+- `CREATE INDEX`, and the index of `ADD UNIQUE`, a primary key or an
+  exclusion constraint, needs ownership *and* `CREATE` on the table's schema:
+  `DefineIndex` checks `CREATE` there again even for the table's owner. A
+  retype that rebuilds existing indexes does not.
+- A trusted `CREATE EXTENSION` needs `CREATE` on the database only: its
+  script runs as the bootstrap superuser, so `CREATE` on the target schema is
+  not checked. An untrusted one needs a superuser.
+- `CREATE TRIGGER` needs `TRIGGER` on the table and `EXECUTE` on its
+  function, both measured, but only `TRIGGER` is demanded. The function is
+  named only inside the definition, which this tool does not parse (ADR-0009
+  §1), and PUBLIC holds `EXECUTE` on a new function by default. A function
+  whose `EXECUTE` was revoked from PUBLIC fails the apply with no finding.
+
+**Measurement gaps.** `ALTER EXTENSION ... SET SCHEMA` is not measured: a
+login owns only an extension it installed itself, so the fixture cannot hand
+it one; its demand (ownership, and `CREATE` at the destination) follows the
+engine's documentation. A role change has an empty arm and spends nothing
+here: the PostgreSQL emitter refuses every role change as a by-hand step
+(ADR-0010 §3), so no `CREATEROLE` or `ADMIN` demand is stated or measured.
+
+Rejected: a required parameter on `Statement::new`, since probes
 and ledger writes are not statements of a change; and a trait method alone,
 since a body that ignores a new variant still compiles.

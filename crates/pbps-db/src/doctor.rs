@@ -536,21 +536,14 @@ pub enum DefaultRows {
 }
 
 // ---------------------------------------------------------------------------
-// What a plan's statements spend (`doctor --plan`, DEC-3443.1, DEC-3443.2)
+// What a plan's statements spend (`doctor --plan`, DEC-3443.1, DEC-3443.2):
+// engine-free words, as for [`Ask`] (DECISIONS 417).
 // ---------------------------------------------------------------------------
-//
-// The ask is engine-free and the answer the engine's, as for [`Ask`]
-// (DECISIONS 417): each engine states a change's demand beside its emitter,
-// in these words, and answers the list in its own catalog.
 
-/// Where a right is held. Engine-free: the engine spells it as its `GRANT`
-/// names it when it answers.
+/// Where a right is held; the engine spells it as its `GRANT` does.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Securable {
-    /// The database the plan is applied to.
-    Database,
     Schema(String),
-    /// A table, view or other relation.
     Relation(ObjectName),
     /// Columns of a relation. A privilege on them is held on the relation or
     /// on every one of them, since both engines grant `SELECT`, `INSERT`,
@@ -560,15 +553,12 @@ pub enum Securable {
     /// question is asked: the delete probe reads them, and the plan does not
     /// name them. The keys the plan drops before the delete are left out.
     Referrers(ObjectName, BTreeSet<(ObjectName, String)>),
-    /// A declared enum or domain.
     Type(ObjectName),
     Routine(pbps_model::RoutineId),
     /// An extension, by name: extensions are not schema-qualified.
     Extension(String),
-    /// A text search dictionary or configuration.
     Search(pbps_model::SearchKind, ObjectName),
-    /// What a role grant names, exactly as the plan carries it: the engine's
-    /// grant authority is per target and overload.
+    /// What a role grant names: grant authority is per target and overload.
     Grant(GrantTarget),
 }
 
@@ -594,7 +584,6 @@ pub enum Right {
     Install(String),
 }
 
-/// One right one statement spends.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Demand {
     pub right: Right,
@@ -680,8 +669,8 @@ impl Securable {
     }
 }
 
-/// Whether the account holds one asked right.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Whether the account holds one asked right, from best to worst.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Holding {
     Held,
     Missing,
@@ -695,9 +684,8 @@ impl From<bool> for Holding {
     }
 }
 
-/// One right the engine asked, spelled the way its `GRANT` names it. One
-/// demand can answer as several: the referrers of a table are the tables the
-/// engine finds.
+/// One right the engine asked, spelled as its `GRANT` does. One demand can
+/// answer as several: the referrers of a table are the tables it finds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Answer {
     /// The index of the demand in the list asked.
@@ -715,7 +703,6 @@ pub struct Asked {
     pub created: bool,
 }
 
-/// What the engine answered for a plan.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PlanRights {
     pub answers: Vec<Answer>,

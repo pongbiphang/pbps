@@ -329,3 +329,25 @@ fn the_pin_refuses_a_wildcard_a_family_arm_and_a_missing_or_doubled_arm() {
     let field = format!("{good}PartitionChange::Copy(_) => {{}}\n");
     assert_eq!(check(&field, &kinds), Ok(()));
 }
+
+/// Arms merged into one or-pattern still name each variant once, and a
+/// variant written twice in it, or left out of it, still fails.
+#[test]
+fn an_or_pattern_arm_names_each_variant_once() {
+    let kinds = vec![
+        ("TableChange".to_owned(), "DropTable".to_owned()),
+        ("TableChange".to_owned(), "RenameTable".to_owned()),
+    ];
+    let head = "#![forbid(clippy::wildcard_enum_match_arm)]\n";
+    let merged = format!(
+        "{head}match c {{ TableChange::DropTable {{ .. }} | TableChange::RenameTable {{ .. }} => {{}} }}\n"
+    );
+    assert_eq!(check(&merged, &kinds), Ok(()));
+    let doubled = merged.replace(
+        "RenameTable { .. }",
+        "RenameTable { .. } | TableChange::DropTable { .. }",
+    );
+    assert!(check(&doubled, &kinds).is_err(), "{doubled}");
+    let missing = merged.replace(" | TableChange::RenameTable { .. }", "");
+    assert!(check(&missing, &kinds).is_err(), "{missing}");
+}
