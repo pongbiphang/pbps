@@ -648,7 +648,8 @@ fn a_conversion_counting_on_reads_the_old_counter() {
         })
     };
     let identity = || pbps_model::ValueSource::Identity(pbps_model::Identity::new(1, 1));
-    let counter = Securable::Grant(pbps_model::GrantTarget::Sequence(t("app.t").column("id")));
+    // The old sequence's, which the change gives up: not the one it creates.
+    let counter = Securable::Replaced(t("app.t").column("id"));
     let on = numbering(sequence(1), identity());
     assert!(
         has(&on, Right::Privilege("SELECT"), counter.clone()),
@@ -1234,4 +1235,105 @@ fn a_created_routine_spends_execute_on_itself() {
         kind: pbps_model::ModuleKind::Function,
     }));
     assert!(!has(&gone, Right::Privilege("EXECUTE"), on), "{gone:?}");
+}
+
+/// What a numbering change's statements do, and what it asks, agree: each
+/// `OWNER TO` the emitter writes is the authority to give a sequence to the
+/// table's owner, each `setval` is `UPDATE` on the sequence the change
+/// creates, and a counter read of the old sequence is `SELECT` on the one
+/// the change gives up, which is not the one it creates (DEC-3443.2). A serial
+/// added to a table spends the new sequence on the rows it backfills.
+#[test]
+fn what_numbering_statements_do_is_what_they_ask() {
+    use pbps_model::ValueSource as V;
+    let serial = || V::Sequence(pbps_model::OwnedSequence::serial());
+    let identity = || V::Identity(pbps_model::Identity::new(1, 1));
+    let column = t("app.t").column("n");
+    let numbering = |from: V, to: V| {
+        Change::Column(ColumnChange::AlterColumnNumbering {
+            uid: Uid::generate(UidKind::Column),
+            column: column.clone(),
+            ty: "integer".parse().unwrap(),
+            from,
+            to,
+        })
+    };
+    let added = |source: V| {
+        let mut spec = pbps_model::Column::new("integer".parse().unwrap());
+        spec.value_source = source;
+        Change::Column(ColumnChange::AddColumn {
+            uid: Uid::generate(UidKind::Column),
+            table: t("app.t"),
+            name: "n".into(),
+            column: Box::new(spec),
+        })
+    };
+    let new = Securable::Grant(GrantTarget::Sequence(column.clone()));
+    let old = Securable::Replaced(column.clone());
+    let table = Securable::Relation(t("app.t"));
+    let cases = [
+        // (change, owner transferred, setval of the new sequence, old read,
+        // backfill)
+        (numbering(V::None, serial()), true, true, false, false),
+        (numbering(V::None, identity()), false, true, false, false),
+        (numbering(serial(), identity()), false, true, true, false),
+        (numbering(identity(), serial()), true, true, true, false),
+        (
+            numbering(V::Default("1".to_owned()), serial()),
+            true,
+            true,
+            false,
+            false,
+        ),
+        // A retune moves nothing, and gives nothing away.
+        (numbering(serial(), serial()), false, false, false, false),
+        (
+            numbering(identity(), identity()),
+            false,
+            false,
+            false,
+            false,
+        ),
+        (added(serial()), true, false, false, true),
+        (added(identity()), false, false, false, false),
+        (added(V::None), false, false, false, false),
+    ];
+    for (change, owner, setval, read, backfill) in cases {
+        let sql: String = (crate::Postgres::new()
+            .fixture_emit(&change, pbps_model::Strategy::default()))
+        .expect("emit")
+        .iter()
+        .map(|s| s.sql.clone())
+        .collect();
+        let d = demands(&change);
+        let context = format!("{change:?}\n{sql}\n{d:?}");
+        assert_eq!(sql.contains("OWNER TO"), owner, "{context}");
+        assert_eq!(
+            has(&d, Right::GiveToOwner, table.clone()),
+            owner,
+            "{context}"
+        );
+        assert_eq!(sql.contains("pg_catalog.setval"), setval, "{context}");
+        assert_eq!(
+            has(&d, Right::Privilege("UPDATE"), new.clone()),
+            setval,
+            "{context}"
+        );
+        assert_eq!(sql.contains("last_value"), read, "{context}");
+        assert_eq!(
+            has(&d, Right::Privilege("SELECT"), old.clone()),
+            read,
+            "{context}"
+        );
+        // The old counter is never asked of the sequence the change creates.
+        assert!(
+            !has(&d, Right::Privilege("SELECT"), new.clone()),
+            "{context}"
+        );
+        assert_eq!(
+            has(&d, Right::Privilege(NEXTVAL), new.clone()),
+            backfill,
+            "{context}"
+        );
+    }
 }

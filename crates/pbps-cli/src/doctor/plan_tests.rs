@@ -693,6 +693,278 @@ fn an_insert_leaving_out_a_new_serial_asks_its_sequence_as_created() {
     assert!(nextval("s").is_empty(), "{:?}", walk.asked);
 }
 
+fn numbered_column(
+    table: &str,
+    column: &str,
+    from: pbps_model::ValueSource,
+    to: pbps_model::ValueSource,
+) -> Change {
+    Change::Column(ColumnChange::AlterColumnNumbering {
+        uid: Uid::generate(UidKind::Column),
+        column: t(table).column(column),
+        ty: "integer".parse().unwrap(),
+        from,
+        to,
+    })
+}
+
+fn serial_source() -> pbps_model::ValueSource {
+    pbps_model::ValueSource::Sequence(pbps_model::OwnedSequence::serial())
+}
+
+fn identity_source() -> pbps_model::ValueSource {
+    pbps_model::ValueSource::Identity(pbps_model::Identity::new(1, 1))
+}
+
+fn insert_into(table: &str, supplied: &[(&str, i64)]) -> Change {
+    let mut row = pbps_model::Row::default();
+    for (column, value) in supplied {
+        row.0
+            .insert((*column).into(), pbps_model::Value::Int(*value));
+    }
+    Change::Row(RowChange::InsertRow {
+        table: t(table),
+        key_column: "id".into(),
+        identity_key: false,
+        key: pbps_model::RowKey::from("1"),
+        row,
+        defaults: Default::default(),
+        types: Default::default(),
+    })
+}
+
+fn sequence_of(table: &str, column: &str) -> Securable {
+    Securable::Grant(pbps_model::GrantTarget::Sequence(t(table).column(column)))
+}
+
+/// What is asked of a demand: its answers' `created` flags, in order.
+fn created_of(walk: &Walk, right: Right, on: &Securable) -> Vec<bool> {
+    (walk.asked.iter())
+        .filter(|a| a.demand.right == right && a.demand.on == *on)
+        .map(|a| a.created)
+        .collect()
+}
+
+/// The three sequences of a conversion are told apart: the counter of the
+/// old one is read as the catalog has it, the one the change creates is
+/// moved with `setval` (`UPDATE`, even of an empty table) and asked of the
+/// default ACL, and an old sequence an earlier change of the plan created is
+/// answered as created too.
+#[test]
+fn a_conversion_reads_the_old_sequence_and_moves_the_new_one() {
+    let read = Right::Privilege("SELECT");
+    let walk = walked(&[numbered_column(
+        "app.t",
+        "n",
+        serial_source(),
+        identity_source(),
+    )]);
+    let old = Securable::Replaced(t("app.t").column("n"));
+    assert_eq!(
+        created_of(&walk, read.clone(), &old),
+        [false],
+        "{:?}",
+        walk.asked
+    );
+    assert_eq!(
+        created_of(
+            &walk,
+            Right::Privilege("UPDATE"),
+            &sequence_of("app.t", "n")
+        ),
+        [true],
+        "{:?}",
+        walk.asked
+    );
+    // Negative: the read is not asked of the sequence the change creates.
+    assert!(created_of(&walk, read.clone(), &sequence_of("app.t", "n")).is_empty());
+    // A source put on a column that had none reads no old counter.
+    let none = walked(&[numbered_column(
+        "app.t",
+        "n",
+        pbps_model::ValueSource::None,
+        identity_source(),
+    )]);
+    assert!(
+        created_of(&none, read.clone(), &old).is_empty(),
+        "{:?}",
+        none.asked
+    );
+    assert_eq!(
+        created_of(
+            &none,
+            Right::Privilege("UPDATE"),
+            &sequence_of("app.t", "n")
+        ),
+        [true]
+    );
+    // The old sequence is one an earlier change created: then it is the
+    // default ACL's to answer.
+    let earlier = Change::Column(ColumnChange::AddColumn {
+        uid: Uid::generate(UidKind::Column),
+        table: t("app.t"),
+        name: "n".into(),
+        column: Box::new({
+            let mut column = pbps_model::Column::new("integer".parse().unwrap());
+            column.value_source = serial_source();
+            column
+        }),
+    });
+    let walk = walked(&[
+        earlier,
+        numbered_column("app.t", "n", serial_source(), identity_source()),
+    ]);
+    assert_eq!(created_of(&walk, read, &old), [true], "{:?}", walk.asked);
+}
+
+/// A column whose DEFAULT the plan removed calls nothing for a later insert
+/// (the catalog's DEFAULT is the pre-plan one), through renames; one it
+/// replaced by a new `serial` is asked of the new sequence instead.
+#[test]
+fn an_insert_after_a_conversion_asks_nothing_of_the_old_sequence() {
+    use pbps_dialect::{RowOperation, RowWrite};
+    let numbered = |walk: &Walk| -> Vec<std::collections::BTreeSet<pbps_model::ColumnName>> {
+        (walk.asked.iter())
+            .filter_map(|a| {
+                if let Securable::Numbered(RowWrite {
+                    operation: RowOperation::Insert { columns },
+                    ..
+                }) = &a.demand.on
+                {
+                    Some(columns.clone())
+                } else {
+                    None
+                }
+            })
+            .collect()
+    };
+    let set = |names: &[&str]| -> std::collections::BTreeSet<pbps_model::ColumnName> {
+        names.iter().map(|n| (*n).into()).collect()
+    };
+    // Without a conversion the insert leaves `n` out, so its DEFAULT is asked.
+    let plain = walked(&[insert_into("app.t", &[("x", 1)])]);
+    assert_eq!(numbered(&plain), [set(&["id", "x"])]);
+    // After it, `n` is as good as supplied.
+    let converted = walked(&[
+        numbered_column("app.t", "n", serial_source(), identity_source()),
+        insert_into("app.t", &[("x", 1)]),
+    ]);
+    assert_eq!(numbered(&converted), [set(&["id", "n", "x"])]);
+    // Through a rename of the column: the catalog knows it by its old name.
+    let renamed = Change::Column(ColumnChange::RenameColumn {
+        uid: Uid::generate(UidKind::Column),
+        table: t("app.t"),
+        from: "n".into(),
+        to: "n2".into(),
+        table_was: None,
+    });
+    let walk = walked(&[
+        numbered_column("app.t", "n", serial_source(), identity_source()),
+        renamed,
+        insert_into("app.t", &[("x", 1)]),
+    ]);
+    assert_eq!(numbered(&walk), [set(&["id", "n", "x"])]);
+    // A serial replaced by a new one: the old DEFAULT is gone and the new
+    // sequence, which the plan created, is asked as created.
+    let walk = walked(&[
+        numbered_column("app.t", "n", identity_source(), serial_source()),
+        insert_into("app.t", &[("x", 1)]),
+    ]);
+    assert_eq!(
+        created_of(
+            &walk,
+            Right::Privilege("USAGE, UPDATE"),
+            &sequence_of("app.t", "n")
+        ),
+        [true],
+        "{:?}",
+        walk.asked
+    );
+    // A serial the conversion removed is no longer asked as created.
+    let made = Change::Column(ColumnChange::AddColumn {
+        uid: Uid::generate(UidKind::Column),
+        table: t("app.t"),
+        name: "n".into(),
+        column: Box::new({
+            let mut column = pbps_model::Column::new("integer".parse().unwrap());
+            column.value_source = serial_source();
+            column
+        }),
+    });
+    let walk = walked(&[
+        made,
+        numbered_column("app.t", "n", serial_source(), identity_source()),
+        insert_into("app.t", &[("x", 1)]),
+    ]);
+    // Spent by the added column's backfill alone: the insert, two changes
+    // later, calls the identity's sequence, which asks nothing.
+    let nextval = Right::Privilege("USAGE, UPDATE");
+    let at = (walk.asked.iter())
+        .position(|a| a.demand.right == nextval && a.demand.on == sequence_of("app.t", "n"))
+        .expect("the backfill is asked");
+    assert_eq!(walk.spent_by[at], [Some(0)], "{:?}", walk.asked);
+}
+
+/// A `serial` added to a table the login does not own is given to the
+/// table's owner: that authority is asked of the table as the database has
+/// it, and met where the plan created the table.
+#[test]
+fn a_serial_added_to_a_table_asks_the_authority_to_give_it_to_the_owner() {
+    let added = |table: &str| {
+        Change::Column(ColumnChange::AddColumn {
+            uid: Uid::generate(UidKind::Column),
+            table: t(table),
+            name: "n".into(),
+            column: Box::new({
+                let mut column = pbps_model::Column::new("integer".parse().unwrap());
+                column.value_source = serial_source();
+                column
+            }),
+        })
+    };
+    let walk = walked(&[added("app.t")]);
+    assert!(asks(
+        &walk,
+        Right::GiveToOwner,
+        Securable::Relation(t("app.t"))
+    ));
+    // The backfill's `nextval`, asked as created.
+    assert_eq!(
+        created_of(
+            &walk,
+            Right::Privilege("USAGE, UPDATE"),
+            &sequence_of("app.t", "n")
+        ),
+        [true]
+    );
+    // A table the plan created is the login's own: met, not asked.
+    let walk = walked(&[create("app.t"), added("app.t")]);
+    assert!(!asks(
+        &walk,
+        Right::GiveToOwner,
+        Securable::Relation(t("app.t"))
+    ));
+    assert!(
+        (walk.by_creation.iter())
+            .any(|(d, _)| d.right == Right::GiveToOwner && d.on == Securable::Relation(t("app.t"))),
+        "{:?}",
+        walk.by_creation
+    );
+    // Negative: a plain column gives nothing to anyone.
+    let plain = Change::Column(ColumnChange::AddColumn {
+        uid: Uid::generate(UidKind::Column),
+        table: t("app.t"),
+        name: "p".into(),
+        column: Box::new(pbps_model::Column::new("integer".parse().unwrap())),
+    });
+    let walk = walked(&[plain]);
+    assert!(!asks(
+        &walk,
+        Right::GiveToOwner,
+        Securable::Relation(t("app.t"))
+    ));
+}
+
 /// A privilege on what the plan creates is asked, as created, of the
 /// default ACL, which may leave it out (measured on 16 and 18); only what
 /// ownership itself gives is met by the creation.

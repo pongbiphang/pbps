@@ -145,7 +145,20 @@ pub(crate) fn demands(change: &Change, statements: &[pbps_dialect::Statement]) -
             } => {
                 d.own(table);
                 d.uses(&column.ty);
-                d.numbered(&table.column(name.clone()), &column.value_source);
+                let on = table.column(name.clone());
+                d.numbered(&on, &column.value_source);
+                // A `serial` is a DEFAULT of `nextval`, and its sequence is
+                // given to the table's owner before it is linked to the
+                // column (emit/column.rs). Measured on 16 and 18: a table
+                // with rows evaluates the DEFAULT for each of them, which
+                // spends `USAGE` or `UPDATE` on the new sequence, and an
+                // empty one evaluates nothing. Nothing in the change says
+                // which it is, so the right is asked either way: a login
+                // without it is over-asked for an empty table (DEC-3443.2).
+                if let pbps_model::ValueSource::Sequence(_) = &column.value_source {
+                    d.privilege(NEXTVAL, Securable::Grant(GrantTarget::Sequence(on)));
+                    d.need(Right::GiveToOwner, rel(table));
+                }
             }
             ColumnChange::RenameColumn {
                 table, from, to, ..
@@ -161,9 +174,14 @@ pub(crate) fn demands(change: &Change, statements: &[pbps_dialect::Statement]) -
                 d.uses(to);
             }
             ColumnChange::AlterColumnNullability { column, .. }
-            | ColumnChange::DropColumn { column, .. }
-            | ColumnChange::AlterColumnDefault { column, .. }
             | ColumnChange::AlterColumnExpression { column, .. } => d.own(&column.table),
+            // The DEFAULT, and with a `serial`'s its sequence, are gone for
+            // an insert after the change.
+            ColumnChange::DropColumn { column, .. }
+            | ColumnChange::AlterColumnDefault { column, .. } => {
+                d.own(&column.table);
+                d.0.defaults_gone.push(column.clone());
+            }
             // A source put on continues past the column's values, which the
             // block reads (emit.rs `numbering`); one retuned in place does
             // neither. One converted from another that counts the same way
@@ -175,13 +193,28 @@ pub(crate) fn demands(change: &Change, statements: &[pbps_dialect::Statement]) -
                 if crate::emit::numbering_locks(from, to) {
                     d.privilege(LOCKS, rel(&column.table));
                 }
+                // Given up or replaced: an insert after it calls no longer
+                // what the DEFAULT called before the plan.
+                if crate::emit::numbering_locks(from, to) {
+                    d.0.defaults_gone.push(column.clone());
+                }
                 if pbps_model::NumberingKind::installed(from, to) {
                     d.numbered(column, to);
                     let read = [column.name.clone()].into();
                     d.privilege("SELECT", Securable::Columns(column.table.clone(), read));
+                    // Two sequences, told apart: the old one's counter is
+                    // read, and the one the change creates is moved past it
+                    // with `setval`, which spends `UPDATE` (`USAGE` alone is
+                    // refused; measured on 16 and 18), even on an empty
+                    // table.
                     if crate::emit::continues_counter(from, to) {
-                        let old = pbps_model::GrantTarget::Sequence(column.clone());
-                        d.privilege("SELECT", Securable::Grant(old));
+                        d.privilege("SELECT", Securable::Replaced(column.clone()));
+                    }
+                    let new = pbps_model::GrantTarget::Sequence(column.clone());
+                    d.privilege("UPDATE", Securable::Grant(new));
+                    // A `serial`'s sequence is given to the table's owner.
+                    if let pbps_model::ValueSource::Sequence(_) = to {
+                        d.need(Right::GiveToOwner, rel(&column.table));
                     }
                 }
             }
@@ -624,6 +657,7 @@ impl Spend {
                 | Securable::Referrers(..)
                 | Securable::Reached(_)
                 | Securable::Numbered(_)
+                | Securable::Replaced(_)
                 | Securable::Extension(_)
                 | Securable::Grant(_) => None,
             };
@@ -652,6 +686,8 @@ fn schema_of(on: &Securable) -> Option<String> {
         // The sequences are named by OID in their DEFAULTs: no schema's
         // `USAGE` (measured on 16 and 18).
         Securable::Numbered(_) => None,
+        // Read by the name `pg_get_serial_sequence` gives, in its schema.
+        Securable::Replaced(c) => Some(c.table.schema.clone()),
         Securable::Reached(write) => Some(write.table.schema.clone()),
         Securable::Routine(r) => Some(r.name.schema.clone()),
         Securable::Grant(GrantTarget::Schema(_)) => None,

@@ -177,7 +177,7 @@ fn created_kind(on: &On) -> Option<(&str, super::data::Created)> {
         On::Relation(o) | On::Columns(o, _) | On::AnyColumn(o) => Some((&o.schema, Created::Table)),
         On::Type(o) => Some((&o.schema, Created::Type)),
         On::Routine(r) => Some((&r.name.schema, Created::Function)),
-        On::Grant(pbps_model::GrantTarget::Sequence(c)) => {
+        On::Grant(pbps_model::GrantTarget::Sequence(c)) | On::Replaced(c) => {
             Some((&c.table.schema, Created::Sequence))
         }
         On::Schema(_)
@@ -355,6 +355,7 @@ fn reported(right: &Right) -> String {
         },
         Right::Ownership => OWNERSHIP.to_owned(),
         Right::Drop => format!("{OWNERSHIP} (of it or of its schema)"),
+        Right::GiveToOwner => "the authority to give a new object to its owner".to_owned(),
         Right::GrantOption(p) => format!("{} WITH GRANT OPTION", grant_word(*p)),
         Right::Revoke(role, p) => {
             let (word, role) = (grant_word(*p), spelled(role.raw()));
@@ -400,6 +401,7 @@ fn spell(on: &On) -> String {
         On::Extension(e) => format!("EXTENSION {}", spelled(e)),
         On::Search(kind, o) => format!("{} {}", kind.engine_word().to_uppercase(), two(o)),
         On::Grant(t) => super::grants::question(t, Permission::Select).0.to_string(),
+        On::Replaced(c) => spell(&On::Grant(pbps_model::GrantTarget::Sequence(c.clone()))),
     }
 }
 
@@ -419,6 +421,7 @@ async fn catalog_answers(
             Right::Privilege(word) => *word,
             Right::Ownership => "OWNERSHIP",
             Right::Drop => "DROP",
+            Right::GiveToOwner => "GIVE",
             Right::Install(_) => "INSTALL",
             Right::GrantOption(_) | Right::Revoke(..) => {
                 let bug = "a grant demand reached the catalog question";
@@ -496,7 +499,7 @@ fn catalog_key(on: &On) -> (&'static str, String, String, String) {
         On::Search(pbps_model::SearchKind::Dictionary, o) => object("dictionary", o),
         On::Search(pbps_model::SearchKind::Config, o) => object("configuration", o),
         // A column's own sequence, which a numbering conversion reads.
-        On::Grant(pbps_model::GrantTarget::Sequence(c)) => {
+        On::Grant(pbps_model::GrantTarget::Sequence(c)) | On::Replaced(c) => {
             let o = &c.table;
             (
                 "sequence",
@@ -546,6 +549,15 @@ SELECT w.i, o.oid IS NOT NULL AS present, o.trusted,
     WHEN w.right_word = 'DROP' THEN pg_catalog.pg_has_role(current_user, o.owner, 'USAGE')
       OR COALESCE((SELECT pg_catalog.pg_has_role(current_user, n.nspowner, 'USAGE')
                      FROM pg_catalog.pg_namespace n WHERE n.oid = o.nsp), false)
+    WHEN w.right_word = 'GIVE' THEN COALESCE((SELECT r.rolsuper FROM pg_catalog.pg_roles r
+                                               WHERE r.rolname = current_user), false)
+      OR o.owner OPERATOR(pg_catalog.=) (SELECT r.oid FROM pg_catalog.pg_roles r
+                                          WHERE r.rolname = current_user)
+      OR (CASE WHEN pg_catalog.current_setting('server_version_num')::pg_catalog.int4
+                    OPERATOR(pg_catalog.>=) 160000
+               THEN pg_catalog.pg_has_role(current_user, o.owner, 'SET')
+               ELSE pg_catalog.pg_has_role(current_user, o.owner, 'MEMBER') END
+          AND pg_catalog.has_schema_privilege(o.owner, o.nsp, 'CREATE'))
     WHEN w.right_word = 'INSTALL' THEN (SELECT r.rolsuper FROM pg_catalog.pg_roles r
                                          WHERE r.rolname = current_user)
       OR NOT COALESCE(o.su, true)

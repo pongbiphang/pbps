@@ -1775,10 +1775,41 @@ with each part withheld and once with all of them, by
   `AlterColumnNumbering` or with `AddColumn`): ownership and `CREATE` on the
   table's schema, which the sequence goes into, an identity's too; and
   `SELECT` on the column, which the block reads to continue past its values.
-  One retuned in place, or given up, needs neither. A conversion between two
-  sources counting the same way also reads the old one's counter: `SELECT` on
-  the column's own sequence, found through `pg_depend` as
-  `pg_get_serial_sequence` finds it.
+  One retuned in place, or given up, needs neither. Every sequence such a
+  change touches is one of three, and each demand names which
+  (DEC-3443.2): the sequence before the change (`Securable::Replaced`,
+  found through `pg_depend` as `pg_get_serial_sequence` finds it); the one the
+  change creates (`Securable::Grant` of the column, asked of the default ACL,
+  since the catalog does not hold it yet); and the one it removes with its
+  DEFAULT.
+  - A conversion between two sources counting the same way reads the old
+    one's counter: `SELECT` on `Replaced`. A walk answers it as created only
+    where an earlier change of the plan created that sequence.
+  - The block moves the new sequence past the column's values with `setval`,
+    even of an empty table: `UPDATE` on it, of the default ACL (measured on 16
+    and 18: `USAGE` and `SELECT` alone are refused).
+  - A `serial` added with `AddColumn` is a DEFAULT of `nextval`: a table with
+    rows evaluates it for each of them (`USAGE` or `UPDATE` on the new
+    sequence), and an empty one evaluates nothing (measured on 16 and 18).
+    Nothing in the change says which it is, and doctor does not count rows, so
+    the right is asked either way. Limit: a login without it is over-asked for
+    an empty table.
+  - A `serial`'s sequence is given to the table's owner before it is linked to
+    the column (`give_to_table_owner`, the only `OWNER TO` a plan's
+    statements write). `Right::GiveToOwner` on the table asks what PostgreSQL
+    checks: `SET` on the owning role (membership alone before 16, from the
+    engine's source and not measured here) and that role's `CREATE` on the
+    schema, which owning a table in it does not give. Measured on 16 and 18:
+    a login that only inherits the role passes the table's ownership check and
+    is refused, as is a role without `CREATE`. A table the plan creates is the
+    login's own, so the demand is met by its creation.
+  - The walk carries, per column, the DEFAULTs the plan removes or replaces
+    (`Demands::defaults_gone`: a conversion away from a `serial` or a default,
+    `AlterColumnDefault`, `DropColumn`) and the `serial` sequences it has
+    created and kept. `Securable::Numbered`, answered from the pre-plan
+    catalog, treats a gone column as supplied, folded back through the plan's
+    renames; a removed `serial` leaves the list of created sequences. A
+    DEFAULT a plan sets that calls `nextval` of its own text is not followed.
 - A partition made beside a DEFAULT: `SELECT` on the parent, which `LIKE`
   reads; `SELECT` and `DELETE` on the DEFAULT, whose rows of the range are
   counted `FOR UPDATE` (`UPDATE` on any one column) and moved with

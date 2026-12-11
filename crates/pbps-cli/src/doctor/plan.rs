@@ -135,6 +135,63 @@ fn new_sequences<'a>(need: &Demand, serials: &'a [Securable]) -> Vec<(Demand, &'
         .collect()
 }
 
+/// Whose sequences an insert calls, as the walk has them at that point of the
+/// plan, and what of the catalog's DEFAULTs it no longer holds. Every
+/// sequence a change touches is one of three (DEC-3443.2): the one before the
+/// change ([`Securable::Replaced`]), the one the change creates
+/// ([`Securable::Grant`], asked as created), or the one it removes with its
+/// DEFAULT (`gone`: left out of the catalog's answer).
+#[derive(Default)]
+struct Numbering {
+    /// The sequences of the `serial` columns the plan has created and kept.
+    serials: Vec<Securable>,
+    /// The columns whose pre-plan DEFAULT the plan has removed or replaced,
+    /// as column sets named as they are now.
+    gone: Vec<Securable>,
+}
+
+impl Numbering {
+    /// An insert's catalog question, with each column whose pre-plan DEFAULT
+    /// is gone counted as supplied: it calls nothing of the catalog's.
+    fn ask(&self, mut on: Securable) -> Securable {
+        if let Securable::Numbered(write) = &mut on
+            && let pbps_dialect::RowOperation::Insert { columns } = &mut write.operation
+        {
+            for gone in &self.gone {
+                if let Securable::Columns(table, names) = gone
+                    && table == &write.table
+                {
+                    columns.extend(names.iter().cloned());
+                }
+            }
+        }
+        on
+    }
+
+    /// After a change: its removed DEFAULTs, then the sequences it creates.
+    fn after(&mut self, gone: &[pbps_model::ColumnRef], made: &[pbps_model::ColumnRef]) {
+        for column in gone {
+            let sequence = pbps_model::GrantTarget::Sequence(column.clone());
+            self.serials
+                .retain(|s| *s != Securable::Grant(sequence.clone()));
+            let named = std::iter::once(column.name.clone()).collect();
+            self.gone
+                .push(Securable::Columns(column.table.clone(), named));
+        }
+        let made = made.iter().cloned();
+        let made = made.map(|c| Securable::Grant(pbps_model::GrantTarget::Sequence(c)));
+        self.serials.extend(made);
+    }
+
+    /// Folded forward through a rename: what the plan created is named as it
+    /// is now.
+    fn renamed(&mut self, from: &Securable, to: &Securable) {
+        for s in self.serials.iter_mut().chain(self.gone.iter_mut()) {
+            *s = s.before_rename(to, from);
+        }
+    }
+}
+
 /// Walks the changes in apply order. `steps` is each change's index and its
 /// statements; `data` the tables whose rows are read back. `None` when the
 /// engine states no demand for a change: not answered.
@@ -147,8 +204,7 @@ pub(crate) fn walk<'a>(
     let (mut walk, mut created, mut renamed) = (Walk::default(), Vec::new(), Vec::new());
     let mut dropped_keys = std::collections::BTreeSet::new();
     let mut regrants = Vec::new();
-    // The sequences of the `serial` columns the plan has created so far.
-    let mut serials: Vec<Securable> = Vec::new();
+    let mut numbering = Numbering::default();
     let mut position = 0;
     for (change, statements) in steps {
         let change = changes.get(*change)?;
@@ -163,20 +219,25 @@ pub(crate) fn walk<'a>(
             if let Securable::Referrers(_, gone) = &mut need.on {
                 gone.extend(dropped_keys.iter().cloned());
             }
-            for (need, sequence) in new_sequences(&need, &serials) {
+            // Asked of the insert as it names its columns: a serial the
+            // plan gave a new sequence is not one of the gone DEFAULTs.
+            for (need, sequence) in new_sequences(&need, &numbering.serials) {
                 let own = std::slice::from_ref(sequence);
                 walk.take(need, Some(at), &created, own, &renamed, &regrants);
             }
-            walk.take(need, Some(at), &created, &d.creates, &renamed, &regrants);
+            need.on = numbering.ask(need.on);
+            // The sequence a change gives up is not the one it creates.
+            let own: &[Securable] = if let Securable::Replaced(_) = need.on {
+                &[]
+            } else {
+                &d.creates
+            };
+            walk.take(need, Some(at), &created, own, &renamed, &regrants);
         }
         regrants.extend(regrant(change, &renamed));
-        let made = d.serials.into_iter();
-        serials.extend(made.map(|c| Securable::Grant(pbps_model::GrantTarget::Sequence(c))));
+        numbering.after(&d.defaults_gone, &d.serials);
         for (from, to) in d.renames {
-            // Folded forward: what the plan created is named as it is now.
-            for s in &mut serials {
-                *s = s.before_rename(&to, &from);
-            }
+            numbering.renamed(&from, &to);
             match created.iter_mut().find(|c| **c == from) {
                 Some(c) => *c = to,
                 None => renamed.push((from, to)),

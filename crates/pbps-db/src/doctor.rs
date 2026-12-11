@@ -567,6 +567,12 @@ pub enum Securable {
     /// is asked (a partition's DEFAULT names its root's sequence,
     /// DEC-2202.1). The write names the columns it supplies.
     Numbered(pbps_dialect::RowWrite),
+    /// The sequence a column numbers by as the change starts, which the
+    /// change gives up for another source: what a conversion reads the
+    /// counter of. [`Securable::Grant`] of the same column names the sequence
+    /// the column has once the change has run, which the change may create
+    /// (DEC-3443.2); the two are different sequences, so a demand names which.
+    Replaced(pbps_model::ColumnRef),
     Type(ObjectName),
     Routine(pbps_model::RoutineId),
     /// An extension, by name: extensions are not schema-qualified.
@@ -586,6 +592,12 @@ pub enum Right {
     Ownership,
     /// What `DROP` asks: ownership of the object or of its schema.
     Drop,
+    /// The authority to give a new object to the owner of this table, as
+    /// `ALTER SEQUENCE ... OWNER TO` does for the sequence of a `serial`
+    /// added to a table the login does not own: `SET` on the owning role
+    /// (membership before 16) and that role's `CREATE` on the schema, which
+    /// ownership of the table does not give (DEC-3443.2).
+    GiveToOwner,
     /// This privilege with grant option, which ownership also gives: what a
     /// `GRANT` or `REVOKE` spends (decision 428).
     GrantOption(Permission),
@@ -636,6 +648,10 @@ pub struct Demands {
     /// leaves one out later calls `nextval` on a sequence the catalog does
     /// not hold yet, as a [`Securable::Grant`] of it names it.
     pub serials: Vec<pbps_model::ColumnRef>,
+    /// The columns whose DEFAULT this change removes or replaces: an insert
+    /// after it no longer calls what the catalog's DEFAULT of the column
+    /// called before the plan, nor does a later `nextval` of the old serial.
+    pub defaults_gone: Vec<pbps_model::ColumnRef>,
 }
 
 impl Securable {
@@ -645,7 +661,12 @@ impl Securable {
     pub fn owned_through(&self, created: &Self) -> bool {
         match (self, created) {
             (Self::Grant(GrantTarget::Object(o)), Self::Relation(c)) => o == c,
-            (Self::Grant(GrantTarget::Sequence(s)), Self::Relation(c)) => &s.table == c,
+            (Self::Grant(GrantTarget::Sequence(s)) | Self::Replaced(s), Self::Relation(c)) => {
+                &s.table == c
+            }
+            // The sequence an earlier change of the plan created is the one
+            // a later change gives up.
+            (Self::Replaced(s), Self::Grant(GrantTarget::Sequence(c))) => s == c,
             (Self::Grant(GrantTarget::Routine(r)), Self::Routine(c)) => r == c,
             (Self::Columns(t, _) | Self::AnyColumn(t), Self::Relation(c)) => t == c,
             _ => self == created,
@@ -693,9 +714,11 @@ impl Securable {
                     *w = back;
                 }
             }
-            (Self::Grant(GrantTarget::Sequence(c)), Self::Relation(was), Self::Relation(now))
-                if &c.table == now =>
-            {
+            (
+                Self::Grant(GrantTarget::Sequence(c)) | Self::Replaced(c),
+                Self::Relation(was),
+                Self::Relation(now),
+            ) if &c.table == now => {
                 c.table = was.clone();
             }
             (Self::Columns(t, columns), Self::Columns(_, was), Self::Columns(table, now))
@@ -706,7 +729,7 @@ impl Securable {
             }
             // A serial column's sequence is found by its table and column.
             (
-                Self::Grant(GrantTarget::Sequence(c)),
+                Self::Grant(GrantTarget::Sequence(c)) | Self::Replaced(c),
                 Self::Columns(_, was),
                 Self::Columns(table, now),
             ) if &c.table == table && now.contains(&c.name) => {

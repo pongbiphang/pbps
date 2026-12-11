@@ -591,6 +591,73 @@ const CASES: &[Case] = &[
         run: "INSERT INTO {s}.c (k) VALUES (1);",
         expect: Expect::Demand,
     },
+    // `setval` on the sequence a numbering change creates (emit.rs
+    // `numbering`): `UPDATE`, and `USAGE` alone is refused.
+    Case {
+        shape: "setval by UPDATE",
+        setup: "CREATE SEQUENCE {s}.q; ALTER SEQUENCE {s}.q OWNER TO {o}; \
+                REVOKE ALL ON SEQUENCE {s}.q FROM PUBLIC;",
+        parts: &["GRANT UPDATE ON SEQUENCE {s}.q TO {a};"],
+        run: "SELECT pg_catalog.setval('{s}.q'::pg_catalog.regclass, 5, false);",
+        expect: Expect::Demand,
+    },
+    Case {
+        shape: "setval is refused to USAGE alone",
+        setup: "CREATE SEQUENCE {s}.q; ALTER SEQUENCE {s}.q OWNER TO {o}; \
+                REVOKE ALL ON SEQUENCE {s}.q FROM PUBLIC;",
+        parts: &["GRANT USAGE, SELECT ON SEQUENCE {s}.q TO {a};"],
+        run: "SELECT pg_catalog.setval('{s}.q'::pg_catalog.regclass, 5, false);",
+        expect: Expect::Superuser,
+    },
+    // A `serial` added to a table with rows (emit/column.rs): the backfill
+    // evaluates `nextval` for each row, and an empty table evaluates none.
+    Case {
+        shape: "ADD COLUMN serial backfills a table with rows by USAGE",
+        setup: "CREATE TABLE {s}.t (id int); INSERT INTO {s}.t VALUES (1); \
+                ALTER TABLE {s}.t OWNER TO {a}; \
+                CREATE SEQUENCE {s}.q; ALTER SEQUENCE {s}.q OWNER TO {o}; \
+                REVOKE ALL ON SEQUENCE {s}.q FROM PUBLIC;",
+        parts: &["GRANT USAGE ON SEQUENCE {s}.q TO {a};"],
+        run: "ALTER TABLE {s}.t ADD COLUMN n int DEFAULT pg_catalog.nextval('{s}.q'::pg_catalog.regclass);",
+        expect: Expect::Demand,
+    },
+    Case {
+        shape: "ADD COLUMN serial on an empty table needs no sequence right",
+        setup: "CREATE TABLE {s}.t (id int); ALTER TABLE {s}.t OWNER TO {a}; \
+                CREATE SEQUENCE {s}.q; ALTER SEQUENCE {s}.q OWNER TO {o}; \
+                REVOKE ALL ON SEQUENCE {s}.q FROM PUBLIC;",
+        parts: &["GRANT USAGE ON SEQUENCE {s}.q TO {a};"],
+        run: "ALTER TABLE {s}.t ADD COLUMN n int DEFAULT pg_catalog.nextval('{s}.q'::pg_catalog.regclass);",
+        expect: Expect::Advised,
+    },
+    // `give_to_table_owner` (emit.rs): the new owner is a role the login may
+    // `SET ROLE` to, and holds `CREATE` on the sequence's schema, which
+    // owning a table in it does not give.
+    Case {
+        shape: "ALTER SEQUENCE OWNER TO the table's owner",
+        setup: "CREATE SCHEMA {s}_n AUTHORIZATION {a}; \
+                CREATE SEQUENCE {s}_n.q; ALTER SEQUENCE {s}_n.q OWNER TO {a}; \
+                GRANT USAGE ON SCHEMA {s}_n TO {o};",
+        parts: &[
+            "GRANT {o} TO {a} WITH INHERIT TRUE, SET TRUE;",
+            "GRANT CREATE ON SCHEMA {s}_n TO {o};",
+        ],
+        run: "ALTER SEQUENCE {s}_n.q OWNER TO {o};",
+        expect: Expect::Demand,
+    },
+    // Inheriting the role's rights is not enough: measured on 16 and 18.
+    Case {
+        shape: "ALTER SEQUENCE OWNER TO is refused to INHERIT without SET",
+        setup: "CREATE SCHEMA {s}_n AUTHORIZATION {a}; \
+                CREATE SEQUENCE {s}_n.q; ALTER SEQUENCE {s}_n.q OWNER TO {a}; \
+                GRANT USAGE ON SCHEMA {s}_n TO {o};",
+        parts: &[
+            "GRANT {o} TO {a} WITH INHERIT TRUE, SET FALSE;",
+            "GRANT CREATE ON SCHEMA {s}_n TO {o};",
+        ],
+        run: "ALTER SEQUENCE {s}_n.q OWNER TO {o};",
+        expect: Expect::Superuser,
+    },
     // A detach renaming nothing (emit.rs `detach_partition`): the parent's
     // owner, and `USAGE` on the partition's schema to name it.
     Case {
@@ -896,6 +963,38 @@ async fn questions_as_the_login(base: &str, names: &Names, major: &str) {
         ),
     )
     .await;
+    // Tables owned by roles the login reaches differently: by membership
+    // that inherits without `SET`, by `SET` into a schema the role may not
+    // create in, and by `SET` with that `CREATE`. A default ACL for
+    // sequences that grants `USAGE` alone, in a schema of its own.
+    let (h, sr, tr) = (
+        format!("{}_h", names.owner),
+        format!("{}_s", names.owner),
+        format!("{}_t", names.owner),
+    );
+    superuser(
+        base,
+        &names.db,
+        &fill(
+            &format!(
+                "CREATE ROLE {h}; CREATE ROLE {sr}; CREATE ROLE {tr}; \
+                 GRANT {h} TO {{a}} WITH INHERIT TRUE, SET FALSE; \
+                 GRANT {sr} TO {{a}} WITH INHERIT TRUE, SET TRUE; \
+                 GRANT {tr} TO {{a}} WITH INHERIT TRUE, SET TRUE; \
+                 CREATE SCHEMA q4 AUTHORIZATION {{o}}; GRANT USAGE ON SCHEMA q4 TO {{a}}; \
+                 GRANT CREATE ON SCHEMA q4 TO {h}, {tr}; \
+                 CREATE TABLE q4.h (id int); ALTER TABLE q4.h OWNER TO {h}; \
+                 CREATE TABLE q4.s (id int); ALTER TABLE q4.s OWNER TO {sr}; \
+                 CREATE TABLE q4.t (id int); ALTER TABLE q4.t OWNER TO {tr}; \
+                 CREATE SCHEMA q5 AUTHORIZATION {{o}}; \
+                 ALTER DEFAULT PRIVILEGES FOR ROLE {{a}} IN SCHEMA q5 \
+                   GRANT USAGE ON SEQUENCES TO {{a}};"
+            ),
+            "q4",
+            names,
+        ),
+    )
+    .await;
     // A role whose name holds the comma a list would split on, which the
     // login belongs to.
     let comma = format!("\"{},x\"", names.owner);
@@ -1101,6 +1200,59 @@ async fn questions_as_the_login(base: &str, names: &Names, major: &str) {
         // 42: after a revoke from a role the login belongs to whose name
         // holds a comma.
         regranted(&comma_name, Right::Privilege("SELECT"), "mine"),
+        // 43-45: the counter a conversion reads of the sequence the column
+        // has before it: the login's own, another's, and one an earlier
+        // change of the plan created, which is the default ACL's.
+        ask(
+            Right::Privilege("SELECT"),
+            Securable::Replaced(table("num").column("id")),
+        ),
+        ask(
+            Right::Privilege("SELECT"),
+            Securable::Replaced(table("oth").column("id")),
+        ),
+        created(
+            Right::Privilege("SELECT"),
+            Securable::Replaced(table("newtab").column("n")),
+        ),
+        // 46-51: the authority to give a sequence to a table's owner: the
+        // login's own table, an owner reached by inheriting alone, by `SET`
+        // without `CREATE` in the schema, by `SET` with it, a role the login
+        // is not in, and no table.
+        ask(Right::GiveToOwner, Securable::Relation(table("mine"))),
+        ask(
+            Right::GiveToOwner,
+            Securable::Relation(pbps_model::ObjectName::new("q4", "h")),
+        ),
+        ask(
+            Right::GiveToOwner,
+            Securable::Relation(pbps_model::ObjectName::new("q4", "s")),
+        ),
+        ask(
+            Right::GiveToOwner,
+            Securable::Relation(pbps_model::ObjectName::new("q4", "t")),
+        ),
+        ask(Right::GiveToOwner, Securable::Relation(table("theirs"))),
+        ask(Right::GiveToOwner, Securable::Relation(table("gone"))),
+        // 52-54: `setval` of a sequence the plan creates, under a default
+        // that grants `USAGE` alone: `UPDATE` is missing, `USAGE` or
+        // `UPDATE` is held.
+        created(
+            Right::Privilege("UPDATE"),
+            Securable::Grant(GrantTarget::Sequence(
+                pbps_model::ObjectName::new("q5", "t").column("n"),
+            )),
+        ),
+        created(
+            Right::Privilege("USAGE, UPDATE"),
+            Securable::Grant(GrantTarget::Sequence(
+                pbps_model::ObjectName::new("q5", "t").column("n"),
+            )),
+        ),
+        created(
+            Right::Privilege("UPDATE"),
+            Securable::Grant(GrantTarget::Sequence(table("newtab").column("n"))),
+        ),
     ];
     let mut conn = Conn::connect(
         Driver::Postgres,
@@ -1111,7 +1263,12 @@ async fn questions_as_the_login(base: &str, names: &Names, major: &str) {
     let rights = pbps_pg::doctor::plan_rights(&mut conn, &asked)
         .await
         .expect("every question is readable as the narrow login");
-    superuser(base, &names.db, &format!("DROP ROLE {comma}")).await;
+    superuser(
+        base,
+        &names.db,
+        &format!("DROP ROLE {comma}; DROP OWNED BY {h}, {sr}, {tr}; DROP ROLE {h}, {sr}, {tr};"),
+    )
+    .await;
     let holding = |i: usize| -> Vec<Holding> {
         rights
             .answers
@@ -1161,6 +1318,18 @@ async fn questions_as_the_login(base: &str, names: &Names, major: &str) {
         (40, Holding::Held),
         (41, Holding::Held),
         (42, Holding::Unverified),
+        (43, Holding::Held),
+        (44, Holding::Missing),
+        (45, Holding::Held),
+        (46, Holding::Held),
+        (47, Holding::Missing),
+        (48, Holding::Missing),
+        (49, Holding::Held),
+        (50, Holding::Missing),
+        (51, Holding::Absent),
+        (52, Holding::Missing),
+        (53, Holding::Held),
+        (54, Holding::Held),
     ];
     for (i, want) in expected {
         assert_eq!(
