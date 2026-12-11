@@ -34,7 +34,8 @@ pub struct EnvStatus {
 
     /// `ok`, `warning`, `policy`, `failed`, `staged`, `drift`, `uninitialized`,
     /// `unreachable`, `unreadable` (connected, but the ledger could not be
-    /// read) or `unconfigured`.
+    /// read), `catalog-unreadable` (connected and the ledger read, but the
+    /// catalog or the declared rows could not be) or `unconfigured`.
     pub state: &'static str,
 
     /// What went wrong, when something did. Never a connection string.
@@ -353,7 +354,7 @@ async fn one(
     {
         Ok(p) => p,
         Err(e) => {
-            record_unreachable(&mut row, operator_detail(e));
+            record_unread(&mut row, ReadStep::Catalog, operator_detail(e));
             return row;
         }
     };
@@ -424,7 +425,7 @@ fn recorded_modules(
 /// the inventory below it needs only the catalog, which had already succeeded
 /// — so a read that failed was reported *instead of* a stray object rather
 /// than beside it. The read's failure therefore lands last, through
-/// `record_unreachable`, which keeps what is already on the row
+/// `record_unread`, which keeps what is already on the row
 /// (DECISIONS 192).
 ///
 /// Sync and connection-free so that a test can hand it a read that failed.
@@ -482,26 +483,35 @@ fn record_catalog_findings(
     // Decided here and recorded in two places: drift right away, so that it
     // keeps outranking an `unmanaged: warn` on the row; a failure at the very
     // end, so that nothing established in between is dropped.
-    let moved = rows.and_then(|rows| {
-        // Cloned, because the inventories below still need `scoped` whole and
-        // `with_observed_rows` takes the schema by value.
-        scoped
-            .schema
-            .clone()
-            .with_observed_rows(
-                &rows,
-                &entry.snapshot.schema.data_scopes(),
-                &entry.snapshot.schema,
-            )
-            // Two recorded spellings of one row: the recorded state cannot be
-            // compared against the database, which is the same answer as a
-            // read that failed, never "no drift".
-            .map_err(|e| format!("the recorded rows cannot be compared: {e}"))
-            .map(|live_schema| {
-                pbps_model::drift_checksum(&live_schema, recorded_ids)
-                    != pbps_model::drift_checksum(&entry.snapshot.schema, recorded_ids)
-            })
-    });
+    let moved = rows
+        .map_err(|why| (ReadStep::Catalog, why))
+        .and_then(|rows| {
+            // Cloned, because the inventories below still need `scoped` whole and
+            // `with_observed_rows` takes the schema by value.
+            scoped
+                .schema
+                .clone()
+                .with_observed_rows(
+                    &rows,
+                    &entry.snapshot.schema.data_scopes(),
+                    &entry.snapshot.schema,
+                )
+                // Two recorded spellings of one row: the recorded state cannot be
+                // compared against the database, which is the same answer as a
+                // read that failed, never "no drift". It is the recorded state
+                // that cannot be used, so it is the ledger's step, not the
+                // catalog's (DEC-3216.1).
+                .map_err(|e| {
+                    (
+                        ReadStep::Ledger,
+                        format!("the recorded rows cannot be compared: {e}"),
+                    )
+                })
+                .map(|live_schema| {
+                    pbps_model::drift_checksum(&live_schema, recorded_ids)
+                        != pbps_model::drift_checksum(&entry.snapshot.schema, recorded_ids)
+                })
+        });
     if moved == Ok(true) {
         record_drift(row, entry.id, &name);
     }
@@ -560,8 +570,8 @@ fn record_catalog_findings(
 
     // Last, on top of everything above. A read that failed is reported as the
     // failure it is: never as "no drift", and never as the only thing wrong.
-    if let Err(why) = moved {
-        record_unreachable(row, why);
+    if let Err((step, why)) = moved {
+        record_unread(row, step, why);
     }
 }
 
@@ -649,15 +659,20 @@ fn append_detail(existing: &mut String, detail: &str) {
     existing.push_str(detail);
 }
 
-/// Makes a failed catalog read the primary status without discarding facts
-/// already established from the ledger. In particular, a failed deployment is
-/// still failed when the principal can read `__pbps_state` but not `sys.*`.
-fn record_unreachable(row: &mut EnvStatus, detail: String) {
+/// Makes a read that failed after the ledger was read the primary status,
+/// in the state its step names, without discarding facts already established
+/// from the ledger. In particular, a failed deployment is still failed when
+/// the principal can read `__pbps_state` but not `sys.*`.
+///
+/// A row already in the state being recorded is not recorded again as an issue
+/// beside itself (DEC-3216.1).
+fn record_unread(row: &mut EnvStatus, step: ReadStep, detail: String) {
+    let state = step.failed_state();
     let previous_state = row.state;
     let previous_detail = row.detail.take();
     let mut detail = detail;
     if previous_state != "ok"
-        && previous_state != "unreachable"
+        && previous_state != state
         && let Some(previous_detail) = &previous_detail
     {
         record_supplemental_issue(row, previous_state, previous_detail);
@@ -665,7 +680,7 @@ fn record_unreachable(row: &mut EnvStatus, detail: String) {
     if let Some(previous_detail) = previous_detail {
         append_detail(&mut detail, &previous_detail);
     }
-    row.state = "unreachable";
+    row.state = state;
     row.detail = Some(detail);
 }
 
@@ -838,6 +853,8 @@ fn status_finding(environment: &str, state: &'static str, detail: Option<&str>) 
             "uninitialized" => "state.uninitialized",
             "unreachable" => "environment.unreachable",
             "unreadable" => "state.unreadable",
+            // The ID `verify` gives a managed catalog or row read that failed.
+            "catalog-unreadable" => "environment.unreadable",
             _ => "environment.unconfigured",
         },
         match detail {
@@ -895,6 +912,104 @@ mod tests {
         assert_eq!(said[0].id, "environment.unreachable");
     }
 
+    /// The catalog read failing after the ledger was read is its own state and
+    /// finding, never `unreachable` (#3216, DEC-3216.1): the three steps name
+    /// three states, and the ledger facts already on the row survive.
+    #[test]
+    fn a_catalog_that_cannot_be_read_is_neither_unreachable_nor_an_unreadable_ledger() {
+        let state = |step: ReadStep| step.failed_state();
+        assert_eq!(state(ReadStep::Connect), "unreachable");
+        assert_eq!(state(ReadStep::Ledger), "unreadable");
+        assert_eq!(state(ReadStep::Catalog), "catalog-unreadable");
+
+        let mut r = row("prod", "ok");
+        r.detail = None;
+        r.last_entry = Some(7);
+        record_unread(&mut r, ReadStep::Catalog, "permission denied".into());
+        assert_eq!(r.state, "catalog-unreadable");
+        assert_eq!(r.detail.as_deref(), Some("permission denied"));
+        assert_eq!(r.last_entry, Some(7));
+        let said = findings(std::slice::from_ref(&r));
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!(said[0].id, "environment.unreadable");
+        assert_eq!(said[0].severity, output::Severity::Warning);
+        assert_eq!(
+            said[0].message,
+            "prod: catalog-unreadable — permission denied"
+        );
+
+        // Recorded twice, the state is not also its own supplemental issue.
+        record_unread(&mut r, ReadStep::Catalog, "again".into());
+        assert!(r.issues.is_empty(), "{r:?}");
+    }
+
+    /// A failed read of the rows is the catalog's step. Two recorded spellings
+    /// of one row make the recorded state unusable, which is the ledger's: the
+    /// catalog read was fine, and neither is `unreachable` (#3216).
+    #[test]
+    fn a_failed_row_read_is_the_catalogs_step_and_an_uncomparable_record_the_ledgers() {
+        use pbps_model::{DataMode, ObservedTable, RowKey, TableData};
+        let (mut entry, pulled, mut scoped) = stray_table();
+        let read_failed = |entry: &pbps_db::LedgerEntry, scoped: &pbps_diff::Scoped| {
+            let mut r = row("prod", "ok");
+            record_catalog_findings(
+                &mut r,
+                entry,
+                &pulled,
+                scoped,
+                Err("the declared rows could not be read back: denied".into()),
+                pbps_config::Unmanaged::Ignore,
+            );
+            r
+        };
+        let r = read_failed(&entry, &scoped);
+        assert_eq!(r.state, "catalog-unreadable");
+
+        // The recorded state names `01` and `1`; the engine says one row.
+        let table = |keys: &[&str]| pbps_model::Table {
+            data: Some(TableData {
+                mode: DataMode::Exact,
+                rows: keys
+                    .iter()
+                    .map(|k| (RowKey::from(*k), Default::default()))
+                    .collect(),
+            }),
+            ..Default::default()
+        };
+        let name: pbps_model::TableName = "dbo.surprise".parse().unwrap();
+        entry
+            .snapshot
+            .schema
+            .tables
+            .insert(name.clone(), table(&["01", "1"]));
+        scoped.schema.tables.insert(name.clone(), table(&[]));
+        let mut seen = ObservedTable::default();
+        for (alias, canonical) in [("01", "1"), ("1", "1")] {
+            seen.aliases
+                .insert(RowKey::from(alias), RowKey::from(canonical));
+        }
+        let rows = [(name, seen)].into_iter().collect();
+        let mut r = row("prod", "ok");
+        record_catalog_findings(
+            &mut r,
+            &entry,
+            &pulled,
+            &scoped,
+            Ok(rows),
+            pbps_config::Unmanaged::Ignore,
+        );
+        assert_eq!(r.state, "unreadable", "{r:?}");
+        assert!(
+            r.detail
+                .as_deref()
+                .unwrap()
+                .starts_with("the recorded rows cannot be compared: "),
+            "{r:?}"
+        );
+        let said = findings(&[r]);
+        assert_eq!(said[0].id, "state.unreadable", "{said:?}");
+    }
+
     /// Ready-phase review of PR #464 found this operator-facing path relying
     /// on `RowsError::Read`'s own `Display` to repeat the driver's sentence —
     /// exactly the shape DECISIONS 455's fourth addendum stopped that type
@@ -927,10 +1042,10 @@ mod tests {
 
     /// A catalog failure wrapped in this tool's own guidance keeps the
     /// server's sentence in both the human and the JSON detail, and the row
-    /// stays unreachable (#489). Controls: an unwrapped driver failure and a
+    /// stays unreadable, in the catalog's state (#489, #3216). Controls: an unwrapped driver failure and a
     /// refusal in the tool's own words render exactly as before, one frame.
     #[test]
-    fn an_unreachable_catalog_keeps_the_servers_sentence_under_its_context() {
+    fn an_unreadable_catalog_keeps_the_servers_sentence_under_its_context() {
         let driver = || pbps_db::DbError::Driver {
             diagnostic: None,
             message: "deadlock detected: process 4711 waits for ShareLock".to_owned(),
@@ -984,8 +1099,8 @@ mod tests {
         for (error, frames) in cases {
             let mut r = row("prod", "ok");
             r.detail = None;
-            record_unreachable(&mut r, operator_detail(error));
-            assert_eq!(r.state, "unreachable");
+            record_unread(&mut r, ReadStep::Catalog, operator_detail(error));
+            assert_eq!(r.state, "catalog-unreadable");
             let detail = r.detail.clone().unwrap();
             // Every frame, once each, in order: nothing dropped, nothing
             // echoed by a wrapper that also printed its source.
@@ -1109,15 +1224,19 @@ mod tests {
     fn a_failed_attempt_stays_visible_when_catalog_inspection_fails() {
         let mut r = row("prod", "failed");
         r.detail = Some("the last deployment attempt failed: denied".into());
-        record_unreachable(&mut r, "permission denied reading sys.tables".into());
+        record_unread(
+            &mut r,
+            ReadStep::Catalog,
+            "permission denied reading sys.tables".into(),
+        );
 
-        assert_eq!(r.state, "unreachable");
+        assert_eq!(r.state, "catalog-unreadable");
         let detail = r.detail.as_deref().unwrap();
         assert!(detail.contains("permission denied reading sys.tables"));
         assert!(detail.contains("deployment attempt failed"));
         let findings = findings(&[r]);
         let ids: Vec<&str> = findings.iter().map(|f| f.id.as_str()).collect();
-        assert_eq!(ids, ["environment.unreachable", "state.failed"]);
+        assert_eq!(ids, ["environment.unreadable", "state.failed"]);
         assert!(findings[1].message.contains("deployment attempt failed"));
     }
 
@@ -1482,10 +1601,10 @@ mod tests {
             pbps_config::Unmanaged::Warn,
         );
 
-        assert_eq!(r.state, "unreachable");
+        assert_eq!(r.state, "catalog-unreadable");
         let findings = findings(&[r]);
         let ids: Vec<&str> = findings.iter().map(|f| f.id.as_str()).collect();
-        assert_eq!(ids, ["environment.unreachable", "state.unmanaged"]);
+        assert_eq!(ids, ["environment.unreadable", "state.unmanaged"]);
         assert!(findings[0].message.contains("denied"), "{findings:?}");
         assert!(findings[1].message.contains("dbo.surprise"), "{findings:?}");
     }
@@ -1508,7 +1627,7 @@ mod tests {
 
         let findings = findings(&[r]);
         let ids: Vec<&str> = findings.iter().map(|f| f.id.as_str()).collect();
-        assert_eq!(ids, ["environment.unreachable", "state.unmanaged-refused"]);
+        assert_eq!(ids, ["environment.unreadable", "state.unmanaged-refused"]);
     }
 
     /// Negative case: the stray object is a finding only when the project asks

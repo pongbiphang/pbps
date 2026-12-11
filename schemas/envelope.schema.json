@@ -3193,7 +3193,7 @@
           ]
         },
         "state": {
-          "description": "`ok`, `warning`, `policy`, `failed`, `staged`, `drift`, `uninitialized`,\n`unreachable`, `unreadable` (connected, but the ledger could not be\nread) or `unconfigured`.",
+          "description": "`ok`, `warning`, `policy`, `failed`, `staged`, `drift`, `uninitialized`,\n`unreachable`, `unreadable` (connected, but the ledger could not be\nread), `catalog-unreadable` (connected and the ledger read, but the\ncatalog or the declared rows could not be) or `unconfigured`.",
           "type": "string"
         },
         "detail": {

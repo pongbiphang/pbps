@@ -1240,19 +1240,22 @@ pub const fn permission_subject(driver: Driver) -> &'static str {
 
 /// The step of reading an environment that failed (#1817, DEC-1817.1).
 ///
-/// A report of one environment's state is two reads: a connection, then the
-/// ledger. A connection that was made and then answered with an unreadable
-/// ledger is not an unreachable environment, and `doctor`, `status` and
-/// `explain` each used to say so with a catch-all arm. Every one of them names
-/// the state through this, so the split is decided once and a fourth reader of
-/// the ledger has nothing to copy.
+/// A report of one environment's state is three reads: a connection, then the
+/// ledger, then (for `status`) the catalog. A connection that was made and then
+/// answered with an unreadable ledger or catalog is not an unreachable
+/// environment, and `doctor`, `status` and `explain` each used to say so with a
+/// catch-all arm. Every one of them names the state through this, so the split
+/// is decided once and a fourth reader has nothing to copy (#1817, #3216).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReadStep {
     /// Resolving the target or connecting to it, including bad credentials.
     Connect,
-    /// Anything asked of a server that had already answered: the ledger, its
-    /// catalog check and its lock.
+    /// The ledger of a server that had already answered: its entries, its
+    /// initialisation check and its lock.
     Ledger,
+    /// The managed catalog of a server that had answered, and the declared rows
+    /// read under it, after the ledger had been read (DEC-3216.1).
+    Catalog,
 }
 
 impl ReadStep {
@@ -1261,6 +1264,7 @@ impl ReadStep {
         match self {
             Self::Connect => "unreachable",
             Self::Ledger => "unreadable",
+            Self::Catalog => "catalog-unreadable",
         }
     }
 }

@@ -308,6 +308,12 @@ fn connection_failures_stay_unreachable_environments() {
     ledger_read_states::connection_failures(&std::env::var("PBPS_TEST_DB").unwrap(), false);
 }
 
+#[test]
+#[ignore = "needs live mssql"]
+fn catalog_read_failures_are_not_unreachable_environments() {
+    ledger_read_states::catalog_states(&std::env::var("PBPS_TEST_DB").unwrap(), false);
+}
+
 #[path = "support/unexpressible.rs"]
 mod unexpressible;
 

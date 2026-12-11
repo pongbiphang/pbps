@@ -1,6 +1,8 @@
 //! A command that connected and then could not read the ledger does not call
 //! the environment unreachable (#1817). `doctor`, `status` and `explain` are
-//! asked about the same database in each state of its ledger.
+//! asked about the same database in each state of its ledger. `status` reads
+//! the catalog after the ledger, and a catalog that cannot be read is no more
+//! an unreachable environment (#3216).
 use super::{BIN, Demo, OwnDatabase, code, on_server, stderr, stdout, try_on_server};
 use std::process::Command;
 
@@ -580,5 +582,176 @@ pub fn connection_failures(server: &str, pg: bool) {
         &unreachable("refused connection"),
         &mut misses,
     );
+    assert!(misses.is_empty(), "{}", misses.join("\n"));
+}
+
+/// What `status` said about one database, from its JSON envelope.
+struct Row {
+    exit: i32,
+    state: String,
+    detail: String,
+    last_entry: bool,
+    ids: Vec<String>,
+}
+
+fn status_row(d: &Demo, connection: &str) -> Row {
+    let (exit, report) = envelope(d, connection, &["status"]);
+    let row = &report["data"][0];
+    Row {
+        exit,
+        state: text(&row["state"]),
+        detail: text(&row["detail"]),
+        last_entry: row["last_entry"].is_i64(),
+        ids: report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| text(&f["id"]))
+            .collect(),
+    }
+}
+
+/// A login that can read the ledger and then cannot read what the catalog
+/// holds: the declared rows of a table, and the catalog view itself. Each is
+/// `catalog-unreadable` with the engine's own sentence, never `unreachable`;
+/// the ledger's facts stay on the row, and a repaired grant reads `ok`.
+pub fn catalog_states(server: &str, pg: bool) {
+    let login = Login {
+        server: server.to_owned(),
+        name: format!("pbps_catalog3216_{}", std::process::id()),
+        pg,
+    };
+    let own = OwnDatabase::new(server, "catalog_states3216");
+    let connection = own.connection();
+    let d = prepare(pg, "catalog-states3216");
+    let schema = if pg { "app" } else { "dbo" };
+    let product = format!("{schema}.product");
+    let file = d.dir.join(format!("schema/{schema}.product.yml"));
+    let table = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(
+        &file,
+        format!("{table}data:\n  mode: ensure\n  rows:\n    A: {{label: first}}\n"),
+    )
+    .unwrap();
+    d.commit();
+    if pg {
+        on_server(connection, "CREATE SCHEMA app");
+    }
+    let bootstrapped = d.run(&["bootstrap", "--db", connection]);
+    assert_eq!(
+        code(&bootstrapped),
+        0,
+        "{}{}",
+        stdout(&bootstrapped),
+        stderr(&bootstrapped)
+    );
+
+    let password = "Catalog3216!Control";
+    let name = &login.name;
+    if pg {
+        on_server(
+            connection,
+            &format!(
+                "CREATE ROLE {name} LOGIN NOSUPERUSER PASSWORD '{password}'; \
+                 GRANT USAGE ON SCHEMA app, public TO {name}; \
+                 GRANT SELECT ON {}, {} TO {name};",
+                ledger(pg),
+                lock(pg)
+            ),
+        );
+    } else {
+        on_server(
+            server,
+            &format!("CREATE LOGIN {name} WITH PASSWORD = '{password}', CHECK_POLICY = OFF;"),
+        );
+        on_server(
+            connection,
+            &format!(
+                "CREATE USER {name} FOR LOGIN {name}; GRANT VIEW DEFINITION TO {name}; \
+                 GRANT SELECT ON {} TO {name}; GRANT SELECT ON {} TO {name};",
+                ledger(pg),
+                lock(pg)
+            ),
+        );
+    }
+    let reader = credentials(connection, name, password, pg);
+    on_server(&reader, &format!("SELECT id FROM {}", ledger(pg)));
+    assert!(try_on_server(&reader, &format!("SELECT code FROM {product}")).is_err());
+
+    // The ledger reads; the declared rows do not.
+    let rows_sentence = if pg {
+        "permission denied for table product"
+    } else {
+        "permission was denied on the object 'product'"
+    };
+    // The catalog view itself, with the declared table readable.
+    let catalog_sentence = if pg {
+        "permission denied for table pg_class"
+    } else {
+        "permission was denied on the object 'sql_modules'"
+    };
+    let mut misses = Vec::new();
+    let mut judge = |case: &str, row: &Row, sentence: Option<&str>| {
+        let want = if sentence.is_some() {
+            "catalog-unreadable"
+        } else {
+            "ok"
+        };
+        if row.state != want {
+            misses.push(format!("{case}: state {:?}, wanted {want:?}", row.state));
+        }
+        if row.exit != 0 {
+            misses.push(format!("{case}: `status` exits 0, got {}", row.exit));
+        }
+        let ids: &[&str] = if sentence.is_some() {
+            &["environment.unreadable"]
+        } else {
+            &[]
+        };
+        if row.ids != ids {
+            misses.push(format!("{case}: findings {:?}, wanted {ids:?}", row.ids));
+        }
+        if let Some(sentence) = sentence {
+            if !row.detail.contains(sentence) {
+                misses.push(format!(
+                    "{case}: detail {:?} lacks {sentence:?}",
+                    row.detail
+                ));
+            }
+            if !row.last_entry {
+                misses.push(format!("{case}: the ledger's last entry was dropped"));
+            }
+        }
+    };
+    judge("denied rows", &status_row(&d, &reader), Some(rows_sentence));
+
+    on_server(connection, &format!("GRANT SELECT ON {product} TO {name}"));
+    judge("repaired rows", &status_row(&d, &reader), None);
+
+    if pg {
+        on_server(
+            connection,
+            "REVOKE SELECT ON pg_catalog.pg_class FROM PUBLIC",
+        );
+    } else {
+        on_server(
+            connection,
+            &format!("DENY SELECT ON OBJECT::sys.sql_modules TO {name}"),
+        );
+    }
+    judge(
+        "denied catalog",
+        &status_row(&d, &reader),
+        Some(catalog_sentence),
+    );
+
+    // Negative: the connection step is still `unreachable`, beside it.
+    let refused = status_row(&d, &refused(connection, pg));
+    if refused.state != "unreachable" || refused.ids != ["environment.unreachable"] {
+        misses.push(format!(
+            "refused connection: {:?} {:?}",
+            refused.state, refused.ids
+        ));
+    }
     assert!(misses.is_empty(), "{}", misses.join("\n"));
 }
