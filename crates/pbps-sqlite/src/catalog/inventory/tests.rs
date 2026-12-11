@@ -3424,6 +3424,46 @@ fn a_foreign_key_of_a_table_the_plan_creates_is_no_rebuild_and_one_of_a_standing
     // creates only after it is a different table's: both still refused.
     for plan in [vec![key("t")], vec![create, key("t")]] {
         let err = eval(plan).unwrap_err();
-        assert!(err.to_string().contains("adding a foreign key"), "{err}");
+        let said = err.to_string();
+        assert!(said.contains("adding the foreign key `fk`"), "{said}");
+        assert!(said.contains("main.t"), "{said}");
     }
+}
+
+/// A drop of a column named like the rowid is a rebuild's (the emitter says so,
+/// naming it), but the drop-blocker check does not refuse it: it asks its
+/// dependency questions about the column as for any drop, so a view over the
+/// column still blocks it, and the plan is told about the rebuild when its
+/// statements are written.
+#[test]
+fn a_drop_of_a_rowid_named_column_still_gets_its_dependency_questions() {
+    let mut db = Fresh::file();
+    db.connection()
+        .execute_batch(
+            "CREATE TABLE t (rowid TEXT, a INTEGER); CREATE TABLE u (rowid TEXT, a INTEGER); \
+             CREATE VIEW v AS SELECT rowid FROM u",
+        )
+        .expect("setup");
+    let (stored, stored_ids) = seed_stored(&[("t", &["rowid", "a"]), ("u", &["rowid", "a"])]);
+    let reports = drop_eval(
+        db.connection(),
+        &stored,
+        &stored_ids,
+        vec![drop_col("t", "rowid")],
+    )
+    .expect("nothing refuses it here");
+    assert_eq!(reports.len(), 1, "the column was asked about");
+    assert!(reports[0].blocking.is_empty(), "{reports:?}");
+    let reports = drop_eval(
+        db.connection(),
+        &stored,
+        &stored_ids,
+        vec![drop_col("u", "rowid")],
+    )
+    .expect("asked");
+    assert_eq!(
+        reports[0].blocking,
+        ["view `main.v` may read column `main.u.rowid`"],
+        "the view over it blocks"
+    );
 }

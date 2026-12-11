@@ -3360,7 +3360,9 @@ in it and has a statement of its own. A test pins that every change `reason` nam
 is one a rebuild performs, and that no change with a statement is named.
 
 Named, each measured on the bundled library: a column's type and default (no
-`ALTER COLUMN`); `ADD COLUMN` with a name SQLite keeps for the rowid, a default
+`ALTER COLUMN`); the drop of a column that holds a rowid's name (the library takes the `CREATE`
+and refuses the drop: `cannot drop rowid alias`); `ADD COLUMN` with a name SQLite
+keeps for the rowid, a default
 that is not a constant, or `NOT NULL` with no non-NULL default, which SQLite
 takes only on an empty table and a plan cannot know (the maintainer's answer: the
 plan is a rebuild, and its copy refuses a table that has rows); a primary key, a
@@ -3373,6 +3375,10 @@ foreign keys apart from its `CREATE`, so no other change is in this case).
 
 Not named, and still their own refusals: a rename to or from a rowid name (no
 rebuild does it either), and a form the project's version floor lacks.
+
+Every reason names the table, column or constraint it is about, shown and
+escaped as its neighbours are, so that a refusal read from the emitter or from
+the drop check says which change to address.
 
 Texts moved with it: the `NOT NULL` refusal now carries the rebuild's prefix, the
 drop-blocker refusal is `SQLite has no statement for this ...` with the same

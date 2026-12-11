@@ -1305,6 +1305,8 @@ fn needing() -> Vec<(&'static str, PlannedChange)> {
                 column
             }),
         ),
+        ("a column dropped that is named rowid", drop_column("rowid")),
+        ("a column dropped that is named OID", drop_column("OID")),
         ("a key set", set_key(None, Some(key("a")))),
         ("a key dropped", set_key(Some(key("a")), None)),
         (
@@ -1476,4 +1478,199 @@ fn the_dialect_names_the_head_of_each_part_and_of_nothing_else() {
     assert_eq!(d.rebuild_head_of(&plan, 2), Some(0));
     assert_eq!(d.rebuild_head_of(&plan, 3), None, "another table's change");
     assert_eq!(d.rebuild_head_of(&plan[1..], 0), None, "no head before it");
+}
+
+/// The bundled library refuses to drop a column that holds a rowid's name
+/// (`CREATE` takes it, so the file can declare one), and takes the drop of any
+/// other: the measurement the predicate's rule stands on.
+#[test]
+fn the_library_refuses_to_drop_a_column_named_like_the_rowid_and_takes_another() {
+    for name in ["rowid", "_rowid_", "oid", "ROWID"] {
+        let mut db = crate::tests::Fresh::memory();
+        let c = db.connection();
+        c.execute_batch(&format!("CREATE TABLE t({name} TEXT, a INTEGER)"))
+            .expect("the file may declare the column");
+        let error = c
+            .execute_batch(&format!("ALTER TABLE t DROP COLUMN {name}"))
+            .expect_err("refused")
+            .to_string();
+        assert!(error.contains("cannot drop rowid alias"), "{name}: {error}");
+        // The same drop of an ordinary column is taken.
+        c.execute_batch("ALTER TABLE t DROP COLUMN a")
+            .expect("taken");
+    }
+}
+
+/// The emitter alone refuses the drop of a rowid-named column, naming it; the
+/// drop-blocker check does not (it asks its dependency questions about the
+/// column first, see `inventory::tests`), so the plan is told by the emitter
+/// when its statements are written. An ordinary drop is written.
+#[test]
+fn a_drop_of_a_rowid_named_column_is_refused_by_the_emitter_naming_it() {
+    let said = refused(&[drop_column("rowid")]);
+    assert!(said.contains("the table rebuild"), "{said}");
+    assert!(said.contains("main.t.rowid"), "{said}");
+    assert!(emitted(&[drop_column("a")]).is_ok());
+}
+
+/// Every refusal says which change it is about, so that a plan of many tables
+/// tells the person which one to address: the column, the table or the
+/// constraint, and never another table's.
+#[test]
+fn a_refusal_names_the_object_it_is_about_and_no_other_tables() {
+    let on = |table: &str| -> Vec<(Change, Vec<String>)> {
+        let t = tn(table);
+        let synthetic: ObjectLocalName = "__pbps_unnamed_check_0123456789abcdef".into();
+        let shown = |c: &str| vec![format!("main.{table}.{c}")];
+        vec![
+            (
+                Change::Column(ColumnChange::AlterColumnType {
+                    uid: uid(UidKind::Column, "c"),
+                    column: t.column("c"),
+                    from: ty("integer"),
+                    to: ty("text"),
+                    from_nullable: true,
+                    to_nullable: true,
+                    from_collation: None,
+                    to_collation: None,
+                    through_external_partitions: false,
+                    using: None,
+                }),
+                shown("c"),
+            ),
+            (
+                Change::Column(ColumnChange::AlterColumnDefault {
+                    uid: uid(UidKind::Column, "c"),
+                    column: t.column("c"),
+                    from: None,
+                    to: Some("1".into()),
+                }),
+                shown("c"),
+            ),
+            (
+                Change::Column(ColumnChange::AddColumn {
+                    uid: uid(UidKind::Column, "n"),
+                    table: t.clone(),
+                    name: "n".into(),
+                    column: Box::new(required("integer")),
+                }),
+                shown("n"),
+            ),
+            (
+                Change::Column(ColumnChange::DropColumn {
+                    uid: uid(UidKind::Column, "rowid"),
+                    column: t.column("rowid"),
+                }),
+                shown("rowid"),
+            ),
+            (
+                Change::Constraint(ConstraintChange::SetPrimaryKey {
+                    table: t.clone(),
+                    from: None,
+                    to: Some(key("a")),
+                    nonclustered: false,
+                }),
+                vec![format!("main.{table}")],
+            ),
+            (
+                Change::Constraint(ConstraintChange::AddUnique {
+                    table: t.clone(),
+                    name: "uq".into(),
+                    constraint: unique("a"),
+                    clustered: false,
+                }),
+                vec![format!("main.{table}"), "`uq`".into()],
+            ),
+            (
+                Change::Constraint(ConstraintChange::DropUnique {
+                    table: t.clone(),
+                    name: "uq".into(),
+                }),
+                vec![format!("main.{table}"), "`uq`".into()],
+            ),
+            (
+                Change::Constraint(ConstraintChange::AddForeignKey {
+                    table: t.clone(),
+                    name: "fk".into(),
+                    constraint: Box::new(reference("a")),
+                }),
+                vec![format!("main.{table}"), "`fk`".into()],
+            ),
+            (
+                Change::Constraint(ConstraintChange::DropCheck {
+                    table: t.clone(),
+                    name: synthetic.clone(),
+                }),
+                vec![format!("main.{table}"), synthetic.raw().to_string()],
+            ),
+            (
+                Change::Constraint(ConstraintChange::DropForeignKey {
+                    table: t,
+                    name: synthetic.clone(),
+                }),
+                vec![format!("main.{table}"), synthetic.raw().to_string()],
+            ),
+        ]
+    };
+    for ((first, names), (second, _)) in on("t").into_iter().zip(on("u")) {
+        let (said, other) = (
+            crate::emit::need::reason(&first).expect("named"),
+            crate::emit::need::reason(&second).expect("named"),
+        );
+        for name in &names {
+            assert!(said.contains(name.as_str()), "`{name}` not in: {said}");
+        }
+        // A refusal for `main.t` never says `main.u`, and the other way round.
+        assert!(!said.contains("main.u"), "{said}");
+        assert!(
+            other.contains("main.u") && !other.contains("main.t"),
+            "{other}"
+        );
+        // The emitter alone says the same about it, so a refusal read from
+        // either caller names the change.
+        let planned = [PlannedChange::new(first)];
+        assert!(refused(&planned).contains(&said), "{said}");
+    }
+}
+
+/// The drop check asks the set of created tables once, the emitter scans the
+/// plan for one key: both are one rule, a foreign key of a table the plan
+/// creates, and never another change or another table's key.
+#[test]
+fn the_tables_created_are_collected_once_and_answer_as_the_scan_does() {
+    let added = |table: &str| {
+        constraint_change(ConstraintChange::AddForeignKey {
+            table: tn(table),
+            name: "f".into(),
+            constraint: Box::new(reference("a")),
+        })
+    };
+    let create = |table: &str| {
+        named(Change::Table(TableChange::CreateTable {
+            uid: uid(UidKind::Table, table),
+            name: tn(table),
+            table: Box::default(),
+            beside_default: None,
+            moves_at_most: None,
+        }))
+    };
+    let plan = [
+        create("new"),
+        added("new"),
+        added("old"),
+        retype("a", "integer", "text"),
+        set_key(None, Some(key("a"))),
+    ];
+    let created = crate::emit::need::Created::of(&plan);
+    let answers: Vec<_> = plan
+        .iter()
+        .map(|planned| created.hold_the_key(&planned.change))
+        .collect();
+    assert_eq!(answers, [false, true, false, false, false]);
+    for planned in &plan {
+        assert_eq!(
+            created.hold_the_key(&planned.change),
+            crate::emit::need::written_inside_create(&plan, &planned.change)
+        );
+    }
 }

@@ -70,9 +70,11 @@ fn drop_op(change: &Change) -> Option<DropOp<'_>> {
 /// Whether `changes` contains any drop, key removal or retype that [`drop_blockers`] handles.
 #[must_use]
 pub fn has_drop_blocker_target(changes: &ChangeSet) -> bool {
-    changes.changes.iter().any(|p| {
-        drop_op(&p.change).is_some() && !need::written_inside_create(&changes.changes, &p.change)
-    })
+    let created = need::Created::of(&changes.changes);
+    changes
+        .changes
+        .iter()
+        .any(|p| drop_op(&p.change).is_some() && !created.hold_the_key(&p.change))
 }
 
 /// Stored catalog table names whose columns and indexes [`super::read_for_drops`] reads.
@@ -160,13 +162,13 @@ struct State<'a> {
 /// What the change at `index` asks of the drop check, or `None`.
 fn plan_op<'c>(
     changes: &[pbps_model::PlannedChange],
+    created: &need::Created<'_>,
     index: usize,
     change: &'c Change,
 ) -> Option<DropOp<'c>> {
     drop_op(change).filter(|op| {
         !matches!(op, DropOp::NeedsRebuild(_))
-            || (table_rebuild::head_of(changes, index).is_none()
-                && !need::written_inside_create(changes, change))
+            || (table_rebuild::head_of(changes, index).is_none() && !created.hold_the_key(change))
     })
 }
 
@@ -192,7 +194,8 @@ pub fn drop_blockers(
     // a `SELECT *` view loses the column and still resolves, so the rebuild's
     // verdict would pass it (DEC-2950.25). A foreign key of a table the plan
     // creates is written inside that `CREATE`, and needs no rebuild either.
-    let asked = |index, change| plan_op(changes, index, change);
+    let created = need::Created::of(changes);
+    let asked = |index, change| plan_op(changes, &created, index, change);
     let mut has_inspect = false;
     for (index, p) in changes.iter().enumerate() {
         match asked(index, &p.change) {

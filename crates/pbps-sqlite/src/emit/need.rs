@@ -57,20 +57,63 @@ pub(crate) fn reason(change: &Change) -> Option<String> {
 /// drop-blocker check both ask here. The primary key and the unique constraints
 /// of a new table are never planned apart, so no other change is in this case.
 pub(crate) fn written_inside_create(changes: &[PlannedChange], change: &Change) -> bool {
-    let Change::Constraint(ConstraintChange::AddForeignKey { table, .. }) = change else {
+    let Some(table) = key_added_to(change) else {
         return false;
     };
-    changes.iter().any(|planned| {
-        matches!(&planned.change,
-            Change::Table(TableChange::CreateTable { name, .. }) if name == table)
-    })
+    changes
+        .iter()
+        .any(|planned| creates(&planned.change, table))
+}
+
+/// The tables a plan creates, collected once, for the caller that asks
+/// [`written_inside_create`] of every change: one pass over the plan instead of
+/// one per key.
+pub(crate) struct Created<'a>(std::collections::HashSet<&'a TableName>);
+
+impl<'a> Created<'a> {
+    pub(crate) fn of(changes: &'a [PlannedChange]) -> Self {
+        Self(
+            changes
+                .iter()
+                .filter_map(|planned| {
+                    if let Change::Table(TableChange::CreateTable { name, .. }) = &planned.change {
+                        return Some(name);
+                    }
+                    None
+                })
+                .collect(),
+        )
+    }
+
+    /// [`written_inside_create`] for the plan these were collected from.
+    pub(crate) fn hold_the_key(&self, change: &Change) -> bool {
+        key_added_to(change).is_some_and(|table| self.0.contains(table))
+    }
+}
+
+/// The table an `AddForeignKey` adds its key to: the only change a new table's
+/// `CREATE` writes that the differ planned apart.
+fn key_added_to(change: &Change) -> Option<&TableName> {
+    if let Change::Constraint(ConstraintChange::AddForeignKey { table, .. }) = change {
+        return Some(table);
+    }
+    None
+}
+
+fn creates(change: &Change, table: &TableName) -> bool {
+    matches!(change, Change::Table(TableChange::CreateTable { name, .. }) if name == table)
 }
 
 pub(super) fn column(change: &ColumnChange) -> Option<String> {
     match change {
         // No `ALTER COLUMN ... TYPE` or `SET/DROP DEFAULT`: a syntax error (P1, P2).
-        ColumnChange::AlterColumnType { .. } => Some("changing a column's type".into()),
-        ColumnChange::AlterColumnDefault { .. } => Some("changing a column's default".into()),
+        ColumnChange::AlterColumnType { column, .. } => {
+            Some(format!("changing the type of the column `{}`", column.shown()))
+        }
+        ColumnChange::AlterColumnDefault { column, .. } => Some(format!(
+            "changing the default of the column `{}`",
+            column.shown()
+        )),
         ColumnChange::AddColumn {
             table,
             name,
@@ -79,9 +122,16 @@ pub(super) fn column(change: &ColumnChange) -> Option<String> {
         } => add_column(table, name, column),
         // In place: `RENAME COLUMN` (a name to or from a rowid name is refused by
         // the engine and by no rebuild either, so it is the rename's refusal);
-        // `DROP COLUMN` (a key, unique or foreign-key column comes with the
+        // `DROP COLUMN`, except of a column named like the rowid, which SQLite
+        // refuses (above; a key, unique or foreign-key column comes with the
         // change that releases it); nullability goes by `NOT NULL` text only
         // inside a rebuild, and stays the rebuild's part, not its reason.
+        ColumnChange::DropColumn { column, .. } if is_rowid_name(column.name.raw()) => {
+            Some(format!(
+                "dropping the column `{}`: SQLite refuses to drop a column named rowid, _rowid_ or oid",
+                column.shown()
+            ))
+        }
         ColumnChange::RenameColumn { .. }
         | ColumnChange::DropColumn { .. }
         | ColumnChange::AlterColumnNullability { .. }
@@ -136,22 +186,37 @@ pub(super) fn constraint(change: &ConstraintChange) -> Option<String> {
     match change {
         // `ADD CONSTRAINT` takes only a check (P4a-P4d); `DROP CONSTRAINT` of a
         // key or a unique says `constraint may not be dropped` (P5c, P5d).
-        ConstraintChange::SetPrimaryKey { .. } => Some("changing a table's primary key".into()),
-        ConstraintChange::AddUnique { .. } | ConstraintChange::DropUnique { .. } => {
-            Some("adding or dropping a unique constraint".into())
-        }
-        ConstraintChange::AddForeignKey { .. } => Some("adding a foreign key".into()),
+        ConstraintChange::SetPrimaryKey { table, .. } => Some(format!(
+            "changing the primary key of the table `{}`",
+            table.shown()
+        )),
+        ConstraintChange::AddUnique { table, name, .. } => Some(format!(
+            "adding the unique constraint `{}` on the table `{}`",
+            name.shown(),
+            table.shown()
+        )),
+        ConstraintChange::DropUnique { table, name } => Some(format!(
+            "dropping the unique constraint `{}` on the table `{}`",
+            name.shown(),
+            table.shown()
+        )),
+        ConstraintChange::AddForeignKey { table, name, .. } => Some(format!(
+            "adding the foreign key `{}` on the table `{}`",
+            name.shown(),
+            table.shown()
+        )),
         // A name this tool made for an unnamed constraint is not one SQLite
         // knows: `DROP CONSTRAINT` finds nothing (P5e). A named one drops in
         // place (P5a, P5b).
-        ConstraintChange::DropCheck { name, .. }
-        | ConstraintChange::DropForeignKey { name, .. }
+        ConstraintChange::DropCheck { table, name }
+        | ConstraintChange::DropForeignKey { table, name }
             if names::is_synthetic(name.raw()) =>
         {
             Some(format!(
-                "dropping the constraint `{}`, which the file leaves unnamed and this tool named; \
-                 SQLite can drop a constraint only by a name it holds",
-                name.shown()
+                "dropping the constraint `{}` on the table `{}`, which the file leaves unnamed and \
+                 this tool named; SQLite can drop a constraint only by a name it holds",
+                name.shown(),
+                table.shown()
             ))
         }
         ConstraintChange::DropCheck { .. }
