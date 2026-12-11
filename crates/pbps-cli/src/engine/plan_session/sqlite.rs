@@ -125,6 +125,10 @@ pub(in crate::engine) fn check_drop_blockers(
     stored_ids: &IdsFile,
 ) -> anyhow::Result<ConnectedCheck> {
     let c = sqlite_conn(conn)?;
+    // What the plan alone refuses is refused here, before the plan's names are
+    // built and before the catalog is read: a plan with only such a change
+    // reads nothing, and the words are the same as when the catalog pass runs.
+    inventory::refusals_from_the_plan(changes)?;
     if !inventory::has_drop_blocker_target(changes) {
         return Ok(defaults::not_applicable(
             "SQLite",

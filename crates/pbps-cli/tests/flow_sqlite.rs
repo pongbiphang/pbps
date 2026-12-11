@@ -1541,6 +1541,15 @@ foreign_keys:
     let (rc, said, wrote) = plan_db(&p, "key.plan.json");
     assert_ne!(rc, 0, "{said}");
     assert!(said.to_ascii_lowercase().contains("rebuild"), "{said}");
+    // The words are the same whether the plan alone or the catalog pass says
+    // them (round 5: the plan refuses before the catalog is read).
+    assert!(
+        said.contains(
+            "SQLite has no statement for this, and the table rebuild that would write it is not \
+             built yet (item 8 of #2950): adding the foreign key `fk_self` on the table `main.items`"
+        ),
+        "{said}"
+    );
     assert!(!wrote, "a refused plan must not be written");
 }
 

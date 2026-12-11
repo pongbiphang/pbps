@@ -3376,6 +3376,11 @@ foreign keys apart from its `CREATE`, so no other change is in this case).
 Not named, and still their own refusals: a rename to or from a rowid name (no
 rebuild does it either), and a form the project's version floor lacks.
 
+The drop check keeps two kinds of answer apart: a drop the catalog must be asked
+about (a table, a column, an index), and what the plan alone refuses, which
+`inventory::refusals_from_the_plan` gives with no connection, so a plan with no
+drop reads no catalog and a plan with both is refused by the plan first.
+
 Every reason names the table, column or constraint it is about, shown and
 escaped as its neighbours are, so that a refusal read from the emitter or from
 the drop check says which change to address.
