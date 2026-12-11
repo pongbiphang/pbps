@@ -1436,8 +1436,10 @@ Why a state of its own and not `unreadable` with a step-specific detail:
   splits the two IDs (`state.unreadable`, `environment.unreadable`) for the same
   reason. One state would give `status` a vocabulary `verify` does not have.
 - A `catalog-unreadable` row has read its ledger, so it keeps the ledger's facts
-  (last entry, a failed deployment, a staged checkpoint). An `unreadable` row has
-  none. A consumer keying on the state alone could not tell the two apart.
+  (last entry, a failed deployment, a staged checkpoint). An `unreadable` row
+  whose ledger entry could not be fetched has none. The uncomparable record below
+  is also `unreadable`, yet it keeps the facts read before the comparison. So a
+  consumer reads `last_entry` itself rather than infer its absence from `state`.
 
 `record_unread` keeps what is already on the row, as `record_unreachable` did
 (DECISIONS 192). Its old guard `previous_state != "unreachable"` stopped a row
