@@ -1528,8 +1528,8 @@ The questions are batched, so their round trips do not follow the statement
 count: one question finds every schema, relation, type, routine, extension
 and text search object by kind and name, and the database for an extension
 install, and asks each demand of it (a missing row reads as absent, never as
-not held); one per table whose rows are deleted reads its referencing
-children as the delete probe finds them; grant authority reuses the plan-free
+not held); one per table a statement reads the referrers of finds every
+foreign key to it or to a table above it, as `delete_reaches` does; grant authority reuses the plan-free
 question per granted object (decision 428), and a revoke's original grantor
 is one catalog question per role the plan revokes from (decision 483). The
 catalog question binds six parameters per demand and is split at 1,000
@@ -1546,13 +1546,50 @@ Two limits are kept, each stated where the finding is read:
   login that holds `SELECT` only on the declared columns is over-asked: the
   finding names a remedy wider than the apply needs. Carrying the read
   columns in the plan would move its format version.
-- **A pre-flight probe runs before any statement.** `apply` runs the probes
-  (the delete probe's read of the referencing children, for one) before the
-  first statement, so a probe's missing right fails the apply before anything
-  runs. The finding still names the statement the
-  probe belongs to, so the remedy points at the change that needs it. A
-  probe reads only what the database holds then: a probe's demand on a
-  securable an earlier change creates is not asked (`Demand::probe`).
+- **What a pre-flight probe reads that `EXPLAIN` cannot see is a note.**
+  See the probe rule below.
+
+**The probe rule.** A pre-flight probe is checked by `EXPLAIN` of `apply`'s
+own probe list, never by a condition copied into the demand arms. Review
+round 1 found the copied probe reads drifting from what the probes read (a
+unique index, a numbering conversion, the read-back), and three more gaps of
+the same class turned up while verifying; the maintainer chose to stop
+copying. One function, `deploy::preflight_probes`, makes the list `apply`
+runs and `doctor --plan` explains: the vetting, the requirement columns, the
+judging of the table expressions and the skip while one is unjudged, then
+the dialect's probes. `apply` runs each and counts, unchanged; `doctor --plan`
+explains each, in the same read-only probe transaction, over the state the
+ledger last recorded. `EXPLAIN` checks the privileges a query needs as
+running it does, and reads no row (DEC-3443.2).
+
+- **`EXPLAIN` of a probe's own text checks nothing on PostgreSQL.** The
+  row-security guard (DEC-1172.3) wraps nearly every row probe as `CASE WHEN
+  row_security_active(...) THEN NULL ELSE ... query_to_xml('<the read>')`, so
+  that no policy function runs before the guard admits it, and `EXPLAIN`
+  plans the guard, never the text. Measured on 16 and 18, as an owner that
+  revoked its own `SELECT`: `EXPLAIN` of the wrapped probe succeeds, `EXPLAIN`
+  of the read and the wrapped probe run both fail with `42501`. So the probe
+  carries what to explain (`pbps_dialect::Explain`), set where the guard is
+  made: the read itself, or the guard and the read it hides.
+- **The guard is asked first.** It reads the catalog only. With row security
+  in force the probe is a `preflight.unchecked` note, as `apply` gets NULL and
+  leaves it unchecked; only otherwise is the read explained. Explaining the
+  read unasked plans it under the policy, and planning runs an immutable
+  policy function: measured, a policy function that raises fails `EXPLAIN`
+  with `P0001`.
+- **A read the catalog assembles at run time is not checked.** A probe whose
+  read still calls `query_to_xml` runs SQL text it builds when it runs, this
+  engine's only way to run generated SQL inside one `SELECT` (DECISIONS 325):
+  the delete's count of its referrers, the DEFAULT and range probes of a
+  partition, a key's count under a collation. It is a `preflight.unchecked`
+  note. It is found by that call, after every probe is built, with no list of
+  builders. Where a statement makes the same read, the read stays that
+  statement's demand (DEC-3443.2).
+- A `42501` is `permission.missing`, naming the probe by its description,
+  without the server's text (DECISIONS 455). Any other failure is a
+  `preflight.unchecked` note, as `apply` leaves such a probe unchecked, and so
+  is every probe `apply` skips. `doctor --plan` does not judge the data: with
+  the right held it is clean though `apply`'s count may still refuse.
 
 <a id="dec-3443-2"></a>
 
@@ -1577,9 +1614,14 @@ renames it makes. A later ownership demand on a created securable is met
 without a question, since its creator owns it. DML into it is still answered
 against the deployer's default ACL (decision 484), because an owner can revoke
 its own `INSERT`; so is DML into a table the same change creates, as the
-move beside a DEFAULT inserts into its new partition. The pre-flight probes' reads are stated in the same arm,
-because a probe is a function of its change; a dropped foreign key is reported
-so a later delete probe does not read through it (decision 513).
+move beside a DEFAULT inserts into its new partition. A read a statement
+makes is stated in its arm; a read only a pre-flight probe makes is not,
+since `doctor --plan` explains the probes themselves (DEC-3443.1). The reads
+that stay demands are the statements' own: the delete's guard counting its
+referrers (`still_referenced`), the move out of a DEFAULT allowed to take rows
+reading what references them, the numbering block reading the column, and a
+conversion reading the old source's counter. A dropped foreign key is reported
+so a later statement does not read through it (decision 513).
 Statement-level reads come from the typed statement fields (`drop_guard`).
 
 Every demand shape was run on PostgreSQL 16 and 18 as a narrow login, once
@@ -1595,9 +1637,9 @@ with each part withheld and once with all of them, by
 - `CREATE TABLE`, and `SET SCHEMA` at its destination: `CREATE` on the
   schema.
 - A declared type in a column: `USAGE` on the type. A foreign key:
-  `REFERENCES` on the parent's columns, and its probe `SELECT` on them.
+  `REFERENCES` on the parent's columns.
 - A copy of a rebuild: `SELECT` on the source and `INSERT` on the target. A
-  row delete: `DELETE` and `SELECT` on its key; its probe, `SELECT` on each
+  row delete: `DELETE` and `SELECT` on its key; its guard, `SELECT` on each
   referencing child's key columns, as the apply login. `ANALYZE`: runs either
   way, so its ownership is advice.
 - A `GRANT`: ownership or the privilege with grant option.
@@ -1605,14 +1647,21 @@ with each part withheld and once with all of them, by
   `AlterColumnNumbering` or with `AddColumn`): ownership and `CREATE` on the
   table's schema, which the sequence goes into, an identity's too; and
   `SELECT` on the column, which the block reads to continue past its values.
-  One retuned in place, or given up, needs neither.
+  One retuned in place, or given up, needs neither. A conversion between two
+  sources counting the same way also reads the old one's counter: `SELECT` on
+  the column's own sequence, found through `pg_depend` as
+  `pg_get_serial_sequence` finds it.
 - A partition made beside a DEFAULT: `SELECT` on the parent, which `LIKE`
   reads; `SELECT`, `UPDATE` and `DELETE` on the DEFAULT, whose rows of the
   range are counted `FOR UPDATE` and moved with `DELETE ... RETURNING`; and
-  `INSERT` into the new partition, answered from the default ACL.
-- A unique index's probe: `SELECT` on its key columns, or on the table under
-  a predicate, whose columns this tool does not parse (ADR-0009 §1). A
-  partition's own `NOT NULL` probe reads the partition.
+  `INSERT` into the new partition, answered from the default ACL. Allowed to
+  move rows, it reads the key columns of every table referencing the DEFAULT
+  or a table above it.
+- `EXPLAIN`, the probe rule's check: it needs what running needs, and reads
+  no row. The foreign key probe's read needs `SELECT` on the parent's columns,
+  a row count any one column, a unique index's count its key columns, where
+  another column held does not do; a conversion that fails on a stored row
+  (22P02) fails run and not explained (`explain_reads_no_row`).
 - The read-back of declared rows: `SELECT` on the table and `USAGE` on its
   schema.
 - `ALTER EXTENSION ... UPDATE`: ownership, and the install rule for the target

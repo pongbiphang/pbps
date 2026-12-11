@@ -3420,7 +3420,7 @@ fn without_filtered_rows(
     change: &Change,
     names: &AsStored<'_, '_>,
     sources: Option<&[ColumnRef]>,
-) -> Result<String, DialectError> {
+) -> Result<(String, pbps_dialect::Explain), DialectError> {
     let mut relations = BTreeSet::new();
     if let Some(table) = change.table() {
         relations.insert(table.clone());
@@ -3455,7 +3455,7 @@ fn without_filtered_rows(
         })
         .collect::<Result<_, _>>()?;
     if active.is_empty() {
-        return Ok(sql.to_owned());
+        return Ok((sql.to_owned(), pbps_dialect::Explain::Itself));
     }
     // A plain CASE subquery is still planned under RLS: constant folding can
     // execute an immutable policy function even when CASE skips its count.
@@ -3464,11 +3464,30 @@ fn without_filtered_rows(
         "SELECT probe.n AS n FROM (\n{}\n) AS probe(n)",
         sql.trim().trim_end_matches(';')
     );
-    Ok(format!(
+    let wrapped = format!(
         "SELECT CASE WHEN {} THEN NULL::integer ELSE (pg_catalog.xpath('/row/n/text()', pg_catalog.query_to_xml({}, false, true, '')))[1]::text::integer END AS n;",
         active.join(" OR "),
         value_literal(&query)
-    ))
+    );
+    let explain = pbps_dialect::Explain::Guarded {
+        guard: format!("SELECT ({}) AS active", active.join(" OR ")),
+        read: query,
+    };
+    Ok((wrapped, explain))
+}
+
+/// A probe whose read still calls `query_to_xml` runs SQL text it builds
+/// when it runs: this engine's only way to run generated SQL inside one
+/// `SELECT` (DECISIONS 325). No `EXPLAIN` of it sees that read.
+fn assembled_at_run_time(probe: &mut Probe) {
+    let read = match &probe.explain {
+        pbps_dialect::Explain::Itself => &probe.sql,
+        pbps_dialect::Explain::Guarded { read, .. } => read,
+        pbps_dialect::Explain::Assembled => return,
+    };
+    if read.contains("query_to_xml(") {
+        probe.explain = pbps_dialect::Explain::Assembled;
+    }
 }
 
 /// Rebuilt domains carry their declarations in `Create`. Following those
@@ -3625,8 +3644,9 @@ pub(crate) fn probes(
                         continue;
                     }
                     match without_filtered_rows(&probe.sql, &p.change, &names, selected) {
-                        Ok(sql) => {
+                        Ok((sql, explain)) => {
                             probe.sql = sql;
+                            probe.explain = explain;
                             out.push(probe);
                         }
                         Err(error) => {
@@ -3815,6 +3835,7 @@ pub(crate) fn probes(
         &mut unchecked,
         immutable,
     );
+    out.iter_mut().for_each(assembled_at_run_time);
     Preflight {
         probes: out,
         unchecked,
@@ -6778,6 +6799,55 @@ mod tests {
             plain.probes
         );
         assert!(plain.unchecked.is_empty(), "{:?}", plain.unchecked);
+    }
+
+    /// What `doctor --plan` explains of a probe (DEC-3443.1): a guarded
+    /// count by its read, once the guard is asked; a read the catalog
+    /// assembles at run time, by nothing.
+    #[test]
+    fn each_probe_says_what_explain_can_check_of_its_read() {
+        let mut required = pbps_model::Column::new("integer".parse().unwrap());
+        required.nullable = false;
+        let added = Change::Column(ColumnChange::AddColumn {
+            uid: "c_aaaaaa".parse().unwrap(),
+            table: "app.child".parse().unwrap(),
+            name: "new_value".into(),
+            column: Box::new(required),
+        });
+        let report = preflight(&set(vec![added]));
+        let guarded: Vec<_> = report
+            .probes
+            .iter()
+            .filter_map(|p| match &p.explain {
+                pbps_dialect::Explain::Guarded { guard, read } => Some((guard, read)),
+                pbps_dialect::Explain::Itself | pbps_dialect::Explain::Assembled => None,
+            })
+            .collect();
+        assert!(!guarded.is_empty(), "{report:#?}");
+        for (guard, read) in guarded {
+            assert!(
+                guard.starts_with("SELECT (pg_catalog.row_security_active("),
+                "{guard}"
+            );
+            assert!(
+                read.contains("count(*)") && !read.contains("query_to_xml"),
+                "{read}"
+            );
+        }
+        // The delete's count of its referrers is built from `pg_constraint`
+        // when it runs.
+        let report = preflight(&set(vec![deleting("app.parent", "old")]));
+        assert!(
+            report
+                .probes
+                .iter()
+                .any(|p| p.explain == pbps_dialect::Explain::Assembled),
+            "{report:#?}"
+        );
+        // Negative: a read with no `query_to_xml` stays as it is.
+        let mut plain = Probe::new("plain", "SELECT 0 AS n");
+        assembled_at_run_time(&mut plain);
+        assert_eq!(plain.explain, pbps_dialect::Explain::Itself);
     }
 
     #[test]

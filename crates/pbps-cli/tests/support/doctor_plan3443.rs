@@ -43,6 +43,18 @@ fn as_login(connection: &str, user: &str) -> String {
     )
 }
 
+/// The `preflight.unchecked` notes of a `doctor --plan` JSON answer.
+fn unchecked_notes(json: &str) -> Vec<String> {
+    let json: serde_json::Value = serde_json::from_str(json).unwrap();
+    json["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["id"] == "preflight.unchecked")
+        .map(|f| f["message"].as_str().unwrap().to_owned())
+        .collect()
+}
+
 /// `doctor --plan` as JSON: the exit code, and each `permission.missing`
 /// finding's message.
 fn doctor_plan(d: &Demo, login: &str, plan: &std::path::Path) -> (i32, Vec<String>, String) {
@@ -143,6 +155,16 @@ pub(super) fn names_what_apply_spends_and_apply_agrees(server: &str) {
         );
     }
     assert_eq!(missing.len(), expected.len(), "exactly these: {json}");
+    // The delete's probe finds the child in the catalog when it runs, which
+    // no `EXPLAIN` sees: a note. The guard inside the delete's statement
+    // reads the child too, and that read is the demand above.
+    let notes = unchecked_notes(&json);
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("still reference") && n.contains("catalog at run time")),
+        "{json}"
+    );
 
     // `apply` as the login fails on the first of them it reaches: the delete
     // probe reads the child before any statement runs.
@@ -263,6 +285,95 @@ pub(super) fn asks_nothing_the_plan_does_not_spend(server: &str) {
         "{json}"
     );
     // The database first: a role that owns objects in it cannot be dropped.
+    drop(own);
+    drop(roles);
+}
+
+/// Apply's own pre-flight probes are explained as the login, never run
+/// (DEC-3443.1): adding a `NOT NULL` column with no default counts the
+/// table's rows first, and an owner that revoked its own `SELECT` cannot.
+/// Holding it, `doctor --plan` is clean even though the row it would count
+/// is there: `EXPLAIN` reads no row, and only `apply` judges the data.
+pub(super) fn explains_apply_s_own_probes(server: &str) {
+    let roles = roles(server, "dx3443");
+    let [dep, other] = [&roles.1[0], &roles.1[2]];
+    let own = OwnDatabase::new(server, "doctor-probe3443");
+    let connection = own.connection();
+    on_server(
+        connection,
+        &format!(
+            "CREATE ROLE {dep} LOGIN PASSWORD '{PASSWORD}'; CREATE ROLE {other}; \
+             CREATE SCHEMA app AUTHORIZATION {other}; GRANT USAGE ON SCHEMA app TO {dep}; \
+             GRANT CREATE ON SCHEMA public TO {dep}; \
+             CREATE TABLE app.t (id bigint PRIMARY KEY); INSERT INTO app.t VALUES (1); \
+             ALTER TABLE app.t OWNER TO {dep}"
+        ),
+    );
+    let login = as_login(connection, dep);
+    let d = Demo::new("doctor-probe3443");
+    succeeds(d.run(&["pull", "--db", &login]));
+    d.commit();
+    succeeds(d.run(&["baseline", "--db", &login, "--reason", "adopt"]));
+    std::fs::write(
+        d.dir.join("schema/app.t.yml"),
+        "table: app.t\ncolumns:\n  id: {type: bigint, nullable: false}\n  \
+         k: {type: integer, nullable: false}\nprimary_key: {name: t_pkey, columns: [id]}\n",
+    )
+    .unwrap();
+    succeeds(d.run(&["plan"]));
+    d.commit();
+    let plan = d.dir.join("plan.json");
+    succeeds(d.run(&["plan", "--db", &login, "--out", plan.to_str().unwrap()]));
+
+    on_server(connection, &format!("REVOKE SELECT ON app.t FROM {dep}"));
+    let (exit, missing, json) = doctor_plan(&d, &login, &plan);
+    assert_eq!((exit, missing.len()), (2, 1), "{json}");
+    assert!(missing[0].contains("SQLSTATE 42501"), "{json}");
+    assert!(missing[0].contains("app.t"), "{json}");
+
+    // Held: clean, though the probe has a row to count.
+    on_server(connection, &format!("GRANT SELECT ON app.t TO {dep}"));
+    let (exit, missing, json) = doctor_plan(&d, &login, &plan);
+    assert_eq!((exit, missing.len()), (0, 0), "{json}");
+    assert!(!json.contains("preflight."), "{json}");
+    // Negative: apply runs the same probe, and it counts the row.
+    let checksum = plan_checksum(&plan);
+    let refused = d.run(&[
+        "apply",
+        "--db",
+        &login,
+        "--plan",
+        plan.to_str().unwrap(),
+        "--checksum",
+        &checksum,
+        "--allow",
+        "not-null",
+    ]);
+    let said = format!("{}{}", stdout(&refused), stderr(&refused));
+    assert_ne!(code(&refused), 0, "{said}");
+    assert!(
+        said.contains("the data will not accept this plan"),
+        "{said}"
+    );
+
+    // Under row security the read is never explained: planning it could run
+    // the policy's function, which here raises (DEC-1172.3). The guard is
+    // asked, and the probe is unchecked, as apply leaves it.
+    on_server(
+        connection,
+        "CREATE FUNCTION app.boom() RETURNS boolean IMMUTABLE LANGUAGE plpgsql \
+         AS $$ BEGIN RAISE EXCEPTION 'the policy function ran'; END $$; \
+         ALTER TABLE app.t ENABLE ROW LEVEL SECURITY; ALTER TABLE app.t FORCE ROW LEVEL SECURITY; \
+         CREATE POLICY p ON app.t USING (app.boom())",
+    );
+    let (exit, missing, json) = doctor_plan(&d, &login, &plan);
+    assert_eq!((exit, missing.len()), (0, 0), "{json}");
+    let notes = unchecked_notes(&json);
+    assert!(
+        notes.iter().any(|n| n.contains("row security is in force")),
+        "{json}"
+    );
+    assert!(!json.contains("P0001"), "{json}");
     drop(own);
     drop(roles);
 }

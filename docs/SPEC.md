@@ -4798,8 +4798,8 @@ applies.
   runs, so no `--checksum` is needed) — an offline preview, another dialect,
   another build or format version is refused — and lowered as `apply` lowers
   it.
-- **Demands.** Each engine states, beside its emitter, the rights each change
-  spends, its pre-flight probes' reads included (DEC-3443.2). Statement-level
+- **Demands.** Each engine states, beside its emitter, the rights each change's
+  statements spend, the reads they make included (DEC-3443.2). Statement-level
   reads come from the statement (a drop guard reads the table it drops). Every
   apply also spends the ledger and lock rights of 9.5, and the read-back of the
   declared rows (decision 510), which needs `USAGE` on each table's schema.
@@ -4808,8 +4808,17 @@ applies.
   on it is met and not asked (it is listed as a note); `DML` into a table the
   plan creates is still asked, of the account's default privileges. A demand
   on an object renamed earlier in the plan is asked under the name the
-  database has now. A probe's read of a table an earlier change creates is
-  not asked: the probe runs before it exists.
+  database has now.
+- **Pre-flight probes.** `apply`'s own probes, listed by the one function
+  `apply` lists them with, are explained, never run: `EXPLAIN` checks the
+  privileges as running does and reads no row (DEC-3443.1). A probe whose read
+  hides behind PostgreSQL's row-security guard is explained by that read, once
+  the guard is asked and no row security is in force; with it in force, the
+  probe is unchecked, as in `apply`. A `42501` is `permission.missing`, naming
+  the probe. What cannot be checked is a `preflight.unchecked` note: a probe
+  `apply` skips, one that fails otherwise, and one whose read the catalog
+  assembles when it runs. The data is not judged: a clean answer does not
+  mean `apply`'s counts pass.
 - **Findings.** One `permission.missing` per right and securable, naming the
   first change that spends it, by its range of statements, and how many more
   do; `securable.absent` for an object the database does not hold (the
@@ -4821,8 +4830,10 @@ applies.
   an engine that does not answer yet (SQL Server and SQLite).
 - **Limits** (DEC-3443.1). The read-back asks `SELECT` on the whole table,
   since the plan carries no column list, so a login holding `SELECT` only on
-  the declared columns is over-asked. A pre-flight probe runs before any
-  statement; its finding names the statement the probe belongs to.
+  the declared columns is over-asked. A probe whose read is assembled at run
+  time (the delete's count of its referrers, the DEFAULT and range probes of a
+  partition) is a note, not a check; where a statement makes the same read,
+  that statement's demand asks it.
 
 ### 9.6 Explaining a plan
 

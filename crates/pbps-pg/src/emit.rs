@@ -1608,6 +1608,24 @@ fn give_to_table_owner(sequence: &str, table: &TableName) -> Result<String, Dial
 /// (DEC-1564.1). The sequence a column already has is found by its
 /// dependency on the column, not by a name the plan holds, which the base may
 /// not know (#1631).
+/// Whether a numbering conversion continues past the old source's counter,
+/// which its block reads: both are numbering sources counting the same way.
+pub(crate) fn continues_counter(
+    from: &pbps_model::ValueSource,
+    to: &pbps_model::ValueSource,
+) -> bool {
+    use pbps_model::ValueSource;
+    let increment_of = |source: &ValueSource| match source {
+        ValueSource::Identity(id) => Some(id.increment),
+        ValueSource::Sequence(sequence) => Some(sequence.increment),
+        ValueSource::None | ValueSource::Default(_) | ValueSource::Generated(_) => None,
+    };
+    match (increment_of(from), increment_of(to)) {
+        (Some(was), Some(now)) => (was < 0) == (now < 0),
+        _ => false,
+    }
+}
+
 fn numbering(
     pg: &Postgres,
     column: &pbps_model::ColumnRef,
@@ -1706,11 +1724,6 @@ fn numbering(
     // the lock every read below is taken under.
     let mut body = vec![format!("LOCK TABLE {t} IN ACCESS EXCLUSIVE MODE;")];
     let mut variables = vec![("pbps_path", "text"), ("pbps_seq", "text")];
-    let increment_of = |source: &ValueSource| match source {
-        ValueSource::Identity(id) => Some(id.increment),
-        ValueSource::Sequence(sequence) => Some(sequence.increment),
-        ValueSource::None | ValueSource::Default(_) | ValueSource::Generated(_) => None,
-    };
     if NumberingKind::of(from).is_some() {
         // The old source, before it goes: the sequence to drop, and, for a
         // conversion that counts the same way, the next number it would have
@@ -1718,9 +1731,7 @@ fn numbering(
         // one goes, and one step past an exhausted counter is past its type
         // (#1930 review).
         let mut steps = found.clone();
-        if let (Some(was), Some(now)) = (increment_of(from), increment_of(to))
-            && (was < 0) == (now < 0)
-        {
+        if continues_counter(from, to) {
             // In `numeric`: one step past a counter at the end of `bigint`
             // is past `int8`, and a cycling source then wraps (#2013 review).
             variables.push(("pbps_counter", "numeric"));

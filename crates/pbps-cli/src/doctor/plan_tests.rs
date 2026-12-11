@@ -283,9 +283,11 @@ fn a_plan_apply_would_take_is_walked_and_one_it_would_refuse_is_refused() {
     let (dir, project) = project();
     let driver = pbps_db::Driver::Postgres;
     let good = saved(&dir, pbps_model::PlanOrigin::Database, "postgres");
-    let plan = prepare(&project, &good, driver).unwrap().unwrap();
+    let (plan, probing) = prepare(&project, &good, driver).unwrap().unwrap();
     assert_eq!(plan.heads.len(), 1);
     assert!(!plan.walk.asked.is_empty());
+    // The probes are listed from the same changes the walk was given.
+    assert_eq!(probing.changes.len(), plan.walk.spans.len());
 
     let preview = saved(&dir, pbps_model::PlanOrigin::Preview, "postgres");
     let error = prepare(&project, &preview, driver).err().unwrap();
@@ -395,29 +397,6 @@ fn a_change_of_several_statements_is_named_by_its_whole_range() {
     assert_eq!(spender(&plan, Some(0), 0), "statement 1 of 3: SELECT 1;");
 }
 
-/// A probe reads the database before any statement, so it reads nothing an
-/// earlier change creates; the same read of a table that is there is asked.
-#[test]
-fn a_probe_of_a_table_the_plan_creates_is_not_asked() {
-    let check = |table: &str| {
-        Change::Constraint(pbps_model::ConstraintChange::AddCheck {
-            table: t(table),
-            name: "c".into(),
-            constraint: pbps_model::CheckConstraint {
-                expression: "x > 0".into(),
-            },
-        })
-    };
-    let probed = |walk: &Walk, table: &str| {
-        walk.asked
-            .iter()
-            .any(|a| a.demand.probe && a.demand.on == Securable::Relation(t(table)))
-    };
-    let walk = walked(&[create("app.n"), check("app.n"), check("app.e")]);
-    assert!(!probed(&walk, "app.n"), "{walk:#?}");
-    assert!(probed(&walk, "app.e"), "{walk:#?}");
-}
-
 /// A row a change writes into the table it creates itself (the move beside a
 /// DEFAULT) is answered from the default ACL, not as an absent table.
 #[test]
@@ -451,4 +430,28 @@ fn a_change_writing_into_its_own_new_table_is_asked_of_its_default_acl() {
         .iter()
         .find(|a| a.demand.right == Right::Privilege("DELETE"));
     assert!(delete.is_some_and(|a| !a.created), "{walk:#?}");
+}
+
+/// A probe the account may not read is a missing right named by the probe;
+/// what apply leaves unchecked is a note, never a clean answer.
+#[test]
+fn a_probe_the_account_may_not_read_is_a_missing_right() {
+    let explained = crate::deploy::Explained {
+        refused: vec!["rows of app.t that are NULL".into()],
+        unchecked: vec!["the check `x > 0` of app.t is not checked (renamed)".into()],
+    };
+    let findings = probe_findings(Ok(Some(explained)), "dev", "login");
+    let ids: Vec<&str> = findings.iter().map(|f| f.id.as_str()).collect();
+    assert_eq!(ids, ["permission.missing", "preflight.unchecked"]);
+    assert!(findings[0].message.contains("rows of app.t that are NULL"));
+    assert!(findings[0].message.contains("SQLSTATE 42501"));
+    assert!(findings[1].message.contains("does not check it either"));
+    // Negative: nothing refused and nothing skipped says nothing, and no
+    // recorded state (apply refuses that first) says nothing either.
+    let clean = crate::deploy::Explained::default();
+    assert!(probe_findings(Ok(Some(clean)), "dev", "login").is_empty());
+    assert!(probe_findings(Ok(None), "dev", "login").is_empty());
+    // Negative: a list that cannot be made is an error, not a clean answer.
+    let failed = probe_findings(Err(anyhow::anyhow!("no")), "dev", "login");
+    assert_eq!(failed[0].id, "preflight.unknown");
 }

@@ -241,6 +241,16 @@ fn catalog_key(on: &On) -> (&'static str, String, String, String) {
         On::Extension(e) => ("extension", String::new(), e.clone(), String::new()),
         On::Search(pbps_model::SearchKind::Dictionary, o) => object("dictionary", o),
         On::Search(pbps_model::SearchKind::Config, o) => object("configuration", o),
+        // A column's own sequence, which a numbering conversion reads.
+        On::Grant(pbps_model::GrantTarget::Sequence(c)) => {
+            let o = &c.table;
+            (
+                "sequence",
+                o.schema.clone(),
+                o.name.clone(),
+                c.name.raw().to_owned(),
+            )
+        }
         // Asked by their own questions above.
         On::Referrers(o, _) | On::Grant(pbps_model::GrantTarget::Object(o)) => object("none", o),
         On::Grant(_) => ("none", String::new(), String::new(), String::new()),
@@ -287,6 +297,7 @@ SELECT w.i, o.oid IS NOT NULL AS present, o.trusted,
       OR (COALESCE(o.trusted, false) AND pg_catalog.has_database_privilege(o.oid, 'CREATE'))
     WHEN w.kind = 'schema' THEN pg_catalog.has_schema_privilege(o.oid, w.right_word)
     WHEN w.kind = 'type' THEN pg_catalog.has_type_privilege(o.oid, w.right_word)
+    WHEN w.kind = 'sequence' THEN pg_catalog.has_sequence_privilege(o.oid, w.right_word)
     WHEN w.kind = 'routine' THEN pg_catalog.has_function_privilege(o.oid, w.right_word)
     WHEN w.kind = 'relation' THEN pg_catalog.has_table_privilege(o.oid, w.right_word)
       OR CASE WHEN w.right_word IN ('SELECT', 'INSERT', 'UPDATE', 'REFERENCES') THEN
@@ -312,6 +323,15 @@ SELECT w.i, o.oid IS NOT NULL AS present, o.trusted,
     UNION ALL SELECT c.oid, c.relowner, c.relnamespace, NULL, NULL FROM pg_catalog.pg_class c
      WHERE w.kind = 'relation' AND c.relnamespace = n.oid AND c.relname = w.object_name
        AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+    UNION ALL SELECT s.oid, s.relowner, s.relnamespace, NULL, NULL
+      FROM pg_catalog.pg_class t
+      JOIN pg_catalog.pg_attribute a ON a.attrelid = t.oid AND a.attname = w.detail
+       AND a.attnum > 0 AND NOT a.attisdropped
+      JOIN pg_catalog.pg_depend dep ON dep.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass
+       AND dep.refobjid = t.oid AND dep.refobjsubid = a.attnum AND dep.deptype IN ('a', 'i')
+       AND dep.classid = 'pg_catalog.pg_class'::pg_catalog.regclass
+      JOIN pg_catalog.pg_class s ON s.oid = dep.objid AND s.relkind = 'S'
+     WHERE w.kind = 'sequence' AND t.relnamespace = n.oid AND t.relname = w.object_name
     UNION ALL SELECT t.oid, t.typowner, t.typnamespace, NULL, NULL FROM pg_catalog.pg_type t
      WHERE w.kind = 'type' AND t.typnamespace = n.oid AND t.typname = w.object_name
     UNION ALL SELECT p.oid, p.proowner, p.pronamespace, NULL, NULL FROM pg_catalog.pg_proc p
@@ -343,10 +363,10 @@ type Referrers<'a> = (
     &'a str,
 );
 
-/// The tables whose foreign key references a table a row is deleted from,
-/// found in `pg_constraint` as the delete probe finds them: it reads each
-/// one's key columns as the apply login. A key the plan drops first is not
-/// read (decision 513).
+/// The tables whose foreign key references a table, or one above it, found
+/// in `pg_constraint` as the statements find them (`delete_reaches`): a row
+/// delete's guard and a move out of a DEFAULT read each one's key columns as
+/// the apply login. A key the plan drops first is not read (decision 513).
 async fn referrer_answers(
     conn: &mut Conn,
     asked: &[Referrers<'_>],
@@ -367,9 +387,12 @@ async fn referrer_answers(
                             JOIN pg_catalog.pg_attribute a
                               ON a.attrelid = cl.oid AND a.attnum = k.attnum
                            ORDER BY k.pos))::text AS columns
-                   FROM pg_catalog.pg_constraint con
-                   JOIN pg_catalog.pg_class p ON p.oid = con.confrelid
+                   FROM pg_catalog.pg_class p
                    JOIN pg_catalog.pg_namespace pn ON pn.oid = p.relnamespace
+                   JOIN LATERAL (SELECT p.oid UNION SELECT a.relid
+                                   FROM pg_catalog.pg_partition_ancestors(p.oid) a) up(relid)
+                     ON true
+                   JOIN pg_catalog.pg_constraint con ON con.confrelid = up.relid
                    JOIN pg_catalog.pg_class cl ON cl.oid = con.conrelid
                    JOIN pg_catalog.pg_namespace ns ON ns.oid = cl.relnamespace
                   WHERE con.contype = 'f' AND con.conparentid = 0

@@ -192,14 +192,24 @@ const CASES: &[Case] = &[
         run: "ALTER TABLE {s}.c ADD CONSTRAINT fk FOREIGN KEY (pid) REFERENCES {s}.p (id);",
         expect: Expect::Demand,
     },
-    // Its probe (preflight.rs): `SELECT` on those columns.
+    // A pre-flight probe is no demand: `doctor --plan` runs `EXPLAIN` of
+    // apply's own (DEC-3443.1). `EXPLAIN` checks what running checks: the
+    // foreign key probe's read of the parent's columns (preflight.rs)...
     Case {
-        shape: "the foreign key probe reads the parent's columns",
+        shape: "EXPLAIN of the foreign key probe checks the parent's columns",
         setup: "CREATE TABLE {s}.p (id int PRIMARY KEY, x int); ALTER TABLE {s}.p OWNER TO {o}; \
                 CREATE TABLE {s}.c (pid int); ALTER TABLE {s}.c OWNER TO {a};",
         parts: &["GRANT SELECT (id) ON {s}.p TO {a};"],
-        run: "SELECT count(*) FROM {s}.c ch WHERE NOT EXISTS \
+        run: "EXPLAIN SELECT count(*) FROM {s}.c ch WHERE NOT EXISTS \
               (SELECT 1 FROM {s}.p p WHERE p.id = ch.pid);",
+        expect: Expect::Demand,
+    },
+    // ...a count of rows, with any one column...
+    Case {
+        shape: "EXPLAIN of a row count checks any one column",
+        setup: "CREATE TABLE {s}.t (a int, b int); ALTER TABLE {s}.t OWNER TO {o};",
+        parts: &["GRANT SELECT (b) ON {s}.t TO {a};"],
+        run: "EXPLAIN SELECT count(*) FROM {s}.t;",
         expect: Expect::Demand,
     },
     // `CREATE TRIGGER` (emit.rs create_module): `TRIGGER` on the table and
@@ -369,15 +379,41 @@ const CASES: &[Case] = &[
               ALTER TABLE {s}.p ATTACH PARTITION {s}.n FOR VALUES FROM (0) TO (10); END $$;",
         expect: Expect::Demand,
     },
-    // A unique index's probe (preflight/index.rs, count_probes::duplicates)
-    // reads its key columns, and only those.
+    // ...and a unique index's probe (preflight/index.rs,
+    // count_probes::duplicates) by its key columns: another column held
+    // does not do.
     Case {
-        shape: "the unique-index probe reads its key columns",
+        shape: "EXPLAIN of the unique-index probe checks its key columns",
         setup: "CREATE TABLE {s}.t (k int, payload int); ALTER TABLE {s}.t OWNER TO {a}; \
-                REVOKE SELECT ON {s}.t FROM {a};",
+                REVOKE SELECT ON {s}.t FROM {a}; GRANT SELECT (payload) ON {s}.t TO {a};",
         parts: &["GRANT SELECT (k) ON {s}.t TO {a};"],
-        run: "SELECT count(*) FROM (SELECT r.k FROM {s}.t AS r GROUP BY r.k \
+        run: "EXPLAIN SELECT count(*) FROM (SELECT r.k FROM {s}.t AS r GROUP BY r.k \
               HAVING count(*) > 1) AS d;",
+        expect: Expect::Demand,
+    },
+    // A move allowed to take rows out of a DEFAULT reads, inside its block,
+    // the key columns of what references them (emit.rs `beside_its_default`).
+    Case {
+        shape: "the move reads what references the rows it takes",
+        setup: "CREATE TABLE {s}.p (id int PRIMARY KEY) PARTITION BY RANGE (id); \
+                CREATE TABLE {s}.d PARTITION OF {s}.p DEFAULT; \
+                CREATE TABLE {s}.r (pid int REFERENCES {s}.p (id), x int); \
+                ALTER TABLE {s}.r OWNER TO {o};",
+        parts: &["GRANT SELECT (pid) ON {s}.r TO {a};"],
+        run: "SELECT EXISTS (SELECT 1 FROM ONLY {s}.r AS c WHERE c.pid = 1);",
+        expect: Expect::Demand,
+    },
+    // A conversion between sources counting the same way reads the old
+    // one's counter (emit.rs `numbering`); the table's owner owns it, and may
+    // have taken its own `SELECT` back.
+    Case {
+        shape: "the conversion reads the old counter",
+        setup: "CREATE TABLE {s}.t (id int); CREATE SEQUENCE {s}.q OWNED BY {s}.t.id; \
+                ALTER TABLE {s}.t OWNER TO {a}; REVOKE SELECT ON SEQUENCE {s}.q FROM {a};",
+        parts: &["GRANT SELECT ON SEQUENCE {s}.q TO {a};"],
+        run: "SELECT CASE WHEN s.is_called THEN s.last_value::numeric + q.seqincrement \
+              ELSE s.last_value END FROM {s}.q AS s, pg_catalog.pg_sequence AS q \
+              WHERE q.seqrelid = '{s}.q'::regclass;",
         expect: Expect::Demand,
     },
     // The read-back of the declared rows (decision 510) names the table, so
@@ -547,6 +583,7 @@ async fn measure(base: &str, major: &str) {
         }
     }
 
+    explain_reads_no_row(base, &names).await;
     questions_as_the_login(base, &names).await;
 
     superuser(
@@ -558,6 +595,29 @@ async fn measure(base: &str, major: &str) {
     for role in [&names.login, &names.owner, &names.grantee] {
         superuser(base, &admin_db, &format!("DROP ROLE {role}")).await;
     }
+}
+
+/// `EXPLAIN` plans a probe and evaluates it over no row: a conversion that
+/// fails on a stored row fails when it runs, and not when it is explained.
+async fn explain_reads_no_row(base: &str, names: &Names) {
+    superuser(
+        base,
+        &names.db,
+        &fill(
+            "CREATE SCHEMA x AUTHORIZATION {o}; GRANT USAGE ON SCHEMA x TO {a}; \
+             CREATE TABLE x.v (v text); INSERT INTO x.v VALUES ('abc'); \
+             GRANT SELECT ON x.v TO {a};",
+            "x",
+            names,
+        ),
+    )
+    .await;
+    let probe = "SELECT (0 * count(v::integer))::int AS n FROM x.v";
+    let ran = as_login(base, names, probe).await;
+    let code = ran.as_ref().err().and_then(DbError::server_error_code);
+    assert_eq!(code.as_deref(), Some("22P02"), "{ran:?}");
+    let explained = as_login(base, names, &format!("EXPLAIN {probe}")).await;
+    assert!(explained.is_ok(), "{explained:?}");
 }
 
 /// The questions `doctor --plan` asks, asked as the narrow login: every
@@ -577,7 +637,15 @@ async fn questions_as_the_login(base: &str, names: &Names) {
              ALTER FUNCTION q.f(integer) OWNER TO {o}; \
              CREATE TYPE public.mt AS (x int); \
              CREATE FUNCTION q.g(public.mt) RETURNS int LANGUAGE sql AS 'SELECT 1'; \
-             ALTER FUNCTION q.g(public.mt) OWNER TO {o};",
+             ALTER FUNCTION q.g(public.mt) OWNER TO {o}; \
+             CREATE TABLE q.num (id int GENERATED BY DEFAULT AS IDENTITY); \
+             ALTER TABLE q.num OWNER TO {a}; \
+             CREATE TABLE q.oth (id int GENERATED BY DEFAULT AS IDENTITY); \
+             ALTER TABLE q.oth OWNER TO {o}; \
+             CREATE TABLE q.pp (id int PRIMARY KEY) PARTITION BY RANGE (id); \
+             CREATE TABLE q.pd PARTITION OF q.pp DEFAULT; \
+             CREATE TABLE q.rr (pid int REFERENCES q.pp (id)); ALTER TABLE q.rr OWNER TO {o}; \
+             GRANT SELECT (pid) ON q.rr TO {a};",
             "q",
             names,
         ),
@@ -588,6 +656,8 @@ async fn questions_as_the_login(base: &str, names: &Names) {
         demand: Demand::new(right, on),
         created: false,
     };
+    let counter =
+        |name: &str| Securable::Grant(pbps_model::GrantTarget::Sequence(table(name).column("id")));
     let asked = vec![
         ask(Right::Ownership, Securable::Relation(table("mine"))),
         ask(Right::Ownership, Securable::Relation(table("theirs"))),
@@ -629,6 +699,15 @@ async fn questions_as_the_login(base: &str, names: &Names) {
             Right::Drop,
             Securable::Routine("q.g(public.mt)".parse().unwrap()),
         ),
+        // A column's own sequence: the login's, another's, and none.
+        ask(Right::Privilege("SELECT"), counter("num")),
+        ask(Right::Privilege("SELECT"), counter("oth")),
+        ask(Right::Privilege("SELECT"), counter("mine")),
+        // What references a DEFAULT through the parent above it.
+        ask(
+            Right::Privilege("SELECT"),
+            Securable::Referrers(table("pd"), Default::default()),
+        ),
     ];
     let mut conn = Conn::connect(
         Driver::Postgres,
@@ -663,6 +742,9 @@ async fn questions_as_the_login(base: &str, names: &Names) {
         (12, Holding::Held),
         (13, Holding::Absent),
         (14, Holding::Missing),
+        (15, Holding::Held),
+        (16, Holding::Missing),
+        (17, Holding::Absent),
     ];
     for (i, want) in expected {
         assert_eq!(
@@ -691,6 +773,21 @@ async fn questions_as_the_login(base: &str, names: &Names) {
             .answers
             .iter()
             .any(|a| a.asked == 9 && a.on == "TABLE \"q\".\"theirs\" (\"rid\")"),
+        "{:?}",
+        rights.answers
+    );
+    // A key to the parent reaches its DEFAULT too.
+    assert_eq!(
+        holding(18),
+        vec![Holding::Held, Holding::Held],
+        "{:?}",
+        rights.answers
+    );
+    assert!(
+        rights
+            .answers
+            .iter()
+            .any(|a| a.asked == 18 && a.on == "TABLE \"q\".\"rr\" (\"pid\")"),
         "{:?}",
         rights.answers
     );

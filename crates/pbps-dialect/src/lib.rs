@@ -770,6 +770,25 @@ pub struct Probe {
     /// renames; a recorded conversion's expression is evaluated over every
     /// row, and an error there is a row it cannot convert (#2331).
     pub refuses_when_it_fails: bool,
+
+    /// What `doctor --plan` explains to learn the rights the probe's read
+    /// needs, without reading a row (DEC-3443.1).
+    pub explain: Explain,
+}
+
+/// The read of a [`Probe`], as `EXPLAIN` can check its privileges.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Explain {
+    /// `sql` is the read.
+    #[default]
+    Itself,
+    /// The read runs only when `guard`, a query of one boolean, is false:
+    /// `EXPLAIN` of `sql` plans the guard and never the read, and `EXPLAIN`
+    /// of `read` with the guard true can run a policy function (DEC-1172.3).
+    Guarded { guard: String, read: String },
+    /// The read is assembled from the catalog when it runs, so no `EXPLAIN`
+    /// sees it.
+    Assembled,
 }
 
 impl Probe {
@@ -778,6 +797,7 @@ impl Probe {
             description: description.into(),
             sql: sql.into(),
             refuses_when_it_fails: false,
+            explain: Explain::Itself,
         }
     }
 

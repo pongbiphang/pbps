@@ -1,8 +1,10 @@
 #![forbid(clippy::wildcard_enum_match_arm)]
 //! What each change's statements spend on PostgreSQL, beside the emitter that
 //! writes them (DEC-3443.2). `forbid`, unlike the workspace's `warn`, cannot
-//! be lowered by a local `#[allow]`. A probe's read is stated in its change's
-//! arm; `USAGE` on each named schema (decision 294) is added at the end.
+//! be lowered by a local `#[allow]`. A read inside a statement is stated in
+//! its change's arm; a pre-flight probe's is not, since `doctor --plan`
+//! explains apply's own probes (DEC-3443.1). `USAGE` on each named schema
+//! (decision 294) is added at the end.
 
 use pbps_db::doctor::{Demand, Demands, Right, Securable};
 use pbps_model::{
@@ -21,6 +23,7 @@ pub(crate) fn demands(change: &Change) -> Demands {
                 name,
                 table,
                 beside_default,
+                moves_at_most,
                 ..
             } => {
                 d.create_in(&name.schema);
@@ -32,13 +35,18 @@ pub(crate) fn demands(change: &Change) -> Demands {
                 // The move out of a DEFAULT (emit.rs `beside_its_default`):
                 // the new table is made `LIKE` its parent, the DEFAULT's rows
                 // of its range are counted `FOR UPDATE` and moved with
-                // `DELETE ... RETURNING` into it.
+                // `DELETE ... RETURNING` into it. Allowed to move a row, it
+                // first reads what references the rows it moves.
                 if let (Some(default), Some(of)) = (beside_default, &table.partition_of) {
                     d.privilege("SELECT", rel(&of.parent));
                     for word in ["SELECT", "UPDATE", "DELETE"] {
                         d.privilege(word, rel(default));
                     }
                     d.privilege("INSERT", rel(name));
+                    if moves_at_most.is_some_and(|n| n > 0) {
+                        let referrers = Securable::Referrers(default.clone(), Default::default());
+                        d.privilege("SELECT", referrers);
+                    }
                 }
                 d.0.creates.push(rel(name));
             }
@@ -89,10 +97,7 @@ pub(crate) fn demands(change: &Change) -> Demands {
                 d.own(parent);
                 d.own(table);
             }
-            // A partition's own NOT NULL is counted first, as a column's is.
-            PartitionChange::SetPartitionNotNull {
-                table, not_null, ..
-            } => d.altered(table, *not_null),
+            PartitionChange::SetPartitionNotNull { table, .. } => d.own(table),
             PartitionChange::SetPartitionDefault { table, .. } => d.own(table),
         },
         Change::Column(column) => match column {
@@ -110,23 +115,18 @@ pub(crate) fn demands(change: &Change) -> Demands {
                 };
                 d.rename(columns(from), columns(to));
             }
-            // The conversion probe reads the column's rows.
             ColumnChange::AlterColumnType { column, to, .. } => {
                 d.own(&column.table);
                 d.uses(to);
-                d.read(&column.table);
             }
-            ColumnChange::AlterColumnNullability {
-                column,
-                to_nullable,
-                ..
-            } => d.altered(&column.table, !to_nullable),
-            ColumnChange::DropColumn { column, .. }
+            ColumnChange::AlterColumnNullability { column, .. }
+            | ColumnChange::DropColumn { column, .. }
             | ColumnChange::AlterColumnDefault { column, .. }
             | ColumnChange::AlterColumnExpression { column, .. } => d.own(&column.table),
             // A source put on continues past the column's values, which the
             // block reads (emit.rs `numbering`); one retuned in place does
-            // neither.
+            // neither. One converted from another that counts the same way
+            // continues past the old counter, which the block reads too.
             ColumnChange::AlterColumnNumbering {
                 column, from, to, ..
             } => {
@@ -135,6 +135,10 @@ pub(crate) fn demands(change: &Change) -> Demands {
                     d.numbered(&column.table, to);
                     let read = [column.name.clone()].into();
                     d.privilege("SELECT", Securable::Columns(column.table.clone(), read));
+                    if crate::emit::continues_counter(from, to) {
+                        let old = pbps_model::GrantTarget::Sequence(column.clone());
+                        d.privilege("SELECT", Securable::Grant(old));
+                    }
                 }
             }
             // SQL Server's, refused here; and a deprecation is no statement.
@@ -146,19 +150,18 @@ pub(crate) fn demands(change: &Change) -> Demands {
             ConstraintChange::SetPrimaryKey { table, to, .. } => d.keyed(table, to.is_some()),
             ConstraintChange::SetExclusion { table, to, .. } => d.keyed(table, to.is_some()),
             ConstraintChange::AddUnique { table, .. } => d.keyed(table, true),
-            ConstraintChange::AddCheck { table, .. } => d.altered(table, true),
+            ConstraintChange::AddCheck { table, .. } => d.own(table),
             ConstraintChange::AddForeignKey {
                 table, constraint, ..
             } => {
-                d.altered(table, true);
+                d.own(table);
                 // Authorized on the referenced side, per column (#215,
-                // decision 440), and its probe reads those columns.
+                // decision 440).
                 let parent = Securable::Columns(
                     constraint.references_table.clone(),
                     constraint.references_columns.iter().cloned().collect(),
                 );
-                d.privilege("REFERENCES", parent.clone());
-                d.probed(parent);
+                d.privilege("REFERENCES", parent);
             }
             ConstraintChange::DropForeignKey { table, name } => {
                 d.own(table);
@@ -174,23 +177,7 @@ pub(crate) fn demands(change: &Change) -> Demands {
             }
             // An index's owner is its table's: there is no other to ask.
             IndexChange::SetIndexStorageParameters { table, .. } => d.own(table),
-            // A unique one is counted first (preflight/index.rs): over its
-            // key columns, or the whole table under a predicate, which is
-            // text this tool does not parse (ADR-0009 §1). One over an
-            // expression is left unchecked, and read by no probe.
-            IndexChange::AddIndex { table, index, .. } => {
-                d.indexed(table);
-                match (index.unique, index.column_keys(), &index.filter) {
-                    (true, Some(keys), None) => {
-                        d.probed(Securable::Columns(
-                            table.clone(),
-                            keys.into_iter().collect(),
-                        ));
-                    }
-                    (true, Some(_), Some(_)) => d.read(table),
-                    (true, None, _) | (false, ..) => {}
-                }
-            }
+            IndexChange::AddIndex { table, .. } => d.indexed(table),
             IndexChange::DropIndex { table, .. } => d.need(Right::Drop, rel(table)),
         },
         Change::Policy(policy) => match policy {
@@ -221,9 +208,9 @@ pub(crate) fn demands(change: &Change) -> Demands {
                 d.privilege("UPDATE", Securable::Columns(table.clone(), set));
                 d.key(table, key_column);
             }
-            // Its probe and its in-statement guard read every table whose key
-            // references this one, as the apply login, through the catalog:
-            // the plan does not name them.
+            // Its in-statement guard reads every table whose key references
+            // this one, as the apply login, through the catalog: the plan
+            // does not name them.
             RowChange::DeleteRow {
                 table, key_column, ..
             } => {
@@ -413,33 +400,11 @@ impl Spend {
         }
     }
 
-    /// A pre-flight probe's read (`Demand::probe`).
-    fn probed(&mut self, on: Securable) {
-        let need = Demand::new(Right::Privilege("SELECT"), on);
-        self.0.needs.push(Demand {
-            probe: true,
-            ..need
-        });
-    }
-
-    /// A pre-flight probe's read of the table's rows.
-    fn read(&mut self, table: &ObjectName) {
-        self.probed(rel(table));
-    }
-
     /// A numbering source put on a column creates its sequence, an
     /// identity's too, in the table's schema (measured: `CREATE` there).
     fn numbered(&mut self, table: &ObjectName, source: &pbps_model::ValueSource) {
         if pbps_model::NumberingKind::of(source).is_some() {
             self.create_in(&table.schema);
-        }
-    }
-
-    /// An `ALTER TABLE`, and the probe of what it adds when `probed`.
-    fn altered(&mut self, table: &ObjectName, probed: bool) {
-        self.own(table);
-        if probed {
-            self.read(table);
         }
     }
 
@@ -451,9 +416,9 @@ impl Spend {
         self.create_in(&table.schema);
     }
 
-    /// A key constraint: probed and indexed when one is added.
+    /// A key constraint: indexed when one is added.
     fn keyed(&mut self, table: &ObjectName, added: bool) {
-        self.altered(table, added);
+        self.own(table);
         if added {
             self.create_in(&table.schema);
         }

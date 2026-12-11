@@ -352,17 +352,6 @@ fn an_or_pattern_arm_names_each_variant_once() {
     assert!(check(&missing, &kinds).is_err(), "{missing}");
 }
 
-fn usage(schema: &str) -> Demand {
-    Demand::new(Right::Privilege("USAGE"), Securable::Schema(schema.into()))
-}
-
-fn probe(on: Securable) -> Demand {
-    Demand {
-        probe: true,
-        ..Demand::new(Right::Privilege("SELECT"), on)
-    }
-}
-
 /// An update runs the target version's script, which the install rule
 /// governs (measured in extension_provider.rs): ownership is not enough.
 #[test]
@@ -519,69 +508,121 @@ fn a_numbering_source_put_on_asks_create_and_the_columns_read() {
     );
 }
 
-/// A unique index is counted before apply over its key columns, a probe of
-/// what the database holds; a plain one is not.
+/// A pre-flight probe's read is no demand: `doctor --plan` explains apply's
+/// own probes instead (DEC-3443.1). The DDL they count before ask its owner.
 #[test]
-fn a_unique_index_is_probed_over_its_key_columns_only() {
-    let add = |unique, filter: Option<&str>| {
-        demands(&Change::Index(IndexChange::AddIndex {
-            table: t("app.t"),
-            name: "ix".into(),
-            index: Box::new(pbps_model::Index {
-                columns: vec![pbps_model::IndexColumn::column("k")],
-                include: vec!["payload".into()],
-                unique,
-                filter: filter.map(str::to_owned),
-                method: pbps_model::IndexMethod::Btree,
-                storage_parameters: Default::default(),
-                filegroup: None,
-            }),
-            clustered: false,
-            rehearsal: None,
-        }))
-    };
-    let unique = add(true, None);
-    let keys = Securable::Columns(t("app.t"), ["k".into()].into());
-    assert!(unique.needs.contains(&probe(keys.clone())), "{unique:?}");
-    // Under a predicate it reads what the predicate names, which this tool
-    // does not parse: the table.
-    let partial = add(true, Some("k > 0"));
-    assert!(
-        partial
-            .needs
-            .contains(&probe(Securable::Relation(t("app.t")))),
-        "{partial:?}"
-    );
-    // Negative: a plain index is counted by nothing.
-    let plain = add(false, None);
-    assert!(
-        !plain
+fn what_only_a_pre_flight_probe_reads_is_not_a_demand() {
+    let unique = Change::Index(IndexChange::AddIndex {
+        table: t("app.t"),
+        name: "ix".into(),
+        index: Box::new(pbps_model::Index {
+            columns: vec![pbps_model::IndexColumn::column("k")],
+            include: Vec::new(),
+            unique: true,
+            filter: None,
+            method: pbps_model::IndexMethod::Btree,
+            storage_parameters: Default::default(),
+            filegroup: None,
+        }),
+        clustered: false,
+        rehearsal: None,
+    });
+    let check = Change::Constraint(ConstraintChange::AddCheck {
+        table: t("app.t"),
+        name: "c".into(),
+        constraint: pbps_model::CheckConstraint {
+            expression: "k > 0".into(),
+        },
+    });
+    let not_null = Change::Partition(PartitionChange::SetPartitionNotNull {
+        uid: Uid::generate(UidKind::Table),
+        table: t("app.t"),
+        column: "k".into(),
+        not_null: true,
+    });
+    for change in [unique, check, not_null] {
+        let d = demands(&change);
+        assert!(has(&d, Right::Ownership, Securable::Relation(t("app.t"))));
+        let read = d
             .needs
             .iter()
-            .any(|n| n.right == Right::Privilege("SELECT")),
-        "{plain:?}"
-    );
-    assert!(plain.needs.contains(&usage("app")));
+            .find(|n| n.right == Right::Privilege("SELECT"));
+        assert_eq!(read, None, "{change:?}");
+    }
 }
 
-/// A partition's own NOT NULL is counted first over the partition's rows,
-/// as a column's is; dropping one counts nothing.
+/// Allowed to move rows out of a DEFAULT, the move first reads what
+/// references them, inside its statement (emit.rs `beside_its_default`).
 #[test]
-fn a_partitions_not_null_is_probed_and_dropping_it_is_not() {
-    let set = |not_null| {
-        demands(&Change::Partition(PartitionChange::SetPartitionNotNull {
+fn a_move_allowed_to_take_rows_reads_what_references_them() {
+    let create = |moves_at_most| {
+        let table = pbps_model::Table {
+            partition_of: Some(pbps_model::PartitionOf {
+                parent: t("app.p"),
+                bound: pbps_model::PartitionBound::Default,
+                columns: Default::default(),
+            }),
+            ..Default::default()
+        };
+        demands(&Change::Table(TableChange::CreateTable {
             uid: Uid::generate(UidKind::Table),
-            table: t("app.p1"),
-            column: "c".into(),
-            not_null,
+            name: t("app.n"),
+            table: Box::new(table),
+            beside_default: Some(t("app.d")),
+            moves_at_most,
         }))
     };
-    let read = probe(Securable::Relation(t("app.p1")));
-    assert!(set(true).needs.contains(&read), "{:?}", set(true));
-    assert!(!set(false).needs.contains(&read), "{:?}", set(false));
+    let referrers = Securable::Referrers(t("app.d"), Default::default());
     assert!(has(
-        &set(false),
-        Right::Ownership,
-        Securable::Relation(t("app.p1"))
+        &create(Some(5)),
+        Right::Privilege("SELECT"),
+        referrers.clone()
     ));
+    // Negative: one allowed to move none refuses before the read.
+    for none in [None, Some(0)] {
+        let d = create(none);
+        assert!(
+            !has(&d, Right::Privilege("SELECT"), referrers.clone()),
+            "{d:?}"
+        );
+    }
+}
+
+/// A conversion between numbering sources that count the same way reads
+/// the old one's counter to continue past it (emit.rs `numbering`).
+#[test]
+fn a_conversion_counting_on_reads_the_old_counter() {
+    let numbering = |from, to| {
+        demands(&Change::Column(ColumnChange::AlterColumnNumbering {
+            uid: Uid::generate(UidKind::Column),
+            column: t("app.t").column("id"),
+            ty: "integer".parse().unwrap(),
+            from,
+            to,
+        }))
+    };
+    let sequence = |increment| {
+        pbps_model::ValueSource::Sequence(pbps_model::OwnedSequence {
+            increment,
+            ..pbps_model::OwnedSequence::serial()
+        })
+    };
+    let identity = || pbps_model::ValueSource::Identity(pbps_model::Identity::new(1, 1));
+    let counter = Securable::Grant(pbps_model::GrantTarget::Sequence(t("app.t").column("id")));
+    let on = numbering(sequence(1), identity());
+    assert!(
+        has(&on, Right::Privilege("SELECT"), counter.clone()),
+        "{on:?}"
+    );
+    // Negative: counting the other way, put on, or retuned in place.
+    for other in [
+        numbering(sequence(-1), identity()),
+        numbering(pbps_model::ValueSource::None, identity()),
+        numbering(sequence(1), sequence(2)),
+    ] {
+        assert!(
+            !has(&other, Right::Privilege("SELECT"), counter.clone()),
+            "{other:?}"
+        );
+    }
 }

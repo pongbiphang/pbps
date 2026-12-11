@@ -47,11 +47,6 @@ impl Walk {
         renamed: &[Rename],
     ) {
         let by_creation = created.iter().any(|c| need.on.owned_through(c));
-        // A probe runs before any statement, when nothing the plan creates
-        // is there to read, so it reads none of it.
-        if need.probe && by_creation {
-            return;
-        }
         // A privilege on a table's rows stays asked even of a table the plan
         // creates, the spending change included: its owner can revoke it
         // from itself (decision 484).
@@ -153,6 +148,13 @@ struct Plan {
     heads: Vec<String>,
 }
 
+/// What apply's pre-flight probes are listed from.
+struct Probing {
+    changes: Vec<pbps_model::PlannedChange>,
+    ids: pbps_model::IdsFile,
+    admission: pbps_dialect::routines::RoutineAdmission,
+}
+
 /// Reads, admits, lowers and walks the plan, offline: every refusal `apply`
 /// would make before connecting is made here too. `None` when the engine
 /// states no demands yet.
@@ -160,7 +162,7 @@ fn prepare(
     project: &Project,
     path: &Path,
     driver: pbps_db::Driver,
-) -> anyhow::Result<Option<Plan>> {
+) -> anyhow::Result<Option<(Plan, Probing)>> {
     use anyhow::Context as _;
     let dialect = crate::dialect(project)?;
     let raw = std::fs::read_to_string(path)
@@ -187,7 +189,12 @@ fn prepare(
             return Ok(None);
         };
         let heads = lowered.statements().iter().map(|s| head(&s.sql)).collect();
-        Ok(Some(Plan { walk, heads }))
+        let probing = Probing {
+            changes: admitted.changes.changes.clone(),
+            ids: admitted.ids.clone(),
+            admission: crate::pins::applying(project, &admitted),
+        };
+        Ok(Some((Plan { walk, heads }, probing)))
     })
 }
 
@@ -224,7 +231,8 @@ pub fn cmd_doctor_plan(
     let target = output::or_unanswerable(COMMAND, json, "environment.unconfigured", target)?;
     let (driver, engine) = (target.driver(), crate::engine::of(target.driver()));
     let prepared = prepare(project, path, driver);
-    let Some(plan) = output::or_unanswerable_at(COMMAND, json, "plan.unadmitted", path, prepared)?
+    let Some((plan, probing)) =
+        output::or_unanswerable_at(COMMAND, json, "plan.unadmitted", path, prepared)?
     else {
         let message = format!("{} does not answer `doctor --plan` yet", engine.name());
         return refuse("permission.unknown", message);
@@ -237,10 +245,11 @@ pub fn cmd_doctor_plan(
             .map_err(|e| ("environment.unreachable", format!("{label}: {e}")))?;
         let rights = engine.plan_rights(&mut conn, &plan.walk.asked).await;
         let unread = |e| format!("{label}: the rights could not be read: {e}");
-        rights.map_err(|e| ("permission.unknown", unread(e)))
+        let rights = rights.map_err(|e| ("permission.unknown", unread(e)))?;
+        Ok((rights, explained(&mut conn, project, &probing).await))
     });
-    let rights = match rights {
-        Ok(rights) => rights,
+    let (rights, probes) = match rights {
+        Ok(answered) => answered,
         Err((id, message)) => return refuse(id, message),
     };
     let subject = crate::engine::permission_subject(driver);
@@ -257,6 +266,7 @@ pub fn cmd_doctor_plan(
     }));
     findings.extend(findings_of(&plan, &rights.answers, &label, subject));
     findings.extend(held_by_creation(&plan, engine, &label));
+    findings.extend(probe_findings(probes, &label, subject));
     let report = output::Report::<()>::plain(COMMAND, findings);
     if json {
         return report.emit_json();
@@ -266,6 +276,64 @@ pub fn cmd_doctor_plan(
         println!("{label}: the {subject} holds every right this plan spends");
     }
     report.outcome()
+}
+
+/// Apply's own pre-flight probes, listed as apply lists them over the
+/// state the ledger last recorded, and explained, never run (DEC-3443.1).
+/// `None` without a recorded state: apply refuses that before any probe.
+async fn explained(
+    conn: &mut pbps_db::Conn,
+    project: &Project,
+    plan: &Probing,
+) -> anyhow::Result<Option<crate::deploy::Explained>> {
+    let Some(entry) = crate::engine::latest(conn).await? else {
+        return Ok(None);
+    };
+    let stored = &entry.snapshot;
+    let names = pbps_model::plan_names::PlanNames::of(&plan.changes, &plan.ids)?;
+    let partitions = crate::deploy::probe_partitions(&stored.schema, &names);
+    let sources = Some(pbps_model::operation::Snapshot {
+        schema: &stored.schema,
+        ids: &stored.ids,
+    });
+    let dialect = crate::dialect(project)?;
+    let explained = pbps_cli::with_plan_dialect!(&dialect, |d| {
+        let admission = &plan.admission;
+        crate::deploy::explain_probes(conn, admission, d, &names, &partitions, sources).await?
+    });
+    Ok(Some(explained))
+}
+
+/// A probe the account may not read is a missing right: apply would leave
+/// it unchecked, or refuse the plan where the probe is a conversion's. What
+/// apply leaves unchecked is said, so a clean answer is not read as checked.
+fn probe_findings(
+    probes: anyhow::Result<Option<crate::deploy::Explained>>,
+    label: &str,
+    subject: &str,
+) -> Vec<Finding> {
+    let unchecked = |why: String| {
+        let message = format!("{label}: {why}; `doctor --plan` does not check it either");
+        Finding::note("preflight.unchecked", message)
+    };
+    let explained = match probes {
+        Ok(Some(explained)) => explained,
+        Ok(None) => return Vec::new(),
+        Err(e) => {
+            let message = format!("{label}: apply's pre-flight probes could not be listed: {e:#}");
+            return vec![Finding::error("preflight.unknown", message)];
+        }
+    };
+    let refused = explained.refused.iter().map(|what| {
+        let message = format!(
+            "{label}: the {subject} may not read what apply's pre-flight check of {what} \
+             reads (SQLSTATE 42501) — it runs before any statement"
+        );
+        Finding::error("permission.missing", message)
+    });
+    refused
+        .chain(explained.unchecked.iter().cloned().map(unchecked))
+        .collect()
 }
 
 /// One finding per right and securable, naming the first statement that

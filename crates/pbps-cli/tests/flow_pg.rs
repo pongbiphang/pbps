@@ -170,6 +170,8 @@ on_both_servers! {
         |pg| doctor_plan3443::names_what_apply_spends_and_apply_agrees(&pg.url()),
     doctor_plan_asks_nothing_the_plan_does_not_spend =>
         |pg| doctor_plan3443::asks_nothing_the_plan_does_not_spend(&pg.url()),
+    doctor_plan_explains_apply_s_own_probes =>
+        |pg| doctor_plan3443::explains_apply_s_own_probes(&pg.url()),
 }
 
 #[path = "support/domain_check_rebuild2563.rs"]

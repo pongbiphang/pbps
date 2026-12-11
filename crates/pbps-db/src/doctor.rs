@@ -549,9 +549,10 @@ pub enum Securable {
     /// on every one of them, since both engines grant `SELECT`, `INSERT`,
     /// `UPDATE` and `REFERENCES` per column (#215).
     Columns(ObjectName, BTreeSet<ColumnName>),
-    /// Every table whose foreign key references this one, found when the
-    /// question is asked: the delete probe reads them, and the plan does not
-    /// name them. The keys the plan drops before the delete are left out.
+    /// Every table whose foreign key references this one or a table above
+    /// it, found when the question is asked: a row delete's guard and a move
+    /// out of a DEFAULT read them inside their statements, and the plan does
+    /// not name them. The keys the plan drops before are left out.
     Referrers(ObjectName, BTreeSet<(ObjectName, String)>),
     Type(ObjectName),
     Routine(pbps_model::RoutineId),
@@ -591,10 +592,6 @@ pub struct Demand {
     /// The statement runs without it and does less: advice, never a gap
     /// (PostgreSQL's `ANALYZE` warns and skips a table it may not analyze).
     pub advised: bool,
-    /// Read by a pre-flight probe, which runs before any statement and only
-    /// of what the database holds then: never spent on a securable an earlier
-    /// change in the plan creates.
-    pub probe: bool,
 }
 
 impl Demand {
@@ -604,7 +601,6 @@ impl Demand {
             right,
             on,
             advised: false,
-            probe: false,
         }
     }
 }
@@ -621,7 +617,7 @@ pub struct Demands {
     /// database has while nothing has run.
     pub renames: Vec<(Securable, Securable)>,
     /// Foreign keys this change drops, as `(table, constraint)`: gone before a
-    /// later delete probe reads the referrers (decision 513).
+    /// later statement reads the referrers (decision 513).
     pub drops_keys: Vec<(ObjectName, String)>,
 }
 

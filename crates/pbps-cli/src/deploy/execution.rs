@@ -41,17 +41,24 @@ pub(super) async fn run_probes(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_probes_observed(
+/// The probes apply's pre-flight runs, or none while an expression they
+/// would evaluate is unjudged.
+pub(crate) enum ProbeList {
+    Unjudged,
+    Ready(pbps_dialect::Preflight),
+}
+
+/// Decides apply's pre-flight probes: the one list `apply` runs and
+/// `doctor --plan` explains, so the two cannot drift (DEC-3443.1). Only what
+/// is done with each probe differs.
+pub(crate) async fn preflight_probes(
     conn: &mut Conn,
     admission: &pbps_dialect::routines::RoutineAdmission,
     dialect: &dyn pbps_dialect::Dialect,
     names: &pbps_model::plan_names::PlanNames<'_>,
     partitions: &pbps_model::Partitions,
     sources: Option<pbps_model::operation::Snapshot<'_>>,
-    approved: Option<&crate::pins::Approved<'_>>,
-    progress: Option<&services::Progress>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<ProbeList> {
     pin_session(conn, dialect).await?;
     // A recorded conversion's expression is judged before any probe evaluates
     // it: the probe would run non-built-in code as the deployer, unvetted.
@@ -88,22 +95,36 @@ pub(crate) async fn run_probes_observed(
     let table_unjudged = pbps_cli::with_plan_dialect!(&selected, |session| {
         table_expressions::table_sites(session, conn, admission, names.changes()).await
     });
+    // Plan time, and a conversion or requirement is admitted only by the
+    // review: no probe evaluates it before the human has read the source.
+    // Apply runs every probe after the approval (DEC-2563.2).
     if table_unjudged || admission.relied_since(mark) {
-        // Plan time, and a conversion or requirement is admitted only by the
-        // review: no probe evaluates it before the human has read the source.
-        // Apply runs every probe after the approval (DEC-2563.2).
-        services::notice(
-            progress,
-            "apply.preflight",
-            "Pre-flight: the probes are unchecked until source review, because an expression calls a routine that only `pin_type_routines` admits, or that is not admitted yet; apply judges it before its statement and checks them."
-                .to_owned(),
-        );
-        return Ok(());
+        return Ok(ProbeList::Unjudged);
     }
+    Ok(ProbeList::Ready(dialect.preflight_with_conversions(
+        names, partitions, sources, &immutable,
+    )))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_probes_observed(
+    conn: &mut Conn,
+    admission: &pbps_dialect::routines::RoutineAdmission,
+    dialect: &dyn pbps_dialect::Dialect,
+    names: &pbps_model::plan_names::PlanNames<'_>,
+    partitions: &pbps_model::Partitions,
+    sources: Option<pbps_model::operation::Snapshot<'_>>,
+    approved: Option<&crate::pins::Approved<'_>>,
+    progress: Option<&services::Progress>,
+) -> anyhow::Result<()> {
+    let listed = preflight_probes(conn, admission, dialect, names, partitions, sources).await?;
+    let ProbeList::Ready(report) = listed else {
+        services::notice(progress, "apply.preflight", UNJUDGED.to_owned());
+        return Ok(());
+    };
     let mut failures = Vec::new();
     let mut passed = 0usize;
     let mut unchecked = 0usize;
-    let report = dialect.preflight_with_conversions(names, partitions, sources, &immutable);
     for skipped in &report.unchecked {
         unchecked += 1;
         eprintln!(
@@ -230,6 +251,92 @@ pub(crate) async fn run_probes_observed(
         );
     }
     Ok(())
+}
+
+const UNJUDGED: &str = "Pre-flight: the probes are unchecked until source review, because an expression calls a routine that only `pin_type_routines` admits, or that is not admitted yet; apply judges it before its statement and checks them.";
+
+/// What `doctor --plan` learns of apply's pre-flight without running it.
+#[derive(Debug, Default)]
+pub(crate) struct Explained {
+    /// Each probe the account may not read: its description.
+    pub refused: Vec<String>,
+    /// What apply leaves unchecked, and so does `doctor --plan`.
+    pub unchecked: Vec<String>,
+}
+
+/// `EXPLAIN` of each of apply's own probes, in the probe transaction:
+/// PostgreSQL checks the privileges a query needs when it plans it, as it
+/// does when it runs it, and reads no row (measured on 16 and 18,
+/// DEC-3443.2). What is explained is the probe's read ([`Explain`]): a
+/// guarded read only once its guard is asked and false, as apply's probe
+/// reads it only then. A refusal is `42501`; any other failure is what
+/// apply makes of one, an unchecked probe, and never a permission finding.
+///
+/// [`Explain`]: pbps_dialect::Explain
+pub(crate) async fn explain_probes(
+    conn: &mut Conn,
+    admission: &pbps_dialect::routines::RoutineAdmission,
+    dialect: &dyn pbps_dialect::Dialect,
+    names: &pbps_model::plan_names::PlanNames<'_>,
+    partitions: &pbps_model::Partitions,
+    sources: Option<pbps_model::operation::Snapshot<'_>>,
+) -> anyhow::Result<Explained> {
+    use pbps_dialect::Explain;
+    let mut out = Explained::default();
+    let listed = preflight_probes(conn, admission, dialect, names, partitions, sources).await?;
+    let ProbeList::Ready(report) = listed else {
+        out.unchecked.push(UNJUDGED.to_owned());
+        return Ok(out);
+    };
+    for skipped in &report.unchecked {
+        let (what, why) = (&skipped.description, &skipped.reason);
+        out.unchecked.push(format!("{what} is not checked ({why})"));
+    }
+    let code = |e: &pbps_db::DbError| e.server_error_code().unwrap_or_else(|| "unknown".into());
+    for probe in &report.probes {
+        let what = &probe.description;
+        let read = match &probe.explain {
+            Explain::Itself => &probe.sql,
+            Explain::Assembled => {
+                out.unchecked.push(format!(
+                    "{what} reads what it finds in the catalog at run time, which `EXPLAIN` \
+                     cannot see"
+                ));
+                continue;
+            }
+            Explain::Guarded { guard, read } => {
+                let active = match probe_query(conn, dialect, guard).await? {
+                    Ok(rows) => rows
+                        .first()
+                        .and_then(|r| r.try_get_at::<bool>(0).ok().flatten()),
+                    Err(e) => {
+                        let why = format!("its row-security guard failed, SQLSTATE {}", code(&e));
+                        out.unchecked.push(format!("{what} is not checked ({why})"));
+                        continue;
+                    }
+                };
+                if active != Some(false) {
+                    out.unchecked.push(format!(
+                        "{what} is not checked: row security is in force on a table it reads, \
+                         and apply leaves it unchecked too"
+                    ));
+                    continue;
+                }
+                read
+            }
+        };
+        let explained = probe_query(conn, dialect, &format!("EXPLAIN {read}")).await?;
+        let Err(e) = explained else { continue };
+        // The server's text is left out, as apply leaves it out of a
+        // refusal (DECISIONS 455): the description names the object.
+        match code(&e).as_str() {
+            "42501" => out.refused.push(what.clone()),
+            code => out
+                .unchecked
+                .push(format!("{what} cannot be checked here (SQLSTATE {code})")),
+        }
+    }
+    Ok(out)
 }
 
 /// One probe, in the dialect's probe transaction when it has one.
