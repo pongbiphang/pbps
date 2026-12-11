@@ -29,11 +29,6 @@ thiserror.workspace = true
 # Carets follow terminal width after inert escaping, not UTF-8 bytes.
 unicode-width = "0.2.2"
 
-# The opaque native transfer opens only beneath a caller-held root. It does
-# not discover processes, acquire a runtime, or own lifecycle qualification.
-[target.'cfg(target_os = "linux")'.dependencies]
-rustix.workspace = true
-
 [dev-dependencies]
 pbps-diff = { workspace = true, features = ["test-fixtures"] }
 pbps-mssql.workspace = true
