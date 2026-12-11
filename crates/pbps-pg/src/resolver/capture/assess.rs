@@ -329,6 +329,43 @@ pub fn configured_path(schema: &str, extras: &[String]) -> Vec<String> {
     path
 }
 
+/// The classes a name bound to a target of `class` could bind instead, its
+/// own among them. `t(x)` is either: a call when a routine fits exactly, a
+/// cast to type `t` when one of that name exists and no exact match does, a
+/// call to the best-matching routine otherwise. So a type binding may be a
+/// call a same-named routine would now take, and a routine binding one a
+/// same-named type would now take (measured on 16 and 18: `foo('x')` calls
+/// foo(text) until a type `foo` exists). A cast takes exactly one argument,
+/// so only a routine a one-argument call can reach (`one_argument`: its
+/// declared count, less defaults, variadic) can be displaced by a type.
+fn rivals(class: CandidateClass, one_argument: impl FnOnce() -> bool) -> &'static [CandidateClass] {
+    match class {
+        CandidateClass::Type => &[CandidateClass::Type, CandidateClass::Routine],
+        CandidateClass::Routine if one_argument() => {
+            &[CandidateClass::Type, CandidateClass::Routine]
+        }
+        CandidateClass::Routine => &[CandidateClass::Routine],
+        CandidateClass::Relation => &[CandidateClass::Relation],
+        CandidateClass::Operator => &[CandidateClass::Operator],
+        CandidateClass::Collation => &[CandidateClass::Collation],
+        CandidateClass::OperatorClass => &[CandidateClass::OperatorClass],
+        CandidateClass::OperatorFamily => &[CandidateClass::OperatorFamily],
+        CandidateClass::Cast => &[CandidateClass::Cast],
+        CandidateClass::Extension => &[CandidateClass::Extension],
+    }
+}
+
+/// Whether a name bound to a target of catalog class `bound` could bind a
+/// same-named object of class `other` instead, by [`rivals`]. The call's
+/// arguments are not known here, so a routine is taken to be callable with
+/// one: the answer can only widen (DEC-3222.1).
+pub fn may_bind_instead(bound: &str, other: &str) -> bool {
+    match (candidate_class(bound), candidate_class(other)) {
+        (Some(bound), Some(other)) => rivals(bound, || true).contains(&other),
+        _ => bound == other,
+    }
+}
+
 fn candidate_class(class: &str) -> Option<CandidateClass> {
     Some(match class {
         "pg_class" => CandidateClass::Relation,
@@ -423,29 +460,7 @@ fn derived(
         else {
             continue;
         };
-        // `t(x)` is either: a call when a routine fits exactly, a cast to
-        // type `t` when one of that name exists and no exact match does, a
-        // call to the best-matching routine otherwise. So a type binding may
-        // be a call a same-named routine would now take, and a routine
-        // binding one a same-named type would now take (measured on 16 and
-        // 18: `foo('x')` calls foo(text) until a type `foo` exists). A cast
-        // takes exactly one argument, so only a routine a one-argument call
-        // can reach — its declared count, less defaults, variadic — can be
-        // displaced by a type.
-        let classes: &[CandidateClass] = match class {
-            CandidateClass::Type => &[CandidateClass::Type, CandidateClass::Routine],
-            CandidateClass::Routine if callable_with_one(routines, target) => {
-                &[CandidateClass::Type, CandidateClass::Routine]
-            }
-            CandidateClass::Routine => &[CandidateClass::Routine],
-            CandidateClass::Relation
-            | CandidateClass::Operator
-            | CandidateClass::Collation
-            | CandidateClass::OperatorClass
-            | CandidateClass::OperatorFamily
-            | CandidateClass::Cast
-            | CandidateClass::Extension => std::slice::from_ref(&class),
-        };
+        let classes = rivals(class, || callable_with_one(routines, target));
         for space in paths.of(schema).into_iter().chain([namespace.clone()]) {
             for &member_class in classes {
                 let one_argument =

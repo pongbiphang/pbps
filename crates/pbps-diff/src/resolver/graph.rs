@@ -13,9 +13,8 @@ use pbps_model::TableName;
 use pbps_model::operation::{Origin, Owners};
 use pbps_model::part_effects::{DefaultChange, Effect, Part as DependencyPart, PartEffect};
 use pbps_model::resolver::{BoundSurface, ObjectIdentity, OrderReason, Surface, SurfaceResolution};
-use pbps_model::{
-    Change, ChangeSet, GrantTarget, ModuleId, ObjectName, RoutineId, Uid, ValueSource,
-};
+use pbps_model::{Change, ChangeSet, GrantTarget, ModuleId, RoutineId, Uid, ValueSource};
+use pbps_model::{TypeChange, TypeValueChange};
 use std::collections::{BTreeMap, BTreeSet};
 
 // Model facts classify every Change kind. This consumer selects the binding
@@ -197,7 +196,7 @@ pub(super) fn constraints(
     desired: crate::Side<'_>,
     filter_binds: bool,
     rewrites_generation: bool,
-    reaches: &dyn Fn(&str, &str) -> bool,
+    names: Names<'_>,
 ) -> Result<BTreeSet<Constraint>, super::Error> {
     // Asked once per step and observation: indexed once (#1870).
     let base_names = base.ids.index();
@@ -386,14 +385,37 @@ pub(super) fn constraints(
         for input in &current.managed_inputs {
             let later = super::prepare::forward(input, &base_names, desired.ids);
             let input_owner = table_of(input).and_then(|t| base_names.table_uid(t));
+            let column = match input {
+                Surface::Column(c) => base_names.column_uid(c),
+                _ => None,
+            };
             for (i, facts) in parts.iter().enumerate() {
-                if names_object(owners[i].as_ref(), input_owner, input, &later, |s| {
-                    super::prepare::invalidates(facts, s)
-                }) {
-                    for &drop in &removes {
-                        if drop != i {
-                            state(drop, i, Source::Binding, OrderReason::Binding);
-                        }
+                // A column is the one its recorded UID names where the step
+                // records one too: another column renamed onto its name is
+                // not it (#3222 review round 5).
+                let invalidated = match (column, column_uid(steps[i])) {
+                    (Some(column), Some(step)) => column == step && redefines_column(facts),
+                    _ => names_object(owners[i].as_ref(), input_owner, input, &later, |s| {
+                        super::prepare::invalidates(facts, s)
+                    }),
+                };
+                if !invalidated {
+                    continue;
+                }
+                // PostgreSQL keeps a generated column's dependency on a
+                // column it reads across that column's rename (by attnum;
+                // measured on 18.7), so its rewrite in place need not run
+                // first: it binds the names in force when it runs, which
+                // the closing binding's edges order (DEC-3222.1).
+                let renamed = matches!(input, Surface::Column(_))
+                    && matches!(steps[i], Change::Column(ColumnChange::RenameColumn { .. }));
+                for &drop in &removes {
+                    let rewrite = matches!(
+                        steps[drop],
+                        Change::Column(ColumnChange::AlterColumnExpression { .. })
+                    );
+                    if drop != i && !(renamed && rewrite) {
+                        state(drop, i, Source::Binding, OrderReason::Binding);
                     }
                 }
             }
@@ -462,11 +484,43 @@ pub(super) fn constraints(
             .collect();
         let reach = Reach {
             home: home(surface),
-            reaches,
+            names,
         };
         if rewrites_generation {
+            let plan = Plan {
+                steps: &steps,
+                parts: &parts,
+                owners: &owners,
+            };
             for o in &openings {
-                rebound_across_drop(&steps, &departing, &o.removes, o.current, wanted, reach)?;
+                // The columns each binding reads, under their names on each
+                // side of the plan and on the table that holds them.
+                let uid = |names: &pbps_model::IdsIndex<'_>, input: &Surface| match input {
+                    Surface::Column(c) => names.column_uid(c).cloned(),
+                    _ => None,
+                };
+                let opening = o.current.managed_inputs.iter().map(|input| Read {
+                    owner: table_of(input).and_then(|t| base_names.table_uid(t)),
+                    column: uid(&base_names, input),
+                    seen: input.clone(),
+                    closing: super::prepare::forward(input, &base_names, desired.ids),
+                });
+                let closing = wanted.managed_inputs.iter().map(|input| Read {
+                    owner: table_of(input).and_then(|t| desired_names.table_uid(t)),
+                    column: uid(&desired_names, input),
+                    seen: input.clone(),
+                    closing: input.clone(),
+                });
+                let reads: Vec<_> = opening
+                    .chain(closing)
+                    .filter(|read| matches!(read.seen, Surface::Column(_)))
+                    .collect();
+                let inputs = Inputs {
+                    bindings: [o.current, wanted],
+                    reads: &reads,
+                    reach,
+                };
+                rebound_across_drop(plan, &departing, &o.removes, &inputs)?;
             }
         }
         let torn_down = openings
@@ -535,17 +589,14 @@ struct Departure<'a> {
     object: Option<&'a ObjectIdentity>,
 }
 
-/// The routines the plan removes, and the names of those it adds.
+/// The routines the plan removes.
 struct Departing<'a> {
     /// By the name their overloads share, without its schema.
     by_name: BTreeMap<&'a str, Vec<Departure<'a>>>,
-    /// By the class and last name part of their observed identity. An
-    /// overload the plan does not manage is no managed input of a binding,
-    /// only its target, which these share.
-    by_target: BTreeMap<(&'a str, &'a str), Vec<Departure<'a>>>,
-    /// The names of the routines the plan creates and does not remove: each
-    /// changes the candidates its name's calls choose among.
-    added: BTreeSet<&'a ObjectName>,
+    /// By the last name part of their observed identity. An overload the
+    /// plan does not manage is no managed input of a binding, only its
+    /// target, which these share.
+    by_target: BTreeMap<&'a str, Vec<Departure<'a>>>,
 }
 
 impl<'a> Departing<'a> {
@@ -553,9 +604,6 @@ impl<'a> Departing<'a> {
     /// departing: its drop is the first half of a rebuild (DEC-3222.1).
     #[allow(clippy::wildcard_enum_match_arm)]
     fn new(parts: &'a [Vec<PartEffect<'_>>], observations: &'a [SurfaceResolution]) -> Self {
-        let removed: BTreeSet<_> = modules(parts, |e| e == Effect::Removed)
-            .map(|(_, id)| id)
-            .collect();
         let made: BTreeSet<_> =
             modules(parts, |e| matches!(e, Effect::Created | Effect::Rewritten))
                 .map(|(_, id)| id)
@@ -567,12 +615,6 @@ impl<'a> Departing<'a> {
         let mut departing = Self {
             by_name: BTreeMap::new(),
             by_target: BTreeMap::new(),
-            added: modules(parts, |e| e == Effect::Created)
-                .filter_map(|(_, id)| match id {
-                    ModuleId::Routine(routine) if !removed.contains(id) => Some(&routine.name),
-                    _ => None,
-                })
-                .collect(),
         };
         for (drop, id) in modules(parts, |e| e == Effect::Removed) {
             let ModuleId::Routine(routine) = id else {
@@ -597,7 +639,7 @@ impl<'a> Departing<'a> {
             {
                 departing
                     .by_target
-                    .entry((object.class.as_str(), name.as_str()))
+                    .entry(name.as_str())
                     .or_default()
                     .push(departure);
             }
@@ -626,18 +668,6 @@ impl<'a> Departing<'a> {
             .collect::<Vec<_>>()
             .into_iter()
     }
-
-    /// Whether the plan adds a routine the text behind these bindings could
-    /// call: one of a name it calls, where a call of that name reaches. The
-    /// names are those of every target the text bound, whatever its class:
-    /// `t(x)` is a cast to a type `t` until a routine `t` fits it.
-    fn adds_called(&self, bindings: [&BoundSurface; 2], reach: Reach<'_>) -> bool {
-        bindings.into_iter().flat_map(called).any(|(schema, name)| {
-            self.added
-                .iter()
-                .any(|added| added.name == name && reach.shares(schema, &added.schema))
-        })
-    }
 }
 
 /// Each name the text behind `binding` calls, with the schema it bound it in:
@@ -660,12 +690,38 @@ fn called(binding: &BoundSurface) -> impl Iterator<Item = (&str, &str)> {
     managed.chain(targets)
 }
 
+/// The engine's rules for what an unqualified name can bind instead of what
+/// it bound (DEC-3222.1).
+#[derive(Clone, Copy)]
+pub(super) struct Names<'a> {
+    /// Whether a name in an object of schema `from` reaches schema `to`
+    /// (`Dialect::name_reaches`).
+    pub reaches: &'a dyn Fn(&str, &str) -> bool,
+    /// Whether a name bound to a target of catalog class `bound` could bind
+    /// a same-named object of class `other` (`Dialect::may_bind_instead`).
+    pub rivals: &'a dyn Fn(&str, &str) -> bool,
+}
+
+#[cfg(test)]
+impl Names<'static> {
+    /// A name reaches its own schema and binds its own class only.
+    pub(super) const EXACT: Self = Self {
+        reaches: &same,
+        rivals: &same,
+    };
+}
+
+#[cfg(test)]
+fn same(a: &str, b: &str) -> bool {
+    a == b
+}
+
 /// The schema a surface's unqualified names are looked up from, and the
-/// engine's rule for where such a name reaches.
+/// engine's rules for what such a name binds.
 #[derive(Clone, Copy)]
 struct Reach<'a> {
     home: Option<&'a str>,
-    reaches: &'a dyn Fn(&str, &str) -> bool,
+    names: Names<'a>,
 }
 
 impl Reach<'_> {
@@ -674,9 +730,9 @@ impl Reach<'_> {
     /// both on the surface's write path (DEC-3222.1).
     fn shares(&self, bound: &str, other: &str) -> bool {
         bound == other
-            || self
-                .home
-                .is_some_and(|home| (self.reaches)(home, bound) && (self.reaches)(home, other))
+            || self.home.is_some_and(|home| {
+                (self.names.reaches)(home, bound) && (self.names.reaches)(home, other)
+            })
     }
 }
 
@@ -698,8 +754,9 @@ fn home(surface: &Surface) -> Option<&str> {
 /// routines of the same name, in the same schema or in another that a call
 /// from the surface reaches as well, which the plan removes. A named routine
 /// the plan manages is a managed input; one it does not is known by the
-/// target alone, of the class and name the departing routine was observed
-/// under (#3222 review).
+/// target alone, of the name the departing routine was observed under and of
+/// a class whose name binds a routine instead, as a type's `t(x)` does
+/// (#3222 review).
 #[allow(clippy::wildcard_enum_match_arm)]
 fn overloads_dropped<'a>(
     departing: &'a Departing<'_>,
@@ -726,14 +783,14 @@ fn overloads_dropped<'a>(
         .iter()
         .filter_map(|b| {
             let (name, qualifier) = b.target.name.split_last()?;
-            let departures = departing
-                .by_target
-                .get(&(b.target.class.as_str(), name.as_str()))?;
+            let departures = departing.by_target.get(name.as_str())?;
             Some((b, qualifier.last()?, departures))
         })
         .flat_map(move |(b, schema, departures)| {
             departures.iter().filter(move |d| {
-                d.object != Some(&b.target) && reach.shares(schema, &d.routine.name.schema)
+                d.object.is_some_and(|object| {
+                    object != &b.target && (reach.names.rivals)(&b.target.class, &object.class)
+                }) && reach.shares(schema, &d.routine.name.schema)
             })
         });
     managed
@@ -750,40 +807,127 @@ fn names_routine(binding: &BoundSurface, routine: &RoutineId) -> bool {
         .any(|input| matches!(input, Surface::Module(ModuleId::Routine(named)) if named == routine))
 }
 
+/// The prepared steps, their facts, and the table each changes.
+#[derive(Clone, Copy)]
+struct Plan<'a, 'c> {
+    steps: &'a [&'c Change],
+    parts: &'a [Vec<PartEffect<'c>>],
+    owners: &'a [Option<Uid>],
+}
+
+/// A column a binding reads: its table, its own UID where recorded, its
+/// name where the binding was observed, and its name after the plan.
+struct Read<'a> {
+    owner: Option<&'a Uid>,
+    column: Option<Uid>,
+    seen: Surface,
+    closing: Surface,
+}
+
+/// What an expression's binding depends on, from its opening and closing
+/// bindings: every routine or type of a name it calls or names, in a schema
+/// the call reaches; and every column it reads, on its table (DEC-3222.1).
+struct Inputs<'a> {
+    bindings: [&'a BoundSurface; 2],
+    reads: &'a [Read<'a>],
+    reach: Reach<'a>,
+}
+
+impl Inputs<'_> {
+    /// Whether an object in `schema` named `name` is a routine or type a
+    /// call in the text could bind.
+    fn names(&self, schema: &str, name: &str) -> bool {
+        self.bindings
+            .into_iter()
+            .flat_map(called)
+            .any(|(bound, called)| called == name && self.reach.shares(bound, schema))
+    }
+
+    /// Whether a step of `plan` other than `except`, the drop of the routine
+    /// in question, creates, drops, rebuilds, alters, renames or retypes any
+    /// of these inputs.
+    #[allow(clippy::wildcard_enum_match_arm)]
+    fn changed(&self, plan: Plan<'_, '_>, except: (usize, &RoutineId)) -> bool {
+        plan.steps.iter().enumerate().any(|(at, step)| {
+            let types = match step {
+                Change::Type(
+                    TypeChange::CreateType { name, .. } | TypeChange::DropType { name, .. },
+                )
+                | Change::TypeValue(
+                    TypeValueChange::AddEnumValue { name, .. }
+                    | TypeValueChange::RenameEnumValue { name, .. }
+                    | TypeValueChange::AlterDomain { name, .. }
+                    | TypeValueChange::EnumRebuild { name, .. },
+                ) => vec![name],
+                Change::Type(TypeChange::RenameType { from, to, .. }) => vec![from, to],
+                _ => Vec::new(),
+            };
+            types.into_iter().any(|t| self.names(t.schema(), t.name()))
+                || plan.parts[at]
+                    .iter()
+                    .any(|fact| match (&fact.part, fact.effect) {
+                        (DependencyPart::Module { id, .. }, effect) => {
+                            let departing = at == except.0
+                                && effect == Effect::Removed
+                                && matches!(id, ModuleId::Routine(routine) if routine == except.1);
+                            !departing && self.names(id.schema(), id.name())
+                        }
+                        (DependencyPart::Column(column), effect) => {
+                            effect != Effect::Redefined(pbps_model::ColumnField::Deprecated)
+                                && self.reads.iter().any(|read| {
+                                    match (&read.column, column_uid(step)) {
+                                        (Some(read), Some(step)) => read == step,
+                                        _ => names_object(
+                                            plan.owners[at].as_ref(),
+                                            read.owner,
+                                            &read.seen,
+                                            &read.closing,
+                                            |s| matches!(s, Surface::Column(c) if c == column),
+                                        ),
+                                    }
+                                })
+                        }
+                        _ => false,
+                    })
+        })
+    }
+}
+
 /// A generated column rebound in place by a step that keeps its text, while
 /// the plan drops a routine its opening binding names and its closing binding
-/// names another the same call could bind, is refused when nothing the plan
-/// adds can change that call (DEC-3222.1). That one statement cannot run on
-/// either side of the drop: before it, the unchanged text over the unchanged
-/// candidates binds the routine again; after it, the drop is refused while
-/// the column depends on the routine. A rewrite that changes its text is not
-/// refused: its new text may bind elsewhere before the drop, as a call spelled
-/// with a cast does. Nor one beside a routine the plan adds under any name the
-/// text calls, where that call reaches: the dropped routine's, or an inner
-/// call's, whose new result type moves the outer call. The binding edges put
-/// its creation first, and the rewrite may bind it then; the rehearsal answers
-/// for the rest.
+/// names another the same call could bind, is refused when the plan changes
+/// nothing that call's binding depends on (DEC-3222.1). That one statement
+/// cannot run on either side of the drop: before it, the unchanged text over
+/// unchanged inputs binds the routine again; after it, the drop is refused
+/// while the column depends on the routine. A rewrite that changes its text
+/// is not refused: its new text may bind elsewhere before the drop, as a call
+/// spelled with a cast does. Nor one beside a step that changes any input of
+/// the binding ([`Inputs`]): the binding edges order it, and the rehearsal
+/// answers for an order that still fails.
 fn rebound_across_drop(
-    steps: &[&Change],
+    plan: Plan<'_, '_>,
     departing: &Departing<'_>,
     removes: &[usize],
-    current: &BoundSurface,
-    wanted: &BoundSurface,
-    reach: Reach<'_>,
+    inputs: &Inputs<'_>,
 ) -> Result<(), super::Error> {
+    let [current, wanted] = inputs.bindings;
     for &rewrite in removes {
         let Change::Column(ColumnChange::AlterColumnExpression {
             column, from, to, ..
-        }) = steps[rewrite]
+        }) = plan.steps[rewrite]
         else {
             continue;
         };
-        if from != to || departing.adds_called([current, wanted], reach) {
+        if from != to {
             continue;
         }
-        if let Some((_, routine)) = overloads_dropped(departing, wanted, reach)
+        if let Some((_, routine)) = overloads_dropped(departing, wanted, inputs.reach)
             .into_iter()
-            .find(|&(drop, routine)| drop != rewrite && names_routine(current, routine))
+            .find(|&(drop, routine)| {
+                drop != rewrite
+                    && names_routine(current, routine)
+                    && !inputs.changed(plan, (drop, routine))
+            })
         {
             return Err(super::Error::RebindAcrossDrop {
                 column: Box::new(column.clone()),
@@ -792,6 +936,37 @@ fn rebound_across_drop(
         }
     }
     Ok(())
+}
+
+/// The column a column step is about, by its recorded UID.
+#[allow(clippy::wildcard_enum_match_arm)]
+fn column_uid(c: &Change) -> Option<&Uid> {
+    match c {
+        Change::Column(
+            ColumnChange::AddColumn { uid, .. }
+            | ColumnChange::DropColumn { uid, .. }
+            | ColumnChange::RenameColumn { uid, .. }
+            | ColumnChange::AlterColumnType { uid, .. }
+            | ColumnChange::AlterColumnNullability { uid, .. }
+            | ColumnChange::AlterColumnDefault { uid, .. }
+            | ColumnChange::AlterColumnExpression { uid, .. }
+            | ColumnChange::AlterColumnNumbering { uid, .. }
+            | ColumnChange::SetColumnDeprecated { uid, .. },
+        ) => Some(uid),
+        _ => None,
+    }
+}
+
+/// Whether a step's facts redefine a column, as
+/// [`super::prepare::invalidates`] asks of one named by its spelling.
+fn redefines_column(facts: &[PartEffect<'_>]) -> bool {
+    facts.iter().any(|fact| {
+        matches!(
+            (&fact.part, fact.effect),
+            (DependencyPart::Column(_), Effect::Redefined(field))
+                if field != pbps_model::ColumnField::Deprecated
+        )
+    })
 }
 
 fn row(c: &Change) -> bool {
@@ -1087,19 +1262,19 @@ mod departure {
             &origins,
             observations,
             rewrites_generation,
-            &|from, to| from == to,
+            Names::EXACT,
         )
     }
 
     /// [`constrained_on`] over `schema`, on both sides, and `origins`, where
-    /// a name in one schema reaches another as `reaches` says.
+    /// a name binds as `names` says.
     fn constrained_in(
         schema: &Schema,
         steps: Vec<Change>,
         origins: &[Origin],
         observations: &[SurfaceResolution],
         rewrites_generation: bool,
-        reaches: &dyn Fn(&str, &str) -> bool,
+        names: Names<'_>,
     ) -> Result<BTreeSet<Constraint>, crate::resolver::Error> {
         let table = TableName::new("app", "t");
         let mut ids = IdsFile::default();
@@ -1127,7 +1302,7 @@ mod departure {
             side(),
             true,
             rewrites_generation,
-            reaches,
+            names,
         )
     }
 
@@ -1226,7 +1401,7 @@ mod departure {
             },
             true,
             true,
-            &|from, to| from == to,
+            Names::EXACT,
         )
         .unwrap()
         .into_iter()
@@ -1782,7 +1957,7 @@ mod departure {
             &[Origin::Whole(0), Origin::SplitPart(1), Origin::SplitPart(1)],
             &onto_the_overload(None),
             true,
-            &|from, to| from == to,
+            Names::EXACT,
         )
         .unwrap()
         .into_iter()
@@ -1866,9 +2041,10 @@ mod departure {
     /// routine changes what the unchanged text chooses among, so the plan is
     /// not refused. The binding edges order the creation, the rewrite and the
     /// drop, as measured on 17.12 and 18.7, and no guess reverses them (#3222
-    /// review round 3, finding 1). With no such addition, an overload of the
-    /// name rebuilt under its own signature, or a routine of another name
-    /// added, the candidates are those the text chose from, and it is refused.
+    /// review round 3, finding 1). An overload of the name rebuilt under its
+    /// own signature changes an input of the binding too, and is left to the
+    /// edges (round 5, finding 1). With no such step, or a routine of another
+    /// name added, the inputs are those the text bound, and it is refused.
     #[test]
     fn a_rebinding_in_place_beside_an_added_overload_is_planned_after_its_creation() {
         let function = pbps_model::ModuleKind::Function;
@@ -1894,14 +2070,18 @@ mod departure {
         assert!(found.contains(&(2, 0, Source::Binding)), "{found:?}");
         assert!(found.contains(&(0, 1, Source::Binding)), "{found:?}");
         assert_eq!(guesses(&found), [], "{found:?}");
-
-        for beside in [
+        constrained(
             vec![
+                rewrite.clone(),
+                drop_routine(),
                 drop_module("app.f(numeric)", function),
                 create_module("app.f(numeric)", function),
             ],
-            vec![create_module("app.g(numeric)", function)],
-        ] {
+            &observed,
+        )
+        .unwrap();
+
+        for beside in [vec![], vec![create_module("app.g(numeric)", function)]] {
             let mut steps = vec![rewrite.clone(), drop_routine()];
             steps.extend(beside);
             let refused = constrained(steps, &observed).unwrap_err();
@@ -1987,7 +2167,7 @@ mod departure {
             },
             true,
             true,
-            &|from, to| from == to,
+            Names::EXACT,
         )
         .unwrap()
         .into_iter()
@@ -2106,9 +2286,15 @@ mod departure {
             ..Default::default()
         };
         let origins: Vec<_> = (0..steps.len()).map(Origin::Whole).collect();
-        let same = |from: &str, to: &str| from == to;
-        let reaches: &dyn Fn(&str, &str) -> bool = if path { &on_the_path } else { &same };
-        constrained_in(&schema, steps, &origins, observations, true, reaches)
+        let names = Names {
+            reaches: if path {
+                &on_the_path
+            } else {
+                Names::EXACT.reaches
+            },
+            ..Names::EXACT
+        };
+        constrained_in(&schema, steps, &origins, observations, true, names)
     }
 
     /// Two expression indexes over an unqualified `f(id)` move from
@@ -2236,5 +2422,262 @@ mod departure {
                 "{added}: {refused:?}"
             );
         }
+    }
+
+    /// `f(id)` on an integer column bound `app.f(numeric)`, as
+    /// `app.f(integer, integer)` needs two arguments; the plan gives that
+    /// routine's second argument a default, a drop and create under its own
+    /// signature, so the rebuilt routine is an exact match for the unchanged
+    /// text. Measured on 18.7: the rebuild, then `SET EXPRESSION AS (f(id))`,
+    /// then dropping `app.f(numeric)` applies and binds the rebuilt routine.
+    /// The rebuild changes a routine of a name the text calls, so the plan is
+    /// left to the edges: the creation before the rewrite and the rewrite
+    /// before the drop (#3222 review round 5, finding 1). A rebuild of a
+    /// routine of another name changes no input, and the refusal stands.
+    #[test]
+    fn a_rebinding_in_place_beside_a_rebuilt_overload_is_left_to_the_edges() {
+        let function = pbps_model::ModuleKind::Function;
+        let column = TableName::new("app", "t").column("g");
+        let rewrite = Change::Column(ColumnChange::AlterColumnExpression {
+            uid: "c_aaaaaa".parse().unwrap(),
+            column: column.clone(),
+            from: "f(id)".into(),
+            to: "f(id)".into(),
+        });
+        let observed = [SurfaceResolution {
+            surface: Surface::Default(column),
+            current: bound("app.f(numeric)"),
+            desired: bound("app.f(integer,integer)"),
+        }];
+        let rebuilt = |routine: &str| {
+            vec![
+                drop_module(routine, function),
+                create_module(routine, function),
+                rewrite.clone(),
+                drop_module("app.f(numeric)", function),
+            ]
+        };
+        let found = edges(rebuilt("app.f(integer,integer)"), &observed);
+        assert!(found.contains(&(1, 2, Source::Binding)), "{found:?}");
+        assert!(found.contains(&(2, 3, Source::Binding)), "{found:?}");
+        assert_eq!(guesses(&found), [], "{found:?}");
+        let refused = constrained(rebuilt("app.h(integer,integer)"), &observed).unwrap_err();
+        assert!(
+            matches!(&refused, crate::resolver::Error::RebindAcrossDrop { module, .. }
+                if **module == "app.f(numeric)".parse().unwrap()),
+            "{refused:?}"
+        );
+    }
+
+    /// `f(id)` kept as text while the plan renames the integer `id` to
+    /// `old_id` and the numeric `amount` to `id`: the existing column reads
+    /// the old `id`, and the rewrite after the renames reads the numeric one
+    /// and binds `app.f(numeric)`, letting go of `app.f(integer)` before its
+    /// drop. Measured on 18.7, the renames, then the rewrite, then the drop
+    /// apply; the rewrite first leaves the drop refused. A rename of a column
+    /// the text reads changes an input of its binding, so the plan is left
+    /// to the edges: the rename that makes the closing `id` before the
+    /// rewrite, the rewrite before the drop. The rename of the column the
+    /// opening binding reads takes no edge after the rewrite, as PostgreSQL
+    /// keeps that dependency across a rename, and the column renamed onto
+    /// its name is another column by UID (#3222 review round 5, finding 2).
+    /// A rename of a column the text does not read changes no input, and the
+    /// refusal stands.
+    #[test]
+    fn a_rebinding_in_place_beside_a_renamed_read_column_is_left_to_the_edges() {
+        let table = TableName::new("app", "t");
+        let column = table.column("g");
+        let rename = |key: &str, from: &str, to: &str| {
+            Change::Column(ColumnChange::RenameColumn {
+                uid: format!("c_{key}").parse().unwrap(),
+                table: table.clone(),
+                from: from.into(),
+                to: to.into(),
+                table_was: None,
+            })
+        };
+        let reading = |called: &str| {
+            Some(BoundSurface {
+                managed_inputs: [routine(called), Surface::Column(table.column("id"))].into(),
+                ..bound(called).unwrap()
+            })
+        };
+        let observed = [SurfaceResolution {
+            surface: Surface::Default(column.clone()),
+            current: reading("app.f(integer)"),
+            desired: reading("app.f(numeric)"),
+        }];
+        // Each rename's column by UID, under its name before and after.
+        let run = |renames: &[(&str, &str, &str)], retyped: Option<&str>| {
+            let (mut before, mut after) = (IdsFile::default(), IdsFile::default());
+            for ids in [&mut before, &mut after] {
+                ids.tables
+                    .insert("t_aaaaaa".parse().unwrap(), table.clone());
+                ids.columns
+                    .insert("c_aaaaaa".parse().unwrap(), column.clone());
+            }
+            let mut steps: Vec<_> = renames
+                .iter()
+                .map(|&(key, from, to)| {
+                    let uid: Uid = format!("c_{key}").parse().unwrap();
+                    before.columns.insert(uid.clone(), table.column(from));
+                    after.columns.insert(uid, table.column(to));
+                    rename(key, from, to)
+                })
+                .collect();
+            // A retype of a column, by its final name, after the renames.
+            steps.extend(retyped.map(|key| {
+                Change::Column(ColumnChange::AlterColumnType {
+                    uid: format!("c_{key}").parse().unwrap(),
+                    column: table.column("id"),
+                    from: "numeric".parse().unwrap(),
+                    to: "bigint".parse().unwrap(),
+                    from_nullable: true,
+                    to_nullable: true,
+                    from_collation: None,
+                    to_collation: None,
+                    through_external_partitions: false,
+                    using: None,
+                })
+            }));
+            steps.push(Change::Column(ColumnChange::AlterColumnExpression {
+                uid: "c_aaaaaa".parse().unwrap(),
+                column: column.clone(),
+                from: "f(id)".into(),
+                to: "f(id)".into(),
+            }));
+            steps.push(drop_routine());
+            let changes = ChangeSet {
+                changes: steps
+                    .into_iter()
+                    .map(pbps_model::PlannedChange::new)
+                    .collect(),
+            };
+            let owners = PlanOwners::new(
+                pbps_model::plan_names::PlanNames::of(&changes.changes, &after).unwrap(),
+                &before,
+                &after,
+            );
+            let origins: Vec<_> = (0..changes.changes.len()).map(Origin::Whole).collect();
+            let schema = Schema {
+                tables: [(table.clone(), Table::default())].into(),
+                ..Default::default()
+            };
+            constraints(
+                &changes,
+                &origins,
+                &owners,
+                &observed,
+                crate::Side {
+                    schema: &schema,
+                    ids: &before,
+                },
+                crate::Side {
+                    schema: &schema,
+                    ids: &after,
+                },
+                true,
+                true,
+                Names::EXACT,
+            )
+            .map(|found| {
+                found
+                    .into_iter()
+                    .map(|c| (c.before, c.after, c.source))
+                    .collect::<Vec<_>>()
+            })
+        };
+        let renames = [("bbbbbb", "id", "old_id"), ("cccccc", "amount", "id")];
+        let found = run(&renames, None).unwrap();
+        assert!(found.contains(&(1, 2, Source::Binding)), "{found:?}");
+        assert!(found.contains(&(2, 3, Source::Binding)), "{found:?}");
+        assert_eq!(guesses(&found), [], "{found:?}");
+        // Renames, then the rewrite, then the drop: nothing puts the rewrite
+        // before either rename, so no pair is ordered both ways.
+        for rename in [0, 1] {
+            assert!(
+                !found.iter().any(|&(b, a, _)| (b, a) == (2, rename)),
+                "{found:?}"
+            );
+        }
+        // The column renamed onto `id` is retyped there too: that step is
+        // another column's by UID, though spelled like the one the opening
+        // binding reads, so it is ordered before the rewrite only, by the
+        // closing binding.
+        let found = run(&renames, Some("cccccc")).unwrap();
+        assert!(found.contains(&(2, 3, Source::Binding)), "{found:?}");
+        assert!(found.contains(&(3, 4, Source::Binding)), "{found:?}");
+        for before in [0, 1, 2] {
+            assert!(
+                !found.iter().any(|&(b, a, _)| (b, a) == (3, before)),
+                "{found:?}"
+            );
+        }
+        let refused = run(&[("dddddd", "note", "remark")], None).unwrap_err();
+        assert!(
+            matches!(refused, crate::resolver::Error::RebindAcrossDrop { .. }),
+            "{refused:?}"
+        );
+    }
+
+    /// A new index over `t(x)` whose closing target is the type `app.t`: the
+    /// exact match `app.t(integer)` takes the call while it exists, so the
+    /// index goes after that routine's drop as if the target were a routine
+    /// of its name (#3222 review round 5, finding 3). Measured on 16 and 18
+    /// for capture's candidate sets (`foo('x')` calls foo(text) until a type
+    /// `foo` exists). A type of another name, or a target of a class whose
+    /// name binds no routine, takes no edge.
+    #[test]
+    fn a_new_cast_of_a_type_named_as_a_departing_routine_is_put_after_its_drop() {
+        let (_, add_n) = index_steps("n");
+        let drop = drop_module("app.t(integer)", pbps_model::ModuleKind::Function);
+        let observed = |closing: pbps_model::resolver::Binding| {
+            [
+                SurfaceResolution {
+                    surface: index_surface("n"),
+                    current: None,
+                    desired: Some(BoundSurface {
+                        bindings: vec![closing],
+                        managed_inputs: BTreeSet::new(),
+                        ..bound("app.t(integer)").unwrap()
+                    }),
+                },
+                SurfaceResolution {
+                    surface: routine("app.t(integer)"),
+                    current: Some(BoundSurface {
+                        object: target("pg_proc", "app.t", &["int4"]).target,
+                        bindings: Vec::new(),
+                        managed_inputs: BTreeSet::new(),
+                    }),
+                    desired: None,
+                },
+            ]
+        };
+        let pg =
+            |bound: &str, other: &str| bound == other || (bound == "pg_type" && other == "pg_proc");
+        let found = |closing| -> Vec<_> {
+            let schema = Schema {
+                tables: [(TableName::new("app", "t"), Table::default())].into(),
+                ..Default::default()
+            };
+            constrained_in(
+                &schema,
+                vec![drop.clone(), add_n.clone()],
+                &[Origin::Whole(0), Origin::Whole(1)],
+                &observed(closing),
+                true,
+                Names {
+                    rivals: &pg,
+                    ..Names::EXACT
+                },
+            )
+            .unwrap()
+            .into_iter()
+            .map(|c| (c.before, c.after, c.source))
+            .collect()
+        };
+        assert_eq!(guesses(&found(target("pg_type", "app.t", &[]))), [(0, 1)]);
+        assert_eq!(guesses(&found(target("pg_type", "app.u", &[]))), []);
+        assert_eq!(guesses(&found(target("pg_class", "app.t", &[]))), []);
     }
 }

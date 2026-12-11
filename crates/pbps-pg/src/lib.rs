@@ -1442,6 +1442,11 @@ impl Dialect for Postgres {
             .any(|schema| schema == to)
     }
 
+    /// The candidate classes the resolver's capture scope derives.
+    fn may_bind_instead(&self, bound: &str, other: &str) -> bool {
+        resolver::capture::may_bind_instead(bound, other)
+    }
+
     fn generation_may_call(&self, text: &str, name: &str) -> bool {
         generated::may_call(text, name)
     }
@@ -3259,6 +3264,20 @@ mod tests {
         assert!(pg.name_reaches("app", "util"));
         assert!(!pg.name_reaches("app", "other"));
         assert!(!super::Postgres::new().name_reaches("app", "util"));
+    }
+
+    /// A type binding may be a call a same-named routine takes, and a
+    /// routine binding a cast a same-named type takes; a relation binding is
+    /// neither (DEC-3222.1).
+    #[test]
+    fn a_type_and_a_routine_of_one_name_may_bind_instead_of_each_other() {
+        use pbps_dialect::Dialect;
+        let pg = super::Postgres::new();
+        assert!(pg.may_bind_instead("pg_type", "pg_proc"));
+        assert!(pg.may_bind_instead("pg_proc", "pg_type"));
+        assert!(pg.may_bind_instead("pg_proc", "pg_proc"));
+        assert!(!pg.may_bind_instead("pg_class", "pg_proc"));
+        assert!(!pg.may_bind_instead("pg_operator", "pg_proc"));
     }
 
     #[test]

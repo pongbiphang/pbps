@@ -409,3 +409,99 @@ fn a_resolved_generated_rebinding_onto_an_added_exact_match_applies_before_the_o
     );
     assert_eq!(bound, "app.f(integer)");
 }
+
+/// The routine a call on an integer reaches through a cast, a two-argument
+/// overload the one-argument call cannot reach, a stored generated column
+/// calling the first, and a standing expression index elsewhere, which makes
+/// a plan that also adds a column one only the resolver can settle.
+const TWO_ARGUMENTS: &str = "CREATE SCHEMA app; \
+    CREATE FUNCTION app.f(numeric) RETURNS integer LANGUAGE sql IMMUTABLE \
+      RETURN $1::integer; \
+    CREATE FUNCTION app.f(integer, integer) RETURNS integer LANGUAGE sql IMMUTABLE \
+      RETURN $1 + $2 + 100; \
+    CREATE TABLE app.t (id integer NOT NULL, k integer NOT NULL, \
+      g integer GENERATED ALWAYS AS (app.f(id)) STORED); \
+    CREATE TABLE app.u (id integer NOT NULL); \
+    CREATE INDEX u_e ON app.u ((id + 7))";
+
+/// The two-argument overload gains a default on its second argument, which
+/// makes it an exact match for the one-argument call; the routine the call
+/// bound leaves, and the column's unchanged call binds the rebuilt one.
+const DEFAULT_ARRIVES: &str = "DROP FUNCTION app.f(integer, integer); \
+    CREATE FUNCTION app.f(integer, integer DEFAULT 0) RETURNS integer LANGUAGE sql \
+      IMMUTABLE RETURN $1 + $2 + 100; \
+    ALTER TABLE app.t DROP COLUMN g; \
+    DROP FUNCTION app.f(numeric); \
+    ALTER TABLE app.t ADD COLUMN g integer GENERATED ALWAYS AS (app.f(id)) STORED; \
+    ALTER TABLE app.u ADD COLUMN z integer";
+
+/// A generated column declared by the plain call `app.f(id)`, bound to
+/// `app.f(numeric)`, keeps that text when the plan gives
+/// `app.f(integer, integer)` a default on its second argument and drops
+/// `app.f(numeric)`. The rebuilt routine changes what the unchanged text
+/// binds, so the plan is not refused: it rebuilds the routine, rebinds the
+/// column in place, then drops the old routine, passes its rehearsal,
+/// applies, verifies clean and leaves nothing to plan (#3222 review round 5,
+/// finding 1). On the round's head it was refused.
+#[test]
+#[ignore = "needs PostgreSQL 17 or later and a Docker daemon; set PBPS_TEST_PG_DB and its scratch image"]
+fn a_resolved_generated_rebinding_onto_a_rebuilt_overload_applies_before_the_old_routines_drop() {
+    let read = |variable| std::env::var(variable).expect(variable);
+    let (server, image) = (read("PBPS_TEST_PG_DB"), read("PBPS_TEST_PG_SCRATCH_IMAGE"));
+    let p = Project::new(
+        &server,
+        &image,
+        "res3222-default",
+        &[TWO_ARGUMENTS],
+        DEFAULT_ARRIVES,
+    );
+    let wanted = p.d.dir.join("wanted");
+    std::fs::rename(p.d.dir.join("schema"), &wanted).unwrap();
+    std::fs::create_dir(p.d.dir.join("schema")).unwrap();
+    // A pull spells the call with the cast the engine bound; a person
+    // declares the call, and that text is recorded once applied.
+    let base = super::Demo::new("res3222-default-base");
+    succeeds(base.run(&["pull", "--db", p.connection()]));
+    declare(&p, &base.dir.join("schema"), |pulled| {
+        pulled
+            .replace("app.f((id)::numeric)", "app.f(id)")
+            .replace("app.f(id::numeric)", "app.f(id)")
+    });
+    p.d.run(&["plan"]);
+    p.d.commit();
+    let plain = p.d.dir.join("plain.json");
+    succeeds(p.run(&["plan", "--env", "prod", "--out", plain.to_str().unwrap()]));
+    p.applies_allowing(&plain, "destructive,constraint,narrowing");
+
+    declare(&p, &wanted, |pulled| pulled);
+    let path = p.plan();
+    let plan: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let steps = plan["changes"]["changes"].as_array().unwrap();
+    let rewrite = steps
+        .iter()
+        .position(|step| step["op"] == "alter_column_expression" && step["column"] == "app.t.g")
+        .unwrap_or_else(|| panic!("no alter_column_expression on app.t.g in {plan}"));
+    assert_eq!(steps[rewrite]["from"], steps[rewrite]["to"], "{plan}");
+    let rebuilt = steps
+        .iter()
+        .rposition(|step| {
+            matches!(step["op"].as_str(), Some("create_module" | "alter_module"))
+                && step["id"]
+                    .as_str()
+                    .is_some_and(|id| id.replace(' ', "") == "app.f(integer,integer)")
+        })
+        .unwrap_or_else(|| panic!("no rebuild of app.f(integer, integer) in {plan}"));
+    assert!(
+        rebuilt < rewrite && rewrite < position(&plan, "drop_module", "app.f(numeric)"),
+        "{plan}"
+    );
+    p.applies_allowing(&path, "destructive,constraint,narrowing");
+    let bound = text_of(
+        p.connection(),
+        "SELECT string_agg(d.refobjid::regprocedure::text, ', ') \
+         FROM pg_depend d JOIN pg_attrdef a ON a.oid = d.objid \
+         WHERE d.classid = 'pg_attrdef'::regclass \
+         AND d.refclassid = 'pg_proc'::regclass AND a.adrelid = 'app.t'::regclass",
+    );
+    assert_eq!(bound, "app.f(integer,integer)");
+}

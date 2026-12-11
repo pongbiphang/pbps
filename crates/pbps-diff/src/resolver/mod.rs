@@ -62,8 +62,9 @@ pub enum Error {
     /// while the plan drops a routine its opening binding names and that the
     /// same call could bind instead of the one its closing binding names: of
     /// the same name, in the same schema or both on the write path. The plan
-    /// adds no routine of a name the text calls where that call reaches. A
-    /// move to a routine of another name, or beside one the plan adds, is
+    /// changes nothing that binding depends on: no routine or type of a name
+    /// the text calls, where that call reaches, and no column it reads. A
+    /// move to a routine of another name, or beside such a change, is
     /// planned (DEC-3222.1).
     #[error(
         "generated column {column} is rebound in place while this plan drops {module}, which it \
@@ -341,7 +342,10 @@ fn scheduled(
         desired,
         dialect.filter_binds_expression(),
         dialect.rewrites_generation_in_place(),
-        &|from, to| dialect.name_reaches(from, to),
+        graph::Names {
+            reaches: &|from, to| dialect.name_reaches(from, to),
+            rivals: &|bound, other| dialect.may_bind_instead(bound, other),
+        },
     )? {
         schedule.edge(c.before, c.after, c.source, c.reason);
     }

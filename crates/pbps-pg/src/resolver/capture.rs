@@ -358,7 +358,7 @@ pub(crate) const INPUT_RULE: &str = properties::RULE;
 pub use ownership::RecordedOwnership;
 
 mod assess;
-pub use assess::{Managed, Paths, assess, configured_path, managed_scope, scope};
+pub use assess::{Managed, Paths, assess, configured_path, managed_scope, may_bind_instead, scope};
 
 mod apply;
 pub use apply::{capture_closing, recheck_opening};

@@ -3928,6 +3928,15 @@ pub trait Dialect {
         from == to
     }
 
+    /// Whether a name the engine bound to a target of catalog class `bound`
+    /// could bind a same-named object of class `other` instead: on
+    /// PostgreSQL, `t(x)` casts to a type `t` until a routine `t` fits it.
+    /// The resolver takes a departing routine for a candidate of such a
+    /// target (DEC-3222.1). Every other engine answers for its own class.
+    fn may_bind_instead(&self, bound: &str, other: &str) -> bool {
+        bound == other
+    }
+
     /// Whether this engine compares two names it holds by their exact
     /// spelling, so that two different spellings are never one name (#1964,
     /// DEC-1964.1). PostgreSQL's identifiers are compared byte for byte once
