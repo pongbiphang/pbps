@@ -1849,8 +1849,19 @@ reported as formatted.
   exit `2` (`Found`), reached through the report's own errors; no new number.
   A write that fails stays what it was (exit `1`, the run stops there), and
   now also lists the files skipped before it.
-- **The function** is `still_holds`, the one `rename` calls, unchanged. A file
-  that cannot be read again is skipped too: what it holds is not known.
+- **The function** is the one read `rename` uses. `still_holds` (its text and
+  behaviour unchanged, so `rename`'s) is now `reread` plus a comparison, and
+  `reread` returns what the file holds when it is not what was read, so `fmt`
+  makes one read and not two. A file that cannot be read again is skipped too:
+  what it holds is not known.
+- **A file that already holds the rendered text is not skipped.** It counts as
+  rewritten and is not written again. `schema_files` lists a `.yml` symlink or
+  hard link beside its target and `fmt` writes in place, so the run's own write
+  to one path is what the other now holds; the same is true of a file an editor
+  or another `fmt` formatted meanwhile. Deduplicating by file identity would
+  have fixed the link and left that case, and would have changed which paths a
+  run reports. Only a file holding neither the bytes read nor the rendered text
+  is skipped.
 - **Where.** Everything is rendered first, then each file is checked right
   before its own write, not all of them once before the first write as `rename`
   does: the window is one file's write, and `fmt`'s independence allows it. The

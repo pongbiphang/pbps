@@ -4580,10 +4580,21 @@ fn write_declaration(path: &Path, text: &str) -> anyhow::Result<()> {
         .with_context(|| format!("cannot write `{}`", rename_files::shown(path)))
 }
 
+/// Why a file is not what was read from it.
+const CHANGED_AFTER_READ: &str = "it changed after it was read";
+
+/// Reads the file again: `None` when it still holds what was read from it, and
+/// what it holds now when it does not. One read for both answers, so a caller
+/// that wants to know what the file became (`fmt`) does not read it twice and
+/// is not given a second copy of the comparison.
+fn reread(path: &Path, original: &str) -> anyhow::Result<Option<String>> {
+    let now = std::fs::read_to_string(path).context("cannot read it again")?;
+    Ok((now != original).then_some(now))
+}
+
 /// The file still holds what was read from it.
 fn still_holds(path: &Path, original: &str) -> anyhow::Result<()> {
-    let now = std::fs::read_to_string(path).context("cannot read it again")?;
-    anyhow::ensure!(now == original, "it changed after it was read");
+    anyhow::ensure!(reread(path, original)?.is_none(), "{CHANGED_AFTER_READ}");
     Ok(())
 }
 

@@ -32,7 +32,8 @@ pub(crate) struct Rewrite {
 
 /// What a run of writes did, in the order of the files.
 pub(crate) struct Written {
-    /// Files now holding the rendered text (under `--check`, the files that would).
+    /// Files now holding the rendered text (under `--check`, the files that would),
+    /// whether this run wrote it or the file held it already.
     pub changed: Vec<(PathBuf, Vec<Intent>)>,
     /// Files left as they were, and why: edited since they were read.
     pub skipped: Vec<(PathBuf, anyhow::Error)>,
@@ -52,8 +53,9 @@ pub(crate) fn would_change(files: Vec<Rewrite>) -> Written {
 
 /// Writes each file whose bytes are still the ones its text was rendered from.
 ///
-/// A file that cannot be read again is skipped too: what it holds now is not
-/// known, so it is not overwritten.
+/// A file that holds neither those bytes nor the rendered text is skipped, and so
+/// is one that cannot be read again: what it holds now is not known, so it is not
+/// overwritten. One that already holds the rendered text counts as written.
 pub(crate) fn write(files: Vec<Rewrite>) -> Written {
     let mut done = Written {
         changed: Vec::new(),
@@ -61,13 +63,27 @@ pub(crate) fn write(files: Vec<Rewrite>) -> Written {
         failed: None,
     };
     for file in files {
-        if let Err(error) = crate::still_holds(&file.path, &file.original) {
-            done.skipped.push((file.path, error));
-            continue;
-        }
-        if let Err(error) = crate::write_declaration(&file.path, &file.text) {
-            done.failed = Some((file.path, error));
-            break;
+        match crate::reread(&file.path, &file.original) {
+            Err(error) => {
+                done.skipped.push((file.path, error));
+                continue;
+            }
+            // Holds the rendered text already: another path to the same file
+            // that this run wrote (a link; `schema_files` lists each), an editor
+            // or another `fmt` that formatted it meanwhile. There is nothing
+            // left to write and nothing lost, so it is not an edit to report.
+            Ok(Some(now)) if now == file.text => {}
+            Ok(Some(_)) => {
+                done.skipped
+                    .push((file.path, anyhow::anyhow!(crate::CHANGED_AFTER_READ)));
+                continue;
+            }
+            Ok(None) => {
+                if let Err(error) = crate::write_declaration(&file.path, &file.text) {
+                    done.failed = Some((file.path, error));
+                    break;
+                }
+            }
         }
         done.changed.push((file.path, file.absorbed));
     }
@@ -159,6 +175,68 @@ mod tests {
         assert_eq!(done.skipped.len(), 1);
         assert_eq!(done.skipped[0].0, dir.join("b.yml"));
         assert!(done.failed.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Formatted by someone else (an editor, another `fmt`) after the read: it
+    /// holds the rendered text, so there is nothing to write and nothing lost.
+    #[test]
+    fn a_file_that_already_holds_the_rendered_text_is_counted_and_not_written_again() {
+        let dir = dir("formatted");
+        let files = rewrites(&dir, &["a.yml", "b.yml"]);
+        std::fs::write(dir.join("a.yml"), "a.yml rewritten").unwrap();
+        // Closed to writing: a second write would fail, and so would the run.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(dir.join("a.yml"), std::fs::Permissions::from_mode(0o444))
+                .unwrap();
+        }
+        let done = write(files);
+        assert!(done.skipped.is_empty() && done.failed.is_none());
+        assert_eq!(done.changed.len(), 2);
+        assert_eq!(read(&dir, "a.yml"), "a.yml rewritten");
+        assert_eq!(read(&dir, "b.yml"), "b.yml rewritten");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The same file listed under two paths, as `schema_files` lists a link: the
+    /// first write is the second path's rendered text, which is no edit.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_listed_beside_its_target_is_not_an_edit_made_during_the_run() {
+        let dir = dir("link");
+        let mut files = rewrites(&dir, &["a.yml"]);
+        std::os::unix::fs::symlink(dir.join("a.yml"), dir.join("link.yml")).unwrap();
+        files.push(Rewrite {
+            path: dir.join("link.yml"),
+            original: "a.yml as read".to_owned(),
+            text: "a.yml rewritten".to_owned(),
+            absorbed: Vec::new(),
+        });
+        let done = write(files);
+        assert!(done.skipped.is_empty() && done.failed.is_none());
+        assert_eq!(done.changed.len(), 2);
+        assert!(
+            std::fs::symlink_metadata(dir.join("link.yml"))
+                .unwrap()
+                .is_symlink()
+        );
+        assert_eq!(read(&dir, "link.yml"), "a.yml rewritten");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Negative: holding neither the bytes read nor the rendered text is still an
+    /// edit made meanwhile, whatever else is true of the file.
+    #[test]
+    fn a_file_that_holds_neither_the_bytes_read_nor_the_rendered_text_is_skipped() {
+        let dir = dir("neither");
+        let files = rewrites(&dir, &["a.yml"]);
+        std::fs::write(dir.join("a.yml"), "a.yml rewritten, then edited").unwrap();
+        let done = write(files);
+        assert!(done.changed.is_empty() && done.failed.is_none());
+        assert_eq!(done.skipped.len(), 1);
+        assert_eq!(read(&dir, "a.yml"), "a.yml rewritten, then edited");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
