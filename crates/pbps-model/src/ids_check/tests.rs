@@ -97,6 +97,7 @@ fn every_code_has_a_distinct_stable_text() {
         Code::DuplicateName,
         Code::PathCollision,
         Code::CaseCollision,
+        Code::NormalizationCollision,
         Code::ConflictMarkers,
         Code::Malformed,
         Code::SentinelMissing,
@@ -360,6 +361,229 @@ fn identity_paths_equal_ignoring_case_collide() {
     ids.insert("DBO/customer.json".into(), ids["dbo/customer.json"].clone());
     let found = run(&ids, &decls());
     assert!(codes(&found).contains(&Code::CaseCollision), "{found:#?}");
+}
+
+/// `é` precomposed (NFC) and decomposed (NFD): one name to a file system that
+/// normalises, two byte strings everywhere else.
+const E_NFC: &str = "\u{e9}";
+const E_NFD: &str = "e\u{301}";
+
+/// The findings about folded spellings, the only ones these tests are about.
+fn folding(found: &[Finding]) -> Vec<&Finding> {
+    found
+        .iter()
+        .filter(|f| matches!(f.code, Code::CaseCollision | Code::NormalizationCollision))
+        .collect()
+}
+
+fn with_pair(a: &str, b: &str) -> Vec<Finding> {
+    let mut d = decls();
+    d.push(decl(&format!("schema/{a}"), UidKind::Table, "dbo.a"));
+    d.push(decl(&format!("schema/{b}"), UidKind::Table, "dbo.b"));
+    run(&tree(), &d)
+}
+
+#[test]
+fn declarations_differing_only_in_normalisation_are_a_normalization_collision() {
+    let found = with_pair(&format!("{E_NFC}.yml"), &format!("{E_NFD}.yaml"));
+    let [f] = folding(&found)[..] else {
+        panic!("{found:#?}")
+    };
+    assert_eq!(f.code, Code::NormalizationCollision);
+    assert_eq!(f.code.as_str(), "ids.normalization-collision");
+    assert_eq!(f.remedy, "rename one");
+    // Both spellings are named, told apart by the escaped combining mark.
+    assert!(
+        f.message.starts_with(
+            "\".pbps/ids/e\\u{301}.json\" and \".pbps/ids/\u{e9}.json\" differ in Unicode normalisation"
+        ),
+        "{}",
+        f.message
+    );
+}
+
+#[test]
+fn a_pair_differing_in_case_and_normalisation_is_a_normalization_collision() {
+    let found = with_pair("\u{c9}.yml", &format!("{E_NFD}.yml"));
+    let codes: Vec<Code> = folding(&found).iter().map(|f| f.code).collect();
+    assert_eq!(codes, vec![Code::NormalizationCollision], "{found:#?}");
+}
+
+#[test]
+fn neighbouring_names_that_no_file_system_joins_do_not_collide() {
+    // A different letter, and a compatibility (not canonical) equivalent.
+    for (a, b) in [
+        (format!("{E_NFC}.yml"), "e.yml".to_owned()),
+        ("\u{fb01}.yml".to_owned(), "fi.yml".to_owned()),
+    ] {
+        let found = with_pair(&a, &b);
+        assert_eq!(folding(&found), Vec::<&Finding>::new(), "{a} {b}");
+    }
+}
+
+#[test]
+fn a_case_only_pair_is_still_a_case_collision_and_nothing_else() {
+    let found = with_pair("Customer.yml", "customer.yml");
+    let codes: Vec<Code> = folding(&found).iter().map(|f| f.code).collect();
+    assert_eq!(codes, vec![Code::CaseCollision], "{found:#?}");
+    // Case-only within one normalisation, beside a pair in the other: each
+    // is told as what it is.
+    let mut d = decls();
+    for (i, yaml) in [
+        format!("{E_NFC}.yml"),
+        "\u{c9}.yml".to_owned(),
+        format!("{E_NFD}.yaml"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        d.push(decl(
+            &format!("schema/{yaml}"),
+            UidKind::Table,
+            &format!("dbo.t{i}"),
+        ));
+    }
+    let found = run(&tree(), &d);
+    let mut codes: Vec<Code> = folding(&found).iter().map(|f| f.code).collect();
+    codes.sort();
+    assert_eq!(
+        codes,
+        vec![Code::CaseCollision, Code::NormalizationCollision],
+        "{found:#?}"
+    );
+}
+
+/// `İ` (U+0130) and `I` with a combining dot above: canonically equivalent,
+/// and both lowercase to `i` with the dot, so lowercase alone would call them
+/// case-only.
+const I_DOT: &str = "\u{130}";
+const I_COMBINING: &str = "I\u{307}";
+
+#[test]
+fn a_canonically_equivalent_pair_whose_lowercase_forms_agree_is_a_normalization_collision() {
+    assert!(!crate::ids_check::case_only(I_DOT, I_COMBINING));
+    let found = with_pair(&format!("{I_DOT}.yml"), &format!("{I_COMBINING}.yaml"));
+    let codes: Vec<Code> = folding(&found).iter().map(|f| f.code).collect();
+    assert_eq!(codes, vec![Code::NormalizationCollision], "{found:#?}");
+    // Negative: the lowercase spelling beside either is case-only.
+    assert!(crate::ids_check::case_only(I_DOT, "i\u{307}"));
+    assert!(!crate::ids_check::case_only("a", "a"));
+}
+
+#[test]
+fn a_lowercase_class_with_two_forms_and_an_equivalent_pair_gives_one_of_each() {
+    let mut d = decls();
+    for (i, yaml) in [
+        format!("{I_DOT}.yml"),
+        format!("{I_COMBINING}.yaml"),
+        "i\u{307}.yml".to_owned(),
+    ]
+    .iter()
+    .enumerate()
+    {
+        d.push(decl(
+            &format!("schema/{yaml}"),
+            UidKind::Table,
+            &format!("dbo.t{i}"),
+        ));
+    }
+    let found = run(&tree(), &d);
+    let mut codes: Vec<Code> = folding(&found).iter().map(|f| f.code).collect();
+    codes.sort();
+    assert_eq!(
+        codes,
+        vec![Code::CaseCollision, Code::NormalizationCollision],
+        "{found:#?}"
+    );
+}
+
+/// The collision codes of a run, the only ones the next tests are about.
+fn collision_codes(found: &[Finding]) -> Vec<Code> {
+    found
+        .iter()
+        .map(|f| f.code)
+        .filter(|c| {
+            matches!(
+                c,
+                Code::PathCollision | Code::CaseCollision | Code::NormalizationCollision
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_file_and_a_directory_of_another_normalisation_are_a_normalization_collision() {
+    let found = with_pair(&format!("{E_NFC}.yml"), &format!("{E_NFD}.json/b.yml"));
+    assert_eq!(
+        collision_codes(&found),
+        vec![Code::NormalizationCollision],
+        "{found:#?}"
+    );
+    let f = found
+        .iter()
+        .find(|f| f.code == Code::NormalizationCollision)
+        .unwrap();
+    assert_eq!(f.path, format!("schema/{E_NFC}.yml"));
+    assert!(
+        f.message.contains("\".pbps/ids/e\\u{301}.json/b.json\"")
+            && f.message.contains(&format!("\".pbps/ids/{E_NFC}.json\""))
+            && f.message.contains("on a file system that normalises names"),
+        "{}",
+        f.message
+    );
+}
+
+#[test]
+fn a_file_and_a_directory_of_another_case_are_a_case_collision() {
+    let found = with_pair("a.yml", "A.json/b.yml");
+    assert_eq!(
+        collision_codes(&found),
+        vec![Code::CaseCollision],
+        "{found:#?}"
+    );
+    let f = only(
+        found
+            .into_iter()
+            .filter(|f| f.code == Code::CaseCollision)
+            .collect(),
+        Code::CaseCollision,
+    );
+    assert_eq!(
+        f.message,
+        "schema/a.yml maps to .pbps/ids/a.json and schema/A.json/b.yml to \
+         .pbps/ids/A.json/b.json: a file cannot also be the directory of another on a file \
+         system that ignores case"
+    );
+}
+
+#[test]
+fn a_file_and_a_directory_of_one_spelling_stay_a_path_collision_only() {
+    let found = with_pair("a.yml", "a.json/b.yml");
+    assert_eq!(
+        collision_codes(&found),
+        vec![Code::PathCollision],
+        "{found:#?}"
+    );
+    // Negative: a file and an unrelated directory.
+    let found = with_pair("a.yml", "b.json/c.yml");
+    assert_eq!(collision_codes(&found), vec![], "{found:#?}");
+}
+
+#[test]
+fn the_portable_key_ignores_case_and_canonical_normalisation_only() {
+    for name in [
+        "Customer.json",
+        &format!("{E_NFC}\u{c9}.json"),
+        "\u{1e9b}\u{323}",
+    ] {
+        let key = portable_key(name);
+        assert_eq!(portable_key(&key), key, "idempotent for {name:?}");
+    }
+    assert_eq!(portable_key(E_NFC), portable_key(E_NFD));
+    assert_eq!(portable_key("\u{c9}"), portable_key(E_NFD));
+    assert_eq!(portable_key("Dbo/Customer"), portable_key("dbo/customer"));
+    assert_ne!(portable_key("e"), portable_key(E_NFC));
+    assert_ne!(portable_key("\u{fb01}"), portable_key("fi"));
 }
 
 #[test]

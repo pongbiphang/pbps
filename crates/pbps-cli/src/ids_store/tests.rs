@@ -1513,6 +1513,184 @@ fn a_file_and_a_directory_differing_only_in_case_are_refused_when_case_folds() {
     plan_keyed(&project, &two_tables(), &paths, PathKey::default()).unwrap();
 }
 
+// Two destinations that only Unicode normalisation joins (DEC-3448.1): `é.yml`
+// precomposed beside `é.yaml` decomposed coexist even where names are
+// normalised, since the extensions differ, and both mirror to `é.json`. No
+// probe answers normalisation, so the planner refuses them on every disk.
+
+const E_NFC: &str = "\u{e9}";
+const E_NFD: &str = "e\u{301}";
+
+/// Plans `paths` from a written tree, under both keys, and returns each refusal
+/// after checking that the tree on disk did not change.
+fn refused_on_every_disk(tag: &str, paths: &DeclaredPaths) -> Vec<String> {
+    let project = written(tag, &customer(), &customer_declared());
+    let before = tree(&project);
+    let errors = [PathKey::default(), PathKey::folding()].map(|key| {
+        format!(
+            "{:#}",
+            plan_keyed(&project, &two_tables(), paths, key).unwrap_err()
+        )
+    });
+    assert_eq!(tree(&project), before);
+    errors.into()
+}
+
+#[test]
+fn two_declarations_differing_only_in_normalisation_are_refused_on_every_disk() {
+    let paths = declared(&[
+        (
+            "dbo.customer",
+            format!("{E_NFC}.yml").as_str(),
+            &["id", "name"],
+        ),
+        ("dbo.other", format!("{E_NFD}.yaml").as_str(), &[]),
+    ]);
+    for error in refused_on_every_disk("nfd-two-live", &paths) {
+        for needle in [
+            "dbo.customer",
+            "dbo.other",
+            "\".pbps/ids/e\\u{301}.json\"",
+            "differ in Unicode normalisation",
+            "ids.normalization-collision",
+            "nothing was written",
+        ] {
+            assert!(error.contains(needle), "{needle}: {error}");
+        }
+    }
+}
+
+#[test]
+fn a_file_and_a_directory_differing_only_in_normalisation_are_refused_on_every_disk() {
+    let paths = declared(&[
+        (
+            "dbo.customer",
+            format!("{E_NFC}.yml").as_str(),
+            &["id", "name"],
+        ),
+        ("dbo.other", format!("{E_NFD}.json/b.yml").as_str(), &[]),
+    ]);
+    for error in refused_on_every_disk("nfd-file-dir", &paths) {
+        assert!(
+            error.contains("a file cannot also be a directory")
+                && error.contains("nothing was written"),
+            "{error}"
+        );
+    }
+}
+
+/// `É.yml` precomposed beside `é.yaml` decomposed: their NFD forms still differ
+/// in case, yet a disk that ignores case and normalises names keeps one file.
+/// `validate` calls it `ids.normalization-collision`, so the planner refuses it
+/// on a disk where case is significant too.
+#[test]
+fn a_pair_differing_in_case_and_normalisation_is_refused_on_every_disk() {
+    let paths = declared(&[
+        ("dbo.customer", "\u{c9}.yml", &["id", "name"]),
+        ("dbo.other", format!("{E_NFD}.yaml").as_str(), &[]),
+    ]);
+    for error in refused_on_every_disk("nfd-mixed", &paths) {
+        for needle in [
+            "\".pbps/ids/\u{c9}.json\"",
+            "\".pbps/ids/e\\u{301}.json\"",
+            "differ in Unicode normalisation",
+            "ids.normalization-collision",
+            "nothing was written",
+        ] {
+            assert!(error.contains(needle), "{needle}: {error}");
+        }
+    }
+    let paths = declared(&[
+        ("dbo.customer", "\u{c9}.yml", &["id", "name"]),
+        ("dbo.other", format!("{E_NFD}.json/b.yml").as_str(), &[]),
+    ]);
+    for error in refused_on_every_disk("nfd-mixed-dir", &paths) {
+        assert!(
+            error.contains("a file cannot also be a directory")
+                && error.contains("nothing was written"),
+            "{error}"
+        );
+    }
+}
+
+/// `İ` (U+0130) beside `I` with a combining dot above: one NFD form, so one
+/// file where names are normalised, although both lowercase alike. They are
+/// not a case-only pair (`ids_check::case_only`), so the planner refuses them
+/// where case is significant too.
+#[test]
+fn a_canonically_equivalent_pair_whose_lowercase_forms_agree_is_refused_on_every_disk() {
+    let paths = declared(&[
+        ("dbo.customer", "\u{130}.yml", &["id", "name"]),
+        ("dbo.other", "I\u{307}.yaml", &[]),
+    ]);
+    let errors = refused_on_every_disk("idot-pair", &paths);
+    let [plain, folded] = &errors[..] else {
+        unreachable!()
+    };
+    for needle in [
+        "\".pbps/ids/I\\u{307}.json\"",
+        "differ in Unicode normalisation",
+        "ids.normalization-collision",
+        "nothing was written",
+    ] {
+        assert!(plain.contains(needle), "{needle}: {plain}");
+    }
+    assert!(folded.contains("nothing was written"), "{folded}");
+    // Negative: the lowercase spelling with the dot is case-only, two files
+    // where case is significant and one where it folds.
+    let paths = declared(&[
+        ("dbo.customer", "\u{130}.yml", &["id", "name"]),
+        ("dbo.other", "i\u{307}.yaml", &[]),
+    ]);
+    let write = plan_keyed(
+        &project("idot-case"),
+        &two_tables(),
+        &paths,
+        PathKey::default(),
+    )
+    .unwrap();
+    assert_eq!(write.files.len(), 2, "{:?}", write.files.keys());
+    let project = written("idot-case-fold", &customer(), &customer_declared());
+    let before = tree(&project);
+    let error = plan_keyed(&project, &two_tables(), &paths, PathKey::folding()).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("nothing was written"),
+        "{error:#}"
+    );
+    assert_eq!(tree(&project), before);
+}
+
+#[test]
+fn neighbouring_spellings_still_plan_both_files() {
+    // A different letter is a different file on every disk.
+    let paths = declared(&[
+        (
+            "dbo.customer",
+            format!("{E_NFC}.yml").as_str(),
+            &["id", "name"],
+        ),
+        ("dbo.other", "e.yml", &[]),
+    ]);
+    for key in [PathKey::default(), PathKey::folding()] {
+        plan_keyed(&project("nfd-neighbour"), &two_tables(), &paths, key).unwrap();
+    }
+    // Case is still this disk's to answer: where it is significant, a case-only
+    // pair plans both files, as before.
+    let paths = declared(&[
+        ("dbo.customer", "Customer.yml", &["id", "name"]),
+        ("dbo.other", "customer.yml", &[]),
+    ]);
+    let write = plan_keyed(
+        &project("nfd-case"),
+        &two_tables(),
+        &paths,
+        PathKey::default(),
+    )
+    .unwrap();
+    let files: Vec<&String> = write.files.keys().collect();
+    assert_eq!(files, ["Customer.json", "customer.json"]);
+}
+
 // A folding key on a filesystem that does not fold: the plan is the one a
 // folding filesystem gets, and the two-step rename is an ordinary rename here,
 // so these run everywhere. What a folding filesystem itself does with them is

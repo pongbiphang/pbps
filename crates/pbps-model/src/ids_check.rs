@@ -11,6 +11,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use unicode_normalization::UnicodeNormalization as _;
+
 use crate::escape::Escaped;
 use crate::ids::IdsError;
 use crate::ids_tree::{Body, TreeError, TreeFile, assemble, parse, render};
@@ -29,6 +31,9 @@ pub enum Code {
     DuplicateName,
     PathCollision,
     CaseCollision,
+    /// Two paths equal under [`portable_key`] that differ in Unicode
+    /// normalisation, not only in case (DEC-3448.1).
+    NormalizationCollision,
     ConflictMarkers,
     Malformed,
     SentinelMissing,
@@ -54,6 +59,7 @@ impl Code {
             Code::DuplicateName => "ids.duplicate-name",
             Code::PathCollision => "ids.path-collision",
             Code::CaseCollision => "ids.case-collision",
+            Code::NormalizationCollision => "ids.normalization-collision",
             Code::ConflictMarkers => "ids.conflict-markers",
             Code::Malformed => "ids.malformed",
             Code::SentinelMissing => "ids.sentinel-missing",
@@ -107,6 +113,40 @@ pub struct Input<'a> {
 /// XFS, Btrfs), counted by [`name_len`]. A file system with a lower limit
 /// still answers with its own error; probing for it is out of scope.
 pub const NAME_LIMIT: usize = 255;
+
+/// The key under which two paths cannot both exist on some file system pbps
+/// supports: Unicode canonical caseless matching, with lowercase standing in for
+/// case folding (NFD, lowercase, NFD). Two paths with one key are one file on a
+/// file system that ignores case (NTFS, APFS), one that normalises (APFS), or
+/// both, so a project holding both cannot be checked out everywhere
+/// (DEC-3448.1).
+///
+/// Lowercase rather than full case folding, and canonical rather than
+/// compatibility equivalence: lowercase is the folding the writer and every
+/// earlier check already use, so `ids.case-collision` keeps its exact meaning,
+/// and every default file system holds `ß` beside `ss` and `ﬁ` beside `fi`, so
+/// refusing them would refuse projects that check out everywhere by default.
+/// A directory with full case folding (ext4 or f2fs with `chattr +F`) joins
+/// both pairs; that is a stated limit of the key (SPEC 5.6).
+pub fn portable_key(path: &str) -> String {
+    path.nfd()
+        .collect::<String>()
+        .to_lowercase()
+        .nfd()
+        .collect()
+}
+
+/// Whether two paths differ in case and in nothing else: equal under
+/// lowercase, and not canonically equivalent. This is the one pair the tree may
+/// hold where case is significant (`ids.case-collision`, DEC-2600.10), and the
+/// one predicate `validate` and the planner share for it. A canonically
+/// equivalent pair is excluded even when its lowercase forms agree: `İ`
+/// (U+0130) and `I` with a combining dot above are one name on a file system
+/// that normalises, whatever their case, so they are a normalisation collision
+/// (DEC-3448.1).
+pub fn case_only(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase() && !a.nfd().eq(b.nfd())
+}
 
 /// What [`name_len`] counts, for a message.
 #[cfg(windows)]
@@ -485,7 +525,8 @@ impl Run<'_> {
         }
     }
 
-    /// Two declarations on one ids path, or two paths equal ignoring case.
+    /// Two declarations on one ids path, or two paths equal ignoring case or
+    /// Unicode normalisation.
     fn collisions(&mut self, input: &Input<'_>) {
         let mut by_ids: BTreeMap<String, Vec<&str>> = BTreeMap::new();
         for d in input.declared {
@@ -523,6 +564,7 @@ impl Run<'_> {
                 );
             }
         }
+        self.folded_directories(&by_ids);
         // Fold the ids paths, not the YAML paths: `a.yml` and `A.yaml` differ in
         // case and extension, yet map to `a.json` and `A.json`, which cannot
         // coexist on a case-insensitive checkout. The YAML tree is covered
@@ -542,14 +584,112 @@ impl Run<'_> {
                 .or_default()
                 .insert(shown);
         }
+        // Inside a lowercase class, spellings of one NFD form are canonically
+        // equivalent, not case-only (`case_only`): `İ.json` beside `I` with a
+        // combining dot lowercase alike, yet only normalisation joins them. The
+        // class is a case collision only across its forms, so a pair is never
+        // told as both (DEC-3448.1).
         for set in folded.values().filter(|s| s.len() > 1) {
-            let list: Vec<&str> = set.iter().map(String::as_str).collect();
-            self.add(
-                Code::CaseCollision,
-                list[0].to_owned(),
-                format!("{} differ only in case", list.join(" and ")),
-                "rename one",
-            );
+            let mut forms: Vec<(String, Vec<&String>)> = Vec::new();
+            for spelling in set {
+                let form: String = spelling.nfd().collect();
+                match forms.iter_mut().find(|(f, _)| *f == form) {
+                    Some((_, same)) => same.push(spelling),
+                    None => forms.push((form, vec![spelling])),
+                }
+            }
+            if forms.len() > 1 {
+                let list: Vec<&str> = forms.iter().map(|(_, s)| s[0].as_str()).collect();
+                self.add(
+                    Code::CaseCollision,
+                    list[0].to_owned(),
+                    format!("{} differ only in case", list.join(" and ")),
+                    "rename one",
+                );
+            }
+            for (_, same) in forms.iter().filter(|(_, s)| s.len() > 1) {
+                self.normalization_collision(same);
+            }
+        }
+        // The case classes above, joined by the portable key: two classes with
+        // one key differ in Unicode normalisation. Built on the classes rather
+        // than beside them, so `ids.case-collision` is decided as above and a
+        // pair is never told as both (DEC-3448.1).
+        let mut portable: BTreeMap<String, Vec<&String>> = BTreeMap::new();
+        for (lower, set) in &folded {
+            if let Some(first) = set.first() {
+                portable.entry(portable_key(lower)).or_default().push(first);
+            }
+        }
+        for list in portable.values().filter(|l| l.len() > 1) {
+            self.normalization_collision(list);
+        }
+    }
+
+    /// Reports spellings that are one name once Unicode normalisation is
+    /// ignored.
+    fn normalization_collision(&mut self, list: &[&String]) {
+        // Quoted with `Debug`, which writes a combining mark as `\u{..}`: the
+        // spellings print alike otherwise, and a message naming the same text
+        // twice tells the reader nothing.
+        let shown: Vec<String> = list.iter().map(|s| format!("{s:?}")).collect();
+        self.add(
+            Code::NormalizationCollision,
+            list[0].clone(),
+            format!(
+                "{} differ in Unicode normalisation, so a file system that \
+                 normalises names would keep only one of them",
+                shown.join(" and ")
+            ),
+            "rename one",
+        );
+    }
+
+    /// A file whose ids path is the directory of another only once case or
+    /// normalisation is ignored: `a.yml` beside `A.json/b.yml`, or `é.yml`
+    /// beside a decomposed `é.json/b.yml`. A file system that joins the two
+    /// spellings cannot hold both. The raw prefix is the check above; this one
+    /// reports each file once, under the code of what joins the two.
+    fn folded_directories(&mut self, by_ids: &BTreeMap<String, Vec<&str>>) {
+        let mut files: BTreeMap<String, Vec<&String>> = BTreeMap::new();
+        for rel in by_ids.keys() {
+            files.entry(portable_key(rel)).or_default().push(rel);
+        }
+        // Each file, with the first path found below a spelling of it.
+        let mut found: BTreeMap<&String, (&String, &str)> = BTreeMap::new();
+        for inner in by_ids.keys() {
+            for (at, _) in inner.match_indices('/') {
+                let dir = &inner[..at];
+                for file in files.get(&portable_key(dir)).into_iter().flatten() {
+                    if file.as_str() != dir {
+                        found.entry(file).or_insert((inner, dir));
+                    }
+                }
+            }
+        }
+        for (file, (inner, dir)) in found {
+            let (yaml, inner_yaml) = (by_ids[file][0], by_ids[inner][0]);
+            let (file_shown, inner_shown) = (self.shown(file), self.shown(inner));
+            let (code, message) = if case_only(dir, file) {
+                (
+                    Code::CaseCollision,
+                    format!(
+                        "{yaml} maps to {file_shown} and {inner_yaml} to {inner_shown}: a file \
+                         cannot also be the directory of another on a file system that ignores case"
+                    ),
+                )
+            } else {
+                // Quoted with `Debug`, which writes a combining mark as `\u{..}`.
+                (
+                    Code::NormalizationCollision,
+                    format!(
+                        "{yaml:?} maps to {file_shown:?} and {inner_yaml:?} to {inner_shown:?}: a \
+                         file cannot also be the directory of another on a file system that \
+                         normalises names"
+                    ),
+                )
+            };
+            self.add(code, yaml.to_owned(), message, "rename one");
         }
     }
 }

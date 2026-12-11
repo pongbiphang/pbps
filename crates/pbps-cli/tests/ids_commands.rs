@@ -1274,3 +1274,55 @@ fn a_link_outside_the_project_on_the_way_to_a_relative_ids_dir_is_followed() {
     );
     assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
 }
+
+// ------------------------------------------ spellings one file system joins ---
+
+/// `dbo/é.yml` precomposed (NFC) beside `dbo/é.yaml` decomposed (NFD): two
+/// declarations on every file system, since the extensions differ, whose
+/// identity files `dbo/é.json` are one file where names are normalised.
+/// `validate` reports the pair, and `plan` refuses it before writing anything,
+/// on every disk: no probe answers normalisation (SPEC 5.6).
+#[test]
+fn two_declarations_that_differ_only_in_unicode_normalisation_are_refused_before_any_write() {
+    let p = Project::new();
+    p.write("pbps.yml", "dialect: postgres\n");
+    let table = |name: &str| format!("table: dbo.{name}\ncolumns:\n  id: {{type: int}}\n");
+    p.write("schema/dbo/\u{e9}.yml", &table("a"));
+    p.write("schema/dbo/e\u{301}.yaml", &table("b"));
+    // A disk that decomposes the names it stores (HFS+) reads both stems back
+    // in one spelling: the two then mirror to one identity path exactly.
+    let stems: std::collections::BTreeSet<String> = std::fs::read_dir(p.0.join("schema/dbo"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .map(|name| name.rsplit_once('.').unwrap().0.to_owned())
+        .collect();
+    let (code, refusal) = if stems.len() == 1 {
+        ("ids.path-collision", "which are one file here")
+    } else {
+        (
+            "ids.normalization-collision",
+            "differ in Unicode normalisation",
+        )
+    };
+    let json = p.pbps(&["validate", "--format", "json"]);
+    assert_refused(&json, code);
+    assert!(
+        !text(&json).contains("ids.case-collision"),
+        "{}",
+        text(&json)
+    );
+    let out = p.pbps(&["plan", "--no-dev"]);
+    assert_refused(&out, refusal);
+    assert_refused(&out, "nothing was written");
+    assert!(!p.has(".pbps"), "plan wrote under .pbps: {}", text(&out));
+
+    // Negative: a different letter is a different file everywhere.
+    let p = Project::new();
+    p.write("pbps.yml", "dialect: postgres\n");
+    p.write("schema/dbo/\u{e9}.yml", &table("a"));
+    p.write("schema/dbo/e.yml", &table("b"));
+    let out = p.pbps(&["validate", "--format", "json"]);
+    assert!(!text(&out).contains("collision"), "{}", text(&out));
+    assert_ok(&p.pbps(&["plan", "--no-dev"]));
+    assert!(p.has(".pbps/ids/dbo/\u{e9}.json") && p.has(".pbps/ids/dbo/e.json"));
+}
