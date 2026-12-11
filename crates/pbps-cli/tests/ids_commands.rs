@@ -1277,17 +1277,18 @@ fn a_link_outside_the_project_on_the_way_to_a_relative_ids_dir_is_followed() {
 
 // ------------------------------------------ spellings one file system joins ---
 
-/// `dbo/é.yml` precomposed (NFC) and decomposed (NFD): two files on Linux, one
-/// on a file system that normalises names. `validate` refuses the pair as it
-/// refuses a case pair; `plan` on a disk that keeps both writes both, exactly
-/// as it does for a case pair where case is significant (SPEC 5.6).
+/// `dbo/é.yml` precomposed (NFC) beside `dbo/é.yaml` decomposed (NFD): two
+/// declarations on every file system, since the extensions differ, whose
+/// identity files `dbo/é.json` are one file where names are normalised.
+/// `validate` reports the pair, and `plan` refuses it before writing anything,
+/// on every disk: no probe answers normalisation (SPEC 5.6).
 #[test]
-fn validate_refuses_two_declarations_that_differ_only_in_unicode_normalisation() {
+fn two_declarations_that_differ_only_in_unicode_normalisation_are_refused_before_any_write() {
     let p = Project::new();
     p.write("pbps.yml", "dialect: postgres\n");
     let table = |name: &str| format!("table: dbo.{name}\ncolumns:\n  id: {{type: int}}\n");
     p.write("schema/dbo/\u{e9}.yml", &table("a"));
-    p.write("schema/dbo/e\u{301}.yml", &table("b"));
+    p.write("schema/dbo/e\u{301}.yaml", &table("b"));
     let json = p.pbps(&["validate", "--format", "json"]);
     assert_refused(&json, "ids.normalization-collision");
     assert!(
@@ -1296,15 +1297,10 @@ fn validate_refuses_two_declarations_that_differ_only_in_unicode_normalisation()
         text(&json)
     );
     assert_refused(&p.pbps(&["validate"]), "differ in Unicode normalisation");
-    #[cfg(target_os = "linux")]
-    {
-        assert_ok(&p.pbps(&["plan", "--no-dev"]));
-        assert!(p.has(".pbps/ids/dbo/\u{e9}.json") && p.has(".pbps/ids/dbo/e\u{301}.json"));
-        assert_refused(
-            &p.pbps(&["validate", "--format", "json"]),
-            "ids.normalization-collision",
-        );
-    }
+    let out = p.pbps(&["plan", "--no-dev"]);
+    assert_refused(&out, "differ only in Unicode normalisation");
+    assert_refused(&out, "nothing was written");
+    assert!(!p.has(".pbps"), "plan wrote under .pbps: {}", text(&out));
 
     // Negative: a different letter is a different file everywhere.
     let p = Project::new();
@@ -1313,4 +1309,6 @@ fn validate_refuses_two_declarations_that_differ_only_in_unicode_normalisation()
     p.write("schema/dbo/e.yml", &table("b"));
     let out = p.pbps(&["validate", "--format", "json"]);
     assert!(!text(&out).contains("collision"), "{}", text(&out));
+    assert_ok(&p.pbps(&["plan", "--no-dev"]));
+    assert!(p.has(".pbps/ids/dbo/\u{e9}.json") && p.has(".pbps/ids/dbo/e.json"));
 }

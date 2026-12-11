@@ -193,6 +193,21 @@ impl PathKey {
         }
     }
 
+    /// The key two destinations of one write are told apart by: [`of`](Self::of)
+    /// with Unicode normalisation ignored as well. Two destinations must not
+    /// share a file on this disk, nor on any disk that normalises names: no
+    /// probe answers normalisation (DEC-3448.1), and the tree is committed and
+    /// checked out elsewhere, so a pair that only normalisation joins is
+    /// refused everywhere. `of` stays as it is for moves, the read-back proof
+    /// and removals, which are about this disk's files.
+    pub(crate) fn joined(self, path: &str) -> String {
+        if self.fold {
+            pbps_model::ids_check::portable_key(path)
+        } else {
+            pbps_model::ids_check::nfd(path)
+        }
+    }
+
     pub(crate) fn path(self, path: &Path) -> String {
         let text = path.to_string_lossy();
         // Where `\` separates too, `join("a/b")` keeps its `/` and
@@ -1220,7 +1235,8 @@ pub(crate) fn plan_keyed(
         want.insert(uid.clone(), path);
     }
     // Step 5: the final destinations, checked once. Two objects may not share a
-    // file (same key) and no destination may be a directory above another (a
+    // file (same joined key: this disk's, with normalisation ignored, see
+    // `PathKey::joined`) and no destination may be a directory above another (a
     // file cannot also be a directory). A dropped object in the way goes to its
     // aside name (`<name>.<uid>.json`) and the check runs again on the result,
     // since the aside is itself a destination that can collide; a name that does
@@ -1233,6 +1249,18 @@ pub(crate) fn plan_keyed(
             first.clone()
         } else if dead(&second) {
             second.clone()
+        } else if same && key.of(&want[&first]) != key.of(&want[&second]) {
+            // Joined only by normalisation. Quoted with `Debug`, which writes a
+            // combining mark as `\u{..}`: the two print alike otherwise.
+            return Err(refused(format!(
+                "{} and {} are declared at `{:?}` and `{:?}`, which differ only in Unicode \
+                 normalisation; a file system that normalises names keeps one file \
+                 (ids.normalization-collision), so rename one of the two YAML files",
+                name_of(&first),
+                name_of(&second),
+                format!("{}/{}", dirs.ids, want[&first]),
+                format!("{}/{}", dirs.ids, want[&second])
+            )));
         } else if same {
             return Err(refused(format!(
                 "{} and {} are both declared at `{}` and `{}`, which are one file here",
@@ -1467,17 +1495,18 @@ fn aside_of(after: &IdsFile, uid: &Uid, n: usize) -> String {
     }
 }
 
-/// The first two destinations that cannot both exist, by key: the same file, or
-/// one a directory above the other. `true` when they are the same file.
+/// The first two destinations that cannot both exist, by [`PathKey::joined`]: the
+/// same file, or one a directory above the other. `true` when they are the same
+/// file.
 fn first_conflict(want: &BTreeMap<Uid, String>, key: PathKey) -> Option<(Uid, Uid, bool)> {
     let mut by_key: BTreeMap<String, &Uid> = BTreeMap::new();
     for (uid, path) in want {
-        if let Some(other) = by_key.insert(key.of(path), uid) {
+        if let Some(other) = by_key.insert(key.joined(path), uid) {
             return Some((other.clone(), uid.clone(), true));
         }
     }
     for (uid, path) in want {
-        let folded = key.of(path);
+        let folded = key.joined(path);
         // Every directory above this destination, outermost first.
         for (at, _) in folded.match_indices('/') {
             if let Some(above) = by_key.get(&folded[..at]) {

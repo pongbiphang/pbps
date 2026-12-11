@@ -453,6 +453,78 @@ fn a_case_only_pair_is_still_a_case_collision_and_nothing_else() {
     );
 }
 
+/// The collision codes of a run, the only ones the next tests are about.
+fn collision_codes(found: &[Finding]) -> Vec<Code> {
+    found
+        .iter()
+        .map(|f| f.code)
+        .filter(|c| {
+            matches!(
+                c,
+                Code::PathCollision | Code::CaseCollision | Code::NormalizationCollision
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_file_and_a_directory_of_another_normalisation_are_a_normalization_collision() {
+    let found = with_pair(&format!("{E_NFC}.yml"), &format!("{E_NFD}.json/b.yml"));
+    assert_eq!(
+        collision_codes(&found),
+        vec![Code::NormalizationCollision],
+        "{found:#?}"
+    );
+    let f = found
+        .iter()
+        .find(|f| f.code == Code::NormalizationCollision)
+        .unwrap();
+    assert_eq!(f.path, format!("schema/{E_NFC}.yml"));
+    assert!(
+        f.message.contains("\".pbps/ids/e\\u{301}.json/b.json\"")
+            && f.message.contains(&format!("\".pbps/ids/{E_NFC}.json\""))
+            && f.message.contains("on a file system that normalises names"),
+        "{}",
+        f.message
+    );
+}
+
+#[test]
+fn a_file_and_a_directory_of_another_case_are_a_case_collision() {
+    let found = with_pair("a.yml", "A.json/b.yml");
+    assert_eq!(
+        collision_codes(&found),
+        vec![Code::CaseCollision],
+        "{found:#?}"
+    );
+    let f = only(
+        found
+            .into_iter()
+            .filter(|f| f.code == Code::CaseCollision)
+            .collect(),
+        Code::CaseCollision,
+    );
+    assert_eq!(
+        f.message,
+        "schema/a.yml maps to .pbps/ids/a.json and schema/A.json/b.yml to \
+         .pbps/ids/A.json/b.json: a file cannot also be the directory of another on a file \
+         system that ignores case"
+    );
+}
+
+#[test]
+fn a_file_and_a_directory_of_one_spelling_stay_a_path_collision_only() {
+    let found = with_pair("a.yml", "a.json/b.yml");
+    assert_eq!(
+        collision_codes(&found),
+        vec![Code::PathCollision],
+        "{found:#?}"
+    );
+    // Negative: a file and an unrelated directory.
+    let found = with_pair("a.yml", "b.json/c.yml");
+    assert_eq!(collision_codes(&found), vec![], "{found:#?}");
+}
+
 #[test]
 fn the_portable_key_ignores_case_and_canonical_normalisation_only() {
     for name in [

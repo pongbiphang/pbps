@@ -2184,8 +2184,9 @@ class grows with every platform and every kind that gets a file.
 - **The rule.** A new case becomes one of two things. A refusal before any
   write, under a stable `ids.*` code that `validate` reports, where the case
   can be judged from the declarations and the tree alone. Otherwise a limit in
-  SPEC §5.6 that says what the user sees. `PathKey` and `plan_keyed` are not
-  extended for it.
+  SPEC §5.6 that says what the user sees. `PathKey::of`, which moves, the
+  read-back proof and removals use, is not extended for it; the planner may
+  refuse before any write.
 - **The portable key.** `ids_check::portable_key` is NFD, then lowercase, then
   NFD: canonical caseless matching with lowercase in place of full case
   folding. Two paths with one key cannot both exist on some file system pbps
@@ -2195,10 +2196,16 @@ class grows with every platform and every kind that gets a file.
 - **`ids.normalization-collision`.** Two case classes (spellings equal under
   lowercase) with one portable key. `ids.case-collision` is decided exactly as
   before, over the classes; the new code only joins them, so a pair is never
-  told as both, and three spellings can give one of each. It behaves exactly
-  like `ids.case-collision`: `validate` reports it on every platform, and `plan` does not judge it, so on a disk that
-  keeps both spellings it writes both files. The message quotes each spelling
-  with `Debug`, which escapes a combining mark, because the two print alike.
+  told as both, and three spellings can give one of each. A declared identity
+  path that is the directory of another only once case or normalisation is
+  ignored gets the code of what joins the two. `validate` reports it on every
+  platform. Unlike `ids.case-collision`, the planner also refuses it before
+  writing anything, on every disk: `first_conflict` compares destinations by
+  `PathKey::joined` (this disk's key with normalisation ignored), because no
+  probe answers normalisation and `é.yml` beside a decomposed `é.yaml` coexist
+  even where names are normalised, both mirroring to `é.json`. `PathKey::of` is
+  unchanged. The messages quote each spelling with `Debug`, which escapes a
+  combining mark, because the two print alike.
 - **Why lowercase and not full case folding.** Lowercase is what the writer's
   key and the earlier check already use, so `ids.case-collision` keeps its
   exact meaning and no project that `validate` accepts today is refused for
@@ -2216,6 +2223,9 @@ class grows with every platform and every kind that gets a file.
 
 Pinned by the `ids_check` tests (an NFC/NFD pair and one that also differs in
 case give the new code; `é`/`e` and `ﬁ`/`fi` give nothing; a case-only pair
-gives only `ids.case-collision`), the `portable_key` unit test, the
-`refuse_folded_paths` test, and the CLI test that `validate` refuses the pair
-and, on Linux, `plan` writes both files.
+gives only `ids.case-collision`; a file beside a directory of another case or
+normalisation gives that code), the `portable_key` unit test, the `ids_store`
+tests that `plan_keyed` refuses an NFC/NFD pair and an NFC file over an NFD
+directory under both keys while `é`/`e` and, where case is significant, a case
+pair still plan, the `refuse_folded_paths` test, and the CLI test that
+`validate` reports the pair and `plan` refuses it with nothing written.

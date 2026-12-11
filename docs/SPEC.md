@@ -1877,17 +1877,22 @@ names; the codes are stable (DEC-2600.6).
   `a.yaml`), or an identity path that would also have to be the directory of
   another. `plan` refuses both before writing anything.
 - `ids.case-collision`: two identity paths, declared or on disk, whose
-  spellings are equal under lowercase. `validate` reports it on every platform.
-  `plan` refuses it before writing anything only where the disk folds case (the
-  probe of DEC-2600.10); where case is significant it writes both files, and
-  `validate` goes on reporting the pair.
+  spellings are equal under lowercase, or a declared identity path that is the
+  directory of another only once case is ignored (`a.yml` beside
+  `A.json/b.yml`). `validate` reports it on every platform. `plan` refuses it
+  before writing anything only where the disk folds case (the probe of
+  DEC-2600.10); where case is significant it writes both files, and `validate`
+  goes on reporting the pair.
 - `ids.normalization-collision`: two identity paths with one portable key that
   are not equal under lowercase, so they differ in Unicode normalisation (`é`
-  precomposed and `e` with a combining accent). It behaves exactly like
-  `ids.case-collision`: `validate` reports it everywhere, and `plan` on a disk
-  that keeps both spellings writes both files. A disk that would join them
-  cannot hold the two declarations either, so the pair is made on one that
-  keeps both. The message quotes each spelling with its combining marks
+  precomposed and `e` with a combining accent), or a declared identity path
+  that is the directory of another only once normalisation is ignored.
+  `validate` reports it everywhere. Unlike case, `plan` and every command that
+  plans a tree write refuse it before writing anything, on every disk: no probe
+  answers normalisation, and the tree is committed and checked out elsewhere.
+  The two declarations can coexist even on a disk that normalises names, when
+  their extensions differ (`é.yml` and a decomposed `é.yaml`), and both mirror
+  to `é.json`. The messages quote each spelling with its combining marks
   escaped, since the two print alike.
 - Declarations whose generated file names are one portable key: `pull`, `init`
   from a database, and every other command that generates declarations refuse

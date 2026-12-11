@@ -135,6 +135,13 @@ pub fn portable_key(path: &str) -> String {
         .collect()
 }
 
+/// `path` in Unicode canonical decomposition (NFD): the key under which a file
+/// system that normalises names compares them, whatever form it stores. Public
+/// so the writer compares by it without a dependency of its own (DEC-3448.1).
+pub fn nfd(path: &str) -> String {
+    path.nfd().collect()
+}
+
 /// What [`name_len`] counts, for a message.
 #[cfg(windows)]
 const NAME_UNIT: &str = "UTF-16 code units";
@@ -551,6 +558,7 @@ impl Run<'_> {
                 );
             }
         }
+        self.folded_directories(&by_ids);
         // Fold the ids paths, not the YAML paths: `a.yml` and `A.yaml` differ in
         // case and extension, yet map to `a.json` and `A.json`, which cannot
         // coexist on a case-insensitive checkout. The YAML tree is covered
@@ -604,6 +612,54 @@ impl Run<'_> {
                 ),
                 "rename one",
             );
+        }
+    }
+
+    /// A file whose ids path is the directory of another only once case or
+    /// normalisation is ignored: `a.yml` beside `A.json/b.yml`, or `é.yml`
+    /// beside a decomposed `é.json/b.yml`. A file system that joins the two
+    /// spellings cannot hold both. The raw prefix is the check above; this one
+    /// reports each file once, under the code of what joins the two.
+    fn folded_directories(&mut self, by_ids: &BTreeMap<String, Vec<&str>>) {
+        let mut files: BTreeMap<String, Vec<&String>> = BTreeMap::new();
+        for rel in by_ids.keys() {
+            files.entry(portable_key(rel)).or_default().push(rel);
+        }
+        // Each file, with the first path found below a spelling of it.
+        let mut found: BTreeMap<&String, (&String, &str)> = BTreeMap::new();
+        for inner in by_ids.keys() {
+            for (at, _) in inner.match_indices('/') {
+                let dir = &inner[..at];
+                for file in files.get(&portable_key(dir)).into_iter().flatten() {
+                    if file.as_str() != dir {
+                        found.entry(file).or_insert((inner, dir));
+                    }
+                }
+            }
+        }
+        for (file, (inner, dir)) in found {
+            let (yaml, inner_yaml) = (by_ids[file][0], by_ids[inner][0]);
+            let (file_shown, inner_shown) = (self.shown(file), self.shown(inner));
+            let (code, message) = if dir.to_lowercase() == file.to_lowercase() {
+                (
+                    Code::CaseCollision,
+                    format!(
+                        "{yaml} maps to {file_shown} and {inner_yaml} to {inner_shown}: a file \
+                         cannot also be the directory of another on a file system that ignores case"
+                    ),
+                )
+            } else {
+                // Quoted with `Debug`, which writes a combining mark as `\u{..}`.
+                (
+                    Code::NormalizationCollision,
+                    format!(
+                        "{yaml:?} maps to {file_shown:?} and {inner_yaml:?} to {inner_shown:?}: a \
+                         file cannot also be the directory of another on a file system that \
+                         normalises names"
+                    ),
+                )
+            };
+            self.add(code, yaml.to_owned(), message, "rename one");
         }
     }
 }

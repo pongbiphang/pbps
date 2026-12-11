@@ -1513,6 +1513,103 @@ fn a_file_and_a_directory_differing_only_in_case_are_refused_when_case_folds() {
     plan_keyed(&project, &two_tables(), &paths, PathKey::default()).unwrap();
 }
 
+// Two destinations that only Unicode normalisation joins (DEC-3448.1): `é.yml`
+// precomposed beside `é.yaml` decomposed coexist even where names are
+// normalised, since the extensions differ, and both mirror to `é.json`. No
+// probe answers normalisation, so the planner refuses them on every disk.
+
+const E_NFC: &str = "\u{e9}";
+const E_NFD: &str = "e\u{301}";
+
+/// Plans `paths` from a written tree, under both keys, and returns each refusal
+/// after checking that the tree on disk did not change.
+fn refused_on_every_disk(tag: &str, paths: &DeclaredPaths) -> Vec<String> {
+    let project = written(tag, &customer(), &customer_declared());
+    let before = tree(&project);
+    let errors = [PathKey::default(), PathKey::folding()].map(|key| {
+        format!(
+            "{:#}",
+            plan_keyed(&project, &two_tables(), paths, key).unwrap_err()
+        )
+    });
+    assert_eq!(tree(&project), before);
+    errors.into()
+}
+
+#[test]
+fn two_declarations_differing_only_in_normalisation_are_refused_on_every_disk() {
+    let paths = declared(&[
+        (
+            "dbo.customer",
+            format!("{E_NFC}.yml").as_str(),
+            &["id", "name"],
+        ),
+        ("dbo.other", format!("{E_NFD}.yaml").as_str(), &[]),
+    ]);
+    for error in refused_on_every_disk("nfd-two-live", &paths) {
+        for needle in [
+            "dbo.customer",
+            "dbo.other",
+            "\".pbps/ids/e\\u{301}.json\"",
+            "differ only in Unicode normalisation",
+            "ids.normalization-collision",
+            "nothing was written",
+        ] {
+            assert!(error.contains(needle), "{needle}: {error}");
+        }
+    }
+}
+
+#[test]
+fn a_file_and_a_directory_differing_only_in_normalisation_are_refused_on_every_disk() {
+    let paths = declared(&[
+        (
+            "dbo.customer",
+            format!("{E_NFC}.yml").as_str(),
+            &["id", "name"],
+        ),
+        ("dbo.other", format!("{E_NFD}.json/b.yml").as_str(), &[]),
+    ]);
+    for error in refused_on_every_disk("nfd-file-dir", &paths) {
+        assert!(
+            error.contains("a file cannot also be a directory")
+                && error.contains("nothing was written"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn neighbouring_spellings_still_plan_both_files() {
+    // A different letter is a different file on every disk.
+    let paths = declared(&[
+        (
+            "dbo.customer",
+            format!("{E_NFC}.yml").as_str(),
+            &["id", "name"],
+        ),
+        ("dbo.other", "e.yml", &[]),
+    ]);
+    for key in [PathKey::default(), PathKey::folding()] {
+        plan_keyed(&project("nfd-neighbour"), &two_tables(), &paths, key).unwrap();
+    }
+    // Case is still this disk's to answer: where it is significant, a case-only
+    // pair plans both files, as before.
+    let paths = declared(&[
+        ("dbo.customer", "Customer.yml", &["id", "name"]),
+        ("dbo.other", "customer.yml", &[]),
+    ]);
+    let write = plan_keyed(
+        &project("nfd-case"),
+        &two_tables(),
+        &paths,
+        PathKey::default(),
+    )
+    .unwrap();
+    let files: Vec<&String> = write.files.keys().collect();
+    assert_eq!(files, ["Customer.json", "customer.json"]);
+}
+
 // A folding key on a filesystem that does not fold: the plan is the one a
 // folding filesystem gets, and the two-step rename is an ordinary rename here,
 // so these run everywhere. What a folding filesystem itself does with them is
