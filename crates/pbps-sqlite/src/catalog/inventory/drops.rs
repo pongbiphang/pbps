@@ -21,78 +21,110 @@ use super::{
     require_stored_sql, sql_may_read,
 };
 use crate::catalog::text;
-use crate::emit::table_rebuild;
+use crate::emit::{need, table_rebuild};
 use crate::{ident, lexis};
 
-enum DropOp<'a> {
+/// What the drop check asks of one change, in two kinds kept apart by what
+/// answers them: an [`Inspect`] needs the catalog (what reads the thing that is
+/// dropped), and everything else the plan answers by itself ([`plan_refusal`]).
+/// A caller that has only the plan therefore never reads the catalog for a
+/// change the plan answers.
+enum Inspect<'a> {
     Table(&'a TableName),
     Column(&'a ColumnRef),
     Index(&'a TableName, &'a ObjectLocalName),
-    /// No statement does it in place; a table rebuild writes it.
-    NeedsRebuild(String),
-    Refuse(String),
 }
 
-fn no_rebuild(what: impl Display) -> DropOp<'static> {
-    DropOp::NeedsRebuild(format!(
-        "SQLite does not support {what} yet (needs table rebuild)"
-    ))
-}
-
-fn drop_op(change: &Change) -> Option<DropOp<'_>> {
+/// The change as a drop the catalog must be asked about, or `None`. Cheap: no
+/// refusal's words are built.
+fn inspected(change: &Change) -> Option<Inspect<'_>> {
     if let Change::Table(TableChange::DropTable {
-        name, detach_from, ..
-    }) = change
-    {
-        return Some(if detach_from.is_some() {
-            DropOp::Refuse("SQLite does not support partitions".into())
-        } else {
-            DropOp::Table(name)
-        });
-    }
-    if let Change::Column(CC::DropColumn { column, .. }) = change {
-        return Some(DropOp::Column(column));
-    }
-    if let Change::Column(CC::AlterColumnType { column, .. }) = change {
-        return Some(no_rebuild(format!(
-            "changing the type of `{}`",
-            column.shown()
-        )));
-    }
-    if let Change::Column(CC::AlterColumnNumbering { column, .. }) = change {
-        return Some(DropOp::Refuse(format!(
-            "SQLite does not support identity or sequence numbering on `{}`",
-            column.shown()
-        )));
-    }
-    if let Change::Constraint(KC::SetPrimaryKey {
-        table,
-        from: Some(_),
+        name,
+        detach_from: None,
         ..
     }) = change
     {
-        return Some(no_rebuild(format!(
-            "dropping or replacing the primary key on `{}`",
-            table.shown()
-        )));
+        return Some(Inspect::Table(name));
     }
-    if let Change::Constraint(KC::DropUnique { table, name }) = change {
-        return Some(no_rebuild(format!(
-            "dropping unique constraint `{}` on `{}`",
-            name.shown(),
-            table.shown()
-        )));
+    if let Change::Column(CC::DropColumn { column, .. }) = change {
+        return Some(Inspect::Column(column));
     }
     if let Change::Index(IndexChange::DropIndex { table, name }) = change {
-        return Some(DropOp::Index(table, name));
+        return Some(Inspect::Index(table, name));
     }
     None
 }
 
-/// Whether `changes` contains any drop, key removal or retype that [`drop_blockers`] handles.
+/// Why the plan alone refuses the change at `index`, or `None`: no statement
+/// does it in place and a table rebuild writes it, or SQLite has no form of it.
+/// Linear in the plan, with no connection: `created` is the plan's created
+/// tables, collected once by the caller.
+fn plan_refusal(
+    changes: &[pbps_model::PlannedChange],
+    created: &need::Created<'_>,
+    index: usize,
+    change: &Change,
+) -> Option<String> {
+    // The cheap questions first. A key of a table the plan creates is written
+    // inside that `CREATE` and asks nothing: one lookup, before any refusal's
+    // words are built and before `head_of` walks back over the keys ahead of it.
+    // A drop the catalog answers is not the plan's to refuse (a rowid-named
+    // column is the emitter's, after the dependency questions).
+    if created.hold_the_key(change) || inspected(change).is_some() {
+        return None;
+    }
+    if let Change::Table(TableChange::DropTable { .. }) = change {
+        return Some("SQLite does not support partitions".into());
+    }
+    // What no statement does is the rebuild's, and one function says which; the
+    // refusal is the emitter's own, so a plan reads the same from either. A
+    // table rebuild writes what no statement can, so its part is not refused
+    // for that (a column or an index it leaves out is asked about as in place:
+    // a `SELECT *` view loses the column and still resolves, DEC-2950.25).
+    if let Some(why) = need::reason(change) {
+        return table_rebuild::head_of(changes, index).is_none().then(|| {
+            format!(
+                "SQLite has no statement for this, and the table rebuild that would write it is \
+                 not built yet (item 8 of #2950): {why}"
+            )
+        });
+    }
+    if let Change::Column(CC::AlterColumnNumbering { column, .. }) = change {
+        return Some(format!(
+            "SQLite does not support identity or sequence numbering on `{}`",
+            column.shown()
+        ));
+    }
+    None
+}
+
+/// What the plan alone refuses, in plan order, or `Ok`: the first of the
+/// changes that no connection is needed to answer. One pass, one lookup and at
+/// most one `head_of` per change. Callers ask it before they build the plan's
+/// names or read the catalog, so a plan with a refusal of this kind reads
+/// nothing.
+pub fn refusals_from_the_plan(changes: &ChangeSet) -> Result<(), DbError> {
+    refuse_from(&changes.changes)
+}
+
+fn refuse_from(changes: &[pbps_model::PlannedChange]) -> Result<(), DbError> {
+    let created = need::Created::of(changes);
+    for (index, p) in changes.iter().enumerate() {
+        if let Some(why) = plan_refusal(changes, &created, index, &p.change) {
+            return Err(DbError::Refused(why));
+        }
+    }
+    Ok(())
+}
+
+/// Whether `changes` holds a drop whose dependents only the catalog can name:
+/// the one question that decides whether the catalog is read at all.
 #[must_use]
 pub fn has_drop_blocker_target(changes: &ChangeSet) -> bool {
-    changes.changes.iter().any(|p| drop_op(&p.change).is_some())
+    changes
+        .changes
+        .iter()
+        .any(|p| inspected(&p.change).is_some())
 }
 
 /// Stored catalog table names whose columns and indexes [`super::read_for_drops`] reads.
@@ -102,16 +134,16 @@ pub(super) fn inspected_tables(sources: &PhysicalSources<'_>) -> Vec<String> {
         .changes()
         .iter()
         .enumerate()
-        .filter_map(|(i, p)| match drop_op(&p.change) {
-            Some(DropOp::Column(c)) => match sources.source(c, At::Before(i)) {
+        .filter_map(|(i, p)| match inspected(&p.change) {
+            Some(Inspect::Column(c)) => match sources.source(c, At::Before(i)) {
                 Source::Stored(s) => Some(s.table),
                 Source::Created { .. } | Source::Retired | Source::Unavailable => None,
             },
-            Some(DropOp::Index(t, _)) => match sources.table_source(t, At::Before(i)) {
+            Some(Inspect::Index(t, _)) => match sources.table_source(t, At::Before(i)) {
                 Source::Stored(s) => Some(s),
                 Source::Created { .. } | Source::Retired | Source::Unavailable => None,
             },
-            Some(DropOp::Table(_) | DropOp::NeedsRebuild(_) | DropOp::Refuse(_)) | None => None,
+            Some(Inspect::Table(_)) | None => None,
         })
         .filter(|t| ident::same(&t.schema, crate::validate::SCHEMA))
         .map(|t| t.name)
@@ -194,27 +226,13 @@ pub fn drop_blockers(
     recorded: &Schema,
 ) -> Result<Vec<DropReport>, DbError> {
     let changes = sources.names().changes();
-    // A table rebuild writes what no statement can, so its part is not refused
-    // for that. A column or an index it leaves out is asked about as in place:
-    // a `SELECT *` view loses the column and still resolves, so the rebuild's
-    // verdict would pass it (DEC-2950.25).
-    let asked = |index, change| {
-        drop_op(change).filter(|op| {
-            !matches!(op, DropOp::NeedsRebuild(_))
-                || table_rebuild::head_of(changes, index).is_none()
-        })
-    };
-    let mut has_inspect = false;
-    for (index, p) in changes.iter().enumerate() {
-        match asked(index, &p.change) {
-            Some(DropOp::Refuse(why) | DropOp::NeedsRebuild(why)) => {
-                return Err(DbError::Refused(why));
-            }
-            Some(DropOp::Table(_) | DropOp::Column(_) | DropOp::Index(_, _)) => has_inspect = true,
-            None => {}
-        }
-    }
-    if !has_inspect {
+    // What the plan alone refuses comes first and is returned whole, as callers
+    // that hold only the plan ask it before reading the catalog
+    // ([`refusals_from_the_plan`]); asked again here so that this function
+    // refuses what it cannot handle whoever calls it. It is a pass over the
+    // changes, not a read.
+    refuse_from(changes)?;
+    if !changes.iter().any(|p| inspected(&p.change).is_some()) {
         return Ok(Vec::new());
     }
     let Some(all_fks) = &inventory.foreign_keys else {
@@ -251,7 +269,7 @@ pub fn drop_blockers(
     };
     let mut reports = Vec::new();
     for (index, p) in changes.iter().enumerate() {
-        if let Some(op) = asked(index, &p.change) {
+        if let Some(op) = inspected(&p.change) {
             let (target, blocking) = state.check(index, op)?;
             reports.push(DropReport {
                 change_index: index,
@@ -305,10 +323,9 @@ impl<'a> State<'a> {
         }
     }
 
-    fn check(&self, index: usize, op: DropOp<'_>) -> Result<(String, BTreeSet<String>), DbError> {
+    fn check(&self, index: usize, op: Inspect<'_>) -> Result<(String, BTreeSet<String>), DbError> {
         match op {
-            DropOp::Refuse(why) | DropOp::NeedsRebuild(why) => Err(DbError::Refused(why)),
-            DropOp::Table(name) => {
+            Inspect::Table(name) => {
                 let label = format!("table {}", name.shown());
                 let blocking = match stored(
                     self.sources.table_source(name, At::Before(index)),
@@ -320,7 +337,7 @@ impl<'a> State<'a> {
                 };
                 Ok((label, blocking))
             }
-            DropOp::Index(table, idx) => {
+            Inspect::Index(table, idx) => {
                 let label = format!("index `{}` on {}", idx.shown(), table.shown());
                 let blocking = match stored(
                     self.sources.table_source(table, At::Before(index)),
@@ -332,7 +349,7 @@ impl<'a> State<'a> {
                 };
                 Ok((label, blocking))
             }
-            DropOp::Column(col_ref) => {
+            Inspect::Column(col_ref) => {
                 let label = format!("column {}", col_ref.shown());
                 let Some(st) = stored(
                     self.sources.source(col_ref, At::Before(index)),

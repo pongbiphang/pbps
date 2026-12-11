@@ -473,6 +473,9 @@ pub struct RebuildCheck {
     /// The database holds statistics for the table, which the statements then
     /// gather again.
     pub statistics: bool,
+    /// The most rows the table may hold when the copy starts: the plan's cap
+    /// (DEC-2950.30).
+    pub max_rows: u64,
     /// The columns of the primary key are not what they were.
     pub key_changes: bool,
     /// On the first rebuild of a plan only: what all of them do to the order of
@@ -3746,6 +3749,45 @@ pub trait Dialect {
     /// the engine's promise that every one of those paths has a recipe for it.
     fn rebuilds_tables(&self) -> bool {
         false
+    }
+
+    /// Whether the engine has no statement for `change`, so that the table it
+    /// changes has to be written again: built beside the old one, filled, and
+    /// put in its place (SQLite, DEC-2950.29). The differ plans such a table as
+    /// one rebuild and folds the change into it.
+    ///
+    /// The default answers `false`: every other engine changes a column's type,
+    /// a key or a default in place. The question is about the change alone. A
+    /// caller that sees the whole plan decides what the plan adds to it, as a
+    /// foreign key on a table the same plan creates, which needs no rebuild.
+    fn needs_table_rebuild(&self, _change: &Change) -> bool {
+        false
+    }
+
+    /// The position of the rebuild the change at `position` is a part of, when
+    /// the engine rebuilds tables and that change is one it performs, which
+    /// writes no statement of its own. `None`, the default, for every other
+    /// engine and every other change. A plan listing asks it to say so.
+    fn rebuild_head_of(
+        &self,
+        _changes: &[pbps_model::PlannedChange],
+        _position: usize,
+    ) -> Option<usize> {
+        None
+    }
+
+    /// Why a table that needs a rebuild cannot have one yet, judged from the two
+    /// schemas alone: `from` in `base` is `to` in `declared`. `None`, the
+    /// default, where nothing stops it. The differ refuses the plan with the
+    /// answer instead of planning what the engine could not carry out.
+    fn table_rebuild_refusal(
+        &self,
+        _base: &pbps_model::Schema,
+        _from: &TableName,
+        _declared: &pbps_model::Schema,
+        _to: &TableName,
+    ) -> Option<String> {
+        None
     }
 
     /// Whether this engine has installable extension packages that a

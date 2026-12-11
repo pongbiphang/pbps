@@ -282,6 +282,7 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
         after,
         layout: stored,
         statistics,
+        max_rows,
     }) = &changes[head].change
     else {
         return Err(invalid("this change is not a table rebuild".to_owned()));
@@ -388,6 +389,7 @@ pub(crate) fn emit(changes: &[PlannedChange], head: usize) -> Sql {
         columns: before.columns.keys().cloned().collect(),
         layout: (**stored).clone(),
         statistics: *statistics,
+        max_rows: *max_rows,
         key_changes: key_columns(before) != key_columns(after),
         sequence: sequence(changes, head),
         new_key,

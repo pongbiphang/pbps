@@ -348,6 +348,7 @@ mod table_rebuild_tests {
                 after: Box::new(table),
                 layout: Box::default(),
                 statistics: false,
+                max_rows: pbps_model::DEFAULT_REBUILD_MAX_ROWS,
             },
         ));
         let changes = pbps_model::ChangeSet {

@@ -183,6 +183,7 @@ mod tests {
             columns: Vec::new(),
             layout: Default::default(),
             statistics: false,
+            max_rows: pbps_model::DEFAULT_REBUILD_MAX_ROWS,
             key_changes: false,
             sequence: None,
             new_key: None,

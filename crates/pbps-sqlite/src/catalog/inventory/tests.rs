@@ -1982,7 +1982,10 @@ fn drop_blockers_refuses_rebuild_changes_absent_targets_and_unreadable_or_missin
         let cs = ChangeSet {
             changes: vec![PlannedChange::new(ch)],
         };
-        assert!(has_drop_blocker_target(&cs));
+        // Each is the plan's to refuse, with no catalog read, and none is a
+        // drop the catalog is asked about.
+        refusals_from_the_plan(&cs).unwrap_err();
+        assert!(!has_drop_blocker_target(&cs));
         let names = PlanNames::of(&cs.changes, &desired_ids).expect("names");
         let sources =
             pbps_model::physical_sources::PhysicalSources::of(names, &stored, &stored_ids)
@@ -2052,6 +2055,7 @@ fn rebuild_of(table: &str) -> Change {
         after: Box::default(),
         layout: Box::default(),
         statistics: false,
+        max_rows: pbps_model::DEFAULT_REBUILD_MAX_ROWS,
     })
 }
 
@@ -2142,10 +2146,13 @@ fn a_part_that_needs_a_rebuild_is_not_refused_and_the_same_change_alone_is() {
         nonclustered: false,
     });
     let parts = vec![rebuild_of("t"), retype.clone(), unique.clone(), key.clone()];
-    // The plan still reaches the check.
-    assert!(has_drop_blocker_target(&ChangeSet {
+    // The plan refuses none of it and holds nothing for the catalog: its parts
+    // are the rebuild's, and no drop is asked about.
+    let whole = ChangeSet {
         changes: parts.iter().cloned().map(PlannedChange::new).collect(),
-    }));
+    };
+    refusals_from_the_plan(&whole).expect("a part is not refused");
+    assert!(!has_drop_blocker_target(&whole));
     let reports = drop_eval(c, &stored, &stored_ids, parts).expect("not refused");
     assert!(reports.is_empty(), "{reports:#?}");
     for change in [retype.clone(), unique, key] {
@@ -3359,4 +3366,217 @@ fn a_trigger_made_on_a_view_that_replaced_a_table_claims_its_name() {
         .map(|slot| (matches!(slot.namespace, Namespace::Triggers(_)), slot.name))
         .collect();
     assert_eq!(claimed, [(true, "g".to_owned())]);
+}
+
+/// The differ plans a new table's foreign keys apart from its `CREATE`, which
+/// writes them inside it: such a key needs no rebuild, so it blocks nothing,
+/// and the same key on a table that stands is still refused by name (the
+/// round 1 review of #3475).
+#[test]
+fn a_foreign_key_of_a_table_the_plan_creates_is_no_rebuild_and_one_of_a_standing_table_is() {
+    use pbps_model::{ConstraintChange, ForeignKey, ReferentialAction};
+
+    let mut db = Fresh::file();
+    db.connection()
+        .execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER)")
+        .expect("setup");
+    let (stored, stored_ids) = seed_stored(&[("t", &["id", "a"])]);
+    // The ids the plan ends with also hold the table it creates.
+    let desired_ids = {
+        let mut ids = stored_ids.clone();
+        ids.tables.insert(
+            uid(UidKind::Table, "main.child"),
+            TableName::new("main", "child"),
+        );
+        ids
+    };
+    let mut eval = |changes: Vec<Change>| {
+        let cs = ChangeSet {
+            changes: changes.into_iter().map(PlannedChange::new).collect(),
+        };
+        let names = PlanNames::of(&cs.changes, &desired_ids).expect("names");
+        let sources =
+            pbps_model::physical_sources::PhysicalSources::of(names, &stored, &stored_ids)
+                .expect("sources");
+        let inv = read_for_drops(db.connection(), &sources)?;
+        drop_blockers(&inv, &sources, &stored)
+            .map(|reports| (has_drop_blocker_target(&cs), reports))
+    };
+    let key = |table: &str| {
+        Change::Constraint(ConstraintChange::AddForeignKey {
+            table: TableName::new("main", table),
+            name: "fk".into(),
+            constraint: Box::new(ForeignKey {
+                columns: vec!["a".into()],
+                references_table: TableName::new("main", "t"),
+                references_columns: vec!["id".into()],
+                on_delete: ReferentialAction::NoAction,
+                on_update: ReferentialAction::NoAction,
+            }),
+        })
+    };
+    let create = Change::Table(TableChange::CreateTable {
+        uid: uid(UidKind::Table, "main.child"),
+        name: TableName::new("main", "child"),
+        table: Box::new(plain_table(&["a"])),
+        beside_default: None,
+        moves_at_most: None,
+    });
+    let with_create = vec![create.clone(), key("child")];
+    let (targeted, reports) = eval(with_create).expect("no blocker");
+    assert!(!targeted);
+    assert!(reports.is_empty());
+    // The key alone, on a table that stands, and the key of a table the plan
+    // creates only after it is a different table's: both still refused.
+    for plan in [vec![key("t")], vec![create, key("t")]] {
+        let err = eval(plan).unwrap_err();
+        let said = err.to_string();
+        assert!(said.contains("adding the foreign key `fk`"), "{said}");
+        assert!(said.contains("main.t"), "{said}");
+    }
+}
+
+/// A drop of a column named like the rowid is a rebuild's (the emitter says so,
+/// naming it), but the drop-blocker check does not refuse it: it asks its
+/// dependency questions about the column as for any drop, so a view over the
+/// column still blocks it, and the plan is told about the rebuild when its
+/// statements are written.
+#[test]
+fn a_drop_of_a_rowid_named_column_still_gets_its_dependency_questions() {
+    let mut db = Fresh::file();
+    db.connection()
+        .execute_batch(
+            "CREATE TABLE t (rowid TEXT, a INTEGER); CREATE TABLE u (rowid TEXT, a INTEGER); \
+             CREATE VIEW v AS SELECT rowid FROM u",
+        )
+        .expect("setup");
+    let (stored, stored_ids) = seed_stored(&[("t", &["rowid", "a"]), ("u", &["rowid", "a"])]);
+    let reports = drop_eval(
+        db.connection(),
+        &stored,
+        &stored_ids,
+        vec![drop_col("t", "rowid")],
+    )
+    .expect("nothing refuses it here");
+    assert_eq!(reports.len(), 1, "the column was asked about");
+    assert!(reports[0].blocking.is_empty(), "{reports:?}");
+    let reports = drop_eval(
+        db.connection(),
+        &stored,
+        &stored_ids,
+        vec![drop_col("u", "rowid")],
+    )
+    .expect("asked");
+    assert_eq!(
+        reports[0].blocking,
+        ["view `main.v` may read column `main.u.rowid`"],
+        "the view over it blocks"
+    );
+}
+
+/// What the plan alone refuses is answered by a function that takes no
+/// connection and no names, so a plan with only such a change reads nothing:
+/// the test calls only it. A drop the catalog must be asked about is not its
+/// to refuse, and a plan with neither asks nothing of the catalog at all
+/// (round 5 of the review of #3475).
+#[test]
+fn what_the_plan_alone_refuses_is_known_without_the_catalog() {
+    use pbps_model::{ConstraintChange, ForeignKey, ReferentialAction};
+
+    let key = |table: &str| {
+        Change::Constraint(ConstraintChange::AddForeignKey {
+            table: TableName::new("main", table),
+            name: "fk".into(),
+            constraint: Box::new(ForeignKey {
+                columns: vec!["a".into()],
+                references_table: TableName::new("main", "t"),
+                references_columns: vec!["id".into()],
+                on_delete: ReferentialAction::NoAction,
+                on_update: ReferentialAction::NoAction,
+            }),
+        })
+    };
+    let create = Change::Table(TableChange::CreateTable {
+        uid: uid(UidKind::Table, "main.child"),
+        name: TableName::new("main", "child"),
+        table: Box::new(plain_table(&["a"])),
+        beside_default: None,
+        moves_at_most: None,
+    });
+    let plan = |changes: Vec<Change>| ChangeSet {
+        changes: changes.into_iter().map(PlannedChange::new).collect(),
+    };
+
+    // A key added to a table that stands: refused by the plan, no catalog kind.
+    let alone = plan(vec![key("t")]);
+    let said = refusals_from_the_plan(&alone).unwrap_err().to_string();
+    assert!(said.contains("adding the foreign key `fk`"), "{said}");
+    assert!(!has_drop_blocker_target(&alone), "nothing for the catalog");
+
+    // The same key of a table the plan creates, and a plan with nothing to
+    // drop: no refusal and nothing for the catalog.
+    for neither in [plan(vec![create.clone(), key("child")]), plan(vec![])] {
+        refusals_from_the_plan(&neither).expect("nothing to refuse");
+        assert!(!has_drop_blocker_target(&neither));
+    }
+
+    // A drop the catalog is asked about: the plan refuses nothing, the catalog
+    // is read.
+    let drop = plan(vec![drop_col("t", "a")]);
+    refusals_from_the_plan(&drop).expect("the catalog's to answer");
+    assert!(has_drop_blocker_target(&drop));
+    // A rowid-named drop too: its dependency questions come first, and the
+    // emitter refuses it afterwards.
+    let rowid = plan(vec![drop_col("t", "rowid")]);
+    refusals_from_the_plan(&rowid).expect("the catalog's to answer");
+    assert!(has_drop_blocker_target(&rowid));
+
+    // Both kinds: the plan's refusal is given whole, as before, and the drop's
+    // blockers are not reported beside it; the catalog is still wanted by the
+    // drop, so a caller that asks both gets the plan's first.
+    let mixed = plan(vec![drop_col("t", "a"), key("t")]);
+    assert!(has_drop_blocker_target(&mixed));
+    let said = refusals_from_the_plan(&mixed).unwrap_err().to_string();
+    assert!(said.contains("adding the foreign key `fk`"), "{said}");
+}
+
+/// `drop_blockers` still refuses what the plan alone refuses, whoever calls it,
+/// and in a mixed plan it is that refusal and not the drop's reports.
+#[test]
+fn a_plan_with_a_drop_and_a_plan_refusal_gives_the_refusal_and_not_the_reports() {
+    use pbps_model::{ConstraintChange, ForeignKey, ReferentialAction};
+
+    let mut db = Fresh::file();
+    db.connection()
+        .execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER)")
+        .expect("setup");
+    let (stored, stored_ids) = seed_stored(&[("t", &["id", "a"])]);
+    let key = Change::Constraint(ConstraintChange::AddForeignKey {
+        table: TableName::new("main", "t"),
+        name: "fk".into(),
+        constraint: Box::new(ForeignKey {
+            columns: vec!["a".into()],
+            references_table: TableName::new("main", "t"),
+            references_columns: vec!["id".into()],
+            on_delete: ReferentialAction::NoAction,
+            on_update: ReferentialAction::NoAction,
+        }),
+    });
+    // Alone, the drop is reported (no blocker); with the key, the key's refusal.
+    let reports = drop_eval(
+        db.connection(),
+        &stored,
+        &stored_ids,
+        vec![drop_col("t", "a")],
+    )
+    .expect("asked");
+    assert_eq!(reports.len(), 1);
+    let err = drop_eval(
+        db.connection(),
+        &stored,
+        &stored_ids,
+        vec![drop_col("t", "a"), key],
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("adding the foreign key"), "{err}");
 }

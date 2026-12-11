@@ -3347,3 +3347,83 @@ Nothing plans a rebuild yet. The differ that does must:
 - not rely on a name the reader made for an unnamed constraint across a rename:
   it is a digest of column and parent names, so the same constraint has another
   one afterwards.
+
+<a id="dec-2950-29"></a>
+
+**DEC-2950.29. Which changes need the table rebuilt is one function, and what a rebuild performs is another (#2950).**
+`emit::need::reason` answers, for one change, whether SQLite has no statement for
+it and gives the words of the refusal. The emitter, the drop-blocker check and
+`Dialect::needs_table_rebuild`, which the differ is to ask, all go through it, so a
+form the engine gains or refuses is decided in one place. `table_rebuild::performed`
+stays the list of what a rebuild may do, which is larger: a nullability change is
+in it and has a statement of its own. A test pins that every change `reason` names
+is one a rebuild performs, and that no change with a statement is named.
+
+Named, each measured on the bundled library: a column's type and default (no
+`ALTER COLUMN`); the drop of a column that holds a rowid's name (the library takes the `CREATE`
+and refuses the drop: `cannot drop rowid alias`); `ADD COLUMN` with a name SQLite
+keeps for the rowid, a default
+that is not a constant, or `NOT NULL` with no non-NULL default, which SQLite
+takes only on an empty table and a plan cannot know (the maintainer's answer: the
+plan is a rebuild, and its copy refuses a table that has rows); a primary key, a
+unique constraint, and a foreign key on a table the plan does not create; and the
+drop of a constraint by a name the reader made. A foreign key on a table the same
+plan creates is written inside its `CREATE`: a caller that sees the whole plan
+leaves it out, and `emit::need::written_inside_create` is the one rule the
+emitter and the drop-blocker check both ask (the differ plans only a new table's
+foreign keys apart from its `CREATE`, so no other change is in this case).
+
+Not named, and still their own refusals: a rename to or from a rowid name (no
+rebuild does it either), and a form the project's version floor lacks.
+
+The drop check keeps two kinds of answer apart: a drop the catalog must be asked
+about (a table, a column, an index), and what the plan alone refuses, which
+`inventory::refusals_from_the_plan` gives with no connection, so a plan with no
+drop reads no catalog and a plan with both is refused by the plan first.
+
+Every reason names the table, column or constraint it is about, shown and
+escaped as its neighbours are, so that a refusal read from the emitter or from
+the drop check says which change to address.
+
+Texts moved with it: the `NOT NULL` refusal now carries the rebuild's prefix, the
+drop-blocker refusal is `SQLite has no statement for this ...` with the same
+words after it, and the predicate is asked before a column's own validation, which
+the declaration check has already run.
+
+<a id="dec-2950-30"></a>
+
+**DEC-2950.30. A rebuild carries the most rows it may copy, and the plan and the run ask one function (#2950).**
+`RebuildTable::max_rows` has no serde default, as its layout and statistics have
+none, so the cap is under the plan's checksum and no saved-plan field is added.
+The default is 1,000,000 (`DEFAULT_REBUILD_MAX_ROWS`), applied to every plan made
+against a database; nothing in this change lets a project change it.
+
+`rebuild::over_row_cap` decides by reading at most `max_rows + 1` rows, so a table
+far over the cap costs no more to refuse than one just over it, and reads the
+exact count only to say it. The precheck asks it where the plan runs, and
+planning is to ask it when the plan is made, through `rebuild::refusal_to_plan`; a
+table at the cap passes. A cap SQLite cannot count to cannot be exceeded.
+
+<a id="dec-2950-31"></a>
+
+**DEC-2950.31. What a plan is to read of the tables it rebuilds, and what it is to refuse before it is made (#2950).**
+Nothing plans a rebuild yet; these are the pieces the change that does asks for,
+each tested where it stands.
+
+`Hints::rebuilds` holds, per table identity, a `RebuildFacts`: the order the
+database holds the table's parts in, whether it has statistics under the name the
+rebuild runs as, and the table's age, its place among the tables of
+`sqlite_schema`, which DEC-3291.5 orders rebuilds by. A table with no entry was
+not read, which is not an entry with an order of none. `rebuild::baselines`
+reads the three for several tables from one reading of the catalog, in the order
+asked, and a table the reader cannot read fails the whole ask.
+
+`rebuild::refusal_to_plan` gives, by the precheck's words and from the same
+helpers, what stops a table being rebuilt: a table that is not there, what the
+table's own text holds that no rebuild writes back, an index no declaration
+holds, a trigger on the table, and more rows than the cap (DEC-2950.30). A table
+with a foreign key to or from it is refused by name for now
+(`Dialect::table_rebuild_refusal`, from the two schemas alone), because the order
+of keys across tables is the next part of the same item. A plan listing asks the
+dialect (`Dialect::rebuild_head_of`) which changes a rebuild performs, to say
+that they write nothing of their own.

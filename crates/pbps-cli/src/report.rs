@@ -1406,12 +1406,28 @@ pub fn connected_checks(rows: &[crate::engine::ConnectedCheck]) -> String {
 }
 
 pub fn plan(cs: &ChangeSet, names: &PlanNames<'_>) -> String {
+    listed(cs, names, &|_| false)
+}
+
+/// [`plan`] for a plan made for `dialect`, which says which changes a table
+/// rebuild performs.
+pub fn plan_for(
+    cs: &ChangeSet,
+    names: &PlanNames<'_>,
+    dialect: &(impl pbps_dialect::Dialect + ?Sized),
+) -> String {
+    listed(cs, names, &|at| {
+        dialect.rebuild_head_of(&cs.changes, at).is_some()
+    })
+}
+
+fn listed(cs: &ChangeSet, names: &PlanNames<'_>, part: &dyn Fn(usize) -> bool) -> String {
     if cs.is_empty() {
         return "No changes.\n".to_owned();
     }
 
     let mut out = summary(cs, names);
-    out.push_str(&changes(cs));
+    out.push_str(&changes_with_remedy(cs, None, part));
     // The advice names the *gated* classes only. A labelled-but-ungated one
     // (`grant-widen`, ADR-0005) is on every line it applies to above, and in
     // the summary; putting it in the `--allow` would advise a flag the gate
@@ -1454,7 +1470,7 @@ pub fn plan(cs: &ChangeSet, names: &PlanNames<'_>) -> String {
 /// hand-made plan could otherwise put a line of its own in it. The line breaks
 /// here are the literals; none comes from a value.
 pub fn changes(cs: &ChangeSet) -> String {
-    changes_with_remedy(cs, None)
+    changes_with_remedy(cs, None, &|_| false)
 }
 
 pub fn required_rows(guard: &pbps_model::DropGuard) -> Vec<String> {
@@ -1463,10 +1479,19 @@ pub fn required_rows(guard: &pbps_model::DropGuard) -> Vec<String> {
         guard.table.shown(), Escaped(&r.predicate))).collect()
 }
 
-fn changes_with_remedy(cs: &ChangeSet, remedy: Option<&str>) -> String {
+fn changes_with_remedy(
+    cs: &ChangeSet,
+    remedy: Option<&str>,
+    part: &dyn Fn(usize) -> bool,
+) -> String {
     let mut out = String::new();
     let mut current = None;
-    for p in &cs.changes {
+    // Only a plan that rebuilds a table has parts to find.
+    let rebuilds = cs
+        .changes
+        .iter()
+        .any(|p| matches!(p.change, Change::Table(TableChange::RebuildTable { .. })));
+    for (at, p) in cs.changes.iter().enumerate() {
         let table = p.change.subject();
         if current.as_deref() != Some(table.as_str()) {
             out.push_str(&format!("\n  {}\n", Escaped(&table)));
@@ -1490,7 +1515,18 @@ fn changes_with_remedy(cs: &ChangeSet, remedy: Option<&str>) -> String {
         // Why the loose rule drops an own index, on its step's line
         // (DEC-1671.3).
         let loose: String = p.remarks.iter().filter_map(loose_clause).collect();
-        out.push_str(&format!("    {}{loose}{}\n", describe_planned(p), risks));
+        // A change a table rebuild performs writes nothing of its own, which a
+        // reader of the list could not tell from a statement.
+        let performed = if rebuilds && part(at) {
+            "  (done by the rebuild above)"
+        } else {
+            ""
+        };
+        out.push_str(&format!(
+            "    {}{performed}{loose}{}\n",
+            describe_planned(p),
+            risks
+        ));
         for line in p
             .remarks
             .iter()
@@ -1749,7 +1785,7 @@ pub fn drift(r: &DriftReport) -> String {
         // The plan's own vocabulary, indented, minus its `--allow` advice: a
         // reader who has read one plan can read this without learning a second
         // vocabulary, but nothing here is waiting to be approved.
-        for line in changes_with_remedy(&r.changes, Some(DRIFT_REMEDY)).lines() {
+        for line in changes_with_remedy(&r.changes, Some(DRIFT_REMEDY), &|_| false).lines() {
             if line.trim().is_empty() {
                 out.push('\n');
             } else {
@@ -2285,9 +2321,12 @@ fn describe_step(c: &Change, revalidate: pbps_model::Revalidate) -> String {
             to = to.shown()
         ),
         Change::Table(TableChange::RebuildTable {
-            name, statistics, ..
+            name,
+            statistics,
+            max_rows,
+            ..
         }) => format!(
-            "~ rebuild table {name} (every row is copied{again})",
+            "~ rebuild table {name} (every row is copied, at most {max_rows} rows are allowed{again})",
             name = name.shown(),
             again = if *statistics {
                 ", and ANALYZE reads the table again for its statistics"
@@ -2886,6 +2925,79 @@ fn sequence_options(options: &pbps_model::SequenceOptions) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// A table rebuild is listed with its cap, and what it performs is said to be
+    /// its own, so that a reader does not take those lines for statements.
+    /// Negative: a change of the same table that does not follow it, and the head
+    /// itself, carry no such note.
+    #[test]
+    fn a_rebuild_says_its_cap_and_marks_the_parts_it_performs() {
+        use pbps_model::{Change, ColumnChange, PlannedChange, StoredLayout, TableChange};
+        let table = TableName::new("main", "t");
+        let retype = |uid: &str| {
+            PlannedChange::new(Change::Column(ColumnChange::AlterColumnType {
+                uid: uid.parse().unwrap(),
+                column: table.column("a"),
+                from: "integer".parse().unwrap(),
+                to: "text".parse().unwrap(),
+                from_nullable: true,
+                to_nullable: true,
+                from_collation: None,
+                to_collation: None,
+                through_external_partitions: false,
+                using: None,
+            }))
+        };
+        let head = PlannedChange::new(Change::Table(TableChange::RebuildTable {
+            uid: "t_aaaaaa".parse().unwrap(),
+            name: table.clone(),
+            before: Box::default(),
+            after: Box::default(),
+            layout: Box::new(StoredLayout::default()),
+            statistics: false,
+            max_rows: 250_000,
+        }));
+        let other = PlannedChange::new(Change::Column(ColumnChange::DropColumn {
+            uid: "c_bbbbbb".parse().unwrap(),
+            column: TableName::new("main", "u").column("z"),
+        }));
+        // The engine's answer is `Dialect::rebuild_head_of`, tested where the
+        // engine is; here the list says what it is told: a column change after
+        // a table change is its part.
+        let marked = |cs: &ChangeSet| {
+            super::changes_with_remedy(cs, None, &|at| {
+                at > 0
+                    && matches!(cs.changes[0].change, Change::Table(_))
+                    && matches!(cs.changes[at].change, Change::Column(_))
+                    && cs.changes[at].change.table() == cs.changes[0].change.table()
+            })
+        };
+        let text = marked(&ChangeSet {
+            changes: vec![head.clone(), retype("c_cccccc"), other],
+        });
+        let lines: Vec<&str> = text.lines().filter(|l| l.contains("    ")).collect();
+        assert!(
+            lines[0].contains("at most 250000 rows are allowed"),
+            "{text}"
+        );
+        assert!(!lines[0].contains("done by the rebuild"), "{text}");
+        assert!(lines[1].contains("(done by the rebuild above)"), "{text}");
+        assert!(
+            lines[2].contains("drop column z") && !lines[2].contains("done by"),
+            "{text}"
+        );
+        // Alone, the same change is an ordinary line.
+        let alone = marked(&ChangeSet {
+            changes: vec![retype("c_cccccc"), head.clone()],
+        });
+        assert!(!alone.contains("done by the rebuild"), "{alone}");
+        // Asked of no engine, the same plan lists no part: which changes a
+        // rebuild performs is the dialect's to say.
+        let unasked = super::changes(&ChangeSet {
+            changes: vec![head, retype("c_cccccc")],
+        });
+        assert!(!unasked.contains("done by the rebuild"), "{unasked}");
+    }
+
     /// The put-back line says what the step does, from its strategy, and
     /// offers the skip only on routines still without it (#3383 review).
     #[test]

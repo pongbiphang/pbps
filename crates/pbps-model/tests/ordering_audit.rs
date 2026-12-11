@@ -699,6 +699,7 @@ mod effects_of_each_kind {
                     after: Box::new(w.after.tables[&tn("t")].clone()),
                     layout: Box::default(),
                     statistics: false,
+                    max_rows: pbps_model::DEFAULT_REBUILD_MAX_ROWS,
                 }),
             ),
             (

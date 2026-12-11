@@ -785,6 +785,7 @@ mod table_rebuild_tests {
                 columns: vec!["a".into()],
                 layout: Default::default(),
                 statistics: false,
+                max_rows: pbps_model::DEFAULT_REBUILD_MAX_ROWS,
                 key_changes: false,
                 sequence: None,
                 new_key: None,

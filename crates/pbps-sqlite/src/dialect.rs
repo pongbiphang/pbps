@@ -186,6 +186,28 @@ impl Dialect for Sqlite {
         types::change_risk(from, to)
     }
 
+    fn needs_table_rebuild(&self, change: &pbps_model::Change) -> bool {
+        crate::emit::need::reason(change).is_some()
+    }
+
+    fn rebuild_head_of(
+        &self,
+        changes: &[pbps_model::PlannedChange],
+        position: usize,
+    ) -> Option<usize> {
+        crate::emit::table_rebuild::head_of(changes, position)
+    }
+
+    fn table_rebuild_refusal(
+        &self,
+        base: &pbps_model::Schema,
+        from: &TableName,
+        declared: &pbps_model::Schema,
+        to: &TableName,
+    ) -> Option<String> {
+        crate::rebuild::foreign_key_refusal(base, from, declared, to)
+    }
+
     fn validate_table(&self, name: &TableName, table: &Table) -> Vec<DialectError> {
         validate::table(name, table)
     }

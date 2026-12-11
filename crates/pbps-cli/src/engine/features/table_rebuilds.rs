@@ -525,6 +525,7 @@ mod tests {
             after: Box::default(),
             layout: Box::default(),
             statistics: false,
+            max_rows: pbps_model::DEFAULT_REBUILD_MAX_ROWS,
         })]);
         let dialect = pbps_sqlite::dialect::Sqlite::default();
         require_transactional(&dialect, &rebuilt, false).expect("transactional");

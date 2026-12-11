@@ -31,7 +31,7 @@ use crate::{ident, lexis, names};
 
 mod drops;
 mod renames;
-pub use drops::{drop_blockers, has_drop_blocker_target};
+pub use drops::{drop_blockers, has_drop_blocker_target, refusals_from_the_plan};
 pub use renames::rename_report;
 
 /// The kind of a row in `main.sqlite_schema`.
