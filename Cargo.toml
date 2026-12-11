@@ -65,15 +65,10 @@ tokio      = { version = "1", features = ["net", "rt", "time", "process"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 
-# Resolver lifecycle speaks the Docker API over one authenticated Unix
-# connection. A protocol library owns HTTP framing; no transparent reconnects.
-hyper = { version = "1", features = ["client", "http1"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
-http-body-util = "0.1"
-bytes = "1"
-# Safe Linux socket diagnostics authenticate the accepted Docker Unix peer,
-# including a listener passed to dockerd by systemd socket activation.
-rustix = { version = "1", features = ["net", "fs"] }
+# `fs` for every Unix user: pbps-db opens key files and checks SQLite file
+# access through `rustix::fs` and asks for no feature of its own, and
+# pbps-cli's publication code relies on it too.
+rustix = { version = "1", features = ["fs"] }
 
 # PostgreSQL (ADR-0007 decision 5 / ADR-0014). Pure Rust like the SQL
 # Server driver, so §11.3's single static binary still needs nothing installed
