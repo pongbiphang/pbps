@@ -1,13 +1,14 @@
 use super::*;
 use pbps_db::doctor::Answer;
 use pbps_model::{ColumnChange, PlannedChange, RowChange, SavedPlan, TableChange, Uid, UidKind};
+use std::collections::BTreeSet;
 
 fn t(name: &str) -> ObjectName {
     name.parse().unwrap()
 }
 
-fn pg(change: &Change) -> Option<Demands> {
-    crate::engine::of(pbps_db::Driver::Postgres).demands(change)
+fn pg(change: &Change, statements: &[Statement]) -> Option<Demands> {
+    crate::engine::of(pbps_db::Driver::Postgres).demands(change, statements)
 }
 
 fn create(name: &str) -> Change {
@@ -154,10 +155,10 @@ fn an_engine_without_demands_leaves_the_plan_unanswered() {
     let changes = [create("app.n")];
     let statements = [Statement::new("CREATE TABLE app.n ();")];
     let steps = [(0, &statements[..])];
-    assert!(walk(&changes, &steps, std::iter::empty(), |_| None).is_none());
+    assert!(walk(&changes, &steps, std::iter::empty(), |_, _| None).is_none());
     // A plan of no change needs no demand stated, and asks only the read-back:
     // the table's rows, and its schema's `USAGE` to name it.
-    let read_back = walk(&[], &[], [t("app.d")].iter(), |_| None).unwrap();
+    let read_back = walk(&[], &[], [t("app.d")].iter(), |_, _| None).unwrap();
     assert_eq!(read_back.spent_by, vec![vec![None], vec![None]]);
     let asked: Vec<&Demand> = read_back.asked.iter().map(|a| &a.demand).collect();
     assert_eq!(
@@ -518,4 +519,53 @@ fn the_last_line_claims_every_right_only_when_every_check_was_made() {
     // Negative: a gap ends the report with no claim at all.
     let gap = Finding::error("permission.missing", "dev: the login lacks SELECT");
     assert_eq!(line(&[gap, unchecked]), None);
+}
+
+/// A right spent after a `GRANT` or `REVOKE` earlier in the plan on its
+/// securable carries that grantee, so the engine can say it is not known
+/// now; one spent before it, or on another table, does not.
+#[test]
+fn a_right_spent_after_an_earlier_grant_or_revoke_carries_its_grantee() {
+    use pbps_model::{GrantChange, GrantTarget, Permission};
+    let revoke = Change::Permission(GrantChange::Revoke {
+        role: "reader".to_owned().into(),
+        target: GrantTarget::Object(t("app.t")),
+        permissions: [Permission::Select].into(),
+    });
+    let walk = walked(&[
+        set_default("app.t"),
+        revoke,
+        set_default("app.t"),
+        set_default("app.u"),
+    ]);
+    let regranted = |on: &str| -> Vec<BTreeSet<pbps_model::RoleName>> {
+        (walk.asked.iter())
+            .filter(|a| {
+                a.demand.right == Right::Ownership && a.demand.on == Securable::Relation(t(on))
+            })
+            .map(|a| a.regranted.clone())
+            .collect()
+    };
+    let reader: BTreeSet<pbps_model::RoleName> = ["reader".to_owned().into()].into();
+    assert_eq!(regranted("app.t"), vec![BTreeSet::new(), reader]);
+    // Negative: another table is not changed by it.
+    assert_eq!(regranted("app.u"), vec![BTreeSet::new()]);
+    // An unverified answer is a note, counted as a check not made.
+    let plan = Plan {
+        heads: vec!["ALTER".into(); 4],
+        walk,
+    };
+    let answers = [Answer {
+        asked: 0,
+        right: "OWNERSHIP".into(),
+        on: "TABLE \"app\".\"t\"".into(),
+        holding: Holding::Unverified,
+    }];
+    let findings = findings_of(&plan, &answers, "dev", "role");
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert_eq!(findings[0].id, "permission.unverified");
+    assert_eq!(
+        closing(&findings, "dev", "role").as_deref(),
+        Some("dev: no blocking gap was found, but 1 check could not be made (see above)")
+    );
 }

@@ -309,6 +309,69 @@ fn fires_triggers(operation: &RowOperation) -> bool {
 struct Reached {
     triggers: Vec<Trigger>,
     sites: Vec<Site>,
+    /// Every relation the closure reached, the named one included.
+    reached: BTreeSet<i64>,
+}
+
+/// What a walk does at each relation it reaches.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Visit {
+    /// Apply's guard: lock it, read its triggers and expressions.
+    Guard,
+    /// `doctor --plan`: only follow the closure, so that the relations the
+    /// guard would lock are named and nothing is locked or judged.
+    List,
+}
+
+/// The write a statement makes that the guard holds still: `check` locks its
+/// table in [`LOCK`] and every relation its closure reaches (`walk`), and
+/// `doctor --plan` asks the lock's right of the same table and closure
+/// (DEC-3443.2).
+#[must_use]
+pub fn guarded_write(statement: &pbps_dialect::Statement) -> Option<&RowWrite> {
+    statement.row_write.as_ref().or(statement.rewrites.as_ref())
+}
+
+/// The mode the guard locks each relation in.
+pub(crate) const LOCK: crate::lock::Mode = crate::lock::Mode::RowExclusive;
+
+/// The relations the guard's closure locks beyond the table `write` names,
+/// by the guard's own walk with nothing locked or judged, as they stand now:
+/// a table that is not there yet reaches nothing (DEC-3443.2). A foreign key
+/// the plan drops before the write is still followed.
+pub async fn reached_relations(
+    conn: &mut Conn,
+    write: &RowWrite,
+) -> Result<Vec<TableName>, DbError> {
+    let walked = walk(
+        conn,
+        write,
+        &Dropped::default(),
+        &[],
+        Texts::Once,
+        Visit::List,
+    )
+    .await?;
+    let mut out = Vec::new();
+    for oid in &walked.reached {
+        let rows = conn
+            .query(&format!(
+                "SELECT n.nspname AS schema_name, c.relname AS table_name
+                 FROM pg_catalog.pg_class c
+                 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                 WHERE c.oid = {oid}::pg_catalog.oid"
+            ))
+            .await?;
+        if let Some(row) = rows.first() {
+            let schema = row.try_get::<&str>("schema_name")?.ok_or_else(missing)?;
+            let name = row.try_get::<&str>("table_name")?.ok_or_else(missing)?;
+            let table = TableName::new(schema, name);
+            if table != write.table {
+                out.push(table);
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// What the catalog says of a trigger's function.
@@ -390,9 +453,10 @@ async fn reachable(
     // No ONLY: PostgreSQL DML can reach inheritance descendants, and locking
     // the descendants is what keeps their triggers from being replaced too.
     conn.execute(&format!(
-        "LOCK TABLE {}.{} IN ROW EXCLUSIVE MODE",
+        "LOCK TABLE {}.{} IN {} MODE",
         ident(&table.schema),
-        ident(&table.name)
+        ident(&table.name),
+        LOCK.sql()
     ))
     .await?;
     let path = conn
@@ -403,7 +467,7 @@ async fn reachable(
         .to_owned();
     conn.query("SELECT pg_catalog.set_config('search_path', '', true)")
         .await?;
-    let result = walk(conn, write, dropped, trusted, texts).await;
+    let result = walk(conn, write, dropped, trusted, texts, Visit::Guard).await;
     // On a query error the caller must roll back the transaction. On success,
     // restore its path before returning; no setting leaks into emitted SQL.
     if result.is_ok() {
@@ -422,6 +486,7 @@ async fn walk(
     dropped: &Dropped,
     trusted: &[pbps_model::RoleName],
     texts: Texts,
+    visit: Visit,
 ) -> Result<Reached, DbError> {
     let table = &write.table;
     let rows = conn
@@ -439,6 +504,7 @@ async fn walk(
         return Ok(Reached {
             triggers: Vec::new(),
             sites: Vec::new(),
+            reached: BTreeSet::new(),
         });
     };
     let named = row.try_get::<i64>("oid")?.ok_or_else(missing)?;
@@ -490,25 +556,29 @@ async fn walk(
         if !done.insert(statement.clone()) {
             continue;
         }
-        if locked.insert(statement.relation) {
+        if locked.insert(statement.relation) && visit == Visit::Guard {
             lock_by_oid(conn, statement.relation).await?;
         }
         // The expressions this statement runs, on the relation it names and on
         // the partitions and descendants it reaches (DEC-2563.9).
-        sites.extend(read_sites(conn, &statement, dropped, texts).await?);
+        if visit == Visit::Guard {
+            sites.extend(read_sites(conn, &statement, dropped, texts).await?);
+        }
         if !fires {
             continue;
         }
-        refuse_rules(conn, &statement).await?;
-        triggers.extend(
-            read_triggers(conn, &statement, dropped, texts)
-                .await?
-                .into_iter()
-                .map(|mut trigger| {
-                    trigger.through_an_action = statement.from_action;
-                    trigger
-                }),
-        );
+        if visit == Visit::Guard {
+            refuse_rules(conn, &statement).await?;
+            triggers.extend(
+                read_triggers(conn, &statement, dropped, texts)
+                    .await?
+                    .into_iter()
+                    .map(|mut trigger| {
+                        trigger.through_an_action = statement.from_action;
+                        trigger
+                    }),
+            );
+        }
         // An INSERT fires no referential action: the row it adds is the one a
         // foreign key checks, never one another row already refers to. Neither
         // half of a row movement fires one either: measured on 18.6, a moved
@@ -541,6 +611,13 @@ async fn walk(
     }
     // The one predicate, over each trigger's function, in the same snapshot and
     // under the same empty path as the triggers were read.
+    if visit == Visit::List {
+        return Ok(Reached {
+            triggers,
+            sites,
+            reached: locked,
+        });
+    }
     let owners = triggers.iter().map(|t| t.facts.owner_oid).collect();
     let actors = crate::input_path::untrusted_actors(conn, trusted, &owners).await?;
     for trigger in &mut triggers {
@@ -556,7 +633,11 @@ async fn walk(
             trigger.causes = causes;
         }
     }
-    Ok(Reached { triggers, sites })
+    Ok(Reached {
+        triggers,
+        sites,
+        reached: locked,
+    })
 }
 
 /// Lock a relation the closure found, and prove the lock landed on it.
@@ -596,9 +677,10 @@ async fn lock_by_oid(conn: &mut Conn, relation: i64) -> Result<(), DbError> {
     // which makes this the one plan the closure can refuse for a reason that
     // is not a trigger at all: say which table and why (DECISIONS 451).
     conn.execute(&format!(
-        "LOCK TABLE {only}{}.{} IN ROW EXCLUSIVE MODE",
+        "LOCK TABLE {only}{}.{} IN {} MODE",
         ident(&schema),
-        ident(&name)
+        ident(&name),
+        LOCK.sql()
     ))
     .await
     .map_err(|e| {

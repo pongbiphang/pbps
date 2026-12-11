@@ -8,6 +8,7 @@
 
 use std::collections::BTreeSet;
 
+use crate::quote;
 use pbps_db::doctor::{Demand, Demands, Right, Securable};
 use pbps_model::{
     Change, ColumnChange, ColumnType, CommentTarget, ConstraintChange, ExtensionChange,
@@ -16,8 +17,9 @@ use pbps_model::{
     TablePropertyChange, TypeChange, TypeRef, TypeValueChange,
 };
 
-/// What `change` spends, and what it creates and renames.
-pub(crate) fn demands(change: &Change) -> Demands {
+/// What `change` spends, and what it creates and renames: its arm's, and
+/// what apply's guards around its `statements` lock (`guards`).
+pub(crate) fn demands(change: &Change, statements: &[pbps_dialect::Statement]) -> Demands {
     let mut d = Spend(Demands::default());
     match change {
         Change::Table(table) => match table {
@@ -39,11 +41,12 @@ pub(crate) fn demands(change: &Change) -> Demands {
                 // of its range are counted `FOR UPDATE` and moved with
                 // `DELETE ... RETURNING` into it. Allowed to move a row, it
                 // first reads what references the rows it moves.
-                // The `SHARE` lock is met by the `DELETE`; the row lock by
+                // It locks the DEFAULT `SHARE` first, and its rows with
                 // `UPDATE` on any one column (measured).
                 if let (Some(default), Some(of)) = (beside_default, &table.partition_of) {
                     d.privilege("SELECT", rel(&of.parent));
                     d.privilege("SELECT", rel(default));
+                    d.privilege(crate::lock::Mode::Share.right(), rel(default));
                     d.privilege("UPDATE", Securable::AnyColumn(default.clone()));
                     d.privilege("DELETE", rel(default));
                     d.privilege("INSERT", rel(name));
@@ -97,6 +100,8 @@ pub(crate) fn demands(change: &Change) -> Demands {
                 }
                 d.privilege("SELECT", columns_or_any(&copy.source.name, read));
                 d.privilege("INSERT", columns_or_any(&copy.target.name, written));
+                let (source, mode) = crate::rebuild::window_lock(copy);
+                d.privilege(mode.right(), rel(source));
             }
             // Without the right the engine warns and skips the table, and the
             // apply goes on: advice, not a gap.
@@ -216,7 +221,7 @@ pub(crate) fn demands(change: &Change) -> Demands {
             | PolicyChange::DropPolicy { table, .. }
             | PolicyChange::SetRowSecurity { table, .. } => d.own(table),
         },
-        Change::Row(row) => match row {
+        Change::Row(written) => match written {
             RowChange::InsertRow {
                 table,
                 key_column,
@@ -227,29 +232,22 @@ pub(crate) fn demands(change: &Change) -> Demands {
                     .chain(row.columns().map(|(c, _)| c.clone()))
                     .collect();
                 d.privilege("INSERT", Securable::Columns(table.clone(), columns));
-                d.key(table, key_column);
+                d.reads(table, written);
             }
-            RowChange::UpdateRow {
-                table,
-                key_column,
-                columns,
-                ..
-            } => {
+            RowChange::UpdateRow { table, columns, .. } => {
                 let set = columns.keys().cloned().collect();
                 d.privilege("UPDATE", Securable::Columns(table.clone(), set));
-                d.key(table, key_column);
+                d.reads(table, written);
             }
             // Its in-statement guard reads every table whose key references
             // this one, as the apply login, through the catalog: the plan
             // does not name them.
-            RowChange::DeleteRow {
-                table, key_column, ..
-            } => {
+            RowChange::DeleteRow { table, .. } => {
                 d.privilege("DELETE", rel(table));
                 // The guard locks the row `FOR UPDATE` first: `UPDATE` on
                 // any one column (measured, DEC-3443.2).
                 d.privilege("UPDATE", Securable::AnyColumn(table.clone()));
-                d.key(table, key_column);
+                d.reads(table, written);
                 d.privilege(
                     "SELECT",
                     Securable::Referrers(table.clone(), Default::default()),
@@ -298,8 +296,16 @@ pub(crate) fn demands(change: &Change) -> Demands {
         },
         Change::TypeValue(value) => match value {
             TypeValueChange::AddEnumValue { name, .. }
-            | TypeValueChange::RenameEnumValue { name, .. }
             | TypeValueChange::AlterDomain { name, .. } => d.need(Right::Ownership, ty(name)),
+            // The retained expressions' tables are locked before the plan's
+            // first statement (`retained::hold`).
+            TypeValueChange::RenameEnumValue { name, retained, .. } => {
+                d.need(Right::Ownership, ty(name));
+                for e in retained {
+                    let (table, mode) = crate::retained::held_lock(e);
+                    d.privilege(mode.right(), rel(table));
+                }
+            }
             TypeValueChange::EnumRebuild {
                 name, tmp, step, ..
             } => match step {
@@ -373,13 +379,24 @@ pub(crate) fn demands(change: &Change) -> Demands {
             }
         },
         Change::Search(search) => match search {
-            SearchChange::CreateSearch { name, .. } => {
+            SearchChange::CreateSearch {
+                name, definition, ..
+            } => {
                 d.create_in(name.name.schema());
                 d.0.creates.push(search_object(name));
+                d.mapped(None, definition);
             }
             SearchChange::DropSearch { name, .. } => d.need(Right::Drop, search_object(name)),
-            SearchChange::AlterSearchMapping { name, .. }
-            | SearchChange::AlterSearchDictionary { name, .. } => {
+            SearchChange::AlterSearchMapping {
+                name,
+                before,
+                after,
+                ..
+            } => {
+                d.need(Right::Ownership, search_object(name));
+                d.mapped(Some(before), after);
+            }
+            SearchChange::AlterSearchDictionary { name, .. } => {
                 d.need(Right::Ownership, search_object(name));
             }
             SearchChange::RenameSearch { from, to, .. } => {
@@ -389,7 +406,8 @@ pub(crate) fn demands(change: &Change) -> Demands {
             }
         },
     }
-    d.with_schema_usage()
+    d.guards(statements);
+    d.with_schema_usage(statements)
 }
 
 fn rel(name: &ObjectName) -> Securable {
@@ -461,12 +479,61 @@ impl Spend {
         }
     }
 
-    /// A row statement finds its row by the key column.
-    fn key(&mut self, table: &ObjectName, key: &pbps_model::ColumnName) {
-        self.privilege(
-            "SELECT",
-            Securable::Columns(table.clone(), [key.clone()].into()),
-        );
+    /// A row statement finds its row by the key column and holds it to the
+    /// recorded cells it compares (`row_reads`).
+    fn reads(&mut self, table: &ObjectName, row: &RowChange) {
+        let read = crate::emit::row::row_reads(row);
+        self.privilege("SELECT", Securable::Columns(table.clone(), read));
+    }
+
+    /// A configuration's mapping steps name each dictionary qualified, in
+    /// whatever schema it is (`search::mapping_steps`, as the emitter writes
+    /// them).
+    fn mapped(
+        &mut self,
+        before: Option<&pbps_model::SearchObject>,
+        after: &pbps_model::SearchObject,
+    ) {
+        let mappings = |o: &pbps_model::SearchObject| match o {
+            pbps_model::SearchObject::Config { mappings, .. } => Some(mappings.clone()),
+            pbps_model::SearchObject::Dictionary { .. } => None,
+        };
+        let (Some(now), was) = (mappings(after), before.and_then(mappings)) else {
+            return;
+        };
+        let steps = pbps_model::search::mapping_steps(&was.unwrap_or_default(), &now);
+        for dictionary in steps.iter().flat_map(|step| &step.dictionaries) {
+            let schema = Securable::Schema(dictionary.schema().to_owned());
+            self.privilege("USAGE", schema);
+        }
+    }
+
+    /// What apply's guards around the statements lock, by the functions
+    /// they lock by, each in its mode's right (DEC-3443.2): a drop
+    /// requirement's tables, which it also counts; a row write's table and
+    /// the closure the data-trigger guard follows from it; a rehearsed
+    /// statement's held relations.
+    fn guards(&mut self, statements: &[pbps_dialect::Statement]) {
+        for statement in statements {
+            if let Some(guard) = &statement.drop_guard {
+                // The guard counts the rows a drop requirement forbids,
+                // reading the table it drops (DEC-2400.2).
+                self.privilege("SELECT", rel(&guard.table));
+                for table in crate::drop_requirements::lock_targets(guard) {
+                    self.privilege(crate::drop_requirements::LOCK.right(), rel(table));
+                }
+            }
+            if let Some(write) = crate::data_triggers::guarded_write(statement) {
+                let right = crate::data_triggers::LOCK.right();
+                self.privilege(right, rel(&write.table));
+                self.privilege(right, Securable::Reached(write.clone()));
+            }
+            if let Some(pinned) = &statement.rehearsal_pin {
+                for (table, mode) in crate::adoption::hold_locks(pinned) {
+                    self.privilege(mode.right(), rel(table));
+                }
+            }
+        }
     }
 
     /// `USAGE` on a declared type a column or domain is built on.
@@ -511,21 +578,38 @@ impl Spend {
     /// Adds `USAGE` on the schema of every securable named, once, a grant's
     /// target among them whether or not the plan creates it: the statement
     /// names it qualified. A grant on a schema names no schema of its own.
-    fn with_schema_usage(mut self) -> Demands {
-        let schemas: std::collections::BTreeSet<String> = (self.0.needs.iter())
-            .filter_map(|demand| match &demand.on {
-                Securable::Relation(o)
-                | Securable::Columns(o, _)
-                | Securable::AnyColumn(o)
-                | Securable::Referrers(o, _)
-                | Securable::Type(o)
-                | Securable::Search(_, o) => Some(o.schema.clone()),
-                Securable::Routine(r) => Some(r.name.schema.clone()),
-                Securable::Grant(GrantTarget::Schema(_)) => None,
-                Securable::Grant(target) => Some(target.schema().to_owned()),
-                Securable::Schema(_) | Securable::Extension(_) => None,
-            })
-            .collect();
+    ///
+    /// What the change creates is named too where a later statement of it
+    /// names it again: creating needs `CREATE` alone, and naming the new
+    /// object, in a mapping, a comment or any other statement, needs `USAGE`
+    /// (measured on 16 and 18). The emitter writes every name qualified and
+    /// quoted, so a statement names the object when it holds that spelling.
+    fn with_schema_usage(mut self, statements: &[pbps_dialect::Statement]) -> Demands {
+        let named_again = |on: &Securable| {
+            let spelled = |o: &ObjectName| {
+                Some(format!(
+                    "{}.{}",
+                    quote(&o.schema).ok()?,
+                    quote(&o.name).ok()?
+                ))
+            };
+            let spelling = match on {
+                Securable::Relation(o) | Securable::Type(o) | Securable::Search(_, o) => spelled(o),
+                Securable::Routine(r) => spelled(&r.name),
+                Securable::Schema(_)
+                | Securable::Columns(..)
+                | Securable::AnyColumn(_)
+                | Securable::Referrers(..)
+                | Securable::Reached(_)
+                | Securable::Extension(_)
+                | Securable::Grant(_) => None,
+            };
+            spelling.is_some_and(|s| statements.iter().filter(|st| st.sql.contains(&s)).count() > 1)
+        };
+        let named = self.0.needs.iter().map(|demand| &demand.on);
+        let created = self.0.creates.iter().filter(|on| named_again(on));
+        let schemas: std::collections::BTreeSet<String> =
+            named.chain(created).filter_map(schema_of).collect();
         for schema in schemas {
             self.privilege("USAGE", Securable::Schema(schema));
         }
@@ -533,11 +617,26 @@ impl Spend {
     }
 }
 
-/// The privileges any one of which `LOCK TABLE` in a mode stronger than
-/// `ROW EXCLUSIVE` checks, on the table and not its columns: an owner that
-/// revoked them from itself cannot take it (measured on 16 and 18).
-/// `has_table_privilege` reads the list as "any of".
-pub(crate) const LOCKS: &str = "UPDATE, DELETE, TRUNCATE";
+/// The schema a statement names `on` in, qualified.
+fn schema_of(on: &Securable) -> Option<String> {
+    match on {
+        Securable::Relation(o)
+        | Securable::Columns(o, _)
+        | Securable::AnyColumn(o)
+        | Securable::Referrers(o, _)
+        | Securable::Type(o)
+        | Securable::Search(_, o) => Some(o.schema.clone()),
+        Securable::Reached(write) => Some(write.table.schema.clone()),
+        Securable::Routine(r) => Some(r.name.schema.clone()),
+        Securable::Grant(GrantTarget::Schema(_)) => None,
+        Securable::Grant(target) => Some(target.schema().to_owned()),
+        Securable::Schema(_) | Securable::Extension(_) => None,
+    }
+}
+
+/// The right of the emitter's own `ACCESS EXCLUSIVE` locks
+/// ([`crate::lock::Mode::right`]).
+pub(crate) const LOCKS: &str = crate::lock::Mode::AccessExclusive.right();
 
 /// A column set, or any one column where the statement names none: a read
 /// of no column is allowed by `SELECT` on any of the table's.

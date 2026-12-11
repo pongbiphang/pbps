@@ -24,7 +24,22 @@ pub async fn plan_rights(conn: &mut Conn, asked: &[Asked]) -> Result<PlanRights,
     let mut catalog = Vec::new();
     let mut referrers = Vec::new();
     let mut revokes = Vec::new();
-    for (i, Asked { demand, created }) in asked.iter().enumerate() {
+    for (
+        i,
+        Asked {
+            demand, created, ..
+        },
+    ) in asked.iter().enumerate()
+    {
+        if let (On::Grant(pbps_model::GrantTarget::Object(table)), false) = (&demand.on, *created)
+            && matches!(
+                demand.right,
+                Right::GrantOption(Permission::SerialSequences)
+                    | Right::Revoke(_, Permission::SerialSequences)
+            )
+        {
+            rights.answers.extend(serial_schemas(conn, i, table).await?);
+        }
         match (&demand.on, &demand.right) {
             // A table this plan creates has no ACL yet: what its owner will
             // hold is the deployer's default ACL (decision 484).
@@ -37,6 +52,10 @@ pub async fn plan_rights(conn: &mut Conn, asked: &[Asked]) -> Result<PlanRights,
                 rights.answers.push(answer(i, right, on, held.into()));
             }
             (On::Referrers(o, gone), Right::Privilege(word)) => referrers.push((i, o, gone, *word)),
+            (On::Reached(write), Right::Privilege(word)) => {
+                let answers = reached_answers(conn, i, write, word).await?;
+                rights.answers.extend(answers);
+            }
             // Creation gives the grant option on what the plan creates; the
             // server must still know the privilege (decision 428, #569).
             (On::Grant(target), Right::GrantOption(p)) if *created => {
@@ -59,7 +78,121 @@ pub async fn plan_rights(conn: &mut Conn, asked: &[Asked]) -> Result<PlanRights,
         revoke_answers(conn, &revokes).await?,
     ];
     rights.answers.extend(answers.into_iter().flatten());
+    unverified(conn, asked, &mut rights.answers).await?;
     Ok(rights)
+}
+
+/// What an earlier `GRANT` or `REVOKE` in the plan changes for a role the
+/// account belongs to is not known now: its answer, held or missing, is
+/// [`Holding::Unverified`]. An absent securable stays absent.
+async fn unverified(
+    conn: &mut Conn,
+    asked: &[Asked],
+    answers: &mut [Answer],
+) -> Result<(), DbError> {
+    let roles: BTreeSet<&str> = asked
+        .iter()
+        .flat_map(|a| a.regranted.iter().map(pbps_model::RoleName::raw))
+        .collect();
+    if roles.is_empty() {
+        return Ok(());
+    }
+    let names: Vec<&str> = roles.into_iter().collect();
+    let rows = conn
+        .query_with(
+            "SELECT r.rolname AS role_name
+               FROM pg_catalog.pg_roles r
+              WHERE r.rolname = ANY (pg_catalog.string_to_array($1, ','))
+                AND pg_catalog.pg_has_role(r.oid, 'MEMBER')",
+            &[Param::Str(&names.join(","))],
+        )
+        .await?;
+    let mut member = BTreeSet::new();
+    for row in &rows {
+        member.insert(text(row, "role_name")?);
+    }
+    for answer in answers.iter_mut() {
+        let Some(a) = asked.get(answer.asked) else {
+            continue;
+        };
+        let changed = a.regranted.iter().any(|r| member.contains(r.raw()));
+        if changed && answer.holding != Holding::Absent {
+            answer.holding = Holding::Unverified;
+        }
+    }
+    Ok(())
+}
+
+/// The relations the data-trigger guard's closure locks beyond the table a
+/// write names, found by the guard's own walk (`reached_relations`), each
+/// asked the lock's right and `USAGE` on its schema, since the guard names
+/// it qualified.
+async fn reached_answers(
+    conn: &mut Conn,
+    i: usize,
+    write: &pbps_dialect::RowWrite,
+    word: &'static str,
+) -> Result<Vec<Answer>, DbError> {
+    let mut out = Vec::new();
+    for table in crate::data_triggers::reached_relations(conn, write).await? {
+        let rows = conn
+            .query_with(
+                "SELECT pg_catalog.has_table_privilege(c.oid, $3) AS held,
+                        pg_catalog.has_schema_privilege(n.oid, 'USAGE') AS usage_ok
+                   FROM pg_catalog.pg_class c
+                   JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                  WHERE n.nspname = $1 AND c.relname = $2",
+                &[
+                    Param::Str(&table.schema),
+                    Param::Str(&table.name),
+                    Param::Str(word),
+                ],
+            )
+            .await?;
+        let right = reported(&Right::Privilege(word));
+        for row in &rows {
+            let on = spell(&On::Relation(table.clone()));
+            out.push(answer(i, right.clone(), on, flag(row, "held")?.into()));
+            let schema = spell(&On::Schema(table.schema.clone()));
+            out.push(answer(i, "USAGE", schema, flag(row, "usage_ok")?.into()));
+        }
+    }
+    Ok(out)
+}
+
+/// `USAGE` on the schema of each sequence a `serial-sequences` grant or
+/// revoke names: the emitter finds them on the table's partition root
+/// (emit.rs `serial_sequence_permission`), whose schema need not be the
+/// partition's (measured: a `GRANT` on a sequence in a schema the login may
+/// not use is refused).
+async fn serial_schemas(
+    conn: &mut Conn,
+    i: usize,
+    table: &ObjectName,
+) -> Result<Vec<Answer>, DbError> {
+    let rows = conn
+        .query_with(
+            "SELECT DISTINCT sn.nspname AS schema_name,
+                    pg_catalog.has_schema_privilege(sn.oid, 'USAGE') AS usage_ok
+               FROM pg_catalog.pg_class t
+               JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
+               JOIN pg_catalog.pg_depend d
+                 ON d.refobjid = COALESCE(pg_catalog.pg_partition_root(t.oid)::pg_catalog.oid, t.oid)
+                AND d.refobjsubid > 0 AND d.deptype = 'a'
+                AND d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass
+                AND d.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass
+               JOIN pg_catalog.pg_class s ON s.oid = d.objid AND s.relkind = 'S'
+               JOIN pg_catalog.pg_namespace sn ON sn.oid = s.relnamespace
+              WHERE n.nspname = $1 AND t.relname = $2",
+            &[Param::Str(&table.schema), Param::Str(&table.name)],
+        )
+        .await?;
+    let mut out = Vec::new();
+    for row in &rows {
+        let schema = spell(&On::Schema(text(row, "schema_name")?));
+        out.push(answer(i, "USAGE", schema, flag(row, "usage_ok")?.into()));
+    }
+    Ok(out)
 }
 
 fn answer(asked: usize, right: impl Into<String>, on: String, holding: Holding) -> Answer {
@@ -150,6 +283,10 @@ fn spell(on: &On) -> String {
     match on {
         On::Schema(s) => format!("SCHEMA {}", spelled(s)),
         On::Relation(o) | On::Referrers(o, _) => format!("TABLE {}", two(o)),
+        On::Reached(w) => format!(
+            "the tables the foreign-key actions of a write to TABLE {} write",
+            two(&w.table)
+        ),
         On::Columns(o, columns) => {
             let columns: Vec<String> = columns.iter().map(|c| spelled(c.raw())).collect();
             format!("TABLE {} ({})", two(o), columns.join(", "))
@@ -270,6 +407,7 @@ fn catalog_key(on: &On) -> (&'static str, String, String, String) {
         }
         // Asked by their own questions above.
         On::Referrers(o, _) | On::Grant(pbps_model::GrantTarget::Object(o)) => object("none", o),
+        On::Reached(w) => object("none", &w.table),
         On::Grant(_) => ("none", String::new(), String::new(), String::new()),
     }
 }

@@ -300,7 +300,7 @@ impl Feature<pbps_pg::Postgres> for Postgres {
         statement: &pbps_dialect::Statement,
         guard: &Self::Guard,
     ) -> anyhow::Result<()> {
-        let Some(write) = statement.row_write.as_ref().or(statement.rewrites.as_ref()) else {
+        let Some(write) = pbps_pg::data_triggers::guarded_write(statement) else {
             return Ok(());
         };
         pbps_pg::data_triggers::check(conn, admission, write, guard).await?;

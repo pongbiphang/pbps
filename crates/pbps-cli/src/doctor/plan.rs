@@ -45,6 +45,7 @@ impl Walk {
         created: &[Securable],
         own: &[Securable],
         renamed: &[Rename],
+        regrants: &[Regrant],
     ) {
         let by_creation = created.iter().any(|c| need.on.owned_through(c));
         // A privilege on a table's rows stays asked even of a table the plan
@@ -67,10 +68,15 @@ impl Walk {
             return;
         }
         let created = by_creation || (rows && own.iter().any(|c| need.on.owned_through(c)));
-        need.on = (renamed.iter().rev()).fold(need.on, |on, (from, to)| on.before_rename(from, to));
+        need.on = before_renames(need.on, renamed);
+        let regranted = (regrants.iter())
+            .filter(|(on, _)| need.on == *on || need.on.owned_through(on))
+            .map(|(_, role)| role.clone())
+            .collect();
         let asked = Asked {
             demand: need,
             created,
+            regranted,
         };
         match self.asked.iter().position(|a| *a == asked) {
             Some(i) => self.spent_by[i].push(by),
@@ -84,6 +90,33 @@ impl Walk {
 
 type Rename = (Securable, Securable);
 
+/// What an earlier `GRANT` or `REVOKE` in the plan changes, by the securable
+/// it is on, as named before the plan, and its grantee.
+type Regrant = (Securable, pbps_model::RoleName);
+
+fn before_renames(on: Securable, renamed: &[Rename]) -> Securable {
+    (renamed.iter().rev()).fold(on, |on, (from, to)| on.before_rename(from, to))
+}
+
+/// The securable a `GRANT` or `REVOKE` changes what is held on: a table's
+/// covers its columns and its own grants (`owned_through`).
+fn regrant(change: &Change, renamed: &[Rename]) -> Option<Regrant> {
+    use pbps_model::{GrantChange, GrantTarget};
+    let Change::Permission(
+        GrantChange::Grant { role, target, .. } | GrantChange::Revoke { role, target, .. },
+    ) = change
+    else {
+        return None;
+    };
+    let on = match target {
+        GrantTarget::Object(o) => Securable::Relation(o.clone()),
+        GrantTarget::Schema(s) => Securable::Schema(s.clone()),
+        GrantTarget::Routine(r) => Securable::Routine(r.clone()),
+        GrantTarget::Sequence(_) => Securable::Grant(target.clone()),
+    };
+    Some((before_renames(on, renamed), role.clone()))
+}
+
 /// Walks the changes in apply order. `steps` is each change's index and its
 /// statements; `data` the tables whose rows are read back. `None` when the
 /// engine states no demand for a change: not answered.
@@ -91,38 +124,28 @@ pub(crate) fn walk<'a>(
     changes: &[Change],
     steps: &[(usize, &[Statement])],
     data: impl Iterator<Item = &'a ObjectName>,
-    demands: impl Fn(&Change) -> Option<Demands>,
+    demands: impl Fn(&Change, &[Statement]) -> Option<Demands>,
 ) -> Option<Walk> {
     let (mut walk, mut created, mut renamed) = (Walk::default(), Vec::new(), Vec::new());
     let mut dropped_keys = std::collections::BTreeSet::new();
+    let mut regrants = Vec::new();
     let mut position = 0;
     for (change, statements) in steps {
-        let mut d = demands(changes.get(*change)?)?;
+        let change = changes.get(*change)?;
+        let d = demands(change, statements)?;
         let at = position;
         position += statements.len();
         if statements.is_empty() {
             continue;
-        }
-        // The guard counts the rows a drop requirement forbids, reading the
-        // table it drops (DEC-2400.2).
-        for guard in statements.iter().filter_map(|s| s.drop_guard.as_ref()) {
-            let (table, schema) = (guard.table.clone(), guard.table.schema.clone());
-            d.needs.push(Demand::new(
-                Right::Privilege("SELECT"),
-                Securable::Relation(table),
-            ));
-            d.needs.push(Demand::new(
-                Right::Privilege("USAGE"),
-                Securable::Schema(schema),
-            ));
         }
         walk.spans.insert(at, statements.len());
         for mut need in d.needs {
             if let Securable::Referrers(_, gone) = &mut need.on {
                 gone.extend(dropped_keys.iter().cloned());
             }
-            walk.take(need, Some(at), &created, &d.creates, &renamed);
+            walk.take(need, Some(at), &created, &d.creates, &renamed, &regrants);
         }
+        regrants.extend(regrant(change, &renamed));
         for (from, to) in d.renames {
             match created.iter_mut().find(|c| **c == from) {
                 Some(c) => *c = to,
@@ -143,7 +166,7 @@ pub(crate) fn walk<'a>(
             Securable::Schema(table.schema.clone()),
         );
         for need in [read, usage] {
-            walk.take(need, None, &created, &[], &renamed);
+            walk.take(need, None, &created, &[], &renamed, &regrants);
         }
     }
     Some(walk)
@@ -191,7 +214,7 @@ fn prepare(
         let changes: Vec<Change> = (admitted.changes.changes.iter())
             .map(|c| c.change.clone())
             .collect();
-        let demands = |c: &Change| engine.demands(c);
+        let demands = |c: &Change, s: &[Statement]| engine.demands(c, s);
         let Some(walk) = walk(&changes, &steps, admitted.data.keys(), demands) else {
             return Ok(None);
         };
@@ -298,7 +321,8 @@ fn closing(findings: &[Finding], label: &str, subject: &str) -> Option<String> {
         return None;
     }
     let count = |id: &str| findings.iter().filter(|f| f.id == id).count();
-    let (unchecked, advised) = (count("preflight.unchecked"), count("permission.advised"));
+    let unchecked = count("preflight.unchecked") + count("permission.unverified");
+    let advised = count("permission.advised");
     if unchecked + advised == 0 {
         return Some(format!(
             "{label}: the {subject} holds every right this plan spends"
@@ -415,6 +439,14 @@ fn findings_of(
         let why = spender(plan, spent[0], spent.len() - 1);
         out.push(match (holding, advised) {
             (Holding::Held, _) => continue,
+            (Holding::Unverified, _) => Finding::note(
+                "permission.unverified",
+                format!(
+                    "{label}: whether the {subject} holds {right} on {on} depends on an earlier \
+                     GRANT or REVOKE in this plan to a role it belongs to, so it was not checked \
+                     — {why}"
+                ),
+            ),
             (Holding::Absent, _) => Finding::error(
                 "securable.absent",
                 format!("{label}: {on} is not there, so {right} cannot be held on it — {why}"),

@@ -1673,32 +1673,77 @@ with each part withheld and once with all of them, by
   `INSERT` on the target columns it lists, as `copy_table_rows` writes them;
   a column the rebuild drops is neither, and a copy that reads no column
   reads any one (`SELECT` on any one column allows it). A row delete:
-  `DELETE` and `SELECT` on its key; its guard locks the row `FOR UPDATE`
-  first, `UPDATE` on any one column, the key or not (measured with the
-  emitted block as a non-owner: `SELECT` and `DELETE` alone are refused
-  "permission denied for table"); and `SELECT` on each referencing child's
-  key columns, as the apply login. `ANALYZE`: runs either way, so its
-  ownership is advice.
+  `DELETE`; its guard locks the row `FOR UPDATE` first, `UPDATE` on any one
+  column, the key or not (measured with the emitted block as a non-owner:
+  `SELECT` and `DELETE` alone are refused "permission denied for table");
+  and `SELECT` on each referencing child's key columns, as the apply login.
+  `ANALYZE`: runs either way, so its ownership is advice.
+- A row insert, update or delete reads the key and every recorded cell it
+  compares, before or after the write: `SELECT` on exactly those columns,
+  `row_reads`, by the predicate the emitter writes them with (`compares`: a
+  typed value, or a default that is a constant). Measured with the emitted
+  delete on 16 and 18: `SELECT` on the key alone is refused where its
+  `WHERE` holds another recorded cell.
 - "Any one column" is `Securable::AnyColumn`, asked with
   `has_any_column_privilege`: held on the table or on one of its columns.
-- `LOCK TABLE` in a mode stronger than `ROW EXCLUSIVE` checks `UPDATE`,
-  `DELETE` or `TRUNCATE` on the table, not its columns, even for its owner:
-  measured on 16 and 18, an owner that revoked them from itself is refused
-  where its `ALTER TABLE` is not, and any one of them suffices. The emitter
-  takes `ACCESS EXCLUSIVE` on a table whose numbering source changes kind and
-  on a detach's parent when it renames a clone; each asks the three as one
-  privilege, `UPDATE, DELETE, TRUNCATE`, which `has_table_privilege` and the
-  default ACL read as "any of", by the emitter's own predicates
-  (`numbering_locks`, `detach_renames`). `MAINTAIN`, which also allows the
-  lock from PostgreSQL 17, is not asked: an owner holding only it is
-  over-asked. The `SHARE` lock of a move out of a DEFAULT is met by its
-  `DELETE`.
+- `LOCK TABLE` checks a table privilege, never a column's, even for the
+  table's owner, measured on 16 and 18 for every mode as a non-owner and as
+  an owner that revoked its own: `ACCESS SHARE` any of `SELECT`, `INSERT`,
+  `UPDATE`, `DELETE` or `TRUNCATE`; `ROW SHARE` and `ROW EXCLUSIVE` any of
+  `INSERT`, `UPDATE`, `DELETE` or `TRUNCATE`; every stronger mode any of
+  `UPDATE`, `DELETE` or `TRUNCATE`. A lock that recurses to partitions or
+  inheritance children checks only the table it names. `crate::lock::Mode`
+  holds each mode's SQL and right, asked as one privilege word that
+  `has_table_privilege` and the default ACL read as "any of". `MAINTAIN`,
+  which also allows every mode from PostgreSQL 17, is not asked: an owner
+  holding only it is over-asked.
+- Every lock apply takes is asked on exactly the tables it locks, which the
+  site computes once for both: the emitter's `numbering_locks` and
+  `detach_renames` (`ACCESS EXCLUSIVE`) and a move out of a DEFAULT
+  (`SHARE`); and the guards the driver runs around a statement, read from the
+  same statement fields it reads them from: a drop requirement's
+  `drop_requirements::lock_targets` (`ACCESS EXCLUSIVE` on the parent it
+  detaches from and the table); the data-trigger guard's `guarded_write`
+  (`ROW EXCLUSIVE` on the written table, and on every relation its closure
+  reaches, `Securable::Reached`, found by the guard's own walk with nothing
+  locked or judged, `reached_relations`, each with `USAGE` on its schema);
+  a rehearsed statement's `adoption::hold_locks`; a rebuild copy's
+  `rebuild::window_lock`; and a retained expression's `retained::held_lock`
+  (`ACCESS SHARE`, before the first statement). A foreign key the plan drops
+  before the write is still followed: over-asked.
 - A `GRANT` or `REVOKE`: ownership or the privilege with grant option, and
   `USAGE` on the target's schema whether or not the plan creates the target
   (measured: a login with `CREATE` and no `USAGE` creates a table and is
   then refused the `GRANT` on it, "permission denied for schema"). It comes
   from the one rule of decision 294 that every qualified name takes, not
-  from the grant's own question; a grant on a schema names none.
+  from the grant's own question; a grant on a schema names none. A
+  `serial-sequences` grant or revoke also names each sequence the emitter
+  finds on the table's partition root, in its own schema: `USAGE` there,
+  answered from the catalog (measured: a `GRANT` on a sequence in a schema
+  the login may not use is refused).
+- Creating an object needs `CREATE` on its schema and not `USAGE`; naming
+  it again does (measured on 16 and 18: a configuration is created and its
+  first `ADD MAPPING` refused, "permission denied for schema", and so is a
+  `COMMENT` on a table just created). So decision 294's rule takes what a
+  change creates where a later statement of the same change names it: the
+  emitter writes every name qualified and quoted, and a second statement
+  holding that spelling names it. A mapping names each dictionary too, in
+  whatever schema it is: `USAGE` there, from `search::mapping_steps`, as
+  the emitter writes them.
+- A drop that detaches its table first asks the parent's owner and the
+  drop's right: `DETACH PARTITION` needs the parent's owner alone (measured
+  on 16 and 18: a login owning the parent and neither the partition nor its
+  schema detaches it), and the schema's owner may drop.
+- A `GRANT` or `REVOKE` earlier in the plan changes what is held for its
+  grantee. The walk records each one's securable and grantee, and a demand
+  on that securable spent after it carries the grantees (`regranted`); the
+  engine answers it `Unverified` where the account belongs to one of them
+  (`pg_has_role(..., 'MEMBER')`), held or missing alike, which `doctor
+  --plan` reports as a note and counts as a check it could not make. Not
+  tracking the effective rights is the smaller route: it needs no model of
+  grants through roles, and a plan that changes the rights it spends later is
+  rare. A table found when the question is asked (referrers, a closure) is
+  not matched.
 - A numbering source put on a column (an identity or an owned sequence, by
   `AlterColumnNumbering` or with `AddColumn`): ownership and `CREATE` on the
   table's schema, which the sequence goes into, an identity's too; and

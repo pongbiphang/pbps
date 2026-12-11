@@ -1,6 +1,11 @@
 use super::*;
 use pbps_model::{GrantTarget, Uid, UidKind};
 
+/// A change's own demands, with no statement guard around it.
+fn demands(change: &Change) -> Demands {
+    super::demands(change, &[])
+}
+
 fn t(name: &str) -> ObjectName {
     name.parse().unwrap()
 }
@@ -773,4 +778,298 @@ fn an_owner_s_lock_asks_one_of_the_rights_lock_table_checks() {
     // Negative: a detach that renames nothing is one `ALTER TABLE`.
     let plain = detach(None);
     assert!(!locks(&plain, "app.p"), "{plain:?}");
+}
+
+/// The locks apply's guards take around a change's statements are asked of
+/// the tables they lock, by the guards' own target functions (DEC-3443.2).
+#[test]
+fn apply_s_guards_ask_the_right_of_each_lock_they_take() {
+    let lock = Right::Privilege(crate::lock::Mode::AccessExclusive.right());
+    let row_lock = Right::Privilege(crate::lock::Mode::RowExclusive.right());
+    // A drop requirement locks the parent it detaches from and the table.
+    let mut guarded = pbps_dialect::Statement::new("DROP TABLE \"app\".\"t\";");
+    guarded.drop_guard = Some(pbps_model::DropGuard {
+        table_uid: Uid::generate(UidKind::Table),
+        table: t("app.t"),
+        detach_from: Some(t("app.p")),
+        requirements: Default::default(),
+    });
+    let drop = Change::Table(TableChange::DropTable {
+        uid: Uid::generate(UidKind::Table),
+        name: t("app.t"),
+        detach_from: Some(t("app.p")),
+    });
+    let d = super::demands(&drop, std::slice::from_ref(&guarded));
+    for table in ["app.t", "app.p"] {
+        assert!(
+            has(&d, lock.clone(), Securable::Relation(t(table))),
+            "{d:?}"
+        );
+    }
+    assert!(has(
+        &d,
+        Right::Privilege("SELECT"),
+        Securable::Relation(t("app.t"))
+    ));
+    // Negative: the drop with no requirement takes no lock.
+    let bare = super::demands(&drop, &[pbps_dialect::Statement::new("DROP TABLE x;")]);
+    assert!(!bare.needs.iter().any(|n| n.right == lock), "{bare:?}");
+    // A row write's guard locks its table and the closure it reaches.
+    let write = pbps_dialect::RowWrite {
+        table: t("app.r"),
+        operation: pbps_dialect::RowOperation::Delete,
+    };
+    let mut row = pbps_dialect::Statement::new("DO $$ $$;");
+    row.row_write = Some(write.clone());
+    let d = super::demands(&drop, std::slice::from_ref(&row));
+    assert!(has(&d, row_lock.clone(), Securable::Relation(t("app.r"))));
+    assert!(has(&d, row_lock.clone(), Securable::Reached(write)));
+    // Negative: a rewrite-free statement locks nothing for the guard.
+    assert!(!bare.needs.iter().any(|n| n.right == row_lock), "{bare:?}");
+    // A rehearsed attach holds its parent and its table first.
+    let attach = |rehearsal| {
+        Change::Partition(PartitionChange::AttachPartition {
+            uid: Uid::generate(UidKind::Table),
+            table: t("app.c"),
+            parent: t("app.p"),
+            bound: pbps_model::PartitionBound::Default,
+            key: Vec::new(),
+            shape: Box::default(),
+            rehearsal,
+        })
+    };
+    let rehearsed = attach(Some(Box::new(pbps_model::adoption::AttachRehearsal {
+        parent: Vec::new(),
+        table: Vec::new(),
+        kept: Default::default(),
+    })));
+    let mut pinned = pbps_dialect::Statement::new("ALTER TABLE x;");
+    pinned.rehearsal_pin = Some(Box::new(rehearsed.clone()));
+    let d = super::demands(&rehearsed, std::slice::from_ref(&pinned));
+    for table in ["app.p", "app.c"] {
+        assert!(
+            has(&d, lock.clone(), Securable::Relation(t(table))),
+            "{d:?}"
+        );
+    }
+    // Negative: an attach with no rehearsal holds nothing.
+    let plain = attach(None);
+    let mut unpinned = pbps_dialect::Statement::new("ALTER TABLE x;");
+    unpinned.rehearsal_pin = Some(Box::new(plain.clone()));
+    let d = super::demands(&plain, std::slice::from_ref(&unpinned));
+    assert!(!d.needs.iter().any(|n| n.right == lock), "{d:?}");
+}
+
+/// A drop that detaches the table first spends `DETACH PARTITION`, which
+/// needs the parent's owner alone, and the drop, which the schema's owner may
+/// run too (measured on 16 and 18: review round 4 finding 2 was wrong).
+#[test]
+fn a_drop_that_detaches_first_asks_the_parent_s_owner_and_the_drop() {
+    let drop = demands(&Change::Table(TableChange::DropTable {
+        uid: Uid::generate(UidKind::Table),
+        name: t("app.t"),
+        detach_from: Some(t("app.p")),
+    }));
+    assert!(has(
+        &drop,
+        Right::Ownership,
+        Securable::Relation(t("app.p"))
+    ));
+    assert!(has(&drop, Right::Drop, Securable::Relation(t("app.t"))));
+    // Negative: not the table's own owner, which the schema's owner need
+    // not be.
+    assert!(!has(
+        &drop,
+        Right::Ownership,
+        Securable::Relation(t("app.t"))
+    ));
+}
+
+/// A configuration's mapping names each dictionary qualified, and names the
+/// configuration again after creating it: `USAGE` on both schemas, where the
+/// creation alone needs `CREATE` only (measured).
+#[test]
+fn a_statement_naming_what_its_change_created_asks_usage_on_its_schema() {
+    let name = pbps_model::SearchRef {
+        kind: pbps_model::SearchKind::Config,
+        name: "app.c".parse().unwrap(),
+    };
+    let config = |mappings: Vec<(&str, &str)>| pbps_model::SearchObject::Config {
+        parser: "pg_catalog.default".parse().unwrap(),
+        mappings: mappings
+            .into_iter()
+            .map(|(alias, dict)| (alias.to_owned(), vec![dict.parse().unwrap()]))
+            .collect(),
+    };
+    let create = |definition: pbps_model::SearchObject| {
+        let uid = Uid::generate(UidKind::Search);
+        let statements = crate::search::create(&uid, &name, &definition).unwrap();
+        let change = Change::Search(SearchChange::CreateSearch {
+            uid,
+            name: name.clone(),
+            definition: Box::new(definition),
+            unresolved: Vec::new(),
+        });
+        super::demands(&change, &statements)
+    };
+    let usage = |s: &str| Securable::Schema(s.to_owned());
+    let mapped = create(config(vec![("asciiword", "d.words")]));
+    assert!(
+        has(&mapped, Right::Privilege("USAGE"), usage("app")),
+        "{mapped:?}"
+    );
+    assert!(
+        has(&mapped, Right::Privilege("USAGE"), usage("d")),
+        "{mapped:?}"
+    );
+    // Negative: one statement creates and names it once, which `CREATE`
+    // alone allows.
+    let bare = create(config(Vec::new()));
+    assert!(
+        !has(&bare, Right::Privilege("USAGE"), usage("app")),
+        "{bare:?}"
+    );
+    // An altered mapping names the dictionaries it maps to.
+    let altered = super::demands(
+        &Change::Search(SearchChange::AlterSearchMapping {
+            uid: Uid::generate(UidKind::Search),
+            name: name.clone(),
+            before: Box::new(config(vec![("asciiword", "pg_catalog.simple")])),
+            after: Box::new(config(vec![("asciiword", "e.words")])),
+            opaque: Vec::new(),
+        }),
+        &[],
+    );
+    assert!(
+        has(&altered, Right::Privilege("USAGE"), usage("e")),
+        "{altered:?}"
+    );
+}
+
+/// A rebuild's copy locks its source tree, and a retained expression's
+/// table is locked `ACCESS SHARE` before the first statement.
+#[test]
+fn a_copy_window_and_a_retained_expression_ask_their_lock_s_right() {
+    let retained = |table: &str| pbps_model::RetainedExpression {
+        target: pbps_model::ExpressionTarget::Check {
+            uid: Uid::generate(UidKind::Table),
+            table: t(table),
+            name: "c".into(),
+        },
+        before: "x".to_owned(),
+        after: "y".to_owned(),
+        anchors: Vec::new(),
+    };
+    let rename = |retained| {
+        demands(&Change::TypeValue(TypeValueChange::RenameEnumValue {
+            uid: Uid::generate(UidKind::Type),
+            name: "app.mood".parse().unwrap(),
+            from: "a".to_owned(),
+            to: "b".to_owned(),
+            ordinal: 0,
+            retained,
+            definition: Box::new(pbps_model::ManagedType::Enum { values: vec![] }),
+        }))
+    };
+    // The copy locks its source tree `ACCESS EXCLUSIVE` (`rebuild::window`).
+    let relation = |name: &str| pbps_model::RebuildRelation {
+        uid: Uid::generate(UidKind::Table),
+        name: t(name),
+    };
+    let copy = demands(&Change::Partition(PartitionChange::CopyTableRows(
+        Box::new(pbps_model::CopyTableRows {
+            source: relation("app.old"),
+            target: relation("app.new"),
+            columns: Vec::new(),
+            source_partitions: Vec::new(),
+            target_partitions: Vec::new(),
+            max_rows: 10,
+        }),
+    )));
+    let lock = Right::Privilege(crate::lock::Mode::AccessExclusive.right());
+    assert!(
+        has(&copy, lock.clone(), Securable::Relation(t("app.old"))),
+        "{copy:?}"
+    );
+    // Negative: the target it creates is not locked.
+    assert!(
+        !has(&copy, lock, Securable::Relation(t("app.new"))),
+        "{copy:?}"
+    );
+    let share = Right::Privilege(crate::lock::Mode::AccessShare.right());
+    let d = rename(vec![retained("app.t")]);
+    assert!(
+        has(&d, share.clone(), Securable::Relation(t("app.t"))),
+        "{d:?}"
+    );
+    // Negative: a rename that retains nothing locks nothing.
+    let d = rename(Vec::new());
+    assert!(!d.needs.iter().any(|n| n.right == share), "{d:?}");
+}
+
+/// The row statements read every recorded cell they compare: `SELECT` on
+/// those columns and the key, and on no column they leave uncompared.
+#[test]
+fn a_row_statement_reads_the_key_and_each_cell_it_compares() {
+    use pbps_model::{Cell, Value};
+    let ty = |s: &str| -> pbps_model::ColumnType { s.parse().unwrap() };
+    let delete = demands(&Change::Row(RowChange::DeleteRow {
+        table: t("app.ref"),
+        key_column: "id".into(),
+        key: pbps_model::RowKey::from("1"),
+        cause: pbps_model::change::DeleteCause::Undeclared,
+        // `x` is typed and compared; `blob` has no recorded type and is
+        // carried, not held.
+        row: [
+            ("x".into(), Cell::Value(Value::Int(1))),
+            ("blob".into(), Cell::Value(Value::Int(2))),
+        ]
+        .into(),
+        dropped: Default::default(),
+        types: [("x".into(), ty("integer"))].into(),
+        after_types: Default::default(),
+        key_type: None,
+    }));
+    let set =
+        |cs: &[&str]| Securable::Columns(t("app.ref"), cs.iter().map(|&c| c.into()).collect());
+    assert!(
+        has(&delete, Right::Privilege("SELECT"), set(&["id", "x"])),
+        "{delete:?}"
+    );
+    // Negative: not the key alone.
+    assert!(
+        !has(&delete, Right::Privilege("SELECT"), set(&["id"])),
+        "{delete:?}"
+    );
+    // An insert holds what it leaves to the table, but not a default that
+    // has to run.
+    let mut row = pbps_model::Row::default();
+    row.0.insert("label".into(), Value::Text("a".into()));
+    let insert = demands(&Change::Row(RowChange::InsertRow {
+        table: t("app.ref"),
+        key_column: "id".into(),
+        identity_key: false,
+        key: pbps_model::RowKey::from("1"),
+        row,
+        defaults: [
+            ("rank".into(), "(0)".to_owned()),
+            ("at".into(), "now()".to_owned()),
+        ]
+        .into(),
+        types: [
+            ("label".into(), ty("text")),
+            ("rank".into(), ty("integer")),
+            ("note".into(), ty("text")),
+            ("at".into(), ty("timestamptz")),
+        ]
+        .into(),
+    }));
+    assert!(
+        has(
+            &insert,
+            Right::Privilege("SELECT"),
+            set(&["id", "label", "note", "rank"])
+        ),
+        "{insert:?}"
+    );
 }

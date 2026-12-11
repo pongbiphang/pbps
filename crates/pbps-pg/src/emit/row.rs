@@ -95,3 +95,73 @@ pub(super) fn emit(pg: &Postgres, row: &RowChange, row_defaults: &RowDefaults<'_
         ),
     }
 }
+
+/// The columns a row statement reads, as `insert_row`, `update_row` and
+/// `delete_row` write their predicates: the key, and each recorded cell they
+/// compare before or after the write (`compares`). Reading one needs `SELECT`
+/// on it (measured with the emitted delete on 16 and 18: `SELECT` on the key
+/// alone is refused where the `WHERE` holds another recorded cell), so
+/// `doctor --plan` asks `SELECT` on exactly these (DEC-3443.2).
+pub(crate) fn row_reads(row: &RowChange) -> BTreeSet<ColumnName> {
+    let mut read = BTreeSet::new();
+    match row {
+        RowChange::SetDataMode { .. } | RowChange::SetEnsureKeys { .. } => {}
+        // Every cell it spells, compared whatever its type; and each column
+        // it leaves to the table, held to a constant default or to NULL.
+        RowChange::InsertRow {
+            key_column,
+            row,
+            defaults,
+            types,
+            ..
+        } => {
+            read.insert(key_column.clone());
+            read.extend(row.columns().map(|(column, _)| column.clone()));
+            read.extend(
+                types
+                    .keys()
+                    .filter(|column| {
+                        row.get(column.raw()).is_none()
+                            && defaults
+                                .get(*column)
+                                .is_none_or(|d| compares(&Cell::Default(d.clone()), true))
+                    })
+                    .cloned(),
+            );
+        }
+        RowChange::UpdateRow {
+            key_column,
+            columns,
+            unchanged,
+            types,
+            after_types,
+            ..
+        } => {
+            read.insert(key_column.clone());
+            let before = |column: &ColumnName| types.contains_key(column);
+            let after = |column: &ColumnName| before(column) || after_types.contains_key(column);
+            let held = columns
+                .iter()
+                .filter(|(c, (from, to))| compares(from, before(c)) || compares(to, after(c)))
+                .map(|(c, _)| c);
+            let kept = unchanged
+                .iter()
+                .filter(|(c, cell)| compares(cell, before(c)) || compares(cell, after(c)))
+                .map(|(c, _)| c);
+            read.extend(held.chain(kept).cloned());
+        }
+        RowChange::DeleteRow {
+            key_column,
+            row,
+            types,
+            ..
+        } => {
+            read.insert(key_column.clone());
+            let held = row
+                .iter()
+                .filter(|(c, cell)| compares(cell, types.contains_key(*c)));
+            read.extend(held.map(|(c, _)| c.clone()));
+        }
+    }
+    read
+}

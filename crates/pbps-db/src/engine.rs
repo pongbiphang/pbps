@@ -339,9 +339,15 @@ pub trait Engine: Send + Sync {
     }
 
     /// What one change's statements spend, stated beside the engine's emitter
-    /// (DEC-3443.2). Default: `None`, "not answered", which `doctor --plan`
-    /// reports as a check it could not make, never as a plan needing nothing.
-    fn demands(&self, _change: &pbps_model::Change) -> Option<crate::doctor::Demands> {
+    /// from the change and the statements it lowers to, whose guards apply
+    /// runs around them (DEC-3443.2). Default: `None`, "not answered", which
+    /// `doctor --plan` reports as a check it could not make, never as a plan
+    /// needing nothing.
+    fn demands(
+        &self,
+        _change: &pbps_model::Change,
+        _statements: &[pbps_dialect::Statement],
+    ) -> Option<crate::doctor::Demands> {
         None
     }
 
@@ -602,7 +608,7 @@ mod tests {
             from: None,
             to: None,
         });
-        assert!(Stub.demands(&change).is_none());
+        assert!(Stub.demands(&change, &[]).is_none());
         let DbError::Refused(text) = not_answered("a plan's rights", "Stub") else {
             panic!("an unanswered plan question must be a refusal");
         };

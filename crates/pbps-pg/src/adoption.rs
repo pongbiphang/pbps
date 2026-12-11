@@ -555,16 +555,40 @@ pub async fn check(conn: &mut Conn, changes: &ChangeSet) -> Result<(), DbError> 
 /// recorded additions needs, taken at the first, so that none upgrades a lock it
 /// holds: an exclusion's statement takes `ACCESS EXCLUSIVE`, and an index's only
 /// `SHARE`, which still lets another index be made or dropped.
-fn parents_lock(changes: &ChangeSet, parent: &TableName) -> &'static str {
+fn parents_lock(changes: &ChangeSet, parent: &TableName) -> crate::lock::Mode {
     let exclusion = changes.changes.iter().any(|p| {
         record(&p.change).is_some_and(|(of, _)| of == parent)
             && matches!(p.change, Change::Constraint(_))
     });
     if exclusion {
-        "ACCESS EXCLUSIVE"
+        crate::lock::Mode::AccessExclusive
     } else {
-        "SHARE ROW EXCLUSIVE"
+        crate::lock::Mode::ShareRowExclusive
     }
+}
+
+/// The tables `hold` locks for `pinned`, in order, each with its mode: an
+/// attach's parent and table, or a parent's addition's parent, in the mode
+/// one addition alone takes (`parents_lock` may take a stronger one, which
+/// asks the same right). `doctor --plan` asks each mode's right of the same
+/// tables (DEC-3443.2).
+pub(crate) fn hold_locks(pinned: &Change) -> Vec<(&TableName, crate::lock::Mode)> {
+    use crate::lock::Mode;
+    if let Change::Partition(PartitionChange::AttachPartition {
+        table,
+        parent,
+        rehearsal: Some(_),
+        ..
+    }) = pinned
+    {
+        return vec![
+            (parent, Mode::ShareUpdateExclusive),
+            (table, Mode::AccessExclusive),
+        ];
+    }
+    record(pinned).map_or_else(Vec::new, |(parent, _)| {
+        vec![(parent, Mode::ShareRowExclusive)]
+    })
 }
 
 fn not_recorded() -> DbError {
@@ -593,13 +617,14 @@ pub async fn hold(conn: &mut Conn, changes: &ChangeSet, pinned: &Change) -> Resu
     }) = pinned
     {
         // The parent's first, as the statement takes them.
-        conn.execute(&format!(
-            "LOCK TABLE ONLY {} IN SHARE UPDATE EXCLUSIVE MODE; \
-             LOCK TABLE ONLY {} IN ACCESS EXCLUSIVE MODE;",
-            emit::qualified(parent).map_err(refused)?,
-            emit::qualified(table).map_err(refused)?
-        ))
-        .await?;
+        for (locked, mode) in hold_locks(pinned) {
+            conn.execute(&format!(
+                "LOCK TABLE ONLY {} IN {} MODE;",
+                emit::qualified(locked).map_err(refused)?,
+                mode.sql()
+            ))
+            .await?;
+        }
         return compare(
             conn,
             &[
@@ -611,10 +636,18 @@ pub async fn hold(conn: &mut Conn, changes: &ChangeSet, pinned: &Change) -> Resu
         .await;
     }
     let (parent, rehearsal) = record(pinned).ok_or_else(not_recorded)?;
+    let mode = parents_lock(changes, parent);
+    // `doctor --plan` asks the right of the mode `hold_locks` lists, which a
+    // stronger mode taken for an exclusion does not change.
+    debug_assert!(
+        hold_locks(pinned)
+            .iter()
+            .all(|(t, listed)| *t == parent && listed.right() == mode.right())
+    );
     conn.execute(&format!(
         "LOCK TABLE {} IN {} MODE;",
         emit::qualified(parent).map_err(refused)?,
-        parents_lock(changes, parent)
+        mode.sql()
     ))
     .await?;
     let each: Vec<_> = rehearsal
@@ -1021,7 +1054,7 @@ mod tests {
                 },
             ))
         };
-        let lock = |changes| parents_lock(&ChangeSet { changes }, &parent);
+        let lock = |changes| parents_lock(&ChangeSet { changes }, &parent).sql();
         assert_eq!(lock(vec![index(recorded())]), "SHARE ROW EXCLUSIVE");
         assert_eq!(
             lock(vec![index(recorded()), exclusion(&parent, recorded())]),

@@ -339,6 +339,83 @@ const CASES: &[Case] = &[
         run: "DELETE FROM {s}.r WHERE id = 1;",
         expect: Expect::Demand,
     },
+    // The delete holds the row to each recorded cell it compares, in the
+    // shape `delete_row` writes them (`row_reads`).
+    Case {
+        shape: "DELETE holding a recorded cell reads it",
+        setup: "CREATE TABLE {s}.r (id int PRIMARY KEY, x int); INSERT INTO {s}.r VALUES (1, 1); \
+                ALTER TABLE {s}.r OWNER TO {o};",
+        parts: &[
+            "GRANT DELETE ON {s}.r TO {a};",
+            "GRANT SELECT (id) ON {s}.r TO {a};",
+            "GRANT SELECT (x) ON {s}.r TO {a};",
+        ],
+        run: "DELETE FROM {s}.r WHERE \"id\" = 1 \
+              AND (CAST(\"x\" AS text)) COLLATE \"C\" = (CAST(E'1' AS text)) COLLATE \"C\";",
+        expect: Expect::Demand,
+    },
+    // The data-trigger guard's `ROW EXCLUSIVE` lock on a written table
+    // (data_triggers.rs `reachable`): a table privilege, which a column
+    // `INSERT` and `SELECT` do not give.
+    Case {
+        shape: "the row guard's ROW EXCLUSIVE lock",
+        setup: "CREATE TABLE {s}.t (id int); ALTER TABLE {s}.t OWNER TO {o}; \
+                GRANT INSERT (id), SELECT ON {s}.t TO {a};",
+        parts: &["GRANT INSERT ON {s}.t TO {a};"],
+        run: "DO $$ BEGIN LOCK TABLE {s}.t IN ROW EXCLUSIVE MODE; END $$;",
+        expect: Expect::Demand,
+    },
+    // A retained expression's table, locked `ACCESS SHARE` (retained.rs
+    // `hold`): `SELECT` on the table, not a column.
+    Case {
+        shape: "a retained expression's ACCESS SHARE lock",
+        setup: "CREATE TABLE {s}.t (id int); ALTER TABLE {s}.t OWNER TO {o}; \
+                GRANT SELECT (id) ON {s}.t TO {a};",
+        parts: &["GRANT SELECT ON {s}.t TO {a};"],
+        run: "DO $$ BEGIN LOCK TABLE {s}.t IN ACCESS SHARE MODE; END $$;",
+        expect: Expect::Demand,
+    },
+    // The same detach and drop where the login owns the schema: `DETACH`
+    // needs the parent's owner alone, and the drop the schema's, so the
+    // partition's own owner is not needed (review round 4 finding 2).
+    Case {
+        shape: "DETACH then DROP by the schema's owner",
+        setup: "CREATE TABLE {s}.p (id int) PARTITION BY RANGE (id); \
+                CREATE TABLE {s}.c PARTITION OF {s}.p FOR VALUES FROM (0) TO (10); \
+                ALTER TABLE {s}.p OWNER TO {o}; ALTER TABLE {s}.c OWNER TO {o}; \
+                ALTER SCHEMA {s} OWNER TO {a};",
+        parts: &["ALTER TABLE {s}.p OWNER TO {a};"],
+        run: "ALTER TABLE {s}.p DETACH PARTITION {s}.c; DROP TABLE {s}.c;",
+        expect: Expect::Demand,
+    },
+    // A configuration and its mapping (search.rs `create`), and a mapping
+    // naming a dictionary of another schema: `CREATE` makes it, `USAGE`
+    // names it again, and the dictionary's schema's `USAGE` names that.
+    Case {
+        shape: "a configuration's mapping names it and its dictionary",
+        setup: "CREATE SCHEMA {s}_c AUTHORIZATION {o}; GRANT CREATE ON SCHEMA {s}_c TO {a}; \
+                CREATE SCHEMA {s}_d AUTHORIZATION {o}; \
+                CREATE TEXT SEARCH DICTIONARY {s}_d.words (TEMPLATE = pg_catalog.simple);",
+        parts: &[
+            "GRANT USAGE ON SCHEMA {s}_c TO {a};",
+            "GRANT USAGE ON SCHEMA {s}_d TO {a};",
+        ],
+        run: "CREATE TEXT SEARCH CONFIGURATION {s}_c.c (PARSER = pg_catalog.\"default\"); \
+              ALTER TEXT SEARCH CONFIGURATION {s}_c.c ADD MAPPING FOR asciiword WITH {s}_d.words;",
+        expect: Expect::Demand,
+    },
+    // A serial-sequences grant on a partition names its root's sequence,
+    // in the root's schema (emit.rs `serial_sequence_permission`).
+    Case {
+        shape: "a grant on a root's sequence uses its schema",
+        setup: "CREATE SCHEMA {s}_r AUTHORIZATION {o}; \
+                CREATE TABLE {s}_r.p (id serial, k int) PARTITION BY RANGE (k); \
+                ALTER TABLE {s}_r.p OWNER TO {o}; \
+                GRANT USAGE ON SEQUENCE {s}_r.p_id_seq TO {a} WITH GRANT OPTION;",
+        parts: &["GRANT USAGE ON SCHEMA {s}_r TO {a};"],
+        run: "GRANT USAGE ON SEQUENCE {s}_r.p_id_seq TO {o};",
+        expect: Expect::Demand,
+    },
     // Its probe (preflight.rs delete_probe): `SELECT` on each referencing
     // child's key columns, as the apply login. The row check runs as the
     // child's owner and needs nothing.
@@ -742,7 +819,16 @@ async fn questions_as_the_login(base: &str, names: &Names, major: &str) {
              CREATE TABLE q.sp1 PARTITION OF q.sp FOR VALUES FROM (0) TO (10); \
              ALTER TABLE q.sp OWNER TO {o}; ALTER TABLE q.sp1 OWNER TO {o}; \
              GRANT USAGE ON SEQUENCE q.sp_id_seq TO {o2}; \
-             GRANT UPDATE (pid) ON q.rr TO {a};",
+             GRANT UPDATE (pid) ON q.rr TO {a}; \
+             CREATE SCHEMA q3 AUTHORIZATION {o}; \
+             CREATE TABLE q3.xp (id serial, k int) PARTITION BY RANGE (k); \
+             CREATE TABLE q.xp1 PARTITION OF q3.xp FOR VALUES FROM (0) TO (10); \
+             ALTER TABLE q3.xp OWNER TO {o}; ALTER TABLE q.xp1 OWNER TO {o}; \
+             CREATE TABLE q.par (id int PRIMARY KEY); ALTER TABLE q.par OWNER TO {a}; \
+             CREATE TABLE q.kid (pid int REFERENCES q.par (id) ON DELETE CASCADE); \
+             ALTER TABLE q.kid OWNER TO {o}; \
+             CREATE TABLE q.kid2 (pid int REFERENCES q.par (id) ON DELETE CASCADE); \
+             ALTER TABLE q.kid2 OWNER TO {o}; GRANT DELETE ON q.kid2 TO {a};",
             "q",
             names,
         ),
@@ -752,8 +838,21 @@ async fn questions_as_the_login(base: &str, names: &Names, major: &str) {
     let ask = |right, on| Asked {
         demand: Demand::new(right, on),
         created: false,
+        regranted: Default::default(),
     };
     let lock = Right::Privilege("UPDATE, DELETE, TRUNCATE");
+    let row_lock = Right::Privilege("INSERT, UPDATE, DELETE, TRUNCATE");
+    let reached = |operation| {
+        Securable::Reached(pbps_dialect::RowWrite {
+            table: table("par"),
+            operation,
+        })
+    };
+    let regranted = |role: &str, right, on: &str| Asked {
+        demand: Demand::new(right, Securable::Relation(table(on))),
+        created: false,
+        regranted: [role.into()].into(),
+    };
     let counter =
         |name: &str| Securable::Grant(pbps_model::GrantTarget::Sequence(table(name).column("id")));
     let asked = vec![
@@ -825,6 +924,7 @@ async fn questions_as_the_login(base: &str, names: &Names, major: &str) {
                 Securable::Grant(GrantTarget::Object(table("new"))),
             ),
             created: true,
+            regranted: Default::default(),
         },
         // A revoke aimed at a partition reaches its root's sequences.
         ask(
@@ -851,7 +951,32 @@ async fn questions_as_the_login(base: &str, names: &Names, major: &str) {
         Asked {
             demand: Demand::new(lock, Securable::Relation(table("new"))),
             created: true,
+            regranted: Default::default(),
         },
+        // 29: a serial-sequences grant on a partition whose root, and so its
+        // sequence, is in a schema the login may not use.
+        ask(
+            Right::GrantOption(Permission::SerialSequences),
+            Securable::Grant(GrantTarget::Object(table("xp1"))),
+        ),
+        // 30, 31: what the data-trigger guard locks beyond a delete's table:
+        // the two children its cascades write. An insert fires no action.
+        ask(
+            row_lock.clone(),
+            reached(pbps_dialect::RowOperation::Delete),
+        ),
+        ask(
+            row_lock,
+            reached(pbps_dialect::RowOperation::Insert {
+                columns: ["id".into()].into(),
+            }),
+        ),
+        // 32-34: after an earlier revoke from a role the login belongs to
+        // (here itself), held is not known; from another role it is; and an
+        // absent table stays absent.
+        regranted(&names.login, Right::Privilege("SELECT"), "mine"),
+        regranted(&names.owner, Right::Privilege("SELECT"), "mine"),
+        regranted(&names.login, Right::Ownership, "gone"),
     ];
     let mut conn = Conn::connect(
         Driver::Postgres,
@@ -898,13 +1023,15 @@ async fn questions_as_the_login(base: &str, names: &Names, major: &str) {
                 Holding::Held
             },
         ),
-        (22, Holding::Missing),
         (23, Holding::Held),
         (24, Holding::Missing),
         (25, Holding::Absent),
         (26, Holding::Held),
         (27, Holding::Missing),
         (28, Holding::Held),
+        (32, Holding::Unverified),
+        (33, Holding::Held),
+        (34, Holding::Absent),
     ];
     for (i, want) in expected {
         assert_eq!(
@@ -936,18 +1063,26 @@ async fn questions_as_the_login(base: &str, names: &Names, major: &str) {
         "{:?}",
         rights.answers
     );
+    // A serial-sequences grant or revoke names each sequence qualified: the
+    // schema they are in, here the table's, which the login may use.
+    let sequence_answer =
+        |i: usize| (rights.answers.iter()).filter(move |a| a.asked == i && a.right != "USAGE");
+    let usage = |i: usize| -> Vec<(&str, Holding)> {
+        (rights.answers.iter())
+            .filter(|a| a.asked == i && a.right == "USAGE")
+            .map(|a| (a.on.as_str(), a.holding))
+            .collect()
+    };
+    assert_eq!(usage(19), [("SCHEMA \"q\"", Holding::Held)]);
     // Both of the table's sequences, each granted by its owner, whom the
     // login is not; the other table's sequence is not revoked.
     assert_eq!(
-        holding(19),
+        sequence_answer(19).map(|a| a.holding).collect::<Vec<_>>(),
         vec![Holding::Missing, Holding::Missing],
         "{:?}",
         rights.answers
     );
-    let mut revoked: Vec<&str> = (rights.answers.iter())
-        .filter(|a| a.asked == 19)
-        .map(|a| a.on.as_str())
-        .collect();
+    let mut revoked: Vec<&str> = sequence_answer(19).map(|a| a.on.as_str()).collect();
     revoked.sort_unstable();
     assert_eq!(
         revoked,
@@ -955,18 +1090,49 @@ async fn questions_as_the_login(base: &str, names: &Names, major: &str) {
     );
     let grantor = format!("grantor \"{}\" to revoke USAGE", names.owner);
     assert!(
-        (rights.answers.iter())
-            .filter(|a| a.asked == 19)
-            .all(|a| a.right.contains(&grantor)),
+        sequence_answer(19).all(|a| a.right.contains(&grantor)),
         "{:?}",
         rights.answers
     );
     // The leaf's revoke is answered on its root's sequence.
-    let leaf: Vec<&str> = (rights.answers.iter())
-        .filter(|a| a.asked == 22)
-        .map(|a| a.on.as_str())
+    let leaf: Vec<(&str, Holding)> = sequence_answer(22)
+        .map(|a| (a.on.as_str(), a.holding))
         .collect();
-    assert_eq!(leaf, ["SEQUENCE owned by q.sp.id"], "{:?}", rights.answers);
+    assert_eq!(
+        leaf,
+        [("SEQUENCE owned by q.sp.id", Holding::Missing)],
+        "{:?}",
+        rights.answers
+    );
+    // A root in a schema the login may not use: its sequence's `USAGE` is
+    // missing there, where the partition's own schema is held.
+    assert_eq!(
+        usage(29),
+        [("SCHEMA \"q3\"", Holding::Missing)],
+        "{:?}",
+        rights.answers
+    );
+    // The cascade's children, each the lock's right and its schema: the
+    // child the login may delete from is held, the other is not.
+    let mut reached: Vec<(&str, &str, Holding)> = (rights.answers.iter())
+        .filter(|a| a.asked == 30)
+        .map(|a| (a.right.as_str(), a.on.as_str(), a.holding))
+        .collect();
+    reached.sort_unstable();
+    let any = "INSERT, UPDATE, DELETE or TRUNCATE";
+    assert_eq!(
+        reached,
+        [
+            (any, "TABLE \"q\".\"kid\"", Holding::Missing),
+            (any, "TABLE \"q\".\"kid2\"", Holding::Held),
+            ("USAGE", "SCHEMA \"q\"", Holding::Held),
+            ("USAGE", "SCHEMA \"q\"", Holding::Held),
+        ],
+        "{:?}",
+        rights.answers
+    );
+    // Negative: an insert's closure reaches no other table.
+    assert!(holding(31).is_empty(), "{:?}", rights.answers);
     // A list is reported as "any of".
     assert!(
         (rights.answers.iter())
@@ -1059,6 +1225,7 @@ async fn questions_as_the_login(base: &str, names: &Names, major: &str) {
                 Securable::Relation(table("new")),
             ),
             created: true,
+            regranted: Default::default(),
         },
     ];
     let rights = pbps_pg::doctor::plan_rights(&mut conn, &then)

@@ -4830,7 +4830,10 @@ applies.
   do; `securable.absent` for an object the database does not hold (the
   ledger's schema and an extension version the target lacks included); `permission.advised` for a right the
   statement survives without (PostgreSQL's `ANALYZE` skips a table its role
-  does not own). With no blocking gap, the human report ends by saying the
+  does not own); `permission.unverified`, a note, for a right an earlier
+  `GRANT` or `REVOKE` in the plan changes for a role the account belongs
+  to, which is counted as a check not made. With no blocking gap, the human
+  report ends by saying the
   account holds every right the plan spends only when no check was left
   unmade and no advised right is missing; otherwise it says no blocking gap
   was found and how many checks could not be made and advised rights are
@@ -4840,9 +4843,11 @@ applies.
   an engine that does not answer yet (SQL Server and SQLite).
 - **Limits** (DEC-3443.1). The read-back asks `SELECT` on the whole table,
   since the plan carries no column list, so a login holding `SELECT` only on
-  the declared columns is over-asked. An owner's `LOCK TABLE` asks `UPDATE`,
-  `DELETE` or `TRUNCATE`, so on PostgreSQL 17 and later an owner holding
-  only `MAINTAIN` is over-asked. A probe whose read is assembled at run
+  the declared columns is over-asked. Every `LOCK TABLE` apply takes, its
+  guards' included, asks its mode's table privilege, not `MAINTAIN`, so on
+  PostgreSQL 17 and later an owner holding only `MAINTAIN` is over-asked;
+  the data-trigger guard's closure is followed as the database stands, so a
+  foreign key the plan drops before the write is over-asked too. A probe whose read is assembled at run
   time (the delete's count of its referrers, the DEFAULT and range probes of a
   partition) is a note, not a check; where a statement makes the same read,
   that statement's demand asks it.

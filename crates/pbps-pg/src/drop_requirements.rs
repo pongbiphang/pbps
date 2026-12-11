@@ -10,6 +10,19 @@ fn qualified(table: &TableName) -> Result<String, String> {
     ))
 }
 
+/// The tables `check` locks, in order, each in [`LOCK`]: the parent a drop
+/// detaches the table from first, then the table. `doctor --plan` asks the
+/// lock's right of the same list (DEC-3443.2).
+pub(crate) fn lock_targets(guard: &DropGuard) -> impl Iterator<Item = &TableName> {
+    guard
+        .detach_from
+        .iter()
+        .chain(std::iter::once(&guard.table))
+}
+
+/// The mode `check` locks [`lock_targets`] in.
+pub(crate) const LOCK: crate::lock::Mode = crate::lock::Mode::AccessExclusive;
+
 /// The caller must already have opened the drop's transaction. These locks are
 /// deliberately acquired before the vetter's savepoint, so its rollback keeps
 /// them held until the DDL and the caller's commit. Never use ONLY here.
@@ -18,14 +31,11 @@ pub async fn check(
     admission: &crate::admission::Admission,
     guard: &DropGuard,
 ) -> Result<(), String> {
-    for table in guard
-        .detach_from
-        .iter()
-        .chain(std::iter::once(&guard.table))
-    {
+    for table in lock_targets(guard) {
         conn.execute(&format!(
-            "LOCK TABLE {} IN ACCESS EXCLUSIVE MODE",
-            qualified(table)?
+            "LOCK TABLE {} IN {} MODE",
+            qualified(table)?,
+            LOCK.sql()
         ))
         .await
         .map_err(|_| {

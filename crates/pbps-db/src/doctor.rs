@@ -558,6 +558,10 @@ pub enum Securable {
     /// out of a DEFAULT read them inside their statements, and the plan does
     /// not name them. The keys the plan drops before are left out.
     Referrers(ObjectName, BTreeSet<(ObjectName, String)>),
+    /// Every relation the data-trigger guard's closure locks beyond the table
+    /// a write names (the tables its foreign-key actions write), found when
+    /// the question is asked, as the guard finds them.
+    Reached(pbps_dialect::RowWrite),
     Type(ObjectName),
     Routine(pbps_model::RoutineId),
     /// An extension, by name: extensions are not schema-qualified.
@@ -658,6 +662,9 @@ impl Securable {
                 Self::Relation(was),
                 Self::Relation(now),
             ) if t == now => *t = was.clone(),
+            (Self::Reached(w), Self::Relation(was), Self::Relation(now)) if &w.table == now => {
+                w.table = was.clone();
+            }
             (Self::Grant(GrantTarget::Sequence(c)), Self::Relation(was), Self::Relation(now))
                 if &c.table == now =>
             {
@@ -689,6 +696,10 @@ impl Securable {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Holding {
     Held,
+    /// Not known: an earlier `GRANT` or `REVOKE` in the plan changes it for
+    /// a role the account belongs to, so the answer now is not the one apply
+    /// meets.
+    Unverified,
     Missing,
     /// The securable is not there, so nothing can be held on it.
     Absent,
@@ -717,6 +728,10 @@ pub struct Answer {
 pub struct Asked {
     pub demand: Demand,
     pub created: bool,
+    /// The grantees of the `GRANT` and `REVOKE` changes earlier in the plan
+    /// on the securable: where the account belongs to one, the right is
+    /// [`Holding::Unverified`].
+    pub regranted: BTreeSet<pbps_model::RoleName>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

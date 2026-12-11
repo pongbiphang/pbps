@@ -53,6 +53,7 @@ pub mod engine;
 pub mod engine_effects;
 pub mod extension_provider;
 mod index_policy;
+pub(crate) mod lock;
 pub mod resolver;
 pub mod search;
 pub mod sequence;

@@ -88,7 +88,7 @@ mod permission;
 mod policy;
 pub(crate) mod rebuild;
 mod role;
-mod row;
+pub(crate) mod row;
 mod row_defaults;
 mod search;
 mod table;
@@ -1723,7 +1723,8 @@ fn numbering(
     // Converted, given up or put on: one kind of source for another, under
     // the lock every read below is taken under.
     debug_assert!(numbering_locks(from, to));
-    let mut body = vec![format!("LOCK TABLE {t} IN ACCESS EXCLUSIVE MODE;")];
+    let lock = crate::lock::Mode::AccessExclusive.sql();
+    let mut body = vec![format!("LOCK TABLE {t} IN {lock} MODE;")];
     let mut variables = vec![("pbps_path", "text"), ("pbps_seq", "text")];
     if NumberingKind::of(from).is_some() {
         // The old source, before it goes: the sequence to drop, and, for a
@@ -2496,7 +2497,7 @@ fn detach_partition(
          \x20   o pg_catalog.oid := {t}::pg_catalog.regclass::pg_catalog.oid;\n\
          \x20   ns pg_catalog.oid := {s}::pg_catalog.regnamespace::pg_catalog.oid;\n\
          BEGIN\n\
-         \x20   LOCK TABLE ONLY {p} IN ACCESS EXCLUSIVE MODE;\n\
+         \x20   LOCK TABLE ONLY {p} IN {lock} MODE;\n\
          {clones}\n\
          \x20   {detach}\n\
          {checks}\n\
@@ -2504,6 +2505,7 @@ fn detach_partition(
          {settle}\n\
          END",
         targets = targets.join(", "),
+        lock = crate::lock::Mode::AccessExclusive.sql(),
         t = literal(&q),
         s = literal(&quote(&table.schema)?),
         clones = clones.join("\n"),
@@ -4776,7 +4778,7 @@ fn beside_its_default(
          \x20   fk record;\n\
          \x20   pubf record;\n\
          BEGIN\n\
-         \x20   LOCK TABLE ONLY {d} IN SHARE MODE;\n\
+         \x20   LOCK TABLE ONLY {d} IN {share} MODE;\n\
          {create_sql}\n\
          \x20   SELECT {range} INTO STRICT keep\n\
          \x20     FROM pg_catalog.pg_partitioned_table pt\n\
@@ -4958,6 +4960,7 @@ fn beside_its_default(
         // names (#1763 review). As text, as `EXCEPT` cannot compare a type
         // without an equality operator.
         put = literal(&format!("), put AS (INSERT INTO {q} (")),
+        share = crate::lock::Mode::Share.sql(),
         recomputed = refuse(format!(
             "moving its rows of the range of {name} out of {default} would change the value of a \
              generated column, which the new partition computes otherwise (as one of its \
@@ -5627,6 +5630,18 @@ fn without_declared_type_casts(default: &str) -> &str {
 /// included. That is the *precondition*'s case for a column the base state
 /// lacks: its `before` is what this plan's `AddColumn` left there, not a
 /// recorded cell.
+/// Whether a row statement's predicates compare a recorded cell at all
+/// (`recorded_cell`): one whose type is known, holding a value or a default
+/// that is a constant. `doctor --plan` asks `SELECT` on each column compared
+/// by the same answer (`row::row_reads`, DEC-3443.2).
+pub(crate) fn compares(cell: &Cell, typed: bool) -> bool {
+    typed
+        && match cell {
+            Cell::Value(_) => true,
+            Cell::Default(d) => crate::rows::is_constant(d),
+        }
+}
+
 fn recorded_cell(
     column: &str,
     cell: &Cell,
@@ -5634,7 +5649,7 @@ fn recorded_cell(
     renames: Option<&crate::type_refs::renames::TypeRenames>,
 ) -> Result<Option<String>, DialectError> {
     let quoted = quote(column)?;
-    let Some(ty) = ty else {
+    let Some(ty) = ty.filter(|_| compares(cell, true)) else {
         return Ok(None);
     };
     Ok(match cell {
@@ -5682,7 +5697,7 @@ fn defaulted_cell(
     let Some(ty) = ty else {
         return Ok(None);
     };
-    if !crate::rows::is_constant(default) {
+    if !compares(&Cell::Default(default.to_owned()), true) {
         return Ok(None);
     }
     // The expression is the user's text and the emitter's syntax follows it on

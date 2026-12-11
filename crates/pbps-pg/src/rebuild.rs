@@ -252,6 +252,14 @@ pub async fn observe(
     })
 }
 
+/// The lock `window` takes for a copy, recursive: its source tree. `doctor
+/// --plan` asks the lock's right of the same table (DEC-3443.2).
+pub(crate) fn window_lock(
+    copy: &pbps_model::CopyTableRows,
+) -> (&pbps_model::TableName, crate::lock::Mode) {
+    (&copy.source.name, crate::lock::Mode::AccessExclusive)
+}
+
 /// Lock the recursive source tree before reading the dependency closure again.
 pub async fn window(
     conn: &mut Conn,
@@ -266,9 +274,11 @@ pub async fn window(
             None
         }
     }) {
+        let (table, mode) = window_lock(copy);
         conn.execute(&format!(
-            "LOCK TABLE {} IN ACCESS EXCLUSIVE MODE",
-            qualified(&copy.source.name)?
+            "LOCK TABLE {} IN {} MODE",
+            qualified(table)?,
+            mode.sql()
         ))
         .await?;
         let observed = crate::catalog::introspect_within_transaction(conn).await?;

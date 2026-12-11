@@ -224,8 +224,12 @@ impl Engine for PostgresEngine {
         })
     }
 
-    fn demands(&self, change: &pbps_model::Change) -> Option<pbps_db::doctor::Demands> {
-        Some(crate::emit::demands::demands(change))
+    fn demands(
+        &self,
+        change: &pbps_model::Change,
+        statements: &[pbps_dialect::Statement],
+    ) -> Option<pbps_db::doctor::Demands> {
+        Some(crate::emit::demands::demands(change, statements))
     }
 
     fn spell_demand(&self, demand: &pbps_db::doctor::Demand) -> Option<(String, String)> {

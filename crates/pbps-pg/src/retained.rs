@@ -277,13 +277,19 @@ pub async fn equal(
     )
 }
 
+/// The table `hold` locks for a retained expression, and the mode. `doctor
+/// --plan` asks the mode's right of the same table (DEC-3443.2).
+pub(crate) fn held_lock(e: &RetainedExpression) -> (&TableName, crate::lock::Mode) {
+    (e.target.table(), crate::lock::Mode::AccessShare)
+}
+
 /// Locks precede every deployment statement and survive temporary-carrier cleanup.
 pub struct Held(Vec<(RetainedExpression, Observed)>);
 pub async fn hold(conn: &mut Conn, changes: &ChangeSet, authored: Option<&Schema>) -> Answer<Held> {
     let mut held = Vec::new();
     let mut locked = BTreeSet::new();
     for e in pbps_model::retained::expressions(changes) {
-        let table = e.target.table();
+        let (table, mode) = held_lock(e);
         if let Some(authored) = authored
             && e.target.expression(authored).map(String::as_str) != Some(e.before.as_str())
         {
@@ -294,8 +300,9 @@ pub async fn hold(conn: &mut Conn, changes: &ChangeSet, authored: Option<&Schema
         }
         if locked.insert(table) {
             conn.execute(&format!(
-                "LOCK TABLE {} IN ACCESS SHARE MODE;",
-                quoted(table)?
+                "LOCK TABLE {} IN {} MODE;",
+                quoted(table)?,
+                mode.sql()
             ))
             .await
             .map_err(|_| format!("cannot lock retained expression on {}", table.shown()))?;

@@ -612,7 +612,7 @@ pub enum ColumnDomain {
     Leaves,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct RowWrite {
     pub table: TableName,
     pub operation: RowOperation,
