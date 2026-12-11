@@ -287,6 +287,12 @@ fn a_declared_edge_between_free_steps_of_a_window_is_followed() {
         })
         .collect();
     assert_eq!(names, ["app.free_b", "app.free_a", "app.f()", "app.t.g"]);
+    // Debug assertions alone, as at the schedule's own call: `pbps-diff` is
+    // compiled without its `cfg(test)` here, so a release test build has no
+    // verifier to call. The expected order above is asserted in every build.
+    #[cfg(not(debug_assertions))]
+    let _ = (&before, &after, &before_ids, &after_ids);
+    #[cfg(debug_assertions)]
     pbps_diff::order::shadow::observe_scheduled(
         pbps_diff::Side {
             schema: &before,
