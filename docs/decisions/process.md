@@ -2816,7 +2816,8 @@ This entry records that rule and its first part, the state reader. The other par
   sentence a row below 6 already had in its first half: it names both numbers and
   says an older or a newer pbps recorded it. A newer one is read by upgrading. An
   older one is told two things the earlier "re-record it with `pbps baseline`" ran
-  together: only the pbps that recorded it reads it, and `pbps baseline --reason ...`
+  together: reading it takes a pbps of the format it was recorded in (any build of
+  that format, not the one that wrote it), and `pbps baseline --reason ...`
   records the database as it stands so that work goes on, without making that entry
   or file readable (`state show` of it is refused afterwards as before). The build
   check's refusal of a row at this number ends with the same sentence
