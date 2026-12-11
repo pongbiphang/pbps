@@ -74,7 +74,7 @@ pub fn has_drop_blocker_target(changes: &ChangeSet) -> bool {
     changes
         .changes
         .iter()
-        .any(|p| drop_op(&p.change).is_some() && !created.hold_the_key(&p.change))
+        .any(|p| !created.hold_the_key(&p.change) && drop_op(&p.change).is_some())
 }
 
 /// Stored catalog table names whose columns and indexes [`super::read_for_drops`] reads.
@@ -166,9 +166,15 @@ fn plan_op<'c>(
     index: usize,
     change: &'c Change,
 ) -> Option<DropOp<'c>> {
+    // The cheap questions first. A key of a table the plan creates is written
+    // inside that `CREATE` and asks nothing, so it is answered by one lookup,
+    // before the refusal's words are built and before `head_of` walks back over
+    // the keys ahead of it (a run of them is as long as the table has keys).
+    if created.hold_the_key(change) {
+        return None;
+    }
     drop_op(change).filter(|op| {
-        !matches!(op, DropOp::NeedsRebuild(_))
-            || (table_rebuild::head_of(changes, index).is_none() && !created.hold_the_key(change))
+        !matches!(op, DropOp::NeedsRebuild(_)) || table_rebuild::head_of(changes, index).is_none()
     })
 }
 
