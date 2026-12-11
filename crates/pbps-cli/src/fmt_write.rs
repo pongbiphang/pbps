@@ -32,23 +32,15 @@ pub(crate) struct Rewrite {
 
 /// What a run of writes did, in the order of the files.
 pub(crate) struct Written {
-    /// Files now holding the rendered text (under `--check`, the files that would),
-    /// whether this run wrote it or the file held it already.
+    /// Files now holding the rendered text, whether this run wrote it or the file
+    /// held it already. (`--check` builds none of this: it keeps the path and the
+    /// absorbed annotations of the files that differ and writes nothing.)
     pub changed: Vec<(PathBuf, Vec<Intent>)>,
     /// Files left as they were, and why: edited since they were read.
     pub skipped: Vec<(PathBuf, anyhow::Error)>,
     /// The write that failed. The run stops there, as it always did, so the
     /// files after it were not tried.
     pub failed: Option<(PathBuf, anyhow::Error)>,
-}
-
-/// What `--check` reports: every file that differs, and nothing read or written.
-pub(crate) fn would_change(files: Vec<Rewrite>) -> Written {
-    Written {
-        changed: files.into_iter().map(|f| (f.path, f.absorbed)).collect(),
-        skipped: Vec::new(),
-        failed: None,
-    }
 }
 
 /// Writes each file whose bytes are still the ones its text was rendered from.
@@ -344,17 +336,5 @@ mod tests {
         // Negative: with nothing skipped there is no finding and the run succeeds.
         let none = output::Report::new("fmt", skipped_findings(&[], false), None::<crate::FmtData>);
         assert!(none.outcome().is_ok());
-    }
-
-    #[test]
-    fn under_check_every_file_that_differs_is_listed_and_nothing_is_read() {
-        let dir = dir("check");
-        let files = rewrites(&dir, &["a.yml", "b.yml"]);
-        // Gone from disk: `--check` does not look.
-        std::fs::remove_file(dir.join("a.yml")).unwrap();
-        let done = would_change(files);
-        assert_eq!(done.changed.len(), 2);
-        assert!(done.skipped.is_empty() && done.failed.is_none());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

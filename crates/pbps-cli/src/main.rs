@@ -4907,8 +4907,11 @@ fn cmd_fmt(
     let registry = pbps_model::object_ref::Registry::new(&declared);
 
     // Rendered whole before the first write, so the writes are all that is left
-    // between a file's re-read and its replacement (#3362).
+    // between a file's re-read and its replacement (#3362). Under `--check` only
+    // what the report needs is kept as each file is compared: the text read and
+    // the text rendered are dropped, as they were before.
     let mut rendered_files: Vec<fmt_write::Rewrite> = Vec::new();
+    let mut not_canonical: Vec<(PathBuf, Vec<Intent>)> = Vec::new();
     for FmtInput {
         path,
         original,
@@ -4925,19 +4928,30 @@ fn cmd_fmt(
         if rendered == original {
             continue;
         }
-        rendered_files.push(fmt_write::Rewrite {
-            path,
-            original,
-            text: rendered,
-            absorbed,
-        });
+        if check {
+            not_canonical.push((path, absorbed));
+        } else {
+            rendered_files.push(fmt_write::Rewrite {
+                path,
+                original,
+                text: rendered,
+                absorbed,
+            });
+        }
     }
+    // The names and the identity are not read again, and the writes can be many.
+    drop(registry);
+    drop(declared);
     let fmt_write::Written {
         changed,
         skipped,
         failed,
     } = if check {
-        fmt_write::would_change(rendered_files)
+        fmt_write::Written {
+            changed: not_canonical,
+            skipped: Vec::new(),
+            failed: None,
+        }
     } else {
         fmt_write::write(rendered_files)
     };
