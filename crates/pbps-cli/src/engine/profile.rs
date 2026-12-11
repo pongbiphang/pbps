@@ -202,10 +202,38 @@ static SQLITE: Profile = Profile {
     connection_is_path: true,
 };
 
+/// Every variant is listed, so a new `CommandFeature` does not compile until SQL
+/// Server has an answer for it.
+///
+/// The three refused for objects SQL Server does not have are asked before
+/// identity resolution (`refuse_unsupported_intents`, `refuse_pull_flags`); left
+/// to resolution, a `drop-extension` ended as an intent that matches nothing and
+/// the user was sent to look for a misspelling (#3465). `Partitions` is not
+/// refused here: the engine refuses them later in its own words.
 fn mssql_unsupported_command(feature: CommandFeature) -> Option<&'static str> {
-    (feature == CommandFeature::DatabaseCreate).then_some(
-        "SQL Server does not support `--create`: a server's database is created by its administrator",
-    )
+    match feature {
+        CommandFeature::DatabaseCreate => Some(
+            "SQL Server does not support `--create`: a server's database is created by its administrator",
+        ),
+        CommandFeature::Extensions => {
+            Some("SQL Server has no extensions, so extension commands and flags do not apply")
+        }
+        CommandFeature::TextSearch => Some(
+            "SQL Server has no text search configurations or dictionaries, so text search \
+             commands do not apply",
+        ),
+        CommandFeature::DeclaredTypes => {
+            Some("SQL Server has no declared enum or domain types, so type intents do not apply")
+        }
+        CommandFeature::Resolver
+        | CommandFeature::TargetAssertions
+        | CommandFeature::DevPreview
+        | CommandFeature::Roles
+        | CommandFeature::ExclusionConstraints
+        | CommandFeature::Partitions
+        | CommandFeature::ManagedData
+        | CommandFeature::TableRebuild => None,
+    }
 }
 
 fn postgres_unsupported_command(feature: CommandFeature) -> Option<&'static str> {
