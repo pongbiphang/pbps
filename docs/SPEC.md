@@ -1887,9 +1887,12 @@ names; the codes are stable (DEC-2600.6).
   are not equal under lowercase, so they differ in Unicode normalisation (`é`
   precomposed and `e` with a combining accent), or a declared identity path
   that is the directory of another only once normalisation is ignored.
-  `validate` reports it everywhere. Unlike case, `plan` and every command that
-  plans a tree write refuse it before writing anything, on every disk: no probe
-  answers normalisation, and the tree is committed and checked out elsewhere.
+  A pair that differs in both case and normalisation (`É` precomposed and `é`
+  decomposed) is this code too. `validate` reports it everywhere. Unlike case,
+  `plan` and every command that plans a tree write refuse it before writing
+  anything, on every disk: the planner refuses every pair with one portable key
+  except a case-only pair where case is significant, since no probe answers
+  normalisation and the tree is committed and checked out elsewhere.
   The two declarations can coexist even on a disk that normalises names, when
   their extensions differ (`é.yml` and a decomposed `é.yaml`), and both mirror
   to `é.json`. The messages quote each spelling with its combining marks
@@ -1926,12 +1929,15 @@ names; the codes are stable (DEC-2600.6).
   processes with one id in different pid namespaces can disturb each other's
   probe, and the command then stops with an I/O error before writing anything.
 - **Folding is the portable key.** It is not NTFS's up-case table, APFS's own
-  rules, or full Unicode case folding (`ß` and `ss` are two names to pbps). A
-  pair that a file system joins and the key does not reaches the writer: where
-  the disk folds case the writer's own key is lowercase, and `same_file` asks
-  the file system before a removal, so a file just placed is never removed as
-  an old copy. Such a pair cannot be checked out side by side on that disk.
-  Compatibility forms (`ﬁ` and `fi`) are two names; no file system joins them.
+  rules, or full Unicode case folding: `ß` and `ss`, and the ligature `ﬁ` and
+  `fi`, are two names to pbps. Every default file system keeps them apart, so
+  refusing them would refuse projects that check out everywhere by default;
+  but a directory with full case folding (ext4 or f2fs with `chattr +F`) joins
+  both pairs. Such a pair reaches the writer. `same_file` asks the file system
+  before a removal, so a file just placed is never removed as an old copy. Two
+  declarations of such a pair that coexist on that disk (their extensions
+  differ: `ß.yml` and `ss.yaml`) mirror to one identity file there, and the
+  second write replaces the first; pbps does not detect it.
 - **macOS is not run by CI.** Its behaviour (APFS ignores case and normalises
   by default) is reasoned from the code and the Linux and Windows runs, not
   tested.

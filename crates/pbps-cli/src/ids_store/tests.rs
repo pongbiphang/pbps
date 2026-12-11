@@ -1551,7 +1551,7 @@ fn two_declarations_differing_only_in_normalisation_are_refused_on_every_disk() 
             "dbo.customer",
             "dbo.other",
             "\".pbps/ids/e\\u{301}.json\"",
-            "differ only in Unicode normalisation",
+            "differ in Unicode normalisation",
             "ids.normalization-collision",
             "nothing was written",
         ] {
@@ -1571,6 +1571,40 @@ fn a_file_and_a_directory_differing_only_in_normalisation_are_refused_on_every_d
         ("dbo.other", format!("{E_NFD}.json/b.yml").as_str(), &[]),
     ]);
     for error in refused_on_every_disk("nfd-file-dir", &paths) {
+        assert!(
+            error.contains("a file cannot also be a directory")
+                && error.contains("nothing was written"),
+            "{error}"
+        );
+    }
+}
+
+/// `É.yml` precomposed beside `é.yaml` decomposed: their NFD forms still differ
+/// in case, yet a disk that ignores case and normalises names keeps one file.
+/// `validate` calls it `ids.normalization-collision`, so the planner refuses it
+/// on a disk where case is significant too.
+#[test]
+fn a_pair_differing_in_case_and_normalisation_is_refused_on_every_disk() {
+    let paths = declared(&[
+        ("dbo.customer", "\u{c9}.yml", &["id", "name"]),
+        ("dbo.other", format!("{E_NFD}.yaml").as_str(), &[]),
+    ]);
+    for error in refused_on_every_disk("nfd-mixed", &paths) {
+        for needle in [
+            "\".pbps/ids/\u{c9}.json\"",
+            "\".pbps/ids/e\\u{301}.json\"",
+            "differ in Unicode normalisation",
+            "ids.normalization-collision",
+            "nothing was written",
+        ] {
+            assert!(error.contains(needle), "{needle}: {error}");
+        }
+    }
+    let paths = declared(&[
+        ("dbo.customer", "\u{c9}.yml", &["id", "name"]),
+        ("dbo.other", format!("{E_NFD}.json/b.yml").as_str(), &[]),
+    ]);
+    for error in refused_on_every_disk("nfd-mixed-dir", &paths) {
         assert!(
             error.contains("a file cannot also be a directory")
                 && error.contains("nothing was written"),

@@ -121,25 +121,19 @@ pub const NAME_LIMIT: usize = 255;
 /// both, so a project holding both cannot be checked out everywhere
 /// (DEC-3448.1).
 ///
-/// Lowercase rather than full case folding: lowercase is the folding the writer
-/// and every earlier check already use, so `ids.case-collision` keeps its exact
-/// meaning; a pair only full folding joins (`ß` and `ss`) is a stated limit
-/// (SPEC 5.6). Canonical, not compatibility, equivalence: no file system
-/// treats `ﬁ` as `fi`, and refusing it would refuse a project every file
-/// system holds.
+/// Lowercase rather than full case folding, and canonical rather than
+/// compatibility equivalence: lowercase is the folding the writer and every
+/// earlier check already use, so `ids.case-collision` keeps its exact meaning,
+/// and every default file system holds `ß` beside `ss` and `ﬁ` beside `fi`, so
+/// refusing them would refuse projects that check out everywhere by default.
+/// A directory with full case folding (ext4 or f2fs with `chattr +F`) joins
+/// both pairs; that is a stated limit of the key (SPEC 5.6).
 pub fn portable_key(path: &str) -> String {
     path.nfd()
         .collect::<String>()
         .to_lowercase()
         .nfd()
         .collect()
-}
-
-/// `path` in Unicode canonical decomposition (NFD): the key under which a file
-/// system that normalises names compares them, whatever form it stores. Public
-/// so the writer compares by it without a dependency of its own (DEC-3448.1).
-pub fn nfd(path: &str) -> String {
-    path.nfd().collect()
 }
 
 /// What [`name_len`] counts, for a message.

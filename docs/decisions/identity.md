@@ -2200,18 +2200,26 @@ class grows with every platform and every kind that gets a file.
   path that is the directory of another only once case or normalisation is
   ignored gets the code of what joins the two. `validate` reports it on every
   platform. Unlike `ids.case-collision`, the planner also refuses it before
-  writing anything, on every disk: `first_conflict` compares destinations by
-  `PathKey::joined` (this disk's key with normalisation ignored), because no
-  probe answers normalisation and `é.yml` beside a decomposed `é.yaml` coexist
-  even where names are normalised, both mirroring to `é.json`. `PathKey::of` is
-  unchanged. The messages quote each spelling with `Debug`, which escapes a
+  writing anything, on every disk. `first_conflict` groups destinations by the
+  portable key, the validator's classes, and refuses every pair in a group
+  except the one `PathKey::apart` keeps apart: a case-only pair where this disk
+  keeps case apart, which is `ids.case-collision` (DEC-2600.10). So a pair that
+  differs in both case and normalisation (`É.yml` beside a decomposed `é.yaml`)
+  is refused where case is significant too. No probe answers normalisation,
+  and `é.yml` beside a decomposed `é.yaml` coexist even where names are
+  normalised, both mirroring to `é.json`. The directory-above check cuts each
+  ancestor from the raw path, since normalising moves byte offsets.
+  `PathKey::of` is unchanged. The messages quote each spelling with `Debug`, which escapes a
   combining mark, because the two print alike.
 - **Why lowercase and not full case folding.** Lowercase is what the writer's
   key and the earlier check already use, so `ids.case-collision` keeps its
   exact meaning and no project that `validate` accepts today is refused for
   case. A pair only full folding joins (`ß`, `ss`) is a stated limit.
-- **Why canonical and not compatibility equivalence.** No file system treats
-  `ﬁ` as `fi`; refusing it would refuse a project every file system holds.
+- **Why canonical and not compatibility equivalence.** Every default file
+  system holds `ﬁ` beside `fi`; refusing them would refuse a project that
+  checks out everywhere by default. A directory with full case folding (ext4
+  or f2fs with `chattr +F`) joins them, as it joins `ß` and `ss`: both pairs
+  are stated limits of the key, not pairs no file system joins.
 - **Why no probe.** A probe answers for the disk it runs on, while the tree is
   committed and checked out elsewhere; the key answers for every checkout. A
   probe for the name limit or for normalisation would also be another writer
@@ -2225,7 +2233,10 @@ Pinned by the `ids_check` tests (an NFC/NFD pair and one that also differs in
 case give the new code; `é`/`e` and `ﬁ`/`fi` give nothing; a case-only pair
 gives only `ids.case-collision`; a file beside a directory of another case or
 normalisation gives that code), the `portable_key` unit test, the `ids_store`
-tests that `plan_keyed` refuses an NFC/NFD pair and an NFC file over an NFD
-directory under both keys while `é`/`e` and, where case is significant, a case
-pair still plan, the `refuse_folded_paths` test, and the CLI test that
-`validate` reports the pair and `plan` refuses it with nothing written.
+tests that `plan_keyed` refuses an NFC/NFD pair, an NFC file over an NFD
+directory, and a pair that differs in both case and normalisation (as a file
+and as a directory) under both keys while `é`/`e` and, where case is
+significant, a case pair still plan, the `refuse_folded_paths` test, and the
+CLI test that `validate` reports the pair (`ids.path-collision` where the disk
+reads both stems back in one spelling) and `plan` refuses it with nothing
+written.

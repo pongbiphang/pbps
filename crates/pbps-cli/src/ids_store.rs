@@ -193,19 +193,18 @@ impl PathKey {
         }
     }
 
-    /// The key two destinations of one write are told apart by: [`of`](Self::of)
-    /// with Unicode normalisation ignored as well. Two destinations must not
-    /// share a file on this disk, nor on any disk that normalises names: no
-    /// probe answers normalisation (DEC-3448.1), and the tree is committed and
-    /// checked out elsewhere, so a pair that only normalisation joins is
-    /// refused everywhere. `of` stays as it is for moves, the read-back proof
-    /// and removals, which are about this disk's files.
-    pub(crate) fn joined(self, path: &str) -> String {
-        if self.fold {
-            pbps_model::ids_check::portable_key(path)
-        } else {
-            pbps_model::ids_check::nfd(path)
-        }
+    /// Whether two destinations of one write are two files although their
+    /// portable keys (`ids_check::portable_key`) agree. Only one such pair
+    /// exists: two spellings that differ only in case, where this disk keeps
+    /// case apart. That is `ids.case-collision`, which the tree may hold where
+    /// case is significant (DEC-2600.10). Every other pair with one key is one
+    /// file on some disk that normalises names or ignores case; no probe
+    /// answers normalisation (DEC-3448.1), and the tree is committed and
+    /// checked out elsewhere, so such a pair is refused on every disk. `of`
+    /// stays as it is for moves, the read-back proof and removals, which are
+    /// about this disk's files.
+    pub(crate) fn apart(self, a: &str, b: &str) -> bool {
+        !self.fold && a != b && a.to_lowercase() == b.to_lowercase()
     }
 
     pub(crate) fn path(self, path: &Path) -> String {
@@ -1235,8 +1234,8 @@ pub(crate) fn plan_keyed(
         want.insert(uid.clone(), path);
     }
     // Step 5: the final destinations, checked once. Two objects may not share a
-    // file (same joined key: this disk's, with normalisation ignored, see
-    // `PathKey::joined`) and no destination may be a directory above another (a
+    // file (one portable key, unless `PathKey::apart` keeps them apart) and no
+    // destination may be a directory above another (a
     // file cannot also be a directory). A dropped object in the way goes to its
     // aside name (`<name>.<uid>.json`) and the check runs again on the result,
     // since the aside is itself a destination that can collide; a name that does
@@ -1250,10 +1249,11 @@ pub(crate) fn plan_keyed(
         } else if dead(&second) {
             second.clone()
         } else if same && key.of(&want[&first]) != key.of(&want[&second]) {
-            // Joined only by normalisation. Quoted with `Debug`, which writes a
-            // combining mark as `\u{..}`: the two print alike otherwise.
+            // Joined by normalisation, perhaps with case. Quoted with `Debug`,
+            // which writes a combining mark as `\u{..}`: the two print alike
+            // otherwise.
             return Err(refused(format!(
-                "{} and {} are declared at `{:?}` and `{:?}`, which differ only in Unicode \
+                "{} and {} are declared at `{:?}` and `{:?}`, which differ in Unicode \
                  normalisation; a file system that normalises names keeps one file \
                  (ids.normalization-collision), so rename one of the two YAML files",
                 name_of(&first),
@@ -1495,21 +1495,28 @@ fn aside_of(after: &IdsFile, uid: &Uid, n: usize) -> String {
     }
 }
 
-/// The first two destinations that cannot both exist, by [`PathKey::joined`]: the
-/// same file, or one a directory above the other. `true` when they are the same
-/// file.
+/// The first two destinations that cannot both exist: the same file, or one a
+/// directory above the other. `true` when they are the same file. Grouped by the
+/// portable key, the validator's classes (`ids_check`), so the planner refuses
+/// what `validate` reports, except a case-only pair where case is significant
+/// ([`PathKey::apart`]).
 fn first_conflict(want: &BTreeMap<Uid, String>, key: PathKey) -> Option<(Uid, Uid, bool)> {
-    let mut by_key: BTreeMap<String, &Uid> = BTreeMap::new();
+    use pbps_model::ids_check::portable_key;
+    let mut by_key: BTreeMap<String, Vec<(&Uid, &str)>> = BTreeMap::new();
     for (uid, path) in want {
-        if let Some(other) = by_key.insert(key.joined(path), uid) {
-            return Some((other.clone(), uid.clone(), true));
+        let group = by_key.entry(portable_key(path)).or_default();
+        if let Some((other, _)) = group.iter().find(|(_, p)| !key.apart(p, path)) {
+            return Some(((*other).clone(), uid.clone(), true));
         }
+        group.push((uid, path.as_str()));
     }
     for (uid, path) in want {
-        let folded = key.joined(path);
-        // Every directory above this destination, outermost first.
-        for (at, _) in folded.match_indices('/') {
-            if let Some(above) = by_key.get(&folded[..at]) {
+        // Every directory above this destination, outermost first, cut from
+        // the raw path: normalising changes byte offsets.
+        for (at, _) in path.match_indices('/') {
+            let dir = &path[..at];
+            let mut files = by_key.get(&portable_key(dir)).into_iter().flatten();
+            if let Some((above, _)) = files.find(|(_, p)| !key.apart(p, dir)) {
                 return Some(((*above).clone(), uid.clone(), false));
             }
         }
