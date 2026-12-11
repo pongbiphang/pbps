@@ -1642,10 +1642,19 @@ an existing column's sequence, a column that owns none is absent, as the
 emitted `GRANT` fails on it. A `serial-sequences` revoke asks the original
 grantor's authority over each `USAGE` entry on the table's owned sequences,
 the ones the emitted `REVOKE` visits: on a partition, its root's, found
-through `pg_partition_root` as the emitter finds them. DML into it is still answered
-against the deployer's default ACL (decision 484), because an owner can revoke
-its own `INSERT`; so is DML into a table the same change creates, as the
-move beside a DEFAULT inserts into its new partition. A read a statement
+through `pg_partition_root` as the emitter finds them. Every privilege spent
+on what the plan creates is still asked, marked created, and answered against
+the deployer's default ACL (decision 484): creation gives ownership, and
+ownership gives `ALTER`, `COMMENT`, `GRANT` and `DROP`, never a privilege.
+Measured on 16 and 18 under a default ACL that leaves the owner out (granted
+to another role, since an empty one sets nothing): the owner is refused
+`USAGE` on its new type in a column, `USAGE` on its new sequence, `SELECT` on
+its new table, and `CREATE FUNCTION` itself, whose validator checks `EXECUTE`
+on the routine it has just made; `ALTER`, `COMMENT`, `GRANT` and `DROP` stay
+its own. So is a privilege on what the same change creates, as the move
+beside a DEFAULT inserts into its new partition. The default ACL is merged
+as the engine merges it (`aclmerge`): an empty global entry adds nothing, so
+the schema's entry stands alone or, with none, the engine default. A read a statement
 makes is stated in its arm; a read only a pre-flight probe makes is not,
 since `doctor --plan` explains the probes themselves (DEC-3443.1). The reads
 that stay demands are the statements' own: the delete's guard counting its
@@ -1661,7 +1670,9 @@ with each part withheld and once with all of them, by
 `pbps-pg`'s live tests; the demands follow what was measured:
 
 - `ALTER TABLE`, `COMMENT ON`, `ALTER TYPE ... ADD VALUE`, `ATTACH` and
-  `DETACH PARTITION` (both tables), `DROP TRIGGER ... ON` and a retype that
+  a `DETACH PARTITION` that renames the clones it leaves (both tables; a
+  plain one needs the parent's owner alone, and `USAGE` on the partition's
+  schema to name it), `DROP TRIGGER ... ON` and a retype that
   rebuilds its indexes: ownership, and `USAGE` on the schema.
 - `DROP TABLE`, `DROP TYPE`, `DROP FUNCTION`: the object's or the schema's
   owner.
@@ -1684,6 +1695,17 @@ with each part withheld and once with all of them, by
   typed value, or a default that is a constant). Measured with the emitted
   delete on 16 and 18: `SELECT` on the key alone is refused where its
   `WHERE` holds another recorded cell.
+- An insert calls `nextval` on the sequence each DEFAULT of a column it
+  leaves out depends on: `USAGE` or `UPDATE` (`NEXTVAL`; measured on 16 and
+  18: `SELECT` is refused, and an identity needs neither, its sequence being
+  the engine's to call). `Securable::Numbered` is answered from the catalog's
+  dependencies of `pg_attrdef`, so a partition's DEFAULT gives its root's
+  sequence (DEC-2202.1); named by OID, it needs no `USAGE` on that sequence's
+  schema (measured). The columns the insert supplies are
+  `data_triggers::row_write`'s, the one list the emitter stamps its
+  statement with and apply's guard judges DEFAULTs by. A `serial` column the
+  plan creates gives a sequence the catalog does not hold yet: an insert
+  leaving it out asks that sequence as created (`Demands::serials`).
 - "Any one column" is `Securable::AnyColumn`, asked with
   `has_any_column_privilege`: held on the table or on one of its columns.
 - `LOCK TABLE` checks a table privilege, never a column's, even for the
@@ -1710,7 +1732,11 @@ with each part withheld and once with all of them, by
   a rehearsed statement's `adoption::hold_locks`; a rebuild copy's
   `rebuild::window_lock`; and a retained expression's `retained::held_lock`
   (`ACCESS SHARE`, before the first statement). A foreign key the plan drops
-  before the write is still followed: over-asked.
+  before the write is still followed: over-asked. A write's table and the
+  columns it names are folded back through the plan's renames by
+  `RowWrite::renamed`, the translation apply's guard spells a planned write
+  with, so an update's `ON UPDATE CASCADE` is followed from the updated
+  column's old name.
 - A `GRANT` or `REVOKE`: ownership or the privilege with grant option, and
   `USAGE` on the target's schema whether or not the plan creates the target
   (measured: a login with `CREATE` and no `USAGE` creates a table and is
@@ -1743,7 +1769,8 @@ with each part withheld and once with all of them, by
   tracking the effective rights is the smaller route: it needs no model of
   grants through roles, and a plan that changes the rights it spends later is
   rare. A table found when the question is asked (referrers, a closure) is
-  not matched.
+  not matched. The grantees are bound as one JSON array: a role's name may
+  hold the comma a list would be split on.
 - A numbering source put on a column (an identity or an owned sequence, by
   `AlterColumnNumbering` or with `AddColumn`): ownership and `CREATE` on the
   table's schema, which the sequence goes into, an identity's too; and

@@ -35,7 +35,10 @@ pub(crate) fn demands(change: &Change, statements: &[pbps_dialect::Statement]) -
                 if let Some(of) = &table.partition_of {
                     d.own(&of.parent);
                 }
-                table.columns.values().for_each(|c| d.uses(&c.ty));
+                for (column, spec) in &table.columns {
+                    d.uses(&spec.ty);
+                    d.numbered(&name.column(column.clone()), &spec.value_source);
+                }
                 // The move out of a DEFAULT (emit.rs `beside_its_default`):
                 // the new table is made `LIKE` its parent, the DEFAULT's rows
                 // of its range are counted `FOR UPDATE` and moved with
@@ -115,9 +118,14 @@ pub(crate) fn demands(change: &Change, statements: &[pbps_dialect::Statement]) -
                 names,
                 ..
             } => {
+                // `DETACH PARTITION` needs the parent's owner alone (measured
+                // on 16 and 18); renaming the clones it leaves alters the
+                // partition too, under a lock on its parent. Named qualified
+                // either way, the partition needs its schema's `USAGE`.
                 d.own(parent);
-                d.own(table);
+                d.privilege("USAGE", Securable::Schema(table.schema.clone()));
                 if crate::emit::detach_renames(names) {
+                    d.own(table);
                     d.privilege(LOCKS, rel(parent));
                 }
             }
@@ -222,16 +230,17 @@ pub(crate) fn demands(change: &Change, statements: &[pbps_dialect::Statement]) -
             | PolicyChange::SetRowSecurity { table, .. } => d.own(table),
         },
         Change::Row(written) => match written {
-            RowChange::InsertRow {
-                table,
-                key_column,
-                row,
-                ..
-            } => {
-                let columns = std::iter::once(key_column.clone())
-                    .chain(row.columns().map(|(c, _)| c.clone()))
-                    .collect();
-                d.privilege("INSERT", Securable::Columns(table.clone(), columns));
+            // The columns the INSERT names, as the emitter names them
+            // (`row_write`); a DEFAULT of a column it leaves out may call
+            // `nextval`, on a sequence the catalog says.
+            RowChange::InsertRow { table, .. } => {
+                if let Some(write) = crate::data_triggers::row_write(written) {
+                    if let pbps_dialect::RowOperation::Insert { columns } = &write.operation {
+                        let named = Securable::Columns(table.clone(), columns.clone());
+                        d.privilege("INSERT", named);
+                    }
+                    d.privilege(NEXTVAL, Securable::Numbered(write));
+                }
                 d.reads(table, written);
             }
             RowChange::UpdateRow { table, columns, .. } => {
@@ -461,6 +470,15 @@ impl Spend {
             let sequence = pbps_model::GrantTarget::Sequence(column.clone());
             self.0.creates.push(Securable::Grant(sequence));
         }
+        // An identity's sequence is the engine's to call; a `serial`'s is
+        // called by its column's DEFAULT, as the inserting role.
+        match source {
+            pbps_model::ValueSource::Sequence(_) => self.0.serials.push(column.clone()),
+            pbps_model::ValueSource::None
+            | pbps_model::ValueSource::Default(_)
+            | pbps_model::ValueSource::Identity(_)
+            | pbps_model::ValueSource::Generated(_) => {}
+        }
     }
 
     /// A new index goes into its table's schema, and `DefineIndex` checks
@@ -553,8 +571,12 @@ impl Spend {
             // it runs is named only inside the definition, which this tool
             // does not parse (ADR-0009 §1).
             ModuleId::Trigger { on, .. } => self.privilege("TRIGGER", rel(on)),
+            // `CREATE FUNCTION`'s validator checks `EXECUTE` on the routine
+            // it has just made, which its owner holds only by the deployer's
+            // default ACL (measured on 16 and 18, sql and plpgsql alike).
             ModuleId::Routine(routine) => {
                 self.create_in(&routine.name.schema);
+                self.privilege("EXECUTE", Securable::Routine(routine.clone()));
                 self.0.creates.push(Securable::Routine(routine.clone()));
             }
             ModuleId::Named(view) => {
@@ -601,6 +623,7 @@ impl Spend {
                 | Securable::AnyColumn(_)
                 | Securable::Referrers(..)
                 | Securable::Reached(_)
+                | Securable::Numbered(_)
                 | Securable::Extension(_)
                 | Securable::Grant(_) => None,
             };
@@ -626,6 +649,9 @@ fn schema_of(on: &Securable) -> Option<String> {
         | Securable::Referrers(o, _)
         | Securable::Type(o)
         | Securable::Search(_, o) => Some(o.schema.clone()),
+        // The sequences are named by OID in their DEFAULTs: no schema's
+        // `USAGE` (measured on 16 and 18).
+        Securable::Numbered(_) => None,
         Securable::Reached(write) => Some(write.table.schema.clone()),
         Securable::Routine(r) => Some(r.name.schema.clone()),
         Securable::Grant(GrantTarget::Schema(_)) => None,
@@ -633,6 +659,12 @@ fn schema_of(on: &Securable) -> Option<String> {
         Securable::Schema(_) | Securable::Extension(_) => None,
     }
 }
+
+/// What `nextval` checks on a sequence: either privilege, not `SELECT`
+/// (measured on 16 and 18 with an insert leaving a `serial` column out, and
+/// into a partition whose DEFAULT calls its root's sequence).
+/// `has_sequence_privilege` and the default ACL read the list as "any of".
+pub(crate) const NEXTVAL: &str = "USAGE, UPDATE";
 
 /// The right of the emitter's own `ACCESS EXCLUSIVE` locks
 /// ([`crate::lock::Mode::right`]).

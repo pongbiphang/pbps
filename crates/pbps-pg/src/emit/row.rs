@@ -4,16 +4,20 @@
 use super::*;
 
 pub(super) fn emit(pg: &Postgres, row: &RowChange, row_defaults: &RowDefaults<'_>) -> Sql {
-    match row {
-        // The mode is a property of the declaration, not of the database: it
-        // decides what future plans do about undeclared rows. The row changes
-        // it implies are separate entries in this same plan.
-        RowChange::SetDataMode { .. } | RowChange::SetEnsureKeys { .. } => Ok(Vec::new()),
-        // Reference data (ADR-0004). Each row change is one statement — a `DO`
-        // block carrying the write and the checks that hold it to what the
-        // plan reviewed — under the table's own write path, because the
-        // defaults those checks compare against are the user's verbatim
-        // expressions.
+    // The mode is a property of the declaration, not of the database: it
+    // decides what future plans do about undeclared rows. The row changes
+    // it implies are separate entries in this same plan.
+    let Some(write) = crate::data_triggers::row_write(row) else {
+        return Ok(Vec::new());
+    };
+    // Reference data (ADR-0004). Each row change is one statement — a `DO`
+    // block carrying the write and the checks that hold it to what the plan
+    // reviewed — under the table's own write path, because the defaults
+    // those checks compare against are the user's verbatim expressions. The
+    // statement carries the write it makes (`row_write`), the columns it
+    // names as these functions list them.
+    let sql = match row {
+        RowChange::SetDataMode { .. } | RowChange::SetEnsureKeys { .. } => return Ok(Vec::new()),
         RowChange::InsertRow {
             table,
             key_column,
@@ -22,26 +26,16 @@ pub(super) fn emit(pg: &Postgres, row: &RowChange, row_defaults: &RowDefaults<'_
             row,
             defaults,
             types,
-        } => row_statement(
-            pg,
+        } => insert_row(
             table,
-            pbps_dialect::RowOperation::Insert {
-                // The key and each cell the row sets, as `insert_row` lists them.
-                columns: std::iter::once(key_column.clone())
-                    .chain(row.columns().map(|(column, _)| column.clone()))
-                    .collect(),
-            },
-            atomically(&insert_row(
-                table,
-                key_column.raw(),
-                *identity_key,
-                key,
-                row,
-                defaults,
-                types,
-                row_defaults,
-            )?),
-        ),
+            key_column.raw(),
+            *identity_key,
+            key,
+            row,
+            defaults,
+            types,
+            row_defaults,
+        )?,
         RowChange::UpdateRow {
             table,
             key_column,
@@ -51,24 +45,17 @@ pub(super) fn emit(pg: &Postgres, row: &RowChange, row_defaults: &RowDefaults<'_
             types,
             after_types,
             key_type,
-        } => row_statement(
-            pg,
+        } => update_row(
             table,
-            pbps_dialect::RowOperation::Update {
-                columns: columns.keys().cloned().collect(),
-            },
-            atomically(&update_row(
-                table,
-                key_column.raw(),
-                key,
-                columns,
-                unchanged,
-                types,
-                after_types,
-                key_type.as_ref(),
-                row_defaults,
-            )?),
-        ),
+            key_column.raw(),
+            key,
+            columns,
+            unchanged,
+            types,
+            after_types,
+            key_type.as_ref(),
+            row_defaults,
+        )?,
         RowChange::DeleteRow {
             table,
             key_column,
@@ -78,22 +65,18 @@ pub(super) fn emit(pg: &Postgres, row: &RowChange, row_defaults: &RowDefaults<'_
             after_types,
             key_type,
             ..
-        } => row_statement(
-            pg,
+        } => delete_row(
             table,
-            pbps_dialect::RowOperation::Delete,
-            atomically(&delete_row(
-                table,
-                key_column.raw(),
-                key,
-                row,
-                types,
-                after_types,
-                key_type.as_ref(),
-                row_defaults,
-            )?),
-        ),
-    }
+            key_column.raw(),
+            key,
+            row,
+            types,
+            after_types,
+            key_type.as_ref(),
+            row_defaults,
+        )?,
+    };
+    row_statement(pg, &write.table, write.operation, atomically(&sql))
 }
 
 /// The columns a row statement reads, as `insert_row`, `update_row` and

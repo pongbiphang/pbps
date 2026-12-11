@@ -618,6 +618,33 @@ pub struct RowWrite {
     pub operation: RowOperation,
 }
 
+impl RowWrite {
+    /// This write under other names: its table by `table`, and each column
+    /// its operation names by `column`, asked under the write's own table.
+    /// `None` where `table` has no other name for it. Apply's data-trigger
+    /// guard spells a planned write as the catalog holds it before the plan
+    /// this way, and `doctor --plan` folds each of the plan's renames back the
+    /// same way (DEC-3443.2), so the two cannot name different columns.
+    #[must_use]
+    pub fn renamed(
+        &self,
+        table: impl FnOnce(&TableName) -> Option<TableName>,
+        column: impl Fn(&pbps_model::ColumnRef) -> pbps_model::ColumnName,
+    ) -> Option<Self> {
+        let mut operation = self.operation.clone();
+        if let RowOperation::Update { columns } | RowOperation::Insert { columns } = &mut operation
+        {
+            *columns = (columns.iter())
+                .map(|name| column(&self.table.column(name.clone())))
+                .collect();
+        }
+        Some(Self {
+            table: table(&self.table)?,
+            operation,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexBuild {
     pub table: TableName,

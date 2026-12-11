@@ -1073,3 +1073,165 @@ fn a_row_statement_reads_the_key_and_each_cell_it_compares() {
         "{insert:?}"
     );
 }
+
+/// An insert names the columns `row_write` lists, as the emitter stamps its
+/// statement, and asks `nextval`'s right of the sequences the DEFAULTs of
+/// the others call (DEC-3443.2). A table made with a `serial` column reports
+/// it for a later insert; an identity's sequence is the engine's to call.
+#[test]
+fn an_insert_asks_nextval_of_what_the_defaults_it_leaves_out_call() {
+    use pbps_dialect::{RowOperation, RowWrite};
+    let mut row = pbps_model::Row::default();
+    row.0
+        .insert("label".into(), pbps_model::Value::Text("a".into()));
+    let insert = Change::Row(RowChange::InsertRow {
+        table: t("app.ref"),
+        key_column: "id".into(),
+        identity_key: false,
+        key: pbps_model::RowKey::from("1"),
+        row,
+        defaults: Default::default(),
+        types: Default::default(),
+    });
+    let statements = crate::Postgres::new()
+        .fixture_emit(&insert, pbps_model::Strategy::default())
+        .expect("emit");
+    let stamped = (statements.iter())
+        .find_map(|s| s.row_write.clone())
+        .expect("a row write");
+    let named: std::collections::BTreeSet<pbps_model::ColumnName> =
+        ["id".into(), "label".into()].into();
+    assert_eq!(
+        stamped,
+        RowWrite {
+            table: t("app.ref"),
+            operation: RowOperation::Insert {
+                columns: named.clone()
+            },
+        }
+    );
+    let d = demands(&insert);
+    let nextval = Right::Privilege(NEXTVAL);
+    assert!(
+        has(&d, nextval.clone(), Securable::Numbered(stamped)),
+        "{d:?}"
+    );
+    let columns = Securable::Columns(t("app.ref"), named);
+    assert!(has(&d, Right::Privilege("INSERT"), columns), "{d:?}");
+    // Negative: a delete calls no DEFAULT.
+    let delete = demands(&Change::Row(RowChange::DeleteRow {
+        table: t("app.ref"),
+        key_column: "id".into(),
+        key: pbps_model::RowKey::from("1"),
+        cause: pbps_model::change::DeleteCause::Undeclared,
+        row: Default::default(),
+        dropped: Default::default(),
+        types: Default::default(),
+        after_types: Default::default(),
+        key_type: None,
+    }));
+    assert!(
+        !delete.needs.iter().any(|n| n.right == nextval),
+        "{delete:?}"
+    );
+    let column = |source| {
+        let mut column = pbps_model::Column::new("integer".parse().unwrap());
+        column.value_source = source;
+        column
+    };
+    let mut table = pbps_model::Table::default();
+    let serial = pbps_model::ValueSource::Sequence(pbps_model::OwnedSequence::serial());
+    let identity = pbps_model::ValueSource::Identity(pbps_model::Identity::new(1, 1));
+    table.columns.insert("n".into(), column(serial));
+    table.columns.insert("s".into(), column(identity));
+    table
+        .columns
+        .insert("k".into(), column(pbps_model::ValueSource::None));
+    let created = demands(&Change::Table(TableChange::CreateTable {
+        uid: Uid::generate(UidKind::Table),
+        name: t("app.n"),
+        table: Box::new(table),
+        beside_default: None,
+        moves_at_most: None,
+    }));
+    // Negative: neither the identity nor the plain column.
+    assert_eq!(created.serials, vec![t("app.n").column("n")]);
+}
+
+/// `DETACH PARTITION` alone needs the parent's owner (measured on 16 and
+/// 18); renaming the clones it leaves alters the partition too. Named
+/// qualified, the partition needs its schema's `USAGE` either way.
+#[test]
+fn a_plain_detach_asks_the_parent_s_owner_and_the_partition_s_schema() {
+    let detach = |names| {
+        demands(&Change::Partition(PartitionChange::DetachPartition {
+            uid: Uid::generate(UidKind::Table),
+            table: t("other.c"),
+            parent: t("app.p"),
+            names,
+            shape: Box::default(),
+        }))
+    };
+    let plain = detach(Vec::new());
+    assert!(has(
+        &plain,
+        Right::Ownership,
+        Securable::Relation(t("app.p"))
+    ));
+    let usage = Securable::Schema("other".into());
+    assert!(
+        has(&plain, Right::Privilege("USAGE"), usage.clone()),
+        "{plain:?}"
+    );
+    // Negative: not the partition's owner.
+    assert!(
+        !has(&plain, Right::Ownership, Securable::Relation(t("other.c"))),
+        "{plain:?}"
+    );
+    let renaming = detach(vec![pbps_model::DetachedName {
+        kind: pbps_model::DetachedKind::Index,
+        parent: "p_ix".into(),
+        name: Some("c_ix".into()),
+    }]);
+    assert!(
+        has(
+            &renaming,
+            Right::Ownership,
+            Securable::Relation(t("other.c"))
+        ),
+        "{renaming:?}"
+    );
+    assert!(has(&renaming, Right::Privilege("USAGE"), usage));
+}
+
+/// `CREATE FUNCTION`'s validator checks `EXECUTE` on the routine it has
+/// just made (measured on 16 and 18): asked of what the plan creates, which
+/// the default ACL answers.
+#[test]
+fn a_created_routine_spends_execute_on_itself() {
+    let id: ModuleId = "app.f(integer)".parse().unwrap();
+    let ModuleId::Routine(routine) = &id else {
+        panic!("a routine id");
+    };
+    let made = demands(&Change::Module(ModuleChange::CreateModule {
+        id: id.clone(),
+        module: Box::new(pbps_model::Module {
+            kind: pbps_model::ModuleKind::Function,
+            description: None,
+            definition: "(a integer) RETURNS int".to_owned(),
+            options: Default::default(),
+        }),
+    }));
+    let on = Securable::Routine(routine.clone());
+    assert!(
+        has(&made, Right::Privilege("EXECUTE"), on.clone()),
+        "{made:?}"
+    );
+    assert!(made.creates.contains(&on), "{made:?}");
+    // Negative: a dropped one spends its drop, not its execution.
+    let gone = demands(&Change::Module(ModuleChange::DropModule {
+        id,
+        kind: pbps_model::ModuleKind::Function,
+    }));
+    assert!(!has(&gone, Right::Privilege("EXECUTE"), on), "{gone:?}");
+}

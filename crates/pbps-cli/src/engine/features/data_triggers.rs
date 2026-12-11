@@ -160,11 +160,10 @@ impl Feature<pbps_pg::Postgres> for Postgres {
         baseline: &StateSnapshot,
         planned_ids: &IdsFile,
     ) -> anyhow::Result<Self::Guard> {
-        use pbps_dialect::{RowOperation, RowWrite};
+        use pbps_dialect::RowWrite;
         use pbps_model::Change;
         use pbps_model::ConstraintChange;
         use pbps_model::ModuleChange;
-        use pbps_model::RowChange;
         use pbps_model::TableChange;
         let mut writes = Vec::new();
         let mut dropped = pbps_pg::data_triggers::Dropped::default();
@@ -226,66 +225,29 @@ impl Feature<pbps_pg::Postgres> for Postgres {
                     operation: write.operation,
                 });
             }
-            let (table, mut operation) = if let Change::Row(RowChange::InsertRow {
-                table,
-                key_column,
-                row,
-                ..
-            }) = &planned.change
-            {
-                // The columns the INSERT names: the guard judges the
-                // DEFAULT of no other (#2748).
-                (
-                    table,
-                    RowOperation::Insert {
-                        columns: std::iter::once(key_column.clone())
-                            .chain(row.columns().map(|(column, _)| column.clone()))
-                            .collect(),
-                    },
-                )
-            } else if let Change::Row(RowChange::UpdateRow { table, columns, .. }) = &planned.change
-            {
-                (
-                    table,
-                    RowOperation::Update {
-                        columns: columns.keys().cloned().collect(),
-                    },
-                )
-            } else if let Change::Row(RowChange::DeleteRow { table, .. }) = &planned.change {
-                (table, RowOperation::Delete)
-            } else {
+            // The write as the emitter stamps it: an insert's columns are
+            // the ones the INSERT names, and the guard judges the DEFAULT of
+            // no other (#2748).
+            let Change::Row(row) = &planned.change else {
+                continue;
+            };
+            let Some(write) = pbps_pg::data_triggers::row_write(row) else {
                 continue;
             };
             // The logical target has the plan's final spelling; locks are
-            // acquired before any rename, through the stable table uid.
-            // New tables receive no existing-trigger allowance.
-            if let Some(old) = stored(table).as_ref() {
-                // Like the table, an updated or inserted column may still
-                // carry its pre-plan name while the guard authenticates
-                // triggers.
-                if let RowOperation::Update { columns } | RowOperation::Insert { columns } =
-                    &mut operation
-                {
-                    *columns = columns
-                        .iter()
-                        .map(|name| {
-                            let column = pbps_model::ColumnRef {
-                                table: table.clone(),
-                                name: name.clone(),
-                            };
-                            planned_names
-                                .column_uid(&column)
-                                .or_else(|| baseline_names.column_uid(&column))
-                                .and_then(|uid| baseline.ids.columns.get(uid))
-                                .map_or_else(|| name.clone(), |old| old.name.clone())
-                        })
-                        .collect();
-                }
-                writes.push(RowWrite {
-                    table: old.clone(),
-                    operation,
-                });
-            }
+            // acquired before any rename, through the stable table uid, and
+            // an updated or inserted column may still carry its pre-plan name
+            // while the guard authenticates triggers. New tables receive no
+            // existing-trigger allowance. `doctor --plan` folds the plan's
+            // renames back by the same `renamed` (DEC-3443.2).
+            let column = |column: &pbps_model::ColumnRef| {
+                planned_names
+                    .column_uid(column)
+                    .or_else(|| baseline_names.column_uid(column))
+                    .and_then(|uid| baseline.ids.columns.get(uid))
+                    .map_or_else(|| column.name.clone(), |old| old.name.clone())
+            };
+            writes.extend(write.renamed(|table| stored(table), column));
         }
         Ok(
             pbps_pg::data_triggers::prepare(conn, admission, &writes, &baseline.schema, &dropped)

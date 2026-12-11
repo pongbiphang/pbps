@@ -569,3 +569,174 @@ fn a_right_spent_after_an_earlier_grant_or_revoke_carries_its_grantee() {
         Some("dev: no blocking gap was found, but 1 check could not be made (see above)")
     );
 }
+
+/// Walks `changes` with each one's statements given.
+fn walked_with(changes: &[Change], statements: &[Vec<Statement>]) -> Walk {
+    let steps: Vec<(usize, &[Statement])> = (statements.iter().enumerate())
+        .map(|(i, s)| (i, s.as_slice()))
+        .collect();
+    walk(changes, &steps, std::iter::empty(), pg).unwrap()
+}
+
+/// An update after the plan renames its table and the updated column asks
+/// what its foreign-key actions lock under the names the catalog has now:
+/// the `ON UPDATE CASCADE` edge is found by the column's old name, as
+/// apply's guard finds it (`RowWrite::renamed`).
+#[test]
+fn an_update_after_renames_asks_its_cascade_under_the_old_names() {
+    use pbps_dialect::{RowOperation, RowWrite};
+    let rename_column = Change::Column(ColumnChange::RenameColumn {
+        uid: Uid::generate(UidKind::Column),
+        table: t("app.q"),
+        from: "code".into(),
+        to: "code2".into(),
+        table_was: Some(t("app.p")),
+    });
+    let update = |table: &str, column: &str| RowWrite {
+        table: t(table),
+        operation: RowOperation::Update {
+            columns: [column.into()].into(),
+        },
+    };
+    let write = update("app.q", "code2");
+    let row = Change::Row(RowChange::UpdateRow {
+        table: t("app.q"),
+        key_column: "id".into(),
+        key: pbps_model::RowKey::from("1"),
+        columns: [(
+            "code2".into(),
+            (
+                pbps_model::Cell::Value(pbps_model::Value::Int(1)),
+                pbps_model::Cell::Value(pbps_model::Value::Int(2)),
+            ),
+        )]
+        .into(),
+        unchanged: Default::default(),
+        types: Default::default(),
+        after_types: Default::default(),
+        key_type: None,
+    });
+    let stamped = |w: &RowWrite| {
+        vec![Statement::new("DO $$ $$;").writing_rows(w.table.clone(), w.operation.clone())]
+    };
+    let ddl = || vec![Statement::new("ALTER TABLE x;")];
+    let walk = walked_with(
+        &[rename("app.p", "app.q"), rename_column, row.clone()],
+        &[ddl(), ddl(), stamped(&write)],
+    );
+    let lock = Right::Privilege("INSERT, UPDATE, DELETE, TRUNCATE");
+    let reached = |w| Securable::Reached(w);
+    assert!(
+        asks(&walk, lock.clone(), reached(update("app.p", "code"))),
+        "{:?}",
+        walk.asked
+    );
+    // Negative: not under the name the plan gives it.
+    assert!(!asks(
+        &walk,
+        lock.clone(),
+        reached(update("app.p", "code2"))
+    ));
+    // Without the renames, the write is asked as it is spelled.
+    let alone = walked_with(&[row], &[stamped(&write)]);
+    assert!(asks(&alone, lock, reached(write)));
+}
+
+/// An insert leaving out a `serial` column the plan has made calls its new
+/// sequence's `nextval`, which the catalog does not hold yet: asked as
+/// created, of the default ACL. A column it supplies, or an identity, is not.
+#[test]
+fn an_insert_leaving_out_a_new_serial_asks_its_sequence_as_created() {
+    let column = |source| {
+        let mut column = pbps_model::Column::new("integer".parse().unwrap());
+        column.value_source = source;
+        column
+    };
+    let mut table = pbps_model::Table::default();
+    let serial = || pbps_model::ValueSource::Sequence(pbps_model::OwnedSequence::serial());
+    table.columns.insert("n".into(), column(serial()));
+    table.columns.insert("m".into(), column(serial()));
+    let identity = pbps_model::ValueSource::Identity(pbps_model::Identity::new(1, 1));
+    table.columns.insert("s".into(), column(identity));
+    let made = Change::Table(TableChange::CreateTable {
+        uid: Uid::generate(UidKind::Table),
+        name: t("app.n"),
+        table: Box::new(table),
+        beside_default: None,
+        moves_at_most: None,
+    });
+    let mut row = pbps_model::Row::default();
+    row.0.insert("m".into(), pbps_model::Value::Int(7));
+    let insert = Change::Row(RowChange::InsertRow {
+        table: t("app.n"),
+        key_column: "id".into(),
+        identity_key: false,
+        key: pbps_model::RowKey::from("1"),
+        row,
+        defaults: Default::default(),
+        types: Default::default(),
+    });
+    let walk = walked(&[made, insert]);
+    let sequence =
+        |c: &str| Securable::Grant(pbps_model::GrantTarget::Sequence(t("app.n").column(c)));
+    let nextval = |c: &str| {
+        (walk.asked.iter())
+            .filter(|a| {
+                a.demand.right == Right::Privilege("USAGE, UPDATE") && a.demand.on == sequence(c)
+            })
+            .map(|a| a.created)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(nextval("n"), [true], "{:?}", walk.asked);
+    // Negative: the supplied serial, and the identity.
+    assert!(nextval("m").is_empty(), "{:?}", walk.asked);
+    assert!(nextval("s").is_empty(), "{:?}", walk.asked);
+}
+
+/// A privilege on what the plan creates is asked, as created, of the
+/// default ACL, which may leave it out (measured on 16 and 18); only what
+/// ownership itself gives is met by the creation.
+#[test]
+fn a_privilege_on_what_the_plan_creates_is_asked_and_ownership_is_met() {
+    let ty: pbps_model::TypeRef = "app.e".parse().unwrap();
+    let made = Change::Type(pbps_model::TypeChange::CreateType {
+        uid: Uid::generate(UidKind::Type),
+        name: ty.clone(),
+        definition: Box::new(pbps_model::ManagedType::Enum {
+            values: vec!["a".into()],
+        }),
+    });
+    let mut column = pbps_model::Column::new("app.e".parse().unwrap());
+    column.nullable = true;
+    let used = Change::Column(ColumnChange::AddColumn {
+        uid: Uid::generate(UidKind::Column),
+        table: t("app.t"),
+        name: "v".into(),
+        column: Box::new(column),
+    });
+    let altered = Change::TypeValue(pbps_model::TypeValueChange::AddEnumValue {
+        uid: Uid::generate(UidKind::Type),
+        name: ty,
+        value: "b".into(),
+        placement: None,
+        ordinal: 1,
+        definition: Box::new(pbps_model::ManagedType::Enum {
+            values: vec!["a".into(), "b".into()],
+        }),
+    });
+    let walk = walked(&[made, used, altered]);
+    let on = Securable::Type(t("app.e"));
+    let usage = (walk.asked.iter())
+        .find(|a| a.demand.right == Right::Privilege("USAGE") && a.demand.on == on)
+        .map(|a| a.created);
+    assert_eq!(usage, Some(true), "{:?}", walk.asked);
+    // Negative: its ownership is met by the creation, not asked.
+    assert!(!asks(&walk, Right::Ownership, on.clone()));
+    assert!(
+        walk.by_creation
+            .iter()
+            .any(|(d, _)| d.right == Right::Ownership && d.on == on),
+        "{:?}",
+        walk.by_creation
+    );
+}

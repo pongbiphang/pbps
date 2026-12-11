@@ -562,6 +562,11 @@ pub enum Securable {
     /// a write names (the tables its foreign-key actions write), found when
     /// the question is asked, as the guard finds them.
     Reached(pbps_dialect::RowWrite),
+    /// Every sequence an insert calls `nextval` on: the ones the DEFAULTs of
+    /// the columns it leaves out use, found in the catalog when the question
+    /// is asked (a partition's DEFAULT names its root's sequence,
+    /// DEC-2202.1). The write names the columns it supplies.
+    Numbered(pbps_dialect::RowWrite),
     Type(ObjectName),
     Routine(pbps_model::RoutineId),
     /// An extension, by name: extensions are not schema-qualified.
@@ -627,6 +632,10 @@ pub struct Demands {
     /// Foreign keys this change drops, as `(table, constraint)`: gone before a
     /// later statement reads the referrers (decision 513).
     pub drops_keys: Vec<(ObjectName, String)>,
+    /// The `serial` columns this change gives a new sequence: an insert that
+    /// leaves one out later calls `nextval` on a sequence the catalog does
+    /// not hold yet, as a [`Securable::Grant`] of it names it.
+    pub serials: Vec<pbps_model::ColumnRef>,
 }
 
 impl Securable {
@@ -662,8 +671,27 @@ impl Securable {
                 Self::Relation(was),
                 Self::Relation(now),
             ) if t == now => *t = was.clone(),
-            (Self::Reached(w), Self::Relation(was), Self::Relation(now)) if &w.table == now => {
-                w.table = was.clone();
+            // A write's table and the columns it names, folded by the same
+            // translation apply's guard spells a write with.
+            (Self::Reached(w) | Self::Numbered(w), Self::Relation(was), Self::Relation(now))
+                if &w.table == now =>
+            {
+                if let Some(back) = w.renamed(|_| Some(was.clone()), |c| c.name.clone()) {
+                    *w = back;
+                }
+            }
+            (
+                Self::Reached(w) | Self::Numbered(w),
+                Self::Columns(_, was),
+                Self::Columns(table, now),
+            ) if &w.table == table && now.len() == 1 => {
+                let renamed = |c: &pbps_model::ColumnRef| match was.first() {
+                    Some(was) if now.contains(&c.name) => was.clone(),
+                    _ => c.name.clone(),
+                };
+                if let Some(back) = w.renamed(|t| Some(t.clone()), renamed) {
+                    *w = back;
+                }
             }
             (Self::Grant(GrantTarget::Sequence(c)), Self::Relation(was), Self::Relation(now))
                 if &c.table == now =>

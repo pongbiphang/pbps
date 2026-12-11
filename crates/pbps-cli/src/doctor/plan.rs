@@ -48,26 +48,22 @@ impl Walk {
         regrants: &[Regrant],
     ) {
         let by_creation = created.iter().any(|c| need.on.owned_through(c));
-        // A privilege on a table's rows stays asked even of a table the plan
-        // creates, the spending change included: its owner can revoke it
-        // from itself (decision 484).
-        let rows = matches!(need.right, Right::Privilege(_))
-            && matches!(
-                need.on,
-                Securable::Relation(_)
-                    | Securable::Columns(..)
-                    | Securable::AnyColumn(_)
-                    | Securable::Referrers(..)
-            );
+        // A privilege stays asked even of what the plan creates, the
+        // spending change included: creation gives ownership, and what its
+        // owner holds besides is the deployer's default ACL, which may leave
+        // it out (decision 484; measured on 16 and 18 for tables, sequences,
+        // types, routines and schemas). Only what ownership itself gives is
+        // met by creation.
+        let privilege = matches!(need.right, Right::Privilege(_));
         // A grant on it is still asked, of the server alone: creation gives
         // the grant option, not a privilege the server does not have
         // (`MAINTAIN` before PostgreSQL 17).
         let grant = matches!(need.right, Right::GrantOption(_));
-        if let (true, false, false, Some(at)) = (by_creation, rows, grant, by) {
+        if let (true, false, false, Some(at)) = (by_creation, privilege, grant, by) {
             self.by_creation.push((need, at));
             return;
         }
-        let created = by_creation || (rows && own.iter().any(|c| need.on.owned_through(c)));
+        let created = by_creation || (privilege && own.iter().any(|c| need.on.owned_through(c)));
         need.on = before_renames(need.on, renamed);
         let regranted = (regrants.iter())
             .filter(|(on, _)| need.on == *on || need.on.owned_through(on))
@@ -117,6 +113,28 @@ fn regrant(change: &Change, renamed: &[Rename]) -> Option<Regrant> {
     Some((before_renames(on, renamed), role.clone()))
 }
 
+/// What an insert's `nextval` spends on the sequences of the `serial`
+/// columns the plan created and the insert leaves out: the catalog, which
+/// answers [`Securable::Numbered`], does not hold them yet. Each is asked as
+/// created, of the deployer's default ACL.
+fn new_sequences<'a>(need: &Demand, serials: &'a [Securable]) -> Vec<(Demand, &'a Securable)> {
+    use pbps_dialect::{RowOperation, RowWrite};
+    let Securable::Numbered(RowWrite {
+        table,
+        operation: RowOperation::Insert { columns },
+    }) = &need.on
+    else {
+        return Vec::new();
+    };
+    (serials.iter())
+        .filter(|s| {
+            matches!(s, Securable::Grant(pbps_model::GrantTarget::Sequence(c))
+                if &c.table == table && !columns.contains(&c.name))
+        })
+        .map(|s| (Demand::new(need.right.clone(), s.clone()), s))
+        .collect()
+}
+
 /// Walks the changes in apply order. `steps` is each change's index and its
 /// statements; `data` the tables whose rows are read back. `None` when the
 /// engine states no demand for a change: not answered.
@@ -129,6 +147,8 @@ pub(crate) fn walk<'a>(
     let (mut walk, mut created, mut renamed) = (Walk::default(), Vec::new(), Vec::new());
     let mut dropped_keys = std::collections::BTreeSet::new();
     let mut regrants = Vec::new();
+    // The sequences of the `serial` columns the plan has created so far.
+    let mut serials: Vec<Securable> = Vec::new();
     let mut position = 0;
     for (change, statements) in steps {
         let change = changes.get(*change)?;
@@ -143,10 +163,20 @@ pub(crate) fn walk<'a>(
             if let Securable::Referrers(_, gone) = &mut need.on {
                 gone.extend(dropped_keys.iter().cloned());
             }
+            for (need, sequence) in new_sequences(&need, &serials) {
+                let own = std::slice::from_ref(sequence);
+                walk.take(need, Some(at), &created, own, &renamed, &regrants);
+            }
             walk.take(need, Some(at), &created, &d.creates, &renamed, &regrants);
         }
         regrants.extend(regrant(change, &renamed));
+        let made = d.serials.into_iter();
+        serials.extend(made.map(|c| Securable::Grant(pbps_model::GrantTarget::Sequence(c))));
         for (from, to) in d.renames {
+            // Folded forward: what the plan created is named as it is now.
+            for s in &mut serials {
+                *s = s.before_rename(&to, &from);
+            }
             match created.iter_mut().find(|c| **c == from) {
                 Some(c) => *c = to,
                 None => renamed.push((from, to)),

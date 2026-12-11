@@ -332,6 +332,45 @@ pub fn guarded_write(statement: &pbps_dialect::Statement) -> Option<&RowWrite> {
     statement.row_write.as_ref().or(statement.rewrites.as_ref())
 }
 
+/// The write a row change's statement makes, in the plan's final spelling:
+/// its table, and the columns it names as `insert_row` and `update_row`
+/// write them (the key and the row's cells; the SET list). The emitter
+/// stamps its statement with it, apply's guard judges the DEFAULTs of no
+/// other column (#2748), and `doctor --plan` asks `nextval`'s right of the
+/// sequences of the columns an insert leaves out (DEC-3443.2). `None` for a
+/// change that writes no row.
+#[must_use]
+pub fn row_write(row: &pbps_model::RowChange) -> Option<RowWrite> {
+    use pbps_model::RowChange;
+    let (table, operation) = match row {
+        RowChange::SetDataMode { .. } | RowChange::SetEnsureKeys { .. } => return None,
+        RowChange::InsertRow {
+            table,
+            key_column,
+            row,
+            ..
+        } => (
+            table,
+            RowOperation::Insert {
+                columns: std::iter::once(key_column.clone())
+                    .chain(row.columns().map(|(column, _)| column.clone()))
+                    .collect(),
+            },
+        ),
+        RowChange::UpdateRow { table, columns, .. } => (
+            table,
+            RowOperation::Update {
+                columns: columns.keys().cloned().collect(),
+            },
+        ),
+        RowChange::DeleteRow { table, .. } => (table, RowOperation::Delete),
+    };
+    Some(RowWrite {
+        table: table.clone(),
+        operation,
+    })
+}
+
 /// The mode the guard locks each relation in.
 pub(crate) const LOCK: crate::lock::Mode = crate::lock::Mode::RowExclusive;
 

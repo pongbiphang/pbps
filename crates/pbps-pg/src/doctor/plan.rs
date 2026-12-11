@@ -40,18 +40,24 @@ pub async fn plan_rights(conn: &mut Conn, asked: &[Asked]) -> Result<PlanRights,
         {
             rights.answers.extend(serial_schemas(conn, i, table).await?);
         }
+        // What this plan creates has no ACL yet: what its owner will hold is
+        // the deployer's default ACL (decision 484).
+        if *created
+            && let (Right::Privilege(word), Some((schema, kind))) =
+                (&demand.right, created_kind(&demand.on))
+        {
+            let held = super::data::future_privilege(conn, schema, kind, word).await?;
+            let on = spell(&demand.on);
+            let right = reported(&demand.right);
+            rights.answers.push(answer(i, right, on, held.into()));
+            continue;
+        }
         match (&demand.on, &demand.right) {
-            // A table this plan creates has no ACL yet: what its owner will
-            // hold is the deployer's default ACL (decision 484).
-            (On::Relation(o) | On::Columns(o, _) | On::AnyColumn(o), Right::Privilege(word))
-                if *created =>
-            {
-                let held = super::data::future_privilege(conn, &o.schema, word).await?;
-                let on = spell(&demand.on);
-                let right = reported(&demand.right);
-                rights.answers.push(answer(i, right, on, held.into()));
-            }
             (On::Referrers(o, gone), Right::Privilege(word)) => referrers.push((i, o, gone, *word)),
+            (On::Numbered(write), Right::Privilege(word)) => {
+                let answers = numbered_answers(conn, i, write, word).await?;
+                rights.answers.extend(answers);
+            }
             (On::Reached(write), Right::Privilege(word)) => {
                 let answers = reached_answers(conn, i, write, word).await?;
                 rights.answers.extend(answers);
@@ -97,14 +103,17 @@ async fn unverified(
     if roles.is_empty() {
         return Ok(());
     }
-    let names: Vec<&str> = roles.into_iter().collect();
+    // Bound as one JSON array, each name whole: a role's name may hold any
+    // character, the separator a list would split on included.
+    let names = serde_json::to_string(&roles).unwrap_or_default();
     let rows = conn
         .query_with(
             "SELECT r.rolname AS role_name
                FROM pg_catalog.pg_roles r
-              WHERE r.rolname = ANY (pg_catalog.string_to_array($1, ','))
+              WHERE r.rolname = ANY (ARRAY(
+                      SELECT pg_catalog.json_array_elements_text($1::text::pg_catalog.json)))
                 AND pg_catalog.pg_has_role(r.oid, 'MEMBER')",
-            &[Param::Str(&names.join(","))],
+            &[Param::Str(&names)],
         )
         .await?;
     let mut member = BTreeSet::new();
@@ -156,6 +165,93 @@ async fn reached_answers(
             let schema = spell(&On::Schema(table.schema.clone()));
             out.push(answer(i, "USAGE", schema, flag(row, "usage_ok")?.into()));
         }
+    }
+    Ok(out)
+}
+
+/// The kind and schema of what a created securable is, as the default ACL
+/// files it: `None` for one no privilege of the plan's is asked on.
+fn created_kind(on: &On) -> Option<(&str, super::data::Created)> {
+    use super::data::Created;
+    match on {
+        On::Relation(o) | On::Columns(o, _) | On::AnyColumn(o) => Some((&o.schema, Created::Table)),
+        On::Type(o) => Some((&o.schema, Created::Type)),
+        On::Routine(r) => Some((&r.name.schema, Created::Function)),
+        On::Grant(pbps_model::GrantTarget::Sequence(c)) => {
+            Some((&c.table.schema, Created::Sequence))
+        }
+        On::Schema(_)
+        | On::Referrers(..)
+        | On::Reached(_)
+        | On::Numbered(_)
+        | On::Search(..)
+        | On::Extension(_)
+        | On::Grant(_) => None,
+    }
+}
+
+/// The sequences an insert calls `nextval` on: those the DEFAULT of each
+/// column it leaves out depends on, a partition's naming its root's
+/// (DEC-2202.1), each asked `NEXTVAL`'s right. Named by OID, the DEFAULT
+/// needs no `USAGE` on the sequence's schema (measured on 16 and 18). An
+/// identity column has no DEFAULT: the engine calls its sequence.
+async fn numbered_answers(
+    conn: &mut Conn,
+    i: usize,
+    write: &pbps_dialect::RowWrite,
+    word: &'static str,
+) -> Result<Vec<Answer>, DbError> {
+    let supplied: Vec<&str> = match &write.operation {
+        pbps_dialect::RowOperation::Insert { columns } => {
+            columns.iter().map(pbps_model::ColumnName::raw).collect()
+        }
+        pbps_dialect::RowOperation::Update { .. }
+        | pbps_dialect::RowOperation::Delete
+        | pbps_dialect::RowOperation::Rewrite { .. }
+        | pbps_dialect::RowOperation::Copy { .. } => return Ok(Vec::new()),
+    };
+    let supplied = serde_json::to_string(&supplied).unwrap_or_default();
+    let rows = conn
+        .query_with(
+            "SELECT DISTINCT sn.nspname AS schema_name, s.relname AS sequence_name,
+                    pg_catalog.has_sequence_privilege(s.oid, $4) AS held
+               FROM pg_catalog.pg_class t
+               JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
+               JOIN pg_catalog.pg_attrdef ad ON ad.adrelid = t.oid
+               JOIN pg_catalog.pg_attribute a
+                 ON a.attrelid = ad.adrelid AND a.attnum = ad.adnum
+                AND NOT a.attisdropped AND a.attgenerated = ''
+               JOIN pg_catalog.pg_depend d
+                 ON d.classid = 'pg_catalog.pg_attrdef'::pg_catalog.regclass
+                AND d.objid = ad.oid
+                AND d.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass
+               JOIN pg_catalog.pg_class s ON s.oid = d.refobjid AND s.relkind = 'S'
+               JOIN pg_catalog.pg_namespace sn ON sn.oid = s.relnamespace
+              WHERE n.nspname = $1 AND t.relname = $2
+                AND a.attname <> ALL (ARRAY(
+                      SELECT pg_catalog.json_array_elements_text($3::text::pg_catalog.json)))",
+            &[
+                Param::Str(&write.table.schema),
+                Param::Str(&write.table.name),
+                Param::Str(&supplied),
+                Param::Str(word),
+            ],
+        )
+        .await?;
+    let right = reported(&Right::Privilege(word));
+    let mut out = Vec::new();
+    for row in &rows {
+        let sequence = format!(
+            "SEQUENCE {}.{}",
+            spelled(&text(row, "schema_name")?),
+            spelled(&text(row, "sequence_name")?)
+        );
+        out.push(answer(
+            i,
+            right.clone(),
+            sequence,
+            flag(row, "held")?.into(),
+        ));
     }
     Ok(out)
 }
@@ -287,6 +383,10 @@ fn spell(on: &On) -> String {
             "the tables the foreign-key actions of a write to TABLE {} write",
             two(&w.table)
         ),
+        On::Numbered(w) => format!(
+            "the sequences an INSERT INTO TABLE {} calls through its DEFAULTs",
+            two(&w.table)
+        ),
         On::Columns(o, columns) => {
             let columns: Vec<String> = columns.iter().map(|c| spelled(c.raw())).collect();
             format!("TABLE {} ({})", two(o), columns.join(", "))
@@ -407,7 +507,7 @@ fn catalog_key(on: &On) -> (&'static str, String, String, String) {
         }
         // Asked by their own questions above.
         On::Referrers(o, _) | On::Grant(pbps_model::GrantTarget::Object(o)) => object("none", o),
-        On::Reached(w) => object("none", &w.table),
+        On::Reached(w) | On::Numbered(w) => object("none", &w.table),
         On::Grant(_) => ("none", String::new(), String::new(), String::new()),
     }
 }
