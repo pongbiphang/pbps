@@ -7874,9 +7874,20 @@ drop. Measured on 16.15 and 18.6 (`leavenew-index`).
   to the type `app.mood`: measured on 18.7, created while `app.mood(integer)`
   stands it binds that routine and the drop is refused; created after the
   drop it casts to the type.
-- A routine the plan makes again under its own id is not removed: its drop is
-  the first half of a rebuild, such as a PostgreSQL module edit. A view's
-  rebuild, or the drop of a routine with another name, takes no edge.
+- **Edges are conservative.** Where it is unsure whether a call still binds
+  a routine, the graph orders as if it might: an extra edge only orders, and
+  the rehearsal answers what remains.
+- So a routine the plan makes again under its own id, such as in a PostgreSQL
+  module edit, departs as a dropped one does. Its definition is never parsed,
+  and the rebuilt routine may stop taking the calls it took. Measured on
+  16.15 and 18.6: `app.f(integer, integer DEFAULT 0)` rebuilt without its
+  default, beside the declared `app.f(numeric)`. Two indexes on `app.f(id)`
+  restored before the drop bind the old routine again, and the drop is
+  refused; restored after it, they bind `app.f(numeric)`. A rebuild that
+  keeps its arity and defaults also orders a creation bound to another
+  overload after its drop, since the graph cannot tell the two rebuilds
+  apart. A view's rebuild, or the drop of a routine with another name, takes
+  no edge.
 - The one exemption is a step that lets go of the dropped routine: a rewrite
   whose opening binding names that routine. It either releases the surface,
   and then the binding edges already put it before the drop, or rewrites it in
@@ -8012,6 +8023,10 @@ drop. Measured on 16.15 and 18.6 (`leavenew-index`).
   of binding edges and was refused at scheduling: the rewrite was put before
   the rename, though only after it does the text bind the routine that
   stays.
+- **Leaving out a routine rebuilt under its own id** (up to the seventh
+  version). It took the rebuild for no removal, so the indexes of #3222
+  review round 7, whose rebuilt routine lost a default, lost DEC-3154.2's
+  edge and were restored before the drop.
 - **Asking only the managed inputs for the overload** (the third version). An
   overload the plan does not manage is no managed input, so a rebuild onto it
   took no edge, as it did under DEC-3154.2's opening-binding rule.

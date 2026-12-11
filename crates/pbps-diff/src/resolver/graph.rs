@@ -447,6 +447,11 @@ pub(super) fn constraints(
                 }
             }
         }
+        // Where no step makes this surface, or the plan drops no routine, no
+        // edge can follow: the bindings are not scanned (#3222 review round 7).
+        if creates.is_empty() || departing.by_name.is_empty() {
+            continue;
+        }
         // A routine the plan drops is there for an expression to bind until
         // it is gone, and then it cannot be dropped. So every step that
         // creates or rewrites a surface runs after the drop of a routine its
@@ -461,9 +466,11 @@ pub(super) fn constraints(
         // not, is put back after that drop too: its text reached the routine.
         // Not a step that lets go of the routine, being a rewrite whose
         // opening binding names it: the binding edges above put that step
-        // before the drop, so a guess the other way would close a cycle. Nor
-        // a routine the plan makes again under its own signature: its drop is
-        // half of a rebuild, not a removal.
+        // before the drop, so a guess the other way would close a cycle. A
+        // routine the plan makes again under its own signature is dropped too:
+        // rebuilt, it may no longer take the calls it took, as when it loses a
+        // default. Where unsure, the edge is drawn; it only orders, and the
+        // rehearsal answers the rest (#3222 review round 7).
         //
         // Preferred, not required: a plan can state a surface twice, a
         // partition's own default after its parent's, and then the first
@@ -541,8 +548,8 @@ fn modules<'a>(
     })
 }
 
-/// A routine the plan removes and does not make again, the step that drops
-/// it, and the identity the resolver observed it under, where it did.
+/// A routine the plan removes, the step that drops it, and the identity the
+/// resolver observed it under, where it did.
 #[derive(Clone, Copy)]
 struct Departure<'a> {
     drop: usize,
@@ -561,14 +568,12 @@ struct Departing<'a> {
 }
 
 impl<'a> Departing<'a> {
-    /// A routine the plan makes again under its own signature is not
-    /// departing: its drop is the first half of a rebuild (DEC-3222.1).
+    /// A routine the plan makes again under its own signature departs too:
+    /// its definition is never parsed, so whether the rebuilt routine still
+    /// takes the calls it took, such as through a default it loses, is not
+    /// known, and an edge only orders (DEC-3222.1).
     #[allow(clippy::wildcard_enum_match_arm)]
     fn new(parts: &'a [Vec<PartEffect<'_>>], observations: &'a [SurfaceResolution]) -> Self {
-        let made: BTreeSet<_> =
-            modules(parts, |e| matches!(e, Effect::Created | Effect::Rewritten))
-                .map(|(_, id)| id)
-                .collect();
         let observed: BTreeMap<_, _> = observations
             .iter()
             .filter_map(|o| Some((&o.surface, &o.current.as_ref()?.object)))
@@ -581,9 +586,6 @@ impl<'a> Departing<'a> {
             let ModuleId::Routine(routine) = id else {
                 continue;
             };
-            if made.contains(id) {
-                continue;
-            }
             let object = observed.get(&Surface::Module(id.clone())).copied();
             let departure = Departure {
                 drop,
@@ -1532,9 +1534,11 @@ mod departure {
     }
 
     /// Only the drop of an overload of a routine the closing binding names is
-    /// one the creation must follow. The drop half of a view's rebuild, the
-    /// drop of an unrelated routine, and the drop half of an overload's
-    /// rebuild under its own signature are not (#3222 review, finding 2).
+    /// one the creation must follow. The drop half of a view's rebuild and the
+    /// drop of an unrelated routine are not (#3222 review, finding 2). The drop
+    /// half of an overload's rebuild under its own signature is: its
+    /// definition is never parsed, so whether `app.f(text)` takes `f(id)`
+    /// once rebuilt is not known, and the edge only orders (round 7).
     #[test]
     fn only_a_removed_overload_of_the_bound_routine_puts_a_creation_after_its_drop() {
         let (drop_e, add_e) = index_steps("e");
@@ -1557,7 +1561,7 @@ mod departure {
                 desired: bound("app.f(numeric)"),
             }],
         );
-        assert_eq!(guesses(&found), [(4, 7)], "{found:?}");
+        assert_eq!(guesses(&found), [(3, 7), (4, 7)], "{found:?}");
     }
 
     /// Edges are drawn per matching pair: many routine drops beside many new
@@ -2214,6 +2218,52 @@ mod departure {
         let found = edges(rebuilt("app.h(integer,integer)"), &observed);
         assert!(found.contains(&(2, 3, Source::Binding)), "{found:?}");
         assert_eq!(guesses(&found), [], "{found:?}");
+    }
+
+    /// The reverse of the case above: `app.f(integer, integer DEFAULT 0)` is
+    /// rebuilt without its default, so `f(id)` no longer reaches it, and the
+    /// two expression indexes over it, torn down around the rebuild, bind the
+    /// declared `app.f(numeric)` once restored. Measured on 16.15 and 18.6:
+    /// restored before the drop they bind the old routine again and the drop
+    /// is refused; restored after it they bind `app.f(numeric)`. The rebuilt
+    /// routine departs as a dropped one does, so each restoration is put after
+    /// its drop, as DEC-3154.2 put it (#3222 review round 7, finding 1).
+    /// Negative: an index whose closing binding still names the rebuilt
+    /// routine, as a rebuild that keeps its arity and defaults leaves it,
+    /// takes only the binding edge after its creation.
+    #[test]
+    fn a_surface_torn_down_around_a_rebuilt_routine_is_put_back_after_its_drop() {
+        let function = pbps_model::ModuleKind::Function;
+        let (drop_a, add_a) = index_steps("a");
+        let (drop_b, add_b) = index_steps("b");
+        let (drop_c, add_c) = index_steps("c");
+        let observed = |name: &str, closing: &str| SurfaceResolution {
+            surface: index_surface(name),
+            current: bound("app.f(integer,integer)"),
+            desired: bound(closing),
+        };
+        let found = edges(
+            vec![
+                drop_a,
+                drop_b,
+                drop_c,
+                drop_module("app.f(integer,integer)", function),
+                create_module("app.f(integer,integer)", function),
+                add_a,
+                add_b,
+                add_c,
+            ],
+            &[
+                observed("a", "app.f(numeric)"),
+                observed("b", "app.f(numeric)"),
+                observed("c", "app.f(integer,integer)"),
+            ],
+        );
+        for teardown in [0, 1, 2] {
+            assert!(found.contains(&(teardown, 3, Source::Binding)), "{found:?}");
+        }
+        assert!(found.contains(&(4, 7, Source::Binding)), "{found:?}");
+        assert_eq!(guesses(&found), [(3, 5), (3, 6)], "{found:?}");
     }
 
     /// `f(id)` kept as text while the plan renames the integer `id` to

@@ -112,6 +112,74 @@ fn a_resolved_new_index_beside_a_departing_routine_is_created_after_its_drop() {
     });
 }
 
+/// A two-argument routine whose default makes it the exact match for
+/// `app.f(id)`, the routine that call binds once the default is gone, two
+/// expression indexes over the call, and a standing expression index
+/// elsewhere, which makes a plan that also adds a column one only the
+/// resolver can settle.
+const DEFAULTED: &str = "CREATE SCHEMA app; \
+    CREATE FUNCTION app.f(numeric) RETURNS integer LANGUAGE sql IMMUTABLE \
+      RETURN $1::integer; \
+    CREATE FUNCTION app.f(integer, integer DEFAULT 0) RETURNS integer LANGUAGE sql \
+      IMMUTABLE RETURN $1 + $2 + 100; \
+    CREATE TABLE app.t (id integer NOT NULL, k integer NOT NULL); \
+    CREATE INDEX t_a ON app.t ((app.f(id))); \
+    CREATE INDEX t_b ON app.t (k, (app.f(id))); \
+    CREATE TABLE app.u (id integer NOT NULL); \
+    CREATE INDEX u_e ON app.u ((id + 7))";
+
+/// The two-argument routine is rebuilt without its default, which
+/// `CREATE OR REPLACE` refuses, the indexes' unchanged call binds the
+/// routine that stays, and a new index calls it too.
+const DEFAULT_LEAVES: &str = "DROP INDEX app.t_a; \
+    DROP INDEX app.t_b; \
+    DROP FUNCTION app.f(integer, integer); \
+    CREATE FUNCTION app.f(integer, integer) RETURNS integer LANGUAGE sql \
+      IMMUTABLE RETURN $1 + $2 + 100; \
+    CREATE INDEX t_a ON app.t ((app.f(id))); \
+    CREATE INDEX t_b ON app.t (k, (app.f(id))); \
+    CREATE INDEX t_n ON app.t ((app.f(id)), k); \
+    ALTER TABLE app.u ADD COLUMN z integer";
+
+/// A routine rebuilt under its own signature without the default that let
+/// `app.f(id)` reach it: the two indexes torn down around the rebuild are put
+/// back after its drop, and the new one is created after it. All three bind
+/// `app.f(numeric)`, and the plan passes its rehearsal, applies, verifies
+/// clean and leaves nothing to plan. Measured on 16.15 and 18.6, made before
+/// the drop they bind the old routine again and the drop is refused (#3222
+/// review round 7, finding 1).
+#[test]
+#[ignore = "needs PostgreSQL 18 and 16 and a Docker daemon; set PBPS_TEST_PG_DB, PBPS_TEST_PG_OLD_DB and their scratch images"]
+fn a_resolved_index_off_a_routine_rebuilt_without_its_default_is_put_back_after_its_drop() {
+    engines(|server, image| {
+        let p = declaring(server, image, "res3222-nodef", DEFAULTED, DEFAULT_LEAVES);
+        let path = p.plan();
+        let plan: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let dropped = plan["changes"]["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|step| {
+                step["op"] == "drop_module"
+                    && step["id"]
+                        .as_str()
+                        .is_some_and(|id| id.replace(' ', "") == "app.f(integer,integer)")
+            })
+            .unwrap_or_else(|| panic!("no drop of app.f(integer, integer) in {plan}"));
+        for index in ["t_a", "t_b", "t_n"] {
+            assert!(
+                dropped < position(&plan, "add_index", index),
+                "{index}: {plan}"
+            );
+        }
+        p.applies(&path);
+        for index in ["t_a", "t_b", "t_n"] {
+            assert_eq!(binds(&p, index), "app.f(numeric)", "{index}");
+        }
+    });
+}
+
 /// The connected plan of [`LEAVE_GENERATED`], which must be refused: what it
 /// said, and that it wrote no plan.
 fn refused_generated(server: &str, image: &str, slug: &str) -> String {
