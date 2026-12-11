@@ -2238,9 +2238,10 @@ pub(crate) fn detached_key_slot(parent: &str, n: &pbps_model::DetachedName) -> S
 ///
 /// The same text answers the plan and the apply, so the two cannot disagree.
 /// It keeps to the block's rule of reaching no operator a schema's user could
-/// add (DEC-1544.1): no built-in `=` takes exactly `int2[]`, and an operator
-/// that does wins wherever its schema is on the path (measured on 16 and 18),
-/// so that one is spelled `OPERATOR(pg_catalog.=)`; the rest are built-ins'
+/// add (DEC-1544.1, DEC-3185.1), even on a path that holds their schema: no
+/// built-in `=` takes exactly `int2[]`, and an operator that does wins
+/// wherever its schema is on the path (measured on 16 and 18), so that one is
+/// spelled `OPERATOR(pg_catalog.=)`; the rest are built-ins'
 /// exact signatures.
 pub(crate) fn detached_key_lookup(table: &str, slot: &str) -> String {
     format!(
@@ -2425,15 +2426,20 @@ fn detach_partition(
     if settle.is_empty() {
         return Ok(detach);
     }
-    // The batch runs on the table's schema's path, where anyone who may
-    // create there can add an operator, and an operator whose argument types
-    // match exactly is chosen over a built-in that needs a cast, wherever
-    // `pg_catalog` is on the path (measured on 16 and 18: `text || oid`, and
-    // `oid = regclass`). So no operator here has an argument a built-in
+    // The batch is emitted unscoped (`partition::emit`), so it runs on the
+    // empty path the session pins (DEC-1564.1), not on the table's schema's.
+    // It is still written as if it ran there, as a second guard that does not
+    // depend on the pin (DEC-3185.1): anyone who may create in that schema
+    // can add an operator, and an operator whose argument types match exactly
+    // is chosen over a built-in that needs a cast, wherever `pg_catalog` is
+    // on the path (measured on 16 and 18: `text || oid`, `oid = regclass` and
+    // `int2[] = int2[]`). So no operator here has an argument a built-in
     // would cast: every class is compared as an `oid`, every name is built by
     // `pg_catalog.format`, and what is left (`name = name`, `name <> name`,
     // `"char" = "char"`, `integer + integer`) is a built-in's exact
-    // signature, which `pg_catalog` wins (DECISIONS 276).
+    // signature, which `pg_catalog` wins (DECISIONS 276). The live
+    // `a_detach_calls_no_operator_a_schema_user_could_add` runs the batch on
+    // the schema's path to hold it to that.
     //
     // The parent is locked first, as the detach would lock it, because a
     // rename locks the partition: in the other order a reader holding the
