@@ -65,9 +65,12 @@ impl Walk {
         }
         let created = by_creation || (privilege && own.iter().any(|c| need.on.owned_through(c)));
         need.on = before_renames(need.on, renamed);
+        // Only a change of a privilege this right asks of can have changed
+        // it: an unrelated `GRANT` says nothing of a missing `SELECT`.
         let regranted = (regrants.iter())
-            .filter(|(on, _)| need.on == *on || need.on.owned_through(on))
-            .map(|(_, role)| role.clone())
+            .filter(|(on, ..)| need.on == *on || need.on.owned_through(on))
+            .filter(|(_, permissions, _)| need.right.affected_by(permissions))
+            .map(|(.., role)| role.clone())
             .collect();
         let asked = Asked {
             demand: need,
@@ -87,8 +90,13 @@ impl Walk {
 type Rename = (Securable, Securable);
 
 /// What an earlier `GRANT` or `REVOKE` in the plan changes, by the securable
-/// it is on, as named before the plan, and its grantee.
-type Regrant = (Securable, pbps_model::RoleName);
+/// it is on, as named before the plan, the privileges it moves and its
+/// grantee.
+type Regrant = (
+    Securable,
+    std::collections::BTreeSet<pbps_model::Permission>,
+    pbps_model::RoleName,
+);
 
 fn before_renames(on: Securable, renamed: &[Rename]) -> Securable {
     (renamed.iter().rev()).fold(on, |on, (from, to)| on.before_rename(from, to))
@@ -99,7 +107,16 @@ fn before_renames(on: Securable, renamed: &[Rename]) -> Securable {
 fn regrant(change: &Change, renamed: &[Rename]) -> Option<Regrant> {
     use pbps_model::{GrantChange, GrantTarget};
     let Change::Permission(
-        GrantChange::Grant { role, target, .. } | GrantChange::Revoke { role, target, .. },
+        GrantChange::Grant {
+            role,
+            target,
+            permissions,
+        }
+        | GrantChange::Revoke {
+            role,
+            target,
+            permissions,
+        },
     ) = change
     else {
         return None;
@@ -110,7 +127,11 @@ fn regrant(change: &Change, renamed: &[Rename]) -> Option<Regrant> {
         GrantTarget::Routine(r) => Securable::Routine(r.clone()),
         GrantTarget::Sequence(_) => Securable::Grant(target.clone()),
     };
-    Some((before_renames(on, renamed), role.clone()))
+    Some((
+        before_renames(on, renamed),
+        permissions.clone(),
+        role.clone(),
+    ))
 }
 
 /// What an insert's `nextval` spends on the sequences of the `serial`

@@ -610,6 +610,43 @@ pub enum Right {
     Install(String),
 }
 
+impl Right {
+    /// Whether a `GRANT` or `REVOKE` of `permissions` can change whether
+    /// this right is held. Ownership, a drop and a transfer to the owner are
+    /// never changed by one: a grant moves privileges only. A privilege list
+    /// is "any of", so any member in the set counts. The sets hold the
+    /// privileges one by one, `ALL` already spelled out.
+    #[must_use]
+    pub fn affected_by(&self, permissions: &BTreeSet<Permission>) -> bool {
+        // The word each privilege is written as in the demands; the
+        // sequences of `serial-sequences` are granted `USAGE`.
+        let word = |p: &Permission| match p {
+            Permission::Select => "SELECT",
+            Permission::Insert => "INSERT",
+            Permission::Update => "UPDATE",
+            Permission::Delete => "DELETE",
+            Permission::References => "REFERENCES",
+            Permission::Execute => "EXECUTE",
+            Permission::Alter => "ALTER",
+            Permission::ViewDefinition => "VIEW DEFINITION",
+            Permission::Usage | Permission::SerialSequences => "USAGE",
+            Permission::Create => "CREATE",
+            Permission::Truncate => "TRUNCATE",
+            Permission::Trigger => "TRIGGER",
+            Permission::Maintain => "MAINTAIN",
+        };
+        match self {
+            Self::Privilege(list) => {
+                (list.split(", ")).any(|member| permissions.iter().any(|p| word(p) == member))
+            }
+            Self::GrantOption(p) | Self::Revoke(_, p) => {
+                (permissions.iter()).any(|q| word(q) == word(p))
+            }
+            Self::Ownership | Self::Drop | Self::GiveToOwner | Self::Install(_) => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Demand {
     pub right: Right,
@@ -832,6 +869,26 @@ mod demand_tests {
         );
         let other = Securable::Relation(t("app.c"));
         assert_eq!(other.before_rename(&from, &to), other);
+    }
+
+    #[test]
+    fn a_grant_changes_only_the_privileges_it_names() {
+        let moved: BTreeSet<Permission> = [Permission::Update, Permission::Truncate].into();
+        // A list is "any of": one member moved is enough.
+        assert!(Right::Privilege("UPDATE").affected_by(&moved));
+        assert!(Right::Privilege("USAGE, UPDATE").affected_by(&moved));
+        assert!(Right::Privilege("INSERT, UPDATE, DELETE, TRUNCATE").affected_by(&moved));
+        assert!(Right::GrantOption(Permission::Update).affected_by(&moved));
+        // The sequences of `serial-sequences` are granted `USAGE`.
+        let serial: BTreeSet<Permission> = [Permission::SerialSequences].into();
+        assert!(Right::Privilege("USAGE").affected_by(&serial));
+        // Negatives: another privilege, and the rights no grant moves.
+        assert!(!Right::Privilege("SELECT").affected_by(&moved));
+        assert!(!Right::Privilege("USAGE, SELECT").affected_by(&moved));
+        assert!(!Right::GrantOption(Permission::Select).affected_by(&moved));
+        for right in [Right::Ownership, Right::Drop, Right::GiveToOwner] {
+            assert!(!right.affected_by(&moved), "{right:?}");
+        }
     }
 
     #[test]

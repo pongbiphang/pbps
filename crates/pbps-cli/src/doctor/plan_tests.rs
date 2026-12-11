@@ -522,42 +522,88 @@ fn the_last_line_claims_every_right_only_when_every_check_was_made() {
 }
 
 /// A right spent after a `GRANT` or `REVOKE` earlier in the plan on its
-/// securable carries that grantee, so the engine can say it is not known
-/// now; one spent before it, or on another table, does not.
+/// securable, of a privilege that right asks, carries that grantee, so the
+/// engine can say it is not known now. One spent before it, on another
+/// table, or of a privilege the change does not move, does not: an
+/// unrelated `GRANT` hides no missing `SELECT`, and no grant changes
+/// ownership.
 #[test]
 fn a_right_spent_after_an_earlier_grant_or_revoke_carries_its_grantee() {
     use pbps_model::{GrantChange, GrantTarget, Permission};
-    let revoke = Change::Permission(GrantChange::Revoke {
-        role: "reader".to_owned().into(),
-        target: GrantTarget::Object(t("app.t")),
-        permissions: [Permission::Select].into(),
-    });
-    let walk = walked(&[
-        set_default("app.t"),
-        revoke,
-        set_default("app.t"),
-        set_default("app.u"),
-    ]);
-    let regranted = |on: &str| -> Vec<BTreeSet<pbps_model::RoleName>> {
+    let change = |revoke: bool, on: &str, permission| {
+        let (role, target) = ("reader".to_owned().into(), GrantTarget::Object(t(on)));
+        let permissions = [permission].into();
+        Change::Permission(if revoke {
+            GrantChange::Revoke {
+                role,
+                target,
+                permissions,
+            }
+        } else {
+            GrantChange::Grant {
+                role,
+                target,
+                permissions,
+            }
+        })
+    };
+    // The read-back of a declared table: `SELECT`, then `USAGE` on its schema.
+    let reading = |changes: &[Change]| -> Walk {
+        let statements: Vec<Vec<Statement>> = changes
+            .iter()
+            .map(|_| vec![Statement::new("SELECT 1;")])
+            .collect();
+        let steps: Vec<(usize, &[Statement])> = (statements.iter().enumerate())
+            .map(|(i, s)| (i, s.as_slice()))
+            .collect();
+        walk(changes, &steps, [t("app.t")].iter(), pg).unwrap()
+    };
+    let reader: BTreeSet<pbps_model::RoleName> = ["reader".to_owned().into()].into();
+    let select = |walk: &Walk| -> Vec<BTreeSet<pbps_model::RoleName>> {
         (walk.asked.iter())
             .filter(|a| {
-                a.demand.right == Right::Ownership && a.demand.on == Securable::Relation(t(on))
+                a.demand.right == Right::Privilege("SELECT")
+                    && a.demand.on == Securable::Relation(t("app.t"))
             })
             .map(|a| a.regranted.clone())
             .collect()
     };
-    let reader: BTreeSet<pbps_model::RoleName> = ["reader".to_owned().into()].into();
-    assert_eq!(regranted("app.t"), vec![BTreeSet::new(), reader]);
-    // Negative: another table is not changed by it.
-    assert_eq!(regranted("app.u"), vec![BTreeSet::new()]);
+    // A revoke, or a grant, of the privilege the right asks marks it.
+    for revoke in [true, false] {
+        let walk = reading(&[
+            set_default("app.t"),
+            change(revoke, "app.t", Permission::Select),
+        ]);
+        assert_eq!(select(&walk), vec![reader.clone()], "revoke: {revoke}");
+    }
+    // Negative: another privilege does not, nor does another table, nor a
+    // change after the right is spent.
+    let walk = reading(&[change(false, "app.t", Permission::Update)]);
+    assert_eq!(select(&walk), vec![BTreeSet::new()]);
+    let walk = reading(&[change(true, "app.u", Permission::Select)]);
+    assert_eq!(select(&walk), vec![BTreeSet::new()]);
+    // Ownership is no privilege: a grant or revoke never changes it.
+    let walk = walked(&[
+        set_default("app.t"),
+        change(true, "app.t", Permission::Select),
+        set_default("app.t"),
+    ]);
+    let owned = (walk.asked.iter())
+        .filter(|a| a.demand.right == Right::Ownership)
+        .all(|a| a.regranted.is_empty());
+    assert!(owned, "{:?}", walk.asked);
     // An unverified answer is a note, counted as a check not made.
+    let walk = reading(&[change(true, "app.t", Permission::Select)]);
     let plan = Plan {
-        heads: vec!["ALTER".into(); 4],
+        heads: vec!["REVOKE".into()],
         walk,
     };
+    let at = (plan.walk.asked.iter())
+        .position(|a| a.demand.right == Right::Privilege("SELECT"))
+        .expect("the read-back asks SELECT");
     let answers = [Answer {
-        asked: 0,
-        right: "OWNERSHIP".into(),
+        asked: at,
+        right: "SELECT".into(),
         on: "TABLE \"app\".\"t\"".into(),
         holding: Holding::Unverified,
     }];
