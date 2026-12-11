@@ -100,8 +100,8 @@ fn ops_listed() -> String {
 const ACCEPTED: &[(&str, &str, &str)] = &[
     (
         r"a table rebuild",
-        r#"{"op":"rebuild_table","uid":"t_aaaaaa","name":"main.t","before":{"columns":{"id":{"type":"integer","nullable":false}}},"after":{"columns":{"id":{"type":"integer","nullable":true}}},"layout":{"keys":[],"checks":[],"foreign_keys":[],"indexes":[]},"statistics":false}"#,
-        r#"{"op":"rebuild_table","uid":"t_aaaaaa","name":"main.t","before":{"columns":{"id":{"type":"integer","nullable":false}}},"after":{"columns":{"id":{"type":"integer","nullable":true}}},"layout":{"keys":[],"checks":[],"foreign_keys":[],"indexes":[]},"statistics":false}"#,
+        r#"{"op":"rebuild_table","uid":"t_aaaaaa","name":"main.t","before":{"columns":{"id":{"type":"integer","nullable":false}}},"after":{"columns":{"id":{"type":"integer","nullable":true}}},"layout":{"keys":[],"checks":[],"foreign_keys":[],"indexes":[]},"statistics":false,"max_rows":1000000}"#,
+        r#"{"op":"rebuild_table","uid":"t_aaaaaa","name":"main.t","before":{"columns":{"id":{"type":"integer","nullable":false}}},"after":{"columns":{"id":{"type":"integer","nullable":true}}},"layout":{"keys":[],"checks":[],"foreign_keys":[],"indexes":[]},"statistics":false,"max_rows":1000000}"#,
     ),
     (
         r"ext create",

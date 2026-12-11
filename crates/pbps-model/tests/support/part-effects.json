@@ -187,7 +187,8 @@
         "foreign_keys": [],
         "indexes": []
       },
-      "statistics": false
+      "statistics": false,
+      "max_rows": 1000000
     }
   },
   {
