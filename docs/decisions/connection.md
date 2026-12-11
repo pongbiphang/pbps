@@ -3367,7 +3367,9 @@ plan is a rebuild, and its copy refuses a table that has rows); a primary key, a
 unique constraint, and a foreign key on a table the plan does not create; and the
 drop of a constraint by a name the reader made. A foreign key on a table the same
 plan creates is written inside its `CREATE`: a caller that sees the whole plan
-leaves it out.
+leaves it out, and `emit::need::written_inside_create` is the one rule the
+emitter and the drop-blocker check both ask (the differ plans only a new table's
+foreign keys apart from its `CREATE`, so no other change is in this case).
 
 Not named, and still their own refusals: a rename to or from a rowid name (no
 rebuild does it either), and a form the project's version floor lacks.

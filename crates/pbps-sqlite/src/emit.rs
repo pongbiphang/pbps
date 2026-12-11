@@ -216,12 +216,7 @@ pub(crate) fn emit_at(dialect: &Sqlite, changes: &[PlannedChange], position: usi
         kept_text(dialect, &statements)?;
         return Ok(statements);
     }
-    if let Change::Constraint(ConstraintChange::AddForeignKey { table, .. }) = change
-        && changes.iter().any(|planned| {
-            matches!(&planned.change,
-                Change::Table(TableChange::CreateTable { name, .. }) if name == table)
-        })
-    {
+    if need::written_inside_create(changes, change) {
         return Ok(Vec::new());
     }
     if let Change::Table(TableChange::CreateTable { name, .. }) = change

@@ -13,7 +13,8 @@
 //! item 8's third pull request); the facts sit beside the arm.
 
 use pbps_model::{
-    Change, Column, ColumnChange, ColumnName, ConstraintChange, TableName, ValueSource,
+    Change, Column, ColumnChange, ColumnName, ConstraintChange, PlannedChange, TableChange,
+    TableName, ValueSource,
 };
 
 use super::{closed, is_rowid_name};
@@ -25,7 +26,8 @@ use crate::{names, validate};
 ///
 /// An `AddForeignKey` on a table the same plan creates is written inside that
 /// `CREATE TABLE` and needs nothing: only a caller that sees the whole plan
-/// knows, so the fold pass leaves such a key out.
+/// knows ([`written_inside_create`], which the emitter and the drop-blocker check
+/// ask), so the fold pass leaves such a key out.
 pub(crate) fn reason(change: &Change) -> Option<String> {
     match change {
         Change::Column(change) => column(change),
@@ -44,6 +46,24 @@ pub(crate) fn reason(change: &Change) -> Option<String> {
         | Change::Extension(_)
         | Change::Search(_) => None,
     }
+}
+
+/// Whether `change` is a foreign key the plan writes inside the `CREATE TABLE`
+/// of a table it creates, which needs nothing of its own: SQLite lets a
+/// `CREATE` reference a table that is not there yet (measured). The differ
+/// plans a new table's keys apart from its `CREATE`, because other engines add
+/// them once every table exists, so [`reason`] names them and only a caller that
+/// sees the whole plan can say they are not a rebuild's. The emitter and the
+/// drop-blocker check both ask here. The primary key and the unique constraints
+/// of a new table are never planned apart, so no other change is in this case.
+pub(crate) fn written_inside_create(changes: &[PlannedChange], change: &Change) -> bool {
+    let Change::Constraint(ConstraintChange::AddForeignKey { table, .. }) = change else {
+        return false;
+    };
+    changes.iter().any(|planned| {
+        matches!(&planned.change,
+            Change::Table(TableChange::CreateTable { name, .. }) if name == table)
+    })
 }
 
 pub(super) fn column(change: &ColumnChange) -> Option<String> {

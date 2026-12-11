@@ -1424,6 +1424,126 @@ primary_key: [id]
     assert!(!plan_file.exists(), "refused plan must not be written");
 }
 
+const CHILD_OF_ITEMS: &str = "\
+table: main.child
+columns:
+  id:
+    type: integer
+    nullable: false
+  item_id:
+    type: integer
+    nullable: false
+  code:
+    type: text
+    nullable: false
+primary_key: [id]
+unique:
+  child_code: [code]
+foreign_keys:
+  fk_item:
+    columns: [item_id]
+    references: main.items(id)
+";
+
+/// What `plan --db` says, and whether it wrote the plan.
+fn plan_db(p: &SqliteProject, name: &str) -> (i32, String, bool) {
+    // The offline plan mints the identities of what was declared since.
+    assert_eq!(code(&p.pbps(&["plan"])), 0);
+    let file = p.dir.join(name);
+    let out = p.pbps(&["plan", "--db", p.db_str(), "--out", file.to_str().unwrap()]);
+    let said = format!("{}\n{}", stdout(&out), stderr(&out));
+    (code(&out), said, file.exists())
+}
+
+/// The differ plans a new table's foreign keys apart from its `CREATE`, and
+/// SQLite writes them inside it, so the plan holds a change no statement of
+/// its own does and no rebuild is needed: the drop-blocker check must not take
+/// it for one (#3475 review, round 1).
+#[test]
+fn a_new_table_with_a_foreign_key_to_a_table_that_stands_is_planned() {
+    let p = SqliteProject::new("new-child-existing-parent");
+    p.bootstrap_starter();
+    p.write_schema("main.child.yml", CHILD_OF_ITEMS);
+    let (rc, said, wrote) = plan_db(&p, "child.plan.json");
+    assert_eq!(rc, 0, "{said}");
+    assert!(wrote, "{said}");
+    assert!(!said.to_ascii_lowercase().contains("rebuild"), "{said}");
+}
+
+#[test]
+fn a_new_table_with_a_foreign_key_to_a_new_table_is_planned() {
+    let p = SqliteProject::new("new-child-new-parent");
+    p.bootstrap_starter();
+    p.write_schema(
+        "main.parent.yml",
+        "\
+table: main.parent
+columns:
+  id:
+    type: integer
+    nullable: false
+primary_key: [id]
+unique:
+  parent_id: [id]
+",
+    );
+    p.write_schema(
+        "main.child.yml",
+        &CHILD_OF_ITEMS.replace("main.items(id)", "main.parent(id)"),
+    );
+    let (rc, said, wrote) = plan_db(&p, "child.plan.json");
+    assert_eq!(rc, 0, "{said}");
+    assert!(wrote, "{said}");
+}
+
+/// The other side of the same rule: a key added to a table that already
+/// stands has no statement and is still refused by name.
+#[test]
+fn a_foreign_key_added_to_a_table_that_stands_is_still_refused_by_name() {
+    let p = SqliteProject::new("key-on-existing");
+    p.write_schema(
+        "main.items.yml",
+        "\
+table: main.items
+columns:
+  id:
+    type: integer
+    nullable: false
+  other:
+    type: integer
+    nullable: true
+primary_key: [id]
+",
+    );
+    assert_eq!(code(&p.pbps(&["plan"])), 0);
+    assert_eq!(
+        code(&p.pbps(&["bootstrap", "--db", p.db_str(), "--create"])),
+        0
+    );
+    p.write_schema(
+        "main.items.yml",
+        "\
+table: main.items
+columns:
+  id:
+    type: integer
+    nullable: false
+  other:
+    type: integer
+    nullable: true
+primary_key: [id]
+foreign_keys:
+  fk_self:
+    columns: [other]
+    references: main.items(id)
+",
+    );
+    let (rc, said, wrote) = plan_db(&p, "key.plan.json");
+    assert_ne!(rc, 0, "{said}");
+    assert!(said.to_ascii_lowercase().contains("rebuild"), "{said}");
+    assert!(!wrote, "a refused plan must not be written");
+}
+
 /// A file holding `main.items`, keyed by text so that its rowids are its own,
 /// and `main.tags`, whose key deletes with its item; and a saved plan that
 /// rebuilds `main.items`. Nothing plans a rebuild yet (item 8 of #2950), so the

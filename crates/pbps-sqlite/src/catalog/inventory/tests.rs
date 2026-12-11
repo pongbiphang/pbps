@@ -3361,3 +3361,69 @@ fn a_trigger_made_on_a_view_that_replaced_a_table_claims_its_name() {
         .collect();
     assert_eq!(claimed, [(true, "g".to_owned())]);
 }
+
+/// The differ plans a new table's foreign keys apart from its `CREATE`, which
+/// writes them inside it: such a key needs no rebuild, so it blocks nothing,
+/// and the same key on a table that stands is still refused by name (the
+/// round 1 review of #3475).
+#[test]
+fn a_foreign_key_of_a_table_the_plan_creates_is_no_rebuild_and_one_of_a_standing_table_is() {
+    use pbps_model::{ConstraintChange, ForeignKey, ReferentialAction};
+
+    let mut db = Fresh::file();
+    db.connection()
+        .execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER)")
+        .expect("setup");
+    let (stored, stored_ids) = seed_stored(&[("t", &["id", "a"])]);
+    // The ids the plan ends with also hold the table it creates.
+    let desired_ids = {
+        let mut ids = stored_ids.clone();
+        ids.tables.insert(
+            uid(UidKind::Table, "main.child"),
+            TableName::new("main", "child"),
+        );
+        ids
+    };
+    let mut eval = |changes: Vec<Change>| {
+        let cs = ChangeSet {
+            changes: changes.into_iter().map(PlannedChange::new).collect(),
+        };
+        let names = PlanNames::of(&cs.changes, &desired_ids).expect("names");
+        let sources =
+            pbps_model::physical_sources::PhysicalSources::of(names, &stored, &stored_ids)
+                .expect("sources");
+        let inv = read_for_drops(db.connection(), &sources)?;
+        drop_blockers(&inv, &sources, &stored)
+            .map(|reports| (has_drop_blocker_target(&cs), reports))
+    };
+    let key = |table: &str| {
+        Change::Constraint(ConstraintChange::AddForeignKey {
+            table: TableName::new("main", table),
+            name: "fk".into(),
+            constraint: Box::new(ForeignKey {
+                columns: vec!["a".into()],
+                references_table: TableName::new("main", "t"),
+                references_columns: vec!["id".into()],
+                on_delete: ReferentialAction::NoAction,
+                on_update: ReferentialAction::NoAction,
+            }),
+        })
+    };
+    let create = Change::Table(TableChange::CreateTable {
+        uid: uid(UidKind::Table, "main.child"),
+        name: TableName::new("main", "child"),
+        table: Box::new(plain_table(&["a"])),
+        beside_default: None,
+        moves_at_most: None,
+    });
+    let with_create = vec![create.clone(), key("child")];
+    let (targeted, reports) = eval(with_create).expect("no blocker");
+    assert!(!targeted);
+    assert!(reports.is_empty());
+    // The key alone, on a table that stands, and the key of a table the plan
+    // creates only after it is a different table's: both still refused.
+    for plan in [vec![key("t")], vec![create, key("t")]] {
+        let err = eval(plan).unwrap_err();
+        assert!(err.to_string().contains("adding a foreign key"), "{err}");
+    }
+}

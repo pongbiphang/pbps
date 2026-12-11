@@ -70,7 +70,9 @@ fn drop_op(change: &Change) -> Option<DropOp<'_>> {
 /// Whether `changes` contains any drop, key removal or retype that [`drop_blockers`] handles.
 #[must_use]
 pub fn has_drop_blocker_target(changes: &ChangeSet) -> bool {
-    changes.changes.iter().any(|p| drop_op(&p.change).is_some())
+    changes.changes.iter().any(|p| {
+        drop_op(&p.change).is_some() && !need::written_inside_create(&changes.changes, &p.change)
+    })
 }
 
 /// Stored catalog table names whose columns and indexes [`super::read_for_drops`] reads.
@@ -155,6 +157,19 @@ struct State<'a> {
     dropped_indexes: BTreeSet<(String, String)>,
 }
 
+/// What the change at `index` asks of the drop check, or `None`.
+fn plan_op<'c>(
+    changes: &[pbps_model::PlannedChange],
+    index: usize,
+    change: &'c Change,
+) -> Option<DropOp<'c>> {
+    drop_op(change).filter(|op| {
+        !matches!(op, DropOp::NeedsRebuild(_))
+            || (table_rebuild::head_of(changes, index).is_none()
+                && !need::written_inside_create(changes, change))
+    })
+}
+
 /// Evaluates catalog drop blockers for every table, column and index drop in
 /// `sources` against `inventory`, clearing blockers removed earlier in the
 /// plan, refusing rebuild-requiring/unsupported changes, and treating absent
@@ -175,13 +190,9 @@ pub fn drop_blockers(
     // A table rebuild writes what no statement can, so its part is not refused
     // for that. A column or an index it leaves out is asked about as in place:
     // a `SELECT *` view loses the column and still resolves, so the rebuild's
-    // verdict would pass it (DEC-2950.25).
-    let asked = |index, change| {
-        drop_op(change).filter(|op| {
-            !matches!(op, DropOp::NeedsRebuild(_))
-                || table_rebuild::head_of(changes, index).is_none()
-        })
-    };
+    // verdict would pass it (DEC-2950.25). A foreign key of a table the plan
+    // creates is written inside that `CREATE`, and needs no rebuild either.
+    let asked = |index, change| plan_op(changes, index, change);
     let mut has_inspect = false;
     for (index, p) in changes.iter().enumerate() {
         match asked(index, &p.change) {
