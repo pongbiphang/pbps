@@ -3445,19 +3445,25 @@ pub trait Dialect {
         true
     }
 
-    /// Whether `name` is a name this engine gives its copy of `copy` on the
-    /// partition `leaf` (DEC-3108.1): the one it tries first, or a retry of it
-    /// where that is taken. Which retry a copy takes depends on every name
-    /// the schema holds when it is built, so every retry is answered, not the
-    /// first name alone. The default, none, is right for an engine that copies
-    /// nothing onto a partition.
-    fn names_partition_copy(
+    /// The retry of a copy's name `name` would be: 0 for the name a copy tries
+    /// first, `n` for its `n`th, where that is taken. Which one a copy takes
+    /// depends on every name its schema holds, so a caller asks
+    /// [`Dialect::partition_copy_names`] at each its names would be. The
+    /// default, none, is right for an engine that copies nothing onto a
+    /// partition.
+    fn partition_copy_retry(&self, _name: &str) -> Option<usize> {
+        None
+    }
+
+    /// The names this engine gives its copy of `copy` on the partition `leaf`
+    /// at each of `retries` (DEC-3108.1).
+    fn partition_copy_names(
         &self,
         _leaf: &TableName,
         _copy: &PartitionCopy<'_>,
-        _name: &str,
-    ) -> bool {
-        false
+        _retries: &BTreeSet<usize>,
+    ) -> Vec<String> {
+        Vec::new()
     }
 
     /// The names this engine gives `table`'s constraints itself, which no

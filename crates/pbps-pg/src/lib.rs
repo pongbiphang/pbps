@@ -3085,13 +3085,17 @@ impl Dialect for Postgres {
         true
     }
 
-    fn names_partition_copy(
+    fn partition_copy_retry(&self, name: &str) -> Option<usize> {
+        partition_index::copy_retry(name)
+    }
+
+    fn partition_copy_names(
         &self,
         leaf: &TableName,
         copy: &pbps_dialect::PartitionCopy<'_>,
-        name: &str,
-    ) -> bool {
-        partition_index::names_copy(leaf, copy, name)
+        retries: &BTreeSet<usize>,
+    ) -> Vec<String> {
+        partition_index::copy_names(leaf, copy, retries)
     }
 
     fn preflight_with(

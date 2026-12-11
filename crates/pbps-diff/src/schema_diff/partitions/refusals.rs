@@ -1,7 +1,7 @@
 //! Changes to a partitioned table the engine does not carry through its partitions, and why they are refused.
 
 use super::super::*;
-use super::adoption::{referencing_columns, referencing_key};
+use super::adoption::{referencing_columns, referencing_key, same_key_columns};
 use pbps_dialect::PartitionCopy;
 
 #[allow(clippy::too_many_arguments)]
@@ -697,17 +697,19 @@ fn built_by(change: &Change) -> Option<(&TableName, Built<'_>)> {
 ///   own built after it under that name fails, "relation already exists". A
 ///   relation's name is one in its schema, so an own is refused when named as
 ///   any copy the plan builds before it in that schema, on its own partition,
-///   a sibling or another parent's partition ([`Dialect::names_partition_copy`],
-///   each copy asked, and no other name): [`PlannedCopies`]. A copy built
+///   a sibling or another parent's partition ([`Dialect::partition_copy_names`],
+///   each copy named once, and no other name): [`PlannedCopies`]. A copy built
 ///   after it takes the next name instead (`leaf_v_idx1`);
 /// - a foreign key binds to the older of two unique indexes over its columns.
 ///   Where the plan adds the parent's unique index, key or primary key that a
 ///   key could be bound to, the copy is older than an own built after it, and a
 ///   key that references the own's columns, which this plan adds or adds
 ///   again, binds to the copy, in this plan or a later one, where no read holds
-///   it. A key the plan leaves standing keeps the index it is bound to. A
-///   parent's that stands already is not asked: its copy was older than such an
-///   own before DEC-3108.1 too. An own with no name is asked too, named as the
+///   it. A key the plan leaves standing keeps the index it is bound to, and
+///   one the partition holds over the same columns that is older than the
+///   copy, standing or built with its creation ahead of a copy built apart,
+///   takes the key instead (measured on 18.6). A parent's that stands already
+///   is not asked: its copy was older than such an own before DEC-3108.1 too. An own with no name is asked too, named as the
 ///   engine names it. Not asked of a [`Purpose::Scratch`] plan, which no key is
 ///   read back from.
 pub(in super::super) fn refuse_owns_after_copies<'a>(
@@ -758,8 +760,17 @@ pub(in super::super) fn refuse_owns_after_copies<'a>(
             _ => {}
         }
     }
-    let copies = PlannedCopies::of(declared, &created, &attached, &added);
-    for (leaf, own, apart) in owns {
+    // The retries of a copy's name the owns' names in each schema would be: a copy is named
+    // at those alone.
+    let mut asked: BTreeMap<&str, BTreeSet<usize>> = BTreeMap::new();
+    for (leaf, own, _) in &owns {
+        if let Some(retry) = own.name.and_then(|n| dialect.partition_copy_retry(n.raw())) {
+            asked.entry(&leaf.schema).or_default().insert(retry);
+        }
+    }
+    let copies = PlannedCopies::of(declared, dialect, &asked, &created, &attached, &added);
+    for (leaf, own, apart) in &owns {
+        let (leaf, apart) = (*leaf, *apart);
         // The parent alone: nested partitioning is not held (`check_partitions`), so no
         // other ancestor builds a copy here.
         let Some(parent) = tables[leaf].partition_of.as_ref().map(|of| &of.parent) else {
@@ -781,9 +792,7 @@ pub(in super::super) fn refuse_owns_after_copies<'a>(
             reason,
         };
         if let Some(declared) = own.name
-            && let Some(copy) = copies
-                .before(leaf, apart)
-                .find(|c| dialect.names_partition_copy(c.leaf, &c.built.copy, declared.raw()))
+            && let Some(copy) = copies.named(leaf, apart, declared.raw())
         {
             errs.push(refuse(format!(
                 "the copy of `{parent}`'s {copy} on `{on}`, which PostgreSQL builds first, may \
@@ -800,16 +809,25 @@ pub(in super::super) fn refuse_owns_after_copies<'a>(
         // stands, and younger than what a parent it creates is created with.
         let after = purpose == Purpose::Deployment && (apart || created.contains(parent));
         if let Some(keys) = own.backs.as_ref().filter(|_| after)
-            && let Some((copy, _)) = added.get(parent).into_iter().flatten().find(|(p, _)| {
-                // As `referencing_columns` compares a key's: the same count and the same
-                // set, so a parent's `(k, k)` is not taken for an own's `(k, v)`.
-                p.backs.as_ref().is_some_and(|b| {
-                    b.len() == keys.len()
-                        && b.iter().collect::<BTreeSet<_>>() == keys.iter().collect()
-                })
-            })
+            // A parent's `(k, k)` is not taken for an own's `(k, v)`.
+            && let Some((copy, copy_apart)) = added
+                .get(parent)
+                .into_iter()
+                .flatten()
+                .find(|(p, _)| p.backs.as_ref().is_some_and(|b| same_key_columns(b, keys)))
             && let Some((from, key)) =
                 referencing_columns(declared.schema, leaf, keys).find(|fk| keys_added.contains(fk))
+            // The key binds to an older one over its columns where the partition has one: one
+            // standing that the plan neither drops nor builds again, or one its creation
+            // builds ahead of a copy built apart (measured on 18.6).
+            && !created_with(&tables[leaf]).iter().any(|older| {
+                (older.what, older.name) != (own.what, own.name)
+                    && older.backs.as_ref().is_some_and(|b| same_key_columns(b, keys))
+                    && owns
+                        .iter()
+                        .find(|(t, b, _)| *t == leaf && (b.what, b.name) == (older.what, older.name))
+                        .is_none_or(|(_, _, built_apart)| !built_apart && *copy_apart)
+            })
         {
             errs.push(refuse(format!(
                 "the foreign key `{key}` of `{from}` references its columns, and PostgreSQL \
@@ -831,27 +849,31 @@ struct PlannedCopy<'a> {
     leaf: &'a TableName,
     parent: &'a TableName,
     built: Built<'a>,
-    /// Built apart from the partition's creation or attach, in class 13, where
-    /// the plan adds what it copies to a parent; else with it, in class 7.
-    apart: bool,
 }
 
-/// Every copy the plan builds, by the schema of the partition it is built on,
-/// whose relation names it takes (DEC-3108.1). Built once per plan.
-struct PlannedCopies<'a>(BTreeMap<&'a str, Vec<PlannedCopy<'a>>>);
+/// The copies the plan builds that may take a name an own in their schema is
+/// named (DEC-3108.1), by schema and name: the first built with a creation or
+/// attach, in class 7, and the first of either class, class 13's built apart
+/// where the plan adds what it copies to a parent. Built once per plan, each
+/// copy named once.
+#[derive(Default)]
+struct PlannedCopies<'a>(BTreeMap<(&'a str, String), [Option<PlannedCopy<'a>>; 2]>);
 
 impl<'a> PlannedCopies<'a> {
     /// A partition the plan creates or attaches is built with a copy of each
     /// of what its parent holds then: all but what the plan adds to it apart.
     /// What it adds apart is copied onto every partition the parent has, the
-    /// standing ones too.
+    /// standing ones too. Each copy is named at the retries `asked` of its
+    /// schema alone.
     fn of(
         declared: Side<'a>,
+        dialect: &(impl Dialect + ?Sized),
+        asked: &BTreeMap<&str, BTreeSet<usize>>,
         created: &BTreeSet<&TableName>,
         attached: &BTreeSet<&TableName>,
         added: &BTreeMap<&TableName, Vec<(Built<'a>, bool)>>,
     ) -> Self {
-        let mut by_schema: BTreeMap<&str, Vec<PlannedCopy<'a>>> = BTreeMap::new();
+        let mut out = Self::default();
         for (leaf, table) in &declared.schema.tables {
             let Some((parent, of)) = table
                 .partition_of
@@ -876,30 +898,34 @@ impl<'a> PlannedCopies<'a> {
                 .filter(|c| !later.iter().any(|a| a.what == c.what && a.name == c.name))
                 .map(|built| (built, false));
             let apart = later.iter().map(|&built| (built.clone(), true));
-            by_schema
-                .entry(&leaf.schema)
-                .or_default()
-                .extend(with.chain(apart).map(|(built, apart)| PlannedCopy {
+            for (built, apart) in with.chain(apart) {
+                let copy = || PlannedCopy {
                     leaf,
                     parent,
-                    built,
-                    apart,
-                }));
+                    built: built.clone(),
+                };
+                let retries = asked.get(leaf.schema.as_str());
+                for name in retries.map_or_else(Vec::new, |r| {
+                    dialect.partition_copy_names(leaf, &built.copy, r)
+                }) {
+                    let slot = out.0.entry((&leaf.schema, name)).or_default();
+                    if !apart {
+                        slot[0].get_or_insert_with(copy);
+                    }
+                    slot[1].get_or_insert_with(copy);
+                }
+            }
         }
-        Self(by_schema)
+        out
     }
 
-    /// The copies in `leaf`'s schema that may be built before an own on it:
-    /// an own built with its partition's creation, in class 7, meets the copies
-    /// of class 7, whose creations and attaches come in no fixed order; one
-    /// built apart, in class 13, meets every copy, its own class's in no fixed
-    /// order either.
-    fn before(&self, leaf: &TableName, apart: bool) -> impl Iterator<Item = &PlannedCopy<'a>> {
-        self.0
-            .get(leaf.schema.as_str())
-            .into_iter()
-            .flatten()
-            .filter(move |c| apart || !c.apart)
+    /// The first copy in `leaf`'s schema under `name` that may be built
+    /// before an own on it: an own built with its partition's creation, in
+    /// class 7, meets the copies of class 7, whose creations and attaches come
+    /// in no fixed order; one built apart, in class 13, meets every copy, its
+    /// own class's in no fixed order either.
+    fn named(&self, leaf: &'a TableName, apart: bool, name: &str) -> Option<&PlannedCopy<'a>> {
+        self.0.get(&(leaf.schema.as_str(), name.to_owned()))?[usize::from(apart)].as_ref()
     }
 }
 

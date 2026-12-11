@@ -39,11 +39,33 @@ pub(super) fn of(text: &str) -> String {
     }
 }
 
-/// Words that join two operands or negate one, as an operator does.
+/// Words that join two operands or negate one, as an operator does. Only the
+/// first four are reserved: the others name a column (`at`, `between`) or a
+/// function (`like(..)`, `app.at(..)`) where no operand comes before them, and
+/// `AT` joins only before `TIME ZONE` or `LOCAL` (measured on 16.15 and 18.6).
 const OPERATOR_WORDS: &[&str] = &[
-    "and", "or", "not", "is", "isnull", "notnull", "in", "like", "ilike", "similar", "between",
-    "overlaps", "at", "operator",
+    "and", "or", "not", "in", "is", "isnull", "notnull", "like", "ilike", "similar", "between",
+    "overlaps", "at",
 ];
+
+/// Whether the token at `i` is an operator: `OPERATOR(..)` is one but where
+/// qualified, which names a function.
+fn operates(t: &[T], i: usize) -> bool {
+    let before = i.checked_sub(1).map(|p| &t[p]);
+    let after_operand = before.is_some_and(|p| match p {
+        T::Word(w) => !OPERATOR_WORDS.contains(&w.as_str()),
+        T::Quoted(_) | T::Close | T::CloseBracket | T::Integer(_) | T::Other => true,
+        _ => false,
+    });
+    let next = |w| t.get(i + 1).is_some_and(|n| is_word(n, w));
+    match &t[i] {
+        T::Word(w) if OPERATOR_WORDS[..4].contains(&w.as_str()) => true,
+        T::Word(w) if w == "operator" => t.get(i + 1) == Some(&T::Open) && before != Some(&T::Dot),
+        T::Word(w) if w == "at" => after_operand && (next("time") || next("local")),
+        T::Word(w) => after_operand && OPERATOR_WORDS.contains(&w.as_str()),
+        token => *token == T::Operator,
+    }
+}
 
 /// `text`'s tokens, read from the shared scanner's reading of it rather than
 /// a second spelling of the engine's lexis: its comments, nested ones too,
@@ -187,9 +209,7 @@ fn figure(t: &[T]) -> (u8, Option<String>) {
         return figure(inner);
     }
     let top = top(t);
-    if top.iter().any(|&i| {
-        t[i] == T::Operator || matches!(&t[i], T::Word(w) if OPERATOR_WORDS.contains(&w.as_str()))
-    }) {
+    if top.iter().any(|&i| operates(t, i)) {
         return (0, None);
     }
     if let Some(&i) = top.iter().find(|&&i| is_word(&t[i], "collate")) {
@@ -465,6 +485,41 @@ mod tests {
             ("'-- x' || lower(w)", "expr"),
             ("/* lower(w) */ v + 1", "expr"),
             ("(U&'d\\0061ta'::text || w)", "expr"),
+        ] {
+            assert_eq!(of(text), label, "{text}");
+        }
+    }
+
+    /// The words read as operators name a column or a function where no operand
+    /// comes before them, and each copy's name is measured on 16.15 and 18.6
+    /// (round 6 of #3435): `at::varchar` and `"at"::varchar` both name the copy
+    /// `.._at_idx`. Negatives: each word in an operator's place.
+    #[test]
+    fn an_operator_word_names_a_column_or_function_where_no_operand_comes_before_it() {
+        for (text, label) in [
+            ("at::varchar", "at"),
+            ("\"at\"::varchar", "at"),
+            ("(at)", "at"),
+            ("between::varchar", "between"),
+            ("operator::varchar", "operator"),
+            ("like(w, 'a')", "like"),
+            ("\"like\"(w, 'a'::text)", "like"),
+            ("overlaps(t, t, t, t)", "overlaps"),
+            ("app.at(w)", "at"),
+            ("app.operator(w)", "operator"),
+            ("app.between(w)", "between"),
+            // Negatives.
+            ("w LIKE 'a'", "expr"),
+            ("v BETWEEN 1 AND 2", "expr"),
+            ("w IS NOT NULL", "expr"),
+            ("w NOT LIKE 'a'", "expr"),
+            ("w ISNULL", "expr"),
+            ("w NOTNULL", "expr"),
+            ("w SIMILAR TO 'a'", "expr"),
+            ("w ILIKE 'a'", "expr"),
+            ("v IN (1, 2)", "expr"),
+            ("OPERATOR(pg_catalog.-) v", "expr"),
+            ("w OPERATOR(pg_catalog.||) 'x'", "expr"),
         ] {
             assert_eq!(of(text), label, "{text}");
         }

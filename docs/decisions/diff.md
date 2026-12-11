@@ -11553,7 +11553,7 @@ rules ask every own so built, and refuse it by name before any statement as
   `ev_2_v_idx1`), each cut to 63 bytes. An own built after it under that name
   fails, `relation "ev_2_v_idx" already exists`. So an own is refused when its
   name is the first name or a numbered one of a copy it is built after
-  (`Dialect::names_partition_copy`, each copy asked). Which copies those are is
+  (`Dialect::partition_copy_names`, each copy named once). Which copies those are is
   read from the plan's steps (docs/ORDERING.md), not from the final
   declaration (draft round 4): an own a created partition's `CREATE` holds is
   built with it in class 7, so it meets the copies of what the parent holds
@@ -11583,7 +11583,11 @@ rules ask every own so built, and refuse it by name before any statement as
   the whole schema: measured on 16.15 and 18.6, a table named `p3_v_idx` makes
   the copy on a new `p3` `p3_v_idx1`. Since every retry is answered, the
   relations elsewhere in the schema change which name a copy takes but not the
-  set of names asked. Measured: the column part is the parent's index attribute names
+  set of names asked. Each copy is named once per plan, at the retries the
+  owns' names in its schema would be (`Dialect::partition_copy_retry`), and the
+  names are kept by schema and class, so an own is asked by one lookup, not by
+  naming every copy again (draft round 6: a plan creating N partitions, each
+  with an own, named N² copies). Measured: the column part is the parent's index attribute names
   (`ChooseIndexColumnNames`), `INCLUDE` columns among them, a repeated one
   numbered (`v_v1`), and an expression's the name `FigureColname` gives the
   parent's expression (`lower`, `f` for `m.f(w)`, `w` for a cast of `w`, `text`
@@ -11603,7 +11607,16 @@ rules ask every own so built, and refuse it by name before any statement as
   local reader that ended it at its first `*/` read `lower(w) /* a /* b */ c */`
   as `expr`; `U&"\0077"` is the name `w` it decodes to; a vertical tab
   separates (on 18; 16 refuses it). Measured on 16.15 and 18.6 for each shape
-  in `a_label_reads_comments_and_literals_as_the_shared_scanner_does`. A cast's type is named as the catalog names it, with its
+  in `a_label_reads_comments_and_literals_as_the_shared_scanner_does`. Of the
+  words read as operators only `AND`, `OR`, `NOT` and `IN` are reserved; the
+  others are operators only after an operand (draft round 6). Measured on 16.15
+  and 18.6: `at`, `between` and `operator` name a column (`at::varchar` and
+  `"at"::varchar` both name the copy `.._at_idx`); `like(..)`, `overlaps(..)`,
+  `app.at(..)`, `app.operator(..)` and `app.between(..)` name a function by
+  their word; `is`, `isnull`, `notnull`, `like`, `ilike`, `similar`,
+  `overlaps` and `collate` name no column (a syntax error). `AT` is an
+  operator only before `TIME ZONE` or `LOCAL`, and `OPERATOR` only as an
+  unqualified `OPERATOR(..)`. A cast's type is named as the catalog names it, with its
   modifiers left out but the one that picks the type: `float(p)` is `float4` up
   to a precision of 24 and `float8` past it, `float` alone `float8`. An `ARRAY`
   or `SETOF` type is named as its element (`int ARRAY` is `int4`). Measured on
@@ -11625,7 +11638,16 @@ rules ask every own so built, and refuse it by name before any statement as
   to (draft round 5). A key the plan leaves standing keeps the index it is
   bound to, a standing unique `(v, k)` beside the parent's new `(k, v)`, which
   cannot take it (`adopts` compares positions), and an own `(k, v)` the plan
-  adds: nothing binds the key again, so nothing is refused. The same columns are the
+  adds: nothing binds the key again, so nothing is refused. Nor is a key the
+  plan adds where the partition holds an older unique index, key or primary
+  key over the same columns (with no predicate and column keys only): one
+  standing that the plan neither drops nor builds again, or one its creation
+  builds ahead of a copy built apart (draft round 6). Measured on 18.6: a
+  standing `ev_2` with a unique index, a unique constraint or a primary key
+  over `(s, k)`, then the parent's new unique `(k, s)` and the own `(k, s)`: a
+  new key referencing `ev_2 (k, s)` binds to the standing one; with that
+  standing index partial, or dropped and created again after the parent's, it
+  binds to the copy `ev_2_k_s_idx`. The same columns are the
   same count and the same set, as a key's are compared, so a parent's unique
   index over `(k, k)`, which the engine takes, does not back a key to an own's
   `(k, v)` (draft round 4). Such an own is refused, naming the key and the
@@ -11695,7 +11717,9 @@ Pinned by `a_partitioned_parents_indexes_change_and_a_partitions_own_is_not_take
 `a_parents_repeated_key_column_is_not_taken_for_an_owns_other_column`,
 `an_own_named_as_a_sibling_partitions_copy_in_its_schema_is_refused`,
 `a_foreign_key_the_plan_leaves_standing_does_not_refuse_an_own_built_after_a_copy`,
+`each_planned_copy_is_named_once_however_many_owns_meet_it`,
 `a_label_reads_comments_and_literals_as_the_shared_scanner_does`,
+`an_operator_word_names_a_column_or_function_where_no_operand_comes_before_it`,
 `a_copys_name_is_its_own_copys_and_no_other_copys`,
 `an_expressions_label_is_the_engines`,
 and on 16 and 18 by `support/exclude2448_partitions.rs`:

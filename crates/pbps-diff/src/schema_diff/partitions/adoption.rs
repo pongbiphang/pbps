@@ -257,28 +257,24 @@ pub(super) fn referencing_columns<'a>(
     partition: &'a TableName,
     keys: &[ColumnName],
 ) -> impl Iterator<Item = (&'a TableName, &'a pbps_model::ObjectLocalName)> {
-    // In any order: a key names the index's columns as it likes. The counts
-    // must agree too: the engine binds a key only to an index with as many
-    // keys, and refuses a key that names a column twice, so `(a)` is never
-    // bound to `(a, a)` (measured on 18.7, draft round 2).
-    let columns: BTreeSet<ColumnName> = keys.iter().cloned().collect();
-    let count = keys.len();
     declared.tables.iter().flat_map(move |(table, t)| {
-        let columns = columns.clone();
         t.foreign_keys
             .iter()
             .filter(move |(_, key)| {
                 key.references_table == *partition
-                    && key.references_columns.len() == count
-                    && key
-                        .references_columns
-                        .iter()
-                        .cloned()
-                        .collect::<BTreeSet<_>>()
-                        == columns
+                    && same_key_columns(&key.references_columns, keys)
             })
             .map(move |(name, _)| (table, name))
     })
+}
+
+/// Whether a key over `a` may be bound to an index over `b`. In any order: a
+/// key names the index's columns as it likes. The counts must agree too: the
+/// engine binds a key only to an index with as many keys, and refuses a key
+/// that names a column twice, so `(a)` is never bound to `(a, a)` (measured on
+/// 18.7, draft round 2).
+pub(super) fn same_key_columns(a: &[ColumnName], b: &[ColumnName]) -> bool {
+    a.len() == b.len() && a.iter().collect::<BTreeSet<_>>() == b.iter().collect()
 }
 
 /// Every standing partition's own index that a parent's new index might take,

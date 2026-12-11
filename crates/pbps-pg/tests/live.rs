@@ -39589,7 +39589,7 @@ async fn catalog_prose_live_readers_keep_raw_names_and_draft_only_line_comments(
 }
 
 /// The names PostgreSQL gives its copies of a parent's indexes, keys and exclusion on a
-/// partition, created or attached, are each one `names_copy` answers for its own copy and for
+/// partition, created or attached, are each one `partition_copy_names` gives for its own copy and for
 /// no other (DEC-3108.1), on 16 and 18: column, expression, repeated, `INCLUDE` and long
 /// names, `float(p)` on each side of 24, a retry where two copies would share a name, a
 /// 55-byte leaf and a leaf of two-byte characters, both cut to 63 bytes. The exclusion on 18 alone, where a parent may hold one.
@@ -39750,9 +39750,12 @@ async fn a_partitions_copies_take_the_names_the_dialect_answers_for() {
                 let same = *name == parent
                     || [*name, parent.as_str()] == ["ev_a", "ev_a2"]
                     || [*name, parent.as_str()] == ["ev_a2", "ev_a"];
+                let pg = Postgres::new();
+                let named = pg.partition_copy_retry(&copy).is_some_and(|r| {
+                    pg.partition_copy_names(&leaf, answered, &[r].into()) == [copy.as_str()]
+                });
                 assert_eq!(
-                    Postgres::new().names_partition_copy(&leaf, answered, &copy),
-                    same,
+                    named, same,
                     "{version}: `{copy}`, the copy of `{parent}` on `{}`, asked as `{name}`'s",
                     leaf.name
                 );

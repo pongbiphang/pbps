@@ -1386,6 +1386,11 @@ impl Dialect for Aliases {
 /// (DEC-2447.12).
 pub(super) struct Postgres;
 
+thread_local! {
+    /// How many times this thread's [`Postgres`] has named a partition's copy.
+    static COPIES_NAMED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Dialect for Postgres {
     fn name(&self) -> &'static str {
         "postgres"
@@ -1401,17 +1406,27 @@ impl Dialect for Postgres {
     }
     /// A copy's names as PostgreSQL gives them (DEC-3108.1), for short names
     /// and column keys alone. A twin, not a call: the dialect's
-    /// (`pbps_pg::partition_index::names_copy`, with its cut to 63 bytes and its
+    /// (`pbps_pg::partition_index::copy_names`, with its cut to 63 bytes and its
     /// expression labels) is in a crate that depends on this one, and is pinned
     /// by its own tests and on the engine. The differ's tests here ask which
-    /// copies an own is built after, which this twin answers alike.
-    fn names_partition_copy(
+    /// copies an own is built after, which this twin answers alike. Each call
+    /// is counted in [`COPIES_NAMED`].
+    fn partition_copy_retry(&self, name: &str) -> Option<usize> {
+        let stem = name.trim_end_matches(|c: char| c.is_ascii_digit());
+        match &name[stem.len()..] {
+            "" => Some(0),
+            n if n.starts_with('0') => None,
+            n => n.parse().ok(),
+        }
+    }
+    fn partition_copy_names(
         &self,
         leaf: &TableName,
         copy: &pbps_dialect::PartitionCopy<'_>,
-        name: &str,
-    ) -> bool {
+        retries: &BTreeSet<usize>,
+    ) -> Vec<String> {
         use pbps_dialect::PartitionCopy;
+        COPIES_NAMED.with(|n| n.set(n.get() + 1));
         let column = |k: &pbps_model::IndexColumn| k.key.column().map(|c| c.raw().to_owned());
         let (columns, label): (Option<Vec<String>>, _) = match copy {
             PartitionCopy::PrimaryKey => (Some(Vec::new()), "pkey"),
@@ -1425,15 +1440,20 @@ impl Dialect for Postgres {
             }
         };
         let Some(columns) = columns else {
-            return false;
+            return Vec::new();
         };
         let first = std::iter::once(leaf.name.as_str())
             .chain(columns.iter().map(String::as_str))
             .chain([label])
             .collect::<Vec<_>>()
             .join("_");
-        name.strip_prefix(&first)
-            .is_some_and(|n| n.is_empty() || (!n.starts_with('0') && n.parse::<u32>().is_ok()))
+        retries
+            .iter()
+            .map(|&r| match r {
+                0 => first.clone(),
+                r => format!("{first}{r}"),
+            })
+            .collect()
     }
     fn unnamed_primary_key_name(&self, table: &TableName) -> Option<String> {
         Some(format!("{}_pkey", table.name))
@@ -6108,7 +6128,7 @@ fn copies_outside(mut s: Schema) -> Schema {
 
 /// A copy takes the first name free of those the engine gives it, and an own built after it
 /// under that name fails (DEC-3108.1). An own named as a copy it is built after, as the
-/// dialect says (`names_partition_copy`), first or retried, is refused by name: on a partition
+/// dialect says (`partition_copy_names`), first or retried, is refused by name: on a partition
 /// the plan creates, held by its creation (an index, a key) or split out of it; on one it
 /// attaches; on a standing partition, added by the plan or rebuilt around the parent's new
 /// index (DEC-1671.1). Negatives: another name; a name of the copies' shape that no copy takes,
@@ -6484,19 +6504,58 @@ fn an_own_named_as_a_sibling_partitions_copy_in_its_schema_is_refused() {
     assert!(planned.is_ok(), "{planned:?}");
 }
 
-/// The key rule asks only of a foreign key this plan adds, new or added again: one the
-/// plan leaves standing keeps the index it is bound to (DEC-3108.1). A standing `ev_2`
-/// with a unique index over `(s, k)` that `r_fk`, referencing `(k, s)`, is bound to; the
-/// parent gains a unique index over `(k, s)`, which cannot take the standing one (the key
-/// order differs), and the plan adds `ev_2`'s own unique `(k, s)` after its copy: it plans.
-/// Negative: `r_fk` is new in this plan, and binds to the copy.
+/// Each copy the plan builds is named once, at the retries the owns' names spell, not once
+/// for each own it may meet (round 6 of #3435): thirty partitions created under a parent
+/// with an index, each with an own index of its own name, name thirty copies. Negative: no
+/// own in the schema names none.
+#[test]
+fn each_planned_copy_is_named_once_however_many_owns_meet_it() {
+    let leaves: Vec<String> = (0..30).map(|n| format!("ev_{n}")).collect();
+    let tree = |owns: bool| {
+        let mut s = copies_tree(
+            &leaves.iter().map(String::as_str).collect::<Vec<_>>(),
+            false,
+        );
+        copies_table(&mut s, "ev")
+            .indexes
+            .insert("ev_v".into(), copies_index(&["s"], false));
+        for leaf in leaves.iter().filter(|_| owns) {
+            copies_table(&mut s, leaf)
+                .indexes
+                .insert(format!("{leaf}_own").into(), copies_index(&["note"], false));
+        }
+        s
+    };
+    for (owns, named) in [(true, 30), (false, 0)] {
+        COPIES_NAMED.with(|n| n.set(0));
+        let planned = copies_planned(&Schema::default(), &tree(owns));
+        assert!(planned.is_ok(), "{planned:?}");
+        assert_eq!(
+            COPIES_NAMED.with(std::cell::Cell::get),
+            named,
+            "owns: {owns}"
+        );
+    }
+}
+
+/// The key rule asks only of a foreign key this plan adds, new or added again, and only
+/// where the partition holds no older unique index over its columns, as a key binds to the
+/// oldest (DEC-3108.1, measured on 18.6). The parent gains a unique index over `(k, s)`, and
+/// the plan adds `ev_2`'s own unique `(k, s)` after its copy. It plans where `r_fk`,
+/// referencing `(k, s)`, stands bound to the copy of the parent's unique index over
+/// `(s, k)`; and where `r_fk` is new and `ev_2` holds a unique index over `(s, k)` the plan
+/// neither drops nor builds again. Negatives: `r_fk` new and `ev_2`'s `(s, k)` dropped, or
+/// built again as unique, each after the copy.
 #[test]
 fn a_foreign_key_the_plan_leaves_standing_does_not_refuse_an_own_built_after_a_copy() {
-    let tree = |declared: bool, key: bool| {
+    // `on` holds the unique index over `(s, k)`: `ev`, `ev_2` or neither.
+    let tree = |declared: bool, key: bool, on: &str, unique: bool| {
         let mut s = copies_tree(&["ev_1", "ev_2"], key);
-        copies_table(&mut s, "ev_2")
-            .indexes
-            .insert("ev_2_sk".into(), copies_index(&["s", "k"], true));
+        if !on.is_empty() {
+            copies_table(&mut s, on)
+                .indexes
+                .insert(format!("{on}_sk").into(), copies_index(&["s", "k"], unique));
+        }
         if declared {
             copies_table(&mut s, "ev")
                 .indexes
@@ -6507,18 +6566,34 @@ fn a_foreign_key_the_plan_leaves_standing_does_not_refuse_an_own_built_after_a_c
         }
         s
     };
-    let planned = copies_planned(&tree(false, true), &tree(true, true));
-    let changes = planned.as_ref().expect("planned");
-    assert!(
-        changes.changes.iter().any(
-            |p| matches!(&p.change, Change::Index(IndexChange::AddIndex { table, name, .. })
-                if table.name == "ev_2" && name.raw() == "ev_2_own")
-        ),
-        "{:?}",
-        kinds(changes)
+    let adds_own = |planned: &Result<ChangeSet, Vec<String>>| {
+        planned.as_ref().is_ok_and(|c| {
+            c.changes.iter().any(|p| {
+                matches!(&p.change, Change::Index(IndexChange::AddIndex { table, name, .. })
+                    if table.name == "ev_2" && name.raw() == "ev_2_own")
+            })
+        })
+    };
+    let planned = copies_planned(
+        &tree(false, true, "ev", true),
+        &tree(true, true, "ev", true),
     );
-    // Negative: the key is new, and the plan adds it after the parent's copy.
-    let planned = copies_planned(&tree(false, false), &tree(true, true));
+    assert!(adds_own(&planned), "{planned:?}");
+    let planned = copies_planned(
+        &tree(false, false, "ev_2", true),
+        &tree(true, true, "ev_2", true),
+    );
+    assert!(adds_own(&planned), "{planned:?}");
+    // Negatives: `ev_2`'s `(s, k)` dropped, and built again after the copy.
+    let planned = copies_planned(
+        &tree(false, false, "ev_2", true),
+        &tree(true, true, "", true),
+    );
+    assert!(refused_for_key(&planned, "ev_2_own"), "{planned:?}");
+    let planned = copies_planned(
+        &tree(false, false, "ev_2", false),
+        &tree(true, true, "ev_2", true),
+    );
     assert!(refused_for_key(&planned, "ev_2_own"), "{planned:?}");
 }
 

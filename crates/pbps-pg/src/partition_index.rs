@@ -95,15 +95,18 @@ pub(crate) fn distinct(keys: impl IntoIterator<Item = ColumnName>) -> Vec<Column
     names
 }
 
-/// Whether `name` is one PostgreSQL gives its copy of `copy` on the partition
-/// `leaf` (DEC-3108.1): `ChooseRelationName(leaf, column part, label)`, the
-/// column part the parent's index attribute names, or a retry of it, the
-/// label numbered. Every retry is answered, as which one a copy takes depends
-/// on the names the schema holds when it is built. Measured on 16.15 and 18.6:
-/// a copy takes the parent's attribute names, `INCLUDE` columns among them,
-/// and an expression's as [`label::of`] reads it; `ev_2_v_idx`, `ev_2_v_idx1`,
-/// `ev_2_lower_idx`, `ev_2_expr_w_idx`, `ev_2_k_w_note_key`, `ev_2_pkey`.
-pub fn names_copy(leaf: &TableName, copy: &PartitionCopy<'_>, name: &str) -> bool {
+/// The names PostgreSQL gives its copy of `copy` on the partition `leaf` at
+/// each of `retries` (DEC-3108.1): `ChooseRelationName(leaf, column part,
+/// label)`, the column part the parent's index attribute names, the label
+/// numbered for a retry. Measured on 16.15 and 18.6: a copy takes the parent's
+/// attribute names, `INCLUDE` columns among them, and an expression's as
+/// [`label::of`] reads it; `ev_2_v_idx`, `ev_2_v_idx1`, `ev_2_lower_idx`,
+/// `ev_2_expr_w_idx`, `ev_2_k_w_note_key`, `ev_2_pkey`.
+pub fn copy_names(
+    leaf: &TableName,
+    copy: &PartitionCopy<'_>,
+    retries: &BTreeSet<usize>,
+) -> Vec<String> {
     let key = |k: &IndexKey| match k {
         IndexKey::Column(column) => column.clone(),
         IndexKey::Expression(text) => label::of(text).into(),
@@ -130,16 +133,22 @@ pub fn names_copy(leaf: &TableName, copy: &PartitionCopy<'_>, name: &str) -> boo
                 .collect(),
         ),
     };
+    let addition = joined(&distinct(keys));
+    retries
+        .iter()
+        .map(|&ordinal| retry(leaf, &addition, label, ordinal))
+        .collect()
+}
+
+/// The retry of a copy's name `name` would be: its trailing number, from 1
+/// with no leading zero, or none for the first.
+pub fn copy_retry(name: &str) -> Option<usize> {
     let stem = name.trim_end_matches(|c: char| c.is_ascii_digit());
-    let ordinal = match &name[stem.len()..] {
-        "" => 0,
-        digits if digits.starts_with('0') => return false,
-        digits => match digits.parse() {
-            Ok(ordinal) => ordinal,
-            Err(_) => return false,
-        },
-    };
-    retry(leaf, &joined(&distinct(keys)), label, ordinal) == name
+    match &name[stem.len()..] {
+        "" => Some(0),
+        digits if digits.starts_with('0') => None,
+        digits => digits.parse().ok(),
+    }
 }
 
 fn prefix(s: &str, mut bytes: usize) -> &str {
@@ -152,6 +161,12 @@ fn prefix(s: &str, mut bytes: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whether `name` is one of `copy`'s on `leaf`, asked as the differ asks.
+    fn names_copy(leaf: &TableName, copy: &PartitionCopy<'_>, name: &str) -> bool {
+        copy_retry(name).is_some_and(|r| copy_names(leaf, copy, &BTreeSet::from([r])) == [name])
+    }
+
     fn index(keys: &[&str], include: &[&str]) -> pbps_model::Index {
         pbps_model::Index {
             columns: keys
@@ -214,6 +229,15 @@ mod tests {
             (
                 PartitionCopy::Index(&index(&["=(w || note)"], &[])),
                 "ev_2_expr_idx",
+            ),
+            // A column named `at`, unquoted or quoted (round 6 of #3435).
+            (
+                PartitionCopy::Index(&index(&["=at::varchar"], &[])),
+                "ev_2_at_idx",
+            ),
+            (
+                PartitionCopy::Index(&index(&["=\"at\"::varchar"], &[])),
+                "ev_2_at_idx",
             ),
             (PartitionCopy::Unique(&unique), "ev_2_k_w_key"),
             (PartitionCopy::PrimaryKey, "ev_2_pkey"),
