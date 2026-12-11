@@ -1118,6 +1118,14 @@ fn connection_failures_stay_unreachable_environments() {
     ledger_read_states::connection_failures(&server(), true);
 }
 
+#[test]
+#[ignore = "needs live pg"]
+fn catalog_read_failures_are_not_unreachable_environments() {
+    for server in [server(), std::env::var("PBPS_TEST_PG_OLD_DB").unwrap()] {
+        ledger_read_states::catalog_states(&server, true);
+    }
+}
+
 #[path = "support/unexpressible.rs"]
 mod unexpressible;
 

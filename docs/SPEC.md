@@ -5009,6 +5009,12 @@ cannot be read after the server answered is `unreadable`, reported as
 `state.unreadable`. `doctor` exits 1 for it as for `unreachable`; `status` and
 `explain` still exit 0 (DEC-1817.1).
 
+`status` reads the catalog after the ledger. A catalog or declared-row read
+that fails after the ledger was read is the state `catalog-unreadable`, reported
+as `environment.unreadable` as `verify` reports it, with the read error as its
+detail and the ledger's own facts kept on the row; it is never `unreachable`
+(DEC-3216.1).
+
 `fmt` reads and parses every declaration before writing any. If an input
 cannot be read or parsed, it reports all input errors alongside gathered
 warnings, leaves every source file unchanged, and returns `unanswerable`

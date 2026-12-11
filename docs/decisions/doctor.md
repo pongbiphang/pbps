@@ -1411,3 +1411,68 @@ Not changed: `status` still records a failed catalog read of a reachable
 server as `unreachable` through `record_unreachable`, which several tests pin
 and which keeps the ledger facts already on the row. That is a catalog read,
 not the ledger, and is left to #1405.
+
+<a id="dec-3216-1"></a>
+
+**DEC-3216.1. `status` calls a catalog it could not read `catalog-unreadable`, never `unreachable`.**
+DEC-1817.1 left one case behind: after the ledger was read, `status` read the
+managed catalog and the declared rows, and an `Err` from either set the state
+`unreachable` through `record_unreachable`. The server had answered and its
+ledger had been read, so the remedy for `unreachable` (look at the network, the
+address, the credentials) sent the operator to the wrong place, the same
+mislabel one step later.
+
+The decision is a third `ReadStep`, `Catalog`, whose state is
+`catalog-unreadable`. `Connect` is still the only step that names `unreachable`.
+Its finding is `environment.unreadable`, the ID `verify` already gives a managed
+catalog or row read that failed (DEC-1804.1); no new ID is added. The read error
+is the detail, as it was. Exit codes keep their meaning: `status` exits 0.
+
+Why a state of its own and not `unreadable` with a step-specific detail:
+
+- `unreadable` is the ledger's state, `state.unreadable`, and its remedy is
+  `pbps state list`. A catalog the login cannot read has a different remedy
+  (grant the read on the catalog or the declared tables), and `verify` already
+  splits the two IDs (`state.unreadable`, `environment.unreadable`) for the same
+  reason. One state would give `status` a vocabulary `verify` does not have.
+- A `catalog-unreadable` row has read its ledger, so it keeps the ledger's facts
+  (last entry, a failed deployment, a staged checkpoint). An `unreadable` row
+  whose ledger entry could not be fetched has none. The uncomparable record below
+  is also `unreadable`, yet it keeps the facts read before the comparison. So a
+  consumer reads `last_entry` itself rather than infer its absence from `state`.
+
+`record_unread` keeps what is already on the row, as `record_unreachable` did
+(DECISIONS 192). Its old guard `previous_state != "unreachable"` stopped a row
+that already said the failure from recording it again beside itself. It now
+compares with the state being recorded. No path can reach it with a row already
+in a read-failure state, since a failed connection, ledger or `introspect`
+returns first, so the guard is defensive and the new state is the one it names.
+
+The comparison of the recorded rows with the live ones can also fail
+(two recorded spellings of one row). Nothing was unreadable on the server: the
+recorded state cannot be used, so that failure takes the ledger's step and the
+`unreadable` state, not the catalog's. It was `unreachable` before.
+
+The boundary is the step, as in DEC-1804.1, not a parse of engine text. Swept and
+unchanged: `doctor` and `explain` read no catalog into a state (`doctor`'s
+catalog checks have findings of their own, `permission.unknown` and
+`resolver.discovery-unknown`; `explain` reads the lock and the ledger, both the
+`Ledger` step), and `state list`, `state show`, `state diff` and `state export`
+name `unreachable` only for the connection. This replaces the last paragraph of
+DEC-1817.1, which left the catalog case to #1405; the typed cause and its remedy
+remain #1405.
+
+Measured on the engines (the grants a login lacks while its ledger read
+succeeds): PostgreSQL 16 and 18, `permission denied for table product` for a
+declared table's rows, and `REVOKE SELECT ON pg_catalog.pg_class FROM PUBLIC`
+for `permission denied for table pg_class`; SQL Server, no `SELECT` on the
+declared table, and `DENY SELECT ON OBJECT::sys.sql_modules` for
+`The SELECT permission was denied on the object 'sql_modules'`.
+
+Pinned by the unit tests
+`a_catalog_that_cannot_be_read_is_neither_unreachable_nor_an_unreadable_ledger`
+and
+`a_failed_row_read_is_the_catalogs_step_and_an_uncomparable_record_the_ledgers`,
+and by the live `catalog_read_failures_are_not_unreachable_environments` on
+PostgreSQL 16 and 18 and SQL Server, with the refused-connection control
+`connection_failures_stay_unreachable_environments`.
