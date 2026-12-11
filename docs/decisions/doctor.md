@@ -1571,19 +1571,41 @@ running it does, and reads no row (DEC-3443.2).
   of the read and the wrapped probe run both fail with `42501`. So the probe
   carries what to explain (`pbps_dialect::Explain`), set where the guard is
   made: the read itself, or the guard and the read it hides.
-- **The guard is asked first.** It reads the catalog only. With row security
-  in force the probe is a `preflight.unchecked` note, as `apply` gets NULL and
-  leaves it unchecked; only otherwise is the read explained. Explaining the
-  read unasked plans it under the policy, and planning runs an immutable
-  policy function: measured, a policy function that raises fails `EXPLAIN`
-  with `P0001`.
+- **The guard is asked first, behind a fence, in the read's transaction.**
+  It reads the catalog only. With row security in force the probe is a
+  `preflight.unchecked` note, as `apply` gets NULL and leaves it unchecked;
+  only otherwise is the read explained. Explaining the read unasked plans it
+  under the policy, and planning runs an immutable policy function:
+  measured, a policy function that raises fails `EXPLAIN` with `P0001`. The
+  guard and the `EXPLAIN` share one read-only transaction that first sets
+  `row_security = off` (`Explain::Guarded.fence`), so a policy enabled by
+  another session after the guard is asked runs nothing either. Measured on
+  16 and 18 as a login with `SELECT`: with it off, `EXPLAIN` of a read a
+  policy would filter fails `42501` ("query would be affected by row-level
+  security policy") in the rewriter, before planning, where the same
+  `EXPLAIN` with it on fails `P0001`; `row_security_active` still answers
+  true behind it; a table without a policy is explained as before, `42501`
+  for a missing grant. The refusal is `42501` too, so such a read reads as
+  a missing right, never as a clean answer.
+- **A routine only the review admits is not evaluated.** `apply` admits the
+  routines the plan pinned and checks the pins against the database before
+  each probe (`Approved::check`); `doctor --plan` checks no pin, so its
+  admission defers (`RoutineAdmission::deferring`), as `plan`'s does: a
+  probe list that would rely on the review is a `preflight.unchecked` note,
+  and no `EXPLAIN` plans such a routine. Checking the pins here instead
+  would need the target and the managed state `apply` carries; deferring
+  is one call and evaluates nothing unapproved.
 - **A read the catalog assembles at run time is not checked.** A probe whose
   read still calls `query_to_xml` runs SQL text it builds when it runs, this
   engine's only way to run generated SQL inside one `SELECT` (DECISIONS 325):
   the delete's count of its referrers, the DEFAULT and range probes of a
   partition, a key's count under a collation. It is a `preflight.unchecked`
   note. It is found by that call, after every probe is built, with no list of
-  builders. Where a statement makes the same read, the read stays that
+  builders, read as SQL tokens: the call spelled inside a quoted name, a
+  value or a comment is none, so a unique index on a column named
+  `x query_to_xml( y` is still checked. The call is written by nine pieces
+  that sixteen probe builders combine, some only when a collation is asked,
+  so a mark carried by each builder could fall out of step with its text. Where a statement makes the same read, the read stays that
   statement's demand (DEC-3443.2).
 - A `42501` is `permission.missing`, naming the probe by its description,
   without the server's text (DECISIONS 455). Any other failure is a
@@ -1610,8 +1632,16 @@ by ownership, decision 289), the right to drop (the object's or its schema's
 owner), grant authority, a revoke's original grantor, or the right to run an
 extension version's script, for an install or an update.
 Each arm also states the securables its change brings into being and the
-renames it makes. A later ownership demand on a created securable is met
-without a question, since its creator owns it. DML into it is still answered
+renames it makes, a numbering source put on a column its sequence among
+them. A later ownership demand on a created securable is met without a
+question, since its creator owns it. Grant authority on it is still asked,
+marked created: creation gives the grant option but not a privilege the
+server lacks, so `MAINTAIN` before PostgreSQL 17 is missing there as the
+plan-free check says for a future target, and anything else is held. Asked of
+an existing column's sequence, a column that owns none is absent, as the
+emitted `GRANT` fails on it. A `serial-sequences` revoke asks the original
+grantor's authority over each `USAGE` entry on the table's owned sequences,
+the ones the emitted `REVOKE` visits. DML into it is still answered
 against the deployer's default ACL (decision 484), because an owner can revoke
 its own `INSERT`; so is DML into a table the same change creates, as the
 move beside a DEFAULT inserts into its new partition. A read a statement

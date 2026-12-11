@@ -92,6 +92,7 @@ pub mod partitioned_exclusion;
 pub mod partman;
 pub mod pins;
 mod preflight;
+pub use preflight::ROW_SECURITY_FENCE;
 pub mod provider;
 pub mod pull_coverage;
 pub mod rebuild;

@@ -288,6 +288,12 @@ fn a_plan_apply_would_take_is_walked_and_one_it_would_refuse_is_refused() {
     assert!(!plan.walk.asked.is_empty());
     // The probes are listed from the same changes the walk was given.
     assert_eq!(probing.changes.len(), plan.walk.spans.len());
+    // A routine only the review admits is not evaluated here: the pins that
+    // admit it are checked against the database by apply, not by this.
+    let mark = probing.admission.mark();
+    assert!(!probing.admission.relied_since(mark));
+    probing.admission.review([7]);
+    assert!(probing.admission.relied_since(mark));
 
     let preview = saved(&dir, pbps_model::PlanOrigin::Preview, "postgres");
     let error = prepare(&project, &preview, driver).err().unwrap();
@@ -347,6 +353,35 @@ fn a_statement_is_named_by_its_own_line_not_its_session_settings() {
     // names nothing.
     assert_eq!(head("\n  SET lock_timeout = 0;\n"), "SET lock_timeout = 0;");
     assert_eq!(head(""), "");
+}
+
+/// Creation gives the grant option on a created table, but the server must
+/// still know the privilege, so the grant is asked of it, marked created;
+/// the ownership a later change spends is met by the creation alone.
+#[test]
+fn a_grant_on_a_created_table_is_still_asked_of_the_server() {
+    let grant = Change::Permission(pbps_model::GrantChange::Grant {
+        role: "reader".into(),
+        target: pbps_model::GrantTarget::Object(t("app.n")),
+        permissions: [pbps_model::Permission::Maintain].into(),
+    });
+    let walk = walked(&[create("app.n"), grant, set_default("app.n")]);
+    let on = Securable::Grant(pbps_model::GrantTarget::Object(t("app.n")));
+    let maintain = Right::GrantOption(pbps_model::Permission::Maintain);
+    let asked = walk.asked.iter().find(|a| a.demand.on == on);
+    let asked = asked.unwrap_or_else(|| panic!("{walk:#?}"));
+    assert_eq!((&asked.demand.right, asked.created), (&maintain, true));
+    // Negative: the grant is no note of creation; the ownership is.
+    assert!(
+        !walk.by_creation.iter().any(|(d, _)| d.on == on),
+        "{walk:#?}"
+    );
+    assert!(
+        walk.by_creation
+            .iter()
+            .any(|(d, _)| d.right == Right::Ownership),
+        "{walk:#?}"
+    );
 }
 
 /// The note for a right an earlier creation meets reads like every other

@@ -496,16 +496,23 @@ fn a_numbering_source_put_on_asks_create_and_the_columns_read() {
             column: Box::new(column),
         }))
     };
-    assert!(has(
-        &add(column),
-        Right::Privilege("CREATE"),
-        create.clone()
-    ));
+    let added = add(column);
+    assert!(has(&added, Right::Privilege("CREATE"), create.clone()));
+    // A grant on the sequence later in the plan is met by its creation.
+    let sequence =
+        |c: &str| Securable::Grant(pbps_model::GrantTarget::Sequence(t("app.t").column(c)));
+    assert!(added.creates.contains(&sequence("k")), "{added:?}");
+    assert!(put_on.creates.contains(&sequence("id")), "{put_on:?}");
     let plain = add(pbps_model::Column::new("integer".parse().unwrap()));
     assert!(
         !has(&plain, Right::Privilege("CREATE"), create),
         "{plain:?}"
     );
+    // Negative: a column with none, and a source retuned in place, create
+    // no sequence.
+    assert!(plain.creates.is_empty(), "{plain:?}");
+    let retuned = numbering(identity(), identity());
+    assert!(retuned.creates.is_empty(), "{retuned:?}");
 }
 
 /// A pre-flight probe's read is no demand: `doctor --plan` explains apply's

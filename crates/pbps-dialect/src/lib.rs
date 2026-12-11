@@ -785,7 +785,14 @@ pub enum Explain {
     /// The read runs only when `guard`, a query of one boolean, is false:
     /// `EXPLAIN` of `sql` plans the guard and never the read, and `EXPLAIN`
     /// of `read` with the guard true can run a policy function (DEC-1172.3).
-    Guarded { guard: String, read: String },
+    /// `fence`, run first in the one transaction that asks the guard and
+    /// explains the read, makes the engine refuse a read a policy would
+    /// filter before it plans one, whatever changes after the guard is asked.
+    Guarded {
+        guard: String,
+        read: String,
+        fence: String,
+    },
     /// The read is assembled from the catalog when it runs, so no `EXPLAIN`
     /// sees it.
     Assembled,

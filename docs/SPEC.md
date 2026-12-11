@@ -4806,7 +4806,9 @@ applies.
 - **The walk.** Demands are taken in apply order. A securable an earlier
   statement creates is owned by the apply account, so a later ownership demand
   on it is met and not asked (it is listed as a note); `DML` into a table the
-  plan creates is still asked, of the account's default privileges. A demand
+  plan creates is still asked, of the account's default privileges, and a
+  grant on it of the server, which may not know the privilege (`MAINTAIN`
+  before PostgreSQL 17). A demand
   on an object renamed earlier in the plan is asked under the name the
   database has now.
 - **Pre-flight probes.** `apply`'s own probes, listed by the one function
@@ -4814,10 +4816,14 @@ applies.
   privileges as running does and reads no row (DEC-3443.1). A probe whose read
   hides behind PostgreSQL's row-security guard is explained by that read, once
   the guard is asked and no row security is in force; with it in force, the
-  probe is unchecked, as in `apply`. A `42501` is `permission.missing`, naming
-  the probe. What cannot be checked is a `preflight.unchecked` note: a probe
-  `apply` skips, one that fails otherwise, and one whose read the catalog
-  assembles when it runs. The data is not judged: a clean answer does not
+  probe is unchecked, as in `apply`. The guard and the `EXPLAIN` share one
+  transaction with `row_security` off, so no policy function runs even if a
+  policy appears in between. A `42501` is `permission.missing`, naming the
+  probe. What cannot be checked is a `preflight.unchecked` note: a probe
+  `apply` skips, one that fails otherwise, one whose read the catalog
+  assembles when it runs, and every probe when the list relies on a routine
+  only the plan's review admits, since `apply` checks those pins and
+  `doctor --plan` does not. The data is not judged: a clean answer does not
   mean `apply`'s counts pass.
 - **Findings.** One `permission.missing` per right and securable, naming the
   first change that spends it, by its range of statements, and how many more

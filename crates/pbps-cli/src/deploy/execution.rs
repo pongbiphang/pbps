@@ -292,11 +292,10 @@ pub(crate) async fn explain_probes(
         let (what, why) = (&skipped.description, &skipped.reason);
         out.unchecked.push(format!("{what} is not checked ({why})"));
     }
-    let code = |e: &pbps_db::DbError| e.server_error_code().unwrap_or_else(|| "unknown".into());
     for probe in &report.probes {
         let what = &probe.description;
-        let read = match &probe.explain {
-            Explain::Itself => &probe.sql,
+        let (guarded, read) = match &probe.explain {
+            Explain::Itself => (None, &probe.sql),
             Explain::Assembled => {
                 out.unchecked.push(format!(
                     "{what} reads what it finds in the catalog at run time, which `EXPLAIN` \
@@ -304,39 +303,78 @@ pub(crate) async fn explain_probes(
                 ));
                 continue;
             }
-            Explain::Guarded { guard, read } => {
-                let active = match probe_query(conn, dialect, guard).await? {
-                    Ok(rows) => rows
-                        .first()
-                        .and_then(|r| r.try_get_at::<bool>(0).ok().flatten()),
-                    Err(e) => {
-                        let why = format!("its row-security guard failed, SQLSTATE {}", code(&e));
-                        out.unchecked.push(format!("{what} is not checked ({why})"));
-                        continue;
-                    }
-                };
-                if active != Some(false) {
-                    out.unchecked.push(format!(
-                        "{what} is not checked: row security is in force on a table it reads, \
-                         and apply leaves it unchecked too"
-                    ));
-                    continue;
-                }
-                read
+            Explain::Guarded { guard, read, fence } => {
+                (Some((fence.as_str(), guard.as_str())), read)
             }
         };
-        let explained = probe_query(conn, dialect, &format!("EXPLAIN {read}")).await?;
-        let Err(e) = explained else { continue };
-        // The server's text is left out, as apply leaves it out of a
-        // refusal (DECISIONS 455): the description names the object.
-        match code(&e).as_str() {
-            "42501" => out.refused.push(what.clone()),
-            code => out
+        match explain_one(conn, dialect, guarded, read).await? {
+            Explanation::Clean => {}
+            Explanation::Refused => out.refused.push(what.clone()),
+            Explanation::Filtered => out.unchecked.push(format!(
+                "{what} is not checked: row security is in force on a table it reads, and \
+                 apply leaves it unchecked too"
+            )),
+            // The server's text is left out, as apply leaves it out of a
+            // refusal (DECISIONS 455): the description names the object.
+            Explanation::Failed(code) => out
                 .unchecked
                 .push(format!("{what} cannot be checked here (SQLSTATE {code})")),
         }
     }
     Ok(out)
+}
+
+enum Explanation {
+    Clean,
+    Refused,
+    Filtered,
+    Failed(String),
+}
+
+/// One probe's read, explained in the probe's own transaction. A guarded
+/// read is explained behind its fence, asked in the same transaction: on
+/// PostgreSQL, `row_security` off refuses a read a policy would filter in
+/// the rewriter, before planning, so no policy function runs whatever
+/// another session changes after the guard is asked (measured on 16 and 18,
+/// DEC-3443.1). That refusal is `42501` too: a policy added in between reads
+/// as a missing right, never as a clean answer.
+async fn explain_one(
+    conn: &mut Conn,
+    dialect: &dyn pbps_dialect::Dialect,
+    guarded: Option<(&str, &str)>,
+    read: &str,
+) -> anyhow::Result<Explanation> {
+    let code = |e: &pbps_db::DbError| e.server_error_code().unwrap_or_else(|| "unknown".into());
+    let Some(framing) = dialect.probe_framing() else {
+        return Ok(Explanation::Failed("none: no probe transaction".into()));
+    };
+    conn.begin(&framing)
+        .await
+        .context("could not open the transaction a pre-flight probe is explained in")?;
+    let answer = async {
+        if let Some((fence, guard)) = guarded {
+            conn.execute(fence).await?;
+            let rows = conn.query(guard).await?;
+            let active = rows
+                .first()
+                .and_then(|r| r.try_get_at::<bool>(0).ok().flatten());
+            if active != Some(false) {
+                return Ok(Explanation::Filtered);
+            }
+        }
+        conn.query(&format!("EXPLAIN {read}"))
+            .await
+            .map(|_| Explanation::Clean)
+    }
+    .await;
+    conn.rollback(&framing)
+        .await
+        .context("could not close the transaction a pre-flight probe was explained in")?;
+    Ok(match answer {
+        Ok(explanation) => explanation,
+        Err(e) if code(&e) == "42501" => Explanation::Refused,
+        Err(e) => Explanation::Failed(code(&e)),
+    })
 }
 
 /// One probe, in the dialect's probe transaction when it has one.

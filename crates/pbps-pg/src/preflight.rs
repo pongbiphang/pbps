@@ -3412,6 +3412,12 @@ fn key_collation_probe(
     ))
 }
 
+/// The fence of a guarded read's `EXPLAIN`. Off, the engine refuses a read
+/// a policy would filter in its rewriter, before planning, so no policy
+/// expression is planned and no policy function runs (measured on 16 and 18,
+/// DEC-3443.1).
+pub const ROW_SECURITY_FENCE: &str = "SET LOCAL row_security = off";
+
 /// A zero from a filtered relation is not proof that its constraint is safe.
 /// The engine still enforces it at apply; NULL uses the existing unchecked
 /// result channel (DEC-1172.3). Metadata probes are appended separately.
@@ -3472,6 +3478,7 @@ fn without_filtered_rows(
     let explain = pbps_dialect::Explain::Guarded {
         guard: format!("SELECT ({}) AS active", active.join(" OR ")),
         read: query,
+        fence: ROW_SECURITY_FENCE.to_owned(),
     };
     Ok((wrapped, explain))
 }
@@ -3485,9 +3492,90 @@ fn assembled_at_run_time(probe: &mut Probe) {
         pbps_dialect::Explain::Guarded { read, .. } => read,
         pbps_dialect::Explain::Assembled => return,
     };
-    if read.contains("query_to_xml(") {
+    if calls_query_to_xml(read) {
         probe.explain = pbps_dialect::Explain::Assembled;
     }
+}
+
+/// Whether `sql` calls `query_to_xml`, read as SQL tokens. A name or a value
+/// that spells the call inside quotes is not one, nor is a comment: a
+/// column named `x query_to_xml( y` leaves its probe checked. The text is
+/// read rather than marked by the builders that write the call, because
+/// those write pieces that sixteen probe builders combine, some only when a
+/// collation is asked; one reading of the finished text cannot fall out of
+/// step with them. A declared expression that itself calls it is a call.
+fn calls_query_to_xml(sql: &str) -> bool {
+    let b = sql.as_bytes();
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c >= 0x80;
+    // The end of a quoted span opened before `from`: a doubled `close` stays
+    // inside it, and an `E''` string's backslash escapes the next byte.
+    let quoted = |from: usize, close: u8, escapes: bool| {
+        let mut j = from;
+        while j < b.len() {
+            match b[j] {
+                b'\\' if escapes => j += 2,
+                c if c == close && b.get(j + 1) == Some(&close) => j += 2,
+                c if c == close => return j + 1,
+                _ => j += 1,
+            }
+        }
+        b.len()
+    };
+    let (mut i, mut named) = (0, false);
+    while i < b.len() {
+        let (c, next) = (b[i], b.get(i + 1).copied());
+        match c {
+            b'(' if named => return true,
+            c if c.is_ascii_whitespace() => i += 1,
+            b'-' if next == Some(b'-') => {
+                i = sql[i..].find('\n').map_or(b.len(), |n| i + n);
+            }
+            // Block comments nest in PostgreSQL.
+            b'/' if next == Some(b'*') => {
+                let (mut depth, mut j) = (0usize, i);
+                while j < b.len() {
+                    match (b[j], b.get(j + 1)) {
+                        (b'/', Some(b'*')) => (depth, j) = (depth + 1, j + 2),
+                        (b'*', Some(b'/')) if depth == 1 => {
+                            j += 2;
+                            break;
+                        }
+                        (b'*', Some(b'/')) => (depth, j) = (depth - 1, j + 2),
+                        _ => j += 1,
+                    }
+                }
+                i = j;
+            }
+            b'\'' => (i, named) = (quoted(i + 1, b'\'', false), false),
+            b'"' => {
+                let end = quoted(i + 1, b'"', false);
+                named = &sql[i..end] == "\"query_to_xml\"";
+                i = end;
+            }
+            b'$' if next.is_some_and(|n| n == b'$' || (ident(n) && !n.is_ascii_digit())) => {
+                let tag = sql[i + 1..].find('$').map_or(b.len(), |n| i + n + 2);
+                let delimiter = &sql[i..tag];
+                i = sql[tag..]
+                    .find(delimiter)
+                    .map_or(b.len(), |n| tag + n + delimiter.len());
+                named = false;
+            }
+            c if ident(c) => {
+                let start = i;
+                while i < b.len() && ident(b[i]) {
+                    i += 1;
+                }
+                let word = &sql[start..i];
+                if word.eq_ignore_ascii_case("e") && b.get(i) == Some(&b'\'') {
+                    (i, named) = (quoted(i + 1, b'\'', true), false);
+                } else {
+                    named = word.eq_ignore_ascii_case("query_to_xml");
+                }
+            }
+            _ => (i, named) = (i + 1, false),
+        }
+    }
+    false
 }
 
 /// Rebuilt domains carry their declarations in `Create`. Following those
@@ -6819,7 +6907,10 @@ mod tests {
             .probes
             .iter()
             .filter_map(|p| match &p.explain {
-                pbps_dialect::Explain::Guarded { guard, read } => Some((guard, read)),
+                pbps_dialect::Explain::Guarded { guard, read, fence } => {
+                    assert_eq!(fence, ROW_SECURITY_FENCE);
+                    Some((guard, read))
+                }
                 pbps_dialect::Explain::Itself | pbps_dialect::Explain::Assembled => None,
             })
             .collect();
@@ -6848,6 +6939,49 @@ mod tests {
         let mut plain = Probe::new("plain", "SELECT 0 AS n");
         assembled_at_run_time(&mut plain);
         assert_eq!(plain.explain, pbps_dialect::Explain::Itself);
+        // Negative: the call spelled in a column's name is no call, and the
+        // probe of a unique index on it stays checked.
+        let unique = Change::Index(IndexChange::AddIndex {
+            table: "app.child".parse().unwrap(),
+            name: "child_odd".into(),
+            index: Box::new(pbps_model::Index {
+                columns: vec![pbps_model::IndexColumn::column("x query_to_xml( y")],
+                include: Vec::new(),
+                unique: true,
+                filter: None,
+                method: pbps_model::IndexMethod::default(),
+                storage_parameters: BTreeMap::new(),
+                filegroup: None,
+            }),
+            clustered: false,
+            rehearsal: None,
+        });
+        let report = preflight(&set(vec![unique]));
+        let [probe] = report.probes.as_slice() else {
+            panic!("{report:#?}")
+        };
+        assert!(probe.sql.contains("query_to_xml( y"), "{probe:#?}");
+        assert_ne!(
+            probe.explain,
+            pbps_dialect::Explain::Assembled,
+            "{probe:#?}"
+        );
+        // Read as tokens: a value, a quoted name or a comment that spells the
+        // call is not one; the call itself is, however it is spaced or cased.
+        for (sql, calls) in [
+            ("SELECT pg_catalog.query_to_xml(x, false, true, '')", true),
+            ("SELECT QUERY_TO_XML /* c */ (x)", true),
+            ("SELECT pg_catalog.\"query_to_xml\"(x)", true),
+            ("SELECT 'query_to_xml(' AS n", false),
+            ("SELECT E'it''s \\' query_to_xml(' AS n", false),
+            ("SELECT \"a\"\"query_to_xml(\" FROM t", false),
+            ("SELECT 1 -- query_to_xml(\n", false),
+            ("SELECT /* /* */ query_to_xml( */ 1", false),
+            ("SELECT $q$ query_to_xml( $q$", false),
+            ("SELECT my_query_to_xml(x)", false),
+        ] {
+            assert_eq!(calls_query_to_xml(sql), calls, "{sql}");
+        }
     }
 
     #[test]

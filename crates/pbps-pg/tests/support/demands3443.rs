@@ -14,6 +14,7 @@
 
 use pbps_db::doctor::{Asked, Demand, Holding, Right, Securable};
 use pbps_db::{Conn, DbError, Driver};
+use pbps_model::{GrantTarget, Permission};
 
 /// What a case is expected to show.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -584,7 +585,8 @@ async fn measure(base: &str, major: &str) {
     }
 
     explain_reads_no_row(base, &names).await;
-    questions_as_the_login(base, &names).await;
+    a_fenced_read_runs_no_policy_function(base, &names).await;
+    questions_as_the_login(base, &names, major).await;
 
     superuser(
         base,
@@ -620,10 +622,55 @@ async fn explain_reads_no_row(base: &str, names: &Names) {
     assert!(explained.is_ok(), "{explained:?}");
 }
 
+/// Behind the fence, a read a policy would filter is refused before it is
+/// planned, so an immutable policy function that raises is not run, even
+/// with the guard never asked; and the guard asked behind it still says
+/// row security is in force. A table without one is explained as before:
+/// held, or refused for the missing grant.
+async fn a_fenced_read_runs_no_policy_function(base: &str, names: &Names) {
+    superuser(
+        base,
+        &names.db,
+        &fill(
+            "CREATE SCHEMA r AUTHORIZATION {o}; GRANT USAGE ON SCHEMA r TO {a}; \
+             CREATE FUNCTION r.boom() RETURNS boolean IMMUTABLE LANGUAGE plpgsql \
+               AS $$BEGIN RAISE EXCEPTION 'the policy function ran'; END$$; \
+             CREATE TABLE r.t (id int); ALTER TABLE r.t OWNER TO {o}; \
+             GRANT SELECT ON r.t TO {a}; ALTER TABLE r.t ENABLE ROW LEVEL SECURITY; \
+             CREATE POLICY p ON r.t USING (r.boom()); \
+             CREATE TABLE r.plain (id int); ALTER TABLE r.plain OWNER TO {o}; \
+             CREATE TABLE r.open (id int); ALTER TABLE r.open OWNER TO {o}; \
+             GRANT SELECT ON r.open TO {a};",
+            "r",
+            names,
+        ),
+    )
+    .await;
+    let fenced = |sql: &str| {
+        format!(
+            "BEGIN READ ONLY; {}; {sql}; ROLLBACK",
+            pbps_pg::ROW_SECURITY_FENCE
+        )
+    };
+    let code = |r: &Result<(), DbError>| r.as_ref().err().and_then(DbError::server_error_code);
+    let policed = as_login(base, names, &fenced("EXPLAIN SELECT count(*) FROM r.t")).await;
+    assert_eq!(code(&policed).as_deref(), Some("42501"), "{policed:?}");
+    let guard = "SELECT 1 / (NOT pg_catalog.row_security_active('r.t'::regclass))::int";
+    let asked = as_login(base, names, &fenced(guard)).await;
+    assert_eq!(code(&asked).as_deref(), Some("22012"), "{asked:?}");
+    let refused = as_login(base, names, &fenced("EXPLAIN SELECT count(*) FROM r.plain")).await;
+    assert_eq!(code(&refused).as_deref(), Some("42501"), "{refused:?}");
+    let held = as_login(base, names, &fenced("EXPLAIN SELECT count(*) FROM r.open")).await;
+    assert!(held.is_ok(), "{held:?}");
+    // Negative: without the fence the same `EXPLAIN` runs the function.
+    let unfenced = as_login(base, names, "EXPLAIN SELECT count(*) FROM r.t").await;
+    assert_eq!(code(&unfenced).as_deref(), Some("P0001"), "{unfenced:?}");
+}
+
 /// The questions `doctor --plan` asks, asked as the narrow login: every
 /// catalog they read answers without a grant, and each answer is the one the
 /// cases above measured.
-async fn questions_as_the_login(base: &str, names: &Names) {
+async fn questions_as_the_login(base: &str, names: &Names, major: &str) {
     superuser(
         base,
         &names.db,
@@ -645,7 +692,11 @@ async fn questions_as_the_login(base: &str, names: &Names) {
              CREATE TABLE q.pp (id int PRIMARY KEY) PARTITION BY RANGE (id); \
              CREATE TABLE q.pd PARTITION OF q.pp DEFAULT; \
              CREATE TABLE q.rr (pid int REFERENCES q.pp (id)); ALTER TABLE q.rr OWNER TO {o}; \
-             GRANT SELECT (pid) ON q.rr TO {a};",
+             GRANT SELECT (pid) ON q.rr TO {a}; \
+             CREATE TABLE q.ser (id serial, k serial); ALTER TABLE q.ser OWNER TO {o}; \
+             CREATE TABLE q.ser2 (id serial); ALTER TABLE q.ser2 OWNER TO {o}; \
+             GRANT USAGE ON SEQUENCE q.ser_id_seq, q.ser_k_seq, q.ser2_id_seq TO {o2}; \
+             GRANT USAGE ON SEQUENCE q.ser_id_seq TO {a} WITH GRANT OPTION;",
             "q",
             names,
         ),
@@ -708,6 +759,26 @@ async fn questions_as_the_login(base: &str, names: &Names) {
             Right::Privilege("SELECT"),
             Securable::Referrers(table("pd"), Default::default()),
         ),
+        // A serial-sequences revoke reaches each sequence of the table, and
+        // no other table's: here two grants of the owner's.
+        ask(
+            Right::Revoke(names.grantee.as_str().into(), Permission::SerialSequences),
+            Securable::Grant(GrantTarget::Object(table("ser"))),
+        ),
+        // A grant on a column's sequence where the column owns none.
+        ask(
+            Right::GrantOption(Permission::Usage),
+            Securable::Grant(GrantTarget::Sequence(table("mine").column("id"))),
+        ),
+        // `MAINTAIN` on a table the plan creates, which creation cannot
+        // give where the server does not know it.
+        Asked {
+            demand: Demand::new(
+                Right::GrantOption(Permission::Maintain),
+                Securable::Grant(GrantTarget::Object(table("new"))),
+            ),
+            created: true,
+        },
     ];
     let mut conn = Conn::connect(
         Driver::Postgres,
@@ -745,6 +816,15 @@ async fn questions_as_the_login(base: &str, names: &Names) {
         (15, Holding::Held),
         (16, Holding::Missing),
         (17, Holding::Absent),
+        (20, Holding::Absent),
+        (
+            21,
+            if major == "16" {
+                Holding::Missing
+            } else {
+                Holding::Held
+            },
+        ),
     ];
     for (i, want) in expected {
         assert_eq!(
@@ -773,6 +853,31 @@ async fn questions_as_the_login(base: &str, names: &Names) {
             .answers
             .iter()
             .any(|a| a.asked == 9 && a.on == "TABLE \"q\".\"theirs\" (\"rid\")"),
+        "{:?}",
+        rights.answers
+    );
+    // Both of the table's sequences, each granted by its owner, whom the
+    // login is not; the other table's sequence is not revoked.
+    assert_eq!(
+        holding(19),
+        vec![Holding::Missing, Holding::Missing],
+        "{:?}",
+        rights.answers
+    );
+    let mut revoked: Vec<&str> = (rights.answers.iter())
+        .filter(|a| a.asked == 19)
+        .map(|a| a.on.as_str())
+        .collect();
+    revoked.sort_unstable();
+    assert_eq!(
+        revoked,
+        ["SEQUENCE owned by q.ser.id", "SEQUENCE owned by q.ser.k"]
+    );
+    let grantor = format!("grantor \"{}\" to revoke USAGE", names.owner);
+    assert!(
+        (rights.answers.iter())
+            .filter(|a| a.asked == 19)
+            .all(|a| a.right.contains(&grantor)),
         "{:?}",
         rights.answers
     );

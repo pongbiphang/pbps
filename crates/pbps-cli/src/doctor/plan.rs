@@ -55,7 +55,11 @@ impl Walk {
                 need.on,
                 Securable::Relation(_) | Securable::Columns(..) | Securable::Referrers(..)
             );
-        if let (true, false, Some(at)) = (by_creation, rows, by) {
+        // A grant on it is still asked, of the server alone: creation gives
+        // the grant option, not a privilege the server does not have
+        // (`MAINTAIN` before PostgreSQL 17).
+        let grant = matches!(need.right, Right::GrantOption(_));
+        if let (true, false, false, Some(at)) = (by_creation, rows, grant, by) {
             self.by_creation.push((need, at));
             return;
         }
@@ -192,7 +196,11 @@ fn prepare(
         let probing = Probing {
             changes: admitted.changes.changes.clone(),
             ids: admitted.ids.clone(),
-            admission: crate::pins::applying(project, &admitted),
+            // Apply's rule, but deferring: a routine only the review admits
+            // is admitted by the plan's pins, which apply checks against the
+            // database before each probe and this does not, and planning can
+            // run an immutable one. Its probes are then not explained.
+            admission: crate::pins::applying(project, &admitted).deferring(),
         };
         Ok(Some((Plan { walk, heads }, probing)))
     })

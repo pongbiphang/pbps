@@ -34,6 +34,14 @@ pub async fn plan_rights(conn: &mut Conn, asked: &[Asked]) -> Result<PlanRights,
                 rights.answers.push(answer(i, *word, on, held.into()));
             }
             (On::Referrers(o, gone), Right::Privilege(word)) => referrers.push((i, o, gone, *word)),
+            // Creation gives the grant option on what the plan creates; the
+            // server must still know the privilege (decision 428, #569).
+            (On::Grant(target), Right::GrantOption(p)) if *created => {
+                let (with, on) = (grant_with(*p)?, super::grants::question(target, *p).0);
+                let unknown = unsupported(conn, i, &with, &on, *p).await?;
+                let held = || answer(i, &*with, on.to_string(), Holding::Held);
+                rights.answers.push(unknown.unwrap_or_else(held));
+            }
             (On::Grant(target), Right::GrantOption(p)) => {
                 let answers = grant_option(conn, i, target, *p).await?;
                 rights.answers.extend(answers);
@@ -429,23 +437,10 @@ async fn grant_option(
     target: &pbps_model::GrantTarget,
     p: Permission,
 ) -> Result<Vec<Answer>, DbError> {
-    let word = if p == Permission::SerialSequences {
-        "USAGE"
-    } else {
-        crate::emit::permission_sql(p).map_err(|e| DbError::BadRow(e.to_string()))?
-    };
-    let with = format!("{word} WITH GRANT OPTION");
+    let with = grant_with(p)?;
     let (securable, query, mut params) = super::grants::question(target, p);
-    if p == Permission::Maintain
-        && crate::roles::server_version_num(conn).await? < crate::roles::MAINTAIN_ARRIVED_IN
-    {
-        let right = format!("{with} (PostgreSQL 17 or later)");
-        return Ok(vec![answer(
-            i,
-            right,
-            securable.to_string(),
-            Holding::Missing,
-        )]);
+    if let Some(unknown) = unsupported(conn, i, &with, &securable, p).await? {
+        return Ok(vec![unknown]);
     }
     params.push(Param::Str(&with));
     let rows = crate::catalog::canonical_query(conn, &query, &params).await?;
@@ -455,8 +450,13 @@ async fn grant_option(
         out.push(answer(i, &*with, on.clone(), Holding::Absent));
     }
     for row in &rows {
-        // Only the schema's question keeps a row for an absent target.
-        if matches!(target, pbps_model::GrantTarget::Schema(_)) && !flag(row, "present")? {
+        // The schema's question keeps a row for an absent target, and a
+        // column's for its absent sequence.
+        if matches!(
+            target,
+            pbps_model::GrantTarget::Schema(_) | pbps_model::GrantTarget::Sequence(_)
+        ) && !flag(row, "present")?
+        {
             out.push(answer(i, &*with, on.clone(), Holding::Absent));
             continue;
         }
@@ -476,6 +476,33 @@ async fn grant_option(
         }
     }
     Ok(out)
+}
+
+/// The grant option on `p`, as the findings name it: the sequences of
+/// `serial-sequences` are granted `USAGE`.
+fn grant_with(p: Permission) -> Result<String, DbError> {
+    if p != Permission::SerialSequences {
+        crate::emit::permission_sql(p).map_err(|e| DbError::BadRow(e.to_string()))?;
+    }
+    Ok(format!("{} WITH GRANT OPTION", grant_word(p)))
+}
+
+/// A privilege the server does not have yet, as the plan-free check says it
+/// for a future target: `MAINTAIN` before PostgreSQL 17.
+async fn unsupported(
+    conn: &mut Conn,
+    i: usize,
+    with: &str,
+    on: &Securable,
+    p: Permission,
+) -> Result<Option<Answer>, DbError> {
+    if p != Permission::Maintain
+        || crate::roles::server_version_num(conn).await? >= crate::roles::MAINTAIN_ARRIVED_IN
+    {
+        return Ok(None);
+    }
+    let right = format!("{with} (PostgreSQL 17 or later)");
+    Ok(Some(answer(i, right, on.to_string(), Holding::Missing)))
 }
 
 /// The original grantor's authority over each adopted ACL entry a `REVOKE`
@@ -504,10 +531,20 @@ async fn revoke_answers(
     }
     let mut out = Vec::new();
     for (i, target, role, p) in asked {
-        let Ok(word) = crate::emit::permission_sql(*p) else {
+        // `serial-sequences` revokes `USAGE` on each sequence the table's
+        // columns own (emit.rs `serial_sequence_permission`).
+        let serial = *p == Permission::SerialSequences;
+        if !serial && crate::emit::permission_sql(*p).is_err() {
             continue;
-        };
+        }
+        let word = grant_word(*p);
         let wanted = super::grants::question(target, *p).0;
+        let revoked = |securable: &Securable| match (securable, target) {
+            (Securable::Sequence(c), pbps_model::GrantTarget::Object(table)) if serial => {
+                &c.table == table
+            }
+            _ => !serial && *securable == wanted,
+        };
         for row in by_role.get(role.raw()).into_iter().flatten() {
             let Some(securable) = super::grants::catalog_securable(
                 &text(row, "kind")?,
@@ -517,7 +554,7 @@ async fn revoke_answers(
             ) else {
                 continue;
             };
-            if securable != wanted || text(row, "privilege")? != word {
+            if !revoked(&securable) || text(row, "privilege")? != word {
                 continue;
             }
             let (grantor, role) = (spelled(&text(row, "grantor")?), spelled(role.raw()));

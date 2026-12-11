@@ -101,10 +101,15 @@ pub(crate) fn demands(change: &Change) -> Demands {
             PartitionChange::SetPartitionDefault { table, .. } => d.own(table),
         },
         Change::Column(column) => match column {
-            ColumnChange::AddColumn { table, column, .. } => {
+            ColumnChange::AddColumn {
+                table,
+                name,
+                column,
+                ..
+            } => {
                 d.own(table);
                 d.uses(&column.ty);
-                d.numbered(table, &column.value_source);
+                d.numbered(&table.column(name.clone()), &column.value_source);
             }
             ColumnChange::RenameColumn {
                 table, from, to, ..
@@ -132,7 +137,7 @@ pub(crate) fn demands(change: &Change) -> Demands {
             } => {
                 d.own(&column.table);
                 if pbps_model::NumberingKind::installed(from, to) {
-                    d.numbered(&column.table, to);
+                    d.numbered(column, to);
                     let read = [column.name.clone()].into();
                     d.privilege("SELECT", Securable::Columns(column.table.clone(), read));
                     if crate::emit::continues_counter(from, to) {
@@ -401,10 +406,13 @@ impl Spend {
     }
 
     /// A numbering source put on a column creates its sequence, an
-    /// identity's too, in the table's schema (measured: `CREATE` there).
-    fn numbered(&mut self, table: &ObjectName, source: &pbps_model::ValueSource) {
+    /// identity's too, in the table's schema (measured: `CREATE` there). A
+    /// later grant on that column's sequence is then met by the creation.
+    fn numbered(&mut self, column: &pbps_model::ColumnRef, source: &pbps_model::ValueSource) {
         if pbps_model::NumberingKind::of(source).is_some() {
-            self.create_in(&table.schema);
+            self.create_in(&column.table.schema);
+            let sequence = pbps_model::GrantTarget::Sequence(column.clone());
+            self.0.creates.push(Securable::Grant(sequence));
         }
     }
 

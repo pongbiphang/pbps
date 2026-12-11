@@ -330,6 +330,8 @@ pub(super) fn question(
             Securable::Sequence(c.clone()),
             "SELECT COALESCE(pg_catalog.has_sequence_privilege(
                         pg_catalog.pg_get_serial_sequence(pg_catalog.format('%I.%I', n.nspname, t.relname), $3), $4), true) AS held,
+                    pg_catalog.pg_get_serial_sequence(pg_catalog.format('%I.%I', n.nspname, t.relname), $3)
+                      IS NOT NULL AS present,
                     pg_catalog.has_schema_privilege(n.oid, 'USAGE') AS usage_ok
                FROM pg_catalog.pg_class t
                JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
