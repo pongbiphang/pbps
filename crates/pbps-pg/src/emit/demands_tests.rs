@@ -116,6 +116,12 @@ fn the_reference_row_delete_reads_its_referrers_and_its_key() {
         Right::Privilege("SELECT"),
         Securable::Columns(t("app.ref"), ["id".into()].into())
     ));
+    // Its guard locks the row `FOR UPDATE`: `UPDATE` on any one column.
+    assert!(has(
+        &d,
+        Right::Privilege("UPDATE"),
+        Securable::AnyColumn(t("app.ref"))
+    ));
     // Negative: a delete is not DDL.
     assert!(
         !d.needs.iter().any(|n| n.right == Right::Ownership),
@@ -131,13 +137,31 @@ fn a_grant_and_a_revoke_ask_grant_authority_and_a_revoke_its_grantor() {
         target: target.clone(),
         permissions: [Permission::Select].into(),
     }));
+    // The statement names the target qualified, whether or not the plan
+    // creates it: `USAGE` on its schema, by the same rule as every other.
     assert_eq!(
         grant.needs,
-        vec![Demand::new(
-            Right::GrantOption(Permission::Select),
-            Securable::Grant(target.clone())
-        )],
-        "a grant's own question asks its schema"
+        vec![
+            Demand::new(
+                Right::GrantOption(Permission::Select),
+                Securable::Grant(target.clone())
+            ),
+            Demand::new(Right::Privilege("USAGE"), Securable::Schema("app".into())),
+        ]
+    );
+    // Negative: a grant on a schema names no schema of its own.
+    let on_schema = demands(&Change::Permission(GrantChange::Grant {
+        role: "r".to_owned().into(),
+        target: GrantTarget::Schema("app".into()),
+        permissions: [Permission::Usage].into(),
+    }));
+    assert!(
+        !has(
+            &on_schema,
+            Right::Privilege("USAGE"),
+            Securable::Schema("app".into())
+        ),
+        "{on_schema:?}"
     );
     let revoke = demands(&Change::Permission(GrantChange::Revoke {
         role: "r".to_owned().into(),
@@ -418,12 +442,16 @@ fn a_partition_beside_a_default_asks_what_the_move_spends() {
     };
     let d = create(Some(t("app.d")));
     let default = Securable::Relation(t("app.d"));
-    for word in ["SELECT", "UPDATE", "DELETE"] {
+    for word in ["SELECT", "DELETE"] {
         assert!(
             has(&d, Right::Privilege(word), default.clone()),
             "{word}: {d:?}"
         );
     }
+    // Its rows are locked `FOR UPDATE`: any one column will do.
+    let any = Securable::AnyColumn(t("app.d"));
+    assert!(has(&d, Right::Privilege("UPDATE"), any), "{d:?}");
+    assert!(!has(&d, Right::Privilege("UPDATE"), default), "{d:?}");
     assert!(has(
         &d,
         Right::Privilege("SELECT"),
@@ -632,4 +660,117 @@ fn a_conversion_counting_on_reads_the_old_counter() {
             "{other:?}"
         );
     }
+}
+
+/// A rebuild's copy reads the source columns its recipe names and writes the
+/// target columns it lists, as `copy_table_rows` emits them: a column it
+/// drops is neither read nor asked. A copy that reads no column (every target
+/// column added) reads any one, as PostgreSQL allows such a read.
+#[test]
+fn a_rebuild_copy_asks_the_columns_its_recipe_reads_and_writes() {
+    let relation = |name: &str| pbps_model::RebuildRelation {
+        uid: Uid::generate(UidKind::Table),
+        name: t(name),
+    };
+    let column = |source: Option<&str>, target: &str| pbps_model::CopyColumn {
+        source: source.map(|c| pbps_model::CopySource {
+            column: t("app.old").column(c),
+            ty: "integer".parse().unwrap(),
+            collation: None,
+        }),
+        target: t("app.new").column(target),
+        cast: "integer".parse().unwrap(),
+        collation: None,
+        stages: Vec::new(),
+    };
+    let copy = |columns| {
+        demands(&Change::Partition(PartitionChange::CopyTableRows(
+            Box::new(pbps_model::CopyTableRows {
+                source: relation("app.old"),
+                target: relation("app.new"),
+                columns,
+                source_partitions: Vec::new(),
+                target_partitions: Vec::new(),
+                max_rows: 10,
+            }),
+        )))
+    };
+    let d = copy(vec![column(Some("id"), "id"), column(None, "added")]);
+    let set = |table: &str, cs: &[&str]| {
+        Securable::Columns(t(table), cs.iter().map(|&c| c.into()).collect())
+    };
+    assert!(
+        has(&d, Right::Privilege("SELECT"), set("app.old", &["id"])),
+        "{d:?}"
+    );
+    assert!(
+        has(
+            &d,
+            Right::Privilege("INSERT"),
+            set("app.new", &["added", "id"])
+        ),
+        "{d:?}"
+    );
+    // Negative: neither whole table is asked.
+    for (word, table) in [("SELECT", "app.old"), ("INSERT", "app.new")] {
+        assert!(
+            !has(&d, Right::Privilege(word), Securable::Relation(t(table))),
+            "{d:?}"
+        );
+    }
+    let none_read = copy(vec![column(None, "added")]);
+    assert!(
+        has(
+            &none_read,
+            Right::Privilege("SELECT"),
+            Securable::AnyColumn(t("app.old"))
+        ),
+        "{none_read:?}"
+    );
+}
+
+/// `LOCK TABLE ... ACCESS EXCLUSIVE` checks `UPDATE`, `DELETE` or `TRUNCATE`
+/// on the table even for its owner (measured on 16 and 18): asked where the
+/// emitter takes it, a change of numbering source and a detach that renames
+/// its clones, by the emitter's own predicates.
+#[test]
+fn an_owner_s_lock_asks_one_of_the_rights_lock_table_checks() {
+    let numbering = |from, to| {
+        demands(&Change::Column(ColumnChange::AlterColumnNumbering {
+            uid: Uid::generate(UidKind::Column),
+            column: t("app.t").column("id"),
+            ty: "integer".parse().unwrap(),
+            from,
+            to,
+        }))
+    };
+    let identity = || pbps_model::ValueSource::Identity(pbps_model::Identity::new(1, 1));
+    let lock = |table: &str| (Right::Privilege(LOCKS), Securable::Relation(t(table)));
+    let locks = |d: &Demands, table: &str| {
+        let (right, on) = lock(table);
+        has(d, right, on)
+    };
+    let put_on = numbering(pbps_model::ValueSource::None, identity());
+    assert!(locks(&put_on, "app.t"), "{put_on:?}");
+    // Negative: a retune in place takes no lock.
+    let retuned = numbering(identity(), identity());
+    assert!(!locks(&retuned, "app.t"), "{retuned:?}");
+    let detach = |name: Option<&str>| {
+        demands(&Change::Partition(PartitionChange::DetachPartition {
+            uid: Uid::generate(UidKind::Table),
+            table: t("app.p_1"),
+            parent: t("app.p"),
+            names: vec![pbps_model::DetachedName {
+                kind: pbps_model::DetachedKind::Index,
+                parent: "p_idx".into(),
+                name: name.map(Into::into),
+            }],
+            shape: Box::default(),
+        }))
+    };
+    let renaming = detach(Some("p_1_idx"));
+    assert!(locks(&renaming, "app.p"), "{renaming:?}");
+    // Negative: a detach that renames nothing is one `ALTER TABLE`.
+    let plain = detach(None);
+    assert!(!locks(&plain, "app.p"), "{plain:?}");
 }

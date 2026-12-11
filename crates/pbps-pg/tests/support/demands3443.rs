@@ -272,18 +272,58 @@ const CASES: &[Case] = &[
         run: "ANALYZE {s}.t;",
         expect: Expect::Advised,
     },
-    // `CopyTableRows` (emit/rebuild.rs): `SELECT` on the source and `INSERT`
-    // on the target, inside a `DO` block.
+    // `CopyTableRows` (emit/rebuild.rs): `SELECT` on the source columns the
+    // recipe reads and `INSERT` on the target columns it lists, inside a `DO`
+    // block; a column the rebuild drops is neither read nor asked.
     Case {
-        shape: "INSERT and SELECT for CopyTableRows",
-        setup: "CREATE TABLE {s}.a (id int); INSERT INTO {s}.a VALUES (1); \
-                CREATE TABLE {s}.b (id int); \
+        shape: "INSERT and SELECT of the copied columns for CopyTableRows",
+        setup: "CREATE TABLE {s}.a (id int, gone int); INSERT INTO {s}.a VALUES (1, 1); \
+                CREATE TABLE {s}.b (id int, added int); \
                 ALTER TABLE {s}.a OWNER TO {o}; ALTER TABLE {s}.b OWNER TO {o};",
         parts: &[
-            "GRANT SELECT ON {s}.a TO {a};",
-            "GRANT INSERT ON {s}.b TO {a};",
+            "GRANT SELECT (id) ON {s}.a TO {a};",
+            "GRANT INSERT (id, added) ON {s}.b TO {a};",
         ],
-        run: "DO $$ BEGIN INSERT INTO {s}.b (id) SELECT id FROM {s}.a; END $$;",
+        run: "DO $$ BEGIN INSERT INTO {s}.b (id, added) SELECT CAST(src.id AS integer), \
+              CAST(NULL AS integer) FROM {s}.a AS src; END $$;",
+        expect: Expect::Demand,
+    },
+    // ... and a copy that reads no source column reads any one.
+    Case {
+        shape: "a copy reading no column reads any one",
+        setup: "CREATE TABLE {s}.a (id int, other int); INSERT INTO {s}.a VALUES (1, 1); \
+                CREATE TABLE {s}.b (added int); \
+                ALTER TABLE {s}.a OWNER TO {o}; ALTER TABLE {s}.b OWNER TO {o};",
+        parts: &[
+            "GRANT SELECT (other) ON {s}.a TO {a};",
+            "GRANT INSERT (added) ON {s}.b TO {a};",
+        ],
+        run: "DO $$ BEGIN INSERT INTO {s}.b (added) SELECT CAST(NULL AS integer) \
+              FROM {s}.a AS src; END $$;",
+        expect: Expect::Demand,
+    },
+    // The row delete's guard (preflight.rs `still_referenced`) locks its row
+    // `FOR UPDATE` first: `UPDATE` on any one column, here not the key.
+    Case {
+        shape: "the delete guard's row lock",
+        setup: "CREATE TABLE {s}.r (id int PRIMARY KEY, x int); INSERT INTO {s}.r VALUES (1, 1); \
+                ALTER TABLE {s}.r OWNER TO {o};",
+        parts: &[
+            "GRANT SELECT (id) ON {s}.r TO {a};",
+            "GRANT UPDATE (x) ON {s}.r TO {a};",
+        ],
+        run: "DO $$ BEGIN PERFORM 1 FROM {s}.r AS p WHERE p.id = 1 FOR UPDATE; END $$;",
+        expect: Expect::Demand,
+    },
+    // `LOCK TABLE ... ACCESS EXCLUSIVE` (emit.rs `numbering`, `detach_partition`)
+    // checks the table's `UPDATE`, `DELETE` or `TRUNCATE` even for its owner:
+    // any one of them.
+    Case {
+        shape: "an owner's ACCESS EXCLUSIVE lock",
+        setup: "CREATE TABLE {s}.t (id int); ALTER TABLE {s}.t OWNER TO {a}; \
+                REVOKE ALL ON {s}.t FROM {a}; GRANT SELECT ON {s}.t TO {a};",
+        parts: &["GRANT TRUNCATE ON {s}.t TO {a};"],
+        run: "DO $$ BEGIN LOCK TABLE {s}.t IN ACCESS EXCLUSIVE MODE; END $$;",
         expect: Expect::Demand,
     },
     // A reference-row delete (emit/row.rs): `DELETE`, and `SELECT` on the key
@@ -367,7 +407,8 @@ const CASES: &[Case] = &[
             "GRANT SELECT ON {s}.p TO {a};",
             "GRANT CREATE ON SCHEMA {s} TO {a};",
             "GRANT SELECT ON {s}.d TO {a};",
-            "GRANT UPDATE ON {s}.d TO {a};",
+            // The row lock: any one column.
+            "GRANT UPDATE (id) ON {s}.d TO {a};",
             "GRANT DELETE ON {s}.d TO {a};",
         ],
         run: "DO $$ DECLARE n bigint; BEGIN \
@@ -696,7 +737,12 @@ async fn questions_as_the_login(base: &str, names: &Names, major: &str) {
              CREATE TABLE q.ser (id serial, k serial); ALTER TABLE q.ser OWNER TO {o}; \
              CREATE TABLE q.ser2 (id serial); ALTER TABLE q.ser2 OWNER TO {o}; \
              GRANT USAGE ON SEQUENCE q.ser_id_seq, q.ser_k_seq, q.ser2_id_seq TO {o2}; \
-             GRANT USAGE ON SEQUENCE q.ser_id_seq TO {a} WITH GRANT OPTION;",
+             GRANT USAGE ON SEQUENCE q.ser_id_seq TO {a} WITH GRANT OPTION; \
+             CREATE TABLE q.sp (id serial, k int) PARTITION BY RANGE (k); \
+             CREATE TABLE q.sp1 PARTITION OF q.sp FOR VALUES FROM (0) TO (10); \
+             ALTER TABLE q.sp OWNER TO {o}; ALTER TABLE q.sp1 OWNER TO {o}; \
+             GRANT USAGE ON SEQUENCE q.sp_id_seq TO {o2}; \
+             GRANT UPDATE (pid) ON q.rr TO {a};",
             "q",
             names,
         ),
@@ -707,6 +753,7 @@ async fn questions_as_the_login(base: &str, names: &Names, major: &str) {
         demand: Demand::new(right, on),
         created: false,
     };
+    let lock = Right::Privilege("UPDATE, DELETE, TRUNCATE");
     let counter =
         |name: &str| Securable::Grant(pbps_model::GrantTarget::Sequence(table(name).column("id")));
     let asked = vec![
@@ -779,6 +826,32 @@ async fn questions_as_the_login(base: &str, names: &Names, major: &str) {
             ),
             created: true,
         },
+        // A revoke aimed at a partition reaches its root's sequences.
+        ask(
+            Right::Revoke(names.grantee.as_str().into(), Permission::SerialSequences),
+            Securable::Grant(GrantTarget::Object(table("sp1"))),
+        ),
+        // Any one column: one held, none held, no table.
+        ask(
+            Right::Privilege("UPDATE"),
+            Securable::AnyColumn(table("rr")),
+        ),
+        ask(
+            Right::Privilege("UPDATE"),
+            Securable::AnyColumn(table("theirs")),
+        ),
+        ask(
+            Right::Privilege("UPDATE"),
+            Securable::AnyColumn(table("gone")),
+        ),
+        // What `LOCK TABLE` checks, any one of: the login's own table, another
+        // role's, and one the plan creates (its default ACL).
+        ask(lock.clone(), Securable::Relation(table("mine"))),
+        ask(lock.clone(), Securable::Relation(table("theirs"))),
+        Asked {
+            demand: Demand::new(lock, Securable::Relation(table("new"))),
+            created: true,
+        },
     ];
     let mut conn = Conn::connect(
         Driver::Postgres,
@@ -825,6 +898,13 @@ async fn questions_as_the_login(base: &str, names: &Names, major: &str) {
                 Holding::Held
             },
         ),
+        (22, Holding::Missing),
+        (23, Holding::Held),
+        (24, Holding::Missing),
+        (25, Holding::Absent),
+        (26, Holding::Held),
+        (27, Holding::Missing),
+        (28, Holding::Held),
     ];
     for (i, want) in expected {
         assert_eq!(
@@ -878,6 +958,20 @@ async fn questions_as_the_login(base: &str, names: &Names, major: &str) {
         (rights.answers.iter())
             .filter(|a| a.asked == 19)
             .all(|a| a.right.contains(&grantor)),
+        "{:?}",
+        rights.answers
+    );
+    // The leaf's revoke is answered on its root's sequence.
+    let leaf: Vec<&str> = (rights.answers.iter())
+        .filter(|a| a.asked == 22)
+        .map(|a| a.on.as_str())
+        .collect();
+    assert_eq!(leaf, ["SEQUENCE owned by q.sp.id"], "{:?}", rights.answers);
+    // A list is reported as "any of".
+    assert!(
+        (rights.answers.iter())
+            .filter(|a| a.asked == 27)
+            .all(|a| a.right == "UPDATE, DELETE or TRUNCATE" && a.on == "TABLE \"q\".\"theirs\""),
         "{:?}",
         rights.answers
     );

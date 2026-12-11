@@ -1641,7 +1641,8 @@ plan-free check says for a future target, and anything else is held. Asked of
 an existing column's sequence, a column that owns none is absent, as the
 emitted `GRANT` fails on it. A `serial-sequences` revoke asks the original
 grantor's authority over each `USAGE` entry on the table's owned sequences,
-the ones the emitted `REVOKE` visits. DML into it is still answered
+the ones the emitted `REVOKE` visits: on a partition, its root's, found
+through `pg_partition_root` as the emitter finds them. DML into it is still answered
 against the deployer's default ACL (decision 484), because an owner can revoke
 its own `INSERT`; so is DML into a table the same change creates, as the
 move beside a DEFAULT inserts into its new partition. A read a statement
@@ -1668,11 +1669,36 @@ with each part withheld and once with all of them, by
   schema.
 - A declared type in a column: `USAGE` on the type. A foreign key:
   `REFERENCES` on the parent's columns.
-- A copy of a rebuild: `SELECT` on the source and `INSERT` on the target. A
-  row delete: `DELETE` and `SELECT` on its key; its guard, `SELECT` on each
-  referencing child's key columns, as the apply login. `ANALYZE`: runs either
-  way, so its ownership is advice.
-- A `GRANT`: ownership or the privilege with grant option.
+- A copy of a rebuild: `SELECT` on the source columns its recipe reads and
+  `INSERT` on the target columns it lists, as `copy_table_rows` writes them;
+  a column the rebuild drops is neither, and a copy that reads no column
+  reads any one (`SELECT` on any one column allows it). A row delete:
+  `DELETE` and `SELECT` on its key; its guard locks the row `FOR UPDATE`
+  first, `UPDATE` on any one column, the key or not (measured with the
+  emitted block as a non-owner: `SELECT` and `DELETE` alone are refused
+  "permission denied for table"); and `SELECT` on each referencing child's
+  key columns, as the apply login. `ANALYZE`: runs either way, so its
+  ownership is advice.
+- "Any one column" is `Securable::AnyColumn`, asked with
+  `has_any_column_privilege`: held on the table or on one of its columns.
+- `LOCK TABLE` in a mode stronger than `ROW EXCLUSIVE` checks `UPDATE`,
+  `DELETE` or `TRUNCATE` on the table, not its columns, even for its owner:
+  measured on 16 and 18, an owner that revoked them from itself is refused
+  where its `ALTER TABLE` is not, and any one of them suffices. The emitter
+  takes `ACCESS EXCLUSIVE` on a table whose numbering source changes kind and
+  on a detach's parent when it renames a clone; each asks the three as one
+  privilege, `UPDATE, DELETE, TRUNCATE`, which `has_table_privilege` and the
+  default ACL read as "any of", by the emitter's own predicates
+  (`numbering_locks`, `detach_renames`). `MAINTAIN`, which also allows the
+  lock from PostgreSQL 17, is not asked: an owner holding only it is
+  over-asked. The `SHARE` lock of a move out of a DEFAULT is met by its
+  `DELETE`.
+- A `GRANT` or `REVOKE`: ownership or the privilege with grant option, and
+  `USAGE` on the target's schema whether or not the plan creates the target
+  (measured: a login with `CREATE` and no `USAGE` creates a table and is
+  then refused the `GRANT` on it, "permission denied for schema"). It comes
+  from the one rule of decision 294 that every qualified name takes, not
+  from the grant's own question; a grant on a schema names none.
 - A numbering source put on a column (an identity or an owned sequence, by
   `AlterColumnNumbering` or with `AddColumn`): ownership and `CREATE` on the
   table's schema, which the sequence goes into, an identity's too; and
@@ -1682,8 +1708,9 @@ with each part withheld and once with all of them, by
   the column's own sequence, found through `pg_depend` as
   `pg_get_serial_sequence` finds it.
 - A partition made beside a DEFAULT: `SELECT` on the parent, which `LIKE`
-  reads; `SELECT`, `UPDATE` and `DELETE` on the DEFAULT, whose rows of the
-  range are counted `FOR UPDATE` and moved with `DELETE ... RETURNING`; and
+  reads; `SELECT` and `DELETE` on the DEFAULT, whose rows of the range are
+  counted `FOR UPDATE` (`UPDATE` on any one column) and moved with
+  `DELETE ... RETURNING`; and
   `INSERT` into the new partition, answered from the default ACL. Allowed to
   move rows, it reads the key columns of every table referencing the DEFAULT
   or a table above it.

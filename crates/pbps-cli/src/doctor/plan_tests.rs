@@ -490,3 +490,32 @@ fn a_probe_the_account_may_not_read_is_a_missing_right() {
     let failed = probe_findings(Err(anyhow::anyhow!("no")), "dev", "login");
     assert_eq!(failed[0].id, "preflight.unknown");
 }
+
+/// Every right is claimed held only when nothing was left unchecked and no
+/// advised right is missing; otherwise the line says no blocking gap was
+/// found and how much was not established. A blocking gap prints none.
+#[test]
+fn the_last_line_claims_every_right_only_when_every_check_was_made() {
+    let held = Finding::note("permission.held-by-creation", "dev: OWNERSHIP is held");
+    let unchecked = Finding::note("preflight.unchecked", "dev: a probe is not checked");
+    let advised = Finding::warning("permission.advised", "dev: ANALYZE skips a table");
+    let line = |findings: &[Finding]| closing(findings, "dev", "login");
+    assert_eq!(
+        line(std::slice::from_ref(&held)).as_deref(),
+        Some("dev: the login holds every right this plan spends")
+    );
+    assert_eq!(
+        line(&[held.clone(), unchecked.clone()]).as_deref(),
+        Some("dev: no blocking gap was found, but 1 check could not be made (see above)")
+    );
+    assert_eq!(
+        line(&[unchecked.clone(), unchecked.clone(), advised.clone()]).as_deref(),
+        Some(
+            "dev: no blocking gap was found, but 2 checks could not be made and 1 advised \
+             right is missing (see above)"
+        )
+    );
+    // Negative: a gap ends the report with no claim at all.
+    let gap = Finding::error("permission.missing", "dev: the login lacks SELECT");
+    assert_eq!(line(&[gap, unchecked]), None);
+}

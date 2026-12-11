@@ -1722,6 +1722,7 @@ fn numbering(
 
     // Converted, given up or put on: one kind of source for another, under
     // the lock every read below is taken under.
+    debug_assert!(numbering_locks(from, to));
     let mut body = vec![format!("LOCK TABLE {t} IN ACCESS EXCLUSIVE MODE;")];
     let mut variables = vec![("pbps_path", "text"), ("pbps_seq", "text")];
     if NumberingKind::of(from).is_some() {
@@ -2296,6 +2297,31 @@ pub(crate) fn detached_key_lookup(table: &str, slot: &str) -> String {
 /// unnamed key matches any name in the diff; renaming it to the default
 /// would collide when another relation already holds that name, which is
 /// why the engine gave the clone another.
+/// Whether a detach renames a clone it takes, and so runs as the block that
+/// locks the parent first (`detach_partition`); `doctor --plan` asks the
+/// lock's right by the same answer (DEC-3443.2).
+pub(crate) fn detach_renames(names: &[pbps_model::DetachedName]) -> bool {
+    names.iter().any(|n| {
+        n.name
+            .as_ref()
+            .is_some_and(|to| n.kind != pbps_model::DetachedKind::Check || to != &n.parent)
+    })
+}
+
+/// Whether a change of numbering source runs under `LOCK TABLE ... ACCESS
+/// EXCLUSIVE` (`numbering`): all but a retune in place of an identity or an
+/// owned sequence. `doctor --plan` asks the lock's right by the same answer.
+pub(crate) fn numbering_locks(
+    from: &pbps_model::ValueSource,
+    to: &pbps_model::ValueSource,
+) -> bool {
+    use pbps_model::ValueSource as V;
+    !matches!(
+        (from, to),
+        (V::Identity(_), V::Identity(_)) | (V::Sequence(_), V::Sequence(_))
+    )
+}
+
 fn detach_partition(
     table: &TableName,
     parent: &TableName,
@@ -2435,6 +2461,7 @@ fn detach_partition(
              \x20   END IF;"
         ));
     }
+    debug_assert_eq!(settle.is_empty(), !detach_renames(names));
     if settle.is_empty() {
         return Ok(detach);
     }

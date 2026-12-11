@@ -53,7 +53,10 @@ impl Walk {
         let rows = matches!(need.right, Right::Privilege(_))
             && matches!(
                 need.on,
-                Securable::Relation(_) | Securable::Columns(..) | Securable::Referrers(..)
+                Securable::Relation(_)
+                    | Securable::Columns(..)
+                    | Securable::AnyColumn(_)
+                    | Securable::Referrers(..)
             );
         // A grant on it is still asked, of the server alone: creation gives
         // the grant option, not a privilege the server does not have
@@ -280,10 +283,48 @@ pub fn cmd_doctor_plan(
         return report.emit_json();
     }
     print!("{}", output::human(&report.findings));
-    if !report.has_errors() {
-        println!("{label}: the {subject} holds every right this plan spends");
+    if let Some(line) = closing(&report.findings, &label, subject) {
+        println!("{line}");
     }
     report.outcome()
+}
+
+/// The human report's last line, when no finding blocks the plan. Every
+/// right is claimed held only when no check was left undone and no advised
+/// right is missing; otherwise it says what was not established. The exit
+/// code is the findings' either way.
+fn closing(findings: &[Finding], label: &str, subject: &str) -> Option<String> {
+    if (findings.iter()).any(|f| f.severity == output::Severity::Error) {
+        return None;
+    }
+    let count = |id: &str| findings.iter().filter(|f| f.id == id).count();
+    let (unchecked, advised) = (count("preflight.unchecked"), count("permission.advised"));
+    if unchecked + advised == 0 {
+        return Some(format!(
+            "{label}: the {subject} holds every right this plan spends"
+        ));
+    }
+    let plural =
+        |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let mut not_shown = Vec::new();
+    if unchecked > 0 {
+        not_shown.push(plural(
+            unchecked,
+            "check could not be made",
+            "checks could not be made",
+        ));
+    }
+    if advised > 0 {
+        not_shown.push(plural(
+            advised,
+            "advised right is missing",
+            "advised rights are missing",
+        ));
+    }
+    Some(format!(
+        "{label}: no blocking gap was found, but {} (see above)",
+        not_shown.join(" and ")
+    ))
 }
 
 /// Apply's own pre-flight probes, listed as apply lists them over the

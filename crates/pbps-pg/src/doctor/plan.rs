@@ -28,10 +28,13 @@ pub async fn plan_rights(conn: &mut Conn, asked: &[Asked]) -> Result<PlanRights,
         match (&demand.on, &demand.right) {
             // A table this plan creates has no ACL yet: what its owner will
             // hold is the deployer's default ACL (decision 484).
-            (On::Relation(o) | On::Columns(o, _), Right::Privilege(word)) if *created => {
+            (On::Relation(o) | On::Columns(o, _) | On::AnyColumn(o), Right::Privilege(word))
+                if *created =>
+            {
                 let held = super::data::future_privilege(conn, &o.schema, word).await?;
                 let on = spell(&demand.on);
-                rights.answers.push(answer(i, *word, on, held.into()));
+                let right = reported(&demand.right);
+                rights.answers.push(answer(i, right, on, held.into()));
             }
             (On::Referrers(o, gone), Right::Privilege(word)) => referrers.push((i, o, gone, *word)),
             // Creation gives the grant option on what the plan creates; the
@@ -116,7 +119,11 @@ pub fn spell_demand(demand: &pbps_db::doctor::Demand) -> (String, String) {
 /// asked install learns.
 fn reported(right: &Right) -> String {
     match right {
-        Right::Privilege(word) => (*word).to_owned(),
+        // A list is "any of", as `has_table_privilege` reads it.
+        Right::Privilege(word) => match word.rsplit_once(", ") {
+            Some((first, last)) => format!("{first} or {last}"),
+            None => (*word).to_owned(),
+        },
         Right::Ownership => OWNERSHIP.to_owned(),
         Right::Drop => format!("{OWNERSHIP} (of it or of its schema)"),
         Right::GrantOption(p) => format!("{} WITH GRANT OPTION", grant_word(*p)),
@@ -147,6 +154,7 @@ fn spell(on: &On) -> String {
             let columns: Vec<String> = columns.iter().map(|c| spelled(c.raw())).collect();
             format!("TABLE {} ({})", two(o), columns.join(", "))
         }
+        On::AnyColumn(o) => format!("TABLE {} (any one column)", two(o)),
         On::Type(o) => format!("TYPE {}", two(o)),
         On::Routine(r) => {
             let args: Vec<String> = r.args.iter().map(|a| a.shown().to_string()).collect();
@@ -244,6 +252,7 @@ fn catalog_key(on: &On) -> (&'static str, String, String, String) {
         On::Schema(s) => ("schema", s.clone(), String::new(), String::new()),
         On::Relation(o) => object("relation", o),
         On::Columns(o, columns) => detail("relation", o, columns.iter().map(|c| c.raw()).collect()),
+        On::AnyColumn(o) => object("any column", o),
         On::Type(o) => object("type", o),
         On::Routine(r) => detail("routine", &r.name, r.args.iter().map(|a| a.raw()).collect()),
         On::Extension(e) => ("extension", String::new(), e.clone(), String::new()),
@@ -307,6 +316,7 @@ SELECT w.i, o.oid IS NOT NULL AS present, o.trusted,
     WHEN w.kind = 'type' THEN pg_catalog.has_type_privilege(o.oid, w.right_word)
     WHEN w.kind = 'sequence' THEN pg_catalog.has_sequence_privilege(o.oid, w.right_word)
     WHEN w.kind = 'routine' THEN pg_catalog.has_function_privilege(o.oid, w.right_word)
+    WHEN w.kind = 'any column' THEN pg_catalog.has_any_column_privilege(o.oid, w.right_word)
     WHEN w.kind = 'relation' THEN pg_catalog.has_table_privilege(o.oid, w.right_word)
       OR CASE WHEN w.right_word IN ('SELECT', 'INSERT', 'UPDATE', 'REFERENCES') THEN
            COALESCE((SELECT pg_catalog.bool_and(COALESCE(
@@ -329,7 +339,8 @@ SELECT w.i, o.oid IS NOT NULL AS present, o.trusted,
            NULL::boolean AS su
      WHERE w.kind = 'schema' AND n.oid IS NOT NULL
     UNION ALL SELECT c.oid, c.relowner, c.relnamespace, NULL, NULL FROM pg_catalog.pg_class c
-     WHERE w.kind = 'relation' AND c.relnamespace = n.oid AND c.relname = w.object_name
+     WHERE w.kind IN ('relation', 'any column') AND c.relnamespace = n.oid
+       AND c.relname = w.object_name
        AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
     UNION ALL SELECT s.oid, s.relowner, s.relnamespace, NULL, NULL
       FROM pg_catalog.pg_class t
@@ -460,22 +471,33 @@ async fn grant_option(
             out.push(answer(i, &*with, on.clone(), Holding::Absent));
             continue;
         }
+        // `USAGE` on the target's schema is its own demand (decision 294).
         out.push(answer(i, &*with, on.clone(), flag(row, "held")?.into()));
-        if !flag(row, "usage_ok")? {
-            let schema = match &securable {
-                Securable::Object(o) | Securable::Routine(o, _) => o.schema.clone(),
-                Securable::Sequence(c) => c.table.schema.clone(),
-                Securable::Schema(s) => s.clone(),
-            };
-            out.push(answer(
-                i,
-                "USAGE",
-                spell(&On::Schema(schema)),
-                Holding::Missing,
-            ));
-        }
     }
     Ok(out)
+}
+
+/// The partitioned table at the top of `table`'s tree, or `table` itself
+/// when it is none's partition or is not there.
+async fn partition_root(conn: &mut Conn, table: &ObjectName) -> Result<ObjectName, DbError> {
+    let rows = conn
+        .query_with(
+            "SELECT n.nspname AS schema_name, c.relname AS object_name
+               FROM (SELECT pg_catalog.to_regclass(pg_catalog.format('%I.%I', $1::text, $2::text))
+                     AS oid) t
+               JOIN pg_catalog.pg_class c
+                 ON c.oid = COALESCE(pg_catalog.pg_partition_root(t.oid), t.oid)
+               JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace",
+            &[Param::Str(&table.schema), Param::Str(&table.name)],
+        )
+        .await?;
+    match rows.first() {
+        Some(row) => Ok(ObjectName::new(
+            text(row, "schema_name")?,
+            text(row, "object_name")?,
+        )),
+        None => Ok(table.clone()),
+    }
 }
 
 /// The grant option on `p`, as the findings name it: the sequences of
@@ -539,10 +561,16 @@ async fn revoke_answers(
         }
         let word = grant_word(*p);
         let wanted = super::grants::question(target, *p).0;
-        let revoked = |securable: &Securable| match (securable, target) {
-            (Securable::Sequence(c), pbps_model::GrantTarget::Object(table)) if serial => {
-                &c.table == table
+        // On a partition, the sequences are its root's, as the emitter finds
+        // them through `pg_partition_root`.
+        let root = match (target, serial) {
+            (pbps_model::GrantTarget::Object(table), true) => {
+                Some(partition_root(conn, table).await?)
             }
+            (_, _) => None,
+        };
+        let revoked = |securable: &Securable| match (securable, &root) {
+            (Securable::Sequence(c), Some(root)) => &c.table == root,
             _ => !serial && *securable == wanted,
         };
         for row in by_role.get(role.raw()).into_iter().flatten() {

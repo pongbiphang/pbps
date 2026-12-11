@@ -99,6 +99,8 @@ pub(super) async fn missing(
 // global ACL (or the engine default when absent); they never replace it.
 // Ordinary rights are not implicit in ownership after a self-revoke. Measured
 // on PostgreSQL 18 and 16, including inherited and PUBLIC ACL recipients.
+// `permission` may list several, any of which is enough, as
+// `has_table_privilege` reads a list.
 pub(super) async fn future_privilege(
     conn: &mut Conn,
     schema: &str,
@@ -109,7 +111,7 @@ pub(super) async fn future_privilege(
            SELECT 1 FROM pg_catalog.aclexplode(
              COALESCE(global.defaclacl, pg_catalog.acldefault('r', me.oid)) ||
              COALESCE(local.defaclacl, '{}'::pg_catalog.aclitem[])) acl
-            WHERE acl.privilege_type = $2 AND
+            WHERE acl.privilege_type = ANY (pg_catalog.string_to_array($2, ', ')) AND
              CASE WHEN acl.grantee = 0 THEN true
                   ELSE pg_catalog.pg_has_role(me.oid, acl.grantee, 'USAGE') END
          ) AS held

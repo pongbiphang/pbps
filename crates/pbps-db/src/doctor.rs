@@ -549,6 +549,10 @@ pub enum Securable {
     /// on every one of them, since both engines grant `SELECT`, `INSERT`,
     /// `UPDATE` and `REFERENCES` per column (#215).
     Columns(ObjectName, BTreeSet<ColumnName>),
+    /// Some column of a relation: a privilege held on the relation or on any
+    /// one of its columns. `SELECT ... FOR UPDATE` asks `UPDATE` so, and a
+    /// read that names no column asks `SELECT` so (measured, DEC-3443.2).
+    AnyColumn(ObjectName),
     /// Every table whose foreign key references this one or a table above
     /// it, found when the question is asked: a row delete's guard and a move
     /// out of a DEFAULT read them inside their statements, and the plan does
@@ -630,7 +634,7 @@ impl Securable {
             (Self::Grant(GrantTarget::Object(o)), Self::Relation(c)) => o == c,
             (Self::Grant(GrantTarget::Sequence(s)), Self::Relation(c)) => &s.table == c,
             (Self::Grant(GrantTarget::Routine(r)), Self::Routine(c)) => r == c,
-            (Self::Columns(t, _), Self::Relation(c)) => t == c,
+            (Self::Columns(t, _) | Self::AnyColumn(t), Self::Relation(c)) => t == c,
             _ => self == created,
         }
     }
@@ -648,6 +652,7 @@ impl Securable {
             (
                 Self::Relation(t)
                 | Self::Columns(t, _)
+                | Self::AnyColumn(t)
                 | Self::Referrers(t, _)
                 | Self::Grant(GrantTarget::Object(t)),
                 Self::Relation(was),
@@ -749,7 +754,16 @@ mod demand_tests {
             grant.before_rename(&from, &to),
             Securable::Grant(GrantTarget::Object(t("app.a")))
         );
+        let any = Securable::AnyColumn(t("app.b"));
+        assert_eq!(
+            any.before_rename(&from, &to),
+            Securable::AnyColumn(t("app.a"))
+        );
         // Negative: a securable on another relation is left alone.
+        assert_eq!(
+            Securable::AnyColumn(t("app.c")).before_rename(&from, &to),
+            Securable::AnyColumn(t("app.c"))
+        );
         let other = Securable::Relation(t("app.c"));
         assert_eq!(other.before_rename(&from, &to), other);
     }
@@ -791,6 +805,8 @@ mod demand_tests {
         let created = Securable::Relation(t("app.t"));
         assert!(Securable::Grant(GrantTarget::Object(t("app.t"))).owned_through(&created));
         assert!(Securable::Columns(t("app.t"), BTreeSet::new()).owned_through(&created));
+        assert!(Securable::AnyColumn(t("app.t")).owned_through(&created));
+        assert!(!Securable::AnyColumn(t("app.u")).owned_through(&created));
         assert!(!Securable::Relation(t("app.u")).owned_through(&created));
         assert!(!Securable::Schema("app".into()).owned_through(&created));
     }

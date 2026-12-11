@@ -136,10 +136,17 @@ pub(super) fn names_what_apply_spends_and_apply_agrees(server: &str) {
     succeeds(d.run(&["plan", "--db", &login, "--out", plan.to_str().unwrap()]));
 
     // The drop's table becomes another's, and so does the child the delete
-    // probe reads; the grant's table was another's all along.
+    // probe reads; the grant's table was another's all along. The deleted
+    // row's table too, its rows read and deleted through a role the login
+    // inherits: the delete's guard locks the row `FOR UPDATE`, which needs
+    // `UPDATE` on some column.
     on_server(
         connection,
-        &format!("ALTER TABLE app.old OWNER TO {other}; ALTER TABLE app.child OWNER TO {other}"),
+        &format!(
+            "ALTER TABLE app.old OWNER TO {other}; ALTER TABLE app.child OWNER TO {other}; \
+             ALTER TABLE app.ref OWNER TO {other}; GRANT SELECT, DELETE ON app.ref TO {helper}; \
+             GRANT {helper} TO {dep}"
+        ),
     );
     let (exit, missing, json) = doctor_plan(&d, &login, &plan);
     assert_eq!(exit, 2, "{json}");
@@ -147,6 +154,7 @@ pub(super) fn names_what_apply_spends_and_apply_agrees(server: &str) {
         "lacks OWNERSHIP (of it or of its schema) on TABLE \"app\".\"old\"",
         "lacks SELECT on TABLE \"app\".\"child\" (\"code\")",
         "lacks SELECT WITH GRANT OPTION on TABLE \"app\".\"g\"",
+        "lacks UPDATE on TABLE \"app\".\"ref\" (any one column)",
     ];
     for want in expected {
         assert!(
@@ -201,7 +209,8 @@ pub(super) fn names_what_apply_spends_and_apply_agrees(server: &str) {
         connection,
         &format!(
             "ALTER TABLE app.old OWNER TO {dep}; GRANT SELECT (code) ON app.child TO {helper}; \
-             GRANT SELECT ON app.g TO {helper} WITH GRANT OPTION; GRANT {helper} TO {dep}"
+             GRANT SELECT ON app.g TO {helper} WITH GRANT OPTION; \
+             GRANT UPDATE (code) ON app.ref TO {helper}"
         ),
     );
     let (exit, missing, json) = doctor_plan(&d, &login, &plan);

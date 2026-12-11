@@ -6,12 +6,14 @@
 //! explains apply's own probes (DEC-3443.1). `USAGE` on each named schema
 //! (decision 294) is added at the end.
 
+use std::collections::BTreeSet;
+
 use pbps_db::doctor::{Demand, Demands, Right, Securable};
 use pbps_model::{
     Change, ColumnChange, ColumnType, CommentTarget, ConstraintChange, ExtensionChange,
-    GrantChange, IndexChange, ModuleChange, ModuleId, ObjectName, PartitionChange, Permission,
-    PolicyChange, RoleChange, RowChange, SearchChange, TableChange, TablePropertyChange,
-    TypeChange, TypeRef, TypeValueChange,
+    GrantChange, GrantTarget, IndexChange, ModuleChange, ModuleId, ObjectName, PartitionChange,
+    Permission, PolicyChange, RoleChange, RowChange, SearchChange, TableChange,
+    TablePropertyChange, TypeChange, TypeRef, TypeValueChange,
 };
 
 /// What `change` spends, and what it creates and renames.
@@ -37,11 +39,13 @@ pub(crate) fn demands(change: &Change) -> Demands {
                 // of its range are counted `FOR UPDATE` and moved with
                 // `DELETE ... RETURNING` into it. Allowed to move a row, it
                 // first reads what references the rows it moves.
+                // The `SHARE` lock is met by the `DELETE`; the row lock by
+                // `UPDATE` on any one column (measured).
                 if let (Some(default), Some(of)) = (beside_default, &table.partition_of) {
                     d.privilege("SELECT", rel(&of.parent));
-                    for word in ["SELECT", "UPDATE", "DELETE"] {
-                        d.privilege(word, rel(default));
-                    }
+                    d.privilege("SELECT", rel(default));
+                    d.privilege("UPDATE", Securable::AnyColumn(default.clone()));
+                    d.privilege("DELETE", rel(default));
                     d.privilege("INSERT", rel(name));
                     if moves_at_most.is_some_and(|n| n > 0) {
                         let referrers = Securable::Referrers(default.clone(), Default::default());
@@ -82,9 +86,17 @@ pub(crate) fn demands(change: &Change) -> Demands {
         Change::Partition(partition) => match partition {
             // Refused by this emitter: a rebuild runs as its parts below.
             PartitionChange::RebuildPartitionedTable(_) => {}
+            // The copy's recipe, as `copy_table_rows` writes it: each source
+            // column it reads, into each target column it lists. A stage's
+            // expression sees its own input only.
             PartitionChange::CopyTableRows(copy) => {
-                d.privilege("SELECT", rel(&copy.source.name));
-                d.privilege("INSERT", rel(&copy.target.name));
+                let (mut read, mut written) = (BTreeSet::new(), BTreeSet::new());
+                for column in &copy.columns {
+                    read.extend(column.source.iter().map(|s| s.column.name.clone()));
+                    written.insert(column.target.name.clone());
+                }
+                d.privilege("SELECT", columns_or_any(&copy.source.name, read));
+                d.privilege("INSERT", columns_or_any(&copy.target.name, written));
             }
             // Without the right the engine warns and skips the table, and the
             // apply goes on: advice, not a gap.
@@ -92,8 +104,19 @@ pub(crate) fn demands(change: &Change) -> Demands {
                 advised: true,
                 ..Demand::new(Right::Ownership, rel(&tree.parent.name))
             }),
-            PartitionChange::DetachPartition { table, parent, .. }
-            | PartitionChange::AttachPartition { table, parent, .. } => {
+            PartitionChange::DetachPartition {
+                table,
+                parent,
+                names,
+                ..
+            } => {
+                d.own(parent);
+                d.own(table);
+                if crate::emit::detach_renames(names) {
+                    d.privilege(LOCKS, rel(parent));
+                }
+            }
+            PartitionChange::AttachPartition { table, parent, .. } => {
                 d.own(parent);
                 d.own(table);
             }
@@ -136,6 +159,9 @@ pub(crate) fn demands(change: &Change) -> Demands {
                 column, from, to, ..
             } => {
                 d.own(&column.table);
+                if crate::emit::numbering_locks(from, to) {
+                    d.privilege(LOCKS, rel(&column.table));
+                }
                 if pbps_model::NumberingKind::installed(from, to) {
                     d.numbered(column, to);
                     let read = [column.name.clone()].into();
@@ -220,6 +246,9 @@ pub(crate) fn demands(change: &Change) -> Demands {
                 table, key_column, ..
             } => {
                 d.privilege("DELETE", rel(table));
+                // The guard locks the row `FOR UPDATE` first: `UPDATE` on
+                // any one column (measured, DEC-3443.2).
+                d.privilege("UPDATE", Securable::AnyColumn(table.clone()));
                 d.key(table, key_column);
                 d.privilege(
                     "SELECT",
@@ -479,24 +508,44 @@ impl Spend {
         }
     }
 
-    /// Adds `USAGE` on the schema of every securable named, once. A grant's
-    /// target is left out: its own question asks the schema.
+    /// Adds `USAGE` on the schema of every securable named, once, a grant's
+    /// target among them whether or not the plan creates it: the statement
+    /// names it qualified. A grant on a schema names no schema of its own.
     fn with_schema_usage(mut self) -> Demands {
         let schemas: std::collections::BTreeSet<String> = (self.0.needs.iter())
             .filter_map(|demand| match &demand.on {
                 Securable::Relation(o)
                 | Securable::Columns(o, _)
+                | Securable::AnyColumn(o)
                 | Securable::Referrers(o, _)
                 | Securable::Type(o)
                 | Securable::Search(_, o) => Some(o.schema.clone()),
                 Securable::Routine(r) => Some(r.name.schema.clone()),
-                Securable::Schema(_) | Securable::Extension(_) | Securable::Grant(_) => None,
+                Securable::Grant(GrantTarget::Schema(_)) => None,
+                Securable::Grant(target) => Some(target.schema().to_owned()),
+                Securable::Schema(_) | Securable::Extension(_) => None,
             })
             .collect();
         for schema in schemas {
             self.privilege("USAGE", Securable::Schema(schema));
         }
         self.0
+    }
+}
+
+/// The privileges any one of which `LOCK TABLE` in a mode stronger than
+/// `ROW EXCLUSIVE` checks, on the table and not its columns: an owner that
+/// revoked them from itself cannot take it (measured on 16 and 18).
+/// `has_table_privilege` reads the list as "any of".
+pub(crate) const LOCKS: &str = "UPDATE, DELETE, TRUNCATE";
+
+/// A column set, or any one column where the statement names none: a read
+/// of no column is allowed by `SELECT` on any of the table's.
+fn columns_or_any(table: &ObjectName, columns: BTreeSet<pbps_model::ColumnName>) -> Securable {
+    if columns.is_empty() {
+        Securable::AnyColumn(table.clone())
+    } else {
+        Securable::Columns(table.clone(), columns)
     }
 }
 
