@@ -45,47 +45,33 @@ const OPERATOR_WORDS: &[&str] = &[
     "overlaps", "at", "operator",
 ];
 
+/// `text`'s tokens, read from the shared scanner's reading of it rather than
+/// a second spelling of the engine's lexis: its comments, nested ones too,
+/// blanked; a `U&"..."` name decoded; and each literal, `E'..'`, `U&'..'`,
+/// `$tag$..$tag$` or one continued across a line, one token. The scanner keeps
+/// every offset, so its literal spans index the text it reads.
 fn tokens(text: &str) -> Vec<T> {
-    let b = text.as_bytes();
+    let code = crate::LEXICON.header(text);
+    let mut literals = crate::LEXICON
+        .string_literal_spans(text)
+        .into_iter()
+        .peekable();
+    let b = code.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
-    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c >= 0x80;
-    // A quoted run from `i`, its quote doubled inside; with `backslash`, a
-    // backslash escapes the next byte too (`E'..'`). Returns the end and the text.
-    let quoted = |mut i: usize, quote: u8, backslash: bool| {
-        let mut text = Vec::new();
-        i += 1;
-        while i < b.len() {
-            if backslash && b[i] == b'\\' && i + 1 < b.len() {
-                text.push(b[i + 1]);
-                i += 2;
-            } else if b[i] == quote && b.get(i + 1) == Some(&quote) {
-                text.push(quote);
-                i += 2;
-            } else if b[i] == quote {
-                return (i + 1, String::from_utf8_lossy(&text).into_owned());
-            } else {
-                text.push(b[i]);
-                i += 1;
-            }
-        }
-        (i, String::from_utf8_lossy(&text).into_owned())
-    };
+    let word = |c: u8| pbps_dialect::continues_ident(char::from(c));
     while i < b.len() {
+        while literals.next_if(|span| span.start < i).is_some() {}
+        if let Some(span) = literals.next_if(|span| span.start == i) {
+            out.push(T::Other);
+            i = span.end;
+            continue;
+        }
         let c = b[i];
         let next = b.get(i + 1).copied();
         match c {
-            _ if c.is_ascii_whitespace() => i += 1,
-            b'-' if next == Some(b'-') => {
-                while i < b.len() && b[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            b'/' if next == Some(b'*') => {
-                i = text[i + 2..]
-                    .find("*/")
-                    .map_or(b.len(), |end| i + 2 + end + 2);
-            }
+            // The engine's separators: ASCII's, the vertical tab among them.
+            _ if c.is_ascii_whitespace() || c == 0x0b => i += 1,
             b'(' | b')' | b'[' | b']' | b',' => {
                 out.push(match c {
                     b'(' => T::Open,
@@ -105,22 +91,11 @@ fn tokens(text: &str) -> Vec<T> {
                 i += 1;
             }
             b'"' => {
-                let (end, name) = quoted(i, b'"', false);
-                out.push(T::Quoted(name));
-                i = end;
-            }
-            b'\'' => {
-                i = quoted(i, b'\'', false).0;
-                out.push(T::Other);
-            }
-            b'$' if !next.is_some_and(|n| n.is_ascii_digit()) => {
-                // A dollar quote: `$tag$ ... $tag$`.
-                let tag_end = text[i + 1..].find('$').map_or(b.len(), |e| i + 1 + e + 1);
-                let tag = &text[i..tag_end.min(b.len())];
-                i = text[tag_end.min(b.len())..]
-                    .find(tag)
-                    .map_or(b.len(), |e| tag_end + e + tag.len());
-                out.push(T::Other);
+                let len = pbps_dialect::quoted_identifier_len(&code[i..]).unwrap_or(b.len() - i);
+                let name = &code[i + 1..i + len];
+                let name = name.strip_suffix('"').unwrap_or(name);
+                out.push(T::Quoted(name.replace("\"\"", "\"")));
+                i += len;
             }
             _ if c.is_ascii_digit() || c == b'.' || c == b'$' => {
                 let start = i;
@@ -128,7 +103,7 @@ fn tokens(text: &str) -> Vec<T> {
                 while i < b.len() && (word(b[i]) || b[i] == b'.') {
                     i += 1;
                 }
-                let run = &text[start..i];
+                let run = &code[start..i];
                 out.push(if run.bytes().all(|d| d.is_ascii_digit()) {
                     T::Integer(run.to_owned())
                 } else {
@@ -140,13 +115,7 @@ fn tokens(text: &str) -> Vec<T> {
                 while i < b.len() && word(b[i]) {
                     i += 1;
                 }
-                let w = text[start..i].to_ascii_lowercase();
-                if b.get(i) == Some(&b'\'') && matches!(w.as_str(), "e" | "b" | "x" | "n") {
-                    i = quoted(i, b'\'', w == "e").0;
-                    out.push(T::Other);
-                } else {
-                    out.push(T::Word(w));
-                }
+                out.push(T::Word(code[start..i].to_ascii_lowercase()));
             }
             _ if b"+-*/<>=~!@#%^&|`?".contains(&c) => {
                 while i < b.len() && b"+-*/<>=~!@#%^&|`?".contains(&b[i]) {
@@ -463,6 +432,39 @@ mod tests {
             ("trim(leading 'x' from w)", "ltrim"),
             ("E'it\\'s' || w", "expr"),
             ("lower(w) -- a comment", "lower"),
+        ] {
+            assert_eq!(of(text), label, "{text}");
+        }
+    }
+
+    /// The lexical shapes the shared scanner reads, each read as it does, and
+    /// each copy's name measured on 16.15 and 18.6 (round 5 of #3435): a block
+    /// comment nests, so its first `*/` ends nothing; `U&'..'`, a literal
+    /// continued on the next line, `$tag$..$tag$` and `E'..'` are each one
+    /// literal; a `U&"..."` name is the name it decodes to, its `UESCAPE`
+    /// clause with it; a doubled quote in a name is one quote; a vertical tab
+    /// separates (on 18; 16 refuses it). Negatives: a
+    /// comment's or a literal's text names nothing, `lower` inside the dollar
+    /// quote and the `--` inside the literal among them.
+    #[test]
+    fn a_label_reads_comments_and_literals_as_the_shared_scanner_does() {
+        for (text, label) in [
+            ("lower(w) /* outer /* inner */ tail */", "lower"),
+            ("/* a /* b */ c */ upper(w)", "upper"),
+            ("lower(w /* a /* b */ ) */)", "lower"),
+            ("(U&'d\\0061ta' || w)::varchar", "varchar"),
+            ("('a'\n'b' || w)::bpchar", "bpchar"),
+            ("(E'a\\'b' || w)::name", "name"),
+            ("upper(w)\u{0b}", "upper"),
+            ("lower(w) -- c\r", "lower"),
+            ("lower(U&\"!0077\" UESCAPE '!')", "lower"),
+            ("(U&\"\\0077\")", "w"),
+            ("\"a\"\"b\"", "a\"b"),
+            // Negatives.
+            ("$q$ lower(w) ) $q$ || w", "expr"),
+            ("'-- x' || lower(w)", "expr"),
+            ("/* lower(w) */ v + 1", "expr"),
+            ("(U&'d\\0061ta'::text || w)", "expr"),
         ] {
             assert_eq!(of(text), label, "{text}");
         }

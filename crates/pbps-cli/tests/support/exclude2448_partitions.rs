@@ -2369,7 +2369,7 @@ fn an_own_an_attach_builds_after_its_copies_under_a_copys_name_is_refused() {
         assert_ne!(code(&out), 0, "{}", said(&out));
         assert!(
             said(&out).contains("index `ev_2_v_idx` on `app.ev_2` is built after")
-                && said(&out).contains("the copy of the parent's index `ev_v`")
+                && said(&out).contains("the copy of `app.ev`'s index `ev_v` on `app.ev_2`")
                 && said(&out).contains("rename the index"),
             "{}",
             said(&out)
@@ -2442,8 +2442,9 @@ fn an_own_an_attach_builds_after_its_copies_under_a_copys_name_is_refused() {
         assert!(
             said(&out)
                 .contains("exclusion constraint `ev_2_k_v_excl` on `app.ev_2` is built after")
-                && said(&out)
-                    .contains("the copy of the parent's exclusion constraint `one_per_slot`"),
+                && said(&out).contains(
+                    "the copy of `app.ev`'s exclusion constraint `one_per_slot` on `app.ev_2`"
+                ),
             "{}",
             said(&out)
         );

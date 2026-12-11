@@ -11564,8 +11564,26 @@ rules ask every own so built, and refuse it by name before any statement as
   parent's indexes and exclusions and in no fixed order with its keys, so it
   meets every copy of the parent's on a created or attached partition, and the
   parent's new ones on a standing one.
+  **The name space is the schema** (draft round 5). A relation's name is one in
+  its schema, and a copy on another partition holds it as one on the own's does:
+  measured on 16.15 and 18.6, `p1` and `p2` created, the parent's new index on
+  `v` builds `p1_v_idx` and `p2_v_idx`, and `p1`'s own `p2_v_idx` built after
+  it fails, `relation "p2_v_idx" already exists`; the same name in another
+  schema is built. So the copies an own is asked against are every copy the
+  plan builds before it in its partition's schema: its own partition's, a
+  sibling's, those on every partition the plan creates or attaches there, and
+  other parents'. They are read once per plan into one set by schema
+  (`PlannedCopies`), each with its class: built with a creation or attach in
+  class 7, or apart in class 13 where the plan adds what it copies. An own built
+  with its creation is asked against the class 7 copies, whose creations and
+  attaches come in no fixed order among themselves; one built apart against all
+  of them. Copies standing before the plan are not in the set (see below).
   The number stands for a retry on a name another relation holds, which is not
-  predicted. Measured: the column part is the parent's index attribute names
+  predicted. Which retry a copy takes is `ChooseRelationName`'s question over
+  the whole schema: measured on 16.15 and 18.6, a table named `p3_v_idx` makes
+  the copy on a new `p3` `p3_v_idx1`. Since every retry is answered, the
+  relations elsewhere in the schema change which name a copy takes but not the
+  set of names asked. Measured: the column part is the parent's index attribute names
   (`ChooseIndexColumnNames`), `INCLUDE` columns among them, a repeated one
   numbered (`v_v1`), and an expression's the name `FigureColname` gives the
   parent's expression (`lower`, `f` for `m.f(w)`, `w` for a cast of `w`, `text`
@@ -11579,7 +11597,13 @@ rules ask every own so built, and refuse it by name before any statement as
   rule. The model keeps an expression as text, so `FigureColname` is read from
   its tokens (`partition_index::label`): a function call, a column, a cast, a
   `COLLATE`, `CASE`, a row and an array as the engine names them, and any other
-  shape as `expr`. A cast's type is named as the catalog names it, with its
+  shape as `expr`. The tokens are read from the shared scanner's reading of the
+  text (`Lexicon::header`, `Lexicon::string_literal_spans`), not a second
+  spelling of the engine's lexis (draft round 5): a block comment nests, so a
+  local reader that ended it at its first `*/` read `lower(w) /* a /* b */ c */`
+  as `expr`; `U&"\0077"` is the name `w` it decodes to; a vertical tab
+  separates (on 18; 16 refuses it). Measured on 16.15 and 18.6 for each shape
+  in `a_label_reads_comments_and_literals_as_the_shared_scanner_does`. A cast's type is named as the catalog names it, with its
   modifiers left out but the one that picks the type: `float(p)` is `float4` up
   to a precision of 24 and `float8` past it, `float` alone `float8`. An `ARRAY`
   or `SETOF` type is named as its element (`int ARRAY` is `int4`). Measured on
@@ -11596,7 +11620,12 @@ rules ask every own so built, and refuse it by name before any statement as
   and the key binds to the own. So an own unique index, key or primary key built
   after the copy of a unique index (with no predicate and column keys only), key
   or primary key **this plan adds** to the parent over the same columns, that a
-  key references (`referencing_columns`), is refused. The same columns are the
+  key **this plan adds** references (`referencing_columns`), is refused: a new
+  key, or one added again because the plan drops or rebuilds what it was bound
+  to (draft round 5). A key the plan leaves standing keeps the index it is
+  bound to, a standing unique `(v, k)` beside the parent's new `(k, v)`, which
+  cannot take it (`adopts` compares positions), and an own `(k, v)` the plan
+  adds: nothing binds the key again, so nothing is refused. The same columns are the
   same count and the same set, as a key's are compared, so a parent's unique
   index over `(k, k)`, which the engine takes, does not back a key to an own's
   `(k, v)` (draft round 4). Such an own is refused, naming the key and the
@@ -11612,6 +11641,13 @@ rules ask every own so built, and refuse it by name before any statement as
   does not change that binding. An own a created partition's `CREATE` holds is
   older than what the plan adds to a standing parent, and is asked only where
   the plan creates the parent too.
+
+**Not asked here: copies standing before the plan.** A copy the engine built in
+an earlier plan, of a parent's index that stands, holds its name in the schema
+as a planned one does. The set above holds only the copies this plan builds:
+a standing copy is not a change of this plan, and the model keeps a
+partition's own and leaves its clones out. Whether another check meets an own
+named as a standing copy is not settled by this entry (found in draft round 5).
 
 **A resolver's bootstrap** (`pbps_diff::bootstrap`, for the resolver's scratch
 and the rehearsal) forms the declarations from nothing, so every partition and
@@ -11657,6 +11693,9 @@ Pinned by `a_partitioned_parents_indexes_change_and_a_partitions_own_is_not_take
 `a_resolvers_deployment_plan_asks_the_key_rule_its_bootstrap_does_not`,
 `an_own_built_with_its_partition_meets_only_the_copies_standing_then`,
 `a_parents_repeated_key_column_is_not_taken_for_an_owns_other_column`,
+`an_own_named_as_a_sibling_partitions_copy_in_its_schema_is_refused`,
+`a_foreign_key_the_plan_leaves_standing_does_not_refuse_an_own_built_after_a_copy`,
+`a_label_reads_comments_and_literals_as_the_shared_scanner_does`,
 `a_copys_name_is_its_own_copys_and_no_other_copys`,
 `an_expressions_label_is_the_engines`,
 and on 16 and 18 by `support/exclude2448_partitions.rs`:

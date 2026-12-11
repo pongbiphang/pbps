@@ -51,10 +51,10 @@ pub enum DiffError {
         reason: String,
     },
     /// A partition's own index, key or exclusion constraint the plan builds
-    /// after the engine's copies on it of its parent's, where that cannot stand
+    /// after the engine's copies of a parent's, where that cannot stand
     /// (DEC-3108.1).
     #[error(
-        "{what} `{}` on `{}` is built after the partition's copies of its parent's indexes, \
+        "{what} `{}` on `{}` is built after partitions' copies of their parents' indexes, \
          keys and exclusion constraints: {reason} (DEC-3108.1)",
         .name.shown(),
         .table.shown()

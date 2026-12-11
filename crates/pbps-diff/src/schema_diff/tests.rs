@@ -6087,7 +6087,7 @@ fn refused_for_name(
     planned.as_ref().is_err_and(|errors| {
         errors.iter().any(|e| {
             e.starts_with(&format!("{what} `{own}` on `app.{leaf}` is built after"))
-                && e.contains("which PostgreSQL builds on the partition first, may take this name")
+                && e.contains("which PostgreSQL builds first, may take this name")
                 && e.ends_with(&format!("rename the {what} (DEC-3108.1)"))
         })
     })
@@ -6167,7 +6167,7 @@ fn an_own_built_after_its_parents_copies_under_a_copys_name_is_refused() {
             .as_ref()
             .unwrap_err()
             .iter()
-            .any(|e| e.contains("the copy of the parent's key `ev_u`")),
+            .any(|e| e.contains("the copy of `app.ev`'s key `ev_u` on `app.ev_2`")),
         "{planned:?}"
     );
     // ... and one split out of it, which the parent's new index might take.
@@ -6439,6 +6439,86 @@ fn a_parents_repeated_key_column_is_not_taken_for_an_owns_other_column() {
     assert!(planned.is_ok(), "{planned:?}");
     // Negative: the parent's over the own's columns.
     let planned = copies_planned(&Schema::default(), &tree(&["s", "k"]));
+    assert!(refused_for_key(&planned, "ev_2_own"), "{planned:?}");
+}
+
+/// A relation's name is one in its schema, measured on 16.15 and 18.6 (DEC-3108.1): an own
+/// built after a sibling partition's copy under that copy's name fails as one under its own
+/// partition's copy's does. `ev_1` and `ev_2` created under a parent that gains an index on
+/// `s`: `ev_1`'s own over `s`, split out of its creation and built after the parent's, named
+/// `ev_2_s_idx`, the name of the copy on `ev_2`, is refused naming that copy. Negative: the
+/// same own on a partition in another schema.
+#[test]
+fn an_own_named_as_a_sibling_partitions_copy_in_its_schema_is_refused() {
+    let tree = |schema: &str| {
+        let mut s = copies_tree(&["ev_1", "ev_2"], false);
+        copies_table(&mut s, "ev")
+            .indexes
+            .insert("ev_v".into(), copies_index(&["s"], false));
+        let mut ev_1 = s
+            .tables
+            .remove(&"app.ev_1".parse::<TableName>().unwrap())
+            .unwrap();
+        ev_1.indexes
+            .insert("ev_2_s_idx".into(), copies_index(&["s"], false));
+        s.tables
+            .insert(format!("{schema}.ev_1").parse().unwrap(), ev_1);
+        s
+    };
+    let planned = copies_planned(&copies_tree(&[], false), &tree("app"));
+    assert!(
+        refused_for_name(&planned, "index", "ev_2_s_idx", "ev_1"),
+        "{planned:?}"
+    );
+    assert!(
+        planned
+            .as_ref()
+            .unwrap_err()
+            .iter()
+            .any(|e| e
+                .contains("the copy of `app.ev`'s index `ev_v` on `app.ev_2`, which PostgreSQL")),
+        "{planned:?}"
+    );
+    // Negative: the same own in another schema, whose names no copy in `app` takes.
+    let planned = copies_planned(&copies_tree(&[], false), &tree("other"));
+    assert!(planned.is_ok(), "{planned:?}");
+}
+
+/// The key rule asks only of a foreign key this plan adds, new or added again: one the
+/// plan leaves standing keeps the index it is bound to (DEC-3108.1). A standing `ev_2`
+/// with a unique index over `(s, k)` that `r_fk`, referencing `(k, s)`, is bound to; the
+/// parent gains a unique index over `(k, s)`, which cannot take the standing one (the key
+/// order differs), and the plan adds `ev_2`'s own unique `(k, s)` after its copy: it plans.
+/// Negative: `r_fk` is new in this plan, and binds to the copy.
+#[test]
+fn a_foreign_key_the_plan_leaves_standing_does_not_refuse_an_own_built_after_a_copy() {
+    let tree = |declared: bool, key: bool| {
+        let mut s = copies_tree(&["ev_1", "ev_2"], key);
+        copies_table(&mut s, "ev_2")
+            .indexes
+            .insert("ev_2_sk".into(), copies_index(&["s", "k"], true));
+        if declared {
+            copies_table(&mut s, "ev")
+                .indexes
+                .insert("ev_ks".into(), copies_index(&["k", "s"], true));
+            copies_table(&mut s, "ev_2")
+                .indexes
+                .insert("ev_2_own".into(), copies_index(&["k", "s"], true));
+        }
+        s
+    };
+    let planned = copies_planned(&tree(false, true), &tree(true, true));
+    let changes = planned.as_ref().expect("planned");
+    assert!(
+        changes.changes.iter().any(
+            |p| matches!(&p.change, Change::Index(IndexChange::AddIndex { table, name, .. })
+                if table.name == "ev_2" && name.raw() == "ev_2_own")
+        ),
+        "{:?}",
+        kinds(changes)
+    );
+    // Negative: the key is new, and the plan adds it after the parent's copy.
+    let planned = copies_planned(&tree(false, false), &tree(true, true));
     assert!(refused_for_key(&planned, "ev_2_own"), "{planned:?}");
 }
 

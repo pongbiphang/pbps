@@ -240,37 +240,44 @@ pub(super) fn standing<'a, P>(
 /// is bound to is not in the model, so each is taken as referenced.
 pub(super) fn referencing_key<'a>(
     declared: &'a Schema,
-    partition: &TableName,
+    partition: &'a TableName,
     own: &Index,
 ) -> Option<(&'a TableName, &'a pbps_model::ObjectLocalName)> {
     if !own.unique || own.filter.is_some() {
         return None;
     }
-    referencing_columns(declared, partition, &own.column_keys()?)
+    referencing_columns(declared, partition, &own.column_keys()?).next()
 }
 
-/// A foreign key the declarations hold that references `partition` over the
+/// The foreign keys the declarations hold that reference `partition` over the
 /// columns `keys`, which a unique index, key or primary key over them may be
 /// bound to ([`referencing_key`]).
 pub(super) fn referencing_columns<'a>(
     declared: &'a Schema,
-    partition: &TableName,
+    partition: &'a TableName,
     keys: &[ColumnName],
-) -> Option<(&'a TableName, &'a pbps_model::ObjectLocalName)> {
+) -> impl Iterator<Item = (&'a TableName, &'a pbps_model::ObjectLocalName)> {
     // In any order: a key names the index's columns as it likes. The counts
     // must agree too: the engine binds a key only to an index with as many
     // keys, and refuses a key that names a column twice, so `(a)` is never
     // bound to `(a, a)` (measured on 18.7, draft round 2).
-    let columns: BTreeSet<&ColumnName> = keys.iter().collect();
-    declared.tables.iter().find_map(|(table, t)| {
+    let columns: BTreeSet<ColumnName> = keys.iter().cloned().collect();
+    let count = keys.len();
+    declared.tables.iter().flat_map(move |(table, t)| {
+        let columns = columns.clone();
         t.foreign_keys
             .iter()
-            .find(|(_, key)| {
+            .filter(move |(_, key)| {
                 key.references_table == *partition
-                    && key.references_columns.len() == keys.len()
-                    && key.references_columns.iter().collect::<BTreeSet<_>>() == columns
+                    && key.references_columns.len() == count
+                    && key
+                        .references_columns
+                        .iter()
+                        .cloned()
+                        .collect::<BTreeSet<_>>()
+                        == columns
             })
-            .map(|(name, _)| (table, name))
+            .map(move |(name, _)| (table, name))
     })
 }
 

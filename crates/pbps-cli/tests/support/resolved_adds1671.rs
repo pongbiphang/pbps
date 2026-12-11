@@ -823,7 +823,7 @@ fn a_resolvers_bootstrap_plans_a_standing_own_no_copy_takes_the_name_of() {
         assert!(
             said.contains("bootstrap cannot be formed")
                 && said.contains("index `ev_1_k_idx` on `app.ev_1` is built after")
-                && said.contains("the copy of the parent's index `ev_k`"),
+                && said.contains("the copy of `app.ev`'s index `ev_k` on `app.ev_1`"),
             "{said}"
         );
     });
