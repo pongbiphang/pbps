@@ -374,6 +374,48 @@ impl PlanSession for Sqlite {
         features::value_spellings::misspelt(self, conn, schema, at, false).await
     }
 
+    /// Reads, for each table a change of the plan needs rebuilt, the facts of
+    /// the database its rebuild owes (DEC-3291.5). The differ is pure, so what
+    /// only the database can say is read first, and which tables ask for it is
+    /// what the plan's own changes say.
+    ///
+    /// The changes come from a comparison made without the facts: nothing in
+    /// this crate plans a rebuild yet, and when one does the comparison must
+    /// stop short of it.
+    async fn type_rebuild_hints(
+        &self,
+        conn: &mut Conn,
+        base: &Schema,
+        declared: &Schema,
+        recorded_ids: &IdsFile,
+        resolved_ids: &IdsFile,
+        hints: &mut pbps_model::Hints,
+    ) -> anyhow::Result<()> {
+        defaults::rebuild_hints(self.name(), base, declared)?;
+        features::type_rebuilds::read_type_hints(self, conn, base, recorded_ids, hints).await?;
+        // A comparison that refuses is the real one's to report.
+        let Ok(plan) = pbps_diff::diff(
+            pbps_diff::Side {
+                schema: base,
+                ids: recorded_ids,
+            },
+            pbps_diff::Side {
+                schema: declared,
+                ids: resolved_ids,
+            },
+            self,
+            hints,
+        ) else {
+            return Ok(());
+        };
+        let wanted =
+            sqlite_rebuild::tables_to_rebuild(self, plan.changes(), recorded_ids, resolved_ids);
+        if wanted.is_empty() {
+            return Ok(());
+        }
+        sqlite_rebuild::read_facts(sqlite_conn(conn)?, &wanted, hints)
+    }
+
     /// SQLite's pure steps depend on the project's version floor, which `self`
     /// already carries, and not on a server setting; still verify the
     /// connection is a SQLite file and that its library meets the catalog
@@ -877,6 +919,149 @@ mod tests {
     use super::test_support::{TempDb, now};
     use super::*;
 
+    /// A file of three tables, `a` (indexed, with statistics), `b` and `c`, made
+    /// in that order, read back with the identities of each table.
+    fn three_tables() -> (TempDb, Conn, Schema, IdsFile) {
+        let (tmp, mut conn) = TempDb::create();
+        for statement in [
+            "CREATE TABLE a (x integer, y text)",
+            "CREATE INDEX ai ON a (y)",
+            "INSERT INTO a VALUES (1, 't')",
+            "CREATE TABLE b (z integer)",
+            "CREATE TABLE c (w integer)",
+            "ANALYZE",
+        ] {
+            now(conn.execute(statement)).expect(statement);
+        }
+        let read = pbps_sqlite::catalog::introspect(sqlite_conn(&mut conn).expect("SQLite"))
+            .expect("read")
+            .schema;
+        let mut ids = IdsFile::default();
+        let mut n = 0u32;
+        for (name, table) in &read.tables {
+            n += 1;
+            ids.tables.insert(
+                pbps_model::Uid::derived(pbps_model::UidKind::Table, &name.shown().to_string(), n),
+                name.clone(),
+            );
+            for column in table.columns.keys() {
+                n += 1;
+                ids.columns.insert(
+                    pbps_model::Uid::derived(
+                        pbps_model::UidKind::Column,
+                        &name.column(column.raw()).shown().to_string(),
+                        n,
+                    ),
+                    name.column(column.raw()),
+                );
+            }
+        }
+        (tmp, conn, read, ids)
+    }
+
+    fn uid_of(ids: &IdsFile, name: &str) -> pbps_model::Uid {
+        ids.tables
+            .iter()
+            .find(|(_, table)| table.name == name)
+            .map(|(uid, _)| uid.clone())
+            .expect("an identity")
+    }
+
+    fn read_hints(
+        conn: &mut Conn,
+        base: &Schema,
+        declared: &Schema,
+        ids: &IdsFile,
+    ) -> anyhow::Result<pbps_model::Hints> {
+        let mut hints = pbps_model::Hints::default();
+        now(Sqlite::default().type_rebuild_hints(conn, base, declared, ids, ids, &mut hints))?;
+        Ok(hints)
+    }
+
+    /// Only the table a change needs rebuilt is read, with what its rebuild owes
+    /// the database; the tables the plan changes in place are not.
+    #[test]
+    fn a_table_whose_type_changes_is_read_for_its_rebuild_and_no_other_is() {
+        let (_tmp, mut conn, base, ids) = three_tables();
+        let mut declared = base.clone();
+        let a = TableName::new("main", "a");
+        declared
+            .tables
+            .get_mut(&a)
+            .expect("a")
+            .columns
+            .get_mut("x")
+            .expect("x")
+            .ty = "text".parse().expect("type");
+        // In place: a check on `b`, an index on `c`.
+        declared
+            .tables
+            .get_mut(&TableName::new("main", "b"))
+            .expect("b")
+            .checks
+            .insert(
+                "positive".into(),
+                pbps_model::CheckConstraint {
+                    expression: "z > 0".into(),
+                },
+            );
+        let hints = read_hints(&mut conn, &base, &declared, &ids).expect("reads");
+        let found = hints.rebuilds.get(&uid_of(&ids, "a")).expect("a is read");
+        assert_eq!(hints.rebuilds.len(), 1, "{:?}", hints.rebuilds.keys());
+        assert!(found.statistics, "ANALYZE ran");
+        assert_eq!(found.age, 0);
+        assert_eq!(found.layout.indexes, ["ai".into()]);
+    }
+
+    /// Negative: a plan that rebuilds nothing reads nothing of the catalog, so a
+    /// file it cannot read does not stop it; and a table the plan creates has
+    /// nothing in the database to read.
+    #[test]
+    fn a_plan_that_rebuilds_nothing_reads_no_table() {
+        let (_tmp, locker, mut conn) = test_support::locked_file();
+        let _keep = locker;
+        let mut declared = plain_schema();
+        let base = Schema::default();
+        let mut ids = IdsFile::default();
+        ids.tables.insert(
+            pbps_model::Uid::derived(pbps_model::UidKind::Table, "main.items", 0),
+            TableName::new("main", "items"),
+        );
+        let hints = read_hints(&mut conn, &base, &declared, &ids).expect("reads nothing");
+        assert!(hints.rebuilds.is_empty());
+        // A new table with a required column and a key to another new one.
+        declared
+            .tables
+            .get_mut(&TableName::new("main", "items"))
+            .expect("items")
+            .columns
+            .get_mut("id")
+            .expect("id")
+            .nullable = false;
+        let hints = read_hints(&mut conn, &base, &declared, &ids).expect("reads nothing");
+        assert!(hints.rebuilds.is_empty());
+    }
+
+    /// A table the plan would rebuild that the database does not hold is a refusal
+    /// by name, never a rebuild of nothing.
+    #[test]
+    fn a_table_to_rebuild_that_the_database_lacks_is_refused() {
+        let (_tmp, mut conn, base, ids) = three_tables();
+        now(conn.execute("DROP TABLE a")).expect("drop");
+        let mut declared = base.clone();
+        declared
+            .tables
+            .get_mut(&TableName::new("main", "a"))
+            .expect("a")
+            .columns
+            .get_mut("x")
+            .expect("x")
+            .ty = "text".parse().expect("type");
+        let error = read_hints(&mut conn, &base, &declared, &ids).expect_err("not there");
+        assert!(error.to_string().contains("`main.a`"), "{error}");
+        assert!(error.to_string().contains("plan again"), "{error}");
+    }
+
     fn plain_schema() -> Schema {
         let mut table = pbps_model::Table::default();
         table.columns.insert(
@@ -1033,6 +1218,7 @@ mod tests {
                     after: Box::new(after.clone()),
                     layout: Box::default(),
                     statistics: false,
+                    max_rows: pbps_model::DEFAULT_REBUILD_MAX_ROWS,
                 })),
                 PlannedChange::new(pbps_model::Change::Column(ColumnChange::DropColumn {
                     uid: uid(UidKind::Column, 2),

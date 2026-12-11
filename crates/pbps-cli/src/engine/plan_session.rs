@@ -81,6 +81,7 @@ use pbps_diff::order::{
 pub(super) mod mssql;
 pub(super) mod postgres;
 pub(super) mod sqlite;
+mod sqlite_rebuild;
 
 /// The members of the roles a plan drops, as the schedule takes them.
 pub(crate) type RoleMembers = crate::dependents::schedule::RoleMembers;

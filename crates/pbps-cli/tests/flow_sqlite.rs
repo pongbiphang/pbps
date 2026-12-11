@@ -1755,6 +1755,7 @@ impl HandRebuild {
             after: Box::new(held),
             layout: Box::new(baseline.layout),
             statistics: baseline.statistics,
+            max_rows: pbps_model::DEFAULT_REBUILD_MAX_ROWS,
         })
     }
 
@@ -1808,6 +1809,7 @@ impl HandRebuild {
             after: Box::new(self.after.clone()),
             layout: Box::new(self.baseline.layout.clone()),
             statistics: self.baseline.statistics,
+            max_rows: pbps_model::DEFAULT_REBUILD_MAX_ROWS,
         });
         let first = self.earlier.iter().cloned().chain([rebuild]);
         let head = renames(&plan);
@@ -2032,6 +2034,7 @@ fn a_staged_rebuild_is_refused_before_anything_runs() {
             after: Box::new(r.before.clone()),
             layout: Box::new(r.baseline.layout.clone()),
             statistics: false,
+            max_rows: pbps_model::DEFAULT_REBUILD_MAX_ROWS,
         },
     ))];
     let path = r.p.dir.join("staged.plan.json");

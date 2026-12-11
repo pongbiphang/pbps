@@ -21,7 +21,7 @@ use super::{
     require_stored_sql, sql_may_read,
 };
 use crate::catalog::text;
-use crate::emit::{need, rebuild, table_rebuild};
+use crate::emit::{need, table_rebuild};
 use crate::{ident, lexis};
 
 enum DropOp<'a> {
@@ -50,7 +50,10 @@ fn drop_op(change: &Change) -> Option<DropOp<'_>> {
     // What no statement does is the rebuild's, and one function says which; the
     // refusal is the emitter's own, so a plan reads the same from either.
     if let Some(why) = need::reason(change) {
-        return Some(DropOp::NeedsRebuild(rebuild(&why).to_string()));
+        return Some(DropOp::NeedsRebuild(format!(
+            "SQLite has no statement for this, and the table rebuild that would write it is not \
+             built yet (item 8 of #2950): {why}"
+        )));
     }
     if let Change::Column(CC::AlterColumnNumbering { column, .. }) = change {
         return Some(DropOp::Refuse(format!(

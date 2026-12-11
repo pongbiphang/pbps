@@ -1400,8 +1400,22 @@ pub enum TableChange {
         /// takes with it, so the rebuild gathers them again (DEC-3291.4). No
         /// default, for the same reason.
         statistics: bool,
+        /// The most rows the copy may take: a table that holds more is refused
+        /// before the first statement, at plan time and again where the plan
+        /// runs (DEC-2950.30). A rebuild writes every row again and holds the
+        /// writers off meanwhile, so what it costs grows with the table; the
+        /// bound is the plan's own, under its checksum, and `DEFAULT_REBUILD_MAX_ROWS`
+        /// unless the project says otherwise. No default, as the two above.
+        max_rows: u64,
     },
 }
+
+/// The rows a table rebuild may copy when nothing says otherwise.
+///
+/// Measured on the bundled library, one million narrow rows copy in well under
+/// a second and a table a hundred times that holds the writers off for minutes;
+/// the cap is where a person should decide to wait, not where SQLite fails.
+pub const DEFAULT_REBUILD_MAX_ROWS: u64 = 1_000_000;
 
 /// What a [`GrantChange::PublicExecution`] settles.
 ///
@@ -4955,6 +4969,7 @@ mod tests {
             after: Box::default(),
             layout: Box::default(),
             statistics: false,
+            max_rows: crate::DEFAULT_REBUILD_MAX_ROWS,
         });
         assert_eq!(rebuild.intrinsic_risks(), [RiskClass::TableRebuild].into());
         assert!(RiskClass::TableRebuild.is_gated());

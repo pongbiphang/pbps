@@ -306,6 +306,7 @@ fn every_change_kind_has_its_complete_shape_and_row_write_classification_pinned(
             after: Box::default(),
             layout: Box::default(),
             statistics: false,
+            max_rows: pbps_model::DEFAULT_REBUILD_MAX_ROWS,
         }),
         vec![],
         vec![],

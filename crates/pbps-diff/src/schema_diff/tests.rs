@@ -720,6 +720,7 @@ fn a_table_rebuild_runs_after_the_renames_and_before_a_table_is_dropped() {
         after: Box::default(),
         layout: Box::default(),
         statistics: false,
+        max_rows: pbps_model::DEFAULT_REBUILD_MAX_ROWS,
     });
     let renamed = Change::Table(TableChange::RenameTable {
         uid: uid.clone(),

@@ -6,7 +6,9 @@ use pbps_model::{
     ForeignKey, ObjectLocalName, ReferentialAction, StoredKey, StoredLayout, TableName,
 };
 
-use super::{Object, Reason, Unrestatable, baseline, precheck, unrestatable};
+use super::{
+    Object, Reason, Unrestatable, baseline, baselines, over_row_cap, precheck, unrestatable,
+};
 use crate::catalog::text::qualifies;
 use crate::tests::{Fresh, refusal};
 
@@ -382,6 +384,7 @@ fn mark() -> RebuildCheck {
         columns: vec!["a".into(), "b".into()],
         layout: StoredLayout::default(),
         statistics: false,
+        max_rows: pbps_model::DEFAULT_REBUILD_MAX_ROWS,
         key_changes: false,
         sequence: None,
         new_key: None,
@@ -1242,4 +1245,132 @@ fn a_trigger_the_plan_drops_or_takes_with_its_table_shows_no_order() {
         &sequenced(&sql, vec![("t", mine())], &[]),
         "`y` was made after `t`",
     );
+}
+
+/// Rows `1..=n` in the table `t`.
+fn filled(n: u32) -> String {
+    format!(
+        "{PLAIN}; WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {n}) \
+         INSERT INTO t SELECT i, 'x' FROM n"
+    )
+}
+
+fn capped(rows: u32, max_rows: u64) -> Result<(), String> {
+    checked(&filled(rows), &RebuildCheck { max_rows, ..mark() })
+}
+
+/// The cap is on what the copy would write, so a table at it passes and one
+/// row more does not, and the refusal says which table, how many and the cap.
+#[test]
+fn a_table_over_the_row_cap_is_refused_by_name_with_its_count_and_the_cap() {
+    assert_eq!(capped(5, 5), Ok(()));
+    assert_eq!(
+        checked(
+            PLAIN,
+            &RebuildCheck {
+                max_rows: 0,
+                ..mark()
+            }
+        ),
+        Ok(()),
+        "an empty table is under any cap"
+    );
+    let said = capped(6, 5).expect_err("one row over");
+    assert!(
+        said.contains("the rebuild of `main.t`")
+            && said.contains("holds 6 rows")
+            && said.contains("at most 5")
+            && said.contains("nothing was changed"),
+        "{said}"
+    );
+    let said = capped(1, 0).expect_err("a cap of none");
+    assert!(
+        said.contains("holds 1 row ") && said.contains("at most 0"),
+        "{said}"
+    );
+    // The count is the table's, not the bound the decision read to.
+    let said = capped(250, 3).expect_err("far over");
+    assert!(said.contains("holds 250 rows"), "{said}");
+}
+
+/// Negative: a cap no 64-bit count can reach never refuses, and the check does
+/// not read a table that is not there as an empty one.
+#[test]
+fn the_row_cap_has_no_effect_where_it_cannot_be_exceeded_and_a_missing_table_is_not_empty() {
+    assert_eq!(capped(5, u64::MAX), Ok(()));
+    assert_eq!(capped(5, i64::MAX as u64), Ok(()));
+    let mut db = database("PRAGMA foreign_keys = OFF");
+    let table = TableName::new("main", "ghost");
+    assert!(
+        over_row_cap(db.connection(), &table, 1).is_err(),
+        "a table that is not there is an error, never `no rows`"
+    );
+}
+
+/// Planning asks the same function the precheck does, so a plan is never made
+/// that the run would refuse for the same reason.
+#[test]
+fn planning_and_the_precheck_refuse_a_table_over_the_cap_in_the_same_words() {
+    let mut db = database(&["PRAGMA foreign_keys = OFF; ", &filled(4)].concat());
+    let table = TableName::new("main", "t");
+    let planned = over_row_cap(db.connection(), &table, 3)
+        .expect("reads")
+        .expect("over");
+    let run = precheck(
+        db.connection(),
+        &RebuildCheck {
+            max_rows: 3,
+            ..mark()
+        },
+    )
+    .expect_err("refused")
+    .to_string();
+    assert!(run.contains(&planned), "{run}");
+    assert_eq!(
+        over_row_cap(db.connection(), &table, 4).expect("reads"),
+        None
+    );
+}
+
+/// Several tables from one reading give each what asking alone gives it, in the
+/// order asked, and an age that follows the order the tables were made in, which
+/// is the one a rebuild moves a table to the end of.
+#[test]
+fn several_tables_are_read_alike_and_aged_by_when_they_were_made() {
+    let mut db = database(
+        "CREATE TABLE old(a integer); CREATE TABLE mid(a integer, b text); \
+         CREATE INDEX mid_b ON mid(b); CREATE TABLE new(a integer); ANALYZE",
+    );
+    let c = db.connection();
+    let all = baselines(
+        c,
+        &[
+            ("new", "new"),
+            ("old", "old"),
+            ("ghost", "ghost"),
+            ("MID", "mid"),
+        ],
+    )
+    .expect("reads");
+    assert_eq!(all.len(), 4);
+    let ages: Vec<Option<u64>> = all.iter().map(|b| b.as_ref().map(|b| b.age)).collect();
+    assert_eq!(ages, [Some(2), Some(0), None, Some(1)]);
+    assert!(all[3].as_ref().expect("there").statistics, "ANALYZE ran");
+    for (asked, found) in [("old", &all[1]), ("mid", &all[3])] {
+        assert_eq!(&baseline(c, asked, asked).expect("reads"), found, "{asked}");
+    }
+    // Negative: the statistics are asked under the name the rebuild runs as.
+    let under_new_name = baselines(c, &[("mid", "renamed")]).expect("reads");
+    assert!(!under_new_name[0].as_ref().expect("there").statistics);
+}
+
+/// One table that is not read fails the whole ask: it is never an absent one.
+#[test]
+fn one_table_that_is_not_read_refuses_the_whole_reading() {
+    let mut db = database(
+        "CREATE TABLE ok(a); \
+         CREATE TABLE bad(a, CONSTRAINT c CHECK (a > 0), CONSTRAINT c CHECK (a < 9))",
+    );
+    let error = baselines(db.connection(), &[("ok", "ok"), ("bad", "bad")]).expect_err("unread");
+    assert!(error.to_string().contains("cannot be read"), "{error}");
 }

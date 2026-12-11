@@ -1148,6 +1148,13 @@ pub struct Hints {
     /// read, which is not the same as an entry with no dependent.
     pub search_dependents: BTreeMap<crate::SearchRef, crate::SearchCensus>,
 
+    /// What a connected plan read of each table it rebuilds, which only the
+    /// database can say (DEC-3291.5, DEC-2950.31), keyed by the table's identity
+    /// whatever its name is when the rebuild runs. A fact about the target,
+    /// absent offline: a rebuild is planned only against a database, and a table
+    /// with no entry was not read, which is not an entry with an order of none.
+    pub rebuilds: BTreeMap<crate::Uid, RebuildFacts>,
+
     /// Whether the base is what a connected plan just read of the target. Offline the
     /// base is the baseline, which stands for the target only as far as the target
     /// matches it, so a check the target alone can answer (a dictionary a mapping names
@@ -1163,6 +1170,20 @@ pub struct Hints {
     /// The routines whose declaration opts back in to `PUBLIC` execution
     /// (ADR-0010 §5).
     pub public_execute: PublicExecute,
+}
+
+/// What the rebuild of a table owes the database it runs on, read at plan time
+/// from the table as it stands (DEC-3291.5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RebuildFacts {
+    /// The order the database holds the table's parts in (DEC-3291.1).
+    pub layout: crate::StoredLayout,
+    /// The database holds statistics under the name the table has when the
+    /// rebuild runs (DEC-3291.4).
+    pub statistics: bool,
+    /// How many tables were made before this one. A rebuild makes its table the
+    /// newest, so a plan rebuilds in this order, oldest first (DEC-3291.3).
+    pub age: u64,
 }
 
 impl Hints {

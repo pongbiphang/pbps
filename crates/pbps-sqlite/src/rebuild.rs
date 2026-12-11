@@ -163,6 +163,10 @@ pub struct RebuildBaseline {
     pub layout: StoredLayout,
     /// `sqlite_stat1` holds rows under the name asked.
     pub statistics: bool,
+    /// How many tables of `main` were made before this one: its place in
+    /// `sqlite_schema`. A rebuild makes its table the newest, so rebuilding in
+    /// this order leaves the tables' order as it was (DEC-3291.3, DEC-3291.5).
+    pub age: u64,
 }
 
 /// What a plan's rebuild of the table `table` of `main` is made from, beside
@@ -181,19 +185,65 @@ pub fn baseline(
     table: &str,
     runs_as: &str,
 ) -> Result<Option<RebuildBaseline>, DbError> {
-    let Some((_, layout)) = stored_layout(c, table)? else {
-        return Ok(None);
-    };
-    Ok(Some(RebuildBaseline {
-        layout,
-        statistics: has_statistics(c, runs_as)?,
-    }))
+    Ok(baselines(c, &[(table, runs_as)])?.remove(0))
+}
+
+/// [`baseline`] of several tables from one reading of the catalog, in the order
+/// asked: each is `(table, runs_as)`. What a plan reads for every table it
+/// rebuilds costs one pass over the catalog, not one for each.
+pub fn baselines(
+    c: &Connection,
+    asked: &[(&str, &str)],
+) -> Result<Vec<Option<RebuildBaseline>>, DbError> {
+    let raw = read_raw(c)?;
+    let assembled = assemble_with_left_out(&raw);
+    let made = c.query(
+        "SELECT name FROM main.sqlite_schema WHERE type = 'table' ORDER BY rowid",
+        &[],
+    )?;
+    let made = made
+        .iter()
+        .map(|row| row.text(0))
+        .collect::<Result<Vec<_>, _>>()?;
+    asked
+        .iter()
+        .map(|(table, runs_as)| {
+            let Some((name, layout)) = layout_in(c, &raw, &assembled, table)? else {
+                return Ok(None);
+            };
+            // The table is one of `made`: it was read as a table of `main`.
+            let age = made
+                .iter()
+                .position(|other| ident::same(other, &name))
+                .ok_or_else(|| {
+                    DbError::Refused(format!(
+                        "the age of `{}` cannot be read: `sqlite_schema` does not list it",
+                        Escaped(&name)
+                    ))
+                })?;
+            Ok(Some(RebuildBaseline {
+                layout,
+                statistics: has_statistics(c, runs_as)?,
+                age: age as u64,
+            }))
+        })
+        .collect()
 }
 
 /// The table's name as stored, and the order of the parts the reader holds.
 fn stored_layout(c: &Connection, table: &str) -> Result<Option<(String, StoredLayout)>, DbError> {
     let raw = read_raw(c)?;
     let assembled = assemble_with_left_out(&raw);
+    layout_in(c, &raw, &assembled, table)
+}
+
+/// [`stored_layout`] from a catalog that is already read.
+fn layout_in(
+    c: &Connection,
+    raw: &crate::catalog::RawCatalog,
+    assembled: &crate::catalog::Assembled,
+    table: &str,
+) -> Result<Option<(String, StoredLayout)>, DbError> {
     let stored = raw.tables.iter().find(|t| ident::same(&t.name, table));
     let read = stored.and_then(|stored| {
         let name = TableName::new("main", &stored.name);
@@ -293,6 +343,52 @@ fn moved(planned: &StoredLayout, held: &StoredLayout) -> Option<String> {
     ))
 }
 
+/// What a rebuild is refused for a table that holds more rows than its cap, or
+/// `None` (DEC-2950.30). One function for the precheck, which asks it where the
+/// plan runs, and for planning, which asks it when the plan is made.
+///
+/// The decision reads at most `max_rows + 1` rows, so a table far over the cap
+/// costs no more to refuse than one just over it. The exact count is read only
+/// to say it, once, in the refusal.
+pub fn over_row_cap(
+    c: &Connection,
+    table: &pbps_model::TableName,
+    max_rows: u64,
+) -> Result<Option<String>, DbError> {
+    // SQLite counts in 64 bits: a cap it cannot reach cannot be exceeded.
+    let Some(probe) = i64::try_from(max_rows)
+        .ok()
+        .and_then(|cap| cap.checked_add(1))
+    else {
+        return Ok(None);
+    };
+    let from = ["main.", &quoted(&table.name)?].concat();
+    let sql = [
+        "SELECT count(*) FROM (SELECT 1 FROM ",
+        &from,
+        " LIMIT ",
+        &probe.to_string(),
+        ")",
+    ]
+    .concat();
+    let held = c.query(&sql, &[])?;
+    let reached = held.first().map(|row| row.integer(0)).transpose()?;
+    if reached != Some(probe) {
+        return Ok(None);
+    }
+    let all = c.query(&["SELECT count(*) FROM ", &from].concat(), &[])?;
+    let all = all
+        .first()
+        .map(|row| row.integer(0))
+        .transpose()?
+        .unwrap_or(probe);
+    let rows = if all == 1 { "row" } else { "rows" };
+    Ok(Some(format!(
+        "the table holds {all} {rows} and a rebuild copies at most {max_rows}; it writes every \
+         row again and holds the writers off while it does"
+    )))
+}
+
 /// Refuses a rebuild that would lose something in silence, or that is not on
 /// the table it was planned for (DEC-2950.27). Asked inside the rebuild's
 /// transaction, before its first statement, so that nothing has been written.
@@ -389,6 +485,10 @@ pub fn precheck(c: &Connection, check: &RebuildCheck) -> Result<(), DbError> {
                 }
             }
         }
+    }
+
+    if let Some(why) = over_row_cap(c, &check.table, check.max_rows)? {
+        return refuse(why);
     }
 
     // The statements write the order the plan carries. The drift checksum does

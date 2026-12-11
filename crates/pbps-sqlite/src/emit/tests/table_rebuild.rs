@@ -67,6 +67,7 @@ fn rebuild_of(
         after: Box::new(after.clone()),
         layout: Box::new(layout),
         statistics,
+        max_rows: pbps_model::DEFAULT_REBUILD_MAX_ROWS,
     }))
 }
 
@@ -1440,4 +1441,19 @@ fn a_change_with_a_statement_of_its_own_needs_no_rebuild() {
     // Nor does a change of any other family, or the rebuild itself.
     let before = table(&[("a", col("integer"))]);
     assert!(!d.needs_table_rebuild(&rebuild(&before, &before).change));
+}
+
+/// The plan's cap is what the run is asked to hold the table to, not a number
+/// of the emitter's.
+#[test]
+fn the_cap_of_the_plan_is_the_cap_the_statement_asks() {
+    let before = table(&[("a", col("integer"))]);
+    let mut head = rebuild(&before, &before);
+    let Change::Table(TableChange::RebuildTable { max_rows, .. }) = &mut head.change else {
+        panic!("a rebuild");
+    };
+    assert_eq!(*max_rows, pbps_model::DEFAULT_REBUILD_MAX_ROWS);
+    *max_rows = 7;
+    let out = emitted(&[head]).expect("emits");
+    assert_eq!(out[0].rebuild.as_ref().map(|check| check.max_rows), Some(7));
 }

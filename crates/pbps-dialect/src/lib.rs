@@ -473,6 +473,9 @@ pub struct RebuildCheck {
     /// The database holds statistics for the table, which the statements then
     /// gather again.
     pub statistics: bool,
+    /// The most rows the table may hold when the copy starts: the plan's cap
+    /// (DEC-2950.30).
+    pub max_rows: u64,
     /// The columns of the primary key are not what they were.
     pub key_changes: bool,
     /// On the first rebuild of a plan only: what all of them do to the order of

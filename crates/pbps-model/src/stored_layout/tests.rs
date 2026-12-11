@@ -119,6 +119,7 @@ fn plan(layout: StoredLayout, statistics: bool) -> SavedPlan {
         after: Box::new(full()),
         layout: Box::new(layout),
         statistics,
+        max_rows: crate::DEFAULT_REBUILD_MAX_ROWS,
     });
     SavedPlan::new(
         PlanOrigin::Database,

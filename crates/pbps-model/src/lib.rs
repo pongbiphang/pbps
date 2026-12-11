@@ -114,12 +114,12 @@ pub mod zone;
 
 pub use change::{
     AddedRole, CatalogObject, CellAfter, Change, ChangeSet, ColumnChange, ColumnField,
-    ColumnPromise, CommentTarget, CommentedConstraint, ConstraintChange, DetachedKind,
-    DetachedName, Dropped, ExtensionChange, GrantChange, IndexChange, IndexPart, ModuleAfter,
-    ModuleChange, NumberingKind, Part, PartAfter, PartChange, PartDefinition, PartitionChange,
-    PermissionChange, PlannedChange, PolicyChange, Presence, Provenance, PublicAccess, RiskClass,
-    RoleChange, RoutineOrigin, RowAfter, RowChange, RowSecurityOrigin, SearchChange, TableChange,
-    TablePropertyChange, TypeChange, TypeValueChange,
+    ColumnPromise, CommentTarget, CommentedConstraint, ConstraintChange, DEFAULT_REBUILD_MAX_ROWS,
+    DetachedKind, DetachedName, Dropped, ExtensionChange, GrantChange, IndexChange, IndexPart,
+    ModuleAfter, ModuleChange, NumberingKind, Part, PartAfter, PartChange, PartDefinition,
+    PartitionChange, PermissionChange, PlannedChange, PolicyChange, Presence, Provenance,
+    PublicAccess, RiskClass, RoleChange, RoutineOrigin, RowAfter, RowChange, RowSecurityOrigin,
+    SearchChange, TableChange, TablePropertyChange, TypeChange, TypeValueChange,
 };
 pub use data::{
     Cell, DataMode, DataScope, DataScopes, ObservedRow, ObservedRows, ObservedTable, Row,
@@ -140,7 +140,7 @@ pub use intent::Intent;
 pub use managed_type::{DomainDelta, DomainHalf, EnumPlacement, EnumRebuildStep, ManagedType};
 pub use module::{
     Hints, Module, ModuleDeps, ModuleId, ModuleIdError, ModuleKind, ModuleOptions, ObjectName,
-    PublicExecute, RoutineArg, RoutineArgError, RoutineId,
+    PublicExecute, RebuildFacts, RoutineArg, RoutineArgError, RoutineId,
 };
 pub use name::{
     ColumnName, ColumnRef, NameError, ObjectLocalName, RoleName, TableName, check_segment,
