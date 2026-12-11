@@ -159,8 +159,9 @@ impl fmt::Display for Skipped {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Weave => {
-                "What depends on a dropped or rebuilt module is removed before it and put back \
-                 after; `pbps plan --db` lists it for the target, this preview cannot."
+                "What depends on a dropped or rebuilt module, or on one changed in place, is \
+                 removed before it and put back after; `pbps plan --db` lists it for the \
+                 target, this preview cannot."
             }
             Self::PolicyDependents => {
                 "A policy's table drop precedes changes to tables or columns it references; `pbps plan --db` \
@@ -601,6 +602,12 @@ fn scheduled<S: crate::order::RouteState<D>, D: Dialect + ?Sized>(
                 .settle(cs.clone())
                 .map_err(|why| Refusal(why.describe(&cs)))?
                 .changes;
+        } else if !dropped_modules(&cs).is_empty() {
+            // Offline, the holders of a module this plan drops or changes in
+            // place are unread, and a connected plan may take some off and
+            // put them back: say so, as the rebuild branch does (#3410
+            // review). Unread is not "none".
+            skipped.push(Skipped::Weave);
         }
     }
     // The differ sorted the role drops before it could know who holds whom;

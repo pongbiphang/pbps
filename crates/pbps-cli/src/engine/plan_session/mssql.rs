@@ -865,7 +865,7 @@ mod module_edit_tests {
     /// The whole refusal the scheduler returns names the engine that refused
     /// it: a SQL Server plan is not labelled PostgreSQL (#3410 ready review).
     #[test]
-    fn the_schedulers_refusal_names_sql_server() {
+    fn the_scheduler_names_sql_server_and_what_it_could_not_read() {
         use pbps_diff::order::catalog::{Dependent, Holds, Part};
         use pbps_diff::order::deployment::{Sources, schedule};
         use pbps_model::{Change, ChangeSet, IdsFile, Module, ModuleChange, ModuleId, Schema};
@@ -923,5 +923,34 @@ mod module_edit_tests {
             "{refused}"
         );
         assert!(!refused.contains("PostgreSQL"), "{refused}");
+        // Offline the holders are unread, and the preview says so instead of
+        // showing a plan the connected one may grow (#3410 ready review 8).
+        let offline = |changes: Vec<pbps_model::PlannedChange>| {
+            schedule::schedule_semantic(
+                pbps_diff::order::propose(ChangeSet { changes }),
+                &declarations,
+                &schedule::Facts::default(),
+                &mssql,
+            )
+            .expect("an offline plan is scheduled")
+            .skipped
+        };
+        let edit = pbps_model::PlannedChange::new(Change::Module(ModuleChange::AlterModule {
+            id: "app.f".parse().unwrap(),
+            module: Box::new(Module {
+                kind: ModuleKind::Function,
+                definition: "(@x int) RETURNS int AS BEGIN RETURN @x + 2 END".into(),
+                description: None,
+                options: Default::default(),
+            }),
+        }));
+        let skipped = offline(vec![edit]);
+        assert_eq!(
+            skipped.iter().map(|s| s.id()).collect::<Vec<_>>(),
+            ["plan.module-dependents-unread"]
+        );
+        assert!(skipped[0].to_string().contains("changed in place"));
+        // Negative: a plan that changes no module has nothing unread.
+        assert!(offline(Vec::new()).is_empty());
     }
 }
