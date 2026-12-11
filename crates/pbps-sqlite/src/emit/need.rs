@@ -1,0 +1,142 @@
+//! Which changes need the table rebuilt (item 8 of #2950, DEC-2950.29).
+//!
+//! One question, asked in one place: a change SQLite has no statement for. The
+//! emitter, the drop-blocker check and the differ's fold pass all ask it here,
+//! so that a form the engine gains or a refusal it makes is decided once. What
+//! a rebuild may *perform* is another question, answered by
+//! [`super::table_rebuild`]; every change named here is in that set (a test
+//! pins it), and the set is larger (a nullability change is in it and has an
+//! in-place form).
+//!
+//! Each form below was measured on the library the project bundles (the
+//! 2026-12-03 experiments E4, E6, E7, E13, E15, E17 and the probes of #2950
+//! item 8's third pull request); the facts sit beside the arm.
+
+use pbps_model::{
+    Change, Column, ColumnChange, ColumnName, ConstraintChange, TableName, ValueSource,
+};
+
+use super::{closed, is_rowid_name};
+use crate::{names, validate};
+
+/// Why the change needs a rebuild, in the words of the refusal that says so;
+/// `None` when SQLite has a statement for it, or when no rebuild would do it
+/// either (the emitter refuses those on their own terms).
+///
+/// An `AddForeignKey` on a table the same plan creates is written inside that
+/// `CREATE TABLE` and needs nothing: only a caller that sees the whole plan
+/// knows, so the fold pass leaves such a key out.
+pub(crate) fn reason(change: &Change) -> Option<String> {
+    match change {
+        Change::Column(change) => column(change),
+        Change::Constraint(change) => constraint(change),
+        Change::Table(_)
+        | Change::TableProperty(_)
+        | Change::Partition(_)
+        | Change::Index(_)
+        | Change::Policy(_)
+        | Change::Row(_)
+        | Change::Module(_)
+        | Change::Permission(_)
+        | Change::TypeValue(_)
+        | Change::Role(_)
+        | Change::Type(_)
+        | Change::Extension(_)
+        | Change::Search(_) => None,
+    }
+}
+
+pub(super) fn column(change: &ColumnChange) -> Option<String> {
+    match change {
+        // No `ALTER COLUMN ... TYPE` or `SET/DROP DEFAULT`: a syntax error (P1, P2).
+        ColumnChange::AlterColumnType { .. } => Some("changing a column's type".into()),
+        ColumnChange::AlterColumnDefault { .. } => Some("changing a column's default".into()),
+        ColumnChange::AddColumn {
+            table,
+            name,
+            column,
+            ..
+        } => add_column(table, name, column),
+        // In place: `RENAME COLUMN` (a name to or from a rowid name is refused by
+        // the engine and by no rebuild either, so it is the rename's refusal);
+        // `DROP COLUMN` (a key, unique or foreign-key column comes with the
+        // change that releases it); nullability goes by `NOT NULL` text only
+        // inside a rebuild, and stays the rebuild's part, not its reason.
+        ColumnChange::RenameColumn { .. }
+        | ColumnChange::DropColumn { .. }
+        | ColumnChange::AlterColumnNullability { .. }
+        | ColumnChange::SetColumnDeprecated { .. }
+        // Not a rebuild's to write, on any engine form SQLite has.
+        | ColumnChange::AlterColumnExpression { .. }
+        | ColumnChange::AddComputedColumn { .. }
+        | ColumnChange::DropComputedColumn { .. }
+        | ColumnChange::AlterColumnNumbering { .. } => None,
+    }
+}
+
+/// `ADD COLUMN` is taken only when SQLite does not look at the rows: measured,
+/// it refuses the names `rowid`, `_rowid_` and `oid` (P6g), a default that is
+/// `CURRENT_TIMESTAMP` or any expression (P6b, P6c), and a `NOT NULL` column with
+/// no non-NULL default, which it takes only on an empty table (P6d, P6e) and a
+/// plan cannot know (the maintainer's answer M5: plan the rebuild, and its copy
+/// refuses a table that has rows).
+fn add_column(table: &TableName, name: &ColumnName, column: &Column) -> Option<String> {
+    let shown = format!("{}.{}", table.shown(), name.shown());
+    if is_rowid_name(name.raw()) {
+        return Some(format!(
+            "adding the column `{shown}`: SQLite refuses to add a column named rowid, _rowid_ or oid"
+        ));
+    }
+    // A source the engine has no form of is the emitter's own refusal.
+    let default = match &column.value_source {
+        ValueSource::None => None,
+        ValueSource::Default(text) => Some(closed(text)),
+        ValueSource::Identity(_) | ValueSource::Sequence(_) | ValueSource::Generated(_) => {
+            return None;
+        }
+    };
+    let constant = default.as_deref().map(validate::default_constant);
+    if let (Some(text), Some(None)) = (&default, &constant) {
+        return Some(format!(
+            "adding the column `{shown}` with the default `{text}`: ADD COLUMN refuses CURRENT_TIME, CURRENT_DATE, CURRENT_TIMESTAMP and every expression as a default"
+        ));
+    }
+    let valued = constant
+        .as_ref()
+        .and_then(Option::as_ref)
+        .is_some_and(|text| !text.eq_ignore_ascii_case("null"));
+    (!column.nullable && !valued).then(|| {
+        format!(
+            "adding the NOT NULL column `{shown}` without a default: SQLite refuses it unless the table is empty, which a plan cannot know. Give the column a default, or wait for the table rebuild (item 8 of #2950)"
+        )
+    })
+}
+
+pub(super) fn constraint(change: &ConstraintChange) -> Option<String> {
+    match change {
+        // `ADD CONSTRAINT` takes only a check (P4a-P4d); `DROP CONSTRAINT` of a
+        // key or a unique says `constraint may not be dropped` (P5c, P5d).
+        ConstraintChange::SetPrimaryKey { .. } => Some("changing a table's primary key".into()),
+        ConstraintChange::AddUnique { .. } | ConstraintChange::DropUnique { .. } => {
+            Some("adding or dropping a unique constraint".into())
+        }
+        ConstraintChange::AddForeignKey { .. } => Some("adding a foreign key".into()),
+        // A name this tool made for an unnamed constraint is not one SQLite
+        // knows: `DROP CONSTRAINT` finds nothing (P5e). A named one drops in
+        // place (P5a, P5b).
+        ConstraintChange::DropCheck { name, .. }
+        | ConstraintChange::DropForeignKey { name, .. }
+            if names::is_synthetic(name.raw()) =>
+        {
+            Some(format!(
+                "dropping the constraint `{}`, which the file leaves unnamed and this tool named; \
+                 SQLite can drop a constraint only by a name it holds",
+                name.shown()
+            ))
+        }
+        ConstraintChange::DropCheck { .. }
+        | ConstraintChange::DropForeignKey { .. }
+        | ConstraintChange::AddCheck { .. }
+        | ConstraintChange::SetExclusion { .. } => None,
+    }
+}

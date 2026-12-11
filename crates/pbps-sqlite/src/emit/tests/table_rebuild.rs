@@ -7,7 +7,7 @@ use pbps_model::{
     ChangeSet, CheckConstraint, ColumnChange, ColumnName, ConstraintChange, DropGuard,
     DropRequirement, ForeignKey, IdsFile, Index, IndexChange, IndexColumn, IndexKey,
     ObjectLocalName, PlanBaseline, PlanMode, PlanOrigin, PrimaryKey, ReferentialAction, SavedPlan,
-    StoredKey, StoredLayout, Strategy, TableChange, Tombstone, UniqueConstraint,
+    StoredKey, StoredLayout, Strategy, TableChange, Tombstone, UniqueConstraint, ValueSource,
 };
 
 use super::golden::uid;
@@ -1202,4 +1202,242 @@ fn the_sequence_names_the_triggers_a_plan_drops_and_the_tables_of_those_it_makes
     assert_eq!(sequence.trigger_tables, [tn("made"), tn("altered")]);
     // `taken` names the renamed table when the first rebuild runs.
     assert_eq!(sequence.drops, [tn("d")]);
+}
+
+/// What a retype on SQLite is told it costs. The class comes from the shared
+/// `change_risks`, so this pins that SQLite's own `type_change_risk` reaches
+/// it, and that the rebuild head carries the rewrite risk the retype does
+/// not (the retype is a part, which writes nothing of its own).
+#[test]
+fn a_retype_is_classed_by_what_the_affinity_does_to_stored_values() {
+    use pbps_model::RiskClass;
+    let d = Sqlite::default();
+    let risks = |from: &str, to: &str| d.change_risks(&retype("c", from, to).change);
+    // A number becomes text, `'007'` becomes 7: values change in silence.
+    assert!(risks("text", "integer").contains(&RiskClass::Narrowing));
+    assert!(risks("integer", "text").contains(&RiskClass::Narrowing));
+    // Where the affinity stores alike nothing is converted, and the length is
+    // not enforced: the retype is a rebuild and no narrowing.
+    for (from, to) in [
+        ("varchar(10)", "varchar(20)"),
+        ("varchar(20)", "varchar(10)"),
+        ("int", "bigint"),
+        ("varchar(10)", "text"),
+    ] {
+        assert!(
+            !risks(from, to).contains(&RiskClass::Narrowing),
+            "{from} to {to}"
+        );
+    }
+    let table = table(&[("c", col("text"))]);
+    let head = rebuild(&table, &table);
+    assert_eq!(
+        d.change_risks(&head.change),
+        [RiskClass::TableRebuild].into()
+    );
+}
+
+/// The differ compares types after the dialect's normal form, so a retype
+/// between two spellings of one type is no difference and no rebuild, and a
+/// retype between two lengths of one affinity is a difference (no in-place
+/// form) that costs no narrowing.
+#[test]
+fn spellings_of_one_type_are_no_retype_and_lengths_are_one() {
+    let d = Sqlite::default();
+    let n = |text: &str| d.normalize_type(&ty(text)).expect("normalizes");
+    assert_eq!(n("character varying(10)"), n("varchar(10)"));
+    assert_eq!(n("double precision"), n("double"));
+    assert_eq!(n("INT"), n("int"));
+    assert_ne!(n("int"), n("integer"), "two names, one affinity");
+    assert_ne!(n("varchar(10)"), n("varchar(20)"));
+    assert!(d.normalize_type(&ty("serial")).is_err());
+}
+
+fn named(change: Change) -> PlannedChange {
+    PlannedChange::new(change)
+}
+
+fn constraint_change(change: ConstraintChange) -> PlannedChange {
+    named(Change::Constraint(change))
+}
+
+fn default_of(text: &str) -> Column {
+    let mut column = col("integer");
+    column.value_source = ValueSource::Default(text.into());
+    column
+}
+
+/// The changes SQLite has no statement for, each with the fact that makes it
+/// so (the probes of the third rebuild pull request).
+fn needing() -> Vec<(&'static str, PlannedChange)> {
+    let synthetic: ObjectLocalName = "__pbps_unnamed_check_0123456789abcdef".into();
+    vec![
+        ("a retype", retype("a", "integer", "text")),
+        (
+            "a default set",
+            named(Change::Column(ColumnChange::AlterColumnDefault {
+                uid: uid(UidKind::Column, "a"),
+                column: tn("t").column("a"),
+                from: None,
+                to: Some("1".into()),
+            })),
+        ),
+        ("a column named rowid", add_column("rowid", col("text"))),
+        ("a column named OID", add_column("OID", col("text"))),
+        (
+            "a default that is an expression",
+            add_column("n", default_of("(1 + 1)")),
+        ),
+        (
+            "CURRENT_TIMESTAMP as the default",
+            add_column("n", default_of("CURRENT_TIMESTAMP")),
+        ),
+        (
+            "a NOT NULL column with no default",
+            add_column("n", required("integer")),
+        ),
+        (
+            "a NOT NULL column whose default is NULL",
+            add_column("n", {
+                let mut column = required("integer");
+                column.value_source = ValueSource::Default("NULL".into());
+                column
+            }),
+        ),
+        ("a key set", set_key(None, Some(key("a")))),
+        ("a key dropped", set_key(Some(key("a")), None)),
+        (
+            "a unique added",
+            constraint_change(ConstraintChange::AddUnique {
+                table: tn("t"),
+                name: "u".into(),
+                constraint: unique("a"),
+                clustered: false,
+            }),
+        ),
+        (
+            "a unique dropped",
+            constraint_change(ConstraintChange::DropUnique {
+                table: tn("t"),
+                name: "u".into(),
+            }),
+        ),
+        (
+            "a foreign key added",
+            constraint_change(ConstraintChange::AddForeignKey {
+                table: tn("t"),
+                name: "f".into(),
+                constraint: Box::new(reference("a")),
+            }),
+        ),
+        (
+            "a check the reader named",
+            constraint_change(ConstraintChange::DropCheck {
+                table: tn("t"),
+                name: synthetic.clone(),
+            }),
+        ),
+        (
+            "a foreign key the reader named",
+            constraint_change(ConstraintChange::DropForeignKey {
+                table: tn("t"),
+                name: synthetic,
+            }),
+        ),
+    ]
+}
+
+/// What SQLite does in place: no rebuild is asked for any of it, and each
+/// is written as the statement it has.
+fn in_place() -> Vec<(&'static str, PlannedChange)> {
+    vec![
+        ("a column added", add_column("n", col("integer"))),
+        (
+            "a NOT NULL column with a constant default",
+            add_column("n", {
+                let mut column = required("integer");
+                column.value_source = ValueSource::Default("5".into());
+                column
+            }),
+        ),
+        (
+            "a column added with a text default",
+            add_column("n", default_of("'x'")),
+        ),
+        ("a column dropped", drop_column("a")),
+        (
+            "a nullability change",
+            named(super::constraints::nullability(false)),
+        ),
+        ("a check added", add_check("t", "k", "a > 0")),
+        (
+            "a named check dropped",
+            named(super::constraints::drop_check("t", "k")),
+        ),
+        (
+            "a named foreign key dropped",
+            named(super::constraints::drop_fk("t", "f")),
+        ),
+        (
+            "a name that only looks like the reader's",
+            named(super::constraints::drop_check("t", "_pbps_unnamed_x")),
+        ),
+        (
+            "an index added",
+            named(Change::Index(IndexChange::AddIndex {
+                table: tn("t"),
+                name: "i".into(),
+                index: Box::new(index("a")),
+                clustered: false,
+                rehearsal: None,
+            })),
+        ),
+        (
+            "an index dropped",
+            named(Change::Index(IndexChange::DropIndex {
+                table: tn("t"),
+                name: "i".into(),
+            })),
+        ),
+    ]
+}
+
+/// One predicate: the dialect's answer, the emitter's refusal and the part of
+/// a rebuild agree on every change, so that a change the differ would fold
+/// into a rebuild is exactly one the emitter refuses to write alone.
+#[test]
+fn a_change_needs_a_rebuild_when_no_statement_does_it_and_a_rebuild_performs_it() {
+    let d = Sqlite::default();
+    let before = table(&[("a", col("integer"))]);
+    for (what, change) in needing() {
+        assert!(d.needs_table_rebuild(&change.change), "{what}");
+        // A rebuild performs it: it is a part of the rebuild before it.
+        let plan = [rebuild(&before, &before), change.clone()];
+        assert_eq!(
+            table_rebuild::head_of(&plan, 1),
+            Some(0),
+            "{what} is not one a rebuild performs"
+        );
+        // Alone, the emitter refuses it by name, and says what it asks of the rebuild.
+        let said = refused(&[change]);
+        assert!(said.contains("the table rebuild"), "{what}: {said}");
+    }
+}
+
+#[test]
+fn a_change_with_a_statement_of_its_own_needs_no_rebuild() {
+    let d = Sqlite::default();
+    for (what, change) in in_place() {
+        assert!(!d.needs_table_rebuild(&change.change), "{what}");
+        // Written as its own statement, not refused for a rebuild.
+        if let Err(error) = emitted(&[change]) {
+            assert!(
+                !error.to_string().contains("the table rebuild"),
+                "{what}: {error}"
+            );
+        }
+    }
+    // Nor does a change of any other family, or the rebuild itself.
+    let before = table(&[("a", col("integer"))]);
+    assert!(!d.needs_table_rebuild(&rebuild(&before, &before).change));
 }

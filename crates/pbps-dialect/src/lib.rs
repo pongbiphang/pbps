@@ -3748,6 +3748,19 @@ pub trait Dialect {
         false
     }
 
+    /// Whether the engine has no statement for `change`, so that the table it
+    /// changes has to be written again: built beside the old one, filled, and
+    /// put in its place (SQLite, DEC-2950.29). The differ plans such a table as
+    /// one rebuild and folds the change into it.
+    ///
+    /// The default answers `false`: every other engine changes a column's type,
+    /// a key or a default in place. The question is about the change alone. A
+    /// caller that sees the whole plan decides what the plan adds to it, as a
+    /// foreign key on a table the same plan creates, which needs no rebuild.
+    fn needs_table_rebuild(&self, _change: &Change) -> bool {
+        false
+    }
+
     /// Whether this engine has installable extension packages that a
     /// declaration can name (`extensions:` in the files).
     ///

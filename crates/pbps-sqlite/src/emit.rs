@@ -45,6 +45,7 @@ mod column;
 mod constraint;
 mod index;
 pub(crate) mod module;
+pub(crate) mod need;
 mod refused;
 pub(crate) mod table;
 pub(crate) mod table_rebuild;

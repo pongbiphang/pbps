@@ -1988,7 +1988,9 @@ fn drop_blockers_refuses_rebuild_changes_absent_targets_and_unreadable_or_missin
             pbps_model::physical_sources::PhysicalSources::of(names, &stored, &stored_ids)
                 .expect("sources");
         let err = drop_blockers(&Inventory::default(), &sources, &stored).unwrap_err();
-        assert!(err.to_string().contains("SQLite"), "{err}");
+        // The rebuild's refusal is the emitter's text, which names the engine in
+        // lower case; the others are this module's own.
+        assert!(err.to_string().to_lowercase().contains("sqlite"), "{err}");
     }
 
     // 2. Absent table, column or index refuses (never "no blockers").

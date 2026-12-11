@@ -186,6 +186,10 @@ impl Dialect for Sqlite {
         types::change_risk(from, to)
     }
 
+    fn needs_table_rebuild(&self, change: &pbps_model::Change) -> bool {
+        crate::emit::need::reason(change).is_some()
+    }
+
     fn validate_table(&self, name: &TableName, table: &Table) -> Vec<DialectError> {
         validate::table(name, table)
     }

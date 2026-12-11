@@ -17,12 +17,15 @@
 
 use pbps_model::{CheckConstraint, ConstraintChange, ObjectLocalName, TableName};
 
-use super::{Form, Gate, Sql, allowed, closed, local, qualified, rebuild, statement};
+use super::{Form, Gate, Sql, allowed, closed, local, need, qualified, rebuild, statement};
 use crate::dialect::Sqlite;
-use crate::names;
-use crate::validate::{self, unsupported};
+use crate::validate::{self, not_built, unsupported};
 
 pub(super) fn emit(dialect: &Sqlite, gate: Gate, change: &ConstraintChange) -> Sql {
+    // What no statement does is the rebuild's, and one function says which.
+    if let Some(why) = need::constraint(change) {
+        return Err(rebuild(&why));
+    }
     match change {
         ConstraintChange::AddCheck {
             table,
@@ -35,11 +38,13 @@ pub(super) fn emit(dialect: &Sqlite, gate: Gate, change: &ConstraintChange) -> S
         ConstraintChange::DropForeignKey { table, name } => {
             drop_constraint(dialect, gate, Form::DropForeignKey, table, name)
         }
-        ConstraintChange::SetPrimaryKey { .. } => Err(rebuild("changing a table's primary key")),
-        ConstraintChange::AddUnique { .. } | ConstraintChange::DropUnique { .. } => {
-            Err(rebuild("adding or dropping a unique constraint"))
+        // Named by the predicate above, which has already answered.
+        ConstraintChange::SetPrimaryKey { .. }
+        | ConstraintChange::AddUnique { .. }
+        | ConstraintChange::DropUnique { .. }
+        | ConstraintChange::AddForeignKey { .. } => {
+            Err(not_built("a constraint change the table rebuild makes"))
         }
-        ConstraintChange::AddForeignKey { .. } => Err(rebuild("adding a foreign key")),
         ConstraintChange::SetExclusion { .. } => Err(unsupported("exclusion constraints")),
     }
 }
@@ -82,15 +87,6 @@ fn drop_constraint(
     name: &ObjectLocalName,
 ) -> Sql {
     allowed(dialect, gate, form, "dropping a constraint")?;
-    // A name this tool made for an unnamed constraint is not one SQLite knows:
-    // `DROP CONSTRAINT` would find nothing. Only the rebuild can change it.
-    if names::is_synthetic(name.raw()) {
-        return Err(rebuild(&format!(
-            "dropping the constraint `{}`, which the file leaves unnamed and this tool named; \
-             SQLite can drop a constraint only by a name it holds",
-            name.shown()
-        )));
-    }
     let sql = [
         "ALTER TABLE ",
         &qualified(table)?,

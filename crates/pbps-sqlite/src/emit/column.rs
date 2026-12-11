@@ -3,6 +3,7 @@
 use pbps_dialect::Created;
 use pbps_model::{Column, ColumnChange, ColumnName, TableName, ValueSource};
 
+use super::need;
 use super::{
     Form, Gate, Sql, allowed, closed, is_rowid_name, local, qualified, rebuild, statement,
 };
@@ -11,6 +12,10 @@ use crate::types;
 use crate::validate::{self, not_built, unsupported};
 
 pub(super) fn emit(dialect: &Sqlite, gate: Gate, change: &ColumnChange) -> Sql {
+    // What no statement does is the rebuild's, and one function says which.
+    if let Some(why) = need::column(change) {
+        return Err(rebuild(&why));
+    }
     match change {
         ColumnChange::AddColumn {
             table,
@@ -34,8 +39,10 @@ pub(super) fn emit(dialect: &Sqlite, gate: Gate, change: &ColumnChange) -> Sql {
             *to_nullable,
             *through_external_partitions,
         ),
-        ColumnChange::AlterColumnType { .. } => Err(rebuild("changing a column's type")),
-        ColumnChange::AlterColumnDefault { .. } => Err(rebuild("changing a column's default")),
+        // Named by the predicate above, which has already answered.
+        ColumnChange::AlterColumnType { .. } | ColumnChange::AlterColumnDefault { .. } => {
+            Err(not_built("a column change the table rebuild makes"))
+        }
         ColumnChange::AlterColumnExpression { .. }
         | ColumnChange::AddComputedColumn { .. }
         | ColumnChange::DropComputedColumn { .. } => {
@@ -97,39 +104,14 @@ fn declared_default(column: &Column) -> Result<Option<String>, pbps_dialect::Dia
     }
 }
 
-/// `ADD COLUMN`, written only when SQLite takes it without looking at the rows:
-/// measured, it refuses a `NOT NULL` column without a non-NULL default (and takes
-/// one only on an empty table, which a plan cannot know), a default that is
-/// `CURRENT_TIMESTAMP` or any expression, and the names `rowid` and `oid`. Those
-/// are the rebuild's, so no statement reaches apply to be refused there.
+/// `ADD COLUMN`, written only when SQLite takes it without looking at the rows;
+/// [`need::column`] has already refused what it does not take.
 fn add(table: &TableName, name: &ColumnName, column: &Column) -> Sql {
     let at = qualified(table)?;
     let mut found = Vec::new();
     validate::column_errors(&table.shown().to_string(), name, column, &mut found);
     if let Some(error) = found.into_iter().next() {
         return Err(error);
-    }
-    let shown = format!("{}.{}", table.shown(), name.shown());
-    if is_rowid_name(name.raw()) {
-        return Err(rebuild(&format!(
-            "adding the column `{shown}`: SQLite refuses to add a column named rowid, _rowid_ or oid"
-        )));
-    }
-    let default = declared_default(column)?;
-    let constant = default.as_deref().map(validate::default_constant);
-    if let (Some(text), Some(None)) = (&default, &constant) {
-        return Err(rebuild(&format!(
-            "adding the column `{shown}` with the default `{text}`: ADD COLUMN refuses CURRENT_TIME, CURRENT_DATE, CURRENT_TIMESTAMP and every expression as a default"
-        )));
-    }
-    let valued = constant
-        .as_ref()
-        .and_then(Option::as_ref)
-        .is_some_and(|text| !text.eq_ignore_ascii_case("null"));
-    if !column.nullable && !valued {
-        return Err(not_built(format!(
-            "adding the NOT NULL column `{shown}` without a default: SQLite refuses it unless the table is empty, which a plan cannot know. Give the column a default, or wait for the table rebuild (item 8 of #2950)"
-        )));
     }
     let sql = [
         "ALTER TABLE ",

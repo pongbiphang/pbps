@@ -21,7 +21,7 @@ use super::{
     require_stored_sql, sql_may_read,
 };
 use crate::catalog::text;
-use crate::emit::table_rebuild;
+use crate::emit::{need, rebuild, table_rebuild};
 use crate::{ident, lexis};
 
 enum DropOp<'a> {
@@ -31,12 +31,6 @@ enum DropOp<'a> {
     /// No statement does it in place; a table rebuild writes it.
     NeedsRebuild(String),
     Refuse(String),
-}
-
-fn no_rebuild(what: impl Display) -> DropOp<'static> {
-    DropOp::NeedsRebuild(format!(
-        "SQLite does not support {what} yet (needs table rebuild)"
-    ))
 }
 
 fn drop_op(change: &Change) -> Option<DropOp<'_>> {
@@ -53,34 +47,15 @@ fn drop_op(change: &Change) -> Option<DropOp<'_>> {
     if let Change::Column(CC::DropColumn { column, .. }) = change {
         return Some(DropOp::Column(column));
     }
-    if let Change::Column(CC::AlterColumnType { column, .. }) = change {
-        return Some(no_rebuild(format!(
-            "changing the type of `{}`",
-            column.shown()
-        )));
+    // What no statement does is the rebuild's, and one function says which; the
+    // refusal is the emitter's own, so a plan reads the same from either.
+    if let Some(why) = need::reason(change) {
+        return Some(DropOp::NeedsRebuild(rebuild(&why).to_string()));
     }
     if let Change::Column(CC::AlterColumnNumbering { column, .. }) = change {
         return Some(DropOp::Refuse(format!(
             "SQLite does not support identity or sequence numbering on `{}`",
             column.shown()
-        )));
-    }
-    if let Change::Constraint(KC::SetPrimaryKey {
-        table,
-        from: Some(_),
-        ..
-    }) = change
-    {
-        return Some(no_rebuild(format!(
-            "dropping or replacing the primary key on `{}`",
-            table.shown()
-        )));
-    }
-    if let Change::Constraint(KC::DropUnique { table, name }) = change {
-        return Some(no_rebuild(format!(
-            "dropping unique constraint `{}` on `{}`",
-            name.shown(),
-            table.shown()
         )));
     }
     if let Change::Index(IndexChange::DropIndex { table, name }) = change {
