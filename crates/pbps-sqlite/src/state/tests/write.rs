@@ -124,6 +124,16 @@ fn a_snapshot_that_cannot_be_read_back_is_refused_before_anything_is_written() {
             "{message}"
         );
     }
+    // A row at this number that holds another build's fingerprint, or none.
+    for fingerprint in [None, Some("ab".repeat(32))] {
+        let mut foreign = snapshot(StateKind::Apply, "op");
+        foreign.format_fingerprint = fingerprint;
+        let refused = record(c, &foreign).expect_err("refused");
+        let LedgerError::BadEntry { id: 0, message } = &refused else {
+            panic!("{refused:?}")
+        };
+        assert!(message.contains("different development build"), "{message}");
+    }
     assert_eq!(
         number(c, "SELECT count(*) FROM sqlite_schema"),
         0,

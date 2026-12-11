@@ -2848,7 +2848,11 @@ This entry records that rule and its first part, the state reader. The other par
   data-work entry; without a check a snapshot held at another number would be
   recorded and then refused by every reader. No command builds such a snapshot:
   `stamp` writes the number and a read admits only it. The check makes the row
-  unwritable instead of relying on that.
+  unwritable instead of relying on that. It asks the fingerprint as well: at this
+  number a reader refuses a row that holds another build's, or none, so a recorder
+  that wrote one would leave the same unread newest entry. `stamp` writes the
+  fingerprint with the number, and the refusal names no reader's remedy, since
+  nothing was recorded.
 - **The build check.** `Format::check` still answers only at the current number and
   passes any other. That branch stays correct: the number check now refuses every
   other number first, so for the state the branch is never what decides, and for the
