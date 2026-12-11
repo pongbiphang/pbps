@@ -108,7 +108,7 @@ pub fn probes(plan_names: &PlanNames<'_>) -> Preflight {
         // counted with the old function still installed, which is not the one
         // the `ADD` judges its rows by; the transactional `ADD` validates with
         // the new one (DEC-2563.14, as on PostgreSQL).
-        if p.strategy.revalidate == pbps_model::Revalidate::Rebuilt {
+        if p.judged_by_rebuilt_routines() {
             report.unchecked.push(Unchecked::for_change(
                 &p.change,
                 "a function this check calls is changed earlier in this plan, so its rows are \
@@ -2689,6 +2689,25 @@ mod tests {
         );
         // Negative: the same check, not sealed, is counted as before.
         assert_eq!(sql_of(&check).len(), 1);
+        // Negative: the seal on a step that adds no check excuses nothing,
+        // as a hand-edited saved plan could carry it (#3410 review).
+        let unique = Change::Constraint(ConstraintChange::AddUnique {
+            table: tname("dbo.customer"),
+            name: "uq_customer_email".into(),
+            constraint: UniqueConstraint {
+                columns: vec!["email".into()],
+                storage_parameters: Default::default(),
+                filegroup: None,
+            },
+            clustered: false,
+        });
+        let mut misplaced = PlannedChange::new(unique.clone());
+        misplaced.strategy.revalidate = pbps_model::Revalidate::Rebuilt;
+        let report = crate::Mssql.fixture_preflight(&ChangeSet {
+            changes: vec![misplaced],
+        });
+        assert_eq!(report.probes.len(), sql_of(&unique).len(), "{report:?}");
+        assert!(!report.probes.is_empty());
     }
 
     #[test]

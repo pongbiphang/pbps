@@ -3880,6 +3880,18 @@ pub struct Provenance {
 }
 
 impl PlannedChange {
+    /// Whether this step adds a check whose rows the routines an earlier step
+    /// rebuilds or changes will judge, as the planner sealed it
+    /// ([`crate::Revalidate::Rebuilt`]). Only an added check is: a saved plan
+    /// is bytes a person can edit, and a seal on any other step must not
+    /// excuse that step from its preflight probes (#3410 review).
+    pub fn judged_by_rebuilt_routines(&self) -> bool {
+        matches!(
+            self.change,
+            Change::Constraint(ConstraintChange::AddCheck { .. })
+        ) && self.strategy.revalidate == crate::Revalidate::Rebuilt
+    }
+
     /// Builds with the SQL Server-compatible intrinsic risk default.
     /// The differ replaces this set with the selected dialect's complete risks.
     pub fn new(change: Change) -> Self {

@@ -15301,7 +15301,7 @@ fn a_connected_sql_server_plan_names_inapplicable_postgres_checks_in_json() {
         cost["reason"]
             .as_str()
             .unwrap()
-            .contains("column type and nullability changes")
+            .contains("a SQL Server measurement for none of this plan's changes")
     );
     envelope_matches_schema(
         &jsonschema::validator_for(&envelope_schema()).unwrap(),
@@ -15309,7 +15309,7 @@ fn a_connected_sql_server_plan_names_inapplicable_postgres_checks_in_json() {
         &o,
     );
     let human = stdout(&assert_ok(d.run(&["plan", "--db", own.connection()])));
-    assert!(human.contains("this plan contains none"));
+    assert!(human.contains("a SQL Server measurement for none of this plan's changes"));
     let saved: pbps_model::SavedPlan =
         serde_json::from_str(&std::fs::read_to_string(&artifact).unwrap()).unwrap();
     assert_eq!(saved.changes.changes.len(), 1);

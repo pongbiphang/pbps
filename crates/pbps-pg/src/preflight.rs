@@ -3580,14 +3580,12 @@ pub(crate) fn probes(
             // transactional `ADD` validates with the new one. The planner
             // seals which checks those are, from the dependency evidence it
             // has and apply does not.
-            _ if p.strategy.revalidate == pbps_model::Revalidate::Rebuilt => {
-                Err(DialectError::Invalid {
-                    dialect: "postgres",
-                    message: "a routine this check calls is rebuilt earlier in this plan, so \
+            _ if p.judged_by_rebuilt_routines() => Err(DialectError::Invalid {
+                dialect: "postgres",
+                message: "a routine this check calls is rebuilt earlier in this plan, so \
                               its rows are judged when the check is added, by the new routine"
-                        .to_owned(),
-                })
-            }
+                    .to_owned(),
+            }),
             Some(Err(error)) => Err(DialectError::Invalid {
                 dialect: "postgres",
                 message: error.to_string(),
@@ -5820,6 +5818,26 @@ mod tests {
         // Negative: the same check, not sealed so, is counted as ever.
         let report = preflight(&set(vec![check]));
         assert_eq!(report.probes.len(), 1, "{report:#?}");
+        // Negative: the seal on a step that adds no check excuses nothing,
+        // as a hand-edited saved plan could carry it (#3410 review).
+        let unique = Change::Constraint(ConstraintChange::AddUnique {
+            table: "app.t".parse().unwrap(),
+            name: "uq".into(),
+            constraint: pbps_model::UniqueConstraint {
+                columns: vec!["v".into()],
+                storage_parameters: Default::default(),
+                filegroup: None,
+            },
+            clustered: false,
+        });
+        let plain = preflight(&set(vec![unique.clone()])).probes.len();
+        let mut misplaced = planned(unique);
+        misplaced.strategy.revalidate = pbps_model::Revalidate::Rebuilt;
+        let report = preflight(&ChangeSet {
+            changes: vec![misplaced],
+        });
+        assert!(plain > 0);
+        assert_eq!(report.probes.len(), plain, "{report:#?}");
     }
 
     fn set(changes: Vec<Change>) -> ChangeSet {
