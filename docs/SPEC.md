@@ -5034,6 +5034,16 @@ warnings, leaves every source file unchanged, and returns `unanswerable`
 transaction: if a later write fails, the failure report names that file and
 retains notes for every completed rewrite and annotation removal.
 
+Each file is read again right before its own write, with the check `rename`
+uses, and a file that no longer holds what `fmt` read (saved by an editor or
+another command meanwhile) is **skipped and listed**, not overwritten: a
+`fmt.changed-after-read` error naming the file, with `pbps fmt` as its remedy
+(the named file's own `fmt <path>` when paths were given). The other files are
+written, and the run exits `2`, because a file is left that `fmt` was asked to
+format. A file `fmt` would not rewrite is not checked, and `fmt --check` reads
+nothing again. The check narrows the window to the write of one file and cannot
+close it (#3362, DEC-3362.1).
+
 `fmt <path>...` and `fmt --check <path>...` restrict what is written and what is
 judged, never what is read: every declaration and the identity files are loaded
 as without paths, because a file's canonical text can depend on them, so a

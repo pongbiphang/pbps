@@ -20,6 +20,7 @@ mod engine;
 mod explain;
 mod externals_draft;
 mod fmt_paths;
+mod fmt_write;
 mod hooks;
 mod ids_cmd;
 mod ids_store;
@@ -4760,21 +4761,9 @@ fn fmt_change_findings(
     let mut findings = Vec::new();
     for (path, _) in changed {
         findings.push(if check {
-            // A user who named files must not be told to rewrite the project.
-            // A path no shell can carry leaves a placeholder, which is refused
-            // if pasted, never the wider command.
-            let remedy = if named {
-                let arg = path.to_str().and_then(report::shell_arg);
-                format!(
-                    "pbps fmt {}",
-                    arg.unwrap_or_else(|| report::placeholder("file"))
-                )
-            } else {
-                "pbps fmt".to_owned()
-            };
             output::Finding::error("fmt.not-canonical", "not in canonical form")
                 .at(path, None)
-                .remedy(remedy)
+                .remedy(fmt_write::remedy(path, named))
         } else {
             output::Finding::note("fmt.rewritten", "rewritten in canonical form").at(path, None)
         });
@@ -4906,7 +4895,9 @@ fn cmd_fmt(
     // now holds, not the partitions it lacks (see `fmt_declared`).
     let registry = pbps_model::object_ref::Registry::new(&declared);
 
-    let mut changed: Vec<(PathBuf, Vec<Intent>)> = Vec::new();
+    // Rendered whole before the first write, so the writes are all that is left
+    // between a file's re-read and its replacement (#3362).
+    let mut rendered_files: Vec<fmt_write::Rewrite> = Vec::new();
     for FmtInput {
         path,
         original,
@@ -4923,25 +4914,43 @@ fn cmd_fmt(
         if rendered == original {
             continue;
         }
-        if !check && let Err(error) = write_declaration(&path, &rendered) {
-            findings.extend(fmt_change_findings(&changed, false, named));
-            if json {
-                findings.insert(
-                    0,
-                    output::Finding::error("load.io", format!("{error:#}")).at(&path, None),
-                );
-                output::unanswerable("fmt", findings);
-            } else {
-                eprint!("{}", output::human(&findings));
-                for (written, _) in &changed {
-                    println!("rewrote {}", written.display());
-                }
+        rendered_files.push(fmt_write::Rewrite {
+            path,
+            original,
+            text: rendered,
+            absorbed,
+        });
+    }
+    let fmt_write::Written {
+        changed,
+        skipped,
+        failed,
+    } = if check {
+        fmt_write::would_change(rendered_files)
+    } else {
+        fmt_write::write(rendered_files)
+    };
+    if let Some((path, error)) = failed {
+        findings.extend(fmt_change_findings(&changed, false, named));
+        findings.extend(fmt_write::skipped_findings(&skipped, named));
+        if json {
+            findings.insert(
+                0,
+                output::Finding::error("load.io", format!("{error:#}")).at(&path, None),
+            );
+            output::unanswerable("fmt", findings);
+        } else {
+            eprint!("{}", output::human(&findings));
+            for (written, _) in &changed {
+                println!("rewrote {}", written.display());
             }
-            return Err(error);
         }
-        changed.push((path, absorbed));
+        return Err(error);
     }
     findings.extend(fmt_change_findings(&changed, check, named));
+    // After the rewrites it sits beside, so a run that skipped a file ends on an
+    // error and the exit status is not success.
+    findings.extend(fmt_write::skipped_findings(&skipped, named));
 
     let report = output::Report::new(
         "fmt",
@@ -4957,7 +4966,7 @@ fn cmd_fmt(
     }
 
     eprint!("{}", output::human(&report.findings));
-    if changed.is_empty() {
+    if changed.is_empty() && skipped.is_empty() {
         println!("All {judged} file(s) are already in canonical form.");
         return report.outcome();
     }
