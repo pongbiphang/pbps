@@ -528,11 +528,25 @@ fn load_from_git(
 /// Only those make an empty mapping a loss: a revision of views and routines
 /// alone records no identity because it has none to record.
 fn declares_identities(schema: &Schema) -> bool {
-    !(schema.tables.is_empty()
-        && schema.roles.is_empty()
-        && schema.types.is_empty()
-        && schema.extensions.is_empty()
-        && schema.search.is_empty())
+    // No `..`: a new kind must say here whether it holds an identity (#2878).
+    let Schema {
+        tables,
+        roles,
+        types,
+        extensions,
+        search,
+        // Sequences take identities with the part that creates one (#2721).
+        sequences: _,
+        // Modules carry no identity (ADR-0009 §1).
+        modules: _,
+        // A type's comment is no object of its own.
+        type_descriptions: _,
+    } = schema;
+    !(tables.is_empty()
+        && roles.is_empty()
+        && types.is_empty()
+        && extensions.is_empty()
+        && search.is_empty())
 }
 
 /// The identities as they were at `rev`.
@@ -637,7 +651,21 @@ pub fn changed_subjects(
     // revision touched, and identity alone never saw it. Indexed once, not
     // scanned per table and role (#1870).
     let now_names = now.index();
-    for (name, table) in &now_schema.tables {
+    // No `..`: a new kind must say here whether a change to it is a subject (#2878).
+    let pbps_model::Schema {
+        tables,
+        types,
+        type_descriptions,
+        roles,
+        // Not asked here today.
+        extensions: _,
+        search: _,
+        // Sequences take identities with the part that creates one (#2721).
+        sequences: _,
+        // Modules carry no identity (ADR-0009 §1).
+        modules: _,
+    } = now_schema;
+    for (name, table) in tables {
         let was = now_names
             .table_uid(name)
             .and_then(|uid| before.tables.get(uid))
@@ -646,20 +674,20 @@ pub fn changed_subjects(
             out.insert(name.raw().to_string());
         }
     }
-    for (name, definition) in &now_schema.types {
+    for (name, definition) in types {
         let old_name = now_names
             .type_uid(name)
             .and_then(|uid| before.types.get(uid));
         let was = old_name.and_then(|old| before_schema.types.get(old));
         let described = old_name.and_then(|old| before_schema.type_descriptions.get(old));
-        if was != Some(definition) || described != now_schema.type_descriptions.get(name) {
+        if was != Some(definition) || described != type_descriptions.get(name) {
             // Raw grouping key, never diagnostic prose.
             let mut key = String::from("type ");
             key.push_str(&name.raw().to_string());
             out.insert(key);
         }
     }
-    for (name, role) in &now_schema.roles {
+    for (name, role) in roles {
         let was = now_names
             .role_uid(name)
             .and_then(|uid| before.roles.get(uid))

@@ -207,9 +207,24 @@ pub fn object(schema: &str, name: &str) -> ObjectIdentity {
 pub fn managed_scope(sides: &[&pbps_model::Schema]) -> CaptureScope {
     let mut retained = BTreeSet::new();
     for side in sides {
-        retained.extend(side.tables.keys().map(|t| object(&t.schema, &t.name)));
-        retained.extend(side.modules.keys().map(|id| object(id.schema(), id.name())));
-        retained.extend(side.types.keys().map(|t| ObjectIdentity {
+        // No `..`: a new kind must say here whether it is a capture root (#2878).
+        let pbps_model::Schema {
+            tables,
+            modules,
+            types,
+            // SQL Server refuses text search objects, sequences and packages at validate
+            // (#2728, #2721).
+            search: _,
+            sequences: _,
+            extensions: _,
+            // A role is not a root this capture reads.
+            roles: _,
+            // A type's comment is no object of its own.
+            type_descriptions: _,
+        } = side;
+        retained.extend(tables.keys().map(|t| object(&t.schema, &t.name)));
+        retained.extend(modules.keys().map(|id| object(id.schema(), id.name())));
+        retained.extend(types.keys().map(|t| ObjectIdentity {
             class: class::TYPE.into(),
             name: vec![t.schema().to_owned(), t.name().to_owned()],
             signature: Vec::new(),

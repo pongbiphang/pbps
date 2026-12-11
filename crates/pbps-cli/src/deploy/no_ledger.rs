@@ -144,6 +144,21 @@ fn unmapped_held(
     dialect: &dyn Dialect,
 ) -> Vec<String> {
     use pbps_db::catalog::LimitationTarget;
+    // No `..`: a new kind must say here whether it can be held unmapped (#2878). The kinds
+    // that can are read below, through `declared`.
+    let pbps_model::Schema {
+        tables: _,
+        types: _,
+        search: _,
+        roles: _,
+        // Not asked here today.
+        sequences: _,
+        extensions: _,
+        // Modules carry no identity (ADR-0009 §1).
+        modules: _,
+        // A type's comment is no object of its own.
+        type_descriptions: _,
+    } = declared;
     let scoped = &read.scoped;
     let omitted = || {
         read.omitted

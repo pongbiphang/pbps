@@ -393,23 +393,36 @@ fn without_the_omitted(
 ) -> Schema {
     use pbps_db::catalog::LimitationTarget;
     let mut declared = declared.clone();
-    declared.modules.retain(|id, _| {
+    // No `..`: a new kind must say here whether the read can omit it (#2878).
+    let Schema {
+        modules,
+        tables,
+        types,
+        search,
+        // The read omits no package, sequence or role: `LimitationTarget` has no variant for one.
+        extensions: _,
+        sequences: _,
+        roles: _,
+        // A type's comment is no object of its own.
+        type_descriptions: _,
+    } = &mut declared;
+    modules.retain(|id, _| {
         live.modules.contains_key(id) || !omitted.iter().any(|target| target.matches_module(id))
     });
-    declared.tables.retain(|name, _| {
+    tables.retain(|name, _| {
         live.tables.contains_key(name)
             || !omitted
                 .iter()
                 .any(|target| matches!(target, LimitationTarget::Relation(n) if n == name))
     });
-    declared.types.retain(|name, _| {
+    types.retain(|name, _| {
         live.types.contains_key(name)
             || !omitted.iter().any(|target| {
                 matches!(target, LimitationTarget::Type(n)
                     if n.schema == name.schema() && n.name == name.name())
             })
     });
-    declared.search.retain(|name, _| {
+    search.retain(|name, _| {
         live.search.contains_key(name)
             || !omitted
                 .iter()

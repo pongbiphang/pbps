@@ -482,6 +482,20 @@ pub(crate) fn unmanaged_objects(
     sequences: Option<&std::collections::BTreeSet<&pbps_model::ObjectName>>,
 ) -> Vec<String> {
     let managed_tables = ids.tables.values().collect();
+    // No `..`: a new kind must say here whether it can be unmanaged (#2878).
+    let pbps_model::Schema {
+        search,
+        sequences: held_sequences,
+        // Tables, types, modules and roles are named by the scope cut's own lists below.
+        tables: _,
+        types: _,
+        modules: _,
+        roles: _,
+        // Not asked here today: the scope cut keeps only the packages that hold an identity.
+        extensions: _,
+        // A type's comment is no object of its own.
+        type_descriptions: _,
+    } = &scoped.schema;
     scoped
         .unmanaged
         .iter()
@@ -491,9 +505,7 @@ pub(crate) fn unmanaged_objects(
         // declarations name (DEC-2728.1, DEC-2721.1). The rest are somebody
         // else's, as an undeclared table is.
         .chain(
-            scoped
-                .schema
-                .search
+            search
                 .keys()
                 .filter(|name| !ids.search.values().any(|held| held == *name))
                 .map(|name| name.shown().to_string()),
@@ -502,9 +514,7 @@ pub(crate) fn unmanaged_objects(
             sequences
                 .into_iter()
                 .flat_map(|managed| {
-                    scoped
-                        .schema
-                        .sequences
+                    held_sequences
                         .keys()
                         .filter(move |name| !managed.contains(name))
                 })

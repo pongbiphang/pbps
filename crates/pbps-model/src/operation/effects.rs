@@ -3134,8 +3134,22 @@ pub fn baseline_keys(
     before: Snapshot<'_>,
     owners: &dyn Owners,
 ) -> Result<BTreeSet<ObjectKey>, OwnerError> {
+    // No `..`: a new kind must say here whether a requirement can name it (#2878).
+    let Schema {
+        tables,
+        types,
+        search,
+        modules,
+        extensions,
+        // A role is held by its identity alone, in `ids`.
+        roles: _,
+        // No requirement names a sequence today.
+        sequences: _,
+        // A type's comment is no object of its own.
+        type_descriptions: _,
+    } = before.schema;
     let mut held = BTreeSet::new();
-    for (name, t) in &before.schema.tables {
+    for (name, t) in tables {
         let Some(uid) = door(owners.table(name, Spelling::Base))?.reference()? else {
             continue;
         };
@@ -3178,7 +3192,7 @@ pub fn baseline_keys(
             .ids
             .types
             .iter()
-            .filter(|(_, name)| before.schema.types.contains_key(*name))
+            .filter(|(_, name)| types.contains_key(*name))
             .map(|(uid, _)| ObjectKey::Type(Recorded(uid.clone()))),
     );
     held.extend(
@@ -3186,10 +3200,10 @@ pub fn baseline_keys(
             .ids
             .search
             .iter()
-            .filter(|(_, name)| before.schema.search.contains_key(*name))
+            .filter(|(_, name)| search.contains_key(*name))
             .map(|(uid, _)| ObjectKey::Search(Recorded(uid.clone()))),
     );
-    held.extend(before.schema.modules.keys().cloned().map(ObjectKey::Module));
+    held.extend(modules.keys().cloned().map(ObjectKey::Module));
     held.extend(
         before
             .ids
@@ -3202,7 +3216,7 @@ pub fn baseline_keys(
             .ids
             .extensions
             .iter()
-            .filter(|(_, name)| before.schema.extensions.contains_key(*name))
+            .filter(|(_, name)| extensions.contains_key(*name))
             .map(|(uid, _)| ObjectKey::Extension(Recorded(uid.clone()))),
     );
     Ok(held)
