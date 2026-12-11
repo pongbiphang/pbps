@@ -5838,6 +5838,30 @@ mod tests {
         });
         assert!(plain > 0);
         assert_eq!(report.probes.len(), plain, "{report:#?}");
+        // A domain's check is put back by tightening the domain, and that
+        // step keeps the same note (#3410 review); loosening adds no check.
+        let domain = |half| {
+            let definition = Box::new(pbps_model::ManagedType::Domain {
+                base: "integer".parse().unwrap(),
+                collation: None,
+                default: None,
+                not_null: false,
+                checks: Default::default(),
+            });
+            let mut p = planned(Change::TypeValue(TypeValueChange::AlterDomain {
+                uid: "y_000001".parse().unwrap(),
+                name: "app.d".parse().unwrap(),
+                from: definition.clone(),
+                to: definition,
+                half,
+            }));
+            p.strategy.revalidate = pbps_model::Revalidate::Rebuilt;
+            preflight(&ChangeSet { changes: vec![p] })
+        };
+        let report = domain(pbps_model::DomainHalf::Tighten);
+        assert_eq!(report.unchecked.len(), 1, "{report:#?}");
+        let report = domain(pbps_model::DomainHalf::Loosen);
+        assert!(report.unchecked.is_empty(), "{report:#?}");
     }
 
     fn set(changes: Vec<Change>) -> ChangeSet {
