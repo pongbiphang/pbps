@@ -356,36 +356,43 @@ pub fn foreign_key_refusal(
     declared: &pbps_model::Schema,
     to: &pbps_model::TableName,
 ) -> Option<String> {
-    let names = |a: &pbps_model::TableName, b: &pbps_model::TableName| {
+    // One comparison for both sides: to SQLite two names are one table whatever
+    // their case, and a map keyed by `TableName` does not know that, so the
+    // table's own keys are found by the same scan that finds the keys to it.
+    let same = |a: &pbps_model::TableName, b: &pbps_model::TableName| {
         ident::same(&a.schema, &b.schema) && ident::same(&a.name, &b.name)
     };
-    let sides = [(base, from), (declared, to)];
-    for (schema, table) in sides {
-        if let Some((name, key)) = schema
-            .tables
-            .get(table)
-            .and_then(|held| held.foreign_keys.iter().next())
-        {
-            return Some(format!(
-                "the table has the foreign key `{}` to `{}`, and a rebuild of a table with a \
-                 foreign key is not built yet",
-                name.shown(),
-                key.references_table.shown()
-            ));
-        }
-        for (child, held) in &schema.tables {
-            if let Some((name, _)) = held
-                .foreign_keys
-                .iter()
-                .find(|(_, key)| names(&key.references_table, table))
+    for (schema, table) in [(base, from), (declared, to)] {
+        let mut into = None;
+        for (owner, held) in &schema.tables {
+            if same(owner, table)
+                && let Some((name, key)) = held.foreign_keys.iter().next()
             {
                 return Some(format!(
+                    "the table has the foreign key `{}` to `{}`, and a rebuild of a table with a \
+                     foreign key is not built yet",
+                    name.shown(),
+                    key.references_table.shown()
+                ));
+            }
+            if into.is_none()
+                && let Some((name, _)) = held
+                    .foreign_keys
+                    .iter()
+                    .find(|(_, key)| same(&key.references_table, table))
+            {
+                into = Some(format!(
                     "the table `{}` has the foreign key `{}` to it, and a rebuild of a table a \
                      foreign key names is not built yet",
-                    child.shown(),
+                    owner.shown(),
                     name.shown()
                 ));
             }
+        }
+        // The table's own keys are named first, as the table is asked about
+        // what it holds before what holds it.
+        if into.is_some() {
+            return into;
         }
     }
     None

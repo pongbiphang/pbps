@@ -1423,6 +1423,27 @@ fn a_table_with_a_foreign_key_in_or_out_is_refused_and_one_without_is_not() {
         foreign_key_refusal(&keyed, &name("loose"), &keyed, &name("P")).is_some(),
         "a key names its table whatever the case"
     );
+    // The same of the owner: `c` has a key out and none in, asked as `C` on
+    // both sides, and `p` is not `c` for being nearly it.
+    let out = refusal("C", "C").expect("a key out, under another case");
+    assert!(out.contains("`to_p`") && out.contains("`main.p`"), "{out}");
+    let other_schema = foreign_key_refusal(
+        &keyed,
+        &pbps_model::TableName::new("aux", "c"),
+        &keyed,
+        &pbps_model::TableName::new("aux", "c"),
+    );
+    assert_eq!(other_schema, None, "another schema's `c` is not `main.c`");
+    assert_eq!(
+        refusal("cc", "cc"),
+        None,
+        "a name that differs by more than case"
+    );
+    assert_eq!(
+        refusal("loose", "LOOSE"),
+        None,
+        "a table with none either way"
+    );
 }
 
 /// Planning refuses for what the precheck refuses for, in its words; a table
