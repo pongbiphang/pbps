@@ -1,0 +1,331 @@
+use super::*;
+use pbps_model::{GrantTarget, Uid, UidKind};
+
+fn t(name: &str) -> ObjectName {
+    name.parse().unwrap()
+}
+
+fn has(d: &Demands, right: Right, on: Securable) -> bool {
+    d.needs.contains(&Demand::new(right, on))
+}
+
+#[test]
+fn ddl_on_a_table_is_ownership_and_usage_on_its_schema() {
+    let d = demands(&Change::Index(IndexChange::DropIndex {
+        table: t("app.t"),
+        name: pbps_model::ObjectLocalName::new("ix"),
+    }));
+    assert!(has(&d, Right::Drop, Securable::Relation(t("app.t"))));
+    assert!(has(
+        &d,
+        Right::Privilege("USAGE"),
+        Securable::Schema("app".into())
+    ));
+    // Negative: no CREATE on the schema, and nothing on any other table.
+    assert!(!has(
+        &d,
+        Right::Privilege("CREATE"),
+        Securable::Schema("app".into())
+    ));
+    assert_eq!(d.needs.len(), 2, "{d:?}");
+}
+
+#[test]
+fn a_created_table_is_created_and_needs_create_on_its_schema_only() {
+    let d = demands(&Change::Table(TableChange::CreateTable {
+        uid: Uid::generate(UidKind::Table),
+        name: t("app.n"),
+        table: Box::default(),
+        beside_default: None,
+        moves_at_most: None,
+    }));
+    assert_eq!(d.creates, vec![Securable::Relation(t("app.n"))]);
+    assert!(has(
+        &d,
+        Right::Privilege("CREATE"),
+        Securable::Schema("app".into())
+    ));
+    assert!(
+        !d.needs.iter().any(|n| n.right == Right::Ownership),
+        "{d:?}"
+    );
+}
+
+/// `DefineIndex` checks `CREATE` on the index's schema even for the table's
+/// owner (measured on 16 and 18, DEC-3443.2); a check constraint makes no
+/// index and is not asked it.
+#[test]
+fn a_new_index_needs_create_on_its_tables_schema_and_a_check_does_not() {
+    let d = demands(&Change::Index(IndexChange::AddIndex {
+        table: t("app.t"),
+        name: "ix".into(),
+        index: Box::new(pbps_model::Index {
+            columns: Vec::new(),
+            include: Vec::new(),
+            unique: false,
+            filter: None,
+            method: pbps_model::IndexMethod::Btree,
+            storage_parameters: Default::default(),
+            filegroup: None,
+        }),
+        clustered: false,
+        rehearsal: None,
+    }));
+    assert!(has(&d, Right::Ownership, Securable::Relation(t("app.t"))));
+    assert!(has(
+        &d,
+        Right::Privilege("CREATE"),
+        Securable::Schema("app".into())
+    ));
+    let check = demands(&Change::Constraint(ConstraintChange::DropCheck {
+        table: t("app.t"),
+        name: "c".into(),
+    }));
+    assert!(!has(
+        &check,
+        Right::Privilege("CREATE"),
+        Securable::Schema("app".into())
+    ));
+}
+
+#[test]
+fn the_reference_row_delete_reads_its_referrers_and_its_key() {
+    let d = demands(&Change::Row(RowChange::DeleteRow {
+        table: t("app.ref"),
+        key_column: "id".into(),
+        key: pbps_model::RowKey::from("1"),
+        cause: pbps_model::change::DeleteCause::Undeclared,
+        row: Default::default(),
+        dropped: Default::default(),
+        types: Default::default(),
+        after_types: Default::default(),
+        key_type: None,
+    }));
+    assert!(has(
+        &d,
+        Right::Privilege("DELETE"),
+        Securable::Relation(t("app.ref"))
+    ));
+    assert!(has(
+        &d,
+        Right::Privilege("SELECT"),
+        Securable::Referrers(t("app.ref"), Default::default())
+    ));
+    assert!(has(
+        &d,
+        Right::Privilege("SELECT"),
+        Securable::Columns(t("app.ref"), ["id".into()].into())
+    ));
+    // Negative: a delete is not DDL.
+    assert!(
+        !d.needs.iter().any(|n| n.right == Right::Ownership),
+        "{d:?}"
+    );
+}
+
+#[test]
+fn a_grant_and_a_revoke_ask_grant_authority_and_a_revoke_its_grantor() {
+    let target: GrantTarget = "app.t".parse().unwrap();
+    let grant = demands(&Change::Permission(GrantChange::Grant {
+        role: "r".to_owned().into(),
+        target: target.clone(),
+        permissions: [Permission::Select].into(),
+    }));
+    assert_eq!(
+        grant.needs,
+        vec![Demand::new(
+            Right::GrantOption(Permission::Select),
+            Securable::Grant(target.clone())
+        )],
+        "a grant's own question asks its schema"
+    );
+    let revoke = demands(&Change::Permission(GrantChange::Revoke {
+        role: "r".to_owned().into(),
+        target: target.clone(),
+        permissions: [Permission::Select].into(),
+    }));
+    assert!(has(
+        &revoke,
+        Right::Revoke("r".to_owned().into(), Permission::Select),
+        Securable::Grant(target)
+    ));
+}
+
+#[test]
+fn a_rename_is_returned_so_later_demands_follow_the_old_name() {
+    let d = demands(&Change::Table(TableChange::RenameTable {
+        uid: Uid::generate(UidKind::Table),
+        from: t("app.a"),
+        to: t("other.b"),
+        defaults: Vec::new(),
+    }));
+    assert_eq!(
+        d.renames,
+        vec![(
+            Securable::Relation(t("app.a")),
+            Securable::Relation(t("other.b"))
+        )]
+    );
+    assert!(has(&d, Right::Ownership, Securable::Relation(t("app.a"))));
+    assert!(has(
+        &d,
+        Right::Privilege("CREATE"),
+        Securable::Schema("other".into())
+    ));
+    assert!(!has(
+        &d,
+        Right::Ownership,
+        Securable::Relation(t("other.b"))
+    ));
+}
+
+#[test]
+fn analyze_is_advice_and_a_role_change_spends_nothing_here() {
+    let tree = pbps_model::AnalyzeTableTree {
+        parent: pbps_model::RebuildRelation {
+            uid: Uid::generate(UidKind::Table),
+            name: t("app.p"),
+        },
+        partitions: Vec::new(),
+    };
+    let d = demands(&Change::Partition(PartitionChange::AnalyzeTableTree(
+        Box::new(tree),
+    )));
+    assert!(
+        d.needs
+            .iter()
+            .any(|n| n.advised && n.right == Right::Ownership)
+    );
+    let role = demands(&Change::Role(RoleChange::CreateRole {
+        uid: Uid::generate(UidKind::Role),
+        name: "analyst".to_owned().into(),
+    }));
+    assert!(role.needs.is_empty(), "the emitter refuses it: {role:?}");
+}
+
+#[test]
+fn dropping_a_key_is_reported_for_the_delete_probe() {
+    let d = demands(&Change::Constraint(ConstraintChange::DropForeignKey {
+        table: t("app.c"),
+        name: pbps_model::ObjectLocalName::new("fk"),
+    }));
+    assert_eq!(d.drops_keys, vec![(t("app.c"), "fk".to_owned())]);
+}
+
+// --- The source pin (DEC-3443.2) -------------------------------------------
+
+/// `(family, variant)` for every kind of [`Change`], read from its source,
+/// so a kind added there is counted here without anyone touching this test.
+fn variants(source: &str) -> Vec<(String, String)> {
+    let body_of = |header: &str| {
+        source
+            .split(header)
+            .nth(1)
+            .unwrap_or_else(|| panic!("`{header}` is in change.rs"))
+            .split("\n}")
+            .next()
+            .unwrap()
+    };
+    let mut out = Vec::new();
+    for line in body_of("pub enum Change {").lines().map(str::trim) {
+        let Some(family) = line
+            .split_once('(')
+            .and_then(|(_, rest)| rest.strip_suffix("),"))
+            .filter(|inner| inner.ends_with("Change"))
+        else {
+            continue;
+        };
+        for line in body_of(&format!("pub enum {family} {{")).lines() {
+            let Some(rest) = line.strip_prefix("    ") else {
+                continue;
+            };
+            let name: String = rest
+                .chars()
+                .take_while(char::is_ascii_alphanumeric)
+                .collect();
+            if name.starts_with(|c: char| c.is_ascii_uppercase()) {
+                out.push((family.to_owned(), name));
+            }
+        }
+    }
+    out
+}
+
+/// What the pin refuses in a `demands` source, or `Ok`.
+fn check(source: &str, variants: &[(String, String)]) -> Result<(), String> {
+    if !source.starts_with("#![forbid(clippy::wildcard_enum_match_arm)]\n") {
+        return Err("the module must start with the forbid attribute".into());
+    }
+    // The tests and every comment are not the match.
+    let code: String = source
+        .split("#[cfg(test)]")
+        .next()
+        .unwrap_or_default()
+        .lines()
+        .map(|line| line.split("//").next().unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("\n");
+    for forbidden in ["_ =>", "matches!(", "if let Change"] {
+        if code.contains(forbidden) {
+            return Err(format!(
+                "`{forbidden}` is not allowed outside comments and tests"
+            ));
+        }
+    }
+    // `Change::Table(_)`: a family taken whole, which a new kind joins with no
+    // compile error (change.rs's own warning). `TableChange::X(_)` is a field.
+    for (at, _) in code.match_indices("Change::") {
+        let family_whole = !code[..at].ends_with(|c: char| c.is_ascii_alphanumeric())
+            && code[at + "Change::".len()..]
+                .trim_start_matches(|c: char| c.is_ascii_alphanumeric())
+                .starts_with("(_)");
+        if family_whole {
+            return Err("a family taken whole is not allowed".into());
+        }
+    }
+    for (family, variant) in variants {
+        let path = format!("{family}::{variant}");
+        let arms = code
+            .match_indices(&path)
+            .filter(|(at, _)| {
+                !code[at + path.len()..].starts_with(|c: char| c.is_ascii_alphanumeric())
+            })
+            .count();
+        if arms != 1 {
+            return Err(format!("`{path}` has {arms} arms; it needs exactly one"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn every_kind_has_exactly_one_named_arm_and_no_wildcard() {
+    let variants = variants(include_str!("../../../pbps-model/src/change.rs"));
+    assert_eq!(variants.len(), 71, "{variants:?}");
+    check(include_str!("demands.rs"), &variants).unwrap();
+}
+
+#[test]
+fn the_pin_refuses_a_wildcard_a_family_arm_and_a_missing_or_doubled_arm() {
+    let kinds = vec![("TableChange".to_owned(), "DropTable".to_owned())];
+    let good = "#![forbid(clippy::wildcard_enum_match_arm)]\nmatch c { TableChange::DropTable { .. } => {} }\n";
+    assert_eq!(check(good, &kinds), Ok(()));
+    for bad in [
+        good.replace("#![forbid", "#![deny"),
+        good.replace("TableChange::DropTable { .. } => {}", "_ => {}"),
+        good.replace(
+            "TableChange::DropTable { .. } => {}",
+            "Change::Table(_) => {}",
+        ),
+        good.replace("TableChange::DropTable", "TableChange::DropTables"),
+        good.replace("=> {}", "=> {} TableChange::DropTable { .. } => {}"),
+        format!("{good}if matches!(c, x) {{}}\n"),
+    ] {
+        assert!(check(&bad, &kinds).is_err(), "{bad}");
+    }
+    // A comment that says `_ =>` is not code, and a variant's field is not a
+    // family taken whole.
+    assert_eq!(check(&format!("{good}// a `_ =>` arm\n"), &kinds), Ok(()));
+    let field = format!("{good}PartitionChange::Copy(_) => {{}}\n");
+    assert_eq!(check(&field, &kinds), Ok(()));
+}

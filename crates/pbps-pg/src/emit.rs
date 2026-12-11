@@ -78,6 +78,7 @@ use crate::{Postgres, quote, types};
 type Sql = Result<Vec<Statement>, DialectError>;
 mod column;
 mod constraint;
+pub(crate) mod demands;
 mod domain_parts;
 mod extension;
 mod index;

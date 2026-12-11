@@ -1,0 +1,268 @@
+//! `doctor --plan` against the account `apply` uses (#3443, DEC-3443.1).
+//!
+//! The acceptance: one saved plan with a drop, a grant, a retype and a
+//! reference-row delete, checked as a narrow login. `doctor --plan` names
+//! exactly the rights the login lacks; `apply` as that login fails where the
+//! first of them is spent; with every remedy granted, `doctor --plan` is clean
+//! and `apply` succeeds. Then the over-demand pins: what a plan does not
+//! touch is never asked.
+
+use super::*;
+
+const PASSWORD: &str = "doctor-plan";
+
+/// Roles are the server's, not the database's: dropped by hand.
+struct Roles(String, Vec<String>);
+
+impl Drop for Roles {
+    fn drop(&mut self) {
+        for role in &self.1 {
+            let _ = try_on_server(&self.0, &format!("DROP ROLE IF EXISTS {role}"));
+        }
+    }
+}
+
+fn roles(server: &str, slug: &str) -> Roles {
+    let pid = std::process::id();
+    let names = ["dep", "reader", "other", "helper"].map(|r| format!("pbps_{slug}_{r}_{pid}"));
+    for role in &names {
+        let _ = try_on_server(server, &format!("DROP ROLE IF EXISTS {role}"));
+    }
+    Roles(server.to_owned(), names.to_vec())
+}
+
+/// `connection` as the login `user`.
+fn as_login(connection: &str, user: &str) -> String {
+    format!(
+        "{} user={user} password={PASSWORD}",
+        connection
+            .split_whitespace()
+            .filter(|word| !word.starts_with("user=") && !word.starts_with("password="))
+            .collect::<Vec<_>>()
+            .join(" ")
+    )
+}
+
+/// `doctor --plan` as JSON: the exit code, and each `permission.missing`
+/// finding's message.
+fn doctor_plan(d: &Demo, login: &str, plan: &std::path::Path) -> (i32, Vec<String>, String) {
+    let output = d.run(&[
+        "doctor",
+        "--db",
+        login,
+        "--plan",
+        plan.to_str().unwrap(),
+        "--format",
+        "json",
+    ]);
+    let json: serde_json::Value = serde_json::from_str(&stdout(&output))
+        .unwrap_or_else(|e| panic!("{e}: {}{}", stdout(&output), stderr(&output)));
+    let missing = json["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["id"] == "permission.missing")
+        .map(|f| f["message"].as_str().unwrap().to_owned())
+        .collect();
+    (code(&output), missing, json.to_string())
+}
+
+pub(super) fn names_what_apply_spends_and_apply_agrees(server: &str) {
+    let roles = roles(server, "dp3443");
+    let [dep, reader, other, helper] = [&roles.1[0], &roles.1[1], &roles.1[2], &roles.1[3]];
+    let own = OwnDatabase::new(server, "doctor-plan3443");
+    let connection = own.connection();
+    // `app` is another role's, so a drop is the table owner's alone.
+    on_server(
+        connection,
+        &format!(
+            "CREATE ROLE {dep} LOGIN PASSWORD '{PASSWORD}'; CREATE ROLE {reader}; CREATE ROLE {other}; \
+             CREATE ROLE {helper}; \
+             CREATE SCHEMA app AUTHORIZATION {other}; GRANT USAGE, CREATE ON SCHEMA app TO {dep}; \
+             GRANT CREATE ON SCHEMA public TO {dep}; GRANT USAGE ON SCHEMA app TO {reader}; \
+             CREATE TABLE app.t (id bigint PRIMARY KEY, n integer); \
+             CREATE TABLE app.old (id bigint PRIMARY KEY); \
+             CREATE TABLE app.g (id bigint PRIMARY KEY); \
+             CREATE TABLE app.ref (code text PRIMARY KEY); INSERT INTO app.ref VALUES ('a'), ('b'); \
+             CREATE TABLE app.child (id bigint PRIMARY KEY, code text REFERENCES app.ref (code)); \
+             INSERT INTO app.child VALUES (1, 'a'); \
+             ALTER TABLE app.t OWNER TO {dep}; ALTER TABLE app.old OWNER TO {dep}; \
+             ALTER TABLE app.g OWNER TO {other}; ALTER TABLE app.ref OWNER TO {dep}; \
+             ALTER TABLE app.child OWNER TO {dep}"
+        ),
+    );
+    let login = as_login(connection, dep);
+    let d = Demo::new("doctor-plan3443");
+    succeeds(d.run(&["pull", "--db", &login]));
+    d.commit();
+    succeeds(d.run(&["baseline", "--db", &login, "--reason", "adopt"]));
+
+    // The plan: a retype, a drop, a grant, and a reference-row delete.
+    std::fs::write(
+        d.dir.join("schema/app.t.yml"),
+        "table: app.t\ncolumns:\n  id: {type: bigint, nullable: false}\n  n: {type: bigint}\n\
+         primary_key: {name: t_pkey, columns: [id]}\n",
+    )
+    .unwrap();
+    std::fs::remove_file(d.dir.join("schema/app.old.yml")).unwrap();
+    succeeds(d.run(&["drop-table", "app.old", "--reason", "retired"]));
+    std::fs::write(
+        d.dir.join("schema/app.ref.yml"),
+        "table: app.ref\ncolumns:\n  code: {type: text, nullable: false}\n\
+         primary_key: {name: ref_pkey, columns: [code]}\n\
+         data:\n  mode: exact\n  rows:\n    a: {}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        d.dir.join(format!("schema/roles/{reader}.yml")),
+        format!("role: {reader}\ngrants:\n  schema::app: [usage]\n  app.g: [select]\n"),
+    )
+    .unwrap();
+    succeeds(d.run(&["plan"]));
+    d.commit();
+    let plan = d.dir.join("plan.json");
+    succeeds(d.run(&["plan", "--db", &login, "--out", plan.to_str().unwrap()]));
+
+    // The drop's table becomes another's, and so does the child the delete
+    // probe reads; the grant's table was another's all along.
+    on_server(
+        connection,
+        &format!("ALTER TABLE app.old OWNER TO {other}; ALTER TABLE app.child OWNER TO {other}"),
+    );
+    let (exit, missing, json) = doctor_plan(&d, &login, &plan);
+    assert_eq!(exit, 2, "{json}");
+    let expected = [
+        "lacks OWNERSHIP (of it or of its schema) on TABLE \"app\".\"old\"",
+        "lacks SELECT on TABLE \"app\".\"child\" (\"code\")",
+        "lacks SELECT WITH GRANT OPTION on TABLE \"app\".\"g\"",
+    ];
+    for want in expected {
+        assert!(
+            missing.iter().any(|m| m.contains(want)),
+            "missing {want}: {json}"
+        );
+    }
+    assert_eq!(missing.len(), expected.len(), "exactly these: {json}");
+
+    // `apply` as the login fails on the first of them it reaches: the delete
+    // probe reads the child before any statement runs.
+    let checksum = plan_checksum(&plan);
+    let apply = || {
+        d.run(&[
+            "apply",
+            "--db",
+            &login,
+            "--plan",
+            plan.to_str().unwrap(),
+            "--checksum",
+            &checksum,
+            "--allow",
+            "destructive,data-delete,grant-widen",
+        ])
+    };
+    let refused = apply();
+    assert_ne!(
+        code(&refused),
+        0,
+        "{}{}",
+        stdout(&refused),
+        stderr(&refused)
+    );
+    let said = format!("{}{}", stdout(&refused), stderr(&refused));
+    assert!(said.contains("permission denied for table child"), "{said}");
+
+    // Every remedy granted: nothing is missing, and the plan applies. The
+    // login is itself a declared role here (`pull` found its schema grants),
+    // and `apply` refuses a column grant or a grant option on a declared
+    // role; so the two privileges come through a role it inherits.
+    on_server(
+        connection,
+        &format!(
+            "ALTER TABLE app.old OWNER TO {dep}; GRANT SELECT (code) ON app.child TO {helper}; \
+             GRANT SELECT ON app.g TO {helper} WITH GRANT OPTION; GRANT {helper} TO {dep}"
+        ),
+    );
+    let (exit, missing, json) = doctor_plan(&d, &login, &plan);
+    assert_eq!((exit, missing.len()), (0, 0), "{json}");
+    let applied = apply();
+    assert_eq!(
+        code(&applied),
+        0,
+        "{}{}",
+        stdout(&applied),
+        stderr(&applied)
+    );
+    // The database first: a role that owns objects in it cannot be dropped.
+    drop(own);
+    drop(roles);
+}
+
+/// What a plan does not spend is not asked (report §8.4): a plan that only
+/// adds a column to `app.t` needs no `CREATE` on `app`, no ownership of the
+/// tables it leaves alone, no `REFERENCES` on an undeclared key's target and
+/// no grant option for a grant that does not change.
+pub(super) fn asks_nothing_the_plan_does_not_spend(server: &str) {
+    let roles = roles(server, "do3443");
+    let [dep, reader, other] = [&roles.1[0], &roles.1[1], &roles.1[2]];
+    let own = OwnDatabase::new(server, "doctor-over3443");
+    let connection = own.connection();
+    on_server(
+        connection,
+        &format!(
+            "CREATE ROLE {dep} LOGIN PASSWORD '{PASSWORD}'; CREATE ROLE {reader}; CREATE ROLE {other}; \
+             CREATE SCHEMA app AUTHORIZATION {other}; GRANT USAGE ON SCHEMA app TO {dep}; \
+             CREATE SCHEMA shared AUTHORIZATION {other}; GRANT USAGE ON SCHEMA shared TO {dep}; \
+             GRANT CREATE ON SCHEMA public TO {dep}; \
+             CREATE TABLE shared.p (id bigint PRIMARY KEY); \
+             CREATE TABLE app.t (id bigint PRIMARY KEY); ALTER TABLE app.t OWNER TO {dep}; \
+             CREATE TABLE app.u (id bigint PRIMARY KEY); ALTER TABLE app.u OWNER TO {other}; \
+             GRANT USAGE ON SCHEMA app TO {reader}; GRANT SELECT ON app.u TO {reader}; \
+             CREATE TABLE app.c (id bigint PRIMARY KEY, pid bigint REFERENCES shared.p (id)); \
+             ALTER TABLE app.c OWNER TO {other}"
+        ),
+    );
+    let login = as_login(connection, dep);
+    let d = Demo::new("doctor-over3443");
+    succeeds(d.run(&["pull", "--db", &login]));
+    std::fs::write(
+        d.dir.join(format!("schema/roles/{reader}.yml")),
+        format!("role: {reader}\ngrants:\n  schema::app: [usage]\n  app.u: [select]\n"),
+    )
+    .unwrap();
+    d.commit();
+    succeeds(d.run(&["baseline", "--db", &login, "--reason", "adopt"]));
+    std::fs::write(
+        d.dir.join("schema/app.t.yml"),
+        "table: app.t\ncolumns:\n  id: {type: bigint, nullable: false}\n  note: {type: text}\n\
+         primary_key: {name: t_pkey, columns: [id]}\n",
+    )
+    .unwrap();
+    succeeds(d.run(&["plan"]));
+    d.commit();
+    let plan = d.dir.join("plan.json");
+    succeeds(d.run(&["plan", "--db", &login, "--out", plan.to_str().unwrap()]));
+    let (exit, missing, json) = doctor_plan(&d, &login, &plan);
+    assert_eq!((exit, missing.len()), (0, 0), "{json}");
+    for unasked in [
+        "CREATE on SCHEMA",
+        "\"app\".\"u\"",
+        "\"app\".\"c\"",
+        "REFERENCES",
+        "GRANT OPTION",
+    ] {
+        assert!(!json.contains(unasked), "{unasked} is not spent: {json}");
+    }
+    // Negative: the one right it does spend is asked.
+    on_server(connection, &format!("ALTER TABLE app.t OWNER TO {other}"));
+    let (exit, missing, json) = doctor_plan(&d, &login, &plan);
+    assert_eq!(exit, 2, "{json}");
+    assert!(
+        missing
+            .iter()
+            .any(|m| m.contains("lacks OWNERSHIP on TABLE \"app\".\"t\"")),
+        "{json}"
+    );
+    // The database first: a role that owns objects in it cannot be dropped.
+    drop(own);
+    drop(roles);
+}

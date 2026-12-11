@@ -57,10 +57,12 @@ mod grants;
 mod identity;
 mod managed;
 mod partitions;
+mod plan;
 mod referenced;
 
 pub use partitions::partition_runway;
 pub use pbps_db::doctor::Ask;
+pub use plan::plan_rights;
 
 /// Where a permission has to be held for a deployment to succeed.
 ///

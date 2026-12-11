@@ -224,6 +224,18 @@ impl Engine for PostgresEngine {
         })
     }
 
+    fn demands(&self, change: &pbps_model::Change) -> Option<pbps_db::doctor::Demands> {
+        Some(crate::emit::demands::demands(change))
+    }
+
+    fn plan_rights<'a>(
+        &'a self,
+        conn: &'a mut Conn,
+        asked: &'a [pbps_db::doctor::Asked],
+    ) -> EngineFuture<'a, Result<pbps_db::doctor::PlanRights, DbError>> {
+        Box::pin(crate::doctor::plan_rights(conn, asked))
+    }
+
     fn partition_runway<'a>(
         &'a self,
         conn: &'a mut Conn,

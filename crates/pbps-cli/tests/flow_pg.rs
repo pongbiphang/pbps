@@ -162,6 +162,16 @@ on_both_servers! {
     a_mention_the_engine_did_not_bind_is_not_rebuilt => |pg| rebinding2987::a_mention_the_engine_did_not_bind_is_not_rebuilt(&pg.url()),
 }
 
+#[path = "support/doctor_plan3443.rs"]
+mod doctor_plan3443;
+
+on_both_servers! {
+    doctor_plan_names_what_apply_spends_and_apply_agrees =>
+        |pg| doctor_plan3443::names_what_apply_spends_and_apply_agrees(&pg.url()),
+    doctor_plan_asks_nothing_the_plan_does_not_spend =>
+        |pg| doctor_plan3443::asks_nothing_the_plan_does_not_spend(&pg.url()),
+}
+
 #[path = "support/domain_check_rebuild2563.rs"]
 mod domain_check_rebuild2563;
 #[path = "support/existing_expressions2563.rs"]

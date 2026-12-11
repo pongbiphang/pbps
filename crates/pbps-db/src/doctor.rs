@@ -534,3 +534,244 @@ pub enum DefaultRows {
     /// The DEFAULT could not be read, for this reason.
     Unknown(String),
 }
+
+// ---------------------------------------------------------------------------
+// What a plan's statements spend (`doctor --plan`, DEC-3443.1, DEC-3443.2)
+// ---------------------------------------------------------------------------
+//
+// The ask is engine-free and the answer the engine's, as for [`Ask`]
+// (DECISIONS 417): each engine states a change's demand beside its emitter,
+// in these words, and answers the list in its own catalog.
+
+/// Where a right is held. Engine-free: the engine spells it as its `GRANT`
+/// names it when it answers.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Securable {
+    /// The database the plan is applied to.
+    Database,
+    Schema(String),
+    /// A table, view or other relation.
+    Relation(ObjectName),
+    /// Columns of a relation. A privilege on them is held on the relation or
+    /// on every one of them, since both engines grant `SELECT`, `INSERT`,
+    /// `UPDATE` and `REFERENCES` per column (#215).
+    Columns(ObjectName, BTreeSet<ColumnName>),
+    /// Every table whose foreign key references this one, found when the
+    /// question is asked: the delete probe reads them, and the plan does not
+    /// name them. The keys the plan drops before the delete are left out.
+    Referrers(ObjectName, BTreeSet<(ObjectName, String)>),
+    /// A declared enum or domain.
+    Type(ObjectName),
+    Routine(pbps_model::RoutineId),
+    /// An extension, by name: extensions are not schema-qualified.
+    Extension(String),
+    /// A text search dictionary or configuration.
+    Search(pbps_model::SearchKind, ObjectName),
+    /// What a role grant names, exactly as the plan carries it: the engine's
+    /// grant authority is per target and overload.
+    Grant(GrantTarget),
+}
+
+/// What has to be held on a [`Securable`].
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Right {
+    /// A privilege, in the engine's own word: `SELECT`, `CREATE`, `USAGE`.
+    Privilege(&'static str),
+    /// Ownership, or membership of the owning role: how PostgreSQL authorizes
+    /// DDL (decision 289).
+    Ownership,
+    /// What `DROP` asks: ownership of the object or of its schema.
+    Drop,
+    /// This privilege with grant option, which ownership also gives: what a
+    /// `GRANT` or `REVOKE` spends (decision 428).
+    GrantOption(Permission),
+    /// The authority of whoever granted this privilege to this role: a
+    /// `REVOKE` removes only the entries its grantor made (decision 483,
+    /// DEC-565.1).
+    Revoke(pbps_model::RoleName, Permission),
+    /// The right to create an extension: superuser, or `CREATE` on the
+    /// database for a version the engine marks trusted.
+    Install(String),
+}
+
+/// One right one statement spends.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Demand {
+    pub right: Right,
+    pub on: Securable,
+    /// The statement runs without it and does less: advice, never a gap
+    /// (PostgreSQL's `ANALYZE` warns and skips a table it may not analyze).
+    pub advised: bool,
+}
+
+impl Demand {
+    #[must_use]
+    pub fn new(right: Right, on: Securable) -> Self {
+        Self {
+            right,
+            on,
+            advised: false,
+        }
+    }
+}
+
+/// What one change spends, and what it leaves behind for the changes after
+/// it: the securables it creates and the ones it renames.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Demands {
+    pub needs: Vec<Demand>,
+    /// Owned by the apply login once this change has run, so a later
+    /// ownership demand on one is met without a question.
+    pub creates: Vec<Securable>,
+    /// `(from, to)`: a later demand on `to` is asked of `from`, the name the
+    /// database has while nothing has run.
+    pub renames: Vec<(Securable, Securable)>,
+    /// Foreign keys this change drops, as `(table, constraint)`: gone before a
+    /// later delete probe reads the referrers (decision 513).
+    pub drops_keys: Vec<(ObjectName, String)>,
+}
+
+impl Securable {
+    /// Whether a creation of `created` makes the apply login the owner of
+    /// this securable.
+    #[must_use]
+    pub fn owned_through(&self, created: &Self) -> bool {
+        match (self, created) {
+            (Self::Grant(GrantTarget::Object(o)), Self::Relation(c)) => o == c,
+            (Self::Grant(GrantTarget::Sequence(s)), Self::Relation(c)) => &s.table == c,
+            (Self::Grant(GrantTarget::Routine(r)), Self::Routine(c)) => r == c,
+            (Self::Columns(t, _), Self::Relation(c)) => t == c,
+            _ => self == created,
+        }
+    }
+
+    /// This securable as named before the rename `from` → `to` ran, where it
+    /// names `to`. A rename of a relation moves every securable on it; a
+    /// rename of one column moves that column of a column set.
+    #[must_use]
+    pub fn before_rename(&self, from: &Self, to: &Self) -> Self {
+        if self == to {
+            return from.clone();
+        }
+        let mut back = self.clone();
+        match (&mut back, from, to) {
+            (
+                Self::Relation(t)
+                | Self::Columns(t, _)
+                | Self::Referrers(t, _)
+                | Self::Grant(GrantTarget::Object(t)),
+                Self::Relation(was),
+                Self::Relation(now),
+            ) if t == now => *t = was.clone(),
+            (Self::Grant(GrantTarget::Sequence(c)), Self::Relation(was), Self::Relation(now))
+                if &c.table == now =>
+            {
+                c.table = was.clone();
+            }
+            (Self::Columns(t, columns), Self::Columns(_, was), Self::Columns(table, now))
+                if t == table && now.len() == 1 && columns.is_superset(now) =>
+            {
+                columns.retain(|c| !now.contains(c));
+                columns.extend(was.iter().cloned());
+            }
+            _ => {}
+        }
+        back
+    }
+}
+
+/// Whether the account holds one asked right.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Holding {
+    Held,
+    Missing,
+    /// The securable is not there, so nothing can be held on it.
+    Absent,
+}
+
+impl From<bool> for Holding {
+    fn from(held: bool) -> Self {
+        if held { Self::Held } else { Self::Missing }
+    }
+}
+
+/// One right the engine asked, spelled the way its `GRANT` names it. One
+/// demand can answer as several: the referrers of a table are the tables the
+/// engine finds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Answer {
+    /// The index of the demand in the list asked.
+    pub asked: usize,
+    pub right: String,
+    pub on: String,
+    pub holding: Holding,
+}
+
+/// One demand to ask, and whether an earlier statement of the plan creates
+/// its securable: then only its default privileges can answer (decision 484).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Asked {
+    pub demand: Demand,
+    pub created: bool,
+}
+
+/// What the engine answered for a plan.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlanRights {
+    pub answers: Vec<Answer>,
+    /// What every apply spends whatever the plan: the ledger and the lock,
+    /// asked as the plan-free `doctor` asks them.
+    pub every_apply: Vec<PermissionGap>,
+}
+
+#[cfg(test)]
+mod demand_tests {
+    use super::*;
+
+    fn t(name: &str) -> ObjectName {
+        name.parse().unwrap()
+    }
+
+    #[test]
+    fn a_rename_moves_every_securable_on_the_relation_back_to_its_old_name() {
+        let (from, to) = (
+            Securable::Relation(t("app.a")),
+            Securable::Relation(t("app.b")),
+        );
+        let columns = Securable::Columns(t("app.b"), ["id".into()].into());
+        assert_eq!(
+            columns.before_rename(&from, &to),
+            Securable::Columns(t("app.a"), ["id".into()].into())
+        );
+        let grant = Securable::Grant(GrantTarget::Object(t("app.b")));
+        assert_eq!(
+            grant.before_rename(&from, &to),
+            Securable::Grant(GrantTarget::Object(t("app.a")))
+        );
+        // Negative: a securable on another relation is left alone.
+        let other = Securable::Relation(t("app.c"));
+        assert_eq!(other.before_rename(&from, &to), other);
+    }
+
+    #[test]
+    fn a_column_rename_moves_only_that_column_of_a_set() {
+        let from = Securable::Columns(t("app.t"), ["old".into()].into());
+        let to = Securable::Columns(t("app.t"), ["new".into()].into());
+        let set = Securable::Columns(t("app.t"), ["id".into(), "new".into()].into());
+        assert_eq!(
+            set.before_rename(&from, &to),
+            Securable::Columns(t("app.t"), ["id".into(), "old".into()].into())
+        );
+        let elsewhere = Securable::Columns(t("app.u"), ["new".into()].into());
+        assert_eq!(elsewhere.before_rename(&from, &to), elsewhere);
+    }
+
+    #[test]
+    fn creation_owns_grants_and_columns_on_what_it_created_and_nothing_else() {
+        let created = Securable::Relation(t("app.t"));
+        assert!(Securable::Grant(GrantTarget::Object(t("app.t"))).owned_through(&created));
+        assert!(Securable::Columns(t("app.t"), BTreeSet::new()).owned_through(&created));
+        assert!(!Securable::Relation(t("app.u")).owned_through(&created));
+        assert!(!Securable::Schema("app".into()).owned_through(&created));
+    }
+}

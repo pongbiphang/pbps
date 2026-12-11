@@ -332,6 +332,8 @@ pub struct Requested {
 
 /// Key diagnosis observes only the requested environments (DEC-964.1).
 mod keys;
+/// Readiness of one saved plan (DEC-3443.1).
+pub(crate) mod plan;
 #[cfg(all(test, unix))]
 use keys::fingerprint_key_findings;
 

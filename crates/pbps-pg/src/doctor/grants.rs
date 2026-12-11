@@ -280,7 +280,7 @@ fn add_gap(
     Ok(())
 }
 
-fn catalog_securable(
+pub(super) fn catalog_securable(
     kind: &str,
     object: ObjectName,
     signature: String,
@@ -321,7 +321,10 @@ fn manages(
     }
 }
 
-fn question(target: &GrantTarget, right: Permission) -> (Securable, String, Vec<Param<'_>>) {
+pub(super) fn question(
+    target: &GrantTarget,
+    right: Permission,
+) -> (Securable, String, Vec<Param<'_>>) {
     match target {
         GrantTarget::Sequence(c) => (
             Securable::Sequence(c.clone()),
@@ -422,7 +425,7 @@ fn routine_question() -> String {
         .to_owned()
 }
 
-fn catalog_question(values: &str) -> String {
+pub(super) fn catalog_question(values: &str) -> String {
     // The question itself is `crate::catalog::revocable_by_current_role`,
     // shared with the pull so that the diagnosis and the read that refuses a
     // plan cannot answer it differently (#251).

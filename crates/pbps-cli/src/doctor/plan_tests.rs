@@ -1,0 +1,324 @@
+use super::*;
+use pbps_db::doctor::Answer;
+use pbps_model::{ColumnChange, PlannedChange, RowChange, SavedPlan, TableChange, Uid, UidKind};
+
+fn t(name: &str) -> ObjectName {
+    name.parse().unwrap()
+}
+
+fn pg(change: &Change) -> Option<Demands> {
+    crate::engine::of(pbps_db::Driver::Postgres).demands(change)
+}
+
+fn create(name: &str) -> Change {
+    Change::Table(TableChange::CreateTable {
+        uid: Uid::generate(UidKind::Table),
+        name: t(name),
+        table: Box::default(),
+        beside_default: None,
+        moves_at_most: None,
+    })
+}
+
+fn rename(from: &str, to: &str) -> Change {
+    Change::Table(TableChange::RenameTable {
+        uid: Uid::generate(UidKind::Table),
+        from: t(from),
+        to: t(to),
+        defaults: Vec::new(),
+    })
+}
+
+fn set_default(table: &str) -> Change {
+    Change::Column(ColumnChange::AlterColumnDefault {
+        uid: Uid::generate(UidKind::Column),
+        column: t(table).column("c"),
+        from: None,
+        to: Some("1".into()),
+    })
+}
+
+fn walked(changes: &[Change]) -> Walk {
+    let statements: Vec<Vec<Statement>> = changes
+        .iter()
+        .map(|_| vec![Statement::new("SELECT 1;")])
+        .collect();
+    let steps: Vec<(usize, &[Statement])> = statements
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (i, s.as_slice()))
+        .collect();
+    walk(changes, &steps, std::iter::empty(), pg).unwrap()
+}
+
+fn asks(walk: &Walk, right: Right, on: Securable) -> bool {
+    walk.asked
+        .iter()
+        .any(|a| a.demand.right == right && a.demand.on == on)
+}
+
+/// An ownership demand on a table an earlier change creates is met, even
+/// after that table is renamed; one on a table the database already has is
+/// asked under the name it has now.
+#[test]
+fn a_created_table_is_owned_through_a_rename_and_an_existing_one_is_asked_by_its_old_name() {
+    let walk = walked(&[
+        create("app.n"),
+        rename("app.n", "app.m"),
+        set_default("app.m"),
+        rename("app.x", "app.y"),
+        set_default("app.y"),
+    ]);
+    assert!(
+        walk.by_creation
+            .iter()
+            .any(|(d, at)| d.right == Right::Ownership
+                && d.on == Securable::Relation(t("app.m"))
+                && *at == 2),
+        "{walk:#?}"
+    );
+    // Negative: neither name of the created table is asked about.
+    assert!(!asks(
+        &walk,
+        Right::Ownership,
+        Securable::Relation(t("app.m"))
+    ));
+    assert!(!asks(
+        &walk,
+        Right::Ownership,
+        Securable::Relation(t("app.n"))
+    ));
+    // The existing table is asked under the name the database has.
+    assert!(asks(
+        &walk,
+        Right::Ownership,
+        Securable::Relation(t("app.x"))
+    ));
+    assert!(!asks(
+        &walk,
+        Right::Ownership,
+        Securable::Relation(t("app.y"))
+    ));
+    let x = walk
+        .asked
+        .iter()
+        .position(|a| a.demand.on == Securable::Relation(t("app.x")))
+        .unwrap();
+    assert_eq!(
+        walk.spent_by[x],
+        vec![Some(3), Some(4)],
+        "rename, then the default"
+    );
+}
+
+/// A row written into a table the plan creates is still asked: its owner
+/// may have revoked its own `INSERT` by default (decision 484).
+#[test]
+fn dml_into_a_created_table_is_asked_of_its_default_acl() {
+    let insert = Change::Row(RowChange::InsertRow {
+        table: t("app.n"),
+        key_column: "id".into(),
+        identity_key: false,
+        key: pbps_model::RowKey::from("1"),
+        row: Default::default(),
+        defaults: Default::default(),
+        types: Default::default(),
+    });
+    let walk = walked(&[create("app.n"), insert]);
+    let insert = walk
+        .asked
+        .iter()
+        .find(|a| a.demand.right == Right::Privilege("INSERT"))
+        .expect("the insert is asked");
+    assert!(insert.created, "{walk:#?}");
+    // Negative: the same insert into a table the plan does not create is not
+    // answered from a default ACL.
+    let alone = walked(&[walked_insert()]);
+    assert!(alone.asked.iter().all(|a| !a.created), "{alone:#?}");
+}
+
+fn walked_insert() -> Change {
+    Change::Row(RowChange::InsertRow {
+        table: t("app.n"),
+        key_column: "id".into(),
+        identity_key: false,
+        key: pbps_model::RowKey::from("1"),
+        row: Default::default(),
+        defaults: Default::default(),
+        types: Default::default(),
+    })
+}
+
+#[test]
+fn an_engine_without_demands_leaves_the_plan_unanswered() {
+    let changes = [create("app.n")];
+    let statements = [Statement::new("CREATE TABLE app.n ();")];
+    let steps = [(0, &statements[..])];
+    assert!(walk(&changes, &steps, std::iter::empty(), |_| None).is_none());
+    // A plan of no change needs no demand stated, and asks only the read-back.
+    let read_back = walk(&[], &[], [t("app.d")].iter(), |_| None).unwrap();
+    assert_eq!(read_back.spent_by, vec![vec![None]]);
+}
+
+#[test]
+fn a_right_spent_by_several_statements_is_one_finding_naming_the_first() {
+    let walk = walked(&[
+        set_default("app.t"),
+        set_default("app.t"),
+        set_default("app.u"),
+    ]);
+    let plan = Plan {
+        heads: vec![
+            "ALTER TABLE a".into(),
+            "ALTER TABLE b".into(),
+            "ALTER TABLE c".into(),
+        ],
+        walk,
+    };
+    let ownership = |on: &str| {
+        plan.walk
+            .asked
+            .iter()
+            .position(|a| {
+                a.demand.right == Right::Ownership && a.demand.on == Securable::Relation(t(on))
+            })
+            .unwrap()
+    };
+    let answers = vec![
+        Answer {
+            asked: ownership("app.t"),
+            right: "OWNERSHIP".into(),
+            on: "TABLE t".into(),
+            holding: Holding::Missing,
+        },
+        Answer {
+            asked: ownership("app.u"),
+            right: "OWNERSHIP".into(),
+            on: "TABLE u".into(),
+            holding: Holding::Held,
+        },
+    ];
+    let findings = findings_of(&plan, &answers, "dev", "role");
+    let missing: Vec<&Finding> = findings
+        .iter()
+        .filter(|f| f.id == "permission.missing")
+        .collect();
+    assert_eq!(missing.len(), 1, "{findings:?}");
+    assert!(
+        missing[0]
+            .message
+            .contains("statement 1 of 3: ALTER TABLE a (and 1 more)"),
+        "{}",
+        missing[0].message
+    );
+    // Negative: a held right is no finding, and an absent one is not a gap.
+    assert!(
+        !findings.iter().any(|f| f.message.contains("TABLE u")),
+        "{findings:?}"
+    );
+    let absent = vec![Answer {
+        holding: Holding::Absent,
+        ..answers[0].clone()
+    }];
+    let findings = findings_of(&plan, &absent, "dev", "role");
+    assert!(
+        findings.iter().any(|f| f.id == "securable.absent"),
+        "{findings:?}"
+    );
+}
+
+// --- The refusals `apply` makes, made before connecting ---------------------
+
+struct Dir(std::path::PathBuf);
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn project() -> (Dir, Project) {
+    let dir = std::env::temp_dir().join(format!(
+        "pbps-doctor-plan-{}",
+        Uid::generate(UidKind::Table)
+    ));
+    std::fs::create_dir_all(dir.join("schema")).unwrap();
+    std::fs::write(dir.join("pbps.yml"), "dialect: postgres\n").unwrap();
+    let project = Project::load(&dir.join("pbps.yml")).unwrap();
+    (Dir(dir), project)
+}
+
+fn saved(dir: &Dir, origin: pbps_model::PlanOrigin, dialect: &str) -> std::path::PathBuf {
+    let plan = SavedPlan::new(
+        origin,
+        dialect,
+        "2026-12-11T00:00:00Z",
+        pbps_model::PlanBaseline {
+            description: "test".into(),
+            checksum: String::new(),
+            database_collation: None,
+            time_zone: None,
+        },
+        pbps_model::ChangeSet {
+            changes: vec![PlannedChange::new(set_default("app.t"))],
+        },
+        Default::default(),
+    );
+    let path = dir.0.join("plan.json");
+    std::fs::write(&path, serde_json::to_string_pretty(&plan).unwrap()).unwrap();
+    path
+}
+
+#[test]
+fn a_plan_apply_would_take_is_walked_and_one_it_would_refuse_is_refused() {
+    let (dir, project) = project();
+    let driver = pbps_db::Driver::Postgres;
+    let good = saved(&dir, pbps_model::PlanOrigin::Database, "postgres");
+    let plan = prepare(&project, &good, driver).unwrap().unwrap();
+    assert_eq!(plan.heads.len(), 1);
+    assert!(!plan.walk.asked.is_empty());
+
+    let preview = saved(&dir, pbps_model::PlanOrigin::Preview, "postgres");
+    let error = prepare(&project, &preview, driver).err().unwrap();
+    assert!(
+        format!("{error:#}").contains("offline preview"),
+        "{error:#}"
+    );
+
+    let other = saved(&dir, pbps_model::PlanOrigin::Database, "mssql");
+    let error = prepare(&project, &other, driver).err().unwrap();
+    assert!(
+        format!("{error:#}").contains("was computed for"),
+        "{error:#}"
+    );
+
+    let missing = dir.0.join("absent.json");
+    let error = prepare(&project, &missing, driver).err().unwrap();
+    assert!(format!("{error:#}").contains("cannot read"), "{error:#}");
+
+    // Admitted, but SQL Server states no demands yet: not answered.
+    let good = saved(&dir, pbps_model::PlanOrigin::Database, "postgres");
+    assert!(
+        prepare(&project, &good, pbps_db::Driver::Mssql)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn the_plan_check_needs_one_target_and_is_not_a_paths_only_run() {
+    let (dir, project) = project();
+    let plan = saved(&dir, pbps_model::PlanOrigin::Database, "postgres");
+    let error = cmd_doctor_plan(&project, None, &plan, false).err().unwrap();
+    assert!(
+        error.to_string().contains("--env <name> or --db"),
+        "{error}"
+    );
+    use clap::Parser as _;
+    assert!(
+        crate::Cli::try_parse_from(["pbps", "doctor", "--plan", "p.json", "--paths-only"]).is_err()
+    );
+    assert!(
+        crate::Cli::try_parse_from(["pbps", "doctor", "--plan", "p.json", "--env", "dev"]).is_ok()
+    );
+}

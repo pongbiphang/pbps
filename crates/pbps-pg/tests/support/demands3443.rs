@@ -1,0 +1,696 @@
+//! What each demand shape of `pbps_pg::emit::demands` really needs, measured
+//! on PostgreSQL 16 and 18 (#3443, DEC-3443.2).
+//!
+//! Each case is one statement of a demand's shape, run as a narrow login.
+//! With every part of the demand held it must succeed; with any one part
+//! withheld it must fail with `42501` (insufficient privilege, which is also
+//! "must be owner"). So each part is shown both sufficient together and
+//! necessary alone. The statements are hand-written in the shape the emitter
+//! writes (the function each comes from is named beside it); the flow test
+//! of `doctor --plan` runs the emitted statements of its plan.
+//!
+//! Then the questions `doctor --plan` asks are asked as the same login, which
+//! measures that every catalog they read is readable without a grant.
+
+use pbps_db::doctor::{Asked, Demand, Holding, Right, Securable};
+use pbps_db::{Conn, DbError, Driver};
+
+/// What a case is expected to show.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Expect {
+    /// Each part necessary, all of them sufficient.
+    Demand,
+    /// Runs without the part and with it: advice, never a gap.
+    Advised,
+    /// Refused even with every part: only a superuser may.
+    Superuser,
+}
+
+struct Case {
+    shape: &'static str,
+    /// As the superuser, after the schema `{s}` (owned by `{o}`, `USAGE`
+    /// granted to `{a}`) is made.
+    setup: &'static str,
+    /// The demand's parts, each granted as the superuser.
+    parts: &'static [&'static str],
+    /// As the login `{a}`.
+    run: &'static str,
+    expect: Expect,
+}
+
+const CASES: &[Case] = &[
+    // `ALTER TABLE` (emit/column.rs): ownership, here through membership.
+    Case {
+        shape: "ALTER by ownership",
+        setup: "CREATE TABLE {s}.t (id int); ALTER TABLE {s}.t OWNER TO {o};",
+        parts: &["GRANT {o} TO {a};"],
+        run: "ALTER TABLE {s}.t ADD COLUMN c int;",
+        expect: Expect::Demand,
+    },
+    // `COMMENT ON TABLE` (emit.rs comment_on): ownership too.
+    Case {
+        shape: "COMMENT by ownership",
+        setup: "CREATE TABLE {s}.t (id int); ALTER TABLE {s}.t OWNER TO {o};",
+        parts: &["ALTER TABLE {s}.t OWNER TO {a};"],
+        run: "COMMENT ON TABLE {s}.t IS 'x';",
+        expect: Expect::Demand,
+    },
+    // `DROP TABLE` (emit/table.rs): the schema's owner may drop it too.
+    Case {
+        shape: "DROP by schema ownership",
+        setup: "CREATE TABLE {s}.t (id int); ALTER TABLE {s}.t OWNER TO {o};",
+        parts: &["ALTER SCHEMA {s} OWNER TO {a};"],
+        run: "DROP TABLE {s}.t;",
+        expect: Expect::Demand,
+    },
+    // `DROP TYPE` and `DROP FUNCTION` (emit/type.rs, emit.rs drop_module).
+    Case {
+        shape: "DROP TYPE by schema ownership",
+        setup: "CREATE TYPE {s}.e AS ENUM ('a'); ALTER TYPE {s}.e OWNER TO {o};",
+        parts: &["ALTER SCHEMA {s} OWNER TO {a};"],
+        run: "DROP TYPE {s}.e;",
+        expect: Expect::Demand,
+    },
+    Case {
+        shape: "DROP FUNCTION by ownership",
+        setup: "CREATE FUNCTION {s}.f() RETURNS int LANGUAGE sql AS 'SELECT 1'; \
+                ALTER FUNCTION {s}.f() OWNER TO {o};",
+        parts: &["ALTER FUNCTION {s}.f() OWNER TO {a};"],
+        run: "DROP FUNCTION {s}.f();",
+        expect: Expect::Demand,
+    },
+    // A detach before a drop (emit/table.rs): the parent's and the
+    // partition's owner.
+    Case {
+        shape: "DETACH then DROP",
+        setup: "CREATE TABLE {s}.p (id int) PARTITION BY RANGE (id); \
+                CREATE TABLE {s}.p1 PARTITION OF {s}.p FOR VALUES FROM (0) TO (10); \
+                ALTER TABLE {s}.p OWNER TO {o}; ALTER TABLE {s}.p1 OWNER TO {o};",
+        parts: &[
+            "ALTER TABLE {s}.p OWNER TO {a};",
+            "ALTER TABLE {s}.p1 OWNER TO {a};",
+        ],
+        run: "ALTER TABLE {s}.p DETACH PARTITION {s}.p1; DROP TABLE {s}.p1;",
+        expect: Expect::Demand,
+    },
+    // `ATTACH PARTITION` (emit/partition.rs): both owners.
+    Case {
+        shape: "ATTACH PARTITION",
+        setup: "CREATE TABLE {s}.p (id int) PARTITION BY RANGE (id); \
+                CREATE TABLE {s}.p1 (id int); \
+                ALTER TABLE {s}.p OWNER TO {o}; ALTER TABLE {s}.p1 OWNER TO {o};",
+        parts: &[
+            "ALTER TABLE {s}.p OWNER TO {a};",
+            "ALTER TABLE {s}.p1 OWNER TO {a};",
+        ],
+        run: "ALTER TABLE {s}.p ATTACH PARTITION {s}.p1 FOR VALUES FROM (0) TO (10);",
+        expect: Expect::Demand,
+    },
+    // `CREATE TABLE` (emit/table.rs): `CREATE` on the schema.
+    Case {
+        shape: "CREATE in a schema",
+        setup: "",
+        parts: &["GRANT CREATE ON SCHEMA {s} TO {a};"],
+        run: "CREATE TABLE {s}.n (id int);",
+        expect: Expect::Demand,
+    },
+    // `CREATE INDEX` (emit/index.rs): the table's owner, and `CREATE` on the
+    // schema the index goes into, which `DefineIndex` checks again.
+    Case {
+        shape: "CREATE INDEX",
+        setup: "CREATE TABLE {s}.t (id int); ALTER TABLE {s}.t OWNER TO {o};",
+        parts: &[
+            "ALTER TABLE {s}.t OWNER TO {a};",
+            "GRANT CREATE ON SCHEMA {s} TO {a};",
+        ],
+        run: "CREATE INDEX ix ON {s}.t (id);",
+        expect: Expect::Demand,
+    },
+    // A key's index (emit/constraint.rs) goes through the same check.
+    Case {
+        shape: "ADD UNIQUE",
+        setup: "CREATE TABLE {s}.t (id int); ALTER TABLE {s}.t OWNER TO {o};",
+        parts: &[
+            "ALTER TABLE {s}.t OWNER TO {a};",
+            "GRANT CREATE ON SCHEMA {s} TO {a};",
+        ],
+        run: "ALTER TABLE {s}.t ADD CONSTRAINT u UNIQUE (id);",
+        expect: Expect::Demand,
+    },
+    // A retype rebuilds the column's indexes without that check.
+    Case {
+        shape: "a retype rebuilds its indexes by ownership alone",
+        setup: "CREATE TABLE {s}.t (id int UNIQUE); ALTER TABLE {s}.t OWNER TO {o};",
+        parts: &["ALTER TABLE {s}.t OWNER TO {a};"],
+        run: "ALTER TABLE {s}.t ALTER COLUMN id TYPE bigint;",
+        expect: Expect::Demand,
+    },
+    // Every statement naming an object needs `USAGE` on its schema (294).
+    Case {
+        shape: "USAGE on the schema",
+        setup: "CREATE TABLE {s}.t (id int); ALTER TABLE {s}.t OWNER TO {a}; \
+                REVOKE USAGE ON SCHEMA {s} FROM {a};",
+        parts: &["GRANT USAGE ON SCHEMA {s} TO {a};"],
+        run: "ALTER TABLE {s}.t ADD COLUMN c int;",
+        expect: Expect::Demand,
+    },
+    // `ALTER TABLE ... SET SCHEMA` (emit.rs rename_table): `CREATE` at the
+    // destination.
+    Case {
+        shape: "SET SCHEMA needs CREATE at the destination",
+        setup: "CREATE SCHEMA {s}_to AUTHORIZATION {o}; GRANT USAGE ON SCHEMA {s}_to TO {a}; \
+                CREATE TABLE {s}.t (id int); ALTER TABLE {s}.t OWNER TO {a};",
+        parts: &["GRANT CREATE ON SCHEMA {s}_to TO {a};"],
+        run: "ALTER TABLE {s}.t SET SCHEMA {s}_to;",
+        expect: Expect::Demand,
+    },
+    // A column of a declared type (emit/column.rs): `USAGE` on the type.
+    Case {
+        shape: "USAGE on a type",
+        setup: "CREATE TYPE {s}.e AS ENUM ('a'); ALTER TYPE {s}.e OWNER TO {o}; \
+                REVOKE USAGE ON TYPE {s}.e FROM PUBLIC; \
+                CREATE TABLE {s}.t (id int); ALTER TABLE {s}.t OWNER TO {a};",
+        parts: &["GRANT USAGE ON TYPE {s}.e TO {a};"],
+        run: "ALTER TABLE {s}.t ADD COLUMN c {s}.e;",
+        expect: Expect::Demand,
+    },
+    // `ALTER TYPE ... ADD VALUE` (emit/type_value.rs): the type's owner.
+    Case {
+        shape: "ALTER TYPE by ownership",
+        setup: "CREATE TYPE {s}.e AS ENUM ('a'); ALTER TYPE {s}.e OWNER TO {o};",
+        parts: &["ALTER TYPE {s}.e OWNER TO {a};"],
+        run: "ALTER TYPE {s}.e ADD VALUE 'b';",
+        expect: Expect::Demand,
+    },
+    // A foreign key (emit/constraint.rs): `REFERENCES` on the parent's
+    // columns, per column (#215).
+    Case {
+        shape: "REFERENCES on columns",
+        setup: "CREATE TABLE {s}.p (id int PRIMARY KEY, x int); ALTER TABLE {s}.p OWNER TO {o}; \
+                CREATE TABLE {s}.c (pid int); ALTER TABLE {s}.c OWNER TO {a};",
+        parts: &["GRANT REFERENCES (id) ON {s}.p TO {a};"],
+        run: "ALTER TABLE {s}.c ADD CONSTRAINT fk FOREIGN KEY (pid) REFERENCES {s}.p (id);",
+        expect: Expect::Demand,
+    },
+    // Its probe (preflight.rs): `SELECT` on those columns.
+    Case {
+        shape: "the foreign key probe reads the parent's columns",
+        setup: "CREATE TABLE {s}.p (id int PRIMARY KEY, x int); ALTER TABLE {s}.p OWNER TO {o}; \
+                CREATE TABLE {s}.c (pid int); ALTER TABLE {s}.c OWNER TO {a};",
+        parts: &["GRANT SELECT (id) ON {s}.p TO {a};"],
+        run: "SELECT count(*) FROM {s}.c ch WHERE NOT EXISTS \
+              (SELECT 1 FROM {s}.p p WHERE p.id = ch.pid);",
+        expect: Expect::Demand,
+    },
+    // `CREATE TRIGGER` (emit.rs create_module): `TRIGGER` on the table and
+    // `EXECUTE` on its function. The function is named only inside the
+    // definition, so `demands` states `TRIGGER` alone and leaves `EXECUTE`,
+    // which PUBLIC holds by default, unasked (DEC-3443.2).
+    Case {
+        shape: "TRIGGER plus EXECUTE",
+        setup: "CREATE TABLE {s}.t (id int); ALTER TABLE {s}.t OWNER TO {o}; \
+                CREATE FUNCTION {s}.f() RETURNS trigger LANGUAGE plpgsql \
+                  AS 'BEGIN RETURN NEW; END'; ALTER FUNCTION {s}.f() OWNER TO {o}; \
+                REVOKE EXECUTE ON FUNCTION {s}.f() FROM PUBLIC;",
+        parts: &[
+            "GRANT TRIGGER ON {s}.t TO {a};",
+            "GRANT EXECUTE ON FUNCTION {s}.f() TO {a};",
+        ],
+        run: "CREATE TRIGGER tr BEFORE INSERT ON {s}.t FOR EACH ROW EXECUTE FUNCTION {s}.f();",
+        expect: Expect::Demand,
+    },
+    // `DROP TRIGGER ... ON` (emit.rs drop_module): the table's owner;
+    // `TRIGGER` on it is not enough.
+    Case {
+        shape: "DROP TRIGGER by table ownership",
+        setup: "CREATE TABLE {s}.t (id int); \
+                CREATE FUNCTION {s}.f() RETURNS trigger LANGUAGE plpgsql \
+                  AS 'BEGIN RETURN NEW; END'; \
+                CREATE TRIGGER tr BEFORE INSERT ON {s}.t FOR EACH ROW EXECUTE FUNCTION {s}.f(); \
+                ALTER TABLE {s}.t OWNER TO {o}; GRANT TRIGGER ON {s}.t TO {a};",
+        parts: &["ALTER TABLE {s}.t OWNER TO {a};"],
+        run: "DROP TRIGGER tr ON {s}.t;",
+        expect: Expect::Demand,
+    },
+    // `CREATE EXTENSION` (emit/extension.rs) of a trusted version: `CREATE`
+    // on the database. Its script runs as the bootstrap superuser, so
+    // `CREATE` on the schema it goes into is not asked.
+    Case {
+        shape: "CREATE EXTENSION, trusted",
+        setup: "",
+        parts: &["GRANT CREATE ON DATABASE {db} TO {a};"],
+        run: "CREATE EXTENSION pgcrypto SCHEMA {s};",
+        expect: Expect::Demand,
+    },
+    // ... and of an untrusted one: nothing but superuser.
+    Case {
+        shape: "CREATE EXTENSION, untrusted",
+        setup: "",
+        parts: &[
+            "GRANT CREATE ON DATABASE {db} TO {a};",
+            "GRANT CREATE ON SCHEMA {s} TO {a};",
+        ],
+        run: "CREATE EXTENSION pageinspect SCHEMA {s};",
+        expect: Expect::Superuser,
+    },
+    // `ANALYZE` (emit/rebuild.rs): without ownership it warns and skips.
+    Case {
+        shape: "ANALYZE",
+        setup: "CREATE TABLE {s}.t (id int); ALTER TABLE {s}.t OWNER TO {o};",
+        parts: &["ALTER TABLE {s}.t OWNER TO {a};"],
+        run: "ANALYZE {s}.t;",
+        expect: Expect::Advised,
+    },
+    // `CopyTableRows` (emit/rebuild.rs): `SELECT` on the source and `INSERT`
+    // on the target, inside a `DO` block.
+    Case {
+        shape: "INSERT and SELECT for CopyTableRows",
+        setup: "CREATE TABLE {s}.a (id int); INSERT INTO {s}.a VALUES (1); \
+                CREATE TABLE {s}.b (id int); \
+                ALTER TABLE {s}.a OWNER TO {o}; ALTER TABLE {s}.b OWNER TO {o};",
+        parts: &[
+            "GRANT SELECT ON {s}.a TO {a};",
+            "GRANT INSERT ON {s}.b TO {a};",
+        ],
+        run: "DO $$ BEGIN INSERT INTO {s}.b (id) SELECT id FROM {s}.a; END $$;",
+        expect: Expect::Demand,
+    },
+    // A reference-row delete (emit/row.rs): `DELETE`, and `SELECT` on the key
+    // its `WHERE` reads.
+    Case {
+        shape: "DELETE by key",
+        setup: "CREATE TABLE {s}.r (id int PRIMARY KEY, x int); INSERT INTO {s}.r VALUES (1, 1); \
+                ALTER TABLE {s}.r OWNER TO {o};",
+        parts: &[
+            "GRANT DELETE ON {s}.r TO {a};",
+            "GRANT SELECT (id) ON {s}.r TO {a};",
+        ],
+        run: "DELETE FROM {s}.r WHERE id = 1;",
+        expect: Expect::Demand,
+    },
+    // Its probe (preflight.rs delete_probe): `SELECT` on each referencing
+    // child's key columns, as the apply login. The row check runs as the
+    // child's owner and needs nothing.
+    Case {
+        shape: "the delete probe reads each child's key",
+        setup: "CREATE TABLE {s}.r (id int PRIMARY KEY); INSERT INTO {s}.r VALUES (1); \
+                CREATE TABLE {s}.c (id int, rid int REFERENCES {s}.r (id)); \
+                ALTER TABLE {s}.r OWNER TO {a}; ALTER TABLE {s}.c OWNER TO {o};",
+        parts: &["GRANT SELECT (rid) ON {s}.c TO {a};"],
+        run: "SELECT (SELECT count(*) FROM ONLY {s}.c AS ch WHERE EXISTS \
+              (SELECT 1 FROM {s}.r AS p WHERE p.id = 1 AND (ch.rid) = (p.id))) AS n;",
+        expect: Expect::Demand,
+    },
+    // A `GRANT` (emit/permission.rs): ownership or the privilege with grant
+    // option (decision 428).
+    Case {
+        shape: "GRANT with grant option",
+        setup: "CREATE TABLE {s}.t (id int); ALTER TABLE {s}.t OWNER TO {o};",
+        parts: &["GRANT SELECT ON {s}.t TO {a} WITH GRANT OPTION;"],
+        run: "GRANT SELECT ON {s}.t TO {o2};",
+        expect: Expect::Demand,
+    },
+];
+
+fn fill(sql: &str, s: &str, names: &Names) -> String {
+    sql.replace("{s}", s)
+        .replace("{a}", &names.login)
+        .replace("{o2}", &names.grantee)
+        .replace("{o}", &names.owner)
+        .replace("{db}", &names.db)
+}
+
+struct Names {
+    login: String,
+    owner: String,
+    grantee: String,
+    db: String,
+}
+
+const PASSWORD: &str = "demands-3443";
+
+/// `base` with another database and, optionally, another user.
+fn connection(base: &str, db: &str, user: Option<&str>) -> String {
+    let mut words: Vec<String> = base
+        .split_whitespace()
+        .filter(|w| {
+            !w.starts_with("dbname=")
+                && (user.is_none() || !w.starts_with("user=") && !w.starts_with("password="))
+        })
+        .map(str::to_owned)
+        .collect();
+    words.push(format!("dbname={db}"));
+    if let Some(user) = user {
+        words.push(format!("user={user} password={PASSWORD}"));
+    }
+    words.join(" ")
+}
+
+fn is_privilege_refusal(error: &DbError) -> bool {
+    match error {
+        DbError::Driver { code, .. } => code.as_deref() == Some("42501"),
+        DbError::Context { source, .. } => is_privilege_refusal(source),
+        DbError::BadConnectionString(_)
+        | DbError::Connect { .. }
+        | DbError::ConnectTimeout { .. }
+        | DbError::Refused(_)
+        | DbError::DeadlineExceeded(_)
+        | DbError::WrongSession { .. }
+        | DbError::UnsupportedServer { .. }
+        | DbError::BadRow(_) => false,
+    }
+}
+
+async fn superuser(base: &str, db: &str, sql: &str) {
+    let mut conn = Conn::connect(Driver::Postgres, &connection(base, db, None))
+        .await
+        .expect("connect as the superuser");
+    conn.execute(sql)
+        .await
+        .unwrap_or_else(|e| panic!("{sql}: {e}"));
+}
+
+async fn as_login(base: &str, names: &Names, sql: &str) -> Result<(), DbError> {
+    let mut conn = Conn::connect(
+        Driver::Postgres,
+        &connection(base, &names.db, Some(&names.login)),
+    )
+    .await
+    .expect("connect as the login");
+    conn.execute(sql).await
+}
+
+async fn measure(base: &str, major: &str) {
+    let pid = std::process::id();
+    let names = Names {
+        login: format!("pbps_d3443_a_{pid}"),
+        owner: format!("pbps_d3443_o_{pid}"),
+        grantee: format!("pbps_d3443_g_{pid}"),
+        db: format!("pbps_d3443_{pid}"),
+    };
+    let admin_db = base
+        .split_whitespace()
+        .find_map(|w| w.strip_prefix("dbname="))
+        .expect("the fixture names its database")
+        .to_owned();
+    // `DROP DATABASE` runs alone: a batch is one transaction.
+    let leftover = format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", names.db);
+    superuser(base, &admin_db, &leftover).await;
+    superuser(
+        base,
+        &admin_db,
+        &format!(
+            "DROP ROLE IF EXISTS {a}; DROP ROLE IF EXISTS {o}; \
+             DROP ROLE IF EXISTS {g}; CREATE ROLE {a} LOGIN PASSWORD '{PASSWORD}'; CREATE ROLE {o}; \
+             CREATE ROLE {g};",
+            a = names.login,
+            o = names.owner,
+            g = names.grantee
+        ),
+    )
+    .await;
+    superuser(base, &admin_db, &format!("CREATE DATABASE {}", names.db)).await;
+    // The database's own PUBLIC defaults stand; only `CREATE` on `public`
+    // is withheld, as PostgreSQL 15 and later withhold it.
+    superuser(
+        base,
+        &names.db,
+        "REVOKE CREATE ON SCHEMA public FROM PUBLIC",
+    )
+    .await;
+
+    let mut schema = 0;
+    for case in CASES {
+        // One attempt per withheld part, then one with every part.
+        let attempts = (0..case.parts.len()).map(Some).chain([None]);
+        for withheld in attempts {
+            schema += 1;
+            let s = format!("s{schema}");
+            superuser(
+                base,
+                &names.db,
+                &fill(
+                    // What an earlier case granted the login outside its own
+                    // schema is taken back first.
+                    &format!(
+                        "REVOKE {{o}} FROM {{a}}; REVOKE CREATE ON DATABASE {{db}} FROM {{a}}; \
+                         CREATE SCHEMA {{s}} AUTHORIZATION {{o}}; GRANT USAGE ON SCHEMA {{s}} TO {{a}}; {}",
+                        case.setup
+                    ),
+                    &s,
+                    &names,
+                ),
+            )
+            .await;
+            for (i, part) in case.parts.iter().enumerate() {
+                if Some(i) != withheld {
+                    superuser(base, &names.db, &fill(part, &s, &names)).await;
+                }
+            }
+            let result = as_login(base, &names, &fill(case.run, &s, &names)).await;
+            let label = format!("PostgreSQL {major}, {}, withheld {withheld:?}", case.shape);
+            match (case.expect, withheld, &result) {
+                (Expect::Demand, None, Ok(())) | (Expect::Advised, _, Ok(())) => {}
+                (Expect::Demand, Some(_), Err(error)) | (Expect::Superuser, _, Err(error))
+                    if is_privilege_refusal(error) => {}
+                _ => panic!("{label}: {:?}", result.map_err(|e| e.to_string())),
+            }
+        }
+    }
+
+    questions_as_the_login(base, &names).await;
+
+    superuser(
+        base,
+        &admin_db,
+        &format!("DROP DATABASE {} WITH (FORCE)", names.db),
+    )
+    .await;
+    for role in [&names.login, &names.owner, &names.grantee] {
+        superuser(base, &admin_db, &format!("DROP ROLE {role}")).await;
+    }
+}
+
+/// The questions `doctor --plan` asks, asked as the narrow login: every
+/// catalog they read answers without a grant, and each answer is the one the
+/// cases above measured.
+async fn questions_as_the_login(base: &str, names: &Names) {
+    superuser(
+        base,
+        &names.db,
+        &fill(
+            "CREATE SCHEMA q AUTHORIZATION {o}; GRANT USAGE ON SCHEMA q TO {a}; \
+             CREATE TABLE q.mine (id int PRIMARY KEY); ALTER TABLE q.mine OWNER TO {a}; \
+             CREATE TABLE q.theirs (id int, rid int REFERENCES q.mine (id)); \
+             ALTER TABLE q.theirs OWNER TO {o}; GRANT SELECT (rid) ON q.theirs TO {a}; \
+             CREATE TYPE q.e AS ENUM ('a'); ALTER TYPE q.e OWNER TO {o}; \
+             CREATE FUNCTION q.f(integer) RETURNS int LANGUAGE sql AS 'SELECT 1'; \
+             ALTER FUNCTION q.f(integer) OWNER TO {o};",
+            "q",
+            names,
+        ),
+    )
+    .await;
+    let table = |name: &str| pbps_model::ObjectName::new("q", name);
+    let ask = |right, on| Asked {
+        demand: Demand::new(right, on),
+        created: false,
+    };
+    let asked = vec![
+        ask(Right::Ownership, Securable::Relation(table("mine"))),
+        ask(Right::Ownership, Securable::Relation(table("theirs"))),
+        ask(Right::Drop, Securable::Relation(table("theirs"))),
+        ask(Right::Privilege("CREATE"), Securable::Schema("q".into())),
+        ask(Right::Privilege("USAGE"), Securable::Schema("q".into())),
+        ask(Right::Ownership, Securable::Type(table("e"))),
+        ask(Right::Privilege("USAGE"), Securable::Type(table("e"))),
+        ask(
+            Right::Drop,
+            Securable::Routine("q.f(integer)".parse().unwrap()),
+        ),
+        ask(Right::Ownership, Securable::Relation(table("gone"))),
+        ask(
+            Right::Privilege("SELECT"),
+            Securable::Referrers(table("mine"), Default::default()),
+        ),
+        ask(
+            Right::Privilege("SELECT"),
+            Securable::Columns(table("theirs"), ["rid".into()].into()),
+        ),
+        ask(
+            Right::Install("1.3".into()),
+            Securable::Extension("pgcrypto".into()),
+        ),
+    ];
+    let mut conn = Conn::connect(
+        Driver::Postgres,
+        &connection(base, &names.db, Some(&names.login)),
+    )
+    .await
+    .expect("connect as the login");
+    let rights = pbps_pg::doctor::plan_rights(&mut conn, &asked)
+        .await
+        .expect("every question is readable as the narrow login");
+    let holding = |i: usize| -> Vec<Holding> {
+        rights
+            .answers
+            .iter()
+            .filter(|a| a.asked == i)
+            .map(|a| a.holding)
+            .collect()
+    };
+    let expected = [
+        (0, Holding::Held),
+        (1, Holding::Missing),
+        (2, Holding::Missing),
+        (3, Holding::Missing),
+        (4, Holding::Held),
+        (5, Holding::Missing),
+        // PUBLIC holds `USAGE` on a new type.
+        (6, Holding::Held),
+        (7, Holding::Missing),
+        (8, Holding::Absent),
+        (10, Holding::Held),
+        (11, Holding::Missing),
+    ];
+    for (i, want) in expected {
+        assert_eq!(
+            holding(i),
+            vec![want],
+            "{:?}: {:?}",
+            asked[i],
+            rights.answers
+        );
+    }
+    // The referrers answer as the child and the schema it is in, both held.
+    assert_eq!(
+        holding(9),
+        vec![Holding::Held, Holding::Held],
+        "{:?}",
+        rights.answers
+    );
+    assert!(
+        rights
+            .answers
+            .iter()
+            .any(|a| a.asked == 9 && a.on == "TABLE \"q\".\"theirs\" (\"rid\")"),
+        "{:?}",
+        rights.answers
+    );
+
+    // Grant authority, and a revoke's original grantor (decisions 428, 483):
+    // held on the login's own table, missing on another's.
+    superuser(
+        base,
+        &names.db,
+        &fill(
+            "GRANT SELECT ON q.mine TO {o2}; GRANT SELECT ON q.theirs TO {o2}",
+            "q",
+            names,
+        ),
+    )
+    .await;
+    let object = |name: &str| pbps_model::GrantTarget::Object(table(name));
+    let grantee: pbps_model::RoleName = names.grantee.as_str().into();
+    let select = pbps_model::Permission::Select;
+    let authority = vec![
+        ask(Right::GrantOption(select), Securable::Grant(object("mine"))),
+        ask(
+            Right::GrantOption(select),
+            Securable::Grant(object("theirs")),
+        ),
+        ask(
+            Right::Revoke(grantee.clone(), select),
+            Securable::Grant(object("mine")),
+        ),
+        ask(
+            Right::Revoke(grantee, select),
+            Securable::Grant(object("theirs")),
+        ),
+    ];
+    let rights = pbps_pg::doctor::plan_rights(&mut conn, &authority)
+        .await
+        .unwrap();
+    let mut held: Vec<(usize, Holding)> = rights
+        .answers
+        .iter()
+        .map(|a| (a.asked, a.holding))
+        .collect();
+    held.sort_by_key(|(i, _)| *i);
+    assert_eq!(
+        held,
+        vec![
+            (0, Holding::Held),
+            (1, Holding::Missing),
+            (2, Holding::Held),
+            (3, Holding::Missing)
+        ],
+        "{:?}",
+        rights.answers
+    );
+
+    // Granted the database's `CREATE`, the trusted install is held; and a
+    // row written into a table the plan creates is answered from the default
+    // ACL, which gives its owner every privilege unless revoked.
+    superuser(
+        base,
+        &names.db,
+        &fill("GRANT CREATE ON DATABASE {db} TO {a}", "q", names),
+    )
+    .await;
+    let then = vec![
+        asked[11].clone(),
+        Asked {
+            demand: Demand::new(
+                Right::Privilege("INSERT"),
+                Securable::Relation(table("new")),
+            ),
+            created: true,
+        },
+    ];
+    let rights = pbps_pg::doctor::plan_rights(&mut conn, &then)
+        .await
+        .unwrap();
+    let mut held: Vec<(usize, Holding)> = rights
+        .answers
+        .iter()
+        .map(|a| (a.asked, a.holding))
+        .collect();
+    held.sort_by_key(|(i, _)| *i);
+    assert_eq!(
+        held,
+        vec![(0, Holding::Held), (1, Holding::Held)],
+        "{:?}",
+        rights.answers
+    );
+    // Negative: a default ACL that takes `INSERT` from the owner is a gap.
+    // Only the global entry can: a per-schema one only adds (decision 484).
+    superuser(
+        base,
+        &names.db,
+        &fill(
+            "ALTER DEFAULT PRIVILEGES FOR ROLE {a} REVOKE INSERT ON TABLES FROM {a}",
+            "q",
+            names,
+        ),
+    )
+    .await;
+    let rights = pbps_pg::doctor::plan_rights(&mut conn, &then[1..])
+        .await
+        .unwrap();
+    assert_eq!(
+        rights.answers[0].holding,
+        Holding::Missing,
+        "{:?}",
+        rights.answers
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs live PostgreSQL 16 and 18; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
+async fn each_demand_shape_is_necessary_and_sufficient_on_16_and_18() {
+    let old = std::env::var("PBPS_TEST_PG_OLD_DB").expect("the PostgreSQL 16 fixture");
+    let current = std::env::var("PBPS_TEST_PG_DB").expect("the PostgreSQL 18 fixture");
+    measure(&old, "16").await;
+    measure(&current, "18").await;
+}

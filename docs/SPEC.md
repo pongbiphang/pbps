@@ -4765,7 +4765,8 @@ requiring `CONTROL` — close to ownership — on every managed schema of every
 project, always, to cover a statement most deployments never emit. That is the
 "make it db_owner" pressure this list exists to refuse. The claim is narrowed
 instead: `ALTER` covers *most* table changes, not every one. Catching the real
-case belongs in the plan-aware pre-flight, which does see the statements.
+case belongs in the plan-aware pre-flight, which does see the statements:
+`doctor --plan` (9.5.1).
 
 For declared role grants on a SQL Server table or module **proven not yet
 created**, `doctor` asks for `CONTROL` on that target's creation schema
@@ -4782,6 +4783,40 @@ project declaring `app.customer` against a database with no `app` fails on its
 first statement; `doctor` names the schema and gives the `CREATE SCHEMA` as the
 remedy. This is distinct from leaving that schema *unasked* for permissions,
 which remains right — there is no securable to ask about.
+
+#### 9.5.1 Readiness of a plan (`doctor --plan`)
+
+**`pbps doctor --plan <file> (--env <name> | --db …)`** answers "can this
+account apply this plan", as the account `apply` will use (DEC-3443.1). It is
+not part of `plan --db`: the account that plans is often not the one that
+applies.
+
+- **Inputs.** A saved plan and one target. Without `--env` or `--db` it is
+  refused; it cannot be combined with `--paths-only`.
+- **Admission.** The plan is read through the checks `apply` makes before it
+  connects: the file is decoded, then admitted with its own checksum (nothing
+  runs, so no `--checksum` is needed) — an offline preview, another dialect,
+  another build or format version is refused — and lowered as `apply` lowers
+  it.
+- **Demands.** Each engine states, beside its emitter, the rights each change
+  spends, its pre-flight probes' reads included (DEC-3443.2). Statement-level
+  reads come from the statement (a drop guard reads the table it drops). Every
+  apply also spends the ledger and lock rights of 9.5, and the read-back of the
+  declared rows (decision 510).
+- **The walk.** Demands are taken in apply order. A securable an earlier
+  statement creates is owned by the apply account, so a later ownership demand
+  on it is met and not asked (it is listed as a note); `DML` into a table the
+  plan creates is still asked, of the account's default privileges. A demand
+  on an object renamed earlier in the plan is asked under the name the
+  database has now.
+- **Findings.** One `permission.missing` per right and securable, naming the
+  first statement that spends it and how many more do; `securable.absent` for
+  an object the database does not hold; `permission.advised` for a right the
+  statement survives without (PostgreSQL's `ANALYZE` skips a table its role
+  does not own).
+- **Exit codes.** 0 when every right is held; 2 for a gap or an absent
+  securable; 1 for a plan it cannot read or admit, an unreachable target, or
+  an engine that does not answer yet (SQL Server and SQLite).
 
 ### 9.6 Explaining a plan
 
@@ -5782,7 +5817,7 @@ around the typed plan and its checksum.
 | User job | Current friction | Proposed capability | Priority |
 |---|---|---|---|
 | Start a project from an existing database | The user must create `pbps.yml`, choose paths, discover the `pull` workflow and work out when to snapshot | `pbps init` detects an empty or new project, asks at most for dialect and environment, previews every file, then writes config + declarations + ids atomically; `--from <env>` chains `pull` and prints the exact next commands | **P0** |
-| Find out why setup fails | Connection, engine version, permissions, paths and ledger readiness each fail later, at a different command | `pbps doctor [--env <name>]` checks what only a connection can answer: reachability, dialect and edition, the minimum permissions, ledger and lock access, whether the environment is mid-deployment, and optionally Docker for 9.3. It runs `validate` rather than reimplementing it. Every failure carries a copy-pastable remedy and connection strings stay redacted | **P0** |
+| Find out why setup fails | Connection, engine version, permissions, paths and ledger readiness each fail later, at a different command | `pbps doctor [--env <name>]` checks what only a connection can answer: reachability, dialect and edition, the minimum permissions, ledger and lock access, whether the environment is mid-deployment, and optionally Docker for 9.3. `pbps doctor --plan <file> --env <name>` asks, as the account `apply` will use, for each right that plan's statements spend (9.5.1). It runs `validate` rather than reimplementing it. Every failure carries a copy-pastable remedy and connection strings stay redacted | **P0** |
 | Understand a plan without reading SQL | The typed plan exists, but the first human-facing artifact is effectively plan.sql | Every `plan` prints a stable summary grouped by table and risk; `pbps explain --plan plan.json` answers **what**, **why**, the risk classes, the probes that will run and the checks that cannot run before the plan, the execution mode (transactional or staged, see ADR-0003) and whether the target is mid-deployment — all without a connection, because the reviewer at the deployment gate may not have one | **P0** |
 | Diagnose CI in the code-review UI | Span diagnostics are good locally, while CI users must open raw logs; and only `verify` currently separates a finding (exit 2) from a tool failure (exit 1), so `plan --check`, `fmt --check` and `validate` report both the same way | Every read-only command supports the same `--format human\|json` and emits the *same typed findings*, with file and line spans. Exit codes are standardized as success / finding / tool failure. **Vendor-native annotations are produced by a converter in `scripts/`, never by the binary** — see 14.3 | **P0** |
 | Discover the declaration format while typing | Users move between YAML and this document, and a misspelled key is found only by running `validate` | Ship versioned JSON Schemas for `pbps.yml` and the declarations, **generated from the loader's own types** so the two cannot drift, plus a `pbps schema` exporter for air-gapped editors, shell completions and generated man pages | **P0** |

@@ -353,6 +353,11 @@ enum Command {
         /// Resolve project input paths without loading declarations or contacting environments
         #[arg(long, conflicts_with_all = ["db", "env"])]
         paths_only: bool,
+
+        /// Check whether the target's account holds every right this saved
+        /// plan's statements spend. Needs --env or --db
+        #[arg(long, conflicts_with = "paths_only")]
+        plan: Option<PathBuf>,
     },
 
     /// Explain a saved plan to whoever has to approve it
@@ -1620,6 +1625,7 @@ fn run() -> anyhow::Result<()> {
             target,
             format,
             paths_only,
+            plan,
         } => {
             if paths_only {
                 return doctor::input_paths(&project, format == OutputFormat::Json);
@@ -1641,6 +1647,14 @@ fn run() -> anyhow::Result<()> {
                     target: target.resolve(&project),
                 }),
             };
+            if let Some(plan) = plan {
+                return doctor::plan::cmd_doctor_plan(
+                    &project,
+                    one,
+                    &plan,
+                    format == OutputFormat::Json,
+                );
+            }
             doctor::cmd_doctor(&project, one, format == OutputFormat::Json)
         }
         Command::Validate { format, since } => cmd_validate(&project, format, since.as_deref()),

@@ -338,6 +338,24 @@ pub trait Engine: Send + Sync {
         Box::pin(async move { Err(not_answered("the account's permissions", self.name())) })
     }
 
+    /// What one change's statements spend, stated beside the engine's emitter
+    /// (DEC-3443.2). Default: `None`, "not answered", which `doctor --plan`
+    /// reports as a check it could not make, never as a plan needing nothing.
+    fn demands(&self, _change: &pbps_model::Change) -> Option<crate::doctor::Demands> {
+        None
+    }
+
+    /// Whether the connected account holds each asked demand, and what every
+    /// apply needs besides (DEC-3443.1). Required knowledge; default: not
+    /// answered.
+    fn plan_rights<'a>(
+        &'a self,
+        _conn: &'a mut Conn,
+        _asked: &'a [crate::doctor::Asked],
+    ) -> EngineFuture<'a, Result<crate::doctor::PlanRights, DbError>> {
+        Box::pin(async move { Err(not_answered("a plan's rights", self.name())) })
+    }
+
     /// Whether each partitioned parent's partitions reach far enough past its
     /// rows (#1789). Advisory; default: not available.
     fn partition_runway<'a>(
@@ -566,6 +584,22 @@ mod tests {
             );
             assert!(!text.contains("not available"), "{text}");
         }
+    }
+
+    /// An engine that states no demands is "not answered" for `doctor
+    /// --plan`, never a plan that needs nothing (DEC-3443.2).
+    #[test]
+    fn an_engine_without_demands_answers_none_and_refuses_the_rights_question() {
+        let change = pbps_model::Change::Row(pbps_model::RowChange::SetDataMode {
+            table: "app.t".parse().unwrap(),
+            from: None,
+            to: None,
+        });
+        assert!(Stub.demands(&change).is_none());
+        let DbError::Refused(text) = not_answered("a plan's rights", "Stub") else {
+            panic!("an unanswered plan question must be a refusal");
+        };
+        assert!(text.starts_with("a plan's rights is not answered for Stub"));
     }
 
     #[test]

@@ -1476,3 +1476,115 @@ and
 and by the live `catalog_read_failures_are_not_unreachable_environments` on
 PostgreSQL 16 and 18 and SQL Server, with the refused-connection control
 `connection_failures_stay_unreachable_environments`.
+
+<a id="dec-3443-1"></a>
+
+**DEC-3443.1. `doctor` splits in two: a plan-free core, and `doctor --plan
+<file>`, which asks the rights the plan's statements spend (#3443; amends
+decisions 38 and 294).** Decision 38 promised that `doctor` reimplements
+nothing. It then predicted, from the declarations and the recorded state, every
+right an apply might spend, ran the differ in memory to stop over-demanding
+(DEC-678.1), and copied the connected planner's normalization (DEC-1511.1). Its
+predictions were wrong in both directions: #678, #1511, #1717 and #1806
+over-demanded, and decision 62's account was declared ready and then failed at
+its first `GRANT`.
+
+The core answers what every apply needs and no plan decides: the connection
+and its state (DEC-1817.1); dialect, edition and capabilities; `validate`; the
+ledger and the lock, their shape and access, the create-time right while
+either is absent, and the timeline migration (DEC-416.1, DEC-822.1); the catalog
+reads `plan --db` itself makes (DEC-1644.1, DEC-1704.1); the partition runway
+(DEC-1789.2, DEC-1925.1); keys and input paths. Its plan-free prediction stays
+until the part of #3443 that removes it; this entry adds the other half.
+
+`doctor --plan <file>` needs `--env` or `--db` and refuses `--paths-only`. It
+reads a saved plan through the checks `apply` makes (`saved_plan::decode`, then
+`admit` with the file's own checksum, since nothing runs here), lowers it as
+`apply` does, and connects as the target. It asks, in apply order, for each
+statement's demand (DEC-3443.2), for the core's ledger and lock rights through
+the core's own question, and for `SELECT` on each table whose rows
+`SavedPlan.data` reads back (decision 510). A demand on a securable a rename
+earlier in the plan moved is asked under the name the database has now. It is
+not part of `plan --db`: the apply login is often not the planning login, and
+`plan --db` keeps its round trips.
+
+Findings are grouped by right and securable: one `permission.missing` each,
+naming the first statement that spends it and how many more do. A securable
+the database does not hold is `securable.absent`, not a gap in rights. A right
+the statement survives without is `permission.advised`, a warning: `ANALYZE`
+warns and skips a table its role does not own. A right an earlier creation in
+the plan meets is not asked and is listed as a `permission.held-by-creation`
+note. These are findings of a plain report, not a new `data` shape, so the
+published envelope schema does not move. A plan it cannot read or admit, an
+unreachable target, or an engine with no answer yet (SQL Server and SQLite in
+this part) exits 1. A gap or an absent securable exits 2; all held exits 0.
+
+The questions are batched, so their round trips do not follow the statement
+count: one question finds every schema, relation, type, routine, extension,
+text search object and the database by kind and name and asks each demand of
+it (a missing row reads as absent, never as not held); one per table whose
+rows are deleted reads its referencing children as the delete probe finds
+them; grant authority reuses the plan-free question per granted object
+(decision 428), and a revoke's original grantor is one catalog question per
+role the plan revokes from (decision 483). Rejected: one round trip per statement, and
+readiness inside `plan --db`.
+
+<a id="dec-3443-2"></a>
+
+**DEC-3443.2. Each engine states a change's demand beside its emitter, in one
+match over `Change` that no wildcard may shorten (#3443).** A demand kept in
+`doctor` had to be remembered for each new change kind on each engine, and
+review is what found it missing. Now `pbps_pg::emit::demands` matches every
+family and every variant by name. A kind added without an arm fails to build
+(E0004). The module starts with `#![forbid(clippy::wildcard_enum_match_arm)]`:
+the workspace lint is only `warn` and can be allowed locally, which `forbid`
+refuses, and a source test pins the attribute, the absence of
+`Change::<Family>(_)` arms, `_ =>`, `matches!` and `if let Change`, and one arm
+per variant counted against the variants `pbps-model/src/change.rs` declares.
+
+A demand is the engine's own word on an engine-free securable
+(`pbps_db::doctor::Demand`): a privilege, ownership (PostgreSQL authorizes DDL
+by ownership, decision 289), the right to drop (the object's or its schema's
+owner), grant authority, a revoke's original grantor, or an extension install.
+Each arm also states the securables its change brings into being and the
+renames it makes. A later ownership demand on a created securable is met
+without a question, since its creator owns it. DML into it is still answered
+against the deployer's default ACL (decision 484), because an owner can revoke
+its own `INSERT`. The pre-flight probes' reads are stated in the same arm,
+because a probe is a function of its change; a dropped foreign key is reported
+so a later delete probe does not read through it (decision 513).
+Statement-level reads come from the typed statement fields (`drop_guard`).
+
+Every demand shape was run on PostgreSQL 16 and 18 as a narrow login, once
+with each part withheld and once with all of them (the live module
+`demands3443` in `pbps-pg`); the demands follow what was measured:
+
+- `ALTER TABLE`, `COMMENT ON`, `ALTER TYPE ... ADD VALUE`, `ATTACH` and
+  `DETACH PARTITION` (both tables), `DROP TRIGGER ... ON` and a retype that
+  rebuilds its indexes: ownership, and `USAGE` on the schema.
+- `DROP TABLE`, `DROP TYPE`, `DROP FUNCTION`: the object's or the schema's
+  owner.
+- `CREATE TABLE`, and `SET SCHEMA` at its destination: `CREATE` on the
+  schema.
+- `CREATE INDEX` and a key's index (`ADD UNIQUE`, `PRIMARY KEY`, `EXCLUDE`):
+  ownership *and* `CREATE` on the schema, which `DefineIndex` checks again
+  for the table's owner. The research expected ownership alone.
+- `CREATE EXTENSION`: a trusted version needs `CREATE` on the database only,
+  because its script runs as the bootstrap superuser, and no `CREATE` on its
+  schema, which the research expected; an untrusted one needs a superuser.
+- A declared type in a column: `USAGE` on the type. A foreign key:
+  `REFERENCES` on the parent's columns, and its probe `SELECT` on them.
+- `CREATE TRIGGER`: `TRIGGER` on the table and `EXECUTE` on its function. The
+  function is named only inside the definition, so only `TRIGGER` is
+  demanded; `EXECUTE` is PUBLIC's by default.
+- A copy of a rebuild: `SELECT` on the source and `INSERT` on the target. A
+  row delete: `DELETE` and `SELECT` on its key; its probe, `SELECT` on each
+  referencing child's key columns, as the apply login. `ANALYZE`: runs either
+  way, so its ownership is advice.
+- A `GRANT`: ownership or the privilege with grant option.
+
+A role change spends nothing here: the PostgreSQL emitter refuses every role
+change as a by-hand step (ADR-0010 §3), so no `CREATEROLE` or `ADMIN` demand
+is stated. Rejected: a required parameter on `Statement::new`, since probes
+and ledger writes are not statements of a change; and a trait method alone,
+since a body that ignores a new variant still compiles.

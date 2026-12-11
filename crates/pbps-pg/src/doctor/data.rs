@@ -99,7 +99,7 @@ pub(super) async fn missing(
 // global ACL (or the engine default when absent); they never replace it.
 // Ordinary rights are not implicit in ownership after a self-revoke. Measured
 // on PostgreSQL 18 and 16, including inherited and PUBLIC ACL recipients.
-async fn future_privilege(
+pub(super) async fn future_privilege(
     conn: &mut Conn,
     schema: &str,
     permission: &str,
