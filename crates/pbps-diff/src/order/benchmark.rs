@@ -231,6 +231,7 @@ fn measure(shape: Shape, reversed: bool) -> Result<Measured, OwnerError> {
         &hints(&shape.declared),
         &std::collections::BTreeSet::new(),
         crate::schema_diff::Rebinding::Candidates,
+        crate::schema_diff::Purpose::Deployment,
         crate::schema_diff::Screen::Text,
         None,
     );
@@ -266,6 +267,7 @@ fn measure(shape: Shape, reversed: bool) -> Result<Measured, OwnerError> {
                 &hints(acyclic),
                 &std::collections::BTreeSet::new(),
                 crate::schema_diff::Rebinding::Candidates,
+                crate::schema_diff::Purpose::Deployment,
                 crate::schema_diff::Screen::Text,
                 None,
             )

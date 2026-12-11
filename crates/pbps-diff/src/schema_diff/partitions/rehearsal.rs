@@ -150,6 +150,7 @@ pub fn questions(
         hints,
         &BTreeSet::new(),
         Rebinding::Candidates,
+        Purpose::Deployment,
         Screen::Text,
         Some(read_back),
     )
@@ -189,6 +190,7 @@ fn asked(
     hints: &Hints,
     also: &BTreeSet<ModuleId>,
     rebinding: Rebinding,
+    purpose: Purpose,
     screen: Screen,
     read_back: Option<&Schema>,
 ) -> Questions {
@@ -207,6 +209,7 @@ fn asked(
         &unanswered,
         also,
         rebinding,
+        purpose,
         screen,
         read_back,
     );
@@ -633,6 +636,7 @@ pub(in super::super) fn leave_to_engine(
     hints: &Hints,
     also: &BTreeSet<ModuleId>,
     rebinding: Rebinding,
+    purpose: Purpose,
     screen: Screen,
     read_back: Option<&Schema>,
     changes: &mut Vec<Change>,
@@ -642,7 +646,7 @@ pub(in super::super) fn leave_to_engine(
         return answered;
     }
     let questions = asked(
-        base, declared, dialect, hints, also, rebinding, screen, read_back,
+        base, declared, dialect, hints, also, rebinding, purpose, screen, read_back,
     );
     let leave = |table: &TableName, kept: Vec<&RelationIndex>, changes: &mut Vec<Change>| {
         changes.retain(|change| !kept.iter().any(|index| drops(change, table, index)));

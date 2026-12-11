@@ -24,6 +24,8 @@ enum T {
     Dot,
     Cast,
     Operator,
+    /// An unsigned integer literal: a type's modifier reads it.
+    Integer(String),
     /// A literal, a parameter or anything else that names nothing.
     Other,
 }
@@ -121,11 +123,17 @@ fn tokens(text: &str) -> Vec<T> {
                 out.push(T::Other);
             }
             _ if c.is_ascii_digit() || c == b'.' || c == b'$' => {
+                let start = i;
                 i += 1;
                 while i < b.len() && (word(b[i]) || b[i] == b'.') {
                     i += 1;
                 }
-                out.push(T::Other);
+                let run = &text[start..i];
+                out.push(if run.bytes().all(|d| d.is_ascii_digit()) {
+                    T::Integer(run.to_owned())
+                } else {
+                    T::Other
+                });
             }
             _ if word(c) => {
                 let start = i;
@@ -327,14 +335,29 @@ fn primary(t: &[T]) -> (u8, Option<String>) {
 }
 
 /// The last name of a type as the parser keeps it: a key word type by its
-/// catalog name (`integer` is `int4`), with its modifiers, zone and array
-/// brackets left out.
+/// catalog name (`integer` is `int4`), with its zone, array bounds and `SETOF`
+/// left out, and its modifiers too but where one picks the type: `float(p)` is
+/// `float4` up to a precision of 24 and `float8` past it (measured on 16.15 and
+/// 18.6, the only key word type whose modifier does). An `ARRAY` or `SETOF`
+/// type is named as its element is: the name is read from the type as
+/// written, and the engine keeps `int4` for `int ARRAY` too.
 fn type_name(t: &[T]) -> Option<String> {
     let mut words = Vec::new();
+    // The precision of a `float(p)`, the only modifier read.
+    let mut precision = None;
     let mut i = 0;
     while i < t.len() {
         match &t[i] {
-            T::Open | T::OpenBracket => i = closing(t, i)?,
+            T::Open | T::OpenBracket => {
+                let close = closing(t, i)?;
+                if t[i] == T::Open
+                    && matches!(words.as_slice(), ["float"] | ["setof", "float"])
+                    && let [T::Integer(p)] = &t[i + 1..close]
+                {
+                    precision = p.parse::<u32>().ok();
+                }
+                i = close;
+            }
             T::Word(w) => words.push(w.as_str()),
             T::Quoted(w) if t.get(i + 1) != Some(&T::Dot) => return Some(w.clone()),
             T::Quoted(_) => {}
@@ -343,12 +366,19 @@ fn type_name(t: &[T]) -> Option<String> {
         }
         i += 1;
     }
+    if words.first() == Some(&"setof") {
+        words.remove(0);
+    }
+    if words.len() > 1 && words.last() == Some(&"array") {
+        words.pop();
+    }
     let with_zone = words.windows(2).any(|w| w == ["with", "time"]);
     let name = match words.as_slice() {
         ["int" | "integer"] => "int4",
         ["smallint"] => "int2",
         ["bigint"] => "int8",
         ["real"] => "float4",
+        ["float"] if precision.is_some_and(|p| p <= 24) => "float4",
         ["float"] | ["double", "precision"] => "float8",
         ["decimal" | "dec" | "numeric"] => "numeric",
         ["boolean"] => "bool",
@@ -393,6 +423,22 @@ mod tests {
             ("(v + 1)::character varying(9)", "varchar"),
             ("(v + 1)::timestamp(3) with time zone", "timestamptz"),
             ("(v + 1)::double precision", "float8"),
+            ("(v + 1)::float(24)", "float4"),
+            ("(v + 1)::float(1)", "float4"),
+            ("(v + 1)::FLOAT ( 24 )", "float4"),
+            ("CAST((w || '') AS float(7))", "float4"),
+            ("(v + 1)::float(25)", "float8"),
+            ("(v + 1)::float(53)", "float8"),
+            ("(v + 1)::float", "float8"),
+            ("(f || f)::float(24) ARRAY", "float4"),
+            ("(f || f)::float(24)[]", "float4"),
+            ("(a || a)::int ARRAY", "int4"),
+            ("(a || a)::int ARRAY[3]", "int4"),
+            ("(a || a)::setof int ARRAY", "int4"),
+            ("(w || '')::setof float(10)", "float4"),
+            ("(w || '')::bit varying(3)", "varbit"),
+            ("(i + i)::interval day to second(2)", "interval"),
+            ("(t + i)::time(2) with time zone", "timetz"),
             ("(v + 1)::pg_catalog.int8", "int8"),
             ("(v + 1)::\"My Type\"", "My Type"),
             ("CASE WHEN v > 0 THEN w END", "case"),

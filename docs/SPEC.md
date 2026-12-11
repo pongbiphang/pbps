@@ -583,8 +583,8 @@ depends_on:
   engine keeps it apart (DEC-3108.1). An own index, key or exclusion the plan
   builds after the parent's copies on the partition (on one it creates or
   attaches, or on a standing one where it adds the parent an index, key or
-  exclusion) is refused by name under a name one of those copies may take
-  first, the engine's name for it or that name numbered; and an own unique
+  exclusion) is refused by name under a name one of the copies built before it
+  may take, the engine's name for it or that name numbered; and an own unique
   one a foreign key references, named or not, where
   the plan adds the parent a unique index, key or primary key over its columns
   that the key would bind to instead (DEC-3108.1). Its

@@ -39591,8 +39591,8 @@ async fn catalog_prose_live_readers_keep_raw_names_and_draft_only_line_comments(
 /// The names PostgreSQL gives its copies of a parent's indexes, keys and exclusion on a
 /// partition, created or attached, are each one `names_copy` answers for its own copy and for
 /// no other (DEC-3108.1), on 16 and 18: column, expression, repeated, `INCLUDE` and long
-/// names, a retry where two copies would share a name, a 55-byte leaf and a leaf of two-byte
-/// characters, both cut to 63 bytes. The exclusion on 18 alone, where a parent may hold one.
+/// names, `float(p)` on each side of 24, a retry where two copies would share a name, a
+/// 55-byte leaf and a leaf of two-byte characters, both cut to 63 bytes. The exclusion on 18 alone, where a parent may hold one.
 #[tokio::test]
 #[ignore = "needs live PostgreSQL 16 and 18; set PBPS_TEST_PG_DB and PBPS_TEST_PG_OLD_DB"]
 async fn a_partitions_copies_take_the_names_the_dialect_answers_for() {
@@ -39669,6 +39669,17 @@ async fn a_partitions_copies_take_the_names_the_dialect_answers_for() {
             index(&["note", "=lower(w)", "=lower(note)"], &[], false),
         ),
         ("ev_i", "(k, v)", index(&["k", "v"], &[], true)),
+        // `float(p)` is `float4` up to 24 and `float8` past it.
+        (
+            "ev_j",
+            "(((v + 1)::float(24)))",
+            index(&["=((v + 1)::float(24))"], &[], false),
+        ),
+        (
+            "ev_k",
+            "(((v + 1)::float(25)))",
+            index(&["=((v + 1)::float(25))"], &[], false),
+        ),
     ];
     let mut copies: Vec<(&str, PartitionCopy<'_>)> = indexes
         .iter()

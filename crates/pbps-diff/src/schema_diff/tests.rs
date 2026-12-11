@@ -2282,6 +2282,7 @@ fn a_connected_plan_leaves_a_standing_computed_column_to_the_catalog() {
             &Hints::default(),
             &BTreeSet::new(),
             Rebinding::Candidates,
+            Purpose::Deployment,
             screen,
             None,
         )
@@ -6338,6 +6339,107 @@ fn a_resolvers_bootstrap_refuses_only_an_own_its_copy_takes_the_name_of() {
         refused_for_name(&bootstrapped, "index", "ev_1_k_s_idx", "ev_1"),
         "{bootstrapped:?}"
     );
+}
+
+/// The resolver's own plans are deployment plans though they take its evidence, as a
+/// bootstrap does: the key rule is asked of them, and only a bootstrap is exempt
+/// (DEC-3108.1). From nothing, a parent's unique index, a new partition's own over its
+/// columns and a key referencing the own: the resolver's ordinary plan refuses the key,
+/// as `plan` does, and the bootstrap of the same declarations plans.
+#[test]
+fn a_resolvers_deployment_plan_asks_the_key_rule_its_bootstrap_does_not() {
+    let mut tree = copies_tree(&["ev_1", "ev_2"], true);
+    copies_table(&mut tree, "ev")
+        .indexes
+        .insert("ev_ks".into(), copies_index(&["k", "s"], true));
+    copies_table(&mut tree, "ev_2")
+        .indexes
+        .insert("ev_2_own".into(), copies_index(&["k", "s"], true));
+    let base = Schema::default();
+    let base_ids = IdsFile::default();
+    let ids = crate::resolve(&tree, &base_ids, &[], &ctx()).unwrap().ids;
+    let resolved = crate::resolver::ordinary(
+        Side {
+            schema: &base,
+            ids: &base_ids,
+        },
+        Side {
+            schema: &tree,
+            ids: &ids,
+        },
+        &Postgres,
+        &Hints::default(),
+    )
+    .map(|plan| plan.changes().clone())
+    .map_err(|e| e.iter().map(ToString::to_string).collect());
+    assert!(refused_for_key(&resolved, "ev_2_own"), "{resolved:?}");
+    // Negative: the bootstrap of the same declarations.
+    let bootstrapped = copies_bootstrapped(&tree);
+    assert!(bootstrapped.is_ok(), "{bootstrapped:?}");
+}
+
+/// A partition's own built with its creation meets only the copies its parent holds then
+/// (DEC-3108.1): the parent's index the plan adds builds its copy after the creation, and the
+/// copy takes the next name, `ev_2_s_idx1` (measured as `leaf_v_idx1` on 16.15 and 18.6).
+/// So an own the creation holds under the name that copy would take first plans. Negatives:
+/// the same own where the parent's index stands, whose copy the creation builds first; and
+/// one split out of the creation, which the parent's new index might take, built after it.
+#[test]
+fn an_own_built_with_its_partition_meets_only_the_copies_standing_then() {
+    let parent_index = |s: &mut Schema| {
+        copies_table(s, "ev")
+            .indexes
+            .insert("ev_v".into(), copies_index(&["s"], false));
+    };
+    let mut declared = copies_tree(&["ev_1", "ev_2"], false);
+    parent_index(&mut declared);
+    copies_table(&mut declared, "ev_2")
+        .indexes
+        .insert("ev_2_s_idx".into(), copies_index(&["note"], false));
+    let planned = copies_planned(&copies_tree(&["ev_1"], false), &declared);
+    assert!(planned.is_ok(), "{planned:?}");
+    // Negative: the parent's index stands, and the creation builds its copy first.
+    let mut was = copies_tree(&["ev_1"], false);
+    parent_index(&mut was);
+    let planned = copies_planned(&was, &declared);
+    assert!(
+        refused_for_name(&planned, "index", "ev_2_s_idx", "ev_2"),
+        "{planned:?}"
+    );
+    // Negative: an own split out of the creation is built after the parent's new copy.
+    let mut declared = copies_tree(&["ev_1", "ev_2"], false);
+    parent_index(&mut declared);
+    copies_table(&mut declared, "ev_2")
+        .indexes
+        .insert("ev_2_s_idx".into(), copies_index(&["s"], false));
+    let planned = copies_planned(&copies_tree(&["ev_1"], false), &declared);
+    assert!(
+        refused_for_name(&planned, "index", "ev_2_s_idx", "ev_2"),
+        "{planned:?}"
+    );
+}
+
+/// The key rule compares a copy's columns with an own's as a key's are compared, the same
+/// count and the same set (DEC-3108.1): a parent's unique index over `(k, k)`, which the
+/// engine takes, backs no key to `(k, s)`, so a tree created with it, a partition's own
+/// unique `(k, s)` and a key referencing that plans. Negative: the parent's over `(k, s)`.
+#[test]
+fn a_parents_repeated_key_column_is_not_taken_for_an_owns_other_column() {
+    let tree = |parent: &[&str]| {
+        let mut s = copies_tree(&["ev_1", "ev_2"], true);
+        copies_table(&mut s, "ev")
+            .indexes
+            .insert("ev_kk".into(), copies_index(parent, true));
+        copies_table(&mut s, "ev_2")
+            .indexes
+            .insert("ev_2_own".into(), copies_index(&["k", "s"], true));
+        s
+    };
+    let planned = copies_planned(&Schema::default(), &tree(&["k", "k"]));
+    assert!(planned.is_ok(), "{planned:?}");
+    // Negative: the parent's over the own's columns.
+    let planned = copies_planned(&Schema::default(), &tree(&["s", "k"]));
+    assert!(refused_for_key(&planned, "ev_2_own"), "{planned:?}");
 }
 
 /// A partition tree is created parent first and every partition after
@@ -16675,6 +16777,7 @@ fn revisions_diffed(base: &Schema, revisions: &[(Schema, Vec<Intent>)]) -> Diffe
         &Hints::default(),
         &BTreeSet::new(),
         Rebinding::Candidates,
+        Purpose::Deployment,
         Screen::Text,
         None,
     )
@@ -17134,6 +17237,7 @@ fn a_long_rename_chain_is_searched_for_cycles_in_linear_time() {
         &Hints::default(),
         &BTreeSet::new(),
         Rebinding::Candidates,
+        Purpose::Deployment,
         Screen::Text,
         None,
     );

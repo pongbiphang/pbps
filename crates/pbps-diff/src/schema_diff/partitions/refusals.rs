@@ -695,28 +695,30 @@ fn built_by(change: &Change) -> Option<(&TableName, Built<'_>)> {
 /// - a copy takes the first name free of the ones the engine gives it, and an
 ///   own built after it under that name fails, "relation already exists". So
 ///   an own named as one of those copies' names is refused
-///   ([`Dialect::names_partition_copy`]), each copy asked, and no other name;
+///   ([`Dialect::names_partition_copy`]), each copy asked, and no other name.
+///   Only the copies standing when the own is built are asked: a copy built
+///   after it takes the next name instead (`leaf_v_idx1`);
 /// - a foreign key binds to the older of two unique indexes over its columns.
 ///   Where the plan adds the parent's unique index, key or primary key that a
 ///   key could be bound to, the copy is older than an own built after it, and a
 ///   key that references the own's columns binds to the copy, in this plan or a
 ///   later one, where no read holds it. A parent's that stands already is not
 ///   asked: its copy was older than such an own before DEC-3108.1 too. An own
-///   with no name is asked too, named as the engine names it. Not asked where
-///   `keys_read_back` is false: a resolver's bootstrap, which a scratch builds
-///   from nothing for what it binds, and reads no key back.
+///   with no name is asked too, named as the engine names it. Not asked of a
+///   [`Purpose::Scratch`] plan, which no key is read back from.
 pub(in super::super) fn refuse_owns_after_copies(
     declared: Side<'_>,
     dialect: &(impl Dialect + ?Sized),
     changes: &[Change],
-    keys_read_back: bool,
+    purpose: Purpose,
     errs: &mut Vec<DiffError>,
 ) {
     let tables = &declared.schema.tables;
     let mut created = BTreeSet::new();
     let mut attached = BTreeSet::new();
-    // What the plan builds on each parent, whose copies it builds on every partition.
-    let mut added: BTreeMap<&TableName, Vec<Built<'_>>> = BTreeMap::new();
+    // What the plan builds on each parent, whose copies it builds on every partition, and
+    // whether apart from the parent's creation.
+    let mut added: BTreeMap<&TableName, Vec<(Built<'_>, bool)>> = BTreeMap::new();
     // What it builds on each partition as its own, and whether apart from its creation.
     let mut owns = Vec::new();
     for change in changes {
@@ -734,7 +736,10 @@ pub(in super::super) fn refuse_owns_after_copies(
                 continue;
             };
         match tables.get(table) {
-            Some(t) if t.partition_by.is_some() => added.entry(table).or_default().extend(built),
+            Some(t) if t.partition_by.is_some() => added
+                .entry(table)
+                .or_default()
+                .extend(built.into_iter().map(|b| (b, apart))),
             Some(t) if t.partition_of.is_some() => {
                 owns.extend(built.into_iter().map(|b| (table, b, apart)));
             }
@@ -751,7 +756,12 @@ pub(in super::super) fn refuse_owns_after_copies(
         else {
             continue;
         };
-        let new = added.get(parent).map_or(&[][..], Vec::as_slice);
+        let new: Vec<&Built<'_>> = added
+            .get(parent)
+            .into_iter()
+            .flatten()
+            .map(|(b, _)| b)
+            .collect();
         // An own with no name is named by the engine, which takes a name no copy holds:
         // the name rule is not asked of it, only the key rule, which names it so.
         let Some(name) = own
@@ -767,12 +777,28 @@ pub(in super::super) fn refuse_owns_after_copies(
             what: own.what,
             reason,
         };
-        let all;
-        let copies = if created.contains(leaf) || attached.contains(leaf) {
-            all = copied_from(of);
-            &all[..]
+        // The copies on the partition when the own is built, by the plan's steps
+        // (docs/ORDERING.md): a creation's own is built with it, in class 7, so it meets
+        // the copies of what its parent holds then, and none of what the plan adds to the
+        // parent apart, in class 13, whose copy then takes a name the own leaves free. An
+        // own built apart is in class 13 too, after the parent's indexes and exclusions
+        // and in no fixed order with its keys, so it meets every copy: of all the parent
+        // holds where the partition is created or attached, else of what the plan adds.
+        let all = copied_from(of);
+        let copies: Vec<&Built<'_>> = if !apart {
+            all.iter()
+                .filter(|c| {
+                    !added
+                        .get(parent)
+                        .into_iter()
+                        .flatten()
+                        .any(|(a, later)| *later && a.what == c.what && a.name == c.name)
+                })
+                .collect()
+        } else if created.contains(leaf) || attached.contains(leaf) {
+            all.iter().collect()
         } else {
-            new
+            new.clone()
         };
         if let Some(declared) = own.name
             && let Some(copy) = copies
@@ -790,12 +816,15 @@ pub(in super::super) fn refuse_owns_after_copies(
         }
         // An own the creation holds is older than what the plan adds to a parent that
         // stands, and younger than what a parent it creates is created with.
-        let after = keys_read_back && (apart || created.contains(parent));
+        let after = purpose == Purpose::Deployment && (apart || created.contains(parent));
         if let Some(keys) = own.backs.as_ref().filter(|_| after)
             && let Some(copy) = new.iter().find(|p| {
-                p.backs
-                    .as_ref()
-                    .is_some_and(|b| b.len() == keys.len() && b.iter().all(|c| keys.contains(c)))
+                // As `referencing_columns` compares a key's: the same count and the same
+                // set, so a parent's `(k, k)` is not taken for an own's `(k, v)`.
+                p.backs.as_ref().is_some_and(|b| {
+                    b.len() == keys.len()
+                        && b.iter().collect::<BTreeSet<_>>() == keys.iter().collect()
+                })
             })
             && let Some((from, key)) = referencing_columns(declared.schema, leaf, keys)
         {

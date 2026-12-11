@@ -11552,9 +11552,18 @@ rules ask every own so built, and refuse it by name before any statement as
   `makeObjectName` forms, then the label numbered from 1 (`ev_2_v_idx`,
   `ev_2_v_idx1`), each cut to 63 bytes. An own built after it under that name
   fails, `relation "ev_2_v_idx" already exists`. So an own is refused when its
-  name is the first name or a numbered one of a copy it is built after: every
-  copy of the parent's on a created or attached partition, the parent's new
-  ones on a standing one (`Dialect::names_partition_copy`, each copy asked).
+  name is the first name or a numbered one of a copy it is built after
+  (`Dialect::names_partition_copy`, each copy asked). Which copies those are is
+  read from the plan's steps (docs/ORDERING.md), not from the final
+  declaration (draft round 4): an own a created partition's `CREATE` holds is
+  built with it in class 7, so it meets the copies of what the parent holds
+  then, and none of what the plan adds to the parent apart in class 13, whose
+  copy is built later and takes the next name (measured: a new partition with
+  an own `leaf_v_idx` over `w`, then the parent's new index on `v`, whose copy
+  becomes `leaf_v_idx1`). An own built apart is in class 13 too, after the
+  parent's indexes and exclusions and in no fixed order with its keys, so it
+  meets every copy of the parent's on a created or attached partition, and the
+  parent's new ones on a standing one.
   The number stands for a retry on a name another relation holds, which is not
   predicted. Measured: the column part is the parent's index attribute names
   (`ChooseIndexColumnNames`), `INCLUDE` columns among them, a repeated one
@@ -11570,7 +11579,13 @@ rules ask every own so built, and refuse it by name before any statement as
   rule. The model keeps an expression as text, so `FigureColname` is read from
   its tokens (`partition_index::label`): a function call, a column, a cast, a
   `COLLATE`, `CASE`, a row and an array as the engine names them, and any other
-  shape as `expr`. An own with no name is not asked: the engine names it, and
+  shape as `expr`. A cast's type is named as the catalog names it, with its
+  modifiers left out but the one that picks the type: `float(p)` is `float4` up
+  to a precision of 24 and `float8` past it, `float` alone `float8`. An `ARRAY`
+  or `SETOF` type is named as its element (`int ARRAY` is `int4`). Measured on
+  16.15 and 18.6 over the key word types that take a modifier (`float`,
+  `numeric`, `bit`, `character`, `interval`, `time`, draft round 4); no other
+  modifier changes the name. An own with no name is not asked: the engine names it, and
   retries past a name a copy holds.
 - **The foreign-key rule.** A key binds to the older of two unique indexes over
   its columns. Measured: the parent's new unique index `ev_kv (k, v)`, then the
@@ -11581,7 +11596,10 @@ rules ask every own so built, and refuse it by name before any statement as
   and the key binds to the own. So an own unique index, key or primary key built
   after the copy of a unique index (with no predicate and column keys only), key
   or primary key **this plan adds** to the parent over the same columns, that a
-  key references (`referencing_columns`), is refused, naming the key and the
+  key references (`referencing_columns`), is refused. The same columns are the
+  same count and the same set, as a key's are compared, so a parent's unique
+  index over `(k, k)`, which the engine takes, does not back a key to an own's
+  `(k, v)` (draft round 4). Such an own is refused, naming the key and the
   parent's object. An own primary key with no name is asked too, and named as
   the engine names it (`Dialect::unnamed_primary_key_name`, `ev_2_pkey`). A key
   on a copy is not read back: the apply that adds it fails on its read-back,
@@ -11603,8 +11621,11 @@ takes from nothing (the own built first, the copy then numbered) fails there,
 "relation already exists", and is refused by the copy-name rule as an ordinary
 plan from nothing is. A standing own under a name no copy takes plans. The
 foreign-key rule is not asked there: the scratch reads no key back, and a key's
-binding in it is nobody's evidence. `bootstrap` alone passes
-`Rebinding::Evidence`, which is how the differ tells it apart.
+binding in it is nobody's evidence. `bootstrap` says so by passing
+`Purpose::Scratch`, and every other plan `Purpose::Deployment`. Round 3 read it
+from `Rebinding::Evidence`, which the resolver's own deployment plans
+(`resolver::ordinary`, `resolver::prepare`) pass too, so a resolved `plan`
+skipped the rule (draft round 4).
 
 **Rejected: refusing every name of the copies' form** (round 2). Round 2
 refused an own under any name of the form `<leaf>_<anything>_<label>[n]`,
@@ -11633,6 +11654,9 @@ Pinned by `a_partitioned_parents_indexes_change_and_a_partitions_own_is_not_take
 `an_own_built_after_its_parents_copies_under_a_copys_name_is_refused`,
 `an_unnamed_own_primary_key_a_key_references_is_asked_by_the_key_rule`,
 `a_resolvers_bootstrap_refuses_only_an_own_its_copy_takes_the_name_of`,
+`a_resolvers_deployment_plan_asks_the_key_rule_its_bootstrap_does_not`,
+`an_own_built_with_its_partition_meets_only_the_copies_standing_then`,
+`a_parents_repeated_key_column_is_not_taken_for_an_owns_other_column`,
 `a_copys_name_is_its_own_copys_and_no_other_copys`,
 `an_expressions_label_is_the_engines`,
 and on 16 and 18 by `support/exclude2448_partitions.rs`:
