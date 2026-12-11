@@ -211,38 +211,17 @@ fn disagreements(rows: &[Row], excused: &[Excuse]) -> Vec<String> {
 /// profile lets the command through (measured with `pbps` 2026-12-11 on a
 /// `dialect: mssql` project; the lines are the places that say it). None is a
 /// wrong result.
-const EXCUSED: &[Excuse] = &[
-    Excuse {
-        dialect: DialectName::Mssql,
-        feature: CommandFeature::Extensions,
-        skew: Skew::LetThrough,
-        reason: "`drop-extension` is let through and ends as an intent that matches nothing, \
-                 `UnusedIntent` in `pbps-diff/src/identity.rs` (nothing is recorded, exit 2); \
-                 `pull --extension x` is let through and, once the database is read, is refused \
-                 because the extension is not installed, `adopt::select_extensions` (read, not \
-                 run: it needs a SQL Server)",
-    },
-    Excuse {
-        dialect: DialectName::Mssql,
-        feature: CommandFeature::DeclaredTypes,
-        skew: Skew::LetThrough,
-        reason: "`rename-type` and `drop-type` are let through and end as an intent that matches \
-                 nothing, `UnusedIntent` in `pbps-diff/src/identity.rs` (nothing is recorded, exit 2); \
-                 a declared type is refused at planning, naming the engine, by \
-                 `declared_types::Mssql` (its module comment; not run)",
-    },
-    Excuse {
-        dialect: DialectName::Mssql,
-        feature: CommandFeature::TableRebuild,
-        skew: Skew::LetThrough,
-        reason: "`rebuild-table` is let through and refused by the command itself, `main.rs` \
+const EXCUSED: &[Excuse] = &[Excuse {
+    dialect: DialectName::Mssql,
+    feature: CommandFeature::TableRebuild,
+    skew: Skew::LetThrough,
+    reason: "`rebuild-table` is let through and refused by the command itself, `main.rs` \
                  `cmd_rebuild_table`: `rebuild-table is only supported for PostgreSQL` (exit 1); \
                  `rebuild-table --withdraw` is let through, is an offline edit of the identity \
                  file that no engine owns, and says what PostgreSQL says, `no rebuild is \
                  recorded for it`, from `rebuild::withdraw` in `pbps-diff/src/rebuild.rs`, which \
                  is true because SQL Server cannot record one",
-    },
-];
+}];
 
 fn rows() -> Vec<Row> {
     let mut rows = Vec::new();

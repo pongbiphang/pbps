@@ -1807,3 +1807,27 @@ schema set nobody consumed is one.
   `released/<n>/` path, `released_formats.json` and the rule tests that apply
   once a release exists. The directory keeps its README so that the root the
   corpus lists exists.
+
+<a id="dec-3465-1"></a>
+
+**DEC-3465.1. SQL Server refuses the commands for extensions, declared types and
+text search objects from the profile, in SQLite's form (#3465).** On a SQL Server
+project `drop-extension`, `--rename-type` and their kin went on to identity
+resolution and ended as an intent that matches nothing, which tells the user to
+look for a misspelling when the engine has no such object.
+
+- **Where.** `mssql_unsupported_command` in `engine/profile.rs` answers the three
+  `CommandFeature`s. The commands already ask the profile before identity is read,
+  through the one mapping from an intent or flag to its feature
+  (`refuse_unsupported_intents`, `refuse_pull_flags`); no call was added at a
+  site. Its `match` lists every variant, so a new one does not compile for SQL
+  Server until it is answered.
+- **The sentences** are SQLite's with the engine named ("SQL Server has no
+  extensions, so extension commands and flags do not apply"). The text search one
+  says "configurations or dictionaries", not "text search": SQL Server has
+  full-text search, a different feature no declaration of pbps names, and a
+  sentence that denied it would be false.
+- **What stays.** `Partitions` is refused later, by the engine, in its own words,
+  and `TableRebuild` is another change's. A refusal exits 1, and the typo's 2 is
+  left for the misspelling it describes.
+

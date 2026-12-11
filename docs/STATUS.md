@@ -731,6 +731,16 @@ catalog census.
 | Database-level DDL triggers | not read | [#2794](https://github.com/pongbiphang/pbps/issues/2794) |
 <!-- /generated:sqlserver -->
 
+**Commands refused by name on SQL Server.** A project on SQL Server has no
+extensions, declared enum or domain types, or text search configurations and
+dictionaries, so `drop-extension`, `drop-search`, `pull --extension`, and the
+`intent` flags `--drop-extension`, `--rename-type`, `--drop-type`,
+`--rename-search` and `--drop-search` are refused before identity is read, in a
+sentence that names the engine (#3465, DEC-3465.1). Nothing is recorded. A
+misspelt name of an object SQL Server does have (a role, a table, a column) is
+still answered as a likely typo. Partitions are refused later, by the engine,
+in its own words.
+
 ## SQLite objects and properties pbps does not hold
 
 Measured against the bundled SQLite (`rusqlite`, DEC-2950.1). SQLite manages

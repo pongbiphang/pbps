@@ -1491,7 +1491,8 @@ update of a package in the plan that adds a use of its type, are refused by name
 **Dropping a package (DEC-2447.8, DEC-2447.9).** Removing a declaration is not a
 drop: `plan` names the package and the command, and a human runs `pbps
 drop-extension NAME --reason WHY` (batch: `pbps intent --drop-extension NAME
-WHY`), which records a tombstone like every other drop. `plan --db` then reads
+WHY`), which records a tombstone like every other drop. On SQL Server, which has no extensions, the command is
+refused by name before anything is recorded (#3465). `plan --db` then reads
 what `DROP EXTENSION NAME RESTRICT` would reach and seals it: the package's
 members (a table of its own, a table someone added to it, with their rows, are
 all deleted and are listed), and the objects outside it that the engine would
