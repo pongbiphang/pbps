@@ -28,15 +28,33 @@ pub(crate) struct Walk {
     /// Ownership demands an earlier change's creation meets, with the
     /// statement that spends each.
     pub by_creation: Vec<(Demand, usize)>,
+    /// Per change, its first statement and how many it has: a demand is
+    /// named by its change's statements, not one of them, since the arm
+    /// that states it does not say which statement spends it.
+    pub spans: BTreeMap<usize, usize>,
 }
 
 impl Walk {
     /// Asks `need` of the database as it stands before the plan: met by an
     /// earlier creation, or under the name an earlier rename moved it from.
-    fn take(&mut self, mut need: Demand, by: Spender, created: &[Securable], renamed: &[Rename]) {
+    /// `own` is what the spending change itself creates.
+    fn take(
+        &mut self,
+        mut need: Demand,
+        by: Spender,
+        created: &[Securable],
+        own: &[Securable],
+        renamed: &[Rename],
+    ) {
         let by_creation = created.iter().any(|c| need.on.owned_through(c));
+        // A probe runs before any statement, when nothing the plan creates
+        // is there to read, so it reads none of it.
+        if need.probe && by_creation {
+            return;
+        }
         // A privilege on a table's rows stays asked even of a table the plan
-        // creates: its owner can revoke it from itself (decision 484).
+        // creates, the spending change included: its owner can revoke it
+        // from itself (decision 484).
         let rows = matches!(need.right, Right::Privilege(_))
             && matches!(
                 need.on,
@@ -46,10 +64,11 @@ impl Walk {
             self.by_creation.push((need, at));
             return;
         }
+        let created = by_creation || (rows && own.iter().any(|c| need.on.owned_through(c)));
         need.on = (renamed.iter().rev()).fold(need.on, |on, (from, to)| on.before_rename(from, to));
         let asked = Asked {
             demand: need,
-            created: by_creation,
+            created,
         };
         match self.asked.iter().position(|a| *a == asked) {
             Some(i) => self.spent_by[i].push(by),
@@ -95,11 +114,12 @@ pub(crate) fn walk<'a>(
                 Securable::Schema(schema),
             ));
         }
+        walk.spans.insert(at, statements.len());
         for mut need in d.needs {
             if let Securable::Referrers(_, gone) = &mut need.on {
                 gone.extend(dropped_keys.iter().cloned());
             }
-            walk.take(need, Some(at), &created, &renamed);
+            walk.take(need, Some(at), &created, &d.creates, &renamed);
         }
         for (from, to) in d.renames {
             match created.iter_mut().find(|c| **c == from) {
@@ -110,12 +130,19 @@ pub(crate) fn walk<'a>(
         created.extend(d.creates);
         dropped_keys.extend(d.drops_keys);
     }
+    // The read-back names each table, so it needs its schema's `USAGE` too.
     for table in data {
-        let need = Demand::new(
+        let read = Demand::new(
             Right::Privilege("SELECT"),
             Securable::Relation(table.clone()),
         );
-        walk.take(need, None, &created, &renamed);
+        let usage = Demand::new(
+            Right::Privilege("USAGE"),
+            Securable::Schema(table.schema.clone()),
+        );
+        for need in [read, usage] {
+            walk.take(need, None, &created, &[], &renamed);
+        }
     }
     Some(walk)
 }
@@ -224,6 +251,10 @@ pub fn cmd_doctor_plan(
             Finding::error("permission.missing", message)
         })
         .collect();
+    findings.extend(rights.every_apply_absent.iter().map(|(on, why)| {
+        let message = format!("{label}: {on} is not there — {why}");
+        Finding::error("securable.absent", message)
+    }));
     findings.extend(findings_of(&plan, &rights.answers, &label, subject));
     findings.extend(held_by_creation(&plan, engine, &label));
     let report = output::Report::<()>::plain(COMMAND, findings);
@@ -313,7 +344,14 @@ fn spender(plan: &Plan, first: Spender, more: usize) -> String {
     let first = match first {
         Some(at) => {
             let head = plan.heads.get(at).map_or("", String::as_str);
-            format!("statement {} of {}: {head}", at + 1, plan.heads.len())
+            let (all, last) = (
+                plan.heads.len(),
+                at + plan.walk.spans.get(&at).unwrap_or(&1),
+            );
+            match last - at {
+                0 | 1 => format!("statement {} of {all}: {head}", at + 1),
+                _ => format!("statements {}–{last} of {all}: {head}", at + 1),
+            }
         }
         None => "reading the declared rows back before the apply records them".to_owned(),
     };

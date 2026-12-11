@@ -591,6 +591,10 @@ pub struct Demand {
     /// The statement runs without it and does less: advice, never a gap
     /// (PostgreSQL's `ANALYZE` warns and skips a table it may not analyze).
     pub advised: bool,
+    /// Read by a pre-flight probe, which runs before any statement and only
+    /// of what the database holds then: never spent on a securable an earlier
+    /// change in the plan creates.
+    pub probe: bool,
 }
 
 impl Demand {
@@ -600,6 +604,7 @@ impl Demand {
             right,
             on,
             advised: false,
+            probe: false,
         }
     }
 }
@@ -663,6 +668,16 @@ impl Securable {
                 columns.retain(|c| !now.contains(c));
                 columns.extend(was.iter().cloned());
             }
+            // A serial column's sequence is found by its table and column.
+            (
+                Self::Grant(GrantTarget::Sequence(c)),
+                Self::Columns(_, was),
+                Self::Columns(table, now),
+            ) if &c.table == table && now.contains(&c.name) => {
+                if let Some(was) = was.first() {
+                    c.name = was.clone();
+                }
+            }
             _ => {}
         }
         back
@@ -709,6 +724,9 @@ pub struct PlanRights {
     /// What every apply spends whatever the plan: the ledger and the lock,
     /// asked as the plan-free `doctor` asks them.
     pub every_apply: Vec<PermissionGap>,
+    /// What every apply needs that the database does not hold, as the
+    /// engine's `GRANT` names it, with why: absent, never a missing right.
+    pub every_apply_absent: Vec<(String, String)>,
 }
 
 #[cfg(test)]
@@ -750,6 +768,25 @@ mod demand_tests {
             Securable::Columns(t("app.t"), ["id".into(), "old".into()].into())
         );
         let elsewhere = Securable::Columns(t("app.u"), ["new".into()].into());
+        assert_eq!(elsewhere.before_rename(&from, &to), elsewhere);
+    }
+
+    #[test]
+    fn a_column_rename_moves_the_sequence_of_that_column_back_to_its_old_name() {
+        let from = Securable::Columns(t("app.t"), ["old".into()].into());
+        let to = Securable::Columns(t("app.t"), ["new".into()].into());
+        let sequence = |table: &str, column: &str| {
+            Securable::Grant(GrantTarget::Sequence(t(table).column(column)))
+        };
+        assert_eq!(
+            sequence("app.t", "new").before_rename(&from, &to),
+            sequence("app.t", "old")
+        );
+        // Negatives: another column's sequence, and the same column name on
+        // another table, are left alone.
+        let other = sequence("app.t", "id");
+        assert_eq!(other.before_rename(&from, &to), other);
+        let elsewhere = sequence("app.u", "new");
         assert_eq!(elsewhere.before_rename(&from, &to), elsewhere);
     }
 

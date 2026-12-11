@@ -15,8 +15,10 @@ use super::{Held, OWNERSHIP, Securable, flag, ledger_tables, optional_flag, spel
 /// Every asked demand's answer, and the ledger and lock rights every apply
 /// spends, asked as the plan-free `doctor` asks them.
 pub async fn plan_rights(conn: &mut Conn, asked: &[Asked]) -> Result<PlanRights, DbError> {
+    let (every_apply, every_apply_absent) = ledger_gaps(conn).await?;
     let mut rights = PlanRights {
-        every_apply: ledger_gaps(conn).await?,
+        every_apply,
+        every_apply_absent,
         ..PlanRights::default()
     };
     let mut catalog = Vec::new();
@@ -60,8 +62,10 @@ fn answer(asked: usize, right: impl Into<String>, on: String, holding: Holding) 
 }
 
 /// The ledger and the lock, through the plan-free `doctor`'s own questions
-/// and its own [`super::missing`], over a [`Held`] that holds nothing else.
-async fn ledger_gaps(conn: &mut Conn) -> Result<Vec<pbps_db::doctor::PermissionGap>, DbError> {
+/// and its own [`super::missing`], over a [`Held`] that holds nothing else;
+/// and the ledger's schema where it is absent, which `missing` leaves to its
+/// caller.
+async fn ledger_gaps(conn: &mut Conn) -> Result<LedgerGaps, DbError> {
     let mut held = Held::default();
     let schema = [crate::state::LEDGER_SCHEMA.to_owned()];
     for (_, present, schema) in super::read_schemas(conn, &schema).await? {
@@ -81,8 +85,17 @@ async fn ledger_gaps(conn: &mut Conn) -> Result<Vec<pbps_db::doctor::PermissionG
             securable: g.securable(),
             why: g.why,
         });
-    Ok(gaps.collect())
+    let absent = match held.ledger_schema {
+        Some(_) => Vec::new(),
+        None => vec![(
+            spell(&On::Schema(crate::state::LEDGER_SCHEMA.to_owned())),
+            "every apply keeps its ledger and its lock in it".to_owned(),
+        )],
+    };
+    Ok((gaps.collect(), absent))
 }
+
+type LedgerGaps = (Vec<pbps_db::doctor::PermissionGap>, Vec<(String, String)>);
 
 /// A demand as the answers spell it, for one never asked: a right an
 /// earlier creation in the plan meets (`permission.held-by-creation`).
@@ -170,9 +183,14 @@ async fn catalog_answers(
         cells.push(word.to_owned());
         shown.push(reported(&demand.right));
     }
-    let params: Vec<Param<'_>> = cells.iter().map(|c| Param::Str(c)).collect();
-    let question = catalog_question(asked.len());
-    let rows = conn.query_with(&question, &params).await?;
+    // A routine's argument types are compared as `format_type` spells them
+    // on the empty path every connection pins (DEC-1564.1), as the plan
+    // saved them.
+    let mut rows = Vec::new();
+    for (question, cells) in catalog_questions(&cells, PER_QUESTION) {
+        let params: Vec<Param<'_>> = cells.iter().map(|c| Param::Str(c)).collect();
+        rows.extend(conn.query_with(&question, &params).await?);
+    }
     // Per demand: whether a row was found, whether every row found holds
     // the right (a routine named without its overload can find several),
     // and whether the extension version is trusted.
@@ -190,8 +208,9 @@ async fn catalog_answers(
         let (present, ok, trusted) = found.get(&i.to_string()).copied().unwrap_or_default();
         let on = spell(&demand.on);
         // Trusted, so the database's `CREATE` is enough; otherwise only a
-        // superuser may.
+        // superuser may. A version the target does not offer is absent.
         let (right, on) = match (&demand.right, trusted) {
+            (Right::Install(v), _) if !present => (reported, format!("{on} version {v}")),
             (Right::Install(v), Some(true)) => ("CREATE".into(), format!("DATABASE, for {on} {v}")),
             (Right::Install(v), _) => (
                 "SUPERUSER".into(),
@@ -228,8 +247,23 @@ fn catalog_key(on: &On) -> (&'static str, String, String, String) {
     }
 }
 
+/// Demands per catalog question: six parameters each, far inside the
+/// protocol's limit of 65,535 for any plan.
+const PER_QUESTION: usize = 1_000;
+
+/// The catalog questions for `cells`, six per demand, at most `per` demands
+/// each. Each demand carries its own index, so the answers join back.
+fn catalog_questions(cells: &[String], per: usize) -> Vec<(String, &[String])> {
+    (cells.chunks(6 * per))
+        .map(|chunk| (catalog_question(chunk.len() / 6), chunk))
+        .collect()
+}
+
 /// Finds each wanted row in its catalog (`o`), then asks the right of it.
-/// `present` is false where no row was found: absent is not "not held".
+/// `present` is false where no row was found: absent is not "not held". An
+/// install asks the rule `extension_provider::script_privilege` measured: a
+/// superuser, a version whose control file asks for none, or a trusted one
+/// with the database's `CREATE`.
 fn catalog_question(count: usize) -> String {
     let values = (0..count)
         .map(|row| {
@@ -249,6 +283,7 @@ SELECT w.i, o.oid IS NOT NULL AS present, o.trusted,
                      FROM pg_catalog.pg_namespace n WHERE n.oid = o.nsp), false)
     WHEN w.right_word = 'INSTALL' THEN (SELECT r.rolsuper FROM pg_catalog.pg_roles r
                                          WHERE r.rolname = current_user)
+      OR NOT COALESCE(o.su, true)
       OR (COALESCE(o.trusted, false) AND pg_catalog.has_database_privilege(o.oid, 'CREATE'))
     WHEN w.kind = 'schema' THEN pg_catalog.has_schema_privilege(o.oid, w.right_word)
     WHEN w.kind = 'type' THEN pg_catalog.has_type_privilege(o.oid, w.right_word)
@@ -271,30 +306,30 @@ SELECT w.i, o.oid IS NOT NULL AS present, o.trusted,
   FROM wanted w
   LEFT JOIN pg_catalog.pg_namespace n ON n.nspname = w.schema_name
   LEFT JOIN LATERAL (
-    SELECT n.oid, n.nspowner AS owner, NULL::oid AS nsp, NULL::boolean AS trusted
+    SELECT n.oid, n.nspowner AS owner, NULL::oid AS nsp, NULL::boolean AS trusted,
+           NULL::boolean AS su
      WHERE w.kind = 'schema' AND n.oid IS NOT NULL
-    UNION ALL SELECT c.oid, c.relowner, c.relnamespace, NULL FROM pg_catalog.pg_class c
+    UNION ALL SELECT c.oid, c.relowner, c.relnamespace, NULL, NULL FROM pg_catalog.pg_class c
      WHERE w.kind = 'relation' AND c.relnamespace = n.oid AND c.relname = w.object_name
        AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
-    UNION ALL SELECT t.oid, t.typowner, t.typnamespace, NULL FROM pg_catalog.pg_type t
+    UNION ALL SELECT t.oid, t.typowner, t.typnamespace, NULL, NULL FROM pg_catalog.pg_type t
      WHERE w.kind = 'type' AND t.typnamespace = n.oid AND t.typname = w.object_name
-    UNION ALL SELECT p.oid, p.proowner, p.pronamespace, NULL FROM pg_catalog.pg_proc p
+    UNION ALL SELECT p.oid, p.proowner, p.pronamespace, NULL, NULL FROM pg_catalog.pg_proc p
      WHERE w.kind = 'routine' AND p.pronamespace = n.oid AND p.proname = w.object_name
        AND ARRAY(SELECT pg_catalog.format_type(u.ty, NULL)
                    FROM pg_catalog.unnest(p.proargtypes) WITH ORDINALITY u(ty, pos) ORDER BY u.pos)
          = ARRAY(SELECT pg_catalog.json_array_elements_text(
                    CASE WHEN w.kind = 'routine' THEN w.detail::json END))
-    UNION ALL SELECT e.oid, e.extowner, NULL, NULL FROM pg_catalog.pg_extension e
+    UNION ALL SELECT e.oid, e.extowner, NULL, NULL, NULL FROM pg_catalog.pg_extension e
      WHERE w.kind = 'extension' AND e.extname = w.object_name
-    UNION ALL SELECT d.oid, d.dictowner, d.dictnamespace, NULL FROM pg_catalog.pg_ts_dict d
+    UNION ALL SELECT d.oid, d.dictowner, d.dictnamespace, NULL, NULL FROM pg_catalog.pg_ts_dict d
      WHERE w.kind = 'dictionary' AND d.dictnamespace = n.oid AND d.dictname = w.object_name
-    UNION ALL SELECT c.oid, c.cfgowner, c.cfgnamespace, NULL FROM pg_catalog.pg_ts_config c
+    UNION ALL SELECT c.oid, c.cfgowner, c.cfgnamespace, NULL, NULL FROM pg_catalog.pg_ts_config c
      WHERE w.kind = 'configuration' AND c.cfgnamespace = n.oid AND c.cfgname = w.object_name
-    UNION ALL SELECT d.oid, d.datdba, NULL,
-           (SELECT v.trusted FROM pg_catalog.pg_available_extension_versions v
-             WHERE v.name = w.object_name AND v.version = w.detail)
-      FROM pg_catalog.pg_database d
-     WHERE w.kind = 'install' AND d.datname = pg_catalog.current_database()
+    UNION ALL SELECT d.oid, d.datdba, NULL, v.trusted, v.superuser
+      FROM pg_catalog.pg_available_extension_versions v
+      JOIN pg_catalog.pg_database d ON d.datname = pg_catalog.current_database()
+     WHERE w.kind = 'install' AND v.name = w.object_name AND v.version = w.detail
   ) o ON true"
     )
 }
@@ -473,4 +508,47 @@ async fn revoke_answers(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A plan of many demands is asked in several questions, each binding at
+    /// most its share of parameters, and every demand's cells, its index
+    /// first, reach exactly one of them in order.
+    #[test]
+    fn the_catalog_question_is_split_below_the_parameter_limit_keeping_each_index() {
+        let cells: Vec<String> = (0..5)
+            .flat_map(|i| {
+                [
+                    i.to_string(),
+                    "relation".into(),
+                    "s".into(),
+                    "t".into(),
+                    String::new(),
+                    "SELECT".into(),
+                ]
+            })
+            .collect();
+        let questions = catalog_questions(&cells, 2);
+        let sizes: Vec<usize> = questions.iter().map(|(_, c)| c.len()).collect();
+        assert_eq!(sizes, vec![12, 12, 6]);
+        for (question, chunk) in &questions {
+            let last = format!("${}::text", chunk.len());
+            assert!(question.contains(&last), "{question}");
+            // Negative: no placeholder past what the question binds.
+            assert!(!question.contains(&format!("${}::text", chunk.len() + 1)));
+        }
+        let joined: Vec<&String> = questions.iter().flat_map(|(_, c)| c.iter()).collect();
+        assert_eq!(joined, cells.iter().collect::<Vec<_>>());
+        let indices: Vec<&str> = questions
+            .iter()
+            .flat_map(|(_, c)| c.iter().step_by(6))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(indices, ["0", "1", "2", "3", "4"]);
+        // Negative: nothing to ask is no question.
+        assert!(catalog_questions(&[], 2).is_empty());
+    }
 }

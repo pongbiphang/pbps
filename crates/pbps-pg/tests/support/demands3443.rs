@@ -301,6 +301,95 @@ const CASES: &[Case] = &[
               (SELECT 1 FROM {s}.r AS p WHERE p.id = 1 AND (ch.rid) = (p.id))) AS n;",
         expect: Expect::Demand,
     },
+    // A numbering source put on a column (emit.rs `numbering`, emit/column.rs
+    // `AddColumn`): an identity's sequence is made in the table's schema,
+    // so `CREATE` there as well as ownership; an owned sequence likewise.
+    Case {
+        shape: "an identity put on a column",
+        setup: "CREATE TABLE {s}.t (id int NOT NULL); ALTER TABLE {s}.t OWNER TO {o};",
+        parts: &[
+            "ALTER TABLE {s}.t OWNER TO {a};",
+            "GRANT CREATE ON SCHEMA {s} TO {a};",
+        ],
+        run: "ALTER TABLE {s}.t ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY;",
+        expect: Expect::Demand,
+    },
+    Case {
+        shape: "an owned sequence put on a column",
+        setup: "CREATE TABLE {s}.t (id int); ALTER TABLE {s}.t OWNER TO {o};",
+        parts: &[
+            "ALTER TABLE {s}.t OWNER TO {a};",
+            "GRANT CREATE ON SCHEMA {s} TO {a};",
+        ],
+        // As the block does it: the sequence is given to the table's owner
+        // (`give_to_table_owner`) before it is linked to the column.
+        run: "DO $$ BEGIN CREATE SEQUENCE {s}.t_id_seq; \
+              EXECUTE pg_catalog.format('ALTER SEQUENCE {s}.t_id_seq OWNER TO %I', \
+                (SELECT pg_catalog.pg_get_userbyid(c.relowner) FROM pg_catalog.pg_class c \
+                  WHERE c.oid = '{s}.t'::pg_catalog.regclass)); \
+              ALTER SEQUENCE {s}.t_id_seq OWNED BY {s}.t.id; \
+              ALTER TABLE {s}.t ALTER COLUMN id SET DEFAULT pg_catalog.nextval('{s}.t_id_seq'); \
+              END $$;",
+        expect: Expect::Demand,
+    },
+    // ... and continued past the column's values, which the block reads: an
+    // owner that revoked its own `SELECT` cannot.
+    Case {
+        shape: "the numbering block reads the column",
+        setup: "CREATE TABLE {s}.t (id int); ALTER TABLE {s}.t OWNER TO {a}; \
+                REVOKE SELECT ON {s}.t FROM {a};",
+        parts: &["GRANT SELECT (id) ON {s}.t TO {a};"],
+        run: "SELECT pg_catalog.max(r.id) FROM {s}.t AS r;",
+        expect: Expect::Demand,
+    },
+    // A partition made beside a DEFAULT (emit.rs `beside_its_default`): `LIKE`
+    // reads the parent; the DEFAULT is locked `SHARE`, its rows of the range
+    // counted `FOR UPDATE` and moved with `DELETE ... RETURNING`. The new
+    // table is the login's own, and takes the rows by its default ACL.
+    Case {
+        shape: "the move out of a DEFAULT",
+        setup: "CREATE TABLE {s}.p (id int) PARTITION BY RANGE (id); \
+                CREATE TABLE {s}.d PARTITION OF {s}.p DEFAULT; INSERT INTO {s}.p VALUES (1), (50); \
+                ALTER TABLE {s}.p OWNER TO {a}; REVOKE SELECT ON {s}.p FROM {a}; \
+                ALTER TABLE {s}.d OWNER TO {o};",
+        parts: &[
+            "GRANT SELECT ON {s}.p TO {a};",
+            "GRANT CREATE ON SCHEMA {s} TO {a};",
+            "GRANT SELECT ON {s}.d TO {a};",
+            "GRANT UPDATE ON {s}.d TO {a};",
+            "GRANT DELETE ON {s}.d TO {a};",
+        ],
+        run: "DO $$ DECLARE n bigint; BEGIN \
+              LOCK TABLE ONLY {s}.d IN SHARE MODE; \
+              CREATE TABLE {s}.n (LIKE {s}.p INCLUDING DEFAULTS); \
+              SELECT count(*) INTO n FROM (SELECT 1 FROM ONLY {s}.d AS r \
+                WHERE r.id >= 0 AND r.id < 10 FOR UPDATE) AS locked; \
+              WITH moved AS (DELETE FROM {s}.d AS r WHERE r.id >= 0 AND r.id < 10 RETURNING id) \
+                INSERT INTO {s}.n (id) SELECT * FROM moved; \
+              ALTER TABLE {s}.p ATTACH PARTITION {s}.n FOR VALUES FROM (0) TO (10); END $$;",
+        expect: Expect::Demand,
+    },
+    // A unique index's probe (preflight/index.rs, count_probes::duplicates)
+    // reads its key columns, and only those.
+    Case {
+        shape: "the unique-index probe reads its key columns",
+        setup: "CREATE TABLE {s}.t (k int, payload int); ALTER TABLE {s}.t OWNER TO {a}; \
+                REVOKE SELECT ON {s}.t FROM {a};",
+        parts: &["GRANT SELECT (k) ON {s}.t TO {a};"],
+        run: "SELECT count(*) FROM (SELECT r.k FROM {s}.t AS r GROUP BY r.k \
+              HAVING count(*) > 1) AS d;",
+        expect: Expect::Demand,
+    },
+    // The read-back of the declared rows (decision 510) names the table, so
+    // it needs its schema's `USAGE` beside `SELECT`.
+    Case {
+        shape: "the read-back names its table's schema",
+        setup: "CREATE TABLE {s}.t (id int); GRANT SELECT ON {s}.t TO {a}; \
+                REVOKE USAGE ON SCHEMA {s} FROM {a};",
+        parts: &["GRANT USAGE ON SCHEMA {s} TO {a};"],
+        run: "SELECT r.id FROM {s}.t AS r;",
+        expect: Expect::Demand,
+    },
     // A `GRANT` (emit/permission.rs): ownership or the privilege with grant
     // option (decision 428).
     Case {
@@ -485,7 +574,10 @@ async fn questions_as_the_login(base: &str, names: &Names) {
              ALTER TABLE q.theirs OWNER TO {o}; GRANT SELECT (rid) ON q.theirs TO {a}; \
              CREATE TYPE q.e AS ENUM ('a'); ALTER TYPE q.e OWNER TO {o}; \
              CREATE FUNCTION q.f(integer) RETURNS int LANGUAGE sql AS 'SELECT 1'; \
-             ALTER FUNCTION q.f(integer) OWNER TO {o};",
+             ALTER FUNCTION q.f(integer) OWNER TO {o}; \
+             CREATE TYPE public.mt AS (x int); \
+             CREATE FUNCTION q.g(public.mt) RETURNS int LANGUAGE sql AS 'SELECT 1'; \
+             ALTER FUNCTION q.g(public.mt) OWNER TO {o};",
             "q",
             names,
         ),
@@ -521,6 +613,22 @@ async fn questions_as_the_login(base: &str, names: &Names) {
             Right::Install("1.3".into()),
             Securable::Extension("pgcrypto".into()),
         ),
+        // A control file that asks for no superuser needs nothing more; a
+        // version the target does not offer is absent, not untrusted.
+        ask(
+            Right::Install("1.0".into()),
+            Securable::Extension("nonsu2447".into()),
+        ),
+        ask(
+            Right::Install("9.9".into()),
+            Securable::Extension("pgcrypto".into()),
+        ),
+        // A routine over a type of a schema the login's own path would show
+        // is found as the plan saved it: the connection pins an empty path.
+        ask(
+            Right::Drop,
+            Securable::Routine("q.g(public.mt)".parse().unwrap()),
+        ),
     ];
     let mut conn = Conn::connect(
         Driver::Postgres,
@@ -552,6 +660,9 @@ async fn questions_as_the_login(base: &str, names: &Names) {
         (8, Holding::Absent),
         (10, Holding::Held),
         (11, Holding::Missing),
+        (12, Holding::Held),
+        (13, Holding::Absent),
+        (14, Holding::Missing),
     ];
     for (i, want) in expected {
         assert_eq!(
@@ -562,6 +673,12 @@ async fn questions_as_the_login(base: &str, names: &Names) {
             rights.answers
         );
     }
+    // The ledger's schema is there.
+    assert!(
+        rights.every_apply_absent.is_empty(),
+        "{:?}",
+        rights.every_apply_absent
+    );
     // The referrers answer as the child and the schema it is in, both held.
     assert_eq!(
         holding(9),
@@ -683,6 +800,19 @@ async fn questions_as_the_login(base: &str, names: &Names) {
         Holding::Missing,
         "{:?}",
         rights.answers
+    );
+    // Without the ledger's schema, every apply's ledger and lock have nowhere
+    // to go: absent, never "ready" and never a missing grant.
+    superuser(base, &names.db, "DROP SCHEMA public CASCADE").await;
+    let rights = pbps_pg::doctor::plan_rights(&mut conn, &[]).await.unwrap();
+    assert_eq!(
+        rights
+            .every_apply_absent
+            .iter()
+            .map(|(on, _)| on.as_str())
+            .collect::<Vec<_>>(),
+        ["SCHEMA \"public\""],
+        "{rights:?}"
     );
 }
 

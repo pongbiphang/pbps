@@ -155,9 +155,18 @@ fn an_engine_without_demands_leaves_the_plan_unanswered() {
     let statements = [Statement::new("CREATE TABLE app.n ();")];
     let steps = [(0, &statements[..])];
     assert!(walk(&changes, &steps, std::iter::empty(), |_| None).is_none());
-    // A plan of no change needs no demand stated, and asks only the read-back.
+    // A plan of no change needs no demand stated, and asks only the read-back:
+    // the table's rows, and its schema's `USAGE` to name it.
     let read_back = walk(&[], &[], [t("app.d")].iter(), |_| None).unwrap();
-    assert_eq!(read_back.spent_by, vec![vec![None]]);
+    assert_eq!(read_back.spent_by, vec![vec![None], vec![None]]);
+    let asked: Vec<&Demand> = read_back.asked.iter().map(|a| &a.demand).collect();
+    assert_eq!(
+        asked,
+        [
+            &Demand::new(Right::Privilege("SELECT"), Securable::Relation(t("app.d"))),
+            &Demand::new(Right::Privilege("USAGE"), Securable::Schema("app".into())),
+        ]
+    );
 }
 
 #[test]
@@ -366,4 +375,80 @@ fn a_right_held_by_creation_is_named_in_the_engines_spelling() {
         assert!(!note.message.contains("Relation("), "{}", note.message);
         assert!(note.message.contains("a right is held"), "{}", note.message);
     }
+}
+
+/// A change of several statements is named by all of them: its arm does not
+/// say which one spends a demand, so naming one could name the wrong one.
+#[test]
+fn a_change_of_several_statements_is_named_by_its_whole_range() {
+    let changes = [set_default("app.t"), set_default("app.u")];
+    let statements = [
+        vec![Statement::new("SELECT 1;")],
+        vec![Statement::new("DROP x;"), Statement::new("CREATE x;")],
+    ];
+    let steps = [(0, &statements[0][..]), (1, &statements[1][..])];
+    let walk = walk(&changes, &steps, std::iter::empty(), pg).unwrap();
+    let heads = vec!["SELECT 1;".into(), "DROP x;".into(), "CREATE x;".into()];
+    let plan = Plan { heads, walk };
+    assert_eq!(spender(&plan, Some(1), 0), "statements 2–3 of 3: DROP x;");
+    // Negative: a change of one statement is named by it alone.
+    assert_eq!(spender(&plan, Some(0), 0), "statement 1 of 3: SELECT 1;");
+}
+
+/// A probe reads the database before any statement, so it reads nothing an
+/// earlier change creates; the same read of a table that is there is asked.
+#[test]
+fn a_probe_of_a_table_the_plan_creates_is_not_asked() {
+    let check = |table: &str| {
+        Change::Constraint(pbps_model::ConstraintChange::AddCheck {
+            table: t(table),
+            name: "c".into(),
+            constraint: pbps_model::CheckConstraint {
+                expression: "x > 0".into(),
+            },
+        })
+    };
+    let probed = |walk: &Walk, table: &str| {
+        walk.asked
+            .iter()
+            .any(|a| a.demand.probe && a.demand.on == Securable::Relation(t(table)))
+    };
+    let walk = walked(&[create("app.n"), check("app.n"), check("app.e")]);
+    assert!(!probed(&walk, "app.n"), "{walk:#?}");
+    assert!(probed(&walk, "app.e"), "{walk:#?}");
+}
+
+/// A row a change writes into the table it creates itself (the move beside a
+/// DEFAULT) is answered from the default ACL, not as an absent table.
+#[test]
+fn a_change_writing_into_its_own_new_table_is_asked_of_its_default_acl() {
+    let table = pbps_model::Table {
+        partition_of: Some(pbps_model::PartitionOf {
+            parent: t("app.p"),
+            bound: pbps_model::PartitionBound::Default,
+            columns: Default::default(),
+        }),
+        ..Default::default()
+    };
+    let partition = Change::Table(TableChange::CreateTable {
+        uid: Uid::generate(UidKind::Table),
+        name: t("app.n"),
+        table: Box::new(table),
+        beside_default: Some(t("app.d")),
+        moves_at_most: None,
+    });
+    let walk = walked(&[partition]);
+    let insert = |on: &str| {
+        walk.asked.iter().find(|a| {
+            a.demand.right == Right::Privilege("INSERT")
+                && a.demand.on == Securable::Relation(t(on))
+        })
+    };
+    assert!(insert("app.n").is_some_and(|a| a.created), "{walk:#?}");
+    // Negative: the DEFAULT it moves rows out of is asked as it stands.
+    let delete = walk
+        .asked
+        .iter()
+        .find(|a| a.demand.right == Right::Privilege("DELETE"));
+    assert!(delete.is_some_and(|a| !a.created), "{walk:#?}");
 }

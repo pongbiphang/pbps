@@ -4802,16 +4802,18 @@ applies.
   spends, its pre-flight probes' reads included (DEC-3443.2). Statement-level
   reads come from the statement (a drop guard reads the table it drops). Every
   apply also spends the ledger and lock rights of 9.5, and the read-back of the
-  declared rows (decision 510).
+  declared rows (decision 510), which needs `USAGE` on each table's schema.
 - **The walk.** Demands are taken in apply order. A securable an earlier
   statement creates is owned by the apply account, so a later ownership demand
   on it is met and not asked (it is listed as a note); `DML` into a table the
   plan creates is still asked, of the account's default privileges. A demand
   on an object renamed earlier in the plan is asked under the name the
-  database has now.
+  database has now. A probe's read of a table an earlier change creates is
+  not asked: the probe runs before it exists.
 - **Findings.** One `permission.missing` per right and securable, naming the
-  first statement that spends it and how many more do; `securable.absent` for
-  an object the database does not hold; `permission.advised` for a right the
+  first change that spends it, by its range of statements, and how many more
+  do; `securable.absent` for an object the database does not hold (the
+  ledger's schema and an extension version the target lacks included); `permission.advised` for a right the
   statement survives without (PostgreSQL's `ANALYZE` skips a table its role
   does not own).
 - **Exit codes.** 0 when every right is held; 2 for a gap or an absent

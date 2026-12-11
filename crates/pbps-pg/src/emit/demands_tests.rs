@@ -351,3 +351,237 @@ fn an_or_pattern_arm_names_each_variant_once() {
     let missing = merged.replace(" | TableChange::RenameTable { .. }", "");
     assert!(check(&missing, &kinds).is_err(), "{missing}");
 }
+
+fn usage(schema: &str) -> Demand {
+    Demand::new(Right::Privilege("USAGE"), Securable::Schema(schema.into()))
+}
+
+fn probe(on: Securable) -> Demand {
+    Demand {
+        probe: true,
+        ..Demand::new(Right::Privilege("SELECT"), on)
+    }
+}
+
+/// An update runs the target version's script, which the install rule
+/// governs (measured in extension_provider.rs): ownership is not enough.
+#[test]
+fn an_extension_update_asks_its_owner_and_the_target_versions_script() {
+    let version = |v: &str| pbps_model::Extension {
+        schema: "ext".into(),
+        version: v.into(),
+    };
+    let update = |name: &str| {
+        demands(&Change::Extension(ExtensionChange::UpdateExtension {
+            uid: Uid::generate(UidKind::Extension),
+            name: pbps_model::ObjectLocalName::new(name),
+            from: version("1.4"),
+            to: version("1.5"),
+            requires: Default::default(),
+            releases: Default::default(),
+        }))
+    };
+    let d = update("hstore");
+    let on = Securable::Extension("hstore".into());
+    assert!(has(&d, Right::Ownership, on.clone()));
+    assert!(has(&d, Right::Install("1.5".into()), on), "{d:?}");
+    // Negative: not the version it leaves, nor any other extension.
+    assert!(!has(
+        &d,
+        Right::Install("1.4".into()),
+        Securable::Extension("hstore".into())
+    ));
+    assert_eq!(
+        d.needs
+            .iter()
+            .filter(|n| matches!(n.right, Right::Install(_)))
+            .count(),
+        1
+    );
+    assert!(!has(
+        &update("citext"),
+        Right::Install("1.5".into()),
+        Securable::Extension("hstore".into())
+    ));
+}
+
+/// A partition made beside a DEFAULT moves the DEFAULT's rows of its range:
+/// `LIKE` reads the parent, the count locks `FOR UPDATE`, the move deletes
+/// and inserts (measured on 16 and 18, DEC-3443.2).
+#[test]
+fn a_partition_beside_a_default_asks_what_the_move_spends() {
+    let create = |beside_default| {
+        let table = pbps_model::Table {
+            partition_of: Some(pbps_model::PartitionOf {
+                parent: t("app.p"),
+                bound: pbps_model::PartitionBound::Default,
+                columns: Default::default(),
+            }),
+            ..Default::default()
+        };
+        demands(&Change::Table(TableChange::CreateTable {
+            uid: Uid::generate(UidKind::Table),
+            name: t("app.n"),
+            table: Box::new(table),
+            beside_default,
+            moves_at_most: None,
+        }))
+    };
+    let d = create(Some(t("app.d")));
+    let default = Securable::Relation(t("app.d"));
+    for word in ["SELECT", "UPDATE", "DELETE"] {
+        assert!(
+            has(&d, Right::Privilege(word), default.clone()),
+            "{word}: {d:?}"
+        );
+    }
+    assert!(has(
+        &d,
+        Right::Privilege("SELECT"),
+        Securable::Relation(t("app.p"))
+    ));
+    assert!(has(
+        &d,
+        Right::Privilege("INSERT"),
+        Securable::Relation(t("app.n"))
+    ));
+    // Negative: a partition with no DEFAULT beside it moves nothing.
+    let alone = create(None);
+    assert!(
+        !alone.needs.iter().any(|n| matches!(
+            n.right,
+            Right::Privilege("DELETE" | "INSERT" | "UPDATE" | "SELECT")
+        )),
+        "{alone:?}"
+    );
+}
+
+/// A numbering source put on a column makes a sequence in the table's
+/// schema, an identity's too, and reads the column to continue past it; one
+/// retuned in place does neither (measured on 16 and 18, DEC-3443.2).
+#[test]
+fn a_numbering_source_put_on_asks_create_and_the_columns_read() {
+    let numbering = |from, to| {
+        demands(&Change::Column(ColumnChange::AlterColumnNumbering {
+            uid: Uid::generate(UidKind::Column),
+            column: t("app.t").column("id"),
+            ty: "integer".parse().unwrap(),
+            from,
+            to,
+        }))
+    };
+    let identity = || pbps_model::ValueSource::Identity(pbps_model::Identity::new(1, 1));
+    let read = Securable::Columns(t("app.t"), ["id".into()].into());
+    let create = Securable::Schema("app".into());
+    let put_on = numbering(pbps_model::ValueSource::None, identity());
+    assert!(
+        has(&put_on, Right::Privilege("CREATE"), create.clone()),
+        "{put_on:?}"
+    );
+    assert!(
+        has(&put_on, Right::Privilege("SELECT"), read.clone()),
+        "{put_on:?}"
+    );
+    // Negative: retuned in place, and given up, need neither.
+    for kept in [
+        numbering(identity(), identity()),
+        numbering(identity(), pbps_model::ValueSource::None),
+    ] {
+        assert!(
+            !has(&kept, Right::Privilege("CREATE"), create.clone()),
+            "{kept:?}"
+        );
+        assert!(
+            !has(&kept, Right::Privilege("SELECT"), read.clone()),
+            "{kept:?}"
+        );
+    }
+    // A column added with one makes its sequence there too.
+    let mut column = pbps_model::Column::new("integer".parse().unwrap());
+    column.value_source = identity();
+    let add = |column| {
+        demands(&Change::Column(ColumnChange::AddColumn {
+            uid: Uid::generate(UidKind::Column),
+            table: t("app.t"),
+            name: "k".into(),
+            column: Box::new(column),
+        }))
+    };
+    assert!(has(
+        &add(column),
+        Right::Privilege("CREATE"),
+        create.clone()
+    ));
+    let plain = add(pbps_model::Column::new("integer".parse().unwrap()));
+    assert!(
+        !has(&plain, Right::Privilege("CREATE"), create),
+        "{plain:?}"
+    );
+}
+
+/// A unique index is counted before apply over its key columns, a probe of
+/// what the database holds; a plain one is not.
+#[test]
+fn a_unique_index_is_probed_over_its_key_columns_only() {
+    let add = |unique, filter: Option<&str>| {
+        demands(&Change::Index(IndexChange::AddIndex {
+            table: t("app.t"),
+            name: "ix".into(),
+            index: Box::new(pbps_model::Index {
+                columns: vec![pbps_model::IndexColumn::column("k")],
+                include: vec!["payload".into()],
+                unique,
+                filter: filter.map(str::to_owned),
+                method: pbps_model::IndexMethod::Btree,
+                storage_parameters: Default::default(),
+                filegroup: None,
+            }),
+            clustered: false,
+            rehearsal: None,
+        }))
+    };
+    let unique = add(true, None);
+    let keys = Securable::Columns(t("app.t"), ["k".into()].into());
+    assert!(unique.needs.contains(&probe(keys.clone())), "{unique:?}");
+    // Under a predicate it reads what the predicate names, which this tool
+    // does not parse: the table.
+    let partial = add(true, Some("k > 0"));
+    assert!(
+        partial
+            .needs
+            .contains(&probe(Securable::Relation(t("app.t")))),
+        "{partial:?}"
+    );
+    // Negative: a plain index is counted by nothing.
+    let plain = add(false, None);
+    assert!(
+        !plain
+            .needs
+            .iter()
+            .any(|n| n.right == Right::Privilege("SELECT")),
+        "{plain:?}"
+    );
+    assert!(plain.needs.contains(&usage("app")));
+}
+
+/// A partition's own NOT NULL is counted first over the partition's rows,
+/// as a column's is; dropping one counts nothing.
+#[test]
+fn a_partitions_not_null_is_probed_and_dropping_it_is_not() {
+    let set = |not_null| {
+        demands(&Change::Partition(PartitionChange::SetPartitionNotNull {
+            uid: Uid::generate(UidKind::Table),
+            table: t("app.p1"),
+            column: "c".into(),
+            not_null,
+        }))
+    };
+    let read = probe(Securable::Relation(t("app.p1")));
+    assert!(set(true).needs.contains(&read), "{:?}", set(true));
+    assert!(!set(false).needs.contains(&read), "{:?}", set(false));
+    assert!(has(
+        &set(false),
+        Right::Ownership,
+        Securable::Relation(t("app.p1"))
+    ));
+}

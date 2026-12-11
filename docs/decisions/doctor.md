@@ -1503,14 +1503,19 @@ reads a saved plan through the checks `apply` makes (`saved_plan::decode`, then
 `apply` does, and connects as the target. It asks, in apply order, for each
 statement's demand (DEC-3443.2), for the core's ledger and lock rights through
 the core's own question, and for `SELECT` on each table whose rows
-`SavedPlan.data` reads back (decision 510). A demand on a securable a rename
+`SavedPlan.data` reads back (decision 510), with `USAGE` on its schema, since
+the read names the table. A demand on a securable a rename
 earlier in the plan moved is asked under the name the database has now. It is
 not part of `plan --db`: the apply login is often not the planning login, and
 `plan --db` keeps its round trips.
 
 Findings are grouped by right and securable: one `permission.missing` each,
-naming the first statement that spends it and how many more do. A securable
-the database does not hold is `securable.absent`, not a gap in rights. A right
+naming the first change that spends it and how many more do. A change is
+named by its whole range of statements ("statements 3–4 of 10"): its arm
+states what the change spends, not which of its statements spends it. A
+securable the database does not hold is `securable.absent`, not a gap in
+rights; so is the ledger's schema, which every apply needs, and an extension
+version the target does not offer. A right
 the statement survives without is `permission.advised`, a warning: `ANALYZE`
 warns and skips a table its role does not own. A right an earlier creation in
 the plan meets is not asked and is listed as a `permission.held-by-creation`
@@ -1526,8 +1531,12 @@ install, and asks each demand of it (a missing row reads as absent, never as
 not held); one per table whose rows are deleted reads its referencing
 children as the delete probe finds them; grant authority reuses the plan-free
 question per granted object (decision 428), and a revoke's original grantor
-is one catalog question per role the plan revokes from (decision 483).
-Rejected: one round trip per statement, and readiness inside `plan --db`.
+is one catalog question per role the plan revokes from (decision 483). The
+catalog question binds six parameters per demand and is split at 1,000
+demands, far inside the protocol's 65,535. It runs on the empty search path
+every connection pins (DEC-1564.1), where `format_type` spells a routine's
+argument types as the plan saved them. Rejected: one round trip per statement, and readiness
+inside `plan --db`.
 
 Two limits are kept, each stated where the finding is read:
 
@@ -1541,7 +1550,9 @@ Two limits are kept, each stated where the finding is read:
   (the delete probe's read of the referencing children, for one) before the
   first statement, so a probe's missing right fails the apply before anything
   runs. The finding still names the statement the
-  probe belongs to, so the remedy points at the change that needs it.
+  probe belongs to, so the remedy points at the change that needs it. A
+  probe reads only what the database holds then: a probe's demand on a
+  securable an earlier change creates is not asked (`Demand::probe`).
 
 <a id="dec-3443-2"></a>
 
@@ -1559,12 +1570,14 @@ per variant counted against the variants `pbps-model/src/change.rs` declares.
 A demand is the engine's own word on an engine-free securable
 (`pbps_db::doctor::Demand`): a privilege, ownership (PostgreSQL authorizes DDL
 by ownership, decision 289), the right to drop (the object's or its schema's
-owner), grant authority, a revoke's original grantor, or an extension install.
+owner), grant authority, a revoke's original grantor, or the right to run an
+extension version's script, for an install or an update.
 Each arm also states the securables its change brings into being and the
 renames it makes. A later ownership demand on a created securable is met
 without a question, since its creator owns it. DML into it is still answered
 against the deployer's default ACL (decision 484), because an owner can revoke
-its own `INSERT`. The pre-flight probes' reads are stated in the same arm,
+its own `INSERT`; so is DML into a table the same change creates, as the
+move beside a DEFAULT inserts into its new partition. The pre-flight probes' reads are stated in the same arm,
 because a probe is a function of its change; a dropped foreign key is reported
 so a later delete probe does not read through it (decision 513).
 Statement-level reads come from the typed statement fields (`drop_guard`).
@@ -1588,8 +1601,28 @@ with each part withheld and once with all of them, by
   referencing child's key columns, as the apply login. `ANALYZE`: runs either
   way, so its ownership is advice.
 - A `GRANT`: ownership or the privilege with grant option.
+- A numbering source put on a column (an identity or an owned sequence, by
+  `AlterColumnNumbering` or with `AddColumn`): ownership and `CREATE` on the
+  table's schema, which the sequence goes into, an identity's too; and
+  `SELECT` on the column, which the block reads to continue past its values.
+  One retuned in place, or given up, needs neither.
+- A partition made beside a DEFAULT: `SELECT` on the parent, which `LIKE`
+  reads; `SELECT`, `UPDATE` and `DELETE` on the DEFAULT, whose rows of the
+  range are counted `FOR UPDATE` and moved with `DELETE ... RETURNING`; and
+  `INSERT` into the new partition, answered from the default ACL.
+- A unique index's probe: `SELECT` on its key columns, or on the table under
+  a predicate, whose columns this tool does not parse (ADR-0009 §1). A
+  partition's own `NOT NULL` probe reads the partition.
+- The read-back of declared rows: `SELECT` on the table and `USAGE` on its
+  schema.
+- `ALTER EXTENSION ... UPDATE`: ownership, and the install rule for the target
+  version, measured on 16 and 18 by `extension_provider`'s
+  `the_connected_role_may_update_what_it_owns_and_nothing_else` and
+  `the_privilege_rule_is_what_the_engine_does_for_each_kind_of_control_file`:
+  a superuser, a version whose control file asks for no superuser, or a
+  trusted one with the database's `CREATE`. An install asks the same rule.
 
-**Measured corrections.** Three demands differ from what was expected, each
+**Measured corrections.** Four demands differ from what was expected, each
 measured on 16 and 18 by
 `demands3443::each_demand_shape_is_necessary_and_sufficient_on_16_and_18`:
 
@@ -1600,6 +1633,10 @@ measured on 16 and 18 by
 - A trusted `CREATE EXTENSION` needs `CREATE` on the database only: its
   script runs as the bootstrap superuser, so `CREATE` on the target schema is
   not checked. An untrusted one needs a superuser.
+- An identity put on a column needs `CREATE` on the table's schema, as an
+  owned sequence does: the engine makes the identity's sequence there and
+  checks it (`ADD GENERATED ... AS IDENTITY`, in `ALTER COLUMN` and in
+  `ADD COLUMN`).
 - `CREATE TRIGGER` needs `TRIGGER` on the table and `EXECUTE` on its
   function, both measured, but only `TRIGGER` is demanded. The function is
   named only inside the definition, which this tool does not parse (ADR-0009
