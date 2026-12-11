@@ -1387,7 +1387,7 @@ impl Dialect for Aliases {
 pub(super) struct Postgres;
 
 thread_local! {
-    /// How many times this thread's [`Postgres`] has named a partition's copy.
+    /// How many names this thread's [`Postgres`] has made for partitions' copies.
     static COPIES_NAMED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -1409,24 +1409,27 @@ impl Dialect for Postgres {
     /// (`pbps_pg::partition_index::copy_names`, with its cut to 63 bytes and its
     /// expression labels) is in a crate that depends on this one, and is pinned
     /// by its own tests and on the engine. The differ's tests here ask which
-    /// copies an own is built after, which this twin answers alike. Each call
-    /// is counted in [`COPIES_NAMED`].
-    fn partition_copy_retry(&self, name: &str) -> Option<usize> {
+    /// copies an own is built after, which this twin answers alike. Each name
+    /// made is counted in [`COPIES_NAMED`].
+    fn partition_copy_retry<'n>(&self, name: &'n str) -> Option<(&'n str, usize)> {
         let stem = name.trim_end_matches(|c: char| c.is_ascii_digit());
+        let labelled = ["_idx", "_key", "_pkey", "_excl"]
+            .iter()
+            .any(|l| stem.ends_with(l));
         match &name[stem.len()..] {
-            "" => Some(0),
+            _ if !labelled => None,
+            "" => Some((stem, 0)),
             n if n.starts_with('0') => None,
-            n => n.parse().ok(),
+            n => Some((stem, n.parse().ok()?)),
         }
     }
     fn partition_copy_names(
         &self,
         leaf: &TableName,
         copy: &pbps_dialect::PartitionCopy<'_>,
-        retries: &BTreeSet<usize>,
+        asked: &BTreeMap<&str, BTreeSet<usize>>,
     ) -> Vec<String> {
         use pbps_dialect::PartitionCopy;
-        COPIES_NAMED.with(|n| n.set(n.get() + 1));
         let column = |k: &pbps_model::IndexColumn| k.key.column().map(|c| c.raw().to_owned());
         let (columns, label): (Option<Vec<String>>, _) = match copy {
             PartitionCopy::PrimaryKey => (Some(Vec::new()), "pkey"),
@@ -1447,13 +1450,17 @@ impl Dialect for Postgres {
             .chain([label])
             .collect::<Vec<_>>()
             .join("_");
-        retries
-            .iter()
+        let names: Vec<String> = asked
+            .get(first.as_str())
+            .into_iter()
+            .flatten()
             .map(|&r| match r {
                 0 => first.clone(),
                 r => format!("{first}{r}"),
             })
-            .collect()
+            .collect();
+        COPIES_NAMED.with(|n| n.set(n.get() + names.len()));
+        names
     }
     fn unnamed_primary_key_name(&self, table: &TableName) -> Option<String> {
         Some(format!("{}_pkey", table.name))
@@ -6504,14 +6511,16 @@ fn an_own_named_as_a_sibling_partitions_copy_in_its_schema_is_refused() {
     assert!(planned.is_ok(), "{planned:?}");
 }
 
-/// Each copy the plan builds is named once, at the retries the owns' names spell, not once
-/// for each own it may meet (round 6 of #3435): thirty partitions created under a parent
-/// with an index, each with an own index of its own name, name thirty copies. Negative: no
-/// own in the schema names none.
+/// A copy is named only at the names the owns in its schema ask of it, each once, not at every
+/// retry of the schema for each copy (rounds 6 and 7 of #3435): thirty partitions created under
+/// a parent with an index on `s`, each with an own index over `note`. Owns named `own_1` to
+/// `own_30`, which no copy takes, make no name; owns named `ev_<n>_s_idx<n+1>`, each a retry of
+/// one copy's name, make thirty, each refused. Negative: no own in the schema makes none.
 #[test]
-fn each_planned_copy_is_named_once_however_many_owns_meet_it() {
+fn each_planned_copy_is_named_only_at_the_names_owns_ask_of_it() {
     let leaves: Vec<String> = (0..30).map(|n| format!("ev_{n}")).collect();
-    let tree = |owns: bool| {
+    // `own` spells each own's name, `{n}` the partition's number and `{n1}` the next.
+    let tree = |own: &str| {
         let mut s = copies_tree(
             &leaves.iter().map(String::as_str).collect::<Vec<_>>(),
             false,
@@ -6519,21 +6528,60 @@ fn each_planned_copy_is_named_once_however_many_owns_meet_it() {
         copies_table(&mut s, "ev")
             .indexes
             .insert("ev_v".into(), copies_index(&["s"], false));
-        for leaf in leaves.iter().filter(|_| owns) {
+        for (n, leaf) in leaves.iter().enumerate().filter(|_| !own.is_empty()) {
+            let name = own
+                .replace("{n1}", &(n + 1).to_string())
+                .replace("{n}", &n.to_string());
             copies_table(&mut s, leaf)
                 .indexes
-                .insert(format!("{leaf}_own").into(), copies_index(&["note"], false));
+                .insert(name.into(), copies_index(&["note"], false));
         }
         s
     };
-    for (owns, named) in [(true, 30), (false, 0)] {
+    for (own, named, plans) in [
+        ("own_{n1}", 0, true),
+        ("ev_{n}_s_idx{n1}", 30, false),
+        ("", 0, true),
+    ] {
         COPIES_NAMED.with(|n| n.set(0));
-        let planned = copies_planned(&Schema::default(), &tree(owns));
-        assert!(planned.is_ok(), "{planned:?}");
+        let planned = copies_planned(&Schema::default(), &tree(own));
+        assert_eq!(planned.is_ok(), plans, "{own}: {planned:?}");
+        assert_eq!(COPIES_NAMED.with(std::cell::Cell::get), named, "{own}");
+    }
+}
+
+/// The key rule reads the foreign keys the plan adds once, by the partition they reference, and
+/// no declared table for each own (round 7 of #3435): thirty partitions created under a parent
+/// with a unique index over `(k, s)`, each with its own unique index over `(k, s)` built after
+/// the copy, read no table for keys where the plan adds none. Negative: with `r_fk` added,
+/// referencing `ev_2`'s `(k, s)`, the own on `ev_2` is refused by the key rule, and still no
+/// table is read for it.
+#[test]
+fn the_key_rule_reads_no_table_for_each_own() {
+    use super::partitions::adoption::TABLES_READ_FOR_KEYS;
+    let leaves: Vec<String> = (0..30).map(|n| format!("ev_{n}")).collect();
+    let leaves: Vec<&str> = leaves.iter().map(String::as_str).collect();
+    let tree = |key: bool| {
+        let mut s = copies_tree(&leaves, key);
+        copies_table(&mut s, "ev")
+            .indexes
+            .insert("ev_ks".into(), copies_index(&["k", "s"], true));
+        for leaf in &leaves {
+            copies_table(&mut s, leaf).indexes.insert(
+                format!("{leaf}_own").into(),
+                copies_index(&["k", "s"], true),
+            );
+        }
+        s
+    };
+    for key in [false, true] {
+        TABLES_READ_FOR_KEYS.with(|n| n.set(0));
+        let planned = copies_planned(&Schema::default(), &tree(key));
+        assert_eq!(refused_for_key(&planned, "ev_2_own"), key, "{planned:?}");
         assert_eq!(
-            COPIES_NAMED.with(std::cell::Cell::get),
-            named,
-            "owns: {owns}"
+            TABLES_READ_FOR_KEYS.with(std::cell::Cell::get),
+            0,
+            "key: {key}"
         );
     }
 }

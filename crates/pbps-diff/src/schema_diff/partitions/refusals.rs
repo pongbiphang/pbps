@@ -1,7 +1,7 @@
 //! Changes to a partitioned table the engine does not carry through its partitions, and why they are refused.
 
 use super::super::*;
-use super::adoption::{referencing_columns, referencing_key, same_key_columns};
+use super::adoption::{referencing_key, same_key_columns};
 use pbps_dialect::PartitionCopy;
 
 #[allow(clippy::too_many_arguments)]
@@ -727,8 +727,10 @@ pub(in super::super) fn refuse_owns_after_copies<'a>(
     let mut added: BTreeMap<&TableName, Vec<(Built<'_>, bool)>> = BTreeMap::new();
     // What it builds on each partition as its own, and whether apart from its creation.
     let mut owns = Vec::new();
-    // The foreign keys it adds, new or added again around a drop of what they were bound to.
-    let mut keys_added = BTreeSet::new();
+    // The foreign keys it adds, new or added again around a drop of what they were bound to,
+    // by the partition and columns they reference as declared: read once per plan, so an own
+    // looks up its partition's alone, and none where the plan adds no key.
+    let mut keys_added: BTreeMap<&TableName, BTreeMap<_, &[ColumnName]>> = BTreeMap::new();
     for change in changes {
         let (table, built, apart) =
             if let Change::Table(TableChange::CreateTable { name, table, .. }) = change {
@@ -742,7 +744,12 @@ pub(in super::super) fn refuse_owns_after_copies<'a>(
                 table, name, ..
             }) = change
             {
-                keys_added.insert((table, name));
+                if let Some(key) = tables.get(table).and_then(|t| t.foreign_keys.get(name)) {
+                    keys_added
+                        .entry(&key.references_table)
+                        .or_default()
+                        .insert((table, name), &key.references_columns);
+                }
                 continue;
             } else if let Some((table, built)) = built_by(change) {
                 (table, vec![built], true)
@@ -760,12 +767,13 @@ pub(in super::super) fn refuse_owns_after_copies<'a>(
             _ => {}
         }
     }
-    // The retries of a copy's name the owns' names in each schema would be: a copy is named
-    // at those alone.
-    let mut asked: BTreeMap<&str, BTreeSet<usize>> = BTreeMap::new();
+    // The retries of a copy's name the owns' names in each schema would be, by stem: a copy is
+    // named at those alone, and an own's name no copy takes asks nothing.
+    let mut asked: BTreeMap<&str, BTreeMap<&str, BTreeSet<usize>>> = BTreeMap::new();
     for (leaf, own, _) in &owns {
-        if let Some(retry) = own.name.and_then(|n| dialect.partition_copy_retry(n.raw())) {
-            asked.entry(&leaf.schema).or_default().insert(retry);
+        if let Some((stem, retry)) = own.name.and_then(|n| dialect.partition_copy_retry(n.raw())) {
+            let schema = asked.entry(&leaf.schema).or_default();
+            schema.entry(stem).or_default().insert(retry);
         }
     }
     let copies = PlannedCopies::of(declared, dialect, &asked, &created, &attached, &added);
@@ -815,8 +823,12 @@ pub(in super::super) fn refuse_owns_after_copies<'a>(
                 .into_iter()
                 .flatten()
                 .find(|(p, _)| p.backs.as_ref().is_some_and(|b| same_key_columns(b, keys)))
-            && let Some((from, key)) =
-                referencing_columns(declared.schema, leaf, keys).find(|fk| keys_added.contains(fk))
+            && let Some(&(from, key)) = keys_added
+                .get(leaf)
+                .into_iter()
+                .flatten()
+                .find(|(_, columns)| same_key_columns(columns, keys))
+                .map(|(fk, _)| fk)
             // The key binds to an older one over its columns where the partition has one: one
             // standing that the plan neither drops nor builds again, or one its creation
             // builds ahead of a copy built apart (measured on 18.6).
@@ -863,12 +875,12 @@ impl<'a> PlannedCopies<'a> {
     /// A partition the plan creates or attaches is built with a copy of each
     /// of what its parent holds then: all but what the plan adds to it apart.
     /// What it adds apart is copied onto every partition the parent has, the
-    /// standing ones too. Each copy is named at the retries `asked` of its
+    /// standing ones too. Each copy is named at the names `asked` of its
     /// schema alone.
     fn of(
         declared: Side<'a>,
         dialect: &(impl Dialect + ?Sized),
-        asked: &BTreeMap<&str, BTreeSet<usize>>,
+        asked: &BTreeMap<&str, BTreeMap<&str, BTreeSet<usize>>>,
         created: &BTreeSet<&TableName>,
         attached: &BTreeSet<&TableName>,
         added: &BTreeMap<&TableName, Vec<(Built<'a>, bool)>>,
@@ -904,9 +916,9 @@ impl<'a> PlannedCopies<'a> {
                     parent,
                     built: built.clone(),
                 };
-                let retries = asked.get(leaf.schema.as_str());
-                for name in retries.map_or_else(Vec::new, |r| {
-                    dialect.partition_copy_names(leaf, &built.copy, r)
+                let names = asked.get(leaf.schema.as_str());
+                for name in names.map_or_else(Vec::new, |n| {
+                    dialect.partition_copy_names(leaf, &built.copy, n)
                 }) {
                     let slot = out.0.entry((&leaf.schema, name)).or_default();
                     if !apart {

@@ -3445,23 +3445,25 @@ pub trait Dialect {
         true
     }
 
-    /// The retry of a copy's name `name` would be: 0 for the name a copy tries
-    /// first, `n` for its `n`th, where that is taken. Which one a copy takes
-    /// depends on every name its schema holds, so a caller asks
-    /// [`Dialect::partition_copy_names`] at each its names would be. The
-    /// default, none, is right for an engine that copies nothing onto a
-    /// partition.
-    fn partition_copy_retry(&self, _name: &str) -> Option<usize> {
+    /// The stem and retry a copy's name `name` would be: retry 0 for the name a
+    /// copy tries first, `n` for its `n`th, where that is taken; none for a
+    /// name no copy takes. Which one a copy takes depends on every name its
+    /// schema holds, so a caller asks [`Dialect::partition_copy_names`] of the
+    /// names its schema's would be. The default, none, is right for an engine
+    /// that copies nothing onto a partition.
+    fn partition_copy_retry<'n>(&self, _name: &'n str) -> Option<(&'n str, usize)> {
         None
     }
 
-    /// The names this engine gives its copy of `copy` on the partition `leaf`
-    /// at each of `retries` (DEC-3108.1).
+    /// Of `asked`, the retries of each stem [`Dialect::partition_copy_retry`]
+    /// reads a schema's names as, the names this engine's copy of `copy` on the
+    /// partition `leaf` takes at one of them (DEC-3108.1): no other name, so
+    /// its cost follows the names asked of it, never every retry of the schema.
     fn partition_copy_names(
         &self,
         _leaf: &TableName,
         _copy: &PartitionCopy<'_>,
-        _retries: &BTreeSet<usize>,
+        _asked: &BTreeMap<&str, BTreeSet<usize>>,
     ) -> Vec<String> {
         Vec::new()
     }

@@ -39751,8 +39751,9 @@ async fn a_partitions_copies_take_the_names_the_dialect_answers_for() {
                     || [*name, parent.as_str()] == ["ev_a", "ev_a2"]
                     || [*name, parent.as_str()] == ["ev_a2", "ev_a"];
                 let pg = Postgres::new();
-                let named = pg.partition_copy_retry(&copy).is_some_and(|r| {
-                    pg.partition_copy_names(&leaf, answered, &[r].into()) == [copy.as_str()]
+                let named = pg.partition_copy_retry(&copy).is_some_and(|(stem, r)| {
+                    pg.partition_copy_names(&leaf, answered, &[(stem, [r].into())].into())
+                        == [copy.as_str()]
                 });
                 assert_eq!(
                     named, same,

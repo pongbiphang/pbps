@@ -3085,7 +3085,7 @@ impl Dialect for Postgres {
         true
     }
 
-    fn partition_copy_retry(&self, name: &str) -> Option<usize> {
+    fn partition_copy_retry<'n>(&self, name: &'n str) -> Option<(&'n str, usize)> {
         partition_index::copy_retry(name)
     }
 
@@ -3093,9 +3093,9 @@ impl Dialect for Postgres {
         &self,
         leaf: &TableName,
         copy: &pbps_dialect::PartitionCopy<'_>,
-        retries: &BTreeSet<usize>,
+        asked: &BTreeMap<&str, BTreeSet<usize>>,
     ) -> Vec<String> {
-        partition_index::copy_names(leaf, copy, retries)
+        partition_index::copy_names(leaf, copy, asked)
     }
 
     fn preflight_with(

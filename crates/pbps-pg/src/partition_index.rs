@@ -5,7 +5,7 @@ mod naming;
 pub use naming::{Allocation, collect_names};
 use pbps_dialect::PartitionCopy;
 use pbps_model::{ColumnName, IndexKey, IndexPart, ObjectLocalName, TableName};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// `attributes` are PostgreSQL's index attribute names, including expression
 /// labels and INCLUDE columns, bound to the index definition by the caller.
@@ -95,17 +95,18 @@ pub(crate) fn distinct(keys: impl IntoIterator<Item = ColumnName>) -> Vec<Column
     names
 }
 
-/// The names PostgreSQL gives its copy of `copy` on the partition `leaf` at
-/// each of `retries` (DEC-3108.1): `ChooseRelationName(leaf, column part,
-/// label)`, the column part the parent's index attribute names, the label
-/// numbered for a retry. Measured on 16.15 and 18.6: a copy takes the parent's
-/// attribute names, `INCLUDE` columns among them, and an expression's as
-/// [`label::of`] reads it; `ev_2_v_idx`, `ev_2_v_idx1`, `ev_2_lower_idx`,
-/// `ev_2_expr_w_idx`, `ev_2_k_w_note_key`, `ev_2_pkey`.
+/// Of `asked`, retries by the stem [`copy_retry`] reads, the names PostgreSQL
+/// gives its copy of `copy` on the partition `leaf` (DEC-3108.1):
+/// `ChooseRelationName(leaf, column part, label)`, the column part the parent's
+/// index attribute names, the label numbered for a retry. Measured on 16.15 and
+/// 18.6: a copy takes the parent's attribute names, `INCLUDE` columns among
+/// them, and an expression's as [`label::of`] reads it; `ev_2_v_idx`,
+/// `ev_2_v_idx1`, `ev_2_lower_idx`, `ev_2_expr_w_idx`, `ev_2_k_w_note_key`,
+/// `ev_2_pkey`.
 pub fn copy_names(
     leaf: &TableName,
     copy: &PartitionCopy<'_>,
-    retries: &BTreeSet<usize>,
+    asked: &BTreeMap<&str, BTreeSet<usize>>,
 ) -> Vec<String> {
     let key = |k: &IndexKey| match k {
         IndexKey::Column(column) => column.clone(),
@@ -134,21 +135,45 @@ pub fn copy_names(
         ),
     };
     let addition = joined(&distinct(keys));
-    retries
-        .iter()
-        .map(|&ordinal| retry(leaf, &addition, label, ordinal))
+    // A retry's number cuts the leaf's and the columns' names again only by its
+    // width, so the retries spelled with as many digits share one stem: a name
+    // is made for each width and for each retry asked, never for each retry of
+    // the schema.
+    let width = |r: usize| r.checked_ilog10().map_or(0, |w| w as usize + 1);
+    (0..=width(usize::MAX))
+        .flat_map(|w| {
+            let first = w.checked_sub(1).map_or(0, |e| 10usize.pow(e as u32));
+            let named = retry(leaf, &addition, label, first);
+            let stem = named.trim_end_matches(|c: char| c.is_ascii_digit());
+            let retries = asked.get(stem).into_iter().flatten();
+            retries
+                .filter(move |&&r| width(r) == w)
+                .map(move |&r| match r {
+                    0 => stem.to_owned(),
+                    r => format!("{stem}{r}"),
+                })
+                .collect::<Vec<_>>()
+        })
         .collect()
 }
 
-/// The retry of a copy's name `name` would be: its trailing number, from 1
-/// with no leading zero, or none for the first.
-pub fn copy_retry(name: &str) -> Option<usize> {
+/// The stem and retry of a copy's name `name` would be: its trailing number,
+/// from 1 with no leading zero, or 0 for none, after a stem that ends in a
+/// copy's label, which `makeObjectName` keeps whole; none for any other name.
+pub fn copy_retry(name: &str) -> Option<(&str, usize)> {
     let stem = name.trim_end_matches(|c: char| c.is_ascii_digit());
-    match &name[stem.len()..] {
-        "" => Some(0),
-        digits if digits.starts_with('0') => None,
-        digits => digits.parse().ok(),
+    if !["_idx", "_key", "_pkey", "_excl"]
+        .iter()
+        .any(|label| stem.ends_with(label))
+    {
+        return None;
     }
+    let retry = match &name[stem.len()..] {
+        "" => 0,
+        digits if digits.starts_with('0') => return None,
+        digits => digits.parse().ok()?,
+    };
+    Some((stem, retry))
 }
 
 fn prefix(s: &str, mut bytes: usize) -> &str {
@@ -164,7 +189,41 @@ mod tests {
 
     /// Whether `name` is one of `copy`'s on `leaf`, asked as the differ asks.
     fn names_copy(leaf: &TableName, copy: &PartitionCopy<'_>, name: &str) -> bool {
-        copy_retry(name).is_some_and(|r| copy_names(leaf, copy, &BTreeSet::from([r])) == [name])
+        copy_retry(name).is_some_and(|(stem, r)| {
+            copy_names(leaf, copy, &BTreeMap::from([(stem, BTreeSet::from([r]))])) == [name]
+        })
+    }
+
+    /// A copy is named at the names asked of it alone, each once, whatever
+    /// else its schema asks (round 7 of #3435): of `ev_2_v_idx`, `..1` and
+    /// `..12` asked beside another column's and another leaf's, `ev_2`'s copy over
+    /// `v` takes those three. Negatives: a name with no copy's label is read
+    /// as none, and nothing asked names nothing.
+    #[test]
+    fn a_copy_is_named_at_the_names_asked_of_it_alone() {
+        let v = index(&["v"], &[]);
+        let ev_2 = TableName::new("app", "ev_2");
+        let asked = [
+            "ev_2_v_idx",
+            "ev_2_v_idx1",
+            "ev_2_v_idx12",
+            "ev_2_w_idx3",
+            "ev_3_v_idx7",
+        ]
+        .into_iter()
+        .filter_map(copy_retry)
+        .fold(BTreeMap::<_, BTreeSet<_>>::new(), |mut m, (stem, r)| {
+            m.entry(stem).or_default().insert(r);
+            m
+        });
+        assert_eq!(
+            copy_names(&ev_2, &PartitionCopy::Index(&v), &asked),
+            ["ev_2_v_idx", "ev_2_v_idx1", "ev_2_v_idx12"]
+        );
+        for name in ["own_1", "own_12", "ev_2_v_idx_own", "ev_2_v_index1"] {
+            assert_eq!(copy_retry(name), None, "{name}");
+        }
+        assert!(copy_names(&ev_2, &PartitionCopy::Index(&v), &BTreeMap::new()).is_empty());
     }
 
     fn index(keys: &[&str], include: &[&str]) -> pbps_model::Index {

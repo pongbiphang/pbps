@@ -11583,11 +11583,15 @@ rules ask every own so built, and refuse it by name before any statement as
   the whole schema: measured on 16.15 and 18.6, a table named `p3_v_idx` makes
   the copy on a new `p3` `p3_v_idx1`. Since every retry is answered, the
   relations elsewhere in the schema change which name a copy takes but not the
-  set of names asked. Each copy is named once per plan, at the retries the
-  owns' names in its schema would be (`Dialect::partition_copy_retry`), and the
-  names are kept by schema and class, so an own is asked by one lookup, not by
-  naming every copy again (draft round 6: a plan creating N partitions, each
-  with an own, named N² copies). Measured: the column part is the parent's index attribute names
+  set of names asked. Each copy is named once per plan, and only at the names
+  the owns in its schema ask of it: `Dialect::partition_copy_retry` reads an
+  own's name as a stem and a retry, and none where its stem ends in no copy's
+  label (`own_1`); a copy looks up the retries of its own stem for each width
+  of a retry's number, which alone changes how its name is cut. The names are
+  kept by schema and class, so an own is asked by one lookup, not by naming
+  every copy again (draft round 6: a plan creating N partitions, each with an
+  own, named N² copies; round 7: owns `own_1` to `own_N`, or each a retry of
+  one copy's name, made N² names). Measured: the column part is the parent's index attribute names
   (`ChooseIndexColumnNames`), `INCLUDE` columns among them, a repeated one
   numbered (`v_v1`), and an expression's the name `FigureColname` gives the
   parent's expression (`lower`, `f` for `m.f(w)`, `w` for a cast of `w`, `text`
@@ -11633,9 +11637,10 @@ rules ask every own so built, and refuse it by name before any statement as
   and the key binds to the own. So an own unique index, key or primary key built
   after the copy of a unique index (with no predicate and column keys only), key
   or primary key **this plan adds** to the parent over the same columns, that a
-  key **this plan adds** references (`referencing_columns`), is refused: a new
+  key **this plan adds** references, is refused: a new
   key, or one added again because the plan drops or rebuilds what it was bound
-  to (draft round 5). A key the plan leaves standing keeps the index it is
+  to (draft round 5). The keys added are read once per plan, by the partition
+  they reference, so an own reads no declared table for them (draft round 7). A key the plan leaves standing keeps the index it is
   bound to, a standing unique `(v, k)` beside the parent's new `(k, v)`, which
   cannot take it (`adopts` compares positions), and an own `(k, v)` the plan
   adds: nothing binds the key again, so nothing is refused. Nor is a key the
@@ -11717,7 +11722,9 @@ Pinned by `a_partitioned_parents_indexes_change_and_a_partitions_own_is_not_take
 `a_parents_repeated_key_column_is_not_taken_for_an_owns_other_column`,
 `an_own_named_as_a_sibling_partitions_copy_in_its_schema_is_refused`,
 `a_foreign_key_the_plan_leaves_standing_does_not_refuse_an_own_built_after_a_copy`,
-`each_planned_copy_is_named_once_however_many_owns_meet_it`,
+`each_planned_copy_is_named_only_at_the_names_owns_ask_of_it`,
+`the_key_rule_reads_no_table_for_each_own`,
+`a_copy_is_named_at_the_names_asked_of_it_alone`,
 `a_label_reads_comments_and_literals_as_the_shared_scanner_does`,
 `an_operator_word_names_a_column_or_function_where_no_operand_comes_before_it`,
 `a_copys_name_is_its_own_copys_and_no_other_copys`,

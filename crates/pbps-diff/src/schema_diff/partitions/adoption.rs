@@ -252,12 +252,14 @@ pub(super) fn referencing_key<'a>(
 /// The foreign keys the declarations hold that reference `partition` over the
 /// columns `keys`, which a unique index, key or primary key over them may be
 /// bound to ([`referencing_key`]).
-pub(super) fn referencing_columns<'a>(
+fn referencing_columns<'a>(
     declared: &'a Schema,
     partition: &'a TableName,
     keys: &[ColumnName],
 ) -> impl Iterator<Item = (&'a TableName, &'a pbps_model::ObjectLocalName)> {
     declared.tables.iter().flat_map(move |(table, t)| {
+        #[cfg(test)]
+        TABLES_READ_FOR_KEYS.with(|n| n.set(n.get() + 1));
         t.foreign_keys
             .iter()
             .filter(move |(_, key)| {
@@ -266,6 +268,13 @@ pub(super) fn referencing_columns<'a>(
             })
             .map(move |(name, _)| (table, name))
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many declared tables this thread has read for the keys referencing a partition.
+    pub(in super::super) static TABLES_READ_FOR_KEYS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }
 
 /// Whether a key over `a` may be bound to an index over `b`. In any order: a
