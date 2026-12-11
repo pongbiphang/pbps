@@ -311,14 +311,22 @@ impl Paths {
         if let Some(path) = self.effective.get(schema) {
             return path.clone();
         }
-        let mut path = vec!["pg_catalog".to_owned(), schema.to_owned()];
-        for extra in &self.extras {
-            if extra != "pg_temp" && !path.contains(extra) {
-                path.push(extra.clone());
-            }
-        }
-        path
+        configured_path(schema, &self.extras)
     }
+}
+
+/// Where an unqualified name in an object of `schema` is looked up under the
+/// configured write path: `pg_catalog`, the object's own schema, then each
+/// extra in the order the emitter writes them. A measured effective path can
+/// only leave some of these out.
+pub fn configured_path(schema: &str, extras: &[String]) -> Vec<String> {
+    let mut path = vec!["pg_catalog".to_owned(), schema.to_owned()];
+    for extra in extras {
+        if extra != "pg_temp" && !path.contains(extra) {
+            path.push(extra.clone());
+        }
+    }
+    path
 }
 
 fn candidate_class(class: &str) -> Option<CandidateClass> {

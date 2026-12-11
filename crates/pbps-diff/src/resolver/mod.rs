@@ -59,11 +59,12 @@ pub enum Error {
     #[error("the ordinary plan's names cannot be followed step by step: {0}")]
     Names(String),
     /// A generated column rebound in place, by a step that keeps its text,
-    /// while the plan drops a routine its opening binding names and that is
-    /// an overload of a routine its closing binding names: same schema and
-    /// name, another signature, and the plan adds no routine of that name. A
-    /// move to a routine of another name, or to one the plan adds, is planned
-    /// (DEC-3222.1).
+    /// while the plan drops a routine its opening binding names and that the
+    /// same call could bind instead of the one its closing binding names: of
+    /// the same name, in the same schema or both on the write path. The plan
+    /// adds no routine of a name the text calls where that call reaches. A
+    /// move to a routine of another name, or beside one the plan adds, is
+    /// planned (DEC-3222.1).
     #[error(
         "generated column {column} is rebound in place while this plan drops {module}, which it \
          binds now, and the one statement that rebinds it cannot run on either side of the drop: \
@@ -340,6 +341,7 @@ fn scheduled(
         desired,
         dialect.filter_binds_expression(),
         dialect.rewrites_generation_in_place(),
+        &|from, to| dialect.name_reaches(from, to),
     )? {
         schedule.edge(c.before, c.after, c.source, c.reason);
     }

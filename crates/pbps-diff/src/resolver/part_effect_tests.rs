@@ -246,6 +246,7 @@ fn the_prepared_graph_projects_the_split_steps_not_the_ordinary_positions() {
             wanted,
             true,
             true,
+            &|from, to| from == to,
         )
         .unwrap()
     });

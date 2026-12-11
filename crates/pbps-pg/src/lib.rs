@@ -1435,6 +1435,13 @@ impl Dialect for Postgres {
             .is_some_and(|version| version >= generated::SET_EXPRESSION_ARRIVED_IN)
     }
 
+    /// The configured path the resolver's capture scope falls back to.
+    fn name_reaches(&self, from: &str, to: &str) -> bool {
+        resolver::capture::configured_path(from, &self.write_path_extras)
+            .iter()
+            .any(|schema| schema == to)
+    }
+
     fn generation_may_call(&self, text: &str, name: &str) -> bool {
         generated::may_call(text, name)
     }
@@ -3240,6 +3247,18 @@ mod tests {
         assert!(on(180_006).rewrites_generation_in_place());
         assert!(!on(160_015).rewrites_generation_in_place());
         assert!(!super::Postgres::new().rewrites_generation_in_place());
+    }
+
+    /// An unqualified name reaches the object's own schema and the
+    /// configured extras, and no other schema (DEC-3222.1).
+    #[test]
+    fn a_name_reaches_its_own_schema_and_the_write_path() {
+        use pbps_dialect::Dialect;
+        let pg = super::Postgres::with_write_path_extras(vec!["util".into()]);
+        assert!(pg.name_reaches("app", "app"));
+        assert!(pg.name_reaches("app", "util"));
+        assert!(!pg.name_reaches("app", "other"));
+        assert!(!super::Postgres::new().name_reaches("app", "util"));
     }
 
     #[test]

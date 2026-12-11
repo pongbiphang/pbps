@@ -7836,11 +7836,21 @@ drop. Measured on 16.15 and 18.6 (`leavenew-index`).
 
 - For each surface the resolver observed, every step that creates it, or
   rewrites it in place, runs after every step that removes an overload of a
-  routine its closing binding names:
-  a routine with the same schema and name and another signature, which the
-  same text could bind instead. That is the #3222 shape: `app.f(integer)`
-  dropped, `app.f(numeric)` bound. The closing binding is the sealed verdict of
-  the surface under the name the plan leaves it.
+  routine its closing binding names: a routine of the same name that the same
+  call could bind instead. That is one in the same schema with another
+  signature, or one in another schema where both schemas are on the
+  surface's write path, which an unqualified call searches. The #3222 shape
+  is `app.f(integer)` dropped and `app.f(numeric)` bound. The cross-schema
+  shape, measured on 18.7, has `app, util` on the path and two indexes on
+  `f(id)` moving from `app.f(integer)` to `util.f(integer)`: rebuilt after
+  the drop they bind `util.f`, and rebuilt before it they bind `app.f` again
+  and the drop is refused. The closing binding is the sealed verdict of the
+  surface under the name the plan leaves it.
+- The write path is the dialect's (`name_reaches`). PostgreSQL's is the
+  configured one that the capture scope falls back to (`configured_path`):
+  the object's own schema, then the extras. A measured effective path can
+  only leave some of them out, so this can only add edges. Every other engine
+  reaches its own schema only.
 - The edges are built from each closing binding and the steps that create its
   surface, on the table that holds it at the end: a surface the base does not
   hold is already named by its final address, and a new table that takes a
@@ -7878,15 +7888,16 @@ drop. Measured on 16.15 and 18.6 (`leavenew-index`).
   change kinds.
 - The departing routines are collected once per plan, keyed by their name, so
   the edges are bounded by the pairs that match, not by drops times creations.
-- The edge asks the opening binding only for the exemption above, so it
-  replaces DEC-3154.2's edge rather than adding one beside it: a surface torn down off the
-  departing routine is one case, a new surface another, and a surface rebuilt
-  for another reason beside the overload's drop a third.
+- A surface torn down off a routine the plan drops, which its opening binding
+  names and its closing binding does not, is put back after that drop too, as
+  DEC-3154.2 put it. Its text reached the routine, whatever the configured
+  path says. The same exemption applies, so a rewrite in place is not put
+  after the drop.
 - The edge stays a preference (DEC-2389.4), for the reason DEC-3154.2 gives.
 - A generated column rebound in place, by one `alter_column_expression` that
   keeps its text, while the plan removes a routine its opening binding names
   and that is an overload of one its closing binding names, and adds no
-  routine of that name, is refused at planning by the resolver
+  routine that the text could call, is refused at planning by the resolver
   (`RebindAcrossDrop`), naming the column and the routine. The test of the
   drop is the edge's: an overload, removed. Measured
   on 18.6 (`leave-gen`): the one `SET EXPRESSION` cannot run on either side of
@@ -7894,15 +7905,30 @@ drop. Measured on 16.15 and 18.6 (`leavenew-index`).
   is refused; after it, the drop is refused while the column depends on the
   routine. No order settles it, so the plan used to fail only at the rehearsal.
 - The refusal is limited to what is known impossible: unchanged text over
-  unchanged candidates. A routine of that name the plan creates and does not
-  remove changes what the text chooses among, and the binding edges put its
-  creation before the rewrite. So the plan is left to the edges, and to the
-  rehearsal where it applies. Measured on 17.12 and 18.7: `app.f(id)` on an
-  integer column bound `app.f(numeric)`; creating `app.f(integer)`, then
-  `SET EXPRESSION AS (app.f(id))`, then dropping `app.f(numeric)` applies and
-  binds `app.f(integer)`, while the rewrite run before the creation leaves the
-  drop refused. A routine rebuilt under its own signature, or one of another
-  name, changes no candidate, and the refusal stands.
+  unchanged candidates. A routine the plan creates and does not remove, of a
+  name the text calls, in a schema where that call reaches, changes what the
+  text chooses among. That covers the departing name and every other name in
+  the expression, such as `g` in `f(g(id))`. The binding edges put the
+  routine's creation before the rewrite, so the plan is left to the edges,
+  and to the rehearsal where it applies.
+  - Measured on 17.12 and 18.7: `app.f(id)` on an integer column bound
+    `app.f(numeric)`. Creating `app.f(integer)`, then
+    `SET EXPRESSION AS (app.f(id))`, then dropping `app.f(numeric)` applies
+    and binds `app.f(integer)`. The rewrite run before the creation leaves the
+    drop refused.
+  - Measured on 18.7: `f(g(id))` over `app.f(integer)` and `app.g(numeric)`
+    returning integer. Creating `app.g(integer)` returning numeric, then the
+    same `SET EXPRESSION`, then dropping `app.f(integer)` applies and binds
+    `app.f(numeric)` and `app.g(integer)`. The rewrite run before the creation
+    leaves the drop refused.
+  - The called names are read from the bindings: the routines the opening and
+    closing bindings name, and the last name part of every target they bound,
+    whatever its class. A call `t(x)` is a cast to a type `t` until a routine
+    `t` fits it, so a target of another class can be displaced by a routine.
+  - A routine rebuilt under its own signature, one of a name the text does
+    not call, or one in a schema off the write path changes no candidate, and
+    the refusal stands. Measured on 18.7: beside `app.h(integer)` or
+    `other.g(integer)` (with `other` off the path), the drop is refused.
 - The refusal asks that the text be unchanged. A rewrite that changes its text,
   such as `app.f(id)` to the pull's `app.f((id)::numeric)`, runs before the drop,
   binds the routine that stays, and applies (measured on 18.6); the rehearsal
@@ -7937,6 +7963,15 @@ drop. Measured on 16.15 and 18.6 (`leavenew-index`).
 - **Carrying every observation's address forward** (the third version). A new
   surface on a table name another table takes over was looked up under the
   renamed table's address, found no closing binding there, and took no edge.
+- **Matching an overload by schema and name** (the fourth version). An
+  unqualified call reaches routines of its name in every schema on the write
+  path, so a rebuild from `app.f(integer)` onto `util.f(integer)` took no
+  edge and was recreated before the drop. Its opening binding was not asked
+  either, so the edge DEC-3154.2 drew for that rebuild was lost.
+- **Leaving the refusal only beside a routine of the departing name** (the
+  fourth version). An added routine of another name the text calls, such as
+  `g` in `f(g(id))`, changes the outer call's argument type and with it what
+  the unchanged text binds. The plan above applies, and it was refused.
 - **Asking only the managed inputs for the overload** (the third version). An
   overload the plan does not manage is no managed input, so a rebuild onto it
   took no edge, as it did under DEC-3154.2's opening-binding rule.
@@ -7967,6 +8002,13 @@ Pinned by
 `a_rebinding_in_place_is_refused_only_across_an_overloads_removal`,
 `a_rebinding_in_place_beside_an_added_overload_is_planned_after_its_creation`,
 `a_new_surface_on_a_table_name_taken_over_is_put_after_the_drop` and
-`a_rebuild_onto_an_unmanaged_overload_is_put_after_the_drop` (pbps-diff),
-`a_generation_is_rewritten_in_place_only_from_postgresql_17` (pbps-pg), and on
-16 and 18 by `support/resolved_new_after_drop3222.rs`.
+`a_rebuild_onto_an_unmanaged_overload_is_put_after_the_drop`,
+`creations_bound_across_write_path_schemas_are_put_after_the_drop`,
+`a_rebinding_in_place_across_write_path_schemas_is_refused` and
+`a_rebinding_in_place_beside_an_added_inner_call_is_left_to_the_edges`
+(pbps-diff), `a_generation_is_rewritten_in_place_only_from_postgresql_17` and
+`a_name_reaches_its_own_schema_and_the_write_path` (pbps-pg), and on 16 and 18
+by `support/resolved_new_after_drop3222.rs`. No live test pins the
+cross-schema shape: the CLI configures no write-path extras for the resolver
+(`resolution.rs`), so a project cannot put `util` on `app`'s path, and a
+pulled call is qualified.

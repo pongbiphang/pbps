@@ -3919,6 +3919,15 @@ pub trait Dialect {
         false
     }
 
+    /// Whether a name an object in schema `from` calls without a schema can
+    /// resolve to an object in schema `to`: its own schema, and on an engine
+    /// with a configured write path the schemas that path searches. The
+    /// resolver takes routines of one name that such a call reaches for
+    /// candidates of each other (DEC-3222.1).
+    fn name_reaches(&self, from: &str, to: &str) -> bool {
+        from == to
+    }
+
     /// Whether this engine compares two names it holds by their exact
     /// spelling, so that two different spellings are never one name (#1964,
     /// DEC-1964.1). PostgreSQL's identifiers are compared byte for byte once
