@@ -1457,3 +1457,23 @@ fn the_cap_of_the_plan_is_the_cap_the_statement_asks() {
     let out = emitted(&[head]).expect("emits");
     assert_eq!(out[0].rebuild.as_ref().map(|check| check.max_rows), Some(7));
 }
+
+/// The listing of a plan asks the dialect which changes a rebuild performs: a
+/// part answers with its head, and nothing else answers, the head included.
+#[test]
+fn the_dialect_names_the_head_of_each_part_and_of_nothing_else() {
+    use pbps_dialect::Dialect as _;
+    let d = Sqlite::default();
+    let before = table(&[("a", col("integer"))]);
+    let plan = [
+        rebuild(&before, &before),
+        retype("a", "integer", "text"),
+        add_check("t", "k", "a > 0"),
+        add_check("u", "k", "a > 0"),
+    ];
+    assert_eq!(d.rebuild_head_of(&plan, 0), None, "a head is no part");
+    assert_eq!(d.rebuild_head_of(&plan, 1), Some(0));
+    assert_eq!(d.rebuild_head_of(&plan, 2), Some(0));
+    assert_eq!(d.rebuild_head_of(&plan, 3), None, "another table's change");
+    assert_eq!(d.rebuild_head_of(&plan[1..], 0), None, "no head before it");
+}

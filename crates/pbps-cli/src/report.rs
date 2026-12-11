@@ -1406,12 +1406,28 @@ pub fn connected_checks(rows: &[crate::engine::ConnectedCheck]) -> String {
 }
 
 pub fn plan(cs: &ChangeSet, names: &PlanNames<'_>) -> String {
+    listed(cs, names, &|_| false)
+}
+
+/// [`plan`] for a plan made for `dialect`, which says which changes a table
+/// rebuild performs.
+pub fn plan_for(
+    cs: &ChangeSet,
+    names: &PlanNames<'_>,
+    dialect: &(impl pbps_dialect::Dialect + ?Sized),
+) -> String {
+    listed(cs, names, &|at| {
+        dialect.rebuild_head_of(&cs.changes, at).is_some()
+    })
+}
+
+fn listed(cs: &ChangeSet, names: &PlanNames<'_>, part: &dyn Fn(usize) -> bool) -> String {
     if cs.is_empty() {
         return "No changes.\n".to_owned();
     }
 
     let mut out = summary(cs, names);
-    out.push_str(&changes(cs));
+    out.push_str(&changes_with_remedy(cs, None, part));
     // The advice names the *gated* classes only. A labelled-but-ungated one
     // (`grant-widen`, ADR-0005) is on every line it applies to above, and in
     // the summary; putting it in the `--allow` would advise a flag the gate
@@ -1454,7 +1470,7 @@ pub fn plan(cs: &ChangeSet, names: &PlanNames<'_>) -> String {
 /// hand-made plan could otherwise put a line of its own in it. The line breaks
 /// here are the literals; none comes from a value.
 pub fn changes(cs: &ChangeSet) -> String {
-    changes_with_remedy(cs, None)
+    changes_with_remedy(cs, None, &|_| false)
 }
 
 pub fn required_rows(guard: &pbps_model::DropGuard) -> Vec<String> {
@@ -1463,7 +1479,11 @@ pub fn required_rows(guard: &pbps_model::DropGuard) -> Vec<String> {
         guard.table.shown(), Escaped(&r.predicate))).collect()
 }
 
-fn changes_with_remedy(cs: &ChangeSet, remedy: Option<&str>) -> String {
+fn changes_with_remedy(
+    cs: &ChangeSet,
+    remedy: Option<&str>,
+    part: &dyn Fn(usize) -> bool,
+) -> String {
     let mut out = String::new();
     let mut current = None;
     // Only a plan that rebuilds a table has parts to find.
@@ -1497,13 +1517,13 @@ fn changes_with_remedy(cs: &ChangeSet, remedy: Option<&str>) -> String {
         let loose: String = p.remarks.iter().filter_map(loose_clause).collect();
         // A change a table rebuild performs writes nothing of its own, which a
         // reader of the list could not tell from a statement.
-        let part = if rebuilds && pbps_sqlite::rebuild::head_of(&cs.changes, at).is_some() {
+        let performed = if rebuilds && part(at) {
             "  (done by the rebuild above)"
         } else {
             ""
         };
         out.push_str(&format!(
-            "    {}{part}{loose}{}\n",
+            "    {}{performed}{loose}{}\n",
             describe_planned(p),
             risks
         ));
@@ -1765,7 +1785,7 @@ pub fn drift(r: &DriftReport) -> String {
         // The plan's own vocabulary, indented, minus its `--allow` advice: a
         // reader who has read one plan can read this without learning a second
         // vocabulary, but nothing here is waiting to be approved.
-        for line in changes_with_remedy(&r.changes, Some(DRIFT_REMEDY)).lines() {
+        for line in changes_with_remedy(&r.changes, Some(DRIFT_REMEDY), &|_| false).lines() {
             if line.trim().is_empty() {
                 out.push('\n');
             } else {
@@ -2940,12 +2960,13 @@ mod tests {
             uid: "c_bbbbbb".parse().unwrap(),
             column: TableName::new("main", "u").column("z"),
         }));
-        let text = super::changes_with_remedy(
-            &ChangeSet {
-                changes: vec![head.clone(), retype("c_cccccc"), other],
-            },
-            None,
-        );
+        // The engine's answer is `Dialect::rebuild_head_of`, tested where the
+        // engine is; here the list says what it is told: the second change is
+        // a part of the first.
+        let marked = |cs: &ChangeSet| super::changes_with_remedy(cs, None, &|at| at == 1);
+        let text = marked(&ChangeSet {
+            changes: vec![head.clone(), retype("c_cccccc"), other],
+        });
         let lines: Vec<&str> = text.lines().filter(|l| l.contains("    ")).collect();
         assert!(
             lines[0].contains("at most 250000 rows are allowed"),
@@ -2958,13 +2979,16 @@ mod tests {
             "{text}"
         );
         // Alone, the same change is an ordinary line.
-        let alone = super::changes_with_remedy(
-            &ChangeSet {
-                changes: vec![retype("c_cccccc"), head],
-            },
-            None,
-        );
+        let alone = marked(&ChangeSet {
+            changes: vec![retype("c_cccccc"), head.clone()],
+        });
         assert!(!alone.contains("done by the rebuild"), "{alone}");
+        // Asked of no engine, the same plan lists no part: which changes a
+        // rebuild performs is the dialect's to say.
+        let unasked = super::changes(&ChangeSet {
+            changes: vec![head, retype("c_cccccc")],
+        });
+        assert!(!unasked.contains("done by the rebuild"), "{unasked}");
     }
 
     /// The put-back line says what the step does, from its strategy, and

@@ -3764,6 +3764,18 @@ pub trait Dialect {
         false
     }
 
+    /// The position of the rebuild the change at `position` is a part of, when
+    /// the engine rebuilds tables and that change is one it performs, which
+    /// writes no statement of its own. `None`, the default, for every other
+    /// engine and every other change. A plan listing asks it to say so.
+    fn rebuild_head_of(
+        &self,
+        _changes: &[pbps_model::PlannedChange],
+        _position: usize,
+    ) -> Option<usize> {
+        None
+    }
+
     /// Why a table that needs a rebuild cannot have one yet, judged from the two
     /// schemas alone: `from` in `base` is `to` in `declared`. `None`, the
     /// default, where nothing stops it. The differ refuses the plan with the

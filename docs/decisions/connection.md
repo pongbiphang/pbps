@@ -3353,7 +3353,7 @@ Nothing plans a rebuild yet. The differ that does must:
 **DEC-2950.29. Which changes need the table rebuilt is one function, and what a rebuild performs is another (#2950).**
 `emit::need::reason` answers, for one change, whether SQLite has no statement for
 it and gives the words of the refusal. The emitter, the drop-blocker check and
-`Dialect::needs_table_rebuild`, which the differ asks, all go through it, so a
+`Dialect::needs_table_rebuild`, which the differ is to ask, all go through it, so a
 form the engine gains or refuses is decided in one place. `table_rebuild::performed`
 stays the list of what a rebuild may do, which is larger: a nullability change is
 in it and has a statement of its own. A test pins that every change `reason` names
@@ -3388,25 +3388,29 @@ against a database; nothing in this change lets a project change it.
 `rebuild::over_row_cap` decides by reading at most `max_rows + 1` rows, so a table
 far over the cap costs no more to refuse than one just over it, and reads the
 exact count only to say it. The precheck asks it where the plan runs, and
-planning asks it when the plan is made, through `rebuild::refusal_to_plan`; a
+planning is to ask it when the plan is made, through `rebuild::refusal_to_plan`; a
 table at the cap passes. A cap SQLite cannot count to cannot be exceeded.
 
 <a id="dec-2950-31"></a>
 
-**DEC-2950.31. What a plan reads of the tables it rebuilds, and what it refuses before it is made (#2950).**
-`Hints::rebuilds` holds, per table identity, the order the database holds the
-table's parts in, whether it has statistics under the name the rebuild runs as,
-and the table's age: its place among the tables of `sqlite_schema`, which
-DEC-3291.5 orders rebuilds by. A table with no entry was not read. The SQLite plan
-session reads them, from one reading of the catalog (`rebuild::baselines`), for
-the tables a change of the plan names to the one predicate, and for no other, so
-a table the reader cannot read stops only a plan that rebuilds it. The changes
-come from a comparison made without the facts, which the part of the differ that
-plans a rebuild replaces by the list it has before it folds.
+**DEC-2950.31. What a plan is to read of the tables it rebuilds, and what it is to refuse before it is made (#2950).**
+Nothing plans a rebuild yet; these are the pieces the change that does asks for,
+each tested where it stands.
 
-Planning also refuses, by the precheck's words, what the run would: a table that
-is not there, what the table's own text holds that no rebuild writes back, an
-index no declaration holds, a trigger on the table, and more rows than the cap.
-A table with a foreign key to or from it is refused by name for now
-(`Dialect::table_rebuild_refusal`), because the order of keys across tables is
-the next part of the same item.
+`Hints::rebuilds` holds, per table identity, a `RebuildFacts`: the order the
+database holds the table's parts in, whether it has statistics under the name the
+rebuild runs as, and the table's age, its place among the tables of
+`sqlite_schema`, which DEC-3291.5 orders rebuilds by. A table with no entry was
+not read, which is not an entry with an order of none. `rebuild::baselines`
+reads the three for several tables from one reading of the catalog, in the order
+asked, and a table the reader cannot read fails the whole ask.
+
+`rebuild::refusal_to_plan` gives, by the precheck's words and from the same
+helpers, what stops a table being rebuilt: a table that is not there, what the
+table's own text holds that no rebuild writes back, an index no declaration
+holds, a trigger on the table, and more rows than the cap (DEC-2950.30). A table
+with a foreign key to or from it is refused by name for now
+(`Dialect::table_rebuild_refusal`, from the two schemas alone), because the order
+of keys across tables is the next part of the same item. A plan listing asks the
+dialect (`Dialect::rebuild_head_of`) which changes a rebuild performs, to say
+that they write nothing of their own.

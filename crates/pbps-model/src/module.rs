@@ -1148,11 +1148,12 @@ pub struct Hints {
     /// read, which is not the same as an entry with no dependent.
     pub search_dependents: BTreeMap<crate::SearchRef, crate::SearchCensus>,
 
-    /// What a connected plan read of each table it rebuilds, which only the
+    /// What a connected plan reads of each table it rebuilds, which only the
     /// database can say (DEC-3291.5, DEC-2950.31), keyed by the table's identity
-    /// whatever its name is when the rebuild runs. A fact about the target,
-    /// absent offline: a rebuild is planned only against a database, and a table
-    /// with no entry was not read, which is not an entry with an order of none.
+    /// whatever its name is when the rebuild runs. Filled by the change that
+    /// plans a rebuild; nothing fills it yet. A fact about the target, absent
+    /// offline: a rebuild is planned only against a database, and a table with
+    /// no entry was not read, which is not an entry with an order of none.
     pub rebuilds: BTreeMap<crate::Uid, RebuildFacts>,
 
     /// Whether the base is what a connected plan just read of the target. Offline the

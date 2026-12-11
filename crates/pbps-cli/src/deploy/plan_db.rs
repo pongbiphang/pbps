@@ -1821,7 +1821,7 @@ pub(super) async fn plan_db_selected(
                 println!("Rehearsal: {}", crate::explain::rehearsal_line(detail));
                 print!("{}", crate::explain::rehearsal_render(detail));
             }
-            print!("{}", crate::report::plan(cs, &names));
+            print!("{}", crate::report::plan_for(cs, &names, &dialect));
             if let Some(note) = findings.iter().find(|f| f.id == "plan.undeclared-comments") {
                 println!("{}", note.message);
             }

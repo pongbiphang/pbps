@@ -295,13 +295,6 @@ fn layout_in(
     Ok(Some((name.clone(), layout)))
 }
 
-/// The position of the rebuild the change at `position` is a part of, if it is
-/// one: a change the rebuild performs, which writes no statement of its own.
-#[must_use]
-pub fn head_of(changes: &[pbps_model::PlannedChange], position: usize) -> Option<usize> {
-    crate::emit::table_rebuild::head_of(changes, position)
-}
-
 /// Whether `sqlite_stat1` holds rows under exactly `name`. `DROP TABLE` removes
 /// those and no others, so rows under another spelling are not lost with the
 /// table. No such table is no statistics; one that cannot be read is an error.
@@ -459,12 +452,12 @@ fn trigger_on(
     Ok(None)
 }
 
-/// What stops a table being rebuilt, asked when the plan is made with the facts
-/// it is made from (`layout`, from [`baselines`]) and again where it runs, by
-/// the same functions [`precheck`] asks: a table the database does not hold or
-/// holds in a way no rebuild writes back, an index no declaration holds, a
-/// trigger, and more rows than `max_rows`. A plan is then not made that the run
-/// would refuse for one of these.
+/// What stops a table being rebuilt, for the planning that is to ask it with the
+/// facts the plan is made from (`layout`, from [`baselines`]) before the run
+/// asks again: it is the same functions [`precheck`] asks. A table the database
+/// does not hold or holds in a way no rebuild writes back, an index no
+/// declaration holds, a trigger, and more rows than `max_rows`. A plan is then
+/// not made that the run would refuse for one of these.
 ///
 /// The words are the precheck's, without its prefix.
 pub fn refusal_to_plan(
@@ -491,7 +484,7 @@ pub fn refusal_to_plan(
 
 /// What a rebuild is refused for a table that holds more rows than its cap, or
 /// `None` (DEC-2950.30). One function for the precheck, which asks it where the
-/// plan runs, and for planning, which asks it when the plan is made.
+/// plan runs, and for [`refusal_to_plan`], which asks it when the plan is made.
 ///
 /// The decision reads at most `max_rows + 1` rows, so a table far over the cap
 /// costs no more to refuse than one just over it. The exact count is read only
