@@ -15585,7 +15585,7 @@ fn a_recording_owns_the_sequences_its_declarations_name_and_no_other() {
             &BTreeSet::new(),
             &[],
             policy,
-            CatalogWarnings::Human,
+            CatalogWarnings::Human(&CatalogSaid::default()),
         )
     };
     let error = db::CatalogPolicy::from(pbps_config::Unmanaged::Error);
