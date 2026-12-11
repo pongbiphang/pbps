@@ -3910,15 +3910,6 @@ pub trait Dialect {
         true
     }
 
-    /// Whether a generated column's expression can be rewritten in place, by
-    /// one statement that keeps the column (PostgreSQL 17's `SET EXPRESSION`).
-    /// Where it cannot, a connected run refuses such a change by itself, so
-    /// the resolver refuses a rebinding across its routine's drop only where
-    /// the statement exists (DEC-3222.1).
-    fn rewrites_generation_in_place(&self) -> bool {
-        false
-    }
-
     /// Whether a name an object in schema `from` calls without a schema can
     /// resolve to an object in schema `to`: its own schema, and on an engine
     /// with a configured write path the schemas that path searches. The

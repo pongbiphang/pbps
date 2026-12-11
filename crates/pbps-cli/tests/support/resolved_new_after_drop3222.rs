@@ -1,7 +1,7 @@
 //! A surface a resolver-settled plan creates for the first time, beside the
 //! drop of a routine its closing binding does not name, is created after that
 //! drop, as a rebuilt one is. A generated column rebound in place across that
-//! drop is refused by name at planning (#3222, DEC-3222.1).
+//! drop is left to the rehearsal (#3222, DEC-3222.1).
 use super::resolved_attach3075::{Project, engines};
 use super::{stderr, stdout, succeeds, text_of};
 
@@ -127,22 +127,21 @@ fn refused_generated(server: &str, image: &str, slug: &str) -> String {
 }
 
 /// The one `SET EXPRESSION` that rebinds the column cannot run on either side
-/// of the overload's drop, so the plan is refused at planning, naming the
-/// column and the routine. On the base commit it was planned and the
-/// rehearsal refused the drop.
+/// of the overload's drop. The opening binding is the one captured when the
+/// column was written, so planning cannot tell that without a bind on the
+/// target: the plan is not refused there, and the rehearsal runs the rewrite,
+/// then refuses the `DROP FUNCTION` it names (DEC-3222.1).
 #[test]
 #[ignore = "needs PostgreSQL 18 and a Docker daemon; set PBPS_TEST_PG_DB and its scratch image"]
-fn a_resolved_generated_rebinding_across_its_routines_drop_is_refused_by_name_on_postgres_18() {
+fn a_resolved_generated_rebinding_across_its_routines_drop_is_refused_by_the_rehearsal_on_postgres_18()
+ {
     let read = |variable| std::env::var(variable).expect(variable);
     let (server, image) = (read("PBPS_TEST_PG_DB"), read("PBPS_TEST_PG_SCRATCH_IMAGE"));
     let said = refused_generated(&server, &image, "res3222-gen18");
     assert!(
-        said.contains(
-            "generated column app.t.g is rebound in place while this plan drops app.f(integer)"
-        ) && said.contains("cannot run on either side of the drop"),
+        said.contains("rehearsal scratch rejected") && said.contains("DROP FUNCTION"),
         "{said}"
     );
-    assert!(!said.contains("rehearsal scratch rejected"), "{said}");
 }
 
 /// PostgreSQL 16 has no `SET EXPRESSION`, so the same plan keeps the refusal
@@ -163,7 +162,6 @@ fn a_resolved_generated_rebinding_keeps_its_version_refusal_on_postgres_16() {
         ),
         "{said}"
     );
-    assert!(!said.contains("is rebound in place"), "{said}");
 }
 
 /// Negative: a column whose declared text changes, here to the call spelled

@@ -1429,12 +1429,6 @@ impl Dialect for Postgres {
         generated::may_read(text, column.raw())
     }
 
-    /// An unknown server is not assumed to have `SET EXPRESSION`.
-    fn rewrites_generation_in_place(&self) -> bool {
-        self.server_version_num
-            .is_some_and(|version| version >= generated::SET_EXPRESSION_ARRIVED_IN)
-    }
-
     /// The configured path the resolver's capture scope falls back to.
     fn name_reaches(&self, from: &str, to: &str) -> bool {
         resolver::capture::configured_path(from, &self.write_path_extras)
@@ -3242,18 +3236,6 @@ pub(crate) fn array_type_name(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    /// `SET EXPRESSION` arrived in 17; a server not read is not assumed to
-    /// have it (DEC-3222.1).
-    #[test]
-    fn a_generation_is_rewritten_in_place_only_from_postgresql_17() {
-        use pbps_dialect::Dialect;
-        let on = |version| super::Postgres::new().with_server_version(version);
-        assert!(on(170_000).rewrites_generation_in_place());
-        assert!(on(180_006).rewrites_generation_in_place());
-        assert!(!on(160_015).rewrites_generation_in_place());
-        assert!(!super::Postgres::new().rewrites_generation_in_place());
-    }
-
     /// An unqualified name reaches the object's own schema and the
     /// configured extras, and no other schema (DEC-3222.1).
     #[test]

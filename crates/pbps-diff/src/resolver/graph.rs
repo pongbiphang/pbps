@@ -14,7 +14,6 @@ use pbps_model::operation::{Origin, Owners};
 use pbps_model::part_effects::{DefaultChange, Effect, Part as DependencyPart, PartEffect};
 use pbps_model::resolver::{BoundSurface, ObjectIdentity, OrderReason, Surface, SurfaceResolution};
 use pbps_model::{Change, ChangeSet, GrantTarget, ModuleId, RoutineId, Uid, ValueSource};
-use pbps_model::{TypeChange, TypeValueChange};
 use std::collections::{BTreeMap, BTreeSet};
 
 // Model facts classify every Change kind. This consumer selects the binding
@@ -195,9 +194,8 @@ pub(super) fn constraints(
     base: crate::Side<'_>,
     desired: crate::Side<'_>,
     filter_binds: bool,
-    rewrites_generation: bool,
     names: Names<'_>,
-) -> Result<BTreeSet<Constraint>, super::Error> {
+) -> BTreeSet<Constraint> {
     // Asked once per step and observation: indexed once (#1870).
     let base_names = base.ids.index();
     let desired_names = desired.ids.index();
@@ -486,43 +484,6 @@ pub(super) fn constraints(
             home: home(surface),
             names,
         };
-        if rewrites_generation {
-            let plan = Plan {
-                steps: &steps,
-                parts: &parts,
-                owners: &owners,
-            };
-            for o in &openings {
-                // The columns each binding reads, under their names on each
-                // side of the plan and on the table that holds them.
-                let uid = |names: &pbps_model::IdsIndex<'_>, input: &Surface| match input {
-                    Surface::Column(c) => names.column_uid(c).cloned(),
-                    _ => None,
-                };
-                let opening = o.current.managed_inputs.iter().map(|input| Read {
-                    owner: table_of(input).and_then(|t| base_names.table_uid(t)),
-                    column: uid(&base_names, input),
-                    seen: input.clone(),
-                    closing: super::prepare::forward(input, &base_names, desired.ids),
-                });
-                let closing = wanted.managed_inputs.iter().map(|input| Read {
-                    owner: table_of(input).and_then(|t| desired_names.table_uid(t)),
-                    column: uid(&desired_names, input),
-                    seen: input.clone(),
-                    closing: input.clone(),
-                });
-                let reads: Vec<_> = opening
-                    .chain(closing)
-                    .filter(|read| matches!(read.seen, Surface::Column(_)))
-                    .collect();
-                let inputs = Inputs {
-                    bindings: [o.current, wanted],
-                    reads: &reads,
-                    reach,
-                };
-                rebound_across_drop(plan, &departing, &o.removes, &inputs)?;
-            }
-        }
         let torn_down = openings
             .iter()
             .filter(|o| !o.removes.is_empty())
@@ -551,7 +512,7 @@ pub(super) fn constraints(
             }
         }
     }
-    Ok(edges)
+    edges
 }
 
 /// A surface the base holds: its table, its opening binding, and the steps
@@ -670,26 +631,6 @@ impl<'a> Departing<'a> {
     }
 }
 
-/// Each name the text behind `binding` calls, with the schema it bound it in:
-/// its managed routines, and every target named by a schema and a name.
-#[allow(clippy::wildcard_enum_match_arm)]
-fn called(binding: &BoundSurface) -> impl Iterator<Item = (&str, &str)> {
-    let managed = binding
-        .managed_inputs
-        .iter()
-        .filter_map(|input| match input {
-            Surface::Module(ModuleId::Routine(routine)) => {
-                Some((routine.name.schema.as_str(), routine.name.name.as_str()))
-            }
-            _ => None,
-        });
-    let targets = binding.bindings.iter().filter_map(|b| {
-        let (name, qualifier) = b.target.name.split_last()?;
-        Some((qualifier.last()?.as_str(), name.as_str()))
-    });
-    managed.chain(targets)
-}
-
 /// The engine's rules for what an unqualified name can bind instead of what
 /// it bound (DEC-3222.1).
 #[derive(Clone, Copy)]
@@ -805,137 +746,6 @@ fn names_routine(binding: &BoundSurface, routine: &RoutineId) -> bool {
         .managed_inputs
         .iter()
         .any(|input| matches!(input, Surface::Module(ModuleId::Routine(named)) if named == routine))
-}
-
-/// The prepared steps, their facts, and the table each changes.
-#[derive(Clone, Copy)]
-struct Plan<'a, 'c> {
-    steps: &'a [&'c Change],
-    parts: &'a [Vec<PartEffect<'c>>],
-    owners: &'a [Option<Uid>],
-}
-
-/// A column a binding reads: its table, its own UID where recorded, its
-/// name where the binding was observed, and its name after the plan.
-struct Read<'a> {
-    owner: Option<&'a Uid>,
-    column: Option<Uid>,
-    seen: Surface,
-    closing: Surface,
-}
-
-/// What an expression's binding depends on, from its opening and closing
-/// bindings: every routine or type of a name it calls or names, in a schema
-/// the call reaches; and every column it reads, on its table (DEC-3222.1).
-struct Inputs<'a> {
-    bindings: [&'a BoundSurface; 2],
-    reads: &'a [Read<'a>],
-    reach: Reach<'a>,
-}
-
-impl Inputs<'_> {
-    /// Whether an object in `schema` named `name` is a routine or type a
-    /// call in the text could bind.
-    fn names(&self, schema: &str, name: &str) -> bool {
-        self.bindings
-            .into_iter()
-            .flat_map(called)
-            .any(|(bound, called)| called == name && self.reach.shares(bound, schema))
-    }
-
-    /// Whether a step of `plan` other than `except`, the drop of the routine
-    /// in question, creates, drops, rebuilds, alters, renames or retypes any
-    /// of these inputs.
-    #[allow(clippy::wildcard_enum_match_arm)]
-    fn changed(&self, plan: Plan<'_, '_>, except: (usize, &RoutineId)) -> bool {
-        plan.steps.iter().enumerate().any(|(at, step)| {
-            let types = match step {
-                Change::Type(
-                    TypeChange::CreateType { name, .. } | TypeChange::DropType { name, .. },
-                )
-                | Change::TypeValue(
-                    TypeValueChange::AddEnumValue { name, .. }
-                    | TypeValueChange::RenameEnumValue { name, .. }
-                    | TypeValueChange::AlterDomain { name, .. }
-                    | TypeValueChange::EnumRebuild { name, .. },
-                ) => vec![name],
-                Change::Type(TypeChange::RenameType { from, to, .. }) => vec![from, to],
-                _ => Vec::new(),
-            };
-            types.into_iter().any(|t| self.names(t.schema(), t.name()))
-                || plan.parts[at]
-                    .iter()
-                    .any(|fact| match (&fact.part, fact.effect) {
-                        (DependencyPart::Module { id, .. }, effect) => {
-                            let departing = at == except.0
-                                && effect == Effect::Removed
-                                && matches!(id, ModuleId::Routine(routine) if routine == except.1);
-                            !departing && self.names(id.schema(), id.name())
-                        }
-                        (DependencyPart::Column(column), effect) => {
-                            effect != Effect::Redefined(pbps_model::ColumnField::Deprecated)
-                                && self.reads.iter().any(|read| {
-                                    match (&read.column, column_uid(step)) {
-                                        (Some(read), Some(step)) => read == step,
-                                        _ => names_object(
-                                            plan.owners[at].as_ref(),
-                                            read.owner,
-                                            &read.seen,
-                                            &read.closing,
-                                            |s| matches!(s, Surface::Column(c) if c == column),
-                                        ),
-                                    }
-                                })
-                        }
-                        _ => false,
-                    })
-        })
-    }
-}
-
-/// A generated column rebound in place by a step that keeps its text, while
-/// the plan drops a routine its opening binding names and its closing binding
-/// names another the same call could bind, is refused when the plan changes
-/// nothing that call's binding depends on (DEC-3222.1). That one statement
-/// cannot run on either side of the drop: before it, the unchanged text over
-/// unchanged inputs binds the routine again; after it, the drop is refused
-/// while the column depends on the routine. A rewrite that changes its text
-/// is not refused: its new text may bind elsewhere before the drop, as a call
-/// spelled with a cast does. Nor one beside a step that changes any input of
-/// the binding ([`Inputs`]): the binding edges order it, and the rehearsal
-/// answers for an order that still fails.
-fn rebound_across_drop(
-    plan: Plan<'_, '_>,
-    departing: &Departing<'_>,
-    removes: &[usize],
-    inputs: &Inputs<'_>,
-) -> Result<(), super::Error> {
-    let [current, wanted] = inputs.bindings;
-    for &rewrite in removes {
-        let Change::Column(ColumnChange::AlterColumnExpression {
-            column, from, to, ..
-        }) = plan.steps[rewrite]
-        else {
-            continue;
-        };
-        if from != to {
-            continue;
-        }
-        if let Some((_, routine)) = overloads_dropped(departing, wanted, inputs.reach)
-            .into_iter()
-            .find(|&(drop, routine)| {
-                drop != rewrite
-                    && names_routine(current, routine)
-                    && !inputs.changed(plan, (drop, routine))
-            })
-        {
-            return Err(super::Error::RebindAcrossDrop {
-                column: Box::new(column.clone()),
-                module: Box::new(ModuleId::Routine(routine.clone())),
-            });
-        }
-    }
-    Ok(())
 }
 
 /// The column a column step is about, by its recorded UID.
@@ -1230,52 +1040,30 @@ mod departure {
         observations: &[SurfaceResolution],
     ) -> Vec<(usize, usize, Source)> {
         constrained(steps, observations)
-            .unwrap()
             .into_iter()
             .map(|c| (c.before, c.after, c.source))
             .collect()
     }
 
-    /// [`edges`], or the refusal.
-    fn constrained(
-        steps: Vec<Change>,
-        observations: &[SurfaceResolution],
-    ) -> Result<BTreeSet<Constraint>, crate::resolver::Error> {
-        constrained_on(steps, observations, true)
-    }
-
-    /// [`constrained`] for an engine that can, or cannot, rewrite a generated
-    /// column in place.
-    fn constrained_on(
-        steps: Vec<Change>,
-        observations: &[SurfaceResolution],
-        rewrites_generation: bool,
-    ) -> Result<BTreeSet<Constraint>, crate::resolver::Error> {
+    /// The constraints [`edges`] lists.
+    fn constrained(steps: Vec<Change>, observations: &[SurfaceResolution]) -> BTreeSet<Constraint> {
         let schema = Schema {
             tables: [(TableName::new("app", "t"), Table::default())].into(),
             ..Default::default()
         };
         let origins: Vec<_> = (0..steps.len()).map(Origin::Whole).collect();
-        constrained_in(
-            &schema,
-            steps,
-            &origins,
-            observations,
-            rewrites_generation,
-            Names::EXACT,
-        )
+        constrained_in(&schema, steps, &origins, observations, Names::EXACT)
     }
 
-    /// [`constrained_on`] over `schema`, on both sides, and `origins`, where
-    /// a name binds as `names` says.
+    /// [`constrained`] over `schema`, on both sides, and `origins`, where a
+    /// name binds as `names` says.
     fn constrained_in(
         schema: &Schema,
         steps: Vec<Change>,
         origins: &[Origin],
         observations: &[SurfaceResolution],
-        rewrites_generation: bool,
         names: Names<'_>,
-    ) -> Result<BTreeSet<Constraint>, crate::resolver::Error> {
+    ) -> BTreeSet<Constraint> {
         let table = TableName::new("app", "t");
         let mut ids = IdsFile::default();
         ids.columns
@@ -1301,7 +1089,6 @@ mod departure {
             side(),
             side(),
             true,
-            rewrites_generation,
             names,
         )
     }
@@ -1400,10 +1187,8 @@ mod departure {
                 ids: &after,
             },
             true,
-            true,
             Names::EXACT,
         )
-        .unwrap()
         .into_iter()
         .filter(|c| c.before == 0 && c.source == Source::Binding)
         .map(|c| c.after)
@@ -1606,14 +1391,9 @@ mod departure {
         );
     }
 
-    /// A generated column's rebinding that keeps its text, and the drop of
-    /// `app.f(integer)` if `drops`, observed off `app.f(integer)` and onto
-    /// `closing`.
-    fn rebinding(
-        drops: bool,
-        closing: &str,
-        rewrites: bool,
-    ) -> Result<BTreeSet<Constraint>, crate::resolver::Error> {
+    /// A generated column's rebinding that keeps its text, observed off
+    /// `opening` and onto `closing`, and the drop of `opening` if `drops`.
+    fn rebinding(opening: &str, closing: &str, drops: bool) -> Vec<(usize, usize, Source)> {
         let column = TableName::new("app", "t").column("g");
         let mut steps = vec![Change::Column(ColumnChange::AlterColumnExpression {
             uid: "c_aaaaaa".parse().unwrap(),
@@ -1622,52 +1402,49 @@ mod departure {
             to: "app.f(id)".into(),
         })];
         if drops {
-            steps.push(drop_routine());
+            steps.push(drop_module(opening, pbps_model::ModuleKind::Function));
         }
-        constrained_on(
+        edges(
             steps,
             &[SurfaceResolution {
                 surface: Surface::Default(column),
-                current: bound("app.f(integer)"),
+                current: bound(opening),
                 desired: bound(closing),
             }],
-            rewrites,
         )
     }
 
-    /// The one statement that rebinds a generated column in place cannot run
-    /// on either side of the drop of the routine it lets go of, so the plan is
-    /// refused by name before any rehearsal (DEC-3222.1).
+    /// A generated column rebound in place, keeping its text, across the drop
+    /// of the routine its opening binding names is planned, not refused: that
+    /// binding is the one captured when the column was written (DEC-612.2), so
+    /// it cannot tell whether the unchanged text binds the routine again now.
+    /// The rewrite runs before the drop, by the binding edge, nothing puts it
+    /// after, and the rehearsal answers for an order that still fails
+    /// (DEC-3222.1). The second pair is #3222 review round 6's case: the
+    /// column records `app.f(numeric)`, `app.f(integer)` was added before this
+    /// plan, and the unchanged text already binds it, so the rewrite and then
+    /// the drop apply.
     #[test]
-    fn a_generated_column_rebound_in_place_across_its_routines_drop_is_refused() {
-        let refused = rebinding(true, "app.f(numeric)", true).unwrap_err();
-        assert_eq!(
-            refused,
-            crate::resolver::Error::RebindAcrossDrop {
-                column: Box::new(TableName::new("app", "t").column("g")),
-                module: Box::new("app.f(integer)".parse().unwrap()),
-            }
-        );
-        let said = refused.to_string();
-        assert!(
-            said.starts_with(
-                "generated column app.t.g is rebound in place while this plan drops app.f(integer)"
-            ),
-            "{said}"
-        );
+    fn a_generated_column_rebound_in_place_across_its_routines_drop_is_left_to_the_rehearsal() {
+        for (opening, closing) in [
+            ("app.f(integer)", "app.f(numeric)"),
+            ("app.f(numeric)", "app.f(integer)"),
+        ] {
+            let found = rebinding(opening, closing, true);
+            assert!(found.contains(&(0, 1, Source::Binding)), "{found:?}");
+            assert_eq!(guesses(&found), [], "{found:?}");
+        }
     }
 
-    /// Negatives: a rebinding in place beside no drop, and one whose closing
-    /// binding still names the routine the plan drops, are planned. So is one
-    /// that changes its text (`a_surface_rewritten_in_place_is_not_put_after_the_drop`).
-    /// On an engine with no in-place rewrite the step is refused by the
-    /// connected run's own check, which names the missing statement, so the
-    /// resolver does not answer for it.
+    /// Negatives: beside no drop the rebinding takes no edge, and one whose
+    /// closing binding still names the routine dropped takes only the binding
+    /// edge.
     #[test]
-    fn a_rebinding_in_place_beside_no_drop_or_still_bound_to_the_routine_is_planned() {
-        rebinding(false, "app.f(numeric)", true).unwrap();
-        rebinding(true, "app.f(integer)", true).unwrap();
-        rebinding(true, "app.f(numeric)", false).unwrap();
+    fn a_rebinding_in_place_beside_no_drop_or_still_bound_to_the_routine_takes_no_guess() {
+        assert_eq!(rebinding("app.f(integer)", "app.f(numeric)", false), []);
+        let found = rebinding("app.f(integer)", "app.f(integer)", true);
+        assert!(found.contains(&(0, 1, Source::Binding)), "{found:?}");
+        assert_eq!(guesses(&found), [], "{found:?}");
     }
 
     fn module(kind: pbps_model::ModuleKind) -> Box<pbps_model::Module> {
@@ -1813,13 +1590,13 @@ mod departure {
         );
     }
 
-    /// The refusal asks the same of the drop as the put-after-drop edge: an
-    /// overload of a routine the closing binding names, which the plan
-    /// removes. A column rebound in place beside the drop of another routine
-    /// its opening binding names, or beside a rebuild of its routine under its
-    /// own signature, is planned; beside the overload's drop it is refused.
+    /// A column rebound in place beside the drop of an overload of a routine
+    /// its closing binding names, of another routine its opening binding
+    /// names, or beside a rebuild of its routine under its own signature, is
+    /// planned with the rewrite before each drop of a routine its opening
+    /// binding names, and no guess after any (DEC-3222.1).
     #[test]
-    fn a_rebinding_in_place_is_refused_only_across_an_overloads_removal() {
+    fn a_rebinding_in_place_runs_before_every_drop_its_opening_binding_names() {
         let column = TableName::new("app", "t").column("g");
         let function = pbps_model::ModuleKind::Function;
         let rewrite = Change::Column(ColumnChange::AlterColumnExpression {
@@ -1848,21 +1625,16 @@ mod departure {
             }]
         };
         // The closing binding keeps `app.f(integer)` and moves to
-        // `app.h(numeric)`, so the drop of `app.h(integer)` is refused.
-        let refused = constrained(
+        // `app.h(numeric)`, off the `app.h(integer)` the plan drops.
+        let found = edges(
             vec![rewrite.clone(), drop_module("app.h(integer)", function)],
             &observed("app.f(integer)"),
-        )
-        .unwrap_err();
-        assert!(
-            matches!(&refused, crate::resolver::Error::RebindAcrossDrop { module, .. }
-                if **module == "app.h(integer)".parse().unwrap()),
-            "{refused:?}"
         );
-        // The drops of `app.g(integer)` and of `app.k(integer)`, the latter
-        // named only by the opening binding, have no overload the closing
-        // binding names; with the rebuild of `app.f(integer)` they are planned.
-        constrained(
+        assert!(found.contains(&(0, 1, Source::Binding)), "{found:?}");
+        assert_eq!(guesses(&found), [], "{found:?}");
+        // `app.g(integer)` is named by neither binding, `app.k(integer)` by the
+        // opening one only, and `app.f(integer)` is rebuilt.
+        let found = edges(
             vec![
                 rewrite.clone(),
                 drop_module("app.g(integer)", function),
@@ -1871,8 +1643,10 @@ mod departure {
                 create_module("app.f(integer)", function),
             ],
             &observed("app.f(numeric)"),
-        )
-        .unwrap();
+        );
+        assert!(found.contains(&(0, 2, Source::Binding)), "{found:?}");
+        assert!(!found.contains(&(0, 1, Source::Binding)), "{found:?}");
+        assert_eq!(guesses(&found), [], "{found:?}");
     }
 
     /// No routine: the binding of a surface whose text calls none.
@@ -1956,10 +1730,8 @@ mod departure {
             vec![drop_routine(), create, rewrite("NULL::integer")],
             &[Origin::Whole(0), Origin::SplitPart(1), Origin::SplitPart(1)],
             &onto_the_overload(None),
-            true,
             Names::EXACT,
         )
-        .unwrap()
         .into_iter()
         .map(|c| (c.before, c.after, c.source))
         .collect();
@@ -2037,14 +1809,11 @@ mod departure {
     }
 
     /// A generated column rebound in place, keeping its text, beside an
-    /// overload the plan adds and its closing binding names: the added
-    /// routine changes what the unchanged text chooses among, so the plan is
-    /// not refused. The binding edges order the creation, the rewrite and the
-    /// drop, as measured on 17.12 and 18.7, and no guess reverses them (#3222
-    /// review round 3, finding 1). An overload of the name rebuilt under its
-    /// own signature changes an input of the binding too, and is left to the
-    /// edges (round 5, finding 1). With no such step, or a routine of another
-    /// name added, the inputs are those the text bound, and it is refused.
+    /// overload the plan adds and its closing binding names: the binding
+    /// edges order the creation, the rewrite and the drop, as measured on
+    /// 17.12 and 18.7, and no guess reverses them (#3222 review round 3,
+    /// finding 1). An overload of the name rebuilt under its own signature is
+    /// made before the rewrite too (round 5, finding 1).
     #[test]
     fn a_rebinding_in_place_beside_an_added_overload_is_planned_after_its_creation() {
         let function = pbps_model::ModuleKind::Function;
@@ -2070,7 +1839,7 @@ mod departure {
         assert!(found.contains(&(2, 0, Source::Binding)), "{found:?}");
         assert!(found.contains(&(0, 1, Source::Binding)), "{found:?}");
         assert_eq!(guesses(&found), [], "{found:?}");
-        constrained(
+        let found = edges(
             vec![
                 rewrite.clone(),
                 drop_routine(),
@@ -2078,18 +1847,10 @@ mod departure {
                 create_module("app.f(numeric)", function),
             ],
             &observed,
-        )
-        .unwrap();
-
-        for beside in [vec![], vec![create_module("app.g(numeric)", function)]] {
-            let mut steps = vec![rewrite.clone(), drop_routine()];
-            steps.extend(beside);
-            let refused = constrained(steps, &observed).unwrap_err();
-            assert!(
-                matches!(refused, crate::resolver::Error::RebindAcrossDrop { .. }),
-                "{refused:?}"
-            );
-        }
+        );
+        assert!(found.contains(&(3, 0, Source::Binding)), "{found:?}");
+        assert!(found.contains(&(0, 1, Source::Binding)), "{found:?}");
+        assert_eq!(guesses(&found), [], "{found:?}");
     }
 
     /// A new expression index on a table that takes the name of one the plan
@@ -2166,10 +1927,8 @@ mod departure {
                 ids: &after,
             },
             true,
-            true,
             Names::EXACT,
         )
-        .unwrap()
         .into_iter()
         .map(|c| (c.before, c.after, c.source))
         .collect();
@@ -2269,7 +2028,6 @@ mod departure {
         path: bool,
     ) -> Vec<(usize, usize, Source)> {
         constrained_along(steps, observations, path)
-            .unwrap()
             .into_iter()
             .map(|c| (c.before, c.after, c.source))
             .collect()
@@ -2280,7 +2038,7 @@ mod departure {
         steps: Vec<Change>,
         observations: &[SurfaceResolution],
         path: bool,
-    ) -> Result<BTreeSet<Constraint>, crate::resolver::Error> {
+    ) -> BTreeSet<Constraint> {
         let schema = Schema {
             tables: [(TableName::new("app", "t"), Table::default())].into(),
             ..Default::default()
@@ -2294,7 +2052,7 @@ mod departure {
             },
             ..Names::EXACT
         };
-        constrained_in(&schema, steps, &origins, observations, true, names)
+        constrained_in(&schema, steps, &origins, observations, names)
     }
 
     /// Two expression indexes over an unqualified `f(id)` move from
@@ -2332,13 +2090,11 @@ mod departure {
         assert_eq!(guesses(&found), [(2, 3), (2, 4)], "{found:?}");
     }
 
-    /// The generated column's rebinding in place is refused across a drop
-    /// whose routine its closing binding moves off to another schema on the
-    /// write path, as it is to an overload in the same schema; with that
-    /// schema off the path its closing binding names no routine the call
-    /// could bind instead.
+    /// The generated column's rebinding in place onto another schema on the
+    /// write path, or off it, runs before the drop of the routine it moves
+    /// off, and no guess puts it after: the rehearsal answers (DEC-3222.1).
     #[test]
-    fn a_rebinding_in_place_across_write_path_schemas_is_refused() {
+    fn a_rebinding_in_place_across_write_path_schemas_runs_before_the_drop() {
         let column = TableName::new("app", "t").column("g");
         let steps = || {
             vec![
@@ -2356,25 +2112,22 @@ mod departure {
             current: bound("app.f(integer)"),
             desired: bound("util.f(integer)"),
         }];
-        let refused = constrained_along(steps(), &observed, true).unwrap_err();
-        assert!(
-            matches!(&refused, crate::resolver::Error::RebindAcrossDrop { module, .. }
-                if **module == "app.f(integer)".parse().unwrap()),
-            "{refused:?}"
-        );
-        constrained_along(steps(), &observed, false).unwrap();
+        for path in [true, false] {
+            let found = edges_on(steps(), &observed, path);
+            assert!(found.contains(&(0, 1, Source::Binding)), "{found:?}");
+            assert_eq!(guesses(&found), [], "{found:?}");
+        }
     }
 
     /// `f(g(id))` over `app.f(integer)` and `app.g(numeric)`, kept as text,
     /// while the plan adds `g(integer)` returning numeric and drops
     /// `app.f(integer)`: measured on 18.7, adding `app.g(integer)`, then the
     /// `SET EXPRESSION`, then the drop applies and binds `app.f(numeric)`.
-    /// The added routine is called by the inner call, so the refusal leaves
-    /// it to the edges, which order the creation, the rewrite and the drop.
-    /// A routine of a name the text does not call, or of one it calls in a
-    /// schema off the write path, changes no candidate, and the refusal
-    /// stands: measured, the drop is then refused (#3222 review round 4,
-    /// finding 2). The same `g` in a schema on the write path counts.
+    /// The edges order the creation, the rewrite and the drop (#3222 review
+    /// round 4, finding 2), with the same `g` in a schema on the write path
+    /// too. Beside a routine of a name the text does not call, or of one it
+    /// calls in a schema off the write path, the plan is not refused either:
+    /// measured, its drop is refused, and the rehearsal reports that.
     #[test]
     fn a_rebinding_in_place_beside_an_added_inner_call_is_left_to_the_edges() {
         let function = pbps_model::ModuleKind::Function;
@@ -2411,16 +2164,13 @@ mod departure {
             assert!(found.contains(&(1, 2, Source::Binding)), "{found:?}");
             assert_eq!(guesses(&found), [], "{found:?}");
         }
-        // A routine of a called name that a call reaches counts whether or
-        // not the closing binding chose it: the rehearsal answers for it.
-        constrained_along(beside("util.g(integer)"), &observed("app.g(numeric)"), true).unwrap();
-        for added in ["app.h(integer)", "other.g(integer)"] {
-            let refused =
-                constrained_along(beside(added), &observed("app.g(numeric)"), true).unwrap_err();
+        for added in ["util.g(integer)", "app.h(integer)", "other.g(integer)"] {
+            let found = edges_on(beside(added), &observed("app.g(numeric)"), true);
             assert!(
-                matches!(refused, crate::resolver::Error::RebindAcrossDrop { .. }),
-                "{added}: {refused:?}"
+                found.contains(&(1, 2, Source::Binding)),
+                "{added}: {found:?}"
             );
+            assert_eq!(guesses(&found), [], "{added}: {found:?}");
         }
     }
 
@@ -2430,10 +2180,10 @@ mod departure {
     /// signature, so the rebuilt routine is an exact match for the unchanged
     /// text. Measured on 18.7: the rebuild, then `SET EXPRESSION AS (f(id))`,
     /// then dropping `app.f(numeric)` applies and binds the rebuilt routine.
-    /// The rebuild changes a routine of a name the text calls, so the plan is
-    /// left to the edges: the creation before the rewrite and the rewrite
-    /// before the drop (#3222 review round 5, finding 1). A rebuild of a
-    /// routine of another name changes no input, and the refusal stands.
+    /// The edges order the creation before the rewrite and the rewrite before
+    /// the drop (#3222 review round 5, finding 1). Beside a rebuild of a
+    /// routine of another name the rewrite still runs before the drop, and
+    /// the rehearsal answers.
     #[test]
     fn a_rebinding_in_place_beside_a_rebuilt_overload_is_left_to_the_edges() {
         let function = pbps_model::ModuleKind::Function;
@@ -2461,12 +2211,9 @@ mod departure {
         assert!(found.contains(&(1, 2, Source::Binding)), "{found:?}");
         assert!(found.contains(&(2, 3, Source::Binding)), "{found:?}");
         assert_eq!(guesses(&found), [], "{found:?}");
-        let refused = constrained(rebuilt("app.h(integer,integer)"), &observed).unwrap_err();
-        assert!(
-            matches!(&refused, crate::resolver::Error::RebindAcrossDrop { module, .. }
-                if **module == "app.f(numeric)".parse().unwrap()),
-            "{refused:?}"
-        );
+        let found = edges(rebuilt("app.h(integer,integer)"), &observed);
+        assert!(found.contains(&(2, 3, Source::Binding)), "{found:?}");
+        assert_eq!(guesses(&found), [], "{found:?}");
     }
 
     /// `f(id)` kept as text while the plan renames the integer `id` to
@@ -2474,15 +2221,14 @@ mod departure {
     /// the old `id`, and the rewrite after the renames reads the numeric one
     /// and binds `app.f(numeric)`, letting go of `app.f(integer)` before its
     /// drop. Measured on 18.7, the renames, then the rewrite, then the drop
-    /// apply; the rewrite first leaves the drop refused. A rename of a column
-    /// the text reads changes an input of its binding, so the plan is left
-    /// to the edges: the rename that makes the closing `id` before the
-    /// rewrite, the rewrite before the drop. The rename of the column the
+    /// apply; the rewrite first leaves the drop refused. The edges order the
+    /// rename that makes the closing `id` before the rewrite, the rewrite
+    /// before the drop. The rename of the column the
     /// opening binding reads takes no edge after the rewrite, as PostgreSQL
     /// keeps that dependency across a rename, and the column renamed onto
     /// its name is another column by UID (#3222 review round 5, finding 2).
-    /// A rename of a column the text does not read changes no input, and the
-    /// refusal stands.
+    /// Beside a rename of a column the text does not read, the rewrite still
+    /// runs before the drop, and the rehearsal answers.
     #[test]
     fn a_rebinding_in_place_beside_a_renamed_read_column_is_left_to_the_edges() {
         let table = TableName::new("app", "t");
@@ -2577,18 +2323,14 @@ mod departure {
                     ids: &after,
                 },
                 true,
-                true,
                 Names::EXACT,
             )
-            .map(|found| {
-                found
-                    .into_iter()
-                    .map(|c| (c.before, c.after, c.source))
-                    .collect::<Vec<_>>()
-            })
+            .into_iter()
+            .map(|c| (c.before, c.after, c.source))
+            .collect::<Vec<_>>()
         };
         let renames = [("bbbbbb", "id", "old_id"), ("cccccc", "amount", "id")];
-        let found = run(&renames, None).unwrap();
+        let found = run(&renames, None);
         assert!(found.contains(&(1, 2, Source::Binding)), "{found:?}");
         assert!(found.contains(&(2, 3, Source::Binding)), "{found:?}");
         assert_eq!(guesses(&found), [], "{found:?}");
@@ -2604,7 +2346,7 @@ mod departure {
         // another column's by UID, though spelled like the one the opening
         // binding reads, so it is ordered before the rewrite only, by the
         // closing binding.
-        let found = run(&renames, Some("cccccc")).unwrap();
+        let found = run(&renames, Some("cccccc"));
         assert!(found.contains(&(2, 3, Source::Binding)), "{found:?}");
         assert!(found.contains(&(3, 4, Source::Binding)), "{found:?}");
         for before in [0, 1, 2] {
@@ -2613,11 +2355,9 @@ mod departure {
                 "{found:?}"
             );
         }
-        let refused = run(&[("dddddd", "note", "remark")], None).unwrap_err();
-        assert!(
-            matches!(refused, crate::resolver::Error::RebindAcrossDrop { .. }),
-            "{refused:?}"
-        );
+        let found = run(&[("dddddd", "note", "remark")], None);
+        assert!(found.contains(&(1, 2, Source::Binding)), "{found:?}");
+        assert_eq!(guesses(&found), [], "{found:?}");
     }
 
     /// A new index over `t(x)` whose closing target is the type `app.t`: the
@@ -2665,13 +2405,11 @@ mod departure {
                 vec![drop.clone(), add_n.clone()],
                 &[Origin::Whole(0), Origin::Whole(1)],
                 &observed(closing),
-                true,
                 Names {
                     rivals: &pg,
                     ..Names::EXACT
                 },
             )
-            .unwrap()
             .into_iter()
             .map(|c| (c.before, c.after, c.source))
             .collect()

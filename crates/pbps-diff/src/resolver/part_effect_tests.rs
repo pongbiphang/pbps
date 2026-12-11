@@ -245,10 +245,8 @@ fn the_prepared_graph_projects_the_split_steps_not_the_ordinary_positions() {
             old,
             wanted,
             true,
-            true,
             graph::Names::EXACT,
         )
-        .unwrap()
     });
     assert_eq!(projections, prepared.changes.changes.len());
     let creation = prepared

@@ -7822,8 +7822,8 @@ and `resolver_plans_for_a_deployer_who_may_not_ask_the_collation_version`
 
 **DEC-3222.1. A surface created beside the drop of an overload of a routine
 its closing binding names is created after that drop, whether or not it stood
-before; a generated column rebound in place across that drop is refused at
-planning (#3222).**
+before; a generated column rebound in place across that drop is left to the
+rehearsal (#3222).**
 
 **Context.** DEC-3154.2 put a torn-down surface back after the drop of a module
 its opening binding named. A surface the plan creates for the first time has no
@@ -7856,7 +7856,7 @@ drop. Measured on 16.15 and 18.6 (`leavenew-index`).
   hold is already named by its final address, and a new table that takes a
   renamed one's name holds new surfaces. Only an opening address is carried
   forward to the name the plan leaves it, to pair the surface's opening binding
-  with its closing one for the exemption and the refusal below. Carrying a new
+  with its closing one for the exemption below. Carrying a new
   surface's address forward would name the renamed table's surface instead,
   which has no binding, and draw no edge.
 - The overload the closing binding names may be one the plan does not manage.
@@ -7903,55 +7903,35 @@ drop. Measured on 16.15 and 18.6 (`leavenew-index`).
   after the drop.
 - The edge stays a preference (DEC-2389.4), for the reason DEC-3154.2 gives.
 - A generated column rebound in place, by one `alter_column_expression` that
-  keeps its text, while the plan removes a routine its opening binding names
-  and that is an overload of one its closing binding names, and changes
-  nothing that binding depends on, is refused at planning by the resolver
-  (`RebindAcrossDrop`), naming the column and the routine. The test of the
-  drop is the edge's: an overload, removed. Measured
-  on 18.6 (`leave-gen`): the one `SET EXPRESSION` cannot run on either side of
-  the drop. Before it, the unchanged text binds the routine again and the drop
-  is refused; after it, the drop is refused while the column depends on the
-  routine. No order settles it, so the plan used to fail only at the rehearsal.
-- The refusal is limited to what is known impossible: unchanged text over
-  unchanged inputs. The inputs are defined once, from what the opening and
-  closing bindings carry:
-  - every routine or type of a name the text calls or names, in a schema
-    where that call reaches. The names are those of the routines the
-    bindings name and the last name part of every target they bound,
-    whatever its class, since a routine and a type of one name are
-    candidates of each other;
-  - every column the text reads, on its table, under its name on either
-    side of the plan.
-
-  The refusal stands only when the plan has no step that creates, drops,
-  rebuilds, alters, renames or retypes any of them, other than the drop of
-  the departing routine itself. Otherwise the order is left to the edges and
-  the rehearsal: a wrong refusal at planning is worse than a refusal by the
-  rehearsal, which still refuses a plan that really fails. One predicate over
-  the plan's steps (`Inputs::changed`) answers it.
-  - Measured on 17.12 and 18.7: `app.f(id)` on an integer column bound
-    `app.f(numeric)`. Creating `app.f(integer)`, then
-    `SET EXPRESSION AS (app.f(id))`, then dropping `app.f(numeric)` applies
-    and binds `app.f(integer)`. The rewrite run before the creation leaves the
-    drop refused.
-  - Measured on 18.7: `f(g(id))` over `app.f(integer)` and `app.g(numeric)`
-    returning integer. Creating `app.g(integer)` returning numeric, then the
-    same `SET EXPRESSION`, then dropping `app.f(integer)` applies and binds
-    `app.f(numeric)` and `app.g(integer)`. The rewrite run before the creation
-    leaves the drop refused.
-  - Measured on 18.7: `app.f(id)` bound `app.f(numeric)` because
-    `app.f(integer, integer)` takes two arguments. Rebuilding that routine
-    with a default on its second argument, then the `SET EXPRESSION`, then
-    dropping `app.f(numeric)` applies and binds the rebuilt routine; the
-    rewrite run before the rebuild leaves the drop refused. A rebuild under
-    the routine's own signature is a change to an input, as an addition is.
-  - Measured on 18.7: renaming the integer `id` to `old_id` and the numeric
-    `amount` to `id`, then the `SET EXPRESSION AS (app.f(id))`, then
-    dropping `app.f(integer)` applies and binds `app.f(numeric)`; the rewrite
-    run first leaves the drop refused. A rename of a column the text reads
-    is a change to an input, so the plan is not refused by name, and the
-    edges order it as measured: the renames, the rewrite, the drop.
-- Two rules of the binding edges make that order possible:
+  keeps its text, across the drop of a routine its opening binding names, is
+  not refused at planning. The binding edges put the rewrite before the drop,
+  and the rehearsal answers for the order. Measured on 18.6 (`leave-gen`):
+  where the unchanged text binds the routine again, the one `SET EXPRESSION`
+  cannot run on either side of the drop. Before it, the drop is refused while
+  the column depends on the routine; after it, the column still depends on
+  it. The rehearsal then reports the refused `DROP FUNCTION`. On 16 the
+  connected run's `generation_support` check refuses the same plan for the
+  missing `SET EXPRESSION`, as before.
+- The issue asked for that case to be refused at planning, naming the column
+  and the routine. That does not hold for the rewrite: a refusal there cannot
+  be made sound without touching the target.
+  - The opening binding is the one captured when the column was written, so
+    it is historical (DEC-612.2). It does not say what the unchanged text
+    binds now. An overload added since then makes the same text bind
+    elsewhere. #3222 review round 6's case: `app.f(id)` on an integer column
+    was captured onto `app.f(numeric)`, and `app.f(integer)` was added
+    later, outside this plan. The unchanged text now binds `app.f(integer)`,
+    so the rewrite, then the drop of `app.f(numeric)`, applies.
+  - Telling the two apart needs a bind on the target with the departing
+    routine present, which planning does not do (as for #3375). The
+    rehearsal on the scratch does run it, and a wrong refusal of a valid plan
+    is worse than a refusal by the rehearsal, which still refuses the plan
+    that fails.
+- The issue's Case 1, a new surface beside the drop, keeps its edge: it has
+  no opening binding, and its closing binding is the sealed verdict of the
+  surface the plan makes.
+- Two rules of the binding edges let the rehearsal pass where an order
+  exists:
   - **The opening binding's edge does not put a generated column's rewrite
     in place before the rename of a column it reads.** That edge puts the
     step that lets go of a surface before every step that changes an input
@@ -7960,30 +7940,35 @@ drop. Measured on 16.15 and 18.6 (`leavenew-index`).
     column's dependency on a column across the column's rename, by its
     attribute number, so the one `SET EXPRESSION` need not run first. It
     binds the names in force when it runs, and the closing binding's edges
-    order those. Measured on 18.7 as above: run before the renames, the
-    rewrite binds the old `id` and the drop is refused.
+    order those. Measured on 18.7: renaming the integer `id` to `old_id` and
+    the numeric `amount` to `id`, then `SET EXPRESSION AS (app.f(id))`, then
+    dropping `app.f(integer)` applies and binds `app.f(numeric)`; run before
+    the renames, the rewrite binds the old `id` and the drop is refused.
     `alter_column_expression` exists only on PostgreSQL 17 and later.
   - **A column is matched by its recorded UID wherever the step and the
-    binding both record one**, not by its spelling: in that edge, and in the
-    refusal's inputs. The column renamed onto `id` is another column than
-    the one the opening binding read as `id`. Matched by spelling, a retype
-    of it took the opening edge after the rewrite and closed a cycle with
-    the closing edge that puts it before. Where either side records no UID,
-    such as a column the plan adds, the spelling on the step's table still
-    answers.
-  - A routine of a name the text does not call, one in a schema off the
-    write path, or a column it does not read, changes no input, and the
-    refusal stands. Measured on 18.7: beside `app.h(integer)` or
-    `other.g(integer)` (with `other` off the path), the drop is refused.
-- The refusal asks that the text be unchanged. A rewrite that changes its text,
-  such as `app.f(id)` to the pull's `app.f((id)::numeric)`, runs before the drop,
-  binds the routine that stays, and applies (measured on 18.6); the rehearsal
-  still answers for any other spelling. This compares two declared strings for
-  equality and parses neither.
-- The refusal applies only where the dialect rewrites a generation in place
-  (`rewrites_generation_in_place`: PostgreSQL 17 and later, read from the
-  server). On 16 the connected run's `generation_support` check refuses the same
-  plan for the missing `SET EXPRESSION`, as before.
+    binding both record one**, not by its spelling. The column renamed onto
+    `id` is another column than the one the opening binding read as `id`.
+    Matched by spelling, a retype of it took the opening edge after the
+    rewrite and closed a cycle with the closing edge that puts it before.
+    Where either side records no UID, such as a column the plan adds, the
+    spelling on the step's table still answers.
+- The other orders the edges give, as measured:
+  - on 17.12 and 18.7, `app.f(id)` on an integer column bound
+    `app.f(numeric)`: creating `app.f(integer)`, then
+    `SET EXPRESSION AS (app.f(id))`, then dropping `app.f(numeric)` applies
+    and binds `app.f(integer)`;
+  - on 18.7, `f(g(id))` over `app.f(integer)` and `app.g(numeric)` returning
+    integer: creating `app.g(integer)` returning numeric, then the same
+    `SET EXPRESSION`, then dropping `app.f(integer)` applies;
+  - on 18.7, `app.f(id)` bound `app.f(numeric)` because
+    `app.f(integer, integer)` takes two arguments: rebuilding that routine
+    with a default on its second argument, then the `SET EXPRESSION`, then
+    dropping `app.f(numeric)` applies and binds the rebuilt routine.
+
+  In each, the rewrite run first leaves the drop refused.
+- A rewrite that changes its text, such as `app.f(id)` to the pull's
+  `app.f((id)::numeric)`, runs before the drop, binds the routine that stays,
+  and applies (measured on 18.6).
 
 **Rejected.**
 - **A second edge for new surfaces only, beside DEC-3154.2's.** It would leave a
@@ -8002,10 +7987,18 @@ drop. Measured on 16.15 and 18.6 (`leavenew-index`).
   making it anew would have taken both the binding edge and the guess.
 - **Refusing every in-place rewrite whose binding leaves a dropped module.** It
   would refuse the text-changing rewrite above, which applies.
-- **Refusing every unchanged text, whatever the plan adds** (the third
-  version). It refused a valid plan: one that adds the exact match the
-  unchanged text then binds, before the scheduler could use the binding edges
-  that order it.
+- **Refusing an unchanged text at planning when the plan changes none of the
+  inputs its bindings carry** (the sixth version, `RebindAcrossDrop`). The
+  opening binding it relied on is historical, so it refused the valid plan of
+  #3222 review round 6, where an overload added before the plan already
+  takes the call. Each earlier version narrowed the same refusal: unchanged
+  text over any plan (the third), then beside a routine of the departing
+  name only (the fourth), then by a list of the inputs that could move the
+  binding (the fifth). Each review round found another input: an added
+  overload (round 3), a routine under an inner call's name and one in
+  another schema on the write path (round 4), a rebuilt routine whose
+  callable arity changes and a rename of a read column (round 5). The
+  rehearsal answers all of them.
 - **Carrying every observation's address forward** (the third version). A new
   surface on a table name another table takes over was looked up under the
   renamed table's address, found no closing binding there, and took no edge.
@@ -8015,22 +8008,10 @@ drop. Measured on 16.15 and 18.6 (`leavenew-index`).
   edge and was recreated before the drop. Its opening binding was not asked
   either, so the edge DEC-3154.2 drew for that rebuild was lost.
 - **Taking every rename of a read column for an invalidation of the
-  rewrite's opening binding** (the fifth version). Once the refusal was
-  lifted, the plan above met a cycle of binding edges and was refused at
-  scheduling: the rewrite was put before the rename, though only after it
-  does the text bind the routine that stays.
-- **Narrowing the refusal case by case** (the third to fifth versions). Each
-  version predicted the rewrite's binding from a list of the inputs that
-  could move it, and each review round found another: an added overload of
-  the departing name (round 3), a routine added under an inner call's name
-  and one in another schema on the write path (round 4), then a rebuilt
-  routine whose callable arity changes and a rename of a column the text
-  reads (round 5). The one predicate over every input the bindings carry
-  replaces those checks, and the rehearsal answers for the rest.
-- **Leaving the refusal only beside a routine of the departing name** (the
-  fourth version). An added routine of another name the text calls, such as
-  `g` in `f(g(id))`, changes the outer call's argument type and with it what
-  the unchanged text binds. The plan above applies, and it was refused.
+  rewrite's opening binding** (the fifth version). The plan above met a cycle
+  of binding edges and was refused at scheduling: the rewrite was put before
+  the rename, though only after it does the text bind the routine that
+  stays.
 - **Asking only the managed inputs for the overload** (the third version). An
   overload the plan does not manage is no managed input, so a rebuild onto it
   took no edge, as it did under DEC-3154.2's opening-binding rule.
@@ -8056,19 +8037,19 @@ Pinned by
 `a_step_letting_go_of_the_routine_is_never_also_put_after_its_drop`,
 `only_a_removed_overload_of_the_bound_routine_puts_a_creation_after_its_drop`,
 `routine_drops_beside_unrelated_creations_take_no_edges`,
-`a_generated_column_rebound_in_place_across_its_routines_drop_is_refused`,
-`a_rebinding_in_place_beside_no_drop_or_still_bound_to_the_routine_is_planned`,
-`a_rebinding_in_place_is_refused_only_across_an_overloads_removal`,
+`a_generated_column_rebound_in_place_across_its_routines_drop_is_left_to_the_rehearsal`,
+`a_rebinding_in_place_beside_no_drop_or_still_bound_to_the_routine_takes_no_guess`,
+`a_rebinding_in_place_runs_before_every_drop_its_opening_binding_names`,
 `a_rebinding_in_place_beside_an_added_overload_is_planned_after_its_creation`,
 `a_new_surface_on_a_table_name_taken_over_is_put_after_the_drop` and
 `a_rebuild_onto_an_unmanaged_overload_is_put_after_the_drop`,
 `creations_bound_across_write_path_schemas_are_put_after_the_drop`,
-`a_rebinding_in_place_across_write_path_schemas_is_refused` and
+`a_rebinding_in_place_across_write_path_schemas_runs_before_the_drop` and
 `a_rebinding_in_place_beside_an_added_inner_call_is_left_to_the_edges`,
 `a_rebinding_in_place_beside_a_rebuilt_overload_is_left_to_the_edges`,
 `a_rebinding_in_place_beside_a_renamed_read_column_is_left_to_the_edges` and
 `a_new_cast_of_a_type_named_as_a_departing_routine_is_put_after_its_drop`
-(pbps-diff), `a_generation_is_rewritten_in_place_only_from_postgresql_17`,
+(pbps-diff),
 `a_name_reaches_its_own_schema_and_the_write_path` and
 `a_type_and_a_routine_of_one_name_may_bind_instead_of_each_other` (pbps-pg),
 and on 16 and 18 by `support/resolved_new_after_drop3222.rs`. No live test pins the

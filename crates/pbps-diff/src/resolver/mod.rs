@@ -58,27 +58,6 @@ pub enum Error {
     /// than ordered by guessed owners (#1871).
     #[error("the ordinary plan's names cannot be followed step by step: {0}")]
     Names(String),
-    /// A generated column rebound in place, by a step that keeps its text,
-    /// while the plan drops a routine its opening binding names and that the
-    /// same call could bind instead of the one its closing binding names: of
-    /// the same name, in the same schema or both on the write path. The plan
-    /// changes nothing that binding depends on: no routine or type of a name
-    /// the text calls, where that call reaches, and no column it reads. A
-    /// move to a routine of another name, or beside such a change, is
-    /// planned (DEC-3222.1).
-    #[error(
-        "generated column {column} is rebound in place while this plan drops {module}, which it \
-         binds now, and the one statement that rebinds it cannot run on either side of the drop: \
-         before it, the unchanged expression binds {module} again; after it, {module} cannot be \
-         dropped while the column depends on it. Spell the expression so that it cannot bind \
-         {module}, for example with a cast, or keep {module} in this plan (DEC-3222.1)",
-        column = .column.shown(),
-        module = .module.shown(),
-    )]
-    RebindAcrossDrop {
-        column: Box<pbps_model::ColumnRef>,
-        module: Box<pbps_model::ModuleId>,
-    },
 }
 
 /// The spelling a resolution names a base surface by: its own where the plan
@@ -341,12 +320,11 @@ fn scheduled(
         base,
         desired,
         dialect.filter_binds_expression(),
-        dialect.rewrites_generation_in_place(),
         graph::Names {
             reaches: &|from, to| dialect.name_reaches(from, to),
             rivals: &|bound, other| dialect.may_bind_instead(bound, other),
         },
-    )? {
+    ) {
         schedule.edge(c.before, c.after, c.source, c.reason);
     }
     for c in crate::order::generated::constraints(changes, desired.schema, declared, dialect) {

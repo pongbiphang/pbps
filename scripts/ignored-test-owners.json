@@ -940,7 +940,7 @@
         "resolved_excl_binding3154::a_resolved_rebinding_beside_an_attach_or_a_drop_applies_on_postgres_16",
         "resolved_excl_binding3154::a_resolved_rebinding_beside_an_attach_or_a_drop_applies_on_postgres_18",
         "resolved_new_after_drop3222::a_resolved_new_index_beside_a_departing_routine_is_created_after_its_drop",
-        "resolved_new_after_drop3222::a_resolved_generated_rebinding_across_its_routines_drop_is_refused_by_name_on_postgres_18",
+        "resolved_new_after_drop3222::a_resolved_generated_rebinding_across_its_routines_drop_is_refused_by_the_rehearsal_on_postgres_18",
         "resolved_new_after_drop3222::a_resolved_generated_rebinding_keeps_its_version_refusal_on_postgres_16",
         "resolved_new_after_drop3222::a_resolved_generated_rewrite_that_changes_its_text_applies_across_its_routines_drop_on_postgres_18",
         "resolved_new_after_drop3222::a_resolved_partition_default_rewritten_in_place_runs_before_its_routines_drop",
