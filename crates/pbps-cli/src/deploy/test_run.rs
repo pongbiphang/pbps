@@ -17,6 +17,7 @@ fn declarations(input: &Assembled) -> Declarations {
     Declarations {
         loaded: input.loaded.clone(),
         ids: input.ids.clone(),
+        replayed: true,
     }
 }
 /// `progress` is the caller's: a cancelled or expired phase drops this future, and

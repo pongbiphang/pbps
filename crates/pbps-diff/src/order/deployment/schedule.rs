@@ -159,8 +159,9 @@ impl fmt::Display for Skipped {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Weave => {
-                "What depends on a dropped or rebuilt module is removed before it and put back \
-                 after; `pbps plan --db` lists it for the target, this preview cannot."
+                "What depends on a dropped or rebuilt module, or on one changed in place, is \
+                 removed before it and put back after; `pbps plan --db` lists it for the \
+                 target, this preview cannot."
             }
             Self::PolicyDependents => {
                 "A policy's table drop precedes changes to tables or columns it references; `pbps plan --db` \
@@ -265,10 +266,13 @@ impl Refusal {
     }
 
     fn module_passes_for(dialect: &dyn Dialect, why: impl fmt::Display) -> Self {
-        if dialect.name() == "sqlite" {
-            Self(format!("module_dependents (SQLite): {why}"))
-        } else {
-            Self::module_passes(why)
+        // Named for the engine that refused: SQL Server reaches these passes
+        // too, for the DEFAULT and CHECK holders of a function it changes or
+        // drops (DEC-2563.14), and is not PostgreSQL.
+        match dialect.name() {
+            "sqlite" => Self(format!("module_dependents (SQLite): {why}")),
+            "mssql" => Self(format!("module_dependents (SQL Server): {why}")),
+            _ => Self::module_passes(why),
         }
     }
 }
@@ -598,6 +602,18 @@ fn scheduled<S: crate::order::RouteState<D>, D: Dialect + ?Sized>(
                 .settle(cs.clone())
                 .map_err(|why| Refusal(why.describe(&cs)))?
                 .changes;
+        } else if dropped_modules(&cs)
+            .iter()
+            .any(|(_, kind)| *kind == pbps_model::ModuleKind::Function)
+        {
+            // Offline, the holders of a function this plan drops or changes
+            // in place are unread, and a connected plan may take some off and
+            // put them back: say so, as the rebuild branch does (#3410
+            // review). Unread is not "none". Only a function can be held
+            // here (a DEFAULT or CHECK calls it), and only functions are
+            // what the connected read asks about, so a procedure, view or
+            // trigger edit has nothing unread.
+            skipped.push(Skipped::Weave);
         }
     }
     // The differ sorted the role drops before it could know who holds whom;

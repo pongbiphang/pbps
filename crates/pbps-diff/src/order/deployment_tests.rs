@@ -794,3 +794,364 @@ fn without_a_projection_the_seal_covers_every_later_check_and_keeps_a_skip() {
     // Negative: no rebuild found, nothing is sealed.
     assert!(super::sealed_after(&changes, None).is_empty());
 }
+
+/// A stand-in engine that answers the two questions a put-back and its
+/// refusal ask, and is the minimal dialect otherwise.
+struct Engine {
+    unvalidated: bool,
+    in_place: bool,
+}
+impl Dialect for Engine {
+    fn name(&self) -> &'static str {
+        "engine"
+    }
+    fn puts_checks_back_unvalidated(&self) -> bool {
+        self.unvalidated
+    }
+    fn alters_modules_in_place(&self, _kind: pbps_model::ModuleKind) -> bool {
+        self.in_place
+    }
+    fn lexicon(&self) -> pbps_dialect::Lexicon {
+        pbps_dialect::MinimalDialect.lexicon()
+    }
+    fn transaction_framing(&self, z: &pbps_model::SessionZone) -> pbps_dialect::TransactionFraming {
+        pbps_dialect::MinimalDialect.transaction_framing(z)
+    }
+    fn probe_framing(&self) -> Option<pbps_dialect::TransactionFraming> {
+        None
+    }
+    fn normalize_type(
+        &self,
+        t: &pbps_model::ColumnType,
+    ) -> Result<pbps_model::ColumnType, pbps_dialect::DialectError> {
+        pbps_dialect::MinimalDialect.normalize_type(t)
+    }
+    fn type_change_risk(
+        &self,
+        a: &pbps_model::ColumnType,
+        b: &pbps_model::ColumnType,
+    ) -> pbps_dialect::TypeChangeRisk {
+        pbps_dialect::MinimalDialect.type_change_risk(a, b)
+    }
+    fn fold_ident<'a>(&self, i: &'a str) -> std::borrow::Cow<'a, str> {
+        pbps_dialect::MinimalDialect.fold_ident(i)
+    }
+    fn quote_ident(&self, i: &str) -> Result<String, pbps_dialect::DialectError> {
+        pbps_dialect::MinimalDialect.quote_ident(i)
+    }
+    fn validate_table(
+        &self,
+        n: &TableName,
+        t: &pbps_model::Table,
+    ) -> Vec<pbps_dialect::DialectError> {
+        pbps_dialect::MinimalDialect.validate_table(n, t)
+    }
+    fn intermediate_tables(
+        &self,
+        c: &Change,
+        strategy: pbps_model::Strategy,
+    ) -> Result<Vec<TableName>, pbps_dialect::DialectError> {
+        pbps_dialect::MinimalDialect.intermediate_tables(c, strategy)
+    }
+}
+
+/// A routine's `revalidate: skip` decides how a check put back around it is
+/// sealed only where the engine can add a check unvalidated. Elsewhere the
+/// engine validates the `ADD` whatever the declaration says, so the step is
+/// sealed as judged by the rebuilt routine and carries no remark that offers
+/// the skip (DEC-2563.14, #3410 review).
+#[test]
+fn a_skip_seals_a_put_back_check_only_where_the_engine_adds_it_unvalidated() {
+    use pbps_dialect::MinimalDialect;
+    use pbps_model::{CheckConstraint, Revalidate};
+    let unvalidated = Engine {
+        unvalidated: true,
+        in_place: false,
+    };
+    let root: ModuleId = "app.ok(integer)".parse().unwrap();
+    let holds = Holds::TablePart {
+        table: "app.t".parse().unwrap(),
+        part: Part::Check("c".into()),
+    };
+    let found: BTreeMap<ModuleId, Vec<Dependent>> = [(
+        root.clone(),
+        vec![Dependent {
+            described: "constraint c on table app.t".into(),
+            holds: holds.clone(),
+        }],
+    )]
+    .into();
+    let ids = IdsFile::default();
+    let declared = Schema::default();
+    let put_back = |dialect: &dyn Dialect, skips: &BTreeMap<ModuleId, String>| {
+        let weave = Weave {
+            roots: vec![root.clone()],
+            found: ModuleAdapter::new(&found),
+            declared: &declared,
+            sources: Sources {
+                before: crate::Side {
+                    schema: &declared,
+                    ids: &ids,
+                },
+                after: &ids,
+            },
+            dialect,
+            parents: BTreeSet::new(),
+            partitions: Partitions::default(),
+            skips,
+            rebuilt_routines: [root.clone()].into(),
+        };
+        let mut added = PlannedChange::new(Change::Constraint(ConstraintChange::AddCheck {
+            table: "app.t".parse().unwrap(),
+            name: "c".into(),
+            constraint: CheckConstraint {
+                expression: "app.ok(v)".into(),
+            },
+        }));
+        weave.put_back(&mut added, &holds, &holds);
+        (added.strategy.revalidate, added.remarks.len())
+    };
+    let skipped: BTreeMap<ModuleId, String> = [(root.clone(), "a big table".into())].into();
+    let none = BTreeMap::new();
+    assert_eq!(put_back(&unvalidated, &skipped), (Revalidate::Skip, 1));
+    assert_eq!(
+        put_back(&MinimalDialect, &skipped),
+        (Revalidate::Rebuilt, 0),
+        "an engine that validates every ADD is not sealed as skipping it"
+    );
+    // Negative: without a skip both engines seal the check as judged by the
+    // rebuilt routine.
+    assert_eq!(put_back(&unvalidated, &none), (Revalidate::Rebuilt, 1));
+    assert_eq!(put_back(&MinimalDialect, &none), (Revalidate::Rebuilt, 0));
+}
+
+/// The weave's refusal for a holder this project does not declare states how
+/// the plan changes the module: changed in place or dropped on an engine with
+/// `CREATE OR ALTER` (error 3729 on SQL Server), or dropped and created again
+/// (#3410 review, rounds 5 to 7).
+#[test]
+fn an_unmanaged_holder_is_refused_for_how_the_plan_changes_its_module() {
+    use pbps_model::{Module, ModuleKind};
+    let root: ModuleId = "app.f".parse().unwrap();
+    let found: BTreeMap<ModuleId, Vec<Dependent>> = [(
+        root.clone(),
+        vec![Dependent {
+            described: "constraint ck on table app.t".into(),
+            holds: Holds::TablePart {
+                table: "app.t".parse().unwrap(),
+                part: Part::Check("ck".into()),
+            },
+        }],
+    )]
+    .into();
+    let ids = IdsFile::default();
+    let declared = Schema::default();
+    let refusal = |dialect: &dyn Dialect, kind: ModuleKind, dropped: bool| {
+        let change = if dropped {
+            ModuleChange::DropModule {
+                id: root.clone(),
+                kind,
+            }
+        } else {
+            ModuleChange::AlterModule {
+                id: root.clone(),
+                module: Box::new(Module {
+                    kind,
+                    definition: "(@x int) RETURNS int AS BEGIN RETURN @x + 1 END".into(),
+                    description: None,
+                    options: Default::default(),
+                }),
+            }
+        };
+        let mut plan = crate::order::propose(ChangeSet {
+            changes: vec![PlannedChange::new(Change::Module(change))],
+        });
+        weave(
+            &mut plan,
+            &found,
+            &declared,
+            Sources {
+                before: crate::Side {
+                    schema: &declared,
+                    ids: &ids,
+                },
+                after: &ids,
+            },
+            dialect,
+            &BTreeMap::new(),
+        )
+        .unwrap_err()
+    };
+    let in_place = Engine {
+        unvalidated: false,
+        in_place: true,
+    };
+    let changed = refusal(&in_place, ModuleKind::Function, false);
+    assert!(
+        changed.starts_with("`app.f` cannot be changed while these objects depend on it"),
+        "{changed}"
+    );
+    assert!(
+        changed.contains("constraint ck on table app.t"),
+        "{changed}"
+    );
+    let dropped = refusal(&in_place, ModuleKind::Function, true);
+    assert!(
+        dropped.starts_with("`app.f` cannot be dropped while these objects depend on it"),
+        "{dropped}"
+    );
+    assert!(!dropped.contains("put them back"), "{dropped}");
+    for text in [&changed, &dropped] {
+        assert!(!text.contains("CREATE OR ALTER"), "{text}");
+        assert!(!text.contains("drop and a create"), "{text}");
+    }
+    // A view on the same engine is changed in place too: the engine is asked,
+    // not the kind (round 6).
+    let view = refusal(&in_place, ModuleKind::View, false);
+    assert!(view.starts_with("`app.f` cannot be changed"), "{view}");
+    // Negative: an engine that changes a module by a drop and a create (a
+    // SQLite view) keeps the rebuild's reason.
+    let rebuilt = refusal(&pbps_dialect::MinimalDialect, ModuleKind::View, false);
+    assert!(rebuilt.contains("cannot be rebuilt"), "{rebuilt}");
+}
+
+/// The modules a plan drops or alters come back once each, in the plan's
+/// order, whatever their number: membership is a set, not a scan of what was
+/// collected (#3410 review).
+#[test]
+fn dropped_modules_keep_the_plan_order_and_name_each_module_once() {
+    use pbps_model::{Module, ModuleKind};
+    let alter = |name: &str| {
+        PlannedChange::new(Change::Module(ModuleChange::AlterModule {
+            id: name.parse().unwrap(),
+            module: Box::new(Module {
+                kind: ModuleKind::Function,
+                definition: "x".into(),
+                description: None,
+                options: Default::default(),
+            }),
+        }))
+    };
+    let drop = |name: &str| {
+        PlannedChange::new(Change::Module(ModuleChange::DropModule {
+            id: name.parse().unwrap(),
+            kind: ModuleKind::View,
+        }))
+    };
+    let mut changes: Vec<PlannedChange> = (0..200)
+        .rev()
+        .map(|i| alter(&format!("app.f{i}")))
+        .collect();
+    changes.push(drop("app.f7"));
+    changes.push(drop("app.v"));
+    changes.push(alter("app.f199"));
+    let found = dropped_modules(&ChangeSet { changes });
+    assert_eq!(found.len(), 201);
+    assert_eq!(found[0].0, "app.f199".parse::<ModuleId>().unwrap());
+    assert_eq!(found[199].0, "app.f0".parse::<ModuleId>().unwrap());
+    assert_eq!(
+        found[200],
+        ("app.v".parse().unwrap(), ModuleKind::View),
+        "a later change of a module already named adds nothing"
+    );
+}
+
+/// The reasons a woven holder step gives say what the SQL does: a function
+/// SQL Server changes in place is not called dropped or rebuilt, and an
+/// engine that rebuilds keeps the rebuild's words (#3410 ready review).
+#[test]
+fn a_woven_holder_step_states_how_the_plan_changes_its_module() {
+    use pbps_dialect::MinimalDialect;
+    use pbps_model::{CheckConstraint, Column, Module, ModuleKind, Table};
+    let root: ModuleId = "app.f".parse().unwrap();
+    let table: TableName = "app.t".parse().unwrap();
+    let found: BTreeMap<ModuleId, Vec<Dependent>> = [(
+        root.clone(),
+        vec![Dependent {
+            described: "constraint ck on table app.t".into(),
+            holds: Holds::TablePart {
+                table: table.clone(),
+                part: Part::Check("ck".into()),
+            },
+        }],
+    )]
+    .into();
+    let mut declared = Schema::default();
+    declared.tables.insert(
+        table.clone(),
+        Table {
+            columns: [("c".into(), Column::new("int".parse().unwrap()))].into(),
+            checks: [(
+                "ck".into(),
+                CheckConstraint {
+                    expression: "app.f(c) > 0".into(),
+                },
+            )]
+            .into(),
+            ..Default::default()
+        },
+    );
+    let mut ids = IdsFile::default();
+    ids.tables.insert(
+        pbps_model::Uid::generate(pbps_model::UidKind::Table),
+        table.clone(),
+    );
+    let column = table.column("c");
+    ids.columns.insert(
+        pbps_model::Uid::generate(pbps_model::UidKind::Column),
+        column,
+    );
+    let reasons = |dialect: &dyn Dialect| {
+        let mut plan = crate::order::propose(ChangeSet {
+            changes: vec![PlannedChange::new(Change::Module(
+                ModuleChange::AlterModule {
+                    id: root.clone(),
+                    module: Box::new(Module {
+                        kind: ModuleKind::Function,
+                        definition: "(@x int) RETURNS int AS BEGIN RETURN @x + 1 END".into(),
+                        description: None,
+                        options: Default::default(),
+                    }),
+                },
+            ))],
+        });
+        weave(
+            &mut plan,
+            &found,
+            &declared,
+            Sources {
+                before: crate::Side {
+                    schema: &declared,
+                    ids: &ids,
+                },
+                after: &ids,
+            },
+            dialect,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        plan.changes
+            .iter()
+            .filter_map(|p| p.provenance.as_ref().map(|v| v.reason.clone()))
+            .collect::<Vec<_>>()
+    };
+    let in_place = reasons(&Engine {
+        unvalidated: false,
+        in_place: true,
+    });
+    assert_eq!(
+        in_place,
+        [
+            "constraint ck on table app.t depends on `app.f`, which this plan changes in place",
+            "constraint ck on table app.t depends on `app.f`, which this plan changes in place",
+        ],
+    );
+    // Negative: an engine that rebuilds its modules keeps the rebuild's words.
+    assert_eq!(
+        reasons(&MinimalDialect),
+        [
+            "constraint ck on table app.t depends on `app.f`, which this plan drops",
+            "constraint ck on table app.t depends on `app.f`, which this plan rebuilds",
+        ],
+    );
+}

@@ -19,7 +19,7 @@ async fn default_holder_capture_is_complete_deduplicated_and_never_hides_unreada
     db.conn.execute("CREATE TABLE app.t (a int DEFAULT (app.f()+app.f()), b int DEFAULT (app.f()), ordinary int DEFAULT 1, unrelated int DEFAULT (app.other())); CREATE USER default_reader WITHOUT LOGIN; GRANT VIEW DEFINITION TO default_reader; GRANT SELECT ON OBJECT::sys.sql_expression_dependencies TO default_reader;").await.unwrap();
     let root = ModuleId::Named(TableName::new("APP", "F"));
     let read =
-        pbps_mssql::catalog::module_default_dependents(&mut db.conn, std::slice::from_ref(&root))
+        pbps_mssql::catalog::module_table_dependents(&mut db.conn, std::slice::from_ref(&root))
             .await
             .unwrap();
     assert_eq!(read[&root].len(), 2, "{read:?}");
@@ -48,13 +48,13 @@ async fn default_holder_capture_is_complete_deduplicated_and_never_hides_unreada
         .unwrap();
     let unused = ModuleId::Named(TableName::new("app", "unused"));
     assert!(
-        pbps_mssql::catalog::module_default_dependents(&mut db.conn, std::slice::from_ref(&unused))
+        pbps_mssql::catalog::module_table_dependents(&mut db.conn, std::slice::from_ref(&unused))
             .await
             .unwrap()[&unused]
             .is_empty()
     );
     let absent = ModuleId::Named(TableName::new("app", "absent"));
-    let error = pbps_mssql::catalog::module_default_dependents(&mut db.conn, &[absent])
+    let error = pbps_mssql::catalog::module_table_dependents(&mut db.conn, &[absent])
         .await
         .unwrap_err()
         .to_string();
@@ -81,15 +81,13 @@ async fn default_holder_capture_is_complete_deduplicated_and_never_hides_unreada
             .execute("EXECUTE AS USER='default_reader'")
             .await
             .unwrap();
-        let error = pbps_mssql::catalog::module_default_dependents(
-            &mut db.conn,
-            std::slice::from_ref(&root),
-        )
-        .await
-        .unwrap_err()
-        .to_string();
+        let error =
+            pbps_mssql::catalog::module_table_dependents(&mut db.conn, std::slice::from_ref(&root))
+                .await
+                .unwrap_err()
+                .to_string();
         assert!(
-            pbps_mssql::catalog::module_default_dependents(&mut db.conn, &[])
+            pbps_mssql::catalog::module_table_dependents(&mut db.conn, &[])
                 .await
                 .unwrap()
                 .is_empty()

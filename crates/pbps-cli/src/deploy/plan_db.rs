@@ -178,8 +178,12 @@ pub(super) async fn plan_db_selected(
         return Ok(services::PlanResult::Refused(report));
     }
     pbps_cli::with_plan_dialect!(dialect, |mut dialect| {
-        let services::Declarations { mut loaded, ids } = declarations;
-        refuse_invalid_declarations(&loaded, dialect.as_ref(), json)?;
+        let services::Declarations {
+            mut loaded,
+            ids,
+            replayed,
+        } = declarations;
+        refuse_invalid_declarations(&loaded, dialect.as_ref(), json, replayed)?;
         let created_at = crate::now();
         // Keep the runtime alive for this connection across identity resolution.
         // Target provenance must be checked before a stale local mapping can

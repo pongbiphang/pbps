@@ -39,12 +39,21 @@ pub(super) fn notice(progress: Option<&Progress>, id: &str, message: String) {
 pub(super) struct Declarations {
     pub loaded: pbps_load::Loaded,
     pub ids: IdsFile,
+    /// Assembled by `plan test` from a commit. Its assembly already held the
+    /// candidate to every declaration rule and read each pin as it stands, so
+    /// planning it asks only the rules a past revision answers to: a pin that
+    /// carries `revalidate: skip` is replayed, not refused (DEC-2563.14).
+    pub replayed: bool,
 }
 impl Declarations {
     fn read(project: &Project, dialect: &dyn pbps_dialect::Dialect) -> anyhow::Result<Self> {
         let loaded = crate::load(project, dialect)?;
         let ids = crate::read_ids(project)?;
-        Ok(Self { loaded, ids })
+        Ok(Self {
+            loaded,
+            ids,
+            replayed: false,
+        })
     }
 }
 

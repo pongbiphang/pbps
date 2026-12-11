@@ -96,6 +96,7 @@ impl Case {
         services::Declarations {
             loaded,
             ids: resolved.ids,
+            replayed: false,
         }
     }
 

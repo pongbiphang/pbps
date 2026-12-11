@@ -1064,10 +1064,14 @@ pub async fn matching_table_names(
     Ok(found)
 }
 
-/// DEFAULT holders of routines the plan actually drops (DEC-2455.1).
-/// The same facts feed planning's weave and apply's saved-order check. Constraint
-/// objects own these edges; computed/module expression edges do not include them.
-pub async fn module_default_dependents(
+/// DEFAULT and CHECK holders of routines the plan changes or drops (DEC-2455.1,
+/// DEC-2563.14). Each holder blocks `ALTER FUNCTION`, `CREATE OR ALTER` and
+/// `DROP FUNCTION` with 3729, schema-bound function or not (measured on
+/// 17.0.4075.5), so the weave takes it off before the change and puts it back
+/// after. The same facts feed planning's weave and apply's saved-order check.
+/// Constraint objects own these edges; computed/module expression edges do not
+/// include them.
+pub async fn module_table_dependents(
     conn: &mut Conn,
     roots: &[pbps_model::ModuleId],
 ) -> Result<BTreeMap<pbps_model::ModuleId, Vec<pbps_diff::order::catalog::Dependent>>, DbError> {
@@ -1101,22 +1105,29 @@ pub async fn module_default_dependents(
         .join(", ");
     let sql = format!(
         "SELECT w.i, r.object_id AS root_id, h.parent_object_id,
-                s.name AS table_schema, t.name AS table_name, c.name AS column_name
+                s.name AS table_schema, t.name AS table_name, c.name AS column_name,
+                h.check_name
            FROM (VALUES {values}) AS w(i, schema_name, object_name)
            LEFT JOIN sys.schemas rs ON rs.name = w.schema_name COLLATE CATALOG_DEFAULT
            LEFT JOIN sys.objects r ON r.schema_id = rs.schema_id
                                   AND r.name = w.object_name COLLATE CATALOG_DEFAULT
            LEFT JOIN (
-                SELECT DISTINCT d.referenced_id, dc.parent_object_id, dc.parent_column_id
+                SELECT DISTINCT d.referenced_id, dc.parent_object_id, dc.parent_column_id,
+                       CAST(NULL AS sysname) AS check_name
                   FROM sys.sql_expression_dependencies d
                   JOIN sys.default_constraints dc ON dc.object_id = d.referencing_id
+                 WHERE d.referencing_class = 1 AND d.referenced_class = 1
+                UNION
+                SELECT DISTINCT d.referenced_id, cc.parent_object_id, NULL, cc.name
+                  FROM sys.sql_expression_dependencies d
+                  JOIN sys.check_constraints cc ON cc.object_id = d.referencing_id
                  WHERE d.referencing_class = 1 AND d.referenced_class = 1
            ) h ON h.referenced_id = r.object_id
            LEFT JOIN sys.tables t ON t.object_id = h.parent_object_id
            LEFT JOIN sys.schemas s ON s.schema_id = t.schema_id
            LEFT JOIN sys.columns c ON c.object_id = h.parent_object_id
                                   AND c.column_id = h.parent_column_id
-          ORDER BY w.i, s.name, t.name, c.name;"
+          ORDER BY w.i, s.name, t.name, c.name, h.check_name;"
     );
     let mut found: BTreeMap<_, Vec<_>> = roots.iter().cloned().map(|r| (r, Vec::new())).collect();
     for row in conn.query(&sql).await? {
@@ -1124,11 +1135,13 @@ pub async fn module_default_dependents(
             .ok()
             .and_then(|i| roots.get(i))
             .ok_or_else(|| {
-                DbError::Refused("the DEFAULT dependency read returned an unknown routine".into())
+                DbError::Refused(
+                    "the DEFAULT and CHECK dependency read returned an unknown routine".into(),
+                )
             })?;
         if opt::<i32>(&row, "root_id")?.is_none() {
             return Err(DbError::Refused(format!(
-                "routine `{}` could not be read while checking its DEFAULT holders; restore catalog visibility and plan again",
+                "routine `{}` could not be read while checking its DEFAULT and CHECK holders; restore catalog visibility and plan again",
                 root.shown()
             )));
         }
@@ -1139,12 +1152,18 @@ pub async fn module_default_dependents(
             get::<&str>(&row, "table_schema")?,
             get::<&str>(&row, "table_name")?,
         );
-        let column: pbps_model::ColumnName = get::<&str>(&row, "column_name")?.into();
-        found
-            .get_mut(root)
-            .expect("requested routine")
-            .push(Dependent {
-                // The shared dependent projection escapes this raw description once.
+        // The shared dependent projection escapes these raw descriptions once.
+        let dependent = if let Some(check) = opt::<&str>(&row, "check_name")? {
+            Dependent {
+                described: format!("check {check} on {}.{}", table.schema, table.name),
+                holds: Holds::TablePart {
+                    table,
+                    part: Part::Check(check.into()),
+                },
+            }
+        } else {
+            let column: pbps_model::ColumnName = get::<&str>(&row, "column_name")?.into();
+            Dependent {
                 described: format!(
                     "default for {}.{}.{}",
                     table.schema,
@@ -1155,7 +1174,12 @@ pub async fn module_default_dependents(
                     table,
                     part: Part::Default(column),
                 },
-            });
+            }
+        };
+        found
+            .get_mut(root)
+            .expect("requested routine")
+            .push(dependent);
     }
     Ok(found)
 }

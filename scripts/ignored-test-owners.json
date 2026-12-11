@@ -3937,7 +3937,11 @@
       "cases": [
         "default_holders2455::default_holders_survive_routine_rebuilds_with_and_without_writer_contracts",
         "default_holders2455::reference_inserts_and_updates_take_the_restored_function_default",
-        "consumer_contracts::consumer_writers_keep_defaults_needed_by_other_existing_columns"
+        "consumer_contracts::consumer_writers_keep_defaults_needed_by_other_existing_columns",
+        "check_holders2563::a_check_over_a_function_changed_in_place_is_put_back_and_validated",
+        "check_holders2563::a_row_the_changed_function_rejects_rolls_the_apply_back",
+        "check_holders2563::a_default_over_a_function_changed_in_place_is_put_back",
+        "check_holders2563::a_function_no_check_or_default_calls_is_changed_alone"
       ]
     },
     {

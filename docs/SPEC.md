@@ -855,7 +855,17 @@ Three more rules, all consequences of the model rather than choices:
   The checks a plan puts back around the routine's rebuild are added
   `NOT VALID`: new rows are checked, the rows already there are not. The reason
   is required and shown beside each check in the plan; `fmt` keeps the key.
-  It is refused on a view or a trigger, which no check is put back around.
+  It is refused on a view or a trigger, which no check is put back around,
+  and on SQL Server and SQLite, whose plans validate every check they put back
+  (DEC-2563.14).
+- **On SQL Server, a CHECK or DEFAULT that calls a function the plan changes
+  in place is taken off before the change and put back after it**
+  (DEC-2563.14). The CHECK goes back validated inside the plan's transaction;
+  the cost estimate states its Sch-M lock and the table's rows, and it needs
+  `--allow constraint`. A function the plan drops for good takes no holder
+  back: the declarations remove the holder or stop calling the function. A
+  holder the project does not declare refuses either plan, naming it. A
+  computed column over such a function still refuses.
 - **A PostgreSQL `SECURITY DEFINER` routine pins its own `search_path`,
   with `pg_temp` last** (DEC-322.1). This is the engine manual's safe form. A
   definer body binds unqualified names when a caller runs it, through the

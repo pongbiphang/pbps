@@ -1401,6 +1401,7 @@ fn d2a1165_composed_service_futures_stay_below_256_kib() {
                 Declarations {
                     loaded: input.loaded,
                     ids: input.ids,
+                    replayed: true,
                 },
                 crate::dialect(&project).unwrap(),
                 false,
@@ -1571,3 +1572,43 @@ async fn d2a1165_pg18_column_grants_are_effective_even_without_table_write_privi
 
 mod execution_tests;
 mod prerequisite_tests;
+
+/// `plan test` plans and bootstraps each pinned commit through the ordinary
+/// services. Assembly already held the candidate to every declaration rule,
+/// so those services ask a replayed revision only the rules a past revision
+/// answers to: a pin carrying `revalidate: skip` on an engine that cannot
+/// honour it is replayed, not refused at its bootstrap or hop (DEC-2563.14,
+/// #3410 review).
+#[test]
+fn a_replayed_pin_carrying_revalidate_skip_is_planned_where_the_command_refuses_it() {
+    let fixture = Fixture::new().unwrap();
+    let mut input = fixture.input(&IdsFile::default(), false, false).unwrap();
+    input.loaded = pbps_load::load_schema_files(&[(
+        std::path::PathBuf::from("schema/ok.yml"),
+        "function: app.ok(text)\nrevalidate:\n  skip: old rows are grandfathered\n\
+         definition: (t text) RETURNS boolean AS $$ SELECT true $$\n"
+            .to_owned(),
+    )])
+    .unwrap();
+    let replayed = declarations(&input);
+    assert!(replayed.replayed);
+    let mssql = crate::dialect_for(pbps_config::DialectName::Mssql);
+    // The fixture is spelled for PostgreSQL, so SQL Server refuses its
+    // argument list either way; only the skip's refusal is in question.
+    let refusal = |replayed: bool| {
+        crate::deploy::bootstrap::refuse_invalid_declarations(
+            &input.loaded,
+            mssql.as_ref(),
+            false,
+            replayed,
+        )
+        .unwrap_err()
+        .to_string()
+    };
+    let replayed = refusal(true);
+    assert!(!replayed.contains("revalidate: skip"), "{replayed}");
+    // Negative: the same declarations, read by the command for the project
+    // being planned, are refused for the key by name.
+    let planned = refusal(false);
+    assert!(planned.contains("revalidate: skip"), "{planned}");
+}

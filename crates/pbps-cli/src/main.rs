@@ -3755,6 +3755,42 @@ fn spelled_by(
     Ok(loaded)
 }
 
+/// `revalidate: skip` on an engine whose plans have no way to put a check back
+/// without validating it: the key would be read and then ignored, and the
+/// checks validated after all, so it is refused by name instead (DEC-2563.14,
+/// #3397).
+///
+/// A question about the declarations being planned, asked where the other
+/// engine refusals are (`declaration_problems`, `validate`, and offline `plan`
+/// before it writes anything), and never of a past revision, which cannot be
+/// edited: not in the routine-identity pass, which `baseline` runs on one and
+/// which reports what it finds as a name collision, and not of a commit
+/// `plan test` replays (`replayable_declaration_problems`) (#3410 review).
+pub(crate) fn revalidate_skip_problems(
+    hints: &pbps_model::Hints,
+    dialect: &dyn Dialect,
+) -> Vec<(&'static str, String)> {
+    if dialect.puts_checks_back_unvalidated() {
+        return Vec::new();
+    }
+    hints
+        .annotations
+        .revalidate_skips
+        .keys()
+        .map(|id| {
+            (
+                "dialect.rejected",
+                format!(
+                    "`{}` declares `revalidate: skip`, which only PostgreSQL supports: {} \
+                     validates every check it puts back; remove the key",
+                    id.shown(),
+                    dialect.name()
+                ),
+            )
+        })
+        .collect()
+}
+
 /// The words of a reference that only PostgreSQL has an object for: an enum
 /// or domain, a sequence, a row policy, row-level security, an exclusion
 /// constraint. SQL Server cannot declare any of them, so a dependency naming
@@ -3838,6 +3874,19 @@ fn annotation_findings(
 /// The questions belong to the declarations, not to the command that reads
 /// them (DECISIONS 141).
 pub(crate) fn declaration_problems(
+    loaded: &pbps_load::Loaded,
+    dialect: &dyn Dialect,
+) -> Vec<(&'static str, String)> {
+    let mut out = replayable_declaration_problems(loaded, dialect);
+    out.extend(revalidate_skip_problems(&loaded.hints, dialect));
+    out
+}
+
+/// The questions of `declaration_problems` that also hold for a past
+/// revision, which cannot be edited: all of them but the refusals of a key a
+/// past commit may carry from before the rule, today `revalidate: skip`
+/// (DEC-2563.14). `plan test` replays its pinned commits through this one.
+pub(crate) fn replayable_declaration_problems(
     loaded: &pbps_load::Loaded,
     dialect: &dyn Dialect,
 ) -> Vec<(&'static str, String)> {
@@ -4155,6 +4204,7 @@ fn validate_inspected(
         findings.extend(
             declaration_problems_with_sources(l, dialect, source_conflicts)
                 .into_iter()
+                .chain(revalidate_skip_problems(&l.hints, dialect))
                 .map(|(id, problem)| output::Finding::error(id, problem)),
         );
         // And what the dialect could *not* answer here. `validate` is offline
@@ -5615,7 +5665,8 @@ fn cmd_plan(
     pbps_cli::with_plan_dialect!(dialect, |dialect| {
         // Dependencies live outside Schema, so the differ cannot reject their
         // dialect or types before this preview writes identities and artifacts.
-        let problems = dependencies::problems(&loaded.dependencies, dialect.as_ref());
+        let mut problems = dependencies::problems(&loaded.dependencies, dialect.as_ref());
+        problems.extend(revalidate_skip_problems(&loaded.hints, dialect.as_ref()));
         if !problems.is_empty() {
             let report = output::Report::plain(
                 "plan",
@@ -7830,6 +7881,42 @@ mod tests {
                 .map(|d| d.iter().collect::<Vec<_>>()),
             Some(vec![&helper_spelled])
         );
+    }
+
+    #[test]
+    fn revalidate_skip_is_refused_by_name_where_only_postgresql_honours_it() {
+        let f: pbps_model::ModuleId = "app.f".parse().unwrap();
+        for (name, refused) in [
+            (DialectName::Postgres, false),
+            (DialectName::Mssql, true),
+            (DialectName::Sqlite, true),
+        ] {
+            let dialect = dialect_for(name);
+            let mut schema = pbps_model::Schema::default();
+            let mut hints = pbps_model::Hints::default();
+            hints
+                .annotations
+                .revalidate_skips
+                .insert(f.clone(), "measured".to_owned());
+            let problems = revalidate_skip_problems(&hints, dialect.as_ref());
+            assert_eq!(!problems.is_empty(), refused, "{name:?}: {problems:?}");
+            if refused {
+                assert_eq!(problems[0].0, "dialect.rejected", "{problems:?}");
+                assert!(problems[0].1.contains("app.f"), "{problems:?}");
+                assert!(problems[0].1.contains("revalidate: skip"), "{problems:?}");
+            }
+            // The routine-identity pass, which also reads past revisions,
+            // does not refuse it: a revision committed with the key stays
+            // readable (#3410 review).
+            assert!(
+                routine_ids_as_the_dialect_spells_them(&mut schema, &mut hints, dialect.as_ref())
+                    .is_empty(),
+                "{name:?}"
+            );
+            // Negative: no skip, nothing to refuse on any engine.
+            let hints = pbps_model::Hints::default();
+            assert!(revalidate_skip_problems(&hints, dialect.as_ref()).is_empty());
+        }
     }
 
     #[test]

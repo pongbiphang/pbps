@@ -97,10 +97,10 @@ pub(in crate::engine) fn filegroup_problems(
 }
 
 /// The planner's half of #314 on SQL Server, where a connected plan is
-/// scheduled: DEFAULT holders for explicit routine drops, which is all that
-/// SQL Server's `CREATE OR ALTER` leaves to schedule, along with the members
-/// of the roles the plan drops. It never plans again, so it has no use for
-/// `_rediff`.
+/// scheduled: the DEFAULT and CHECK holders of the functions the plan changes
+/// or drops, which are all that SQL Server's `CREATE OR ALTER` leaves to
+/// schedule, along with the members of the roles the plan drops. It never
+/// plans again, so it has no use for `_rediff`.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::engine) async fn account_for_module_dependents<
     S: pbps_diff::order::RouteState<D>,
@@ -130,10 +130,10 @@ pub(in crate::engine) async fn account_for_module_dependents<
                 "not_applicable"
             },
             message: if found.is_empty() {
-                "SQL Server uses CREATE OR ALTER, so a module change drops nothing that depends on it".into()
+                "no DEFAULT or CHECK calls a function this plan changes or drops".into()
             } else {
                 format!(
-                    "{} DEFAULT holder(s) of {} dropped routine(s) accounted for; {} change(s) added",
+                    "{} DEFAULT or CHECK holder(s) of {} changed or dropped function(s) accounted for; {} change(s) added",
                     found.values().map(Vec::len).sum::<usize>(),
                     found.len(),
                     scheduled.added
@@ -143,30 +143,21 @@ pub(in crate::engine) async fn account_for_module_dependents<
     ))
 }
 
-/// Every dependent of every module this plan drops, read inside the caller's
-/// transaction. SQL Server captures DEFAULT holders only for explicit routine
-/// drops (DEC-2455.1).
+/// Every DEFAULT and CHECK holder of every function this plan changes or
+/// drops, read inside the caller's transaction (DEC-2455.1, DEC-2563.14).
 pub(in crate::engine) async fn module_dependents(
     conn: &mut Conn,
     changes: &ChangeSet,
 ) -> anyhow::Result<BTreeMap<pbps_model::ModuleId, Vec<pbps_pg::modules::Dependent>>> {
-    // CREATE OR ALTER does not drop a routine; only explicit teardown does.
-    let roots = changes
-        .changes
-        .iter()
-        .filter_map(|p| {
-            if let pbps_model::Change::Module(pbps_model::ModuleChange::DropModule {
-                id,
-                kind: pbps_model::ModuleKind::Function,
-            }) = &p.change
-            {
-                Some(id.clone())
-            } else {
-                None
-            }
-        })
+    // An in-place `CREATE OR ALTER` is blocked by a holder exactly as a drop
+    // is (3729), so both are roots; the weave already takes an `AlterModule`
+    // as a drop and a create in one step.
+    let roots = pbps_diff::order::deployment::dropped_modules(changes)
+        .into_iter()
+        .filter(|(_, kind)| *kind == pbps_model::ModuleKind::Function)
+        .map(|(id, _)| id)
         .collect::<Vec<_>>();
-    Ok(pbps_mssql::catalog::module_default_dependents(conn, &roots).await?)
+    Ok(pbps_mssql::catalog::module_table_dependents(conn, &roots).await?)
 }
 
 /// Predicts existing table, column and key `DROP` dependencies in the caller's
@@ -825,5 +816,152 @@ mod filegroup_tests {
             problems_with(&table_with(Some("fgx"), None), &[("fgx", false, false, 1)]),
             ""
         );
+    }
+}
+
+#[cfg(test)]
+mod module_edit_tests {
+    use pbps_diff::order::catalog::ModuleEdit;
+    use pbps_model::ModuleKind;
+
+    /// The reason a refusal gives about a module's dependents follows what
+    /// each engine does to the module (DEC-2563.14, #3410 review): SQL Server
+    /// changes every kind in place with `CREATE OR ALTER`, and so drops one
+    /// only when the plan drops it.
+    #[test]
+    fn each_engine_states_how_it_changes_a_module() {
+        let mssql = crate::dialect_for(pbps_config::DialectName::Mssql);
+        for kind in [
+            ModuleKind::Function,
+            ModuleKind::Procedure,
+            ModuleKind::View,
+            ModuleKind::Trigger,
+        ] {
+            assert_eq!(
+                ModuleEdit::of(mssql.as_ref(), kind, false),
+                ModuleEdit::InPlace
+            );
+            assert_eq!(
+                ModuleEdit::of(mssql.as_ref(), kind, true),
+                ModuleEdit::Dropped
+            );
+        }
+        // Negative: PostgreSQL rebuilds every module, and SQLite has no
+        // `ALTER VIEW`, so both keep the rebuild's reason, drops included.
+        for dialect in [
+            pbps_config::DialectName::Postgres,
+            pbps_config::DialectName::Sqlite,
+        ] {
+            let dialect = crate::dialect_for(dialect);
+            for dropped in [false, true] {
+                assert_eq!(
+                    ModuleEdit::of(dialect.as_ref(), ModuleKind::View, dropped),
+                    ModuleEdit::Rebuilt
+                );
+            }
+        }
+    }
+
+    /// The whole refusal the scheduler returns names the engine that refused
+    /// it: a SQL Server plan is not labelled PostgreSQL (#3410 ready review).
+    #[test]
+    fn the_scheduler_names_sql_server_and_what_it_could_not_read() {
+        use pbps_diff::order::catalog::{Dependent, Holds, Part};
+        use pbps_diff::order::deployment::{Sources, schedule};
+        use pbps_model::{Change, ChangeSet, IdsFile, Module, ModuleChange, ModuleId, Schema};
+        let root: ModuleId = "app.f".parse().unwrap();
+        let found: schedule::ModuleDependents = [(
+            root.clone(),
+            vec![Dependent {
+                described: "constraint ck on table app.t".into(),
+                holds: Holds::TablePart {
+                    table: "app.t".parse().unwrap(),
+                    part: Part::Check("ck".into()),
+                },
+            }],
+        )]
+        .into();
+        let ids = IdsFile::default();
+        let declared = Schema::default();
+        let annotations = pbps_model::object_ref::Annotations::default();
+        let declarations = schedule::Declarations {
+            schema: &declared,
+            sources: Sources {
+                before: pbps_diff::Side {
+                    schema: &declared,
+                    ids: &ids,
+                },
+                after: &ids,
+            },
+            annotations: &annotations,
+        };
+        let plan = pbps_diff::order::propose(ChangeSet {
+            changes: vec![pbps_model::PlannedChange::new(Change::Module(
+                ModuleChange::AlterModule {
+                    id: root,
+                    module: Box::new(Module {
+                        kind: ModuleKind::Function,
+                        definition: "(@x int) RETURNS int AS BEGIN RETURN @x + 1 END".into(),
+                        description: None,
+                        options: Default::default(),
+                    }),
+                },
+            ))],
+        });
+        let mssql = pbps_mssql::Mssql;
+        let refused = schedule::schedule_semantic(
+            plan,
+            &declarations,
+            &schedule::Facts::default().with_module_dependents(&found),
+            &mssql,
+        )
+        .map(|_| ())
+        .expect_err("an undeclared holder refuses the change")
+        .to_string();
+        assert!(
+            refused.starts_with("module_dependents (SQL Server): `app.f` cannot be changed"),
+            "{refused}"
+        );
+        assert!(!refused.contains("PostgreSQL"), "{refused}");
+        // Offline the holders are unread, and the preview says so instead of
+        // showing a plan the connected one may grow (#3410 ready review 8).
+        let offline = |changes: Vec<pbps_model::PlannedChange>| {
+            schedule::schedule_semantic(
+                pbps_diff::order::propose(ChangeSet { changes }),
+                &declarations,
+                &schedule::Facts::default(),
+                &mssql,
+            )
+            .expect("an offline plan is scheduled")
+            .skipped
+        };
+        let edit = pbps_model::PlannedChange::new(Change::Module(ModuleChange::AlterModule {
+            id: "app.f".parse().unwrap(),
+            module: Box::new(Module {
+                kind: ModuleKind::Function,
+                definition: "(@x int) RETURNS int AS BEGIN RETURN @x + 2 END".into(),
+                description: None,
+                options: Default::default(),
+            }),
+        }));
+        let skipped = offline(vec![edit]);
+        assert_eq!(
+            skipped.iter().map(|s| s.id()).collect::<Vec<_>>(),
+            ["plan.module-dependents-unread"]
+        );
+        assert!(skipped[0].to_string().contains("changed in place"));
+        // Negatives: a plan that changes no module, or only a procedure no
+        // DEFAULT or CHECK can call, has nothing unread (ready review 9).
+        assert!(offline(Vec::new()).is_empty());
+        let procedure = pbps_model::PlannedChange::new(Change::Module(ModuleChange::AlterModule {
+            id: "app.p".parse().unwrap(),
+            module: Box::new(Module {
+                kind: ModuleKind::Procedure,
+                definition: "AS SELECT 1".into(),
+                description: None,
+                options: Default::default(),
+            }),
+        }));
+        assert!(offline(vec![procedure]).is_empty());
     }
 }

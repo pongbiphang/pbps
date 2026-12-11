@@ -148,7 +148,7 @@ impl Feature<pbps_pg::Postgres> for Postgres {
     }
 }
 
-/// SQL Server's estimates of column changes and clustered index changes.
+/// SQL Server's estimates of the changes `pbps_mssql::estimate` measures.
 pub(crate) struct Mssql;
 
 impl Feature<pbps_mssql::Mssql> for Mssql {
@@ -177,9 +177,14 @@ impl Feature<pbps_mssql::Mssql> for Mssql {
         use pbps_mssql::estimate as ms;
         let mut estimates = ms::planned_estimates(&names).into_iter().peekable();
         if estimates.peek().is_none() && !cs.changes.is_empty() {
+            // Says what holds without listing the measured kinds, which
+            // grow (a put-back check joined them in #2563) and left the list
+            // stale (#3410 review).
             return CostReport::Unavailable {
                 engine: "sqlserver",
-                reason: "operational_cost currently measures SQL Server column type and nullability changes and clustered index changes; this plan contains none".to_owned(),
+                reason:
+                    "operational_cost has a SQL Server measurement for none of this plan's changes"
+                        .to_owned(),
             };
         }
         let mut changes = Vec::with_capacity(cs.changes.len());
@@ -409,7 +414,7 @@ mod tests {
             json!({
                 "status": "unavailable",
                 "engine": "sqlserver",
-                "reason": "operational_cost currently measures SQL Server column type and nullability changes and clustered index changes; this plan contains none",
+                "reason": "operational_cost has a SQL Server measurement for none of this plan's changes",
             })
         );
         // Negative: an empty plan contains nothing to say that about.

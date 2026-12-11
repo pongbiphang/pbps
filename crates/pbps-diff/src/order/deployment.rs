@@ -74,7 +74,7 @@ fn boundary(changes: &[PlannedChange], i: usize) -> At {
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::catalog::{Dependent, Holds, Part, graph::ModuleAdapter};
+use super::catalog::{Dependent, Holds, ModuleEdit, Part, graph::ModuleAdapter};
 use crate::order::expand::{self, Added, Addition, Anchor, Expansion, Order, Rewrite, expand};
 use crate::order::{Schedule, Source};
 use pbps_dialect::Dialect;
@@ -137,6 +137,10 @@ fn rebuilt_routines(changes: &ChangeSet) -> BTreeSet<ModuleId> {
 #[allow(clippy::wildcard_enum_match_arm)]
 pub fn dropped_modules(changes: &ChangeSet) -> Vec<(ModuleId, ModuleKind)> {
     let mut out: Vec<(ModuleId, ModuleKind)> = Vec::new();
+    // The order is the plan's; the set only answers "seen already", which a
+    // scan of `out` would answer once per module, quadratically (#3410
+    // review: SQL Server collects every module a plan alters).
+    let mut seen: BTreeSet<ModuleId> = BTreeSet::new();
     for p in &changes.changes {
         let found = match &p.change {
             Change::Module(ModuleChange::AlterModule { id, module }) => {
@@ -146,7 +150,7 @@ pub fn dropped_modules(changes: &ChangeSet) -> Vec<(ModuleId, ModuleKind)> {
             _ => None,
         };
         if let Some(found) = found
-            && !out.iter().any(|(id, _)| *id == found.0)
+            && seen.insert(found.0.clone())
         {
             out.push(found);
         }
@@ -277,6 +281,24 @@ fn span(changes: &[PlannedChange], root: &ModuleId) -> Option<Span> {
         drop_at,
         create_at: create_at.filter(|c| *c >= drop_at),
     })
+}
+
+/// How the plan changes `root`, read from the change its span starts at: the
+/// reasons a woven holder step gives must say what the SQL does, so an
+/// approver is not told that a function SQL Server changes in place is
+/// dropped (#3410 review). `ModuleEdit::of` keeps the rebuild's wording on
+/// PostgreSQL and SQLite.
+#[allow(clippy::wildcard_enum_match_arm)]
+fn edit_at(changes: &[PlannedChange], at: &Span, dialect: &dyn Dialect) -> ModuleEdit {
+    match &changes[at.drop_at].change {
+        Change::Module(ModuleChange::AlterModule { module, .. }) => {
+            ModuleEdit::of(dialect, module.kind, false)
+        }
+        Change::Module(ModuleChange::DropModule { kind, .. }) => {
+            ModuleEdit::of(dialect, *kind, true)
+        }
+        _ => ModuleEdit::Rebuilt,
+    }
 }
 
 // These callers ask different questions of the same part address. Parent
@@ -1285,7 +1307,20 @@ pub fn weave(
         &cs.boundaries.parents(),
     )?;
     let parts = projected_parts(&cs.changes);
-    for (root, _) in &roots {
+    // Read once: SQL Server's catalog gives every root an entry, holders or
+    // not, so a lookup per root would scan the plan once per changed function.
+    let dropped: BTreeSet<&ModuleId> = cs
+        .changes
+        .iter()
+        .filter_map(|p| {
+            if let Change::Module(ModuleChange::DropModule { id, .. }) = &p.change {
+                Some(id)
+            } else {
+                None
+            }
+        })
+        .collect();
+    for (root, kind) in &roots {
         let Some(deps) = found.get(root) else {
             continue;
         };
@@ -1301,7 +1336,12 @@ pub fn weave(
             })
             .cloned()
             .collect();
-        if let Some(why) = super::catalog::unmanaged_refusal(root, &blocked, &Schema::default()) {
+        if let Some(why) = super::catalog::unmanaged_refusal_for(
+            root,
+            &blocked,
+            &Schema::default(),
+            ModuleEdit::of(dialect, *kind, dropped.contains(root)),
+        ) {
             refused.push(why);
         }
     }
@@ -1691,16 +1731,26 @@ impl Weave<'_> {
             .filter(|root| self.rebuilt_routines.contains(*root))
             .map(|root| (root.clone(), self.skips.get(root).cloned()))
             .collect();
+        let unvalidated = self.dialect.puts_checks_back_unvalidated();
         if !roots.is_empty() {
-            added.strategy.revalidate = if roots.iter().all(|(_, skip)| skip.is_some()) {
-                pbps_model::Revalidate::Skip
-            } else {
-                pbps_model::Revalidate::Rebuilt
-            };
+            // A skip is honoured only where the engine can add the check
+            // unvalidated; elsewhere the step is validated as written, and the
+            // seal says so (DEC-2563.14).
+            added.strategy.revalidate =
+                if unvalidated && roots.iter().all(|(_, skip)| skip.is_some()) {
+                    pbps_model::Revalidate::Skip
+                } else {
+                    pbps_model::Revalidate::Rebuilt
+                };
         }
-        added
-            .remarks
-            .push(pbps_model::adoption::Remark::PutBack { roots });
+        // The remark's line exists to offer `revalidate: skip` or show its
+        // reason; where the engine has no such form, the step and its cost
+        // estimate say all there is (DEC-2563.14).
+        if unvalidated {
+            added
+                .remarks
+                .push(pbps_model::adoption::Remark::PutBack { roots });
+        }
     }
 
     /// The dependents of `root`, in the order they are answered: a
@@ -1890,8 +1940,12 @@ impl Expansion for Weave<'_> {
                 let d = self.dependent(root, *k)?;
                 let at = span(changes, root).ok_or_else(|| format!("{named}: no drop"))?;
                 let reason = format!(
-                    "{} depends on `{root}`, which this plan drops",
+                    "{} depends on `{root}`, which this plan {}",
                     pbps_model::escape::Escaped(&d.described),
+                    match edit_at(changes, &at, dialect) {
+                        ModuleEdit::InPlace => "changes in place",
+                        ModuleEdit::Rebuilt | ModuleEdit::Dropped => "drops",
+                    },
                     root = root.shown()
                 );
                 match find(&view, &parts, &d.holds, partitions, REMOVES) {
@@ -2018,8 +2072,12 @@ impl Expansion for Weave<'_> {
                                 change: added,
                                 anchor: Anchor::After(after),
                                 reason: format!(
-                                    "{} depends on `{root}`, which this plan rebuilds",
+                                    "{} depends on `{root}`, which this plan {}",
                                     pbps_model::escape::Escaped(&d.described),
+                                    match edit_at(changes, &at, dialect) {
+                                        ModuleEdit::InPlace => "changes in place",
+                                        ModuleEdit::Rebuilt | ModuleEdit::Dropped => "rebuilds",
+                                    },
                                     root = root.shown()
                                 ),
                             })],

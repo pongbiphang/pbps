@@ -233,6 +233,12 @@ impl Dialect for Mssql {
         false
     }
 
+    /// Every module change is `CREATE OR ALTER` (ADR-0002), so nothing is
+    /// dropped to change one (DEC-2563.14).
+    fn alters_modules_in_place(&self, _kind: pbps_model::ModuleKind) -> bool {
+        true
+    }
+
     /// A name a text spells is a guess at what it needs, so it gives way where
     /// it closes a cycle (DEC-2143.9): an alias column spelled like a view
     /// states no call of it, and a lexer cannot tell. The engine corrects a

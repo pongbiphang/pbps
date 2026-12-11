@@ -27,12 +27,20 @@ use pbps_diff::order::finish;
 /// declarations, as one findings document: a refusal the operator can act on
 /// is not an operational failure, and `plan.failed` would hide which
 /// declaration to fix (#573).
+///
+/// `replayed` declarations are `plan test`'s, already held to the rules at
+/// assembly (see [`services::Declarations::replayed`]).
 pub(super) fn refuse_invalid_declarations(
     loaded: &pbps_load::Loaded,
     dialect: &dyn Dialect,
     json: bool,
+    replayed: bool,
 ) -> anyhow::Result<()> {
-    let problems = crate::declaration_problems(loaded, dialect);
+    let problems = if replayed {
+        crate::replayable_declaration_problems(loaded, dialect)
+    } else {
+        crate::declaration_problems(loaded, dialect)
+    };
     if problems.is_empty() {
         return Ok(());
     }
@@ -366,8 +374,12 @@ pub(super) async fn bootstrap_async(
         );
     }
     pbps_cli::with_plan_dialect!(dialect, |mut dialect| {
-        let services::Declarations { mut loaded, ids } = declarations;
-        refuse_invalid_declarations(&loaded, dialect.as_ref(), false)?;
+        let services::Declarations {
+            mut loaded,
+            ids,
+            replayed,
+        } = declarations;
+        refuse_invalid_declarations(&loaded, dialect.as_ref(), false, replayed)?;
         refuse_unidentified_bootstrap_objects(&loaded.schema, &ids)?;
 
         // A connected generation proves nothing about a later replay target.

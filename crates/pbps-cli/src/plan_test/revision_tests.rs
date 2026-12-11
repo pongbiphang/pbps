@@ -1443,3 +1443,48 @@ fn d2b1_1165_success_requires_final_input_verification_and_keeps_changed_input_e
         inputs.identity.files
     );
 }
+
+/// A pinned commit is replayed as it was, so a `revalidate: skip` it carries
+/// from before the rule does not refuse it; the candidate, the declarations
+/// being planned, is refused for it where the engine cannot honour it
+/// (DEC-2563.14, #3410 review).
+#[test]
+fn only_the_candidate_is_refused_for_a_revalidate_skip_the_engine_cannot_honour() {
+    let text = "function: app.ok(text)\nrevalidate:\n  skip: old rows are grandfathered\n\
+                definition: (t text) RETURNS boolean AS $$ SELECT true $$\n";
+    let loaded =
+        pbps_load::load_schema_files(&[(PathBuf::from("schema/ok.yml"), text.to_owned())]).unwrap();
+    let skips = |problems: Vec<String>| {
+        problems
+            .into_iter()
+            .filter(|p| p.contains("revalidate: skip"))
+            .count()
+    };
+    let mssql = crate::dialect_for(pbps_config::DialectName::Mssql);
+    assert_eq!(
+        skips(revision::revision_problems(&loaded, mssql.as_ref(), true)),
+        1
+    );
+    assert_eq!(
+        skips(revision::revision_problems(&loaded, mssql.as_ref(), false)),
+        0
+    );
+    // Negative: where the key is honoured, neither is refused for it.
+    let postgres = crate::dialect_for(pbps_config::DialectName::Postgres);
+    assert_eq!(
+        skips(revision::revision_problems(
+            &loaded,
+            postgres.as_ref(),
+            true
+        )),
+        0
+    );
+    assert_eq!(
+        skips(revision::revision_problems(
+            &loaded,
+            postgres.as_ref(),
+            false
+        )),
+        0
+    );
+}

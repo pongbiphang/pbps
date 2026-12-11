@@ -63,6 +63,7 @@ impl Workspace {
         services::Declarations {
             loaded,
             ids: resolved.ids,
+            replayed: false,
         }
     }
 }
