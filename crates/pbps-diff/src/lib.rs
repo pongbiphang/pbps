@@ -42,7 +42,7 @@ pub use managed::{
 };
 pub use schema_diff::{
     DiffError, Diffed, Screen, Side, adopts_exclusion, bootstrap, diff, diff_connected,
-    diff_partial, diff_read_back, diff_rebuilding, holds_key_with_equality,
+    diff_partial, diff_read_back, diff_rebuilding, holds_key_with_equality, retyped_column,
 };
 
 #[cfg(test)]

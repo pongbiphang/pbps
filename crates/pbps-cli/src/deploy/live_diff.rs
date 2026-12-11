@@ -82,7 +82,7 @@ struct Compared {
 }
 
 pub fn cmd_live_diff(project: &Project, target: &Target, json: bool) -> anyhow::Result<()> {
-    let catalog = std::cell::RefCell::new(Vec::new());
+    let catalog = CatalogFindings::default();
     let dialect = output::or_unanswerable(
         COMMAND,
         json,

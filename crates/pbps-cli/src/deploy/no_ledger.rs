@@ -98,7 +98,7 @@ pub(crate) async fn held_objects(
     // would refuse, and the answer would be "could not be read" for a question
     // about declared objects (as `verify` reads under `Ignore` and applies the
     // policy afterwards).
-    let unread = std::cell::RefCell::new(Vec::new());
+    let unread = CatalogFindings::default();
     let existing = managed_state_full(
         conn,
         ids,

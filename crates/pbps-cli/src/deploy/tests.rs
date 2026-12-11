@@ -3478,6 +3478,8 @@ fn an_index_the_plan_creates_meets_held_and_carried_names() {
         kind: "sequence",
         owner: None,
         owner_column: None,
+        constraint_above: None,
+        constraint_parent: None,
     };
     let plan = |changes: Vec<PlannedChange>| ChangeSet { changes };
     let refused = |changes: Vec<PlannedChange>, occupant: &NameOccupant| {
@@ -3519,6 +3521,8 @@ fn an_index_the_plan_creates_meets_held_and_carried_names() {
         kind: "sequence",
         owner: Some(old.clone()),
         owner_column: Some("n".into()),
+        constraint_above: None,
+        constraint_parent: None,
     };
     let to_archive = PlannedChange::new(Change::Table(TableChange::RenameTable {
         uid: pbps_model::Uid::derived(pbps_model::UidKind::Table, "app.old", 0),
@@ -3539,6 +3543,8 @@ fn an_index_the_plan_creates_meets_held_and_carried_names() {
         kind: "sequence",
         owner: Some(t.clone()),
         owner_column: Some("n".into()),
+        constraint_above: None,
+        constraint_parent: None,
     };
     let serial = |name: Option<&str>, start| {
         pbps_model::ValueSource::Sequence(pbps_model::OwnedSequence {
@@ -3627,6 +3633,8 @@ fn an_index_the_plan_creates_meets_held_and_carried_names() {
         kind: "index",
         owner: Some(t.clone()),
         owner_column: None,
+        constraint_above: None,
+        constraint_parent: None,
     };
     let drop = PlannedChange::new(Change::Index(IndexChange::DropIndex {
         table: t.clone(),
@@ -3638,8 +3646,775 @@ fn an_index_the_plan_creates_meets_held_and_carried_names() {
         kind: "sequence",
         owner: None,
         owner_column: None,
+        constraint_above: None,
+        constraint_parent: None,
     };
     refused(vec![set_key(None)], &pkey).unwrap();
+}
+
+/// An exclusion builds an index under its own name, so adding one claims that
+/// name and dropping one frees it (#3286).
+#[test]
+fn an_exclusion_claims_its_index_name_and_its_drop_frees_it() {
+    use pbps_model::ConstraintChange;
+    use pbps_model::{Change, ChangeSet, PlannedChange};
+    use pbps_pg::catalog::NameOccupant;
+    let t = TableName::new("app", "t");
+    let constraint: Box<pbps_model::ExclusionConstraint> =
+        Box::new(pbps_model::ExclusionConstraint {
+            method: pbps_model::IndexMethod::Gist,
+            keys: vec![],
+            include: vec![],
+            filter: None,
+            storage_parameters: Default::default(),
+            timing: pbps_model::ExclusionTiming::Immediate,
+        });
+    let exclusion = |from, to| {
+        PlannedChange::new(Change::Constraint(ConstraintChange::SetExclusion {
+            table: t.clone(),
+            name: "x".into(),
+            from,
+            to,
+            rehearsal: None,
+        }))
+    };
+    let add = exclusion(None, Some(constraint.clone()));
+    let held = NameOccupant {
+        name: TableName::new("app", "x"),
+        kind: "index",
+        owner: Some(t.clone()),
+        owner_column: None,
+        constraint_above: None,
+        constraint_parent: None,
+    };
+    let refused = |changes: Vec<PlannedChange>| {
+        refuse_uninventoried_occupants(
+            &ChangeSet { changes },
+            std::slice::from_ref(&held),
+            &[],
+            "prod",
+            &Default::default(),
+        )
+        .map_err(|e| e.to_string())
+    };
+
+    let e = refused(vec![add.clone()]).unwrap_err();
+    assert!(
+        e.contains("`app.x`: the database already has index `app.x` on `app.t`"),
+        "{e}"
+    );
+    // Negative: a replacement drops the holder first.
+    refused(vec![exclusion(Some(constraint), None), add]).unwrap();
+}
+
+/// A constraint's name is its table's too, and a `CHECK` is copied to every
+/// partition below (#3286). A foreign key's copies take free names.
+#[test]
+fn a_constraint_name_a_standing_index_holds_is_refused_where_the_engine_refuses_it() {
+    use pbps_model::PartitionChange;
+    use pbps_model::{Change, ChangeSet, ConstraintChange, PlannedChange, TableChange};
+    use pbps_pg::catalog::NameOccupant;
+    let [parent, low, other] = ["p", "low", "other"].map(|t| TableName::new("app", t));
+    let check = |table: &TableName| {
+        PlannedChange::new(Change::Constraint(ConstraintChange::AddCheck {
+            table: table.clone(),
+            name: "x".into(),
+            constraint: pbps_model::CheckConstraint {
+                expression: "n > 0".to_owned(),
+            },
+        }))
+    };
+    let key = |table: &TableName| {
+        PlannedChange::new(Change::Constraint(ConstraintChange::AddForeignKey {
+            table: table.clone(),
+            name: "x".into(),
+            constraint: Box::new(pbps_model::ForeignKey {
+                columns: vec!["n".into()],
+                references_table: TableName::new("app", "t"),
+                references_columns: vec!["id".into()],
+                on_delete: Default::default(),
+                on_update: Default::default(),
+            }),
+        }))
+    };
+    let held = |constraint_above| NameOccupant {
+        name: TableName::new("app", "x"),
+        kind: "index",
+        owner: Some(low.clone()),
+        owner_column: None,
+        constraint_above,
+        constraint_parent: None,
+    };
+    let refused = |changes: Vec<PlannedChange>, occupant: NameOccupant| {
+        refuse_uninventoried_occupants(
+            &ChangeSet { changes },
+            &[occupant],
+            &[],
+            "prod",
+            &Default::default(),
+        )
+        .map_err(|e| e.to_string())
+    };
+    let constrained = || held(Some(vec![parent.clone()]));
+
+    for change in [check(&low), key(&low), check(&parent)] {
+        let e = refused(vec![change], constrained()).unwrap_err();
+        assert!(
+            e.contains("the database already has a constraint of that name on `app.low`"),
+            "{e}"
+        );
+    }
+    // Negative: another table, a foreign key above, and a plain index.
+    refused(vec![check(&other)], constrained()).unwrap();
+    refused(vec![key(&parent)], constrained()).unwrap();
+    refused(vec![check(&low)], held(None)).unwrap();
+
+    // The table is asked for, and compared, through this plan's rename.
+    let renamed = TableName::new("app", "renamed");
+    let rename = PlannedChange::new(Change::Table(TableChange::RenameTable {
+        uid: pbps_model::Uid::derived(pbps_model::UidKind::Table, "app.p", 0),
+        from: parent.clone(),
+        to: renamed.clone(),
+        defaults: Vec::new(),
+    }));
+    let plan = vec![rename, check(&renamed)];
+    let mut ids = pbps_model::IdsFile::default();
+    ids.tables.insert(
+        pbps_model::Uid::derived(pbps_model::UidKind::Table, "app.p", 0),
+        renamed.clone(),
+    );
+    let claims = |plan: &[PlannedChange], ids: &pbps_model::IdsFile| {
+        let names = pbps_model::plan_names::PlanNames::of(plan, ids).unwrap();
+        constraint_claims(
+            &ChangeSet {
+                changes: plan.to_vec(),
+            },
+            &names,
+        )
+    };
+    assert_eq!(
+        claims(&plan, &ids),
+        [(renamed.clone(), "x".into()), (parent.clone(), "x".into())]
+    );
+    assert!(refused(plan, constrained()).is_err());
+    // A table renamed twice is asked of the catalog under the name it started
+    // with, not the one before the last rename.
+    let rename_to = |uid: &str, from: &TableName, to: &TableName| {
+        PlannedChange::new(Change::Table(TableChange::RenameTable {
+            uid: pbps_model::Uid::derived(pbps_model::UidKind::Table, uid, 0),
+            from: from.clone(),
+            to: to.clone(),
+            defaults: Vec::new(),
+        }))
+    };
+    let tmp = TableName::new("app", "tmp");
+    let chain = vec![
+        rename_to("app.p", &parent, &tmp),
+        rename_to("app.p", &tmp, &renamed),
+        check(&renamed),
+    ];
+    assert_eq!(
+        claims(&chain, &ids),
+        [(renamed.clone(), "x".into()), (parent.clone(), "x".into())]
+    );
+    // A swap through a temporary name: `p` and `other` trade names, and the
+    // check lands on the table that was `p`.
+    let mut swapped = pbps_model::IdsFile::default();
+    swapped.tables.insert(
+        pbps_model::Uid::derived(pbps_model::UidKind::Table, "app.p", 0),
+        other.clone(),
+    );
+    swapped.tables.insert(
+        pbps_model::Uid::derived(pbps_model::UidKind::Table, "app.other", 0),
+        parent.clone(),
+    );
+    let swap = vec![
+        rename_to("app.p", &parent, &tmp),
+        rename_to("app.other", &other, &parent),
+        rename_to("app.p", &tmp, &other),
+        check(&other),
+    ];
+    assert_eq!(
+        claims(&swap, &swapped),
+        [(other.clone(), "x".into()), (parent.clone(), "x".into())]
+    );
+    // Negative: with no rename of it in the plan, a table is asked under its
+    // own name once, and a created one has no catalog name to ask.
+    let plain = vec![check(&low)];
+    assert_eq!(
+        claims(&plain, &pbps_model::IdsFile::default()),
+        [(low.clone(), "x".into())]
+    );
+
+    // The tree as each statement finds it: out of the parent before the
+    // `CHECK`, and the name is free there; into it, and it is not.
+    let detach = PlannedChange::new(Change::Partition(PartitionChange::DetachPartition {
+        uid: pbps_model::Uid::derived(pbps_model::UidKind::Table, "app.low", 0),
+        table: low.clone(),
+        parent: parent.clone(),
+        names: Vec::new(),
+        shape: Box::default(),
+    }));
+    refused(vec![detach.clone(), check(&parent)], constrained()).unwrap();
+    // Negative: before the detach it is still copied down, and the detached
+    // table keeps its own name.
+    assert!(refused(vec![check(&parent), detach.clone()], constrained()).is_err());
+    assert!(refused(vec![detach, check(&low)], constrained()).is_err());
+    let attach = PlannedChange::new(Change::Partition(PartitionChange::AttachPartition {
+        uid: pbps_model::Uid::derived(pbps_model::UidKind::Table, "app.low", 0),
+        table: low.clone(),
+        parent: other.clone(),
+        bound: pbps_model::PartitionBound::Default,
+        key: Vec::new(),
+        shape: Box::default(),
+        rehearsal: None,
+    }));
+    let plan = vec![attach, check(&other)];
+    let mut attached_ids = pbps_model::IdsFile::default();
+    attached_ids.tables.insert(
+        pbps_model::Uid::derived(pbps_model::UidKind::Table, "app.low", 0),
+        low.clone(),
+    );
+    assert_eq!(
+        claims(&plan, &attached_ids),
+        [(other.clone(), "x".into()), (low.clone(), "x".into())]
+    );
+    assert!(refused(plan, held(Some(Vec::new()))).is_err());
+}
+
+/// A constraint trigger is a constraint under its own name on its table, and
+/// on each partition below it (measured on 16 and 18; DEC-2100.1), so it meets
+/// an index that holds that name as a `CHECK` does (#3286). An ordinary
+/// trigger has no constraint row.
+#[test]
+fn a_constraint_trigger_claims_the_constraint_name_a_standing_index_holds() {
+    use pbps_model::{
+        Change, ChangeSet, Module, ModuleChange, ModuleId, ModuleKind, PlannedChange,
+    };
+    use pbps_pg::catalog::NameOccupant;
+    let [parent, low, other] = ["p", "low", "other"].map(|t| TableName::new("app", t));
+    let trigger = |on: &TableName, definition: &str| {
+        PlannedChange::new(Change::Module(ModuleChange::CreateModule {
+            id: ModuleId::Trigger {
+                on: on.clone(),
+                name: "x".to_owned(),
+            },
+            module: Box::new(Module {
+                kind: ModuleKind::Trigger,
+                description: None,
+                options: Default::default(),
+                definition: definition.to_owned(),
+            }),
+        }))
+    };
+    let constraint = |on: &TableName| {
+        trigger(
+            on,
+            "CONSTRAINT AFTER INSERT ON app.t FOR EACH ROW EXECUTE FUNCTION app.f()",
+        )
+    };
+    let ordinary = |on: &TableName| {
+        trigger(
+            on,
+            "BEFORE INSERT ON app.t FOR EACH ROW EXECUTE FUNCTION app.f()",
+        )
+    };
+    let held = NameOccupant {
+        name: TableName::new("app", "x"),
+        kind: "index",
+        owner: Some(low.clone()),
+        owner_column: None,
+        constraint_above: Some(vec![parent.clone()]),
+        constraint_parent: None,
+    };
+    let refused = |changes: Vec<PlannedChange>| {
+        refuse_uninventoried_occupants(
+            &ChangeSet { changes },
+            std::slice::from_ref(&held),
+            &[],
+            "prod",
+            &Default::default(),
+        )
+        .map_err(|e| e.to_string())
+    };
+
+    // On the table, and on the parent it is copied down from.
+    for on in [&low, &parent] {
+        let e = refused(vec![constraint(on)]).unwrap_err();
+        assert!(
+            e.contains("the database already has a constraint of that name on `app.low`"),
+            "{e}"
+        );
+    }
+    let claims = |changes: Vec<PlannedChange>| {
+        let ids = pbps_model::IdsFile::default();
+        let names = pbps_model::plan_names::PlanNames::of(&changes, &ids).unwrap();
+        constraint_claims(
+            &ChangeSet {
+                changes: changes.clone(),
+            },
+            &names,
+        )
+    };
+    assert_eq!(
+        claims(vec![constraint(&parent)]),
+        [(parent.clone(), "x".into())]
+    );
+    // Negative: an ordinary trigger of that name, a constraint trigger on
+    // another table, and a plan that frees the name first.
+    refused(vec![ordinary(&low)]).unwrap();
+    refused(vec![ordinary(&parent)]).unwrap();
+    refused(vec![constraint(&other)]).unwrap();
+    assert!(claims(vec![ordinary(&low)]).is_empty());
+    let drop = PlannedChange::new(pbps_model::Change::Index(
+        pbps_model::IndexChange::DropIndex {
+            table: low.clone(),
+            name: "x".into(),
+        },
+    ));
+    refused(vec![drop, constraint(&low)]).unwrap();
+}
+
+/// A partitioned parent's constraint takes its clones with it when it is
+/// dropped, each under a name of its own (DEC-2448.6, measured on 18); a clone
+/// that was detached first, and a leaf's independent constraint, stay (#3286).
+#[test]
+fn a_dropped_partitioned_constraint_releases_its_clones_and_no_independent_one() {
+    use pbps_model::PartitionChange;
+    use pbps_model::{Change, ChangeSet, ConstraintChange, PlannedChange};
+    use pbps_pg::catalog::NameOccupant;
+    let [parent, low] = ["p", "low"].map(|t| TableName::new("app", t));
+    let check = |table: &TableName, name: &str| {
+        PlannedChange::new(Change::Constraint(ConstraintChange::AddCheck {
+            table: table.clone(),
+            name: name.into(),
+            constraint: pbps_model::CheckConstraint {
+                expression: "n > 0".to_owned(),
+            },
+        }))
+    };
+    let drop_exclusion = |name: &str| {
+        PlannedChange::new(Change::Constraint(ConstraintChange::SetExclusion {
+            table: parent.clone(),
+            name: name.into(),
+            from: Some(Box::new(pbps_model::ExclusionConstraint {
+                method: pbps_model::IndexMethod::Gist,
+                keys: vec![],
+                include: vec![],
+                filter: None,
+                storage_parameters: Default::default(),
+                timing: pbps_model::ExclusionTiming::Immediate,
+            })),
+            to: None,
+            rehearsal: None,
+        }))
+    };
+    let detach = PlannedChange::new(Change::Partition(PartitionChange::DetachPartition {
+        uid: pbps_model::Uid::derived(pbps_model::UidKind::Table, "app.low", 0),
+        table: low.clone(),
+        parent: parent.clone(),
+        names: Vec::new(),
+        shape: Box::default(),
+    }));
+    let leaf = |name: &str, clone_of: Option<(TableName, String)>| NameOccupant {
+        name: TableName::new("app", name),
+        kind: "index",
+        owner: Some(low.clone()),
+        owner_column: None,
+        constraint_above: Some(vec![parent.clone()]),
+        constraint_parent: clone_of,
+    };
+    let clone = leaf("low_x_excl", Some((parent.clone(), "x".to_owned())));
+    let independent = leaf("low_x_excl", None);
+    let refused = |changes: Vec<PlannedChange>, occupant: &NameOccupant| {
+        refuse_uninventoried_occupants(
+            &ChangeSet { changes },
+            std::slice::from_ref(occupant),
+            &[],
+            "prod",
+            &Default::default(),
+        )
+        .is_err()
+    };
+
+    // The parent's drop, then a `CHECK` named after the clone's index.
+    let freed = vec![drop_exclusion("x"), check(&parent, "low_x_excl")];
+    assert!(!refused(freed.clone(), &clone));
+    // Negative: the leaf's own exclusion of that name stays, and so does the
+    // clone while the parent's constraint stands or another one is dropped.
+    assert!(refused(freed, &independent));
+    assert!(refused(vec![check(&parent, "low_x_excl")], &clone));
+    assert!(refused(
+        vec![drop_exclusion("y"), check(&parent, "low_x_excl")],
+        &clone
+    ));
+    // Negative: a clone detached first is the leaf's own, and the parent's
+    // drop leaves it.
+    assert!(refused(
+        vec![detach, drop_exclusion("x"), check(&low, "low_x_excl")],
+        &clone
+    ));
+}
+
+/// A retype rebuilds an exclusion that holds the column, which the hazard pass
+/// states for a managed one. One the managed read left out has no definition
+/// to restate, so the plan is refused and names it; a drop takes an index or
+/// an exclusion with the column, and is refused for either; a retype rebuilds
+/// an index silently, and is not (DEC-3286.1).
+#[test]
+fn a_drop_or_retype_under_a_part_the_recorded_state_does_not_hold_is_refused() {
+    use super::left_out_rebuilds::ChangedColumn;
+    use pbps_model::{Change, ChangeSet, ColumnChange, ColumnRef, PlannedChange, Schema, Table};
+    use pbps_pg::catalog::{PartKind, PartOverColumn};
+    let docs = TableName::new("app", "docs");
+    let alter = |uid: &str, column: &str| {
+        PlannedChange::new(Change::Column(ColumnChange::AlterColumnType {
+            uid: uid.parse().unwrap(),
+            column: ColumnRef::new(docs.clone(), column),
+            from: "text".parse().unwrap(),
+            to: "varchar(100)".parse().unwrap(),
+            from_nullable: true,
+            to_nullable: true,
+            through_external_partitions: false,
+            from_collation: None,
+            to_collation: None,
+            using: None,
+        }))
+    };
+    let mut ids = pbps_model::IdsFile::default();
+    ids.tables.insert("t_aaaaaa".parse().unwrap(), docs.clone());
+    for (uid, column) in [("c_aaaaaa", "title"), ("c_bbbbbb", "body")] {
+        ids.columns
+            .insert(uid.parse().unwrap(), ColumnRef::new(docs.clone(), column));
+    }
+    // A retype of these tests rewrites the column (`text` to `varchar(100)`).
+    let changed = |table: &TableName, column: &str, dropped: bool| ChangedColumn {
+        table: table.clone(),
+        column: column.into(),
+        dropped,
+        altered: !dropped,
+        rebuilt: !dropped,
+    };
+    // Each retyped column, once, and nothing for a plan that retypes none.
+    let plan = ChangeSet {
+        changes: vec![
+            alter("c_aaaaaa", "title"),
+            alter("c_aaaaaa", "title"),
+            alter("c_bbbbbb", "body"),
+        ],
+    };
+    assert_eq!(
+        changed_columns(&plan, &ids).unwrap(),
+        [
+            changed(&docs, "body", false),
+            changed(&docs, "title", false)
+        ]
+    );
+    assert!(
+        changed_columns(&ChangeSet::default(), &ids)
+            .unwrap()
+            .is_empty()
+    );
+
+    // A column dropped is asked as a retyped one is.
+    let dropped = ChangeSet {
+        changes: vec![PlannedChange::new(Change::Column(
+            ColumnChange::DropColumn {
+                uid: "c_aaaaaa".parse().unwrap(),
+                column: ColumnRef::new(docs.clone(), "title"),
+            },
+        ))],
+    };
+    // The identities after the plan no longer hold it.
+    let mut after = ids.clone();
+    after.columns.remove(&"c_aaaaaa".parse().unwrap());
+    assert_eq!(
+        changed_columns(&dropped, &after).unwrap(),
+        [changed(&docs, "title", true)]
+    );
+    // One retyped and then dropped is dropped.
+    let both = ChangeSet {
+        changes: vec![alter("c_aaaaaa", "title"), dropped.changes[0].clone()],
+    };
+    assert_eq!(
+        changed_columns(&both, &after).unwrap(),
+        [ChangedColumn {
+            altered: true,
+            rebuilt: true,
+            ..changed(&docs, "title", true)
+        }]
+    );
+    // Each change names its column as it is when it runs: `a` is renamed to
+    // `b`, retyped, and renamed to `c`, and the catalog has `a` (#3286).
+    let rename = |from: &str, to: &str| {
+        PlannedChange::new(Change::Column(ColumnChange::RenameColumn {
+            uid: "c_cccccc".parse().unwrap(),
+            table: docs.clone(),
+            from: from.into(),
+            to: to.into(),
+            table_was: None,
+        }))
+    };
+    let mut renamed = ids.clone();
+    renamed.columns.insert(
+        "c_cccccc".parse().unwrap(),
+        ColumnRef::new(docs.clone(), "c"),
+    );
+    let through = ChangeSet {
+        changes: vec![rename("a", "b"), alter("c_cccccc", "b"), rename("b", "c")],
+    };
+    assert_eq!(
+        changed_columns(&through, &renamed).unwrap(),
+        [changed(&docs, "a", false)]
+    );
+
+    let part = |kind, name: &str, column: &str| PartOverColumn {
+        table: docs.clone(),
+        asked: docs.clone(),
+        name: name.to_owned(),
+        column: column.into(),
+        kind,
+        rebuilt_by_any_retype: false,
+        packages: vec!["pg_trgm".to_owned()],
+    };
+    let exclusion = [part(PartKind::Exclusion, "docs_excl", "title")];
+    let index = [part(PartKind::Index, "docs_fuzzy", "body")];
+    let mut recorded = Schema::default();
+    recorded.tables.insert(docs.clone(), Table::default());
+    // The packages the recorded identities name: none.
+    let none = BTreeSet::new();
+    let refusal = |found: &[PartOverColumn], changed: &[ChangedColumn], recorded: &Schema| {
+        refuse_left_out_parts(found, changed, recorded, &none, "prod")
+            .unwrap_err()
+            .to_string()
+    };
+    // An exclusion is refused on a retype and on a drop.
+    for dropped in [false, true] {
+        let e = refusal(&exclusion, &[changed(&docs, "title", dropped)], &recorded);
+        assert!(
+            e.contains("exclusion constraint `docs_excl` on `app.docs` holds column `title`"),
+            "{e}"
+        );
+    }
+    // An index is refused on a drop, by name.
+    let e = refusal(&index, &[changed(&docs, "body", true)], &recorded);
+    assert!(
+        e.contains("index `docs_fuzzy` on `app.docs` holds column `body`"),
+        "{e}"
+    );
+    // Negative: a retype rebuilds an index silently, as for a managed one.
+    refuse_left_out_parts(
+        &index,
+        &[changed(&docs, "body", false)],
+        &recorded,
+        &none,
+        "prod",
+    )
+    .unwrap();
+    // Negative: a retype that keeps the bytes and the operator class leaves
+    // the exclusion's index alone, so its rows cannot refuse it (measured on
+    // 16 and 18). The same column still refuses once the plan drops it.
+    let kept = ChangedColumn {
+        rebuilt: false,
+        ..changed(&docs, "title", false)
+    };
+    refuse_left_out_parts(
+        &exclusion,
+        std::slice::from_ref(&kept),
+        &recorded,
+        &none,
+        "prod",
+    )
+    .unwrap();
+    let e = refusal(
+        &exclusion,
+        &[ChangedColumn {
+            dropped: true,
+            ..kept.clone()
+        }],
+        &recorded,
+    );
+    assert!(e.contains("exclusion constraint `docs_excl`"), "{e}");
+    // The flag is read from the plan: a widened `varchar` is kept, a
+    // narrowed one is rebuilt, and a rebuild anywhere in the plan counts.
+    let widen = |uid: &str, column: &str, from: &str, to: &str| {
+        PlannedChange::new(Change::Column(ColumnChange::AlterColumnType {
+            uid: uid.parse().unwrap(),
+            column: ColumnRef::new(docs.clone(), column),
+            from: from.parse().unwrap(),
+            to: to.parse().unwrap(),
+            from_nullable: true,
+            to_nullable: true,
+            through_external_partitions: false,
+            from_collation: None,
+            to_collation: None,
+            using: None,
+        }))
+    };
+    let rebuilt_of = |changes: Vec<PlannedChange>| {
+        changed_columns(&ChangeSet { changes }, &ids)
+            .unwrap()
+            .into_iter()
+            .map(|c| (c.column.shown().to_string(), c.rebuilt))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        rebuilt_of(vec![
+            widen("c_aaaaaa", "title", "varchar(10)", "varchar(40)"),
+            widen("c_bbbbbb", "body", "varchar(40)", "varchar(10)"),
+        ]),
+        [("body".to_owned(), true), ("title".to_owned(), false)]
+    );
+    assert_eq!(
+        rebuilt_of(vec![
+            widen("c_aaaaaa", "title", "varchar(10)", "varchar(40)"),
+            widen("c_aaaaaa", "title", "varchar(40)", "integer"),
+        ]),
+        [("title".to_owned(), true)]
+    );
+    // Negative: a drop of another column is not this index's.
+    refuse_left_out_parts(
+        &index,
+        &[changed(&docs, "n", true)],
+        &recorded,
+        &none,
+        "prod",
+    )
+    .unwrap();
+    // A partition's own part is found through the table asked about, when the
+    // recorded state holds the partition.
+    let low = TableName::new("app", "docs_low");
+    let mut below = part(PartKind::Index, "low_fuzzy", "body");
+    below.table = low.clone();
+    let mut with_low = recorded.clone();
+    with_low.tables.insert(low.clone(), Table::default());
+    let e = refusal(
+        std::slice::from_ref(&below),
+        &[changed(&docs, "body", true)],
+        &with_low,
+    );
+    assert!(e.contains("index `low_fuzzy` on `app.docs_low`"), "{e}");
+    // Negative: a partition another tool made (`partitions: external`) is not
+    // in the recorded state, and what it holds of its own is no part of this
+    // project: the engine drops its index with the column, as the plan intends
+    // (#1533, DEC-3286.1).
+    refuse_left_out_parts(
+        std::slice::from_ref(&below),
+        &[changed(&docs, "body", true)],
+        &recorded,
+        &none,
+        "prod",
+    )
+    .unwrap();
+    // Negative: a part no package provides, or only a package the recorded
+    // identities name, is not left out by an unmanaged one.
+    let managed: BTreeSet<pbps_model::ObjectLocalName> = ["pg_trgm".into()].into();
+    for packages in [vec![], vec!["pg_trgm".to_owned()]] {
+        let mut plain = index[0].clone();
+        plain.packages = packages;
+        refuse_left_out_parts(
+            &[plain],
+            &[changed(&docs, "body", true)],
+            &recorded,
+            &managed,
+            "prod",
+        )
+        .unwrap();
+    }
+    // The remedy names each unmanaged package, in the arguments `pull` takes,
+    // and the `baseline` that records the part; a managed one is not named.
+    let mut two = part(PartKind::Exclusion, "docs_two", "title");
+    two.packages = vec!["btree_gist".to_owned(), "pg_trgm".to_owned()];
+    let e = refuse_left_out_parts(
+        &[two],
+        &[changed(&docs, "title", true)],
+        &recorded,
+        &["btree_gist".into()].into(),
+        "prod",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        e.contains(
+            "pbps pull --extension pg_trgm, then record it with `pbps baseline --reason ...`"
+        ),
+        "{e}"
+    );
+    assert!(
+        !e.contains("--extension btree_gist") && !e.contains("<name>"),
+        "{e}"
+    );
+    // An exclusion with a predicate or an expression key is rebuilt by any
+    // retype of a column it holds, even one that keeps the bytes and the class
+    // (measured on 16.15 and 18.6); a plain-key one is not.
+    let mut filtered = exclusion[0].clone();
+    filtered.rebuilt_by_any_retype = true;
+    let e = refusal(
+        std::slice::from_ref(&filtered),
+        std::slice::from_ref(&kept),
+        &recorded,
+    );
+    assert!(e.contains("exclusion constraint `docs_excl`"), "{e}");
+    // Negative: a change of another column.
+    refuse_left_out_parts(
+        std::slice::from_ref(&filtered),
+        &[changed(&docs, "other", false)],
+        &recorded,
+        &none,
+        "prod",
+    )
+    .unwrap();
+    // Negative: the recorded state holds it, so the plan states it (an index's
+    // drop is its own change) and a column no part holds finds nothing.
+    let mut holding = recorded.clone();
+    holding.tables.get_mut(&docs).unwrap().exclude.insert(
+        "docs_excl".into(),
+        pbps_model::ExclusionConstraint {
+            method: pbps_model::IndexMethod::Gist,
+            keys: vec![],
+            include: vec![],
+            filter: None,
+            storage_parameters: Default::default(),
+            timing: pbps_model::ExclusionTiming::Immediate,
+        },
+    );
+    refuse_left_out_parts(
+        &exclusion,
+        &[changed(&docs, "title", true)],
+        &holding,
+        &none,
+        "prod",
+    )
+    .unwrap();
+    let mut holding_index = recorded.clone();
+    holding_index.tables.get_mut(&docs).unwrap().indexes.insert(
+        "docs_fuzzy".into(),
+        pbps_model::Index {
+            columns: vec![],
+            include: vec![],
+            unique: false,
+            filter: None,
+            method: pbps_model::IndexMethod::Gist,
+            storage_parameters: Default::default(),
+            filegroup: None,
+        },
+    );
+    refuse_left_out_parts(
+        &index,
+        &[changed(&docs, "body", true)],
+        &holding_index,
+        &none,
+        "prod",
+    )
+    .unwrap();
+    refuse_left_out_parts(
+        &[],
+        &[changed(&docs, "body", true)],
+        &recorded,
+        &none,
+        "prod",
+    )
+    .unwrap();
 }
 
 /// #1723: a change names a table as it is at that point of the plan,
@@ -3693,6 +4468,8 @@ fn an_occupant_is_matched_by_the_name_its_owner_has_at_each_change() {
         kind: "index",
         owner: Some(owner.clone()),
         owner_column: None,
+        constraint_above: None,
+        constraint_parent: None,
     };
     let occupants = [held(&a), held(&b)];
     let refused = |changes: Vec<PlannedChange>| {
@@ -3757,6 +4534,8 @@ fn a_carried_occupant_meets_what_already_holds_its_name() {
         kind,
         owner: owner.cloned(),
         owner_column: None,
+        constraint_above: None,
+        constraint_parent: None,
     };
     let refused = |changes: Vec<PlannedChange>, occupants: &[NameOccupant]| {
         refuse_uninventoried_occupants(
@@ -3842,6 +4621,8 @@ fn a_carried_index_meets_the_table_or_view_at_its_landing_name() {
         kind: "index",
         owner: Some(a.clone()),
         owner_column: None,
+        constraint_above: None,
+        constraint_parent: None,
     };
     let refused = |changes: Vec<PlannedChange>, relations: &[(TableName, &'static str)]| {
         refuse_uninventoried_occupants(
@@ -4095,12 +4876,16 @@ fn a_detach_refuses_owned_non_clones_at_its_requested_clone_name() {
                 kind: "index",
                 owner: Some(table.clone()),
                 owner_column: None,
+                constraint_above: None,
+                constraint_parent: None,
             },
             NameOccupant {
                 name: TableName::new("app", "claimed"),
                 kind,
                 owner: Some(table.clone()),
                 owner_column: (kind == "sequence").then(|| "id".into()),
+                constraint_above: None,
+                constraint_parent: None,
             },
         ];
         let error = refuse_uninventoried_occupants(&changes, &occupants, &[], "prod", &facts)
@@ -4168,6 +4953,8 @@ fn a_detach_admits_its_exact_retained_clones_and_internal_exchanges() {
                 kind: "index",
                 owner: Some(table.clone()),
                 owner_column: None,
+                constraint_above: None,
+                constraint_parent: None,
             })
             .collect();
         let changes = ChangeSet {
@@ -4191,6 +4978,8 @@ fn a_detach_admits_its_exact_retained_clones_and_internal_exchanges() {
             kind: "index",
             owner: Some(TableName::new("app", "other")),
             owner_column: None,
+            constraint_above: None,
+            constraint_parent: None,
         });
         let refused = refuse_uninventoried_occupants(&changes, &clashing, &[], "prod", &facts)
             .expect_err("an unmanaged index holds a name the detach gives its clone");
@@ -4307,6 +5096,8 @@ fn check_rename_clone_handover(carried: bool, release: CloneRelease) {
         kind: "index",
         owner: Some(child),
         owner_column: None,
+        constraint_above: None,
+        constraint_parent: None,
     }];
     if carried {
         occupants.push(NameOccupant {
@@ -4314,6 +5105,8 @@ fn check_rename_clone_handover(carried: bool, release: CloneRelease) {
             kind: "index",
             owner: Some(from),
             owner_column: None,
+            constraint_above: None,
+            constraint_parent: None,
         });
     }
     let mut facts = CatalogFacts::default();
@@ -4467,6 +5260,8 @@ impl IdentityHandover {
                 kind: "sequence",
                 owner: Some(owner),
                 owner_column: Some("id".into()),
+                constraint_above: None,
+                constraint_parent: None,
             }],
         }
     }
@@ -4800,6 +5595,8 @@ fn a_move_runs_after_the_rename_that_moves_its_carried_names_holder_away() {
         kind: "sequence",
         owner: Some(owner),
         owner_column: Some("id".into()),
+        constraint_above: None,
+        constraint_parent: None,
     };
     // `s1.a` owns `s1.a_id_seq`; `s2.b` owns `s2.a_id_seq`.
     let occupants = [
@@ -4845,6 +5642,8 @@ fn a_move_runs_after_the_rename_that_moves_its_carried_names_holder_away() {
         kind: "index",
         owner: Some(t("s3", "x")),
         owner_column: None,
+        constraint_above: None,
+        constraint_parent: None,
     });
     let x_out = || rename(t("s3", "x"), t("s4", "x"));
     let b_to_z = || rename(t("s2", "b"), t("s3", "z"));
@@ -4950,6 +5749,212 @@ fn only_marked_steps_pass_one_another() {
     assert!(!only_crossed_by(&[0, 2, 1], &[false, false, true]));
 }
 
+/// A command that reads the catalog twice (an apply reads for its baseline,
+/// after its statements and to settle) says each left-out part once: in
+/// `--json` one finding, and on a terminal one line (DEC-3286.1). Every other
+/// catalog warning is stated by each read, as the deployment contract says, and
+/// what a command has said is its own, not the process's.
+#[test]
+fn a_left_out_part_read_twice_in_one_command_is_said_once_and_no_other_warning_is() {
+    use crate::output::Finding;
+    let line = "index `docs_fuzzy` on `app.docs` was left out: it uses an operator class or \
+                operator that the extension `pg_trgm` provides";
+    let other = "index `docs_other` on `app.docs` was left out: it uses an operator class or \
+                 operator that the extension `pg_trgm` provides";
+    // Negative: a warning of any other kind.
+    let role = "role `postgres` is a superuser, which passes every privilege check";
+    let collected = CatalogFindings::default();
+    let warnings = CatalogWarnings::Findings(&collected);
+    let read = |messages: &[&str]| {
+        warnings.emit(
+            messages
+                .iter()
+                .map(|message| Finding::warning("catalog.warning", *message)),
+        );
+    };
+    read(&[line, other, role]);
+    read(&[line, other, role]);
+    read(&[line, role]);
+    let said: Vec<_> = collected
+        .borrow()
+        .iter()
+        .map(|f| f.message.clone())
+        .collect();
+    assert_eq!(said, [line, other, role, role, role]);
+    // The same text under another id is another finding.
+    warnings.emit([Finding::warning("state.left-out", line)]);
+    assert_eq!(collected.borrow().len(), 6);
+    // On a terminal the second sight of a left-out line is skipped and a line
+    // of another kind is not.
+    let said = CatalogSaid::default();
+    let first = |message: &str| said.first_time(&Finding::warning("catalog.warning", message));
+    assert!(first(line));
+    assert!(!first(line));
+    assert!(first(other));
+    assert!(first(role));
+    assert!(first(role));
+    // What was said belongs to the command: another one says it again.
+    let next = CatalogSaid::default();
+    assert!(next.first_time(&Finding::warning("catalog.warning", line)));
+}
+
+/// One replay of a step over the occupant set decides, for the ordering, the
+/// clash check and the carried-name read alike, what a step does to a clone of
+/// a partitioned parent's constraint (DEC-3286.1). Two steps used to
+/// differ between them: a table rename moved the parent's name before an
+/// unnamed key's `<table>_pkey` was compared with it, and a detach left the
+/// clone tied to its parent in two of the three replays.
+#[test]
+fn every_replay_of_a_plan_frees_and_carries_a_partition_clone_alike() {
+    use pbps_model::PartitionChange;
+    use pbps_model::TableChange;
+    use pbps_model::{Change, ChangeSet, ConstraintChange, PlannedChange, PrimaryKey};
+    use pbps_pg::catalog::NameOccupant;
+    let [parent, renamed, low, moved] = [
+        ("app", "t"),
+        ("app", "t2"),
+        ("app", "low"),
+        ("other", "low"),
+    ]
+    .map(|(s, t)| TableName::new(s, t));
+    let rename = |from: &TableName, to: &TableName| {
+        PlannedChange::new(Change::Table(TableChange::RenameTable {
+            uid: pbps_model::Uid::derived(pbps_model::UidKind::Table, "app.t", 0),
+            from: from.clone(),
+            to: to.clone(),
+            defaults: Vec::new(),
+        }))
+    };
+    let drop_key = |table: &TableName, name: Option<&str>| {
+        PlannedChange::new(Change::Constraint(ConstraintChange::SetPrimaryKey {
+            table: table.clone(),
+            from: Some(PrimaryKey {
+                name: name.map(Into::into),
+                columns: vec!["n".into()],
+                storage_parameters: Default::default(),
+                filegroup: None,
+            }),
+            to: None,
+            nonclustered: false,
+        }))
+    };
+    let drop_exclusion = |name: &str| {
+        PlannedChange::new(Change::Constraint(ConstraintChange::SetExclusion {
+            table: parent.clone(),
+            name: name.into(),
+            from: Some(Box::new(pbps_model::ExclusionConstraint {
+                method: pbps_model::IndexMethod::Gist,
+                keys: vec![],
+                include: vec![],
+                filter: None,
+                storage_parameters: Default::default(),
+                timing: pbps_model::ExclusionTiming::Immediate,
+            })),
+            to: None,
+            rehearsal: None,
+        }))
+    };
+    let check = |table: &TableName, name: &str| {
+        PlannedChange::new(Change::Constraint(ConstraintChange::AddCheck {
+            table: table.clone(),
+            name: name.into(),
+            constraint: pbps_model::CheckConstraint {
+                expression: "n > 0".to_owned(),
+            },
+        }))
+    };
+    let detach = PlannedChange::new(Change::Partition(PartitionChange::DetachPartition {
+        uid: pbps_model::Uid::derived(pbps_model::UidKind::Table, "app.low", 0),
+        table: low.clone(),
+        parent: parent.clone(),
+        names: Vec::new(),
+        shape: Box::default(),
+    }));
+    // The leaf's clone of the parent's constraint `of`, named as the engine
+    // names a clone: after the leaf and the constraint's own name.
+    let clone = |name: &str, of: &str| NameOccupant {
+        name: TableName::new("app", name),
+        kind: "index",
+        owner: Some(low.clone()),
+        owner_column: None,
+        constraint_above: Some(vec![parent.clone()]),
+        constraint_parent: Some((parent.clone(), of.to_owned())),
+    };
+    let refused = |changes: Vec<PlannedChange>, occupant: &NameOccupant| {
+        refuse_uninventoried_occupants(
+            &ChangeSet { changes },
+            std::slice::from_ref(occupant),
+            &[],
+            "prod",
+            &Default::default(),
+        )
+        .is_err()
+    };
+
+    // PostgreSQL leaves `t_pkey` and the clone `low_pkey` alone when `t` is
+    // renamed (measured on 16 and 18): the parent's unnamed key, dropped
+    // under its new name, still takes the clone along, so a check named after
+    // the clone is free.
+    let key = clone("low_pkey", "t_pkey");
+    let freed = vec![
+        rename(&parent, &renamed),
+        drop_key(&renamed, None),
+        check(&renamed, "low_pkey"),
+    ];
+    assert!(!refused(freed.clone(), &key));
+    // Negatives: without the key's drop the clone stays; a clone of another
+    // constraint is not taken by the key's drop; a named key is matched by
+    // its own name.
+    assert!(refused(
+        vec![rename(&parent, &renamed), check(&renamed, "low_pkey")],
+        &key
+    ));
+    assert!(refused(freed, &clone("low_pkey", "t_other")));
+    assert!(!refused(
+        vec![
+            rename(&parent, &renamed),
+            drop_key(&renamed, Some("t_key")),
+            check(&renamed, "low_pkey"),
+        ],
+        &clone("low_pkey", "t_key")
+    ));
+
+    // A detach, the parent's exclusion dropped, then the leaf renamed into
+    // another schema: the detached clone is the leaf's own, so the plan
+    // carries it to `other.low_x_excl`, and each replay must ask the catalog
+    // about that landing name.
+    let own = clone("low_x_excl", "x");
+    let plan = |steps: Vec<PlannedChange>| ChangeSet { changes: steps };
+    let to_other = rename(&low, &moved);
+    let landing = TableName::new("other", "low_x_excl");
+    let steps = vec![detach.clone(), drop_exclusion("x"), to_other.clone()];
+    let held = [(landing, "index")];
+    assert_eq!(
+        carried_names(&plan(steps.clone()), std::slice::from_ref(&own)),
+        [held[0].0.clone()]
+    );
+    let clashes = |steps: &[PlannedChange]| {
+        name_clashes(
+            steps,
+            std::slice::from_ref(&own),
+            &held,
+            &Default::default(),
+        )
+    };
+    assert_eq!(clashes(&steps).len(), 1, "{:?}", clashes(&steps));
+    // Negative: with no detach the parent's drop takes the clone, and
+    // nothing lands in the other schema.
+    let attached = vec![drop_exclusion("x"), to_other];
+    assert!(carried_names(&plan(attached.clone()), std::slice::from_ref(&own)).is_empty());
+    assert!(clashes(&attached).is_empty());
+    // The ordering's own replay is the same one.
+    let mut present = Occupant::all(std::slice::from_ref(&own));
+    for step in &steps {
+        Occupant::replay(&mut present, &step.change);
+    }
+    assert_eq!(present.len(), 1);
+}
+
 /// #1749: what the cross-schema renames carry, by the name each lands
 /// on, for the second catalog read. A same-schema rename carries nothing.
 #[test]
@@ -4971,6 +5976,8 @@ fn carried_names_are_where_each_move_lands() {
         kind: "index",
         owner: Some(a.clone()),
         owner_column: None,
+        constraint_above: None,
+        constraint_parent: None,
     };
     let plan = |changes| ChangeSet { changes };
     assert_eq!(
@@ -5028,12 +6035,16 @@ fn a_cross_schema_rename_carries_what_its_table_owns() {
         kind: "sequence",
         owner: Some(old.clone()),
         owner_column: Some("n".into()),
+        constraint_above: None,
+        constraint_parent: None,
     };
     let index = NameOccupant {
         name: TableName::new("app", "old_n_seq"),
         kind: "index",
         owner: Some(old.clone()),
         owner_column: None,
+        constraint_above: None,
+        constraint_parent: None,
     };
     let plan = |changes: Vec<PlannedChange>| ChangeSet { changes };
     let to_archive = || rename(TableName::new("archive", "new"));
@@ -5196,6 +6207,8 @@ fn an_uninventoried_occupant_refuses_unless_the_plan_frees_it() {
         kind,
         owner: owner.cloned(),
         owner_column: None,
+        constraint_above: None,
+        constraint_parent: None,
     };
     let plan = |changes: Vec<PlannedChange>| ChangeSet { changes };
 
@@ -5373,6 +6386,8 @@ fn an_uninventoried_occupant_refuses_unless_the_plan_frees_it() {
         kind,
         owner: Some(owner.clone()),
         owner_column: column.map(Into::into),
+        constraint_above: None,
+        constraint_parent: None,
     };
     let create_at = |name: &str| {
         PlannedChange::new(Change::Table(TableChange::CreateTable {
@@ -5618,6 +6633,8 @@ fn fixed_sequence_claims_meet_catalog_and_planned_relations_after_releases() {
                 kind,
                 owner: None,
                 owner_column: None,
+                constraint_above: None,
+                constraint_parent: None,
             };
             let clashes = replay(vec![claim.clone()], &[occupant], &[]);
             assert!(
@@ -5650,6 +6667,8 @@ fn fixed_sequence_claims_meet_catalog_and_planned_relations_after_releases() {
             kind: "sequence",
             owner: Some(owner.clone()),
             owner_column: Some("id".into()),
+            constraint_above: None,
+            constraint_parent: None,
         };
         let drop = Change::Table(TableChange::DropTable {
             uid: "t_bbbbbb".parse().unwrap(),
@@ -5662,6 +6681,8 @@ fn fixed_sequence_claims_meet_catalog_and_planned_relations_after_releases() {
             kind: "sequence",
             owner: None,
             owner_column: None,
+            constraint_above: None,
+            constraint_parent: None,
         };
         assert!(replay(vec![claim], &[elsewhere], &[]).is_empty());
     }
@@ -6215,6 +7236,119 @@ fn check_on(schema: &str, expression: &str) -> pbps_model::ChangeSet {
     }
 }
 
+/// PostgreSQL does not rename `<table>_pkey` when its table is renamed, so a
+/// partitioned parent's unnamed key keeps the name it was made under, and the
+/// plan's replay must compare the key's drop with that name, not the table's
+/// new one (DEC-3286.1). The engine's own verdict on the statements is
+/// the oracle: it takes the clone along with the key's drop and refuses the
+/// clone's name while the key stands.
+#[test]
+#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
+fn a_renamed_parents_unnamed_key_frees_its_clones_as_the_engine_does() {
+    use pbps_model::{Change, ChangeSet, ConstraintChange, PlannedChange, PrimaryKey, TableChange};
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    rt.block_on(async {
+        let database = crate::test_pg::TestDb::create("pkey_clone").await;
+        let mut conn = database.connect().await;
+        conn.execute(
+            "CREATE SCHEMA app;
+             CREATE TABLE app.t (id integer NOT NULL, n integer, PRIMARY KEY (id))
+                 PARTITION BY RANGE (id);
+             CREATE TABLE app.low PARTITION OF app.t FOR VALUES FROM (0) TO (10);",
+        )
+        .await
+        .expect("the fixture");
+        let [parent, renamed, low] = ["t", "t2", "low"].map(|t| TableName::new("app", t));
+        let occupants = pbps_pg::catalog::relation_name_occupants(
+            &mut conn,
+            &[],
+            std::slice::from_ref(&low),
+            &[(parent.clone(), "low_pkey".into())],
+        )
+        .await
+        .expect("the occupants");
+        let clone = occupants
+            .iter()
+            .find(|o| o.name == TableName::new("app", "low_pkey"))
+            .expect("the partition's clone of the key");
+        assert_eq!(
+            clone.constraint_parent,
+            Some((parent.clone(), "t_pkey".to_owned()))
+        );
+
+        let rename = PlannedChange::new(Change::Table(TableChange::RenameTable {
+            uid: pbps_model::Uid::derived(pbps_model::UidKind::Table, "app.t", 0),
+            from: parent.clone(),
+            to: renamed.clone(),
+            defaults: Vec::new(),
+        }));
+        let drop_key = PlannedChange::new(Change::Constraint(ConstraintChange::SetPrimaryKey {
+            table: renamed.clone(),
+            from: Some(PrimaryKey {
+                name: None,
+                columns: vec!["id".into()],
+                storage_parameters: Default::default(),
+                filegroup: None,
+            }),
+            to: None,
+            nonclustered: false,
+        }));
+        let check = PlannedChange::new(Change::Constraint(ConstraintChange::AddCheck {
+            table: renamed.clone(),
+            name: "low_pkey".into(),
+            constraint: pbps_model::CheckConstraint {
+                expression: "n > 0".to_owned(),
+            },
+        }));
+        let judged = |changes: Vec<PlannedChange>| {
+            refuse_uninventoried_occupants(
+                &ChangeSet { changes },
+                &occupants,
+                &[],
+                "prod",
+                &Default::default(),
+            )
+        };
+
+        conn.execute("ALTER TABLE app.t RENAME TO t2")
+            .await
+            .expect("the rename");
+        let keys = conn
+            .query(
+                "SELECT conname::text AS name FROM pg_constraint \
+                 WHERE conrelid = 'app.t2'::regclass AND contype = 'p'",
+            )
+            .await
+            .expect("the keys");
+        assert_eq!(keys.len(), 1);
+        assert_eq!(
+            keys[0].try_get::<&str>("name").unwrap(),
+            Some("t_pkey"),
+            "the rename leaves the key's name"
+        );
+        // Negative: while the key stands the clone holds the name, for the
+        // engine and for the replay alike.
+        let kept = conn
+            .execute("ALTER TABLE app.t2 ADD CONSTRAINT low_pkey CHECK (n > 0)")
+            .await;
+        assert!(kept.is_err(), "the engine took a name a clone holds");
+        assert!(judged(vec![rename.clone(), check.clone()]).is_err());
+        // The key's drop takes the clone along, under the table's new name.
+        conn.execute("ALTER TABLE app.t2 DROP CONSTRAINT t_pkey")
+            .await
+            .expect("the key's drop");
+        conn.execute("ALTER TABLE app.t2 ADD CONSTRAINT low_pkey CHECK (n > 0)")
+            .await
+            .expect("the engine frees the clone's name with the key");
+        judged(vec![rename, drop_key, check]).expect("the replay frees it too");
+        drop(conn);
+        database.drop().await;
+    });
+}
+
 #[test]
 #[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
 fn a_probe_is_answered_under_the_settings_the_statement_will_run_under() {
@@ -6406,7 +7540,7 @@ async fn read_back_under_concurrent_ddl(interrupted: bool) {
         scopes: &scopes,
         reference: &reference,
         read,
-        warnings: CatalogWarnings::Human,
+        warnings: CatalogWarnings::Human(&CatalogSaid::default()),
     };
     let result = managed_state_then(&mut reader, &request, || async {
         writer
@@ -13049,7 +14183,7 @@ fn omitted_types_are_managed_only_by_their_own_declared_identities() {
         &BTreeSet::new(),
         &unreadable,
         pbps_config::Unmanaged::Error.into(),
-        CatalogWarnings::Human,
+        CatalogWarnings::Human(&CatalogSaid::default()),
     )
     .unwrap_err();
     assert!(refusal.is::<UnmanagedPolicy>(), "{refusal:#}");
@@ -13070,7 +14204,7 @@ fn omitted_types_are_managed_only_by_their_own_declared_identities() {
         &BTreeSet::new(),
         &unreadable,
         pbps_config::Unmanaged::Error.into(),
-        CatalogWarnings::Human,
+        CatalogWarnings::Human(&CatalogSaid::default()),
     )
     .expect("a declared type is refused by managed limitations, not unmanaged policy");
     let relation = Pulled {
@@ -14283,7 +15417,7 @@ fn an_omitted_relation_nobody_manages_is_unmanaged_in_every_cut() {
         &BTreeSet::new(),
         &[],
         pbps_config::Unmanaged::Error.into(),
-        CatalogWarnings::Human,
+        CatalogWarnings::Human(&CatalogSaid::default()),
     )
     .unwrap_err();
     assert!(refusal.is::<UnmanagedPolicy>(), "{refusal:#}");
@@ -14401,7 +15535,7 @@ fn an_apply_owns_the_search_objects_its_plan_brings_under_management() {
         &BTreeSet::new(),
         &[],
         policy.applying(&plan),
-        CatalogWarnings::Human,
+        CatalogWarnings::Human(&CatalogSaid::default()),
     )
     .expect("the plan's own search object is not somebody else's");
     // Negative: without the plan, the record alone calls it unmanaged.
@@ -14412,7 +15546,7 @@ fn an_apply_owns_the_search_objects_its_plan_brings_under_management() {
         &BTreeSet::new(),
         &[],
         policy,
-        CatalogWarnings::Human,
+        CatalogWarnings::Human(&CatalogSaid::default()),
     )
     .unwrap_err();
     assert!(refusal.is::<UnmanagedPolicy>(), "{refusal:#}");
@@ -14451,7 +15585,7 @@ fn a_recording_owns_the_sequences_its_declarations_name_and_no_other() {
             &BTreeSet::new(),
             &[],
             policy,
-            CatalogWarnings::Human,
+            CatalogWarnings::Human(&CatalogSaid::default()),
         )
     };
     let error = db::CatalogPolicy::from(pbps_config::Unmanaged::Error);

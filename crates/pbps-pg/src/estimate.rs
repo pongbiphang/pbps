@@ -326,6 +326,48 @@ fn rewrites(from: &ColumnType, to: &ColumnType) -> Rewrite {
     if free { Rewrite::No } else { Rewrite::Yes }
 }
 
+/// Whether `change`, a retype or a new generation expression of a column,
+/// makes the engine rebuild an index over that column, an exclusion
+/// constraint's included (DEC-3286.1).
+///
+/// **Measured** on 16.15 and 18.6, with the exclusion's index `relfilenode`
+/// before and after: every pair [`rewrites`] calls free and keeps the type's
+/// operator class leaves the index file alone (`character varying(10)` to
+/// `character varying(40)`, to `character varying`, to `text` and back, on both
+/// a `btree_gist` and a `pg_trgm` exclusion; `numeric(10,2)` to `numeric` and to
+/// `numeric(12,2)`; `timestamp(3)` to `timestamp(6)`). `cidr` to `inet` is free
+/// for the table and still rebuilds a `btree_gist` exclusion, whose operator
+/// class differs between the two. Any rewrite rebuilds it (`integer` to
+/// `bigint`, a narrower `character varying`). A new collation or a `USING`
+/// expression is taken as a rebuild, and so is a change the dialect cannot
+/// judge: refusing is the safe error here.
+pub fn change_rebuilds_index(change: &Change) -> bool {
+    let Change::Column(ColumnChange::AlterColumnType {
+        from,
+        to,
+        from_collation,
+        to_collation,
+        using,
+        ..
+    }) = change
+    else {
+        // A new generation expression recomputes the column; an enum rebuild
+        // swaps its type.
+        return true;
+    };
+    if using.is_some() || from_collation != to_collation {
+        return true;
+    }
+    let (Ok(from_type), Ok(to_type)) = (crate::types::normalize(from), crate::types::normalize(to))
+    else {
+        return true;
+    };
+    let strings = ["character varying", "text"];
+    let same_class = from_type.base == to_type.base
+        || (strings.contains(&from_type.base.as_str()) && strings.contains(&to_type.base.as_str()));
+    rewrites(from, to) != Rewrite::No || !same_class
+}
+
 /// The four types whose one argument is a fractional-second precision, as
 /// `types::normalize` spells them.
 const TEMPORAL: [&str; 4] = [
@@ -2009,6 +2051,69 @@ mod tests {
                 "{from} -> {to} rebuilds the table"
             );
         }
+    }
+
+    /// DEC-3286.1: an exclusion's index is rebuilt by a retype that rewrites
+    /// the table or changes the operator class, and by nothing that keeps both
+    /// (measured on 16.15 and 18.6, the index's `relfilenode`).
+    #[test]
+    fn a_retype_rebuilds_an_index_unless_it_keeps_the_bytes_and_the_operator_class() {
+        let alter = |from: &str, to: &str, to_collation: Option<&str>, using: Option<String>| {
+            Change::Column(ColumnChange::AlterColumnType {
+                uid: "c_aaaaaa".parse().unwrap(),
+                column: cref("app.t.v"),
+                from: ty(from),
+                to: ty(to),
+                from_nullable: true,
+                to_nullable: true,
+                through_external_partitions: false,
+                from_collation: None,
+                to_collation: to_collation.map(pbps_model::Collation::new),
+                using,
+            })
+        };
+        let plain = |from, to| change_rebuilds_index(&alter(from, to, None, None));
+        // Kept: the bytes and the class hold.
+        for (from, to) in [
+            ("varchar(10)", "varchar(40)"),
+            ("varchar(10)", "varchar"),
+            ("varchar(10)", "text"),
+            ("text", "varchar"),
+            ("numeric(10,2)", "numeric"),
+            ("numeric(10,2)", "numeric(12,2)"),
+            ("timestamp(3)", "timestamp(6)"),
+        ] {
+            assert!(!plain(from, to), "{from} -> {to}");
+        }
+        // Negatives: a rewrite, and a class change that rewrites nothing.
+        for (from, to) in [
+            ("varchar(40)", "varchar(10)"),
+            ("text", "varchar(40)"),
+            ("integer", "bigint"),
+            ("numeric(10,2)", "numeric(10,4)"),
+            ("cidr", "inet"),
+        ] {
+            assert!(plain(from, to), "{from} -> {to}");
+        }
+        // Negatives: a collation, a `USING` expression, and what is not a retype.
+        assert!(change_rebuilds_index(&alter(
+            "varchar(10)",
+            "varchar(40)",
+            Some("C"),
+            None
+        )));
+        assert!(change_rebuilds_index(&alter(
+            "varchar(10)",
+            "varchar(40)",
+            None,
+            Some("v::varchar(40)".into())
+        )));
+        assert!(change_rebuilds_index(&Change::Column(
+            ColumnChange::DropColumn {
+                uid: "c_aaaaaa".parse().unwrap(),
+                column: cref("app.t.v"),
+            }
+        )));
     }
 
     /// #415: a temporal type rewrites only when its fractional-second

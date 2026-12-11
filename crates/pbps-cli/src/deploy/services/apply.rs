@@ -2,8 +2,8 @@
 use super::Attempt;
 use crate::db::{self, Target};
 use crate::deploy::{
-    ApplyRequest, Deployment, apply_staged_under_lock, apply_under_lock, record_failed_apply,
-    refuse_missing_ledger, reject_non_transactional,
+    ApplyRequest, CatalogSaid, Deployment, apply_staged_under_lock, apply_under_lock,
+    record_failed_apply, refuse_missing_ledger, reject_non_transactional,
 };
 use crate::engine::ApplySession as _;
 use anyhow::{Context as _, bail};
@@ -134,6 +134,7 @@ pub(in crate::deploy) async fn apply_async(
             dialect,
         )?;
         let mut session = Default::default();
+        let said = CatalogSaid::default();
         let deployment = Deployment {
             project,
             target,
@@ -144,6 +145,7 @@ pub(in crate::deploy) async fn apply_async(
             dialect,
             operator,
             progress,
+            said: &said,
         };
 
         let (result, released) = Box::pin(async {

@@ -1356,6 +1356,7 @@ fn d2a1165_composed_service_futures_stay_below_256_kib() {
                 config: input.config.clone(),
             };
             let target = crate::db::Target::test_owned("never polled".into(), Vec::new());
+            let said = super::super::CatalogSaid::default();
             let boot = super::super::bootstrap_async(
                 &project,
                 Some(&target),
@@ -1364,7 +1365,7 @@ fn d2a1165_composed_service_futures_stay_below_256_kib() {
                 declarations(&input),
                 crate::dialect(&project).unwrap(),
                 "measure",
-                super::super::CatalogWarnings::Human,
+                super::super::CatalogWarnings::Human(&said),
             );
             let bootstrap_size = std::mem::size_of_val(&boot);
             drop(boot);

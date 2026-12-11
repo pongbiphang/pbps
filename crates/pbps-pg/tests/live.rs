@@ -31994,6 +31994,7 @@ async fn relation_name_occupants_name_each_kind_and_its_owner() {
             name("t"),
         ],
         &[],
+        &[],
     )
     .await
     .expect("the read");
@@ -32025,7 +32026,7 @@ async fn relation_name_occupants_name_each_kind_and_its_owner() {
         "a table and a free name are not occupants here"
     );
     // By owner (#1084): what `t` owns, and nothing that stands on its own.
-    let mut owned = relation_name_occupants(&mut conn, &[], &[name("t")])
+    let mut owned = relation_name_occupants(&mut conn, &[], &[name("t")], &[])
         .await
         .expect("the owner read");
     owned.sort_by(|a, b| a.name.cmp(&b.name));
@@ -32037,14 +32038,275 @@ async fn relation_name_occupants_name_each_kind_and_its_owner() {
         [("ix", "index"), ("t_n_seq", "sequence")]
     );
     assert!(
-        relation_name_occupants(&mut conn, &[], &[name("free")])
+        relation_name_occupants(&mut conn, &[], &[name("free")], &[])
             .await
             .expect("an owner the catalog does not have")
+            .is_empty()
+    );
+    // By constraint name (#3286): the index behind a constraint, asked of its
+    // table or of the partitioned table above it.
+    conn.execute(&format!(
+        "CREATE TABLE {s}.p (id integer, n integer) PARTITION BY RANGE (id);
+         CREATE TABLE {s}.low PARTITION OF {s}.p FOR VALUES FROM (0) TO (10);
+         ALTER TABLE {s}.low ADD CONSTRAINT ex EXCLUDE USING btree (n WITH =)"
+    ))
+    .await
+    .expect("the constraint");
+    for table in ["low", "p"] {
+        let held = relation_name_occupants(&mut conn, &[], &[], &[(name(table), "ex".into())])
+            .await
+            .expect("the constraint read");
+        let [held] = held.as_slice() else {
+            panic!("one holder: {held:?}");
+        };
+        assert_eq!(held.owner, Some(name("low")));
+        assert_eq!(held.constraint_above, Some(vec![name("p")]));
+        assert_eq!(held.constraint_parent, None, "a leaf's own, not a clone");
+    }
+    // A partitioned exclusion exists from 17: its clones name the parent's
+    // constraint, whose drop takes them under names of their own (#3286).
+    if server_version_num(&mut conn).await >= 170_000 {
+        conn.execute(&format!(
+            "CREATE TABLE {s}.q (id integer NOT NULL) PARTITION BY RANGE (id);
+             CREATE TABLE {s}.q1 PARTITION OF {s}.q FOR VALUES FROM (0) TO (10);
+             CREATE TABLE {s}.q2 PARTITION OF {s}.q FOR VALUES FROM (10) TO (20);
+             ALTER TABLE {s}.q ADD CONSTRAINT qx EXCLUDE USING btree (id WITH =)"
+        ))
+        .await
+        .expect("the partitioned exclusion");
+        // The engine names a clone after its leaf, so a `CHECK` meets the
+        // clone by that name and not by the parent's.
+        let held = relation_name_occupants(
+            &mut conn,
+            &[],
+            &[],
+            &[
+                (name("q"), "qx".into()),
+                (name("q"), "q1_id_excl".into()),
+                (name("q"), "q2_id_excl".into()),
+            ],
+        )
+        .await
+        .expect("the clone read");
+        let seen: Vec<_> = held
+            .iter()
+            .map(|o| {
+                (
+                    o.owner.as_ref().map(|t| t.name.clone()),
+                    o.constraint_parent.clone(),
+                )
+            })
+            .collect();
+        let parent = Some((name("q"), "qx".to_owned()));
+        assert_eq!(held.len(), 3, "{held:?}");
+        for (owner, clone_of) in [("q", None), ("q1", parent.clone()), ("q2", parent)] {
+            assert!(seen.contains(&(Some(owner.into()), clone_of)), "{seen:?}");
+        }
+    }
+    // A table outside any tree, and more claims than the engine takes
+    // parameters.
+    conn.execute(&format!(
+        "ALTER TABLE {s}.t ADD CONSTRAINT plain EXCLUDE USING btree (id WITH =)"
+    ))
+    .await
+    .expect("the plain table's constraint");
+    let many: Vec<_> = (0..30_000)
+        .map(|i| (name("t"), format!("ck_{i}").into()))
+        .chain([(name("t"), "plain".into())])
+        .collect();
+    let held = relation_name_occupants(&mut conn, &[], &[], &many)
+        .await
+        .expect("a large claim set");
+    assert_eq!(
+        held.iter()
+            .map(|o| o.name.name.as_str())
+            .collect::<Vec<_>>(),
+        ["plain"]
+    );
+    // Negative: a plain index holds no constraint name, and another table's
+    // constraint is not this one's.
+    assert!(
+        relation_name_occupants(
+            &mut conn,
+            &[],
+            &[],
+            &[(name("t"), "ix".into()), (name("t"), "ex".into())]
+        )
+        .await
+        .expect("no holder")
+        .is_empty()
+    );
+    conn.execute(&format!("DROP SCHEMA {s} CASCADE"))
+        .await
+        .expect("drop");
+}
+
+/// #3286: the exclusion constraints and indexes a drop of a column takes, and
+/// the exclusions a retype rebuilds, where the engine records the column: on
+/// the constraint for a key or `INCLUDE` column, on the index for a column of
+/// an expression or of the predicate, and on an index no constraint backs for
+/// each of its columns. A leaf's own is found through the partitioned table
+/// asked about; a clone of a parent's is the parent's to name, and a key's or a
+/// unique constraint's index is the constraint's.
+#[tokio::test]
+#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
+async fn parts_over_columns_find_what_a_drop_takes_and_a_retype_rebuilds() {
+    use pbps_pg::catalog::{PartKind, parts_over_columns};
+    let mut conn = connect().await;
+    let s = probe_schema_9("exclover");
+    fresh(&mut conn, &s).await;
+    conn.execute(&format!(
+        "CREATE TABLE {s}.t (id integer PRIMARY KEY, a integer, b integer, c text, d integer,
+             e integer, f integer, g integer UNIQUE, h integer,
+             CONSTRAINT x_plain EXCLUDE USING btree (a WITH =) INCLUDE (b),
+             CONSTRAINT x_expr EXCLUDE USING btree ((lower(c)) WITH =) WHERE (d > 0));
+         CREATE INDEX plain_index ON {s}.t (e);
+         CREATE INDEX multi_index ON {s}.t (f, e) INCLUDE (h);
+         CREATE INDEX expr_index ON {s}.t ((e + 1)) WHERE (f > 0);
+         CREATE TABLE {s}.p (id integer NOT NULL, n integer, m integer)
+             PARTITION BY RANGE (id);
+         CREATE TABLE {s}.low PARTITION OF {s}.p FOR VALUES FROM (0) TO (10);
+         ALTER TABLE {s}.low ADD CONSTRAINT lx EXCLUDE USING btree (n WITH =);
+         CREATE INDEX low_own ON {s}.low (n, m);
+         CREATE INDEX p_index ON {s}.p (m)"
+    ))
+    .await
+    .expect("the constraints");
+    let table = |n: &str| TableName::new(&s, n);
+    let ask = |t: &str, c: &str| (table(t), pbps_model::ColumnName::from(c));
+    let mut seen = Vec::new();
+    for (t, c) in [
+        ("t", "a"),
+        ("t", "b"),
+        ("t", "c"),
+        ("t", "d"),
+        ("t", "e"),
+        ("t", "f"),
+        ("t", "g"),
+        ("t", "h"),
+        ("t", "id"),
+        ("p", "n"),
+        ("p", "m"),
+        ("p", "id"),
+        ("gone", "a"),
+        ("t", "gone"),
+    ] {
+        for found in parts_over_columns(&mut conn, &[ask(t, c)])
+            .await
+            .expect("the read")
+        {
+            assert_eq!(found.asked, table(t), "{c}");
+            // No package provides a class or an operator of these.
+            assert!(found.packages.is_empty(), "{c}: {:?}", found.packages);
+            seen.push((
+                c,
+                found.table.name,
+                found.name,
+                found.kind,
+                found.rebuilt_by_any_retype,
+            ));
+        }
+    }
+    let seen: Vec<(&str, &str, &str, PartKind, bool)> = seen
+        .iter()
+        .map(|(c, t, n, k, r)| (*c, t.as_str(), n.as_str(), *k, *r))
+        .collect();
+    // Negative: a column a key or a unique constraint holds, and a table or
+    // column the catalog does not have, find nothing; nor does a partition's
+    // clone of its parent's index (`low` holds one of `p_index`).
+    assert_eq!(
+        seen,
+        [
+            ("a", "t", "x_plain", PartKind::Exclusion, false),
+            ("b", "t", "x_plain", PartKind::Exclusion, false),
+            // An expression key or a predicate: any retype rebuilds the index.
+            ("c", "t", "x_expr", PartKind::Exclusion, true),
+            ("d", "t", "x_expr", PartKind::Exclusion, true),
+            ("e", "t", "expr_index", PartKind::Index, true),
+            ("e", "t", "multi_index", PartKind::Index, false),
+            ("e", "t", "plain_index", PartKind::Index, false),
+            ("f", "t", "expr_index", PartKind::Index, true),
+            ("f", "t", "multi_index", PartKind::Index, false),
+            ("h", "t", "multi_index", PartKind::Index, false),
+            ("n", "low", "low_own", PartKind::Index, false),
+            ("n", "low", "lx", PartKind::Exclusion, false),
+            ("m", "low", "low_own", PartKind::Index, false),
+            ("m", "p", "p_index", PartKind::Index, false),
+        ]
+    );
+    assert!(
+        parts_over_columns(&mut conn, &[])
+            .await
+            .expect("none asked")
             .is_empty()
     );
     conn.execute(&format!("DROP SCHEMA {s} CASCADE"))
         .await
         .expect("drop");
+}
+
+/// #3286: each part carries the packages that provide a class or an operator it
+/// uses, as the catalog says: an exclusion's operator and the classes of its
+/// index, an index's classes, and none for a plain `btree` key. The package is
+/// named by its catalog name whatever schema it is in.
+#[tokio::test]
+#[ignore = "needs a live PostgreSQL; set PBPS_TEST_PG_DB (see scripts/live-tests-pg.sh)"]
+async fn parts_over_columns_name_the_packages_that_provide_what_they_use() {
+    use pbps_pg::catalog::parts_over_columns;
+    let s = emit_schema("partpkg3286");
+    let mut db = TestDb::create("partpkg3286").await;
+    fresh(&mut db, &s).await;
+    db.execute(&format!(
+        "CREATE EXTENSION pg_trgm WITH SCHEMA {s};
+         CREATE EXTENSION btree_gist WITH SCHEMA {s};
+         CREATE TABLE {s}.t (id integer PRIMARY KEY, a text, b text, c integer, d text, e text,
+             f boolean,
+             CONSTRAINT x_trgm EXCLUDE USING gist (a {s}.gist_trgm_ops WITH OPERATOR({s}.%)),
+             CONSTRAINT x_both EXCLUDE USING gist (b {s}.gist_trgm_ops WITH OPERATOR({s}.%),
+                 c WITH =),
+             CONSTRAINT x_btree EXCLUDE USING gist (c WITH =) WHERE (f));
+         CREATE INDEX i_trgm ON {s}.t USING gist (d {s}.gist_trgm_ops);
+         CREATE INDEX i_plain ON {s}.t (e)"
+    ))
+    .await
+    .expect("the parts");
+    let mut seen = Vec::new();
+    for column in ["a", "b", "c", "d", "e"] {
+        for found in parts_over_columns(
+            &mut db,
+            &[(
+                TableName::new(&s, "t"),
+                pbps_model::ColumnName::from(column),
+            )],
+        )
+        .await
+        .expect("the read")
+        {
+            seen.push((column, found.name, found.packages));
+        }
+    }
+    db.drop().await;
+    let own = |c: &'static str, n: &str, p: &[&str]| {
+        (
+            c,
+            n.to_owned(),
+            p.iter().map(|p| p.to_string()).collect::<Vec<_>>(),
+        )
+    };
+    assert_eq!(
+        seen,
+        [
+            own("a", "x_trgm", &["pg_trgm"]),
+            own("b", "x_both", &["btree_gist", "pg_trgm"]),
+            // An `integer` key of a GiST exclusion is under `btree_gist`'s own
+            // class, which that extension provides.
+            own("c", "x_both", &["btree_gist", "pg_trgm"]),
+            own("c", "x_btree", &["btree_gist"]),
+            own("d", "i_trgm", &["pg_trgm"]),
+            // Negative: an ordinary `btree` index has none.
+            own("e", "i_plain", &[]),
+        ]
+    );
 }
 
 /// #1645: what holds a key's candidate names in a schema, read by prefix:

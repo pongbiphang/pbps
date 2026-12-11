@@ -227,6 +227,29 @@ pub(crate) async fn check_drop_blockers(
     })
 }
 
+/// Refuses a plan that drops, or retypes, a column an index or an exclusion
+/// constraint holds that the managed read left out (DEC-3286.1), read in the
+/// caller's transaction. `plan --db` asks it of the plan it makes and `apply`
+/// of the plan it runs, through this one function, so a part that appeared
+/// between the two is refused by name before any statement runs.
+pub(crate) async fn check_left_out_parts(
+    conn: &mut Conn,
+    changes: &ChangeSet,
+    written_ids: &pbps_model::IdsFile,
+    recorded: pbps_diff::Side<'_>,
+    label: &str,
+) -> anyhow::Result<()> {
+    let changed = crate::deploy::changed_columns(changes, written_ids)?;
+    let asked: Vec<_> = changed
+        .iter()
+        .map(|c| (c.table.clone(), c.column.clone()))
+        .collect();
+    let found = pbps_pg::catalog::parts_over_columns(conn, &asked).await?;
+    let managed: std::collections::BTreeSet<_> =
+        recorded.ids.extensions.values().cloned().collect();
+    crate::deploy::refuse_left_out_parts(&found, &changed, recorded.schema, &managed, label)
+}
+
 /// The checks of apply's module-dependent refusal over a bare change set:
 /// the policy releases and the dependents the plan does not remove.
 ///
@@ -366,6 +389,17 @@ impl PlanSession for pbps_pg::Postgres {
             )
             .await?,
         );
+        // What the managed read left out cannot be restated when a column it
+        // holds is retyped, and a drop takes it unseen, so the plan is refused
+        // (DEC-3286.1). Apply asks the same question again.
+        check_left_out_parts(
+            conn,
+            changes,
+            frame.written.ids,
+            frame.recorded,
+            frame.label,
+        )
+        .await?;
         features::unlogged_relations::refuse(self, conn, changes, frame.written.ids, staged)
             .await?;
         Ok(())
@@ -636,6 +670,8 @@ mod tests {
                     kind: "sequence",
                     owner: None,
                     owner_column: None,
+                    constraint_above: None,
+                    constraint_parent: None,
                 }],
                 relations: Vec::new(),
                 detach_releases: Default::default(),

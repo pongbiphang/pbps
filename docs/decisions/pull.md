@@ -2076,3 +2076,152 @@ No format number moves: no release exists (DEC-2412.3), and a state or plan with
 no type comment serialises as before. The published declaration schema gains
 `description` on a type and the mapping form of a domain check.
 
+<a id="dec-3286-1"></a>
+
+**DEC-3286.1. What `pull` leaves out for an unmanaged package, every read of a
+managed database leaves out too (#3286).**
+
+With `pg_trgm` installed and not declared, `pull` left a GiST index and an
+exclusion out by name. `baseline` recorded both, and the next `plan --db` asked
+for a `drop-exclusion` and would have dropped an index nobody declared (measured
+on 16.15 and 18.6). `baseline` reads the database, not the declarations; the
+leave-out was `pull`'s alone, and the managed set is cut by table identity, so a
+held table brought every index with it.
+
+- **Mechanism.** The one function `pull` uses (DEC-2447.14) also runs on the
+  catalog read behind `baseline`, `snapshot`, `verify`, `plan --db`, `apply`
+  (staged too) and `bootstrap`, and in `status`. `baseline` alone would not do:
+  the next command reads the database again and would call the state drifted.
+  The part's comment leaves with it. `status` reports each one as a
+  `state.left-out` warning and keeps the state it would have had.
+- **Which.** The package is managed when the identity file in use names it (the
+  recorded one where the comparison is with the record). Only a table that file
+  holds is read this way, so what an external partition holds of its own is
+  still refused (#1533).
+- **What it means.** Such an index or exclusion is outside the managed set: not
+  recorded, not compared, never the subject of a change. One made by hand later
+  is not drift. Every read names it with the command that manages the package;
+  after that `pull` and a new `baseline` record it. The warning and the refusal
+  name both steps: `pull --extension` alone leaves the recorded identities
+  without the package, so the next `plan --db` still leaves the part out of its
+  read, and the declaration `pull` wrote reads as an added one, which the name
+  check refuses. A declaration that takes its
+  name is refused at `plan --db` by the relation-name check.
+- **An exclusion's name is a relation name.** That check read the names of added
+  indexes, unique constraints and primary keys, and not of exclusions, so
+  `plan --db` offered an exclusion under a held name and only the apply failed
+  (measured on 16.15 and 18.6, with an unmanaged index as the holder). It now
+  reads an exclusion's too: adding one claims the name and dropping one frees
+  it, so a replacement at one name is still planned.
+- **So is its name among the table's constraints.** A `CHECK` or foreign key
+  under a standing exclusion's name on its table passed `plan --db` and failed
+  at apply. A `CHECK` added to a partitioned table fails the same way for a
+  partition's exclusion below it, while a foreign key's copy takes a free name
+  (all measured on 16.15 and 18.6). The same occupant check reads which indexes
+  are behind a constraint, and above which tables, and refuses at `plan --db`.
+  Another table takes the name. The tree is followed through the plan's detaches
+  and attaches; today a plan that does either and changes that parent is refused
+  before this check (#2296). A table the plan renames is asked of the catalog
+  under the name it starts the plan with, through the plan's own history of the
+  table (`PlanNames`), however many renames or swaps lead to its name. The names asked about travel as one JSON parameter
+  per list, since one parameter per value passed the engine's 65,535.
+- **A constraint trigger claims a constraint name too.** It has a
+  `pg_constraint` row under its own name on its table, and on each partition
+  below it (it fires for each row), and the engine refuses it at a name an
+  exclusion holds there; an ordinary trigger of that name is taken (measured on
+  16.15 and 18.6). The same check reads a created or re-stated trigger through
+  the dialect's `declares_a_constraint` and `clones_to_partitions` (DEC-2100.1).
+- **A partitioned parent's drop frees its clones.** Dropping a partitioned
+  exclusion takes the clones on its partitions, whose names are their own
+  (measured on 18.6). The occupant read names each clone's parent constraint,
+  and the replay frees the clone with that constraint, not the leaf's own
+  exclusion of the same name, and not a clone detached first. A table rename
+  does not rename `<table>_pkey` nor a clone's own key (measured on 16.15 and
+  18.6), so a parent's unnamed key is matched against the table's name as the
+  catalog read it, and the clone it takes along is freed under a renamed parent.
+- **One replay of a step.** The ordering of renames, the clash check and the
+  read of the names a cross-schema rename carries each walked the plan over the
+  occupants, and had drifted: a detach re-parented the clones in one of them
+  only. `Occupant::replay` is the one place that says what a step does to the
+  set (what it frees, a detach or attach, a column rename, a table rename and
+  what it carries across schemas); the three call it.
+- **A retype or a drop meets one, which the plan cannot state.** For a managed
+  exclusion the hazard pass drops and adds it beside a retype (DEC-2448.4) and
+  refuses a column drop until the exclusion is retired (DEC-2448.3); a left-out
+  one has no definition, so `plan --db` refuses a drop, a generation-expression
+  change or a retype that rebuilds its index, of a column it holds and of its
+  partitions' (the catalog's
+  dependency rows, on the constraint for a key or `INCLUDE` column and on its
+  index for an expression or a predicate, measured on 16.15 and 18.6). A
+  left-out **index** is refused on a drop only: a retype rebuilds an index
+  silently, a managed one too (DEC-2448.4), and its cost is in the estimate. A
+  retype of the column of an exclusion that keeps the stored bytes and the
+  operator class is not refused: `varchar(10)` to `varchar(40)`, to `varchar` and
+  to `text` and back, `numeric(10,2)` to `numeric` and to `numeric(12,2)` and
+  `timestamp(3)` to `timestamp(6)` left the exclusion's index file alone, on a
+  `btree_gist` and a `pg_trgm` exclusion alike, while `integer` to `bigint`, a
+  narrower `varchar`, and `cidr` to `inet` (which rewrites no table but changes
+  `btree_gist`'s class) rebuilt it (the index's `relfilenode`, measured on 16.15
+  and 18.6). That holds for a plain key only: an exclusion with a predicate
+  (`WHERE`) or an expression key was rebuilt by `varchar(10)` to `varchar(40)` of
+  any column it holds, the predicate's included, because the engine reuses an
+  index across a retype only when `CheckIndexCompatible` allows it, and it never
+  does for those (the same on 16.15 and 18.6). The catalog read reports each
+  part's predicate or expression, and a retype of any column it holds counts as a
+  rebuild. `pbps_pg::estimate::change_rebuilds_index` is the rule for a plain key,
+  built on the estimate's own measured table of rewriting retypes; a collation, a
+  `USING` expression or a type it cannot judge counts as a rebuild. A
+  drop takes the index with the column, and before this read left it out the
+  plan carried a `DropIndex` for it, so the drop is refused, naming each index
+  and exclusion. Only a part the managed read leaves out is refused: on a table
+  the recorded identities hold, under a class or operator of a package they do
+  not name. The read reports each part's providing packages, and the refusal
+  names them. An index of a `partitions: external` partition is no part of this
+  project and the engine drops it with its column (the managed read refuses such a
+  partition before this check, #1533, so the rule is pinned in the unit test and
+  in the catalog read). One catalog read asks for both kinds, each held by a plain
+  column, an expression or a predicate; a key's or unique constraint's index
+  and a partition's clone of its parent's are not read. Each change is looked up
+  under the column's name when it runs, so a column renamed before or after it
+  is the one the catalog has.
+- **Said once, as what it is.** A command reads the catalog more than once (an
+  apply reads for its baseline, after its statements and to settle; a staged one
+  at each checkpoint). A left-out part's finding of one id and message is said
+  once per command, which keeps the state of what it said: one line on a terminal
+  and one finding in `--json`. Every other catalog warning is stated by each
+  read, as before (the deployment contract, `deployment_services1165_command_contracts_on_pg18`).
+  An exclusion constraint is named as an exclusion constraint, not as an index.
+- **Replica identity.** `pull` leaves the whole table out when its identity
+  names a left-out index. On a table already managed, setting such an identity
+  by hand is drift, and the next plan proposes the declared one (measured).
+- **Not kept by name.** Keeping one whose name the declarations or the record
+  hold would pass that list through every read. Without it, a held index
+  replaced by hand with one of these reads as removed, which is still drift, and
+  creating over it is refused by name.
+- **Not a limitation.** A part the model cannot hold refuses `baseline` and
+  `plan` (DEC-3285.1). This one the model can hold; the project does not manage
+  its package.
+- **Not changed.** A grant `pull` leaves out because `validate` refuses it is
+  still recorded: what a permission the declarations cannot hold does to a
+  managed role is a rule of its own (DECISIONS 95, 176).
+- **Pinned by**
+  `a_managed_read_leaves_out_unmanaged_classes_only_on_tables_it_holds`,
+  `an_exclusion_claims_its_index_name_and_its_drop_frees_it`,
+  `a_constraint_name_a_standing_index_holds_is_refused_where_the_engine_refuses_it`,
+  `a_constraint_trigger_claims_the_constraint_name_a_standing_index_holds`,
+  `a_dropped_partitioned_constraint_releases_its_clones_and_no_independent_one`,
+  `a_drop_or_retype_under_a_part_the_recorded_state_does_not_hold_is_refused`
+  (its columns, looked up at the change),
+  `a_left_out_part_is_named_in_both_views_and_is_not_drift`,
+  `every_replay_of_a_plan_frees_and_carries_a_partition_clone_alike`,
+  `a_left_out_part_read_twice_in_one_command_is_said_once_and_no_other_warning_is`,
+  `a_retype_rebuilds_an_index_unless_it_keeps_the_bytes_and_the_operator_class` and
+  `the_occupant_read_binds_one_parameter_per_list_however_long` (unit), the
+  live `relation_name_occupants_name_each_kind_and_its_owner`,
+  `parts_over_columns_find_what_a_drop_takes_and_a_retype_rebuilds` and, live on
+  16 and 18, `a_renamed_parents_unnamed_key_frees_its_clones_as_the_engine_does`,
+  `a_left_out_part_is_refused_by_what_the_engine_rebuilds_not_by_its_type_pair` and
+  `what_pull_leaves_out_for_a_package_no_later_read_holds`, and the live
+  `parts_over_columns_name_the_packages_that_provide_what_they_use`. A chain or a
+  swap of renames is pinned in
+  `a_constraint_name_a_standing_index_holds_is_refused_where_the_engine_refuses_it`.

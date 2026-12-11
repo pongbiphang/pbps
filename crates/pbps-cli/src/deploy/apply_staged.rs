@@ -40,6 +40,7 @@ pub(super) async fn apply_staged_under_lock<D: crate::engine::ApplySession>(
         dialect,
         operator,
         progress: _,
+        said: _,
     } = *d;
     let staged = guard::Staged::new(guard::Plan {
         changes: &plan.changes,
@@ -119,7 +120,7 @@ pub(super) async fn apply_staged_under_lock<D: crate::engine::ApplySession>(
                 .applying(&plan.ids),
             &entry.snapshot.schema.data_scopes(),
             &entry.snapshot.schema,
-            CatalogWarnings::for_progress(d.progress),
+            CatalogWarnings::for_progress(d.progress, d.said),
         )
         .await?;
         // The whole read, comments included: no statement of the plan ran between the
@@ -239,7 +240,7 @@ pub(super) async fn apply_staged_under_lock<D: crate::engine::ApplySession>(
                 &entry.snapshot.ids,
                 &scopes_at(plan, &recorded_ids),
             ),
-            CatalogWarnings::for_progress(d.progress),
+            CatalogWarnings::for_progress(d.progress, d.said),
         )
         .await?;
         retain_managed_roles(&mut watching, &plan.ids, dialect);
@@ -339,6 +340,7 @@ pub(super) async fn apply_staged_under_lock<D: crate::engine::ApplySession>(
             plan,
             &entry.snapshot.schema,
             &entry.snapshot.ids,
+            &target.label,
         )
         .await?;
     }
@@ -641,7 +643,7 @@ pub(super) async fn apply_staged_under_lock<D: crate::engine::ApplySession>(
             &scopes_at(plan, &live_ids),
             &Schema::naming_what_identities_name(&live_ids),
             crate::engine::Read::Snapshot,
-            CatalogWarnings::for_progress(d.progress),
+            CatalogWarnings::for_progress(d.progress, d.said),
         )
         .await?;
         // Scoped and identified by `live_ids`, not by the plan's mapping: a
@@ -761,7 +763,7 @@ pub(super) async fn apply_staged_under_lock<D: crate::engine::ApplySession>(
             } else {
                 crate::engine::Read::Snapshot
             },
-            CatalogWarnings::for_progress(d.progress),
+            CatalogWarnings::for_progress(d.progress, d.said),
         )
         .await?;
         refuse_recreated_tables_with_session(

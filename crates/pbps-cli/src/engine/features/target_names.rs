@@ -274,8 +274,10 @@ impl Postgres {
                 detach_retained.extend(slots.detach_retained);
             }
         }
+        let history = pbps_model::plan_names::PlanNames::of(&cs.changes, plan.desired.ids)?;
+        let constraints = crate::deploy::constraint_claims(cs, &history);
         let mut occupants =
-            pbps_pg::catalog::relation_name_occupants(conn, &asked, &owners).await?;
+            pbps_pg::catalog::relation_name_occupants(conn, &asked, &owners, &constraints).await?;
         // What a cross-schema rename carries lands on names of its own,
         // which something else may hold there now (#1749), a table or a
         // view included (#1765).
@@ -285,7 +287,7 @@ impl Postgres {
             .filter(|n| !occupants.iter().any(|o| &o.name == *n))
             .cloned()
             .collect();
-        for found in pbps_pg::catalog::relation_name_occupants(conn, &landing, &[]).await? {
+        for found in pbps_pg::catalog::relation_name_occupants(conn, &landing, &[], &[]).await? {
             if !occupants.contains(&found) {
                 occupants.push(found);
             }

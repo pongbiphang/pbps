@@ -4108,6 +4108,16 @@ pub struct NameOccupant {
     pub owner: Option<TableName>,
     /// The column that owns a sequence, which dropping frees its name.
     pub owner_column: Option<pbps_model::ColumnName>,
+    /// `Some` for an index behind a key, unique or exclusion constraint,
+    /// which holds the same name among its table's constraints too: the
+    /// partitioned tables above `owner`, whose `CHECK` of that name the
+    /// engine copies down and refuses (#3286). `None` for an entry that
+    /// holds no constraint name.
+    pub constraint_above: Option<Vec<TableName>>,
+    /// `Some` for such an index that is a partitioned parent's clone: the
+    /// parent's constraint, whose drop takes the clone with it under a name
+    /// of its own (DEC-2448.6, #3286). `None` for an independent one.
+    pub constraint_parent: Option<(TableName, String)>,
 }
 
 /// An attached index clone, including an index behind a key or unique
@@ -4269,63 +4279,341 @@ pub async fn crossed_detach_keys(
     Ok(crossed)
 }
 
-/// The [`NameOccupant`]s at `names`, and those `owners` own (their indexes
-/// and owned sequences), read in the caller's transaction. The owners' are
-/// what a cross-schema rename carries into its destination (#1084).
+/// What kind of part [`parts_over_columns`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PartKind {
+    /// An exclusion constraint: rebuilt in place by a retype.
+    Exclusion,
+    /// An index no constraint backs, which a retype rebuilds silently.
+    Index,
+}
+
+/// An exclusion constraint or an index that holds a column, found by
+/// [`parts_over_columns`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartOverColumn {
+    /// The table that holds it, a partition below the one asked about included.
+    pub table: TableName,
+    /// The table the column was asked of: `table`, or the one it is a partition
+    /// below.
+    pub asked: TableName,
+    pub name: String,
+    pub column: pbps_model::ColumnName,
+    pub kind: PartKind,
+    /// The index has a predicate or an expression key. The engine reuses an
+    /// index across a retype only when `CheckIndexCompatible` says it is
+    /// compatible, and it never does for such an index, so any retype of any
+    /// column it holds rebuilds it, whatever the types are (measured on 16.15 and
+    /// 18.6, DEC-3286.1).
+    pub rebuilt_by_any_retype: bool,
+    /// The extensions that provide an operator class or an operator the part
+    /// uses, by their catalog names, sorted. Empty when no package provides one.
+    pub packages: Vec<String>,
+}
+
+/// The exclusion constraints and the indexes on `columns`, and on the same
+/// column of each partition below its table, as the catalog records the
+/// dependency: a plain key or `INCLUDE` column of an exclusion on the
+/// constraint, a column of an expression or of the predicate on its index, and
+/// any column of an index no constraint backs on the index (measured on 16 and
+/// 18). A key or unique constraint's index is not read, nor is a partition's
+/// clone of its parent's: that is the parent's to name. The engine rebuilds an
+/// exclusion in place when the column is retyped or its generation expression
+/// is set (DEC-2448.4), and takes either kind with the column when that is
+/// dropped: a change a managed read that left the part out cannot state
+/// (DEC-3286.1). Each part carries the packages behind its classes and
+/// operators, so the caller refuses only what a package it does not manage
+/// provides, and whether its index has a predicate or an expression. One read,
+/// so a drop and a retype ask the catalog once.
+pub async fn parts_over_columns(
+    conn: &mut Conn,
+    columns: &[(TableName, pbps_model::ColumnName)],
+) -> Result<Vec<PartOverColumn>, DbError> {
+    if columns.is_empty() {
+        return Ok(Vec::new());
+    }
+    let asked = serde_json::to_string(
+        &columns
+            .iter()
+            .map(|(table, column)| [table.schema.as_str(), table.name.as_str(), column.raw()])
+            .collect::<Vec<_>>(),
+    )
+    .expect("names serialize as JSON");
+    let rows = conn
+        .query_with(
+            "WITH asked(schema_name, table_name, column_name) AS MATERIALIZED (
+                 SELECT v ->> 0, v ->> 1, v ->> 2
+                   FROM pg_catalog.jsonb_array_elements($1::text::jsonb) AS e(v)),
+             cols AS MATERIALIZED (
+                 SELECT tn.nspname AS schema_name, tc.relname AS table_name, tc.oid AS relid,
+                        a.attnum AS attnum, k.column_name AS column_name,
+                        k.schema_name AS ask_schema, k.table_name AS ask_table
+                   FROM asked k
+                   JOIN pg_catalog.pg_namespace n ON n.nspname = k.schema_name
+                   JOIN pg_catalog.pg_class t
+                     ON t.relnamespace = n.oid AND t.relname = k.table_name
+                  CROSS JOIN LATERAL (
+                        SELECT t.oid AS relid
+                        UNION ALL
+                        SELECT p.relid FROM pg_catalog.pg_partition_tree(t.oid) AS p
+                         WHERE p.level > 0) AS below
+                   JOIN pg_catalog.pg_class tc ON tc.oid = below.relid
+                   JOIN pg_catalog.pg_namespace tn ON tn.oid = tc.relnamespace
+                   JOIN pg_catalog.pg_attribute a
+                     ON a.attrelid = tc.oid AND a.attname = k.column_name
+                    AND a.attnum > 0 AND NOT a.attisdropped)
+             SELECT DISTINCT c.schema_name, c.table_name, 'x' AS kind,
+                    con.conname AS part_name, c.column_name, c.ask_schema, c.ask_table,
+                    (cx.indpred IS NOT NULL OR cx.indexprs IS NOT NULL) AS always_rebuilt,
+                    (SELECT COALESCE(pg_catalog.jsonb_agg(DISTINCT e.extname::pg_catalog.text),
+                                     '[]'::pg_catalog.jsonb)::pg_catalog.text
+                       FROM pg_catalog.pg_depend pd
+                       JOIN pg_catalog.pg_extension e ON e.oid = pd.refobjid
+                      WHERE pd.refclassid = 'pg_catalog.pg_extension'::pg_catalog.regclass
+                        AND pd.deptype = 'e'
+                        AND ((pd.classid = 'pg_catalog.pg_operator'::pg_catalog.regclass
+                              AND pd.objid = ANY (con.conexclop))
+                          OR (pd.classid = 'pg_catalog.pg_opclass'::pg_catalog.regclass
+                              AND pd.objid IN (SELECT cx.indclass[k.n - 1]
+                                                 FROM pg_catalog.generate_series(1, cx.indnkeyatts)
+                                                      AS k(n))))) AS packages
+               FROM cols c
+               JOIN pg_catalog.pg_constraint con
+                 ON con.conrelid = c.relid AND con.contype = 'x' AND con.conparentid = 0
+               JOIN pg_catalog.pg_index cx ON cx.indexrelid = con.conindid
+              WHERE EXISTS (SELECT 1 FROM pg_catalog.pg_depend d
+                             WHERE d.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass
+                               AND d.refobjid = c.relid AND d.refobjsubid = c.attnum
+                               AND ((d.classid = 'pg_catalog.pg_constraint'::pg_catalog.regclass
+                                     AND d.objid = con.oid)
+                                 OR (d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass
+                                     AND d.objid = con.conindid)))
+             UNION
+             SELECT DISTINCT c.schema_name, c.table_name, 'i', ic.relname, c.column_name,
+                    c.ask_schema, c.ask_table,
+                    (ix.indpred IS NOT NULL OR ix.indexprs IS NOT NULL),
+                    (SELECT COALESCE(pg_catalog.jsonb_agg(DISTINCT e.extname::pg_catalog.text),
+                                     '[]'::pg_catalog.jsonb)::pg_catalog.text
+                       FROM pg_catalog.pg_depend pd
+                       JOIN pg_catalog.pg_extension e ON e.oid = pd.refobjid
+                      WHERE pd.refclassid = 'pg_catalog.pg_extension'::pg_catalog.regclass
+                        AND pd.deptype = 'e'
+                        AND pd.classid = 'pg_catalog.pg_opclass'::pg_catalog.regclass
+                        AND pd.objid IN (SELECT ix.indclass[k.n - 1]
+                                           FROM pg_catalog.generate_series(1, ix.indnkeyatts)
+                                                AS k(n)))
+               FROM cols c
+               JOIN pg_catalog.pg_index ix ON ix.indrelid = c.relid
+               JOIN pg_catalog.pg_class ic ON ic.oid = ix.indexrelid AND NOT ic.relispartition
+              WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint con
+                                 WHERE con.conindid = ix.indexrelid AND con.conrelid = c.relid
+                                   AND con.contype IN ('p', 'u', 'x'))
+                AND EXISTS (SELECT 1 FROM pg_catalog.pg_depend d
+                             WHERE d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass
+                               AND d.objid = ix.indexrelid
+                               AND d.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass
+                               AND d.refobjid = c.relid AND d.refobjsubid = c.attnum)
+              ORDER BY 1, 2, 3, 4, 5, 6, 7",
+            &[Param::Str(&asked)],
+        )
+        .await?;
+    let mut out = Vec::new();
+    for row in &rows {
+        let text = |column: &str| -> Result<String, DbError> {
+            row.try_get::<&str>(column)?
+                .map(str::to_owned)
+                .ok_or_else(|| {
+                    DbError::BadRow(format!("the left-out part query returned a NULL {column}"))
+                })
+        };
+        out.push(PartOverColumn {
+            table: TableName::new(text("schema_name")?, text("table_name")?),
+            asked: TableName::new(text("ask_schema")?, text("ask_table")?),
+            name: text("part_name")?,
+            column: text("column_name")?.into(),
+            kind: if text("kind")? == "x" {
+                PartKind::Exclusion
+            } else {
+                PartKind::Index
+            },
+            rebuilt_by_any_retype: row.try_get::<bool>("always_rebuilt")?.ok_or_else(|| {
+                DbError::BadRow("the left-out part query returned a NULL always_rebuilt".to_owned())
+            })?,
+            packages: serde_json::from_str(&text("packages")?).map_err(|e| {
+                DbError::BadRow(format!(
+                    "the left-out part query's packages are not a list: {e}"
+                ))
+            })?,
+        });
+    }
+    Ok(out)
+}
+
+/// [`relation_name_occupants`]'s statement. `$1` to `$3` are
+/// [`occupant_params`]'.
+///
+/// `holders` is built from the claims, once, and not asked of each relation:
+/// that cost relations times claims, 8 seconds for 4,000 tables and 24,000
+/// claims against 43 ms this way (measured on 18). `candidates` is the relations
+/// that are asked about at all (wanted, owned, held), found by name, by owner and
+/// through `holders`; the constraint and partition-ancestor rows are joined to
+/// those only, and not to every constraint-backed index of the database.
+const OCCUPANTS: &str = "\
+    WITH wanted(schema_name, relation_name) AS MATERIALIZED (
+             SELECT v ->> 0, v ->> 1
+               FROM pg_catalog.jsonb_array_elements($1::text::jsonb) AS e(v)),
+         owners(schema_name, table_name) AS MATERIALIZED (
+             SELECT v ->> 0, v ->> 1
+               FROM pg_catalog.jsonb_array_elements($2::text::jsonb) AS e(v)),
+         claimed(schema_name, table_name, constraint_name) AS MATERIALIZED (
+             SELECT v ->> 0, v ->> 1, v ->> 2
+               FROM pg_catalog.jsonb_array_elements($3::text::jsonb) AS e(v)),
+         holders(index_oid) AS MATERIALIZED (
+             SELECT held.conindid
+               FROM claimed k
+               JOIN pg_catalog.pg_namespace kn ON kn.nspname = k.schema_name
+               JOIN pg_catalog.pg_class kt
+                 ON kt.relnamespace = kn.oid AND kt.relname = k.table_name
+              CROSS JOIN LATERAL (
+                    SELECT kt.oid AS relid
+                    UNION ALL
+                    SELECT t.relid FROM pg_catalog.pg_partition_tree(kt.oid) AS t
+                     WHERE t.level > 0) AS below
+               JOIN pg_catalog.pg_constraint held
+                 ON held.conrelid = below.relid AND held.conname = k.constraint_name
+                AND held.contype IN ('p', 'u', 'x')),
+         owned(relid) AS MATERIALIZED (
+             SELECT t.oid
+               FROM owners o
+               JOIN pg_catalog.pg_namespace tn ON tn.nspname = o.schema_name
+               JOIN pg_catalog.pg_class t
+                 ON t.relnamespace = tn.oid AND t.relname = o.table_name),
+         candidates(relid) AS MATERIALIZED (
+             SELECT w.oid
+               FROM wanted k
+               JOIN pg_catalog.pg_namespace wn ON wn.nspname = k.schema_name
+               JOIN pg_catalog.pg_class w
+                 ON w.relnamespace = wn.oid AND w.relname = k.relation_name
+              WHERE w.relkind IN ('S', 'i', 'I', 'c')
+             UNION
+             SELECT ix.indexrelid FROM pg_catalog.pg_index ix
+              WHERE ix.indrelid IN (SELECT relid FROM owned)
+             UNION
+             SELECT s.oid
+               FROM pg_catalog.pg_depend dep
+               JOIN pg_catalog.pg_class s ON s.oid = dep.objid AND s.relkind = 'S'
+              WHERE dep.classid = 'pg_catalog.pg_class'::pg_catalog.regclass
+                AND dep.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass
+                AND dep.deptype IN ('a', 'i')
+                AND dep.refobjid IN (SELECT relid FROM owned)
+             UNION
+             SELECT index_oid FROM holders)
+    SELECT n.nspname AS schema_name, c.relname AS relation_name,
+           c.relkind::text AS relkind,
+           ownns.nspname AS owner_schema, own.relname AS owner_name,
+           att.attname AS owner_column, con.contype::text AS contype,
+           upns.nspname AS above_schema, up.relname AS above_name,
+           pcns.nspname AS parent_schema, pcrel.relname AS parent_table,
+           pcon.conname AS parent_constraint
+      FROM candidates cand
+      JOIN pg_catalog.pg_class c ON c.oid = cand.relid
+      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+      LEFT JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid
+      LEFT JOIN pg_catalog.pg_depend d
+        ON c.relkind = 'S'
+       AND d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass
+       AND d.objid = c.oid
+       AND d.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass
+       AND d.deptype IN ('a', 'i')
+      LEFT JOIN pg_catalog.pg_class own
+        ON own.oid = COALESCE(i.indrelid, d.refobjid)
+      LEFT JOIN pg_catalog.pg_namespace ownns ON ownns.oid = own.relnamespace
+      LEFT JOIN pg_catalog.pg_attribute att
+        ON att.attrelid = d.refobjid AND att.attnum = d.refobjsubid AND d.refobjsubid > 0
+      LEFT JOIN pg_catalog.pg_constraint con
+        ON con.conindid = c.oid AND con.conrelid = i.indrelid
+       AND con.contype IN ('p', 'u', 'x')
+      LEFT JOIN LATERAL pg_catalog.pg_partition_ancestors(con.conrelid) AS a(relid)
+        ON a.relid <> con.conrelid
+      LEFT JOIN pg_catalog.pg_class up ON up.oid = a.relid
+      LEFT JOIN pg_catalog.pg_namespace upns ON upns.oid = up.relnamespace
+      LEFT JOIN pg_catalog.pg_constraint pcon ON pcon.oid = con.conparentid
+      LEFT JOIN pg_catalog.pg_class pcrel ON pcrel.oid = pcon.conrelid
+      LEFT JOIN pg_catalog.pg_namespace pcns ON pcns.oid = pcrel.relnamespace
+     WHERE c.relkind IN ('S', 'i', 'I', 'c')
+     ORDER BY n.nspname, c.relname";
+
+/// The three lists as one JSON array each, so a plan of any size binds three
+/// parameters: one per value passed the engine's 65,535 (#3286). JSON keeps
+/// every legal spelling of a name without a delimiter of ours.
+fn occupant_params(
+    names: &[TableName],
+    owners: &[TableName],
+    constraints: &[(TableName, pbps_model::ObjectLocalName)],
+) -> [String; 3] {
+    let json =
+        |rows: Vec<Vec<&str>>| serde_json::to_string(&rows).expect("names serialize as JSON");
+    let tables = |tables: &[TableName]| {
+        json(
+            tables
+                .iter()
+                .map(|t| vec![t.schema.as_str(), t.name.as_str()])
+                .collect(),
+        )
+    };
+    [
+        tables(names),
+        tables(owners),
+        json(
+            constraints
+                .iter()
+                .map(|(t, constraint)| vec![t.schema.as_str(), t.name.as_str(), constraint.raw()])
+                .collect(),
+        ),
+    ]
+}
+
+/// Adds one row's occupant to `out`. The query returns one row for each table
+/// above an index's owner, together by its ordering, and those rows differ in
+/// the tables above alone: they are one occupant, whose tables are all of
+/// them. A row of the same name that differs in anything else, such as a
+/// sequence the catalog records as owned by two columns, is another occupant
+/// and is kept, so that dropping either owner is seen to free the name.
+fn fold_occupant(out: &mut Vec<NameOccupant>, next: NameOccupant) {
+    if let Some(held) = out.last_mut().filter(|held| {
+        held.name == next.name
+            && held.kind == next.kind
+            && held.owner == next.owner
+            && held.owner_column == next.owner_column
+            && held.constraint_parent == next.constraint_parent
+            && held.constraint_above.is_some() == next.constraint_above.is_some()
+    }) {
+        if let (Some(tables), Some(more)) = (&mut held.constraint_above, next.constraint_above) {
+            tables.extend(more);
+        }
+        return;
+    }
+    out.push(next);
+}
+
+/// The [`NameOccupant`]s at `names`, those `owners` own (their indexes and
+/// owned sequences), and those holding one of `constraints`, a constraint name
+/// on a table or on a partition below it, read in the caller's transaction.
+/// The owners' are what a cross-schema rename carries into its destination
+/// (#1084).
 pub async fn relation_name_occupants(
     conn: &mut Conn,
     names: &[TableName],
     owners: &[TableName],
+    constraints: &[(TableName, pbps_model::ObjectLocalName)],
 ) -> Result<Vec<NameOccupant>, DbError> {
-    if names.is_empty() && owners.is_empty() {
+    if names.is_empty() && owners.is_empty() && constraints.is_empty() {
         return Ok(Vec::new());
     }
-    let params: Vec<Param<'_>> = names
-        .iter()
-        .chain(owners)
-        .flat_map(|n| [Param::Str(n.schema.as_str()), Param::Str(n.name.as_str())])
-        .collect();
-    // `VALUES` cannot be empty: an empty list is a query of no rows.
-    let values = |from: usize, count: usize| {
-        if count == 0 {
-            return "SELECT NULL::text, NULL::text WHERE false".to_owned();
-        }
-        let rows: Vec<String> = (from..from + count)
-            .map(|i| format!("(${}::text, ${}::text)", 2 * i + 1, 2 * i + 2))
-            .collect();
-        format!("VALUES {}", rows.join(", "))
-    };
-    let sql = format!(
-        "WITH wanted(schema_name, relation_name) AS ({}),\n     \
-              owners(schema_name, table_name) AS ({})\n\
-         SELECT n.nspname AS schema_name, c.relname AS relation_name,\n       \
-                c.relkind::text AS relkind,\n       \
-                ownns.nspname AS owner_schema, own.relname AS owner_name,\n       \
-                att.attname AS owner_column\n  \
-           FROM pg_catalog.pg_class c\n  \
-           JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace\n  \
-           LEFT JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid\n  \
-           LEFT JOIN pg_catalog.pg_depend d\n    \
-             ON c.relkind = 'S'\n   \
-            AND d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass\n   \
-            AND d.objid = c.oid\n   \
-            AND d.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass\n   \
-            AND d.deptype IN ('a', 'i')\n  \
-           LEFT JOIN pg_catalog.pg_class own\n    \
-             ON own.oid = COALESCE(i.indrelid, d.refobjid)\n  \
-           LEFT JOIN pg_catalog.pg_namespace ownns ON ownns.oid = own.relnamespace\n  \
-           LEFT JOIN pg_catalog.pg_attribute att\n    \
-             ON att.attrelid = d.refobjid AND att.attnum = d.refobjsubid AND d.refobjsubid > 0\n \
-          WHERE c.relkind IN ('S', 'i', 'I', 'c')\n   \
-            AND (EXISTS (SELECT 1 FROM wanted w\n                  \
-                          WHERE w.schema_name = n.nspname AND w.relation_name = c.relname)\n        \
-                 OR EXISTS (SELECT 1 FROM owners o\n                     \
-                             WHERE o.schema_name = ownns.nspname AND o.table_name = own.relname))",
-        values(0, names.len()),
-        values(names.len(), owners.len())
-    );
-    let mut out = Vec::new();
-    for row in &conn.query_with(&sql, &params).await? {
+    let lists = occupant_params(names, owners, constraints);
+    let params: Vec<Param<'_>> = lists.iter().map(|list| Param::Str(list)).collect();
+    let mut out: Vec<NameOccupant> = Vec::new();
+    for row in &conn.query_with(OCCUPANTS, &params).await? {
         let text = |column: &str| -> Result<String, DbError> {
             row.try_get::<&str>(column)?
                 .map(str::to_owned)
@@ -4351,12 +4639,36 @@ pub async fn relation_name_occupants(
             (Some(schema), Some(name)) => Some(TableName::new(schema, name)),
             _ => None,
         };
-        out.push(NameOccupant {
-            name: TableName::new(text("schema_name")?, text("relation_name")?),
-            kind,
-            owner,
-            owner_column: row.try_get::<&str>("owner_column")?.map(Into::into),
-        });
+        let above = match (
+            row.try_get::<&str>("above_schema")?,
+            row.try_get::<&str>("above_name")?,
+        ) {
+            (Some(schema), Some(name)) => Some(TableName::new(schema, name)),
+            _ => None,
+        };
+        let name = TableName::new(text("schema_name")?, text("relation_name")?);
+        fold_occupant(
+            &mut out,
+            NameOccupant {
+                name,
+                kind,
+                owner,
+                owner_column: row.try_get::<&str>("owner_column")?.map(Into::into),
+                constraint_above: row
+                    .try_get::<&str>("contype")?
+                    .map(|_| above.into_iter().collect()),
+                constraint_parent: match (
+                    row.try_get::<&str>("parent_schema")?,
+                    row.try_get::<&str>("parent_table")?,
+                    row.try_get::<&str>("parent_constraint")?,
+                ) {
+                    (Some(schema), Some(table), Some(constraint)) => {
+                        Some((TableName::new(schema, table), constraint.to_owned()))
+                    }
+                    _ => None,
+                },
+            },
+        );
     }
     Ok(out)
 }
@@ -5097,6 +5409,27 @@ mod tests {
     }
 
     use super::*;
+
+    /// A plan of any size asks with three parameters (#3286): the engine
+    /// takes 65,535, which one per value passed at 21,846 constraint claims.
+    #[test]
+    fn the_occupant_read_binds_one_parameter_per_list_however_long() {
+        let table = TableName::new("app", "t");
+        let claims: Vec<(TableName, pbps_model::ObjectLocalName)> = (0..30_000)
+            .map(|i| (table.clone(), format!("ck_{i}").into()))
+            .collect();
+        let odd = TableName::new("a\"pp", "t,'x]\\");
+        let lists = occupant_params(std::slice::from_ref(&odd), &[], &claims);
+        let rows = |list: &str| serde_json::from_str::<Vec<Vec<String>>>(list).unwrap();
+        assert_eq!(rows(&lists[0]), [[odd.schema.clone(), odd.name.clone()]]);
+        assert!(rows(&lists[1]).is_empty(), "{}", lists[1]);
+        assert_eq!(rows(&lists[2]).len(), claims.len());
+        assert_eq!(rows(&lists[2])[29_999], ["app", "t", "ck_29999"]);
+        for parameter in ["$1::", "$2::", "$3::"] {
+            assert!(OCCUPANTS.contains(parameter), "{parameter}");
+        }
+        assert!(!OCCUPANTS.contains("$4"));
+    }
 
     #[test]
     fn a_text_that_could_name_a_temporary_schema_is_told_by_any_spelling() {
@@ -6422,5 +6755,67 @@ mod tests {
         missing.as_object_mut().unwrap().remove("column_defaults");
         batch.insert("modules".into(), vec![missing]);
         assert!(decode_batch(&batch).is_err());
+    }
+
+    fn occupant(name: &str, owner: &str, above: Option<&[&str]>) -> NameOccupant {
+        NameOccupant {
+            name: TableName::new("app", name),
+            kind: "index",
+            owner: Some(TableName::new("app", owner)),
+            owner_column: None,
+            constraint_above: above
+                .map(|tables| tables.iter().map(|t| TableName::new("app", *t)).collect()),
+            constraint_parent: None,
+        }
+    }
+
+    #[test]
+    fn rows_of_one_index_that_differ_in_the_tables_above_are_one_occupant() {
+        let mut out = Vec::new();
+        for above in ["a", "b"] {
+            fold_occupant(&mut out, occupant("k", "leaf", Some(&[above])));
+        }
+        assert_eq!(out, vec![occupant("k", "leaf", Some(&["a", "b"]))]);
+    }
+
+    #[test]
+    fn a_single_row_is_kept_as_it_is() {
+        let mut out = Vec::new();
+        fold_occupant(&mut out, occupant("k", "leaf", Some(&[])));
+        assert_eq!(out, vec![occupant("k", "leaf", Some(&[]))]);
+    }
+
+    #[test]
+    fn rows_of_one_name_that_differ_in_an_owner_are_kept_apart() {
+        let owned = |table: &str, column: &str| NameOccupant {
+            name: TableName::new("app", "seq"),
+            kind: "sequence",
+            owner: Some(TableName::new("app", table)),
+            owner_column: Some(column.into()),
+            constraint_above: None,
+            constraint_parent: None,
+        };
+        let mut out = Vec::new();
+        for row in [owned("t", "a"), owned("t", "b"), owned("u", "a")] {
+            fold_occupant(&mut out, row);
+        }
+        assert_eq!(
+            out,
+            vec![owned("t", "a"), owned("t", "b"), owned("u", "a")],
+            "each owner stays, so dropping either column is seen to free the name"
+        );
+        // The same row twice is still one occupant.
+        let mut twice = Vec::new();
+        fold_occupant(&mut twice, owned("t", "a"));
+        fold_occupant(&mut twice, owned("t", "a"));
+        assert_eq!(twice, vec![owned("t", "a")]);
+    }
+
+    #[test]
+    fn a_constraint_row_and_a_plain_row_of_one_name_are_not_folded() {
+        let mut out = Vec::new();
+        fold_occupant(&mut out, occupant("k", "leaf", Some(&["a"])));
+        fold_occupant(&mut out, occupant("k", "leaf", None));
+        assert_eq!(out.len(), 2);
     }
 }

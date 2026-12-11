@@ -6,36 +6,88 @@ use super::*;
 
 /// The command owns catalog diagnostics even when a later read fails. Keep
 /// them beside errors, never inside an error or recorded schema (DEC-1739.1).
+///
+/// Every read states its own warnings. Only a part a read leaves out for an
+/// unmanaged package is said once per command: a command reads the catalog more
+/// than once (an apply reads for its baseline, after its statements and to
+/// settle, a staged one at each checkpoint), and each read gives the same lines
+/// for the same parts (DEC-3286.1).
 #[derive(Clone, Copy)]
 pub(super) enum CatalogWarnings<'a> {
-    Human,
-    Findings(&'a std::cell::RefCell<Vec<crate::output::Finding>>),
+    Human(&'a CatalogSaid),
+    Findings(&'a CatalogFindings),
+}
+
+/// The left-out part lines a command has said, by id and message. It belongs to
+/// the command, never to the process: two commands in one process each say
+/// theirs.
+#[derive(Default)]
+pub(crate) struct CatalogSaid(std::cell::RefCell<std::collections::HashSet<(String, String)>>);
+
+impl CatalogSaid {
+    /// Whether this is the first time the command says `finding`, which is
+    /// always so for a line that is not a left-out part's.
+    pub(super) fn first_time(&self, finding: &crate::output::Finding) -> bool {
+        !crate::adopt::is_left_out_part_warning(&finding.message)
+            || self
+                .0
+                .borrow_mut()
+                .insert((finding.id.clone(), finding.message.clone()))
+    }
+}
+
+/// The findings a command collects, with what it has said beside them.
+#[derive(Default)]
+pub(crate) struct CatalogFindings {
+    found: std::cell::RefCell<Vec<crate::output::Finding>>,
+    said: CatalogSaid,
+}
+
+impl std::ops::Deref for CatalogFindings {
+    type Target = std::cell::RefCell<Vec<crate::output::Finding>>;
+    fn deref(&self) -> &Self::Target {
+        &self.found
+    }
+}
+
+impl CatalogFindings {
+    pub(crate) fn into_inner(self) -> Vec<crate::output::Finding> {
+        self.found.into_inner()
+    }
 }
 
 impl<'a> CatalogWarnings<'a> {
-    pub(super) fn for_output(
-        json: bool,
-        findings: &'a std::cell::RefCell<Vec<crate::output::Finding>>,
-    ) -> Self {
+    pub(super) fn for_output(json: bool, findings: &'a CatalogFindings) -> Self {
         if json {
             Self::Findings(findings)
         } else {
-            Self::Human
+            Self::Human(&findings.said)
         }
     }
 
-    pub(super) fn for_progress(progress: Option<&'a services::Progress>) -> Self {
-        progress.map_or(Self::Human, |p| Self::Findings(&p.findings))
+    pub(super) fn for_progress(
+        progress: Option<&'a services::Progress>,
+        said: &'a CatalogSaid,
+    ) -> Self {
+        progress.map_or(Self::Human(said), |p| Self::Findings(&p.findings))
     }
 
     pub(super) fn emit(self, findings: impl IntoIterator<Item = crate::output::Finding>) {
         match self {
-            Self::Human => {
+            Self::Human(said) => {
                 for finding in findings {
-                    eprintln!("warning: {}", finding.message);
+                    if said.first_time(&finding) {
+                        eprintln!("warning: {}", finding.message);
+                    }
                 }
             }
-            Self::Findings(collected) => collected.borrow_mut().extend(findings),
+            Self::Findings(collected) => {
+                for finding in findings {
+                    if collected.said.first_time(&finding) {
+                        collected.found.borrow_mut().push(finding);
+                    }
+                }
+            }
         }
     }
 }
@@ -345,7 +397,7 @@ async fn checked_cut(
     Vec<(pbps_db::catalog::LimitationTarget, String)>,
     pbps_diff::Scoped,
 )> {
-    let pulled = pull(conn, crate::engine::Read::Snapshot).await?;
+    let pulled = pull(conn, crate::engine::Read::Snapshot, ids).await?;
     warnings.emit(
         pulled
             .warnings
@@ -492,7 +544,7 @@ pub(super) async fn managed_state_full(
     warnings: CatalogWarnings<'_>,
     wanted: &BTreeSet<TableName>,
 ) -> anyhow::Result<Managed> {
-    let (pulled, relations) = pull_wanting(conn, read, wanted).await?;
+    let (pulled, relations) = pull_wanting(conn, read, wanted, ids).await?;
     warnings.emit(
         pulled
             .warnings
@@ -714,7 +766,7 @@ pub(super) fn without_comments(recorded: &mut Schema, live: &mut Schema) {
     live.clear_descriptions();
 }
 
-/// The catalog, read once.
+/// The catalog, read once, as the project that holds `ids` manages it.
 ///
 /// Split out so a caller that needs two *cuts* of one database state can take
 /// them from one read. Two reads would ask the engine the same thing twice
@@ -723,8 +775,9 @@ pub(super) fn without_comments(recorded: &mut Schema, live: &mut Schema) {
 pub(super) async fn pull(
     conn: &mut Conn,
     read: crate::engine::Read,
+    ids: &IdsFile,
 ) -> anyhow::Result<pbps_db::catalog::Pulled> {
-    Ok(pull_wanting(conn, read, &BTreeSet::new()).await?.0)
+    Ok(pull_wanting(conn, read, &BTreeSet::new(), ids).await?.0)
 }
 
 /// [`pull`] with the relations an attach rehearsal asks about.
@@ -732,8 +785,13 @@ async fn pull_wanting(
     conn: &mut Conn,
     read: crate::engine::Read,
     wanted: &BTreeSet<TableName>,
+    ids: &IdsFile,
 ) -> anyhow::Result<(pbps_db::catalog::Pulled, pbps_model::adoption::Relations)> {
-    crate::engine::introspect_wanting(conn, read, wanted)
+    let (mut pulled, relations) = crate::engine::introspect_wanting(conn, read, wanted)
         .await
-        .context("cannot read the database catalog")
+        .context("cannot read the database catalog")?;
+    // Here, so that no command that records, compares or plans can hold what
+    // `pull` leaves out (DEC-3286.1).
+    crate::adopt::leave_out_unmanaged_classes_held_by(&mut pulled, ids);
+    Ok((pulled, relations))
 }

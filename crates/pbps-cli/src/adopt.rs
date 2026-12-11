@@ -143,9 +143,77 @@ pub(crate) fn leave_out_unmanaged_providers(
             }
         }
     }
-    // An index, or an exclusion constraint, under a class or operator of a package the run
-    // does not manage is left out alone: the table stands, and `plan` would refuse the
-    // declaration that names the class (DEC-2447.14).
+    leave_out_unmanaged_classes(pulled, managed);
+    for (name, column, ty, extension) in left {
+        pulled.schema.tables.remove(&name);
+        let argument = crate::report::shell_arg(&extension)
+            .unwrap_or_else(|| crate::report::placeholder("extension name"));
+        pulled.warnings.push(format!(
+            "table `{table}` was left out: column `{column}` is of the type `{ty}`, which the \
+             extension `{extension}` provides and this project does not manage. To manage it: \
+             pbps pull --extension {argument}",
+            table = name.shown(),
+            extension = pbps_model::escape::Escaped(&extension),
+        ));
+    }
+}
+
+/// What a read of a managed database leaves out for the packages: what `pull`
+/// leaves out of the tables it holds (DEC-3286.1). Keeping it recorded an index
+/// no declaration has, and the next plan proposed to drop it (#3286).
+///
+/// Only an index or an exclusion, and only on a table `ids` holds. `pull` leaves
+/// a whole table out for a provided type, and such a table has no identity. A
+/// partition another tool made has none either, and what it holds of its own
+/// must still reach the cut that refuses it (#1533).
+pub(crate) fn leave_out_unmanaged_classes_held_by(pulled: &mut Pulled, ids: &pbps_model::IdsFile) {
+    if pulled.provided_classes.is_empty() {
+        return;
+    }
+    // Once: every managed read comes here, each staged checkpoint's included.
+    let held: BTreeSet<&pbps_model::TableName> = ids.tables.values().collect();
+    pulled
+        .provided_classes
+        .retain(|(table, _), _| held.contains(table));
+    leave_out_unmanaged_classes(pulled, &ids.extensions.values().cloned().collect());
+}
+
+/// What a left-out part's line says after the part's name, which is how a
+/// command knows to say each such line once, whatever the id it travels under.
+const LEFT_OUT_PART: &str = "was left out: it uses an operator class or operator";
+
+/// Whether `message` is the line of a part a read left out for an unmanaged
+/// package ([`leave_out_unmanaged_classes_held_by`]).
+pub(crate) fn is_left_out_part_warning(message: &str) -> bool {
+    message.contains(LEFT_OUT_PART)
+}
+
+/// The steps that manage `packages` for a part a read leaves out: `pull` opts
+/// them in and `baseline` records the part. Without the second, the next read
+/// still cuts the part by the recorded identities, which do not name them, and
+/// the declaration `pull` wrote reads as an added one (DEC-3286.1).
+pub(crate) fn manage_packages_command<'a>(packages: impl IntoIterator<Item = &'a str>) -> String {
+    let arguments: Vec<String> = packages
+        .into_iter()
+        .map(|extension| {
+            let argument = crate::report::shell_arg(extension)
+                .unwrap_or_else(|| crate::report::placeholder("extension name"));
+            format!("--extension {argument}")
+        })
+        .collect();
+    format!(
+        "pbps pull {}, then record it with `pbps baseline --reason ...`",
+        arguments.join(" ")
+    )
+}
+
+/// An index, or an exclusion constraint, under a class or operator of a package
+/// that is not among `managed` is left out alone and named: the table stands,
+/// and `plan` would refuse the declaration that names the class (DEC-2447.14).
+fn leave_out_unmanaged_classes(
+    pulled: &mut Pulled,
+    managed: &BTreeSet<pbps_model::ObjectLocalName>,
+) {
     let unmanaged: Vec<_> = pulled
         .provided_classes
         .iter()
@@ -162,40 +230,27 @@ pub(crate) fn leave_out_unmanaged_providers(
         let Some(held) = pulled.schema.tables.get_mut(&table) else {
             continue;
         };
-        let removed = held.indexes.remove(&name).is_some() || held.exclude.remove(&name).is_some();
-        if !removed {
+        // Named as what it is: an operator looks the object up by its kind.
+        let kind = if held.indexes.remove(&name).is_some() {
+            "index"
+        } else if held.exclude.remove(&name).is_some() {
+            "exclusion constraint"
+        } else {
             continue;
-        }
+        };
+        // Its comment is held beside the definition, and would otherwise be
+        // recorded for a part the record does not have.
+        held.part_descriptions.indexes.remove(&name);
+        held.part_descriptions.exclude.remove(&name);
         // Every unmanaged package, so one pull with all of them manages the index.
-        let arguments: Vec<_> = missing
-            .iter()
-            .map(|extension| {
-                let argument = crate::report::shell_arg(extension.raw())
-                    .unwrap_or_else(|| crate::report::placeholder("extension name"));
-                ["--extension", argument.as_str()].join(" ")
-            })
-            .collect();
+        let command = manage_packages_command(missing.iter().map(|e| e.raw()));
         let packages: Vec<_> = missing.iter().map(|e| format!("`{}`", e.shown())).collect();
         pulled.warnings.push(format!(
-            "index `{index}` on `{table}` was left out: it uses an operator class or operator \
-             that the extension {packages} provides and this project does not manage. To \
-             manage it: pbps pull {arguments}",
+            "{kind} `{index}` on `{table}` {LEFT_OUT_PART} that the extension {packages} \
+             provides and this project does not manage. To manage it: {command}",
             index = name.shown(),
             table = table.shown(),
             packages = packages.join(", "),
-            arguments = arguments.join(" "),
-        ));
-    }
-    for (name, column, ty, extension) in left {
-        pulled.schema.tables.remove(&name);
-        let argument = crate::report::shell_arg(&extension)
-            .unwrap_or_else(|| crate::report::placeholder("extension name"));
-        pulled.warnings.push(format!(
-            "table `{table}` was left out: column `{column}` is of the type `{ty}`, which the \
-             extension `{extension}` provides and this project does not manage. To manage it: \
-             pbps pull --extension {argument}",
-            table = name.shown(),
-            extension = pbps_model::escape::Escaped(&extension),
         ));
     }
 }
@@ -1165,6 +1220,107 @@ mod tests {
         let held = &both.schema.tables[&docs];
         assert!(held.indexes.contains_key("both") && held.exclude.contains_key("ex"));
         assert!(both.warnings.is_empty());
+    }
+
+    /// A read of a managed database leaves out what `pull` leaves out of the
+    /// tables the project holds (DEC-3286.1), and nothing of any other table:
+    /// a partition another tool made must still show what it holds of its own.
+    #[test]
+    fn a_managed_read_leaves_out_unmanaged_classes_only_on_tables_it_holds() {
+        use pbps_model::{ExclusionConstraint, ExclusionTiming, IdsFile};
+        let docs = TableName::new("app", "docs");
+        let more = TableName::new("app", "more");
+        let other = TableName::new("app", "other");
+        let build = || {
+            let mut pulled = Pulled::default();
+            for name in [&docs, &more, &other] {
+                let mut table = Table::default();
+                for index in ["fuzzy", "plain"] {
+                    table.indexes.insert(
+                        index.into(),
+                        pbps_model::Index {
+                            columns: vec![],
+                            include: Vec::new(),
+                            unique: false,
+                            filter: None,
+                            method: pbps_model::IndexMethod::Gist,
+                            storage_parameters: Default::default(),
+                            filegroup: None,
+                        },
+                    );
+                }
+                table.exclude.insert(
+                    "ex".into(),
+                    ExclusionConstraint {
+                        method: pbps_model::IndexMethod::Gist,
+                        keys: vec![],
+                        include: vec![],
+                        filter: None,
+                        storage_parameters: Default::default(),
+                        timing: ExclusionTiming::Immediate,
+                    },
+                );
+                for index in ["fuzzy", "plain"] {
+                    let descriptions = &mut table.part_descriptions.indexes;
+                    descriptions.insert(index.into(), index.into());
+                }
+                table
+                    .part_descriptions
+                    .exclude
+                    .insert("ex".into(), "ex".into());
+                pulled.schema.tables.insert(name.clone(), table);
+                for part in ["fuzzy", "ex"] {
+                    pulled.provided_classes.insert(
+                        (name.clone(), part.into()),
+                        BTreeSet::from(["pg_trgm".into()]),
+                    );
+                }
+            }
+            pulled
+        };
+        let mut ids = IdsFile::default();
+        ids.tables.insert("t_aaaaaa".parse().unwrap(), docs.clone());
+        ids.tables.insert("t_bbbbbb".parse().unwrap(), more.clone());
+
+        let mut pulled = build();
+        leave_out_unmanaged_classes_held_by(&mut pulled, &ids);
+        for name in [&docs, &more] {
+            let held = &pulled.schema.tables[name];
+            assert!(held.indexes.contains_key("plain") && !held.indexes.contains_key("fuzzy"));
+            assert!(held.exclude.is_empty());
+            // A part's comment leaves with it; a held part's stays.
+            let described: Vec<_> = held.part_descriptions.indexes.keys().collect();
+            assert_eq!(described, [&pbps_model::ObjectLocalName::from("plain")]);
+            assert!(held.part_descriptions.exclude.is_empty());
+        }
+        assert_eq!(pulled.schema.tables[&other], build().schema.tables[&other]);
+        assert_eq!(pulled.warnings.len(), 4, "{:?}", pulled.warnings);
+        // Each part is named as what it is: the exclusion constraint is no
+        // index, and the index is no exclusion constraint.
+        for name in [&docs, &more] {
+            let said = |kind: &str, part: &str| {
+                let line = format!("{kind} `{part}` on `{}` was left out", name.shown());
+                pulled.warnings.iter().any(|w| w.starts_with(&line))
+            };
+            assert!(said("exclusion constraint", "ex") && said("index", "fuzzy"));
+            assert!(!said("index", "ex") && !said("exclusion constraint", "fuzzy"));
+        }
+        assert!(
+            pulled
+                .warnings
+                .iter()
+                .all(|w| !w.contains("`app.other`") && w.contains("--extension pg_trgm")),
+            "{:?}",
+            pulled.warnings
+        );
+
+        // Negative: the identity file holds the package, so both stay.
+        ids.extensions
+            .insert("e_aaaaaa".parse().unwrap(), "pg_trgm".into());
+        let mut managed = build();
+        leave_out_unmanaged_classes_held_by(&mut managed, &ids);
+        assert_eq!(managed.schema, build().schema);
+        assert!(managed.warnings.is_empty(), "{:?}", managed.warnings);
     }
 
     use super::*;
