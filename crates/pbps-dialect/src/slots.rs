@@ -604,11 +604,11 @@ pub fn same(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{DialectError, Lexicon, MinimalDialect, TransactionFraming, TypeChangeRisk};
+    use crate::{MinimalDialect, TransactionFraming};
     use pbps_model::operation::{ModuleEdits, Operations, Spelling};
     use pbps_model::{
-        ColumnRef, ColumnType, IdsFile, PartitionBound, PartitionOf, PlannedChange, RoleName,
-        Schema, SessionZone, Strategy, Table, Uid, UidKind,
+        ColumnRef, IdsFile, PartitionBound, PartitionOf, PlannedChange, RoleName, Schema, Table,
+        Uid, UidKind,
     };
 
     struct ConstraintTriggers;
@@ -617,36 +617,8 @@ mod tests {
         fn name(&self) -> &'static str {
             "constraint triggers"
         }
-        fn lexicon(&self) -> Lexicon {
-            MinimalDialect.lexicon()
-        }
-        fn transaction_framing(&self, zone: &SessionZone) -> TransactionFraming {
-            MinimalDialect.transaction_framing(zone)
-        }
         fn probe_framing(&self) -> Option<TransactionFraming> {
             None
-        }
-        fn normalize_type(&self, ty: &ColumnType) -> Result<ColumnType, DialectError> {
-            MinimalDialect.normalize_type(ty)
-        }
-        fn type_change_risk(&self, from: &ColumnType, to: &ColumnType) -> TypeChangeRisk {
-            MinimalDialect.type_change_risk(from, to)
-        }
-        fn fold_ident<'a>(&self, ident: &'a str) -> std::borrow::Cow<'a, str> {
-            MinimalDialect.fold_ident(ident)
-        }
-        fn quote_ident(&self, ident: &str) -> Result<String, DialectError> {
-            MinimalDialect.quote_ident(ident)
-        }
-        fn validate_table(&self, name: &TableName, table: &Table) -> Vec<DialectError> {
-            MinimalDialect.validate_table(name, table)
-        }
-        fn intermediate_tables(
-            &self,
-            change: &Change,
-            strategy: Strategy,
-        ) -> Result<Vec<TableName>, DialectError> {
-            MinimalDialect.intermediate_tables(change, strategy)
         }
         fn declares_a_constraint(&self, module: &Module) -> bool {
             module.kind == ModuleKind::Trigger
@@ -654,6 +626,31 @@ mod tests {
         fn clones_to_partitions(&self, module: &Module) -> bool {
             module.kind == ModuleKind::Trigger
         }
+
+        crate::answers_of!(
+            MinimalDialect =>
+            normalize_type, type_change_risk, fold_ident, quote_ident, lexicon, validate_table,
+            intermediate_tables, transaction_framing, implied_grants, retype_dependents,
+            enum_rebuild_dependents, recollate_dependents, nullability_dependents,
+            foreign_key_types_compatible, holds_descriptions, records_conversions,
+            type_change_needs_using, collation_change_risk, generated_table_parts, creation_inline,
+            scratch_text_edges_are_guesses, generation_column_names, generation_table_name_only,
+            validate_module, trigger_table_is_in_text, shares_namespace_with_tables,
+            trigger_names_are_database_wide, overloads, relations_have_row_types,
+            indexes_share_namespace_with_tables, constraints_share_namespace_with_tables,
+            keys_claim_index_name, generated_constraint_names, implicit_relation_names,
+            unnamed_primary_key_name, identity_sequence_name, companion_type_names,
+            implicit_relation_fallbacks, bare_name_rank, rebound_modules, schema_bound_teardown,
+            stale_names, ungates_a_restated_trigger, manages_roles, changes_numbering,
+            refuses_dropping_last_column, rebuilds_modules, alters_modules_in_place,
+            rebuilds_tables, needs_table_rebuild, rebuild_head_of, table_rebuild_refusal,
+            has_extensions, manages_row_security, puts_checks_back_unvalidated,
+            has_cross_database_dependencies, names_relations_in_literals, filter_binds_expression,
+            compares_names_exactly, engine_effects, expression_reads, symbolic_effects,
+            symbolic_facts, creates_public_executable_routines, validate_role, validate_partition,
+            intermediate_types, preflight, partition_meetings, batch_separator, session_pins,
+            reads_back_at_default, declaration_notes, deprecated_types,
+        );
     }
 
     struct Parent {

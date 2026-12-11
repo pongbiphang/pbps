@@ -3427,3 +3427,33 @@ with a foreign key to or from it is refused by name for now
 of keys across tables is the next part of the same item. A plan listing asks the
 dialect (`Dialect::rebuild_head_of`) which changes a rebuild performs, to say
 that they write nothing of their own.
+
+<a id="dec-3444-1"></a>
+
+**DEC-3444.1. A test dialect borrows the answers it does not write through `answers_of!`; it does not write them out (#3444).**
+`pbps_dialect::answers_of!(Base => name, name, ...)` (`crates/pbps-dialect/src/test_answers.rs`,
+`#[doc(hidden)]`) emits, for each name, the `Dialect` method with the trait's
+own signature and the body `Dialect::name(&Base, args)`. A fixture names every
+method it does not write itself: its old hand forwards, and each question the
+trait answers with an empty or constant default. A converted test dialect
+therefore names every forwardable method, written or borrowed, so removing a
+constant default from the trait later costs it no edit.
+
+It is not the "macro that generates features" DEC-2798.19 rejected. It
+generates no trait and no associated type, and it hides no signature: the trait
+stays the only definition of each question, and a stale arm (a signature the
+trait changed) fails to compile, in the macro's own self-test and in every
+fixture. A name left out of a call is E0046 for a required method, a name given
+twice is E0201, and a name that is not an arm is "no rules expected". The
+self-test forwards every arm once and compares its list with the macro's arms,
+so an arm cannot go unchecked. The macro is exported without `cfg(test)` only
+because `pbps-diff`'s tests cannot see this crate's `cfg(test)`; defining it
+emits no code until a fixture invokes it, and no engine does.
+
+Rejected:
+
+- **Writing every answer out in each of the 34 test dialects.** About 2,000
+  bodies and 9,000 lines, and 34 more edits for every question added later.
+- **A `TestDialect` trait with today's defaults and a blanket
+  `impl<T: TestDialect> Dialect for T`.** It restates all of `Dialect`'s
+  signatures twice, and every new question then has three definitions.
